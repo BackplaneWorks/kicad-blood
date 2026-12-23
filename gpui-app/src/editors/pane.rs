@@ -8,7 +8,7 @@ use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::engine::{Document, LayerInfo};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID};
-use crate::ipc::{IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
+use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
@@ -135,6 +135,21 @@ impl Sheet {
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
         Ok(())
+    }
+    /// The items a caller names, all of them or an error.
+    fn resolve(&mut self, named: Vec<Address>) -> Result<Vec<u64>, String> {
+        named
+            .into_iter()
+            .map(|a| match a {
+                // Asking for its kind is how an unknown number is caught.
+                Address::Id(id) => self.doc.kind(id).map(|_| id),
+                Address::Name(name) => self.doc.find(&name),
+            })
+            .collect()
+    }
+    /// The same items by UUID, which outlive this session; null for one that has none.
+    fn uuids(&self, ids: &[u64]) -> Vec<Option<String>> {
+        ids.iter().map(|&id| self.doc.uuid(id).ok()).collect()
     }
     fn zone(&mut self, id: u64) -> bool {
         let doc = &mut self.doc;
@@ -1587,9 +1602,14 @@ impl KicadBloodPane {
                 sheet.view.fit(sheet.scene.bounds());
                 done()
             }
-            SelectionGet => Ok(json!({ "ids": sheet!().tools.selection })),
+            SelectionGet => {
+                let sheet = sheet!();
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids }))
+            }
             SelectionSet { ids } => {
-                sheet!().tools.selection = ids.into_iter().collect();
+                let sheet = sheet!();
+                sheet.tools.selection = sheet.resolve(ids)?.into_iter().collect();
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
@@ -1598,7 +1618,8 @@ impl KicadBloodPane {
                 done()
             }
             HighlightSet { ids, net: None } => {
-                sheet!().scene.highlighted = ids.into_iter().collect();
+                let sheet = sheet!();
+                sheet.scene.highlighted = sheet.resolve(ids)?.into_iter().collect();
                 done()
             }
             HighlightClear => {
@@ -1644,7 +1665,9 @@ impl KicadBloodPane {
             RedoActor { .. } => self.history_agent(target?, &actor, true).and_then(|_| done()),
             SubscribeEvents { since_seq } => Ok(sheet!().shared.since(since_seq)),
             LeaseAcquire { label, bbox_mm, item_ids, op_label, .. } => {
-                let id = sheet!().shared.lease(&actor, &label, bbox_mm, item_ids, &op_label)?;
+                let sheet = sheet!();
+                let ids = sheet.resolve(item_ids)?;
+                let id = sheet.shared.lease(&actor, &label, bbox_mm, ids, &op_label)?;
                 Ok(json!({ "lease_id": id, "seconds": shared::LEASE.as_secs() }))
             }
             LeaseRelease { .. } => Ok(json!({ "released": sheet!().shared.coedit.release_lease(None, Some(&actor)) })),
@@ -1664,10 +1687,12 @@ impl KicadBloodPane {
                 let mode = target?;
                 self.refresh(mode)?;
                 let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
-                let ids: Vec<u64> = added_ids.into_iter().chain(updated_ids).collect();
+                let ids = sheet.resolve(added_ids.into_iter().chain(updated_ids).collect())?;
+                // These are gone, so only their old numbers can still mean anything.
+                let removed = removed_ids.into_iter().filter_map(|a| if let Address::Id(id) = a { Some(id) } else { None });
                 let area = affected_bbox_mm.or_else(|| sheet.bounds_of(&ids));
                 sheet.shared.mark(&actor, area);
-                sheet.shared.record(&actor, &op, ids.into_iter().chain(removed_ids).collect());
+                sheet.shared.record(&actor, &op, ids.into_iter().chain(removed).collect());
                 done()
             }
             RunErc | RunDrc => {
@@ -1685,9 +1710,38 @@ impl KicadBloodPane {
             EditApply { op, mut params } => {
                 let fields = params.as_object_mut().ok_or("params must be an object")?;
                 fields.insert("op".into(), op.into());
-                let edit: Edit = serde_json::from_value(params).map_err(|e| e.to_string())?;
-                let ids = self.apply_agent(target?, &actor, tx, &edit)?;
-                Ok(json!({ "ids": ids }))
+                let mode = target?;
+                let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+                let bad = |e: serde_json::Error| e.to_string();
+                if let Some(ids) = fields.get_mut("ids") {
+                    *ids = json!(sheet.resolve(serde_json::from_value(ids.take()).map_err(bad)?)?);
+                }
+                if let Some(id) = fields.get_mut("id") {
+                    *id = json!(sheet.resolve(vec![serde_json::from_value(id.take()).map_err(bad)?])?[0]);
+                }
+                let edit: Edit = serde_json::from_value(params).map_err(bad)?;
+                let ids = self.apply_agent(mode, &actor, tx, &edit)?;
+                let uuids = self.sheets.get(&mode).map(|s| s.uuids(&ids));
+                Ok(json!({ "ids": ids, "uuids": uuids }))
+            }
+            // What and where the named items are.
+            Raw { cmd, params } if cmd == "items.get" => {
+                let sheet = sheet!();
+                let named = params.get("ids").cloned().unwrap_or_default();
+                let ids = sheet.resolve(serde_json::from_value(named).map_err(|e| e.to_string())?)?;
+                let mut found = Vec::new();
+                for id in ids {
+                    let (kind, locked) = sheet.doc.kind(id)?;
+                    let fields: serde_json::Map<String, Value> =
+                        sheet.doc.properties(id)?.into_iter().map(|(k, v, _)| (k, v.into())).collect();
+                    let area = sheet.scene.items().iter().filter(|i| i.id == id).map(|i| i.bounds());
+                    let uuid = sheet.doc.uuid(id).ok();
+                    found.push(json!({
+                        "id": id, "uuid": uuid, "kind": kind, "locked": locked,
+                        "bbox_mm": area.reduce(shared::union), "properties": fields,
+                    }));
+                }
+                Ok(json!({ "items": found }))
             }
             Raw { cmd, .. } => Err(format!("Unknown command {cmd}")),
             Open { .. } | Export { .. } | RenderCapture { .. } => unreachable!("answered in handle"),
