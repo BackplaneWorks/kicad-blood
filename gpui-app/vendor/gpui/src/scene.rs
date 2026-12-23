@@ -122,12 +122,36 @@ impl Scene {
         if clipped_bounds.is_empty() {
             return;
         }
-        let order = self
-            .layer_stack
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
-        path.order = order;
+        #[cfg(not(target_os = "linux"))]
+        {
+            path.order = self
+                .layer_stack
+                .last()
+                .copied()
+                .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A contiguous run of paths can share one bounds-tree entry
+            // covering the clip. No other primitive intervenes, and the
+            // stable sort in finish() preserves their painter order.
+            path.shared_order = false;
+            path.order = if let Some(&layer) = self.layer_stack.last() {
+                layer
+            } else if let Some(previous) = self.paths.last().filter(|previous| {
+                matches!(self.paint_operations.last(), Some(PaintOperation::Path(_)))
+                    && previous.content_mask.bounds == path.content_mask.bounds
+            }) {
+                path.shared_order = true;
+                if previous.shared_order {
+                    previous.order
+                } else {
+                    self.primitive_bounds.insert(path.content_mask.bounds)
+                }
+            } else {
+                self.primitive_bounds.insert(clipped_bounds)
+            };
+        }
         path.id = PathId(self.paths.len());
         self.paint_operations.push(PaintOperation::Path(path.id));
         self.paths.push(path);
@@ -705,6 +729,15 @@ pub struct Path<P: Clone + Debug + Default + PartialEq> {
     pub(crate) order: DrawOrder,
     pub(crate) bounds: Bounds<P>,
     pub(crate) content_mask: ContentMask<P>,
+    // Blade applies this projection while packing the upload buffer. The
+    // scaled path still has physical bounds, but shares logical vertices.
+    #[cfg(target_os = "linux")]
+    pub(crate) vertices: std::sync::Arc<Vec<PathVertex<Pixels>>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) projection: (Point<Pixels>, f32),
+    #[cfg(target_os = "linux")]
+    pub(crate) shared_order: bool,
+    #[cfg(not(target_os = "linux"))]
     pub(crate) vertices: Vec<PathVertex<P>>,
     pub(crate) color: Background,
     start: Point<P>,
@@ -718,7 +751,11 @@ impl Path<Pixels> {
         Self {
             id: PathId(0),
             order: DrawOrder::default(),
-            vertices: Vec::new(),
+            vertices: Default::default(),
+            #[cfg(target_os = "linux")]
+            shared_order: false,
+            #[cfg(target_os = "linux")]
+            projection: (Point::default(), 1.),
             start,
             current: start,
             bounds: Bounds {
@@ -738,6 +775,13 @@ impl Path<Pixels> {
             order: self.order,
             bounds: self.bounds.scale(factor),
             content_mask: self.content_mask.scale(factor),
+            #[cfg(target_os = "linux")]
+            vertices: self.vertices.clone(),
+            #[cfg(target_os = "linux")]
+            shared_order: false,
+            #[cfg(target_os = "linux")]
+            projection: (Point::default(), factor),
+            #[cfg(not(target_os = "linux"))]
             vertices: self
                 .vertices
                 .iter()
@@ -762,6 +806,13 @@ impl Path<Pixels> {
             }
             .scale(factor),
             content_mask: self.content_mask.scale(factor),
+            #[cfg(target_os = "linux")]
+            vertices: self.vertices.clone(),
+            #[cfg(target_os = "linux")]
+            shared_order: false,
+            #[cfg(target_os = "linux")]
+            projection: (offset, factor),
+            #[cfg(not(target_os = "linux"))]
             vertices: self
                 .vertices
                 .iter()
@@ -835,19 +886,26 @@ impl Path<Pixels> {
                 size: Default::default(),
             });
 
-        self.vertices.push(PathVertex {
+        #[cfg(target_os = "linux")]
+        let vertices = std::sync::Arc::make_mut(&mut self.vertices);
+        #[cfg(not(target_os = "linux"))]
+        let vertices = &mut self.vertices;
+        vertices.push(PathVertex {
             xy_position: xy.0,
             st_position: st.0,
+            #[cfg(not(target_os = "linux"))]
             content_mask: Default::default(),
         });
-        self.vertices.push(PathVertex {
+        vertices.push(PathVertex {
             xy_position: xy.1,
             st_position: st.1,
+            #[cfg(not(target_os = "linux"))]
             content_mask: Default::default(),
         });
-        self.vertices.push(PathVertex {
+        vertices.push(PathVertex {
             xy_position: xy.2,
             st_position: st.2,
+            #[cfg(not(target_os = "linux"))]
             content_mask: Default::default(),
         });
     }
@@ -874,9 +932,11 @@ impl From<Path<ScaledPixels>> for Primitive {
 pub(crate) struct PathVertex<P: Clone + Debug + Default + PartialEq> {
     pub(crate) xy_position: Point<P>,
     pub(crate) st_position: Point<f32>,
+    #[cfg(not(target_os = "linux"))]
     pub(crate) content_mask: ContentMask<P>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl PathVertex<Pixels> {
     pub fn scale(&self, factor: f32) -> PathVertex<ScaledPixels> {
         PathVertex {

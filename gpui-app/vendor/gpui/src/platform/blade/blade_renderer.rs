@@ -694,6 +694,9 @@ impl BladeRenderer {
                 });
                 let path_id = path_id as u32;
                 vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
+                    #[cfg(target_os = "linux")]
+                    xy_position: (v.xy_position + path.projection.0).scale(path.projection.1),
+                    #[cfg(not(target_os = "linux"))]
                     xy_position: v.xy_position,
                     st_position: v.st_position,
                     path_id,
@@ -825,11 +828,12 @@ impl BladeRenderer {
                     // When copying paths from the intermediate texture to the drawable,
                     // each pixel must only be copied once, in case of transparent paths.
                     //
-                    // If all paths have the same draw order, then their bounds are all
-                    // disjoint, so we can copy each path's bounds individually. If this
-                    // batch combines different draw orders, we perform a single copy
-                    // for a minimal spanning rect.
-                    let sprites = if paths.last().unwrap().order == first_path.order {
+                    // A shared clip run can overlap even at a single order.
+                    // Resolve its union once to preserve transparent fills.
+                    let disjoint = paths.last().unwrap().order == first_path.order;
+                    #[cfg(target_os = "linux")]
+                    let disjoint = disjoint && !paths.iter().any(|path| path.shared_order);
+                    let sprites = if disjoint {
                         paths
                             .iter()
                             .map(|path| PathSprite {
