@@ -116,6 +116,34 @@ pub fn stripline_z0_ohm(width_nm: i64, plane_sep_nm: i64, copper_thick_nm: i64, 
     (60.0 / sqrt_f64(er)) * ln_f64(ratio)
 }
 
+// IPC-2141A edge-coupled microstrip differential impedance approximation (ohms).
+// Zdiff ≈ 2 * Z0 * (1 - 0.48 * exp(-0.96 * S / H))
+pub fn diff_microstrip_zdiff_ohm(width_nm: i64, gap_nm: i64, height_nm: i64, copper_thick_nm: i64, er: f64) -> f64 {
+    if gap_nm <= 0 || height_nm <= 0 { return 0.0 }
+    let z0 = microstrip_z0_ohm(width_nm, height_nm, copper_thick_nm, er)
+    if z0 <= 0.0 { return 0.0 }
+    let x = -0.96 * gap_nm.to_f64() / height_nm.to_f64()
+    2.0 * z0 * (1.0 - 0.48 * exp_f64(x))
+}
+
+// Microstrip propagation delay in picoseconds per millimeter (ps/mm).
+// er_eff ≈ 0.475 * er + 0.67; c = 0.299792458 mm/ps.
+pub fn microstrip_prop_delay_ps_per_mm(er: f64) -> f64 {
+    if er <= 0.0 { return 0.0 }
+    let er_eff = 0.475 * er + 0.67
+    sqrt_f64(er_eff) / 0.299792458
+}
+
+priv fn exp_f64(x: f64) -> f64 {
+    let term = 1.0
+    let sum = 1.0
+    for i in 1..24 {
+        term = term * x / i.to_f64()
+        sum += term
+    }
+    sum
+}
+
 priv fn sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
     let g = x
@@ -517,7 +545,8 @@ pub fn parse_kicad_pro_net_settings(json_text: str) -> NetSettings fails { std.j
 //   - `pcb.query_netclass`:  {"project": "...", "net": "..."} -> {"primary": ..., "clearance_nm": ..., "track_width_nm": ..., "via_diameter_nm": ..., "via_drill_nm": ...}
 pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
     let v = std.json.Value.parse(input_json)?
-    if op == "pcb.query_stackup" || op == "pcb.query_impedance" {
+    let is_imp = op == "pcb.query_impedance" || op == "QueryStackupImpedance"
+    if op == "pcb.query_stackup" || is_imp {
         let pcb_path = match v.get_view("pcb") { .Some(s) => s.as_str() ?? "", .None => "" }
         let text = std.sys.Fs.read_text(pcb_path) catch {
             std.sys.IoError { .. } => {
@@ -546,10 +575,11 @@ pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fa
             w.end_object()
             return .Some(w.finish())
         }
-        if op == "pcb.query_impedance" {
+        if is_imp {
             let layer = match v.get_view("layer") { .Some(s) => s.as_str() ?? "F.Cu", .None => "F.Cu" }
             let ref_layer = match v.get_view("ref_layer") { .Some(s) => s.as_str() ?? "In1.Cu", .None => "In1.Cu" }
             let width_nm = match v.get_view("width_nm") { .Some(n) => n.as_i64() ?? 200000, .None => 200000 }
+            let gap_nm = match v.get_view("gap_nm") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
             let w = std.json.Writer.new()
             w.begin_object()
             match st.dielectric_between(layer, ref_layer) {
@@ -559,7 +589,13 @@ pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fa
                         .None => 35000
                     }
                     let z0 = microstrip_z0_ohm(width_nm, diel.0, cu_t, diel.1)
+                    let tpd = microstrip_prop_delay_ps_per_mm(diel.1)
                     w.field_f64("z0_ohm", z0)
+                    if gap_nm > 0 {
+                        let zd = diff_microstrip_zdiff_ohm(width_nm, gap_nm, diel.0, cu_t, diel.1)
+                        w.field_f64("zdiff_ohm", zd)
+                    }
+                    w.field_f64("prop_delay_ps_per_mm", tpd)
                     w.field_i64("dielectric_nm", diel.0)
                     w.field_f64("epsilon_r", diel.1)
                     w.field_i64("copper_thickness_nm", cu_t)
