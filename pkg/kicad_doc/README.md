@@ -99,3 +99,19 @@ release leaves it queued until the claim expires or clears. Immediate
 and deferred groups retain their own regions for later undo and redo.
 Atomic transactions check both per-edit regions and any batch envelopes.
 Empty bounds retain UUID-only behavior for callers without scene data.
+
+### Incremental invalidation
+
+Each `Change` from `subscribe` or `changes` carries `regions` in commit order
+and `dirty_bbox` as their union. Any zero layer mask makes the union span
+all layers. An absent box means bounds were unavailable. Consumers should
+then query the affected UUIDs or invalidate the full view. The affected
+UUIDs are the union of `created`, `modified` and `deleted`.
+
+`touched_nets` contains distinct nonempty net references from both the old
+and new items, including nested pads. Names are in first-encounter order.
+A numeric-only legacy net reference remains a decimal string. This is a
+list of explicit references. Schematic connectivity and nearby copper may
+require additional invalidation based on the geometry and UUIDs. Undo and
+redo emit fresh summaries with the same regions and reversed or replayed
+item changes.
