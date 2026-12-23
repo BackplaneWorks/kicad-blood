@@ -155,3 +155,17 @@ JSON IPC dispatch entrypoints ready for Wing 1 `pkg/kicad_ffi`:
 The Blood reader matched 1,941/1,941 cached copper regions across 16 layers against KiCad CLI 10.99.0-bp.17.4 Gerbers exported without refill. Quad Power Profiler matched 1,750/1,750 over six layers, usb test board 74/74 over six, and MVAVE FM1 117/117 over four. The comparison checks the multiset of undirected nonzero edges per region in nm, including repeated hole bridges. It ignores winding, start index, net identity and region order. Regeneration results remain separate in the polygon section above.
 
 From `pkg/pcbnew`, run `blood build pcbnew.zone_io.main -o PROBE` and `python3 zone_io_oracle.py --cli KICAD_CLI PROBE BOARD...`. The combined polygon and zone suites passed 13/13 on both VM and native. The in-memory `pcbnew.zone_io.dispatch` supports `QueryNetPoursAndIslands` on board text and `zone.patch` on one UUID-checked zone. The host must supply resolved net names, pre-fractured contours and transaction checks. Transport binding, footprint-local zones, thermal spoke classification and reopening changed boards in KiCad remain unverified.
+
+### Eeschema loader, connectivity solver & lossless save (35ac9a2)
+
+Blood 0.0.20 passed `blood check` (`ok: check`) and **11/11** tests in `pkg/eeschema/src/connectivity_tests.blood`. The O(W+P) X/Y-bucketed connectivity solver (`pkg/eeschema/src/{schematic,connectivity}.blood`) handles hierarchical multi-instance sheets, prefixed group buses (`KB{SCK MOSI}`), vector buses (`D[0..7]`), bus aliases, bus entries, power symbols vs `PWR_FLAG`, KiCad 10 stacked pins (`[17,26]`), overbar/subscript markup (`~{EN}`, `+3V3_{ISO}`), multi-unit / De Morgan `body_style`, and `.kicad_pro` 12×12 ERC `pin_map`/severities/exclusions.
+
+| Project | Non-empty nets (Blood) | Non-empty nets (`kicad-cli 10.99.0-bp.17.4`) | Exact pin-partition parity | Exact net-name matches |
+| --- | ---: | ---: | ---: | ---: |
+| MVAVE FM1 | 174 | 174 | **174/174 (100.00%)** | 109/174 |
+| usb test board | 155 | 155 | **155/155 (100.00%)** | 125/155 |
+| Quad Power Profiler | 783 | 783 | **783/783 (100.00%)** | 449/783 |
+| **Total** | **1,112** | **1,112** | **1,112/1,112 (100.00%)** | **683/1,112** |
+
+Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`: `SchGetHierarchy`, `SchQueryConnectivity`, `SchUpsertWire`, `SchUpsertBus`, `SchUpsertLocalLabel` rejecting `global_label` by default) were verified by reopening saved `.kicad_sch` output in real `kicad-cli sch export netlist` with zero errors. Auto-generated unnamed-net name matching (e.g. unit-letter suffix ordering) and `pkg/kicad_ffi` C-ABI transport binding remain open.
+
