@@ -1,0 +1,187 @@
+use gpui::{Pixels, Point};
+use std::{cell::Cell, rc::Rc};
+
+pub type XY = [f64; 2];
+pub type Rect = [f64; 4];
+
+/// Measurements are shared with the deferred GPUI canvas prepaint callback.
+/// Screen coordinates are window-relative logical pixels, model coordinates
+/// are millimetres in KiCad's +Y down convention.
+#[derive(Clone, Debug)]
+pub struct Viewport {
+    pub(super) cache: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
+    frame: Rc<Cell<Rect>>,
+    center: XY,
+    scale: f64,
+    auto_fit: Option<Rect>,
+    pub grid_mm: f64,
+    pub mil: bool,
+    pub lines: bool,
+    pub cursor: Option<XY>,
+    pub origin: XY,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            cache: Default::default(),
+            frame: Rc::new(Cell::new([0., 0., 1., 1.])),
+            center: [0.; 2],
+            scale: 8.,
+            auto_fit: None,
+            grid_mm: 0.5,
+            mil: false,
+            lines: false,
+            cursor: None,
+            origin: [0.; 2],
+        }
+    }
+}
+
+fn xy(p: Point<Pixels>) -> XY {
+    [f32::from(p.x) as f64, f32::from(p.y) as f64]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Transform {
+    pub scale: f64,
+    pub offset: XY,
+}
+
+impl Transform {
+    pub fn project(self, [x, y]: XY) -> XY {
+        [
+            x * self.scale + self.offset[0],
+            y * self.scale + self.offset[1],
+        ]
+    }
+    pub fn inverse(self, [x, y]: XY) -> XY {
+        [
+            (x - self.offset[0]) / self.scale,
+            (y - self.offset[1]) / self.scale,
+        ]
+    }
+}
+
+impl Viewport {
+    pub(super) fn measure(&self, frame: Rect) {
+        self.frame.set(frame);
+    }
+    fn camera(&self) -> (XY, f64) {
+        if let Some([x, y, r, b]) = self.auto_fit {
+            let [_, _, w, h] = self.frame.get();
+            let scale = 0.9 * (w / (r - x).abs().max(0.01)).min(h / (b - y).abs().max(0.01));
+            ([(x + r) * 0.5, (y + b) * 0.5], scale.clamp(0.001, 100000.))
+        } else {
+            (self.center, self.scale)
+        }
+    }
+    pub(super) fn transform(&self) -> Transform {
+        let [x, y, w, h] = self.frame.get();
+        let ([cx, cy], scale) = self.camera();
+        Transform {
+            scale,
+            offset: [x + w * 0.5 - cx * scale, y + h * 0.5 - cy * scale],
+        }
+    }
+    pub fn px_per_mm(&self) -> f64 {
+        self.camera().1
+    }
+    pub fn world(&self, p: Point<Pixels>) -> XY {
+        self.transform().inverse(xy(p))
+    }
+    pub fn pointer(&mut self, p: Point<Pixels>) -> XY {
+        let q = self.world(p);
+        self.cursor = Some(q);
+        q
+    }
+    pub fn snap(&self, p: XY) -> XY {
+        let g = self.grid_mm;
+        if g.is_finite() && g > 0. {
+            p.map(|v| (v / g).round() * g)
+        } else {
+            p
+        }
+    }
+    pub fn fit(&mut self, bounds: Rect) {
+        if bounds.iter().all(|v| v.is_finite()) {
+            self.auto_fit = Some(bounds);
+            self.cursor = None;
+        }
+    }
+    pub fn pan(&mut self, [dx, dy]: XY) {
+        let ([x, y], s) = self.camera();
+        self.auto_fit = None;
+        self.scale = s;
+        self.center = [x - dx / s, y - dy / s];
+    }
+    pub fn zoom(&mut self, p: Point<Pixels>, factor: f64) {
+        if !factor.is_finite() || factor <= 0. {
+            return;
+        }
+        let anchor = self.world(p);
+        let (c, s) = self.camera();
+        self.auto_fit = None;
+        self.scale = (s * factor).clamp(0.001, 100000.);
+        self.center = std::array::from_fn(|i| anchor[i] + (c[i] - anchor[i]) * s / self.scale);
+        self.cursor = Some(anchor);
+    }
+    pub fn status(&self) -> String {
+        let (unit, k) = if self.mil {
+            ("mil", 1. / 0.0254)
+        } else {
+            ("mm", 1.)
+        };
+        let [x, y] = self.cursor.unwrap_or(self.origin);
+        format!(
+            "X {:.3}   Y {:.3}    ΔX {:.3}   ΔY {:.3}    Grid {:.4} {}",
+            x * k,
+            y * k,
+            (x - self.origin[0]) * k,
+            (y - self.origin[1]) * k,
+            self.grid_mm * k,
+            unit
+        )
+    }
+    // Keep the displayed lattice nested in the actual snap grid at any zoom.
+    pub(super) fn grid_step(&self) -> Option<f64> {
+        let mut step = self.grid_mm * self.px_per_mm();
+        if !step.is_finite() || step <= 0. {
+            return None;
+        }
+        while step < 14. {
+            step *= if self.mil { 2. } else { 5. };
+        }
+        Some(step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px};
+    #[test]
+    fn fit_before_layout_then_zoom_and_pan() {
+        let mut v = Viewport::default();
+        v.fit([-5., 30., 35., 50.]);
+        v.clone().measure([200., 100., 800., 600.]);
+        assert_eq!(v.world(point(px(600.), px(400.))), [15., 40.]);
+        assert_eq!(v.px_per_mm(), 18.);
+        let p = point(px(330.), px(202.));
+        let q = v.world(p);
+        v.zoom(p, 2.);
+        v.pan([36., -72.]);
+        assert_eq!(v.world(point(px(366.), px(130.))), q);
+    }
+    #[test]
+    fn negative_snap_and_units() {
+        let mut v = Viewport::default();
+        assert_eq!(v.snap([-1.26, 0.25]), [-1.5, 0.5]);
+        assert_eq!(v.grid_step(), Some(20.));
+        v.mil = true;
+        v.grid_mm = 0.254;
+        assert!(v.status().contains("10.0000 mil"));
+        v.grid_mm = 0.;
+        assert_eq!(v.grid_step(), None);
+    }
+}
