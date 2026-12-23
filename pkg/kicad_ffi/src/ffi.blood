@@ -1,0 +1,667 @@
+/// Conventions: 1 is success, negative is a KB_E_* code, 0 means the call
+/// trapped (see blood_last_trap_msg). Handles are generation-checked, so a
+/// stale one answers KB_E_HANDLE instead of touching freed memory. A handle is
+/// serialized: a call that overlaps one on another thread answers KB_E_BUSY and
+/// changes nothing, so retry it. Array getters always store the full length in `needed` and
+/// write only when `out` can hold all of it.
+namespace kicad_ffi
+
+@export("KB_OK")
+pub const OK: i32 = 1
+@export("KB_E_HANDLE")
+pub const E_HANDLE: i32 = -1
+@export("KB_E_UTF8")
+pub const E_UTF8: i32 = -2
+@export("KB_E_PARSE")
+pub const E_PARSE: i32 = -3
+@export("KB_E_FORMAT")
+pub const E_FORMAT: i32 = -4
+@export("KB_E_SMALL")
+pub const E_SMALL: i32 = -5
+@export("KB_E_IO")
+pub const E_IO: i32 = -6
+@export("KB_E_NOT_FOUND")
+pub const E_NOT_FOUND: i32 = -7
+@export("KB_E_REFUSED")
+pub const E_REFUSED: i32 = -8
+@export("KB_E_STALE")
+pub const E_STALE: i32 = -9
+@export("KB_E_BUSY")
+pub const E_BUSY: i32 = -10
+@export("KB_E_NO_TX")
+pub const E_NO_TX: i32 = -11
+@export("KB_E_FULL")
+pub const E_FULL: i32 = -12
+@export("KB_E_INVALID")
+pub const E_INVALID: i32 = -13
+
+@repr(C) @derive(Copy)
+pub struct Info {
+    pub kind: u32
+    pub dirty: u32
+    pub file_version: i64
+    pub revision: u64
+    pub item_count: u64
+    pub prim_count: u64
+    pub point_count: u64
+    pub string_bytes: u64
+    pub layer_count: u64
+    pub undo_count: u64
+    pub redo_count: u64
+    pub pending_count: u64
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+priv struct Session {
+    source: kicad_doc.Source
+    scene: kicad_scene.Scene
+    fresh: bool
+    saved: u64
+    txs: Vec<Tx>
+    last_tx: u64
+    error: str
+}
+
+/// One open transaction. Any number may be open at once, one or more per
+/// actor; they meet only when they commit.
+priv struct Tx {
+    id: u64
+    base: u64
+    actor: str
+    label: str
+    edits: Vec<kicad_doc.Edit>
+}
+
+priv fn find_tx(s: Session, tx: u64) -> Option<u64> {
+    for i in 0..s.txs.len() { if s.txs[i].id == tx { return .Some(i) } }
+    .None
+}
+
+priv const KEY: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
+
+@export("kb_abi_version")
+pub fn c_abi_version() -> u32 { 1 }
+
+priv fn utf8(b: [u8]) -> Option<str> {
+    try { Option.Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn start(move text: str, mut doc: u64) -> i32 {
+    let source = try { kicad_doc.open(text)? } catch { kicad_sexpr.Bad { .. } => return E_PARSE }
+    let scene = try { kicad_scene.build(move text)? } catch {
+        kicad_sexpr.Bad { .. } => return E_PARSE,
+        kicad_scene.Unsupported { .. } => return E_FORMAT,
+    }
+    let s = Session {
+        source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "",
+    }
+    match std.hot.try_box_new_shared_with_key<Session>(move s, KEY) {
+        .Ok(h) => {
+            doc = h
+            OK
+        },
+        .Err(_) => E_FULL,
+    }
+}
+
+/// Open a document already in memory. Kind is taken from its root token.
+@export("kb_doc_open_bytes")
+pub fn c_open_bytes(text: [u8], mut doc: u64) -> i32 {
+    doc = 0
+    let .Some(s) = utf8(text) else { return E_UTF8 }
+    start(move s, mut doc)
+}
+
+@export("kb_doc_open")
+pub fn c_open(path: [u8], mut doc: u64) -> i32 {
+    doc = 0
+    let .Some(p) = utf8(path) else { return E_UTF8 }
+    provide { std.sys.SystemFs } {
+        let s = try { std.sys.Fs.read_text(p)? } catch {
+            std.sys.IoError { .. } => return E_IO,
+            std.Malformed { .. } => return E_UTF8,
+        }
+        start(move s, mut doc)
+    }
+}
+
+@export("kb_doc_close")
+pub fn c_close(doc: u64) -> i32 { if std.hot.try_box_drop<Session>(doc) { OK } else { E_HANDLE } }
+
+priv fn text_of(s: Session) -> Option<str> {
+    try { Option.Some(kicad_doc.render(s.source)?) } catch { kicad_sexpr.Bad { .. } => Option.None }
+}
+
+/// Rebuild the scene after an edit. Lazy, so a burst of edits pays once.
+priv fn refresh(mut s: Session) -> bool {
+    if s.fresh { return true }
+    let .Some(t) = text_of(s) else {
+        s.error = "document no longer serializes"
+        return false
+    }
+    let next = try { kicad_scene.build(move t)? } catch {
+        kicad_sexpr.Bad { at } => {
+            s.error = "edited document fails to parse at byte $at"
+            return false
+        },
+        kicad_scene.Unsupported { .. } => return false,
+    }
+    s.scene = move next
+    s.fresh = true
+    true
+}
+
+priv fn copy_bytes(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = src.len()
+    if out.len() < needed { return E_SMALL }
+    let _ = std.slice.copy_bytes(mut out[0..needed], src)
+    OK
+}
+
+priv fn copy_all<T: std.Copy>(src: [T], mut out: [T], mut needed: u64) -> i32 {
+    needed = src.len()
+    if out.len() < needed { return E_SMALL }
+    let _ = std.slice.copy_from<T>(mut out[0..needed], src)
+    OK
+}
+
+/// Exact file bytes. Untouched items keep their original text.
+@export("kb_doc_serialize")
+pub fn c_serialize(doc: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        match text_of(s) {
+            .Some(t) => copy_bytes(t, mut out, mut needed),
+            .None => E_PARSE,
+        }
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Tell the document its current revision is on disk, clearing `dirty`.
+@export("kb_doc_mark_saved")
+pub fn c_mark_saved(doc: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        s.saved = kicad_doc.sequence(s.source.doc)
+        OK
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Write atomically (temporary file, then rename) and mark saved.
+@export("kb_doc_save")
+pub fn c_save(doc: u64, path: [u8]) -> i32 {
+    let .Some(p) = utf8(path) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        match text_of(s) {
+            .Some(t) => {
+                let done = provide { std.sys.SystemFs } {
+                    try {
+                        std.sys.Fs.write_atomic(p, t)?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                }
+                if done { s.saved = kicad_doc.sequence(s.source.doc) }
+                if done { OK } else { E_IO }
+            },
+            .None => E_PARSE,
+        }
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Also brings the scene up to date, so sizes read here stay valid until the
+/// next edit, undo, redo, restore or release.
+@export("kb_doc_info")
+pub fn c_info(doc: u64, mut out: Info) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        if refresh(mut s) {
+            out = info(s)
+            OK
+        } else { E_PARSE }
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn info(s: Session) -> Info {
+    let seq = kicad_doc.sequence(s.source.doc)
+    let v = Info {
+        kind: s.scene.kind, dirty: if seq == s.saved { 0 } else { 1 }, file_version: s.scene.version, revision: seq,
+        item_count: s.scene.items.len(), prim_count: s.scene.prims.len(), point_count: s.scene.points.len(),
+        string_bytes: s.scene.strings.len(), layer_count: s.scene.layers.len(),
+        undo_count: kicad_doc.inspect(s.source.doc, false).len(), redo_count: kicad_doc.inspect(s.source.doc, true).len(),
+        pending_count: kicad_doc.pending_count(s.source.doc), x0: 0, y0: 0, x1: 0, y1: 0,
+    }
+    let some = false
+    for t in s.scene.items {
+        if t.parent != kicad_scene.NONE || t.prim_count == 0 { continue }
+        if !some || t.x0 < v.x0 { v.x0 = t.x0 }
+        if !some || t.y0 < v.y0 { v.y0 = t.y0 }
+        if !some || t.x1 > v.x1 { v.x1 = t.x1 }
+        if !some || t.y1 > v.y1 { v.y1 = t.y1 }
+        some = true
+    }
+    v
+}
+
+@export("kb_scene_prims")
+pub fn c_prims(doc: u64, mut out: [kicad_scene.Prim], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(s.scene.prims, mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_scene_points")
+pub fn c_points(doc: u64, mut out: [kicad_scene.Pt], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(s.scene.points, mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_scene_items")
+pub fn c_items(doc: u64, mut out: [kicad_scene.Item], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(s.scene.items, mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_scene_layers")
+pub fn c_layers(doc: u64, mut out: [kicad_scene.Layer], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(s.scene.layers, mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// UTF-8 pool that every *_off/*_len pair and TEXT first/count indexes.
+@export("kb_scene_strings")
+pub fn c_strings(doc: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_bytes(s.scene.strings.view_of(), mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Item indices drawn within `slack` nm of the point, smallest first.
+/// An empty layer list means all layers.
+@export("kb_hit_test")
+pub fn c_hit(doc: u64, x: i64, y: i64, slack: i64, layers: [i32], mut out: [u32], mut needed: u64) -> i32 {
+    if slack < 0 { return E_INVALID }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(kicad_scene.pick(s.scene, x, y, slack, layers), mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Items whose bounds touch the box, or lie inside it when `inside` is not 0.
+@export("kb_box_query")
+pub fn c_box(doc: u64, x0: i64, y0: i64, x1: i64, y1: i64, inside: u32, mut out: [u32], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if refresh(mut s) { copy_all(kicad_scene.within(s.scene, x0, y0, x1, y1, inside != 0), mut out, mut needed) } else { E_PARSE }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+// ---- edits
+
+/// Item text as `tx` sees it; tx 0 reads the committed document.
+priv fn staged(s: Session, tx: u64, id: str) -> Option<str> {
+    if find_tx(s, tx) is .Some(t) {
+        let i = s.txs[t].edits.len()
+        while i > 0 {
+            i -= 1
+            if s.txs[t].edits[i].id == id {
+                if s.txs[t].edits[i].value is .Some(v) { return v.fields.lookup("sexpr") }
+                return .None
+            }
+        }
+    }
+    if kicad_doc.item(s.source.doc, id) is .Some(v) { return v.fields.lookup("sexpr") }
+    .None
+}
+
+priv fn begin(mut s: Session, actor: str, label: str) -> u64 {
+    s.last_tx += 1
+    let base = kicad_doc.sequence(s.source.doc)
+    s.txs.push(Tx { id: s.last_tx, base, actor: actor.clone(), label: label.clone(), edits: [] })
+    s.last_tx
+}
+
+/// Start a transaction for `actor` ("" is the person). Its edits reach the
+/// document together on kb_tx_commit, as one undo step of that actor. Other
+/// actors keep editing meanwhile; nobody waits for an open transaction.
+@export("kb_tx_begin")
+pub fn c_begin(doc: u64, actor: [u8], label: [u8], mut tx: u64) -> i32 {
+    tx = 0
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let .Some(l) = utf8(label) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    tx = begin(mut s, a, l)
+    let code = OK
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_tx_rollback")
+pub fn c_rollback(doc: u64, tx: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = drop_tx(mut s, tx)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn drop_tx(mut s: Session, tx: u64) -> i32 {
+    let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
+    let _ = s.txs.remove(i) catch { NotFound { .. } => return E_NO_TX }
+    OK
+}
+
+/// All or nothing. On failure the transaction is closed and the document is
+/// unchanged. `revision` receives the document's revision either way.
+@export("kb_tx_commit")
+pub fn c_commit(doc: u64, tx: u64, mut revision: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = commit(mut s, tx, mut revision)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 {
+    let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
+    let t = s.txs.remove(i) catch { NotFound { .. } => return E_NO_TX }
+    let r = kicad_doc.atomic(mut s.source.doc, t.base, t.actor, t.label, t.edits)
+    revision = r.seq
+    if r.changed > 0 { s.fresh = false }
+    let code = status(r.status)
+    if code != OK { s.error = r.status.clone() }
+    code
+}
+
+priv fn status(s: str) -> i32 {
+    if s == "OK" { return OK }
+    if s == "STALE" { return E_STALE }
+    if s == "BUSY" { return E_BUSY }
+    if s == "MISSING_ITEM" || s == "UNKNOWN_CHECKPOINT" { return E_NOT_FOUND }
+    E_INVALID
+}
+
+priv fn stage(mut s: Session, i: u64, id: str, move text: str) {
+    s.txs[i].edits.push(kicad_doc.raw(id, text))
+}
+
+priv fn turn(mut s: Session, tx: u64, hi: u64, lo: u64, udeg: i64, cx: i64, cy: i64, dx: i64, dy: i64) -> i32 {
+    let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
+    let id = kicad_scene.uuid_text(hi, lo)
+    let .Some(old) = staged(s, tx, id) else { return E_NOT_FOUND }
+    let legacy = s.scene.version < 20260616
+    let next = try {
+        if udeg == 0 { kicad_scene.moved(old, dx, dy, legacy)? }
+        else { kicad_scene.rotated(old, udeg, cx, cy, legacy, s.scene.kind == kicad_scene.SCHEMATIC)? }
+    } catch {
+        kicad_sexpr.Bad { .. } => return E_PARSE,
+        kicad_scene.Refused.Angle => return E_INVALID,
+        _ => return E_REFUSED,
+    }
+    stage(mut s, i, id, move next)
+    OK
+}
+
+/// Move a top-level item. A pad or field moves with its own parent only.
+@export("kb_tx_move")
+pub fn c_move(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, dx: i64, dy: i64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = turn(mut s, tx, uuid_hi, uuid_lo, 0, 0, 0, dx, dy)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Rotate counterclockwise about (cx, cy), in microdegrees.
+@export("kb_tx_rotate")
+pub fn c_rotate(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, udeg: i64, cx: i64, cy: i64) -> i32 {
+    if udeg % 360_000_000 == 0 { return E_INVALID }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = turn(mut s, tx, uuid_hi, uuid_lo, udeg, cx, cy, 0, 0)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_tx_delete")
+pub fn c_delete(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = remove(mut s, tx, uuid_hi, uuid_lo)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn remove(mut s: Session, tx: u64, hi: u64, lo: u64) -> i32 {
+    let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
+    let id = kicad_scene.uuid_text(hi, lo)
+    if staged(s, tx, id) is .None { return E_NOT_FOUND }
+    s.txs[i].edits.push(kicad_doc.Edit { id: move id, value: .None })
+    OK
+}
+
+/// Create or replace a top-level item with its KiCad s-expression, whose
+/// (uuid) must equal the one given. Covers every item type KiCad has.
+@export("kb_tx_put")
+pub fn c_put(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, sexpr: [u8]) -> i32 {
+    let .Some(t) = utf8(sexpr) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = match find_tx(s, tx) {
+        .Some(i) => {
+            stage(mut s, i, kicad_scene.uuid_text(uuid_hi, uuid_lo), t.clone())
+            OK
+        },
+        .None => E_NO_TX,
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Serialized text of a top-level item, as `tx` sees it (0: committed).
+@export("kb_item_sexpr")
+pub fn c_item(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        match staged(s, tx, kicad_scene.uuid_text(uuid_hi, uuid_lo)) {
+            .Some(t) => copy_bytes(t, mut out, mut needed),
+            .None => E_NOT_FOUND,
+        }
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn step(mut s: Session, actor: str, back: bool) -> i32 {
+    let done = if back { kicad_doc.undo(mut s.source.doc, actor) } else { kicad_doc.redo(mut s.source.doc, actor) }
+    if !done { return E_NOT_FOUND }
+    s.fresh = false
+    OK
+}
+
+@export("kb_undo")
+pub fn c_undo(doc: u64, actor: [u8]) -> i32 {
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = step(mut s, a, true)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_redo")
+pub fn c_redo(doc: u64, actor: [u8]) -> i32 {
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = step(mut s, a, false)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Hold (1) or let go of (0) an item while the person drags it. Agents'
+/// edits to a held item wait, and are merged by kb_release_pending.
+@export("kb_hold")
+pub fn c_hold(doc: u64, uuid_hi: u64, uuid_lo: u64, on: u32) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        let id = kicad_scene.uuid_text(uuid_hi, uuid_lo)
+        if on != 0 { let _ = s.source.doc.held.insert(move id) } else { let _ = s.source.doc.held.remove(id) }
+        OK
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_release_pending")
+pub fn c_release(doc: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = {
+        kicad_doc.release(mut s.source.doc)
+        s.fresh = false
+        OK
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Why the last call on this handle failed, "" when nothing was recorded.
+@export("kb_doc_error")
+pub fn c_error(doc: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = copy_bytes(s.error, mut out, mut needed)
+    std.hot.box_restore(move lease, move s)
+    code
+}

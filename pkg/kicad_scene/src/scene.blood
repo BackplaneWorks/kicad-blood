@@ -1,0 +1,929 @@
+namespace kicad_scene
+
+/// Primitive kinds. The numbers are ABI: append, never renumber.
+pub const LINE: u32 = 1
+pub const ARC: u32 = 2
+pub const CIRCLE: u32 = 3
+pub const POLYGON: u32 = 4
+pub const TEXT: u32 = 5
+pub const BEZIER: u32 = 6
+pub const POLYLINE: u32 = 7
+
+pub const FILLED: u32 = 1
+pub const HOLE: u32 = 2
+pub const MIRROR: u32 = 4
+pub const LEFT: u32 = 8
+pub const RIGHT: u32 = 16
+pub const TOP: u32 = 32
+pub const BOTTOM: u32 = 64
+pub const BOLD: u32 = 128
+pub const ITALIC: u32 = 256
+pub const KNOCKOUT: u32 = 512
+pub const DASHED: u32 = 1024
+/// Fill with the sheet background colour instead of the layer colour.
+pub const BACKGROUND: u32 = 2048
+/// A zone's drawn outline, as opposed to its copper.
+pub const OUTLINE: u32 = 4096
+
+/// Item kinds, ABI as well.
+pub const FOOTPRINT: u32 = 1
+pub const PAD: u32 = 2
+pub const TRACK: u32 = 3
+pub const VIA: u32 = 4
+pub const ZONE: u32 = 5
+pub const GRAPHIC: u32 = 6
+pub const TEXT_ITEM: u32 = 7
+pub const DIMENSION: u32 = 8
+pub const SYMBOL: u32 = 20
+pub const PIN: u32 = 21
+pub const WIRE: u32 = 22
+pub const BUS: u32 = 23
+pub const JUNCTION: u32 = 24
+pub const NO_CONNECT: u32 = 25
+pub const LABEL: u32 = 26
+pub const SHEET: u32 = 27
+pub const SHEET_PIN: u32 = 28
+pub const FIELD: u32 = 29
+pub const IMAGE: u32 = 30
+
+pub const BOARD: u32 = 1
+pub const FOOTPRINT_FILE: u32 = 2
+pub const SCHEMATIC: u32 = 3
+pub const SYMBOL_LIB: u32 = 4
+
+pub const NONE: u32 = 0xffff_ffff
+
+/// Layers the file does not declare. Board ids stay KiCad's own ordinals.
+pub const L_HOLE: i32 = 1000
+pub const L_ZONE_OUTLINE: i32 = 1001
+pub const L_WIRE: i32 = 2000
+pub const L_BUS: i32 = 2001
+pub const L_JUNCTION: i32 = 2002
+pub const L_NO_CONNECT: i32 = 2003
+pub const L_LABEL: i32 = 2004
+pub const L_GLOBAL_LABEL: i32 = 2005
+pub const L_HIER_LABEL: i32 = 2006
+pub const L_SYMBOL: i32 = 2007
+pub const L_PIN: i32 = 2008
+pub const L_PIN_NAME: i32 = 2009
+pub const L_PIN_NUMBER: i32 = 2010
+pub const L_REFERENCE: i32 = 2011
+pub const L_VALUE: i32 = 2012
+pub const L_FIELD: i32 = 2013
+pub const L_SHEET: i32 = 2014
+pub const L_NOTES: i32 = 2015
+
+/// All lengths are nanometres, y grows downwards as on KiCad's canvas.
+/// LINE   p0 to p1. ARC p0 start, p1 mid, p2 end. CIRCLE p0 centre, x1 radius.
+/// POLYGON/POLYLINE/BEZIER use points[first..first+count].
+/// TEXT   p0 anchor, x1/y1 glyph width/height, x2 angle in microdegrees CCW,
+///        y2 line spacing in millionths, strings[first..first+count].
+@repr(C) @derive(Copy)
+pub struct Prim {
+    pub kind: u32
+    pub layer: i32
+    pub item: u32
+    pub flags: u32
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+    pub x2: i64
+    pub y2: i64
+    pub width: i64
+    pub first: u32
+    pub count: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Pt { pub x: i64, pub y: i64 }
+
+/// Children follow their parent, so first_prim/prim_count of a footprint or
+/// symbol covers everything drawn for it. name/net are string pool ranges.
+@repr(C) @derive(Copy)
+pub struct Item {
+    pub uuid_hi: u64
+    pub uuid_lo: u64
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+    pub at_x: i64
+    pub at_y: i64
+    pub kind: u32
+    pub parent: u32
+    pub layer: i32
+    pub angle: i32
+    pub first_prim: u32
+    pub prim_count: u32
+    pub name_off: u32
+    pub name_len: u32
+    pub net_off: u32
+    pub net_len: u32
+    pub flags: u32
+    pub reserved: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct Layer {
+    pub id: i32
+    pub kind: u32
+    pub name_off: u32
+    pub name_len: u32
+}
+
+pub struct Scene {
+    pub kind: u32
+    pub version: i64
+    pub prims: Vec<Prim>
+    pub points: Vec<Pt>
+    pub items: Vec<Item>
+    pub layers: Vec<Layer>
+    pub strings: std.bytes.Bytes
+    pub tree: kicad_geom.RTree
+}
+
+priv struct Text { off: u32, len: u32 }
+
+/// Where child coordinates land on the page. Children are scaled, turned by
+/// c/s in KiCad's y-down sense, mirrored, then moved.
+@derive(Copy)
+priv struct Frame {
+    dx: i64
+    dy: i64
+    c: f64
+    s: f64
+    sx: f64
+    sy: f64
+    mx: bool
+    my: bool
+}
+
+priv const HERE: Frame = Frame { dx: 0, dy: 0, c: 1.0, s: 0.0, sx: 1.0, sy: 1.0, mx: false, my: false }
+
+priv struct B {
+    src: str
+    nodes: Vec<kicad_sexpr.Node>
+    out: Scene
+    specs: Map<str, Vec<i32>>
+    item: u32
+    legacy: bool
+    vars: Map<str, str>
+}
+
+pub struct Unsupported { pub at: u64 }
+
+priv fn round(v: f64) -> i64 { if v < 0.0 { (v - 0.5).to_i64() } else { (v + 0.5).to_i64() } }
+
+priv fn frame(dx: i64, dy: i64, udeg: i64) -> Frame {
+    let (c, s) = turn(udeg)
+    Frame { dx, dy, c, s, sx: 1.0, sy: 1.0, mx: false, my: false }
+}
+
+/// Quarter turns are exact, so right-angle placement never loses a nanometre.
+pub fn turn(udeg: i64) -> (f64, f64) {
+    let a = udeg % 360_000_000
+    if a < 0 { a += 360_000_000 }
+    if a == 0 { return (1.0, 0.0) }
+    if a == 90_000_000 { return (0.0, 1.0) }
+    if a == 180_000_000 { return (-1.0, 0.0) }
+    if a == 270_000_000 { return (0.0, -1.0) }
+    let r = a.to_f64() / 1_000_000.0 * 3.141592653589793 / 180.0
+    (std.f64.cos(r), std.f64.sin(r))
+}
+
+priv fn map(f: Frame, x: i64, y: i64) -> Pt {
+    let px = x.to_f64() * f.sx
+    let py = y.to_f64() * f.sy
+    let rx = round(px * f.c + py * f.s)
+    let ry = round(py * f.c - px * f.s)
+    if f.my { rx = 0 - rx }
+    if f.mx { ry = 0 - ry }
+    Pt { x: rx + f.dx, y: ry + f.dy }
+}
+
+/// Decimal millimetres to nanometres, half away from zero past the sixth
+/// digit. Also reads degrees into microdegrees.
+pub fn nano(s: str) -> i64 {
+    let i: u64 = 0
+    let neg = false
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let v: i64 = 0
+    let frac = false
+    let digits: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '.' {
+            frac = true
+            continue
+        }
+        if c < '0' || c > '9' {
+            if c == 'e' || c == 'E' {
+                let f = std.num.parse_f64(s) ?? 0.0
+                return round(f * 1_000_000.0)
+            }
+            break
+        }
+        if frac && digits == 6 {
+            if c >= '5' { v += 1 }
+            break
+        }
+        if v > 900_000_000_000_000_000 / 10 { break }
+        v = v * 10 + (c - '0').to_i64()
+        if frac { digits += 1 }
+    }
+    while digits < 6 {
+        if v > 900_000_000_000_000_000 / 10 { break }
+        v *= 10
+        digits += 1
+    }
+    if neg { 0 - v } else { v }
+}
+
+priv fn tag(b: B, i: u64, s: str) -> bool {
+    let n = b.nodes[i]
+    if !n.list || i + 1 >= n.after { return false }
+    let h = b.nodes[i + 1]
+    h.end - h.start == s.len() && b.src[h.start..h.end] == s
+}
+
+priv fn word(b: B, i: u64, s: str) -> bool {
+    let n = b.nodes[i]
+    if n.list { return false }
+    let lo = n.start
+    let hi = n.end
+    if hi - lo >= 2 && b.src.byte(lo) == '"' {
+        lo += 1
+        hi -= 1
+    }
+    hi - lo == s.len() && b.src[lo..hi] == s
+}
+
+priv fn num(b: B, i: u64) -> i64 {
+    let n = b.nodes[i]
+    if n.list { return 0 }
+    nano(b.src[n.start..n.end])
+}
+
+/// Token text without quotes, escapes resolved.
+pub fn unquote(s: str) -> str {
+    if s.len() < 2 || s.byte(0) != '"' { return s.clone() }
+    let inner = s[1..s.len() - 1]
+    if !inner.contains("\\") { return inner.clone() }
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if c == '\\' && i + 1 < inner.len() {
+            i += 1
+            c = inner.byte(i)
+            if c == 'n' { c = '\n' }
+            else if c == 'r' { c = '\r' }
+            else if c == 't' { c = '\t' }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? inner.clone()
+}
+
+priv fn string(b: B, i: u64) -> str {
+    let n = b.nodes[i]
+    unquote(b.src[n.start..n.end].clone())
+}
+
+priv fn find(b: B, i: u64, name: str) -> Option<u64> {
+    let j = i + 1
+    while j < b.nodes[i].after {
+        if tag(b, j, name) { return .Some(j) }
+        j = b.nodes[j].after
+    }
+    .None
+}
+
+/// Value `k` places after the head of the named child, 0 when absent.
+priv fn child_num(b: B, i: u64, name: str, k: u64) -> i64 {
+    let .Some(j) = find(b, i, name) else { return 0 }
+    if j + 1 + k >= b.nodes[j].after { return 0 }
+    num(b, j + 1 + k)
+}
+
+/// `(hide yes)`, `(hide)` and a bare `hide` all mean yes.
+priv fn flag(b: B, i: u64, name: str) -> bool {
+    let j = i + 2
+    while j < b.nodes[i].after {
+        if word(b, j, name) { return true }
+        if tag(b, j, name) { return j + 2 >= b.nodes[j].after || !word(b, j + 2, "no") }
+        j = b.nodes[j].after
+    }
+    false
+}
+
+priv fn intern(mut b: B, s: str) -> Text {
+    let off = b.out.strings.len().to_u32()
+    b.out.strings.push_str(s)
+    Text { off, len: s.len().to_u32() }
+}
+
+priv fn hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    0
+}
+
+pub fn uuid_parts(s: str) -> (u64, u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' || n >= 32 { continue }
+        if n < 16 { hi = (hi << 4) | hex(c) } else { lo = (lo << 4) | hex(c) }
+        n += 1
+    }
+    (hi, lo)
+}
+
+pub fn uuid_text(hi: u64, lo: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let w = if i < 16 { hi } else { lo }
+        let k = (w >> (60 - (i % 16) * 4)) & 15
+        out.push(digits[k..k + 1])
+    }
+    out
+}
+
+priv fn begin(mut b: B, node: u64, kind: u32, parent: u32, layer: i32) -> u32 {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let id = find(b, node, "uuid")
+    if id is .None { id = find(b, node, "tstamp") }
+    if id is .Some(u) {
+        if u + 2 < b.nodes[u].after {
+            let (h, l) = uuid_parts(string(b, u + 2))
+            hi = h
+            lo = l
+        }
+    }
+    let index = b.out.items.len().to_u32()
+    b.out.items.push(Item {
+        uuid_hi: hi, uuid_lo: lo, x0: 0, y0: 0, x1: -1, y1: -1, at_x: 0, at_y: 0,
+        kind, parent, layer, angle: 0, first_prim: b.out.prims.len().to_u32(), prim_count: 0,
+        name_off: 0, name_len: 0, net_off: 0, net_len: 0, flags: 0, reserved: 0,
+    })
+    b.item = index
+    index
+}
+
+priv fn finish(mut b: B, index: u32) {
+    let i = index.to_u64()
+    let n = b.out.prims.len().to_u32() - b.out.items[i].first_prim
+    b.out.items[i].prim_count = n
+    b.item = b.out.items[i].parent
+}
+
+priv fn named(mut b: B, index: u32, s: str) {
+    let t = intern(mut b, s)
+    b.out.items[index.to_u64()].name_off = t.off
+    b.out.items[index.to_u64()].name_len = t.len
+}
+
+priv fn located(mut b: B, index: u32, p: Pt, angle: i64) {
+    let i = index.to_u64()
+    b.out.items[i].at_x = p.x
+    b.out.items[i].at_y = p.y
+    b.out.items[i].angle = (angle % 360_000_000).to_i32()
+}
+
+/// Old files write `(net 3 "GND")`, new ones `(net "GND")`.
+priv fn netted(mut b: B, index: u32, node: u64) {
+    let .Some(j) = find(b, node, "net") else { return }
+    let last = b.nodes[j].after - 1
+    if last < j + 2 { return }
+    let t = intern(mut b, string(b, last))
+    b.out.items[index.to_u64()].net_off = t.off
+    b.out.items[index.to_u64()].net_len = t.len
+}
+
+priv fn prim(mut b: B, kind: u32, layer: i32, flags: u32, p: Pt, q: Pt, r: Pt, width: i64, first: u64, count: u64) {
+    b.out.prims.push(Prim {
+        kind, layer, item: b.item, flags, x0: p.x, y0: p.y, x1: q.x, y1: q.y, x2: r.x, y2: r.y,
+        width, first: first.to_u32(), count: count.to_u32(),
+    })
+}
+
+priv const ZERO: Pt = Pt { x: 0, y: 0 }
+
+priv fn line(mut b: B, layer: i32, p: Pt, q: Pt, width: i64, flags: u32) {
+    prim(mut b, LINE, layer, flags, p, q, ZERO, width, 0, 0)
+}
+
+priv fn circle(mut b: B, layer: i32, p: Pt, radius: i64, width: i64, flags: u32) {
+    prim(mut b, CIRCLE, layer, flags, p, Pt { x: radius, y: 0 }, ZERO, width, 0, 0)
+}
+
+/// Close a run of points already pushed from `first`.
+priv fn run(mut b: B, kind: u32, layer: i32, first: u64, width: i64, flags: u32) {
+    let count = b.out.points.len() - first
+    if count > 0 { prim(mut b, kind, layer, flags, ZERO, ZERO, ZERO, width, first, count) }
+}
+
+// ---- layers
+
+priv fn layer_table(mut b: B, node: u64) {
+    let j = node + 2
+    while j < b.nodes[node].after {
+        let n = b.nodes[j]
+        if n.list && j + 3 < n.after {
+            let h = b.nodes[j + 1]
+            let id = (std.num.parse_i64(b.src[h.start..h.end]) ?? -1).to_i32()
+            let name = string(b, j + 2)
+            let kind: u32 = if word(b, j + 3, "user") { 4 } else if word(b, j + 3, "power") { 1 }
+                else if word(b, j + 3, "mixed") { 2 } else if word(b, j + 3, "jumper") { 3 } else { 0 }
+            declare(mut b, id, kind, name)
+        }
+        j = n.after
+    }
+}
+
+priv fn declare(mut b: B, id: i32, kind: u32, name: str) {
+    let t = intern(mut b, name)
+    b.out.layers.push(Layer { id, kind, name_off: t.off, name_len: t.len })
+    b.specs.insert(name.clone(), [id])
+}
+
+priv fn layer_name(b: B, l: Layer) -> str {
+    std.text.from_utf8_lossy(b.out.strings.view_of()[l.name_off.to_u64()..(l.name_off + l.name_len).to_u64()])
+}
+
+/// Expand "F.Cu", "*.Cu" and "F&B.Cu" to declared ids, remembering the answer.
+priv fn resolve(mut b: B, spec: str) -> Vec<i32> {
+    if b.specs.get_view(spec) is .Some(v) { return v.to_owned() }
+    let ids: Vec<i32> = []
+    let star = spec.starts_with("*.")
+    let both = spec.starts_with("F&B.")
+    if star || both {
+        let tail = if star { spec[1..spec.len()] } else { spec[3..spec.len()] }
+        for l in b.out.layers {
+            let name = layer_name(b, l)
+            if name.ends_with(tail) && (star || name.starts_with("F.") || name.starts_with("B.")) { ids.push(l.id) }
+        }
+    }
+    b.specs.insert(spec.clone(), ids.clone())
+    ids
+}
+
+priv fn layer_of(mut b: B, node: u64) -> i32 {
+    let .Some(j) = find(b, node, "layer") else {
+        let all = layers_of(mut b, node)
+        return if all.is_empty() { -1 } else { all[0] }
+    }
+    if j + 2 >= b.nodes[j].after { return -1 }
+    let ids = resolve(mut b, string(b, j + 2))
+    if ids.is_empty() { -1 } else { ids[0] }
+}
+
+priv fn layers_of(mut b: B, node: u64) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    let found = find(b, node, "layers")
+    if found is .None { found = find(b, node, "layer") }
+    if found is .Some(j) {
+        for k in j + 2..b.nodes[j].after {
+            for id in resolve(mut b, string(b, k)) {
+                if !ids.contains(id) { ids.push(id) }
+            }
+        }
+    }
+    ids
+}
+
+// ---- shared graphics
+
+priv fn xy(b: B, node: u64, name: str, f: Frame) -> Pt { map(f, child_num(b, node, name, 1), child_num(b, node, name, 2)) }
+
+priv fn stroke(b: B, node: u64) -> i64 {
+    if find(b, node, "stroke") is .Some(s) { return child_num(b, s, "width", 1) }
+    child_num(b, node, "width", 1)
+}
+
+priv fn dash(b: B, node: u64) -> u32 {
+    if find(b, node, "stroke") is .Some(s) {
+        if find(b, s, "type") is .Some(t) {
+            if t + 2 < b.nodes[t].after && !word(b, t + 2, "solid") && !word(b, t + 2, "default") { return DASHED }
+        }
+    }
+    0
+}
+
+priv fn filled(b: B, node: u64) -> u32 {
+    let .Some(j) = find(b, node, "fill") else { return 0 }
+    let k = j + 2
+    if k >= b.nodes[j].after { return 0 }
+    let t = k
+    if tag(b, k, "type") { t = k + 2 }
+    if word(b, t, "background") { return FILLED | BACKGROUND }
+    if word(b, t, "yes") || word(b, t, "solid") || word(b, t, "outline") || word(b, t, "color") { return FILLED }
+    0
+}
+
+/// Points of an arc through p, m, q, chords within `err` of the curve.
+pub fn flatten(p: Pt, m: Pt, q: Pt, err: f64, mut out: Vec<Pt>) {
+    let .Some(a) = arc_of(p, m, q) else {
+        out.push(p)
+        out.push(q)
+        return
+    }
+    let ratio = 1.0 - std.f64.min(err / a.r, 0.5)
+    let step = 2.0 * std.f64.acos(ratio)
+    let n = std.num.clamp((std.f64.abs(a.sweep) / step).to_u64() + 1, 2, 720)
+    out.push(p)
+    for i in 1..n {
+        let t = a.start + a.sweep * i.to_f64() / n.to_f64()
+        out.push(Pt { x: round(a.cx + a.r * std.f64.cos(t)), y: round(a.cy + a.r * std.f64.sin(t)) })
+    }
+    out.push(q)
+}
+
+@derive(Copy)
+pub struct ArcGeom { pub cx: f64, pub cy: f64, pub r: f64, pub start: f64, pub sweep: f64 }
+
+/// Centre form in page axes (y down); None for collinear points.
+pub fn arc_of(p: Pt, m: Pt, q: Pt) -> Option<ArcGeom> {
+    let bx = (m.x - p.x).to_f64()
+    let by = (m.y - p.y).to_f64()
+    let cx = (q.x - p.x).to_f64()
+    let cy = (q.y - p.y).to_f64()
+    let d = 2.0 * (bx * cy - by * cx)
+    if std.f64.abs(d) < 1.0 { return .None }
+    let ux = (cy * (bx * bx + by * by) - by * (cx * cx + cy * cy)) / d
+    let uy = (bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by)) / d
+    let tau = 6.283185307179586
+    let start = std.f64.atan2(0.0 - uy, 0.0 - ux)
+    let end = std.f64.atan2(cy - uy, cx - ux)
+    let sweep = end - start
+    // d > 0 turns clockwise on a y-down page, that is towards larger angles.
+    if d > 0.0 { if sweep <= 0.0 { sweep += tau } } else if sweep >= 0.0 { sweep -= tau }
+    .Some(ArcGeom { cx: p.x.to_f64() + ux, cy: p.y.to_f64() + uy, r: std.f64.sqrt(ux * ux + uy * uy), start, sweep })
+}
+
+/// Push `(pts (xy ..) (arc ..))`, arcs flattened to 5 um.
+priv fn points(mut b: B, node: u64, f: Frame) -> u64 {
+    let first = b.out.points.len()
+    let .Some(p) = find(b, node, "pts") else { return first }
+    let j = p + 2
+    while j < b.nodes[p].after {
+        if tag(b, j, "xy") {
+            let q = map(f, num(b, j + 2), num(b, j + 3))
+            b.out.points.push(q)
+        } else if tag(b, j, "arc") {
+            let s = xy(b, j, "start", f)
+            let m = xy(b, j, "mid", f)
+            let e = xy(b, j, "end", f)
+            flatten(s, m, e, 5000.0, mut b.out.points)
+        }
+        j = b.nodes[j].after
+    }
+    first
+}
+
+priv fn rect(mut b: B, layer: i32, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, flags: u32, f: Frame) {
+    let first = b.out.points.len()
+    b.out.points.push(map(f, x0, y0))
+    b.out.points.push(map(f, x1, y0))
+    b.out.points.push(map(f, x1, y1))
+    b.out.points.push(map(f, x0, y1))
+    run(mut b, POLYGON, layer, first, width, flags)
+}
+
+priv fn corner(mut b: B, cx: i64, cy: i64, r: i64, from: i64, f: Frame) {
+    let (c0, s0) = turn(from)
+    let (c1, s1) = turn(from - 45_000_000)
+    let (c2, s2) = turn(from - 90_000_000)
+    let rf = r.to_f64()
+    let p = map(f, cx + round(rf * c0), cy - round(rf * s0))
+    let m = map(f, cx + round(rf * c1), cy - round(rf * s1))
+    let q = map(f, cx + round(rf * c2), cy - round(rf * s2))
+    flatten(p, m, q, 2000.0, mut b.out.points)
+}
+
+priv fn rounded(mut b: B, layer: i32, x0: i64, y0: i64, x1: i64, y1: i64, r: i64, width: i64, flags: u32, f: Frame) {
+    if r <= 0 { return rect(mut b, layer, x0, y0, x1, y1, width, flags, f) }
+    let lx = std.num.min(x0, x1)
+    let hx = std.num.max(x0, x1)
+    let ly = std.num.min(y0, y1)
+    let hy = std.num.max(y0, y1)
+    let first = b.out.points.len()
+    corner(mut b, lx + r, ly + r, r, 180_000_000, f)
+    corner(mut b, hx - r, ly + r, r, 90_000_000, f)
+    corner(mut b, hx - r, hy - r, r, 0, f)
+    corner(mut b, lx + r, hy - r, r, 270_000_000, f)
+    run(mut b, POLYGON, layer, first, width, flags)
+}
+
+/// Draws gr_*, fp_*, symbol and schematic graphics. False when `node` is not
+/// a graphic. `minimum` replaces a zero stroke width.
+priv fn graphic(mut b: B, node: u64, layer: i32, f: Frame, minimum: i64) -> bool {
+    let h = b.nodes[node + 1]
+    let name = b.src[h.start..h.end]
+    let base = if name.starts_with("gr_") || name.starts_with("fp_") { name[3..name.len()].clone() } else { name.clone() }
+    let w = stroke(b, node)
+    let fill = filled(b, node)
+    if w == 0 && fill == 0 { w = minimum }
+    if w < 0 { w = 0 }
+    let style = fill | dash(b, node)
+    if base == "line" {
+        line(mut b, layer, xy(b, node, "start", f), xy(b, node, "end", f), w, style)
+    } else if base == "arc" {
+        prim(mut b, ARC, layer, style, xy(b, node, "start", f), xy(b, node, "mid", f), xy(b, node, "end", f), w, 0, 0)
+    } else if base == "circle" {
+        let c = xy(b, node, "center", f)
+        let r = child_num(b, node, "radius", 1)
+        if r == 0 {
+            let e = xy(b, node, "end", f)
+            let dx = (e.x - c.x).to_f64()
+            let dy = (e.y - c.y).to_f64()
+            r = round(std.f64.sqrt(dx * dx + dy * dy))
+        }
+        circle(mut b, layer, c, r, w, style)
+    } else if base == "rect" || base == "rectangle" {
+        rounded(mut b, layer, child_num(b, node, "start", 1), child_num(b, node, "start", 2),
+            child_num(b, node, "end", 1), child_num(b, node, "end", 2), child_num(b, node, "radius", 1), w, style, f)
+    } else if base == "poly" {
+        let first = points(mut b, node, f)
+        run(mut b, POLYGON, layer, first, w, style)
+    } else if base == "polyline" {
+        let first = points(mut b, node, f)
+        run(mut b, if fill != 0 { POLYGON } else { POLYLINE }, layer, first, w, style)
+    } else if base == "curve" || base == "bezier" {
+        let first = points(mut b, node, f)
+        run(mut b, BEZIER, layer, first, w, style)
+    } else { return false }
+    true
+}
+
+/// Font, justification and pose of `node`'s `(at)` and `(effects)`.
+priv fn text(mut b: B, node: u64, s: str, layer: i32, p: Pt, udeg: i64, extra: u32) {
+    if s.is_empty() { return }
+    let gw: i64 = 1_270_000
+    let gh: i64 = 1_270_000
+    let thick: i64 = 0
+    let spacing: i64 = 1_000_000
+    let flags = extra
+    if find(b, node, "effects") is .Some(e) {
+        if find(b, e, "font") is .Some(o) {
+            if find(b, o, "size") is .Some(_) {
+                gh = child_num(b, o, "size", 1)
+                gw = child_num(b, o, "size", 2)
+            }
+            thick = child_num(b, o, "thickness", 1)
+            if find(b, o, "line_spacing") is .Some(_) { spacing = child_num(b, o, "line_spacing", 1) }
+            if flag(b, o, "bold") { flags |= BOLD }
+            if flag(b, o, "italic") { flags |= ITALIC }
+        }
+        if find(b, e, "justify") is .Some(j) {
+            for k in j + 2..b.nodes[j].after {
+                if word(b, k, "left") { flags |= LEFT }
+                else if word(b, k, "right") { flags |= RIGHT }
+                else if word(b, k, "top") { flags |= TOP }
+                else if word(b, k, "bottom") { flags |= BOTTOM }
+                else if word(b, k, "mirror") { flags |= MIRROR }
+            }
+        }
+    }
+    if thick == 0 { thick = if flags & BOLD != 0 { gw / 5 } else { gw / 8 } }
+    let t = intern(mut b, s)
+    prim(mut b, TEXT, layer, flags, p, Pt { x: gw, y: gh }, Pt { x: udeg, y: spacing }, thick, t.off.to_u64(), t.len.to_u64())
+}
+
+/// `${NAME}` for the names known here; anything else stays as written.
+priv fn expand(b: B, s: str) -> str {
+    if !s.contains("$${") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let at = s.find_from("$${", i) catch { NotFound { .. } => s.len() }
+        out.push(s[i..at])
+        if at == s.len() { break }
+        let end = s.find_from("}", at) catch { NotFound { .. } => s.len() }
+        if end == s.len() {
+            out.push(s[at..end])
+            break
+        }
+        if b.vars.get_view(s[at + 2..end]) is .Some(v) { out.push(v) } else { out.push(s[at..end + 1]) }
+        i = end + 1
+    }
+    out
+}
+
+priv fn hidden(b: B, node: u64) -> bool {
+    if flag(b, node, "hide") { return true }
+    if find(b, node, "effects") is .Some(e) { return flag(b, e, "hide") }
+    false
+}
+
+// ---- bounds, picking
+
+priv fn grow(b: kicad_geom.Box, some: bool, x: i64, y: i64, r: i64) -> kicad_geom.Box {
+    let n = kicad_geom.Box { lo: kicad_geom.Point { x: x - r, y: y - r }, hi: kicad_geom.Point { x: x + r, y: y + r } }
+    if some { kicad_geom.merge(b, n) } else { n }
+}
+
+/// Text boxes use an average stroke-font advance, so they are approximate.
+priv fn text_box(s: Scene, p: Prim) -> (Pt, Pt, Pt, Pt) {
+    let widest: i64 = 0
+    let col: i64 = 0
+    let rows: i64 = 1
+    for i in p.first.to_u64()..(p.first + p.count).to_u64() {
+        let c = s.strings.view_of()[i]
+        if c == '\n' {
+            rows += 1
+            col = 0
+        } else if c < 128 || c >= 192 { col += 1 }
+        widest = std.num.max(widest, col)
+    }
+    let w = widest * p.x1 * 9 / 10
+    let h = p.y1 + (rows - 1) * p.y1 * 16 / 10
+    let x = if p.flags & LEFT != 0 { 0 } else if p.flags & RIGHT != 0 { 0 - w } else { 0 - w / 2 }
+    let y = if p.flags & TOP != 0 { 0 } else if p.flags & BOTTOM != 0 { 0 - h } else { 0 - h / 2 }
+    if p.flags & MIRROR != 0 { x = 0 - x - w }
+    let f = frame(p.x0, p.y0, p.x2)
+    (map(f, x, y), map(f, x + w, y), map(f, x + w, y + h), map(f, x, y + h))
+}
+
+pub fn prim_box(s: Scene, p: Prim) -> Option<kicad_geom.Box> {
+    let half = p.width / 2
+    let out = kicad_geom.Box { lo: kicad_geom.Point { x: 0, y: 0 }, hi: kicad_geom.Point { x: 0, y: 0 } }
+    if p.kind == CIRCLE { return .Some(grow(out, false, p.x0, p.y0, p.x1 + half)) }
+    if p.kind == LINE { return .Some(grow(grow(out, false, p.x0, p.y0, half), true, p.x1, p.y1, half)) }
+    if p.kind == ARC {
+        let v: Vec<Pt> = []
+        flatten(Pt { x: p.x0, y: p.y0 }, Pt { x: p.x1, y: p.y1 }, Pt { x: p.x2, y: p.y2 }, 2000.0, mut v)
+        for i in 0..v.len() { out = grow(out, i > 0, v[i].x, v[i].y, half + 2000) }
+        return .Some(out)
+    }
+    if p.kind == TEXT {
+        let (a, b, c, d) = text_box(s, p)
+        out = grow(grow(out, false, a.x, a.y, 0), true, b.x, b.y, 0)
+        return .Some(grow(grow(out, true, c.x, c.y, 0), true, d.x, d.y, 0))
+    }
+    if p.count == 0 { return .None }
+    let first = p.first.to_u64()
+    for i in first..first + p.count.to_u64() {
+        let q = s.points[i]
+        out = grow(out, i > first, q.x, q.y, half)
+    }
+    .Some(out)
+}
+
+priv fn seg_dist(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let dx = b.x.to_f64() - ax
+    let dy = b.y.to_f64() - ay
+    let len = dx * dx + dy * dy
+    let t = if len == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, ((px - ax) * dx + (py - ay) * dy) / len)) }
+    let ex = ax + t * dx - px
+    let ey = ay + t * dy - py
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+priv fn near_run(v: [Pt], closed: bool, solid: bool, px: f64, py: f64) -> f64 {
+    let best = 1.0e300
+    let inside = false
+    let n = v.len()
+    for i in 0..n {
+        if i + 1 == n && !closed { break }
+        let a = v[i]
+        let b = v[(i + 1) % n]
+        best = std.f64.min(best, seg_dist(px, py, a, b))
+        let ay = a.y.to_f64()
+        let by = b.y.to_f64()
+        if (ay > py) != (by > py) {
+            let x = a.x.to_f64() + (py - ay) / (by - ay) * (b.x - a.x).to_f64()
+            if px < x { inside = !inside }
+        }
+    }
+    if n == 1 { best = seg_dist(px, py, v[0], v[0]) }
+    if solid && inside { 0.0 } else { best }
+}
+
+/// Distance from a point to the drawn shape, 0 inside it.
+pub fn distance(s: Scene, p: Prim, x: i64, y: i64) -> f64 {
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let half = p.width.to_f64() / 2.0
+    let a = Pt { x: p.x0, y: p.y0 }
+    let solid = p.flags & FILLED != 0
+    let d = 0.0
+    if p.kind == LINE { d = seg_dist(px, py, a, Pt { x: p.x1, y: p.y1 }) }
+    else if p.kind == CIRCLE {
+        d = seg_dist(px, py, a, a) - p.x1.to_f64()
+        if !solid { d = std.f64.abs(d) }
+    } else if p.kind == ARC {
+        let v: Vec<Pt> = []
+        flatten(a, Pt { x: p.x1, y: p.y1 }, Pt { x: p.x2, y: p.y2 }, 1000.0, mut v)
+        d = near_run(v, false, false, px, py)
+    } else if p.kind == TEXT {
+        let (q0, q1, q2, q3) = text_box(s, p)
+        let v: Vec<Pt> = [q0, q1, q2, q3]
+        return near_run(v, true, true, px, py)
+    } else {
+        let first = p.first.to_u64()
+        let v = s.points.view_of()[first..first + p.count.to_u64()]
+        d = near_run(v, p.kind == POLYGON, solid, px, py)
+    }
+    std.f64.max(0.0, d - half)
+}
+
+priv fn index(mut s: Scene) {
+    let entries: Vec<kicad_geom.Entry> = []
+    let i = s.items.len()
+    // Children come after parents, so walking backwards finishes them first.
+    let seen: Vec<bool> = Vec.with_capacity(i)
+    for _ in 0..i { seen.push(false) }
+    for k in 0..s.prims.len() {
+        let p = s.prims[k]
+        if p.item == NONE { continue }
+        let o = p.item.to_u64()
+        if prim_box(s, p) is .Some(area) { widen(mut s, mut seen, o, area) }
+    }
+    while i > 0 {
+        i -= 1
+        if !seen[i] {
+            s.items[i].x0 = s.items[i].at_x
+            s.items[i].y0 = s.items[i].at_y
+            s.items[i].x1 = s.items[i].at_x
+            s.items[i].y1 = s.items[i].at_y
+        }
+        let t = s.items[i]
+        let area = kicad_geom.Box { lo: kicad_geom.Point { x: t.x0, y: t.y0 }, hi: kicad_geom.Point { x: t.x1, y: t.y1 } }
+        if seen[i] {
+            entries.push(kicad_geom.Entry { area, id: i })
+            if t.parent != NONE { widen(mut s, mut seen, t.parent.to_u64(), area) }
+        }
+    }
+    s.tree = kicad_geom.pack(move entries)
+}
+
+priv fn widen(mut s: Scene, mut seen: Vec<bool>, i: u64, a: kicad_geom.Box) {
+    let t = s.items[i]
+    let old = kicad_geom.Box { lo: kicad_geom.Point { x: t.x0, y: t.y0 }, hi: kicad_geom.Point { x: t.x1, y: t.y1 } }
+    let n = if seen[i] { kicad_geom.merge(old, a) } else { a }
+    seen[i] = true
+    s.items[i].x0 = n.lo.x
+    s.items[i].y0 = n.lo.y
+    s.items[i].x1 = n.hi.x
+    s.items[i].y1 = n.hi.y
+}
+
+priv fn listed(xs: [i32], x: i32) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+/// Items whose drawing is within `slack` of the point, smallest first so a
+/// pad wins over its footprint and a track over the pour it crosses.
+/// An empty `layers` means every layer.
+pub fn pick(s: Scene, x: i64, y: i64, slack: i64, layers: [i32]) -> Vec<u32> {
+    let p = kicad_geom.Point { x, y }
+    let at = kicad_geom.Box { lo: kicad_geom.Point { x: p.x - slack, y: p.y - slack }, hi: kicad_geom.Point { x: p.x + slack, y: p.y + slack } }
+    let hits: Vec<(f64, u32)> = []
+    for id in kicad_geom.query(s.tree, at) {
+        let t = s.items[id]
+        let own = false
+        for k in t.first_prim.to_u64()..(t.first_prim + t.prim_count).to_u64() {
+            let q = s.prims[k]
+            if !layers.is_empty() && !listed(layers, q.layer) { continue }
+            if distance(s, q, x, y) <= slack.to_f64() {
+                own = true
+                break
+            }
+        }
+        if own { hits.push(((t.x1 - t.x0 + 1).to_f64() * (t.y1 - t.y0 + 1).to_f64(), id.to_u32())) }
+    }
+    hits.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<u32> = []
+    for h in hits { out.push(h.1) }
+    out
+}
+
+/// Items touching the box, or fully inside it when `inside`.
+pub fn within(s: Scene, x0: i64, y0: i64, x1: i64, y1: i64, inside: bool) -> Vec<u32> {
+    let area = kicad_geom.bounds(kicad_geom.Point { x: x0, y: y0 }, kicad_geom.Point { x: x1, y: y1 })
+    let out: Vec<u32> = []
+    for id in kicad_geom.query(s.tree, area) {
+        let t = s.items[id]
+        if inside && (t.x0 < area.lo.x || t.y0 < area.lo.y || t.x1 > area.hi.x || t.y1 > area.hi.y) { continue }
+        out.push(id.to_u32())
+    }
+    out.sort()
+    out
+}

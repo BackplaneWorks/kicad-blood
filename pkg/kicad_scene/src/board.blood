@@ -1,0 +1,380 @@
+namespace kicad_scene
+
+priv fn blank(move src: str, move nodes: Vec<kicad_sexpr.Node>, kind: u32) -> B {
+    B {
+        src: move src, nodes: move nodes, item: NONE, legacy: false, specs: Map.new(), vars: Map.new(),
+        out: Scene {
+            kind, version: 0, prims: [], points: [], items: [], layers: [], strings: std.bytes.Bytes.new(),
+            tree: kicad_geom.pack([]),
+        },
+    }
+}
+
+/// Build the scene of a .kicad_pcb, .kicad_mod, .kicad_sch or .kicad_sym.
+/// Fails with Unsupported for any other root.
+pub fn build(move src: str) -> Scene fails { kicad_sexpr.Bad, Unsupported } {
+    let nodes = kicad_sexpr.parse(src)?
+    if nodes.len() < 2 { fail Unsupported { at: 0 } }
+    let h = nodes[1]
+    let head = src[h.start..h.end].clone()
+    let kind = if head == "kicad_pcb" { BOARD } else if head == "footprint" || head == "module" { FOOTPRINT_FILE }
+        else if head == "kicad_sch" { SCHEMATIC } else if head == "kicad_symbol_lib" { SYMBOL_LIB } else { fail Unsupported { at: h.start } }
+    let b = blank(move src, move nodes, kind)
+    if find(b, 0, "version") is .Some(v) {
+        let n = b.nodes[v + 2]
+        b.out.version = std.num.parse_i64(b.src[n.start..n.end]) ?? 0
+    }
+    // 20260616 moved footprint children into the library frame.
+    b.legacy = b.out.version < 20260616
+    if kind == BOARD { board(mut b) }
+    else if kind == FOOTPRINT_FILE {
+        for l in DEFAULT_LAYERS { declare(mut b, l.0, l.1, l.2) }
+        declare(mut b, L_HOLE, 5, "Holes")
+        footprint(mut b, 0)
+    } else { schematic(mut b) }
+    let B { out, .. } = move b
+    index(mut out)
+    out
+}
+
+priv const DEFAULT_LAYERS: [(i32, u32, str); 22] = [
+    (0, 0, "F.Cu"), (4, 0, "In1.Cu"), (2, 0, "B.Cu"), (9, 4, "F.Adhes"), (11, 4, "B.Adhes"), (13, 4, "F.Paste"),
+    (15, 4, "B.Paste"), (5, 4, "F.SilkS"), (7, 4, "B.SilkS"), (1, 4, "F.Mask"), (3, 4, "B.Mask"),
+    (17, 4, "Dwgs.User"), (19, 4, "Cmts.User"), (21, 4, "Eco1.User"), (23, 4, "Eco2.User"), (25, 4, "Edge.Cuts"),
+    (27, 4, "Margin"), (31, 4, "F.CrtYd"), (29, 4, "B.CrtYd"), (35, 4, "F.Fab"), (33, 4, "B.Fab"), (39, 4, "User.1"),
+]
+
+priv fn board(mut b: B) {
+    if find(b, 0, "layers") is .Some(l) { layer_table(mut b, l) }
+    declare(mut b, L_HOLE, 5, "Holes")
+    declare(mut b, L_ZONE_OUTLINE, 5, "Zone outlines")
+    let j: u64 = 2
+    while j < b.nodes[0].after {
+        let next = b.nodes[j].after
+        if b.nodes[j].list { board_item(mut b, j) }
+        j = next
+    }
+}
+
+priv fn board_item(mut b: B, j: u64) {
+    if tag(b, j, "footprint") || tag(b, j, "module") { return footprint(mut b, j) }
+    if tag(b, j, "segment") || tag(b, j, "arc") {
+        let l = layer_of(mut b, j)
+        let it = begin(mut b, j, TRACK, NONE, l)
+        netted(mut b, it, j)
+        let p = xy(b, j, "start", HERE)
+        located(mut b, it, p, 0)
+        let w = child_num(b, j, "width", 1)
+        if tag(b, j, "arc") { prim(mut b, ARC, l, 0, p, xy(b, j, "mid", HERE), xy(b, j, "end", HERE), w, 0, 0) }
+        else { line(mut b, l, p, xy(b, j, "end", HERE), w, 0) }
+        return finish(mut b, it)
+    }
+    if tag(b, j, "via") { return via(mut b, j) }
+    if tag(b, j, "zone") { return zone(mut b, j, NONE, HERE) }
+    if tag(b, j, "dimension") {
+        let l = layer_of(mut b, j)
+        let it = begin(mut b, j, DIMENSION, NONE, l)
+        if find(b, j, "gr_text") is .Some(t) { words(mut b, t, string(b, t + 2), l, HERE) }
+        let first = points(mut b, j, HERE)
+        run(mut b, POLYLINE, l, first, 100_000, 0)
+        return finish(mut b, it)
+    }
+    art(mut b, j, NONE, HERE)
+}
+
+/// Text or graphic on a board or in a footprint.
+priv fn art(mut b: B, j: u64, parent: u32, f: Frame) {
+    let is_text = tag(b, j, "gr_text") || tag(b, j, "fp_text")
+    let is_box = tag(b, j, "gr_text_box") || tag(b, j, "fp_text_box")
+    if is_text || is_box {
+        if hidden(b, j) { return }
+        let l = layer_of(mut b, j)
+        let it = begin(mut b, j, TEXT_ITEM, parent, l)
+        // fp_text carries its type before the text.
+        let k = j + 2
+        if tag(b, j, "fp_text") { k = j + 3 }
+        let s = expand(b, string(b, k))
+        if is_text { words(mut b, j, s, l, f) } else { boxed(mut b, j, s, l, f) }
+        return finish(mut b, it)
+    }
+    if tag(b, j, "image") {
+        let l = layer_of(mut b, j)
+        let it = begin(mut b, j, IMAGE, parent, l)
+        located(mut b, it, xy(b, j, "at", f), 0)
+        return finish(mut b, it)
+    }
+    let h = b.nodes[j + 1]
+    let name = b.src[h.start..h.end]
+    if !name.starts_with("gr_") && !name.starts_with("fp_") { return }
+    let ls = layers_of(mut b, j)
+    let l: i32 = if ls.is_empty() { -1 } else { ls[0] }
+    let it = begin(mut b, j, GRAPHIC, parent, l)
+    netted(mut b, it, j)
+    for x in ls { let _ = graphic(mut b, j, x, f, 0) }
+    finish(mut b, it)
+}
+
+priv fn words(mut b: B, j: u64, s: str, l: i32, f: Frame) {
+    let a = child_num(b, j, "at", 3)
+    let p = xy(b, j, "at", f)
+    located(mut b, b.item, p, a)
+    let ko: u32 = if find(b, j, "layer") is .Some(k) { if flag(b, k, "knockout") { KNOCKOUT } else { 0 } } else { 0 }
+    text(mut b, j, s, l, p, a, ko)
+}
+
+priv fn boxed(mut b: B, j: u64, s: str, l: i32, f: Frame) {
+    let x = child_num(b, j, "start", 1)
+    let y = child_num(b, j, "start", 2)
+    if find(b, j, "border") is .Some(k) {
+        if !word(b, k + 2, "no") {
+            rect(mut b, l, x, y, child_num(b, j, "end", 1), child_num(b, j, "end", 2), stroke(b, j), dash(b, j), f)
+        }
+    }
+    let p = map(f, x + child_num(b, j, "margins", 1), y + child_num(b, j, "margins", 2))
+    located(mut b, b.item, p, 0)
+    text(mut b, j, s, l, p, child_num(b, j, "angle", 1), LEFT | TOP)
+}
+
+priv fn via(mut b: B, j: u64) {
+    let it = begin(mut b, j, VIA, NONE, -1)
+    netted(mut b, it, j)
+    let p = xy(b, j, "at", HERE)
+    located(mut b, it, p, 0)
+    let r = child_num(b, j, "size", 1) / 2
+    // The pair names the span's ends; copper exists on every layer between.
+    let ends = layers_of(mut b, j)
+    let ids: Vec<i32> = []
+    let inside = ends.len() < 2
+    let depth: u64 = 0
+    for l in copper(b) {
+        let end = ends.contains(l)
+        if end { depth += 1 }
+        if inside || end || depth == 1 { ids.push(l) }
+        if depth == 2 { break }
+    }
+    for l in ids { circle(mut b, l, p, r, 0, FILLED) }
+    circle(mut b, L_HOLE, p, child_num(b, j, "drill", 1) / 2, 0, FILLED | HOLE)
+    if !ids.is_empty() { b.out.items[it.to_u64()].layer = ids[0] }
+    finish(mut b, it)
+}
+
+/// Copper ids from front to back. Old files number B.Cu 31, new ones 2.
+priv fn copper(b: B) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let back: Vec<i32> = []
+    for l in b.out.layers {
+        if l.kind > 3 { continue }
+        let name = layer_name(b, l)
+        if name == "B.Cu" { back.push(l.id) } else { out.push(l.id) }
+    }
+    for l in back { out.push(l) }
+    out
+}
+
+priv fn zone(mut b: B, j: u64, parent: u32, f: Frame) {
+    let ls = layers_of(mut b, j)
+    let l: i32 = if ls.is_empty() { -1 } else { ls[0] }
+    let it = begin(mut b, j, ZONE, parent, l)
+    netted(mut b, it, j)
+    if find(b, j, "net_name") is .Some(n) {
+        let t = intern(mut b, string(b, n + 2))
+        b.out.items[it.to_u64()].net_off = t.off
+        b.out.items[it.to_u64()].net_len = t.len
+    }
+    if find(b, j, "name") is .Some(n) { named(mut b, it, string(b, n + 2)) }
+    // Copper is drawn from filled_polygon only, exactly as stored.
+    let old = child_num(b, j, "min_thickness", 1)
+    if b.out.version >= 20190605 { old = 0 }
+    let k = j + 2
+    while k < b.nodes[j].after {
+        let next = b.nodes[k].after
+        if tag(b, k, "filled_polygon") {
+            let on = layer_of(mut b, k)
+            let first = points(mut b, k, f)
+            run(mut b, POLYGON, if on < 0 { l } else { on }, first, old, FILLED)
+        } else if tag(b, k, "polygon") {
+            let first = points(mut b, k, f)
+            run(mut b, POLYGON, L_ZONE_OUTLINE, first, 0, OUTLINE)
+        }
+        k = next
+    }
+    finish(mut b, it)
+}
+
+priv fn footprint(mut b: B, j: u64) {
+    let l = layer_of(mut b, j)
+    let it = begin(mut b, j, FOOTPRINT, NONE, l)
+    if !b.nodes[j + 2].list { named(mut b, it, string(b, j + 2)) }
+    let f = HERE
+    let angle: i64 = 0
+    if find(b, j, "transform") is .Some(t) {
+        angle = child_num(b, t, "rotate", 1)
+        f = frame(child_num(b, t, "translate", 1), child_num(b, t, "translate", 2), angle)
+        let sx = child_num(b, t, "scale", 1)
+        let sy = child_num(b, t, "scale", 2)
+        if sx > 0 { f.sx = sx.to_f64() / 1_000_000.0 }
+        if sy > 0 { f.sy = sy.to_f64() / 1_000_000.0 }
+    } else if find(b, j, "at") is .Some(_) {
+        angle = child_num(b, j, "at", 3)
+        f = frame(child_num(b, j, "at", 1), child_num(b, j, "at", 2), angle)
+    }
+    located(mut b, it, Pt { x: f.dx, y: f.dy }, angle)
+    b.vars.clear()
+    let k = j + 2
+    while k < b.nodes[j].after {
+        if tag(b, k, "property") && k + 3 < b.nodes[k].after && !b.nodes[k + 3].list {
+            let key = string(b, k + 2)
+            if key == "Reference" { b.vars.insert("REFERENCE", string(b, k + 3)) }
+            else if key == "Value" { b.vars.insert("VALUE", string(b, k + 3)) }
+            b.vars.insert(move key, string(b, k + 3))
+        } else if tag(b, k, "fp_text") {
+            if word(b, k + 2, "reference") { b.vars.insert("REFERENCE", string(b, k + 3)) }
+            else if word(b, k + 2, "value") { b.vars.insert("VALUE", string(b, k + 3)) }
+        }
+        k = b.nodes[k].after
+    }
+    k = j + 2
+    while k < b.nodes[j].after {
+        let next = b.nodes[k].after
+        if tag(b, k, "pad") { pad(mut b, k, it, f) }
+        else if tag(b, k, "property") {
+            if find(b, k, "at") is .Some(_) && !hidden(b, k) && !b.nodes[k + 3].list {
+                let on = layer_of(mut b, k)
+                let c = begin(mut b, k, FIELD, it, on)
+                named(mut b, c, string(b, k + 2))
+                words(mut b, k, expand(b, string(b, k + 3)), on, f)
+                finish(mut b, c)
+            }
+        } else if tag(b, k, "zone") {
+            // Before 20260616 these outlines were stored in board coordinates.
+            zone(mut b, k, it, if b.legacy { HERE } else { f })
+        } else if b.nodes[k].list { art(mut b, k, it, f) }
+        k = next
+    }
+    finish(mut b, it)
+}
+
+priv fn pad(mut b: B, j: u64, parent: u32, f: Frame) {
+    let ls = layers_of(mut b, j)
+    let it = begin(mut b, j, PAD, parent, if ls.is_empty() { -1 } else { ls[0] })
+    named(mut b, it, string(b, j + 2))
+    netted(mut b, it, j)
+    let p = xy(b, j, "at", f)
+    // The stored angle already includes the footprint's.
+    let a = child_num(b, j, "at", 3)
+    located(mut b, it, p, a)
+    let g = frame(p.x, p.y, a)
+    g.sx = f.sx
+    g.sy = f.sy
+    let w = child_num(b, j, "size", 1)
+    let h = child_num(b, j, "size", 2)
+    let ox: i64 = 0
+    let oy: i64 = 0
+    if find(b, j, "drill") is .Some(d) {
+        let v: Vec<i64> = []
+        for k in d + 2..b.nodes[d].after {
+            if tag(b, k, "offset") {
+                ox = num(b, k + 2)
+                oy = num(b, k + 3)
+                break
+            }
+            if !b.nodes[k].list && !word(b, k, "oval") { v.push(num(b, k)) }
+        }
+        if !v.is_empty() {
+            let dh = if v.len() > 1 { v[1] } else { v[0] }
+            oval(mut b, L_HOLE, v[0], dh, 0, 0, FILLED | HOLE, g)
+        }
+    }
+    for l in ls { pad_shape(mut b, j, l, w, h, ox, oy, g) }
+    finish(mut b, it)
+}
+
+priv fn oval(mut b: B, l: i32, w: i64, h: i64, ox: i64, oy: i64, flags: u32, g: Frame) {
+    let d = std.num.min(w, h)
+    if d <= 0 { return }
+    if w == h { return circle(mut b, l, map(g, ox, oy), round(w.to_f64() / 2.0 * (g.sx + g.sy) / 2.0), 0, flags) }
+    let ex = (w - d) / 2
+    let ey = (h - d) / 2
+    line(mut b, l, map(g, ox - ex, oy - ey), map(g, ox + ex, oy + ey), round(d.to_f64() * (g.sx + g.sy) / 2.0), flags)
+}
+
+priv fn pad_shape(mut b: B, j: u64, l: i32, w: i64, h: i64, ox: i64, oy: i64, g: Frame) {
+    let hw = w / 2
+    let hh = h / 2
+    if word(b, j + 4, "circle") { return oval(mut b, l, w, w, ox, oy, FILLED, g) }
+    if word(b, j + 4, "oval") { return oval(mut b, l, w, h, ox, oy, FILLED, g) }
+    if word(b, j + 4, "roundrect") {
+        let small = std.num.min(w, h).to_f64()
+        let r = round(small * child_num(b, j, "roundrect_rratio", 1).to_f64() / 1_000_000.0)
+        let cut = round(small * child_num(b, j, "chamfer_ratio", 1).to_f64() / 1_000_000.0)
+        if cut > 0 { return chamfered(mut b, j, l, hw, hh, ox, oy, r, cut, g) }
+        return rounded(mut b, l, ox - hw, oy - hh, ox + hw, oy + hh, r, 0, FILLED, g)
+    }
+    if word(b, j + 4, "trapezoid") {
+        let dx = child_num(b, j, "rect_delta", 1) / 2
+        let dy = child_num(b, j, "rect_delta", 2) / 2
+        let first = b.out.points.len()
+        b.out.points.push(map(g, ox - hw - dy, oy + hh + dx))
+        b.out.points.push(map(g, ox - hw + dy, oy - hh - dx))
+        b.out.points.push(map(g, ox + hw - dy, oy - hh + dx))
+        b.out.points.push(map(g, ox + hw + dy, oy + hh - dx))
+        return run(mut b, POLYGON, l, first, 0, FILLED)
+    }
+    if word(b, j + 4, "custom") {
+        // Anchor plus the drawn primitives, unioned by the painter.
+        let anchor = false
+        if find(b, j, "options") is .Some(o) {
+            if find(b, o, "anchor") is .Some(a) { anchor = word(b, a + 2, "rect") }
+        }
+        if anchor { rect(mut b, l, ox - hw, oy - hh, ox + hw, oy + hh, 0, FILLED, g) }
+        else { oval(mut b, l, w, w, ox, oy, FILLED, g) }
+        if find(b, j, "primitives") is .Some(q) {
+            let s = Frame { dx: 0, dy: 0, ..g }
+            let o = map(s, ox, oy)
+            s.dx = g.dx + o.x
+            s.dy = g.dy + o.y
+            let k = q + 2
+            while k < b.nodes[q].after {
+                if b.nodes[k].list { let _ = graphic(mut b, k, l, s, 0) }
+                k = b.nodes[k].after
+            }
+        }
+        return
+    }
+    rect(mut b, l, ox - hw, oy - hh, ox + hw, oy + hh, 0, FILLED, g)
+}
+
+priv fn chamfered(mut b: B, j: u64, l: i32, hw: i64, hh: i64, ox: i64, oy: i64, r: i64, cut: i64, g: Frame) {
+    let tl = false
+    let tr = false
+    let bl = false
+    let br = false
+    if find(b, j, "chamfer") is .Some(c) {
+        tl = flag(b, c, "top_left")
+        tr = flag(b, c, "top_right")
+        bl = flag(b, c, "bottom_left")
+        br = flag(b, c, "bottom_right")
+    }
+    let first = b.out.points.len()
+    if tl {
+        b.out.points.push(map(g, ox - hw, oy - hh + cut))
+        b.out.points.push(map(g, ox - hw + cut, oy - hh))
+    } else { corner_or_point(mut b, ox - hw, oy - hh, r, r, r, 180_000_000, g) }
+    if tr {
+        b.out.points.push(map(g, ox + hw - cut, oy - hh))
+        b.out.points.push(map(g, ox + hw, oy - hh + cut))
+    } else { corner_or_point(mut b, ox + hw, oy - hh, 0 - r, r, r, 90_000_000, g) }
+    if br {
+        b.out.points.push(map(g, ox + hw, oy + hh - cut))
+        b.out.points.push(map(g, ox + hw - cut, oy + hh))
+    } else { corner_or_point(mut b, ox + hw, oy + hh, 0 - r, 0 - r, r, 0, g) }
+    if bl {
+        b.out.points.push(map(g, ox - hw + cut, oy + hh))
+        b.out.points.push(map(g, ox - hw, oy + hh - cut))
+    } else { corner_or_point(mut b, ox - hw, oy + hh, r, 0 - r, r, 270_000_000, g) }
+    run(mut b, POLYGON, l, first, 0, FILLED)
+}
+
+priv fn corner_or_point(mut b: B, x: i64, y: i64, dx: i64, dy: i64, r: i64, from: i64, g: Frame) {
+    if r <= 0 { b.out.points.push(map(g, x, y)) } else { corner(mut b, x + dx, y + dy, r, from, g) }
+}

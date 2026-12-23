@@ -1,0 +1,195 @@
+namespace kicad_scene
+
+/// Why a geometric edit was refused.
+pub enum Refused { NotAnItem, Angle, Shape }
+
+priv struct Patch { start: u64, end: u64, text: str }
+
+/// Nanometres as KiCad prints them: millimetres, up to six decimals, no
+/// trailing zeros and no negative zero.
+pub fn millimetres(v: i64) -> str {
+    let out = ""
+    let a: u64 = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+    if v < 0 { out.push("-") }
+    out.push_u64(a / 1_000_000)
+    let f = a % 1_000_000
+    if f == 0 { return out }
+    out.push(".")
+    let d: u64 = 100_000
+    while f > 0 {
+        out.push_u64(f / d)
+        f %= d
+        d /= 10
+    }
+    out
+}
+
+priv fn put(mut out: Vec<Patch>, n: kicad_sexpr.Node, v: i64) {
+    out.push(Patch { start: n.start, end: n.end, text: millimetres(v) })
+}
+
+priv fn head(src: str, nodes: [kicad_sexpr.Node], i: u64) -> str {
+    if !nodes[i].list || i + 1 >= nodes[i].after { return "" }
+    let h = nodes[i + 1]
+    src[h.start..h.end].clone()
+}
+
+priv fn splice(src: str, mut patches: Vec<Patch>) -> str {
+    patches.sort_by { a, b => a.start.cmp(b.start) }
+    let out = ""
+    let at: u64 = 0
+    for p in patches {
+        out.push(src[at..p.start])
+        out.push(p.text)
+        at = p.end
+    }
+    out.push(src[at..src.len()])
+    out
+}
+
+priv fn is_coord(h: str) -> bool {
+    h == "at" || h == "start" || h == "mid" || h == "end" || h == "center" || h == "xy" || h == "origin"
+}
+
+/// Shift every page coordinate in one serialized item by (dx, dy). Only the
+/// coordinate tokens change; all other bytes stay as they were. `legacy` is a
+/// file older than 20260616, whose footprint zones hold board coordinates.
+pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexpr.Bad, Refused } {
+    let nodes = kicad_sexpr.parse(src)?
+    let kind = head(src, nodes, 0)
+    if kind.is_empty() { fail Refused.NotAnItem }
+    let patches: Vec<Patch> = []
+    if kind == "footprint" || kind == "module" {
+        let j: u64 = 2
+        while j < nodes.len() {
+            let h = head(src, nodes, j)
+            if h == "at" { shift(src, nodes, j, dx, dy, mut patches) }
+            else if h == "transform" {
+                let .Some(t) = kicad_sexpr.child(src, nodes, j, "translate") else { fail Refused.Shape }
+                shift(src, nodes, t, dx, dy, mut patches)
+            } else if h == "zone" && legacy { sweep(src, nodes, j, dx, dy, mut patches) }
+            j = nodes[j].after
+        }
+    } else { sweep(src, nodes, 0, dx, dy, mut patches) }
+    if patches.is_empty() { fail Refused.Shape }
+    splice(src, mut patches)
+}
+
+priv fn shift(src: str, nodes: [kicad_sexpr.Node], j: u64, dx: i64, dy: i64, mut out: Vec<Patch>) {
+    if j + 3 >= nodes[j].after { return }
+    let x = nodes[j + 2]
+    let y = nodes[j + 3]
+    put(mut out, x, nano(src[x.start..x.end]) + dx)
+    put(mut out, y, nano(src[y.start..y.end]) + dy)
+}
+
+priv fn sweep(src: str, nodes: [kicad_sexpr.Node], root: u64, dx: i64, dy: i64, mut out: Vec<Patch>) {
+    let j = root + 2
+    while j < nodes[root].after {
+        let h = head(src, nodes, j)
+        // Sizes and offsets reuse these heads inside pads' primitives only.
+        if h == "primitives" || h == "model" || h == "instances" {
+            j = nodes[j].after
+            continue
+        }
+        if is_coord(h) {
+            shift(src, nodes, j, dx, dy, mut out)
+            j = nodes[j].after
+        } else { j += 1 }
+    }
+}
+
+/// Turn one item by `udeg` microdegrees counterclockwise about (cx, cy).
+/// Rectangles, text boxes, images and schematic items take quarter turns.
+pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: bool) -> str fails { kicad_sexpr.Bad, Refused } {
+    let nodes = kicad_sexpr.parse(src)?
+    let kind = head(src, nodes, 0)
+    if kind.is_empty() { fail Refused.NotAnItem }
+    let quarter = udeg % 90_000_000 == 0
+    if !quarter {
+        if schematic { fail Refused.Angle }
+        for i in 0..nodes.len() {
+            let h = head(src, nodes, i)
+            if i == 0 && (h == "gr_rect" || h == "gr_text_box" || h == "image" || h == "dimension" || h == "table") { fail Refused.Angle }
+        }
+    }
+    let f = frame(cx, cy, udeg)
+    let patches: Vec<Patch> = []
+    if kind == "footprint" || kind == "module" {
+        let j: u64 = 2
+        while j < nodes.len() {
+            let h = head(src, nodes, j)
+            if h == "at" { spin(src, nodes, j, f, udeg, true, mut patches) }
+            else if h == "transform" {
+                let .Some(t) = kicad_sexpr.child(src, nodes, j, "translate") else { fail Refused.Shape }
+                spin(src, nodes, t, f, 0, false, mut patches)
+                let .Some(r) = kicad_sexpr.child(src, nodes, j, "rotate") else { fail Refused.Shape }
+                let n = nodes[r + 2]
+                put(mut patches, n, degrees(nano(src[n.start..n.end]) + udeg))
+            } else if h == "pad" || h == "property" || h == "fp_text" {
+                // Positions are footprint-relative, angles are absolute.
+                if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { angle(src, nodes, a, udeg, mut patches) }
+            } else if h == "zone" && legacy { whirl(src, nodes, j, f, udeg, mut patches) }
+            j = nodes[j].after
+        }
+    } else if kind == "sheet" { fail Refused.Shape }
+    else if schematic && kind == "symbol" {
+        let mirror = kicad_sexpr.child(src, nodes, 0, "mirror") is .Some(_)
+        let j: u64 = 2
+        while j < nodes.len() {
+            let h = head(src, nodes, j)
+            if h == "at" { spin(src, nodes, j, f, if mirror { 0 - udeg } else { udeg }, true, mut patches) }
+            else if h == "property" {
+                // Field angles follow the symbol, so only their anchor moves.
+                if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { spin(src, nodes, a, f, 0, false, mut patches) }
+            }
+            j = nodes[j].after
+        }
+    } else { whirl(src, nodes, 0, f, udeg, mut patches) }
+    if patches.is_empty() { fail Refused.Shape }
+    splice(src, mut patches)
+}
+
+priv fn degrees(v: i64) -> i64 {
+    let a = v % 360_000_000
+    if a < 0 { a + 360_000_000 } else { a }
+}
+
+priv fn angle(src: str, nodes: [kicad_sexpr.Node], a: u64, udeg: i64, mut out: Vec<Patch>) {
+    let k = a + 4
+    if k < nodes[a].after && !nodes[k].list {
+        let n = nodes[k]
+        let s = src[n.start..n.end]
+        if s != "unlocked" {
+            put(mut out, n, degrees(nano(s) + udeg))
+            return
+        }
+    }
+    if a + 3 < nodes[a].after {
+        let end = nodes[a + 3].end
+        out.push(Patch { start: end, end, text: " ${millimetres(degrees(udeg))}" })
+    }
+}
+
+priv fn spin(src: str, nodes: [kicad_sexpr.Node], j: u64, f: Frame, udeg: i64, turns: bool, mut out: Vec<Patch>) {
+    if j + 3 >= nodes[j].after { return }
+    let x = nodes[j + 2]
+    let y = nodes[j + 3]
+    let p = map(f, nano(src[x.start..x.end]) - f.dx, nano(src[y.start..y.end]) - f.dy)
+    put(mut out, x, p.x)
+    put(mut out, y, p.y)
+    if turns { angle(src, nodes, j, udeg, mut out) }
+}
+
+priv fn whirl(src: str, nodes: [kicad_sexpr.Node], root: u64, f: Frame, udeg: i64, mut out: Vec<Patch>) {
+    let top = head(src, nodes, root)
+    let turns = top == "gr_text" || top == "text" || top == "label" || top == "global_label" || top == "hierarchical_label"
+    let j = root + 2
+    while j < nodes[root].after {
+        let h = head(src, nodes, j)
+        if is_coord(h) {
+            spin(src, nodes, j, f, udeg, h == "at" && turns, mut out)
+            j = nodes[j].after
+        } else { j += 1 }
+    }
+}
