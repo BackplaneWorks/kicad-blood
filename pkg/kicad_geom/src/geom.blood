@@ -1,0 +1,123 @@
+namespace kicad_geom;
+
+@derive(Copy, Eq)
+pub struct Point { pub x: i64, pub y: i64 }
+@derive(Copy, Eq)
+pub struct Box { pub lo: Point, pub hi: Point }
+@derive(Copy)
+pub struct Segment { pub a: Point, pub b: Point }
+@derive(Copy)
+pub struct Arc { pub start: Point, pub mid: Point, pub end: Point }
+@derive(Copy)
+pub struct Bezier { pub a: Point, pub b: Point, pub c: Point, pub d: Point }
+pub struct Polygon { pub outer: Vec<Point>, pub holes: Vec<Vec<Point>> }
+@derive(Copy)
+pub struct Transform { pub mirror_x: bool, pub quarters: u8, pub offset: Point }
+
+pub fn bounds(a: Point, b: Point) -> Box {
+    Box {
+        lo: Point { x: std.num.min(a.x,b.x), y: std.num.min(a.y,b.y) },
+        hi: Point { x: std.num.max(a.x,b.x), y: std.num.max(a.y,b.y) }
+    }
+}
+
+pub fn merge(a: Box, b: Box) -> Box {
+    Box { lo: bounds(a.lo,b.lo).lo, hi: bounds(a.hi,b.hi).hi }
+}
+
+pub fn overlaps(a: Box, b: Box) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y
+}
+
+// Compute |a-b| without overflowing a signed intermediate.
+priv fn distance(a: i64, b: i64) -> u64 {
+    if (a < 0) != (b < 0) { return a.unsigned_abs() + b.unsigned_abs() }
+    (a-b).unsigned_abs()
+}
+
+// Compare signed products directly. Even a 128-bit signed determinant
+// can overflow at the extremes of the i64 coordinate range.
+pub fn orient(a: Point, b: Point, c: Point) -> i64 {
+    let p = std.u64.mul_wide(distance(b.x,a.x),distance(c.y,a.y))
+    let q = std.u64.mul_wide(distance(b.y,a.y),distance(c.x,a.x))
+    let pn = ((b.x < a.x) != (c.y < a.y)) && (p.hi != 0 || p.lo != 0)
+    let qn = ((b.y < a.y) != (c.x < a.x)) && (q.hi != 0 || q.lo != 0)
+    if pn != qn { return if pn { -1 } else { 1 } }
+    if p.hi == q.hi && p.lo == q.lo { return 0 }
+    let larger = p.hi > q.hi || (p.hi == q.hi && p.lo > q.lo)
+    if larger != pn { 1 } else { -1 }
+}
+
+pub fn intersects(s: Segment, t: Segment) -> bool {
+    overlaps(bounds(s.a,s.b),bounds(t.a,t.b)) &&
+    orient(s.a,s.b,t.a)*orient(s.a,s.b,t.b) <= 0 &&
+    orient(t.a,t.b,s.a)*orient(t.a,t.b,s.b) <= 0
+}
+
+@derive(Copy, Eq)
+pub enum Location { Outside, Boundary, Inside }
+
+pub fn ring(points: [Point], p: Point) -> Location {
+    if points.len() < 3 { return .Outside }
+    let a = points[points.len()-1]
+    let inside = false
+    for b in points {
+        let sign = orient(a,b,p)
+        if sign == 0 && overlaps(bounds(a,b),bounds(p,p)) { return .Boundary }
+        if (a.y > p.y) != (b.y > p.y) && (sign > 0) == (b.y > a.y) { inside = !inside }
+        a = b
+    }
+    if inside { .Inside } else { .Outside }
+}
+
+pub fn locate(poly: Polygon, p: Point) -> Location {
+    let outer = ring(poly.outer,p)
+    if outer != .Inside { return outer }
+    for hole in poly.holes {
+        match ring(hole,p) {
+            .Inside => return .Outside,
+            .Boundary => return .Boundary,
+            .Outside => ()
+        }
+    }
+    .Inside
+}
+
+// Mirror x, rotate in quarter turns, then translate.
+pub fn apply(t: Transform, p: Point) -> Point fails { std.Overflow } {
+    let q = t.quarters % 4
+    let odd = q % 2 != 0
+    let x = if odd { p.y } else { p.x }
+    let y = if odd { p.x } else { p.y }
+    let neg_x = (q == 1 || q == 2) != (!odd && t.mirror_x)
+    let neg_y = (q >= 2) != (odd && t.mirror_x)
+    Point {
+        x: if neg_x { t.offset.x.checked_sub(x)? } else { t.offset.x.checked_add(x)? },
+        y: if neg_y { t.offset.y.checked_sub(y)? } else { t.offset.y.checked_add(y)? }
+    }
+}
+
+pub fn arc_direction(a: Arc) -> i64 { orient(a.start,a.mid,a.end) }
+pub fn control_bounds(b: Bezier) -> Box { merge(bounds(b.a,b.b),bounds(b.c,b.d)) }
+
+// The caller supplies a point on the same supporting circle. The chord
+// separates the selected arc from its complement, including major arcs.
+pub fn on_sweep(a: Arc, p: Point) -> bool {
+    let side = orient(a.start,a.end,a.mid)
+    side != 0 && (p == a.start || p == a.end || orient(a.start,a.end,p) == side)
+}
+
+// Cubic at t=1/2, rounded once to nearest nm (ties to even).
+// Split by eight before multiplying to keep full-range inputs exact.
+priv fn cubic_half(a: i64,b: i64,c: i64,d: i64) -> i64 {
+    let whole = a/8 + 3*(b/8) + 3*(c/8) + d/8
+    let rem = a%8 + 3*(b%8) + 3*(c%8) + d%8
+    let base = whole + rem/8
+    let tail = (rem%8).unsigned_abs()
+    if tail < 4 || (tail == 4 && base%2 == 0) { return base }
+    if rem < 0 { base-1 } else { base+1 }
+}
+
+pub fn midpoint(b: Bezier) -> Point {
+    Point { x: cubic_half(b.a.x,b.b.x,b.c.x,b.d.x), y: cubic_half(b.a.y,b.b.y,b.c.y,b.d.y) }
+}
