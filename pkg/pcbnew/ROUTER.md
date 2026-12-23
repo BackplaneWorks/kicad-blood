@@ -28,7 +28,7 @@ the connection alternate, via_width and via_layers covering the whole span.
 Shove reroutes movable blockers between fixed endpoints. Split paths at
 fixed junctions and rule changes before optimization.
 
-Missing features include board selection and IPC commit, arbitrary polygons,
+Missing features include board selection, general route commits, arbitrary polygons,
 automatic lane assignment, recursive shove, mid-leg vias, arcs, general skew
 tuning and drill, annulus and topology verification. Review candidates with
 full DRC. Distance comparisons use f64. Stateless C ABI previews are available. Document writes require the trusted co-edit adapter.
@@ -151,3 +151,28 @@ This synchronous preview does not stream progress or change a document.
 An external caller verified sizing and geometry for all five qualified
 job names against the compiled shared library. The combined FFI and
 routing suites passed 20/20 VM and 20/20 native tests.
+
+## Document-backed optimization
+
+Use a dedicated empty transaction from kb_tx_begin. Pass its tx ID, the
+base_seq it was opened on, and the two UUIDs keep and remove to
+`kb_doc_engine_dispatch` with `route.optimize.preview`. Inspect the
+replacement, actor_id, touched_uuids, dirty_bbox, layer and net. Call
+`route.optimize.commit` with the same request to apply the change.
+Both operations derive the geometry from the current document. Only a
+successful commit consumes the transaction. Buffer sizing is read-only.
+
+This path only joins two plain straight tracks of equal width, layer
+and net meeting end to end on the same line. It retains the first UUID.
+Locked, decorated, overlapping and zero-length tracks are rejected.
+The caller chooses the two UUIDs and must exclude branches, group
+references and other dependencies on the removed UUID. The live lease
+check covers both items and conservatively checks all layers at the
+dirty bounds. A changed revision requires a fresh transaction.
+
+Run `python3 pkg/kicad_ffi/router_abi_test.py LIBRARY BOARD...` against
+a compiled shared library. QPP, FCC and FM1 passed preview, holds on
+each UUID, geometry and style comparison, transaction consumption,
+stale rejection, byte-exact undo and closed-handle rejection. This
+test operates in memory. The CLI has not reopened the merged result.
+The combined router and engine suite passed 23/23 VM and native tests.
