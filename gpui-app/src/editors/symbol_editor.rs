@@ -454,4 +454,23 @@ mod tests {
         d.undo();
         assert_eq!(d.parts().len(), 2);
     }
+
+    #[test]
+    fn saving_without_a_change_leaves_the_file_alone_and_never_hides_someone_elses() {
+        let path = std::env::temp_dir().join(format!("kb-save-{}.kicad_sym", std::process::id()));
+        std::fs::write(&path, LIB).unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let mut d = LibDoc::open(&path).unwrap();
+        d.add_symbol().unwrap();
+        d.undo();
+        d.save(false).unwrap();
+        assert_eq!(read(), LIB);
+        d.add_symbol().unwrap();
+        std::fs::write(&path, "(kicad_symbol_lib)").unwrap();
+        assert!(d.save(false).unwrap_err().contains("changed on disk"));
+        assert_eq!(read(), "(kicad_symbol_lib)");
+        d.save(true).unwrap();
+        assert!(!d.dirty() && read().contains("NewSymbol"));
+        std::fs::remove_file(&path).unwrap();
+    }
 }

@@ -345,7 +345,11 @@ impl LibDoc {
     }
 
     /// Refuses when someone else changed the file since it was opened, unless `overwrite`.
+    /// With nothing changed the file is left as it is, so its layout is not rewritten for no reason.
     pub fn save(&mut self, overwrite: bool) -> Result<(), String> {
+        if !self.dirty() && self.path.exists() {
+            return Ok(());
+        }
         if !overwrite {
             let now = std::fs::read(&self.path).map_err(|e| format!("Cannot read {}: {e}", self.path.display()))?;
             if digest(&now) != self.on_disk {
