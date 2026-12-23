@@ -121,7 +121,8 @@ int main(int argc, char **argv) {
     kicad_scene_Item pick[2];
     int have = 0;
     for (uint64_t i = 0; i < in.item_count && have < 2; i++)
-        if (items[i].parent == KB_NONE && items[i].uuid_hi && items[i].prim_count && items[i].kind != KB_ITEM_DIMENSION) pick[have++] = items[i];
+        /* In a footprint file the footprint has no id and its children are edited. */
+        if ((items[i].parent == KB_NONE || (in.kind == KB_DOC_FOOTPRINT_FILE && !items[items[i].parent].uuid_hi)) && items[i].uuid_hi && items[i].prim_count && items[i].kind != KB_ITEM_DIMENSION) pick[have++] = items[i];
     if (have == 2) {
         uint64_t a = 0, b = 0, rev = 0;
         CHECK(kb_tx_begin(doc, S(""), S("person move"), &a) == KB_OK);
@@ -142,7 +143,15 @@ int main(int argc, char **argv) {
             if (same(&items[i], &pick[0])) CHECK(items[i].x0 == pick[0].x0 + 1270000 && items[i].y0 == pick[0].y0 - 2540000);
             if (same(&items[i], &pick[1])) CHECK(items[i].x1 == pick[1].x1 + 2540000 && items[i].y1 == pick[1].y1);
         }
+        if (in.kind == KB_DOC_FOOTPRINT_FILE) {
+            const char *line = "(fp_line (start 0 0) (end 1.5 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-00000000adde\"))";
+            CHECK(kb_tx_begin(doc, S(""), S("add"), &a) == KB_OK);
+            CHECK(kb_tx_put(doc, a, 0x4000, 0x800000000000addeull, S(line)) == KB_OK);
+            CHECK(kb_tx_commit(doc, a, &rev) == KB_OK);
+            CHECK(kb_doc_info(doc, &in2) == KB_OK && in2.item_count == in.item_count + 1);
+        }
         if (argc > 2) CHECK(kb_doc_save(doc, S(argv[2])) == KB_OK);
+        if (in.kind == KB_DOC_FOOTPRINT_FILE) CHECK(kb_undo(doc, S("")) == KB_OK);
         CHECK(kb_undo(doc, S("")) == KB_OK);
         CHECK(kb_undo(doc, S("agent:1")) == KB_OK);
         claims(doc, &pick[0], &pick[1]);
