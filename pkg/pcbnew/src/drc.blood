@@ -205,9 +205,11 @@ priv fn seek(mut root: Vec<u64>, i: u64) -> u64 {
     k
 }
 
-priv fn join(mut s: State, x: u64, y: u64) {
+/// Records a contact; only contacts within a net make one cluster.
+priv fn join(mut s: State, x: u64, y: u64, same: bool) {
     s.links.near[x].push(y)
     s.links.near[y].push(x)
+    if !same { return }
     let p = seek(mut s.links.root, x)
     let q = seek(mut s.links.root, y)
     if p < q { s.links.root[q] = p } else { s.links.root[p] = q }
@@ -216,6 +218,13 @@ priv fn join(mut s: State, x: u64, y: u64) {
 priv fn conductive(b: pcbnew.board.Board, i: u64) -> bool {
     let k = b.items[i].kind
     pcbnew.rules.connected(b, i) && k != .Zone
+}
+
+/// Can KiCad change the net of this item to match what it touches?
+priv fn loose(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.kind == .Via { return !b.vias[it.sub].free }
+    it.kind is .Track | .Arc | .Shape
 }
 
 /// Finds every contact between items of the same net.
@@ -233,16 +242,18 @@ priv fn link(mut s: State, b: pcbnew.board.Board) {
             let a = on_layer(b, i, layer)
             if a.len == 0 { a = b.items[i].hole }
             for j in kicad_geom.query(s.copper[l], cell(b.items[i].bb)) {
-                if j <= i || !conductive(b, j) || b.items[j].net != net || s.links.near[i].contains(j) { continue }
+                if j <= i || !conductive(b, j) || s.links.near[i].contains(j) { continue }
+                // KiCad lets tracks, vias and graphics touch copper of other nets.
+                if b.items[j].net != net && !(loose(b, i) || loose(b, j)) { continue }
                 let c = on_layer(b, j, layer)
                 if c.len == 0 { c = b.items[j].hole }
-                if pcbnew.geom.gap(b.geo, a, c, 0).d == 0.0 { join(mut s, i, j) }
+                if pcbnew.geom.gap(b.geo, a, c, 0).d == 0.0 { join(mut s, i, j, b.items[j].net == net) }
             }
             for f in kicad_geom.query(s.pours[l], cell(b.items[i].bb)) {
                 let z = s.fills[f]
-                if b.items[z.item].net != net || s.links.near[i].contains(n + f) { continue }
+                if s.links.near[i].contains(n + f) || (b.items[z.item].net != net && !loose(b, i)) { continue }
                 if !takes_zone(b, i, l, layer) { continue }
-                if pcbnew.geom.gap(b.geo, a, z.span, 0).d == 0.0 { join(mut s, i, n + f) }
+                if pcbnew.geom.gap(b.geo, a, z.span, 0).d == 0.0 { join(mut s, i, n + f, b.items[z.item].net == net) }
             }
         }
         for f in 0..s.fills.len() {
@@ -253,7 +264,7 @@ priv fn link(mut s: State, b: pcbnew.board.Board) {
                 let y = s.fills[g]
                 if g <= f || y.item == z.item || b.items[y.item].net != b.items[z.item].net { continue }
                 if !fill_on(b, z, layer) || s.links.near[n + f].contains(n + g) { continue }
-                if pcbnew.geom.gap(b.geo, z.span, y.span, 0).d == 0.0 { join(mut s, n + f, n + g) }
+                if pcbnew.geom.gap(b.geo, z.span, y.span, 0).d == 0.0 { join(mut s, n + f, n + g, true) }
             }
         }
     }
@@ -330,7 +341,7 @@ priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
         for k in s.links.near[i] {
             if k >= b.items.len() { continue }
             let o = b.items[k]
-            if o.kind is .Track | .Arc | .Via | .Pad { keep |= o.layers & pcbnew.board.ALL_CU }
+            if o.net == it.net && (o.kind is .Track | .Arc | .Via | .Pad) { keep |= o.layers & pcbnew.board.ALL_CU }
         }
         s.flash[i] = it.layers & keep
     }
@@ -603,6 +614,7 @@ priv fn rim(b: pcbnew.board.Board, q: pcbnew.geom.Prim) -> Vec<pcbnew.geom.P> {
         let nx = if len > 0.0 { -(v.y - u.y).to_f64() / len * turn } else { 0.0 }
         let ny = if len > 0.0 { (v.x - u.x).to_f64() / len * turn } else { 0.0 }
         let steps = std.num.min(std.num.max((len / 5000.0).to_i64(), 1), 400)
+        if len == 0.0 { steps = -1 }
         for k in 0..=steps {
             let t = k.to_f64() / steps.to_f64()
             let x = u.x.to_f64() + (v.x - u.x).to_f64() * t
@@ -720,17 +732,26 @@ priv fn free_pad(b: pcbnew.board.Board, i: u64) -> bool {
     b.nets[it.net].name.contains("unconnected-(")
 }
 
-priv fn net_of(b: pcbnew.board.Board, i: u64) -> u64 { if pcbnew.rules.connected(b, i) { b.items[i].net } else { NONE } }
+/// Net of an item. Graphics without a net have none at all, unlike pads and tracks on net 0.
+priv fn net_of(b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    if !pcbnew.rules.connected(b, i) || (it.kind == .Shape && it.net == 0) { NONE } else { it.net }
+}
 
 /// Track, via or graphic `i` against non-zone copper `j` on one layer.
-priv fn meet(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, j: u64, layer: u64) {
+priv fn meet(mut run: Run, s: State, b: pcbnew.board.Board, from: u64, to: u64, layer: u64) {
     let r = s.rules
+    let gaps = net_of(b, from) != net_of(b, to)
+    let o = b.items[to]
+    if o.kind == .Pad && s.flash[to] & pcbnew.board.bit(layer) == 0 && b.pads[o.sub].kind == .Unplated { gaps = false }
+    // The rest depends on which item comes first by uuid.
+    let swap = b.items[from].uuid > b.items[to].uuid
+    let i = if swap { to } else { from }
+    let j = if swap { from } else { to }
     let x = b.items[i]
     let y = b.items[j]
     let nx = net_of(b, i)
     let ny = net_of(b, j)
-    let gaps = nx != ny
-    if y.kind == .Pad && s.flash[j] & pcbnew.board.bit(layer) == 0 && b.pads[y.sub].kind == .Unplated { gaps = false }
     let sx = shape(s, b, i, layer)
     let sy = shape(s, b, j, layer)
     let hurt = false
@@ -877,9 +898,17 @@ priv fn pour_meet(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, l: u64,
     if hits.is_empty() { return }
     let zones: Vec<u64> = []
     for h in hits { if !zones.contains(s.fills[h].item) { zones.push(s.fills[h].item) } }
+    zones.sort()
+    let cut_out = (it.kind is .Text | .Field) && b.texts[it.sub].knockout
     for z in zones {
         if z == i { continue }
         let zi = b.items[z]
+        if cut_out {
+            // Knockout text takes the net of the first zone it sits in.
+            let own = pcbnew.geom.gap(b.geo, on_layer(b, i, layer), copper(b, z, pcbnew.board.bit(layer)), 0).d == 0.0
+            if net == NONE && own { net = zi.net }
+            if net == zi.net { continue }
+        }
         if zi.net != 0 && net != NONE && zi.net == net { continue }
         if it.kind == .Zone && b.zones[zi.sub].teardrop && !mine(run, b, i, z) { continue }
         if it.kind == .Shape && it.fp != NONE && s.rules.ties[i].contains(zi.net) && zi.net != 0 { continue }
@@ -895,7 +924,8 @@ priv fn pour_meet(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, l: u64,
             if f.severity != .Ignore && c > 0 {
                 let h = pcbnew.geom.gap(b.geo, shape(s, b, i, layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
-                    let v = both("clearance", i, z, h.at, layer)
+                    let short = cut_out && h.d == 0.0 && net != NONE
+                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, h.at, layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -934,6 +964,7 @@ priv fn copper_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                 if b.zones[it.sub].teardrop { pour_meet(mut run, s, b, i, l, far) }
                 continue
             }
+            if it.kind is .Text | .Field { pour_meet(mut run, s, b, i, l, far) }
             if !wire && it.kind != .Pad && it.kind != .Shape { continue }
             for j in kicad_geom.query(s.copper[l], cell(pcbnew.geom.box_grow(it.bb, far))) {
                 if i == j { continue }
@@ -941,14 +972,14 @@ priv fn copper_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                 let other_wire = o.kind is .Track | .Arc | .Via
                 if wire {
                     if pcbnew.rules.connected(b, j) && o.net == it.net { continue }
-                    if !(other_wire || o.kind is .Pad | .Shape) { continue }
+                    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { continue }
                     if other_wire && !mine(run, b, i, j) { continue }
                     if it.kind == .Via && o.kind == .Via && layer != low_stack(b, it.layers & o.layers & cu) { continue }
                     if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { continue }
                     meet(mut run, s, b, i, j, layer)
                 } else if it.kind == .Pad {
                     if o.kind == .Pad && !mine(run, b, i, j) { continue }
-                    if !(other_wire || o.kind is .Pad | .Shape) { continue }
+                    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { continue }
                     pad_meet(mut run, s, b, i, j, layer)
                 } else {
                     if o.kind == .Shape && it.fp != NONE && it.fp == o.fp { continue }
@@ -960,7 +991,7 @@ priv fn copper_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     let ni = net_of(b, i)
                     if ni != NONE && ni != 0 && ni == net_of(b, j) { continue }
                     if o.kind == .Shape && !mine(run, b, i, j) { continue }
-                    if !(o.kind is .Pad | .Shape) { continue }
+                    if !(o.kind is .Pad | .Shape | .Text | .Field) { continue }
                     meet(mut run, s, b, i, j, layer)
                 }
             }
@@ -1054,7 +1085,7 @@ priv fn edge_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     v.rule = f.rule
                     add(mut run, b, s, move v)
                     if !wire {
-                        done = it.kind != .Zone
+                        done = true
                         break
                     }
                 }
@@ -1285,7 +1316,7 @@ priv fn loose_ends(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     for f in 0..s.fills.len() {
         let z = s.fills[f]
         let k = b.zones[b.items[z.item].sub]
-        if k.teardrop || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
+        if k.teardrop || k.thieving || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
         if !rooted[root[n + f]] { add(mut run, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
     }
     // One gap per extra cluster of a net.

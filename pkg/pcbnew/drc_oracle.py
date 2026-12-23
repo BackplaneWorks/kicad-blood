@@ -8,7 +8,7 @@ Violations match on type and the set of item uuids, counted with repeats.
 KiCad stops at 199 errors of a type; such a type is only checked for reported
 items that this engine misses and is listed as `capped`.
 """
-import argparse, collections, concurrent.futures as cf, glob, json, os, subprocess, time
+import argparse, collections, re, concurrent.futures as cf, glob, json, os, subprocess, time
 
 CAP = 199
 ap = argparse.ArgumentParser()
@@ -33,8 +33,11 @@ def one(d):
         ours[f[0]][k] += 1; sev[f[0], k] = f[1]; info[f[0], k] = line
     ref = collections.defaultdict(collections.Counter); rsev = {}
     j = json.load(open(d + "/drc.json"))
+    # Items without a uuid in the file get a made-up one from KiCad; both sides show them as ''.
+    known = set(re.findall(r'"([0-9a-fA-F-]{36})"', open(pcb[0], errors="replace").read()))
+    known = {x.lower() for x in known}
     for v in j["violations"] + j["unconnected_items"]:
-        k = tuple(sorted(i["uuid"].lower() for i in v["items"]))
+        k = tuple(sorted(i["uuid"].lower() if i["uuid"].lower() in known else "" for i in v["items"]))
         if v["type"] == "invalid_outline": k = ()
         ref[v["type"]][k] += 1; rsev[v["type"], k] = v["severity"]
         info.setdefault((v["type"], k), v["description"] + " " + str([i.get("pos") for i in v["items"]]))
