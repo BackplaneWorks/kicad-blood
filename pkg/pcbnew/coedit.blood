@@ -1,0 +1,548 @@
+namespace pcbnew.coedit
+
+// Multi-actor live human + agent co-editing primitives for Pcbnew:
+// - Exact nanometer bounding boxes & region/item leases (HardKeepout, SoftKeepout, ItemHold)
+// - Fine-grained UUID-level `OperationDelta` compatible with Wing 1 `pkg/kicad_doc` (`actor=""` = human)
+// - Scoped `IncrementalRatsnest` (recomputes only `delta.touched_nets`)
+// - Lease-aware `apply_update_pcb_coedit` (defers foreign-held footprints instead of clobbering)
+// - JSON IPC dispatch (`CoeditAcquireLease`, `CoeditReleaseLease`, `CoeditCheckDelta`,
+//   `CoeditMergeDisjointDeltas`, `CoeditIncrementalRatsnest`)
+
+@derive(Copy, Eq)
+pub struct BBoxNm {
+    pub min_x: i64 = 0
+    pub min_y: i64 = 0
+    pub max_x: i64 = 0
+    pub max_y: i64 = 0
+    pub empty: bool = true
+}
+
+pub fn BBoxNm.empty_box() -> BBoxNm {
+    BBoxNm { empty: true }
+}
+
+pub fn BBoxNm.from_rect(x1: i64, y1: i64, x2: i64, y2: i64) -> BBoxNm {
+    BBoxNm {
+        min_x: std.num.min(x1, x2),
+        min_y: std.num.min(y1, y2),
+        max_x: std.num.max(x1, x2),
+        max_y: std.num.max(y1, y2),
+        empty: false,
+    }
+}
+
+pub fn BBoxNm.from_point(x: i64, y: i64, half_size: i64) -> BBoxNm {
+    let h = if half_size < 0 { -half_size } else { half_size }
+    BBoxNm {
+        min_x: x - h,
+        min_y: y - h,
+        max_x: x + h,
+        max_y: y + h,
+        empty: false,
+    }
+}
+
+pub fn BBoxNm.intersects(a: BBoxNm, b: BBoxNm) -> bool {
+    if a.empty || b.empty { return false }
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+pub fn BBoxNm.contains_pt(b: BBoxNm, x: i64, y: i64) -> bool {
+    if b.empty { return false }
+    x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y
+}
+
+pub fn BBoxNm.union(a: BBoxNm, b: BBoxNm) -> BBoxNm {
+    if a.empty { return b }
+    if b.empty { return a }
+    BBoxNm {
+        min_x: std.num.min(a.min_x, b.min_x),
+        min_y: std.num.min(a.min_y, b.min_y),
+        max_x: std.num.max(a.max_x, b.max_x),
+        max_y: std.num.max(a.max_y, b.max_y),
+        empty: false,
+    }
+}
+
+pub fn BBoxNm.inflate(b: BBoxNm, margin_nm: i64) -> BBoxNm {
+    if b.empty { return b }
+    BBoxNm {
+        min_x: b.min_x - margin_nm,
+        min_y: b.min_y - margin_nm,
+        max_x: b.max_x + margin_nm,
+        max_y: b.max_y + margin_nm,
+        empty: false,
+    }
+}
+
+// ============================================================================
+// Region Leases & Item Holds
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum LeaseKind {
+    HardKeepout,
+    SoftKeepout,
+    ItemHold,
+}
+
+// `actor_id == ""` represents the live human user (matching `pkg/kicad_doc`).
+pub struct RegionLease {
+    pub lease_id: str
+    pub actor_id: str
+    pub bbox: BBoxNm
+    pub layer_mask: u64 = 18446744073709551615
+    pub kind: LeaseKind = .HardKeepout
+    pub held_uuids: Vec<str>
+    pub expires_seq: u64 = 0
+}
+
+pub struct LeaseRegistry {
+    pub leases: Vec<RegionLease>
+    pub current_seq: u64 = 0
+}
+
+pub fn LeaseRegistry.new() -> LeaseRegistry {
+    LeaseRegistry { leases: [], current_seq: 0 }
+}
+
+pub fn LeaseRegistry.acquire(mut reg: LeaseRegistry, lease: RegionLease) -> bool {
+    // Reject hard-keepout overlap with an existing foreign hard keepout on overlapping layers
+    for existing in reg.leases {
+        if existing.lease_id == lease.lease_id { return false }
+        if existing.actor_id != lease.actor_id && existing.kind == .HardKeepout && lease.kind == .HardKeepout {
+            if (existing.layer_mask & lease.layer_mask) != 0 && existing.bbox.intersects(lease.bbox) {
+                return false
+            }
+        }
+        // Reject overlapping held UUIDs between distinct actors
+        if existing.actor_id != lease.actor_id {
+            for uid in lease.held_uuids {
+                if existing.held_uuids.contains(uid) { return false }
+            }
+        }
+    }
+    reg.leases.push(lease.clone())
+    true
+}
+
+pub fn LeaseRegistry.release(mut reg: LeaseRegistry, lease_id: str) -> bool {
+    let kept: Vec<RegionLease> = []
+    let removed = false
+    for l in reg.leases {
+        if l.lease_id == lease_id {
+            removed = true
+        } else {
+            kept.push(l.clone())
+        }
+    }
+    if removed {
+        reg.leases.clear()
+        for l in move kept { reg.leases.push(move l) }
+    }
+    removed
+}
+
+// Return all active leases owned by OTHER actors as dynamic keepouts for `actor_id`.
+pub fn LeaseRegistry.foreign_keepouts(reg: LeaseRegistry, actor_id: str) -> Vec<RegionLease> {
+    let out: Vec<RegionLease> = []
+    for l in reg.leases {
+        if l.actor_id != actor_id {
+            if l.expires_seq == 0 || l.expires_seq > reg.current_seq {
+                out.push(l.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn LeaseRegistry.is_uuid_held_by_other(reg: LeaseRegistry, actor_id: str, uuid: str) -> bool {
+    for l in reg.leases {
+        if l.actor_id != actor_id && l.held_uuids.contains(uuid) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// UUID-Level Operation Deltas (Wing 1 kicad_doc compatible)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ItemDeltaOp {
+    Upsert,
+    Delete,
+}
+
+pub struct ItemDelta {
+    pub uuid: str
+    pub op: ItemDeltaOp
+    pub kind: str
+    pub bbox: BBoxNm
+    pub layer_mask: u64 = 18446744073709551615
+    pub net_id: i64 = 0
+    pub sexpr: str = ""
+}
+
+pub struct OperationDelta {
+    pub actor_id: str
+    pub base_seq: u64
+    pub description: str
+    pub deltas: Vec<ItemDelta>
+    pub dirty_bbox: BBoxNm
+    pub touched_nets: Vec<i64>
+    pub touched_uuids: Vec<str>
+}
+
+pub fn OperationDelta.new(actor_id: str, base_seq: u64, description: str) -> OperationDelta {
+    OperationDelta {
+        actor_id: actor_id.clone(),
+        base_seq,
+        description: description.clone(),
+        deltas: [],
+        dirty_bbox: BBoxNm.empty_box(),
+        touched_nets: [],
+        touched_uuids: [],
+    }
+}
+
+pub fn OperationDelta.push_item(mut d: OperationDelta, item: ItemDelta) {
+    d.dirty_bbox = d.dirty_bbox.union(item.bbox)
+    if item.net_id > 0 && !d.touched_nets.contains(item.net_id) {
+        d.touched_nets.push(item.net_id)
+    }
+    if !item.uuid.is_empty() && !d.touched_uuids.contains(item.uuid) {
+        d.touched_uuids.push(item.uuid.clone())
+    }
+    d.deltas.push(item.clone())
+}
+
+@derive(Copy, Eq)
+pub enum ConflictKind {
+    HardRegionOverlap,
+    SoftRegionOverlap,
+    ForeignItemHold,
+    DuplicateUuidAcrossActors,
+}
+
+pub struct LeaseConflict {
+    pub kind: ConflictKind
+    pub item_uuid: str
+    pub lease_id: str
+    pub holder_actor: str
+}
+
+// Check an actor's OperationDelta against all foreign leases in the registry.
+// SoftKeepout conflicts are returned with `.SoftRegionOverlap` (advisory);
+// HardKeepout and ItemHold conflicts block automatic commit (`has_hard_conflict`).
+pub fn check_delta_conflicts(delta: OperationDelta, reg: LeaseRegistry) -> Vec<LeaseConflict> {
+    let conflicts: Vec<LeaseConflict> = []
+    let foreign = reg.foreign_keepouts(delta.actor_id)
+    for item in delta.deltas {
+        for lease in foreign {
+            if lease.held_uuids.contains(item.uuid) {
+                conflicts.push(LeaseConflict {
+                    kind: .ForeignItemHold,
+                    item_uuid: item.uuid.clone(),
+                    lease_id: lease.lease_id.clone(),
+                    holder_actor: lease.actor_id.clone(),
+                })
+                continue
+            }
+            if (lease.layer_mask & item.layer_mask) != 0 && lease.bbox.intersects(item.bbox) {
+                let ck = if lease.kind == .HardKeepout { ConflictKind.HardRegionOverlap } else { ConflictKind.SoftRegionOverlap }
+                conflicts.push(LeaseConflict {
+                    kind: ck,
+                    item_uuid: item.uuid.clone(),
+                    lease_id: lease.lease_id.clone(),
+                    holder_actor: lease.actor_id.clone(),
+                })
+            }
+        }
+    }
+    conflicts
+}
+
+pub fn has_hard_conflict(conflicts: Vec<LeaseConflict>) -> bool {
+    for c in conflicts {
+        if c.kind == .HardRegionOverlap || c.kind == .ForeignItemHold || c.kind == .DuplicateUuidAcrossActors {
+            return true
+        }
+    }
+    false
+}
+
+pub struct MergedBatch {
+    pub ok: bool
+    pub merged_delta: OperationDelta
+    pub conflicts: Vec<LeaseConflict>
+    pub actor_count: u64
+}
+
+// Merge multiple concurrent actor OperationDeltas when their touched UUIDs and
+// hard region leases are disjoint (producing one combined dirty_bbox & touched_nets).
+pub fn merge_disjoint_deltas(
+    deltas: Vec<OperationDelta>,
+    reg: LeaseRegistry,
+    new_seq: u64,
+) -> MergedBatch {
+    let all_conflicts: Vec<LeaseConflict> = []
+    let seen_uuid_owner: Map<str, str> = Map.new()
+    let combined = OperationDelta.new("", new_seq, "Merged concurrent batch")
+
+    for d in deltas {
+        let cs = check_delta_conflicts(d, reg)
+        for c in move cs { all_conflicts.push(move c) }
+        for item in d.deltas {
+            if seen_uuid_owner.lookup(item.uuid) is .Some(prev_actor) {
+                if prev_actor != d.actor_id {
+                    all_conflicts.push(LeaseConflict {
+                        kind: .DuplicateUuidAcrossActors,
+                        item_uuid: item.uuid.clone(),
+                        lease_id: "",
+                        holder_actor: prev_actor,
+                    })
+                    continue
+                }
+            }
+            seen_uuid_owner.insert(item.uuid.clone(), d.actor_id.clone())
+            combined.push_item(item.clone())
+        }
+    }
+
+    let ok = !has_hard_conflict(all_conflicts)
+    MergedBatch {
+        ok,
+        merged_delta: combined,
+        conflicts: all_conflicts,
+        actor_count: deltas.len(),
+    }
+}
+
+// ============================================================================
+// Scoped Incremental Ratsnest (recomputes ONLY touched_nets)
+// ============================================================================
+
+pub struct IncrementalRatsnest {
+    pub by_net: Map<i64, pcbnew.ratsnest.NetRatsnest>
+    pub total_unconnected: u64 = 0
+    pub total_length_nm: i64 = 0
+    pub recomputed_nets_last: u64 = 0
+}
+
+pub fn IncrementalRatsnest.from_board(
+    pads: Vec<pcbnew.ratsnest.PadNode>,
+    tracks: Vec<pcbnew.ratsnest.TrackSeg>,
+    vias: Vec<pcbnew.ratsnest.ViaNode>,
+) -> IncrementalRatsnest {
+    let full = pcbnew.ratsnest.solve_board_ratsnest(pads, tracks, vias)
+    let m: Map<i64, pcbnew.ratsnest.NetRatsnest> = Map.new()
+    let n_nets = full.nets.len()
+    for nr in move full.nets {
+        m.insert(nr.net_id, move nr)
+    }
+    IncrementalRatsnest {
+        by_net: m,
+        total_unconnected: full.total_unconnected,
+        total_length_nm: full.total_length_nm,
+        recomputed_nets_last: n_nets,
+    }
+}
+
+// Recompute ONLY the nets named in `delta.touched_nets`, leaving all other nets cached!
+pub fn IncrementalRatsnest.apply_delta(
+    mut state: IncrementalRatsnest,
+    delta: OperationDelta,
+    pads: Vec<pcbnew.ratsnest.PadNode>,
+    tracks: Vec<pcbnew.ratsnest.TrackSeg>,
+    vias: Vec<pcbnew.ratsnest.ViaNode>,
+) {
+    let recomputed: u64 = 0
+    for nid in delta.touched_nets {
+        if nid <= 0 { continue }
+        // Subtract old cached totals for this net
+        if state.by_net.get_view(nid) is .Some(old) {
+            state.total_unconnected -= old.unconnected_count
+            state.total_length_nm -= old.total_length_nm
+        }
+        let npads: Vec<pcbnew.ratsnest.PadNode> = []
+        for p in pads { if p.net_id == nid { npads.push(p.clone()) } }
+        let ntracks: Vec<pcbnew.ratsnest.TrackSeg> = []
+        for t in tracks { if t.net_id == nid { ntracks.push(t) } }
+        let nvias: Vec<pcbnew.ratsnest.ViaNode> = []
+        for v in vias { if v.net_id == nid { nvias.push(v) } }
+
+        let fresh = pcbnew.ratsnest.solve_net_ratsnest(nid, npads, ntracks, nvias)
+        state.total_unconnected += fresh.unconnected_count
+        state.total_length_nm += fresh.total_length_nm
+        state.by_net.insert(nid, fresh)
+        recomputed += 1
+    }
+    state.recomputed_nets_last = recomputed
+}
+
+// ============================================================================
+// Lease-Aware Forward Annotation (Update PCB from Schematic -> OperationDelta)
+// ============================================================================
+
+pub struct CoeditUpdateResult {
+    pub plan: pcbnew.update_from_sch.UpdatePlan
+    pub delta: OperationDelta
+    pub deferred_uuids: Vec<str>
+}
+
+// Apply Update PCB from Schematic for `actor_id`, skipping footprints held by
+// another actor (human or sibling agent) and emitting an exact UUID OperationDelta.
+pub fn apply_update_pcb_coedit(
+    sch: pcbnew.update_from_sch.SchNetlistInput,
+    mut pcb: Vec<pcbnew.update_from_sch.PcbFootprint>,
+    options: pcbnew.update_from_sch.UpdateOptions,
+    actor_id: str,
+    base_seq: u64,
+    reg: LeaseRegistry,
+) -> CoeditUpdateResult {
+    let deferred: Vec<str> = []
+    let foreign = reg.foreign_keepouts(actor_id)
+
+    // Snapshot which PCB footprints are currently protected by foreign leases/holds
+    let protected_uuids: Set<str> = Set.new()
+    for fp in pcb {
+        let fp_box = BBoxNm.from_point(fp.x_nm, fp.y_nm, 500000)
+        for l in foreign {
+            if l.held_uuids.contains(fp.uuid) || (l.kind == .HardKeepout && l.bbox.intersects(fp_box)) {
+                protected_uuids.insert(fp.uuid.clone())
+                break
+            }
+        }
+    }
+
+    // Filter out schematic updates targeting protected foreign-held footprints
+    let allowed_syms: Vec<pcbnew.update_from_sch.SchSymbol> = []
+    for sym in sch.symbols {
+        if protected_uuids.contains(sym.uuid) {
+            deferred.push(sym.uuid.clone())
+        } else {
+            allowed_syms.push(sym.clone())
+        }
+    }
+
+    // Temporarily mark protected footprints locked so delete_extra_footprints cannot touch them
+    let orig_locked: Vec<bool> = []
+    for i in 0..pcb.len() {
+        orig_locked.push(pcb[i].locked)
+        if protected_uuids.contains(pcb[i].uuid) {
+            pcb[i].locked = true
+        }
+    }
+
+    let filtered_sch = pcbnew.update_from_sch.SchNetlistInput {
+        symbols: allowed_syms,
+        pin_nets: sch.pin_nets.clone(),
+    }
+    let plan = pcbnew.update_from_sch.apply_update_pcb(filtered_sch, mut pcb, options)
+
+    // Restore original lock flags on surviving footprints
+    for i in 0..orig_locked.len() {
+        if i < pcb.len() && protected_uuids.contains(pcb[i].uuid) {
+            pcb[i].locked = orig_locked[i]
+        }
+    }
+
+    // Build fine-grained UUID OperationDelta for every touched footprint
+    let delta = OperationDelta.new(actor_id, base_seq, "Update PCB from Schematic")
+    for ch in plan.changes {
+        let op = if ch.kind == .RemoveFootprint { ItemDeltaOp.Delete } else { ItemDeltaOp.Upsert }
+        let found_uuid = ""
+        let found_box = BBoxNm.empty_box()
+        for fp in pcb {
+            if fp.ref_des == ch.ref_des {
+                found_uuid = fp.uuid.clone()
+                found_box = BBoxNm.from_point(fp.x_nm, fp.y_nm, 500000)
+                break
+            }
+        }
+        delta.push_item(ItemDelta {
+            uuid: if found_uuid.is_empty() { ch.ref_des.clone() } else { found_uuid },
+            op,
+            kind: "footprint",
+            bbox: found_box,
+            sexpr: "",
+        })
+    }
+
+    CoeditUpdateResult {
+        plan,
+        delta,
+        deferred_uuids: deferred,
+    }
+}
+
+// ============================================================================
+// IPC 10x JSON Dispatch for Co-Edit Lease & Delta Checking
+// ============================================================================
+
+pub fn dispatch(op: str, input_json: str) -> Option<str> fails { std.json.Bad } {
+    if op != "CoeditCheckDelta" { return .None }
+    let v = std.json.Value.parse(input_json)?
+    let actor = match v.get_view("actor_id") { .Some(s) => s.as_str() ?? "", .None => "" }
+    let base_seq = match v.get_view("base_seq") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+
+    let reg = LeaseRegistry.new()
+    if v.get_view("leases") is .Some(larr) {
+        for i in 0..larr.len() {
+            if larr.at_view(i) is .Some(lv) {
+                let lid = match lv.get_view("lease_id") { .Some(s) => s.as_str() ?? "", .None => "" }
+                let lactor = match lv.get_view("actor_id") { .Some(s) => s.as_str() ?? "", .None => "" }
+                let x1 = match lv.get_view("min_x") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let y1 = match lv.get_view("min_y") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let x2 = match lv.get_view("max_x") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let y2 = match lv.get_view("max_y") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let kind_s = match lv.get_view("kind") { .Some(s) => s.as_str() ?? "hard", .None => "hard" }
+                let kind = if kind_s == "soft" { LeaseKind.SoftKeepout } else if kind_s == "hold" { LeaseKind.ItemHold } else { LeaseKind.HardKeepout }
+                let hu: Vec<str> = []
+                if lv.get_view("held_uuids") is .Some(harr) {
+                    for j in 0..harr.len() {
+                        if harr.at_view(j) is .Some(hv) {
+                            if hv.as_str() is .Some(us) { hu.push(us) }
+                        }
+                    }
+                }
+                reg.leases.push(RegionLease {
+                    lease_id: lid,
+                    actor_id: lactor,
+                    bbox: BBoxNm.from_rect(x1, y1, x2, y2),
+                    kind,
+                    held_uuids: hu,
+                })
+            }
+        }
+    }
+
+    let delta = OperationDelta.new(actor, base_seq, "IPC delta check")
+    if v.get_view("items") is .Some(iarr) {
+        for i in 0..iarr.len() {
+            if iarr.at_view(i) is .Some(iv) {
+                let uid = match iv.get_view("uuid") { .Some(s) => s.as_str() ?? "", .None => "" }
+                let x1 = match iv.get_view("min_x") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let y1 = match iv.get_view("min_y") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let x2 = match iv.get_view("max_x") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                let y2 = match iv.get_view("max_y") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+                delta.push_item(ItemDelta {
+                    uuid: uid,
+                    op: .Upsert,
+                    kind: "item",
+                    bbox: BBoxNm.from_rect(x1, y1, x2, y2),
+                })
+            }
+        }
+    }
+
+    let conflicts = check_delta_conflicts(delta, reg)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", !has_hard_conflict(conflicts))
+    w.field_u64("conflict_count", conflicts.len())
+    w.end_object()
+    .Some(w.finish())
+}

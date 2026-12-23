@@ -1,0 +1,218 @@
+namespace pcbnew.coedit_tests
+
+test "3-actor concurrent co-edit (Agent-Power + Agent-RF + Human) merges cleanly in disjoint regions" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+
+    // Region A: Agent-Power [0..30mm, 0..30mm]
+    let ok_a = reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "lease-power",
+        actor_id: "agent-power",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(0, 0, 30000000, 30000000),
+        kind: .HardKeepout,
+        held_uuids: ["uuid-seg-pwr-1"],
+    })
+    assert ok_a
+
+    // Region B: Agent-RF [40..70mm, 0..30mm]
+    let ok_b = reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "lease-rf",
+        actor_id: "agent-rf",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(40000000, 0, 70000000, 30000000),
+        kind: .HardKeepout,
+        held_uuids: ["uuid-seg-rf-1"],
+    })
+    assert ok_b
+
+    // Region C: Human ("") [80..110mm, 0..30mm]
+    let ok_h = reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "lease-human",
+        actor_id: "",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(80000000, 0, 110000000, 30000000),
+        kind: .HardKeepout,
+        held_uuids: ["uuid-fp-human-1"],
+    })
+    assert ok_h
+
+    // Each actor sees the other 2 actors' leases as dynamic keepouts
+    assert reg.foreign_keepouts("agent-power").len() == 2
+    assert reg.foreign_keepouts("").len() == 2
+
+    // All 3 actors emit concurrent UUID-level OperationDeltas in their own regions
+    let d_pwr = pcbnew.coedit.OperationDelta.new("agent-power", 10, "Route +5V")
+    d_pwr.push_item(pcbnew.coedit.ItemDelta {
+        uuid: "uuid-seg-pwr-1",
+        op: .Upsert,
+        kind: "segment",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(5000000, 5000000, 20000000, 5000000),
+        net_id: 1,
+    })
+
+    let d_rf = pcbnew.coedit.OperationDelta.new("agent-rf", 10, "Route RF_OUT")
+    d_rf.push_item(pcbnew.coedit.ItemDelta {
+        uuid: "uuid-seg-rf-1",
+        op: .Upsert,
+        kind: "segment",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(45000000, 10000000, 65000000, 10000000),
+        net_id: 2,
+    })
+
+    let d_human = pcbnew.coedit.OperationDelta.new("", 10, "Human moves J1")
+    d_human.push_item(pcbnew.coedit.ItemDelta {
+        uuid: "uuid-fp-human-1",
+        op: .Upsert,
+        kind: "footprint",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(85000000, 10000000, 95000000, 20000000),
+        net_id: 3,
+    })
+
+    let merged = pcbnew.coedit.merge_disjoint_deltas([d_pwr, d_rf, d_human], reg, 11)
+    assert merged.ok
+    assert merged.conflicts.is_empty()
+    assert merged.merged_delta.touched_uuids.len() == 3
+    assert merged.merged_delta.touched_nets.len() == 3
+    assert merged.merged_delta.dirty_bbox.min_x == 5000000
+    assert merged.merged_delta.dirty_bbox.max_x == 95000000
+}
+
+test "hard keepout and human item hold reject intruding agent deltas" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    assert reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "human-active",
+        actor_id: "",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(50000000, 50000000, 80000000, 80000000),
+        kind: .HardKeepout,
+        held_uuids: ["uuid-u1"],
+    })
+
+    // Agent attempts to route into Human's active region
+    let intrude = pcbnew.coedit.OperationDelta.new("agent-router", 4, "Route through human box")
+    intrude.push_item(pcbnew.coedit.ItemDelta {
+        uuid: "uuid-bad-seg",
+        op: .Upsert,
+        kind: "segment",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(45000000, 60000000, 55000000, 60000000),
+        net_id: 7,
+    })
+    let conflicts = pcbnew.coedit.check_delta_conflicts(intrude, reg)
+    assert pcbnew.coedit.has_hard_conflict(conflicts)
+    assert conflicts[0].kind == .HardRegionOverlap
+    assert conflicts[0].holder_actor == ""
+
+    // Overlapping hard lease acquisition by agent is refused
+    let overlap_ok = reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "agent-overlap",
+        actor_id: "agent-router",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(70000000, 70000000, 90000000, 90000000),
+        kind: .HardKeepout,
+        held_uuids: [],
+    })
+    assert !overlap_ok
+
+    // Once human releases lease, agent can acquire and proceed
+    assert reg.release("human-active")
+    assert reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "agent-overlap",
+        actor_id: "agent-router",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(70000000, 70000000, 90000000, 90000000),
+        kind: .HardKeepout,
+        held_uuids: [],
+    })
+}
+
+test "scoped incremental ratsnest recomputes only touched_nets and matches full solver" {
+    let f_cu: u64 = 1
+    let pads: Vec<pcbnew.ratsnest.PadNode> = [
+        // Net 1 (Power region)
+        pcbnew.ratsnest.PadNode { id: 1, ref_des: "R1", pad_num: "1", net_id: 1, x_nm: 0, y_nm: 0, layer_mask: f_cu },
+        pcbnew.ratsnest.PadNode { id: 2, ref_des: "R2", pad_num: "1", net_id: 1, x_nm: 10000000, y_nm: 0, layer_mask: f_cu },
+        // Net 2 (RF region)
+        pcbnew.ratsnest.PadNode { id: 3, ref_des: "C1", pad_num: "1", net_id: 2, x_nm: 50000000, y_nm: 0, layer_mask: f_cu },
+        pcbnew.ratsnest.PadNode { id: 4, ref_des: "C2", pad_num: "1", net_id: 2, x_nm: 60000000, y_nm: 0, layer_mask: f_cu },
+        // Net 3 (Human region)
+        pcbnew.ratsnest.PadNode { id: 5, ref_des: "U1", pad_num: "1", net_id: 3, x_nm: 90000000, y_nm: 0, layer_mask: f_cu },
+        pcbnew.ratsnest.PadNode { id: 6, ref_des: "U2", pad_num: "1", net_id: 3, x_nm: 95000000, y_nm: 0, layer_mask: f_cu },
+    ]
+    let tracks: Vec<pcbnew.ratsnest.TrackSeg> = []
+    let vias: Vec<pcbnew.ratsnest.ViaNode> = []
+
+    let inc = pcbnew.coedit.IncrementalRatsnest.from_board(pads.clone(), tracks.clone(), vias.clone())
+    assert inc.total_unconnected == 3
+    assert inc.total_length_nm == 25000000
+
+    // Agent-Power routes Net 1 only
+    tracks.push(pcbnew.ratsnest.TrackSeg { net_id: 1, ax: 0, ay: 0, bx: 10000000, by: 0, layer_mask: f_cu })
+    let d1 = pcbnew.coedit.OperationDelta.new("agent-power", 1, "Route net 1")
+    d1.push_item(pcbnew.coedit.ItemDelta {
+        uuid: "seg-1", op: .Upsert, kind: "segment",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(0, 0, 10000000, 0), net_id: 1,
+    })
+
+    inc.apply_delta(d1, pads.clone(), tracks.clone(), vias.clone())
+    // Only 1 net recomputed (nets 2 & 3 untouched in cache!)
+    assert inc.recomputed_nets_last == 1
+    assert inc.total_unconnected == 2
+    assert inc.total_length_nm == 15000000
+
+    // Exact match against full board ratsnest solver
+    let full = pcbnew.ratsnest.solve_board_ratsnest(pads, tracks, vias)
+    assert inc.total_unconnected == full.total_unconnected
+    assert inc.total_length_nm == full.total_length_nm
+}
+
+test "lease-aware Update PCB from Schematic defers human-held footprint and emits UUID delta" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    assert reg.acquire(pcbnew.coedit.RegionLease {
+        lease_id: "human-editing-r1",
+        actor_id: "",
+        bbox: pcbnew.coedit.BBoxNm.from_point(10000000, 10000000, 2000000),
+        kind: .ItemHold,
+        held_uuids: ["uuid-r1"],
+    })
+
+    let sch = pcbnew.update_from_sch.SchNetlistInput {
+        symbols: [
+            pcbnew.update_from_sch.SchSymbol {
+                ref_des: "R1", uuid: "uuid-r1", sheet_path: "/uuid-r1", value: "20k", footprint: "R_0402",
+            },
+            pcbnew.update_from_sch.SchSymbol {
+                ref_des: "R2", uuid: "uuid-r2", sheet_path: "/uuid-r2", value: "1k", footprint: "R_0402",
+            },
+        ],
+        pin_nets: [],
+    }
+    let pcb: Vec<pcbnew.update_from_sch.PcbFootprint> = [
+        pcbnew.update_from_sch.PcbFootprint {
+            ref_des: "R1", uuid: "uuid-r1", sheet_path: "/uuid-r1", value: "10k", footprint: "R_0402",
+            x_nm: 10000000, y_nm: 10000000, pads: [],
+        },
+        pcbnew.update_from_sch.PcbFootprint {
+            ref_des: "R2", uuid: "uuid-r2", sheet_path: "/uuid-r2", value: "4.7k", footprint: "R_0402",
+            x_nm: 50000000, y_nm: 50000000, pads: [],
+        },
+    ]
+
+    let res = pcbnew.coedit.apply_update_pcb_coedit(
+        sch,
+        mut pcb,
+        pcbnew.update_from_sch.UpdateOptions { delete_extra_footprints: true },
+        "agent-sync",
+        5,
+        reg,
+    )
+    // R1 was held by human -> deferred and NOT modified or deleted!
+    assert res.deferred_uuids.len() == 1
+    assert res.deferred_uuids[0] == "uuid-r1"
+    assert pcb[0].value == "10k"
+    // R2 was unheld -> updated to 1k and recorded in UUID OperationDelta
+    assert pcb[1].value == "1k"
+    assert res.delta.touched_uuids.contains("uuid-r2")
+
+    // Also verify IPC JSON dispatch for CoeditCheckDelta
+    let req = "{\"actor_id\":\"agent-1\",\"base_seq\":1,\"leases\":[{\"lease_id\":\"l1\",\"actor_id\":\"\",\"min_x\":0,\"min_y\":0,\"max_x\":100,\"max_y\":100,\"kind\":\"hard\"}],\"items\":[{\"uuid\":\"u1\",\"min_x\":50,\"min_y\":50,\"max_x\":60,\"max_y\":60}]}"
+    let .Some(resp) = pcbnew.coedit.dispatch("CoeditCheckDelta", req)? else {
+        assert false
+        return
+    }
+    assert resp.contains("\"ok\":false")
+    assert resp.contains("\"conflict_count\":1")
+}
