@@ -1,0 +1,81 @@
+gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targets), with these changes:
+
+- `build.rs`: gpui's Windows step (`mod windows`) is behind the build host's cfg, so a Windows client built on Linux had no shader bytes to include and no manifest. `mod windows_cross` runs instead when the host is not Windows: for a target without debug assertions it copies `windows-shaders/shaders_bytes.rs` into `OUT_DIR`, refusing it unless its first line is the FNV-1a 64 of every `src/platform/windows/*.hlsl`; with `windows-manifest` it embeds the manifest through embed-resource (llvm-rc for -msvc, windres for -gnu*).
+- `Cargo.toml`: `embed-resource` is a build dependency on every host, not only Windows.
+- `src/platform/mac/platform.rs`: `GPUIApplication` answers Chromium's `isHandlingSendEvent` / `setHandlingSendEvent:` (CrAppControlProtocol) and keeps that flag set inside `-sendEvent:`, as CEF's own applications do, so the embedded Chromium of the Browser tab (feature `cef`) runs inside gpui's NSApplication; also exposes `set_mac_mouse_down_observer` (`src/platform.rs`) so `-sendEvent:` notifies embedded CEF on mouse-down events before AppKit routes them to child views.
+- A single `ClipboardEntry::File` publishes a file URL on macOS, a wide CF_HDROP on Windows and both text/uri-list and x-special/gnome-copied-files on Linux. Image entries keep their bitmap formats.
+- `App::try_write_image` exposes native clipboard write success to Studio. Windows publishes the original PNG once, avoiding a duplicate decode and write.
+- Linux clipboard writes every form an item has (`src/platform/linux/clipboard_offer.rs`, used by `x11/clipboard.rs` `set_item` and `wayland/clipboard.rs`): upstream offered
+  every item as text only, so a copied picture was an empty string (the client's Copy image gave nothing to paste). A picture goes as `image/png` (transcoded from JPEG,
+  WebP, GIF, BMP, TIFF or SVG) and in its own format, its strings as text. No `text/uri-list` of a picture's file: snap Firefox took it over the image and
+  pasted a picture it could not decode. X11 serves the text aliases it advertises (upstream listed `text/plain;charset=utf-8` and answered nothing for
+  it), fixes `set_image`'s atom, and sends a reply too large for one request in INCR segments (ICCCM 2.7.2). Wayland names the newer of the last key press and the last
+  click as the selection's serial (`SerialTracker::latest_input`): a copy from a menu click named an older key press, which mutter refuses when another app copied since.
+  `linux_clipboard_offers` / `linux_clipboard_bytes_for` are public so the client tests them (this crate's own tests do not run).
+- `src/platform/windows/clipboard.rs`: a clipboard holding only a bitmap (CF_DIB: PrintScreen, many programs' Copy) reads as a PNG (`read_bitmap_as_png`, tried only when no PNG, GIF, JPEG or SVG is there); upstream read nothing from it.
+
+- `src/window.rs`: `Window::on_frame_drawn` (a listener run after every frame the window draws, for as long as it answers true), `Window::hitbox_drawn_after` (in the
+  frame last drawn, a hitbox's visible bounds and those of every hitbox drawn after it over them), and `Window::after_present` /
+  `PlatformWindow::flush_present` (one-shot callbacks invoked after `present()` with GPU/X11 flush so native child windows move after host presentation): the windowed
+  Browser tab and SolidCraft pane place native child windows over their panes and hide or clip them against overlays (`viewers/cef_page.rs`, `viewers/solidcraft_pane.rs`).
+- `src/platform/linux/x11/window.rs`: `X11Window` gives its window id as a raw window handle (upstream: `unimplemented!()`), the parent of Chromium's window.
+- `src/platform/linux/x11/client.rs`: a `FocusOut` with detail `Inferior` (the keyboard went to a child window of ours: the Browser tab's Chromium, or the
+  window's key proxy below) leaves the window active. A `FocusIn` with detail `Pointer` activates it only in X's `PointerRoot` mode. Otherwise,
+  switching i3 workspaces with the pointer over the window can undo the preceding `FocusOut(Virtual)` while the keyboard is elsewhere.
+- `src/platform/linux/x11/client.rs`: each window gets a key proxy (`key_proxy`: an InputOnly 1x1 child outside the window, selecting only key events, named in the
+  window's `_BACKPLANE_KEY_PROXY` property), and a key it reads is the window's own (`from_key_proxy`). With the X focus on the window itself, core X gives a key
+  to the window under the pointer when that is inside it, so a native child (the embedded KiCad pane) took keys typed with the pointer resting over it; the client
+  focuses the proxy instead while the keyboard is Backplane's (`viewers/native_child.rs`). A key never propagates above the focus window: the proxy must read it.
+
+- `src/platform/windows/directx_renderer.rs`: the DirectComposition target is not topmost (`CreateTargetForHwnd(hwnd, false)`), so child windows (the Browser tab's
+  Chromium) are composited above gpui's drawing; topmost, DWM put gpui's visual over them and the page could not be seen.
+- `src/platform/windows/window.rs`: only popups get `WS_EX_NOREDIRECTIONBITMAP`: a window without a redirection surface shows nothing of a child that paints through
+  GDI (Chromium without GPU compositing).
+
+- `resources/windows/gpui.manifest.xml`: a `compatibility` section (Windows 7 to 11), as CEF's own applications have: without it Windows runs the client as a
+  Vista-era program, where a child window cannot be layered and Chromium takes older code paths.
+
+- Trackpad pinch (#1106): `PinchEvent` (`src/interactive.rs`: position, AppKit's magnification as `delta`, modifiers, phase) and `PlatformInput::Pinch`, dispatched
+  as a mouse event (`src/window.rs` keeps the pointer and modifiers from it), with `on_pinch` on elements (`src/elements/div.rs`, hit-tested as the scroll wheel is).
+  `src/platform/mac/window.rs` registers `magnifyWithEvent:` on `GPUIView` and `src/platform/mac/events.rs` turns `NSEventTypeMagnify` into it; upstream dropped
+  pinches. A pinch is its own event, not a ctrl + wheel, so lists, the terminal and pages that scroll never take it for a scroll.
+
+`windows-shaders/shaders_bytes.rs` is made on a Windows machine by `scripts/windows-shaders.sh HOST` (fxc.exe with gpui's own arguments). A Windows build host still compiles the shaders itself, as upstream does.
+
+- `src/platform/linux/x11/client.rs`: `BACKPLANE_GPUI_LOOPTRACE=1` (off unless set) logs the main loop's slow steps on stderr as `GPUI_LOOP {...}`: a foreground task, a frame or an X batch over 50 ms, and each start or stop of a window's refresh loop (mapped, visibility). The client adds a 100 ms foreground timer that logs when it wakes more than 50 ms late (`src/main.rs`). For finding what holds the main thread.
+
+- `src/elements/text.rs`: a process-wide text filter (`set_text_filter`, `TextFilter`) that every text element's layout passes its string
+  through (the client's streamer mode hides the person's identifiers). The filter answers byte ranges and their replacements; the layout
+  draws the replaced text, fits the style runs to it, and keeps a map so `index_for_position`, `position_for_index` and
+  `line_layout_for_index` still speak the original text's indices (links, selections, highlights). Off, it costs one atomic load per layout.
+
+- Paths that cost less a frame (a board plot is hundreds of thousands of path vertices, drawn again every frame the window draws):
+  `Window::paint_path_at` paints a path the caller keeps, moved by an offset (`Path::scale_moved`: one copy, where `paint_path` of a kept
+  path was a clone and then a scaled copy), so a plot tessellated once follows the camera through a drag. `Scene::insert_path` keeps a path
+  once (`PaintOperation::Path(PathId)`; `insert_primitive` kept it in its list and again in `paint_operations`), and `replay` finds it by id
+  in the scene it replays from; `paint_path` uses it too. `src/platform/blade/blade_renderer.rs` + `shaders.wgsl`: a path vertex for the
+  shader is 24 bytes (position, st, its path's index) and each path's colour and bounds are sent once (`PathRasterizationPath`,
+  `b_path_data`), where every vertex carried them (104 bytes); the vertex list is one buffer kept between frames. Measured on a routed
+  8-layer board (608 000 vertices): the renderer's vertex list 42 ms -> 7 ms a frame, its upload 8 ms -> 2 ms. The Metal and DirectX
+  renderers are as upstream.
+
+- `src/window.rs`: `DispatchEventResult` is `pub` (was `pub(crate)`), so the client's test-mode `pointer` script step can call the public
+  `Window::dispatch_event` with a mouse move, down and up at a control's rect (scripted e2e only; no behaviour change).
+- `src/audit.rs`, hooks in window.rs, elements/text.rs, elements/div.rs: the layout audit (records painted text, named divs, opaque quads; off unless enabled), for the size-matrix e2e.
+- `src/window.rs` & `src/view.rs`: added `Window::try_current_view()` and updated `Window::request_animation_frame()` and `Window::use_asset()` to fall back to `window.refresh()` when called outside a rendered view (e.g., from an `on_next_frame` callback where `rendered_entity_stack` is empty), matching `request_animation_frame`'s doc contract instead of panicking in `current_view()`. Wrapped `Entity<V>::request_layout` in `window.with_rendered_view` so `view.render` sees its view ID like `AnyView::request_layout` does.
+- `src/text_system/line_layout.rs` & `src/elements/text.rs`: `WrappedLineLayout::index_for_position` returns `Err(self.unwrapped_layout.len)` instead of `Err(0)` when the pointer falls below the last wrapped line (preventing selection snaps to offset 0), and `TextLayout::closest_index_for_position` exposes midpoint-rounded hit-testing (`closest_index_for_x`) alongside `index_for_position`.
+- `src/elements/text.rs`: `TextLayout::range_rects` and the pure `wrapped_range_rects` (public so the client tests it): the rectangles a byte range is drawn in,
+  row by wrapped row, each from the range's first glyph on the row to its last. `position_for_index` puts an index on a wrap point at the end of the row before,
+  so a code span that wrapped whole onto the next row was shaded from the end of the row above to the text's edge (the client's `screens/timeline.rs` `SelText`).
+- `src/text_system/line.rs`: `paint_line` (via `visit_line_decorations`, exposed for tests as `wrapped_underline_segments`) and `paint_line_background` skip painting a
+  finished underline, strikethrough or background stub on the new line when the decoration run ended right at a `WrapBoundary`, and carry continuing wrapped
+  decorations to the next line's aligned x instead of unaligned `origin.x`.
+- `src/platform/mac/window.rs`: `GPUIView` registers `rightMouseDragged:` and `otherMouseDragged:` with `handle_view_event` alongside `mouseDragged:` (backport of upstream `zed-industries/zed#49637`, #1887); `src/platform/mac/events.rs` already translates `NSRightMouseDragged` and `NSOtherMouseDragged` into `MouseMoveEvent`.
+- `src/taffy.rs`: exposes pure `TestLayoutNode`, `TestNodeLayout`, and `compute_test_layout` (re-exported in `src/gpui.rs`) so client unit tests can run GPUI's exact `Style::to_taffy` + Taffy 0.9 layout engine deterministically without a platform window or `test-support` dev-dependencies.
+- `src/styled.rs` and `src/elements/text.rs` give remaining-space flex items and ellipsizing text leaves a zero horizontal minimum, preserving explicit minima. Text measurement distinguishes intrinsic and constrained wrap widths in both directions. `src/text_system/line_wrapper.rs` omits an ellipsis too wide for its slot.
+- `src/audit.rs`, `src/elements/div.rs` and `src/text_system/line.rs` expose opt-in parent/child extents and aligned, uncapped glyph advances for the client's `src/screens/text_bounds.rs`.
+- `src/platform/linux/x11/{scale.rs,client.rs,window.rs}` (#2610): per-window RandR scale factor resolution instead of one process-wide scale from the first/primary monitor. Each window resolves its scale from the RandR monitor overlapping its root-window geometry (`translate_coordinates` on `ConfigureNotify`, `MapNotify`, `ReparentNotify`, and RandR `SCREEN_CHANGE`/`CRTC_CHANGE`/`OUTPUT_CHANGE` notifications), pointer/parent fallback before mapping, and per-window scale for XInput/Xdnd/IME coordinates, while preserving `GPUI_X11_SCALE_FACTOR` and valid `Xft.dpi` precedence (non-positive/invalid `Xft.dpi` falls through to RandR). Pure matching/policy helpers are re-exported from `platform.rs` for client unit tests.
+- `src/platform/blade/blade_context.rs`, `src/platform/linux/{x11,wayland}/client.rs`, `src/platform.rs` (#2671): on Linux, `BladeContext::new()` now runs before `LinuxCommon::new()` spawns worker/timer threads and supports a single-shot fallback when the application auto-narrowed `VK_DRIVER_FILES` (`set_vk_driver_files_auto_narrowed(true)`): if `blade_graphics::Context::init` fails with a non-loader error (e.g. `NoSupportedDeviceFound`), it unsets `VK_DRIVER_FILES` (before any app threads exist; on incompatible-ICD errors before any Vulkan instance/driver threads exist) and retries once with default Vulkan ICD discovery. `init_gpu_with_vk_driver_fallback` is re-exported for client unit tests.
+- `src/platform/linux/headless/{client.rs,window.rs}`, `src/platform/linux/headless.rs`, `src/platform/linux.rs`, `src/platform.rs`: `gpui::enable_headless_windows()` (Linux; off unless called) lets the headless platform open windows that draw nowhere: real layout, prepaint and paint with the real text system at any size, no display and no GPU (sprites get a place in an atlas of sizes only). Without the call a headless `open_window` fails as upstream's does. For the client's size matrix in the merge gate (`src/screens/size_matrix.rs`).
+- `src/audit.rs`, `src/elements/div.rs`: a painted text's record has `sx` when it is inside a box that scrolls sideways (its part past the edge is reached by scrolling, not cut). `text` and `sideways` are public, for text the client paints itself (the composer).
+- KiCad Blood in src/window.rs adds paint_path_zoomed using the existing scale_moved copy to transform cached triangles during zoom while keeping clipping in window coordinates.
