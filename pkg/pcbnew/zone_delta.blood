@@ -132,7 +132,7 @@ pub struct Journal { priv events: Map<u64, Scope> }
 
 pub fn journal() -> Journal { Journal { events: Map.new() } }
 
-priv fn intersects(a: Scope, b: Scope) -> bool {
+pub fn intersects(a: Scope, b: Scope) -> bool {
     for id in a.touched_uuids {
         if b.touched_uuids.contains(id) { return true }
     }
@@ -185,75 +185,6 @@ pub fn operation(delta: Delta, net_ids: Map<str,i64>) -> Option<pcbnew.coedit.Op
             bbox: pcbnew.coedit.BBoxNm.from_rect(r.x1,r.y1,r.x2,r.y2), net_id: code, sexpr: move text })
     }
     .Some(move op)
-}
-
-/// Read-only real-board replay. Rotate the start vertex of three stored
-/// contours so each UUID changes, preserving every directed copper edge.
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() != 1 { return 2 }
-        let text = std.sys.Fs.read_text(args[0]) ?? ""
-        let ns = kicad_sexpr.parse(text) ?? []
-        let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
-        let .Ok(src) = try kicad_doc.open(text) else { return 3 }
-        let idx = index(rows)
-        let staged: Vec<Delta> = []
-        let expected: Vec<Replacement> = []
-        let actors: Vec<str> = ["power","rf",""]
-        let start = std.sys.Clock.now()
-        for row in rows {
-            if row.keepout || row.pours.is_empty() || row.pours[0].points.len() < 3 { continue }
-            let p = row.pours[0].points
-            let path = p.slice(1, p.len())
-            path.push(p[0])
-            let next = row.pours.clone()
-            next[0].points = move path
-            let req = Replacement { uuid: row.uuid.clone(), layer: row.layer.clone(), pours: move next }
-            let .Some(d) = prepare(src.doc, actors[staged.len()], 0, [req.clone()]) else { return 4 }
-            let conflict = for prior in staged {
-                if intersects(prior.scope, d.scope) { break true }
-            } else { false }
-            if conflict { continue }
-            expected.push(move req)
-            staged.push(move d)
-            if staged.len() == 3 { break }
-        }
-        if staged.len() != 3 { return 5 }
-        let log = journal()
-        let human = staged[2].scope
-        let hold = kicad_doc.claim(mut src.doc.leases, "", true, human.touched_uuids, human.dirty_bbox, 1, 1000)
-        if hold.status != "ok" { return 6 }
-        let ready = std.sys.Clock.now()
-        let order: Vec<u64> = [2,0,1]
-        for i in order {
-            let result = apply(mut src.doc, mut log, 2, staged[i])
-            if result.changed != 1 { return 7 }
-            let r = staged[i].scope.dirty_bbox[0]
-            let bounds = kicad_geom.Box { lo: kicad_geom.Point { x: r.x1, y: r.y1 }, hi: kicad_geom.Point { x: r.x2, y: r.y2 } }
-            let ids = dirty(idx, .Some(bounds), staged[i].scope.touched_nets)
-            if ids.is_empty() { return 8 }
-        }
-        let committed = std.sys.Clock.now()
-        if apply(mut src.doc, mut log, 3, staged[0]).status != "STALE" { return 9 }
-        let merged = kicad_doc.render(src) ?? ""
-        let merged_ns = kicad_sexpr.parse(merged) ?? []
-        let actual = pcbnew.zone_io.query(merged, merged_ns, "F.Cu", .None) ?? []
-        if actual.len() != rows.len() { return 10 }
-        for i in 0..rows.len() {
-            let wanted = for req in expected {
-                if req.uuid == rows[i].uuid { break req.pours.clone() }
-            } else { rows[i].pours.clone() }
-            if actual[i].uuid != rows[i].uuid || actual[i].pours != wanted { return 11 }
-        }
-        for actor in actors {
-            if !kicad_doc.undo(mut src.doc, actor) { return 12 }
-        }
-        if (kicad_doc.render(src) ?? "") != text { return 13 }
-        let report = "rows=${rows.len()} merged=3 stale_rejected=1 undo=3 prepare_us=${(ready-start)/1000} commit_and_dirty_us=${(committed-ready)/1000}\n"
-        std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => { return 14 } }
-        0
-    }
 }
 
 /// Accept a trusted host's route/placement notification immediately after a

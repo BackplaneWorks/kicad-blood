@@ -1,6 +1,6 @@
 """Read-only comparison of cached copper zone boundaries against KiCad Gerbers.
 
-Build blood build pcbnew.zone_io.main -o PROBE and pass PROBE BOARD...
+Build blood build zone_probe.cache.main -o PROBE and pass PROBE BOARD...
 This checks stored copper geometry. It deliberately does not run a zone refill.
 """
 from collections import Counter

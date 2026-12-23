@@ -1,6 +1,6 @@
 """Compare simple solid F.Cu pours to KiCad's checked Gerber regions.
 
-Requires sexpdata and shapely. Build with blood build pcbnew.polygon.main -o PATH.
+Requires sexpdata and shapely. Build with blood build zone_probe.fill.main -o PATH.
 Only unique net-to-region matches qualify. This isolates the outline opening
 stage. Missing board obstacles, thermal connections etc. count as differences.
 """

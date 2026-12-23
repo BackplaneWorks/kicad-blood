@@ -1,0 +1,104 @@
+namespace zone_probe.fill
+
+/// Standalone JSON batch driver for the zone oracle.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut data) ?? 0) > 0 {}
+        let input = data.to_str() ?? ""
+        let args = std.os.args()
+        let op = if args.is_empty() { "zone.fill" } else { args[0].clone() }
+        for line in input.lines() {
+            let result = pcbnew.polygon.dispatch(op, line) catch { std.json.Bad { .. } => { return 2 } }
+            let .Some(output) = result else { return 2 }
+            std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => { return 3 } }
+        }
+        0
+    }
+}
+
+namespace zone_probe.cache
+
+/// Read-only probe for differential comparisons with Gerber conductor regions.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let s = std.sys.Fs.read_text(args[0]) ?? ""
+        let ns = kicad_sexpr.parse(s) ?? []
+        let rows = pcbnew.zone_io.query(s, ns, args[1], .None) catch { kicad_sexpr.Bad { .. } => { return 3 } }
+        std.sys.Stdio.write_out(std.json.encode(rows)) catch { std.sys.IoError { .. } => { return 4 } }
+        0
+    }
+}
+
+namespace zone_probe.replay
+
+/// Read-only real-board replay. Rotate the start vertex of three stored
+/// contours so each UUID changes, preserving every directed copper edge.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let text = std.sys.Fs.read_text(args[0]) ?? ""
+        let ns = kicad_sexpr.parse(text) ?? []
+        let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
+        let .Ok(src) = try kicad_doc.open(text) else { return 3 }
+        let idx = pcbnew.zone_delta.index(rows)
+        let staged: Vec<pcbnew.zone_delta.Delta> = []
+        let expected: Vec<pcbnew.zone_delta.Replacement> = []
+        let actors: Vec<str> = ["power","rf",""]
+        let start = std.sys.Clock.now()
+        for row in rows {
+            if row.keepout || row.pours.is_empty() || row.pours[0].points.len() < 3 { continue }
+            let p = row.pours[0].points
+            let path = p.slice(1, p.len())
+            path.push(p[0])
+            let next = row.pours.clone()
+            next[0].points = move path
+            let req = pcbnew.zone_delta.Replacement { uuid: row.uuid.clone(), layer: row.layer.clone(), pours: move next }
+            let .Some(d) = pcbnew.zone_delta.prepare(src.doc, actors[staged.len()], 0, [req.clone()]) else { return 4 }
+            let conflict = for prior in staged {
+                if pcbnew.zone_delta.intersects(pcbnew.zone_delta.footprint_of_change(prior), pcbnew.zone_delta.footprint_of_change(d)) { break true }
+            } else { false }
+            if conflict { continue }
+            expected.push(move req)
+            staged.push(move d)
+            if staged.len() == 3 { break }
+        }
+        if staged.len() != 3 { return 5 }
+        let log = pcbnew.zone_delta.journal()
+        let human = pcbnew.zone_delta.footprint_of_change(staged[2])
+        let hold = kicad_doc.claim(mut src.doc.leases, "", true, human.touched_uuids, human.dirty_bbox, 1, 1000)
+        if hold.status != "ok" { return 6 }
+        let ready = std.sys.Clock.now()
+        let order: Vec<u64> = [2,0,1]
+        for i in order {
+            let result = pcbnew.zone_delta.apply(mut src.doc, mut log, 2, staged[i])
+            if result.changed != 1 { return 7 }
+            let r = pcbnew.zone_delta.footprint_of_change(staged[i]).dirty_bbox[0]
+            let bounds = kicad_geom.Box { lo: kicad_geom.Point { x: r.x1, y: r.y1 }, hi: kicad_geom.Point { x: r.x2, y: r.y2 } }
+            let ids = pcbnew.zone_delta.dirty(idx, .Some(bounds), pcbnew.zone_delta.footprint_of_change(staged[i]).touched_nets)
+            if ids.is_empty() { return 8 }
+        }
+        let committed = std.sys.Clock.now()
+        if pcbnew.zone_delta.apply(mut src.doc, mut log, 3, staged[0]).status != "STALE" { return 9 }
+        let merged = kicad_doc.render(src) ?? ""
+        let merged_ns = kicad_sexpr.parse(merged) ?? []
+        let actual = pcbnew.zone_io.query(merged, merged_ns, "F.Cu", .None) ?? []
+        if actual.len() != rows.len() { return 10 }
+        for i in 0..rows.len() {
+            let wanted = for req in expected {
+                if req.uuid == rows[i].uuid { break req.pours.clone() }
+            } else { rows[i].pours.clone() }
+            if actual[i].uuid != rows[i].uuid || actual[i].pours != wanted { return 11 }
+        }
+        for actor in actors {
+            if !kicad_doc.undo(mut src.doc, actor) { return 12 }
+        }
+        if (kicad_doc.render(src) ?? "") != text { return 13 }
+        let report = "rows=${rows.len()} merged=3 stale_rejected=1 undo=3 prepare_us=${(ready-start)/1000} commit_and_dirty_us=${(committed-ready)/1000}\n"
+        std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => { return 14 } }
+        0
+    }
+}
