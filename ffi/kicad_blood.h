@@ -207,6 +207,7 @@ _Static_assert(_Alignof(kicad_scene_Prim) == 8, "kicad_scene_Prim alignment mism
 extern uint32_t kb_abi_version(void);
 extern int32_t kb_box_query(uint64_t doc, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t inside, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_close(uint64_t doc);
+extern int32_t kb_doc_engine_dispatch(uint64_t doc, const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_error(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_info(uint64_t doc, kicad_ffi_Info *out);
 extern int32_t kb_doc_mark_saved(uint64_t doc);
@@ -214,6 +215,7 @@ extern int32_t kb_doc_open(const uint8_t *path_ptr, size_t path_len, uint64_t *d
 extern int32_t kb_doc_open_bytes(const uint8_t *text_ptr, size_t text_len, uint64_t *doc);
 extern int32_t kb_doc_save(uint64_t doc, const uint8_t *path_ptr, size_t path_len);
 extern int32_t kb_doc_serialize(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_engine_dispatch(const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hit_test(uint64_t doc, int64_t x, int64_t y, int64_t slack, const int32_t *layers_ptr, size_t layers_len, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hold(uint64_t doc, uint64_t uuid_hi, uint64_t uuid_lo, uint32_t on);
 extern int32_t kb_item_sexpr(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64_t uuid_lo, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
