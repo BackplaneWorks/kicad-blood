@@ -68,6 +68,12 @@ which also builds `build/libkicad_blood.{so,a}`. Do not edit it by hand.
 - **Following others**: poll `kb_changes` from the last revision seen, then reread
   the scene. Each change lists its items, `areas`, their union `bounds` (empty when
   unknown) and `nets`, so DRC, ratsnest and canvas can refresh only that part. `kb_notices` reports edits that waited on a held item.
+- **Agents over IPC, in the person's own document**: `kb_ipc_new`, `kb_ipc_attach`
+  an open document, then pass each `ApiRequest` (v1 or v2) to `kb_ipc_dispatch` and
+  fetch the answer with `kb_ipc_reply`. The host owns the socket. Edits, claims,
+  holds, undo and saves on either side are the same ones; redraw when `kb_doc_info`
+  shows a new revision. Ask waiting requests (`retry_ms`) again after the person's
+  own edits too. Clients cannot open, close or revert documents, or quit.
 - **Placing**: `kb_tx_put` with one complete s-expression and fresh UUIDs. A symbol
   needs its definition in the sheet: definitions in `lib_symbols`, and symbols of a
   `.kicad_sym`, are items too, under the id `kb_definition_id` gives for their name

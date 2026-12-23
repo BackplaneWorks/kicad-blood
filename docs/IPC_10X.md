@@ -155,7 +155,7 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 
 - **Opaque generation-checked handles** (`u64` via `std.hot` boxes; trapped calls return `0`, success returns `1`).
 - **Caller-allocated output buffers** (size query followed by single copy into Rust/C slice) for display lists, hit-test results, serialized S-expressions, and export payloads.
-- **Unified command dispatch**: `kb_ipc_dispatch(handle, req_bytes, req_len, out_buf, out_cap, &out_len)` executes any v1 or v2 `ApiRequest` protobuf payload in-process without opening a socket.
+- **Unified command dispatch**: `kb_ipc_dispatch(server, req_bytes, req_len, waited_ms, &reply, &len, &retry_ms)`, answer fetched with `kb_ipc_reply`, executes any v1 or v2 `ApiRequest` protobuf payload in-process without opening a socket.
 - **Co-editing C-ABI surface** (for Wing 3 `gpui-app/` & Backplane):
   - `kb_claim_region` / `kb_claim_items` / `kb_heartbeat_claim` / `kb_release_claim` / `kb_list_claims`
   - `kb_update_presence` / `kb_get_presence` (drives live human + agent cursor/selection/region overlay badges on the GPUI canvas)

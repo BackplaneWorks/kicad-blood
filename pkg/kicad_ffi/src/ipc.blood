@@ -1,0 +1,184 @@
+/// The IPC server inside the host, on the host's own open documents: what an
+/// agent commits is in the person's document at once, and the other way round.
+/// The host moves the bytes (socket, pipe or direct call).
+namespace kicad_ffi
+
+priv struct Attached { doc: u64, id: str }
+
+priv struct Desk {
+    server: kicad_ipc.Server
+    docs: Vec<Attached>
+    /// Replies not fetched yet, oldest first.
+    replies: Vec<(u64, std.bytes.Bytes)>
+    last: u64
+}
+
+priv const DESK_KEY: std.hot.BoxKey<Desk> = std.hot.box_key<Desk>()
+
+/// Replies kept for a host that never fetches them.
+priv const REPLIES: u64 = 64
+
+/// Start a server. Requests whose client name is `human` are the person's
+/// own; everyone else is an agent. Empty: no client is the person. Requests to
+/// open, close or revert a document, or to quit, are refused.
+@export("kb_ipc_new")
+pub fn c_ipc_new(human: [u8], mut server: u64) -> i32 {
+    server = 0
+    let .Some(name) = utf8(human) else { return E_UTF8 }
+    let desk = provide { std.sys.Random.Live } { Desk { server: kicad_ipc.embedded(name), docs: [], replies: [], last: 0 } }
+    match std.hot.try_box_new_shared_with_key<Desk>(move desk, DESK_KEY) {
+        .Ok(h) => {
+            server = h
+            OK
+        },
+        .Err(_) => E_FULL,
+    }
+}
+
+/// End the server. Attached documents stay open.
+@export("kb_ipc_close")
+pub fn c_ipc_close(server: u64) -> i32 { if std.hot.try_box_drop<Desk>(server) { OK } else { E_HANDLE } }
+
+/// Serve `doc`, the open file of `path` (absolute), until it is detached or closed.
+@export("kb_ipc_attach")
+pub fn c_ipc_attach(server: u64, doc: u64, path: [u8]) -> i32 {
+    let .Some(p) = utf8(path) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    let code = provide { std.sys.SystemFs, std.sys.Random.Live } { join(mut desk, doc, p) }
+    std.hot.box_restore(move lease, move desk)
+    code
+}
+
+priv fn join(mut desk: Desk, doc: u64, path: str) -> i32 needs { std.sys.Fs, std.sys.Random } {
+    for a in desk.docs { if a.doc == doc { return E_INVALID } }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let r = kicad_ipc.attach(mut desk.server, path, s.source, s.saved)
+    let code = match move r {
+        .Ok(id) => {
+            desk.docs.push(Attached { doc, id: move id })
+            OK
+        },
+        .Err(why) => {
+            s.error = move why
+            E_INVALID
+        },
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@export("kb_ipc_detach")
+pub fn c_ipc_detach(server: u64, doc: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    let code = E_NOT_FOUND
+    for a in desk.docs { if a.doc == doc && kicad_ipc.detach(mut desk.server, a.id) { code = OK } }
+    desk.docs.retain { a => a.doc != doc }
+    std.hot.box_restore(move lease, move desk)
+    code
+}
+
+/// Answer one kiapi.common.ApiRequest, v1 or v2. Fetch the ApiResponse with
+/// kb_ipc_reply(`reply`), `len` bytes. When `retry_ms` is not 0 there is no
+/// reply: the request waits for a change. Send it again after any other
+/// request, any edit of yours, or that many milliseconds, with `waited_ms` the
+/// time since it first came. KB_E_BUSY: an attached document is in use by
+/// another thread, or the server is, and nothing was done; send it again.
+/// Call this off the UI thread. The attached documents are busy meanwhile (at
+/// most 0.15 s on a 30 MB board, for an export), except for route previews.
+@export("kb_ipc_dispatch")
+pub fn c_ipc_dispatch(server: u64, request: [u8], waited_ms: u64, mut reply: u64, mut len: u64, mut retry_ms: u64) -> i32 {
+    reply = 0
+    len = 0
+    retry_ms = 0
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    let answer: Option<std.bytes.Bytes> = .None
+    let code = provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        if kicad_ipc.apart(request) {
+            let now = millis()
+            let a = kicad_ipc.handle_apart(mut desk.server, request, now, now)
+            answer = .Some(move a.bytes)
+            OK
+        } else { serve(mut desk, 0, request, waited_ms, mut answer, mut retry_ms) }
+    }
+    if answer is .Some(_) {
+        desk.last += 1
+        reply = desk.last
+        if desk.replies.len() >= REPLIES { let _ = desk.replies.try_remove(0) }
+        let bytes = std.mem.replace(mut answer, .None) ?? std.bytes.Bytes.new()
+        len = bytes.len()
+        desk.replies.push((reply, move bytes))
+    }
+    std.hot.box_restore(move lease, move desk)
+    code
+}
+
+// Lends document `k` and those after it, answers, and hands them back.
+priv fn serve(mut desk: Desk, k: u64, request: [u8], waited: u64, mut answer: Option<std.bytes.Bytes>, mut retry: u64) -> i32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if k >= desk.docs.len() {
+        let now = millis()
+        let a = kicad_ipc.handle(mut desk.server, request, now - std.num.min(waited, now), now)
+        if a.again > now { retry = a.again - now } else { answer = .Some(move a.bytes) }
+        return OK
+    }
+    let held = match std.hot.try_box_lease<Session>(desk.docs[k].doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => {
+            // Closed without detaching: serve the others.
+            let _ = kicad_ipc.detach(mut desk.server, desk.docs[k].id)
+            let _ = desk.docs.try_remove(k)
+            return serve(mut desk, k, request, waited, mut answer, mut retry)
+        },
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let id = desk.docs[k].id.clone()
+    let before = kicad_doc.sequence(s.source.doc)
+    let there = kicad_ipc.lend(mut desk.server, id, mut s.source, s.saved)
+    let code = if there { serve(mut desk, k + 1, request, waited, mut answer, mut retry) } else { E_NOT_FOUND }
+    if there {
+        s.saved = kicad_ipc.take_back(mut desk.server, id, mut s.source) ?? s.saved
+        if kicad_doc.sequence(s.source.doc) != before { s.fresh = false }
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// Copy a reply out. It is dropped once copied whole.
+@export("kb_ipc_reply")
+pub fn c_ipc_reply(server: u64, reply: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    let code = E_NOT_FOUND
+    for r in desk.replies {
+        if r.0 != reply { continue }
+        code = copy_bytes(r.1.view_of(), mut out, mut needed)
+    }
+    if code == OK { desk.replies.retain { r => r.0 != reply } }
+    std.hot.box_restore(move lease, move desk)
+    code
+}

@@ -1,0 +1,87 @@
+/// A server inside another program, working on that program's own documents.
+/// The program keeps each document and lends it for the length of a request,
+/// so its edits and its clients' share one undo, one set of claims and one
+/// revision count.
+namespace kicad_ipc
+
+/// Would take a document away from the program, unsaved work included.
+priv const HOST_ONLY: [str; 5] = [
+    "kiapi.common.commands.OpenDocument", "kiapi.common.commands.CloseDocument", "kiapi.common.commands.CloseAllDocuments",
+    "kiapi.common.commands.RevertDocument", "kiapi.backplane.Shutdown",
+]
+
+priv fn host_only(kind: str) -> bool {
+    for k in HOST_ONLY { if k == kind { return true } }
+    false
+}
+
+/// A server for `attach`. `human` is as for `server`.
+pub fn embedded(human: str) -> Server needs { std.sys.Random } {
+    let s = server(human)
+    s.embedded = true
+    s
+}
+
+/// Serve `src`, the live document of the file at `path`. Later calls name it
+/// by the id returned. The reason when it cannot be served.
+pub fn attach(mut s: Server, path: str, src: kicad_doc.Source, saved: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    if !path.starts_with("/") { return .Err("the path must be absolute: $path") }
+    let kind = if path.ends_with(".kicad_pcb") { DOC_PCB } else if path.ends_with(".kicad_sch") { DOC_SCH } else { return .Err("$path is no board or schematic") }
+    for d in s.docs { if d.path == path { return .Err("$path is already open here") } }
+    let mark = stamp(path)
+    let body = kicad_doc.render(src) catch { kicad_sexpr.Bad { at } => return .Err("the document is malformed at byte $at") }
+    let d = open_text(kind, path, mark, move body) catch { Failed { why } => return .Err(why) }
+    // The copy just read only told what is in the document.
+    d.src = kicad_doc.vacant()
+    d.saved = saved
+    d.synced = kicad_doc.sequence(src.doc)
+    let id = d.id.clone()
+    s.docs.push(move d)
+    .Ok(id)
+}
+
+priv fn place(s: Server, id: str) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Put the caller's document in for one request. `take_back` must follow.
+pub fn lend(mut s: Server, id: str, mut src: kicad_doc.Source, saved: u64) -> bool needs { std.sys.Fs } {
+    let .Some(i) = place(s, id) else { return false }
+    let mine = std.mem.replace(mut src, kicad_doc.vacant())
+    s.docs[i].src = move mine
+    if s.docs[i].saved != saved {
+        // The program saved it since; that write is no one else's.
+        s.docs[i].saved = saved
+        s.docs[i].stamp = stamp(s.docs[i].path)
+    }
+    true
+}
+
+/// Return the document. Gives the revision last saved.
+pub fn take_back(mut s: Server, id: str, mut src: kicad_doc.Source) -> Option<u64> {
+    let .Some(i) = place(s, id) else { return .None }
+    let theirs = std.mem.replace(mut s.docs[i].src, kicad_doc.vacant())
+    src = move theirs
+    .Some(s.docs[i].saved)
+}
+
+pub fn detach(mut s: Server, id: str) -> bool {
+    let n = s.docs.len()
+    s.docs.retain { d => d.id != id }
+    n != s.docs.len()
+}
+
+/// Whether a request works only on what it carries. Route previews do, and may
+/// take long: answer them with `handle_apart`, lending nothing.
+pub fn apart(req: [u8]) -> bool {
+    let url = text(part(req, 2), 1)
+    if last_at(url, "/") is .Some(i) { url[i + 1..url.len()].starts_with("${V2}Run") } else { false }
+}
+
+pub fn handle_apart(mut s: Server, req: [u8], arrived: u64, now: u64) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let away = std.mem.replace(mut s.docs, [])
+    let a = handle(mut s, req, arrived, now)
+    s.docs = move away
+    a
+}
