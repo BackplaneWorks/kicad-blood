@@ -5,7 +5,7 @@ priv fn blank(move src: str, move nodes: Vec<kicad_sexpr.Node>, kind: u32) -> B 
         src: move src, nodes: move nodes, item: NONE, legacy: false, specs: Map.new(), vars: Map.new(),
         out: Scene {
             kind, version: 0, prims: [], points: [], items: [], layers: [], strings: std.bytes.Bytes.new(),
-            tree: kicad_geom.pack([]),
+            tree: kicad_geom.pack([]), context: "",
         },
     }
 }
@@ -14,15 +14,29 @@ priv fn blank(move src: str, move nodes: Vec<kicad_sexpr.Node>, kind: u32) -> B 
 /// Fails with Unsupported for any other root.
 pub fn build(move src: str) -> Scene fails { kicad_sexpr.Bad, Unsupported } {
     let nodes = kicad_sexpr.parse(src)?
+    let Built { scene, .. } = build_parsed(move src, move nodes)?
+    scene
+}
+
+/// A scene with the text and nodes it came from, handed back for reuse.
+pub struct Built { pub scene: Scene, pub src: str, pub nodes: Vec<kicad_sexpr.Node> }
+
+/// `build` for text whose nodes the caller already has from kicad_sexpr.parse(src).
+pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built fails { Unsupported } {
     if nodes.len() < 2 { fail Unsupported { at: 0 } }
     let h = nodes[1]
     let head = src[h.start..h.end].clone()
-    let kind = if head == "kicad_pcb" { BOARD } else if head == "footprint" || head == "module" { FOOTPRINT_FILE }
+    let kind = if head == "kicad_pcb" { BOARD } else if head == "footprint" || head == "module" || head == "kicad_footprint_lib" { FOOTPRINT_FILE }
         else if head == "kicad_sch" { SCHEMATIC } else if head == "kicad_symbol_lib" { SYMBOL_LIB } else { fail Unsupported { at: h.start } }
     let b = blank(move src, move nodes, kind)
     if find(b, 0, "version") is .Some(v) {
         let n = b.nodes[v + 2]
         b.out.version = std.num.parse_i64(b.src[n.start..n.end]) ?? 0
+    }
+    let section = find(b, 0, if kind == BOARD { "layers" } else { "lib_symbols" })
+    if section is .Some(l) {
+        let n = b.nodes[l]
+        b.out.context = b.src[n.start..n.end].clone()
     }
     // 20260616 moved footprint children into the library frame.
     b.legacy = b.out.version < 20260616
@@ -30,11 +44,24 @@ pub fn build(move src: str) -> Scene fails { kicad_sexpr.Bad, Unsupported } {
     else if kind == FOOTPRINT_FILE {
         for l in DEFAULT_LAYERS { declare(mut b, l.0, l.1, l.2) }
         declare(mut b, L_HOLE, 5, "Holes")
-        footprint(mut b, 0)
+        footprint(mut b, wrapped(b)?)
     } else { schematic(mut b) }
-    let B { out, .. } = move b
+    let B { out, src: text, nodes: tree, .. } = move b
     index(mut out)
-    out
+    Built { scene: move out, src: move text, nodes: move tree }
+}
+
+/// The footprint's node. KiCad 10.99 wraps it in `(kicad_footprint_lib ..)`,
+/// one to a file. Several would be drawn over each other, so refuse those.
+priv fn wrapped(b: B) -> u64 fails { Unsupported } {
+    if !tag(b, 0, "kicad_footprint_lib") { return 0 }
+    let .Some(j) = find(b, 0, "footprint") else { fail Unsupported { at: 0 } }
+    let k = b.nodes[j].after
+    while k < b.nodes[0].after {
+        if tag(b, k, "footprint") { fail Unsupported { at: b.nodes[k].start } }
+        k = b.nodes[k].after
+    }
+    j
 }
 
 priv const DEFAULT_LAYERS: [(i32, u32, str); 22] = [

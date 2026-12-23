@@ -17,14 +17,24 @@ ISO="$BP_TMP/iso-kicad-cli-$$"
 BIN="$BP_TMP/blood-kicad-cli-$$"
 trap 'rm -rf "$DB" "$ISO" "$BIN"' EXIT
 
-mkdir -p "$DB" "$ISO"
-cp -r "$ROOT/pkg/kicad_cli/package.blood" "$ROOT/pkg/kicad_cli/src" "$ISO/"
+mkdir -p "$DB" "$ISO/pkg"
+printf 'Workspace { members: ["pkg/*"] }\n' > "$ISO/workspace.blood"
+cp -r "$ROOT/pkg/kicad_cli" "$ROOT/pkg/kicad_sexpr" "$ISO/pkg/"
 
 echo "==> Running pkg/kicad_cli unit tests..."
 (cd "$ISO" && blood --db "$DB" test --show-output)
 
 echo "==> Building release blood-kicad-cli..."
 (cd "$ISO" && blood --db "$DB" build kicad_cli.main.main --release -o "$BIN")
+
+# Reject malformed input before opening an output file, and propagate the
+# failure to the calling process so automation cannot treat it as a success.
+printf '%s' '(kicad_pcb' > "$ISO/incomplete.txt"
+status=0
+"$BIN" pcb export pos -o "$ISO/invalid.csv" "$ISO/incomplete.txt" 2>"$ISO/error" || status=$?
+test "$status" = 1
+grep -q 'invalid board' "$ISO/error"
+test ! -e "$ISO/invalid.csv"
 
 echo "==> Running differential parity & benchmark suite against kicad-cli 10.99.0-bp.17.4..."
 python3 "$ROOT/test/parity/compare_parity.py" "$BIN"

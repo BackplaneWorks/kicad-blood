@@ -1,7 +1,8 @@
 #!/bin/sh
 # Screenshot of the real editor window on a private X display with its own HOME, so nothing opens on the person's desktop.
 # usage: shots.sh OUT.png [FILE] [SECONDS]
-# env: KICAD_BLOOD (binary), XVFB, SHOT_DISPLAY (:73), SHOT_SIZE (1500x950), SHOT_GPU=1 to use the machine's GPU instead of lavapipe
+# env: KICAD_BLOOD (binary), XVFB, SHOT_DISPLAY (:73), SHOT_SIZE (1500x950), SHOT_GPU=1 to use the machine's GPU instead of lavapipe,
+#      SHOT_CACHE=DIR to keep the driver's shader cache between runs (a relaunch; without it every run is a first launch)
 set -eu
 APP=$(cd "$(dirname "$0")/.." && pwd)
 [ $# -ge 1 ] || { sed -n '3,4p' "$0"; exit 2; }
@@ -22,6 +23,7 @@ mkdir -p "$R/run" "$R/home"; chmod 700 "$R/run"
 unset I3SOCK DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
 export XDG_RUNTIME_DIR="$R/run" HOME="$R/home" DISPLAY="$DISP"
 export XDG_CACHE_HOME="$R/home/.cache" XDG_CONFIG_HOME="$R/home/.config" XDG_DATA_HOME="$R/home/.local/share"
+[ -z "${SHOT_CACHE:-}" ] || { mkdir -p "$SHOT_CACHE"; export XDG_CACHE_HOME="$(realpath "$SHOT_CACHE")" __GL_SHADER_DISK_CACHE_PATH="$(realpath "$SHOT_CACHE")"; }
 [ -n "${SHOT_GPU:-}" ] || export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json LP_NUM_THREADS=4
 "$XV" "$DISP" -screen 0 "${SHOT_SIZE:-1500x950}x24" -nolisten tcp -xkbdir /usr/share/X11/xkb >"$R/xvfb.log" 2>&1 & PIDS=$!
 i=0; while [ ! -e "/tmp/.X11-unix/X${DISP#:}" ]; do i=$((i + 1)); [ $i -lt 100 ] || { cat "$R/xvfb.log"; exit 1; }; sleep 0.05; done

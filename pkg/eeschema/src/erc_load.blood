@@ -1,0 +1,557 @@
+namespace eeschema.erc
+
+/// A sheet file could not be read as a schematic.
+pub struct BadSheet { pub file: str, pub at: u64 }
+
+// A parsed file and cursor helpers over its nodes.
+struct Src {
+    text: str
+    nodes: Vec<kicad_sexpr.Node>
+    /// New ids for lists whose uuid an earlier item already has.
+    ids: Map<u64, str>
+    version: u64
+}
+
+/// An item's uuid, made unique within the file.
+fn Src.id(s: Src, list: u64) -> str {
+    if s.ids.lookup(list) is .Some(v) { return v }
+    s.value(list, "uuid")
+}
+
+/// Repeated uuids count up from the first, in file order.
+fn Src.renumber(mut s: Src) {
+    let used: Set<str> = Set.new()
+    for i in 1..s.nodes.len() {
+        if !s.is(i, "uuid") { continue }
+        let id = lower(s.arg(i, 0))
+        let given = id.clone()
+        while !used.insert(id.clone()) { id = next_id(id) }
+        if id == given { continue }
+        // The list that holds this one.
+        let k = i
+        while k > 0 {
+            k -= 1
+            if s.nodes[k].list && s.nodes[k].after >= s.nodes[i].after { s.ids.insert(k, id.clone()); break }
+        }
+    }
+}
+
+fn Src.is(s: Src, list: u64, name: str) -> bool {
+    let n = s.nodes[list]
+    if !n.list || list + 1 >= n.after { return false }
+    let h = s.nodes[list + 1]
+    s.text[h.start..h.end] == name
+}
+
+/// The text of an atom, with quotes and escapes removed.
+fn Src.atom(s: Src, i: u64) -> str {
+    let n = s.nodes[i]
+    if n.end <= n.start { return "" }
+    if s.text.byte(n.start) != '"' { return s.text[n.start..n.end].clone() }
+    if n.end < n.start + 2 { return "" }
+    let body = s.text[(n.start + 1)..(n.end - 1)].clone()
+    if !body.contains("\\") { return body }
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    while k < body.len() {
+        let c = body.byte(k)
+        if c == '\\' && k + 1 < body.len() {
+            k += 1
+            let e = body.byte(k)
+            out.push_byte(if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' } else { e })
+        } else {
+            out.push_byte(c)
+        }
+        k += 1
+    }
+    join_bytes(move out)
+}
+
+/// The indexes of a list's elements after its head.
+fn Src.args(s: Src, list: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = list + 1
+    if i < s.nodes[list].after { i = s.nodes[i].after }
+    while i < s.nodes[list].after {
+        out.push(i)
+        i = s.nodes[i].after
+    }
+    out
+}
+
+fn Src.child(s: Src, list: u64, name: str) -> Option<u64> {
+    kicad_sexpr.child(s.text, s.nodes, list, name)
+}
+
+/// The n-th plain argument of a list, or empty.
+fn Src.arg(s: Src, list: u64, n: u64) -> str {
+    let seen: u64 = 0
+    for i in s.args(list) {
+        if s.nodes[i].list { continue }
+        if seen == n { return s.atom(i) }
+        seen += 1
+    }
+    ""
+}
+
+fn Src.value(s: Src, list: u64, name: str) -> str {
+    let .Some(c) = s.child(list, name) else { return "" }
+    s.arg(c, 0)
+}
+
+/// Reads `(name yes)`, `(name)` and a bare `name` as true.
+fn Src.flag(s: Src, list: u64, name: str, missing: bool) -> bool {
+    if s.child(list, name) is .Some(c) {
+        let v = s.arg(c, 0)
+        return v != "no" && v != "false"
+    }
+    for i in s.args(list) {
+        if !s.nodes[i].list && s.atom(i) == name { return true }
+    }
+    missing
+}
+
+/// Millimetres as nm, on eeschema's 100 nm raster.
+priv fn coord(s: str) -> i64 {
+    let nm = eeschema.schematic.parse_mm_to_nm(s)
+    let half: i64 = if nm < 0 { -50 } else { 50 }
+    (nm + half) / 100 * 100
+}
+
+fn Src.point(s: Src, list: u64) -> Point {
+    Point { x: coord(s.arg(list, 0)), y: coord(s.arg(list, 1)) }
+}
+
+fn Src.at(s: Src, list: u64) -> Point {
+    let .Some(c) = s.child(list, "at") else { return Point { x: 0, y: 0 } }
+    s.point(c)
+}
+
+priv fn number_or(s: str, missing: u64) -> u64 { std.text.parse_u64(s) ?? missing }
+
+pub struct PinAlt { pub name: str, pub etype: PinType, pub shape: str }
+
+/// A pin of the library copy inside a sheet file. Positions have Y up.
+pub struct LibPin {
+    pub number: str
+    pub name: str
+    pub etype: PinType
+    pub shape: str
+    pub hidden: bool
+    pub at: Point
+    pub unit: u64
+    pub style: u64
+    pub alts: Vec<PinAlt>
+}
+
+/// The library copy of a symbol inside a sheet file.
+pub struct LibPart {
+    pub name: str
+    /// 0 for an ordinary symbol, 1 for global power, 2 for local power.
+    pub power: u64 = 0
+    pub pins: Vec<LibPin>
+    pub units: u64 = 1
+    pub unit_names: Map<u64, str>
+    pub jumpers: bool = false
+    pub jumper_groups: Vec<Vec<str>>
+    pub filters: Vec<str>
+    pub texts: Vec<str>
+    pub body: SymbolBody
+}
+
+pub struct RawPin { pub number: str, pub id: str, pub alt: str }
+
+pub struct RawInstance { pub path: str, pub reference: str, pub unit: u64, pub project: str = "", pub value: str = "" }
+
+pub struct RawSymbol {
+    pub id: str
+    pub part: str
+    pub lib_id: str
+    pub at: Point
+    pub angle: i64 = 0
+    pub mirror_x: bool = false
+    pub mirror_y: bool = false
+    pub unit: u64 = 1
+    pub style: u64 = 1
+    pub on_board: bool = true
+    pub fields: Vec<Field>
+    pub pins: Vec<RawPin>
+    pub instances: Vec<RawInstance>
+}
+
+pub struct RawSheet {
+    pub id: str
+    pub at: Point
+    pub name: str
+    pub file: str
+    pub fields: Vec<Field>
+    pub pins: Vec<RawLabel>
+    /// (parent path, page number)
+    pub pages: Vec<(str, str)>
+}
+
+pub struct RawLabel {
+    pub id: str
+    pub kind: Kind
+    pub text: str
+    pub shape: str
+    pub at: Point
+    pub fields: Vec<Field>
+}
+
+pub struct RawLine { pub id: str, pub bus: bool, pub a: Point, pub b: Point, pub stroke: str }
+pub struct RawMark { pub id: str, pub kind: Kind, pub at: Point, pub end: Point }
+pub struct RawText { pub id: str, pub text: str, pub at: Point, pub boxed: bool }
+
+/// One sheet file.
+pub struct Screen {
+    pub file: str
+    pub id: str
+    pub version: u64
+    pub parts: Map<str, LibPart>
+    pub symbols: Vec<RawSymbol>
+    pub sheets: Vec<RawSheet>
+    pub labels: Vec<RawLabel>
+    pub lines: Vec<RawLine>
+    pub marks: Vec<RawMark>
+    pub texts: Vec<RawText>
+    pub rule_areas: Vec<Vec<Point>>
+    pub aliases: Vec<(str, Vec<str>)>
+    /// Page numbers of old root files, by instance path.
+    pub old_pages: Vec<(str, str)>
+    /// Symbol instances of old root files, by symbol path.
+    pub old_symbols: Vec<RawInstance>
+}
+
+priv fn read_field(s: Src, i: u64) -> Field {
+    let name = s.arg(i, 0)
+    // `(property private "Name" ...)`
+    let shift: u64 = if name == "private" { 1 } else { 0 }
+    Field { name: s.arg(i, shift), text: s.plain(s.arg(i, shift + 1)), shown: "", at: s.at(i) }
+}
+
+priv fn read_fields(s: Src, list: u64) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in s.args(list) {
+        if s.is(i, "property") { out.push(read_field(s, i)) }
+    }
+    out
+}
+
+pub fn field_text(fields: Vec<Field>, name: str) -> str {
+    for f in fields { if f.name == name { return f.text.clone() } }
+    ""
+}
+
+/// Files before 2025-03-18 write `~` for an empty text.
+fn Src.plain(s: Src, move t: str) -> str { if t == "~" && s.version < 20250318 { "" } else { t } }
+
+priv fn read_lib_pin(s: Src, i: u64, unit: u64, style: u64) -> LibPin {
+    let alts: Vec<PinAlt> = []
+    for a in s.args(i) {
+        if s.is(a, "alternate") {
+            alts.push(PinAlt {
+                name: s.arg(a, 0), etype: PinType.parse(s.arg(a, 1)), shape: s.arg(a, 2),
+            })
+        }
+    }
+    LibPin {
+        number: s.value(i, "number"), name: s.plain(s.value(i, "name")),
+        etype: PinType.parse(s.arg(i, 0)), shape: s.arg(i, 1),
+        hidden: s.flag(i, "hide", false), at: s.at(i), unit, style, alts,
+    }
+}
+
+priv fn read_part(s: Src, list: u64) -> LibPart {
+    let part = LibPart {
+        name: s.arg(list, 0), pins: [], unit_names: Map.new(), jumper_groups: [], filters: [], texts: [],
+        body: read_body(s, list),
+    }
+    if s.child(list, "power") is .Some(p) {
+        part.power = if s.arg(p, 0) == "local" { 2 } else { 1 }
+    }
+    part.jumpers = s.flag(list, "duplicate_pin_numbers_are_jumpers", false)
+    for i in s.args(list) {
+        if s.is(i, "property") && s.arg(i, 0) == "ki_fp_filters" {
+            for f in s.arg(i, 1).split(" ") { if !f.is_empty() { part.filters.push(f.clone()) } }
+        }
+        if s.is(i, "jumper_pin_groups") {
+            for g in s.args(i) {
+                let names: Vec<str> = []
+                let k = g + 1
+                while k < s.nodes[g].after {
+                    if !s.nodes[k].list { names.push(s.atom(k)) }
+                    k += 1
+                }
+                part.jumper_groups.push(names)
+            }
+        }
+        if s.is(i, "text") || s.is(i, "text_box") { part.texts.push(s.arg(i, 0)) }
+        if !s.is(i, "symbol") { continue }
+        let words = s.arg(i, 0).split("_")
+        let unit: u64 = 0
+        let style: u64 = 0
+        if words.len() >= 2 {
+            unit = number_or(words[words.len() - 2], 0)
+            style = number_or(words[words.len() - 1], 0)
+        }
+        if unit > part.units { part.units = unit }
+        if s.child(i, "unit_name") is .Some(n) { part.unit_names.insert(unit, s.arg(n, 0)) }
+        for k in s.args(i) {
+            if s.is(k, "pin") { part.pins.push(read_lib_pin(s, k, unit, style)) }
+            if s.is(k, "text") || s.is(k, "text_box") { part.texts.push(s.arg(k, 0)) }
+        }
+    }
+    part
+}
+
+priv fn read_instances(s: Src, list: u64) -> Vec<RawInstance> {
+    let out: Vec<RawInstance> = []
+    let .Some(inst) = s.child(list, "instances") else { return out }
+    for p in s.args(inst) {
+        for i in s.args(p) {
+            if !s.is(i, "path") { continue }
+            out.push(RawInstance {
+                path: s.arg(i, 0), reference: s.value(i, "reference"),
+                unit: number_or(s.value(i, "unit"), 1), project: s.arg(p, 0),
+            })
+        }
+    }
+    out
+}
+
+priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
+    let lib_id = s.value(list, "lib_id")
+    let lib_name = s.value(list, "lib_name")
+    let y = RawSymbol {
+        id: s.id(list), part: if lib_name.is_empty() { lib_id.clone() } else { lib_name },
+        lib_id, at: s.at(list), fields: read_fields(s, list), pins: [],
+        instances: read_instances(s, list),
+    }
+    if s.child(list, "at") is .Some(a) {
+        y.angle = eeschema.schematic.parse_mm_to_nm(s.arg(a, 2)) / 1_000_000
+    }
+    if s.child(list, "mirror") is .Some(m) {
+        let how = s.arg(m, 0)
+        y.mirror_x = how == "x"
+        y.mirror_y = how == "y"
+    }
+    y.unit = number_or(s.value(list, "unit"), 1)
+    let style = s.value(list, "body_style")
+    if style.is_empty() { style = s.value(list, "convert") }
+    y.style = number_or(style, 1)
+    y.on_board = s.flag(list, "on_board", true)
+    for i in s.args(list) {
+        if s.is(i, "pin") {
+            y.pins.push(RawPin { number: s.arg(i, 0), id: s.id(i), alt: s.value(i, "alternate") })
+        }
+    }
+    y
+}
+
+/// "Net Class" in the languages KiCad once saved the field name in.
+const NETCLASS_NAMES: [str; 39] = [
+    "Net Class", "صنف الشبكة", "Верига Клас", "Classe de xarxa", "Třídy spojů", "Netklasse", "Netzklasse",
+    "Κλάση Δικτύου", "Clase de red", "Ühendusniidiklass", "Verkkoluokka", "Classe d'Equipot", "מחלקת רשת",
+    "नेट क्लास", "Hálózatosztály", "Kelas Net", "Netclass", "ネットクラス", "ქსელის კლასი", "네트 클래스",
+    "Grandinių klasė", "Tīklu klase", "Nettklasse", "Klasy sieci", "Classes da rede", "Classe de Rede",
+    "Класс цепей", "Triedy spojov", "Razred vozlišča", "Класа везе", "Nätklass", "நிகர வகுப்பு", "నెట్ క్లాస్",
+    "เน็ตคลาส", "Ağ Sınıfı", "Клас зв'язків", "Lớp mạng", "网络类", "網路類",
+]
+
+priv fn read_label(s: Src, i: u64, kind: Kind) -> RawLabel {
+    let fields = read_fields(s, i)
+    for k in 0..fields.len() {
+        for name in NETCLASS_NAMES { if fields[k].name == name { fields[k].name = "Netclass" } }
+    }
+    RawLabel {
+        id: s.id(i), kind, text: s.arg(i, 0), shape: s.value(i, "shape"),
+        at: s.at(i), fields,
+    }
+}
+
+priv fn read_sheet(s: Src, list: u64) -> RawSheet {
+    let sh = RawSheet {
+        id: s.id(list), at: s.at(list), name: "", file: "", fields: read_fields(s, list),
+        pins: [], pages: [],
+    }
+    for f in sh.fields {
+        if f.name == "Sheetname" || f.name == "Sheet name" { sh.name = f.text.clone() }
+        if f.name == "Sheetfile" || f.name == "Sheet file" { sh.file = f.text.clone() }
+    }
+    for i in s.args(list) {
+        if s.is(i, "pin") {
+            let pin = read_label(s, i, .SheetPin)
+            pin.shape = s.arg(i, 1)
+            sh.pins.push(move pin)
+        }
+        if s.is(i, "instances") {
+            for p in s.args(i) {
+                for k in s.args(p) {
+                    if s.is(k, "path") { sh.pages.push((s.arg(k, 0), s.value(k, "page"))) }
+                }
+            }
+        }
+    }
+    sh
+}
+
+/// Width, style and color; lines join only when these match.
+fn Src.stroke(s: Src, list: u64) -> str {
+    let .Some(k) = s.child(list, "stroke") else { return "" }
+    let style = s.value(k, "type")
+    let width = s.value(k, "width")
+    let out = "${if width.is_empty() { "0" } else { width }} ${if style == "solid" || style.is_empty() { "default" } else { style }}"
+    if s.child(k, "color") is .Some(c) { for i in 0..4 { out.push(" ${s.arg(c, i)}") } } else { out.push(" 0 0 0 0") }
+    out
+}
+
+priv fn read_points(s: Src, list: u64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let .Some(pts) = s.child(list, "pts") else { return out }
+    for i in s.args(pts) { if s.is(i, "xy") { out.push(s.point(i)) } }
+    out
+}
+
+/// Reads one `.kicad_sch` text.
+pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
+    let nodes = kicad_sexpr.parse(text) catch {
+        kicad_sexpr.Bad { at } => { fail BadSheet { file: file.clone(), at } }
+    }
+    let s = Src { text: text.clone(), nodes, ids: Map.new(), version: 0 }
+    s.version = number_or(s.value(0, "version"), 0)
+    s.renumber()
+    if !s.is(0, "kicad_sch") { fail BadSheet { file: file.clone(), at: 0 } }
+    let out = Screen {
+        file: file.clone(), id: s.value(0, "uuid"), version: number_or(s.value(0, "version"), 0),
+        parts: Map.new(), symbols: [], sheets: [], labels: [], lines: [], marks: [], texts: [],
+        rule_areas: [], aliases: [], old_pages: [], old_symbols: [],
+    }
+    for i in s.args(0) {
+        if !s.nodes[i].list || i + 1 >= s.nodes[i].after { continue }
+        let head = s.atom(i + 1)
+        if head == "lib_symbols" {
+            for k in s.args(i) {
+                let part = read_part(s, k)
+                out.parts.insert(part.name.clone(), part)
+            }
+        } else if head == "symbol" { out.symbols.push(read_symbol(s, i)) }
+        else if head == "sheet" { out.sheets.push(read_sheet(s, i)) }
+        else if head == "wire" || head == "bus" {
+            let p = read_points(s, i)
+            if p.len() >= 2 {
+                out.lines.push(RawLine { id: s.id(i), bus: head == "bus", a: p[0], b: p[p.len() - 1], stroke: s.stroke(i) })
+            }
+        } else if head == "label" { out.labels.push(read_label(s, i, .Label)) }
+        else if head == "global_label" { out.labels.push(read_label(s, i, .GlobalLabel)) }
+        else if head == "hierarchical_label" { out.labels.push(read_label(s, i, .HierLabel)) }
+        else if head == "netclass_flag" || head == "directive_label" {
+            out.labels.push(read_label(s, i, .Directive))
+        } else if head == "junction" || head == "no_connect" {
+            let at = s.at(i)
+            out.marks.push(RawMark {
+                id: s.id(i), kind: if head == "junction" { .Junction } else { .NoConnect }, at, end: at,
+            })
+        } else if head == "bus_entry" {
+            let at = s.at(i)
+            let end = at
+            if s.child(i, "size") is .Some(z) {
+                let d = s.point(z)
+                end = Point { x: at.x + d.x, y: at.y + d.y }
+            }
+            out.marks.push(RawMark { id: s.id(i), kind: .BusEntry, at, end })
+        } else if head == "text" || head == "text_box" {
+            out.texts.push(RawText { id: s.id(i), text: s.arg(i, 0), at: s.at(i), boxed: head == "text_box" })
+        } else if head == "rule_area" {
+            for k in s.args(i) { if s.is(k, "polyline") { out.rule_areas.push(read_points(s, k)) } }
+        } else if head == "bus_alias" {
+            let members: Vec<str> = []
+            if s.child(i, "members") is .Some(m) { for k in s.args(m) { members.push(s.atom(k)) } }
+            out.aliases.push((s.arg(i, 0), members))
+        } else if head == "sheet_instances" {
+            for k in s.args(i) { out.old_pages.push((s.arg(k, 0), s.value(k, "page"))) }
+        } else if head == "symbol_instances" {
+            for k in s.args(i) {
+                out.old_symbols.push(RawInstance {
+                    path: s.arg(k, 0), reference: s.value(k, "reference"), unit: number_or(s.value(k, "unit"), 1),
+                    value: s.value(k, "value"),
+                })
+            }
+        }
+    }
+    name_missing(mut out)
+    out.repair()
+    out
+}
+
+/// Gives every item an id. Old files leave some out; `~` sorts them last and marks them as made up.
+priv fn name_missing(mut s: Screen) {
+    for i in 0..s.symbols.len() {
+        if s.symbols[i].id.is_empty() { s.symbols[i].id = "~s$i" }
+    }
+    for i in 0..s.sheets.len() {
+        if s.sheets[i].id.is_empty() { s.sheets[i].id = "~h$i" }
+        for k in 0..s.sheets[i].pins.len() {
+            if s.sheets[i].pins[k].id.is_empty() { s.sheets[i].pins[k].id = "~h$i.$k" }
+        }
+    }
+    for i in 0..s.labels.len() { if s.labels[i].id.is_empty() { s.labels[i].id = "~l$i" } }
+    for i in 0..s.lines.len() { if s.lines[i].id.is_empty() { s.lines[i].id = "~w$i" } }
+    for i in 0..s.marks.len() { if s.marks[i].id.is_empty() { s.marks[i].id = "~m$i" } }
+    for i in 0..s.texts.len() { if s.texts[i].id.is_empty() { s.texts[i].id = "~t$i" } }
+    if s.id.is_empty() { s.id = "~root" }
+}
+
+/// The path of a child sheet file, relative to the file that names it.
+pub fn child_file(parent: str, file: str) -> str {
+    let dir = std.path.parent(parent) catch { _ => "." }
+    std.path.normalize(std.path.join(dir, file.replace("\\", "/")))
+}
+
+/// Files before 2022-10-02 keep each symbol's value in a table in the root sheet.
+priv fn old_values(mut all: Vec<Screen>) {
+    let values: Map<str, str> = Map.new()
+    for i in all[0].old_symbols {
+        let parts = i.path.split("/")
+        if !i.value.is_empty() { values.insert(parts[parts.len() - 1].clone(), i.value.clone()) }
+    }
+    if values.is_empty() { return }
+    for k in 0..all.len() {
+        for j in 0..all[k].symbols.len() {
+            let .Some(v) = values.lookup(all[k].symbols[j].id) else { continue }
+            for f in 0..all[k].symbols[j].fields.len() {
+                if all[k].symbols[j].fields[f].name == "Value" { all[k].symbols[j].fields[f].text = v.clone() }
+            }
+        }
+    }
+}
+
+/// Reads a root sheet and every sheet under it.
+pub fn load_screens(root: str) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
+    load_screens_with(root, Map.new())?
+}
+
+/// The same, with unsaved texts by path that win over the files.
+pub fn load_screens_with(root: str, texts: Map<str, str>) -> Vec<Screen> needs { std.sys.Fs } fails { BadSheet } {
+    let out: Vec<Screen> = []
+    let queue: Vec<str> = [std.path.normalize(root)]
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < queue.len() {
+        let file = queue[i].clone()
+        i += 1
+        if !seen.insert(file.clone()) { continue }
+        let found = texts.lookup(file)
+        if found.is_none() { found = (try std.sys.Fs.read_text(file)).ok() }
+        let .Some(text) = found else {
+            if i == 1 { fail BadSheet { file, at: 0 } }
+            continue
+        }
+        let s = Screen.parse(file, text)?
+        for c in s.sheets { queue.push(child_file(file, c.file)) }
+        out.push(move s)
+    }
+    if out[0].version < 20221002 { old_values(mut out) }
+    if out[0].version < 20230221 { for i in 0..out.len() { out[i].repair_power() } }
+    out
+}

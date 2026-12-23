@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const LEASE: Duration = Duration::from_secs(30);
 /// How long a finished edit stays marked on the canvas.
 pub const MARK: Duration = Duration::from_secs(2);
+/// An area nothing overlaps, for items guarded by id alone.
+pub const NOWHERE: Rect = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 const EVENTS: usize = 4096;
 
 struct Event {
@@ -197,7 +199,11 @@ impl Shared {
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
         let leases = self.coedit.leases.values().filter(|l| l.actor_id != HUMAN_ACTOR_ID).map(|l| l.updated_at + LEASE);
         let cursors = self.coedit.presences.values().map(|p| p.updated_at + LEASE);
-        let marks = self.marks.iter().map(|m| m.2 + MARK);
+        // Inside its own region an edit needs no second label.
+        let outside = |actor: &str, m: Rect| {
+            !self.coedit.leases.values().any(|l| l.actor_id == actor && union(l.bbox_mm, m) == l.bbox_mm)
+        };
+        let marks = self.marks.iter().filter(move |m| outside(&m.0, m.1)).map(|m| m.2 + MARK);
         let next = leases.chain(cursors).chain(marks).min()?;
         Some(next.saturating_duration_since(now).max(Duration::from_millis(50)))
     }
@@ -211,7 +217,11 @@ impl Shared {
             color: color(l.color_rgb()),
             active: !l.op_label.is_empty(),
         });
-        let marks = self.marks.iter().map(|(actor, area, _)| Presence {
+        // Inside its own region an edit needs no second label.
+        let outside = |actor: &str, m: Rect| {
+            !self.coedit.leases.values().any(|l| l.actor_id == actor && union(l.bbox_mm, m) == l.bbox_mm)
+        };
+        let marks = self.marks.iter().filter(move |m| outside(&m.0, m.1)).map(|(actor, area, _)| Presence {
             actor: actor.clone(),
             bounds: *area,
             color: color(actor_color_rgb(actor)),
@@ -254,10 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn holding_a_zone_guards_the_zone_and_not_what_is_inside_it() {
+        let mut s = Shared::default();
+        s.lease("power", "", LEFT, vec![1], "").unwrap();
+        assert!(s.person(Some((NOWHERE, vec![9])), true).is_empty());
+        assert!(s.allows("power", &[1], Some(LEFT)).is_ok());
+        assert!(s.allows("power", &[9], None).is_err());
+    }
+
+    #[test]
     fn an_edit_keeps_the_whole_region_and_silence_ends_it() {
         let mut s = Shared::default();
         s.lease("power", "", LEFT, vec![], "").unwrap();
         s.mark("power", Some([1., 1., 2., 2.]));
+        assert_eq!(s.presence().len(), 1);
+        s.mark("power", Some([20., 1., 22., 2.]));
         assert_eq!(s.presence().len(), 2);
         let now = Instant::now();
         assert!(!s.expire(now));

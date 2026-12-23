@@ -1,3 +1,467 @@
 namespace kicad_scene
 
-priv fn schematic(mut b: B) {}
+// KiCad's defaults, used where the file says 0.
+priv const THIN: i64 = 152_400
+priv const BUS_WIDTH: i64 = 304_800
+priv const DOT: i64 = 914_400
+
+priv const SHEET_LAYERS: [(i32, str); 16] = [
+    (2000, "Wires"), (2001, "Buses"), (2002, "Junctions"), (2003, "No connects"), (2004, "Labels"),
+    (2005, "Global labels"), (2006, "Hierarchical labels"), (2007, "Symbol bodies"), (2008, "Pins"),
+    (2009, "Pin names"), (2010, "Pin numbers"), (2011, "References"), (2012, "Values"), (2013, "Fields"),
+    (2014, "Sheets"), (2015, "Notes"),
+]
+
+priv fn schematic(mut b: B) {
+    for l in SHEET_LAYERS { declare(mut b, l.0, 5, l.1) }
+    if b.out.kind == SYMBOL_LIB { return library(mut b) }
+    let lib: Map<str, u64> = Map.new()
+    if find(b, 0, "lib_symbols") is .Some(l) { lib = catalogue(b, l) }
+    let j: u64 = 2
+    while j < b.nodes[0].after {
+        let next = b.nodes[j].after
+        if b.nodes[j].list { sheet_item(mut b, j, lib) }
+        j = next
+    }
+}
+
+priv fn catalogue(b: B, l: u64) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let j = l + 2
+    while j < b.nodes[l].after {
+        if tag(b, j, "symbol") { out.insert(string(b, j + 2), j) }
+        j = b.nodes[j].after
+    }
+    out
+}
+
+/// Every symbol of a library is drawn at the origin as unit 1; show one by
+/// taking its item's primitive range.
+priv fn library(mut b: B) {
+    let lib = catalogue(b, 0)
+    let j: u64 = 2
+    let f = Frame { sy: -1.0, ..HERE }
+    while j < b.nodes[0].after {
+        if tag(b, j, "symbol") {
+            let it = begin(mut b, j, SYMBOL, NONE, L_SYMBOL)
+            named(mut b, it, string(b, j + 2))
+            let from = j
+            if find(b, j, "extends") is .Some(e) { from = lib.lookup(string(b, e + 2)) ?? j }
+            body(mut b, from, it, 1, 1, f, Map.new())
+            fields(mut b, j, it, f, true, "")
+            finish(mut b, it)
+        }
+        j = b.nodes[j].after
+    }
+}
+
+priv fn sheet_item(mut b: B, j: u64, lib: Map<str, u64>) {
+    if tag(b, j, "symbol") { return symbol(mut b, j, lib) }
+    if tag(b, j, "sheet") { return sheet(mut b, j) }
+    if tag(b, j, "wire") || tag(b, j, "bus") {
+        let bus = tag(b, j, "bus")
+        let l = if bus { L_BUS } else { L_WIRE }
+        let it = begin(mut b, j, if bus { BUS } else { WIRE }, NONE, l)
+        let w = stroke(b, j)
+        let first = points(mut b, j, HERE)
+        if b.out.points.len() > first { located(mut b, it, b.out.points[first], 0) }
+        run(mut b, POLYLINE, l, first, if w > 0 { w } else if bus { BUS_WIDTH } else { THIN }, dash(b, j))
+        return finish(mut b, it)
+    }
+    if tag(b, j, "bus_entry") {
+        let it = begin(mut b, j, BUS, NONE, L_BUS)
+        let p = xy(b, j, "at", HERE)
+        located(mut b, it, p, 0)
+        line(mut b, L_BUS, p, Pt { x: p.x + child_num(b, j, "size", 1), y: p.y + child_num(b, j, "size", 2) }, THIN, 0)
+        return finish(mut b, it)
+    }
+    if tag(b, j, "junction") {
+        let it = begin(mut b, j, JUNCTION, NONE, L_JUNCTION)
+        let p = xy(b, j, "at", HERE)
+        located(mut b, it, p, 0)
+        let d = child_num(b, j, "diameter", 1)
+        circle(mut b, L_JUNCTION, p, if d > 0 { d / 2 } else { DOT / 2 }, 0, FILLED)
+        return finish(mut b, it)
+    }
+    if tag(b, j, "no_connect") {
+        let it = begin(mut b, j, NO_CONNECT, NONE, L_NO_CONNECT)
+        let p = xy(b, j, "at", HERE)
+        located(mut b, it, p, 0)
+        cross(mut b, L_NO_CONNECT, p, 609_600)
+        return finish(mut b, it)
+    }
+    if tag(b, j, "label") { return label(mut b, j, L_LABEL) }
+    if tag(b, j, "global_label") { return label(mut b, j, L_GLOBAL_LABEL) }
+    if tag(b, j, "hierarchical_label") { return label(mut b, j, L_HIER_LABEL) }
+    if tag(b, j, "netclass_flag") || tag(b, j, "directive_label") {
+        let it = begin(mut b, j, LABEL, NONE, L_LABEL)
+        let p = xy(b, j, "at", HERE)
+        let a = child_num(b, j, "at", 3)
+        located(mut b, it, p, a)
+        let q = map(frame(p.x, p.y, a), 0, 0 - child_num(b, j, "length", 1))
+        line(mut b, L_LABEL, p, q, THIN, 0)
+        circle(mut b, L_LABEL, q, 381_000, THIN, 0)
+        fields(mut b, j, it, HERE, false, "")
+        return finish(mut b, it)
+    }
+    if tag(b, j, "text") {
+        if hidden(b, j) { return }
+        let it = begin(mut b, j, TEXT_ITEM, NONE, L_NOTES)
+        words(mut b, j, string(b, j + 2), L_NOTES, HERE)
+        return finish(mut b, it)
+    }
+    if tag(b, j, "text_box") {
+        let it = begin(mut b, j, TEXT_ITEM, NONE, L_NOTES)
+        cell(mut b, j)
+        return finish(mut b, it)
+    }
+    if tag(b, j, "table") {
+        let it = begin(mut b, j, TEXT_ITEM, NONE, L_NOTES)
+        if find(b, j, "cells") is .Some(c) {
+            let k = c + 2
+            while k < b.nodes[c].after {
+                if b.nodes[k].list { cell(mut b, k) }
+                k = b.nodes[k].after
+            }
+        }
+        return finish(mut b, it)
+    }
+    if tag(b, j, "image") {
+        let it = begin(mut b, j, IMAGE, NONE, L_NOTES)
+        located(mut b, it, xy(b, j, "at", HERE), 0)
+        return finish(mut b, it)
+    }
+    let shape = j
+    if tag(b, j, "rule_area") {
+        let .Some(p) = find(b, j, "polyline") else { return }
+        shape = p
+    }
+    let before = b.out.prims.len()
+    let points_before = b.out.points.len()
+    let it = begin(mut b, shape, GRAPHIC, NONE, L_NOTES)
+    if graphic(mut b, shape, L_NOTES, HERE, THIN) { return finish(mut b, it) }
+    // Not drawable (lib_symbols, title_block...): take the item back.
+    assert before == b.out.prims.len() && points_before == b.out.points.len()
+    b.out.items.truncate(it.to_u64())
+    b.item = NONE
+}
+
+priv fn cross(mut b: B, l: i32, p: Pt, r: i64) {
+    line(mut b, l, Pt { x: p.x - r, y: p.y - r }, Pt { x: p.x + r, y: p.y + r }, THIN, 0)
+    line(mut b, l, Pt { x: p.x - r, y: p.y + r }, Pt { x: p.x + r, y: p.y - r }, THIN, 0)
+}
+
+priv fn cell(mut b: B, j: u64) {
+    let p = xy(b, j, "at", HERE)
+    let w = child_num(b, j, "size", 1)
+    let h = child_num(b, j, "size", 2)
+    let a = child_num(b, j, "at", 3)
+    let sw = stroke(b, j)
+    if sw >= 0 { rect(mut b, L_NOTES, p.x, p.y, p.x + w, p.y + h, if sw > 0 { sw } else { THIN }, filled(b, j) | dash(b, j), HERE) }
+    let m = child_num(b, j, "margins", 1)
+    text(mut b, j, string(b, j + 2), L_NOTES, Pt { x: p.x + m, y: p.y + m }, a, LEFT | TOP)
+}
+
+/// Text whose reading direction is given in a parent's own axes: find the
+/// upright angle and the justification that keep it covering the same area.
+/// `f` maps the parent's axes to the page.
+priv fn pose(f: Frame, udeg: i64, flags: u32, up: f64) -> (i64, u32) {
+    let (c, s) = turn(udeg)
+    let g = Frame { dx: 0, dy: 0, ..f }
+    // Reading direction and the direction from baseline to cap height.
+    let read = map(g, round(c * 1000.0), round(s * up * 1000.0))
+    let rise = map(g, round((0.0 - s) * 1000.0), round(c * up * 1000.0))
+    let level = std.num.max(read.x, 0 - read.x) > std.num.max(read.y, 0 - read.y)
+    let forward = if level { read.x > 0 } else { read.y < 0 }
+    let upright = if level { rise.y < 0 } else { rise.x < 0 }
+    let out = flags & (0xffff_ffff ^ (LEFT | RIGHT | TOP | BOTTOM | MIRROR))
+    if flags & LEFT != 0 { out |= if forward { LEFT } else { RIGHT } }
+    if flags & RIGHT != 0 { out |= if forward { RIGHT } else { LEFT } }
+    if flags & TOP != 0 { out |= if upright { TOP } else { BOTTOM } }
+    if flags & BOTTOM != 0 { out |= if upright { BOTTOM } else { TOP } }
+    (if level { 0 } else { 90_000_000 }, out)
+}
+
+/// Draw text, then turn it upright inside its parent.
+priv fn posed(mut b: B, node: u64, s: str, l: i32, p: Pt, udeg: i64, f: Frame, up: f64) {
+    let n = b.out.prims.len()
+    text(mut b, node, s, l, p, 0, 0)
+    if b.out.prims.len() == n { return }
+    let (a, flags) = pose(f, udeg, b.out.prims[n].flags, up)
+    b.out.prims[n].flags = flags
+    b.out.prims[n].x2 = a
+}
+
+priv fn label(mut b: B, j: u64, l: i32) {
+    let it = begin(mut b, j, LABEL, NONE, l)
+    let s = string(b, j + 2)
+    named(mut b, it, s)
+    let p = xy(b, j, "at", HERE)
+    let a = child_num(b, j, "at", 3)
+    located(mut b, it, p, a)
+    tab(mut b, j, s, l, p, a)
+    if l == L_GLOBAL_LABEL { fields(mut b, j, it, HERE, false, "") }
+    finish(mut b, it)
+}
+
+/// A label or sheet pin: text running away from `p` along `udeg`, with the
+/// direction marker KiCad draws for hierarchical and global labels.
+priv fn tab(mut b: B, j: u64, s: str, l: i32, p: Pt, udeg: i64) {
+    let f = frame(p.x, p.y, udeg)
+    let h: i64 = 1_270_000
+    if find(b, j, "effects") is .Some(e) {
+        if find(b, e, "font") is .Some(o) { if child_num(b, o, "size", 1) > 0 { h = child_num(b, o, "size", 1) } }
+    }
+    let n = b.out.prims.len()
+    // Plain labels sit on the wire, the others start past their marker.
+    if l == L_LABEL {
+        let lift = h * 15 / 100 + THIN / 2
+        let half = udeg % 180_000_000 == 0
+        text(mut b, j, s, l, if half { Pt { x: p.x, y: p.y - lift } } else { Pt { x: p.x - lift, y: p.y } }, 0, 0)
+    } else { text(mut b, j, s, l, map(f, h + h / 8, 0), 0, 0) }
+    if b.out.prims.len() == n { return }
+    let (a, flags) = pose(f, 0, LEFT | if l == L_LABEL { BOTTOM } else { 0 }, -1.0)
+    // Lifting always goes up the page, so a label's text hangs above it.
+    b.out.prims[n].flags = flags & (0xffff_ffff ^ TOP) | (if l == L_LABEL { BOTTOM } else { 0 }) | b.out.prims[n].flags & (BOLD | ITALIC)
+    b.out.prims[n].x2 = a
+    if l == L_LABEL { return }
+    let r = h / 2
+    let end = h
+    if l == L_GLOBAL_LABEL {
+        let (q0, _q1, q2, _q3) = text_box(b.out, b.out.prims[n])
+        end = h + h / 4 + std.num.max(std.num.max(q0.x, q2.x) - std.num.min(q0.x, q2.x), std.num.max(q0.y, q2.y) - std.num.min(q0.y, q2.y))
+    }
+    let kind: str = if find(b, j, "shape") is .Some(k) { string(b, k + 2) } else if b.nodes[j + 3].list { "passive" } else { string(b, j + 3) }
+    let near = kind == "input" || kind == "bidirectional" || kind == "tri_state"
+    let far = kind == "output" || kind == "bidirectional" || kind == "tri_state"
+    let first = b.out.points.len()
+    if near { b.out.points.push(p) }
+    b.out.points.push(map(f, if near { r } else { 0 }, 0 - r))
+    b.out.points.push(map(f, if far { end - r } else { end }, 0 - r))
+    if far { b.out.points.push(map(f, end, 0)) }
+    b.out.points.push(map(f, if far { end - r } else { end }, r))
+    b.out.points.push(map(f, if near { r } else { 0 }, r))
+    run(mut b, POLYGON, l, first, THIN, 0)
+}
+
+priv fn sheet(mut b: B, j: u64) {
+    let it = begin(mut b, j, SHEET, NONE, L_SHEET)
+    let p = xy(b, j, "at", HERE)
+    located(mut b, it, p, 0)
+    let w = stroke(b, j)
+    rect(mut b, L_SHEET, p.x, p.y, p.x + child_num(b, j, "size", 1), p.y + child_num(b, j, "size", 2), if w > 0 { w } else { THIN }, dash(b, j), HERE)
+    let k = j + 2
+    while k < b.nodes[j].after {
+        let next = b.nodes[k].after
+        if tag(b, k, "pin") {
+            let c = begin(mut b, k, SHEET_PIN, it, L_SHEET)
+            let s = string(b, k + 2)
+            named(mut b, c, s)
+            let q = xy(b, k, "at", HERE)
+            // Stored angle points out of the sheet, the text runs inwards.
+            let a = child_num(b, k, "at", 3)
+            located(mut b, c, q, a)
+            tab(mut b, k, s, L_SHEET, q, a + 180_000_000)
+            finish(mut b, c)
+        } else if tag(b, k, "property") && k + 3 < next {
+            if string(b, k + 2) == "Sheetname" { named(mut b, it, string(b, k + 3)) }
+        }
+        k = next
+    }
+    fields(mut b, j, it, HERE, false, "")
+    finish(mut b, it)
+}
+
+/// Visible properties. Anchors are page coordinates on a sheet and library
+/// coordinates in a library; `f` only turns the text in the first case.
+priv fn fields(mut b: B, j: u64, parent: u32, f: Frame, library: bool, suffix: str) {
+    let k = j + 2
+    while k < b.nodes[j].after {
+        let next = b.nodes[k].after
+        if tag(b, k, "property") && k + 3 < next && !b.nodes[k + 3].list && !hidden(b, k) && find(b, k, "at") is .Some(_) {
+            let key = string(b, k + 2)
+            let s = expand(b, string(b, k + 3))
+            let l = if key == "Reference" { L_REFERENCE } else if key == "Value" { L_VALUE } else { L_FIELD }
+            if key == "Reference" { s.push(suffix) }
+            if key == "Sheetname" || key == "Sheetfile" { l = L_SHEET }
+            if key == "Sheetfile" { s = "File: $s" }
+            if flag(b, k, "show_name") { s = "$key: $s" }
+            if !s.is_empty() {
+                let c = begin(mut b, k, FIELD, parent, l)
+                named(mut b, c, key)
+                let p = xy(b, k, "at", if library { f } else { HERE })
+                let a = child_num(b, k, "at", 3)
+                located(mut b, c, p, a)
+                posed(mut b, k, s, l, p, a, f, if library { 1.0 } else { -1.0 })
+                finish(mut b, c)
+            }
+        }
+        k = next
+    }
+}
+
+priv fn symbol(mut b: B, j: u64, lib: Map<str, u64>) {
+    let it = begin(mut b, j, SYMBOL, NONE, L_SYMBOL)
+    let id = find(b, j, "lib_id")
+    let key: str = if id is .Some(n) { string(b, n + 2) } else { "" }
+    named(mut b, it, key)
+    if find(b, j, "lib_name") is .Some(n) { key = string(b, n + 2) }
+    let p = xy(b, j, "at", HERE)
+    let a = child_num(b, j, "at", 3)
+    located(mut b, it, p, a)
+    let f = frame(p.x, p.y, a)
+    if find(b, j, "mirror") is .Some(m) {
+        f.mx = word(b, m + 2, "x")
+        f.my = word(b, m + 2, "y")
+    }
+    let unit = std.num.max(child_num(b, j, "unit", 1) / 1_000_000, 1)
+    let style = child_num(b, j, "body_style", 1) / 1_000_000
+    if style == 0 { style = std.num.max(child_num(b, j, "convert", 1) / 1_000_000, 1) }
+    let ids: Map<str, (u64, u64)> = Map.new()
+    b.vars.clear()
+    let k = j + 2
+    while k < b.nodes[j].after {
+        if tag(b, k, "pin") {
+            if find(b, k, "uuid") is .Some(u) { ids.insert(string(b, k + 2), uuid_parts(string(b, u + 2))) }
+        } else if tag(b, k, "property") && k + 3 < b.nodes[k].after && !b.nodes[k + 3].list {
+            let name = string(b, k + 2)
+            if name == "Reference" { b.vars.insert("REFERENCE", string(b, k + 3)) }
+            else if name == "Value" { b.vars.insert("VALUE", string(b, k + 3)) }
+            else if name == "Footprint" { b.vars.insert("FOOTPRINT", string(b, k + 3)) }
+            else if name == "Datasheet" { b.vars.insert("DATASHEET", string(b, k + 3)) }
+            b.vars.insert(move name, string(b, k + 3))
+        }
+        k = b.nodes[k].after
+    }
+    let suffix = ""
+    if lib.lookup(key) is .Some(l) {
+        if body(mut b, l, it, unit, style, Frame { sy: -1.0, ..f }, ids) > 1 {
+            // Units count A..Z, then AA like spreadsheet columns.
+            let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            let n = (unit - 1).to_u64()
+            if n >= 26 { suffix.push(letters[(n / 26 - 1) % 26..(n / 26 - 1) % 26 + 1]) }
+            suffix.push(letters[n % 26..n % 26 + 1])
+        }
+    }
+    fields(mut b, j, it, f, false, suffix)
+    if flag(b, j, "dnp") {
+        // KiCad crosses the whole body out.
+        let area: Option<kicad_geom.Box> = .None
+        for q in b.out.items[it.to_u64()].first_prim.to_u64()..b.out.prims.len() {
+            let r = b.out.prims[q]
+            if r.layer != L_SYMBOL && r.layer != L_PIN { continue }
+            if prim_box(b.out, r) is .Some(x) { area = .Some(if area is .Some(y) { kicad_geom.merge(x, y) } else { x }) }
+        }
+        if area is .Some(x) {
+            b.item = it
+            line(mut b, L_NOTES, Pt { x: x.lo.x, y: x.lo.y }, Pt { x: x.hi.x, y: x.hi.y }, 3 * THIN, 0)
+            line(mut b, L_NOTES, Pt { x: x.lo.x, y: x.hi.y }, Pt { x: x.hi.x, y: x.lo.y }, 3 * THIN, 0)
+        }
+    }
+    finish(mut b, it)
+}
+
+/// `NAME_<unit>_<style>`, 0 meaning every one.
+priv fn part_of(s: str) -> (i64, i64) {
+    let bars: Vec<u64> = []
+    for i in 0..s.len() { if s.byte(i) == '_' { bars.push(i) } }
+    if bars.len() < 2 { return (0, 0) }
+    let q = bars[bars.len() - 1]
+    let p = bars[bars.len() - 2]
+    (std.num.parse_i64(s[p + 1..q]) ?? 0, std.num.parse_i64(s[q + 1..s.len()]) ?? 0)
+}
+
+/// Draws the parts of a library symbol and returns how many units it has.
+priv fn body(mut b: B, l: u64, parent: u32, unit: i64, style: i64, f: Frame, ids: Map<str, (u64, u64)>) -> i64 {
+    let gap: i64 = 508_000
+    let names = true
+    let numbers = true
+    if find(b, l, "pin_names") is .Some(n) {
+        if find(b, n, "offset") is .Some(_) { gap = child_num(b, n, "offset", 1) }
+        names = !flag(b, n, "hide")
+    }
+    if find(b, l, "pin_numbers") is .Some(n) { numbers = !flag(b, n, "hide") }
+    let units: i64 = 1
+    let j = l + 2
+    while j < b.nodes[l].after {
+        let next = b.nodes[j].after
+        if tag(b, j, "symbol") {
+            let (u, s) = part_of(string(b, j + 2))
+            units = std.num.max(units, u)
+            if (u == 0 || u == unit) && (s == 0 || s == style) {
+                let k = j + 3
+                while k < next {
+                    let after = b.nodes[k].after
+                    if tag(b, k, "pin") { pin(mut b, k, parent, f, gap, names, numbers, ids) }
+                    else if tag(b, k, "text") {
+                        b.item = parent
+                        // Library text stores tenths of a degree.
+                        posed(mut b, k, expand(b, string(b, k + 2)), L_SYMBOL, xy(b, k, "at", f), child_num(b, k, "at", 3) / 10, f, 1.0)
+                    } else if b.nodes[k].list {
+                        b.item = parent
+                        let _ = graphic(mut b, k, L_SYMBOL, f, THIN)
+                    }
+                    k = after
+                }
+            }
+        }
+        j = next
+    }
+    b.item = parent
+    units
+}
+
+priv fn pin(mut b: B, j: u64, parent: u32, f: Frame, gap: i64, names: bool, numbers: bool, ids: Map<str, (u64, u64)>) {
+    let it = begin(mut b, j, PIN, parent, L_PIN)
+    let number: str = if find(b, j, "number") is .Some(n) { string(b, n + 2) } else { "" }
+    let name: str = if find(b, j, "name") is .Some(n) { string(b, n + 2) } else { "" }
+    named(mut b, it, number)
+    if ids.lookup(number) is .Some(u) {
+        b.out.items[it.to_u64()].uuid_hi = u.0
+        b.out.items[it.to_u64()].uuid_lo = u.1
+    }
+    let x = child_num(b, j, "at", 1)
+    let y = child_num(b, j, "at", 2)
+    let a = child_num(b, j, "at", 3)
+    let len = child_num(b, j, "length", 1)
+    let tip = map(f, x, y)
+    located(mut b, it, tip, a)
+    if flag(b, j, "hide") { return finish(mut b, it) }
+    let (c, s) = turn(a)
+    let ux = round(c)
+    let uy = round(s)
+    // Page direction from the connection point towards the body.
+    let g = Frame { dx: 0, dy: 0, ..f }
+    let d = map(g, ux, uy)
+    let ball: i64 = if word(b, j + 3, "inverted") || word(b, j + 3, "inverted_clock") { 635_000 } else { 0 }
+    let root = Pt { x: tip.x + d.x * len, y: tip.y + d.y * len }
+    line(mut b, L_PIN, tip, Pt { x: root.x - d.x * ball * 2, y: root.y - d.y * ball * 2 }, THIN, 0)
+    if ball > 0 { circle(mut b, L_PIN, Pt { x: root.x - d.x * ball, y: root.y - d.y * ball }, ball, THIN, 0) }
+    if word(b, j + 3, "clock") || word(b, j + 3, "inverted_clock") {
+        let r: i64 = 635_000
+        let first = b.out.points.len()
+        b.out.points.push(Pt { x: root.x - d.y * r, y: root.y + d.x * r })
+        b.out.points.push(Pt { x: root.x + d.x * r * 2, y: root.y + d.y * r * 2 })
+        b.out.points.push(Pt { x: root.x + d.y * r, y: root.y - d.x * r })
+        run(mut b, POLYLINE, L_PIN, first, THIN, 0)
+    }
+    if word(b, j + 2, "no_connect") { cross(mut b, L_PIN, tip, 254_000) }
+    let turned: i64 = if d.x != 0 { 0 } else { 90_000_000 }
+    let away: u32 = if d.x > 0 || d.y < 0 { LEFT } else { RIGHT }
+    let mid = Pt { x: tip.x + d.x * len / 2, y: tip.y + d.y * len / 2 }
+    // Beside a pin means above it, or left of it when it is vertical.
+    let lift: i64 = 254_000
+    if names && name != "~" && !name.is_empty() {
+        let at = find(b, j, "name") ?? j
+        if gap > 0 { text(mut b, at, name, L_PIN_NAME, Pt { x: root.x + d.x * gap, y: root.y + d.y * gap }, turned, away) }
+        else { text(mut b, at, name, L_PIN_NAME, beside(mid, d, 0 - lift), turned, BOTTOM) }
+    }
+    if numbers && !number.is_empty() && len > 0 {
+        let at = find(b, j, "number") ?? j
+        let below = gap == 0 && names && name != "~" && !name.is_empty()
+        text(mut b, at, number, L_PIN_NUMBER, beside(mid, d, if below { lift } else { 0 - lift }), turned, if below { TOP } else { BOTTOM })
+    }
+    finish(mut b, it)
+}
+
+priv fn beside(p: Pt, d: Pt, k: i64) -> Pt { if d.x != 0 { Pt { x: p.x, y: p.y + k } } else { Pt { x: p.x + k, y: p.y } } }

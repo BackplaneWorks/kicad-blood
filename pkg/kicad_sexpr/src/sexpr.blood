@@ -8,17 +8,19 @@ pub struct Node { pub start: u64, pub end: u64, pub after: u64, pub list: bool }
 pub struct Bad { pub at: u64 }
 
 pub fn parse(source: str) -> Vec<Node> fails { Bad } {
-    let nodes: Vec<Node> = []
+    let text: [u8] = source
+    // A dense 30 MB board has one node per 6.8 bytes.
+    let nodes: Vec<Node> = Vec.with_capacity(text.len() / 6 + 4)
     let stack: Vec<u64> = []
     let i: u64 = 0
     if source.starts_with("﻿") { i = 3 }
-    while i < source.len() {
+    while i < text.len() {
         let start = i
-        let c = source.byte(i)
+        let c = text[i]
         i += 1
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
         if c == '#' || c == ';' {
-            while i < source.len() && source.byte(i) != '\n' { i += 1 }
+            while i < text.len() && text[i] != '\n' { i += 1 }
             continue
         }
         if c == ')' {
@@ -34,17 +36,26 @@ pub fn parse(source: str) -> Vec<Node> fails { Bad } {
             if stack.is_empty() { fail Bad { at: start } }
             if c == '"' {
                 loop {
-                    if i >= source.len() { fail Bad { at: start } }
-                    let b = source.byte(i)
+                    if i >= text.len() { fail Bad { at: start } }
+                    let b = text[i]
                     i += 1
                     if b == '"' { break }
                     if b == '\\' { i += 1 }
                 }
             } else {
-                while i < source.len() {
-                    let b = source.byte(i)
+                while i < text.len() {
+                    let b = text[i]
                     if b <= 32 || b == '(' || b == ')' || b == '"' { break }
                     i += 1
+                }
+                // Some KiCad versions wrote `(curved_edges no)filter_ratio 0.9)`
+                // in teardrops and KiCad still reads it. Give it its list, which
+                // then starts at the name instead of at a bracket.
+                if c == 'f' && i - start == 12 && text[start-1] == ')' && source[start..i] == "filter_ratio" &&
+                    is_teardrop_parent(source, nodes, stack[stack.len()-1]) {
+                    let inner = nodes.len() + 1
+                    stack.push(nodes.len())
+                    nodes.push(Node { start, end: i, after: inner, list: true })
                 }
             }
         }
@@ -54,6 +65,12 @@ pub fn parse(source: str) -> Vec<Node> fails { Bad } {
     if !stack.is_empty() { fail Bad { at: nodes[stack[0]].start } }
     if nodes.is_empty() { fail Bad { at: i } }
     nodes
+}
+
+priv fn is_teardrop_parent(source: str, nodes: [Node], parent: u64) -> bool {
+    if parent+1 >= nodes.len() { return false }
+    let head = nodes[parent+1]
+    !head.list && source[head.start..head.end] == "teardrops"
 }
 
 pub fn child(source: str, nodes: [Node], parent: u64, name: str) -> Option<u64> {
@@ -84,8 +101,12 @@ pub fn write(source: str, nodes: [Node]) -> str {
         out.push(source[cursor..n.start])
         if n.list {
             ends.push(n.end)
-            out.push("(")
-            cursor = n.start + 1
+            cursor = n.start
+            // Absent on the lists that parse had to open itself.
+            if source.byte(n.start) == '(' {
+                out.push("(")
+                cursor += 1
+            }
         } else {
             out.push(source[n.start..n.end])
             cursor = n.end
@@ -124,9 +145,31 @@ test "siblings, escaped quotes, comments, multiple roots" {
     assert tree[0].after == tree.len()-1
 }
 
+test "a teardrop ratio without its opening bracket is still a list" {
+    let src = "(pad (teardrops (curved_edges no)filter_ratio 0.9)\n (enabled yes)) (uuid \"a\"))"
+    let tree = parse(src)?
+    assert tree[0].after == tree.len() && write(src, tree) == src
+    let t = child(src, tree, 0, "teardrops") ?? 0
+    let r = child(src, tree, t, "filter_ratio") ?? 0
+    assert r > 0 && src[tree[r + 2].start..tree[r + 2].end] == "0.9" && src[tree[r].start..tree[r].end] == "filter_ratio 0.9)"
+    assert child(src, tree, t, "enabled") is .Some(_)
+    assert child(src, tree, 0, "uuid") is .Some(_)
+    let good = "(teardrops (filter_ratio 0.9) (x \"filter_ratio\"))"
+    assert parse(good)?.len() == 8 && write(good, parse(good)?) == good
+}
+
 test "reject incomplete input" {
     for s in ["", "(", ")", "())", "(\"a\\", "(\"a)", "atom"] {
         assert (try parse(s)).is_err()
     }
     assert (try project("{")).is_err()
+}
+
+test "bare filter_ratio atoms outside legacy teardrops remain ordinary atoms" {
+    for src in ["(property filter_ratio 1)", "(custom (x)filter_ratio 1)", "(teardrops filter_ratio 1)"] {
+        let tree = parse(src)?
+        assert tree[0].after == tree.len()
+        assert child(src,tree,0,"filter_ratio").is_none()
+        assert write(src,tree) == src
+    }
 }

@@ -1,6 +1,6 @@
 namespace kicad_ffi
 
-priv fn zone_call(mut s: Session, name: str, input: str, cap: u64) -> (i32, u64, str) {
+priv fn zone_call(mut s: Session, name: str, input: str, cap: u64) -> (i32, u64, str) needs { std.sys.Clock } {
     let buf: Vec<u8> = []
     for _ in 0..cap { buf.push(0) }
     let size: u64 = 0
@@ -11,40 +11,85 @@ priv fn zone_call(mut s: Session, name: str, input: str, cap: u64) -> (i32, u64,
 }
 
 test "zone patch is one item and commit observes holds and sizing" {
-    let board = r#"(kicad_pcb (version 20261031) (generator "test")
+    provide { std.sys.Clock.Live } {
+        let board = r#"(kicad_pcb (version 20261031) (generator "test")
         (zone (uuid "00000000-0000-0000-0000-000000000001") (net "A") (layer "F.Cu")
         (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#
-    let replacement = r#"{"uuid":"00000000-0000-0000-0000-000000000001","layer":"F.Cu","pours":[{"points":[{"x":0,"y":0},{"x":10,"y":0},{"x":10,"y":10}]}]}"#
-    let query = r#"{"layer":"F.Cu","net":"A"}"#
-    let .Ok(source) = try kicad_doc.open(board) else { assert false
-        return }
-    let scene_opt: Option<kicad_scene.Scene> = try kicad_scene.build(board.clone())
-    let .Some(scene) = scene_opt else { assert false
-        return }
+        let replacement = r#"{"uuid":"00000000-0000-0000-0000-000000000001","layer":"F.Cu","pours":[{"points":[{"x":0,"y":0},{"x":10,"y":0},{"x":10,"y":10}]}]}"#
+        let query = r#"{"layer":"F.Cu","net":"A"}"#
+        let .Ok(source) = try kicad_doc.open(board) else { assert false
+            return }
+        let scene_opt: Option<kicad_scene.Scene> = try kicad_scene.build(board.clone())
+        let .Some(scene) = scene_opt else { assert false
+            return }
+        let s = Session { source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "" }
+        let (small, n, _) = zone_call(mut s, "zone.patch", replacement, 0)
+        assert small == E_SMALL && n > 0
+        let (rc, _, result) = zone_call(mut s, "zone.patch", replacement, n)
+        assert rc == OK && result.starts_with("(zone") && result.contains("filled_polygon")
+        let (bad, _, _) = zone_call(mut s, "zone.patch", "{", 128)
+        assert bad == E_PARSE
+        let (ok, _, before) = zone_call(mut s, "kiapi.backplane.v2.QueryNetPoursAndIslands", query, 2048)
+        assert ok == OK && before.contains(r#""pours":[]"#)
+        let tx = begin(mut s, "power", "pour")
+        let request = "{\"tx\":$tx,\"base_seq\":0,\"replacements\":[$replacement]}"
+        let (short, needed, _) = zone_call(mut s, "zone.commit", request, 0)
+        assert short == E_SMALL
+        assert s.source.doc.held.insert("00000000-0000-0000-0000-000000000001")
+        let (busy, _, _) = zone_call(mut s, "zone.commit", request, needed)
+        assert busy == E_BUSY
+        assert s.source.doc.held.remove("00000000-0000-0000-0000-000000000001")
+        let now = millis()
+        let zone = ["00000000-0000-0000-0000-000000000001"]
+        let live = kicad_doc.claim(mut s.source.doc.leases, "other", false, zone, [], now, 600000)
+        assert live.status == "ok"
+        let (claimed, _, _) = zone_call(mut s, "zone.commit", request, needed)
+        assert claimed == E_CLAIMED
+        assert (s.conflicts.lookup("power") ?? "").contains(r#""actor":"other""#)
+        assert kicad_doc.release_claim(mut s.source.doc.leases, "other", live.token)
+        // A claim that ran out must not block, with nobody else advancing time.
+        assert kicad_doc.claim(mut s.source.doc.leases, "gone", false, zone, [], now, 1).status == "ok"
+        while millis() <= now + 1 { }
+        let (done, _, _) = zone_call(mut s, "zone.commit", request, needed)
+        assert done == OK && s.conflicts.is_empty()
+        let (duplicate, _, _) = zone_call(mut s, "zone.commit", request, needed)
+        assert duplicate == E_NO_TX
+        let (_, _, after) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
+        assert after != before && after.contains(r#""x":10"#)
+        assert step(mut s, "power", true) == OK
+        let (_, _, restored) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
+        assert restored == before
+    }
+}
+
+test "document refill stages owned jobs and invalidates cached output after undo" {
+    let board = r#"(kicad_pcb (version 20261031) (generator "test")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (zone (uuid "00000000-0000-0000-0000-000000000001") (net "A") (layer "F.Cu")
+        (fill yes (island_removal_mode 1))
+        (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1))))
+        (segment (uuid "00000000-0000-0000-0000-000000000002") (net "B") (layer "F.Cu")
+        (start 0 0.5) (end 1 0.5) (width 0.1)))"#
+    let source = kicad_doc.open(board)?
+    let scene = kicad_scene.build(board.clone())?
     let s = Session { source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "" }
-    let (small, n, _) = zone_call(mut s, "zone.patch", replacement, 0)
-    assert small == E_SMALL && n > 0
-    let (rc, _, result) = zone_call(mut s, "zone.patch", replacement, n)
-    assert rc == OK && result.starts_with("(zone") && result.contains("filled_polygon")
-    let (bad, _, _) = zone_call(mut s, "zone.patch", "{", 128)
-    assert bad == E_PARSE
-    let (ok, _, before) = zone_call(mut s, "kiapi.backplane.v2.QueryNetPoursAndIslands", query, 2048)
-    assert ok == OK && before.contains(r#""pours":[]"#)
-    let tx = begin(mut s, "power", "pour")
-    let request = "{\"tx\":$tx,\"base_seq\":0,\"replacements\":[$replacement]}"
-    let (short, needed, _) = zone_call(mut s, "zone.commit", request, 0)
-    assert short == E_SMALL
-    assert s.source.doc.held.insert("00000000-0000-0000-0000-000000000001")
-    let (busy, _, _) = zone_call(mut s, "zone.commit", request, needed)
-    assert busy == E_BUSY
-    assert s.source.doc.held.remove("00000000-0000-0000-0000-000000000001")
-    let (done, _, _) = zone_call(mut s, "zone.commit", request, needed)
-    assert done == OK
-    let (duplicate, _, _) = zone_call(mut s, "zone.commit", request, needed)
-    assert duplicate == E_NO_TX
-    let (_, _, after) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
-    assert after != before && after.contains(r#""x":10"#)
-    assert step(mut s, "power", true) == OK
-    let (_, _, restored) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
-    assert restored == before
+    let input = r#"{"base_seq":0,"layer":"F.Cu","uuids":["00000000-0000-0000-0000-000000000001"]}"#
+    let jobs: Vec<pcbnew.polygon.Zone> = []
+    let n: u64 = 0
+    let buf: Vec<u8> = []
+    assert stage_refill(mut s,input,mut jobs,mut buf.items.slice_mut(0,0),mut n) == OK
+    assert jobs.len() == 1 && jobs[0].obstacles.len() == 1
+    s.routing[0].refill_key = input.clone()
+    s.routing[0].refill_payload = "cached"
+    let edit = kicad_doc.Edit { id: "00000000-0000-0000-0000-000000000002", value: .None }
+    assert kicad_doc.atomic(mut s.source.doc,0,"power","remove",[edit]).changed == 1
+    assert stage_refill(mut s,input,mut jobs,mut buf.items.slice_mut(0,0),mut n) == E_STALE
+    let q = input.replace(":0,",":1,")
+    assert stage_refill(mut s,q,mut jobs,mut buf.items.slice_mut(0,0),mut n) == OK
+    assert jobs[1].obstacles.is_empty() && jobs[0].obstacles.len() == 1
+    assert s.routing[0].refill_key.is_empty()
+    assert kicad_doc.undo(mut s.source.doc,"power")
+    let q2 = input.replace(":0,",":2,")
+    assert stage_refill(mut s,q2,mut jobs,mut buf.items.slice_mut(0,0),mut n) == OK
+    assert jobs[2].obstacles.len() == 1
 }

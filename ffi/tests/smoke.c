@@ -22,6 +22,58 @@ static uint8_t *text(uint64_t doc, uint64_t *n) {
 
 static int same(const kicad_scene_Item *a, const kicad_scene_Item *b) { return a->uuid_hi == b->uuid_hi && a->uuid_lo == b->uuid_lo; }
 
+static int has(uint8_t *json, const char *want) { return strstr((char *)json, want) != NULL; }
+
+/* An area claim stops another actor's commit into it, and nothing else. */
+static void claims(uint64_t doc, const kicad_scene_Item *a, const kicad_scene_Item *b) {
+    static uint8_t j[1 << 16];
+    uint64_t n = 0, t1 = 0, t2 = 0, tx = 0, rev = 0;
+    kicad_ffi_Region area = { a->x0, a->y0, a->x1, a->y1, 0 };
+    kicad_ffi_Uuid ua = { a->uuid_hi, a->uuid_lo }, ub = { b->uuid_hi, b->uuid_lo };
+    CHECK(kb_claim(doc, S("agent:1"), 0, NULL, 0, &area, 1, 60000, &t1) == KB_OK && t1);
+    CHECK(kb_claim(doc, S("agent:2"), 0, &ua, 1, &area, 1, 60000, &t2) == KB_E_CLAIMED);
+    CHECK(kb_conflict(doc, S("agent:2"), j, sizeof j - 1, &n) == KB_OK);
+    j[n] = 0;
+    CHECK(has(j, "agent:1") && has(j, "\"area\":[{"));
+    /* b moves so that it lands on a's area: refused by geometry, not by uuid. */
+    CHECK(kb_tx_begin(doc, S("agent:2"), S("trespass"), &tx) == KB_OK);
+    CHECK(kb_tx_move(doc, tx, ub.hi, ub.lo, a->x0 - b->x0, a->y0 - b->y0) == KB_OK);
+    CHECK(kb_tx_commit(doc, tx, &rev) == KB_E_CLAIMED);
+    CHECK(kb_tx_commit(doc, tx, &rev) == KB_E_NO_TX);
+    CHECK(kb_claim_heartbeat(doc, S("agent:1"), t1, 60000) == KB_OK);
+    CHECK(kb_claim_release(doc, S("agent:2"), t1) == KB_E_NOT_FOUND);
+    /* The person takes the area over; the agent notices at its heartbeat. */
+    CHECK(kb_claim(doc, S(""), 1, NULL, 0, &area, 1, 60000, &t2) == KB_OK);
+    CHECK(kb_claim_heartbeat(doc, S("agent:1"), t1, 60000) == KB_E_NOT_FOUND);
+    CHECK(kb_claim_release(doc, S(""), t2) == KB_OK);
+    CHECK(kb_changes(doc, 0, 0, j, sizeof j - 1, &n) == KB_OK);
+    j[n] = 0;
+    CHECK(has(j, "\"lost\":false") && has(j, "agent move") && !has(j, "trespass") && has(j, "\"bounds\":[{"));
+}
+
+/* Rotate, replace, delete and roll back, ending where it started. */
+static void others(uint64_t doc, const kicad_scene_Item *a) {
+    uint64_t tx = 0, rev = 0, n = 0;
+    static uint8_t t1[1 << 24], t2[1 << 24];
+    CHECK(kb_item_sexpr(doc, 0, a->uuid_hi, a->uuid_lo, t1, sizeof t1, &n) == KB_OK);
+    uint64_t len = n;
+    CHECK(kb_tx_begin(doc, S(""), S("turn"), &tx) == KB_OK);
+    int32_t r = kb_tx_rotate(doc, tx, a->uuid_hi, a->uuid_lo, 90000000, a->at_x, a->at_y);
+    CHECK(r == KB_OK);
+    for (int i = 0; i < 3; i++) CHECK(kb_tx_rotate(doc, tx, a->uuid_hi, a->uuid_lo, 90000000, a->at_x, a->at_y) == KB_OK);
+    CHECK(kb_tx_delete(doc, tx, a->uuid_hi, a->uuid_lo) == KB_OK);
+    CHECK(kb_item_sexpr(doc, tx, a->uuid_hi, a->uuid_lo, t2, sizeof t2, &n) == KB_E_NOT_FOUND);
+    CHECK(kb_tx_put(doc, tx, a->uuid_hi, a->uuid_lo, t1, len) == KB_OK);
+    CHECK(kb_tx_rollback(doc, tx) == KB_OK);
+    CHECK(kb_tx_begin(doc, S(""), S("delete"), &tx) == KB_OK);
+    CHECK(kb_tx_delete(doc, tx, a->uuid_hi, a->uuid_lo) == KB_OK);
+    CHECK(kb_tx_commit(doc, tx, &rev) == KB_OK);
+    CHECK(kb_item_sexpr(doc, 0, a->uuid_hi, a->uuid_lo, t2, sizeof t2, &n) == KB_E_NOT_FOUND);
+    CHECK(kb_undo(doc, S("")) == KB_OK);
+    CHECK(kb_redo(doc, S("")) == KB_OK);
+    CHECK(kb_undo(doc, S("")) == KB_OK);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc > 1);
     CHECK(kb_abi_version() == 1);
@@ -69,7 +121,8 @@ int main(int argc, char **argv) {
     kicad_scene_Item pick[2];
     int have = 0;
     for (uint64_t i = 0; i < in.item_count && have < 2; i++)
-        if (items[i].parent == KB_NONE && items[i].uuid_hi && items[i].prim_count && items[i].kind != KB_ITEM_DIMENSION) pick[have++] = items[i];
+        /* In a footprint file the footprint has no id and its children are edited. */
+        if ((items[i].parent == KB_NONE || (in.kind == KB_DOC_FOOTPRINT_FILE && !items[items[i].parent].uuid_hi)) && items[i].uuid_hi && items[i].prim_count && items[i].kind != KB_ITEM_DIMENSION) pick[have++] = items[i];
     if (have == 2) {
         uint64_t a = 0, b = 0, rev = 0;
         CHECK(kb_tx_begin(doc, S(""), S("person move"), &a) == KB_OK);
@@ -90,9 +143,19 @@ int main(int argc, char **argv) {
             if (same(&items[i], &pick[0])) CHECK(items[i].x0 == pick[0].x0 + 1270000 && items[i].y0 == pick[0].y0 - 2540000);
             if (same(&items[i], &pick[1])) CHECK(items[i].x1 == pick[1].x1 + 2540000 && items[i].y1 == pick[1].y1);
         }
+        if (in.kind == KB_DOC_FOOTPRINT_FILE) {
+            const char *line = "(fp_line (start 0 0) (end 1.5 0) (stroke (width 0.1) (type solid)) (layer \"F.Fab\") (uuid \"00000000-0000-4000-8000-00000000adde\"))";
+            CHECK(kb_tx_begin(doc, S(""), S("add"), &a) == KB_OK);
+            CHECK(kb_tx_put(doc, a, 0x4000, 0x800000000000addeull, S(line)) == KB_OK);
+            CHECK(kb_tx_commit(doc, a, &rev) == KB_OK);
+            CHECK(kb_doc_info(doc, &in2) == KB_OK && in2.item_count == in.item_count + 1);
+        }
         if (argc > 2) CHECK(kb_doc_save(doc, S(argv[2])) == KB_OK);
+        if (in.kind == KB_DOC_FOOTPRINT_FILE) CHECK(kb_undo(doc, S("")) == KB_OK);
         CHECK(kb_undo(doc, S("")) == KB_OK);
         CHECK(kb_undo(doc, S("agent:1")) == KB_OK);
+        claims(doc, &pick[0], &pick[1]);
+        others(doc, &pick[0]);
     }
     uint8_t *after = text(doc, &len1);
     CHECK(len0 == len1 && memcmp(before, after, len0) == 0);

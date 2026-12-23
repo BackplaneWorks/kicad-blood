@@ -1,0 +1,213 @@
+/// Several actors on one document: claims, what changed, and why an edit was
+/// refused. Structured answers are JSON because they are read by people and
+/// agents, not in a render loop.
+namespace kicad_ffi
+
+@repr(C) @derive(Copy)
+pub struct Uuid { pub hi: u64, pub lo: u64 }
+
+/// Area in nm. Bit n of `layers` is layer id n; 0 means every layer.
+@repr(C) @derive(Copy)
+pub struct Region { pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64, pub layers: u64 }
+
+@derive(std.Json)
+priv struct RegionJson { x0: i64, y0: i64, x1: i64, y1: i64, layers: u64 }
+
+@derive(std.Json)
+priv struct ConflictJson {
+    status: str
+    revision: u64
+    actor: str
+    item: str
+    item_revision: u64
+    token: u64
+    area: Vec<RegionJson>
+}
+
+@derive(std.Json)
+priv struct ChangeJson {
+    base_revision: u64
+    revision: u64
+    actor: str
+    label: str
+    created: Vec<str>
+    modified: Vec<str>
+    deleted: Vec<str>
+    areas: Vec<RegionJson>
+    bounds: Vec<RegionJson>
+    nets: Vec<str>
+    rebased: bool
+    undo: bool
+}
+
+@derive(std.Json)
+priv struct ChangesJson { revision: u64, lost: bool, changes: Vec<ChangeJson> }
+
+@derive(std.Json)
+priv struct NoticeJson { actor: str, kind: str, item: str, revision: u64 }
+
+priv fn plain(r: kicad_doc.Region) -> RegionJson { RegionJson { x0: r.x1, y0: r.y1, x1: r.x2, y1: r.y2, layers: r.layers } }
+
+/// Record or clear the actor's conflict and give the ABI code.
+priv fn settle(mut s: Session, actor: str, r: kicad_doc.Outcome) -> i32 {
+    let code = status(r.status)
+    if code == OK {
+        let _ = s.conflicts.remove(actor)
+        return OK
+    }
+    // The document says BUSY for a foreign claim and for a held item alike.
+    if code == E_BUSY && r.conflict_token != 0 { code = E_CLAIMED }
+    let area: Vec<RegionJson> = []
+    if r.conflict_region is .Some(q) { area.push(plain(q)) }
+    s.error = r.status.clone()
+    s.conflicts.insert(actor.clone(), std.json.encode(ConflictJson {
+        status: r.status.clone(), revision: r.seq, actor: r.conflict_actor.clone(), item: r.conflict_id.clone(),
+        item_revision: r.conflict_seq, token: r.conflict_token, area: move area,
+    }))
+    code
+}
+
+/// Claim items and areas for `ttl_ms`, renewed by kb_claim_heartbeat. While a
+/// claim lives, commits by other actors that touch it answer KB_E_CLAIMED.
+/// `human` takes over agents' claims it overlaps; set it only for input from
+/// the person at this machine. Overlap otherwise answers KB_E_CLAIMED and
+/// kb_conflict names the holder.
+@export("kb_claim")
+pub fn c_claim(doc: u64, actor: [u8], human: u32, items: [Uuid], areas: [Region], ttl_ms: u64, mut token: u64) -> i32 {
+    token = 0
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let ids: Vec<str> = []
+    for u in items { ids.push(kicad_scene.uuid_text(u.hi, u.lo)) }
+    let boxes: Vec<kicad_doc.Region> = []
+    for r in areas {
+        if r.x0 > r.x1 || r.y0 > r.y1 { return E_INVALID }
+        boxes.push(kicad_doc.Region { x1: r.x0, y1: r.y0, x2: r.x1, y2: r.y1, layers: r.layers })
+    }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let now = provide { std.sys.Clock.Live } { millis() }
+    let r = kicad_doc.claim(mut s.source.doc.leases, a, human != 0, ids, boxes, now, ttl_ms)
+    let code = status(r.status)
+    if code == OK {
+        token = r.token
+        let _ = s.conflicts.remove(a)
+    } else {
+        let area: Vec<RegionJson> = []
+        if r.r#region is .Some(q) { area.push(plain(q)) }
+        s.conflicts.insert(a.clone(), std.json.encode(ConflictJson {
+            status: if code == E_CLAIMED { "CLAIMED" } else { "INVALID" }, revision: kicad_doc.sequence(s.source.doc),
+            actor: r.owner.clone(), item: r.id.clone(), item_revision: 0, token: r.token, area: move area,
+        }))
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// KB_E_NOT_FOUND when the claim expired or was taken over: claim again.
+@export("kb_claim_heartbeat")
+pub fn c_heartbeat(doc: u64, actor: [u8], token: u64, ttl_ms: u64) -> i32 {
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let now = provide { std.sys.Clock.Live } { millis() }
+    let ok = kicad_doc.heartbeat(mut s.source.doc.leases, a, token, now, ttl_ms)
+    std.hot.box_restore(move lease, move s)
+    if ok { OK } else { E_NOT_FOUND }
+}
+
+@export("kb_claim_release")
+pub fn c_unclaim(doc: u64, actor: [u8], token: u64) -> i32 {
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let ok = kicad_doc.release_claim(mut s.source.doc.leases, a, token)
+    std.hot.box_restore(move lease, move s)
+    if ok { OK } else { E_NOT_FOUND }
+}
+
+/// JSON {status, revision, actor, item, item_revision, token, area[]} for the
+/// actor's last refused claim, commit, undo or redo. KB_E_NOT_FOUND if none.
+@export("kb_conflict")
+pub fn c_conflict(doc: u64, actor: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = match s.conflicts.lookup(a) {
+        .Some(t) => copy_bytes(t, mut out, mut needed),
+        .None => E_NOT_FOUND,
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// JSON {revision, lost, changes[]} for revisions after `since`, oldest
+/// first, at most `limit` (0 for 256). `lost` means the log no longer reaches
+/// back that far: reread the scene. `areas` are the places touched, `bounds`
+/// their union (empty when unknown: look the items up), `nets` the old and new
+/// nets named in the changed items.
+@export("kb_changes")
+pub fn c_changes(doc: u64, since: u64, limit: u32, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let page = kicad_doc.subscribe(s.source.doc, since, limit)
+    let list: Vec<ChangeJson> = []
+    for c in page.events {
+        let areas: Vec<RegionJson> = []
+        for r in c.regions { areas.push(plain(r)) }
+        let bounds: Vec<RegionJson> = []
+        if c.dirty_bbox is .Some(b) { bounds.push(plain(b)) }
+        list.push(ChangeJson {
+            base_revision: c.base_seq, revision: c.seq, actor: c.actor.clone(), label: c.description.clone(),
+            created: c.created.clone(), modified: c.modified.clone(), deleted: c.deleted.clone(),
+            areas: move areas, bounds: move bounds, nets: c.touched_nets.clone(), rebased: c.rebased, undo: c.undo,
+        })
+    }
+    let code = copy_bytes(std.json.encode(ChangesJson { revision: page.current_seq, lost: page.lost, changes: move list }), mut out, mut needed)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+/// JSON [{actor, kind, item, revision}] about this actor's deferred edits:
+/// deferred, rebased, dropped, undo_took_back. `clear` empties the list, but
+/// only once it has been delivered whole.
+@export("kb_notices")
+pub fn c_notices(doc: u64, actor: [u8], clear: u32, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let .Some(a) = utf8(actor) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let list: Vec<NoticeJson> = []
+    for n in kicad_doc.notices(mut s.source.doc, a, false) {
+        list.push(NoticeJson { actor: n.actor.clone(), kind: n.kind.clone(), item: n.id.clone(), revision: n.seq })
+    }
+    let code = copy_bytes(std.json.encode(list), mut out, mut needed)
+    if code == OK && clear != 0 { let _ = kicad_doc.notices(mut s.source.doc, a, true) }
+    std.hot.box_restore(move lease, move s)
+    code
+}

@@ -1,0 +1,591 @@
+//! Project manager: the files of a KiCad project as a tree (schematic hierarchy, board, libraries, outputs),
+//! and new projects. Reading happens off the UI thread; opening a file is the embedding pane's business.
+use super::sexpr::{self, Sexpr, atom, list, num, quote};
+use crate::theme::Theme;
+use gpui::{
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Render, SharedString, Window, div, prelude::*,
+    px, uniform_list,
+};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Schematic,
+    Board,
+    SymbolLibrary,
+    Footprint,
+    /// A folder of footprints or of unpacked symbols; it opens in the tree, not in an editor.
+    Library,
+    Rules,
+    Section,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub kind: FileKind,
+    pub label: String,
+    pub note: String,
+    pub path: PathBuf,
+    pub depth: usize,
+    pub missing: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Project {
+    pub file: PathBuf,
+    pub entries: Vec<Entry>,
+}
+
+fn sorted(dir: &Path, extension: &str) -> Vec<PathBuf> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let mut files: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == extension)).collect();
+    files.sort();
+    files
+}
+
+fn stem(p: &Path) -> String {
+    p.file_stem().unwrap_or_default().to_string_lossy().into()
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into()
+}
+
+fn read(path: &Path) -> Result<Sexpr, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    sexpr::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The libraries in a project's own `sym-lib-table` or `fp-lib-table`: name and resolved path.
+fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
+    let Ok(root) = read(&dir.join(file)) else { return vec![] };
+    let uri = |l: &Sexpr| {
+        let raw = l.get("uri")?.arg(0);
+        let local = raw.replace("${KIPRJMOD}", &dir.to_string_lossy()).replace("$(KIPRJMOD)", &dir.to_string_lossy());
+        // Other variables point at KiCad's installed libraries, which are not the project's files.
+        (!local.contains("${") && !local.contains("$(")).then(|| dir.join(local))
+    };
+    root.all("lib").filter_map(|l| Some((l.get("name")?.arg(0), uri(l)?))).collect()
+}
+
+impl Project {
+    /// Reads a project from its `.kicad_pro`, or from any design file or folder holding exactly one.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let file = if path.extension().is_some_and(|e| e == "kicad_pro") {
+            path.to_path_buf()
+        } else {
+            let dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+            let twin = dir.join(format!("{}.kicad_pro", stem(path)));
+            let mut found = if twin.is_file() { vec![twin] } else { sorted(dir, "kicad_pro") };
+            match found.len() {
+                1 => found.remove(0),
+                0 => return Err(format!("{} holds no KiCad project", dir.display())),
+                n => return Err(format!("{} holds {n} projects, open one of them", dir.display())),
+            }
+        };
+        if !file.is_file() {
+            return Err(format!("{} does not exist", file.display()));
+        }
+        let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let mut entries = Vec::new();
+        let section = |entries: &mut Vec<Entry>, label: &str| {
+            entries.push(Entry {
+                kind: FileKind::Section,
+                label: label.into(),
+                note: String::new(),
+                path: PathBuf::new(),
+                depth: 0,
+                missing: false,
+            })
+        };
+        let entry = |kind, label: String, note: String, path: PathBuf, depth| Entry {
+            kind,
+            label,
+            note,
+            missing: !path.exists(),
+            path,
+            depth,
+        };
+
+        section(&mut entries, "Schematic");
+        let root = file.with_extension("kicad_sch");
+        entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
+        let mut seen = BTreeSet::from([root.clone()]);
+        sheets(&root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
+
+        section(&mut entries, "Boards");
+        let main = file.with_extension("kicad_pcb");
+        entries.push(entry(FileKind::Board, stem(&main), file_name(&main), main.clone(), 1));
+        for p in sorted(&dir, "kicad_pcb").into_iter().filter(|p| *p != main) {
+            entries.push(entry(FileKind::Board, stem(&p), file_name(&p), p, 1));
+        }
+        for p in sorted(&dir, "kicad_dru") {
+            entries.push(entry(FileKind::Rules, "Design rules".into(), file_name(&p), p, 1));
+        }
+
+        // Schematics nothing refers to are easy to edit by mistake, so they are named as such.
+        let loose: Vec<_> = sorted(&dir, "kicad_sch").into_iter().filter(|p| !seen.contains(p)).collect();
+        if !loose.is_empty() {
+            section(&mut entries, "Not in this schematic");
+            entries.extend(loose.into_iter().map(|p| entry(FileKind::Schematic, stem(&p), file_name(&p), p, 1)));
+        }
+
+        for (label, tables, extension, folder) in [
+            ("Symbol libraries", "sym-lib-table", "kicad_sym", "kicad_symdir"),
+            ("Footprint libraries", "fp-lib-table", "", "pretty"),
+        ] {
+            let mut libs = table(&dir, tables);
+            for p in sorted(&dir, extension).into_iter().chain(sorted(&dir, folder)) {
+                if !libs.iter().any(|(_, known)| *known == p) {
+                    libs.push((stem(&p), p));
+                }
+            }
+            if !libs.is_empty() {
+                section(&mut entries, label);
+            }
+            for (name, p) in libs {
+                let kind = if p.extension().is_some_and(|e| e == "kicad_sym") { FileKind::SymbolLibrary } else { FileKind::Library };
+                entries.push(entry(kind, name, file_name(&p), p, 1));
+            }
+        }
+        Ok(Self { file, entries })
+    }
+
+    pub fn name(&self) -> String {
+        stem(&self.file)
+    }
+
+    /// The files in a library folder, one per part.
+    fn inside(lib: &Entry) -> Vec<Entry> {
+        let (extension, kind) = if lib.path.extension().is_some_and(|e| e == "pretty") {
+            ("kicad_mod", FileKind::Footprint)
+        } else {
+            ("kicad_sym", FileKind::SymbolLibrary)
+        };
+        let one = |p: PathBuf| Entry {
+            kind,
+            label: stem(&p),
+            note: String::new(),
+            path: p,
+            depth: lib.depth + 1,
+            missing: false,
+        };
+        sorted(&lib.path, extension).into_iter().map(one).collect()
+    }
+
+    /// Makes `folder/<name>/` or uses `folder` when it already carries the name; never overwrites a file.
+    pub fn create(folder: &Path) -> Result<PathBuf, String> {
+        let name = folder.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')).ok_or("Give the new project a folder name")?;
+        let at = |ext: &str| folder.join(format!("{name}.{ext}"));
+        let files = [
+            ("kicad_sch", blank_schematic().to_file()),
+            ("kicad_pcb", blank_board().to_file()),
+            // Last, so that a project file only ever appears beside a complete project.
+            ("kicad_pro", format!("{{\n  \"meta\": {{\n    \"filename\": \"{name}.kicad_pro\",\n    \"version\": 3\n  }}\n}}\n")),
+        ];
+        if let Some((ext, _)) = files.iter().find(|(ext, _)| at(ext).exists()) {
+            return Err(format!("{} already exists", at(ext).display()));
+        }
+        std::fs::create_dir_all(folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
+        for (ext, text) in files {
+            let path = at(ext);
+            let write = || {
+                use std::io::Write;
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?.write_all(text.as_bytes())
+            };
+            write().map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+        }
+        Ok(at("kicad_pro"))
+    }
+}
+
+/// Adds the sheets inside `file`. `trail` is the chain of files above, so a sheet that contains itself ends.
+fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<Entry>) {
+    let Ok(root) = read(file) else { return };
+    let dir = file.parent().unwrap_or(Path::new("."));
+    // In page order, as KiCad lists them; the file keeps the order they were drawn in.
+    let page = |s: &Sexpr| {
+        let n = s.at(&["instances", "project", "path", "page"]).and_then(|p| p.arg(0).parse().ok());
+        n.unwrap_or(u32::MAX)
+    };
+    let mut inside: Vec<&Sexpr> = root.all("sheet").collect();
+    inside.sort_by_key(|s| page(s));
+    for sheet in inside {
+        // KiCad 6 wrote "Sheet name" and "Sheet file" with a space.
+        let prop = |a: &str, b: &str| {
+            sheet.all("property").find(|p| [a, b].contains(&p.arg(0).as_str())).map(|p| p.arg(1)).unwrap_or_default()
+        };
+        let path = dir.join(prop("Sheetfile", "Sheet file"));
+        let looped = trail.contains(&path);
+        out.push(Entry {
+            kind: FileKind::Schematic,
+            label: prop("Sheetname", "Sheet name"),
+            note: if looped { "contains itself".into() } else { file_name(&path) },
+            missing: !path.is_file(),
+            path: path.clone(),
+            depth,
+        });
+        seen.insert(path.clone());
+        if !looped && depth < 32 {
+            trail.push(path.clone());
+            sheets(&path, depth + 1, trail, seen, out);
+            trail.pop();
+        }
+    }
+}
+
+fn header(kind: &str, version: f64) -> Vec<Sexpr> {
+    let tail = [list("version", [num(version)]), list("generator", [quote("kicad_blood")]), list("generator_version", [quote("10.0")])];
+    std::iter::once(atom(kind)).chain(tail).collect()
+}
+
+fn blank_schematic() -> Sexpr {
+    let mut v = header("kicad_sch", 20260306.);
+    let page = list("sheet_instances", [list("path", [quote("/"), list("page", [quote("1")])])]);
+    v.extend([list("uuid", [super::library::uuid()]), list("paper", [quote("A4")]), list("lib_symbols", []), page]);
+    v.push(list("embedded_fonts", [atom("no")]));
+    Sexpr::List(v)
+}
+
+fn blank_board() -> Sexpr {
+    const LAYERS: &[(u32, &str, &str, &str)] = &[
+        (0, "F.Cu", "signal", ""),
+        (2, "B.Cu", "signal", ""),
+        (9, "F.Adhes", "user", "F.Adhesive"),
+        (11, "B.Adhes", "user", "B.Adhesive"),
+        (13, "F.Paste", "user", ""),
+        (15, "B.Paste", "user", ""),
+        (5, "F.SilkS", "user", "F.Silkscreen"),
+        (7, "B.SilkS", "user", "B.Silkscreen"),
+        (1, "F.Mask", "user", ""),
+        (3, "B.Mask", "user", ""),
+        (17, "Dwgs.User", "user", "User.Drawings"),
+        (19, "Cmts.User", "user", "User.Comments"),
+        (21, "Eco1.User", "user", "User.Eco1"),
+        (23, "Eco2.User", "user", "User.Eco2"),
+        (25, "Edge.Cuts", "user", ""),
+        (27, "Margin", "user", ""),
+        (31, "F.CrtYd", "user", "F.Courtyard"),
+        (29, "B.CrtYd", "user", "B.Courtyard"),
+        (35, "F.Fab", "user", ""),
+        (33, "B.Fab", "user", ""),
+    ];
+    let layers = LAYERS.iter().map(|(id, name, kind, shown)| {
+        let shown = (!shown.is_empty()).then(|| quote(shown));
+        Sexpr::List([num(*id as f64), quote(name), atom(kind)].into_iter().chain(shown).collect())
+    });
+    let mut v = header("kicad_pcb", 20260206.);
+    v.extend([
+        list("general", [list("thickness", [num(1.6)]), list("legacy_teardrops", [atom("no")])]),
+        list("paper", [quote("A4")]),
+        list("layers", layers),
+        list("setup", [list("pad_to_mask_clearance", [num(0.)])]),
+        list("embedded_fonts", [atom("no")]),
+    ]);
+    Sexpr::List(v)
+}
+
+/// Sent when the person opens a file; the pane picks the editor by extension.
+pub struct Open(pub PathBuf);
+
+pub struct ProjectManager {
+    project: Option<Project>,
+    open_libs: BTreeSet<PathBuf>,
+    rows: Vec<Entry>,
+    selected: usize,
+    /// The folder being typed for a new project.
+    naming: Option<String>,
+    message: Option<String>,
+    /// Only the newest load may land.
+    load: u64,
+    focus: FocusHandle,
+    theme: Theme,
+}
+
+impl EventEmitter<Open> for ProjectManager {}
+
+impl Focusable for ProjectManager {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ProjectManager {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            project: None,
+            open_libs: BTreeSet::new(),
+            rows: vec![],
+            selected: 0,
+            naming: None,
+            message: None,
+            load: 0,
+            focus: cx.focus_handle(),
+            theme: Theme::default(),
+        }
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_ref()
+    }
+
+    /// Reads the project on a background thread; call again to refresh after files change.
+    pub fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load += 1;
+        let load = self.load;
+        let work = cx.background_executor().spawn(async move { Project::load(&path) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.load != load {
+                    return;
+                }
+                match result {
+                    Ok(p) => {
+                        this.project = Some(p);
+                        this.message = None;
+                        this.list();
+                    }
+                    Err(e) => this.message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn list(&mut self) {
+        self.rows.clear();
+        for e in self.project.iter().flat_map(|p| &p.entries) {
+            self.rows.push(e.clone());
+            if e.kind == FileKind::Library && self.open_libs.contains(&e.path) {
+                self.rows.extend(Project::inside(e));
+            }
+        }
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn activate(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(i).cloned() else { return };
+        self.message = None;
+        match row.kind {
+            FileKind::Section => {}
+            _ if row.missing => self.message = Some(format!("{} does not exist", row.path.display())),
+            FileKind::Library => {
+                if !self.open_libs.remove(&row.path) {
+                    self.open_libs.insert(row.path);
+                }
+                self.list();
+            }
+            FileKind::Rules => self.message = Some(format!("Design rules are a text file: {}", row.path.display())),
+            _ => cx.emit(Open(row.path)),
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let mut i = self.selected as isize + by;
+        while self.rows.get(i as usize).is_some_and(|r| r.kind == FileKind::Section) {
+            i += by;
+        }
+        if i >= 0 && (i as usize) < self.rows.len() {
+            self.selected = i as usize;
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let ctrl = k.modifiers.secondary();
+        if let Some(text) = &mut self.naming {
+            match k.key.as_str() {
+                "escape" => self.naming = None,
+                "backspace" => drop(text.pop()),
+                "enter" => {
+                    let folder = PathBuf::from(text.trim());
+                    if folder.is_absolute() {
+                        match Project::create(&folder) {
+                            Ok(file) => {
+                                self.naming = None;
+                                self.load(file, cx);
+                            }
+                            Err(e) => self.message = Some(e),
+                        }
+                    } else {
+                        self.message = Some("Give the full path of the new project's folder".into());
+                    }
+                }
+                "v" if ctrl => {
+                    if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        text.push_str(t.trim());
+                    }
+                }
+                _ if !ctrl => text.push_str(k.key_char.as_deref().unwrap_or("")),
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        match k.key.as_str() {
+            "up" => self.step(-1, cx),
+            "down" => self.step(1, cx),
+            "enter" => self.activate(self.selected, cx),
+            "n" if ctrl => self.start_naming(cx),
+            "f5" => {
+                if let Some(p) = &self.project {
+                    self.load(p.file.clone(), cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn start_naming(&mut self, cx: &mut Context<Self>) {
+        let beside = self.project.as_ref().and_then(|p| p.file.parent()?.parent());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let base = beside.map(Path::to_path_buf).or(home).unwrap_or_default();
+        self.naming = Some(format!("{}{}", base.display(), std::path::MAIN_SEPARATOR));
+        self.message = None;
+        cx.notify();
+    }
+}
+
+impl Render for ProjectManager {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        let button = |id: &'static str, label: &'static str| {
+            div().id(id).px_2().py_1().cursor_pointer().text_color(t.accent()).hover(|s| s.bg(t.hover())).child(label)
+        };
+        let title = self.project.as_ref().map_or("No project is open".into(), |p| p.name());
+        let place = self.project.as_ref().and_then(|p| p.file.parent()).map(|d| d.display().to_string());
+        let list = uniform_list(
+            "files",
+            self.rows.len(),
+            cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                let t = &this.theme;
+                range
+                    .map(|i| {
+                        let r = &this.rows[i];
+                        let row = div().id(i).w_full().h(px(24.)).px_3().flex().items_center().gap_2().whitespace_nowrap();
+                        if r.kind == FileKind::Section {
+                            return row.text_color(t.faint()).child(SharedString::from(r.label.clone()));
+                        }
+                        let mark = match (r.kind, this.open_libs.contains(&r.path)) {
+                            (FileKind::Library, true) => "-",
+                            (FileKind::Library, false) => "+",
+                            _ => "",
+                        };
+                        let note = if r.missing { format!("{} is missing", r.note) } else { r.note.clone() };
+                        row.pl(px(12. + 16. * r.depth as f32))
+                            .cursor_pointer()
+                            .when(i == this.selected, |d| d.bg(t.active()))
+                            .hover(|s| s.bg(t.hover()))
+                            .child(div().w(px(8.)).text_color(t.dim()).child(mark))
+                            .child(SharedString::from(r.label.clone()))
+                            .child(div().text_color(if r.missing { t.warn() } else { t.faint() }).child(note))
+                            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, window, cx| {
+                                this.focus.focus(window);
+                                this.selected = i;
+                                let folder = this.rows.get(i).is_some_and(|r| r.kind == FileKind::Library);
+                                if folder || e.click_count() > 1 {
+                                    this.activate(i, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg())
+            .text_color(t.text())
+            .text_size(px(12.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .bg(t.panel())
+                    .border_b_1()
+                    .border_color(t.line())
+                    .child(title)
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_color(t.faint()).children(place))
+                    .child(button("new-project", "New project").on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window);
+                        this.start_naming(cx);
+                    }))),
+            )
+            .when_some(self.naming.clone(), |d, text| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .gap_2()
+                        .bg(t.raise())
+                        .child(div().text_color(t.dim()).child("New project folder"))
+                        .child(format!("{text}|")),
+                )
+            })
+            .child(list)
+            .when_some(self.message.clone(), |d, m| {
+                d.child(div().px_3().py_1().bg(t.raise()).border_t_1().border_color(t.line()).text_color(t.warn()).child(m))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // gpui exports a `test` macro of its own.
+    use core::prelude::v1::test;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kb-project-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn a_new_project_loads_and_is_never_overwritten() {
+        let d = dir("new").join("amp");
+        let file = Project::create(&d).unwrap();
+        let p = Project::load(&d).unwrap();
+        assert_eq!((p.file.clone(), p.name()), (file, "amp".into()));
+        assert!(p.entries.iter().all(|e| !e.missing || e.kind == FileKind::Section));
+        assert!(Project::create(&d).unwrap_err().contains("already exists"));
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_tree_follows_sheets_ends_at_loops_and_names_strays() {
+        let d = dir("tree");
+        std::fs::create_dir_all(&d).unwrap();
+        let sheet = |n: &str, f: &str| format!(r#"(sheet (property "Sheetname" "{n}") (property "Sheetfile" "{f}"))"#);
+        let write = |f: &str, body: String| std::fs::write(d.join(f), format!("(kicad_sch {body})")).unwrap();
+        std::fs::write(d.join("a.kicad_pro"), "{}").unwrap();
+        write("a.kicad_sch", sheet("Left", "ch.kicad_sch") + &sheet("Right", "ch.kicad_sch") + &sheet("Gone", "x.kicad_sch"));
+        write("ch.kicad_sch", sheet("Again", "a.kicad_sch"));
+        write("old.kicad_sch", String::new());
+        let p = Project::load(&d.join("a.kicad_sch")).unwrap();
+        let got: Vec<_> = p.entries.iter().filter(|e| e.kind == FileKind::Schematic).map(|e| (e.label.as_str(), e.depth, e.missing)).collect();
+        assert_eq!(
+            got,
+            [("a", 1, false), ("Left", 2, false), ("Again", 3, false), ("Right", 2, false), ("Again", 3, false), ("Gone", 2, true), ("old", 1, false)]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

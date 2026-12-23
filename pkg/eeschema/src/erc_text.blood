@@ -1,0 +1,323 @@
+namespace eeschema.erc
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn join_bytes(move b: Vec<u8>) -> str { b.into_str() ?? "" }
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    join_bytes(move out)
+}
+
+pub fn upper(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    join_bytes(move out)
+}
+
+/// KiCad's StrNumCmp: digit runs compare as numbers.
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let c = a.byte(i)
+        let d = b.byte(j)
+        if is_digit(c) && is_digit(d) {
+            let x: u64 = 0
+            let y: u64 = 0
+            while i < a.len() && is_digit(a.byte(i)) {
+                x = (x * 10 + (a.byte(i) - '0').to_u64()) % 1_000_000_000_000_000_000
+                i += 1
+            }
+            while j < b.len() && is_digit(b.byte(j)) {
+                y = (y * 10 + (b.byte(j) - '0').to_u64()) % 1_000_000_000_000_000_000
+                j += 1
+            }
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            c = if i < a.len() { a.byte(i) } else { 0 }
+            d = if j < b.len() { b.byte(j) } else { 0 }
+        }
+        if c < d { return .Less }
+        if c > d { return .Greater }
+        if i < a.len() { i += 1 }
+        if j < b.len() { j += 1 }
+    }
+    if i >= a.len() && j < b.len() { return .Less }
+    if i < a.len() && j >= b.len() { return .Greater }
+    .Equal
+}
+
+/// Escapes text for use inside a net name.
+pub fn escape_net(s: str) -> str {
+    if !s.contains("/") && !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    s.replace("\n", "").replace("\r", "").replace("/", "{slash}")
+}
+
+priv fn token_text(token: str) -> Option<str> {
+    if token == "dblquote" { return .Some("\"") }
+    if token == "quote" { return .Some("'") }
+    if token == "lt" { return .Some("<") }
+    if token == "gt" { return .Some(">") }
+    if token == "backslash" { return .Some("\\") }
+    if token == "slash" { return .Some("/") }
+    if token == "bar" { return .Some("|") }
+    if token == "comma" { return .Some(",") }
+    if token == "colon" { return .Some(":") }
+    if token == "space" { return .Some(" ") }
+    if token == "dollar" { return .Some("$") }
+    if token == "tab" { return .Some("\t") }
+    if token == "return" { return .Some("\n") }
+    if token == "brace" { return .Some("{") }
+    .None
+}
+
+/// Undoes KiCad's `{slash}` style escapes. Markup such as `~{RESET}` stays.
+pub fn unescape(s: str) -> str {
+    if s.len() <= 2 || !s.contains("{") { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '{' {
+            i += 1
+            continue
+        }
+        out.push(s[from..i])
+        let prev: u8 = if i > 0 { s.byte(i - 1) } else { 0 }
+        let start = i + 1
+        let depth: u64 = 1
+        i += 1
+        while i < s.len() {
+            if s.byte(i) == '{' { depth += 1 }
+            if s.byte(i) == '}' { depth -= 1 }
+            if depth == 0 { break }
+            i += 1
+        }
+        let token = s[start..i].clone()
+        if depth != 0 {
+            out.push("{")
+            out.push(unescape(token))
+            from = i
+            break
+        }
+        i += 1
+        from = i
+        let markup = prev == '$' || prev == '~' || prev == '^' || prev == '_'
+        if !markup {
+            if token_text(token) is .Some(t) {
+                out.push(t)
+                continue
+            }
+        }
+        out.push("{")
+        out.push(unescape(token))
+        out.push("}")
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// KiCad shortens menu text over 36 characters to 34 and an ellipsis.
+pub fn ellipsize(s: str) -> str {
+    let shown = unescape(s).replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    shown = shown.trim()
+    let chars: u64 = 0
+    let cut: u64 = 0
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if chars == 34 { cut = i }
+        chars += 1
+    }
+    if chars <= 36 { return shown }
+    "${shown[0..cut]}..."
+}
+
+/// The letters of unit `n`: A, B, ... Z, AA.
+pub fn letter_unit(n: u64, first: u64) -> str {
+    let out = ""
+    let u = n
+    loop {
+        if u == 0 { break }
+        let r = (u - 1) % 26
+        let c = (first + r).to_u32()
+        out = "${std.text.from_scalar(c)}$out"
+        u = (u - 1 - r) / 26
+    }
+    out
+}
+
+pub fn Settings.unit_text(s: Settings, unit: u64) -> str {
+    if unit < 1 { return "" }
+    let out = ""
+    if s.unit_separator != 0 { out.push(std.text.from_scalar(s.unit_separator.to_u32())) }
+    if s.first_unit >= 48 && s.first_unit <= 57 { out.push("$unit") }
+    else { out.push(letter_unit(unit, s.first_unit)) }
+    out
+}
+
+// Stacked pin numbers: `[1,2,5-8]`.
+
+priv fn stacked_special(c: u8) -> bool { c == '[' || c == ']' || c == ',' || c == '-' || c == '\\' }
+
+priv fn escaped_at(s: str, i: u64) -> bool {
+    s.byte(i) == '\\' && i + 1 < s.len() && stacked_special(s.byte(i + 1))
+}
+
+priv fn split_stacked(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if escaped_at(s, i) { i += 2; continue }
+        if s.byte(i) == ',' {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+
+priv fn unescape_stacked(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if escaped_at(s, i) { i += 1 }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    join_bytes(move out)
+}
+
+/// The text before a trailing number, and the number.
+priv fn trailing_number(s: str) -> Option<(str, u64)> {
+    let i = s.len()
+    while i > 0 && is_digit(s.byte(i - 1)) { i -= 1 }
+    if i == s.len() { return .None }
+    let n = std.text.parse_u64(s[i..s.len()]) catch { _ => return .None }
+    .Some((s[0..i].clone(), n))
+}
+
+/// Expands a pin number, or gives nothing when the notation is malformed.
+pub fn expand_pins(number: str) -> Option<Vec<str>> {
+    if !number.contains("[") && !number.contains("]") { return .Some([number.clone()]) }
+    if !number.starts_with("[") || !number.ends_with("]") { return .None }
+    if number.len() < 2 { return .None }
+    let out: Vec<str> = []
+    for raw in split_stacked(number[1..(number.len() - 1)].clone()) {
+        let part = raw.trim()
+        if part.is_empty() { continue }
+        let dash = part.len()
+        let i: u64 = 0
+        while i < part.len() {
+            if escaped_at(part, i) { i += 2; continue }
+            if part.byte(i) == '-' { dash = i; break }
+            i += 1
+        }
+        if dash == part.len() {
+            out.push(unescape_stacked(part))
+            continue
+        }
+        let a = trailing_number(unescape_stacked(part[0..dash].clone()).trim())
+        let b = trailing_number(unescape_stacked(part[(dash + 1)..part.len()].clone()).trim())
+        let .Some(lo) = a else { return .None }
+        let .Some(hi) = b else { return .None }
+        if lo.0 != hi.0 || lo.1 > hi.1 || hi.1 - lo.1 > 1_000_000 { return .None }
+        for n in lo.1..(hi.1 + 1) { out.push("${lo.0}$n") }
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+pub fn first_pad(number: str) -> str {
+    let .Some(pads) = expand_pins(number) else { return number.clone() }
+    if pads.is_empty() { number.clone() } else { pads[0].clone() }
+}
+
+// Similar-label normal form.
+
+priv fn infix_scale(c: u8) -> bool {
+    c == 1 || c == 'p' || c == 'n' || c == 'u' || c == 'm' || c == 'L' || c == 'R' || c == 'F'
+        || c == 'k' || c == 'K' || c == 'M' || c == 'G' || c == 'T'
+}
+
+priv fn unit_word(s: str) -> bool {
+    let u = lower(s.trim())
+    u.is_empty() || u == "f" || u == "hz" || u == "w" || u == "v" || u == "a" || u == "h"
+        || u == "s" || u == "m" || u == "ω" || u == "Ω"
+}
+
+/// Two labels are similar when this gives the same text for both.
+pub fn similar_key(label: str) -> str {
+    // Byte 1 stands for either micro sign, so every infix letter is one byte.
+    let s = label.trim().replace("µ", "\u{1}").replace("μ", "\u{1}")
+    let last = s.len()
+    while last > 0 && !is_digit(s.byte(last - 1)) { last -= 1 }
+    if last == 0 {
+        let p = s.replace("\u{1}", "µ")
+        return if p == "+" { "" } else { lower(p) }
+    }
+    let end = s[last..s.len()].clone()
+    let infix: u8 = 0
+    let i = last
+    while i > 0 {
+        let c = s.byte(i - 1)
+        if is_digit(c) || c == '.' || c == ',' { i -= 1; continue }
+        if infix == 0 && (i > 1 || end.is_empty()) && infix_scale(c) && unit_word(end) {
+            infix = c
+            i -= 1
+            continue
+        }
+        break
+    }
+    let digits = s[i..last].clone()
+    let prefix = s[0..i].clone().replace("\u{1}", "µ")
+    if prefix == "+" { prefix = "" }
+    let units = end.replace("\u{1}", "u")
+    let out = lower(prefix)
+    if infix != 0 {
+        let text = std.text.from_scalar(infix.to_u32())
+        out.push(lower(digits.replace(text, ".")))
+        out.push(if infix == 1 { "u" } else { lower(text) })
+    } else {
+        out.push(lower(digits))
+    }
+    out.push(lower(units))
+    out
+}
+
+/// Matches `*` and `?`.
+pub fn wildcard(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star = NONE
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = p
+            mark = t
+            p += 1
+        } else if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) {
+            p += 1
+            t += 1
+        } else if star != NONE {
+            p = star + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}

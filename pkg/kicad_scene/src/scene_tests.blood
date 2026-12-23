@@ -1,0 +1,77 @@
+namespace kicad_scene
+
+test "millimetres survive the trip through nanometres" {
+    for s in ["0", "1.5", "-0.000001", "185.3", "-116.395", "2147.483647"] { assert millimetres(nano(s)) == s }
+    assert nano("0.0000005") == 1 && nano("-1.2345675") == -1_234_568
+    // The short path either agrees with nano or declines.
+    for v in ["0", "-0", "7", "-104.123456", "12345678901", "-99999.99999", "0.5", ".5", "5.", "-.25", "1234.000001", "360", "-1"] {
+        assert plain_nano(v, 0, v.len()) == .Some(nano(v))
+    }
+    for v in ["", "-", "1e-3", "0.0000005", "123456789012", "+1", "1.2.3", "x", "1 "] {
+        assert (plain_nano(v, 0, v.len()) ?? nano(v)) == nano(v)
+    }
+    assert nano("1e-3") == 1000 && millimetres(nano("-0")) == "0"
+}
+
+priv const FP: str = "(footprint \"R\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000001\") (transform (translate 10 20) (rotate 90) (scale 1 1)) (pad \"1\" smd rect (at -1 0 90) (size 0.5 1) (layers \"F.Cu\") (net \"A\")) (pad \"2\" smd rect (at 1 0) (size 0.5 1) (layers \"F.Cu\")))"
+
+priv fn page(item: str) -> str { "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) $item)" }
+
+test "footprint children land where KiCad puts them" {
+    let s = build(page(FP))?
+    assert s.items.len() == 3 && s.items[0].kind == FOOTPRINT && s.items[1].parent == 0
+    // 90 degrees counterclockwise takes -x to +y on a y-down page.
+    assert s.items[1].at_x == 10_000_000 && s.items[1].at_y == 21_000_000
+    // Pad 1 is turned with its footprint, pad 2's stored angle is 0.
+    assert s.items[1].x1 - s.items[1].x0 == 1_000_000 && s.items[2].x1 - s.items[2].x0 == 500_000
+    assert pick(s, 10_000_000, 21_000_000, 0, [])[0] == 1
+    assert pick(s, 10_000_000, 21_000_000, 0, [2]).is_empty()
+}
+
+test "moving touches two numbers, four quarter turns restore every pose" {
+    let m = moved(FP, 500_000, -20_000_000, false)?
+    assert m == FP.replace("(translate 10 20)", "(translate 10.5 0)")
+    let r = FP.clone()
+    for _ in 0..4 { r = rotated(r, 90_000_000, 0, 0, false, false)? }
+    let a = build(page(FP))?
+    let b = build(page(r))?
+    for i in 0..a.items.len() {
+        assert a.items[i].at_x == b.items[i].at_x && a.items[i].at_y == b.items[i].at_y
+        assert a.items[i].x0 == b.items[i].x0 && a.items[i].y1 == b.items[i].y1
+    }
+    let once = build(page(rotated(FP, 90_000_000, 10_000_000, 20_000_000, false, false)?))?
+    assert once.items[1].at_x == 11_000_000 && once.items[1].at_y == 20_000_000
+}
+
+test "a via spans the layers between its ends and arcs keep their side" {
+    let s = build("(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) (via (at 0 0) (size 1) (drill 0.5) (layers \"F.Cu\" \"In1.Cu\")) (via (at 5 0) (size 1) (drill 0.5) (layers \"F.Cu\" \"B.Cu\")))")?
+    assert s.items[0].prim_count == 3 && s.items[1].prim_count == 5
+    let .Some(a) = arc_of(Pt { x: 1000, y: 0 }, Pt { x: 0, y: 1000 }, Pt { x: -1000, y: 0 }) else { return }
+    assert std.f64.abs(a.sweep - 3.14159265) < 0.0001 && std.f64.abs(a.r - 1000.0) < 0.001
+    assert arc_of(Pt { x: 0, y: 0 }, Pt { x: 1, y: 1 }, Pt { x: 2, y: 2 }) is .None
+}
+
+test "reach reports bounds and the layers an item occupies" {
+    let s = build(page(FP))?
+    let .Some(r) = reach(s, FP) else { return }
+    assert r.layers == 1 && r.area.lo.y < 20_000_000 && r.area.hi.y > 20_000_000
+}
+
+test "other roots are refused" {
+    let s: Option<Scene> = try build("(kicad_wks (version 1))")
+    assert s is .None
+}
+
+test "a wrapped footprint file draws like a bare one" {
+    let body = r#"(layer "F.Cu") (pad "1" smd rect (at 1 2) (size 1 0.5) (layers "F.Cu") (uuid "00000000-0000-0000-0000-000000000001"))"#
+    let bare = build("(footprint \"X\" (version 20261031) $body)")?
+    let head = "(kicad_footprint_lib (version 20261031) (generator \"kicad_footprint_editor\")"
+    let lib = build("$head (footprint \"X\" $body))")?
+    assert lib.kind == FOOTPRINT_FILE && lib.version == 20261031
+    assert lib.items.len() == bare.items.len() && lib.prims.len() == bare.prims.len() && !lib.prims.is_empty()
+    for i in 0..lib.points.len() { assert lib.points[i].x == bare.points[i].x && lib.points[i].y == bare.points[i].y }
+    let two: Option<Scene> = try build("$head (footprint \"X\" $body) (footprint \"Y\"))")
+    assert two is .None
+    let none: Option<Scene> = try build("$head)")
+    assert none is .None
+}

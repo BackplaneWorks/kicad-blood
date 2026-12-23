@@ -1,17 +1,20 @@
 //! `KicadBloodPane`: the whole editor as one GPUI view, for the standalone window and for embedding
 //! in Backplane. Keys, menus and IPC requests all end in the same methods here.
 use super::keymap::{self, Command, Kind};
+use super::library::{LibDoc, LibraryEditor, LibraryEvent};
+use super::project::{self, ProjectManager};
 use super::shared::{self, Shared};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Document, LayerInfo};
+use crate::engine::{Document, LayerInfo, Report};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID};
-use crate::ipc::{IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
+use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -37,6 +40,10 @@ struct Sheet {
     tools: Tools,
     layers: Vec<LayerInfo>,
     shared: Shared,
+    /// Which items are zones, as they are asked about.
+    zones: HashMap<u64, bool>,
+    /// The selection last published, and its area, so a mouse move does not measure it again.
+    held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
     stale: bool,
 }
@@ -106,52 +113,83 @@ fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
     ids
 }
 
+/// What the reading thread hands over.
+type Read = (Document, Scene, Vec<LayerInfo>, Option<canvas::Prepared>);
+
 impl Sheet {
     /// The part of opening that runs off the UI thread.
-    fn load(path: &Path) -> Result<(Document, Scene, Vec<LayerInfo>), String> {
+    /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
+    fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
         let mut doc = Document::open(path)?;
         let scene = doc.scene()?;
         let layers = doc.layers()?;
-        Ok((doc, scene, layers))
+        let picture = frame.map(|frame| canvas::prepare(&scene, frame));
+        Ok((doc, scene, layers, picture))
     }
-    fn new((doc, scene, layers): (Document, Scene, Vec<LayerInfo>)) -> Self {
+    fn new((doc, scene, layers, picture): Read) -> Self {
         let mut view = Viewport::default();
         view.fit(scene.bounds());
-        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), stale: true }
+        if let Some(picture) = picture {
+            view.adopt(picture);
+        }
+        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
-        let old = std::mem::replace(&mut self.scene, self.doc.scene()?);
-        self.scene.hidden = old.hidden;
-        self.scene.colors = old.colors;
-        self.scene.highlighted = old.highlighted;
-        self.scene.markers = old.markers;
-        self.scene.presence = old.presence;
+        self.scene.refresh_from(self.doc.scene()?);
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
         Ok(())
     }
-    fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
+    /// The items a caller names, all of them or an error.
+    fn resolve(&mut self, named: Vec<Address>) -> Result<Vec<u64>, String> {
+        named
+            .into_iter()
+            .map(|a| match a {
+                // Asking for its kind is how an unknown number is caught.
+                Address::Id(id) => self.doc.kind(id).map(|_| id),
+                Address::Name(name) => self.doc.find(&name),
+            })
+            .collect()
+    }
+    /// The same items by UUID, which outlive this session; null for one that has none.
+    fn uuids(&self, ids: &[u64]) -> Vec<Option<String>> {
+        ids.iter().map(|&id| self.doc.uuid(id).ok()).collect()
+    }
+    fn zone(&mut self, id: u64) -> bool {
+        let doc = &mut self.doc;
+        *self.zones.entry(id).or_insert_with(|| doc.kind(id).is_ok_and(|k| k.0 == "zone"))
+    }
+    /// Where these items are, for keeping out of each other's way. A pour can span the board while
+    /// others work inside it, so zones are guarded by id and add no area.
+    fn bounds_of(&mut self, ids: &[u64]) -> Option<Rect> {
+        let ids: std::collections::HashSet<u64> = ids.iter().copied().filter(|&id| !self.zone(id)).collect();
+        if ids.is_empty() {
+            return None;
+        }
         self.scene.items().iter().filter(|i| ids.contains(&i.id)).map(|i| i.bounds()).reduce(shared::union)
     }
     /// The items an edit changes and the area it covers.
-    fn reach(&self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
+    fn reach(&mut self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
         let ids = shared::touches(edit).0;
-        let area = shared::area(edit, if ids.is_empty() { None } else { self.bounds_of(&ids) });
+        let area = shared::area(edit, self.bounds_of(&ids));
         (ids, area)
     }
     /// Tell the others what the person holds or is drawing.
     fn publish(&mut self) -> Option<String> {
         let editing = self.tools.busy() && !self.tools.selecting();
-        let mut held = self.scene.selection_bounds();
-        if editing {
-            held = self.scene.overlay.iter().map(|i| i.bounds()).fold(held, |a, b| {
-                Some(a.map_or(b, |a| shared::union(a, b)))
-            });
-        }
         let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-        let taken = self.shared.person(held.map(|area| (area, ids)), editing);
+        if (editing, &ids) != (self.held.0, &self.held.1) || self.stale {
+            self.held = (editing, ids.clone(), self.bounds_of(&ids));
+        }
+        let mut area = self.held.2;
+        // What is being drawn, or where a carried part would land.
+        if editing && (area.is_some() || ids.is_empty()) {
+            area = self.scene.overlay.iter().map(|i| i.bounds()).chain(area).reduce(shared::union);
+        }
+        let held = area.is_some() || !ids.is_empty();
+        let taken = self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing);
         self.scene.presence = self.shared.presence();
         taken.first().map(|t| t.displaced_actor_id.clone())
     }
@@ -210,6 +248,11 @@ pub struct KicadBloodPane {
     theme: Theme,
     ui: UiState,
     sheets: HashMap<EditorMode, Sheet>,
+    /// The symbol and footprint editors, which bring their own chrome and keys.
+    libraries: HashMap<EditorMode, Entity<LibraryEditor>>,
+    project: Entity<ProjectManager>,
+    /// Give the keyboard back to the view on screen once no overlay has it.
+    refocus: bool,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     ipc: IpcBridge,
@@ -224,7 +267,62 @@ pub struct KicadBloodPane {
     panning: Option<Point<Pixels>>,
     painted: bool,
     /// When the document now on its way to the screen was asked for, and its read time in ms.
-    opening: Option<(Instant, f64)>,
+    /// When a document still to be shown was asked for, its read time, and whether that was launch.
+    opening: Option<(Instant, f64, bool)>,
+    launching: bool,
+    /// Where the canvas was last laid out, in the window.
+    canvas_frame: Rc<Cell<Option<Rect>>>,
+}
+
+enum Loaded {
+    Sheet(Box<Read>),
+    Library(LibDoc),
+}
+/// What was read, and how long reading took in ms.
+type Reading = std::thread::JoinHandle<(Vec<Result<(EditorMode, Loaded), String>>, f64)>;
+
+/// A document being read on its own thread. The program starts this before the window exists, so
+/// the file is ready by the time the GPU is.
+pub struct Preload {
+    path: PathBuf,
+    paths: Vec<PathBuf>,
+    asked: Instant,
+    thread: Reading,
+}
+impl Preload {
+    /// A project means its schematic and its board.
+    /// `frame` is where the canvas will be, once a window has shown one.
+    pub fn start(path: PathBuf, frame: Option<Rect>) -> Self {
+        let paths: Vec<PathBuf> = if path.extension().is_some_and(|e| e == "kicad_pro") {
+            ["kicad_sch", "kicad_pcb"].map(|e| path.with_extension(e)).into_iter().filter(|p| p.is_file()).collect()
+        } else {
+            vec![path.clone()]
+        };
+        let work = paths.clone();
+        let read = move |p: &PathBuf| {
+            let mode = editor_for(p)?;
+            let loaded = match mode {
+                EditorMode::Symbol | EditorMode::Footprint => LibDoc::open(p).map(Loaded::Library),
+                _ => Sheet::load(p, frame).map(|s| Loaded::Sheet(Box::new(s))),
+            };
+            loaded.map(|l| (mode, l)).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let thread = std::thread::spawn(move || {
+            if work.is_empty() {
+                return (vec![Err("The project has no schematic or board".to_string())], 0.);
+            }
+            let began = Instant::now();
+            // The board and the schematic do not wait for each other.
+            let read = std::thread::scope(|scope| {
+                let all: Vec<_> = work.iter().map(|p| scope.spawn(move || read(p))).collect();
+                all.into_iter()
+                    .map(|t| t.join().unwrap_or_else(|_| Err("Reading the file failed unexpectedly".into())))
+                    .collect()
+            });
+            (read, began.elapsed().as_secs_f64() * 1e3)
+        });
+        Self { path, paths, asked: Instant::now(), thread }
+    }
 }
 
 const FRONT: &str = "F.Cu";
@@ -260,12 +358,26 @@ fn editor_for(path: &Path) -> Result<EditorMode, String> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("kicad_pcb") => Ok(EditorMode::Pcb),
         Some("kicad_sch") => Ok(EditorMode::Schematic),
-        _ => Err(format!("{} is not a KiCad schematic or board", path.display())),
+        Some("kicad_sym") => Ok(EditorMode::Symbol),
+        Some("kicad_mod") => Ok(EditorMode::Footprint),
+        _ => Err(format!("{} is not a KiCad file this editor opens", path.display())),
     }
 }
 
 impl KicadBloodPane {
     pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let early = options.path.clone().map(|p| Preload::start(p, None));
+        Self::preloaded(options, early, window, cx)
+    }
+    /// With the first document already on its way, read while the window was being made.
+    pub fn preloaded(
+        options: Options,
+        early: Option<Preload>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let project = cx.new(ProjectManager::new);
+        cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
         let focus = cx.focus_handle();
         focus.focus(window);
         let (mut ipc, mut message) = (IpcBridge::in_process(), None);
@@ -292,6 +404,9 @@ impl KicadBloodPane {
             theme: Theme::default(),
             ui: UiState::default(),
             sheets: HashMap::new(),
+            libraries: HashMap::new(),
+            project,
+            refocus: false,
             viewer: None,
             prompt: None,
             ipc,
@@ -304,13 +419,16 @@ impl KicadBloodPane {
             panning: None,
             painted: false,
             opening: None,
+            launching: false,
+            canvas_frame: Default::default(),
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
         pane.report("window", pane.elapsed());
-        if let Some(path) = pane.options.path.clone() {
-            pane.open(path, None, cx);
+        if let Some(early) = early {
+            pane.launching = true;
+            pane.receive(early, None, cx);
         }
         pane
     }
@@ -323,11 +441,23 @@ impl KicadBloodPane {
         self.focus.clone()
     }
     /// Documents with unsaved changes.
-    pub fn unsaved(&self) -> Vec<PathBuf> {
-        self.sheets.values().filter(|s| s.doc.dirty()).map(|s| s.doc.path().to_owned()).collect()
+    pub fn unsaved(&self, cx: &App) -> Vec<PathBuf> {
+        let sheets = self.sheets.values().filter(|s| s.doc.dirty()).map(|s| s.doc.path().to_owned());
+        let libraries = self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone());
+        sheets.chain(libraries).collect()
     }
-    pub fn save_all(&mut self) -> Result<(), String> {
-        self.sheets.values_mut().filter(|s| s.doc.dirty()).try_for_each(|s| s.doc.save())
+    pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sheets.values_mut().filter(|s| s.doc.dirty()).try_for_each(|s| s.doc.save())?;
+        for library in self.libraries.values() {
+            library.update(cx, |l, cx| {
+                if !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) }
+            })?;
+        }
+        Ok(())
+    }
+    fn unsaved_in(&self, mode: EditorMode, cx: &App) -> bool {
+        self.sheets.get(&mode).is_some_and(|s| s.doc.dirty())
+            || self.libraries.get(&mode).is_some_and(|l| l.read(cx).dirty())
     }
 
     fn elapsed(&self) -> f64 {
@@ -361,13 +491,11 @@ impl KicadBloodPane {
 
     /// Opens off the UI thread. A project opens its schematic and its board.
     pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
-        let paths = if path.extension().is_some_and(|e| e == "kicad_pro") {
-            ["kicad_sch", "kicad_pcb"].map(|e| path.with_extension(e)).into_iter().filter(|p| p.is_file()).collect()
-        } else {
-            vec![path.clone()]
-        };
-        let replaced = paths.iter().filter_map(|p| editor_for(p).ok());
-        let unsaved = replaced.into_iter().find(|m| self.sheets.get(m).is_some_and(|s| s.doc.dirty()));
+        self.receive(Preload::start(path, self.canvas_frame.get()), reply, cx);
+    }
+    fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        let Preload { path, paths, asked, thread } = early;
+        let unsaved = paths.iter().filter_map(|p| editor_for(p).ok()).find(|&m| self.unsaved_in(m, cx));
         if let Some(mode) = unsaved {
             let e = format!("Save the open {} first", mode.label());
             self.message = Some(e.clone());
@@ -378,21 +506,15 @@ impl KicadBloodPane {
         }
         self.message = None;
         self.loading = Some(path.clone());
-        let asked = Instant::now();
+        let project = path.with_extension("kicad_pro");
+        if project.is_file() && self.project.read(cx).project().is_none_or(|p| p.file != project) {
+            self.project.update(cx, |p, cx| p.load(project, cx));
+        }
         let task = cx.background_executor().spawn(async move {
-            if paths.is_empty() {
-                return vec![Err("The project has no schematic or board".to_string())];
-            }
-            paths
-                .iter()
-                .map(|p| {
-                    let mode = editor_for(p)?;
-                    Sheet::load(p).map(|s| (mode, s)).map_err(|e| format!("{}: {e}", p.display()))
-                })
-                .collect()
+            thread.join().unwrap_or_else(|_| (vec![Err("Reading the file failed unexpectedly".into())], 0.))
         });
         cx.spawn(async move |this, cx| {
-            let loaded = task.await;
+            let (loaded, read_ms) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.loading.as_ref() != Some(&path) {
                     // A later open took over.
@@ -406,10 +528,27 @@ impl KicadBloodPane {
                 let mut last = None;
                 for one in loaded {
                     match one {
-                        Ok((mode, loaded)) => {
-                            this.sheets.insert(mode, Sheet::new(loaded));
+                        Ok((mode, Loaded::Library(doc))) => {
+                            let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
+                            cx.subscribe(&editor, |this, _, _: &LibraryEvent, cx| {
+                                this.title(cx);
+                                cx.notify();
+                            })
+                            .detach();
+                            this.libraries.insert(mode, editor);
+                            last = Some(mode);
+                        }
+                        Ok((mode, Loaded::Sheet(loaded))) => {
+                            if let Some(old) = this.sheets.insert(mode, Sheet::new(*loaded)) {
+                                // Freeing a large document is slow enough to miss a frame.
+                                cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+                            }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
+                            }
+                            // Findings about the document this one replaced.
+                            if (mode == EditorMode::Schematic) == (this.ui.erc_drc.kind == ui::ViolationKind::Erc) {
+                                this.ui.erc_drc.violations.clear();
                             }
                             last = Some(mode);
                         }
@@ -418,7 +557,9 @@ impl KicadBloodPane {
                 }
                 if let Some(mode) = last {
                     this.enter(mode, cx);
-                    this.opening = Some((asked, asked.elapsed().as_secs_f64() * 1e3));
+                    if this.sheets.contains_key(&mode) {
+                        this.opening = Some((asked, read_ms, std::mem::take(&mut this.launching)));
+                    }
                 }
                 if last.is_none() {
                     this.ui.toolbar.project_title =
@@ -438,15 +579,24 @@ impl KicadBloodPane {
             });
         })
         .detach();
-        cx.notify();
+        // Most files are up before a notice could be read, and drawing one delays them.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.loading.is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
+        self.refocus = true;
         self.ui.apply_local(&UiAction::SwitchMode(mode));
+        self.title(cx);
         if let Some(sheet) = self.sheets.get_mut(&mode) {
-            self.ui.toolbar.project_title =
-                sheet.doc.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
             self.ui.layers.layers = sheet
                 .layers
                 .iter()
@@ -459,18 +609,42 @@ impl KicadBloodPane {
                 })
                 .collect();
             self.ui.layers.active_layer = sheet.tools.layer.clone();
-            match sheet.doc.nets() {
-                Ok(nets) => {
-                    self.ui.layers.nets =
-                        nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
-                }
-                Err(e) => self.message = Some(e),
-            }
+            self.ui.layers.nets.clear();
+            self.list_nets();
         }
         if mode == EditorMode::Viewer3D {
             self.open_3d(cx);
         }
         self.sync();
+    }
+
+    /// Counting nets walks the whole board, so it waits until the Nets tab is on screen.
+    fn list_nets(&mut self) {
+        if self.ui.layers.tab != ui::AppearanceTab::Nets || !self.ui.layers.nets.is_empty() {
+            return;
+        }
+        match self.sheet().and_then(|s| s.doc.nets()) {
+            Ok(nets) => {
+                self.ui.layers.nets =
+                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    /// The name and unsaved mark of what is on screen.
+    fn title(&mut self, cx: &App) {
+        let mode = self.mode();
+        let project = self.project.read(cx).project().map(|p| p.file.clone());
+        let (path, dirty) = match (self.sheets.get(&mode), self.libraries.get(&mode)) {
+            (Some(sheet), _) => (Some(sheet.doc.path().to_owned()), sheet.doc.dirty()),
+            (_, Some(library)) => (Some(library.read(cx).doc.path.clone()), library.read(cx).dirty()),
+            _ => (project, false),
+        };
+        if let Some(name) = path.as_deref().and_then(Path::file_name) {
+            self.ui.toolbar.project_title = name.to_string_lossy().into_owned();
+        }
+        self.ui.toolbar.dirty = dirty;
     }
 
     /// The board as it stands, unsaved edits included.
@@ -519,16 +693,18 @@ impl KicadBloodPane {
     /// Open-to-screen time, once every item of a newly opened document has been presented.
     fn time_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.mode();
-        let (Some((asked, read_ms)), Some(sheet)) = (self.opening, self.sheets.get(&mode)) else { return };
+        let (Some((asked, read_ms, launch)), Some(sheet)) = (self.opening, self.sheets.get(&mode)) else { return };
         let Some(shown) = sheet.view.frame_stats().first_complete else {
             // The canvas streams a dense board over several frames.
             return window.request_animation_frame();
         };
         self.opening = None;
-        let ms = shown.duration_since(asked).as_secs_f64() * 1e3;
+        // At launch the wait began with the program; in a running editor, with the request.
+        let (event, from) = if launch { ("launch_to_document", self.options.started) } else { ("document_shown", asked) };
+        let ms = shown.duration_since(from).as_secs_f64() * 1e3;
         self.ui.status_bar.timings.t_board_loaded_ms = Some(ms);
         self.report("document_read", read_ms);
-        self.report("document_shown", ms);
+        self.report(event, ms);
         cx.notify();
     }
 
@@ -729,12 +905,66 @@ impl KicadBloodPane {
         }
     }
 
-    fn check(&mut self, mode: EditorMode) -> Result<usize, String> {
+    /// Runs KiCad's rules on a copy of the document, off the UI thread: it takes seconds.
+    fn check(&mut self, mode: EditorMode, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        const CHECKING: &str = "Checking the design rules...";
+        let started = self
+            .sheets
+            .get_mut(&mode)
+            .ok_or_else(|| format!("No {} is open", mode.label()))
+            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned())));
+        let (check, path) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                return match reply {
+                    Some(reply) => reply.reply_err(e),
+                    None => self.message = Some(e),
+                };
+            }
+        };
+        self.message = Some(CHECKING.into());
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { check.run() });
+        cx.spawn(async move |this, cx| {
+            let report = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.message.as_deref() == Some(CHECKING) {
+                    this.message = None;
+                }
+                let result = report.and_then(|report| {
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == path);
+                    let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
+                    let count = this.show_report(mode, &report)?;
+                    if outdated {
+                        this.message = Some("The document changed during the check; run it again".into());
+                    }
+                    let found: Vec<_> = this
+                        .ui
+                        .erc_drc
+                        .violations
+                        .iter()
+                        .map(|v| json!({ "message": v.message, "at": [v.x_mm, v.y_mm], "severity": format!("{:?}", v.severity) }))
+                        .collect();
+                    Ok(json!({ "count": count, "violations": found, "outdated": outdated }))
+                });
+                match (reply, result) {
+                    (Some(reply), Ok(found)) => reply.reply_ok(found),
+                    (Some(reply), Err(e)) => reply.reply_err(e),
+                    (None, Err(e)) => this.message = Some(e),
+                    (None, Ok(_)) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn show_report(&mut self, mode: EditorMode, report: &Report) -> Result<usize, String> {
         let kind = if mode == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-        let found = sheet.doc.check()?;
+        let found = sheet.doc.markers(report)?;
         sheet.scene.markers = found
             .iter()
+            .filter(|m| m.sheet.is_none())
             .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
             .collect();
         let count = found.len();
@@ -755,6 +985,7 @@ impl KicadBloodPane {
                 x_mm: m.at[0],
                 y_mm: m.at[1],
                 layer: None,
+                sheet: m.sheet,
             })
             .collect();
         self.ui.show_erc_drc = true;
@@ -765,15 +996,20 @@ impl KicadBloodPane {
     fn export(&mut self, format: ui::ExportFormat, dir: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         use ui::ExportFormat::*;
         let mode = match format {
-            BomCsv => EditorMode::Schematic,
+            // The exporter reads one schematic file, so only the board has every sheet's parts.
+            BomCsv if !self.sheets.contains_key(&EditorMode::Pcb) => EditorMode::Schematic,
             Pdf | Svg if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
             _ => EditorMode::Pcb,
         };
         let started = (|| {
-            let sheet = self.sheets.get(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+            let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             if sheet.doc.dirty() {
                 return Err("Save before exporting".to_string());
             }
+            if mode == EditorMode::Schematic && sheet.doc.text()?.contains("\"Sheetfile\"") {
+                return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
+            }
+            let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
             let path = sheet.doc.path().to_owned();
             let dir = path.parent().unwrap_or(Path::new(".")).join(dir);
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -789,9 +1025,9 @@ impl KicadBloodPane {
                 Render3dPng => ("render", Some("png")),
             };
             let out = file.map_or(dir.clone(), |e| dir.join(format!("{stem}.{e}")));
-            Ok((path, dir, out, domain, verb))
+            Ok((path, dir, out, domain, verb, layers))
         })();
-        let (path, dir, out, domain, verb) = match started {
+        let (path, dir, out, domain, verb, layers) = match started {
             Ok(v) => v,
             Err(e) => {
                 self.ui.export_dialog.last_status = Some(e.clone());
@@ -815,16 +1051,24 @@ impl KicadBloodPane {
                 beside.is_file().then_some(beside)
             });
             let cli = cli.ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+            let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
             let run = std::process::Command::new(&cli)
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
+                // Left to itself it writes outer copper only.
+                .args(if verb == "gerbers" { vec!["--layers", &layers] } else { vec![] })
                 .arg(&path)
                 .output()
                 .map_err(|e| format!("{}: {e}", cli.display()))?;
-            if run.status.success() {
+            // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
+            let said = String::from_utf8_lossy(&run.stderr);
+            let written = std::fs::metadata(&out).is_ok_and(|m| {
+                m.is_dir() || m.modified().is_ok_and(|at| at >= began)
+            });
+            if run.status.success() && !said.contains("exited with status") && written {
                 Ok(())
             } else {
-                Err(format!("{domain} export {verb} failed: {}", String::from_utf8_lossy(&run.stderr).trim()))
+                Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
             }
         });
         cx.spawn(async move |this, cx| {
@@ -911,9 +1155,11 @@ impl KicadBloodPane {
             return;
         }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
+        // The other pages have keys of their own.
+        let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         match keymap::command(kind, &k.key, cmd, m.shift, m.alt) {
-            Some(command) => self.run(command, window, cx),
-            None => cx.propagate(),
+            Some(command) if drawing || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
+            _ => cx.propagate(),
         }
     }
     fn prompt_key(&mut self, key: &str, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -952,7 +1198,10 @@ impl KicadBloodPane {
         let palette = &mut self.ui.command_palette;
         let count = palette.filtered().len();
         match key {
-            "escape" => palette.close(),
+            "escape" => {
+                palette.close();
+                self.refocus = true;
+            }
             "enter" => {
                 let id = palette.filtered().get(palette.selected_index).map(|c| c.id.clone());
                 if let Some(id) = id {
@@ -984,8 +1233,29 @@ impl KicadBloodPane {
     }
     fn run_inner(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         use Command::*;
+        if let Some(library) = self.libraries.get(&self.mode()).cloned() {
+            match command {
+                Save => return {
+                    // It shows its own reason when it cannot.
+                    library.update(cx, |l, cx| l.save(cx));
+                    Ok(())
+                },
+                Undo => return {
+                    library.update(cx, |l, cx| l.undo(cx));
+                    Ok(())
+                },
+                Redo => return {
+                    library.update(cx, |l, cx| l.redo(cx));
+                    Ok(())
+                },
+                _ => {}
+            }
+        }
         match command {
-            Palette => self.ui.command_palette.open(),
+            Palette => {
+                self.focus.focus(window);
+                self.ui.command_palette.open();
+            }
             Export => {
                 self.ui.apply_local(&UiAction::OpenExportDialog);
             }
@@ -999,7 +1269,7 @@ impl KicadBloodPane {
                     self.ui.status_bar.cycle_grid();
                 }
             }
-            Viewer3d => self.enter(EditorMode::Viewer3D, cx),
+            Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
             Save => self.sheet()?.doc.save()?,
@@ -1126,6 +1396,7 @@ impl KicadBloodPane {
     fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
         self.focus.focus(window);
+        self.refocus = true;
         match action {
             UiAction::SwitchMode(mode) => self.enter(mode, cx),
             UiAction::SelectTool(tool) => return self.run(tool_command(tool), window, cx),
@@ -1154,8 +1425,7 @@ impl KicadBloodPane {
             UiAction::RunErc | UiAction::RunDrc => {
                 let mode = if action == UiAction::RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
                 self.enter(mode, cx);
-                let result = self.check(mode).map(|_| ());
-                self.say(result);
+                self.check(mode, None, cx);
             }
             UiAction::Export(format) => {
                 self.ui.export_dialog.is_open = true;
@@ -1176,8 +1446,17 @@ impl KicadBloodPane {
                 let ask = Ask::Property { id: item_id, fields: vec![(key, value.clone())], index: 0 };
                 self.ask(ask, value);
             }
-            UiAction::FocusViolation { x_mm, y_mm, .. } => {
+            UiAction::FocusViolation { id, x_mm, y_mm } => {
                 self.ui.apply_local(&action);
+                let panel = &self.ui.erc_drc;
+                let mode = if panel.kind == ui::ViolationKind::Erc { EditorMode::Schematic } else { EditorMode::Pcb };
+                if let Some(sheet) = panel.violations.iter().find(|v| v.id == id).and_then(|v| v.sheet.as_ref()) {
+                    self.message = Some(format!("This is on sheet {sheet}: open it from the Project page"));
+                    return cx.notify();
+                }
+                if self.mode() != mode {
+                    self.enter(mode, cx);
+                }
                 if let Ok(sheet) = self.sheet() {
                     let scale = sheet.view.px_per_mm().max(20.);
                     sheet.view.set_camera([x_mm, y_mm], scale);
@@ -1191,6 +1470,7 @@ impl KicadBloodPane {
             }
             _ => {
                 self.ui.apply_local(&action);
+                self.list_nets();
                 if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
                     let panel = &self.ui.layers;
                     let mode = self.ui.toolbar.mode;
@@ -1279,8 +1559,14 @@ impl KicadBloodPane {
     // IPC
 
     fn serve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut only_opening = true;
         for request in self.ipc.drain_requests() {
+            only_opening &= matches!(request.command, IpcCommand::Open { .. });
             self.handle(request, window, cx);
+        }
+        // Redrawing the old document would hold up the new one.
+        if only_opening {
+            return;
         }
         self.sync();
         self.expire_later(cx);
@@ -1296,6 +1582,8 @@ impl KicadBloodPane {
                 };
                 return self.export(format, output_dir, Some(request), cx);
             }
+            IpcCommand::RunErc => return self.check(EditorMode::Schematic, Some(request), cx),
+            IpcCommand::RunDrc => return self.check(EditorMode::Pcb, Some(request), cx),
             IpcCommand::RenderCapture { mode, out_path, width, height } => {
                 return self.capture(&mode, out_path, width, height, request, cx);
             }
@@ -1399,9 +1687,14 @@ impl KicadBloodPane {
                 sheet.view.fit(sheet.scene.bounds());
                 done()
             }
-            SelectionGet => Ok(json!({ "ids": sheet!().tools.selection })),
+            SelectionGet => {
+                let sheet = sheet!();
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids }))
+            }
             SelectionSet { ids } => {
-                sheet!().tools.selection = ids.into_iter().collect();
+                let sheet = sheet!();
+                sheet.tools.selection = sheet.resolve(ids)?.into_iter().collect();
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
@@ -1410,7 +1703,8 @@ impl KicadBloodPane {
                 done()
             }
             HighlightSet { ids, net: None } => {
-                sheet!().scene.highlighted = ids.into_iter().collect();
+                let sheet = sheet!();
+                sheet.scene.highlighted = sheet.resolve(ids)?.into_iter().collect();
                 done()
             }
             HighlightClear => {
@@ -1456,7 +1750,9 @@ impl KicadBloodPane {
             RedoActor { .. } => self.history_agent(target?, &actor, true).and_then(|_| done()),
             SubscribeEvents { since_seq } => Ok(sheet!().shared.since(since_seq)),
             LeaseAcquire { label, bbox_mm, item_ids, op_label, .. } => {
-                let id = sheet!().shared.lease(&actor, &label, bbox_mm, item_ids, &op_label)?;
+                let sheet = sheet!();
+                let ids = sheet.resolve(item_ids)?;
+                let id = sheet.shared.lease(&actor, &label, bbox_mm, ids, &op_label)?;
                 Ok(json!({ "lease_id": id, "seconds": shared::LEASE.as_secs() }))
             }
             LeaseRelease { .. } => Ok(json!({ "released": sheet!().shared.coedit.release_lease(None, Some(&actor)) })),
@@ -1476,33 +1772,52 @@ impl KicadBloodPane {
                 let mode = target?;
                 self.refresh(mode)?;
                 let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
-                let ids: Vec<u64> = added_ids.into_iter().chain(updated_ids).collect();
+                let ids = sheet.resolve(added_ids.into_iter().chain(updated_ids).collect())?;
+                // These are gone, so only their old numbers can still mean anything.
+                let removed = removed_ids.into_iter().filter_map(|a| if let Address::Id(id) = a { Some(id) } else { None });
                 let area = affected_bbox_mm.or_else(|| sheet.bounds_of(&ids));
                 sheet.shared.mark(&actor, area);
-                sheet.shared.record(&actor, &op, ids.into_iter().chain(removed_ids).collect());
+                sheet.shared.record(&actor, &op, ids.into_iter().chain(removed).collect());
                 done()
-            }
-            RunErc | RunDrc => {
-                let mode = if command == RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
-                let count = self.check(mode)?;
-                let found: Vec<_> = self
-                    .ui
-                    .erc_drc
-                    .violations
-                    .iter()
-                    .map(|v| json!({ "message": v.message, "at": [v.x_mm, v.y_mm], "severity": format!("{:?}", v.severity) }))
-                    .collect();
-                Ok(json!({ "count": count, "violations": found }))
             }
             EditApply { op, mut params } => {
                 let fields = params.as_object_mut().ok_or("params must be an object")?;
                 fields.insert("op".into(), op.into());
-                let edit: Edit = serde_json::from_value(params).map_err(|e| e.to_string())?;
-                let ids = self.apply_agent(target?, &actor, tx, &edit)?;
-                Ok(json!({ "ids": ids }))
+                let mode = target?;
+                let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+                let bad = |e: serde_json::Error| e.to_string();
+                if let Some(ids) = fields.get_mut("ids") {
+                    *ids = json!(sheet.resolve(serde_json::from_value(ids.take()).map_err(bad)?)?);
+                }
+                if let Some(id) = fields.get_mut("id") {
+                    *id = json!(sheet.resolve(vec![serde_json::from_value(id.take()).map_err(bad)?])?[0]);
+                }
+                let edit: Edit = serde_json::from_value(params).map_err(bad)?;
+                let ids = self.apply_agent(mode, &actor, tx, &edit)?;
+                let uuids = self.sheets.get(&mode).map(|s| s.uuids(&ids));
+                Ok(json!({ "ids": ids, "uuids": uuids }))
+            }
+            // What and where the named items are.
+            Raw { cmd, params } if cmd == "items.get" => {
+                let sheet = sheet!();
+                let named = params.get("ids").cloned().unwrap_or_default();
+                let ids = sheet.resolve(serde_json::from_value(named).map_err(|e| e.to_string())?)?;
+                let mut found = Vec::new();
+                for id in ids {
+                    let (kind, locked) = sheet.doc.kind(id)?;
+                    let fields: serde_json::Map<String, Value> =
+                        sheet.doc.properties(id)?.into_iter().map(|(k, v, _)| (k, v.into())).collect();
+                    let area = sheet.scene.items().iter().filter(|i| i.id == id).map(|i| i.bounds());
+                    let uuid = sheet.doc.uuid(id).ok();
+                    found.push(json!({
+                        "id": id, "uuid": uuid, "kind": kind, "locked": locked,
+                        "bbox_mm": area.reduce(shared::union), "properties": fields,
+                    }));
+                }
+                Ok(json!({ "items": found }))
             }
             Raw { cmd, .. } => Err(format!("Unknown command {cmd}")),
-            Open { .. } | Export { .. } | RenderCapture { .. } => unreachable!("answered in handle"),
+            Open { .. } | Export { .. } | RenderCapture { .. } | RunErc | RunDrc => unreachable!("answered in handle"),
         }
     }
     fn capture(
@@ -1556,8 +1871,9 @@ impl KicadBloodPane {
                 Some(format!("No {} is open", self.mode().label()))
             }
             EditorMode::Viewer3D if self.viewer.is_none() => Some("No board is open".into()),
-            EditorMode::Project | EditorMode::Symbol | EditorMode::Footprint => {
-                Some(format!("{} view is not connected yet", self.mode().label()))
+            EditorMode::Symbol | EditorMode::Footprint if !self.libraries.contains_key(&self.mode()) => {
+                let kind = if self.mode() == EditorMode::Symbol { "symbol library" } else { "footprint" };
+                Some(format!("Open a {kind} from the Project page"))
             }
             _ => None,
         }
@@ -1605,7 +1921,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.undo" => Command::Undo,
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
-        "view.3d" => Command::Viewer3d,
+        "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
         "mode.project" => return mode(EditorMode::Project),
@@ -1632,6 +1948,12 @@ fn palette(id: &str) -> Option<Entry> {
         "inspect.drc" => return Some(Act(UiAction::RunDrc)),
         _ => return None,
     }))
+}
+
+/// Every layer a fab needs: all copper, and both sides' mask, paste and silkscreen.
+fn fabrication_layers<'a>(layers: impl Iterator<Item = (&'a str, bool)>) -> String {
+    let made = |name: &str| name == "Edge.Cuts" || [".Mask", ".Paste", ".SilkS"].iter().any(|e| name.ends_with(e));
+    layers.filter(|(name, copper)| *copper || made(name)).map(|l| l.0).collect::<Vec<_>>().join(",")
 }
 
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
@@ -1664,6 +1986,15 @@ impl Render for KicadBloodPane {
             });
         }
         self.time_document(window, cx);
+        let overlay = self.prompt.is_some() || self.ui.command_palette.is_open || self.ui.export_dialog.is_open;
+        if !overlay && std::mem::take(&mut self.refocus) {
+            match (self.mode(), self.libraries.get(&self.mode())) {
+                (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
+                (_, Some(library)) => library.focus_handle(cx).focus(window),
+                _ => self.focus.focus(window),
+            }
+        }
+        self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         self.ui.status_bar.ipc = match self.ipc.socket_path() {
             Some(p) => ui::status_bar::IpcStatus::Listening {
                 socket: p.display().to_string(),
@@ -1681,8 +2012,20 @@ impl Render for KicadBloodPane {
             div().px_2().py_1().bg(theme.raise()).border_1().border_color(theme.line()).text_color(color).child(text)
         };
         let mut middle = div().relative().flex_1().h_full().overflow_hidden().bg(theme.canvas_bg());
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            let frame = self.canvas_frame.clone();
+            let measure = move |b: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+                let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|p| f32::from(p) as f64);
+                frame.set(Some([x, y, w, h]));
+            };
+            middle = middle.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().size_full());
+        }
         if let (EditorMode::Viewer3D, Some(viewer)) = (mode, &self.viewer) {
             middle = middle.child(viewer.clone());
+        } else if mode == EditorMode::Project {
+            middle = middle.child(self.project.clone());
+        } else if let Some(library) = self.libraries.get(&mode) {
+            middle = middle.child(library.clone());
         } else if let Some(sheet) = self.sheets.get(&mode) {
             middle = middle
                 .cursor(CursorStyle::Crosshair)
@@ -1761,11 +2104,11 @@ impl Render for KicadBloodPane {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb))
+                    .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
                     .child(middle)
                     .child(side),
             )
-            .when(self.ui.show_erc_drc, |d| {
+            .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
             })
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
@@ -1784,7 +2127,15 @@ mod tests {
     #[test]
     fn every_palette_command_is_wired() {
         for command in ui::default_commands() {
-            assert!(palette(&command.id).is_some(), "{} does nothing", command.id);
+            let entry = palette(&command.id);
+            assert!(entry.is_some(), "{} does nothing", command.id);
+            // A page's key must open that page.
+            if let Some(key) = command.shortcut.strip_prefix("Alt+") {
+                let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
+                    panic!("{} is not a page", command.id)
+                };
+                assert_eq!(keymap::command(Kind::Pcb, key, false, false, true), Some(Command::Page(mode)));
+            }
         }
     }
 
@@ -1797,6 +2148,13 @@ mod tests {
         assert_eq!(within(&scene, left, true), [1, 2]);
         scene.hidden.insert(1);
         assert_eq!(within(&scene, left, true), [1]);
+    }
+
+    #[test]
+    fn gerbers_include_inner_copper_and_leave_out_drawings() {
+        let layers = [("F.Cu", true), ("In1.Cu", true), ("B.Cu", true), ("F.Paste", false), ("F.Fab", false)];
+        let all = layers.into_iter().chain([("Edge.Cuts", false), ("User.1", false)]);
+        assert_eq!(fabrication_layers(all), "F.Cu,In1.Cu,B.Cu,F.Paste,Edge.Cuts");
     }
 
     #[test]

@@ -1,0 +1,826 @@
+namespace kicad_cli.step;
+
+@derive(Copy)
+pub struct StepOptions {
+    pub arc_segments: u64 = 32
+    pub include_components: bool = false
+}
+
+@derive(Copy)
+priv struct Seg2 {
+    x1: i64
+    y1: i64
+    x2: i64
+    y2: i64
+}
+
+@derive(Copy)
+priv struct Pt2 {
+    x: i64
+    y: i64
+}
+
+priv struct StepWriter {
+    out: std.bytes.Bytes
+    next_id: u64
+}
+
+priv fn writer_new() -> StepWriter {
+    StepWriter { out: std.bytes.Bytes.new(), next_id: 1 }
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    let scaled = v * 1000000.0
+    let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    kicad_cli.model.push_nm_mm(mut out, rounded, 6)
+}
+
+priv fn push_nm(mut out: std.bytes.Bytes, nm: i64) {
+    kicad_cli.model.push_nm_mm(mut out, nm, 6)
+}
+
+priv fn emit_raw(mut w: StepWriter, body: str) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35) // '#'
+    w.out.push_u64(id)
+    w.out.push_byte(61) // '='
+    w.out.push_str(body)
+    w.out.push_str(";\n")
+    id
+}
+
+priv fn emit_pt(mut w: StepWriter, x_nm: i64, y_nm: i64, z_nm: i64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=CARTESIAN_POINT('',(")
+    push_nm(mut w.out, x_nm)
+    w.out.push_byte(44)
+    push_nm(mut w.out, y_nm)
+    w.out.push_byte(44)
+    push_nm(mut w.out, z_nm)
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn emit_dir(mut w: StepWriter, dx: f64, dy: f64, dz: f64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=DIRECTION('',(")
+    push_f64(mut w.out, dx)
+    w.out.push_byte(44)
+    push_f64(mut w.out, dy)
+    w.out.push_byte(44)
+    push_f64(mut w.out, dz)
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn emit_vec(mut w: StepWriter, dir_id: u64, mag_mm: f64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=VECTOR('',#")
+    w.out.push_u64(dir_id)
+    w.out.push_byte(44)
+    push_f64(mut w.out, mag_mm)
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn emit_line(mut w: StepWriter, pt_id: u64, vec_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=LINE('',#")
+    w.out.push_u64(pt_id)
+    w.out.push_str(",#")
+    w.out.push_u64(vec_id)
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn emit_vertex(mut w: StepWriter, pt_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=VERTEX_POINT('',#")
+    w.out.push_u64(pt_id)
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn emit_edge_curve(mut w: StepWriter, v1: u64, v2: u64, line_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=EDGE_CURVE('',#")
+    w.out.push_u64(v1)
+    w.out.push_str(",#")
+    w.out.push_u64(v2)
+    w.out.push_str(",#")
+    w.out.push_u64(line_id)
+    w.out.push_str(",.T.);\n")
+    id
+}
+
+priv fn emit_oriented_edge(mut w: StepWriter, ec_id: u64, same_sense: bool) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=ORIENTED_EDGE('',*,*,#")
+    w.out.push_u64(ec_id)
+    if same_sense {
+        w.out.push_str(",.T.);\n")
+    } else {
+        w.out.push_str(",.F.);\n")
+    }
+    id
+}
+
+priv fn emit_edge_loop(mut w: StepWriter, edges: [u64]) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=EDGE_LOOP('',(")
+    let i: u64 = 0
+    while i < edges.len() {
+        if i > 0 { w.out.push_byte(44) }
+        w.out.push_byte(35)
+        w.out.push_u64(edges[i])
+        i = i + 1
+    }
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn emit_face_outer_bound(mut w: StepWriter, loop_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=FACE_OUTER_BOUND('',#")
+    w.out.push_u64(loop_id)
+    w.out.push_str(",.T.);\n")
+    id
+}
+
+priv fn emit_axis2(mut w: StepWriter, pt_id: u64, z_dir: u64, x_dir: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=AXIS2_PLACEMENT_3D('',#")
+    w.out.push_u64(pt_id)
+    w.out.push_str(",#")
+    w.out.push_u64(z_dir)
+    w.out.push_str(",#")
+    w.out.push_u64(x_dir)
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn emit_plane(mut w: StepWriter, axis_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=PLANE('',#")
+    w.out.push_u64(axis_id)
+    w.out.push_str(");\n")
+    id
+}
+
+priv fn emit_advanced_face(mut w: StepWriter, bound_id: u64, plane_id: u64) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(id)
+    w.out.push_str("=ADVANCED_FACE('',(#")
+    w.out.push_u64(bound_id)
+    w.out.push_str("),#")
+    w.out.push_u64(plane_id)
+    w.out.push_str(",.T.);\n")
+    id
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
+    // 1 um tolerance for chaining Edge.Cuts segments
+    abs_i64(x1 - x2) <= 1000 && abs_i64(y1 - y2) <= 1000
+}
+
+priv fn sample_arc_segs(
+    mut segs: Vec<Seg2>,
+    x1: i64, y1: i64,
+    mx: i64, my: i64,
+    x2: i64, y2: i64,
+    steps: u64,
+) {
+    let ax = x1.to_f64()
+    let ay = y1.to_f64()
+    let bx = mx.to_f64()
+    let by = my.to_f64()
+    let cx = x2.to_f64()
+    let cy = y2.to_f64()
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d > -1.0 && d < 1.0 {
+        segs.push(Seg2 { x1: x1, y1: y1, x2: x2, y2: y2 })
+        return
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let r = std.f64.sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))
+    let two_pi = 6.283185307179586
+
+    let a_start = std.f64.atan2(ay - uy, ax - ux)
+    let a_mid = std.f64.atan2(by - uy, bx - ux)
+    let a_end = std.f64.atan2(cy - uy, cx - ux)
+
+    let d_end = a_end - a_start
+    while d_end < 0.0 { d_end = d_end + two_pi }
+    while d_end >= two_pi { d_end = d_end - two_pi }
+    let d_mid = a_mid - a_start
+    while d_mid < 0.0 { d_mid = d_mid + two_pi }
+    while d_mid >= two_pi { d_mid = d_mid - two_pi }
+
+    let sweep = if d_mid <= d_end { d_end } else { d_end - two_pi }
+    let n: u64 = if steps < 2 { 2 } else { steps }
+    let px = x1
+    let py = y1
+    let k: u64 = 1
+    while k <= n {
+        let nx: i64 = x2
+        let ny: i64 = y2
+        if k < n {
+            let ang = a_start + sweep * (k.to_f64() / n.to_f64())
+            nx = (ux + r * std.f64.cos(ang)).to_i64()
+            ny = (uy + r * std.f64.sin(ang)).to_i64()
+        }
+        if !pts_near(px, py, nx, ny) {
+            segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
+            px = nx
+            py = ny
+        }
+        k = k + 1
+    }
+}
+
+priv fn polygon_signed_area2(pts: [Pt2]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        sum = sum + (p.x.to_f64() * q.y.to_f64() - q.x.to_f64() * p.y.to_f64())
+        i = i + 1
+    }
+    sum
+}
+
+priv fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt2>> {
+    // Work in STEP Y-up coordinates: (x, -y)
+    let segs: Vec<Seg2> = []
+    let i: u64 = 0
+    while i < board.gr_lines.len() {
+        let g = board.gr_lines[i]
+        if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
+            segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_arcs.len() {
+        let a = board.gr_arcs[i]
+        if a.layer == "Edge.Cuts" {
+            sample_arc_segs(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, arc_steps)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_rects.len() {
+        let r = board.gr_rects[i]
+        if r.layer == "Edge.Cuts" {
+            let left = std.num.min(r.x1,r.x2)
+            let right = std.num.max(r.x1,r.x2)
+            let bottom = -std.num.max(r.y1,r.y2)
+            let top = -std.num.min(r.y1,r.y2)
+            let radius = std.num.min(r.radius_nm, std.num.min(right-left,top-bottom)/2)
+            if radius < 0 { return [] }
+            let pts: Vec<Pt2> = []
+            for corner in 0..4 {
+                let x = if corner == 0 || corner == 3 { right-radius } else { left+radius }
+                let y = if corner < 2 { top-radius } else { bottom+radius }
+                let steps: u64 = if radius == 0 { 0 } else { std.num.max(arc_steps,2) }
+                for j in 0..=steps {
+                    let a = (corner.to_f64()+j.to_f64()/std.num.max(steps,1).to_f64())*1.5707963267948966
+                    pts.push(Pt2 { x: x+std.f64.round(radius.to_f64()*std.f64.cos(a)).to_i64(),
+                        y: y+std.f64.round(radius.to_f64()*std.f64.sin(a)).to_i64() })
+                }
+            }
+            add_loop(mut segs,pts)
+        }
+        i += 1
+    }
+    for g in board.gr_polys {
+        if g.layer != "Edge.Cuts" { continue }
+        let pts: Vec<Pt2> = []
+        for p in g.pts { pts.push(Pt2 { x:p.x, y:-p.y }) }
+        add_loop(mut segs,pts)
+    }
+    for g in board.gr_circles {
+        if g.layer != "Edge.Cuts" { continue }
+        let dx = (g.cx-g.ex).to_f64()
+        let dy = (g.cy-g.ey).to_f64()
+        let radius = std.f64.sqrt(dx*dx+dy*dy)
+        let pts: Vec<Pt2> = []
+        let n = std.num.max(arc_steps,4)*4
+        for j in 0..n {
+            let t = j.to_f64()*6.283185307179586/n.to_f64()
+            pts.push(Pt2 { x:g.cx+(radius*std.f64.cos(t)).to_i64(), y:-g.cy+(radius*std.f64.sin(t)).to_i64() })
+        }
+        add_loop(mut segs,pts)
+    }
+    let loops: Vec<Vec<Pt2>> = []
+    let largest: u64 = 0
+    let size = 0.0
+    while !segs.is_empty() {
+        let .Some(first) = segs.try_remove(0) else { return [] }
+        let poly: Vec<Pt2> = [Pt2 { x:first.x1, y:first.y1 }]
+        let x = first.x2
+        let y = first.y2
+        while !pts_near(x,y,first.x1,first.y1) {
+            poly.push(Pt2 { x, y })
+            let found = false
+            for j in 0..segs.len() {
+                let edge = segs[j]
+                if pts_near(x,y,edge.x1,edge.y1) { x = edge.x2; y = edge.y2 }
+                else if pts_near(x,y,edge.x2,edge.y2) { x = edge.x1; y = edge.y1 }
+                else { continue }
+                let _ = segs.swap_remove(j) ?? edge
+                found = true
+                break
+            }
+            if !found { return [] }
+        }
+        let area = std.f64.abs(polygon_signed_area2(poly))
+        if area == 0.0 { return [] }
+        if area > size { largest = loops.len(); size = area }
+        loops.push(move poly)
+    }
+    let ordered: Vec<Vec<Pt2>> = []
+    for j in 0..loops.len() {
+        let idx = if j == 0 { largest } else if j == largest { 0 } else { j }
+        let ring = loops[idx]
+        if j > 0 && !inside(ordered[0],ring[0]) { return [] }
+        if (polygon_signed_area2(ring) > 0.0) == (j == 0) { ordered.push(ring.clone()) }
+        else {
+            let rev: Vec<Pt2> = []
+            for k in 0..ring.len() { rev.push(ring[ring.len()-1-k]) }
+            ordered.push(move rev)
+        }
+    }
+    if ordered.is_empty() { return [] }
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm <= 0 || pad.drill_nm == pad.drill_y_nm { continue }
+            if pad.drill_y_nm <= 0 { return [] }
+            ordered.push(slot(pad,std.num.max(arc_steps,8)))
+        }
+    }
+    ordered
+}
+
+// Clockwise inner loop made from the two semicircles of a rotated slot.
+priv fn slot(p: kicad_cli.model.Pad, steps: u64) -> Vec<Pt2> {
+    let pi = 3.141592653589793
+    let r = std.num.min(p.drill_nm,p.drill_y_nm).to_f64()/2.0
+    let half = abs_i64(p.drill_nm-p.drill_y_nm).to_f64()/2.0
+    let a = p.angle_mdeg.to_f64()*pi/180000.0
+    if p.drill_y_nm > p.drill_nm { a += pi/2.0 }
+    let pts: Vec<Pt2> = []
+    for side in 0..2 {
+        let angle = a - side.to_f64()*pi
+        let x = half*std.f64.cos(angle)
+        let y = half*std.f64.sin(angle)
+        for j in 0..=steps {
+            let t = angle+pi/2.0-pi*j.to_f64()/steps.to_f64()
+            pts.push(Pt2 {
+                x:p.x+std.f64.round(x+r*std.f64.cos(t)).to_i64(),
+                y:-p.y+std.f64.round(y+r*std.f64.sin(t)).to_i64()
+            })
+        }
+    }
+    pts
+}
+
+priv fn add_loop(mut segs: Vec<Seg2>, pts: [Pt2]) {
+    for j in 0..pts.len() {
+        let a = pts[j]
+        let b = pts[(j+1)%pts.len()]
+        if !pts_near(a.x,a.y,b.x,b.y) { segs.push(Seg2 { x1:a.x,y1:a.y,x2:b.x,y2:b.y }) }
+    }
+}
+
+priv fn inside(poly: [Pt2], p: Pt2) -> bool {
+    let hit = false
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[(i+1)%poly.len()]
+        if (a.y > p.y) != (b.y > p.y) {
+            if (p.x-a.x).to_f64() < (b.x-a.x).to_f64()*(p.y-a.y).to_f64()/(b.y-a.y).to_f64() {
+                hit = !hit
+            }
+        }
+    }
+    hit
+}
+
+priv fn emit_prism_solid(mut w: StepWriter, board: kicad_cli.model.BoardModel, loops: [Vec<Pt2>], z0_nm: i64, z1_nm: i64, name: str) -> u64 {
+    let faces: Vec<u64> = []
+    let bottom = ""
+    let top = ""
+    let i: u64 = 0
+    for poly in loops {
+        let n = poly.len()
+        let bot_pts: Vec<u64> = []
+        let top_pts: Vec<u64> = []
+        let bot_verts: Vec<u64> = []
+        let top_verts: Vec<u64> = []
+
+        i = 0
+        while i < n {
+            let bp = emit_pt(mut w, poly[i].x, poly[i].y, z0_nm)
+            let tp = emit_pt(mut w, poly[i].x, poly[i].y, z1_nm)
+            bot_pts.push(bp)
+            top_pts.push(tp)
+            bot_verts.push(emit_vertex(mut w, bp))
+            top_verts.push(emit_vertex(mut w, tp))
+            i = i + 1
+        }
+
+        // Bottom horizontal edge curves (i -> (i+1)%n)
+        let bot_ec: Vec<u64> = []
+        let top_ec: Vec<u64> = []
+        let vert_ec: Vec<u64> = []
+        let edge_dx: Vec<f64> = []
+        let edge_dy: Vec<f64> = []
+
+        let dz_dir = emit_dir(mut w, 0.0, 0.0, 1.0)
+        let dz_mm = (z1_nm - z0_nm).to_f64() / 1000000.0
+        let dz_vec = emit_vec(mut w, dz_dir, dz_mm)
+
+        i = 0
+        while i < n {
+            let j = (i + 1) % n
+            let dx = (poly[j].x - poly[i].x).to_f64() / 1000000.0
+            let dy = (poly[j].y - poly[i].y).to_f64() / 1000000.0
+            let len = std.f64.sqrt(dx * dx + dy * dy)
+            let ux = if len > 0.0 { dx / len } else { 1.0 }
+            let uy = if len > 0.0 { dy / len } else { 0.0 }
+            edge_dx.push(ux)
+            edge_dy.push(uy)
+
+            let dir_id = emit_dir(mut w, ux, uy, 0.0)
+            let vec_id = emit_vec(mut w, dir_id, len)
+            let b_line = emit_line(mut w, bot_pts[i], vec_id)
+            let t_line = emit_line(mut w, top_pts[i], vec_id)
+            let v_line = emit_line(mut w, bot_pts[i], dz_vec)
+
+            bot_ec.push(emit_edge_curve(mut w, bot_verts[i], bot_verts[j], b_line))
+            top_ec.push(emit_edge_curve(mut w, top_verts[i], top_verts[j], t_line))
+            vert_ec.push(emit_edge_curve(mut w, bot_verts[i], top_verts[i], v_line))
+            i = i + 1
+        }
+
+        // Bottom face (normal -Z): reverse loop order so face normal points outward (-Z)
+        let bot_oes: Vec<u64> = []
+        let bi = n
+        while bi > 0 {
+            bi = bi - 1
+            bot_oes.push(emit_oriented_edge(mut w, bot_ec[bi], false))
+        }
+        let bot_loop = emit_edge_loop(mut w, bot_oes)
+        append_bound(mut w, mut bottom, bot_loop)
+        // Top face (normal +Z): forward CCW loop order
+        let top_oes: Vec<u64> = []
+        i = 0
+        while i < n {
+            top_oes.push(emit_oriented_edge(mut w, top_ec[i], true))
+            i = i + 1
+        }
+        let top_loop = emit_edge_loop(mut w, top_oes)
+        append_bound(mut w, mut top, top_loop)
+        // N side faces: for CCW edge (ux, uy), outward normal is (uy, -ux, 0)
+        i = 0
+        while i < n {
+            let j = (i + 1) % n
+            let s_oes: Vec<u64> = []
+            s_oes.push(emit_oriented_edge(mut w, bot_ec[i], true))
+            s_oes.push(emit_oriented_edge(mut w, vert_ec[j], true))
+            s_oes.push(emit_oriented_edge(mut w, top_ec[i], false))
+            s_oes.push(emit_oriented_edge(mut w, vert_ec[i], false))
+            let s_loop = emit_edge_loop(mut w, s_oes)
+            let s_bound = emit_face_outer_bound(mut w, s_loop)
+            let n_dir = emit_dir(mut w, edge_dy[i], -edge_dx[i], 0.0)
+            let ref_dir = emit_dir(mut w, edge_dx[i], edge_dy[i], 0.0)
+            let s_ax = emit_axis2(mut w, bot_pts[i], n_dir, ref_dir)
+            let s_plane = emit_plane(mut w, s_ax)
+            faces.push(emit_advanced_face(mut w, s_bound, s_plane))
+            i = i + 1
+        }
+
+    }
+    let up = emit_dir(mut w,0.0,0.0,1.0)
+    let down = emit_dir(mut w,0.0,0.0,-1.0)
+    let east = emit_dir(mut w,1.0,0.0,0.0)
+    let base = emit_pt(mut w,0,0,z0_nm)
+    let cap = emit_pt(mut w,0,0,z1_nm)
+    let bottom_axis = emit_axis2(mut w,base,down,east)
+    let top_axis = emit_axis2(mut w,cap,up,east)
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm > 0 && pad.drill_nm == pad.drill_y_nm {
+                faces.push(bore(mut w,mut bottom,mut top,pad,z0_nm,z1_nm,up,east))
+            }
+        }
+    }
+    let low = emit_plane(mut w,bottom_axis)
+    let high = emit_plane(mut w,top_axis)
+    faces.push(emit_raw(mut w,"ADVANCED_FACE('',($bottom),#$low,.T.)"))
+    faces.push(emit_raw(mut w,"ADVANCED_FACE('',($top),#$high,.T.)"))
+    // CLOSED_SHELL + MANIFOLD_SOLID_BREP
+    let shell_id = w.next_id
+    w.next_id = shell_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(shell_id)
+    w.out.push_str("=CLOSED_SHELL('',(")
+    i = 0
+    while i < faces.len() {
+        if i > 0 { w.out.push_byte(44) }
+        w.out.push_byte(35)
+        w.out.push_u64(faces[i])
+        i = i + 1
+    }
+    w.out.push_str("));\n")
+
+    let brep_id = w.next_id
+    w.next_id = brep_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(brep_id)
+    w.out.push_str("=MANIFOLD_SOLID_BREP('")
+    w.out.push_str(name)
+    w.out.push_str("',#")
+    w.out.push_u64(shell_id)
+    w.out.push_str(");\n")
+    brep_id
+}
+
+pub fn export_step(board: kicad_cli.model.BoardModel, opts: StepOptions) -> str {
+    let w = writer_new()
+    let bname = if board.name.len() > 0 { board.name } else { "board" }
+
+    w.out.push_str("ISO-10303-21;\n")
+    w.out.push_str("HEADER;\n")
+    w.out.push_str("FILE_DESCRIPTION(('KiCad Blood PCB STEP Export'),'2;1');\n")
+    w.out.push_str("FILE_NAME('")
+    w.out.push_str(bname)
+    w.out.push_str(".step','2026-12-23T00:00:00',('blood-kicad-cli'),('KiCad Blood'),'blood-kicad-cli 10.99.0-bp.17.4','','');\n")
+    w.out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n")
+    w.out.push_str("ENDSEC;\n")
+    w.out.push_str("DATA;\n")
+
+    let app_ctx = emit_raw(mut w, "APPLICATION_CONTEXT('automotive design')")
+    let _apd = emit_raw(mut w, "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1)")
+    let prod_ctx = emit_raw(mut w, "PRODUCT_CONTEXT('',#1,'mechanical')")
+    let prod_id = w.next_id
+    w.next_id = prod_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(prod_id)
+    w.out.push_str("=PRODUCT('")
+    w.out.push_str(bname)
+    w.out.push_str("','")
+    w.out.push_str(bname)
+    w.out.push_str("','',(#")
+    w.out.push_u64(prod_ctx)
+    w.out.push_str("));\n")
+
+    let pdf_id = w.next_id
+    w.next_id = pdf_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(pdf_id)
+    w.out.push_str("=PRODUCT_DEFINITION_FORMATION('','',#")
+    w.out.push_u64(prod_id)
+    w.out.push_str(");\n")
+
+    let pdc_id = emit_raw(mut w, "PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design')")
+    let pd_id = w.next_id
+    w.next_id = pd_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(pd_id)
+    w.out.push_str("=PRODUCT_DEFINITION('design','',#")
+    w.out.push_u64(pdf_id)
+    w.out.push_str(",#")
+    w.out.push_u64(pdc_id)
+    w.out.push_str(");\n")
+
+    let pds_id = w.next_id
+    w.next_id = pds_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(pds_id)
+    w.out.push_str("=PRODUCT_DEFINITION_SHAPE('','',#")
+    w.out.push_u64(pd_id)
+    w.out.push_str(");\n")
+
+    // Geometric context (mm, radians, steradians)
+    let len_u = emit_raw(mut w, "( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
+    let ang_u = emit_raw(mut w, "( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.) )")
+    let sol_u = emit_raw(mut w, "( NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT() )")
+    let unc_id = w.next_id
+    w.next_id = unc_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(unc_id)
+    w.out.push_str("=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#")
+    w.out.push_u64(len_u)
+    w.out.push_str(",'distance_accuracy_value','confusion accuracy');\n")
+
+    let ctx_id = w.next_id
+    w.next_id = ctx_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(ctx_id)
+    w.out.push_str("=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#")
+    w.out.push_u64(unc_id)
+    w.out.push_str(")) GLOBAL_UNIT_ASSIGNED_CONTEXT((#")
+    w.out.push_u64(len_u)
+    w.out.push_str(",#")
+    w.out.push_u64(ang_u)
+    w.out.push_str(",#")
+    w.out.push_u64(sol_u)
+    w.out.push_str(")) REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n")
+
+    let origin = emit_pt(mut w, 0, 0, 0)
+    let z_dir = emit_dir(mut w, 0.0, 0.0, 1.0)
+    let x_dir = emit_dir(mut w, 1.0, 0.0, 0.0)
+    let world_ax = emit_axis2(mut w, origin, z_dir, x_dir)
+
+    let thickness = if board.substrate_nm >= 10000 { board.substrate_nm } else if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }
+    let poly = profiles(board, opts.arc_segments)
+    if poly.is_empty() { return "" }
+    let board_brep = emit_prism_solid(mut w, board, poly, 0, thickness, "PCB")
+
+    let rep_id = w.next_id
+    w.next_id = rep_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(rep_id)
+    w.out.push_str("=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#")
+    w.out.push_u64(world_ax)
+    w.out.push_str(",#")
+    w.out.push_u64(board_brep)
+    w.out.push_str("),#")
+    w.out.push_u64(ctx_id)
+    w.out.push_str(");\n")
+
+    let sdr_id = w.next_id
+    w.next_id = sdr_id + 1
+    w.out.push_byte(35)
+    w.out.push_u64(sdr_id)
+    w.out.push_str("=SHAPE_DEFINITION_REPRESENTATION(#")
+    w.out.push_u64(pds_id)
+    w.out.push_str(",#")
+    w.out.push_u64(rep_id)
+    w.out.push_str(");\n")
+
+    let _keep = app_ctx
+    w.out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    try { w.out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn export_step_default(board: kicad_cli.model.BoardModel) -> str {
+    export_step(board, StepOptions {})
+}
+
+test "step ap214 watertight board slab" {
+    let src = r#"(kicad_pcb
+      (version 20261031)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_line (start 0 0) (end 40 0) (layer "Edge.Cuts"))
+      (gr_line (start 40 0) (end 40 25) (layer "Edge.Cuts"))
+      (gr_line (start 40 25) (end 0 25) (layer "Edge.Cuts"))
+      (gr_line (start 0 25) (end 0 0) (layer "Edge.Cuts"))
+    )"#
+    let board = kicad_cli.model.parse_board(src, "slab")
+    let step = export_step_default(board)
+    assert step.starts_with("ISO-10303-21;\n")
+    assert step.contains("MANIFOLD_SOLID_BREP('PCB',")
+    assert step.contains("CLOSED_SHELL('',(")
+    assert step.contains("ADVANCED_BREP_SHAPE_REPRESENTATION")
+    assert step.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+}
+
+test "board body excludes outer copper and masks while preserving job thickness" {
+    let src = r#"(kicad_pcb (general (thickness 1.6))
+        (setup (stackup
+            (layer "F.Mask" (thickness 0.01))
+            (layer "F.Cu" (thickness 0.035))
+            (layer "dielectric 1" (type "prepreg") (thickness 0.1) addsublayer (thickness 0.3))
+            (layer "In1.Cu" (type "copper") (thickness 0.035))
+            (layer "dielectric 2" (type "core") (thickness 1.075))
+            (layer "B.Cu" (thickness 0.035))
+            (layer "B.Mask" (thickness 0.01)))))"#
+    let board = kicad_cli.model.checked_board(src, "stack")?
+    assert board.thickness_nm == 1600000
+    assert board.substrate_nm == 1510000
+}
+
+priv fn append_bound(mut w: StepWriter, mut refs: str, edge_loop: u64) {
+    let kind = if refs.is_empty() { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }
+    let id = emit_raw(mut w,"$kind('',#$edge_loop,.T.)")
+    if !refs.is_empty() { refs.push(",") }
+    refs.push("#$id")
+}
+
+// A through hole uses two full circular edges shared with the planar faces.
+// The cylindrical wall traverses the seam twice, in opposite directions.
+priv fn bore(mut w: StepWriter, mut bottom: str, mut top: str, p: kicad_cli.model.Pad,
+             z0: i64, z1: i64, up: u64, east: u64) -> u64 {
+    let r = p.drill_nm/2
+    let size = kicad_cli.model.nm_to_mm_fixed(r,6)
+    let axis_ids: Vec<u64> = []
+    let curves: Vec<u64> = []
+    let vertices: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for z in [z0,z1] {
+        let center = emit_pt(mut w,p.x,-p.y,z)
+        let axis = emit_axis2(mut w,center,up,east)
+        axis_ids.push(axis)
+        let point = emit_pt(mut w,p.x+r,-p.y,z)
+        starts.push(point)
+        let vertex = emit_vertex(mut w,point)
+        vertices.push(vertex)
+        let circle = emit_raw(mut w,"CIRCLE('',#$axis,$size)")
+        curves.push(emit_edge_curve(mut w,vertex,vertex,circle))
+    }
+    let a = emit_oriented_edge(mut w,curves[0],true)
+    let b = emit_oriented_edge(mut w,curves[1],false)
+    let lower = emit_edge_loop(mut w,[a])
+    let upper = emit_edge_loop(mut w,[b])
+    append_bound(mut w,mut bottom,lower)
+    append_bound(mut w,mut top,upper)
+    let vector = emit_vec(mut w,up,(z1-z0).to_f64()/1000000.0)
+    let line = emit_line(mut w,starts[0],vector)
+    let seam = emit_edge_curve(mut w,vertices[0],vertices[1],line)
+    let edges: Vec<u64> = []
+    edges.push(emit_oriented_edge(mut w,curves[0],false))
+    edges.push(emit_oriented_edge(mut w,seam,true))
+    edges.push(emit_oriented_edge(mut w,curves[1],true))
+    edges.push(emit_oriented_edge(mut w,seam,false))
+    let wall = emit_edge_loop(mut w,edges)
+    let bound = emit_face_outer_bound(mut w,wall)
+    let surface = emit_raw(mut w,"CYLINDRICAL_SURFACE('',#${axis_ids[0]},$size)")
+    emit_raw(mut w,"ADVANCED_FACE('',(#$bound),#$surface,.F.)")
+}
+
+test "an open outline cannot turn into an invented rectangular substrate" {
+    let src = r#"(kicad_pcb
+        (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+        (gr_line (start 20 0) (end 20 8) (layer "Edge.Cuts"))
+        (gr_line (start 20 8) (end 0 8) (layer "Edge.Cuts")))"#
+    let board = kicad_cli.model.checked_board(src, "open")?
+    assert export_step_default(board).is_empty()
+}
+
+test "inner contour first, rounded outer contour, round and slotted drills" {
+    let src = r#"(kicad_pcb
+        (gr_rect (start 8 2) (end 10 4) (layer "Edge.Cuts"))
+        (gr_rect (start 0 0) (end 20 8) (radius 1) (layer "Edge.Cuts"))
+        (footprint "holes" (layer "F.Cu") (at 2 2)
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu"))
+            (pad "2" np_thru_hole oval (at 3 1 45) (size 2 3) (drill oval 1 2) (layers "*.Cu"))))"#
+    let board = kicad_cli.model.checked_board(src, "holes")?
+    let rings = profiles(board,16)
+    assert rings.len() == 3 && rings[0].len() > 4
+    assert polygon_signed_area2(rings[0]) > 0.0
+    assert polygon_signed_area2(rings[1]) < 0.0
+    assert polygon_signed_area2(rings[2]) < 0.0
+    let step = export_step_default(board)
+    assert step.contains("CYLINDRICAL_SURFACE") && step.contains("FACE_BOUND(")
+}

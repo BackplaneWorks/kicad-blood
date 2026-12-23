@@ -141,6 +141,9 @@ pub struct Scene {
     pub layers: Vec<Layer>
     pub strings: std.bytes.Bytes
     pub tree: kicad_geom.RTree
+    /// Source text of the section items are drawn with: `(layers ..)` on a
+    /// board, `(lib_symbols ..)` on a schematic.
+    pub context: str
 }
 
 priv struct Text { off: u32, len: u32 }
@@ -193,6 +196,7 @@ pub fn turn(udeg: i64) -> (f64, f64) {
 }
 
 priv fn map(f: Frame, x: i64, y: i64) -> Pt {
+    if f.c == 1.0 && f.s == 0.0 && f.sx == 1.0 && f.sy == 1.0 && !f.mx && !f.my { return Pt { x: x + f.dx, y: y + f.dy } }
     let px = x.to_f64() * f.sx
     let py = y.to_f64() * f.sy
     let rx = round(px * f.c + py * f.s)
@@ -202,20 +206,53 @@ priv fn map(f: Frame, x: i64, y: i64) -> Pt {
     Pt { x: rx + f.dx, y: ry + f.dy }
 }
 
+/// `nano` of a plain decimal of at most 11 characters after its sign, which
+/// cannot overflow. None for anything else.
+@overflow(wrap)
+priv fn plain_nano(t: [u8], lo: u64, hi: u64) -> Option<i64> {
+    let i = lo
+    if i < hi && t[i] == '-' { i += 1 }
+    if i >= hi || hi - i > 11 { return .None }
+    let v: i64 = 0
+    while i < hi {
+        let c = t[i].to_i64() - 48
+        if c < 0 || c > 9 { break }
+        v = v * 10 + c
+        i += 1
+    }
+    let left: u64 = 6
+    if i < hi {
+        if t[i] != '.' || hi - i > 7 { return .None }
+        i += 1
+        while i < hi {
+            let c = t[i].to_i64() - 48
+            if c < 0 || c > 9 { return .None }
+            v = v * 10 + c
+            left -= 1
+            i += 1
+        }
+    }
+    let k = v * SCALE[left]
+    .Some(if t[lo] == '-' { 0 - k } else { k })
+}
+
+priv const SCALE: [i64; 7] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000]
+
 /// Decimal millimetres to nanometres, half away from zero past the sixth
 /// digit. Also reads degrees into microdegrees.
 pub fn nano(s: str) -> i64 {
+    let t: [u8] = s
     let i: u64 = 0
     let neg = false
-    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') {
-        neg = s.byte(i) == '-'
+    if i < t.len() && (t[i] == '-' || t[i] == '+') {
+        neg = t[i] == '-'
         i += 1
     }
     let v: i64 = 0
     let frac = false
     let digits: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
+    while i < t.len() {
+        let c = t[i]
         i += 1
         if c == '.' {
             frac = true
@@ -248,7 +285,11 @@ priv fn tag(b: B, i: u64, s: str) -> bool {
     let n = b.nodes[i]
     if !n.list || i + 1 >= n.after { return false }
     let h = b.nodes[i + 1]
-    h.end - h.start == s.len() && b.src[h.start..h.end] == s
+    if h.end - h.start != s.len() { return false }
+    let t: [u8] = b.src
+    let w: [u8] = s
+    for k in 0..w.len() { if t[h.start + k] != w[k] { return false } }
+    true
 }
 
 priv fn word(b: B, i: u64, s: str) -> bool {
@@ -266,7 +307,7 @@ priv fn word(b: B, i: u64, s: str) -> bool {
 priv fn num(b: B, i: u64) -> i64 {
     let n = b.nodes[i]
     if n.list { return 0 }
-    nano(b.src[n.start..n.end])
+    plain_nano(b.src, n.start, n.end) ?? nano(b.src[n.start..n.end])
 }
 
 /// Token text without quotes, escapes resolved.
@@ -776,11 +817,15 @@ pub fn prim_box(s: Scene, p: Prim) -> Option<kicad_geom.Box> {
     }
     if p.count == 0 { return .None }
     let first = p.first.to_u64()
-    for i in first..first + p.count.to_u64() {
-        let q = s.points[i]
-        out = grow(out, i > first, q.x, q.y, half)
+    let q = s.points[first]
+    let (x0, y0, x1, y1) = (q.x, q.y, q.x, q.y)
+    for v in s.points[first + 1..first + p.count.to_u64()] {
+        if v.x < x0 { x0 = v.x }
+        if v.x > x1 { x1 = v.x }
+        if v.y < y0 { y0 = v.y }
+        if v.y > y1 { y1 = v.y }
     }
-    .Some(out)
+    .Some(kicad_geom.Box { lo: kicad_geom.Point { x: x0 - half, y: y0 - half }, hi: kicad_geom.Point { x: x1 + half, y: y1 + half } })
 }
 
 priv fn seg_dist(px: f64, py: f64, a: Pt, b: Pt) -> f64 {
@@ -913,6 +958,33 @@ pub fn pick(s: Scene, x: i64, y: i64, slack: i64, layers: [i32]) -> Vec<u32> {
     let out: Vec<u32> = []
     for h in hits { out.push(h.1) }
     out
+}
+
+@derive(Copy)
+pub struct Reach { pub area: kicad_geom.Box, pub layers: u64 }
+
+/// Bounds and layer mask of one serialized item as it would draw in `s`'s
+/// document, for checking area claims. Bit n is layer id n; 0 means every
+/// layer (schematics, and items on ids past 63). None when it draws nothing,
+/// and in symbol libraries, where all symbols share one origin.
+pub fn reach(s: Scene, item: str) -> Option<Reach> {
+    let root = if s.kind == BOARD { "kicad_pcb" } else if s.kind == SCHEMATIC { "kicad_sch" }
+        else if s.kind == FOOTPRINT_FILE { "footprint \"\"" } else { return .None }
+    let doc = "($root (version ${s.version})"
+    doc.push(s.context)
+    doc.push(item)
+    doc.push(")")
+    let one = try { build(move doc)? } catch { _ => return .None }
+    let area: Option<kicad_geom.Box> = .None
+    let layers: u64 = 0
+    let all = s.kind == SCHEMATIC
+    for p in one.prims {
+        if p.layer >= 0 && p.layer < 64 { layers |= 1 << p.layer.to_u64() }
+        else if p.layer < 1000 { all = true }
+        if prim_box(one, p) is .Some(b) { area = .Some(if area is .Some(a) { kicad_geom.merge(a, b) } else { b }) }
+    }
+    let .Some(a) = area else { return .None }
+    .Some(Reach { area: a, layers: if all { 0 } else { layers } })
 }
 
 /// Items touching the box, or fully inside it when `inside`.

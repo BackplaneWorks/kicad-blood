@@ -54,6 +54,9 @@ priv struct Pending {
 }
 
 pub struct Document {
+    // Sheets and symbol libraries: definitions are items, by definition_id.
+    definitions: bool = false
+    ambiguous: Set<str>
     pub leases: LeaseBook
     clock: u64
     writes: Map<str, Stamp>
@@ -74,7 +77,7 @@ pub struct Document {
 
 pub fn new() -> Document {
     Document {
-        leases: lease_book(), clock: 0, versions: Map.new(), writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
+        ambiguous: Set.new(), leases: lease_book(), clock: 0, versions: Map.new(), writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
         file_backed: false, items: Map.new(), snapshots: Map.new(), history: [], future: [], pending: [], notices: [],
         log: [], seq: 0, held: Set.new(), defer_deletes: false
     }
@@ -176,7 +179,7 @@ pub fn submit_at(mut doc: Document, actor: str, description: str, edits: [Edit],
     advance_time(mut doc, now)
     let seen: Set<str> = Set.new()
     for e in edits {
-        if !valid_uuid(e.id) || !seen.insert(e.id.clone()) ||
+        if doc.ambiguous.contains(e.id) || !valid_uuid(e.id) || !seen.insert(e.id.clone()) ||
            (e.value is .None && !doc.items.contains(e.id)) { return ["AS_BAD_REQUEST"] }
     }
     let request = probe(doc.leases, actor, seen.items_view(), envelopes(edits, []), doc.clock)
@@ -184,20 +187,33 @@ pub fn submit_at(mut doc: Document, actor: str, description: str, edits: [Edit],
     if request.status != "ok" { return ["AS_BUSY"] }
     let result: Vec<str> = []
     let ready: Vec<Edit> = []
+    let queued: Vec<Pending> = []
     for e in edits {
+        if e.value is .Some(v) && doc.file_backed {
+            let text = checked(v, e.id, 0) ?? ""
+            if text.is_empty() || (!doc.definitions && definition_name(text).is_some()) {
+                return ["AS_BAD_REQUEST"]
+            }
+        }
         let deleting = e.value is .None
         if !actor.is_empty() && (doc.held.contains(e.id) || (deleting && doc.defer_deletes)) {
             if doc.items.lookup(e.id) is .Some(base) {
-                doc.pending.push(Pending { base_seq: doc.seq,
+                queued.push(Pending { base_seq: doc.seq,
                     actor: actor.clone(), description: description.clone(), base: base.clone(), edit: e.clone()
                 })
-                notify(mut doc, actor, "deferred", e.id)
                 result.push(if deleting { "IDS_DEFERRED" } else { "ISC_DEFERRED" })
                 continue
             }
         }
         ready.push(e.clone())
         result.push(if deleting { "IDS_OK" } else { "ISC_OK" })
+    }
+    // Deferred edits may never run. Validate the immediate subset before
+    // publishing any notices or enqueuing the rest of the request.
+    if orphan(doc, ready).is_some() { return ["AS_BAD_REQUEST"] }
+    for pending in queued {
+        notify(mut doc, actor, "deferred", pending.edit.id)
+        doc.pending.push(pending.clone())
     }
     if !ready.is_empty() {
         commit(mut doc, Group { regions: envelopes(ready, []), structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
@@ -253,9 +269,15 @@ pub fn release_at(mut doc: Document, now: u64) {
             }
             .Some(move merged)
         } else { .None }
+        // A placement may have started using the definition since submission.
+        let ready: Vec<Edit> = [Edit { id: id.clone(), value: move value }]
+        if orphan(doc, ready).is_some() {
+            notify(mut doc, p.actor, "dropped", id)
+            continue
+        }
         commit(mut doc, Group {
             regions: p.edit.regions.clone(), structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
-            edits: [Edit { id: id.clone(), value: move value }], seq: p.base_seq
+            edits: move ready, seq: p.base_seq
         }, true)
         notify(mut doc, p.actor, "rebased", id)
     }

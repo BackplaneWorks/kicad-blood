@@ -91,7 +91,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("file.export_pos", "Export Component Position (.pos)", "Export", ""),
         CommandEntry::new("file.export_step", "Export STEP 3D Model", "Export", ""),
         CommandEntry::new("edit.undo", "Undo", "Edit", "Ctrl+Z"),
-        CommandEntry::new("edit.redo", "Redo", "Edit", "Ctrl+Y"),
+        CommandEntry::new("edit.redo", "Redo", "Edit", "Ctrl+Shift+Z"),
         CommandEntry::new("view.fit", "Zoom to Fit Board / Sheet", "View", "Home"),
         CommandEntry::new("view.3d", "Open 3D Viewer (SexyRendr)", "View", "Alt+3"),
         CommandEntry::new("view.units", "Toggle Units (mm / mil)", "View", "Ctrl+U"),
@@ -112,7 +112,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("tool.bus", "Draw Bus", "Tool", "B"),
         CommandEntry::new("tool.route", "Route Track (Interactive)", "Tool", "X"),
         CommandEntry::new("tool.via", "Place Via", "Tool", "V"),
-        CommandEntry::new("tool.zone", "Add Filled Copper Zone", "Tool", "Ctrl+Shift+Z"),
+        CommandEntry::new("tool.zone", "Add Filled Copper Zone", "Tool", super::toolbar::ToolKind::DrawZone.hotkey()),
         CommandEntry::new("tool.properties", "Edit Item Properties", "Tool", "E"),
         CommandEntry::new("tools.annotate", "Annotate Schematic", "Tools", ""),
         CommandEntry::new(

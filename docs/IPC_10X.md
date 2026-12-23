@@ -113,7 +113,7 @@ Spatial queries use `pkg/kicad_geom`'s packed immutable `RTree` with exact **129
 | `QueryStackupImpedance` | `doc_id`, `layer`, `width_nm`, `gap_nm` (optional diff-pair) | Single-ended `Z0` / differential `Zdiff`, propagation delay, dielectric stackup | `pkg/pcbnew` (`stackup.blood`) |
 | `QueryTraceLengthSkew` | `doc_id`, `net_ids: [i64]` | Exact routed length (nm), via barrel length, intra/inter-pair skew (nm & ps) | `pkg/pcbnew` |
 | `StreamIncrementalDrc` | `doc_id`, `dirty_bbox_nm` (optional), `rules_override` | Streamed DRC violations (`code`, `severity`, `uuids`, `at_nm`, `actual_nm`, `required_nm`, `fix_hint`) | `pkg/pcbnew` (`.kicad_dru`) |
-| `StreamIncrementalErc` | `doc_id`, `sheet_path` (optional) | Streamed ERC violations with `fix_hint` | `pkg/eeschema` |
+| `StreamIncrementalErc` | `path`, `texts` (unsaved text by file path), `libraries: {config, data}`, `known: {key: rev}`, `sheet_path` (all but `path` optional) | `changed` violations with `key`, `rev` and `fix_hint`, `removed` keys, `total` | `pkg/eeschema` (`erc_dispatch.blood`) |
 
 ### 2.4 Placement, Routing & Copper Automation RPCs (`pkg/pcbnew`)
 

@@ -15,11 +15,22 @@ pub struct Marker {
     pub severity: String,
     pub message: String,
     pub ids: Vec<u64>,
+    /// The sub-sheet `at` is on, when that is not the open document.
+    pub sheet: Option<String>,
 }
 
 impl LayerInfo {
     pub fn new(id: i32, name: String) -> Self {
-        let color = (crate::theme::layer_color_u32(&name) << 8) | 0xff;
+        let rgb = match name.as_str() {
+            "Junctions" => crate::theme::layer_color_u32("Wires"),
+            "Global labels" | "Hierarchical labels" => 0xffcc80,
+            "Symbol bodies" | "Pins" => 0xff9494,
+            "Pin names" | "Values" => 0x70dbda,
+            "References" | "Fields" => 0xe5edf4,
+            "Pin numbers" | "No connects" => 0xa3bffa,
+            _ => crate::theme::layer_color_u32(&name),
+        };
+        let color = (rgb << 8) | 0xff;
         let copper = name.ends_with(".Cu");
         Self {
             id,
@@ -137,11 +148,84 @@ use serde_json::Value;
 type Properties = Vec<(String, String, bool)>;
 
 /// A document is opened by the background executor and moved to the pane.
-/// Mutations require a unique borrow. The save point tracks Blood revisions.
+/// Mutations require a unique borrow. Each actor has its own undo stack.
 pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
-    saved: u64,
+    saved: SavePoint,
+}
+
+// Blood revisions increase even on undo. A clean document requires every
+// actor to be back at the same point on the same branch as the last save.
+struct SavePoint {
+    observed: u64,
+    offsets: std::collections::HashMap<String, i64>,
+    unreachable: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Edit,
+    Undo,
+    Redo,
+}
+
+impl SavePoint {
+    fn at(observed: u64) -> Self {
+        Self {
+            observed,
+            offsets: Default::default(),
+            unreachable: false,
+        }
+    }
+
+    fn record(&mut self, actor: &str, step: Step, revision: u64) {
+        if revision == self.observed || self.unreachable {
+            return;
+        }
+        let offset = self.offsets.get(actor).copied().unwrap_or(0);
+        // A new edit before the saved position drops the redo branch.
+        // A gap means the local history cannot prove the document clean.
+        if self.observed.checked_add(1) != Some(revision)
+            || (matches!(step, Step::Edit) && offset < 0)
+        {
+            self.unreachable = true;
+            return;
+        }
+        self.observed = revision;
+        let next = offset + if matches!(step, Step::Undo) { -1 } else { 1 };
+        if next == 0 {
+            self.offsets.remove(actor);
+        } else {
+            self.offsets.insert(actor.to_owned(), next);
+        }
+    }
+
+    fn dirty(&self, revision: u64) -> bool {
+        self.unreachable || self.observed != revision || !self.offsets.is_empty()
+    }
+}
+
+#[test]
+fn save_point_tracks_independent_branches() {
+    let mut saved = SavePoint::at(8);
+    saved.record("", Step::Undo, 9);
+    saved.record("rf", Step::Edit, 10);
+    assert!(saved.dirty(10));
+    saved.record("", Step::Redo, 11);
+    assert!(saved.dirty(11));
+    saved.record("rf", Step::Undo, 12);
+    assert!(!saved.dirty(12));
+    saved.record("", Step::Undo, 13);
+    saved.record("", Step::Edit, 14);
+    assert!(saved.dirty(14));
+    saved.record("", Step::Undo, 15);
+    saved.record("", Step::Redo, 16);
+    assert!(saved.dirty(16));
+    let mut missed = SavePoint::at(0);
+    missed.record("", Step::Edit, 2);
+    missed.record("", Step::Undo, 3);
+    assert!(missed.dirty(3));
 }
 
 /// Blood reserves the empty actor for the local person. Never let an absent
@@ -160,6 +244,9 @@ impl<'a> Actor<'a> {
             Ok(Self::Agent(id))
         }
     }
+    fn from_optional(id: Option<&'a str>) -> Result<Self, String> {
+        id.map_or(Ok(Self::Person), Self::agent)
+    }
     fn blood_id(self) -> &'a str {
         match self {
             Self::Person => "",
@@ -169,6 +256,22 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn find(&mut self, address: &str) -> Result<u64, String>;
+    fn uuid(&self, id: u64) -> Result<String, String>;
+    fn claim(
+        &mut self,
+        actor: Actor<'_>,
+        ids: &[u64],
+        areas: &[[f64; 4]],
+        ttl_ms: u64,
+    ) -> Result<u64, String>;
+    fn heartbeat(&mut self, actor: &str, token: u64, ttl_ms: u64) -> Result<(), String>;
+    fn release(&mut self, actor: &str, token: u64) -> Result<(), String>;
+    fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String>;
+    fn conflict(&mut self, actor: &str) -> Result<Value, String>;
+    fn notices(&mut self, actor: &str, clear: bool) -> Result<Value, String>;
+    fn hold(&mut self, id: u64, on: bool) -> Result<(), String>;
+
     fn mark_saved(&mut self) -> Result<(), String>;
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
     fn commit_zones(
@@ -190,7 +293,6 @@ trait Session {
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
     fn properties(&mut self, id: u64) -> Result<Properties, String>;
-    fn check(&mut self) -> Result<Vec<Marker>, String>;
 }
 
 impl Document {
@@ -198,15 +300,62 @@ impl Document {
         let engine = open_session(path)?;
         Ok(Self {
             path: path.to_owned(),
-            saved: engine.revision(),
+            saved: SavePoint::at(engine.revision()),
             engine,
         })
+    }
+    /// Resolve an editable top-level UUID or an unambiguous reference.
+    pub fn find(&mut self, address: &str) -> Result<u64, String> {
+        self.engine.find(address)
+    }
+    pub fn uuid(&self, id: u64) -> Result<String, String> {
+        self.engine.uuid(id)
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn revision(&self) -> u64 {
         self.engine.revision()
+    }
+    /// Areas are [left, top, right, bottom] in mm. Only local human input
+    /// should use None, which asks Blood to take over overlapping claims.
+    pub fn claim(
+        &mut self,
+        actor: Option<&str>,
+        ids: &[u64],
+        areas: &[[f64; 4]],
+        ttl_ms: u64,
+    ) -> Result<u64, String> {
+        self.engine
+            .claim(Actor::from_optional(actor)?, ids, areas, ttl_ms)
+    }
+    pub fn heartbeat(
+        &mut self,
+        actor: Option<&str>,
+        token: u64,
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        self.engine
+            .heartbeat(Actor::from_optional(actor)?.blood_id(), token, ttl_ms)
+    }
+    pub fn release(&mut self, actor: Option<&str>, token: u64) -> Result<(), String> {
+        self.engine
+            .release(Actor::from_optional(actor)?.blood_id(), token)
+    }
+    /// The event page keeps Blood's native UUIDs and nanometres.
+    pub fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String> {
+        self.engine.changes(since, limit)
+    }
+    pub fn conflict(&mut self, actor: Option<&str>) -> Result<Value, String> {
+        self.engine
+            .conflict(Actor::from_optional(actor)?.blood_id())
+    }
+    pub fn notices(&mut self, actor: Option<&str>, clear: bool) -> Result<Value, String> {
+        self.engine
+            .notices(Actor::from_optional(actor)?.blood_id(), clear)
+    }
+    pub fn hold(&mut self, id: u64, on: bool) -> Result<(), String> {
+        self.engine.hold(id, on)
     }
     pub fn zone_query(&mut self, input: &Value) -> Result<Value, String> {
         let reply = self.engine.zone_read("QueryNetPoursAndIslands", input)?;
@@ -231,11 +380,12 @@ impl Document {
         if replacements.is_empty() {
             return Err("No zone replacements".into());
         }
-        self.engine
-            .commit_zones(who.blood_id(), base_seq, replacements)
+        self.mutate(who, Step::Edit, |engine, id| {
+            engine.commit_zones(id, base_seq, replacements)
+        })
     }
     pub fn dirty(&self) -> bool {
-        self.saved != self.engine.revision()
+        self.saved.dirty(self.engine.revision())
     }
     /// Render the current in-memory revision, including unsaved edits by every
     /// actor. A snapshot never advances the save point or changes the path.
@@ -253,7 +403,7 @@ impl Document {
         persist(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
         self.path = path.to_owned();
-        self.saved = self.engine.revision();
+        self.saved = SavePoint::at(self.engine.revision());
         Ok(())
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
@@ -289,23 +439,43 @@ impl Document {
     pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
         self.engine.net_items(name)
     }
+    fn mutate<T>(
+        &mut self,
+        actor: Actor<'_>,
+        step: Step,
+        f: impl FnOnce(&mut dyn Session, &str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let id = actor.blood_id();
+        let result = f(self.engine.as_mut(), id)?;
+        self.saved.record(id, step, self.engine.revision());
+        Ok(result)
+    }
+
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
-        self.engine.apply(Actor::Person.blood_id(), edit)
+        self.mutate(Actor::Person, Step::Edit, |engine, id| {
+            engine.apply(id, edit)
+        })
     }
     pub fn undo(&mut self) -> Result<(), String> {
-        self.engine.undo(Actor::Person.blood_id())
+        self.mutate(Actor::Person, Step::Undo, |engine, id| engine.undo(id))
     }
     pub fn redo(&mut self) -> Result<(), String> {
-        self.engine.redo(Actor::Person.blood_id())
+        self.mutate(Actor::Person, Step::Redo, |engine, id| engine.redo(id))
     }
     pub fn apply_actor(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String> {
-        self.engine.apply(Actor::agent(actor)?.blood_id(), edit)
+        self.mutate(Actor::agent(actor)?, Step::Edit, |engine, id| {
+            engine.apply(id, edit)
+        })
     }
     pub fn undo_actor(&mut self, actor: &str) -> Result<(), String> {
-        self.engine.undo(Actor::agent(actor)?.blood_id())
+        self.mutate(Actor::agent(actor)?, Step::Undo, |engine, id| {
+            engine.undo(id)
+        })
     }
     pub fn redo_actor(&mut self, actor: &str) -> Result<(), String> {
-        self.engine.redo(Actor::agent(actor)?.blood_id())
+        self.mutate(Actor::agent(actor)?, Step::Redo, |engine, id| {
+            engine.redo(id)
+        })
     }
     pub fn layers(&mut self) -> Result<Vec<LayerInfo>, String> {
         self.engine.layers()
@@ -314,12 +484,15 @@ impl Document {
         self.engine.properties(id)
     }
     pub fn check(&mut self) -> Result<Vec<Marker>, String> {
-        self.engine.check()
+        let report = self.start_check()?.run()?;
+        self.markers(&report)
     }
 }
 
 mod blood;
+mod checks;
 use blood::open_session;
+pub use checks::{Check, Report};
 
 #[test]
 fn document_can_move_from_worker_to_ui() {

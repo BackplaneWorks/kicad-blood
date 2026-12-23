@@ -12,11 +12,23 @@ fn basename_stem(path: str) -> str {
     last
 }
 
-fn parse_layers_arg(s: str) -> Vec<str> {
+fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
     let out = Vec.new<str>()
     if s.is_empty() {
-        out.push("F.Cu")
-        out.push("B.Cu")
+        // Default to all copper layers on the board + paste + silkscreen + soldermask + Edge.Cuts
+        let i: u64 = 0
+        while i < board.layers.len() {
+            if board.layers[i].name.ends_with(".Cu") {
+                out.push(board.layers[i].name.clone())
+            }
+            i = i + 1
+        }
+        if out.is_empty() {
+            out.push("F.Cu")
+            out.push("B.Cu")
+        }
+        out.push("F.Paste")
+        out.push("B.Paste")
         out.push("F.SilkS")
         out.push("B.SilkS")
         out.push("F.Mask")
@@ -34,6 +46,43 @@ fn parse_layers_arg(s: str) -> Vec<str> {
     out
 }
 
+fn dir_of(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+}
+
+fn collect_hierarchy(
+    file_path: str,
+    sheet_path: str,
+    depth: u64,
+    mut all_syms: Vec<kicad_cli.model.SchSymbol>,
+) needs { std.sys.Fs } {
+    if depth > 16 { return }
+    let text = try { std.sys.Fs.read_text(file_path)? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let sub = kicad_cli.model.parse_schematic(text, basename_stem(file_path))
+    let cur_path = if sheet_path.is_empty() {
+        if sub.uuid.is_empty() { "/" } else { "/${sub.uuid}" }
+    } else {
+        sheet_path.clone()
+    }
+    let i: u64 = 0
+    while i < sub.symbols.len() {
+        all_syms.push(kicad_cli.model.resolve_symbol_for_path(sub.symbols[i], cur_path))
+        i = i + 1
+    }
+    let base_dir = dir_of(file_path)
+    i = 0
+    while i < sub.sheets.len() {
+        let sh = sub.sheets[i]
+        let child_file = std.path.join(base_dir, sh.file)
+        let child_path = if sh.uuid.is_empty() { cur_path.clone() } else { "${cur_path}/${sh.uuid}" }
+        collect_hierarchy(child_file, child_path, depth + 1, mut all_syms)
+        i = i + 1
+    }
+}
+
 fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let ok = try {
         std.sys.write_text(path, content)?
@@ -47,9 +96,9 @@ fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Std
     ok
 }
 
-fn run_cli(args: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} export {gerbers,drill,pos,bom,python-bom,svg,dxf,pdf} [options] INPUT\n"
+        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} export {gerbers,drill,pos,bom,python-bom,svg,dxf,pdf,step} [options] INPUT\n"
         let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
         return 0
     }
@@ -143,8 +192,13 @@ fn run_cli(args: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
     let inches = units_arg == "in" || units_arg == "inch" || units_arg == "inches"
 
     if domain == "pcb" {
-        let board = kicad_cli.model.parse_board(src, stem)
-        let layers = parse_layers_arg(layers_arg)
+        let board = kicad_cli.model.checked_board(src, stem) catch {
+            kicad_sexpr.Bad { at } => {
+                std.sys.Stdio.eprintln("error: invalid board at byte $at in $input_path")
+                return 1
+            }
+        }
+        let layers = parse_layers_arg(layers_arg, board)
 
         if fmt == "gerbers" {
             let dir = if out_path.is_empty() { "." } else { out_path.clone() }
@@ -238,24 +292,78 @@ fn run_cli(args: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
             if !write_or_err(dest, pdf) { return 1 }
             return 0
         }
+
+        if fmt == "step" {
+            let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
+            let step_txt = kicad_cli.step.export_step_default(board)
+            if step_txt.is_empty() {
+                std.sys.Stdio.eprintln("error: STEP requires a closed, supported Edge.Cuts outline")
+                return 1
+            }
+            if !write_or_err(dest, step_txt) { return 1 }
+            return 0
+        }
     }
 
     if domain == "sch" {
-        let sch = kicad_cli.model.parse_schematic(src, stem)
-        if fmt == "bom" {
-            let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
-            let opts = kicad_cli.bom.BomOptions {
-                group: group_bom,
-                exclude_dnp: exclude_dnp,
-                include_mpn: false,
+        let sch = kicad_cli.model.checked_schematic(src, stem) catch {
+            kicad_sexpr.Bad { at } => {
+                std.sys.Stdio.eprintln("error: invalid schematic at byte $at in $input_path")
+                return 1
             }
-            let content = kicad_cli.bom.export_sch_bom_csv(sch, opts)
+        }
+        if fmt == "bom" || fmt == "python-bom" {
+            let flat_syms = Vec.new<kicad_cli.model.SchSymbol>()
+            let root_path = if sch.uuid.is_empty() { "/" } else { "/${sch.uuid}" }
+            let si: u64 = 0
+            while si < sch.symbols.len() {
+                flat_syms.push(kicad_cli.model.resolve_symbol_for_path(sch.symbols[si], root_path))
+                si = si + 1
+            }
+            let base_dir = dir_of(input_path)
+            si = 0
+            while si < sch.sheets.len() {
+                let sh = sch.sheets[si]
+                let child_file = std.path.join(base_dir, sh.file)
+                let child_path = if sh.uuid.is_empty() { root_path.clone() } else { "${root_path}/${sh.uuid}" }
+                collect_hierarchy(child_file, child_path, 1, mut flat_syms)
+                si = si + 1
+            }
+            let merged = kicad_cli.model.SchModel {
+                name: sch.name.clone(),
+                uuid: sch.uuid.clone(),
+                version: sch.version,
+                symbols: flat_syms,
+                sheets: Vec.new<kicad_cli.model.SchSheet>(),
+                wires: Vec.new<kicad_cli.model.GrLine>(),
+                junctions: Vec.new<kicad_cli.model.Pt>(),
+                labels: Vec.new<kicad_cli.model.GrText>(),
+            }
+            if fmt == "bom" {
+                let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
+                let opts = kicad_cli.bom.BomOptions {
+                    group: group_bom,
+                    exclude_dnp: exclude_dnp,
+                    include_mpn: false,
+                }
+                let content = kicad_cli.bom.export_sch_bom_csv(merged, opts)
+                if !write_or_err(dest, content) { return 1 }
+                return 0
+            }
+            let dest = if out_path.is_empty() { "${stem}-bom.xml" } else { out_path.clone() }
+            let content = kicad_cli.bom.export_sch_bom_xml(merged, input_path)
             if !write_or_err(dest, content) { return 1 }
             return 0
         }
-        if fmt == "python-bom" {
-            let dest = if out_path.is_empty() { "${stem}-bom.xml" } else { out_path.clone() }
-            let content = kicad_cli.bom.export_sch_bom_xml(sch, input_path)
+        if fmt == "svg" {
+            let dest = if out_path.is_empty() { "${stem}.svg" } else { out_path.clone() }
+            let content = kicad_cli.svg.export_schematic_svg(sch)
+            if !write_or_err(dest, content) { return 1 }
+            return 0
+        }
+        if fmt == "pdf" {
+            let dest = if out_path.is_empty() { "${stem}.pdf" } else { out_path.clone() }
+            let content = kicad_cli.pdf.export_schematic_pdf(sch)
             if !write_or_err(dest, content) { return 1 }
             return 0
         }
@@ -265,12 +373,9 @@ fn run_cli(args: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
     2
 }
 
-pub fn main() {
+pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let code = run_cli(args)
-        if code != 0 {
-            std.sys.Stdio.eprintln("blood-kicad-cli exited with status ${code}")
-        }
+        run_cli(args)
     }
 }

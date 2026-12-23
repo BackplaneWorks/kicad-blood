@@ -37,6 +37,24 @@ pub struct IpcMarker {
     pub message: String,
 }
 
+/// How a caller names an item: this session's number, or a UUID or reference such as `U4`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Address {
+    Id(u64),
+    Name(String),
+}
+
+/// A list of items. Absent means none; anything that is not an address is an error, because
+/// dropping it would act on the wrong set.
+fn addresses(params: &Value, key: &str) -> Result<Vec<Address>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(list) => serde_json::from_value(list.clone())
+            .map_err(|_| format!("{key} must be a list of item ids, UUIDs or references")),
+    }
+}
+
 /// 10× Extended IPC commands (plus KiCad IPC aliases like `Ping`, `GetVersion`, `BeginCommit`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcCommand {
@@ -62,10 +80,10 @@ pub enum IpcCommand {
     CameraFit,
     SelectionGet,
     SelectionSet {
-        ids: Vec<u64>,
+        ids: Vec<Address>,
     },
     HighlightSet {
-        ids: Vec<u64>,
+        ids: Vec<Address>,
         net: Option<String>,
     },
     HighlightClear,
@@ -97,7 +115,7 @@ pub enum IpcCommand {
         actor_id: String,
         label: String,
         bbox_mm: [f64; 4],
-        item_ids: Vec<u64>,
+        item_ids: Vec<Address>,
         op_label: String,
     },
     LeaseRelease {
@@ -114,9 +132,9 @@ pub enum IpcCommand {
         seq: u64,
         actor_id: String,
         op: String,
-        added_ids: Vec<u64>,
-        updated_ids: Vec<u64>,
-        removed_ids: Vec<u64>,
+        added_ids: Vec<Address>,
+        updated_ids: Vec<Address>,
+        removed_ids: Vec<Address>,
         affected_bbox_mm: Option<[f64; 4]>,
     },
     RunErc,
@@ -263,19 +281,11 @@ impl IpcCommand {
             "camera.fit" => Ok(Self::CameraFit),
             "selection.get" | "GetSelection" => Ok(Self::SelectionGet),
             "selection.set" | "AddToSelection" => {
-                let ids = params
-                    .get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
-                    .unwrap_or_default();
+                let ids = addresses(&params, "ids")?;
                 Ok(Self::SelectionSet { ids })
             }
             "highlight.set" => {
-                let ids = params
-                    .get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
-                    .unwrap_or_default();
+                let ids = addresses(&params, "ids")?;
                 let net = params
                     .get("net")
                     .and_then(|v| v.as_str())
@@ -350,17 +360,11 @@ impl IpcCommand {
                     .and_then(|v| v.as_array())
                     .filter(|a| a.len() == 4)
                     .ok_or_else(|| "lease.acquire requires 'bbox_mm' [x0,y0,x1,y1]".to_string())?;
-                let bbox_mm = [
-                    b[0].as_f64().unwrap_or(0.0),
-                    b[1].as_f64().unwrap_or(0.0),
-                    b[2].as_f64().unwrap_or(0.0),
-                    b[3].as_f64().unwrap_or(0.0),
-                ];
-                let item_ids = params
-                    .get("item_ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
-                    .unwrap_or_default();
+                let corners: Vec<f64> = b.iter().filter_map(Value::as_f64).collect();
+                let bbox_mm: [f64; 4] = corners
+                    .try_into()
+                    .map_err(|_| "bbox_mm must be four numbers".to_string())?;
+                let item_ids = addresses(&params, "item_ids")?;
                 let op_label = params
                     .get("op_label")
                     .and_then(|v| v.as_str())
@@ -422,13 +426,6 @@ impl IpcCommand {
                     .and_then(|v| v.as_str())
                     .unwrap_or("mutate")
                     .to_string();
-                let ids_field = |k: &str| {
-                    params
-                        .get(k)
-                        .and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
-                        .unwrap_or_default()
-                };
                 let affected_bbox_mm = params
                     .get("affected_bbox_mm")
                     .and_then(|v| v.as_array())
@@ -445,9 +442,9 @@ impl IpcCommand {
                     seq,
                     actor_id,
                     op,
-                    added_ids: ids_field("added_ids"),
-                    updated_ids: ids_field("updated_ids"),
-                    removed_ids: ids_field("removed_ids"),
+                    added_ids: addresses(&params, "added_ids")?,
+                    updated_ids: addresses(&params, "updated_ids")?,
+                    removed_ids: addresses(&params, "removed_ids")?,
                     affected_bbox_mm,
                 })
             }
@@ -777,6 +774,20 @@ fn handle_unix_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_may_be_named_and_a_bad_one_is_refused() {
+        let set = |ids| IpcCommand::from_wire("selection.set", json!({ "ids": ids }));
+        assert_eq!(
+            set(json!([7, "U4"])),
+            Ok(IpcCommand::SelectionSet { ids: vec![Address::Id(7), Address::Name("U4".into())] })
+        );
+        assert!(set(json!([7, null])).is_err());
+        assert!(set(json!([-1])).is_err());
+        assert!(set(json!("U4")).is_err());
+        let lease = json!({ "actor_id": "rf", "bbox_mm": [0, 0, "x", 9] });
+        assert!(IpcCommand::from_wire("lease.acquire", lease).is_err());
+    }
 
     #[test]
     fn parses_legacy_kicad_and_extended_10x_commands() {
