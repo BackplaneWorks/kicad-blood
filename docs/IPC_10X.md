@@ -1,12 +1,12 @@
 # KiCad Blood — 10× Extended IPC Protocol (`v2`) & C-ABI Contract
 
-This document specifies the **drop-in KiCad 10 / Backplane IPC v1 compatibility layer** and the **10× extended IPC v2 protocol (`kiapi.backplane.v2.*`)** implemented by `kicad-blood` (`pkg/kicad_ipc`, `pkg/kicad_doc`, `pkg/kicad_geom`, `pkg/kicad_cli`, `pkg/kicad_ffi`) and consumed by Backplane (`native/host/src/kicad/`), Wing 2 EDA engines (`pkg/eeschema`, `pkg/pcbnew`), and Wing 3's native GPUI editor (`gpui-app/`).
+This is the target wire contract for Backplane and the native editor. The tables describe requested behavior. A Blood function in a backing column establishes a potential integration point only. Check the running server's capabilities and exercise the RPC before depending on it. Full v1 parity, v2 dispatch and end-to-end latency remain unverified.
 
 ---
 
-## 1. Drop-In v1 Wire Compatibility (100% Backplane `10.99.0-bp.17.4`)
+## 1. Target v1 Wire Compatibility (Backplane `10.99.0-bp.17.4`)
 
-`kicad-blood` preserves byte-for-byte wire compatibility with Backplane's existing KiCad IPC client (`native/host/src/kicad/{nng,proto,ipc,kedit,coedit}.rs`):
+The compatibility target follows Backplane's existing KiCad IPC client (`native/host/src/kicad/{nng,proto,ipc,kedit,coedit}.rs`):
 
 | Layer | Specification |
 | --- | --- |
@@ -16,7 +16,7 @@ This document specifies the **drop-in KiCad 10 / Backplane IPC v1 compatibility 
 | Envelope | `kiapi.common.ApiRequest` / `kiapi.common.ApiResponse` wrapping `google.protobuf.Any` (`type.googleapis.com/<full_name>`) |
 | Introspection | `kicad-cli api-server --describe` JSON manifest (`apiVersion: 2`, `fileFormats: {board: 20261031, schematic: 20261130}`, all 49 `10.99.0-bp.17.4` capabilities + `v2-*` extensions) |
 | Co-Edit Semantics | Actor attribution (`""` = person, non-empty = agent), per-actor undo/redo, exclusive/item holds, `ISC_DEFERRED` / `IDS_DEFERRED` statuses, `GetNotices` queue (`deferred`, `dropped`, `rebased`, `undo_took_back`) |
-| Native File Compat | Saves valid KiCad 10 S-expressions (`.kicad_pcb` `20261031`, `.kicad_sch` `20261130`, `.kicad_sym`, `.kicad_mod`, `.kicad_pro`, `.kicad_dru`, `.kicad_wks`, `sym-lib-table`, `fp-lib-table`); fork-only metadata stays in `<file>.backplane.json` |
+| Native File Compat | Preserve KiCad 10 project JSON and S-expressions (`.kicad_pcb` `20261031`, `.kicad_sch` `20261130`, `.kicad_sym`, `.kicad_mod`, `.kicad_pro`, `.kicad_dru`, `.kicad_wks`, `sym-lib-table`, `fp-lib-table`); fork-only metadata stays in `<file>.backplane.json` |
 
 ---
 
@@ -26,7 +26,7 @@ All v2 RPCs travel inside the same `ApiRequest` / `ApiResponse` `google.protobuf
 
 ### 2.1 Transactions, Checkpoints & Event Streaming (`pkg/kicad_doc`)
 
-Directly backed by `pkg/kicad_doc/transactions.blood`:
+The document functions below are available in `pkg/kicad_doc`. The transport must associate each cursor with a live document instance.
 
 | RPC (`kiapi.backplane.v2.*`) | Request Fields | Response Fields | Blood Backing |
 | --- | --- | --- | --- |
@@ -35,7 +35,9 @@ Directly backed by `pkg/kicad_doc/transactions.blood`:
 | `RestoreCheckpoint` | `doc_id`, `expected_seq: u64`, `actor: str`, `name: str` | `status`, `seq: u64`, `changed: u64` | `kicad_doc.restore` |
 | `ForgetCheckpoint` | `doc_id`, `name: str` | `ok` | `kicad_doc.forget` |
 | `InspectUndoRedo` | `doc_id`, `redo: bool` | `groups: [{seq, actor, description, item_ids}]` | `kicad_doc.inspect` |
-| `SubscribeEvents` | `doc_id`, `since_seq: u64`, `max_events: u32` | `events: [ChangeSummary]`, `current_seq: u64`, `lost: bool` (client must resnapshot if `true`) | `kicad_doc.changes`, `kicad_doc.lost`, `kicad_doc.sequence` |
+| `SubscribeEvents` | `doc_id`, `since_seq: u64`, `max_events: u32` | `events: [ChangeSummary]`, `current_seq: u64`, `lost: bool` (client must resnapshot if `true`) | `kicad_doc.subscribe` |
+
+The replay function returns up to `max_events` changes after `since_seq` in ascending order. Zero selects 256. Each summary includes `seq`, `actor`, `description`, UUID arrays `created`, `modified`, `deleted`, and flags `rebased` and `undo`. Resume from the **last processed event sequence**. The response's `current_seq` is the document head and can exceed that cursor. A cursor ahead of the head or older than the 4,096-entry log returns `lost=true` with no events. Resnapshot on loss or document replacement. The replay function alone provides no live transport or push notifications.
 
 ### 2.2 Full Schematic IPC Parity (`pkg/eeschema`)
 
@@ -106,11 +108,11 @@ Zero child processes spawned; all exports execute directly against the loaded `B
 
 ## 3. C-ABI Integration (`ffi/kicad_blood.h` & `pkg/kicad_ffi`)
 
-Wing 3 (`gpui-app/`) and Backplane's Rust host can call the same document, scene, spatial, and export engines in-process via the generated C-ABI header (`blood build pkg/kicad_ffi --emit cdylib|staticlib --emit-header ffi/kicad_blood.h`):
+The following interface is proposed for GPUI and Backplane. Use the actual header and link tests to determine supported signatures.
 
 - **Opaque generation-checked handles** (`u64` via `std.hot` boxes; trapped calls return `0`, success returns `1`).
 - **Caller-allocated output buffers** (size query followed by single copy into Rust/C slice) for display lists, hit-test results, serialized S-expressions, and export payloads.
-- **Unified command dispatch**: `kb_ipc_dispatch(handle, req_bytes, req_len, out_buf, out_cap, &out_len)` executes any v1 or v2 `ApiRequest` protobuf payload in-process without opening a socket—giving Backplane sub-millisecond RPC latency when embedding `kicad-blood`.
+- **Unified command dispatch**: `kb_ipc_dispatch(handle, req_bytes, req_len, out_buf, out_cap, &out_len)` executes any v1 or v2 `ApiRequest` protobuf payload in-process without opening a socket.
 
 ---
 
@@ -118,7 +120,8 @@ Wing 3 (`gpui-app/`) and Backplane's Rust host can call the same document, scene
 
 | Metric | Hard Budget | Verification Script |
 | --- | --- | --- |
-| Cold CLI / IPC-ready startup | `< 50 ms` | `scripts/bench-compare.sh` |
+| CLI startup | `< 50 ms` | `scripts/bench-compare.sh` |
+| IPC-ready startup | `< 50 ms` | Requires a successful request on a freshly launched server |
 | Typical board parse + syntax index (`usb-test-board`, `MVAVE_FM1`) | `< 50 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` |
 | Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` |
 | Library startup scans | `0` eager scans (lazy indexed lookup only) | Architectural invariant |

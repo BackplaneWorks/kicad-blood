@@ -49,3 +49,9 @@ undoable transaction. It refuses pending deferred work, conflicting holds,
 stale revisions or an `UNKNOWN_CHECKPOINT`. Holds, notices and log cursors
 are live state and do not rewind. Use `inspect(doc, false)` for undo groups
 and `inspect(doc, true)` for redo groups, oldest first.
+
+For bounded replay, call `subscribe(doc, since, max_events)` with the last
+processed sequence. Zero requests the default page size of 256. Resume
+from the last delivered event, even when `current_seq` is larger. A stale
+or future cursor returns `lost` and no events. Fetch a fresh snapshot and
+use its sequence before resuming. Reset cursors on document replacement.
