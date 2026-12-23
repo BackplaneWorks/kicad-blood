@@ -1,0 +1,194 @@
+namespace pcbnew.drc
+
+// DRC over JSON, as docs/IPC_10X.md names it.
+//
+// PcbRunDrc             {path, text?, project?, rules?, dirty_bbox_nm?: {min_x, min_y, max_x, max_y}}
+// StreamIncrementalDrc  the same and known?: {key: rev}
+//
+// `path` is the board file. `text`, `project` and `rules` replace the board, its .kicad_pro and its
+// .kicad_dru, so a live editor needs no save. With a box only what an edit inside it could have
+// changed is checked and returned: violations of items near it, and open connections.
+//
+// Every violation has a `key` that stays the same while the violation does, and a `rev` that changes
+// with its values, place or severity. A stream sends back what it has as `known` and gets only
+// `changed` violations and `removed` keys. Without a box, `known` must hold everything it has; with
+// one, a key that is absent from the reply is `removed` only if it was sent.
+
+priv fn mm(v: i64) -> str {
+    let a = v.abs()
+    let frac = "${1000000 + a % 1000000}"
+    let end: u64 = 7
+    while end > 3 && frac.byte(end - 1) == '0' { end -= 1 }
+    "${if v < 0 { "-" } else { "" }}${a / 1000000}.${frac[1..end]}"
+}
+
+/// What to do about a violation, or empty when the message says it all.
+pub fn hint(b: pcbnew.board.Board, v: Violation) -> str {
+    let short = v.limit - v.actual
+    let known = v.limit >= 0 && v.actual >= 0
+    let layer = if v.layer < 64 { pcbnew.board.layer_name(v.layer) } else { "" }
+    match v.kind {
+        "clearance" | "hole_clearance" | "hole_to_hole" | "copper_edge_clearance" | "courtyards_overlap" => {
+            if known && short > 0 { "Move them at least ${mm(short)} mm further apart." } else { "Move them further apart." }
+        }
+        "silk_overlap" | "silk_over_copper" | "silk_edge_clearance" => "Move, shorten or hide the silkscreen."
+        "shorting_items" => "Give both items the same net, or separate them on $layer."
+        "tracks_crossing" => "Reroute one of the tracks, or take it to another layer with a via."
+        "track_width" => if known && short > 0 { "Widen the track to ${mm(v.limit)} mm." } else { "Narrow the track to ${mm(v.limit)} mm." }
+        "via_diameter" | "drill_out_of_range" | "microvia_drill_out_of_range" => "Use ${mm(v.limit)} mm."
+        "annular_width" => "Enlarge the pad or via by ${mm(short * 2)} mm, or use a smaller drill."
+        "line_width" | "text_height" => "Set it to ${mm(v.limit)} mm."
+        "track_dangling" => "Continue the track to a pad, via or track, or delete the open end."
+        "via_dangling" => "Connect the via on a second layer, or delete it."
+        "unconnected_items" => {
+            let n: view str = b.nets[b.items[v.items[0]].net].name
+            "Route $n between the two items."
+        }
+        "isolated_copper" => "Connect the island to a pad with a via, or let the zone remove islands."
+        "starved_thermal" => "Give the pad more room for spokes, or connect it solid."
+        "solder_mask_bridge" => "Reduce the mask expansion, or move the items apart."
+        "holes_co_located" => "Delete one of the holes."
+        "copper_outside_board" => "Move the item inside the board outline."
+        "invalid_outline" => "Close the outline on Edge.Cuts."
+        "malformed_courtyard" => "Close the courtyard outline of the footprint."
+        "missing_courtyard" => "Draw a courtyard in the footprint, or allow it to have none."
+        "items_not_allowed" => "Move the item out of the keepout, or allow it there."
+        "pth_inside_courtyard" | "npth_inside_courtyard" => "Move the parts apart."
+        "unresolved_variable" => "Define the variable, or correct its name."
+        "track_not_centered_on_via" => "End the track on the centre of the via."
+        "diff_pair_gap_out_of_range" => "Set the gap to ${mm(v.limit)} mm."
+        "mirrored_text_on_front_layer" => "Turn mirroring off for this text."
+        "nonmirrored_text_on_back_layer" => "Mirror this text."
+        _ => ""
+    }
+}
+
+priv struct Sent { key: str, rev: str, bad: bool, text: str }
+
+/// FNV-1a, enough to notice that a row changed.
+priv fn digest(s: str) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    "$h"
+}
+
+priv fn row(b: pcbnew.board.Board, s: State, v: Violation, key: str) -> Sent {
+    let o = "\"code\":${std.json.encode(v.kind)},\"severity\":${std.json.encode(v.severity)}"
+    let message = v.kind.replace("_", " ")
+    if v.limit >= 0 { message.push(" (required ${mm(v.limit)} mm; actual ${mm(v.actual)} mm)") }
+    // These count spokes, vias and dielectrics.
+    if v.kind == "starved_thermal" || v.kind == "microvia_stack_depth" || v.kind == "microvia_spans_dielectrics" {
+        message = "${v.kind.replace("_", " ")} (required ${v.limit}; actual ${v.actual})"
+    }
+    if v.rule != NONE { message.push(", rule ${s.rules.rules[v.rule].name}") }
+    o.push(",\"message\":${std.json.encode(message)}")
+    o.push(",\"layer\":${if v.layer < 64 { std.json.encode(pcbnew.board.layer_name(v.layer)) } else { "null" }}")
+    let ids = ""
+    for i in v.items {
+        if !ids.is_empty() { ids.push(",") }
+        ids.push(std.json.encode(b.items[i].uuid))
+    }
+    o.push(",\"uuids\":[$ids],\"at_nm\":[${v.at.x},${v.at.y}]")
+    o.push(",\"actual_nm\":${if v.actual < 0 { "null" } else { "${v.actual}" }},\"required_nm\":${if v.limit < 0 { "null" } else { "${v.limit}" }}")
+    let h = hint(b, v)
+    o.push(",\"fix_hint\":${if h.is_empty() { "null" } else { std.json.encode(h) }}")
+    let rev = digest(o)
+    Sent { key: key.clone(), rev: rev.clone(), bad: v.severity == "error", text: "{\"key\":${std.json.encode(key)},\"rev\":\"$rev\",$o}" }
+}
+
+/// Rows with keys of their own, sorted by key so that equal boards give equal replies.
+priv fn rows(b: pcbnew.board.Board, s: State, r: Report) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    let seen: Map<str, u64> = Map.new()
+    for v in r.found {
+        let ids: Vec<str> = []
+        for i in v.items { ids.push(b.items[i].uuid.clone()) }
+        ids.sort()
+        let key = v.kind.clone()
+        if v.layer < 64 { key.push(" ${pcbnew.board.layer_name(v.layer)}") }
+        for x in ids { key.push(" $x") }
+        let n = (if seen.get_view(key) is .Some(k) { k.to_owned() } else { 0 }) + 1
+        seen.insert(key.clone(), n)
+        // Violations that share a type, layer and items are told apart by number.
+        out.push(row(b, s, v, if n == 1 { key } else { "$key #$n" }))
+    }
+    out.sort_by { x, y => x.key.cmp(y.key) }
+    out
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<str> { if v.get_view(name) is .Some(x) { x.as_str() } else { .None } }
+
+priv fn number(v: std.json.Value, name: str) -> i64 {
+    if v.get_view(name) is .Some(x) { (x.as_f64() ?? 0.0).to_i64() } else { 0 }
+}
+
+/// Answers the DRC ops, or None for another op.
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    let name = op.replace("kiapi.backplane.v2.", "")
+    if name != "PcbRunDrc" && name != "StreamIncrementalDrc" { return .None }
+    let v = std.json.Value.parse(input)?
+    let path = field(v, "path") ?? ""
+    let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
+    let text = field(v, "text") ?? (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if text.is_empty() { return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(path)}}") }
+    let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
+    let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
+    let b = pcbnew.board.parse(text) catch {
+        pcbnew.board.Bad { why } => return .Some("{\"ok\":false,\"error\":${std.json.encode(why)},\"file\":${std.json.encode(path)}}")
+    }
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b, project) catch {
+            std.json.Bad { .. } => return .Some("{\"ok\":false,\"error\":\"malformed project\",\"file\":${std.json.encode("$base.kicad_pro")}}")
+        }
+    }
+    let s = prepare(mut b, project, rules)
+    let change: Option<Change> = .None
+    if v.get_view("dirty_bbox_nm") is .Some(q) {
+        let area = pcbnew.geom.Box2 { x0: number(q, "min_x"), y0: number(q, "min_y"), x1: number(q, "max_x"), y1: number(q, "max_y") }
+        let items: Vec<u64> = []
+        for i in pcbnew.boxes.query(s.whole, area) {
+            // Pours and footprints reach far past the box; what lies in it is named by itself.
+            if !(b.items[i].kind is .Zone | .Footprint) { items.push(i) }
+        }
+        change = .Some(Change { items, area })
+    }
+    let all = rows(b, s, check(s, b, change))
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for r in all { if r.bad { errors += 1 } else { warnings += 1 } }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"ok\":true,\"errors\":$errors,\"warnings\":$warnings")
+    let stream = name == "StreamIncrementalDrc"
+    let known: Map<str, str> = Map.new()
+    if v.get_view("known") is .Some(k) {
+        if k is .Object { keys, values } { for i in 0..keys.len() { known.insert(keys[i].clone(), values[i].as_str() ?? "") } }
+    }
+    o.push_str(if stream { ",\"changed\":[" } else { ",\"violations\":[" })
+    let first = true
+    let live: Map<str, bool> = Map.new()
+    for f in all {
+        live.insert(f.key.clone(), true)
+        if stream { if known.get_view(f.key) is .Some(rev) { if rev == f.rev { continue } } }
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(f.text)
+    }
+    o.push_str("]")
+    if stream {
+        o.push_str(",\"removed\":[")
+        first = true
+        for k in known.keys() {
+            if live.contains(k) { continue }
+            if !first { o.push_str(",") }
+            first = false
+            o.push_str(std.json.encode(k))
+        }
+        o.push_str("],\"total\":${all.len()}")
+    }
+    // Checks this engine does not run yet, so that a clean reply is not taken for more than it is.
+    o.push_str(",\"not_checked\":[")
+    let skipped: Vec<str> = NOT_CHECKED.to_vec()
+    for i in 0..skipped.len() { o.push_str("${if i > 0 { "," } else { "" }}${std.json.encode(skipped[i])}") }
+    o.push_str("]}")
+    .Some(o.to_str() ?? "")
+}
