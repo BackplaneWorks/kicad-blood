@@ -94,3 +94,47 @@ test "equal bytes after a foreign rewrite are still a dependency" {
     assert redo_actor(mut d, "agent:b").status == "DEPENDENCY"
     assert redo(mut d, "") && redo(mut d, "agent:b") && redo(mut d, "agent:b")
 }
+
+test "a region claimed during deferral protects release, undo and redo" {
+    let id = "00000000-0000-4000-8000-000000000001"
+    let other = "00000000-0000-4000-8000-000000000002"
+    let d = new()
+    assert submit(mut d, "", "seed", [put(id,"0","0")])[0] == "ISC_OK"
+    let update = put(id, "20", "0")
+    update.regions = [edit_area(0), edit_area(20)]
+    let create = put(other, "40", "0")
+    create.regions = [edit_area(40)]
+    assert d.held.insert(id.clone())
+    let statuses = submit_at(mut d, "agent:a", "split", [update.clone(), create], 1)
+    assert statuses[0] == "ISC_DEFERRED" && statuses[1] == "ISC_OK"
+    assert d.held.remove(id)
+    let h = claim(mut d.leases, "", true, [], [edit_area(20)], 2, 10)
+    release_at(mut d, 11)
+    assert pending_count(d) == 1 && d.items.get(id)?.fields.get("x")? == "0"
+    assert submit_at(mut d, "agent:c", "enter", [update.clone()], 11)[0] == "AS_BUSY"
+    assert atomic(mut d, 2, "agent:c", "enter", [update]).conflict_token == h.token
+    assert undo(mut d, "agent:a") && !d.items.contains(other)
+    release_at(mut d, 12)
+    assert pending_count(d) == 0 && d.items.get(id)?.fields.get("x")? == "20"
+    let old = claim(mut d.leases, "", true, [], [edit_area(0)], 12, 9)
+    assert undo_actor(mut d, "agent:a").conflict_token == old.token
+    assert release_claim(mut d.leases, "", old.token)
+    assert undo(mut d, "agent:a")
+    let next = claim(mut d.leases, "", true, [], [edit_area(20)], 13, 9)
+    assert redo_actor(mut d, "agent:a").conflict_token == next.token
+}
+
+test "a queued delete cannot bypass a subsequent spatial claim" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let _ = submit(mut d, "", "seed", [put(id,"0","0")])
+    d.defer_deletes = true
+    let del = Edit { id: id.clone(), value: .None, regions: [edit_area(0)] }
+    assert submit(mut d, "agent:a", "remove", [del])[0] == "IDS_DEFERRED"
+    d.defer_deletes = false
+    let _ = claim(mut d.leases, "", true, [], [edit_area(0)], 10, 5)
+    release_at(mut d, 10)
+    assert count(d) == 1 && pending_count(d) == 1
+    release_at(mut d, 15)
+    assert count(d) == 0 && pending_count(d) == 0
+}

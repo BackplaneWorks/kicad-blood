@@ -87,3 +87,15 @@ Advance the clock with `advance_time(mut doc, now)` before time-sensitive
 undo, redo or UUID-only edits. The model remembers transaction envelopes for
 lease checks during undo and redo. Claim results carry preempted tokens for
 the transport to notify affected clients.
+
+### Deferred geometry
+
+Populate `Edit.regions` with the old and proposed bounds for each edit.
+Use `submit_at(mut doc, actor, description, edits, now_ms)` and
+`release_at(mut doc, now_ms)` to advance the lease clock with each call.
+An active foreign lease rejects submission with `AS_BUSY`. If an item was
+deferred by an interactive hold and its region was claimed afterward,
+release leaves it queued until the claim expires or clears. Immediate
+and deferred groups retain their own regions for later undo and redo.
+Atomic transactions check both per-edit regions and any batch envelopes.
+Empty bounds retain UUID-only behavior for callers without scene data.

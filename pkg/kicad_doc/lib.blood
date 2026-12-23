@@ -6,6 +6,8 @@ pub struct Item {
 }
 
 pub struct Edit {
+    // Supplied by the scene adapter, in old and proposed coordinates.
+    pub regions: Vec<Region> = []
     pub id: str
     pub value: Option<Item>
 }
@@ -159,12 +161,20 @@ priv fn commit(mut doc: Document, g: Group, rebased: bool) {
 // Reject the whole batch on malformed IDs, duplicates or missing deletes.
 // Otherwise statuses correspond positionally to edits in the request.
 pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) -> Vec<str> {
+    let now = doc.clock
+    submit_at(mut doc, actor, description, edits, now)
+}
+
+pub fn submit_at(mut doc: Document, actor: str, description: str, edits: [Edit], now: u64) -> Vec<str> {
+    advance_time(mut doc, now)
     let seen: Set<str> = Set.new()
     for e in edits {
         if !valid_uuid(e.id) || !seen.insert(e.id.clone()) ||
            (e.value is .None && !doc.items.contains(e.id)) { return ["AS_BAD_REQUEST"] }
     }
-    if probe(doc.leases, actor, seen.items_view(), [], doc.clock).status != "ok" { return ["AS_BUSY"] }
+    let request = probe(doc.leases, actor, seen.items_view(), envelopes(edits, []), doc.clock)
+    if request.status == "invalid" { return ["AS_BAD_REQUEST"] }
+    if request.status != "ok" { return ["AS_BUSY"] }
     let result: Vec<str> = []
     let ready: Vec<Edit> = []
     for e in edits {
@@ -183,7 +193,7 @@ pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) ->
         result.push(if deleting { "IDS_OK" } else { "ISC_OK" })
     }
     if !ready.is_empty() {
-        commit(mut doc, Group { regions: [], structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
+        commit(mut doc, Group { regions: envelopes(ready, []), structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
     }
     result
 }
@@ -205,11 +215,17 @@ priv fn merge(base: Item, person: Item, proposed: Item) -> Item {
 }
 
 pub fn release(mut doc: Document) {
+    let now = doc.clock
+    release_at(mut doc, now)
+}
+
+pub fn release_at(mut doc: Document, now: u64) {
+    advance_time(mut doc, now)
     let remaining: Vec<Pending> = []
     let queue = std.mem.replace(mut doc.pending, [])
     for p in queue {
         let id = p.edit.id.clone()
-        if probe(doc.leases, p.actor, [id.clone()], [], doc.clock).status != "ok" || doc.held.contains(id) || (doc.defer_deletes && p.edit.value is .None) {
+        if probe(doc.leases, p.actor, [id.clone()], p.edit.regions, doc.clock).status != "ok" || doc.held.contains(id) || (doc.defer_deletes && p.edit.value is .None) {
             remaining.push(p.clone())
             continue
         }
@@ -231,7 +247,7 @@ pub fn release(mut doc: Document) {
             .Some(move merged)
         } else { .None }
         commit(mut doc, Group {
-            regions: [], structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
+            regions: p.edit.regions.clone(), structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
             edits: [Edit { id: id.clone(), value: move value }], seq: p.base_seq
         }, true)
         notify(mut doc, p.actor, "rebased", id)
