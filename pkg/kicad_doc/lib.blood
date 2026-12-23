@@ -30,6 +30,7 @@ pub struct Notice {
 }
 
 priv struct Group {
+    regions: Vec<Region>
     structural: bool
     expected: Vec<Edit>
     actor: str
@@ -47,6 +48,8 @@ priv struct Pending {
 }
 
 pub struct Document {
+    pub leases: LeaseBook
+    clock: u64
     writes: Map<str, Stamp>
     barrier: Stamp
     file_backed: bool,
@@ -64,7 +67,7 @@ pub struct Document {
 
 pub fn new() -> Document {
     Document {
-        writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
+        leases: lease_book(), clock: 0, writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
         file_backed: false, items: Map.new(), snapshots: Map.new(), history: [], future: [], pending: [], notices: [],
         log: [], seq: 0, held: Set.new(), defer_deletes: false
     }
@@ -134,7 +137,7 @@ priv fn apply(mut doc: Document, g: Group, rebased: bool, undoing: bool) -> Grou
     if doc.log.len() == 4096 {
         doc.log[(doc.seq - 1) % 4096] = move c
     } else { doc.log.push(move c) }
-    Group { structural: g.structural, expected: g.edits.clone(), actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
+    Group { regions: g.regions.clone(), structural: g.structural, expected: g.edits.clone(), actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
 }
 
 priv fn commit(mut doc: Document, g: Group, rebased: bool) {
@@ -155,6 +158,7 @@ pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) ->
         if !valid_uuid(e.id) || !seen.insert(e.id.clone()) ||
            (e.value is .None && !doc.items.contains(e.id)) { return ["AS_BAD_REQUEST"] }
     }
+    if probe(doc.leases, actor, seen.items_view(), [], doc.clock).status != "ok" { return ["AS_BUSY"] }
     let result: Vec<str> = []
     let ready: Vec<Edit> = []
     for e in edits {
@@ -173,7 +177,7 @@ pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) ->
         result.push(if deleting { "IDS_OK" } else { "ISC_OK" })
     }
     if !ready.is_empty() {
-        commit(mut doc, Group { structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
+        commit(mut doc, Group { regions: [], structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
     }
     result
 }
@@ -199,7 +203,7 @@ pub fn release(mut doc: Document) {
     let queue = std.mem.replace(mut doc.pending, [])
     for p in queue {
         let id = p.edit.id.clone()
-        if doc.held.contains(id) || (doc.defer_deletes && p.edit.value is .None) {
+        if probe(doc.leases, p.actor, [id.clone()], [], doc.clock).status != "ok" || doc.held.contains(id) || (doc.defer_deletes && p.edit.value is .None) {
             remaining.push(p.clone())
             continue
         }
@@ -221,7 +225,7 @@ pub fn release(mut doc: Document) {
             .Some(move merged)
         } else { .None }
         commit(mut doc, Group {
-            structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
+            regions: [], structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
             edits: [Edit { id: id.clone(), value: move value }], seq: p.base_seq
         }, true)
         notify(mut doc, p.actor, "rebased", id)
