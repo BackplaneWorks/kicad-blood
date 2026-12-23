@@ -6,8 +6,8 @@ use super::project::{self, ProjectManager};
 use super::shared::{self, Shared};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Document, LayerInfo, Report};
-use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID};
+use crate::engine::{Document, LayerInfo, Report, agents::{self, Claim}};
+use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Options {
     /// Process start, the zero of every startup timing.
@@ -46,7 +46,21 @@ struct Sheet {
     held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
     stale: bool,
+    /// Agents may have claimed or released something since the claims were read.
+    look: bool,
+    /// The person knows that the file changed on disk.
+    warned: bool,
+    /// The revision on the canvas.
+    shown: u64,
+    /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
+    mirrored: HashMap<u64, ((u64, Instant), Region)>,
+    /// What KiCad API agents hold, and where that is.
+    others: Vec<(Claim, Option<Rect>)>,
 }
+/// A lease's number, holder, items and area.
+type Region = (u64, String, Vec<u64>, Rect);
+/// How long Blood keeps a region whose owner here has gone. This side ends them itself.
+const CLAIM: Duration = Duration::from_secs(600);
 
 struct Pick<'a> {
     doc: &'a mut Document,
@@ -85,6 +99,10 @@ impl Picker for Pick<'_> {
 }
 
 /// Ids whose combined visible outline lies in `area`, or overlaps it when `touching`.
+fn overlap(a: Rect, b: Rect) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
 fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
     let mut boxes: HashMap<u64, Rect> = HashMap::new();
     for item in scene.items() {
@@ -127,20 +145,117 @@ impl Sheet {
         Ok((doc, scene, layers, picture))
     }
     fn new((doc, scene, layers, picture): Read) -> Self {
+        let shown = doc.revision();
         let mut view = Viewport::default();
         view.fit(scene.bounds());
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true }
+        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
+        self.shown = self.doc.revision();
         self.scene.refresh_from(self.doc.scene()?);
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
         Ok(())
+    }
+    /// Take in what agents did through the KiCad API. True when the canvas changed.
+    fn catch_up(&mut self) -> Result<bool, String> {
+        let news = self.doc.take_news();
+        let changed = self.doc.revision() != self.shown;
+        if changed {
+            self.refresh()?;
+        }
+        for c in news.into_iter().filter(|c| !c.actor.is_empty()) {
+            let op = if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
+            self.shared.record(&c.actor, op, c.ids);
+            self.shared.mark(&c.actor, c.area);
+        }
+        Ok(changed)
+    }
+    /// Keep Blood's claims equal to the regions held here, so that KiCad API agents respect them
+    /// and the other way round. An agent refused there loses its region here. Gives the agents
+    /// the person took over.
+    fn mirror(&mut self) -> (Vec<String>, Result<(), String>) {
+        if !self.doc.served() {
+            return (vec![], Ok(()));
+        }
+        let wanted: Vec<_> = self
+            .shared
+            .claims()
+            .map(|l| (l.lease_id, l.actor_id.clone(), l.item_ids.clone(), l.bbox_mm))
+            .collect();
+        let gone: Vec<u64> = self.mirrored.keys().copied().collect();
+        for id in gone {
+            let (token, same) = &self.mirrored[&id];
+            if wanted.contains(same) && token.1.elapsed() < CLAIM / 2 {
+                continue;
+            }
+            let (token, actor) = (token.0, same.1.clone());
+            // It may have been taken over already.
+            let _ = self.doc.release(Some(actor.as_str()).filter(|a| *a != HUMAN_ACTOR_ID), token);
+            self.mirrored.remove(&id);
+        }
+        let (mut taken, mut refused) = (vec![], Ok(()));
+        for one in wanted {
+            let (id, actor, ids, area) = &one;
+            if self.mirrored.contains_key(id) {
+                continue;
+            }
+            let who = Some(actor.as_str()).filter(|a| *a != HUMAN_ACTOR_ID);
+            let ids: Vec<u64> = ids.iter().copied().filter(|&i| self.doc.uuid(i).is_ok()).collect();
+            let areas: Vec<Rect> = Some(*area).filter(|a| a.iter().all(|v| v.is_finite())).into_iter().collect();
+            if ids.is_empty() && areas.is_empty() {
+                continue;
+            }
+            match self.doc.claim(who, &ids, &areas, CLAIM.as_millis() as u64) {
+                Ok(token) => {
+                    if who.is_none() {
+                        let names: Vec<String> = ids.iter().filter_map(|&i| self.doc.uuid(i).ok()).collect();
+                        let hit = |(c, _): &(Claim, Option<Rect>)| {
+                            c.uuids.iter().any(|u| names.contains(u))
+                                || c.areas.iter().any(|a| areas.iter().any(|b| overlap(*a, *b)))
+                        };
+                        let (lost, kept) = std::mem::take(&mut self.others).into_iter().partition(hit);
+                        self.others = kept;
+                        let lost: Vec<(Claim, Option<Rect>)> = lost;
+                        self.doc.forget_claims(&lost.iter().map(|l| l.0.token).collect::<Vec<_>>());
+                        taken.extend(lost.into_iter().map(|l| l.0.actor));
+                    }
+                    self.mirrored.insert(*id, ((token, Instant::now()), one));
+                }
+                Err(e) if who.is_some() => {
+                    self.shared.coedit.leases.remove(id);
+                    refused = Err(e);
+                }
+                Err(e) => refused = Err(e),
+            }
+        }
+        (taken, refused)
+    }
+    /// The regions KiCad API agents hold.
+    fn see_claims(&mut self) {
+        let own: Vec<u64> = self.mirrored.values().map(|m| m.0.0).collect();
+        let claims = self.doc.claims().into_iter().filter(|c| !c.human && !own.contains(&c.token));
+        self.others = claims.collect::<Vec<_>>().into_iter().map(|c| {
+            let ids: Vec<u64> = c.uuids.iter().filter_map(|u| self.doc.find(u).ok()).collect();
+            let area = c.areas.iter().copied().chain(self.bounds_of(&ids)).reduce(shared::union);
+            (c, area)
+        }).collect();
+    }
+    fn others_presence(&mut self) -> Vec<canvas::Presence> {
+        let now = Instant::now();
+        self.others.retain(|(c, _)| c.expires > now);
+        let color = |c: &Claim| actor_color_rgb(&c.actor) << 8 | 0xff;
+        self.others
+            .iter()
+            .filter_map(|(c, area)| {
+                Some(canvas::Presence { actor: c.actor.clone(), bounds: (*area)?, color: color(c), active: true })
+            })
+            .collect()
     }
     /// The items a caller names, all of them or an error.
     fn resolve(&mut self, named: Vec<Address>) -> Result<Vec<u64>, String> {
@@ -186,12 +301,18 @@ impl Sheet {
         let mut area = self.held.2;
         // What is being drawn, or where a carried part would land.
         if editing && (area.is_some() || ids.is_empty()) {
-            area = self.scene.overlay.iter().map(|i| i.bounds()).chain(area).reduce(shared::union);
+            area = self.scene.overlay.iter().map(|i| i.bounds()).reduce(shared::union).or(area);
         }
         let held = area.is_some() || !ids.is_empty();
         let taken = self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing);
+        let (also, refused) = self.mirror();
+        if let Err(e) = refused {
+            eprintln!("A region could not be claimed: {e}");
+        }
         self.scene.presence = self.shared.presence();
-        taken.first().map(|t| t.displaced_actor_id.clone())
+        let others = self.others_presence();
+        self.scene.presence.extend(others);
+        taken.into_iter().map(|t| t.displaced_actor_id).chain(also).chain(self.doc.take_displaced()).next()
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
@@ -260,6 +381,10 @@ pub struct KicadBloodPane {
     transaction_count: u64,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
+    /// The canvas is behind the document.
+    behind: bool,
+    /// Another thread is reading it.
+    reading: bool,
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     message: Option<String>,
@@ -413,6 +538,8 @@ impl KicadBloodPane {
             transactions: HashMap::new(),
             transaction_count: 0,
             expiring: false,
+            behind: false,
+            reading: false,
             stale_3d: false,
             message,
             loading: None,
@@ -441,13 +568,13 @@ impl KicadBloodPane {
         self.focus.clone()
     }
     /// Documents with unsaved changes.
-    pub fn unsaved(&self, cx: &App) -> Vec<PathBuf> {
-        let sheets = self.sheets.values().filter(|s| s.doc.dirty()).map(|s| s.doc.path().to_owned());
+    pub fn unsaved(&mut self, cx: &App) -> Vec<PathBuf> {
+        let sheets = self.sheets.values_mut().filter_map(|s| s.doc.dirty().then(|| s.doc.path().to_owned()));
         let libraries = self.libraries.values().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone());
         sheets.chain(libraries).collect()
     }
     pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.sheets.values_mut().filter(|s| s.doc.dirty()).try_for_each(|s| s.doc.save())?;
+        self.sheets.values_mut().try_for_each(|s| if s.doc.dirty() { s.doc.save() } else { Ok(()) })?;
         for library in self.libraries.values() {
             library.update(cx, |l, cx| {
                 if !l.dirty() || l.save(cx) { Ok(()) } else { Err(format!("{} was not saved", l.doc.path.display())) }
@@ -455,8 +582,8 @@ impl KicadBloodPane {
         }
         Ok(())
     }
-    fn unsaved_in(&self, mode: EditorMode, cx: &App) -> bool {
-        self.sheets.get(&mode).is_some_and(|s| s.doc.dirty())
+    fn unsaved_in(&mut self, mode: EditorMode, cx: &App) -> bool {
+        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty())
             || self.libraries.get(&mode).is_some_and(|l| l.read(cx).dirty())
     }
 
@@ -495,7 +622,8 @@ impl KicadBloodPane {
     }
     fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         let Preload { path, paths, asked, thread } = early;
-        let unsaved = paths.iter().filter_map(|p| editor_for(p).ok()).find(|&m| self.unsaved_in(m, cx));
+        let modes: Vec<_> = paths.iter().filter_map(|p| editor_for(p).ok()).collect();
+        let unsaved = modes.into_iter().find(|&m| self.unsaved_in(m, cx));
         if let Some(mode) = unsaved {
             let e = format!("Save the open {} first", mode.label());
             self.message = Some(e.clone());
@@ -539,6 +667,14 @@ impl KicadBloodPane {
                             last = Some(mode);
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
+                            // An agent may have worked on it while the new one was being read.
+                            if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()) {
+                                errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
+                                continue;
+                            }
+                            if let Some(old) = this.sheets.get_mut(&mode) {
+                                old.doc.withdraw();
+                            }
                             if let Some(old) = this.sheets.insert(mode, Sheet::new(*loaded)) {
                                 // Freeing a large document is slow enough to miss a frame.
                                 cx.background_executor().spawn(async move { drop(old.doc) }).detach();
@@ -636,7 +772,7 @@ impl KicadBloodPane {
     fn title(&mut self, cx: &App) {
         let mode = self.mode();
         let project = self.project.read(cx).project().map(|p| p.file.clone());
-        let (path, dirty) = match (self.sheets.get(&mode), self.libraries.get(&mode)) {
+        let (path, dirty) = match (self.sheets.get_mut(&mode), self.libraries.get(&mode)) {
             (Some(sheet), _) => (Some(sheet.doc.path().to_owned()), sheet.doc.dirty()),
             (_, Some(library)) => (Some(library.read(cx).doc.path.clone()), library.read(cx).dirty()),
             _ => (project, false),
@@ -798,7 +934,10 @@ impl KicadBloodPane {
     /// Clears marks and expired regions when they are due, without a running clock.
     fn expire_later(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let Some(wait) = self.sheets.values().filter_map(|s| s.shared.next_expiry(now)).min() else { return };
+        let Some(wait) = self.sheets.values().filter_map(|s| {
+            let claims = s.others.iter().map(|o| o.0.expires.saturating_duration_since(now).max(Duration::from_millis(50)));
+            s.shared.next_expiry(now).into_iter().chain(claims).min()
+        }).min() else { return };
         if std::mem::replace(&mut self.expiring, true) {
             return;
         }
@@ -811,7 +950,7 @@ impl KicadBloodPane {
                 let now = Instant::now();
                 let mut changed = false;
                 for sheet in this.sheets.values_mut() {
-                    changed |= sheet.shared.expire(now);
+                    changed |= sheet.shared.expire(now) || sheet.others.iter().any(|o| o.0.expires <= now);
                 }
                 if changed {
                     this.sync();
@@ -833,9 +972,33 @@ impl KicadBloodPane {
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
         sheet.view.mil = self.ui.status_bar.use_mils;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
+        // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
+        let turn = sheet.doc.turn_now();
+        let mut caught = Ok(());
+        if turn.is_some() {
+            match sheet.catch_up() {
+                Ok(changed) => self.stale_3d |= changed && mode == EditorMode::Pcb,
+                Err(e) => caught = Err(e),
+            }
+            match sheet.doc.behind() {
+                Ok(behind) => self.behind = behind,
+                Err(e) => caught = Err(e),
+            }
+        } else {
+            self.behind = true;
+        }
         sheet.show_tools();
-        if let Some(actor) = sheet.publish() {
-            self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
+        if turn.is_some() {
+            if std::mem::take(&mut sheet.look) {
+                sheet.see_claims();
+            }
+            if let Some(actor) = sheet.publish() {
+                self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
+            }
+            self.ui.toolbar.dirty = sheet.doc.dirty();
+        }
+        if let Err(e) = caught {
+            self.message = Some(e);
         }
         self.ui.status_bar.active_actors = sheet
             .shared
@@ -844,7 +1007,15 @@ impl KicadBloodPane {
             .into_iter()
             .map(|b| ui::status_bar::StatusActorPill { label: b.label, op_label: b.op_label, color_rgb: b.color_rgb })
             .collect();
-        self.ui.toolbar.dirty = sheet.doc.dirty();
+        for (c, _) in &sheet.others {
+            if !self.ui.status_bar.active_actors.iter().any(|a| a.label == c.actor) {
+                self.ui.status_bar.active_actors.push(ui::status_bar::StatusActorPill {
+                    label: c.actor.clone(),
+                    op_label: String::new(),
+                    color_rgb: actor_color_rgb(&c.actor),
+                });
+            }
+        }
         self.ui.toolbar.active_tool = match sheet.tools.mode() {
             Mode::Select => ToolKind::Select,
             Mode::Wire { bus: false } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
@@ -873,7 +1044,9 @@ impl KicadBloodPane {
 
         let shown = self.ui.properties.selected.as_ref().map(|s| (s.id, s.selection_count));
         let first = sheet.tools.selection.first().copied();
-        if shown != first.map(|id| (id, sheet.tools.selection.len())) || std::mem::take(&mut sheet.stale) {
+        let changed = shown != first.map(|id| (id, sheet.tools.selection.len())) || sheet.stale;
+        if changed && turn.is_some() {
+            sheet.stale = false;
             match first.map(|id| (id, sheet.doc.properties(id))) {
                 None => self.ui.properties.clear(),
                 Some((id, Ok(fields))) => {
@@ -1286,7 +1459,7 @@ impl KicadBloodPane {
                 self.ask(Ask::Part, "");
             }
             UpdatePcb => {
-                let sch = self.sheets.get(&EditorMode::Schematic).ok_or("Open the schematic too")?;
+                let sch = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic too")?;
                 if sch.doc.dirty() {
                     return Err("Save the schematic first".into());
                 }
@@ -1489,6 +1662,56 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    /// Keeps agents out from finding what is under the mouse until it has been changed, and starts
+    /// from what is really there.
+    fn my_turn(&mut self) -> Option<agents::Turn> {
+        let sheet = self.sheet().ok()?;
+        let result = sheet.doc.turn().and_then(|turn| Ok((turn, sheet.catch_up()?)));
+        match result {
+            Ok((turn, changed)) => {
+                self.stale_3d |= changed && self.mode() == EditorMode::Pcb;
+                Some(turn)
+            }
+            Err(e) => {
+                self.message = Some(e);
+                None
+            }
+        }
+    }
+    /// Bring the canvas up to date with agents' edits, off this thread.
+    fn follow_later(&mut self, cx: &mut Context<Self>) {
+        let mode = self.mode();
+        if self.reading || !std::mem::take(&mut self.behind) {
+            return;
+        }
+        let Some(sheet) = self.sheets.get(&mode) else { return };
+        self.reading = true;
+        let reader = sheet.doc.reader();
+        cx.spawn(async move |this, cx| {
+            let began = Instant::now();
+            let read = cx.background_executor().spawn(async move { reader.read() }).await;
+            let took = began.elapsed();
+            let _ = this.update(cx, |this, cx| {
+                match (read, this.sheets.get_mut(&mode)) {
+                    (Ok(read), Some(sheet)) => sheet.doc.install(read),
+                    // Closed meanwhile, or the next look says what is wrong.
+                    (Err(e), _) => eprintln!("Reading agents' edits: {e}"),
+                    _ => {}
+                }
+                this.sync();
+                this.update_3d(cx);
+                this.expire_later(cx);
+                cx.notify();
+            });
+            // Agents waited for the read; leave them as long again.
+            cx.background_executor().timer(took.max(Duration::from_millis(4))).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reading = false;
+                this.follow_later(cx);
+            });
+        })
+        .detach();
+    }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
         cx.notify();
@@ -1496,6 +1719,7 @@ impl KicadBloodPane {
             self.panning = Some(e.position);
             return;
         }
+        let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
@@ -1527,6 +1751,7 @@ impl KicadBloodPane {
         cx.notify();
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
@@ -1559,14 +1784,22 @@ impl KicadBloodPane {
     // IPC
 
     fn serve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut only_opening = true;
-        for request in self.ipc.drain_requests() {
-            only_opening &= matches!(request.command, IpcCommand::Open { .. });
+        let requests = self.ipc.drain_requests();
+        // Redrawing the old document would hold up the new one.
+        let only_opening =
+            !requests.is_empty() && requests.iter().all(|r| matches!(r.command, IpcCommand::Open { .. }));
+        for request in requests {
             self.handle(request, window, cx);
         }
-        // Redrawing the old document would hold up the new one.
         if only_opening {
             return;
+        }
+        for sheet in self.sheets.values_mut() {
+            if sheet.doc.changed_on_disk() && !std::mem::replace(&mut sheet.warned, true) {
+                let name = sheet.doc.path().display();
+                self.message = Some(format!("{name} changed on disk. KiCad API agents cannot use it until it is saved here or opened again"));
+            }
+            sheet.look = true;
         }
         self.sync();
         self.expire_later(cx);
@@ -1753,6 +1986,7 @@ impl KicadBloodPane {
                 let sheet = sheet!();
                 let ids = sheet.resolve(item_ids)?;
                 let id = sheet.shared.lease(&actor, &label, bbox_mm, ids, &op_label)?;
+                sheet.mirror().1?;
                 Ok(json!({ "lease_id": id, "seconds": shared::LEASE.as_secs() }))
             }
             LeaseRelease { .. } => Ok(json!({ "released": sheet!().shared.coedit.release_lease(None, Some(&actor)) })),
@@ -1986,6 +2220,7 @@ impl Render for KicadBloodPane {
             });
         }
         self.time_document(window, cx);
+        self.follow_later(cx);
         let overlay = self.prompt.is_some() || self.ui.command_palette.is_open || self.ui.export_dialog.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {

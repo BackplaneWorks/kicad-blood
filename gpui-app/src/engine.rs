@@ -62,9 +62,44 @@ use std::{
     path::Path,
 };
 
+/// Told when an agent holds what the person is changing; the person then takes it over.
+const CLAIMED: &str = "item or region claimed by another actor";
+
+fn mm(n: i64) -> f64 {
+    n as f64 / 1e6
+}
+
+/// A file's size and time, by which a change made elsewhere is noticed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp(u64, std::time::SystemTime);
+impl Stamp {
+    fn from(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self(meta.len(), meta.modified().ok()?))
+    }
+    fn of(path: &Path) -> Option<Self> {
+        Self::from(&fs::metadata(path).ok()?)
+    }
+}
+
+/// An edit that came through the agent server, or the undo of one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Change {
+    pub revision: u64,
+    pub actor: String,
+    pub label: String,
+    pub undo: bool,
+    pub ids: Vec<u64>,
+    pub area: Option<[f64; 4]>,
+}
+
+pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(path, bytes).map(|_| ())
+}
+
 /// Commit a complete Blood writer result in the destination directory. Do not
 /// truncate a live design on failed writes, or replace a user's symlink.
-pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Gives the written file's stamp, taken before anyone else could see the file.
+fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if bytes.is_empty() {
@@ -113,8 +148,10 @@ pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
             file.set_permissions(mode)?;
         }
         file.sync_all()?;
+        let stamp = Stamp::from(&file.metadata()?);
         drop(file);
-        fs::rename(&tmp, &target)
+        fs::rename(&tmp, &target)?;
+        Ok(stamp)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -153,6 +190,9 @@ pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
+    /// What agents did through their server, and who lost a claim to the person, not yet told.
+    news: Vec<Change>,
+    displaced: Vec<String>,
 }
 
 // Blood revisions increase even on undo. A clean document requires every
@@ -199,6 +239,18 @@ impl SavePoint {
         } else {
             self.offsets.insert(actor.to_owned(), next);
         }
+    }
+
+    /// Edits that were not made through this document.
+    fn elsewhere(&mut self, changes: &[Change], revision: u64) {
+        for c in changes {
+            if c.undo {
+                // An undo and a redo look alike, so what is on disk can no longer be told.
+                self.unreachable = true;
+            }
+            self.record(&c.actor, Step::Edit, c.revision);
+        }
+        self.unreachable |= self.observed != revision;
     }
 
     fn dirty(&self, revision: u64) -> bool {
@@ -272,6 +324,18 @@ trait Session {
     fn notices(&mut self, actor: &str, clear: bool) -> Result<Value, String>;
     fn hold(&mut self, id: u64, on: bool) -> Result<(), String>;
 
+    fn handle(&self) -> u64;
+    /// The document's revision now, which may be past the one read here.
+    fn current(&mut self) -> Result<u64, String>;
+    /// Whether it is unsaved by Blood's count. Slow when the document has changed since it was read.
+    fn unsaved(&self) -> Result<bool, String>;
+    fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
+    fn refresh(&mut self) -> Result<(), String>;
+    fn reader(&self) -> Reader;
+    /// `None` when something else was read since `reader`.
+    fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
+    /// End the claim that refused the person. Gives its holder.
+    fn take_over(&mut self) -> Result<String, String>;
     fn mark_saved(&mut self) -> Result<(), String>;
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
     fn commit_zones(
@@ -302,14 +366,102 @@ impl Document {
             path: path.to_owned(),
             saved: SavePoint::at(engine.revision()),
             engine,
+            news: vec![],
+            displaced: vec![],
         })
     }
     /// Resolve an editable top-level UUID or an unambiguous reference.
     pub fn find(&mut self, address: &str) -> Result<u64, String> {
-        self.engine.find(address)
+        let _turn = agents::person();
+        let found = self.engine.find(address);
+        if found.is_err() && self.behind()? {
+            // Perhaps an agent has just made it.
+            drop(self.turn()?);
+            return self.engine.find(address);
+        }
+        found
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
+    }
+    /// The document for this thread alone, up to date with what agents did. Hold it for as long as
+    /// the answer to one call matters to the next.
+    pub fn turn(&mut self) -> Result<agents::Turn, String> {
+        let turn = agents::person();
+        if self.behind()? {
+            let from = self.engine.revision();
+            self.engine.refresh()?;
+            let changes = self.engine.since(from)?;
+            let unsaved = self.engine.unsaved()?;
+            self.took(changes, unsaved);
+        } else if self.served() && self.saved.dirty(self.engine.revision()) && !self.engine.unsaved()? {
+            // An agent saved it.
+            self.saved = SavePoint::at(self.engine.revision());
+        }
+        Ok(turn)
+    }
+    /// Items are changed by UUID, so only an edit that looks at what is under a point needs to
+    /// catch up first.
+    fn turn_for(&mut self, edit: &Edit) -> Result<agents::Turn, String> {
+        match edit {
+            Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => Ok(agents::person()),
+            _ => self.turn(),
+        }
+    }
+    /// The document for this thread alone, as it was last read. `None` when someone else has it.
+    pub fn turn_now(&self) -> Option<agents::Turn> {
+        agents::person_now()
+    }
+    /// Whether agents have changed it since it was read.
+    pub fn behind(&mut self) -> Result<bool, String> {
+        if !self.served() {
+            return Ok(false);
+        }
+        let _turn = agents::person();
+        Ok(self.engine.current()? != self.engine.revision())
+    }
+    /// To catch up on another thread: `reader().read()` there, then `install` here.
+    pub fn reader(&self) -> Reader {
+        self.engine.reader()
+    }
+    pub fn install(&mut self, reader: Reader) {
+        if let Some((changes, unsaved)) = self.engine.install(reader) {
+            self.took(changes, unsaved);
+        }
+    }
+    fn took(&mut self, changes: Vec<Change>, unsaved: bool) {
+        let revision = self.engine.revision();
+        if unsaved {
+            self.saved.elsewhere(&changes, revision);
+        } else {
+            self.saved = SavePoint::at(revision);
+        }
+        self.news.extend(changes);
+    }
+    /// Whether agents can be editing this document through the KiCad API.
+    pub fn served(&self) -> bool {
+        agents::attached(self.engine.handle())
+    }
+    /// Whether agents are kept out because the file changed on disk.
+    pub fn changed_on_disk(&self) -> bool {
+        agents::changed_on_disk(self.engine.handle())
+    }
+    /// Stop agents from editing it, before it is closed.
+    pub fn withdraw(&mut self) {
+        agents::withdraw(self.engine.handle());
+    }
+    /// Claims made through the KiCad API, and the copies of those made here.
+    pub fn claims(&self) -> Vec<agents::Claim> {
+        agents::claims(self.engine.handle())
+    }
+    pub fn forget_claims(&self, tokens: &[u64]) {
+        agents::forget(self.engine.handle(), tokens);
+    }
+    pub fn take_news(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.news)
+    }
+    pub fn take_displaced(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.displaced)
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -326,6 +478,7 @@ impl Document {
         areas: &[[f64; 4]],
         ttl_ms: u64,
     ) -> Result<u64, String> {
+        let _turn = agents::person();
         self.engine
             .claim(Actor::from_optional(actor)?, ids, areas, ttl_ms)
     }
@@ -335,34 +488,42 @@ impl Document {
         token: u64,
         ttl_ms: u64,
     ) -> Result<(), String> {
+        let _turn = agents::person();
         self.engine
             .heartbeat(Actor::from_optional(actor)?.blood_id(), token, ttl_ms)
     }
     pub fn release(&mut self, actor: Option<&str>, token: u64) -> Result<(), String> {
+        let _turn = agents::person();
         self.engine
             .release(Actor::from_optional(actor)?.blood_id(), token)
     }
     /// The event page keeps Blood's native UUIDs and nanometres.
     pub fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String> {
+        let _turn = agents::person();
         self.engine.changes(since, limit)
     }
     pub fn conflict(&mut self, actor: Option<&str>) -> Result<Value, String> {
+        let _turn = agents::person();
         self.engine
             .conflict(Actor::from_optional(actor)?.blood_id())
     }
     pub fn notices(&mut self, actor: Option<&str>, clear: bool) -> Result<Value, String> {
+        let _turn = agents::person();
         self.engine
             .notices(Actor::from_optional(actor)?.blood_id(), clear)
     }
     pub fn hold(&mut self, id: u64, on: bool) -> Result<(), String> {
+        let _turn = agents::person();
         self.engine.hold(id, on)
     }
     pub fn zone_query(&mut self, input: &Value) -> Result<Value, String> {
+        let _turn = self.turn()?;
         let reply = self.engine.zone_read("QueryNetPoursAndIslands", input)?;
         serde_json::from_str(&reply).map_err(|e| format!("Invalid Blood zone records: {e}"))
     }
     /// Returns one preview S-expression without touching the document.
     pub fn zone_patch(&mut self, input: &Value) -> Result<String, String> {
+        let _turn = self.turn()?;
         self.engine.zone_read("zone.patch", input)
     }
     /// Commit contours already validated for electrical clearance and connectivity.
@@ -384,24 +545,37 @@ impl Document {
             engine.commit_zones(id, base_seq, replacements)
         })
     }
-    pub fn dirty(&self) -> bool {
+    pub fn dirty(&mut self) -> bool {
+        if self.served() {
+            let _turn = agents::person();
+            if self.behind().unwrap_or(true) {
+                return true;
+            }
+            // Also when an agent saved it.
+            if !self.engine.unsaved().unwrap_or(true) {
+                return false;
+            }
+        }
         self.saved.dirty(self.engine.revision())
     }
     /// Render the current in-memory revision, including unsaved edits by every
     /// actor. A snapshot never advances the save point or changes the path.
     pub fn text(&mut self) -> Result<String, String> {
+        let _turn = self.turn()?;
         decode_snapshot(self.engine.render()?)
     }
     pub fn save(&mut self) -> Result<(), String> {
         self.save_as(&self.path.clone())
     }
     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+        let _turn = self.turn()?;
         if self.path.extension() != path.extension() {
             return Err("Save As requires the original KiCad file type".into());
         }
         let text = self.text()?;
-        persist(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
+        let stamp = write(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
+        agents::saved(self.engine.handle(), path, stamp);
         self.path = path.to_owned();
         self.saved = SavePoint::at(self.engine.revision());
         Ok(())
@@ -410,6 +584,7 @@ impl Document {
         self.engine.scene()
     }
     pub fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String> {
+        let _turn = self.turn()?;
         if !at.into_iter().all(f64::is_finite) || !tolerance_mm.is_finite() || tolerance_mm < 0. {
             return Err("Invalid hit-test coordinates or tolerance".into());
         }
@@ -417,6 +592,7 @@ impl Document {
     }
     /// Only electrical anchors and admissible copper terminate a route.
     pub fn connects(&mut self, at: XY) -> Result<bool, String> {
+        let _turn = self.turn()?;
         if !at.into_iter().all(f64::is_finite) {
             return Err("Invalid connection coordinates".into());
         }
@@ -424,6 +600,7 @@ impl Document {
     }
     /// Return the selection-filter kind and the item's lock state.
     pub fn kind(&mut self, id: u64) -> Result<(String, bool), String> {
+        let _turn = agents::person();
         let (kind, locked) = self.engine.kind(id)?;
         let kind = match kind.as_str() {
             "segment" => "track".to_owned(),
@@ -434,24 +611,51 @@ impl Document {
     }
     /// Net name and number of pads, including nets with no assigned pads.
     pub fn nets(&mut self) -> Result<Vec<(String, usize)>, String> {
+        let _turn = agents::person();
         self.engine.nets()
     }
     pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
+        let _turn = agents::person();
         self.engine.net_items(name)
     }
     fn mutate<T>(
         &mut self,
         actor: Actor<'_>,
         step: Step,
-        f: impl FnOnce(&mut dyn Session, &str) -> Result<T, String>,
+        f: impl Fn(&mut dyn Session, &str) -> Result<T, String>,
     ) -> Result<T, String> {
+        let _turn = agents::person();
+        let before = self.engine.revision();
         let id = actor.blood_id();
-        let result = f(self.engine.as_mut(), id)?;
-        self.saved.record(id, step, self.engine.revision());
+        let mut result = f(self.engine.as_mut(), id);
+        if actor == Actor::Person {
+            // The person is never locked out. Each round ends one claim.
+            for _ in 0..64 {
+                if !result.as_ref().is_err_and(|e| e.ends_with(CLAIMED)) {
+                    break;
+                }
+                self.displaced.push(self.engine.take_over()?);
+                result = f(self.engine.as_mut(), id);
+            }
+        }
+        let result = result?;
+        let revision = self.engine.revision();
+        if self.served() {
+            // Agents may have been at it since it was last read; this change came after theirs.
+            let mut theirs = self.engine.since(before)?;
+            theirs.retain(|c| c.revision < revision);
+            if let Some(last) = theirs.last() {
+                self.saved.elsewhere(&theirs, last.revision);
+            }
+            self.news.extend(theirs);
+        }
+        self.saved.record(id, step, revision);
+        agents::ring();
         Ok(result)
     }
 
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
+        let _turn = self.turn_for(edit)?;
         self.mutate(Actor::Person, Step::Edit, |engine, id| {
             engine.apply(id, edit)
         })
@@ -463,6 +667,7 @@ impl Document {
         self.mutate(Actor::Person, Step::Redo, |engine, id| engine.redo(id))
     }
     pub fn apply_actor(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String> {
+        let _turn = self.turn_for(edit)?;
         self.mutate(Actor::agent(actor)?, Step::Edit, |engine, id| {
             engine.apply(id, edit)
         })
@@ -481,6 +686,7 @@ impl Document {
         self.engine.layers()
     }
     pub fn properties(&mut self, id: u64) -> Result<Properties, String> {
+        let _turn = agents::person();
         self.engine.properties(id)
     }
     pub fn check(&mut self) -> Result<Vec<Marker>, String> {
@@ -489,7 +695,9 @@ impl Document {
     }
 }
 
+pub mod agents;
 mod blood;
+pub use blood::Reader;
 mod checks;
 use blood::open_session;
 pub use checks::{Check, Report};

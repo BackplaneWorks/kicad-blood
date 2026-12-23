@@ -5,6 +5,8 @@ pub mod coedit;
 pub mod editors;
 pub mod engine;
 pub mod ipc;
+#[cfg(unix)]
+mod nng;
 pub mod theme;
 pub mod ui;
 pub mod viewer3d;

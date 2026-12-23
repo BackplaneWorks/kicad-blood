@@ -88,6 +88,10 @@ pub fn area(edit: &Edit, items: Option<Rect>) -> Option<Rect> {
 }
 
 impl Shared {
+    /// The regions no one else may change now: agents' own, and the person's during an edit.
+    pub fn claims(&self) -> impl Iterator<Item = &crate::coedit::ActorLease> {
+        self.coedit.leases.values().filter(|l| self.editing || l.actor_id != HUMAN_ACTOR_ID)
+    }
     /// Whether an agent may make this change now.
     pub fn allows(&self, actor: &str, ids: &[u64], area: Option<Rect>) -> Result<(), String> {
         for lease in self.coedit.leases.values().filter(|l| l.actor_id != actor) {

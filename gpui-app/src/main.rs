@@ -42,7 +42,7 @@ fn main() {
             let editor = pane.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let Some(pane) = editor.upgrade() else { return true };
-                let unsaved = pane.read(cx).unsaved(cx);
+                let unsaved = pane.update(cx, |p, cx| p.unsaved(cx));
                 if unsaved.is_empty() {
                     return true;
                 }

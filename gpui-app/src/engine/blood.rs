@@ -12,9 +12,9 @@ use std::{
 #[path = "placement.rs"]
 mod placement;
 
-type R<T> = Result<T, String>;
+pub(super) type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
-type Api = &'static Blood;
+pub(super) type Api = &'static Blood;
 
 // The runtime installs thread exit hooks, so never unload it while worker
 // threads still exist. A failed load may be retried.
@@ -27,11 +27,11 @@ impl Drop for Thread {
 }
 thread_local! { static THREAD: Thread = Thread(LIB.get().unwrap()); }
 
-fn api() -> Api {
+pub(super) fn api() -> Api {
     THREAD.with(|t| t.0)
 }
 
-fn status(op: &str, code: i32) -> R<()> {
+pub(super) fn status(op: &str, code: i32) -> R<()> {
     if code == KB_OK as i32 {
         return Ok(());
     }
@@ -44,7 +44,7 @@ fn status(op: &str, code: i32) -> R<()> {
                 CStr::from_ptr(msg).to_string_lossy().into_owned()
             }
         },
-        KB_E_CLAIMED => "item or region claimed by another actor".into(),
+        KB_E_CLAIMED => CLAIMED.into(),
         KB_E_DEPENDENCY => "symbol definition is still in use".into(),
         KB_E_BUSY => "document busy".into(),
         KB_E_STALE => "stale edit".into(),
@@ -60,7 +60,7 @@ fn status(op: &str, code: i32) -> R<()> {
 
 // FFI writes to an exclusive allocation and reports element counts. Start
 // with doc_info's known length, or retry the size query for variable results.
-fn read<T: Default + Clone>(
+pub(super) fn read<T: Default + Clone>(
     size: u64,
     mut call: impl FnMut(*mut T, usize, *mut u64) -> i32,
 ) -> R<Vec<T>> {
@@ -84,9 +84,6 @@ fn read<T: Default + Clone>(
     Err("Blood result grew during read".into())
 }
 
-fn mm(n: i64) -> f64 {
-    n as f64 / 1e6
-}
 fn xy(x: i64, y: i64) -> XY {
     [mm(x), mm(y)]
 }
@@ -105,6 +102,8 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    /// The handle belongs to another `Doc`.
+    borrowed: bool,
     locked: HashMap<u64, bool>,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
@@ -120,13 +119,19 @@ struct Doc {
 }
 impl Drop for Doc {
     fn drop(&mut self) {
+        if self.borrowed {
+            return;
+        }
+        agents::withdraw(self.h);
+        // An agent's request may have the document; closing it then would do nothing.
+        let _turn = agents::person();
         unsafe {
             api().kb_doc_close(self.h);
         }
     }
 }
 
-fn library() -> R<Api> {
+pub(super) fn library() -> R<Api> {
     if LIB.get().is_none() {
         // Only load the installed engine or an explicitly selected developer build.
         let lib = unsafe { load()? };
@@ -196,6 +201,8 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     let mut profile = Profile::start();
     library()?;
     profile.mark("engine_load");
+    // From before the file is read, so that a change during the read is noticed.
+    let stamp = Stamp::of(path);
     let mut h = 0;
     let code = if let Some(name) = path.to_str() {
         if name.contains('\0') {
@@ -216,6 +223,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
         .to_string_lossy()
         .into_owned();
     doc.refresh()?;
+    agents::offer(h, path, stamp);
     Ok(Box::new(doc))
 }
 
@@ -439,6 +447,26 @@ impl Doc {
         read(16, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
         })
+    }
+}
+
+/// Reads a document's present state on another thread. Rebuilding the scene of a large board takes
+/// Blood 0.1 s, which the UI thread does not have.
+pub struct Reader {
+    doc: Doc,
+    base: u64,
+    changes: Vec<Change>,
+    unsaved: bool,
+}
+impl Reader {
+    /// Agents wait meanwhile; so does a click.
+    pub fn read(mut self) -> R<Self> {
+        library()?;
+        let _turn = agents::background();
+        self.doc.refresh()?;
+        self.changes = self.doc.since(self.base)?;
+        self.unsaved = self.doc.unsaved()?;
+        Ok(self)
     }
 }
 
@@ -693,6 +721,97 @@ impl Session for Doc {
         status("hold", unsafe {
             api().kb_hold(self.h, t.uuid_hi, t.uuid_lo, u32::from(on))
         })
+    }
+
+    fn handle(&self) -> u64 {
+        self.h
+    }
+    fn refresh(&mut self) -> R<()> {
+        Doc::refresh(self)
+    }
+    fn current(&mut self) -> R<u64> {
+        // Unlike `kb_doc_info`, this does not rebuild the scene.
+        self.changes(self.rev, 1)?["revision"].as_u64().ok_or_else(|| "Missing revision".into())
+    }
+    fn unsaved(&self) -> R<bool> {
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        Ok(info.dirty != 0)
+    }
+    fn since(&mut self, revision: u64) -> R<Vec<Change>> {
+        let log = self.changes(revision, 0)?;
+        let mut changes = Vec::new();
+        for c in log["changes"].as_array().into_iter().flatten() {
+            let ids = ["created", "modified", "deleted"]
+                .iter()
+                .flat_map(|k| c[*k].as_array().into_iter().flatten())
+                .filter_map(|u| self.stable.get(&uuid_words(u.as_str()?)?).copied())
+                .collect();
+            let side = |k: &str| c["bounds"][0][k].as_i64().map(mm);
+            changes.push(Change {
+                revision: c["revision"].as_u64().unwrap_or_default(),
+                actor: c["actor"].as_str().unwrap_or_default().into(),
+                label: c["label"].as_str().unwrap_or_default().into(),
+                undo: c["undo"] == true,
+                ids,
+                area: (|| Some([side("x0")?, side("y0")?, side("x1")?, side("y1")?]))(),
+            });
+        }
+        Ok(changes)
+    }
+    fn reader(&self) -> Reader {
+        let mut doc = Doc::default();
+        doc.h = self.h;
+        doc.borrowed = true;
+        doc.rev = self.rev;
+        doc.stable = self.stable.clone();
+        Reader { base: self.rev, unsaved: false, changes: vec![], doc }
+    }
+    fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
+        let Reader { base, unsaved, changes, mut doc } = reader;
+        // Item numbers are handed out here too, so a read is only good if nothing was read since.
+        if doc.h != self.h || base != self.rev {
+            return None;
+        }
+        self.locked.clear();
+        self.refs = None;
+        self.rev = doc.rev;
+        self.kind = doc.kind;
+        self.items = std::mem::take(&mut doc.items);
+        self.ids = std::mem::take(&mut doc.ids);
+        self.index = std::mem::take(&mut doc.index);
+        self.stable = std::mem::take(&mut doc.stable);
+        self.strings = std::mem::take(&mut doc.strings);
+        self.layers = std::mem::take(&mut doc.layers);
+        self.scene = doc.scene.take();
+        Some((changes, unsaved))
+    }
+    fn take_over(&mut self) -> R<String> {
+        let c = self.conflict("")?;
+        let item = c["item"].as_str().and_then(uuid_words);
+        let items: Vec<_> = item.map(|(hi, lo)| kicad_ffi_Uuid { hi, lo }).into_iter().collect();
+        let side = |r: &Value, k: &str| r[k].as_i64();
+        let areas: Vec<_> = c["area"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some(kicad_ffi_Region {
+                    x0: side(r, "x0")?,
+                    y0: side(r, "y0")?,
+                    x1: side(r, "x1")?,
+                    y1: side(r, "y1")?,
+                    layers: r["layers"].as_u64()?,
+                })
+            })
+            .collect();
+        let mut token = 0;
+        status("take over", unsafe {
+            api().kb_claim(self.h, "".as_ptr(), 0, 1, items.as_ptr(), items.len(), areas.as_ptr(), areas.len(), 1000, &mut token)
+        })?;
+        self.release("", token)?;
+        agents::forget(self.h, &[c["token"].as_u64().unwrap_or_default()]);
+        Ok(c["actor"].as_str().unwrap_or_default().into())
     }
 
     fn mark_saved(&mut self) -> R<()> {

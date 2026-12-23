@@ -138,6 +138,8 @@ pub struct Tools {
     /// Straight run first, then the bend (`/` swaps).
     straight_first: bool,
     cursor: XY,
+    /// The mouse has been here, so `cursor` is real.
+    seen: bool,
 }
 
 impl Default for Tools {
@@ -153,6 +155,7 @@ impl Default for Tools {
             angle: 0.,
             straight_first: true,
             cursor: [0.; 2],
+            seen: false,
         }
     }
 }
@@ -354,8 +357,17 @@ impl Tools {
         self.layer = next;
     }
 
-    pub fn moved(&mut self, at: XY, threshold: f64) {
+    fn point(&mut self, at: XY) {
         self.cursor = at;
+        if !std::mem::replace(&mut self.seen, true) {
+            // Picked up by key before the mouse came: carried from where it first appears.
+            if let Phase::Carry { from, to, .. } = &mut self.phase {
+                (*from, *to) = (at, at);
+            }
+        }
+    }
+    pub fn moved(&mut self, at: XY, threshold: f64) {
+        self.point(at);
         match &mut self.phase {
             Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
                 let (from, hit, mods) = (*from, *hit, *mods);
@@ -376,7 +388,7 @@ impl Tools {
 
     /// Left button down. `raw` is the pointer for picking, `at` the same point on the grid.
     pub fn down(&mut self, raw: XY, at: XY, clicks: usize, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
-        self.cursor = at;
+        self.point(at);
         if let Phase::Carry { picked: true, .. } = self.phase {
             return self.drop_carried();
         }
@@ -713,6 +725,16 @@ mod tests {
         assert_eq!(click(&mut t, [5., 0.], 1, NONE), [Edit::Drag { ids: vec![1], delta: [5., 0.] }]);
     }
 
+    #[test]
+    fn m_before_the_mouse_has_come_carries_from_where_it_appears() {
+        let mut t = Tools::default();
+        t.selection.insert(1);
+        t.pick_up(false, false, &mut Fake);
+        t.moved([100., 50.], 0.1);
+        t.moved([102., 50.], 0.1);
+        let edits = t.down([102., 50.], [102., 50.], 1, Mods::default(), &mut Fake);
+        assert_eq!(edits, vec![Edit::Move { ids: vec![1], delta: [2., 0.] }]);
+    }
     #[test]
     fn wire_bends_once_and_ends_on_a_connection() {
         let mut t = Tools::default();

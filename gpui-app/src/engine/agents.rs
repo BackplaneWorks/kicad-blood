@@ -1,0 +1,473 @@
+//! KiCad API clients on the documents that are open here: an agent's edit is in the person's
+//! document at once, and the other way round. `crate::nng` moves the bytes.
+//!
+//! The person's calls and the agents' requests take turns. One turn covers everything a click
+//! needs, so no agent can commit between looking an item up and changing it. The person goes
+//! first whenever both are waiting.
+//!
+//! A document is attached at the first request, on the caller's thread: attaching parses the file,
+//! which would double the time a large board takes to open.
+use super::blood::{Api, library, read, status};
+use super::{Stamp, mm};
+use crate::canvas::Rect;
+use kicad_blood_sys::*;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex, MutexGuard},
+    thread::ThreadId,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Turns {
+    owner: Option<ThreadId>,
+    depth: usize,
+    people: usize,
+}
+static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: 0 });
+static NEXT: Condvar = Condvar::new();
+
+/// The documents are this thread's until it is dropped. A thread may take it again.
+pub struct Turn(());
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut t = lock(&TURNS);
+        t.depth -= 1;
+        if t.depth == 0 {
+            t.owner = None;
+            NEXT.notify_all();
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn take(person: bool) -> Turn {
+    let me = std::thread::current().id();
+    let mut t = lock(&TURNS);
+    if t.owner != Some(me) {
+        t.people += usize::from(person);
+        while t.owner.is_some() || (!person && t.people > 0) {
+            t = NEXT.wait(t).unwrap_or_else(|e| e.into_inner());
+        }
+        t.people -= usize::from(person);
+        t.owner = Some(me);
+    }
+    t.depth += 1;
+    Turn(())
+}
+pub(super) fn person() -> Turn {
+    take(true)
+}
+/// A turn that lets the person go first.
+pub(super) fn background() -> Turn {
+    take(false)
+}
+/// The turn if no one has it, for work that can wait a frame.
+pub(super) fn person_now() -> Option<Turn> {
+    let me = std::thread::current().id();
+    let mut t = lock(&TURNS);
+    if t.owner.is_some_and(|o| o != me) {
+        return None;
+    }
+    t.owner = Some(me);
+    t.depth += 1;
+    Some(Turn(()))
+}
+
+/// A claim an agent holds, or the person.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claim {
+    pub token: u64,
+    pub actor: String,
+    pub human: bool,
+    pub uuids: Vec<String>,
+    pub areas: Vec<Rect>,
+    pub expires: Instant,
+}
+
+enum State {
+    Waiting,
+    Attached,
+    /// The file is not what was read or saved here, so a save by an agent would undo that change.
+    Changed,
+}
+
+struct Entry {
+    doc: u64,
+    path: PathBuf,
+    /// The file as it was read or saved here, and whether that is still to be compared.
+    stamp: Option<Stamp>,
+    compare: bool,
+    state: State,
+    claims: Vec<Claim>,
+}
+
+struct Desk {
+    server: u64,
+    /// The client name that means the person. No one else can know it.
+    person: String,
+    docs: Vec<Entry>,
+    closed: Vec<u64>,
+}
+static DESK: Mutex<Desk> = Mutex::new(Desk { server: 0, person: String::new(), docs: Vec::new(), closed: Vec::new() });
+
+/// Offer a document to agents. `stamp` is the file from before it was read.
+pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
+    let Ok(path) = path.canonicalize() else { return };
+    if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
+        return;
+    }
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![] };
+    lock(&DESK).docs.push(entry);
+}
+pub(super) fn withdraw(doc: u64) {
+    let mut desk = lock(&DESK);
+    if desk.docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached)) {
+        desk.closed.push(doc);
+    }
+    desk.docs.retain(|d| d.doc != doc);
+}
+/// The document was written here, perhaps under a new name.
+pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
+    let Ok(path) = path.canonicalize() else { return };
+    let mut desk = lock(&DESK);
+    let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else { return };
+    let attached = matches!(d.state, State::Attached);
+    let moved = attached && d.path != path;
+    if moved || !attached {
+        d.state = State::Waiting;
+    }
+    (d.path, d.stamp, d.compare) = (path, stamp, true);
+    if moved {
+        desk.closed.push(doc);
+    }
+}
+/// Whether agents can be editing this document.
+pub(super) fn attached(doc: u64) -> bool {
+    lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
+}
+/// Whether agents are kept out because the file changed on disk.
+pub(super) fn changed_on_disk(doc: u64) -> bool {
+    lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Changed))
+}
+pub(super) fn claims(doc: u64) -> Vec<Claim> {
+    let now = Instant::now();
+    let desk = lock(&DESK);
+    let found = desk.docs.iter().find(|d| d.doc == doc);
+    found.map_or(vec![], |d| d.claims.iter().filter(|c| c.expires > now).cloned().collect())
+}
+/// The person ended this claim; do not show it until the next request lists them afresh.
+pub(super) fn forget(doc: u64, tokens: &[u64]) {
+    if let Some(d) = lock(&DESK).docs.iter_mut().find(|d| d.doc == doc) {
+        d.claims.retain(|c| !tokens.contains(&c.token));
+    }
+}
+
+static BELL: Mutex<u64> = Mutex::new(0);
+static RUNG: Condvar = Condvar::new();
+/// Something may have changed that a waiting request is waiting for.
+pub(super) fn ring() {
+    *lock(&BELL) += 1;
+    RUNG.notify_all();
+}
+pub fn bell() -> u64 {
+    *lock(&BELL)
+}
+/// Sleep until the bell rings after `seen`, or for `limit`.
+pub fn wait(seen: u64, limit: Duration) {
+    let bell = lock(&BELL);
+    let _ = RUNG.wait_timeout_while(bell, limit, |b| *b == seen);
+}
+
+pub enum Answer {
+    Reply(Vec<u8>),
+    /// It waits for a change. Ask again when the bell rings, or after this long.
+    Later(Duration),
+}
+
+/// Answer one `kiapi.common.ApiRequest` that first came `waited` ago. Blocks; never call it on the
+/// UI thread.
+pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
+    let a = library()?;
+    // A preview works on what it carries and may take long, so it takes no turn.
+    let apart = kind(request).is_some_and(|k| k.starts_with("kiapi.backplane.v2.Run"));
+    loop {
+        let turn = (!apart).then(|| take(false));
+        let done = match prepare(a, apart) {
+            Ok(true) => dispatch(a, lock(&DESK).server, request, waited)?,
+            Ok(false) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(answer) = done {
+            if !apart {
+                list_claims(a);
+            }
+            drop(turn);
+            if matches!(answer, Answer::Reply(_)) {
+                ring();
+            }
+            return Ok(answer);
+        }
+        // Another client's preview has the server. The person must not wait for it.
+        drop(turn);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Start the server and attach what is open. False when the server is busy. The desk is free while
+/// Blood works, so the UI can always ask about a document.
+fn prepare(a: Api, apart: bool) -> Result<bool, String> {
+    let (server, closed) = {
+        let mut desk = lock(&DESK);
+        if desk.server == 0 {
+            let name = format!("person-{}", crate::editors::library::uuid().text());
+            let mut server = 0;
+            status("start agent server", unsafe { a.kb_ipc_new(name.as_ptr(), name.len(), &mut server) })?;
+            (desk.server, desk.person) = (server, name);
+        }
+        (desk.server, desk.closed.clone())
+    };
+    let detach = |doc| {
+        let done = unsafe { a.kb_ipc_detach(server, doc) } != KB_E_BUSY;
+        if done {
+            lock(&DESK).closed.retain(|d| *d != doc);
+        }
+        done
+    };
+    if !closed.into_iter().all(detach) {
+        return Ok(false);
+    }
+    if apart {
+        return Ok(true);
+    }
+    let docs: Vec<u64> = lock(&DESK).docs.iter().map(|d| d.doc).collect();
+    for doc in docs {
+        let (path, attach) = {
+            let desk = lock(&DESK);
+            let Some(d) = desk.docs.iter().find(|d| d.doc == doc) else { continue };
+            let attach = matches!(d.state, State::Waiting);
+            // When the same file is being opened again, the old one goes first.
+            let twin = desk.docs.iter().any(|o| o.path == d.path && matches!(o.state, State::Attached));
+            if (attach && twin) || !(attach || d.compare && matches!(d.state, State::Attached)) {
+                continue;
+            }
+            (d.path.clone(), attach)
+        };
+        if attach {
+            let Some(name) = path.to_str() else { continue };
+            let code = unsafe { a.kb_ipc_attach(server, doc, name.as_ptr(), name.len()) };
+            if code == KB_E_BUSY {
+                return Ok(false);
+            }
+            if let Err(e) = status("attach", code) {
+                eprintln!("{name} is not served to agents: {e}");
+                continue;
+            }
+            let mut desk = lock(&DESK);
+            let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else {
+                desk.closed.push(doc);
+                continue;
+            };
+            d.state = State::Attached;
+        }
+        // The server notes the file's size and time when it attaches, and when it next sees a
+        // document that was saved here. Compare after that with what was really read or written.
+        if dispatch(a, server, &call("", "kiapi.common.commands.Ping", &[]), Duration::ZERO)?.is_none() {
+            return Ok(false);
+        }
+        let now = Stamp::of(&path);
+        let mut desk = lock(&DESK);
+        let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else { continue };
+        d.compare = false;
+        if now.is_none() || now != d.stamp {
+            d.state = State::Changed;
+            d.claims.clear();
+            desk.closed.push(doc);
+            drop(desk);
+            if !detach(doc) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `None` when the server is busy.
+fn dispatch(a: Api, server: u64, request: &[u8], waited: Duration) -> Result<Option<Answer>, String> {
+    let (mut reply, mut len, mut retry) = (0, 0, 0);
+    let waited = waited.as_millis() as u64;
+    let code = unsafe {
+        a.kb_ipc_dispatch(server, request.as_ptr(), request.len(), waited, &mut reply, &mut len, &mut retry)
+    };
+    if code == KB_E_BUSY {
+        return Ok(None);
+    }
+    status("agent request", code)?;
+    if retry > 0 {
+        return Ok(Some(Answer::Later(Duration::from_millis(retry))));
+    }
+    // Another request may have the server for a moment; the reply waits.
+    loop {
+        let mut busy = false;
+        let bytes = read(len, |p, n, r| unsafe {
+            let code = a.kb_ipc_reply(server, reply, p, n, r);
+            busy = code == KB_E_BUSY;
+            code
+        });
+        if !busy {
+            return bytes.map(|b| Some(Answer::Reply(b)));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn list_claims(a: Api) {
+    let (server, person, docs) = {
+        let desk = lock(&DESK);
+        let docs: Vec<_> = desk.docs.iter().filter(|d| matches!(d.state, State::Attached)).map(|d| (d.doc, d.path.clone())).collect();
+        (desk.server, desk.person.clone(), docs)
+    };
+    for (doc, path) in docs {
+        let input = json!({ "doc_id": path }).to_string();
+        let request = call(&person, "kiapi.backplane.v2.ListClaims", &field(1, input.as_bytes()));
+        let Ok(Some(Answer::Reply(reply))) = dispatch(a, server, &request, Duration::ZERO) else { continue };
+        let Some(claims) = read_claims(&reply) else { continue };
+        if let Some(d) = lock(&DESK).docs.iter_mut().find(|d| d.doc == doc) {
+            d.claims = claims;
+        }
+    }
+}
+
+fn read_claims(reply: &[u8]) -> Option<Vec<Claim>> {
+    let body = part(part(reply, 3)?, 2)?;
+    let value: Value = serde_json::from_slice(part(body, 1)?).ok()?;
+    let now = Instant::now();
+    let claim = |c: &Value| {
+        let area = |r: &Value| {
+            let at = |k: &str| r[k].as_i64().map(mm);
+            Some([at("x1")?, at("y1")?, at("x2")?, at("y2")?])
+        };
+        Some(Claim {
+            token: c["token"].as_u64()?,
+            actor: c["actor_id"].as_str()?.to_owned(),
+            human: c["human"].as_bool()?,
+            uuids: c["uuids"].as_array()?.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect(),
+            areas: c["regions"].as_array()?.iter().filter_map(area).collect(),
+            expires: now + Duration::from_millis(c["expires_in_ms"].as_u64()?),
+        })
+    };
+    value["claims"].as_array()?.iter().map(claim).collect()
+}
+
+// Just enough protobuf to name a request and read a JSON answer.
+
+fn varint(mut n: u64, out: &mut Vec<u8>) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+fn field(number: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    varint(number << 3 | 2, &mut out);
+    varint(data.len() as u64, &mut out);
+    out.extend_from_slice(data);
+    out
+}
+fn call(client: &str, kind: &str, body: &[u8]) -> Vec<u8> {
+    let any = [field(1, format!("type.googleapis.com/{kind}").as_bytes()), field(2, body)].concat();
+    [field(1, &field(2, client.as_bytes())), field(2, &any)].concat()
+}
+/// The last length-delimited field with this number.
+fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
+    fn int(b: &mut &[u8]) -> Option<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let (&c, rest) = b.split_first()?;
+            *b = rest;
+            n |= u64::from(c & 127) << shift;
+            if c < 128 {
+                return Some(n);
+            }
+        }
+        None
+    }
+    let mut found = None;
+    while !b.is_empty() {
+        let key = int(&mut b)?;
+        let len = match key & 7 {
+            0 => {
+                int(&mut b)?;
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(int(&mut b)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        let (data, rest) = b.split_at_checked(len)?;
+        b = rest;
+        if key == number << 3 | 2 {
+            found = Some(data);
+        }
+    }
+    found
+}
+fn kind(request: &[u8]) -> Option<&str> {
+    let url = std::str::from_utf8(part(part(request, 2)?, 1)?).ok()?;
+    Some(url.rsplit('/').next().unwrap_or(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_named_and_answers_read() {
+        let request = call("agent:a", "kiapi.backplane.v2.RunSketchRoute", &field(1, b"{}"));
+        assert_eq!(kind(&request), Some("kiapi.backplane.v2.RunSketchRoute"));
+        assert_eq!(kind(&request[..request.len() - 1]), None);
+        assert_eq!(part(part(&request, 1).unwrap(), 2), Some(&b"agent:a"[..]));
+        let long = "x".repeat(300);
+        assert_eq!(part(&field(9, long.as_bytes()), 9), Some(long.as_bytes()));
+        let json = r#"{"claims":[{"token":3,"actor_id":"a","human":false,"uuids":["u"],
+            "regions":[{"x1":1000000,"y1":0,"x2":2000000,"y2":5000000,"layer_mask":1}],"expires_in_ms":50}]}"#;
+        let reply = field(3, &field(2, &field(1, json.as_bytes())));
+        let claims = read_claims(&reply).unwrap();
+        assert_eq!((claims[0].token, claims[0].areas[0]), (3, [1., 0., 2., 5.]));
+    }
+
+    #[test]
+    fn the_person_goes_before_waiting_agents_and_may_nest() {
+        use std::sync::{Arc, mpsc};
+        let order = Arc::new(Mutex::new(vec![]));
+        let first = person();
+        let nested = person();
+        let (tx, rx) = mpsc::channel();
+        let spawn = |who: &'static str| {
+            let (order, tx) = (order.clone(), tx.clone());
+            std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                let _turn = take(who == "person");
+                order.lock().unwrap().push(who);
+            })
+        };
+        let agent = spawn("agent");
+        rx.recv().unwrap();
+        let other = spawn("person");
+        while lock(&TURNS).people == 0 {
+            std::thread::yield_now();
+        }
+        drop(nested);
+        assert!(order.lock().unwrap().is_empty());
+        drop(first);
+        agent.join().unwrap();
+        other.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["person", "agent"]);
+    }
+}

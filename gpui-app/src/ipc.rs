@@ -3,7 +3,8 @@
 //! Supports two zero-reload-jitter transports:
 //! 1. **In-process channel** (`IpcBridge::in_process_client`) for direct Backplane GPUI embedding.
 //! 2. **External Unix domain socket** (NDJSON request/reply on a background thread) for
-//!    Backplane's `kicad_ipc` / `kicad_edit` and external automation tools.
+//!    Backplane's `kicad_ipc` / `kicad_edit` and external automation tools. The same socket
+//!    answers KiCad API clients (NNG, `crate::nng`): their first byte tells them apart.
 //!
 //! Startup is strictly non-blocking on the UI thread (`<1 ms` to bind and spawn the listener).
 
@@ -600,6 +601,12 @@ impl IpcBridge {
             }
             let listener = UnixListener::bind(path)
                 .map_err(|e| format!("bind ipc socket {}: {e}", path.display()))?;
+            {
+                // Whoever can connect can edit and save the open documents.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("ipc socket permissions: {e}"))?;
+            }
             listener
                 .set_nonblocking(true)
                 .map_err(|e| format!("nonblocking ipc socket: {e}"))?;
@@ -617,6 +624,7 @@ impl IpcBridge {
                                 let tx_conn = tx_bg.clone();
                                 let count_conn = Arc::clone(&count_bg);
                                 let waker_conn = Arc::clone(&waker_bg);
+                                let stop_conn = Arc::clone(&stop_bg);
                                 let _ = thread::Builder::new()
                                     .name("kicad-blood-ipc-conn".to_string())
                                     .spawn(move || {
@@ -625,6 +633,7 @@ impl IpcBridge {
                                             tx_conn,
                                             count_conn,
                                             waker_conn,
+                                            stop_conn,
                                         );
                                     });
                             }
@@ -708,6 +717,7 @@ fn handle_unix_stream(
     tx: mpsc::Sender<IpcEnvelope>,
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
+    stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -715,7 +725,18 @@ fn handle_unix_stream(
         return;
     };
     let mut writer = writer_stream;
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
+    if reader.fill_buf().is_ok_and(|b| b.first() == Some(&0)) {
+        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        let changed = || {
+            tx_count.fetch_add(1, Ordering::Relaxed);
+            fire_waker(&waker);
+        };
+        if let Err(e) = crate::nng::converse(reader, writer, &stop, changed) {
+            eprintln!("KiCad API client dropped: {e}");
+        }
+        return;
+    }
 
     for line in reader.lines() {
         let Ok(line) = line else {
