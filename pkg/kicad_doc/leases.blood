@@ -1,0 +1,106 @@
+namespace kicad_doc
+
+// Closed nanometer rectangles. A zero mask spans all layers (including
+// schematics). The document adapter supplies old and new item envelopes
+// alongside UUIDs so a region also protects against moves into it.
+@derive(Copy, Eq)
+pub struct Region { pub x1: i64, pub y1: i64, pub x2: i64, pub y2: i64, pub layers: u64 }
+
+priv struct Lease {
+    actor: str
+    token: u64
+    human: bool
+    expires: u64
+    ids: Set<str>
+    regions: Vec<Region>
+}
+
+pub struct LeaseBook { priv last: u64, priv active: Vec<Lease> }
+
+pub fn lease_book() -> LeaseBook { LeaseBook { last: 0, active: [] } }
+
+pub struct LeaseResult {
+    pub status: str
+    pub token: u64 = 0
+    pub owner: str = ""
+    pub id: str = ""
+    pub r#region: Option<Region> = .None
+    pub preempted: Vec<u64> = []
+}
+
+priv fn intersects_region(a: Region, b: Region) -> bool {
+    (a.layers == 0 || b.layers == 0 || (a.layers & b.layers) != 0) &&
+    a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
+}
+
+priv fn check_leases(book: LeaseBook, actor: str, human: bool, ids: [str], regions: [Region], now: u64) -> LeaseResult {
+    for r in regions {
+        if r.x1 > r.x2 || r.y1 > r.y2 { return LeaseResult { status: "invalid" } }
+    }
+    let result = LeaseResult { status: "ok" }
+    for lease in book.active {
+        if lease.expires <= now || lease.actor == actor { continue }
+        let id = ""
+        let r#region: Option<Region> = .None
+        for key in ids {
+            if lease.ids.contains(key) { id = key.clone(); break }
+        }
+        for held in lease.regions {
+            for requested in regions {
+                if intersects_region(held,requested) { r#region = .Some(held); break }
+            }
+            if r#region.is_some() { break }
+        }
+        if id.is_empty() && r#region.is_none() { continue }
+        if human && !lease.human {
+            result.preempted.push(lease.token)
+            continue
+        }
+        return LeaseResult { status: "conflict", owner: lease.actor.clone(), token: lease.token, id, r#region }
+    }
+    result
+}
+
+pub fn probe(book: LeaseBook, actor: str, ids: [str], regions: [Region], now: u64) -> LeaseResult {
+    check_leases(book,actor,false,ids,regions,now)
+}
+
+// All times are server monotonic milliseconds. Only a trusted local input
+// adapter may set human. A rejected claim never partially preempts another.
+pub fn claim(mut book: LeaseBook, actor: str, human: bool, ids: [str], regions: [Region], now: u64, ttl: u64) -> LeaseResult {
+    if ttl == 0 || ttl > std.u64.MAX-now || book.last == std.u64.MAX ||
+        (ids.len() == 0 && regions.len() == 0) || (!human && actor.is_empty()) {
+        return LeaseResult { status: "invalid" }
+    }
+    let keys: Set<str> = Set.new()
+    for id in ids {
+        if !valid_uuid(id) { return LeaseResult { status: "invalid" } }
+        let _added = keys.insert(id.clone())
+    }
+    let result = check_leases(book,actor,human,ids,regions,now)
+    if result.status != "ok" { return result }
+    let boxes: Vec<Region> = []
+    for r in regions { boxes.push(r) }
+    book.active.retain { l => l.expires > now && !result.preempted.contains(l.token) }
+    book.last += 1
+    result.token = book.last
+    book.active.push(Lease { actor: actor.clone(), token: book.last, human, expires: now+ttl, ids: move keys, regions: move boxes })
+    result
+}
+
+pub fn heartbeat(mut book: LeaseBook, actor: str, token: u64, now: u64, ttl: u64) -> bool {
+    if ttl == 0 || ttl > std.u64.MAX-now { return false }
+    for i in 0..book.active.len() {
+        if book.active[i].token == token && book.active[i].actor == actor && book.active[i].expires > now {
+            book.active[i].expires = now+ttl
+            return true
+        }
+    }
+    false
+}
+
+pub fn release_claim(mut book: LeaseBook, actor: str, token: u64) -> bool {
+    let n = book.active.len()
+    book.active.retain { l => l.token != token || l.actor != actor }
+    n != book.active.len()
+}
