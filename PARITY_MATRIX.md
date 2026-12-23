@@ -128,9 +128,13 @@ Build `blood build pcbnew.polygon.main -o PATH`, then run `python3 zone_oracle.p
 
 These single-run wall times cover different workloads. Full board extraction of obstacles, rules and anchors, KiCad save interoperability, IPC registration, complex teardrops and exact fill parity remain open. `pcbnew.polygon.dispatch` accepts polygon.boolean, polygon.offset, zone.fill, zone.fill_layer, zone.refill and zone.teardrop.
 
-### Routing preview (637f156)
+### Routing preview (637f156, af2a20d, 8b72701)
 
-See `pkg/pcbnew/ROUTER.md`. Six tests passed on each engine. The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive collisions have unit coverage only. Interactive routing and board commits remain unverified.
+[Routing API](pkg/pcbnew/ROUTER.md) covers collision highlighting, walk-around, anchored shove, guided bundles, translated pairs, rectangular tuning and track simplification. The packed R-tree supports repeated queries on a fixed snapshot. The Blood job adapter accepts all five routing RPC names in [IPC v2 §2.4](docs/IPC_10X.md), reports progress and discards cancelled previews.
+
+Targeted `blood check` passed. Router tests passed **13/13 VM and 13/13 native**. The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive collisions have unit coverage only.
+
+Open gaps include arbitrary polygon obstacles, recursive shove, automatic lane assignment, arc corners and general skew tuning. C ABI and IPC registration, interactive routing parity, performance targets and KiCad reopening of saved edits remain unverified.
 
 ### Eeschema symlib, annotator, netlist/BOM/SPICE & PCB stackup/ratsnest/update
 
