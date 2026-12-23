@@ -1,0 +1,182 @@
+//! Temporary live snapshot for KiCad 10's CLI until Blood exposes rule checks.
+use super::*;
+use crate::editors::{library::uuid, sexpr::parse};
+use std::{collections::HashSet, path::Component, process::Command};
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Preserve sheet-relative file names. A missing dependency must fail the
+// check, rather than quietly reducing the number of sheets checked.
+fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Result<(), String> {
+    let tree = parse(text).map_err(|e| e.to_string())?;
+    for sheet in tree.all("sheet") {
+        let field = sheet
+            .all("property")
+            .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
+            .ok_or("Missing sheet filename")?;
+        let name = field.arg(1);
+        let name = Path::new(&name);
+        if name
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || name.extension().is_none_or(|e| e != "kicad_sch")
+        {
+            return Err(format!("Cannot snapshot external sheet {}", name.display()));
+        }
+        let source = src.join(name);
+        let target = dst.join(name);
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        let child =
+            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+        persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
+        sheets(
+            source.parent().unwrap(),
+            target.parent().unwrap(),
+            &child,
+            seen,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
+    let text = doc.text()?;
+    let path = doc.path();
+    let args = match path.extension().and_then(|s| s.to_str()) {
+        Some("kicad_pcb") => ["pcb", "drc"],
+        Some("kicad_sch") => ["sch", "erc"],
+        _ => return Err("Checks require a board or schematic".into()),
+    };
+    let dir = std::env::temp_dir().join(format!("kicad-blood-check-{}", uuid().text()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(|e| e.to_string())?;
+    let _scratch = Scratch(dir.clone());
+    let input = dir.join(path.file_name().ok_or("Missing filename")?);
+    persist(&input, text.as_bytes()).map_err(|e| e.to_string())?;
+    let base = path.parent().unwrap();
+    for ext in ["kicad_pro", "kicad_dru"] {
+        let from = path.with_extension(ext);
+        if from.try_exists().map_err(|e| e.to_string())? {
+            fs::copy(from, input.with_extension(ext)).map_err(|e| e.to_string())?;
+        }
+    }
+    for table in ["fp-lib-table", "sym-lib-table"] {
+        let from = base.join(table);
+        if from.try_exists().map_err(|e| e.to_string())? {
+            let table_text = fs::read_to_string(from).map_err(|e| e.to_string())?;
+            let parent = path.canonicalize().map_err(|e| e.to_string())?;
+            let root = parent
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('"', "\\\"");
+            fs::write(dir.join(table), table_text.replace("${KIPRJMOD}", &root))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if args[0] == "sch" {
+        sheets(base, &dir, &text, &mut HashSet::new())?;
+    }
+    let report = dir.join("report.json");
+    let cli = std::env::var_os("KICAD_CLI").unwrap_or_else(|| "kicad-cli".into());
+    let output = Command::new(cli)
+        .args(args)
+        .args(["--format", "json", "--units", "mm", "--output"])
+        .arg(&report)
+        .arg(&input)
+        .output()
+        .map_err(|e| format!("Cannot run kicad-cli (set KICAD_CLI): {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "KiCad {} {}: {} {}",
+            args[1],
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        ));
+    }
+    let data: Value = serde_json::from_slice(&fs::read(report).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    if data["coordinate_units"] != "mm" {
+        return Err("Expected KiCad report coordinates in mm".into());
+    }
+    let mut markers = Vec::new();
+    let mut append = |list: &Value, group: &str| -> Result<(), String> {
+        for v in list.as_array().ok_or("Invalid KiCad violation list")? {
+            let mut ids = Vec::new();
+            let mut at = None;
+            for i in v["items"].as_array().into_iter().flatten() {
+                if let Some(uid) = i["uuid"].as_str()
+                    && let Ok(id) = doc.find(uid)
+                {
+                    ids.push(id)
+                }
+                if let (Some(x), Some(y)) = (i["pos"]["x"].as_f64(), i["pos"]["y"].as_f64()) {
+                    at.get_or_insert([x, y]);
+                }
+            }
+            let severity = if group == "unconnected" {
+                "unconnected"
+            } else {
+                v["severity"].as_str().unwrap_or("warning")
+            };
+            let desc = v["description"]
+                .as_str()
+                .ok_or("Missing check description")?;
+            let message = if group.starts_with('/') && group != "/" {
+                format!("{group} {desc}")
+            } else {
+                desc.to_string()
+            };
+            markers.push(Marker {
+                at: at.unwrap_or_default(),
+                severity: severity.into(),
+                ids,
+                message,
+            });
+        }
+        Ok(())
+    };
+    if args[0] == "sch" {
+        for sheet in data["sheets"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or("No sheets in ERC report")?
+        {
+            append(&sheet["violations"], sheet["path"].as_str().unwrap_or("/"))?;
+        }
+    } else {
+        append(&data["violations"], "drc")?;
+        append(&data["unconnected_items"], "unconnected")?;
+        if let Some(parity) = data.get("schematic_parity") {
+            append(parity, "parity")?;
+        }
+    }
+    Ok(markers)
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, matching schematic, KiCad CLI and real Blood"]
+fn cli_reports() {
+    let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    for ext in ["kicad_pcb", "kicad_sch"] {
+        let mut doc = Document::open(&board.with_extension(ext)).unwrap();
+        let markers = doc.check().unwrap();
+        eprintln!("{ext}: {} markers", markers.len());
+        assert!(!doc.dirty());
+    }
+}

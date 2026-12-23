@@ -885,9 +885,6 @@ impl Session for Doc {
         }
         Ok(fields)
     }
-    fn check(&mut self) -> R<Vec<Marker>> {
-        Err("Blood ABI does not yet expose ERC/DRC".into())
-    }
 }
 
 #[test]

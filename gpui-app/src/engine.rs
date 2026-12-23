@@ -218,7 +218,6 @@ trait Session {
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
     fn properties(&mut self, id: u64) -> Result<Properties, String>;
-    fn check(&mut self) -> Result<Vec<Marker>, String>;
 }
 
 impl Document {
@@ -389,11 +388,12 @@ impl Document {
         self.engine.properties(id)
     }
     pub fn check(&mut self) -> Result<Vec<Marker>, String> {
-        self.engine.check()
+        checks::run(self)
     }
 }
 
 mod blood;
+mod checks;
 use blood::open_session;
 
 #[test]
