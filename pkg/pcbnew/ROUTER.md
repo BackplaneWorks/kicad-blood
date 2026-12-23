@@ -236,3 +236,22 @@ The replay checked that both source UUIDs were detected, only the retained
 one remained after a merge, and undo restored the original hit set. QPP
 still exceeds 50 ms on first use and may incur the same cost after edits.
 These measurements cover collision queries only.
+
+## Copper text differential
+
+Run `python3 pkg/kicad_ffi/router_text_test.py LIBRARY BOARD` with the fork
+CLI on PATH (or KICAD_CLI set) and its QA board
+`qa/data/pcbnew/connection_width_rules.kicad_pcb`. This strict test reads
+the six F.Cu labels from the CLI Gerber, samples the midpoint of every
+stroke and two nearby points, and checks each label UUID through
+route.board_hits. The back-layer control uses the same midpoints.
+
+At 0cf90a8 with CLI bp.17.4 the comparison **fails**. All 1,258 expected
+hits and 561 opposite-layer controls matched. Of 425 expected front-layer
+misses, 245 were false positives. This is a geometry comparison, not a
+DRC report. The 20220621 fixture uses bold text with an explicit 40 µm
+pen. The CLI plot uses 40 µm while board.read_text applies the bold
+multiplier and clamps to 50 µm. The fork parser calls
+EDA_TEXT::MigrateLegacyBoldStrokeWidth before 20260826, dividing the
+stored pen width by 1.6 with rounding and a 2 nm minimum before computing
+the effective pen and alignment. Verify that migration against this test.
