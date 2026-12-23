@@ -146,7 +146,16 @@ pub fn render_selection_filter(
     let cb_all = on_action.clone();
     let cb_none = on_action.clone();
 
-    let mut grid = div().flex().flex_col().px_2().py_1().gap(px(2.0));
+    let mut grid = div()
+        .id("selection-filter-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .px_2()
+        .py_1()
+        .gap(px(2.0));
     for &cat in categories {
         let on = state.is_enabled(cat);
         let cb = on_action.clone();
@@ -188,8 +197,11 @@ pub fn render_selection_filter(
     div()
         .w(px(248.0))
         .flex_shrink_0()
+        .min_h_0()
+        .max_h(px(210.0))
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(theme.panel())
         .border_l_1()
         .border_t_1()

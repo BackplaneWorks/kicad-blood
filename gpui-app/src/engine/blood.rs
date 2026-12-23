@@ -117,7 +117,7 @@ impl Drop for Doc {
     }
 }
 
-pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+fn library() -> R<Api> {
     if LIB.get().is_none() {
         // Only load the installed engine or an explicitly selected developer build.
         let lib = unsafe { load()? };
@@ -126,6 +126,43 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
         }
         let _ = LIB.set(lib);
     }
+    Ok(api())
+}
+
+/// Run a pure route preview. This function takes no document handle, and can
+/// run on a background worker. JSON null denotes a rejected candidate.
+pub fn preview(op: &str, input: &Value) -> Result<Value, String> {
+    let name = op.strip_prefix("kiapi.backplane.v2.").unwrap_or(op);
+    if !name.starts_with("route.")
+        && !matches!(
+            name,
+            "RunInteractiveRoute"
+                | "RunSketchRoute"
+                | "RunDiffPairRoute"
+                | "RunOptimizeTracks"
+                | "RunLengthTune"
+        )
+    {
+        return Err(format!("Unsupported routing preview: {op}"));
+    }
+    let a = library()?;
+    let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+    let reply = read(4096, |p, n, r| unsafe {
+        a.kb_engine_dispatch(
+            name.as_ptr(),
+            name.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+            p,
+            n,
+            r,
+        )
+    })?;
+    serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood preview: {e}"))
+}
+
+pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    library()?;
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut h = 0;
     status("open", unsafe {
@@ -430,6 +467,55 @@ impl Session for Doc {
     fn mark_saved(&mut self) -> R<()> {
         status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
     }
+    fn zone_read(&mut self, op: &str, input: &Value) -> R<String> {
+        let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+        let reply = read(65536, |p, n, r| unsafe {
+            api().kb_doc_engine_dispatch(
+                self.h,
+                op.as_ptr(),
+                op.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+                p,
+                n,
+                r,
+            )
+        })?;
+        decode_snapshot(reply)
+    }
+    fn commit_zones(&mut self, actor: &str, base_seq: u64, replacements: &[Value]) -> R<()> {
+        if self.rev != base_seq {
+            return Err("Stale zone preview".into());
+        }
+        let label = "Update zone fills";
+        let mut tx = 0;
+        status("begin zone transaction", unsafe {
+            api().kb_tx_begin(
+                self.h,
+                actor.as_ptr(),
+                actor.len(),
+                label.as_ptr(),
+                label.len(),
+                &mut tx,
+            )
+        })?;
+        let request = serde_json::json!({"tx":tx,"base_seq":base_seq,"replacements":replacements});
+        match self.zone_read("zone.commit", &request) {
+            Ok(reply) => {
+                // Success consumes the transaction even if the response is malformed.
+                self.refresh()?;
+                let value: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+                if value["ok"] != true {
+                    return Err("Unexpected zone commit response".into());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                status("zone rollback", unsafe { api().kb_tx_rollback(self.h, tx) })?;
+                Err(e)
+            }
+        }
+    }
     fn revision(&self) -> u64 {
         self.rev
     }
@@ -650,4 +736,61 @@ fn real_board() {
     assert!(doc.text().unwrap() == moved);
     doc.undo().unwrap();
     assert!(doc.text().unwrap().as_bytes() == initial);
+}
+
+#[test]
+#[ignore = "requires real Blood library"]
+fn routing_preview() {
+    let request = serde_json::json!({"world":[],"connections":[{"start":{"x":0,"y":0},"finish":{"x":2000000,"y":500000},"trace":{"net":1,"width":150000,"layers":1,"clearance":150000},"offset":{"x":0,"y":0}}]});
+    let route = preview("RunSketchRoute", &request).unwrap();
+    assert!(!route.as_array().unwrap().is_empty());
+    assert!(preview("zone.commit", &request).is_err());
+    let mut guarded = request.clone();
+    guarded["actor_id"] = serde_json::json!("agent-rf");
+    guarded["guards"] = serde_json::json!([{"actor_id":"agent-power","area":{
+        "min_x":-100000,"min_y":-100000,"max_x":100000,"max_y":100000},"layers":1}]);
+    assert!(preview("RunSketchRoute", &guarded).unwrap().is_null());
+    guarded["actor_id"] = serde_json::json!("agent-power");
+    assert_eq!(preview("RunSketchRoute", &guarded).unwrap(), route);
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD with a front copper zone and real Blood library"]
+fn zone_transaction() {
+    let mut doc =
+        Document::open(Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let seq = doc.revision();
+    let records = doc
+        .zone_query(&serde_json::json!({"layer":"F.Cu"}))
+        .unwrap();
+    let record = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["keepout"] == false && r["pours"].as_array().is_some_and(|p| !p.is_empty()))
+        .unwrap();
+    let replacement =
+        serde_json::json!({"uuid":record["uuid"],"layer":record["layer"],"pours":record["pours"]});
+    assert!(doc.zone_patch(&replacement).unwrap().starts_with("(zone"));
+    assert_eq!(seq, doc.revision());
+    assert!(
+        doc.commit_zones(
+            Some("agent-power"),
+            seq + 1,
+            std::slice::from_ref(&replacement)
+        )
+        .is_err()
+    );
+    assert!(
+        doc.commit_zones(Some("agent-power"), seq, &[Value::Null])
+            .is_err()
+    );
+    assert!(doc.text().unwrap() == before);
+    doc.commit_zones(Some("agent-power"), seq, &[replacement])
+        .unwrap();
+    if doc.revision() != seq {
+        doc.undo_actor("agent-power").unwrap();
+    }
+    assert!(doc.text().unwrap() == before);
 }

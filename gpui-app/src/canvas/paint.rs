@@ -99,7 +99,7 @@ pub(super) const CHUNK: usize = 1024;
 struct Mesh {
     transform: Transform,
     size: XY,
-    chunks: Vec<Batch>,
+    chunks: Vec<std::sync::Arc<Batch>>,
 }
 
 impl Mesh {
@@ -131,7 +131,7 @@ pub(super) struct Cache {
     scene: Scene,
     mesh: Mesh,
     previous: Option<Mesh>,
-    stream: Option<std::sync::mpsc::Receiver<(Batch, bool)>>,
+    stream: Option<std::sync::mpsc::Receiver<(std::sync::Arc<Batch>, bool)>>,
     failed: bool,
 }
 
@@ -144,37 +144,22 @@ impl Cache {
             && scene.hidden == self.scene.hidden
             && scene.colors == self.scene.colors
     }
-    /// Local edits typically affect a single chunk. Update it atomically
-    /// before painting. Larger changes stream while the old mesh stays visible.
-    fn patch(&mut self, scene: &Scene) {
-        if self.stream.is_some() || self.failed || !self.same_source(scene) || self.matches(scene) {
-            return;
-        }
-        let mut dirty = scene
+    /// Only reuse geometry when its projection, clipping and style are
+    /// unchanged. The active cache retains its revision keys until lookup
+    /// finishes, so raw pointer identity here never outlives the Arc.
+    fn reuse(&self, scene: &Scene) -> Vec<Option<std::sync::Arc<Batch>>> {
+        let mut available: std::collections::HashMap<_, _> = self
+            .scene
             .revisions
             .iter()
-            .enumerate()
-            .filter(|(i, rev)| {
-                self.scene
-                    .revisions
-                    .get(*i)
-                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, rev))
-            })
-            .map(|(i, _)| i);
-        let first = dirty.next();
-        if dirty.next().is_some() {
-            return;
-        }
-        if let Some(i) = first {
-            let batch = chunk(scene, self.mesh.transform, self.mesh.size, i * CHUNK);
-            if i == self.mesh.chunks.len() {
-                self.mesh.chunks.push(batch);
-            } else {
-                self.mesh.chunks[i] = batch;
-            }
-        }
-        self.mesh.chunks.truncate(scene.revisions.len());
-        self.scene.revisions = scene.revisions.clone();
+            .zip(&self.mesh.chunks)
+            .map(|(run, batch)| (std::sync::Arc::as_ptr(&run.key), batch))
+            .collect();
+        scene
+            .revisions
+            .iter()
+            .map(|run| available.remove(&std::sync::Arc::as_ptr(&run.key)).cloned())
+            .collect()
     }
 
     fn receive(&mut self) {
@@ -210,8 +195,8 @@ impl Batch {
     }
 }
 
-fn chunk(scene: &Scene, t: Transform, size: XY, start: usize) -> Batch {
-    let end = (start + CHUNK).min(scene.items.len());
+fn chunk(scene: &Scene, t: Transform, size: XY, range: std::ops::Range<usize>) -> Batch {
+    let (start, end) = (range.start, range.end);
     let mut paths = Batch::default();
     geometry(
         &mut paths,
@@ -228,12 +213,20 @@ fn chunk(scene: &Scene, t: Transform, size: XY, start: usize) -> Batch {
 
 /// Dropping the receiver cancels a stale camera or document build at the
 /// next chunk boundary. Each chunk preserves the display list's paint order.
-fn tessellate(scene: &Scene, t: Transform, size: XY, mut emit: impl FnMut(Batch, bool) -> bool) {
-    let len = scene.items.len();
-    for start in (0..len).step_by(CHUNK) {
-        let end = (start + CHUNK).min(len);
-        let paths = chunk(scene, t, size, start);
-        if !emit(paths, end == len) {
+fn tessellate(
+    scene: &Scene,
+    t: Transform,
+    size: XY,
+    reuse: Vec<Option<std::sync::Arc<Batch>>>,
+    mut emit: impl FnMut(std::sync::Arc<Batch>, bool) -> bool,
+) {
+    let mut reuse = reuse.into_iter();
+    for run in scene.revisions.iter() {
+        let paths = reuse
+            .next()
+            .flatten()
+            .unwrap_or_else(|| std::sync::Arc::new(chunk(scene, t, size, run.range.clone())));
+        if !emit(paths, run.range.end == scene.items.len()) {
             break;
         }
     }
@@ -251,24 +244,40 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let mut slot = view.cache.borrow_mut();
     if let Some(c) = slot.as_mut() {
         c.receive();
-        c.patch(scene);
     }
     if !slot
         .as_ref()
         .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame))
     {
+        let mut transform = Transform {
+            scale: t.scale,
+            offset: [t.offset[0] - x, t.offset[1] - y],
+        };
+        let mut size = [width, height];
+        let mut reuse = Vec::new();
         let previous = slot.take().filter(|c| c.same_source(scene)).and_then(|c| {
+            if !c.failed && c.mesh.covers(t, frame) {
+                transform = c.mesh.transform;
+                size = c.mesh.size;
+                reuse = c.reuse(scene);
+            }
             if c.stream.is_none() {
                 Some(c.mesh)
             } else {
                 c.previous
             }
         });
-        let transform = Transform {
-            scale: t.scale,
-            offset: [t.offset[0] - x, t.offset[1] - y],
+        let dirty = if reuse.is_empty() {
+            scene.items.len()
+        } else {
+            scene
+                .revisions
+                .iter()
+                .zip(&reuse)
+                .filter(|(_, batch)| batch.is_none())
+                .map(|(run, _)| run.range.len())
+                .sum()
         };
-        let size = [width, height];
         let mut mesh = Mesh {
             transform,
             size,
@@ -284,19 +293,19 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             colors: scene.colors.clone(),
             ..Scene::default()
         };
-        let stream = if base.items.len() > CHUNK {
+        let stream = if dirty > CHUNK {
             let (tx, rx) = std::sync::mpsc::channel();
             let input = base.clone();
             cx.background_executor()
                 .spawn(async move {
-                    tessellate(&input, transform, size, |chunk, last| {
+                    tessellate(&input, transform, size, reuse, |chunk, last| {
                         tx.send((chunk, last)).is_ok()
                     });
                 })
                 .detach();
             Some(rx)
         } else {
-            tessellate(&base, transform, size, |paths, _| {
+            tessellate(&base, transform, size, reuse, |paths, _| {
                 mesh.chunks.push(paths);
                 true
             });
@@ -2083,13 +2092,13 @@ fn chunking_retains_order_and_observes_cancellation() {
         offset: [0., 0.],
     };
     let mut seen = Vec::new();
-    tessellate(&scene, t, [100.; 2], |batch, last| {
+    tessellate(&scene, t, [100.; 2], vec![], |batch, last| {
         seen.push((batch.paths[0].1, last));
         true
     });
     assert_eq!(seen, [(0, false), (1, false), (2, true)]);
     let mut n = 0;
-    tessellate(&scene, t, [100.; 2], |_, _| {
+    tessellate(&scene, t, [100.; 2], vec![], |_, _| {
         n += 1;
         false
     });
@@ -2116,4 +2125,80 @@ fn cached_zoom_matches_new_projection() {
     for i in 0..2 {
         assert!((a[i] * zoom + delta[i] - t.project(p)[i]).abs() < 1e-10);
     }
+}
+
+#[test]
+fn inserted_and_removed_tracks_reuse_shifted_meshes() {
+    use super::{Item, Shape};
+    use std::sync::Arc;
+    let item = |id| Item {
+        id,
+        layer: 0,
+        color: 0xcc5566ff,
+        shape: Shape::Line([0., 0.], [2., 1.], 0.01),
+    };
+    let mut scene = Scene::new((0..5 * CHUNK as u64).map(item).collect());
+    scene.selected.extend([10, 11]);
+    scene.highlighted.insert(12);
+    scene.hidden.insert(13);
+    scene.overlay.push(item(9000));
+    let transform = Transform {
+        scale: 4.,
+        offset: [5., 5.],
+    };
+    let size = [100., 100.];
+    let mut chunks = Vec::new();
+    tessellate(&scene, transform, size, vec![], |batch, _| {
+        chunks.push(batch);
+        true
+    });
+    let cache = Cache {
+        scene: scene.clone(),
+        mesh: Mesh {
+            transform,
+            size,
+            chunks,
+        },
+        previous: None,
+        stream: None,
+        failed: false,
+    };
+    let mut next = scene.items().to_vec();
+    next.remove(10);
+    next.insert(CHUNK * 3 + 20, item(6000));
+    scene.refresh_from(Scene::new(next.clone()));
+    assert_eq!(scene.items(), next);
+    assert_eq!(scene.selected, [11].into_iter().collect());
+    assert!(scene.highlighted.contains(&12) && scene.hidden.contains(&13));
+    assert_eq!(scene.overlay, [item(9000)]);
+    let reused = cache.reuse(&scene);
+    let reused_count: usize = scene
+        .revisions
+        .iter()
+        .zip(&reused)
+        .filter(|(_, m)| m.is_some())
+        .map(|(r, _)| r.range.len())
+        .sum();
+    assert_eq!(reused_count, 3 * CHUNK);
+    let mut new = Vec::new();
+    tessellate(&scene, transform, size, reused, |batch, _| {
+        new.push(batch);
+        true
+    });
+    for i in [1, 2, 4] {
+        assert!(new.iter().any(|m| Arc::ptr_eq(m, &cache.mesh.chunks[i])));
+    }
+    let revisions = scene.revisions.clone();
+    scene.refresh_from(Scene::new(next));
+    assert!(Arc::ptr_eq(&scene.revisions, &revisions));
+    scene.apply_delta(&[20], vec![item(7000)]);
+    assert_eq!(scene.items().last().unwrap().id, 7000);
+    assert_eq!(
+        scene
+            .revisions
+            .iter()
+            .flat_map(|r| r.range.clone())
+            .collect::<Vec<_>>(),
+        (0..5 * CHUNK).collect::<Vec<_>>()
+    );
 }

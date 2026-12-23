@@ -1,0 +1,111 @@
+namespace pcbnew.router;
+
+// The document owns all coordinates, layers and rules. Coalescing two
+// end-to-end collinear capsules preserves the exact copper footprint.
+priv struct Span {
+    text: str, a: Point, b: Point, width: i64, layer: str, net: str,
+    start: kicad_sexpr.Node, end: kicad_sexpr.Node,
+}
+
+priv fn decimal_nm(raw: str) -> Option<i64> {
+    if raw.is_empty() || raw.len() > 18 { return .None }
+    let neg = raw.starts_with("-")
+    let n: i64 = 0
+    let dot = false
+    let digits: u64 = 0
+    let places: u64 = 0
+    for i in 0..raw.len() {
+        if neg && i == 0 { continue }
+        let c = raw.byte(i)
+        if c == 46 && !dot {
+            dot = true
+            continue
+        }
+        if c < 48 || c > 57 { return .None }
+        digits += 1
+        n = n * 10 + c.to_i64() - 48
+        if n > 2147483647 { return .None }
+        if dot { places += 1 }
+    }
+    if digits == 0 || places > 6 { return .None }
+    while places < 6 {
+        n *= 10
+        places += 1
+    }
+    if n > 2147483647 { return .None }
+    if neg { .Some(-n) } else { .Some(n) }
+}
+
+priv fn token(text: str, node: kicad_sexpr.Node) -> str { text[node.start..node.end].clone() }
+
+priv fn read_span(doc: kicad_doc.Document, id: str) -> Option<Span> {
+    let .Some(item) = kicad_doc.item(doc, id) else { return .None }
+    let text = item.fields.lookup("sexpr") ?? ""
+    let nodes = kicad_sexpr.parse(text) ?? []
+    // Exact arity also rejects lock flags, custom metadata and duplicate fields.
+    if nodes.len() != 22 || nodes[0].after != 22 || token(text,nodes[1]) != "segment" { return .None }
+    let .Some(a) = kicad_sexpr.child(text,nodes,0,"start") else { return .None }
+    let .Some(b) = kicad_sexpr.child(text,nodes,0,"end") else { return .None }
+    let .Some(w) = kicad_sexpr.child(text,nodes,0,"width") else { return .None }
+    let .Some(l) = kicad_sexpr.child(text,nodes,0,"layer") else { return .None }
+    let .Some(n) = kicad_sexpr.child(text,nodes,0,"net") else { return .None }
+    let .Some(u) = kicad_sexpr.child(text,nodes,0,"uuid") else { return .None }
+    if nodes[a].after != a+4 || nodes[b].after != b+4 { return .None }
+    for i in [w,l,n,u] {
+        if nodes[i].after != i+3 { return .None }
+    }
+    let .Some(ax) = decimal_nm(token(text,nodes[a+2])) else { return .None }
+    let .Some(ay) = decimal_nm(token(text,nodes[a+3])) else { return .None }
+    let .Some(bx) = decimal_nm(token(text,nodes[b+2])) else { return .None }
+    let .Some(by) = decimal_nm(token(text,nodes[b+3])) else { return .None }
+    let .Some(width) = decimal_nm(token(text,nodes[w+2])) else { return .None }
+    let net = token(text, nodes[n+2])
+    let layer = token(text, nodes[l+2])
+    if width <= 0 || (ax == bx && ay == by) || net == "\"\"" || net == "0" || !layer.ends_with(".Cu\"") { return .None }
+    .Some(Span { text: move text, a: Point { x: ax, y: ay }, b: Point { x: bx, y: by },
+        width, net: move net, layer: move layer, start: nodes[a], end: nodes[b] })
+}
+
+@derive(std.Json)
+pub struct MergePreview {
+    pub actor_id: str, pub base_seq: u64, pub touched_uuids: Vec<str>,
+    pub dirty_bbox: Area, pub layer: str, pub net: str, pub replacement: str,
+}
+
+priv fn geom(p: Point) -> kicad_geom.Point { kicad_geom.Point { x: p.x, y: p.y } }
+
+pub fn prepare_merge(doc: kicad_doc.Document, actor: str, keep: str, remove: str) -> Option<MergePreview> {
+    if keep == remove { return .None }
+    let .Some(s) = read_span(doc, keep) else { return .None }
+    let .Some(t) = read_span(doc, remove) else { return .None }
+    if s.width != t.width || s.net != t.net || s.layer != t.layer { return .None }
+    let at_start = s.a == t.a || s.a == t.b
+    let joint = if at_start { s.a } else { s.b }
+    if joint != t.a && joint != t.b { return .None }
+    let a = if at_start { s.b } else { s.a }
+    let b = if joint == t.a { t.b } else { t.a }
+    if a == b || kicad_geom.orient(geom(a),geom(joint),geom(b)) != 0 { return .None }
+    let rect = bounds(a,b,0)
+    if joint.x < rect.left || joint.x > rect.right || joint.y < rect.top || joint.y > rect.bottom { return .None }
+    let node = if at_start { s.start } else { s.end }
+    let name = if at_start { "start" } else { "end" }
+    let replacement = kicad_sexpr.replace(s.text, node, "($name ${coord(b)})")
+    let dirty = bounds(a,b,(s.width+1)/2)
+    .Some(MergePreview {
+        actor_id: actor.clone(), base_seq: kicad_doc.sequence(doc), touched_uuids: [keep.clone(),remove.clone()],
+        dirty_bbox: Area { min_x: dirty.left, min_y: dirty.top, max_x: dirty.right, max_y: dirty.bottom },
+        net: std.json.decode<str>(s.net) ?? s.net.clone(), layer: std.json.decode<str>(s.layer) ?? s.layer.clone(),
+        replacement: move replacement
+    })
+}
+
+// Re-read the source at commit. A client-supplied preview cannot inject
+// replacement text. A zero layer mask conservatively protects all layers.
+pub fn merge_tracks(mut doc: kicad_doc.Document, actor: str, base: u64, keep: str, remove: str, now: u64) -> str {
+    if kicad_doc.sequence(doc) != base { return "STALE" }
+    let .Some(p) = prepare_merge(doc, actor, keep, remove) else { return "INVALID_ITEM" }
+    let b = p.dirty_bbox
+    let box = kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: 0 }
+    let edits = [kicad_doc.raw(keep, p.replacement), kicad_doc.Edit { id: remove.clone(), value: .None }]
+    kicad_doc.atomic_at(mut doc, base, actor, "Optimize tracks", edits, [box], now).status
+}

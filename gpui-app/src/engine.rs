@@ -131,6 +131,9 @@ use crate::{
 };
 use std::path::PathBuf;
 
+pub use blood::preview;
+use serde_json::Value;
+
 type Properties = Vec<(String, String, bool)>;
 
 /// A document is opened by the background executor and moved to the pane.
@@ -167,6 +170,13 @@ impl<'a> Actor<'a> {
 
 trait Session {
     fn mark_saved(&mut self) -> Result<(), String>;
+    fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
+    fn commit_zones(
+        &mut self,
+        actor: &str,
+        base_seq: u64,
+        replacements: &[Value],
+    ) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
@@ -194,6 +204,35 @@ impl Document {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    pub fn revision(&self) -> u64 {
+        self.engine.revision()
+    }
+    pub fn zone_query(&mut self, input: &Value) -> Result<Value, String> {
+        let reply = self.engine.zone_read("QueryNetPoursAndIslands", input)?;
+        serde_json::from_str(&reply).map_err(|e| format!("Invalid Blood zone records: {e}"))
+    }
+    /// Returns one preview S-expression without touching the document.
+    pub fn zone_patch(&mut self, input: &Value) -> Result<String, String> {
+        self.engine.zone_read("zone.patch", input)
+    }
+    /// Commit contours already validated for electrical clearance and connectivity.
+    /// None is reserved for the local user. IPC must supply the originating actor.
+    pub fn commit_zones(
+        &mut self,
+        actor: Option<&str>,
+        base_seq: u64,
+        replacements: &[Value],
+    ) -> Result<(), String> {
+        let who = match actor {
+            Some(id) => Actor::agent(id)?,
+            None => Actor::Person,
+        };
+        if replacements.is_empty() {
+            return Err("No zone replacements".into());
+        }
+        self.engine
+            .commit_zones(who.blood_id(), base_seq, replacements)
     }
     pub fn dirty(&self) -> bool {
         self.saved != self.engine.revision()

@@ -183,10 +183,14 @@ pub fn render_properties_panel(
 ) -> impl IntoElement {
     let mut panel = div()
         .w(px(248.0))
+        .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(theme.panel())
-        .border_r_1()
+        .border_l_1()
+        .border_t_1()
         .border_color(theme.line());
 
     let header_title = match &state.selected {
@@ -221,7 +225,13 @@ pub fn render_properties_panel(
     };
 
     let item_id = sel.id;
-    let mut list = div().flex_1().flex().flex_col();
+    let mut list = div()
+        .id("properties-panel-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col();
 
     for (group_name, fields) in state.grouped_fields() {
         list = list.child(
