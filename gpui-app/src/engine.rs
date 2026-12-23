@@ -147,6 +147,10 @@ trait Session {
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
     fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String>;
+    fn connects(&mut self, at: XY) -> Result<bool, String>;
+    fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
+    fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
+    fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String>;
     fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String>;
     fn undo(&mut self) -> Result<(), String>;
     fn redo(&mut self) -> Result<(), String>;
@@ -191,6 +195,30 @@ impl Document {
             return Err("Invalid hit-test coordinates or tolerance".into());
         }
         self.engine.hit(at, tolerance_mm)
+    }
+    /// Only electrical anchors and admissible copper terminate a route.
+    pub fn connects(&mut self, at: XY) -> Result<bool, String> {
+        if !at.into_iter().all(f64::is_finite) {
+            return Err("Invalid connection coordinates".into());
+        }
+        self.engine.connects(at)
+    }
+    /// Return the selection-filter kind and the item's lock state.
+    pub fn kind(&mut self, id: u64) -> Result<(String, bool), String> {
+        let (kind, locked) = self.engine.kind(id)?;
+        let kind = match kind.as_str() {
+            "segment" => "track".to_owned(),
+            "gr_text" => "text".to_owned(),
+            _ => kind,
+        };
+        Ok((kind, locked))
+    }
+    /// Net name and number of pads, including nets with no assigned pads.
+    pub fn nets(&mut self) -> Result<Vec<(String, usize)>, String> {
+        self.engine.nets()
+    }
+    pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
+        self.engine.net_items(name)
     }
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
         self.engine.apply(edit)
