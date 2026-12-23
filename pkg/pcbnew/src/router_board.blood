@@ -13,7 +13,7 @@ pub struct BoardIndex {
     priv tree: kicad_geom.RTree,
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct BoardLimits {
     pub copper: i64,
     pub edge: i64,
@@ -172,15 +172,54 @@ priv struct BoardHit {
     priv item: u64,
 }
 
+// The handle owns the board and its single index as one unit. Neither
+// geometry nor the index may be replaced independently by the caller.
+pub struct Snapshot {
+    priv board: pcbnew.board.Board,
+    priv index: BoardIndex,
+    priv limits: BoardLimits,
+}
+
+pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
+    Snapshot { board: move board,
+        index: BoardIndex { entries: [], tree: kicad_geom.pack([]) },
+        limits: BoardLimits { copper: -1, edge: -1, hole: -1 } }
+}
+
+pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
+    let q = std.json.decode<BoardQuery>(input)?
+    if !valid_query(q) { return .None }
+    let limits = limits_of(q)
+    if snap.limits != limits {
+        snap.index = board_index(snap.board, limits)
+        snap.limits = limits
+    }
+    query_shape(mut snap.board, snap.index, walk_mode, move q)
+}
+
+priv fn limits_of(q: BoardQuery) -> BoardLimits {
+    BoardLimits { copper: q.copper, edge: q.edge, hole: q.hole, cached_pours: q.cached_pours }
+}
+
 // Resolve the net by name on every new revision. The numeric codes in
 // user-supplied trace records never select same-net exceptions.
 pub fn board_preview(mut b: pcbnew.board.Board, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
     let q = std.json.decode<BoardQuery>(input)?
-    if q.path.is_empty() || !valid_segments(q.path) { return .None }
+    if !valid_query(q) { return .None }
+    let idx = board_index(b, limits_of(q))
+    query_shape(mut b, idx, walk_mode, move q)
+}
+
+priv fn valid_query(q: BoardQuery) -> bool {
+    if q.path.is_empty() || !valid_segments(q.path) { return false }
     for n in [q.copper, q.edge, q.hole, q.margin] {
-        if n < 0 || n > 1000000000 { return .None }
+        if n < 0 || n > 1000000000 { return false }
     }
-    if q.budget > 512 { return .None }
+    if q.budget > 512 { return false }
+    true
+}
+
+priv fn query_shape(mut b: pcbnew.board.Board, idx: BoardIndex, walk_mode: bool, move q: BoardQuery) -> Option<str> {
     let net = if q.net.is_empty() { 0u64 } else {
         let .Some(id) = b.net_ids.lookup(q.net) else { return .None }
         id
@@ -189,7 +228,6 @@ pub fn board_preview(mut b: pcbnew.board.Board, walk_mode: bool, input: str) -> 
         if (s.trace.layers & b.enabled & pcbnew.board.ALL_CU) != s.trace.layers { return .None }
         s.trace.net = net.to_i64()
     }
-    let idx = board_index(b, BoardLimits { copper: q.copper, edge: q.edge, hole: q.hole, cached_pours: q.cached_pours })
     if walk_mode {
         if q.path.len() != 1 { return .None }
         let s = q.path[0]

@@ -200,14 +200,17 @@ the parsed shapes. Final DRC and commit-time lease checks remain necessary.
 Blood callers can retain board_index for an unchanged parsed board and
 call board_hits or board_walk on the same worker. Queries temporarily
 append a stroke to that snapshot's geometry pool. Use independent snapshots
-for parallel workers. The handle ABI currently renders and parses the
-document per call, including sizing. Batch hit requests where practical.
+for parallel workers. The handle ABI retains one lazy snapshot per document.
+A sequence change invalidates the parsed board on the next query, including
+after undo and redo. Changes to copper, hole, edge or cached_pours rebuild
+the index on the existing geometry. Different net names, paths and
+keepouts are evaluated anew. Closing the handle drops the snapshot.
 
 A release probe built with `blood build router_probe.obstacles.main` checked
 each existing straight track as anonymous copper against its own layer.
 Single-run measurements in milliseconds on this machine:
 
-| Board | Self hits | Parse | Index | All queries | One ABI hit call |
+| Board | Self hits | Parse | Index | All queries | Before caching, one ABI call |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | QPP | 9289/9289 | 109.76 | 1.91 | 55.63 | 123.0 |
 | FCC | 1468/1468 | 9.53 | 0.27 | 5.71 | 9.3 |
@@ -216,3 +219,20 @@ Single-run measurements in milliseconds on this machine:
 The ABI column includes serialization and parsing with a preallocated
 buffer. The QPP call exceeds 50 ms. Self hits verify obstacle coverage
 only and provide no evidence about false positives or DRC parity.
+
+
+The compiled `router_abi_test.py` replay measured a single anonymous
+segment query per board using a preallocated output buffer. Timings
+cover the C call, including JSON decoding and response generation.
+Warm statistics use 100 identical requests at the same document revision.
+
+| Board | First call (ms) | Warm median (ms) | Warm p95 (ms) |
+| --- | ---: | ---: | ---: |
+| QPP | 114.134 | 0.0069 | 0.0072 |
+| FCC | 9.768 | 0.0034 | 0.0036 |
+| FM1 | 15.608 | 0.0036 | 0.0037 |
+
+The replay checked that both source UUIDs were detected, only the retained
+one remained after a merge, and undo restored the original hit set. QPP
+still exceeds 50 ms on first use and may incur the same cost after edits.
+These measurements cover collision queries only.

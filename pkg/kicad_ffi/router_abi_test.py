@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import sys
 from uuid import UUID
+from time import perf_counter_ns
+from statistics import median
 
 
 def spans(text):
@@ -57,6 +59,31 @@ def replay(lib, board):
         assert lib.kb_doc_serialize(handle, buf, len(buf), c.byref(n)) == 1
         return buf.raw
 
+    # Query across both source tracks before and after the merge. The
+    # anonymous net includes the source tracks themselves in the hits.
+    def point(coords):
+        return dict(zip(('x', 'y'), (int(x * 1_000_000) for x in coords)))
+
+    a, b = sorted(ends)
+    layer = json.loads(style[1])
+    bit = {'F.Cu': 0, 'B.Cu': 2}.get(layer)
+    if bit is None:
+        bit = 2 * int(layer[2:-3]) + 2
+    trace = dict(net=0, width=int(Decimal(style[0]) * 1_000_000), layers=1 << bit)
+    path = [dict(a=point(a), b=point(b), trace=trace)]
+    payload = json.dumps(dict(net='', copper=150000, edge=250000, hole=150000, path=path)).encode()
+    op = b'route.board_hits'
+    buf = c.create_string_buffer(262144)
+    n = u64()
+
+    def hits():
+        start = perf_counter_ns()
+        rc = lib.kb_doc_engine_dispatch(handle, op, len(op), payload, len(payload),
+                                       buf, len(buf), c.byref(n))
+        elapsed = perf_counter_ns() - start
+        assert rc == 1, rc
+        return {hit['uuid'] for hit in json.loads(buf.raw[:n.value])}, elapsed
+
     def begin(name):
         tx = u64()
         assert lib.kb_tx_begin(handle, name, len(name), b'route', 5, c.byref(tx)) == 1
@@ -77,6 +104,15 @@ def replay(lib, board):
         assert rc == expected and expected != 1, (board, rc, expected)
 
     try:
+        initial, cold = hits()
+        assert {keep, remove} <= initial
+        samples = []
+        for _ in range(100):
+            found, cost = hits()
+            assert found == initial
+            samples.append(cost)
+        print(board.name, f'cold {cold/1e6:.3f} ms, warm median {median(samples)/1e6:.4f} ms, '
+              f'p95 {sorted(samples)[94]/1e6:.4f} ms')
         tx, other = begin(b'power'), begin(b'rf')
         preview = call(tx, b'route.optimize.preview')
         assert preview['actor_id'] == 'power'
@@ -93,6 +129,8 @@ def replay(lib, board):
         call(tx, expected=-11)
         call(other, expected=-9)
         assert lib.kb_tx_rollback(handle, other) == 1
+        merged, _ = hits()
+        assert keep in merged and remove not in merged
         changed = serialize()
         assert remove.encode() not in changed
         assert preview['replacement'].encode() in changed
@@ -100,6 +138,7 @@ def replay(lib, board):
         assert {a, b} == ends and style == new_style
         assert lib.kb_undo(handle, b'power', 5) == 1
         assert serialize() == original
+        assert hits()[0] == initial
     finally:
         assert lib.kb_doc_close(handle) == 1
     call(tx, expected=-1)

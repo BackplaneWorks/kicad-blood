@@ -1,10 +1,22 @@
 namespace kicad_ffi
 
-// One snapshot per request. Batch hit queries to amortize parsing.
-priv fn board_command(s: Session, walk: bool, input: str, mut out: [u8], mut needed: u64) -> i32 {
-    let .Some(text) = text_of(s) else { return E_PARSE }
-    let .Ok(board) = try pcbnew.board.parse(text) else { return E_PARSE }
-    let result = pcbnew.router.board_preview(mut board, walk, input) catch {
+priv struct RouteSnapshot {
+    seq: u64,
+    snapshot: pcbnew.router.Snapshot,
+}
+
+// Session is exclusively leased during dispatch. Keep at most one
+// geometry snapshot and rebuild it lazily after a committed operation,
+// including undo/redo. Staging a tx changes no committed geometry.
+priv fn board_command(mut s: Session, walk: bool, input: str, mut out: [u8], mut needed: u64) -> i32 {
+    let seq = kicad_doc.sequence(s.source.doc)
+    if s.routing.is_empty() || s.routing[0].seq != seq {
+        s.routing.clear()
+        let .Some(text) = text_of(s) else { return E_PARSE }
+        let .Ok(board) = try pcbnew.board.parse(text) else { return E_PARSE }
+        s.routing.push(RouteSnapshot { seq, snapshot: pcbnew.router.snapshot(move board) })
+    }
+    let result = pcbnew.router.snapshot_preview(mut s.routing[0].snapshot, walk, input) catch {
         std.json.Bad { .. } => return E_PARSE
     }
     let .Some(payload) = result else { return E_INVALID }
