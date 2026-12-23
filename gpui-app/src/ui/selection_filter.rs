@@ -186,7 +186,8 @@ pub fn render_selection_filter(
     }
 
     div()
-        .w(px(232.0))
+        .w(px(248.0))
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(theme.panel())

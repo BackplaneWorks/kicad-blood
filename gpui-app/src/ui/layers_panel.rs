@@ -522,7 +522,8 @@ pub fn render_layers_panel(
     }
 
     div()
-        .w(px(232.0))
+        .w(px(248.0))
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .bg(theme.panel())

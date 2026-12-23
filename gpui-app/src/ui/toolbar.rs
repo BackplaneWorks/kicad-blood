@@ -101,7 +101,7 @@ impl ToolKind {
             Self::PlaceVia => "V",
             Self::DrawZone => "Z",
             Self::DrawGraphic => "G",
-            Self::Measure => "Ctrl+Shift+M",
+            Self::Measure => "C+S+M",
         }
     }
 
@@ -330,6 +330,9 @@ pub fn render_tool_rail(
                 )
                 .child(
                     div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_size(px(8.0))
                         .text_color(if active {
                             theme.accent()

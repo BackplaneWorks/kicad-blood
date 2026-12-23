@@ -45,6 +45,11 @@ pub struct StartupTimings {
 impl StartupTimings {
     /// Compact telemetry summary for the status bar.
     pub fn summary(&self) -> Option<String> {
+        self.summary_for_ipc(true)
+    }
+
+    /// Compact telemetry summary, omitting `ipc Xms` when the IPC socket is disconnected.
+    pub fn summary_for_ipc(&self, ipc_live: bool) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(ff) = self.t_first_frame_ms {
             parts.push(format!("boot {:.0}ms", ff));
@@ -52,8 +57,10 @@ impl StartupTimings {
         if let Some(bl) = self.t_board_loaded_ms {
             parts.push(format!("open {:.0}ms", bl));
         }
-        if let Some(ipc) = self.t_ipc_ready_ms {
-            parts.push(format!("ipc {:.0}ms", ipc));
+        if ipc_live {
+            if let Some(ipc) = self.t_ipc_ready_ms {
+                parts.push(format!("ipc {:.0}ms", ipc));
+            }
         }
         if parts.is_empty() {
             None
@@ -179,9 +186,11 @@ pub fn render_status_bar(
     let grid_text = format!("Grid: {}", format_coord(state.grid_mm, state.use_mils));
     let unit_text = if state.use_mils { "mil" } else { "mm" };
 
+    let ipc_text = state.ipc.badge_text();
+    let ipc_live = state.ipc.is_live();
     let timing_str = state
         .timings
-        .summary()
+        .summary_for_ipc(ipc_live)
         .or_else(|| state.startup_ms.map(|ms| format!("boot {:.0}ms", ms)));
     let perf_text = match (state.fps, timing_str) {
         (Some(fps), Some(t)) => format!("{:.0}% · {:.0} fps · {}", state.zoom_pct, fps, t),
@@ -189,8 +198,6 @@ pub fn render_status_bar(
         (None, Some(t)) => format!("{:.0}% · {}", state.zoom_pct, t),
         (None, None) => format!("{:.0}%", state.zoom_pct),
     };
-    let ipc_text = state.ipc.badge_text();
-    let ipc_live = state.ipc.is_live();
 
     let cb_units = on_action.clone();
     let cb_grid = on_action.clone();
@@ -352,5 +359,20 @@ mod tests {
         assert!((sb.grid_mm - 0.25).abs() < 1e-6);
         sb.cycle_grid();
         assert!((sb.grid_mm - 0.5).abs() < 1e-6);
+
+        sb.timings = StartupTimings {
+            t_window_ms: Some(40.0),
+            t_first_frame_ms: Some(90.0),
+            t_board_loaded_ms: Some(25.0),
+            t_ipc_ready_ms: Some(77.0),
+        };
+        assert_eq!(
+            sb.timings.summary_for_ipc(false).as_deref(),
+            Some("boot 90ms · open 25ms")
+        );
+        assert_eq!(
+            sb.timings.summary_for_ipc(true).as_deref(),
+            Some("boot 90ms · open 25ms · ipc 77ms")
+        );
     }
 }
