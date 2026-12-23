@@ -256,16 +256,16 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
             let desc = v["description"]
                 .as_str()
                 .ok_or("Missing check description")?;
-            let message = if group.starts_with('/') && group != "/" {
-                format!("{group} {desc}")
-            } else {
-                desc.to_string()
-            };
+            let sheet = (group.starts_with('/') && group != "/").then(|| group.to_string());
+            let message = sheet
+                .as_ref()
+                .map_or_else(|| desc.to_string(), |s| format!("{s} {desc}"));
             markers.push(Marker {
                 at: at.unwrap_or_default(),
                 severity: severity.into(),
                 ids,
                 message,
+                sheet,
             });
         }
         Ok(())

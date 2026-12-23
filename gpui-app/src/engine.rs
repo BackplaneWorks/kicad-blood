@@ -15,6 +15,8 @@ pub struct Marker {
     pub severity: String,
     pub message: String,
     pub ids: Vec<u64>,
+    /// The sub-sheet `at` is on, when that is not the open document.
+    pub sheet: Option<String>,
 }
 
 impl LayerInfo {

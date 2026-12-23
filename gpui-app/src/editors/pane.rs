@@ -14,6 +14,7 @@ use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -113,19 +114,24 @@ fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
 }
 
 /// What the reading thread hands over.
-type Read = (Document, Scene, Vec<LayerInfo>);
+type Read = (Document, Scene, Vec<LayerInfo>, Option<canvas::Prepared>);
 
 impl Sheet {
     /// The part of opening that runs off the UI thread.
-    fn load(path: &Path) -> Result<Read, String> {
+    /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
+    fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
         let mut doc = Document::open(path)?;
         let scene = doc.scene()?;
         let layers = doc.layers()?;
-        Ok((doc, scene, layers))
+        let picture = frame.map(|frame| canvas::prepare(&scene, frame));
+        Ok((doc, scene, layers, picture))
     }
-    fn new((doc, scene, layers): Read) -> Self {
+    fn new((doc, scene, layers, picture): Read) -> Self {
         let mut view = Viewport::default();
         view.fit(scene.bounds());
+        if let Some(picture) = picture {
+            view.adopt(picture);
+        }
         Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
@@ -264,6 +270,8 @@ pub struct KicadBloodPane {
     /// When a document still to be shown was asked for, its read time, and whether that was launch.
     opening: Option<(Instant, f64, bool)>,
     launching: bool,
+    /// Where the canvas was last laid out, in the window.
+    canvas_frame: Rc<Cell<Option<Rect>>>,
 }
 
 enum Loaded {
@@ -283,18 +291,19 @@ pub struct Preload {
 }
 impl Preload {
     /// A project means its schematic and its board.
-    pub fn start(path: PathBuf) -> Self {
+    /// `frame` is where the canvas will be, once a window has shown one.
+    pub fn start(path: PathBuf, frame: Option<Rect>) -> Self {
         let paths: Vec<PathBuf> = if path.extension().is_some_and(|e| e == "kicad_pro") {
             ["kicad_sch", "kicad_pcb"].map(|e| path.with_extension(e)).into_iter().filter(|p| p.is_file()).collect()
         } else {
             vec![path.clone()]
         };
         let work = paths.clone();
-        let read = |p: &PathBuf| {
+        let read = move |p: &PathBuf| {
             let mode = editor_for(p)?;
             let loaded = match mode {
                 EditorMode::Symbol | EditorMode::Footprint => LibDoc::open(p).map(Loaded::Library),
-                _ => Sheet::load(p).map(|s| Loaded::Sheet(Box::new(s))),
+                _ => Sheet::load(p, frame).map(|s| Loaded::Sheet(Box::new(s))),
             };
             loaded.map(|l| (mode, l)).map_err(|e| format!("{}: {e}", p.display()))
         };
@@ -357,7 +366,7 @@ fn editor_for(path: &Path) -> Result<EditorMode, String> {
 
 impl KicadBloodPane {
     pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let early = options.path.clone().map(Preload::start);
+        let early = options.path.clone().map(|p| Preload::start(p, None));
         Self::preloaded(options, early, window, cx)
     }
     /// With the first document already on its way, read while the window was being made.
@@ -411,6 +420,7 @@ impl KicadBloodPane {
             painted: false,
             opening: None,
             launching: false,
+            canvas_frame: Default::default(),
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
@@ -481,7 +491,7 @@ impl KicadBloodPane {
 
     /// Opens off the UI thread. A project opens its schematic and its board.
     pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
-        self.receive(Preload::start(path), reply, cx);
+        self.receive(Preload::start(path, self.canvas_frame.get()), reply, cx);
     }
     fn receive(&mut self, early: Preload, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         let Preload { path, paths, asked, thread } = early;
@@ -535,6 +545,10 @@ impl KicadBloodPane {
                             }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
+                            }
+                            // Findings about the document this one replaced.
+                            if (mode == EditorMode::Schematic) == (this.ui.erc_drc.kind == ui::ViolationKind::Erc) {
+                                this.ui.erc_drc.violations.clear();
                             }
                             last = Some(mode);
                         }
@@ -950,6 +964,7 @@ impl KicadBloodPane {
         let found = sheet.doc.markers(report)?;
         sheet.scene.markers = found
             .iter()
+            .filter(|m| m.sheet.is_none())
             .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
             .collect();
         let count = found.len();
@@ -970,6 +985,7 @@ impl KicadBloodPane {
                 x_mm: m.at[0],
                 y_mm: m.at[1],
                 layer: None,
+                sheet: m.sheet,
             })
             .collect();
         self.ui.show_erc_drc = true;
@@ -1430,8 +1446,17 @@ impl KicadBloodPane {
                 let ask = Ask::Property { id: item_id, fields: vec![(key, value.clone())], index: 0 };
                 self.ask(ask, value);
             }
-            UiAction::FocusViolation { x_mm, y_mm, .. } => {
+            UiAction::FocusViolation { id, x_mm, y_mm } => {
                 self.ui.apply_local(&action);
+                let panel = &self.ui.erc_drc;
+                let mode = if panel.kind == ui::ViolationKind::Erc { EditorMode::Schematic } else { EditorMode::Pcb };
+                if let Some(sheet) = panel.violations.iter().find(|v| v.id == id).and_then(|v| v.sheet.as_ref()) {
+                    self.message = Some(format!("This is on sheet {sheet}: open it from the Project page"));
+                    return cx.notify();
+                }
+                if self.mode() != mode {
+                    self.enter(mode, cx);
+                }
                 if let Ok(sheet) = self.sheet() {
                     let scale = sheet.view.px_per_mm().max(20.);
                     sheet.view.set_camera([x_mm, y_mm], scale);
@@ -1987,6 +2012,14 @@ impl Render for KicadBloodPane {
             div().px_2().py_1().bg(theme.raise()).border_1().border_color(theme.line()).text_color(color).child(text)
         };
         let mut middle = div().relative().flex_1().h_full().overflow_hidden().bg(theme.canvas_bg());
+        if matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            let frame = self.canvas_frame.clone();
+            let measure = move |b: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+                let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|p| f32::from(p) as f64);
+                frame.set(Some([x, y, w, h]));
+            };
+            middle = middle.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().size_full());
+        }
         if let (EditorMode::Viewer3D, Some(viewer)) = (mode, &self.viewer) {
             middle = middle.child(viewer.clone());
         } else if mode == EditorMode::Project {
@@ -2075,7 +2108,7 @@ impl Render for KicadBloodPane {
                     .child(middle)
                     .child(side),
             )
-            .when(self.ui.show_erc_drc, |d| {
+            .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
             })
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
