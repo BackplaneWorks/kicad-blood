@@ -54,19 +54,26 @@ with cf.ThreadPoolExecutor(A.j) as pool:
             if t == "unconnected_items":   # pairs depend on the ratsnest's choice: compare counts
                 o, r = collections.Counter({(): sum(o.values())}), collections.Counter({(): sum(r.values())})
             both, miss, extra = o & r, r - o, o - r
+            if t in ("copper_edge_clearance", "silk_edge_clearance") and miss and extra:
+                # KiCad reports whichever edge its search meets first; accept another edge of the same item.
+                for k in list(miss):
+                    for x in list(extra):
+                        if miss[k] and extra[x] and set(k) & set(x):
+                            n = min(miss[k], extra[x]); miss[k] -= n; extra[x] -= n; both[k] += n; T[t]["other_edge"] += n
+                miss, extra = +miss, +extra
             capped = sum(ref.get(t, collections.Counter()).values()) >= CAP
             c = T[t]; c["kicad"] += sum(r.values()); c["same"] += sum(both.values()); c["miss"] += sum(miss.values())
             if capped: c["capped"] += 1; c["beyond"] += sum(extra.values())
             else: c["extra"] += sum(extra.values())
-            c["sev"] += sum(1 for k in both if t != "unconnected_items" and sev[t, k] != rsev[t, k])
+            c["sev"] += sum(1 for k in both if t != "unconnected_items" and sev.get((t, k), rsev[t, k]) != rsev[t, k])
             if miss or (extra and not capped): c["boards"] += 1; good = False
             if A.t in (None, t):
                 ex[t] += [("-", name, k, info.get((t, k), "")) for k in miss]
                 if not capped: ex[t] += [("+", name, k, info.get((t, k), "")) for k in extra]
         clean += good
-print(f"{'type':34}{'kicad':>7}{'same':>7}{'miss':>7}{'extra':>7}{'boards':>7}{'capped':>7}{'sev':>5}")
+print(f"{'type':34}{'kicad':>7}{'same':>7}{'miss':>7}{'extra':>7}{'boards':>7}{'capped':>7}{'sev':>5}  (other edge)")
 for t, c in sorted(T.items(), key=lambda x: -x[1]["kicad"]):
-    if A.t in (None, t): print(f"{t:34}{c['kicad']:7}{c['same']:7}{c['miss']:7}{c['extra']:7}{c['boards']:7}{c['capped']:7}{c['sev']:5}")
+    if A.t in (None, t): print(f"{t:34}{c['kicad']:7}{c['same']:7}{c['miss']:7}{c['extra']:7}{c['boards']:7}{c['capped']:7}{c['sev']:5}  {c['other_edge'] or ''}")
 print("boards", len(dirs), "identical", clean, "slowest", [(round(a, 2), b) for a, b in sorted(slow)[-3:][::-1]])
 if A.v:
     for t in ex:
