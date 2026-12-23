@@ -1,0 +1,132 @@
+# KiCad Blood + GPUI — Feature Parity Matrix
+
+Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **Blood** (`0.0.20`) + **GPUI** (`0.2.2`, Rust) with **zero wxWidgets / GTK / Qt / C++ UI**.
+
+## 1. Reference Baseline
+
+| Field | Value |
+| --- | --- |
+| Live C++ Oracle | `~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli` (`10.99.0-bp.17.4`) |
+| Fork Source | `https://github.com/BackplaneWorks/Backplane_KiCad` (`aa7c2c7203` / `.ref/Backplane_KiCad` tag `backplane-kicad-v10.99.0-bp.17.3` `b4f63751`) |
+| Upstream Base | KiCad `10.99.0` (`261e1b10f3`) |
+| File Format Versions | Board: `20261031` · Schematic: `20261130` · Downgrade targets: `10.0`, `9.0` |
+| Fork Companion Metadata | `<native-filename>.backplane.json` (preserves stock KiCad 10 compatibility) |
+| Blood Toolchain | `blood 0.0.20` (`~/.blood/bin/blood`) |
+| Test Corpus (Real Boards) | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1`, `kicad-symbols`, `kicad-footprints` |
+
+**Status legend:**
+- `Planned` — Scoped, not yet implemented
+- `In Progress` — Active implementation on a wing
+- `Implemented` — Builds & passes unit tests (`blood test` / `cargo test`)
+- `Verified` — Passes real-board corpus / differential `kicad-cli` parity checks
+
+---
+
+## 2. Wing 1 — Toolchain, Core Data Model, FFI, IPC & CLI Exports
+
+| Subsystem | Package / Path | Scope | Status |
+| --- | --- | --- | --- |
+| Workspace & Toolchain | `workspace.blood`, `.gitignore`, `.ref/` | Blood `0.0.20` workspace (`pkg/*`), shallow ref clone | Implemented |
+| Architecture & C-ABI Contract | `docs/ARCHITECTURE.md`, `ffi/kicad_blood.h` | Shared Wing 1/2/3 architecture & opaque C-ABI header | In Progress |
+| KiCad 10 S-Expression Engine | `pkg/kicad_sexpr` | Lossless round-trip lexer/parser/writer for `.kicad_pro`, `.kicad_sch`, `.kicad_sym`, `.kicad_pcb`, `.kicad_mod`, `.kicad_dru`, `sym-lib-table`, `fp-lib-table` | Verified (`scripts/test-roundtrip.sh`, 17 real files) |
+| Exact Nanometer 2D Geometry | `pkg/kicad_geom` | `i64` nm points, segments, arcs, beziers, polygons with holes, bboxes, transforms, R-tree spatial index | In Progress |
+| Document, Transactions & Co-Edit | `pkg/kicad_doc` | UUID-indexed document model, transaction log, undo/redo stack, actor attribution, `ISC_DEFERRED`/`IDS_DEFERRED` deferred-merge notices | In Progress |
+| C-ABI FFI Library | `pkg/kicad_ffi`, `ffi/tests` | `cdylib`/`staticlib` exporting handles, edit commands, queries, zero-copy 2D display lists, hit-testing | In Progress |
+| Backplane KiCad IPC Server | `pkg/kicad_ipc`, `scripts/test-ipc.sh` | NNG SP unix-socket framing (`REQ0`/`REP0`), `ApiRequest`/`ApiResponse` + `google.protobuf.Any` protobuf codec, command dispatch, `--describe` manifest | In Progress |
+| CLI Exports (`blood-kicad-cli`) | `pkg/kicad_cli` | Gerber X2/RS-274X, Excellon drill, POS/CPL, BOM CSV/XML, SVG, DXF, PDF | In Progress |
+| Differential Parity Harness | `scripts/test-parity.sh`, `test/parity/` | Automated comparison of `blood-kicad-cli` vs `kicad-cli 10.99.0-bp.17.4` on real boards | In Progress |
+
+---
+
+## 3. Wing 2 — EDA Engines (Eeschema & Pcbnew)
+
+| Subsystem | Package | Scope | Status |
+| --- | --- | --- | --- |
+| Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols | Planned |
+| Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, netlist export, SPICE netlist generation | Planned |
+| Schematic Annotator & ERC | `pkg/eeschema` | Reference annotation, ERC rules & diagnostics | Planned |
+| PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, Clipper-equivalent polygon booleans & offsetting | In Progress |
+| Copper Zone Filler & Teardrops | `pkg/pcbnew` | Thermal reliefs, islands removal, priority fill, pad/via/T-junction teardrops | In Progress |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, clearance/courtyard/solder-mask/silk/zone-guard DRC | Planned |
+| Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic, back-annotate refdes/fields | Planned |
+| PCB Routers | `pkg/pcbnew` | Interactive PNS (push-and-shove), differential pair, length tuning, SketchRoute bundle router, Optimize-Tracks | In Progress |
+
+---
+
+## 4. Wing 3 — Native GPUI Editor, 2D GPU Canvas, 3D & Backplane Embed
+
+| Subsystem | Package / Path | Scope | Status |
+| --- | --- | --- | --- |
+| Desktop App Shell | `gpui-app/` | Native Rust + GPUI `0.2.2` application, zero wxWidgets/GTK/Qt | In Progress |
+| 2D GPU Canvas | `gpui-app/src/canvas/` | Pan/zoom, layer stack rendering, hit-testing & selection from Wing 1 C-ABI display lists | In Progress |
+| Schematic & PCB Editors | `gpui-app/src/editors/` | Interactive editing, inspector, layer manager, cross-probe, actor attribution badges | In Progress |
+| 3D Viewer | `gpui-app/` + `sexcrandr` | Native 3D PCB preview via SexyRendr | Planned |
+| Backplane Embed View | `gpui-app/` (`KicadBloodPane`) | Embeddable GPUI pane for Backplane desktop client (no X11/child-window reparenting) | Planned |
+
+---
+
+## 5. CLI Export Parity Matrix (`blood-kicad-cli` vs `kicad-cli 10.99.0-bp.17.4`)
+
+| Export Command | Format / Spec | Module | Oracle Tested | Status |
+| --- | --- | --- | --- | --- |
+| `pcb export gerbers` | Gerber X2 / RS-274X (`%TF.*`, `%TA.*`, `%AD`, `D01`/`D02`/`D03`) | `pkg/kicad_cli/src/gerber.blood` | `Quad_Power_Profiler`, `usb-test-board`, `MVAVE_FM1` | In Progress |
+| `pcb export drill` | Excellon metric/inch (`M48`, `FMAT,2`, `T*C*`, PTH/NPTH split or merged, oval `G85` slots, X2 comments) | `pkg/kicad_cli/src/drill.blood` | `Quad_Power_Profiler` (7 tools: PTH via/comp + NPTH) | Implemented (`blood test` passing) |
+| `pcb export pos` | CSV (`Ref,Val,Package,PosX,PosY,Rot,Side`) & ASCII table (`mm`/`in`, side filter, Y-negated) | `pkg/kicad_cli/src/pos.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
+| `pcb export bom` | CSV (`"Refs","Value","Footprint","Qty","DNP"`, grouping & DNP) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
+| `sch export bom` | Schematic BOM CSV (hierarchical sheet traversal, grouping) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
+| `sch export python-bom` | Legacy KiCad XML BOM (`<export version="E">`, `<design>`, `<components>`) | `pkg/kicad_cli/src/bom.blood` | `Quad_Power_Profiler` | Implemented (`blood test` passing) |
+| `pcb export dxf` | AutoCAD DXF (`AC1009`/`R12`, `HEADER`, `TABLES`, `ENTITIES`: `LINE`, `ARC`, `CIRCLE`) | `pkg/kicad_cli/src/dxf.blood` | `Quad_Power_Profiler` (`Edge.Cuts`, `F.Cu`) | Implemented (`blood test` passing) |
+| `pcb export svg` / `sch export svg` | SVG 1.1 vector plot | `pkg/kicad_cli/src/svg.blood` | `Quad_Power_Profiler` | In Progress |
+| `pcb export pdf` / `sch export pdf` | PDF 1.4 vector plot | `pkg/kicad_cli/src/pdf.blood` | `Quad_Power_Profiler` | In Progress |
+| `pcb export copper-json` | Merged copper polygons + stackup Z-heights (OpenEMS) | Future (Wing 2 + CLI) | — | Planned |
+| `pcb export ipc2581` / `odb` / `ipcd356` | Fab/netlist interchange formats | Future (Wing 2 + CLI) | — | Planned |
+| `pcb export step` / `glb` / `stl` | 3D geometry exports | Future (Wing 3 / `step2glb`) | — | Planned |
+
+---
+
+## 6. Backplane Fork Capabilities Matrix (`10.99.0-bp.17.4`)
+
+Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backplane_KiCad/api/proto/backplane/*.proto` (15 proto services):
+
+| Proto / Area | Capabilities (`api-server --describe`) | Target Package | Status |
+| --- | --- | --- | --- |
+| Core Headless IPC | `api-server`, `headless-pcb`, `headless-sch`, `export-v10`, `parent-pid`, `capabilities`, `idle-exit`, `shutdown`, `api-descriptor`, `api-introspection`, `headless-no-lock`, `no-load-migration`, `global-tables-seeded` | `pkg/kicad_ipc`, `pkg/kicad_doc` | In Progress |
+| Co-Edit & Attribution (`coedit.proto`) | `coedit`, `task-gate-reads`, `api-handler-order`, `api-field-fixes` (`ISC_DEFERRED`, `IDS_DEFERRED`, actor undo isolation, notices) | `pkg/kicad_doc`, `pkg/kicad_ipc` | In Progress |
+| Routing & Optimization (`sketch_route.proto`, `optimize_tracks.proto`) | `sketch-route`, `sketch-route-width`, `sketch-route-2`, `optimize-tracks` | `pkg/pcbnew`, `pkg/kicad_ipc` | In Progress |
+| Floorplan & Placement (`plan.proto`, `replicate_layout.proto`) | `routing-plan`, `plan-keys`, `plan-view-api`, `plan-select`, `replicate-layout` | `pkg/pcbnew`, `gpui-app/` | Planned |
+| Rules & DRC (`drc`, `.kicad_dru`) | `rules-merge`, `rules-insert-position`, `drc-zone-guard` | `pkg/pcbnew`, `pkg/kicad_sexpr` | Planned |
+| Library & Symbols (`footprint_library.proto`) | `symbol-from-libid`, `footprint-partial-update`, `footprint-library`, `library-authoring`, `sch-workflow` | `pkg/kicad_sexpr`, `pkg/eeschema`, `pkg/pcbnew` | Planned |
+| Board Structure & Rigid-Flex (`structure.proto`, `rigid_flex.proto`, `assembly.proto`, `multiboard.proto`) | `board-structure`, `rigid-flex`, `assembly`, `multiboard` | `pkg/pcbnew`, `pkg/kicad_doc` | Planned |
+| Simulation (`sim.proto`, `openems.proto`) | `sim-run`, `sim-run-points-cap`, `sim-thin-minmax`, `sim-frame`, `em-sim-frame`, `openems` | Wing 2 + External (`ngspice`/`openEMS`) | Planned |
+| Embedded Host UI (`embed.proto`, `lifecycle.proto`) | `embed-autopanels`, `embed-gl-fallback`, `comment-key-63`, `runaction-frame`, `pcb-sync-3d` | `gpui-app/` (`KicadBloodPane` replaces wx embed) | In Progress |
+
+---
+
+## 7. Real-Board Corpus Verification Targets
+
+| Project | Path | Files Verified |
+| --- | --- | --- |
+| Quad Power Profiler | `$BOARD_ROOT/Quad_Power_Profiler/boards/quad_power_profiler/` | `quad_power_profiler.kicad_pcb`, `quad_power_profiler.kicad_pro`, 7 hierarchical `.kicad_sch` sheets |
+| usb test board | `$BOARD_ROOT/usb-test-board/` | `usb-test-board.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `sch/USB_Output.kicad_sch` |
+| MVAVE FM1 | `$BOARD_ROOT/MVAVE_FM1/boards/fm1_main/` | `fm1_main.kicad_pcb`, `.kicad_pro`, 6 hierarchical `.kicad_sch` sheets |
+| KiCad Standard Libraries | `~/Documents/KiCad/kicad-symbols`, `~/Documents/KiCad/kicad-footprints` | `.kicad_sym`, `.kicad_mod` corpus |
+
+## 8. PCB engine measurements
+
+### Polygon and zone kernel (9e9ef41)
+
+Blood 0.0.20 passed 10/10 focused tests on both native and VM engines, plus targeted check and lint. Run `blood test polygon_test.blood` in `pkg/pcbnew`. Tests include all four nonzero winding operations, round offsets, clearance, spokes, hatch, island removal, priority, a straight taper, incremental invalidation and cancellation. The kernel assumes a span of at most 1,000,000,000 nm per axis. Round offsets approximate arcs. Exact Clipper equivalence remains open.
+
+Build `blood build pcbnew.polygon.main -o PATH`, then run `python3 zone_oracle.py --cli KICAD_CLI PATH BOARD...` with sexpdata and Shapely. The comparison pairs single-layer solid front copper zones of 3–12 vertices with one uniquely identified net region in KiCad 10.99.0-bp.17.4 Gerbers exported with `--check-zones`. Blood received outline and minimum width only. The error is area of symmetric difference divided by KiCad copper area.
+
+| Project | Eligible / F.Cu | Exact | Within 1% | Worst error | Blood selected batch | CLI full F.Cu export |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quad Power Profiler | 33/78 | 0 | 16 | 3.35% | 156.0 ms | 2527.1 ms |
+| usb test board | 2/2 | 0 | 1 | 42.98% | 2.8 ms | 276.9 ms |
+| MVAVE FM1 | 1/1 | 0 | 0 | 85.06% | 0.8 ms | 359.9 ms |
+
+These single-run wall times cover different workloads. Full board extraction of obstacles, rules and anchors, KiCad save interoperability, IPC registration, complex teardrops and exact fill parity remain open. `pcbnew.polygon.dispatch` accepts polygon.boolean, polygon.offset, zone.fill, zone.fill_layer, zone.refill and zone.teardrop.
+
+### Routing preview (637f156)
+
+See `pkg/pcbnew/ROUTER.md`. Six tests passed on each engine. The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive collisions have unit coverage only. Interactive routing and board commits remain unverified.
