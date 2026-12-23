@@ -1,0 +1,1681 @@
+namespace eeschema.schematic
+
+// Exact nanometer 2D point (1 mm = 1_000_000 nm).
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Pt {
+    pub x: i64 = 0
+    pub y: i64 = 0
+}
+
+pub fn pt(x: i64, y: i64) -> Pt {
+    Pt { x, y }
+}
+
+// Parse a decimal millimeter string (e.g. "25.4", "-3.81", "0.127") to exact nanometers.
+pub fn parse_mm_to_nm(s: str) -> i64 {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    if n == 0 {
+        return 0
+    }
+    let neg = false
+    let i: u64 = 0
+    if trimmed.byte(0) == 45 {
+        // '-'
+        neg = true
+        i = 1
+    } else if trimmed.byte(0) == 43 {
+        // '+'
+        i = 1
+    }
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_digits: u64 = 0
+    let in_frac = false
+    let round_up = false
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 46 {
+            // '.'
+            in_frac = true
+        } else if b >= 48 && b <= 57 {
+            let d = (b - 48).to_i64()
+            if !in_frac {
+                whole = whole * 10 + d
+            } else if frac_digits < 6 {
+                frac = frac * 10 + d
+                frac_digits += 1
+            } else if frac_digits == 6 {
+                if d >= 5 {
+                    round_up = true
+                }
+                frac_digits += 1
+            }
+        } else if b == 101 || b == 69 {
+            // scientific notation fallback via f64
+            let f = std.num.parse_f64(trimmed) catch { _ => 0.0 }
+            let scaled = f * 1000000.0
+            if scaled >= 0.0 {
+                return (scaled + 0.5).to_i64()
+            } else {
+                return (scaled - 0.5).to_i64()
+            }
+        }
+        i += 1
+    }
+    while frac_digits < 6 {
+        frac = frac * 10
+        frac_digits += 1
+    }
+    let total = whole * 1000000 + frac + (if round_up { 1 } else { 0 })
+    if neg { -total } else { total }
+}
+
+pub fn parse_angle_deg(s: str) -> i64 {
+    let nm = parse_mm_to_nm(s)
+    // Round to nearest degree and normalize to [0, 360)
+    let deg = if nm >= 0 { (nm + 500000) / 1000000 } else { (nm - 500000) / 1000000 }
+    let r = deg % 360
+    if r < 0 { r + 360 } else { r }
+}
+
+pub fn parse_i64_or(s: str, fb: i64) -> i64 {
+    std.num.parse_i64(s.trim()) catch { _ => fb }
+}
+
+// ============================================================================
+// Self-contained S-Expression Parser
+// ============================================================================
+
+pub enum SExpr {
+    Atom(str)
+    Str(str)
+    List(Vec<SExpr>)
+}
+
+pub struct ParseError {
+    pub msg: str
+    pub pos: u64
+}
+
+pub fn sexpr_as_str(e: SExpr) -> Option<str> {
+    match e {
+        .Atom(s) => .Some(s.clone())
+        .Str(s) => .Some(s.clone())
+        .List(_) => .None
+    }
+}
+
+pub fn sexpr_tag(e: SExpr) -> Option<str> {
+    match e {
+        .List(items) => {
+            if items.is_empty() {
+                .None
+            } else {
+                sexpr_as_str(items[0])
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn sexpr_child(e: SExpr, tag: str) -> Option<SExpr> {
+    match e {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == tag {
+                        return .Some(items[i].clone())
+                    }
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn sexpr_child_str(e: SExpr, tag: str) -> Option<str> {
+    if sexpr_child(e, tag) is .Some(child) {
+        match child {
+            .List(items) => {
+                if items.len() >= 2 {
+                    sexpr_as_str(items[1])
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn sexpr_child_bool(e: SExpr, tag: str, default_val: bool) -> bool {
+    if sexpr_child_str(e, tag) is .Some(s) {
+        s == "yes" || s == "true"
+    } else {
+        default_val
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn skip_ws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n {
+        let b = src.byte(i)
+        if is_ws(b) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// Parse an S-expression iteratively using an explicit stack (no recursion limit).
+pub fn parse_sexpr(src: str) -> SExpr fails { ParseError } {
+    let n = src.len()
+    let pos = skip_ws(src, 0)
+    if pos >= n {
+        fail ParseError { msg: "empty input", pos }
+    }
+    let stack: Vec<Vec<SExpr>> = []
+    let result: Option<SExpr> = .None
+
+    while pos < n {
+        pos = skip_ws(src, pos)
+        if pos >= n {
+            break
+        }
+        let b = src.byte(pos)
+        if b == 40 {
+            // '('
+            stack.push([])
+            pos += 1
+        } else if b == 41 {
+            // ')'
+            if stack.is_empty() {
+                fail ParseError { msg: "unexpected ')'", pos }
+            }
+            let finished = stack.pop() catch { _ => [] }
+            let node = SExpr.List(move finished)
+            pos += 1
+            if stack.is_empty() {
+                result = .Some(move node)
+                break
+            } else {
+                let top_idx = stack.len() - 1
+                stack[top_idx].push(move node)
+            }
+        } else if b == 34 {
+            // '"' quoted string
+            pos += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                let c = src.byte(pos)
+                if c == 34 {
+                    pos += 1
+                    closed = true
+                    break
+                } else if c == 92 && pos + 1 < n {
+                    // '\' escape
+                    let next = src.byte(pos + 1)
+                    if next == 110 {
+                        buf.push_byte(10)
+                    } else if next == 114 {
+                        buf.push_byte(13)
+                    } else if next == 116 {
+                        buf.push_byte(9)
+                    } else {
+                        buf.push_byte(next)
+                    }
+                    pos += 2
+                } else {
+                    buf.push_byte(c)
+                    pos += 1
+                }
+            }
+            if !closed {
+                fail ParseError { msg: "unterminated string", pos }
+            }
+            let s = buf.to_str() catch { _ => "" }
+            let node = SExpr.Str(move s)
+            if stack.is_empty() {
+                result = .Some(move node)
+                break
+            } else {
+                let top_idx = stack.len() - 1
+                stack[top_idx].push(move node)
+            }
+        } else {
+            // Atom
+            let start = pos
+            while pos < n {
+                let c = src.byte(pos)
+                if is_ws(c) || c == 40 || c == 41 || c == 34 {
+                    break
+                }
+                pos += 1
+            }
+            let s = src[start..pos].clone()
+            let node = SExpr.Atom(move s)
+            if stack.is_empty() {
+                result = .Some(move node)
+                break
+            } else {
+                let top_idx = stack.len() - 1
+                stack[top_idx].push(move node)
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        fail ParseError { msg: "unclosed '('", pos }
+    }
+    match result {
+        .Some(v) => v
+        .None => fail ParseError { msg: "no expression parsed", pos }
+    }
+}
+
+// ============================================================================
+// Schematic Domain Model
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PinType {
+    Input
+    Output
+    Bidirectional
+    TriState
+    Passive
+    Free
+    Unspecified
+    PowerIn
+    PowerOut
+    OpenCollector
+    OpenEmitter
+    NoConnect
+}
+
+pub fn parse_pin_type(s: str) -> PinType {
+    match s {
+        "input" => .Input
+        "output" => .Output
+        "bidirectional" => .Bidirectional
+        "tri_state" => .TriState
+        "passive" => .Passive
+        "free" => .Free
+        "unspecified" => .Unspecified
+        "power_in" => .PowerIn
+        "power_out" => .PowerOut
+        "open_collector" => .OpenCollector
+        "open_emitter" => .OpenEmitter
+        "no_connect" => .NoConnect
+        _ => .Unspecified
+    }
+}
+
+pub fn pin_type_index(pt_val: PinType) -> u64 {
+    match pt_val {
+        .Input => 0
+        .Output => 1
+        .Bidirectional => 2
+        .TriState => 3
+        .Passive => 4
+        .Free => 5
+        .Unspecified => 6
+        .PowerIn => 7
+        .PowerOut => 8
+        .OpenCollector => 9
+        .OpenEmitter => 10
+        .NoConnect => 11
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PinShape {
+    Line
+    Inverted
+    Clock
+    InvertedClock
+    InputLow
+    ClockLow
+    OutputLow
+    EdgeClockHigh
+    NonLogic
+}
+
+pub fn parse_pin_shape(s: str) -> PinShape {
+    match s {
+        "line" => .Line
+        "inverted" => .Inverted
+        "clock" => .Clock
+        "inverted_clock" => .InvertedClock
+        "input_low" => .InputLow
+        "clock_low" => .ClockLow
+        "output_low" => .OutputLow
+        "edge_clock_high" => .EdgeClockHigh
+        "non_logic" => .NonLogic
+        _ => .Line
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LabelShape {
+    Input
+    Output
+    Bidirectional
+    TriState
+    Passive
+}
+
+pub fn parse_label_shape(s: str) -> LabelShape {
+    match s {
+        "input" => .Input
+        "output" => .Output
+        "bidirectional" => .Bidirectional
+        "tri_state" => .TriState
+        "passive" => .Passive
+        _ => .Passive
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PowerScope {
+    None
+    Global
+    Local
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LabelKind {
+    Local
+    Global
+    Hierarchical
+}
+
+pub struct Property {
+    pub name: str
+    pub value: str
+    pub at: Pt
+    pub hide: bool
+}
+
+pub struct LibPin {
+    pub pin_type: PinType
+    pub shape: PinShape
+    pub at: Pt
+    pub angle: i64
+    pub length: i64
+    pub name: str
+    pub number: str
+    pub unit: i64
+    pub body_style: i64
+    pub hide: bool
+    pub alternates: Vec<str>
+}
+
+pub struct LibSymbol {
+    pub name: str
+    pub extends: str
+    pub power_scope: PowerScope
+    pub pin_numbers_hide: bool
+    pub pin_names_hide: bool
+    pub in_bom: bool
+    pub on_board: bool
+    pub exclude_from_sim: bool
+    pub properties: Vec<Property>
+    pub pins: Vec<LibPin>
+    pub unit_count: i64
+}
+
+pub struct Wire {
+    pub p1: Pt
+    pub p2: Pt
+    pub uuid: str
+    pub is_bus: bool
+}
+
+pub struct BusEntry {
+    pub at: Pt
+    pub size_x: i64
+    pub size_y: i64
+    pub uuid: str
+}
+
+pub struct BusAlias {
+    pub name: str
+    pub members: Vec<str>
+}
+
+pub struct Junction {
+    pub at: Pt
+    pub diameter: i64
+    pub uuid: str
+}
+
+pub struct NoConnect {
+    pub at: Pt
+    pub uuid: str
+}
+
+pub struct SchLabel {
+    pub kind: LabelKind
+    pub text: str
+    pub shape: LabelShape
+    pub at: Pt
+    pub angle: i64
+    pub uuid: str
+}
+
+pub struct PinUuid {
+    pub number: str
+    pub uuid: str
+}
+
+pub struct SymbolInstanceOverride {
+    pub project: str
+    pub path: str
+    pub reference: str
+    pub unit: i64
+}
+
+pub struct PlacedSymbol {
+    pub lib_id: str
+    pub lib_name: str
+    pub at: Pt
+    pub angle: i64
+    pub mirror_x: bool
+    pub mirror_y: bool
+    pub unit: i64
+    pub body_style: i64
+    pub in_bom: bool
+    pub on_board: bool
+    pub exclude_from_sim: bool
+    pub dnp: bool
+    pub uuid: str
+    pub properties: Vec<Property>
+    pub pin_uuids: Vec<PinUuid>
+    pub instances: Vec<SymbolInstanceOverride>
+}
+
+pub struct SheetPin {
+    pub name: str
+    pub shape: LabelShape
+    pub at: Pt
+    pub angle: i64
+    pub uuid: str
+}
+
+pub struct SheetInstanceOverride {
+    pub project: str
+    pub path: str
+    pub page: str
+}
+
+pub struct SubSheet {
+    pub uuid: str
+    pub at: Pt
+    pub size_x: i64
+    pub size_y: i64
+    pub name: str
+    pub file: str
+    pub dnp: bool
+    pub in_bom: bool
+    pub on_board: bool
+    pub exclude_from_sim: bool
+    pub pins: Vec<SheetPin>
+    pub instances: Vec<SheetInstanceOverride>
+}
+
+pub struct TitleBlock {
+    pub title: str
+    pub date: str
+    pub rev: str
+    pub company: str
+    pub comments: Vec<str>
+}
+
+pub struct SchematicSheet {
+    pub file_path: str
+    pub version: i64
+    pub uuid: str
+    pub paper: str
+    pub title_block: TitleBlock
+    pub lib_symbols: Vec<LibSymbol>
+    pub wires: Vec<Wire>
+    pub buses: Vec<Wire>
+    pub bus_entries: Vec<BusEntry>
+    pub bus_aliases: Vec<BusAlias>
+    pub junctions: Vec<Junction>
+    pub no_connects: Vec<NoConnect>
+    pub labels: Vec<SchLabel>
+    pub symbols: Vec<PlacedSymbol>
+    pub sheets: Vec<SubSheet>
+}
+
+pub struct ErcSettings {
+    pub pin_map: Vec<Vec<i64>>
+    pub severities: Map<str, str>
+    pub exclusions: Vec<str>
+}
+
+pub struct SchematicProject {
+    pub root_path: str
+    pub project_name: str
+    pub root_uuid: str
+    pub sheets_by_file: Map<str, SchematicSheet>
+    pub erc_settings: ErcSettings
+}
+
+// ============================================================================
+// Coordinate Transform & Helpers
+// ============================================================================
+
+// Transform a library pin position (Y-up symbol space) into sheet space (Y-down).
+pub fn transform_pin_pos(sym: PlacedSymbol, pin_pos: Pt) -> Pt {
+    // KiCad SCH_SYMBOL transform:
+    // 1. Rotate CCW in Y-up symbol space by sym.angle (0/90/180/270)
+    // 2. Apply mirror in sheet space:
+    //    mirror x flips across X axis (negates Y in sheet space)
+    //    mirror y flips across Y axis (negates X in sheet space)
+    // Wait: in KiCad's TRANSFORM matrix (sch_symbol.cpp), mirror is applied BEFORE or AFTER rotation?
+    // In KiCad: ApplyRotation / SetOrientation applies rotation in symbol coords, then mirror:
+    //   x1, y1, x2, y2 starts with (1, 0, 0, -1).
+    //   MirrorX multiplies Y row by -1 (flips Y in sheet space).
+    //   MirrorY multiplies X row by -1 (flips X in sheet space).
+    //   Wait: KiCad stores angle as CCW in Y-up (so 90° sends (0, +y) to (-y, 0) in Y-up -> (-y, 0) in sheet).
+    //   Let's apply rotation in Y-up first:
+    let rx: i64 = 0
+    let ry: i64 = 0
+    if sym.angle == 90 {
+        rx = -pin_pos.y
+        ry = pin_pos.x
+    } else if sym.angle == 180 {
+        rx = -pin_pos.x
+        ry = -pin_pos.y
+    } else if sym.angle == 270 {
+        rx = pin_pos.y
+        ry = -pin_pos.x
+    } else {
+        rx = pin_pos.x
+        ry = pin_pos.y
+    }
+    // Convert Y-up to Y-down sheet delta
+    let dx = rx
+    let dy = -ry
+    // Apply mirror in sheet space (mirror x flips vertically / dy, mirror y flips horizontally / dx)
+    let mx = if sym.mirror_y { -dx } else { dx }
+    let my = if sym.mirror_x { -dy } else { dy }
+    Pt { x: sym.at.x + mx, y: sym.at.y + my }
+}
+
+pub fn get_property(props: Vec<Property>, name: str) -> str {
+    for p in props {
+        if p.name == name {
+            return p.value.clone()
+        }
+    }
+    ""
+}
+
+// Resolve a symbol's Reference and Unit for a given hierarchical sheet path (e.g. "/root-uuid/sub-uuid").
+pub fn resolve_symbol_ref(sym: PlacedSymbol, sheet_path: str) -> str {
+    for inst in sym.instances {
+        if inst.path == sheet_path && !inst.reference.is_empty() {
+            return inst.reference.clone()
+        }
+    }
+    get_property(sym.properties, "Reference")
+}
+
+pub fn resolve_symbol_unit(sym: PlacedSymbol, sheet_path: str) -> i64 {
+    for inst in sym.instances {
+        if inst.path == sheet_path && inst.unit > 0 {
+            return inst.unit
+        }
+    }
+    sym.unit
+}
+
+// ============================================================================
+// S-Expr -> SchematicSheet Parsers
+// ============================================================================
+
+priv fn parse_at(e: SExpr) -> (Pt, i64) {
+    match e {
+        .List(items) => {
+            let x: i64 = if items.len() >= 2 {
+                if sexpr_as_str(items[1]) is .Some(s) { parse_mm_to_nm(s) } else { 0 }
+            } else { 0 }
+            let y: i64 = if items.len() >= 3 {
+                if sexpr_as_str(items[2]) is .Some(s) { parse_mm_to_nm(s) } else { 0 }
+            } else { 0 }
+            let ang: i64 = if items.len() >= 4 {
+                if sexpr_as_str(items[3]) is .Some(s) { parse_angle_deg(s) } else { 0 }
+            } else { 0 }
+            (Pt { x, y }, ang)
+        }
+        _ => (Pt { x: 0, y: 0 }, 0)
+    }
+}
+
+priv fn parse_xy(e: SExpr) -> Pt {
+    match e {
+        .List(items) => {
+            let x: i64 = if items.len() >= 2 {
+                if sexpr_as_str(items[1]) is .Some(s) { parse_mm_to_nm(s) } else { 0 }
+            } else { 0 }
+            let y: i64 = if items.len() >= 3 {
+                if sexpr_as_str(items[2]) is .Some(s) { parse_mm_to_nm(s) } else { 0 }
+            } else { 0 }
+            Pt { x, y }
+        }
+        _ => Pt { x: 0, y: 0 }
+    }
+}
+
+priv fn parse_property(e: SExpr) -> Property {
+    match e {
+        .List(items) => {
+            let name = if items.len() >= 2 { sexpr_as_str(items[1]) ?? "" } else { "" }
+            let value = if items.len() >= 3 { sexpr_as_str(items[2]) ?? "" } else { "" }
+            let at = if sexpr_child(e, "at") is .Some(at_node) {
+                parse_at(at_node).0
+            } else {
+                Pt { x: 0, y: 0 }
+            }
+            let hide = sexpr_child_bool(e, "hide", false)
+            Property { name, value, at, hide }
+        }
+        _ => Property { name: "", value: "", at: Pt { x: 0, y: 0 }, hide: false }
+    }
+}
+
+// Extract unit and body_style from KiCad sub-symbol name like "Foo_1_1" or "Bar_0_1".
+priv fn parse_subsymbol_unit_body(sub_name: str) -> (i64, i64) {
+    let parts = sub_name.split("_")
+    let n = parts.len()
+    if n >= 2 {
+        let u = parse_i64_or(parts[n - 2], 0)
+        let b = parse_i64_or(parts[n - 1], 0)
+        (u, b)
+    } else {
+        (0, 0)
+    }
+}
+
+priv fn parse_lib_pin(e: SExpr, unit: i64, body_style: i64) -> LibPin {
+    match e {
+        .List(items) => {
+            let ptype: PinType = if items.len() >= 2 {
+                parse_pin_type(sexpr_as_str(items[1]) ?? "")
+            } else { PinType.Unspecified }
+            let pshape: PinShape = if items.len() >= 3 {
+                parse_pin_shape(sexpr_as_str(items[2]) ?? "")
+            } else { PinShape.Line }
+            let at_res: (Pt, i64) = if sexpr_child(e, "at") is .Some(at_node) {
+                parse_at(at_node)
+            } else {
+                (Pt { x: 0, y: 0 }, 0)
+            }
+            let length = if sexpr_child_str(e, "length") is .Some(ls) {
+                parse_mm_to_nm(ls)
+            } else { 0 }
+            let name = sexpr_child_str(e, "name") ?? ""
+            let number = sexpr_child_str(e, "number") ?? ""
+            let hide = sexpr_child_bool(e, "hide", false)
+            let alternates: Vec<str> = []
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "alternate" {
+                        match items[i] {
+                            .List(ai) => {
+                                if ai.len() >= 2 {
+                                    if sexpr_as_str(ai[1]) is .Some(aname) {
+                                        alternates.push(move aname)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+            LibPin {
+                pin_type: ptype
+                shape: pshape
+                at: at_res.0
+                angle: at_res.1
+                length
+                name
+                number
+                unit
+                body_style
+                hide
+                alternates
+            }
+        }
+        _ => LibPin {
+            pin_type: .Unspecified
+            shape: .Line
+            at: Pt { x: 0, y: 0 }
+            angle: 0
+            length: 0
+            name: ""
+            number: ""
+            unit
+            body_style
+            hide: false
+            alternates: []
+        }
+    }
+}
+
+priv fn parse_lib_symbol(e: SExpr) -> LibSymbol {
+    match e {
+        .List(items) => {
+            let name = if items.len() >= 2 { sexpr_as_str(items[1]) ?? "" } else { "" }
+            let extends = sexpr_child_str(e, "extends") ?? ""
+            let power_scope = PowerScope.None
+            if sexpr_child(e, "power") is .Some(pw) {
+                match pw {
+                    .List(pi) => {
+                        if pi.len() >= 2 {
+                            let scope_str = sexpr_as_str(pi[1]) ?? "global"
+                            if scope_str == "local" {
+                                power_scope = .Local
+                            } else {
+                                power_scope = .Global
+                            }
+                        } else {
+                            power_scope = .Global
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let pin_numbers_hide = if sexpr_child(e, "pin_numbers") is .Some(pn) {
+                sexpr_child_bool(pn, "hide", false)
+            } else { false }
+            let pin_names_hide = if sexpr_child(e, "pin_names") is .Some(pn) {
+                sexpr_child_bool(pn, "hide", false)
+            } else { false }
+            let in_bom = sexpr_child_bool(e, "in_bom", true)
+            let on_board = sexpr_child_bool(e, "on_board", true)
+            let exclude_from_sim = sexpr_child_bool(e, "exclude_from_sim", false)
+            let properties: Vec<Property> = []
+            let pins: Vec<LibPin> = []
+            let max_unit: i64 = 1
+
+            let i: u64 = 2
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "property" {
+                        properties.push(parse_property(items[i]))
+                    } else if t == "symbol" {
+                        // Sub-symbol containing pins & graphics
+                        match items[i] {
+                            .List(sub_items) => {
+                                let sub_name = if sub_items.len() >= 2 {
+                                    sexpr_as_str(sub_items[1]) ?? ""
+                                } else { "" }
+                                let ub = parse_subsymbol_unit_body(sub_name)
+                                if ub.0 > max_unit {
+                                    max_unit = ub.0
+                                }
+                                let j: u64 = 2
+                                while j < sub_items.len() {
+                                    if sexpr_tag(sub_items[j]) is .Some(st) {
+                                        if st == "pin" {
+                                            pins.push(parse_lib_pin(sub_items[j], ub.0, ub.1))
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            LibSymbol {
+                name
+                extends
+                power_scope
+                pin_numbers_hide
+                pin_names_hide
+                in_bom
+                on_board
+                exclude_from_sim
+                properties
+                pins
+                unit_count: max_unit
+            }
+        }
+        _ => LibSymbol {
+            name: ""
+            extends: ""
+            power_scope: .None
+            pin_numbers_hide: false
+            pin_names_hide: false
+            in_bom: true
+            on_board: true
+            exclude_from_sim: false
+            properties: []
+            pins: []
+            unit_count: 1
+        }
+    }
+}
+
+priv fn parse_wire_segments(e: SExpr, is_bus: bool) -> Vec<Wire> {
+    let out: Vec<Wire> = []
+    let uuid = sexpr_child_str(e, "uuid") ?? ""
+    if sexpr_child(e, "pts") is .Some(pts_node) {
+        match pts_node {
+            .List(items) => {
+                let pts: Vec<Pt> = []
+                let i: u64 = 1
+                while i < items.len() {
+                    if sexpr_tag(items[i]) is .Some(t) {
+                        if t == "xy" {
+                            pts.push(parse_xy(items[i]))
+                        }
+                    }
+                    i += 1
+                }
+                let k: u64 = 0
+                while k + 1 < pts.len() {
+                    out.push(Wire {
+                        p1: pts[k]
+                        p2: pts[k + 1]
+                        uuid: uuid.clone()
+                        is_bus
+                    })
+                    k += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn parse_bus_entry(e: SExpr) -> BusEntry {
+    let at = if sexpr_child(e, "at") is .Some(n) { parse_at(n).0 } else { Pt { x: 0, y: 0 } }
+    let sz = if sexpr_child(e, "size") is .Some(n) { parse_xy(n) } else { Pt { x: 0, y: 0 } }
+    let uuid = sexpr_child_str(e, "uuid") ?? ""
+    BusEntry { at, size_x: sz.x, size_y: sz.y, uuid }
+}
+
+priv fn parse_bus_alias(e: SExpr) -> BusAlias {
+    match e {
+        .List(items) => {
+            let name = if items.len() >= 2 { sexpr_as_str(items[1]) ?? "" } else { "" }
+            let members: Vec<str> = []
+            if sexpr_child(e, "members") is .Some(mnode) {
+                match mnode {
+                    .List(mi) => {
+                        let i: u64 = 1
+                        while i < mi.len() {
+                            if sexpr_as_str(mi[i]) is .Some(ms) {
+                                members.push(move ms)
+                            }
+                            i += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            BusAlias { name, members }
+        }
+        _ => BusAlias { name: "", members: [] }
+    }
+}
+
+priv fn parse_label(e: SExpr, kind: LabelKind) -> SchLabel {
+    match e {
+        .List(items) => {
+            let text = if items.len() >= 2 { sexpr_as_str(items[1]) ?? "" } else { "" }
+            let shape: LabelShape = if sexpr_child_str(e, "shape") is .Some(ss) {
+                parse_label_shape(ss)
+            } else { LabelShape.Passive }
+            let at_res: (Pt, i64) = if sexpr_child(e, "at") is .Some(n) {
+                parse_at(n)
+            } else { (Pt { x: 0, y: 0 }, 0) }
+            let uuid = sexpr_child_str(e, "uuid") ?? ""
+            SchLabel { kind, text, shape, at: at_res.0, angle: at_res.1, uuid }
+        }
+        _ => SchLabel { kind, text: "", shape: .Passive, at: Pt { x: 0, y: 0 }, angle: 0, uuid: "" }
+    }
+}
+
+priv fn parse_placed_symbol(e: SExpr) -> PlacedSymbol {
+    let lib_id = sexpr_child_str(e, "lib_id") ?? ""
+    let lib_name = sexpr_child_str(e, "lib_name") ?? ""
+    let at_res: (Pt, i64) = if sexpr_child(e, "at") is .Some(n) {
+        parse_at(n)
+    } else { (Pt { x: 0, y: 0 }, 0) }
+    let mirror_x = false
+    let mirror_y = false
+    let unit = if sexpr_child_str(e, "unit") is .Some(us) { parse_i64_or(us, 1) } else { 1 }
+    let body_style = if sexpr_child_str(e, "body_style") is .Some(bs) {
+        parse_i64_or(bs, 1)
+    } else if sexpr_child_str(e, "convert") is .Some(cs) {
+        parse_i64_or(cs, 1)
+    } else { 1 }
+    let in_bom = sexpr_child_bool(e, "in_bom", true)
+    let on_board = sexpr_child_bool(e, "on_board", true)
+    let exclude_from_sim = sexpr_child_bool(e, "exclude_from_sim", false)
+    let dnp = sexpr_child_bool(e, "dnp", false)
+    let uuid = sexpr_child_str(e, "uuid") ?? ""
+    let properties: Vec<Property> = []
+    let pin_uuids: Vec<PinUuid> = []
+    let instances: Vec<SymbolInstanceOverride> = []
+
+    match e {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "mirror" {
+                        if sexpr_child_str(e, "mirror") is .Some(ms) {
+                            if ms == "x" { mirror_x = true }
+                            if ms == "y" { mirror_y = true }
+                        }
+                        // Also check directly on items[i] in case of multiple mirror tags
+                        match items[i] {
+                            .List(mi) => {
+                                if mi.len() >= 2 {
+                                    let axis = sexpr_as_str(mi[1]) ?? ""
+                                    if axis == "x" { mirror_x = true }
+                                    if axis == "y" { mirror_y = true }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if t == "property" {
+                        properties.push(parse_property(items[i]))
+                    } else if t == "pin" {
+                        match items[i] {
+                            .List(pi) => {
+                                let num = if pi.len() >= 2 { sexpr_as_str(pi[1]) ?? "" } else { "" }
+                                let pu = sexpr_child_str(items[i], "uuid") ?? ""
+                                pin_uuids.push(PinUuid { number: num, uuid: pu })
+                            }
+                            _ => {}
+                        }
+                    } else if t == "instances" {
+                        match items[i] {
+                            .List(inst_items) => {
+                                let j: u64 = 1
+                                while j < inst_items.len() {
+                                    if sexpr_tag(inst_items[j]) is .Some(ptag) {
+                                        if ptag == "project" {
+                                            match inst_items[j] {
+                                                .List(proj_items) => {
+                                                    let pname = if proj_items.len() >= 2 {
+                                                        sexpr_as_str(proj_items[1]) ?? ""
+                                                    } else { "" }
+                                                    let k: u64 = 2
+                                                    while k < proj_items.len() {
+                                                        if sexpr_tag(proj_items[k]) is .Some(pathtag) {
+                                                            if pathtag == "path" {
+                                                                match proj_items[k] {
+                                                                    .List(path_items) => {
+                                                                        let pstr = if path_items.len() >= 2 {
+                                                                            sexpr_as_str(path_items[1]) ?? ""
+                                                                        } else { "" }
+                                                                        let r = sexpr_child_str(proj_items[k], "reference") ?? ""
+                                                                        let u = if sexpr_child_str(proj_items[k], "unit") is .Some(us) {
+                                                                            parse_i64_or(us, 0)
+                                                                        } else { 0 }
+                                                                        instances.push(SymbolInstanceOverride {
+                                                                            project: pname.clone()
+                                                                            path: pstr
+                                                                            reference: r
+                                                                            unit: u
+                                                                        })
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                        k += 1
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+
+    PlacedSymbol {
+        lib_id
+        lib_name
+        at: at_res.0
+        angle: at_res.1
+        mirror_x
+        mirror_y
+        unit
+        body_style
+        in_bom
+        on_board
+        exclude_from_sim
+        dnp
+        uuid
+        properties
+        pin_uuids
+        instances
+    }
+}
+
+priv fn parse_sub_sheet(e: SExpr) -> SubSheet {
+    let uuid = sexpr_child_str(e, "uuid") ?? ""
+    let at = if sexpr_child(e, "at") is .Some(n) { parse_at(n).0 } else { Pt { x: 0, y: 0 } }
+    let sz = if sexpr_child(e, "size") is .Some(n) { parse_xy(n) } else { Pt { x: 0, y: 0 } }
+    let dnp = sexpr_child_bool(e, "dnp", false)
+    let in_bom = sexpr_child_bool(e, "in_bom", true)
+    let on_board = sexpr_child_bool(e, "on_board", true)
+    let exclude_from_sim = sexpr_child_bool(e, "exclude_from_sim", false)
+    let name = ""
+    let file = ""
+    let pins: Vec<SheetPin> = []
+    let instances: Vec<SheetInstanceOverride> = []
+
+    match e {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "property" {
+                        let p = parse_property(items[i])
+                        if p.name == "Sheetname" || p.name == "Sheet name" {
+                            name = p.value
+                        } else if p.name == "Sheetfile" || p.name == "Sheet file" {
+                            file = p.value
+                        }
+                    } else if t == "pin" {
+                        match items[i] {
+                            .List(pi) => {
+                                let pname = if pi.len() >= 2 { sexpr_as_str(pi[1]) ?? "" } else { "" }
+                                let pshape: LabelShape = if pi.len() >= 3 {
+                                    parse_label_shape(sexpr_as_str(pi[2]) ?? "")
+                                } else { LabelShape.Passive }
+                                let at_res: (Pt, i64) = if sexpr_child(items[i], "at") is .Some(an) {
+                                    parse_at(an)
+                                } else { (Pt { x: 0, y: 0 }, 0) }
+                                let pu = sexpr_child_str(items[i], "uuid") ?? ""
+                                pins.push(SheetPin {
+                                    name: pname
+                                    shape: pshape
+                                    at: at_res.0
+                                    angle: at_res.1
+                                    uuid: pu
+                                })
+                            }
+                            _ => {}
+                        }
+                    } else if t == "instances" {
+                        match items[i] {
+                            .List(inst_items) => {
+                                let j: u64 = 1
+                                while j < inst_items.len() {
+                                    if sexpr_tag(inst_items[j]) is .Some(ptag) {
+                                        if ptag == "project" {
+                                            match inst_items[j] {
+                                                .List(proj_items) => {
+                                                    let pname = if proj_items.len() >= 2 {
+                                                        sexpr_as_str(proj_items[1]) ?? ""
+                                                    } else { "" }
+                                                    let k: u64 = 2
+                                                    while k < proj_items.len() {
+                                                        if sexpr_tag(proj_items[k]) is .Some(pathtag) {
+                                                            if pathtag == "path" {
+                                                                match proj_items[k] {
+                                                                    .List(path_items) => {
+                                                                        let pstr = if path_items.len() >= 2 {
+                                                                            sexpr_as_str(path_items[1]) ?? ""
+                                                                        } else { "" }
+                                                                        let pg = sexpr_child_str(proj_items[k], "page") ?? ""
+                                                                        instances.push(SheetInstanceOverride {
+                                                                            project: pname.clone()
+                                                                            path: pstr
+                                                                            page: pg
+                                                                        })
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                        k += 1
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+
+    SubSheet {
+        uuid
+        at
+        size_x: sz.x
+        size_y: sz.y
+        name
+        file
+        dnp
+        in_bom
+        on_board
+        exclude_from_sim
+        pins
+        instances
+    }
+}
+
+priv fn parse_title_block(e: SExpr) -> TitleBlock {
+    let title = sexpr_child_str(e, "title") ?? ""
+    let date = sexpr_child_str(e, "date") ?? ""
+    let rev = sexpr_child_str(e, "rev") ?? ""
+    let company = sexpr_child_str(e, "company") ?? ""
+    let comments: Vec<str> = []
+    match e {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "comment" {
+                        match items[i] {
+                            .List(ci) => {
+                                if ci.len() >= 3 {
+                                    if sexpr_as_str(ci[2]) is .Some(cs) {
+                                        comments.push(move cs)
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    TitleBlock { title, date, rev, company, comments }
+}
+
+pub fn parse_schematic_str(src: str, file_path: str) -> SchematicSheet fails { ParseError } {
+    let root = parse_sexpr(src)?
+    let version = if sexpr_child_str(root, "version") is .Some(vs) {
+        parse_i64_or(vs, 0)
+    } else { 0 }
+    let uuid = sexpr_child_str(root, "uuid") ?? ""
+    let paper = sexpr_child_str(root, "paper") ?? ""
+    let title_block = if sexpr_child(root, "title_block") is .Some(tb) {
+        parse_title_block(tb)
+    } else {
+        TitleBlock { title: "", date: "", rev: "", company: "", comments: [] }
+    }
+    let lib_symbols: Vec<LibSymbol> = []
+    let wires: Vec<Wire> = []
+    let buses: Vec<Wire> = []
+    let bus_entries: Vec<BusEntry> = []
+    let bus_aliases: Vec<BusAlias> = []
+    let junctions: Vec<Junction> = []
+    let no_connects: Vec<NoConnect> = []
+    let labels: Vec<SchLabel> = []
+    let symbols: Vec<PlacedSymbol> = []
+    let sheets: Vec<SubSheet> = []
+
+    match root {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if sexpr_tag(items[i]) is .Some(t) {
+                    if t == "lib_symbols" {
+                        match items[i] {
+                            .List(ls_items) => {
+                                let j: u64 = 1
+                                while j < ls_items.len() {
+                                    if sexpr_tag(ls_items[j]) is .Some(st) {
+                                        if st == "symbol" {
+                                            lib_symbols.push(parse_lib_symbol(ls_items[j]))
+                                        }
+                                    }
+                                    j += 1
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if t == "wire" {
+                        let segs = parse_wire_segments(items[i], false)
+                        for seg in segs {
+                            wires.push(seg.clone())
+                        }
+                    } else if t == "bus" {
+                        let segs = parse_wire_segments(items[i], true)
+                        for seg in segs {
+                            buses.push(seg.clone())
+                        }
+                    } else if t == "bus_entry" {
+                        bus_entries.push(parse_bus_entry(items[i]))
+                    } else if t == "bus_alias" {
+                        bus_aliases.push(parse_bus_alias(items[i]))
+                    } else if t == "junction" {
+                        let at = if sexpr_child(items[i], "at") is .Some(n) {
+                            parse_at(n).0
+                        } else { Pt { x: 0, y: 0 } }
+                        let diam = if sexpr_child_str(items[i], "diameter") is .Some(ds) {
+                            parse_mm_to_nm(ds)
+                        } else { 0 }
+                        let ju = sexpr_child_str(items[i], "uuid") ?? ""
+                        junctions.push(Junction { at, diameter: diam, uuid: ju })
+                    } else if t == "no_connect" {
+                        let at = if sexpr_child(items[i], "at") is .Some(n) {
+                            parse_at(n).0
+                        } else { Pt { x: 0, y: 0 } }
+                        let nu = sexpr_child_str(items[i], "uuid") ?? ""
+                        no_connects.push(NoConnect { at, uuid: nu })
+                    } else if t == "label" {
+                        labels.push(parse_label(items[i], .Local))
+                    } else if t == "global_label" {
+                        labels.push(parse_label(items[i], .Global))
+                    } else if t == "hierarchical_label" {
+                        labels.push(parse_label(items[i], .Hierarchical))
+                    } else if t == "symbol" {
+                        symbols.push(parse_placed_symbol(items[i]))
+                    } else if t == "sheet" {
+                        sheets.push(parse_sub_sheet(items[i]))
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+
+    SchematicSheet {
+        file_path: file_path.clone()
+        version
+        uuid
+        paper
+        title_block
+        lib_symbols
+        wires
+        buses
+        bus_entries
+        bus_aliases
+        junctions
+        no_connects
+        labels
+        symbols
+        sheets
+    }
+}
+
+pub fn default_erc_settings() -> ErcSettings {
+    ErcSettings {
+        pin_map: []
+        severities: Map.new()
+        exclusions: []
+    }
+}
+
+// ============================================================================
+// Lossless KiCad 10 S-Expression Serializer & Programmatic Mutations
+// ============================================================================
+
+pub fn nm_to_mm_str(nm: i64) -> str {
+    let neg = nm < 0
+    let abs_nm = if neg { -nm } else { nm }
+    let whole = abs_nm / 1000000
+    let frac = abs_nm % 1000000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 {
+        return "$sign$whole"
+    }
+    // Trim trailing zeros from 6-digit fractional part
+    let f = frac
+    let digits: u64 = 6
+    while digits > 0 && (f % 10) == 0 {
+        f = f / 10
+        digits -= 1
+    }
+    let f_str = "$f"
+    let zeros = std.bytes.Bytes.new()
+    while zeros.len() + f_str.len() < digits {
+        zeros.push_byte(48)
+    }
+    let pad = zeros.to_str() catch { _ => "" }
+    "$sign$whole.$pad$f_str"
+}
+
+priv fn push_quoted_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+priv fn serialize_sexpr_into(e: SExpr, depth: u64, mut out: std.bytes.Bytes) {
+    match e {
+        .Atom(s) => out.push_str(s)
+        .Str(s) => push_quoted_str(mut out, s)
+        .List(items) => {
+            out.push_byte(40)
+            let has_sublist = false
+            for it in items {
+                if it is .List(_) {
+                    has_sublist = true
+                    break
+                }
+            }
+            let i: u64 = 0
+            while i < items.len() {
+                if i > 0 {
+                    if has_sublist && items[i] is .List(_) {
+                        out.push_byte(10)
+                        let d: u64 = 0
+                        while d <= depth {
+                            out.push_byte(9)
+                            d += 1
+                        }
+                    } else {
+                        out.push_byte(32)
+                    }
+                }
+                serialize_sexpr_into(items[i], depth + 1, mut out)
+                i += 1
+            }
+            if has_sublist {
+                out.push_byte(10)
+                let d: u64 = 0
+                while d < depth {
+                    out.push_byte(9)
+                    d += 1
+                }
+            }
+            out.push_byte(41)
+        }
+    }
+}
+
+pub fn serialize_sexpr(e: SExpr) -> str {
+    let out = std.bytes.Bytes.new()
+    serialize_sexpr_into(e, 0, mut out)
+    out.push_byte(10)
+    out.to_str() catch { _ => "" }
+}
+
+// Append a top-level S-expression node inside `(kicad_sch ...)` before `(sheet_instances ...)` (if present).
+pub fn append_sch_item(root: SExpr, item: SExpr) -> SExpr {
+    match root {
+        .List(items) => {
+            let out: Vec<SExpr> = []
+            let inserted = false
+            for it in items {
+                if !inserted {
+                    if sexpr_tag(it) is .Some(t) {
+                        if t == "sheet_instances" || t == "embedded_fonts" {
+                            out.push(item.clone())
+                            inserted = true
+                        }
+                    }
+                }
+                out.push(it.clone())
+            }
+            if !inserted {
+                out.push(item.clone())
+            }
+            SExpr.List(move out)
+        }
+        other => other.clone()
+    }
+}
+
+pub fn make_wire_sexpr(p1: Pt, p2: Pt, uuid: str, is_bus: bool) -> SExpr {
+    let tag = if is_bus { "bus" } else { "wire" }
+    SExpr.List([
+        SExpr.Atom(tag),
+        SExpr.List([
+            SExpr.Atom("pts"),
+            SExpr.List([SExpr.Atom("xy"), SExpr.Atom(nm_to_mm_str(p1.x)), SExpr.Atom(nm_to_mm_str(p1.y))]),
+            SExpr.List([SExpr.Atom("xy"), SExpr.Atom(nm_to_mm_str(p2.x)), SExpr.Atom(nm_to_mm_str(p2.y))])
+        ]),
+        SExpr.List([
+            SExpr.Atom("stroke"),
+            SExpr.List([SExpr.Atom("width"), SExpr.Atom("0")]),
+            SExpr.List([SExpr.Atom("type"), SExpr.Atom("default")])
+        ]),
+        SExpr.List([SExpr.Atom("uuid"), SExpr.Str(uuid.clone())])
+    ])
+}
+
+pub fn make_label_sexpr(kind: LabelKind, text: str, at: Pt, angle: i64, uuid: str) -> SExpr {
+    let tag = match kind {
+        .Local => "label"
+        .Hierarchical => "hierarchical_label"
+        .Global => "global_label"
+    }
+    SExpr.List([
+        SExpr.Atom(tag),
+        SExpr.Str(text.clone()),
+        SExpr.List([SExpr.Atom("at"), SExpr.Atom(nm_to_mm_str(at.x)), SExpr.Atom(nm_to_mm_str(at.y)), SExpr.Atom("$angle")]),
+        SExpr.List([
+            SExpr.Atom("effects"),
+            SExpr.List([SExpr.Atom("font"), SExpr.List([SExpr.Atom("size"), SExpr.Atom("1.27"), SExpr.Atom("1.27")])])
+        ]),
+        SExpr.List([SExpr.Atom("uuid"), SExpr.Str(uuid.clone())])
+    ])
+}
+
+pub fn make_junction_sexpr(at: Pt, uuid: str) -> SExpr {
+    SExpr.List([
+        SExpr.Atom("junction"),
+        SExpr.List([SExpr.Atom("at"), SExpr.Atom(nm_to_mm_str(at.x)), SExpr.Atom(nm_to_mm_str(at.y))]),
+        SExpr.List([SExpr.Atom("diameter"), SExpr.Atom("0")]),
+        SExpr.List([SExpr.Atom("color"), SExpr.Atom("0"), SExpr.Atom("0"), SExpr.Atom("0"), SExpr.Atom("0")]),
+        SExpr.List([SExpr.Atom("uuid"), SExpr.Str(uuid.clone())])
+    ])
+}
+
+pub fn make_no_connect_sexpr(at: Pt, uuid: str) -> SExpr {
+    SExpr.List([
+        SExpr.Atom("no_connect"),
+        SExpr.List([SExpr.Atom("at"), SExpr.Atom(nm_to_mm_str(at.x)), SExpr.Atom(nm_to_mm_str(at.y))]),
+        SExpr.List([SExpr.Atom("uuid"), SExpr.Str(uuid.clone())])
+    ])
+}
+
+pub fn save_sexpr_file(path: str, root: SExpr) needs { std.sys.Fs } fails { ParseError } {
+    let txt = serialize_sexpr(root)
+    std.sys.write_text(path, txt) catch {
+        _ => fail ParseError { msg: "failed to write $path", pos: 0 }
+    }
+}
+
+// Load ERC settings (`pin_map`, `erc_exclusions`, `rule_severities`) from sibling `.kicad_pro`.
+pub fn load_erc_settings_from_pro(pro_path: str) -> ErcSettings needs { std.sys.Fs } {
+    let settings = default_erc_settings()
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return settings }
+    let root = std.json.Value.parse(raw) catch { _ => return settings }
+    if root.get_view("erc") is .Some(erc_obj) {
+        if erc_obj.get_view("pin_map") is .Some(pm) {
+            let r: u64 = 0
+            while r < pm.len() {
+                if pm.at_view(r) is .Some(row_val) {
+                    let row: Vec<i64> = []
+                    let c: u64 = 0
+                    while c < row_val.len() {
+                        if row_val.at_view(c) is .Some(cell) {
+                            row.push(cell.as_i64() ?? 0)
+                        }
+                        c += 1
+                    }
+                    settings.pin_map.push(move row)
+                }
+                r += 1
+            }
+        }
+        if erc_obj.get_view("erc_exclusions") is .Some(excl) {
+            let i: u64 = 0
+            while i < excl.len() {
+                if excl.at_view(i) is .Some(ev) {
+                    if ev.as_str() is .Some(es) {
+                        settings.exclusions.push(move es)
+                    }
+                }
+                i += 1
+            }
+        }
+        if erc_obj.get_view("rule_severities") is .Some(sevs) {
+            let known_rules: Vec<str> = [
+                "bus_definition_conflict", "bus_entry_needed", "bus_to_bus_conflict",
+                "bus_to_net_conflict", "conflicting_netclasses", "different_unit_footprint",
+                "different_unit_net", "duplicate_reference", "duplicate_sheet_names",
+                "endpoint_off_grid", "extra_units", "footprint_link_issues",
+                "four_way_junction", "global_label_dangling", "hier_label_mismatch",
+                "label_dangling", "lib_symbol_issues", "lib_symbol_mismatch",
+                "missing_bidi_pin", "missing_input_pin", "missing_power_pin",
+                "missing_unit", "multiple_net_names", "net_not_bus_member",
+                "no_connect_connected", "no_connect_dangling", "pin_not_connected",
+                "pin_not_driven", "pin_to_pin", "power_pin_not_driven",
+                "similar_labels", "similar_power", "simulation_model_issue",
+                "single_global_label", "unannotated", "unconnected_wire_endpoint",
+                "unit_value_mismatch", "unresolved_variable", "wire_dangling"
+            ]
+            for rk in known_rules {
+                if sevs.get_view(rk) is .Some(sv) {
+                    if sv.as_str() is .Some(ss) {
+                        settings.severities.insert(rk.clone(), move ss)
+                    }
+                }
+            }
+        }
+    }
+    settings
+}
+
+pub fn load_schematic_file(path: str) -> SchematicSheet needs { std.sys.Fs } fails { ParseError } {
+    let src = std.sys.Fs.read_text(path) catch {
+        _ => fail ParseError { msg: "failed to read $path", pos: 0 }
+    }
+    parse_schematic_str(src, path.clone())?
+}
+
+// Recursively load a root .kicad_sch and all referenced hierarchical sub-sheets.
+pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { std.sys.Fs } fails { ParseError } {
+    let norm_root = std.path.normalize(root_sch_path)
+    let root_sheet = load_schematic_file(norm_root)?
+    let root_uuid = root_sheet.uuid.clone()
+    let sheets_by_file: Map<str, SchematicSheet> = Map.new()
+
+    // Derive project name from filename stem
+    let base_dir = std.path.parent(norm_root) catch { _ => "." }
+    let project_name = norm_root.clone()
+    let slash_parts = norm_root.split("/")
+    if !slash_parts.is_empty() {
+        let fname = slash_parts[slash_parts.len() - 1].clone()
+        if fname.ends_with(".kicad_sch") {
+            let stem_len = fname.len() - 10
+            project_name = fname[0..stem_len].clone()
+        } else {
+            project_name = fname
+        }
+    }
+
+    let queue: Vec<str> = []
+    for sub in root_sheet.sheets {
+        if !sub.file.is_empty() {
+            let sub_path = std.path.normalize(std.path.join(base_dir, sub.file))
+            queue.push(move sub_path)
+        }
+    }
+    sheets_by_file.insert(norm_root.clone(), move root_sheet)
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur_path = queue[qi].clone()
+        qi += 1
+        if sheets_by_file.contains(cur_path) {
+            continue
+        }
+        let sh = load_schematic_file(cur_path)?
+        let sh_dir = std.path.parent(cur_path) catch { _ => base_dir.clone() }
+        for sub in sh.sheets {
+            if !sub.file.is_empty() {
+                let child_path = std.path.normalize(std.path.join(sh_dir, sub.file))
+                if !sheets_by_file.contains(child_path) {
+                    queue.push(move child_path)
+                }
+            }
+        }
+        sheets_by_file.insert(cur_path, move sh)
+    }
+
+    let pro_path = std.path.join(base_dir, "$project_name.kicad_pro")
+    let erc_settings = load_erc_settings_from_pro(pro_path)
+
+    SchematicProject {
+        root_path: norm_root
+        project_name
+        root_uuid
+        sheets_by_file
+        erc_settings
+    }
+}

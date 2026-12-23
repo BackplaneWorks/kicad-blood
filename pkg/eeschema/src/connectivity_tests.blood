@@ -1,0 +1,332 @@
+namespace eeschema.connectivity_tests
+
+test "parse_mm_to_nm exact" {
+    assert eeschema.schematic.parse_mm_to_nm("0") == 0
+    assert eeschema.schematic.parse_mm_to_nm("25.4") == 25400000
+    assert eeschema.schematic.parse_mm_to_nm("-3.81") == -3810000
+    assert eeschema.schematic.parse_mm_to_nm("0.127") == 127000
+    assert eeschema.schematic.parse_mm_to_nm("1.270000") == 1270000
+    assert eeschema.schematic.parse_mm_to_nm("307.34") == 307340000
+}
+
+test "sexpr parser basic" {
+    let e = eeschema.schematic.parse_sexpr("(kicad_sch (version 20261130) (uuid \"abc-123\"))") catch {
+        _ => {
+            assert false
+            eeschema.schematic.SExpr.Atom("")
+        }
+    }
+    assert (eeschema.schematic.sexpr_tag(e) ?? "") == "kicad_sch"
+    assert (eeschema.schematic.sexpr_child_str(e, "version") ?? "") == "20261130"
+    assert (eeschema.schematic.sexpr_child_str(e, "uuid") ?? "") == "abc-123"
+}
+
+test "bus notation expansion" {
+    let aliases: Vec<eeschema.schematic.BusAlias> = [
+        eeschema.schematic.BusAlias { name: "I2C", members: ["SDA", "SCL"] }
+    ]
+    let g = eeschema.connectivity.expand_bus_members("{VREF VOFS VLIM}", aliases)
+    assert g.0 == true
+    assert g.1.len() == 3
+    assert g.1[0] == "VREF"
+    assert g.1[1] == "VOFS"
+    assert g.1[2] == "VLIM"
+
+    let v = eeschema.connectivity.expand_bus_members("D[0..3]", aliases)
+    assert v.0 == true
+    assert v.1.len() == 4
+    assert v.1[0] == "D0"
+    assert v.1[3] == "D3"
+
+    let a = eeschema.connectivity.expand_bus_members("{I2C}", aliases)
+    assert a.0 == true
+    assert a.1.len() == 2
+    assert a.1[0] == "SDA"
+    assert a.1[1] == "SCL"
+
+    let p = eeschema.connectivity.expand_bus_members("SPI:{MOSI MISO}", aliases)
+    assert p.0 == true
+    assert p.1.len() == 2
+    assert p.1[0] == "SPI.MOSI"
+    assert p.1[1] == "SPI.MISO"
+
+    let s = eeschema.connectivity.expand_bus_members("CLK", aliases)
+    assert s.0 == false
+    assert s.1.len() == 1
+    assert s.1[0] == "CLK"
+}
+
+test "wire crossing without junction does not short" {
+    let sch_src = """
+(kicad_sch
+  (version 20261130)
+  (uuid "root-1")
+  (lib_symbols
+    (symbol "Device:R"
+      (symbol "R_1_1"
+        (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -2.54 90) (length 1.27) (name "~") (number "2"))
+      )
+    )
+  )
+  (wire (pts (xy 0 10) (xy 20 10)) (uuid "w1"))
+  (wire (pts (xy 10 0) (xy 10 20)) (uuid "w2"))
+  (label "NET_H" (at 0 10 0) (uuid "l1"))
+  (label "NET_V" (at 10 0 0) (uuid "l2"))
+  (symbol (lib_id "Device:R") (at 20 12.54 0) (unit 1) (uuid "s1")
+    (property "Reference" "R1" (at 20 12.54 0))
+    (property "Value" "10k" (at 20 12.54 0))
+  )
+  (symbol (lib_id "Device:R") (at 10 22.54 0) (unit 1) (uuid "s2")
+    (property "Reference" "R2" (at 10 22.54 0))
+    (property "Value" "10k" (at 10 22.54 0))
+  )
+)
+"""
+    let sh = eeschema.schematic.parse_schematic_str(sch_src, "test.kicad_sch") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let m: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+    m.insert("test.kicad_sch", move sh)
+    let proj = eeschema.schematic.SchematicProject {
+        root_path: "test.kicad_sch"
+        project_name: "test"
+        root_uuid: "root-1"
+        sheets_by_file: m
+        erc_settings: eeschema.schematic.default_erc_settings()
+    }
+    let res = eeschema.connectivity.solve(proj)
+    assert res.instances.len() == 2
+    // R1 pin 1 is at (20, 10) -> /NET_H; R2 pin 1 is at (10, 20) -> /NET_V
+    assert res.instances[0].pins[0].net_name == "/NET_H"
+    assert res.instances[1].pins[0].net_name == "/NET_V"
+    assert res.instances[0].pins[0].net_id != res.instances[1].pins[0].net_id
+}
+
+test "wire crossing WITH junction connects" {
+    let sch_src = """
+(kicad_sch
+  (version 20261130)
+  (uuid "root-1")
+  (lib_symbols
+    (symbol "Device:R"
+      (symbol "R_1_1"
+        (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -2.54 90) (length 1.27) (name "~") (number "2"))
+      )
+    )
+  )
+  (wire (pts (xy 0 10) (xy 20 10)) (uuid "w1"))
+  (wire (pts (xy 10 0) (xy 10 20)) (uuid "w2"))
+  (junction (at 10 10) (diameter 0) (uuid "j1"))
+  (label "JOINED" (at 0 10 0) (uuid "l1"))
+  (symbol (lib_id "Device:R") (at 20 12.54 0) (unit 1) (uuid "s1")
+    (property "Reference" "R1" (at 20 12.54 0))
+    (property "Value" "10k" (at 20 12.54 0))
+  )
+  (symbol (lib_id "Device:R") (at 10 22.54 0) (unit 1) (uuid "s2")
+    (property "Reference" "R2" (at 10 22.54 0))
+    (property "Value" "10k" (at 10 22.54 0))
+  )
+)
+"""
+    let sh = eeschema.schematic.parse_schematic_str(sch_src, "test.kicad_sch") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let m: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+    m.insert("test.kicad_sch", move sh)
+    let proj = eeschema.schematic.SchematicProject {
+        root_path: "test.kicad_sch"
+        project_name: "test"
+        root_uuid: "root-1"
+        sheets_by_file: m
+        erc_settings: eeschema.schematic.default_erc_settings()
+    }
+    let res = eeschema.connectivity.solve(proj)
+    assert res.instances[0].pins[0].net_id == res.instances[1].pins[0].net_id
+    assert res.instances[0].pins[0].net_name == "/JOINED"
+}
+
+test "real schematic MVAVE_FM1 loads and solves" {
+    provide { std.sys.Host } {
+        let path = "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch"
+        if !(std.sys.Fs.exists(path) catch { _ => false }) {
+            return
+        }
+        let proj = eeschema.schematic.load_project_schematic(path) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let res = eeschema.connectivity.solve(proj)
+        assert res.sheets.len() >= 6
+        assert res.instances.len() >= 200
+        assert res.nets.len() >= 150
+        let found_3v3 = false
+        for net in res.nets {
+            if net.name == "+3V3" {
+                found_3v3 = true
+            }
+        }
+        assert found_3v3
+    }
+}
+
+test "real schematic usb-test-board loads and solves" {
+    provide { std.sys.Host } {
+        let path = "/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch"
+        if !(std.sys.Fs.exists(path) catch { _ => false }) {
+            return
+        }
+        let proj = eeschema.schematic.load_project_schematic(path) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let res = eeschema.connectivity.solve(proj)
+        assert res.sheets.len() >= 2
+        assert res.instances.len() >= 150
+        assert res.nets.len() >= 140
+    }
+}
+
+test "differential oracle dump and timing" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [
+            ("fm1", "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch"),
+            ("fcc", "/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch"),
+            ("qpp", "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch")
+        ]
+        for c in cases {
+            let name = c.0
+            let path = c.1
+            if !(std.sys.Fs.exists(path) catch { _ => false }) {
+                continue
+            }
+            let proj = eeschema.schematic.load_project_schematic(path) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            let res = eeschema.connectivity.solve(proj)
+            let out = std.bytes.Bytes.new()
+            for net in res.nets {
+                out.push_str("NET\t")
+                out.push_str(net.name)
+                for pr in net.pins {
+                    if !pr.is_power_sym {
+                        out.push_str("\t")
+                        out.push_str(pr.refdes)
+                        out.push_str(":")
+                        out.push_str(pr.pin_number)
+                    }
+                }
+                out.push_str("\n")
+            }
+            let txt = out.to_str() catch { _ => "" }
+            let out_path = "/home/user/.cache/bp-tmp/kicad-blood-wing2-oracle/${name}_blood.txt"
+            std.sys.write_text(out_path, txt) catch { _ => {} }
+        }
+    }
+}
+
+test "stacked pins and KiCad markup are handled accurately" {
+    let sp = eeschema.connectivity.expand_stacked_pin_numbers("[17,26]")
+    assert sp.len() == 2
+    assert sp[0] == "17"
+    assert sp[1] == "26"
+
+    let rng = eeschema.connectivity.expand_stacked_pin_numbers("[1-3,8]")
+    assert rng.len() == 4
+    assert rng[0] == "1"
+    assert rng[2] == "3"
+    assert rng[3] == "8"
+
+    // Overbar ~{EN} and subscript +3V3_{ISO} must NOT be treated as group buses
+    let ov = eeschema.connectivity.expand_bus_members("~{EN}", [])
+    assert ov.0 == false
+    assert ov.1[0] == "~{EN}"
+
+    let sub = eeschema.connectivity.expand_bus_members("+3V3_{ISO}", [])
+    assert sub.0 == false
+    assert sub.1[0] == "+3V3_{ISO}"
+
+    // Prefixed group bus KB{SCK MOSI} -> KB.SCK, KB.MOSI
+    let kb = eeschema.connectivity.expand_bus_members("KB{SCK MOSI}", [])
+    assert kb.0 == true
+    assert kb.1.len() == 2
+    assert kb.1[0] == "KB.SCK"
+    assert kb.1[1] == "KB.MOSI"
+}
+
+test "kicad_pro ERC settings load on Quad_Power_Profiler" {
+    provide { std.sys.Host } {
+        let path = "/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch"
+        if !(std.sys.Fs.exists(path) catch { _ => false }) {
+            return
+        }
+        let proj = eeschema.schematic.load_project_schematic(path) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert proj.erc_settings.pin_map.len() == 12
+        assert proj.erc_settings.pin_map[0].len() == 12
+    }
+}
+
+test "lossless S-expr round-trip mutation and IPC dispatch" {
+    provide { std.sys.Host } {
+        let base_sch = """
+(kicad_sch
+  (version 20261130)
+  (uuid "root-rt")
+  (lib_symbols
+    (symbol "Device:R"
+      (symbol "R_1_1"
+        (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -2.54 90) (length 1.27) (name "~") (number "2"))
+      )
+    )
+  )
+  (symbol (lib_id "Device:R") (at 20 12.54 0) (unit 1) (uuid "s1")
+    (property "Reference" "R1" (at 20 12.54 0))
+    (property "Value" "10k" (at 20 12.54 0))
+  )
+)
+"""
+        let tmp_in = "/home/user/.cache/bp-tmp/kicad-blood-wing2-oracle/rt_in.kicad_sch"
+        let tmp_out = "/home/user/.cache/bp-tmp/kicad-blood-wing2-oracle/rt_out.kicad_sch"
+        std.sys.write_text(tmp_in, base_sch) catch { _ => { assert false; return } }
+
+        // Global label rejected by default
+        let rej = eeschema.connectivity.dispatch(
+            "SchUpsertLocalLabel",
+            "{\"path\":\"$tmp_in\",\"out_path\":\"$tmp_out\",\"kind\":\"global\",\"text\":\"BAD\",\"x_nm\":20000000,\"y_nm\":10000000,\"uuid\":\"u-bad\"}"
+        ) catch { _ => .None }
+        assert (rej ?? "").contains("\"ok\":false")
+
+        // Local label accepted and saved cleanly
+        let ok_lbl = eeschema.connectivity.dispatch(
+            "SchUpsertLocalLabel",
+            "{\"path\":\"$tmp_in\",\"out_path\":\"$tmp_out\",\"kind\":\"local\",\"text\":\"SIG_A\",\"x_nm\":20000000,\"y_nm\":10000000,\"uuid\":\"u-lbl\"}"
+        ) catch { _ => .None }
+        assert (ok_lbl ?? "").contains("\"ok\":true")
+
+        // Reload and verify connectivity sees /SIG_A on R1:1
+        let q = eeschema.connectivity.dispatch("SchQueryConnectivity", "{\"path\":\"$tmp_out\"}") catch { _ => .None }
+        assert (q ?? "").contains("/SIG_A")
+    }
+}
+
+

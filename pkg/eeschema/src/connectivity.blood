@@ -1,0 +1,1362 @@
+namespace eeschema.connectivity
+
+// ============================================================================
+// Public Output Types (consumed by erc.blood, netlist.blood, annotate.blood)
+// ============================================================================
+
+pub struct SheetInstance {
+    pub id: u64
+    pub file_path: str
+    pub uuid_path: str      // e.g. "/root-uuid" or "/root-uuid/sub-uuid"
+    pub human_path: str     // e.g. "/" or "/Channel 1/"
+    pub name: str
+    pub page: str
+    pub parent_id: Option<u64>
+    pub subsheet_uuid: str
+}
+
+pub struct ResolvedPin {
+    pub number: str
+    pub name: str
+    pub pin_type: eeschema.schematic.PinType
+    pub shape: eeschema.schematic.PinShape
+    pub world_pos: eeschema.schematic.Pt
+    pub hide: bool
+    pub has_no_connect: bool
+    pub net_id: u64         // 0 = unconnected (no net), 1..N = index+1 into nets
+    pub net_name: str
+}
+
+pub struct SymbolInstance {
+    pub sheet_id: u64
+    pub sheet_uuid_path: str
+    pub sheet_human_path: str
+    pub symbol_uuid: str
+    pub lib_id: str
+    pub refdes: str
+    pub value: str
+    pub footprint: str
+    pub datasheet: str
+    pub unit: i64
+    pub body_style: i64
+    pub is_power: bool
+    pub power_scope: eeschema.schematic.PowerScope
+    pub dnp: bool
+    pub in_bom: bool
+    pub on_board: bool
+    pub exclude_from_sim: bool
+    pub at: eeschema.schematic.Pt
+    pub properties: Vec<eeschema.schematic.Property>
+    pub pins: Vec<ResolvedPin>
+}
+
+pub struct PinRef {
+    pub sym_idx: u64
+    pub pin_idx: u64
+    pub refdes: str
+    pub pin_number: str
+    pub pin_name: str
+    pub pin_type: eeschema.schematic.PinType
+    pub sheet_id: u64
+    pub world_pos: eeschema.schematic.Pt
+    pub is_power_sym: bool
+}
+
+pub struct NetLabelRef {
+    pub sheet_id: u64
+    pub sheet_human_path: str
+    pub kind: eeschema.schematic.LabelKind
+    pub text: str
+    pub at: eeschema.schematic.Pt
+}
+
+pub struct ResolvedNet {
+    pub code: i64
+    pub name: str
+    pub is_power: bool
+    pub is_global: bool
+    pub pins: Vec<PinRef>
+    pub labels: Vec<NetLabelRef>
+}
+
+pub struct SheetPinLink {
+    pub parent_sheet_id: u64
+    pub child_sheet_id: u64
+    pub pin_name: str
+    pub pin_shape: eeschema.schematic.LabelShape
+    pub parent_pos: eeschema.schematic.Pt
+    pub matched_hlabel_count: u64
+    pub matched_hlabel_shapes: Vec<eeschema.schematic.LabelShape>
+}
+
+pub struct UnmatchedHLabel {
+    pub sheet_id: u64
+    pub sheet_human_path: str
+    pub name: str
+    pub shape: eeschema.schematic.LabelShape
+    pub at: eeschema.schematic.Pt
+}
+
+pub struct ConnectivityResult {
+    pub sheets: Vec<SheetInstance>
+    pub instances: Vec<SymbolInstance>
+    pub nets: Vec<ResolvedNet>
+    pub sheet_pin_links: Vec<SheetPinLink>
+    pub unmatched_hlabels: Vec<UnmatchedHLabel>
+}
+
+// ============================================================================
+// Union-Find (Disjoint Set Union)
+// ============================================================================
+
+priv struct Dsu {
+    parent: Vec<u64>
+    rank: Vec<u64>
+}
+
+priv fn dsu_new() -> Dsu {
+    Dsu { parent: [], rank: [] }
+}
+
+priv fn dsu_add(mut d: Dsu) -> u64 {
+    let id = d.parent.len()
+    d.parent.push(id)
+    d.rank.push(0)
+    id
+}
+
+priv fn dsu_find(mut d: Dsu, x: u64) -> u64 {
+    let cur = x
+    while d.parent[cur] != cur {
+        cur = d.parent[cur]
+    }
+    let root = cur
+    let p = x
+    while d.parent[p] != root {
+        let next = d.parent[p]
+        d.parent[p] = root
+        p = next
+    }
+    root
+}
+
+priv fn dsu_union(mut d: Dsu, a: u64, b: u64) {
+    let ra = dsu_find(mut d, a)
+    let rb = dsu_find(mut d, b)
+    if ra == rb {
+        return
+    }
+    if d.rank[ra] < d.rank[rb] {
+        d.parent[ra] = rb
+    } else if d.rank[ra] > d.rank[rb] {
+        d.parent[rb] = ra
+    } else {
+        d.parent[rb] = ra
+        d.rank[ra] += 1
+    }
+}
+
+// ============================================================================
+// Bus Notation Expansion
+// ============================================================================
+
+// Expand KiCad bus notation:
+// - "{A B C}" -> ["A", "B", "C"]
+// - "PREFIX:{A B C}" -> ["PREFIX.A", "PREFIX.B", "PREFIX.C"]
+// - "D[0..7]" or "D[7..0]" -> ["D0", "D1", ..., "D7"]
+// - "{alias}" -> expanded via sheet bus_aliases
+// Returns (is_bus, members).
+pub fn expand_bus_members(raw: str, aliases: Vec<eeschema.schematic.BusAlias>) -> (bool, Vec<str>) {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 {
+        return (false, [])
+    }
+
+    // Check for group bus "{...}" or "PREFIX:{...}" or "PREFIX{...}"
+    // Exclude KiCad text markup: ~{overbar}, _{subscript}, ^{superscript}!
+    let open_brace = s.find("{") catch { _ => n }
+    let is_markup = if open_brace > 0 && open_brace < n {
+        let prev = s.byte(open_brace - 1)
+        prev == 126 || prev == 95 || prev == 94
+    } else {
+        false
+    }
+    if open_brace < n && !is_markup && s.ends_with("}") {
+        let prefix = s[0..open_brace].trim()
+        let inner = s[(open_brace + 1)..(n - 1)].trim()
+        let members: Vec<str> = []
+        // Normalize prefix: in KiCad, any non-empty prefix before '{...}' joins members with '.'
+        let norm_prefix = if prefix.is_empty() {
+            ""
+        } else if prefix.ends_with(":") || prefix.ends_with(".") {
+            let plen = prefix.len() - 1
+            let base = prefix[0..plen].clone()
+            "$base."
+        } else {
+            "$prefix."
+        }
+
+        // Check if inner is a single bus alias name
+        if !inner.contains(" ") && !inner.contains("\t") {
+            for alias in aliases {
+                if alias.name == inner {
+                    for am in alias.members {
+                        let sub = expand_bus_members(am, aliases)
+                        for m in sub.1 {
+                            if norm_prefix.is_empty() {
+                                members.push(m.clone())
+                            } else {
+                                members.push("$norm_prefix$m")
+                            }
+                        }
+                    }
+                    return (true, members)
+                }
+            }
+        }
+
+        // Split whitespace-separated members inside braces
+        let tokens = inner.split(" ")
+        for tok in tokens {
+            let t = tok.trim()
+            if t.is_empty() {
+                continue
+            }
+            let sub = expand_bus_members(t, aliases)
+            for m in sub.1 {
+                if norm_prefix.is_empty() {
+                    members.push(m.clone())
+                } else {
+                    members.push("$norm_prefix$m")
+                }
+            }
+        }
+        return (true, members)
+    }
+
+    // Check for vector bus "NAME[a..b]"
+    let open_br = s.find("[") catch { _ => n }
+    if open_br < n && s.ends_with("]") {
+        let base = s[0..open_br].clone()
+        let range_str = s[(open_br + 1)..(n - 1)].trim()
+        let dots = range_str.find("..") catch { _ => range_str.len() }
+        if dots < range_str.len() {
+            let lo_s = range_str[0..dots].trim()
+            let hi_s = range_str[(dots + 2)..range_str.len()].trim()
+            let a = eeschema.schematic.parse_i64_or(lo_s, -1)
+            let b = eeschema.schematic.parse_i64_or(hi_s, -1)
+            if a >= 0 && b >= 0 {
+                let members: Vec<str> = []
+                let lo = if a <= b { a } else { b }
+                let hi = if a <= b { b } else { a }
+                let cur = lo
+                while cur <= hi && (cur - lo) <= 1024 {
+                    members.push("$base$cur")
+                    cur += 1
+                }
+                return (true, members)
+            }
+        }
+    }
+
+    (false, [s])
+}
+
+// Expand KiCad 9/10 stacked pin notation like "[17,26]" or "[1-4,8]" into individual pin numbers.
+pub fn expand_stacked_pin_numbers(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    if s.len() >= 3 && s.starts_with("[") && s.ends_with("]") {
+        let inner = s[1..(s.len() - 1)].trim()
+        let out: Vec<str> = []
+        let parts = inner.split(",")
+        for part in parts {
+            let p = part.trim()
+            if p.is_empty() {
+                continue
+            }
+            let dash = p.find("-") catch { _ => p.len() }
+            if dash > 0 && dash < p.len() {
+                let lo_s = p[0..dash].trim()
+                let hi_s = p[(dash + 1)..p.len()].trim()
+                let a = eeschema.schematic.parse_i64_or(lo_s, -1)
+                let b = eeschema.schematic.parse_i64_or(hi_s, -1)
+                if a >= 0 && b >= a && (b - a) <= 256 {
+                    let cur = a
+                    while cur <= b {
+                        out.push("$cur")
+                        cur += 1
+                    }
+                    continue
+                }
+            }
+            out.push(p.clone())
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    [s]
+}
+
+// ============================================================================
+// Exact Integer Geometry Helpers
+// ============================================================================
+
+// True if point p lies on closed segment (a, b) (collinear and within bounding box).
+pub fn point_on_segment(p: eeschema.schematic.Pt, a: eeschema.schematic.Pt, b: eeschema.schematic.Pt) -> bool {
+    let min_x = if a.x <= b.x { a.x } else { b.x }
+    let max_x = if a.x >= b.x { a.x } else { b.x }
+    let min_y = if a.y <= b.y { a.y } else { b.y }
+    let max_y = if a.y >= b.y { a.y } else { b.y }
+    if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+        return false
+    }
+    // Fast path for orthogonal wires (99.9% of KiCad schematics)
+    if a.x == b.x {
+        return p.x == a.x
+    }
+    if a.y == b.y {
+        return p.y == a.y
+    }
+    // General diagonal: scale to microns to stay well within i64 (nm coords <= 10^10)
+    let dx1 = (p.x - a.x) / 100
+    let dy1 = (p.y - a.y) / 100
+    let dx2 = (b.x - a.x) / 100
+    let dy2 = (b.y - a.y) / 100
+    let cross = dx1 * dy2 - dy1 * dx2
+    cross >= -100 && cross <= 100
+}
+
+priv fn pt_key(sheet_id: u64, p: eeschema.schematic.Pt) -> str {
+    "$sheet_id:${p.x}:${p.y}"
+}
+
+priv fn get_or_add_node(mut dsu: Dsu, mut map: Map<str, u64>, key: str) -> u64 {
+    if map.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = dsu_add(mut dsu)
+    map.insert(key.clone(), id)
+    id
+}
+
+// ============================================================================
+// Library Symbol Lookup (with extends inheritance)
+// ============================================================================
+
+priv fn find_lib_symbol(
+    sheet: eeschema.schematic.SchematicSheet,
+    proj: eeschema.schematic.SchematicProject,
+    lib_id: str,
+    lib_name: str
+) -> Option<eeschema.schematic.LibSymbol> {
+    let target = if !lib_name.is_empty() { lib_name } else { lib_id }
+    for ls in sheet.lib_symbols {
+        if ls.name == target || ls.name == lib_id {
+            return .Some(ls.clone())
+        }
+    }
+    // Fallback: search other sheets' lib_symbols
+    let keys = proj.sheets_by_file.keys_view()
+    for k in keys {
+        if proj.sheets_by_file.get_view(k) is .Some(sh) {
+            for ls in sh.lib_symbols {
+                if ls.name == target || ls.name == lib_id {
+                    return .Some(ls.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_lib_pins(
+    sheet: eeschema.schematic.SchematicSheet,
+    proj: eeschema.schematic.SchematicProject,
+    lib_sym: eeschema.schematic.LibSymbol
+) -> Vec<eeschema.schematic.LibPin> {
+    let pins: Vec<eeschema.schematic.LibPin> = []
+    for p in lib_sym.pins {
+        pins.push(p.clone())
+    }
+    if !lib_sym.extends.is_empty() {
+        if find_lib_symbol(sheet, proj, lib_sym.extends, "") is .Some(parent) {
+            for pp in parent.pins {
+                pins.push(pp.clone())
+            }
+        }
+    }
+    pins
+}
+
+// ============================================================================
+// Sheet Hierarchy Expansion
+// ============================================================================
+
+priv fn expand_sheets(
+    proj: eeschema.schematic.SchematicProject,
+    file_path: str,
+    uuid_path: str,
+    human_path: str,
+    name: str,
+    page: str,
+    parent_id: Option<u64>,
+    subsheet_uuid: str,
+    depth: u64,
+    mut out: Vec<SheetInstance>
+) {
+    if depth > 32 {
+        return
+    }
+    let my_id = out.len()
+    out.push(SheetInstance {
+        id: my_id
+        file_path: file_path.clone()
+        uuid_path: uuid_path.clone()
+        human_path: human_path.clone()
+        name: name.clone()
+        page: page.clone()
+        parent_id
+        subsheet_uuid: subsheet_uuid.clone()
+    })
+
+    if proj.sheets_by_file.get_view(file_path) is .Some(sh) {
+        let sh_dir = std.path.parent(file_path) catch { _ => "." }
+        for sub in sh.sheets {
+            if sub.file.is_empty() {
+                continue
+            }
+            let child_file = std.path.normalize(std.path.join(sh_dir, sub.file))
+            let child_uuid_path = "$uuid_path/${sub.uuid}"
+            let sname = if sub.name.is_empty() { sub.uuid.clone() } else { sub.name.clone() }
+            let child_human_path = "$human_path$sname/"
+            let child_page = ""
+            for inst in sub.instances {
+                if inst.path == uuid_path && !inst.page.is_empty() {
+                    child_page = inst.page.clone()
+                    break
+                }
+            }
+            expand_sheets(
+                proj,
+                child_file,
+                child_uuid_path,
+                child_human_path,
+                sname,
+                child_page,
+                .Some(my_id),
+                sub.uuid.clone(),
+                depth + 1,
+                mut out
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Main Connectivity Solver
+// ============================================================================
+
+priv struct PendingBusEntry {
+    sheet_id: u64
+    p1: eeschema.schematic.Pt
+    p2: eeschema.schematic.Pt
+}
+
+pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
+    // 1. Expand sheet hierarchy
+    let sheets: Vec<SheetInstance> = []
+    let root_uuid_path = "/${proj.root_uuid}"
+    expand_sheets(
+        proj,
+        proj.root_path.clone(),
+        root_uuid_path,
+        "/",
+        "Root",
+        "1",
+        .None,
+        "",
+        0,
+        mut sheets
+    )
+
+    let dsu = dsu_new()
+    let pt_nodes: Map<str, u64> = Map.new()           // "sheet:x:y" -> dsu node
+    let local_label_nodes: Map<str, u64> = Map.new()  // "sheet:NAME" -> dsu node
+    let global_label_nodes: Map<str, u64> = Map.new() // "NAME" -> dsu node
+    let power_net_nodes: Map<str, u64> = Map.new()    // "POWER_NAME" -> dsu node
+
+    // Bus DSU (separate from wire DSU; connects bus wires, bus labels, bus sheet pins)
+    let bus_dsu = dsu_new()
+    let bus_pt_nodes: Map<str, u64> = Map.new()       // "sheet:x:y" -> bus_dsu node
+    let bus_entries_all: Vec<PendingBusEntry> = []
+
+    let instances: Vec<SymbolInstance> = []
+    let all_labels: Vec<NetLabelRef> = []
+    let sheet_pin_links: Vec<SheetPinLink> = []
+    let unmatched_hlabels: Vec<UnmatchedHLabel> = []
+
+    // Track per-sheet hierarchical labels for parent-child matching
+    // key: "sheet_id:NAME" -> list of (dsu_node, shape, pt)
+    let hlabel_nodes: Map<str, u64> = Map.new()
+    let hlabel_bus_nodes: Map<str, u64> = Map.new() // "sheet_id:RAW_BUS_TEXT" -> bus_dsu node
+    let hlabel_matched: Set<str> = Set.new()        // "sheet_id:RAW_TEXT"
+
+    // Track bus member taps: key "bus_root_id:MEMBER_NAME" -> dsu node (wire domain)
+    // Populated after bus DSU is finalized!
+    let bus_label_anchors: Vec<(u64, eeschema.schematic.Pt, str, Vec<str>)> = [] // (sheet_id, pt, raw, members)
+    let wire_label_at_pt: Map<str, Vec<str>> = Map.new() // "sheet_id:x:y" -> local/hlabel names at this pt
+
+    // 2. Process each sheet instance
+    for si in sheets {
+        let sheet_id = si.id
+        if proj.sheets_by_file.get_view(si.file_path) is .Some(sh) {
+            // Collect all connection points on this sheet for T-junction detection
+            let conn_pts: Vec<eeschema.schematic.Pt> = []
+            let conn_pt_seen: Set<str> = Set.new()
+
+            // No-connect set on this sheet
+            let nc_set: Set<str> = Set.new()
+            for nc in sh.no_connects {
+                nc_set.insert("${nc.at.x}:${nc.at.y}")
+            }
+
+            // Register wire endpoints
+            for w in sh.wires {
+                let n1 = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, w.p1))
+                let n2 = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, w.p2))
+                dsu_union(mut dsu, n1, n2)
+                let k1 = "${w.p1.x}:${w.p1.y}"
+                if !conn_pt_seen.contains(k1) {
+                    conn_pt_seen.insert(k1)
+                    conn_pts.push(w.p1)
+                }
+                let k2 = "${w.p2.x}:${w.p2.y}"
+                if !conn_pt_seen.contains(k2) {
+                    conn_pt_seen.insert(k2)
+                    conn_pts.push(w.p2)
+                }
+            }
+
+            // Register bus wire endpoints in bus_dsu
+            let bus_conn_pts: Vec<eeschema.schematic.Pt> = []
+            let bus_pt_seen: Set<str> = Set.new()
+            for b in sh.buses {
+                let b1 = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, b.p1))
+                let b2 = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, b.p2))
+                dsu_union(mut bus_dsu, b1, b2)
+                let k1 = "${b.p1.x}:${b.p1.y}"
+                if !bus_pt_seen.contains(k1) {
+                    bus_pt_seen.insert(k1)
+                    bus_conn_pts.push(b.p1)
+                }
+                let k2 = "${b.p2.x}:${b.p2.y}"
+                if !bus_pt_seen.contains(k2) {
+                    bus_pt_seen.insert(k2)
+                    bus_conn_pts.push(b.p2)
+                }
+            }
+
+            // Register junctions
+            for j in sh.junctions {
+                let _ = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, j.at))
+                let k = "${j.at.x}:${j.at.y}"
+                if !conn_pt_seen.contains(k) {
+                    conn_pt_seen.insert(k.clone())
+                    conn_pts.push(j.at)
+                }
+                if !bus_pt_seen.contains(k) {
+                    bus_pt_seen.insert(k)
+                    bus_conn_pts.push(j.at)
+                }
+            }
+
+            // Register bus entries
+            for be in sh.bus_entries {
+                let p1 = be.at
+                let p2 = eeschema.schematic.Pt { x: be.at.x + be.size_x, y: be.at.y + be.size_y }
+                bus_entries_all.push(PendingBusEntry { sheet_id, p1, p2 })
+                let k1 = "${p1.x}:${p1.y}"
+                if !conn_pt_seen.contains(k1) {
+                    conn_pt_seen.insert(k1.clone())
+                    conn_pts.push(p1)
+                }
+                if !bus_pt_seen.contains(k1) {
+                    bus_pt_seen.insert(k1)
+                    bus_conn_pts.push(p1)
+                }
+                let k2 = "${p2.x}:${p2.y}"
+                if !conn_pt_seen.contains(k2) {
+                    conn_pt_seen.insert(k2.clone())
+                    conn_pts.push(p2)
+                }
+                if !bus_pt_seen.contains(k2) {
+                    bus_pt_seen.insert(k2)
+                    bus_conn_pts.push(p2)
+                }
+            }
+
+            // Register labels (local, hierarchical, global, and bus labels)
+            for lbl in sh.labels {
+                let pk = pt_key(sheet_id, lbl.at)
+                let exp = expand_bus_members(lbl.text, sh.bus_aliases)
+                if exp.0 {
+                    // Bus label!
+                    let bnode = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pk.clone())
+                    let k = "${lbl.at.x}:${lbl.at.y}"
+                    if !bus_pt_seen.contains(k) {
+                        bus_pt_seen.insert(k)
+                        bus_conn_pts.push(lbl.at)
+                    }
+                    bus_label_anchors.push((sheet_id, lbl.at, lbl.text.clone(), exp.1))
+                    if lbl.kind == .Hierarchical {
+                        let hk = "$sheet_id:${lbl.text}"
+                        if hlabel_bus_nodes.lookup(hk) is .Some(prev_b) {
+                            dsu_union(mut bus_dsu, prev_b, bnode)
+                        } else {
+                            hlabel_bus_nodes.insert(hk, bnode)
+                        }
+                    }
+                } else {
+                    // Signal label
+                    let pnode = get_or_add_node(mut dsu, mut pt_nodes, pk.clone())
+                    let k = "${lbl.at.x}:${lbl.at.y}"
+                    if !conn_pt_seen.contains(k) {
+                        conn_pt_seen.insert(k)
+                        conn_pts.push(lbl.at)
+                    }
+                    all_labels.push(NetLabelRef {
+                        sheet_id
+                        sheet_human_path: si.human_path.clone()
+                        kind: lbl.kind
+                        text: lbl.text.clone()
+                        at: lbl.at
+                    })
+                    if lbl.kind == .Global {
+                        let gnode = get_or_add_node(mut dsu, mut global_label_nodes, lbl.text.clone())
+                        dsu_union(mut dsu, pnode, gnode)
+                    } else {
+                        // Local and Hierarchical both join the local label namespace on this sheet
+                        let lk = "$sheet_id:${lbl.text}"
+                        let lnode = get_or_add_node(mut dsu, mut local_label_nodes, lk.clone())
+                        dsu_union(mut dsu, pnode, lnode)
+                        if lbl.kind == .Hierarchical {
+                            if hlabel_nodes.lookup(lk) is .Some(prev_h) {
+                                dsu_union(mut dsu, prev_h, pnode)
+                            } else {
+                                hlabel_nodes.insert(lk, pnode)
+                            }
+                        }
+                    }
+                    // Record label name at this point for bus-entry tapping
+                    if wire_label_at_pt.lookup(pk) is .Some(existing) {
+                        existing.push(lbl.text.clone())
+                        wire_label_at_pt.insert(pk, move existing)
+                    } else {
+                        wire_label_at_pt.insert(pk, [lbl.text.clone()])
+                    }
+                }
+            }
+
+            // Register subsheet pins as connection points on this sheet
+            for sub in sh.sheets {
+                for sp in sub.pins {
+                    let pk = pt_key(sheet_id, sp.at)
+                    let exp = expand_bus_members(sp.name, sh.bus_aliases)
+                    if exp.0 {
+                        let _ = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pk)
+                        let k = "${sp.at.x}:${sp.at.y}"
+                        if !bus_pt_seen.contains(k) {
+                            bus_pt_seen.insert(k)
+                            bus_conn_pts.push(sp.at)
+                        }
+                        bus_label_anchors.push((sheet_id, sp.at, sp.name.clone(), exp.1))
+                    } else {
+                        let _ = get_or_add_node(mut dsu, mut pt_nodes, pk)
+                        let k = "${sp.at.x}:${sp.at.y}"
+                        if !conn_pt_seen.contains(k) {
+                            conn_pt_seen.insert(k)
+                            conn_pts.push(sp.at)
+                        }
+                    }
+                }
+            }
+
+            // Register symbols and their active pins
+            for sym in sh.symbols {
+                let refdes = eeschema.schematic.resolve_symbol_ref(sym, si.uuid_path)
+                let unit = eeschema.schematic.resolve_symbol_unit(sym, si.uuid_path)
+                let value = eeschema.schematic.get_property(sym.properties, "Value")
+                let footprint = eeschema.schematic.get_property(sym.properties, "Footprint")
+                let datasheet = eeschema.schematic.get_property(sym.properties, "Datasheet")
+
+                let is_power = false
+                let power_scope = eeschema.schematic.PowerScope.None
+                let resolved_pins: Vec<ResolvedPin> = []
+
+                if find_lib_symbol(sh, proj, sym.lib_id, sym.lib_name) is .Some(lib_sym) {
+                    power_scope = lib_sym.power_scope
+                    is_power = power_scope != .None
+                    let all_lib_pins = collect_lib_pins(sh, proj, lib_sym)
+                    for lp in all_lib_pins {
+                        let unit_ok = lp.unit == 0 || lp.unit == unit
+                        let body_ok = lp.body_style == 0 || lp.body_style == sym.body_style
+                        if !unit_ok || !body_ok {
+                            continue
+                        }
+                        let wpos = eeschema.schematic.transform_pin_pos(sym, lp.at)
+                        let has_nc = nc_set.contains("${wpos.x}:${wpos.y}")
+                        let pk = pt_key(sheet_id, wpos)
+                        let pnode = get_or_add_node(mut dsu, mut pt_nodes, pk)
+                        let k = "${wpos.x}:${wpos.y}"
+                        if !conn_pt_seen.contains(k) {
+                            conn_pt_seen.insert(k)
+                            conn_pts.push(wpos)
+                        }
+
+                        // Power symbol connects its power_in pin to the named power net.
+                        // (power_out pins on power symbols, like PWR_FLAG, only drive ERC and never short nets together!)
+                        if is_power && lp.pin_type == .PowerIn {
+                            let pname = if !value.is_empty() { value.clone() } else { lp.name.clone() }
+                            if !pname.is_empty() {
+                                if power_scope == .Global {
+                                    let pwn = get_or_add_node(mut dsu, mut power_net_nodes, pname)
+                                    dsu_union(mut dsu, pnode, pwn)
+                                } else {
+                                    let lpw = get_or_add_node(mut dsu, mut local_label_nodes, "$sheet_id:$pname")
+                                    dsu_union(mut dsu, pnode, lpw)
+                                }
+                            }
+                        } else if !is_power && lp.hide && lp.pin_type == .PowerIn && !lp.name.is_empty() {
+                            // Hidden power_in pin auto-connects to global power net of its pin name
+                            let pwn = get_or_add_node(mut dsu, mut power_net_nodes, lp.name.clone())
+                            dsu_union(mut dsu, pnode, pwn)
+                        }
+
+                        let pin_nums = expand_stacked_pin_numbers(lp.number)
+                        for pnum in pin_nums {
+                            resolved_pins.push(ResolvedPin {
+                                number: pnum.clone()
+                                name: lp.name.clone()
+                                pin_type: lp.pin_type
+                                shape: lp.shape
+                                world_pos: wpos
+                                hide: lp.hide
+                                has_no_connect: has_nc
+                                net_id: 0
+                                net_name: ""
+                            })
+                        }
+                    }
+                }
+
+                instances.push(SymbolInstance {
+                    sheet_id
+                    sheet_uuid_path: si.uuid_path.clone()
+                    sheet_human_path: si.human_path.clone()
+                    symbol_uuid: sym.uuid.clone()
+                    lib_id: sym.lib_id.clone()
+                    refdes
+                    value
+                    footprint
+                    datasheet
+                    unit
+                    body_style: sym.body_style
+                    is_power
+                    power_scope
+                    dnp: sym.dnp
+                    in_bom: sym.in_bom
+                    on_board: sym.on_board
+                    exclude_from_sim: sym.exclude_from_sim
+                    at: sym.at
+                    properties: sym.properties.clone()
+                    pins: resolved_pins
+                })
+            }
+
+            // O(W + P) T-junction pass: bucket connection points by X and Y for orthogonal wires
+            let pts_by_x: Map<i64, Vec<eeschema.schematic.Pt>> = Map.new()
+            let pts_by_y: Map<i64, Vec<eeschema.schematic.Pt>> = Map.new()
+            for cp in conn_pts {
+                if pts_by_x.lookup(cp.x) is .Some(vx) {
+                    vx.push(cp)
+                    pts_by_x.insert(cp.x, move vx)
+                } else {
+                    pts_by_x.insert(cp.x, [cp])
+                }
+                if pts_by_y.lookup(cp.y) is .Some(vy) {
+                    vy.push(cp)
+                    pts_by_y.insert(cp.y, move vy)
+                } else {
+                    pts_by_y.insert(cp.y, [cp])
+                }
+            }
+            for w in sh.wires {
+                let wn = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, w.p1))
+                if w.p1.x == w.p2.x {
+                    if pts_by_x.get_view(w.p1.x) is .Some(cands) {
+                        let lo_y = if w.p1.y <= w.p2.y { w.p1.y } else { w.p2.y }
+                        let hi_y = if w.p1.y >= w.p2.y { w.p1.y } else { w.p2.y }
+                        for cp in cands.view_of() {
+                            if cp.y > lo_y && cp.y < hi_y {
+                                let cn = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, cp))
+                                dsu_union(mut dsu, wn, cn)
+                            }
+                        }
+                    }
+                } else if w.p1.y == w.p2.y {
+                    if pts_by_y.get_view(w.p1.y) is .Some(cands) {
+                        let lo_x = if w.p1.x <= w.p2.x { w.p1.x } else { w.p2.x }
+                        let hi_x = if w.p1.x >= w.p2.x { w.p1.x } else { w.p2.x }
+                        for cp in cands.view_of() {
+                            if cp.x > lo_x && cp.x < hi_x {
+                                let cn = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, cp))
+                                dsu_union(mut dsu, wn, cn)
+                            }
+                        }
+                    }
+                } else {
+                    for cp in conn_pts {
+                        if cp == w.p1 || cp == w.p2 {
+                            continue
+                        }
+                        if point_on_segment(cp, w.p1, w.p2) {
+                            let cn = get_or_add_node(mut dsu, mut pt_nodes, pt_key(sheet_id, cp))
+                            dsu_union(mut dsu, wn, cn)
+                        }
+                    }
+                }
+            }
+
+            // O(B + P) T-junction pass for buses
+            let bpts_by_x: Map<i64, Vec<eeschema.schematic.Pt>> = Map.new()
+            let bpts_by_y: Map<i64, Vec<eeschema.schematic.Pt>> = Map.new()
+            for cp in bus_conn_pts {
+                if bpts_by_x.lookup(cp.x) is .Some(vx) {
+                    vx.push(cp)
+                    bpts_by_x.insert(cp.x, move vx)
+                } else {
+                    bpts_by_x.insert(cp.x, [cp])
+                }
+                if bpts_by_y.lookup(cp.y) is .Some(vy) {
+                    vy.push(cp)
+                    bpts_by_y.insert(cp.y, move vy)
+                } else {
+                    bpts_by_y.insert(cp.y, [cp])
+                }
+            }
+            for b in sh.buses {
+                let bn = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, b.p1))
+                if b.p1.x == b.p2.x {
+                    if bpts_by_x.get_view(b.p1.x) is .Some(cands) {
+                        let lo_y = if b.p1.y <= b.p2.y { b.p1.y } else { b.p2.y }
+                        let hi_y = if b.p1.y >= b.p2.y { b.p1.y } else { b.p2.y }
+                        for cp in cands.view_of() {
+                            if cp.y > lo_y && cp.y < hi_y {
+                                let cn = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, cp))
+                                dsu_union(mut bus_dsu, bn, cn)
+                            }
+                        }
+                    }
+                } else if b.p1.y == b.p2.y {
+                    if bpts_by_y.get_view(b.p1.y) is .Some(cands) {
+                        let lo_x = if b.p1.x <= b.p2.x { b.p1.x } else { b.p2.x }
+                        let hi_x = if b.p1.x >= b.p2.x { b.p1.x } else { b.p2.x }
+                        for cp in cands.view_of() {
+                            if cp.x > lo_x && cp.x < hi_x {
+                                let cn = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, cp))
+                                dsu_union(mut bus_dsu, bn, cn)
+                            }
+                        }
+                    }
+                } else {
+                    for cp in bus_conn_pts {
+                        if cp == b.p1 || cp == b.p2 {
+                            continue
+                        }
+                        if point_on_segment(cp, b.p1, b.p2) {
+                            let cn = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(sheet_id, cp))
+                            dsu_union(mut bus_dsu, bn, cn)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Connect hierarchical sheet pins between parent and child sheets
+    for child in sheets {
+        if child.parent_id is .Some(pid) {
+            let parent_si = sheets[pid]
+            if proj.sheets_by_file.get_view(parent_si.file_path) is .Some(parent_sh) {
+                for sub in parent_sh.sheets {
+                    if sub.uuid != child.subsheet_uuid {
+                        continue
+                    }
+                    for sp in sub.pins {
+                        let exp = expand_bus_members(sp.name, parent_sh.bus_aliases)
+                        let matched_count: u64 = 0
+                        let matched_shapes: Vec<eeschema.schematic.LabelShape> = []
+
+                        if proj.sheets_by_file.get_view(child.file_path) is .Some(child_sh) {
+                            for clbl in child_sh.labels {
+                                if clbl.kind == .Hierarchical && clbl.text == sp.name {
+                                    matched_count += 1
+                                    matched_shapes.push(clbl.shape)
+                                    hlabel_matched.insert("${child.id}:${clbl.text}")
+                                }
+                            }
+                        }
+
+                        if exp.0 {
+                            // Bus sheet pin: union parent bus node with child bus hierarchical label node
+                            let p_bnode = get_or_add_node(mut bus_dsu, mut bus_pt_nodes, pt_key(pid, sp.at))
+                            let hk = "${child.id}:${sp.name}"
+                            if hlabel_bus_nodes.lookup(hk) is .Some(c_bnode) {
+                                dsu_union(mut bus_dsu, p_bnode, c_bnode)
+                            }
+                        } else {
+                            // Signal sheet pin: union parent point with child hierarchical label
+                            let p_node = get_or_add_node(mut dsu, mut pt_nodes, pt_key(pid, sp.at))
+                            let hk = "${child.id}:${sp.name}"
+                            if hlabel_nodes.lookup(hk) is .Some(c_node) {
+                                dsu_union(mut dsu, p_node, c_node)
+                            }
+                        }
+
+                        sheet_pin_links.push(SheetPinLink {
+                            parent_sheet_id: pid
+                            child_sheet_id: child.id
+                            pin_name: sp.name.clone()
+                            pin_shape: sp.shape
+                            parent_pos: sp.at
+                            matched_hlabel_count: matched_count
+                            matched_hlabel_shapes: matched_shapes
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Record any unmatched hierarchical labels on child sheets (for ERC)
+    for child in sheets {
+        if child.parent_id is .Some(_) {
+            if proj.sheets_by_file.get_view(child.file_path) is .Some(child_sh) {
+                for clbl in child_sh.labels {
+                    if clbl.kind == .Hierarchical {
+                        let hk = "${child.id}:${clbl.text}"
+                        if !hlabel_matched.contains(hk) {
+                            unmatched_hlabels.push(UnmatchedHLabel {
+                                sheet_id: child.id
+                                sheet_human_path: child.human_path.clone()
+                                name: clbl.text.clone()
+                                shape: clbl.shape
+                                at: clbl.at
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Resolve Bus Member Connectivity across all sheets!
+    // Map each bus_dsu root -> set of member names defined on that bus,
+    // AND connect any local/hierarchical label matching a bus member on the same sheet!
+    let bus_root_members: Map<u64, Set<str>> = Map.new()
+    let bus_member_nodes: Map<str, u64> = Map.new() // "bus_root:MEMBER" -> dsu node
+    for anchor in bus_label_anchors {
+        let sid = anchor.0
+        let apt = anchor.1
+        let members = anchor.3
+        if bus_pt_nodes.lookup(pt_key(sid, apt)) is .Some(bnode) {
+            let broot = dsu_find(mut bus_dsu, bnode)
+            let mset = if bus_root_members.lookup(broot) is .Some(s) { s } else { Set.new() }
+            for m in members {
+                mset.insert(m.clone())
+                // If this sheet has a local/hierarchical label with member name `m`, link it into this bus member!
+                let lk = "$sid:$m"
+                if local_label_nodes.lookup(lk) is .Some(lnode) {
+                    let bm_key = "$broot:$m"
+                    let bm_node = get_or_add_node(mut dsu, mut bus_member_nodes, bm_key)
+                    dsu_union(mut dsu, lnode, bm_node)
+                }
+            }
+            bus_root_members.insert(broot, move mset)
+        }
+    }
+
+    // For every bus_entry (p1, p2) on a sheet, check which end touches a bus and which end touches a wire.
+    // Any wire net (in dsu) that has a local/hlabel matching a member of that bus gets unioned into (bus_root, member)!
+    let wire_root_to_labels: Map<u64, Vec<str>> = Map.new()
+    for lbl in all_labels {
+        if pt_nodes.lookup(pt_key(lbl.sheet_id, lbl.at)) is .Some(wn) {
+            let wroot = dsu_find(mut dsu, wn)
+            if wire_root_to_labels.lookup(wroot) is .Some(vec) {
+                vec.push(lbl.text.clone())
+                wire_root_to_labels.insert(wroot, move vec)
+            } else {
+                wire_root_to_labels.insert(wroot, [lbl.text.clone()])
+            }
+        }
+    }
+    for be in bus_entries_all {
+        let k1 = pt_key(be.sheet_id, be.p1)
+        let k2 = pt_key(be.sheet_id, be.p2)
+        // Check if p1 is on a bus and p2 is on a wire, or vice versa
+        let pairs: Vec<(str, str)> = [(k1.clone(), k2.clone()), (k2, k1)]
+        for pr in pairs {
+            let bk = pr.0
+            let wk = pr.1
+            if bus_pt_nodes.lookup(bk) is .Some(bnode) {
+                if pt_nodes.lookup(wk) is .Some(wnode) {
+                    let broot = dsu_find(mut bus_dsu, bnode)
+                    let wroot = dsu_find(mut dsu, wnode)
+                    if wire_root_to_labels.lookup(wroot) is .Some(wlabels) {
+                        for wlbl in wlabels {
+                            // If bus has explicit members, check membership; if bus has no explicit members yet, still link by member name
+                            let allow = if bus_root_members.lookup(broot) is .Some(mset) {
+                                mset.contains(wlbl)
+                            } else {
+                                true
+                            }
+                            if allow {
+                                let bm_key = "$broot:$wlbl"
+                                let bm_node = get_or_add_node(mut dsu, mut bus_member_nodes, bm_key)
+                                dsu_union(mut dsu, wnode, bm_node)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Group pins, labels, power nets, global labels by DSU root
+    let root_to_power: Map<u64, str> = Map.new()
+    let pw_keys = power_net_nodes.keys_view()
+    for pwk in pw_keys {
+        if power_net_nodes.lookup(pwk) is .Some(pwn) {
+            let r = dsu_find(mut dsu, pwn)
+            if !root_to_power.contains(r) {
+                root_to_power.insert(r, pwk.clone())
+            }
+        }
+    }
+
+    let root_to_global: Map<u64, str> = Map.new()
+    let gl_keys = global_label_nodes.keys_view()
+    for glk in gl_keys {
+        if global_label_nodes.lookup(glk) is .Some(gln) {
+            let r = dsu_find(mut dsu, gln)
+            if !root_to_global.contains(r) {
+                root_to_global.insert(r, glk.clone())
+            }
+        }
+    }
+
+    let root_to_pins: Map<u64, Vec<PinRef>> = Map.new()
+    let root_to_labels: Map<u64, Vec<NetLabelRef>> = Map.new()
+    let active_roots: Vec<u64> = []
+    let active_root_seen: Set<u64> = Set.new()
+
+    let si_idx: u64 = 0
+    while si_idx < instances.len() {
+        let sym_ref = instances[si_idx].refdes.clone()
+        let sym_sid = instances[si_idx].sheet_id
+        let sym_is_pw = instances[si_idx].is_power
+        let pi: u64 = 0
+        while pi < instances[si_idx].pins.len() {
+            let p = instances[si_idx].pins[pi]
+            if pt_nodes.lookup(pt_key(sym_sid, p.world_pos)) is .Some(pn) {
+                let r = dsu_find(mut dsu, pn)
+                if !active_root_seen.contains(r) {
+                    active_root_seen.insert(r)
+                    active_roots.push(r)
+                }
+                let pref = PinRef {
+                    sym_idx: si_idx
+                    pin_idx: pi
+                    refdes: sym_ref.clone()
+                    pin_number: p.number.clone()
+                    pin_name: p.name.clone()
+                    pin_type: p.pin_type
+                    sheet_id: sym_sid
+                    world_pos: p.world_pos
+                    is_power_sym: sym_is_pw
+                }
+                if root_to_pins.lookup(r) is .Some(pvec) {
+                    pvec.push(move pref)
+                    root_to_pins.insert(r, move pvec)
+                } else {
+                    root_to_pins.insert(r, [move pref])
+                }
+            }
+            pi += 1
+        }
+        si_idx += 1
+    }
+
+    for lbl in all_labels {
+        if pt_nodes.lookup(pt_key(lbl.sheet_id, lbl.at)) is .Some(ln) {
+            let r = dsu_find(mut dsu, ln)
+            if root_to_labels.lookup(r) is .Some(lvec) {
+                lvec.push(lbl.clone())
+                root_to_labels.insert(r, move lvec)
+            } else {
+                root_to_labels.insert(r, [lbl.clone()])
+            }
+        }
+    }
+
+    // 6. Assign canonical KiCad net names
+    let nets: Vec<ResolvedNet> = []
+    let root_to_net_idx: Map<u64, u64> = Map.new()
+
+    for r in active_roots {
+        let pins = root_to_pins.lookup(r) ?? []
+        let labels = root_to_labels.lookup(r) ?? []
+        // Count non-power-symbol pins (KiCad only exports nets that have at least one component pin, or power/label)
+        let real_pin_count: u64 = 0
+        for pr in pins {
+            if !pr.is_power_sym {
+                real_pin_count += 1
+            }
+        }
+        if real_pin_count == 0 && labels.is_empty() {
+            continue
+        }
+
+        let is_power = false
+        let is_global = false
+        let net_name = ""
+
+        if root_to_power.lookup(r) is .Some(pw_name) {
+            net_name = pw_name
+            is_power = true
+            is_global = true
+        } else if root_to_global.lookup(r) is .Some(gl_name) {
+            net_name = gl_name
+            is_global = true
+        } else if !labels.is_empty() {
+            // Pick shallowest sheet path, then lexicographically smallest full name
+            let best_depth: u64 = 999999
+            let best_name = ""
+            for lbl in labels {
+                let full = "${lbl.sheet_human_path}${lbl.text}"
+                let depth = lbl.sheet_human_path.split("/").len()
+                if depth < best_depth || (depth == best_depth && (best_name.is_empty() || full < best_name)) {
+                    best_depth = depth
+                    best_name = full
+                }
+            }
+            net_name = best_name
+        } else {
+            // Unnamed net: derive from first non-power pin
+            let first_ref = ""
+            let first_pnum = ""
+            let first_pname = ""
+            for pr in pins {
+                if !pr.is_power_sym {
+                    first_ref = pr.refdes.clone()
+                    first_pnum = pr.pin_number.clone()
+                    first_pname = pr.pin_name.clone()
+                    break
+                }
+            }
+            if real_pin_count == 1 {
+                if !first_pname.is_empty() && first_pname != "~" {
+                    net_name = "unconnected-($first_ref-$first_pname-Pad$first_pnum)"
+                } else {
+                    net_name = "unconnected-($first_ref-Pad$first_pnum)"
+                }
+            } else {
+                if !first_pname.is_empty() && first_pname != "~" {
+                    net_name = "Net-($first_ref-$first_pname)"
+                } else {
+                    net_name = "Net-($first_ref-Pad$first_pnum)"
+                }
+            }
+        }
+
+        let net_idx = nets.len()
+        root_to_net_idx.insert(r, net_idx)
+        nets.push(ResolvedNet {
+            code: (net_idx + 1).to_i64()
+            name: net_name
+            is_power
+            is_global
+            pins
+            labels
+        })
+    }
+
+    // 7. Back-populate net_id and net_name onto every SymbolInstance's ResolvedPin
+    let ni: u64 = 0
+    while ni < nets.len() {
+        let nname = nets[ni].name.clone()
+        let nid = ni + 1
+        for pr in nets[ni].pins {
+            instances[pr.sym_idx].pins[pr.pin_idx].net_id = nid
+            instances[pr.sym_idx].pins[pr.pin_idx].net_name = nname.clone()
+        }
+        ni += 1
+    }
+
+    ConnectivityResult {
+        sheets
+        instances
+        nets
+        sheet_pin_links
+        unmatched_hlabels
+    }
+}
+
+// ============================================================================
+// IPC 10x Dispatch (docs/IPC_10X.md §2.2)
+// ============================================================================
+
+priv fn json_esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+// Unified JSON IPC dispatch for `docs/IPC_10X.md` §2.2 schematic hierarchy, connectivity, and mutations.
+// Supported ops:
+// - "SchGetHierarchy"      { "path": "...kicad_sch" }
+// - "SchQueryConnectivity" { "path": "...kicad_sch" }
+// - "SchUpsertWire"        { "path": "...", "x1_nm": i64, "y1_nm": i64, "x2_nm": i64, "y2_nm": i64, "uuid": "...", "out_path"?: "..." }
+// - "SchUpsertBus"         { "path": "...", "x1_nm": i64, "y1_nm": i64, "x2_nm": i64, "y2_nm": i64, "uuid": "...", "out_path"?: "..." }
+// - "SchUpsertLocalLabel"  { "path": "...", "kind": "local"|"hierarchical"|"global", "text": "...", "x_nm": i64, "y_nm": i64, "angle"?: i64, "uuid": "...", "allow_global"?: bool, "out_path"?: "..." }
+pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if op == "SchGetHierarchy" {
+        let v = std.json.Value.parse(input_json)?
+        let path = if v.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+        let proj = eeschema.schematic.load_project_schematic(path) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        let res = solve(proj)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"sheets\":[")
+        let i: u64 = 0
+        while i < res.sheets.len() {
+            if i > 0 { out.push_str(",") }
+            let sh = res.sheets[i]
+            let pid_str = match sh.parent_id {
+                .Some(p) => "$p"
+                .None => "null"
+            }
+            out.push_str("{\"id\":${sh.id},\"file_path\":${json_esc(sh.file_path)},\"uuid_path\":${json_esc(sh.uuid_path)},\"human_path\":${json_esc(sh.human_path)},\"name\":${json_esc(sh.name)},\"page\":${json_esc(sh.page)},\"parent_id\":$pid_str}")
+            i += 1
+        }
+        out.push_str("]}")
+        return .Some(out.to_str() catch { _ => "{\"ok\":false}" })
+    }
+
+    if op == "SchQueryConnectivity" {
+        let v = std.json.Value.parse(input_json)?
+        let path = if v.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+        let proj = eeschema.schematic.load_project_schematic(path) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        let res = solve(proj)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"sheet_count\":${res.sheets.len()},\"instance_count\":${res.instances.len()},\"net_count\":${res.nets.len()},\"nets\":[")
+        let i: u64 = 0
+        while i < res.nets.len() {
+            if i > 0 { out.push_str(",") }
+            let net = res.nets[i]
+            out.push_str("{\"code\":${net.code},\"name\":${json_esc(net.name)},\"is_power\":${net.is_power},\"pin_count\":${net.pins.len()}}")
+            i += 1
+        }
+        out.push_str("]}")
+        return .Some(out.to_str() catch { _ => "{\"ok\":false}" })
+    }
+
+    if op == "SchUpsertWire" || op == "SchUpsertBus" {
+        let v = std.json.Value.parse(input_json)?
+        let path = if v.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+        let out_path = if v.get_view("out_path") is .Some(ov) { ov.as_str() ?? path.clone() } else { path.clone() }
+        let x1 = if v.get_view("x1_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let y1 = if v.get_view("y1_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let x2 = if v.get_view("x2_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let y2 = if v.get_view("y2_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let uuid = if v.get_view("uuid") is .Some(uv) { uv.as_str() ?? "00000000-0000-0000-0000-000000000001" } else { "00000000-0000-0000-0000-000000000001" }
+        let src = std.sys.Fs.read_text(path) catch {
+            _ => return .Some("{\"ok\":false,\"error\":\"read_failed\"}")
+        }
+        let root = eeschema.schematic.parse_sexpr(src) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        let item = eeschema.schematic.make_wire_sexpr(
+            eeschema.schematic.Pt { x: x1, y: y1 },
+            eeschema.schematic.Pt { x: x2, y: y2 },
+            uuid,
+            op == "SchUpsertBus"
+        )
+        let updated = eeschema.schematic.append_sch_item(root, item)
+        eeschema.schematic.save_sexpr_file(out_path, updated) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        return .Some("{\"ok\":true,\"saved\":${json_esc(out_path)}}")
+    }
+
+    if op == "SchUpsertLocalLabel" {
+        let v = std.json.Value.parse(input_json)?
+        let path = if v.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+        let out_path = if v.get_view("out_path") is .Some(ov) { ov.as_str() ?? path.clone() } else { path.clone() }
+        let kind_s = if v.get_view("kind") is .Some(kv) { kv.as_str() ?? "local" } else { "local" }
+        let allow_global = if v.get_view("allow_global") is .Some(av) { av.as_bool() ?? false } else { false }
+        if kind_s == "global" && !allow_global {
+            return .Some("{\"ok\":false,\"error\":\"global_label rejected by default; use local or hierarchical label\"}")
+        }
+        let kind: eeschema.schematic.LabelKind = if kind_s == "hierarchical" {
+            .Hierarchical
+        } else if kind_s == "global" {
+            .Global
+        } else {
+            .Local
+        }
+        let text = if v.get_view("text") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        let x = if v.get_view("x_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let y = if v.get_view("y_nm") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let angle = if v.get_view("angle") is .Some(nv) { nv.as_i64() ?? 0 } else { 0 }
+        let uuid = if v.get_view("uuid") is .Some(uv) { uv.as_str() ?? "00000000-0000-0000-0000-000000000002" } else { "00000000-0000-0000-0000-000000000002" }
+        let src = std.sys.Fs.read_text(path) catch {
+            _ => return .Some("{\"ok\":false,\"error\":\"read_failed\"}")
+        }
+        let root = eeschema.schematic.parse_sexpr(src) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        let item = eeschema.schematic.make_label_sexpr(kind, text, eeschema.schematic.Pt { x, y }, angle, uuid)
+        let updated = eeschema.schematic.append_sch_item(root, item)
+        eeschema.schematic.save_sexpr_file(out_path, updated) catch {
+            e => return .Some("{\"ok\":false,\"error\":${json_esc(e.msg)}}")
+        }
+        return .Some("{\"ok\":true,\"saved\":${json_esc(out_path)}}")
+    }
+
+    .None
+}
