@@ -889,15 +889,20 @@ impl KicadBloodPane {
     fn export(&mut self, format: ui::ExportFormat, dir: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         use ui::ExportFormat::*;
         let mode = match format {
-            BomCsv => EditorMode::Schematic,
+            // The exporter reads one schematic file, so only the board has every sheet's parts.
+            BomCsv if !self.sheets.contains_key(&EditorMode::Pcb) => EditorMode::Schematic,
             Pdf | Svg if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
             _ => EditorMode::Pcb,
         };
         let started = (|| {
-            let sheet = self.sheets.get(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+            let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             if sheet.doc.dirty() {
                 return Err("Save before exporting".to_string());
             }
+            if mode == EditorMode::Schematic && sheet.doc.text()?.contains("\"Sheetfile\"") {
+                return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
+            }
+            let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
             let path = sheet.doc.path().to_owned();
             let dir = path.parent().unwrap_or(Path::new(".")).join(dir);
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -913,9 +918,9 @@ impl KicadBloodPane {
                 Render3dPng => ("render", Some("png")),
             };
             let out = file.map_or(dir.clone(), |e| dir.join(format!("{stem}.{e}")));
-            Ok((path, dir, out, domain, verb))
+            Ok((path, dir, out, domain, verb, layers))
         })();
-        let (path, dir, out, domain, verb) = match started {
+        let (path, dir, out, domain, verb, layers) = match started {
             Ok(v) => v,
             Err(e) => {
                 self.ui.export_dialog.last_status = Some(e.clone());
@@ -939,16 +944,24 @@ impl KicadBloodPane {
                 beside.is_file().then_some(beside)
             });
             let cli = cli.ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+            let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
             let run = std::process::Command::new(&cli)
                 .args([domain, "export", verb, "-o"])
                 .arg(&out)
+                // Left to itself it writes outer copper only.
+                .args(if verb == "gerbers" { vec!["--layers", &layers] } else { vec![] })
                 .arg(&path)
                 .output()
                 .map_err(|e| format!("{}: {e}", cli.display()))?;
-            if run.status.success() {
+            // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
+            let said = String::from_utf8_lossy(&run.stderr);
+            let written = std::fs::metadata(&out).is_ok_and(|m| {
+                m.is_dir() || m.modified().is_ok_and(|at| at >= began)
+            });
+            if run.status.success() && !said.contains("exited with status") && written {
                 Ok(())
             } else {
-                Err(format!("{domain} export {verb} failed: {}", String::from_utf8_lossy(&run.stderr).trim()))
+                Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
             }
         });
         cx.spawn(async move |this, cx| {
@@ -1793,6 +1806,12 @@ fn palette(id: &str) -> Option<Entry> {
     }))
 }
 
+/// Every layer a fab needs: all copper, and both sides' mask, paste and silkscreen.
+fn fabrication_layers<'a>(layers: impl Iterator<Item = (&'a str, bool)>) -> String {
+    let made = |name: &str| name == "Edge.Cuts" || [".Mask", ".Paste", ".SilkS"].iter().any(|e| name.ends_with(e));
+    layers.filter(|(name, copper)| *copper || made(name)).map(|l| l.0).collect::<Vec<_>>().join(",")
+}
+
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
     use ui::ExportFormat::*;
     Some(match name {
@@ -1968,6 +1987,13 @@ mod tests {
         assert_eq!(within(&scene, left, true), [1, 2]);
         scene.hidden.insert(1);
         assert_eq!(within(&scene, left, true), [1]);
+    }
+
+    #[test]
+    fn gerbers_include_inner_copper_and_leave_out_drawings() {
+        let layers = [("F.Cu", true), ("In1.Cu", true), ("B.Cu", true), ("F.Paste", false), ("F.Fab", false)];
+        let all = layers.into_iter().chain([("Edge.Cuts", false), ("User.1", false)]);
+        assert_eq!(fabrication_layers(all), "F.Cu,In1.Cu,B.Cu,F.Paste,Edge.Cuts");
     }
 
     #[test]
