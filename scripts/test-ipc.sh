@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Checks the IPC server: types, unit tests, byte parity with kicad-cli api-server, and live co-editing.
+# usage: scripts/test-ipc.sh [BOARD.kicad_pcb ...]   boards are copied, never written
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$HOME/.blood/bin:$PATH"
+cd "$ROOT"
+
+if [ -f /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh ]; then
+    # shellcheck disable=SC1091
+    . /home/user/Documents/Backplane/Backplane/scripts/lib-bptmp.sh
+else
+    BP_TMP="${BP_TMP:-$HOME/.cache/bp-tmp}"
+    mkdir -p "$BP_TMP"
+fi
+WORK="$(mktemp -d "$BP_TMP/ipc-XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
+BIN="$WORK/kicad-blood-ipc"
+
+P=/home/user/Documents/i2cjak
+COEDIT="${COEDIT_BOARD:-$P/usb-test-board/usb-test-board.kicad_pcb}"
+if [ $# -gt 0 ]; then BOARDS=("$@"); else
+    BOARDS=("$P/usb-test-board/usb-test-board.kicad_pcb" "$P/private_smu/boards/private_smu/private_smu.kicad_pcb"
+        "$P/private_flex/boards/main/private_flex.kicad_pcb" "$P/private_card/boards/private_card/private_card.kicad_pcb"
+        "$P/private_pod/boards/private_pod/private_pod.kicad_pcb" "$P/private_band/boards/private_band_c_flex/private_band_c_flex.kicad_pcb"
+        "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+        "$P/private_middle/private_middle.kicad_pcb")
+fi
+
+echo "==> Types and unit tests"
+blood check pkg/kicad_ipc pkg/kicad_ipc_server
+blood test kicad_ipc --engine native
+echo "==> Release build"
+blood build kicad_ipc_server.main.main --release -o "$BIN"
+echo "==> The .proto lists the commands served"
+diff <(grep -oP '^message \K\w+(?= )' pkg/kicad_ipc/backplane_v2.proto | grep -v 'Response$') \
+     <(sed -n '/^pub const RPCS/,/^]/p' pkg/kicad_ipc/src/v2.blood | grep -oP '^    \("\K\w+')
+echo "==> Same answers as kicad-cli api-server"
+printf '%s\0' "${BOARDS[@]}" | xargs -0 -P4 -I{} python3 pkg/kicad_ipc/test/oracle_diff.py "$BIN" {}
+echo "==> A person and agents on one board"
+python3 pkg/kicad_ipc/test/coedit_test.py "$BIN" "$COEDIT"
+echo "IPC checks passed"

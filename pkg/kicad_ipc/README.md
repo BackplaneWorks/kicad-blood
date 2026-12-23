@@ -1,0 +1,31 @@
+# KiCad IPC server
+
+`kicad_ipc.handle(mut server, request, arrived, now) -> Answer` answers one `kiapi.common.ApiRequest`. It touches no
+socket, so the C ABI can call it directly. `kicad_ipc_server` puts it behind a Unix socket with NNG REQ/REP framing:
+
+    blood build kicad_ipc_server.main.main --release -o build/kicad-blood-ipc
+    build/kicad-blood-ipc --socket /tmp/k.sock --human-client gui /abs/board.kicad_pro
+
+An `Answer` with `again` set is waiting for a change: ask again with the same bytes after any other request, or at
+that time.
+
+## Who edits
+
+The client name in the request header is the actor. Only the name given by `--human-client` is the person; a request
+cannot claim to be someone else. Claims, holds and undo in v1 and v2 share one document, so clients of both work side
+by side. `AtomicCommit` is refused whole when it touches an item the person holds. `UpdateItems` and `DeleteItems`
+wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
+
+## Not served
+
+- Footprints, zones, graphics, text, dimensions and groups as protobuf messages (`AS_UNIMPLEMENTED`). Their file text
+  is served by v2 `GetItem`, `ListItems` and `AtomicCommit`. Tracks, arcs and vias are served both ways.
+- Selection, active layer and other editor state, as in `kicad-cli api-server`.
+- `plan.*`, `sim.*` and `embed.*` (`AS_UNHANDLED`).
+- Progress during a routing request. REQ/REP carries one reply, so the frames come back with the result.
+- Commands that read the saved files (`QueryStackupImpedance`, `SchGetHierarchy`, `SchQueryConnectivity`,
+  `SchExportNetlist`) answer `AS_BUSY` while the open document has unsaved changes.
+- `CommitRoute` keeps off every copper layer of a claimed area, also when the claim names one layer.
+
+`scripts/test-ipc.sh` runs all checks. `test/oracle_diff.py` compares answers byte for byte with `kicad-cli
+api-server`; `test/coedit_test.py` has one person and several agents edit one board, then opens the result in KiCad.
