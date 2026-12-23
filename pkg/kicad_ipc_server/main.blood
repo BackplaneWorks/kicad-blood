@@ -1,0 +1,287 @@
+/// `kicad-cli api-server` in Blood: one thread, one poller, any number of
+/// clients. Nothing here signals another process: the server ends by the
+/// Shutdown command, when its parent goes, or after idling.
+namespace kicad_ipc_server.main
+
+priv const LISTENER: u64 = 9223372036854775808
+priv const CHUNK: u64 = 262144
+
+priv struct Conn {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    greeted: bool
+    /// A request waiting for a change: its header words, payload and arrival.
+    head: Vec<u8>
+    parked: Vec<u8>
+    arrived: u64
+    again: u64
+}
+
+priv struct Options {
+    socket: str = ""
+    file: str = ""
+    human: str = ""
+    parent: u64 = 0
+    idle: u64 = 0
+}
+
+priv struct Usage { why: str }
+
+priv const HELP: str = "Usage: kicad-blood-ipc --socket PATH [--parent-pid PID] [--idle-exit SECONDS] [--human-client NAME] [PROJECT_OR_FILE]\n\nServes the KiCad IPC API on a Unix socket.\n  --socket PATH         where to listen\n  --parent-pid PID      exit when this process is gone\n  --idle-exit SECONDS   exit after this long without a request\n  --human-client NAME   the client whose edits are the person's own\n  --version             print the version"
+
+priv fn value(args: [str], mut i: u64) -> str fails { Usage } {
+    let flag = args[i].clone()
+    i += 1
+    if i >= args.len() { fail Usage { why: "$flag needs a value" } }
+    args[i].clone()
+}
+
+priv fn number(flag: str, s: str) -> u64 fails { Usage } {
+    std.num.parse_u64(s) catch { _ => fail Usage { why: "$flag needs a number, not $s" } }
+}
+
+priv fn options(args: [str]) -> Options fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        match a {
+            "--socket" => { o.socket = value(args, mut i)? }
+            "--human-client" => { o.human = value(args, mut i)? }
+            "--parent-pid" => { o.parent = number(a, value(args, mut i)?)? }
+            "--idle-exit" => { o.idle = number(a, value(args, mut i)?)? * 1000 }
+            _ => {
+                if a.starts_with("-") || !o.file.is_empty() { fail Usage { why: "unexpected argument $a" } }
+                o.file = move a
+            }
+        }
+        i += 1
+    }
+    if o.socket.starts_with("ipc://") { o.socket = o.socket[6..o.socket.len()].clone() }
+    if o.socket.is_empty() { fail Usage { why: "--socket is required" } }
+    o
+}
+
+priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux { return std.sys.Fs.exists("/proc/$pid") ?? true }
+    // Signal 0 is only the question whether the process exists.
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+priv fn shut(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch(mut p: std.sys.Poller, fd: i32, token: u64, writable: bool, fresh: bool) -> bool needs { std.sys.Poll } {
+    let what = std.sys.Interest.of(if writable { .Writable } else { .Readable })
+    try {
+        if fresh { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: token }, what)? }
+        else { std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: token }, what)? }
+        true
+    } catch { _ => false }
+}
+
+/// Bytes read, 0 when none were ready; None when the client is gone.
+priv fn pull(fd: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Option<u64> = try {
+        let n = std.sys.Net.recv_upto(f, mut into, CHUNK)?
+        if n == 0 { .None } else { .Some(n) }
+    } catch { e => if e.kind is std.sys.IoKind.WouldBlock { .Some(0) } else { .None } }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Write what the socket takes. False when the client is gone.
+priv fn push(fd: i32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let at: u64 = 0
+    let ok = true
+    while at < out.len() {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(f, out, at)?) } catch {
+            e => if e.kind is std.sys.IoKind.WouldBlock { .None } else { ok = false; .None }
+        }
+        let .Some(k) = n else { break }
+        at += k
+    }
+    let _ = std.os.into_raw(move f)
+    out.consume(at)
+    ok
+}
+
+/// Answer the whole frames in the inbox, up to one that waits. False to hang up.
+priv fn serve(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !c.greeted {
+        if c.inbox.len() < 8 { return true }
+        if !kicad_ipc.greeted(c.inbox.view_of()) { return false }
+        c.inbox.consume(8)
+        c.greeted = true
+    }
+    while c.parked.is_empty() && !s.stop {
+        match kicad_ipc.frame(c.inbox.view_of()) {
+            .Partial => break,
+            .Broken => return false,
+            .Whole { head, from, to } => {
+                let now = millis()
+                let a = kicad_ipc.handle(mut s, c.inbox.view_range(from, to), now, now)
+                if a.again > now {
+                    c.head = c.inbox.view_range(head, from).to_vec()
+                    c.parked = c.inbox.view_range(from, to).to_vec()
+                    c.arrived = now
+                    c.again = a.again
+                } else {
+                    kicad_ipc.push_frame(mut c.outbox, c.inbox.view_range(head, from), a.bytes.view_of())
+                }
+                c.inbox.consume(to)
+            }
+        }
+    }
+    true
+}
+
+/// Ask a waiting request again.
+priv fn retry(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let now = millis()
+    let a = kicad_ipc.handle(mut s, c.parked, c.arrived, now)
+    if a.again > now { return true }
+    kicad_ipc.push_frame(mut c.outbox, c.head, a.bytes.view_of())
+    c.parked.clear()
+    serve(mut s, mut c)
+}
+
+priv struct Loop { conns: Map<i32, Conn> }
+
+priv fn drop_client(mut l: Loop, mut p: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = l.conns.remove(fd)
+    std.sys.Poll.deregister(mut p, fd) ?? ()
+    shut(fd)
+}
+
+priv fn settle(mut l: Loop, mut p: std.sys.Poller, fd: i32, move c: Conn, ok: bool) needs { std.sys.Poll, std.sys.Net } {
+    let open = ok && push(fd, mut c.outbox)
+    if open && watch(mut p, fd, fd.to_u64() + 1, c.outbox.len() > 0, false) {
+        l.conns.insert(fd, move c)
+    } else { drop_client(mut l, mut p, fd) }
+}
+
+priv fn accept_all(mut l: Loop, mut p: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    loop {
+        let f = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(f)?) } catch { _ => .None }
+        let _ = std.os.into_raw(move f)
+        let .Some(client) = next else { break }
+        let quiet = try { std.sys.Net.set_nonblocking(client, true)?; true } catch { _ => false }
+        let fd = std.os.into_raw(move client)
+        let c = Conn { inbox: std.bytes.Bytes.new(), outbox: kicad_ipc.hello(), greeted: false, head: [], parked: [], arrived: 0, again: 0 }
+        if quiet && push(fd, mut c.outbox) && watch(mut p, fd, fd.to_u64() + 1, false, true) { l.conns.insert(fd, move c) }
+        else { shut(fd) }
+    }
+}
+
+/// Take the socket path. A path another server answers on is refused; one
+/// left by a server that ended is replaced.
+priv fn take(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, Usage } {
+    if std.sys.Fs.exists(path)? {
+        let live = try { let c = std.sys.Unix.connect(path)?; std.sys.Net.close_quiet(move c); true } catch { _ => false }
+        if live { fail Usage { why: "another server listens on $path" } }
+        let st = std.sys.Fs.lstat(path)?
+        if st.kind is std.sys.FileKind.File || st.kind is std.sys.FileKind.Dir { fail Usage { why: "$path is not a socket" } }
+        std.sys.Fs.remove(path)?
+    }
+    std.sys.Unix.listen(path, 64)?
+}
+
+priv fn run(o: Options) needs { std.sys.Host } fails { std.sys.IoError, Usage } {
+    let s = kicad_ipc.server(o.human)
+    if !o.file.is_empty() {
+        if kicad_ipc.preload(mut s, o.file) is .Some(problem) { fail Usage { why: problem.clone() } }
+    }
+    let fd = take(o.socket)?
+    let quiet = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    let listener = std.os.into_raw(move fd)
+    let p = std.sys.Poll.open() catch { e => { shut(listener); fail e } }
+    if !quiet || !watch(mut p, listener, LISTENER, false, true) {
+        shut(listener)
+        std.sys.Poll.close(mut p) ?? ()
+        fail Usage { why: "cannot listen on ${o.socket}" }
+    }
+    say("KiCad API server listening at ipc://${o.socket}")
+    let l = Loop { conns: Map.new() }
+    let ready: Vec<std.sys.PollEvent> = []
+    let last = millis()
+    let checked = last
+    while !s.stop {
+        let now = millis()
+        // Wake for the first waiting request, the idle limit or the parent.
+        let due = now + 3600000
+        for c in l.conns.values_view() { if !c.parked.is_empty() { due = std.num.min(due, c.again) } }
+        if o.idle > 0 { due = std.num.min(due, last + o.idle) }
+        if o.parent > 0 { due = std.num.min(due, checked + 1000) }
+        let pause = if due > now { (due - now) * 1000000 } else { 0 }
+        ready.clear()
+        let ok = try { let _ = std.sys.Poll.wait(mut p, mut ready, .Some(pause))?; true } catch { _ => false }
+        if !ok { break }
+        let busy = false
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER { accept_all(mut l, mut p, listener); continue }
+            let fd1 = (ev.token.raw - 1).to_i32()
+            if ev.error { drop_client(mut l, mut p, fd1); continue }
+            let held = l.conns.remove(fd1)
+            let .Some(c) = held else { continue }
+            if ev.writable && c.outbox.len() > 0 { settle(mut l, mut p, fd1, move c, true); continue }
+            let got = pull(fd1, mut c.inbox)
+            if got.is_none() { drop_client(mut l, mut p, fd1); continue }
+            busy = true
+            let ok1 = serve(mut s, mut c)
+            settle(mut l, mut p, fd1, move c, ok1)
+        }
+        let after = millis()
+        if busy { last = after }
+        let waiting: Vec<i32> = []
+        for k in l.conns.keys_view() {
+            if l.conns.get_view(k) is .Some(c) { if !c.parked.is_empty() && (busy || c.again <= after) { waiting.push(k) } }
+        }
+        for k in waiting {
+            let held = l.conns.remove(k)
+            let .Some(c) = held else { continue }
+            let ok2 = retry(mut s, mut c)
+            settle(mut l, mut p, k, move c, ok2)
+        }
+        if o.idle > 0 && waiting.is_empty() && after >= last + o.idle { break }
+        if o.parent > 0 && after >= checked + 1000 {
+            checked = after
+            if !alive(o.parent) { break }
+        }
+    }
+    let left: Vec<i32> = []
+    for k in l.conns.keys_view() { left.push(k) }
+    for k in left { drop_client(mut l, mut p, k) }
+    std.sys.Poll.deregister(mut p, listener) ?? ()
+    shut(listener)
+    std.sys.Poll.close(mut p) ?? ()
+    std.sys.Fs.remove(o.socket) ?? ()
+    say("Shutting down")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
+}
+
+priv fn start(args: [str]) -> u8 needs { std.sys.Host } {
+    for a in args {
+        if a == "--version" { say(kicad_ipc.VERSION); return 0 }
+        if a == "--help" || a == "-h" { say(HELP); return 0 }
+    }
+    try { run(options(args)?)?; 0 } catch {
+        Usage { why } => { std.sys.Stdio.eprintln("kicad-blood-ipc: $why"); 2 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("kicad-blood-ipc: $path: $kind"); 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { start(std.os.args()) }
+}

@@ -38,6 +38,12 @@ pub const TEARDROP: Teardrop = Teardrop {
 @derive(Copy)
 pub struct Pos { pub x: i64, pub y: i64 }
 
+/// A partial drill from one side, taking the plating of unused length away.
+@derive(Copy, Eq)
+pub struct Drill { pub size: i64, pub top: u64, pub bottom: u64 }
+
+pub const NO_DRILL: Drill = Drill { size: 0, top: 0, bottom: 0 }
+
 pub struct Copper {
     pub kind: u64
     pub id: str = ""
@@ -53,6 +59,10 @@ pub struct Copper {
     pub drill: i64 = 0
     /// API DrillShape. Files always mean a circle.
     pub drill_shape: u64 = 1
+    /// API shape of the unused custom pad anchor: files always mean 2, a square.
+    pub anchor: u64 = 2
+    pub second: Drill = NO_DRILL
+    pub third: Drill = NO_DRILL
     pub bottom: u64 = 0
     /// API ViaType: 1 through, 2 blind and buried (old), 3 micro, 4 blind, 5 buried.
     pub via_type: u64 = 1
@@ -234,6 +244,8 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
                 let atom = r.nodes[j + 2]
                 c.net = if r.text.byte(atom.start) == '"' { name } else { numbered.lookup(name) ?? "" }
             }
+            "backdrill" => { c.second = partial(r, j)? }
+            "tertiary_drill" => { c.third = partial(r, j)? }
             "remove_unused_layers" => { if truth(r, j)? { fail Unsupported { what: w } } }
             "keep_end_layers" => {}
             "start_end_only" => { if truth(r, j)? { c.rings = 4 } }
@@ -248,6 +260,26 @@ pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupport
         j = n.after
     }
     c
+}
+
+priv fn partial(r: Reader, list: u64) -> Drill fails { Unsupported } {
+    let d = NO_DRILL
+    let j = list + 2
+    while j < r.nodes[list].after {
+        if !r.nodes[j].list { fail Unsupported { what: "backdrill" } }
+        let h = r.nodes[j + 1]
+        let w = r.text[h.start..h.end].clone()
+        if w == "size" { d.size = mm(r, j, 0) }
+        else if w == "layers" { d.top = named(word(r, j, 0))?; d.bottom = named(word(r, j, 1))? }
+        else { fail Unsupported { what: "backdrill $w" } }
+        j = r.nodes[j].after
+    }
+    d
+}
+
+priv fn drill_text(mut o: str, name: str, d: Drill) {
+    if d.size <= 0 { return }
+    o.push("\n\t\t($name\n\t\t\t(size ${kicad_scene.millimetres(d.size)})\n\t\t\t(layers ${quoted(layer_text(d.top))} ${quoted(layer_text(d.bottom))})\n\t\t)")
 }
 
 priv fn named(name: str) -> u64 fails { Unsupported } {
@@ -280,6 +312,8 @@ pub fn to_text(c: Copper) -> str {
         o.push("(via")
         o.push(match c.via_type { 3 => " micro", 4 => " blind", 5 => " buried", _ => "" })
         o.push("$at(at ${pair(c.start)})$at(size ${kicad_scene.millimetres(c.width)})$at(drill ${kicad_scene.millimetres(c.drill)})")
+        drill_text(mut o, "backdrill", c.second)
+        drill_text(mut o, "tertiary_drill", c.third)
         o.push("$at(layers ${quoted(layer_text(c.layer))} ${quoted(layer_text(c.bottom))})")
         if c.rings == 4 { o.push("$at(start_end_only yes)") }
         if c.locked { o.push("$at(locked yes)") }
@@ -309,14 +343,24 @@ pub fn to_text(c: Copper) -> str {
     o
 }
 
-/// Copper layers a via crosses on a board with `copper` layers, ordered by
-/// KiCad's internal layer ids: front, back, then inner.
-pub fn span(top: u64, bottom: u64, copper: u64) -> Vec<u64> {
+/// What an item's message says of the board it is on.
+@derive(Copy)
+pub struct Sheet { pub copper: u64, pub tent_front: bool, pub tent_back: bool }
+
+/// Layers a via is on, ordered by KiCad's internal ids: front and back with
+/// the masks that leave it open, then the inner copper it crosses.
+pub fn span(c: Copper, b: Sheet) -> Vec<u64> {
     let out: Vec<u64> = []
-    if top == F_CU { out.push(F_CU) }
-    if bottom == B_CU { out.push(B_CU) }
-    let last = if bottom == B_CU { copper + 1 } else { bottom }
-    let n = if top == F_CU { F_CU + 1 } else { top }
+    if c.layer == F_CU {
+        out.push(F_CU)
+        if c.front.mask == 2 || (c.front.mask == 0 && !b.tent_front) { out.push(42) }
+    }
+    if c.bottom == B_CU {
+        out.push(B_CU)
+        if c.back.mask == 2 || (c.back.mask == 0 && !b.tent_back) { out.push(41) }
+    }
+    let last = if c.bottom == B_CU { b.copper + 1 } else { c.bottom }
+    let n = if c.layer == F_CU { F_CU + 1 } else { c.layer }
     while n <= last && n < B_CU { out.push(n); n += 1 }
     out
 }

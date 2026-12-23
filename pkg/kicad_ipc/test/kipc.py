@@ -4,7 +4,6 @@ import os, socket, struct, subprocess, time
 RUNTIME = os.environ.get("KICAD_RUNTIME", os.path.expanduser(
     "~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4"))
 DESC = RUNTIME + "/share/backplane/api.desc"
-WELL_KNOWN = "/usr/include"
 STATUS = ["AS_UNKNOWN", "AS_OK", "AS_TIMEOUT", "AS_BAD_REQUEST", "AS_NOT_READY", "AS_UNHANDLED",
           "AS_TOKEN_MISMATCH", "AS_BUSY", "AS_UNIMPLEMENTED", "AS_INTERNAL_ERROR"]
 
