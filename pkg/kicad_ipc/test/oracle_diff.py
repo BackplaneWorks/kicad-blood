@@ -4,6 +4,8 @@ ids, folder names.
 
 usage: python3 oracle_diff.py SERVER_BINARY BOARD.kicad_pcb ..."""
 import os, re, shutil, subprocess, sys, tempfile
+from collections import Counter
+from hashlib import sha256
 from kipc import *
 
 C, B = "kiapi.common.commands.", "kiapi.board.commands."
@@ -64,6 +66,24 @@ def items(b):
             m = one(v, 2)
             out[one(one(m, 1), 1).decode()] = one(v, 1) + b" " + m
     return out
+
+
+def inventory(reply):
+    """Count items by type and distinguish generated copper without relying on regenerated zone UUIDs."""
+    result = Counter()
+    for number, _, wrapper in fields(reply):
+        if number != 3:
+            continue
+        kind = one(wrapper, 1).decode().rsplit(".", 1)[-1]
+        if kind != "Zone":
+            result[kind] += 1
+            continue
+        zone = one(wrapper, 2)
+        copper = one(zone, 6)
+        net = one(one(copper, 8), 2).decode()
+        outline = sha256(one(zone, 4)).hexdigest()[:16]
+        result[(kind, one(zone, 2, 0), one(zone, 3), net, one(zone, 8, 0), outline)] += 1
+    return result
 
 
 def settle(b):
@@ -179,14 +199,15 @@ def main(server, boards):
                 m = items(k.ask(C + "GetItems", head + ld(2, varint(TRACK) + varint(VIA) + varint(ARC)))[3])
                 every = k.ask(C + "GetItems", head)[3]
                 par = {i: UUID.sub(lambda u: u.group(0) if u.group(0) in s.file_ids or u.group(0).startswith(b"0000000") else b"*", v) for i, v in m.items() if i.encode() in s.file_ids or i.startswith("0000000")}
-                seen.append((par, len(m), sum(1 for n, _, _ in fields(every) if n == 3), k.ask(B + "GetNets", ld(1, doc))[3].count(b"\x12")))
+                seen.append((par, len(m), inventory(every), k.ask(B + "GetNets", ld(1, doc))[3].count(b"\x12")))
                 k.ask(C + "CloseDocument", ld(1, doc))
-            extra = seen[1][2] - seen[0][2]
-            if extra > 0:
-                print("  note: KiCad's own save lost %d item(s) this server kept" % extra)
-            if seen[0][:2] + seen[0][3:] != seen[1][:2] + seen[1][3:] or extra < 0:
+            if seen[0] != seen[1]:
                 fails.append("reopen")
-                print("  DIFF reopen", seen[0][1:], seen[1][1:], [i for i in seen[0][0] if seen[0][0][i] != seen[1][0].get(i)][:3])
+                left, right = seen
+                print("  DIFF reopen: copper counts", left[1], right[1], "net counts", left[3], right[3])
+                print("  missing:", (left[2] - right[2]).most_common(3))
+                print("  extra:", (right[2] - left[2]).most_common(3))
+                print("  changed copper:", [i for i in left[0] if left[0][i] != right[0].get(i)][:3])
             for s in sides:
                 s.close()
             print("%-28s %3d/%d requests the same; %d tracks, %d vias, %d arcs" % (sides[0].file, count - len(fails), count, *sizes[:3]))
