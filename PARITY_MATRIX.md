@@ -130,13 +130,22 @@ The oracle compares single-layer solid F.Cu zones with one 3–12 vertex outline
 
 The single-run times cover different workloads. Board batch includes parsing, spatial selection, JSON transfer and selected fills. CLI exports the full front layer. The adapter uses track, pad, via and drill geometry, keepouts, priority outlines and same-net anchors. Remaining gaps include exact thermal shapes, custom rule resolution, area-based island pruning, board perimeter clipping, complex teardrops, performance on dense pours and full refill parity. Treat the output as preview geometry.
 
-### Routing preview (637f156, af2a20d, 8b72701)
+### Routing previews and document-backed optimization
 
-[Routing API](pkg/pcbnew/ROUTER.md) covers collision highlighting, walk-around, anchored shove, guided bundles, translated pairs, rectangular tuning and track simplification. The packed R-tree supports repeated queries on a fixed snapshot. The Blood job adapter accepts all five routing RPC names in [IPC v2 §2.4](docs/IPC_10X.md), reports progress and discards cancelled previews.
+The [routing API](pkg/pcbnew/ROUTER.md) covers collision highlighting, walk-around, anchored shove, guided bundles, translated pairs, rectangular tuning and track simplification. The Blood job adapter reports progress and discards cancelled previews. All five [IPC v2 §2.4](docs/IPC_10X.md) routing names passed external buffer-sizing and geometry checks through the compiled stateless C ABI (`aaa44ad`).
 
-Targeted `blood check` passed. Router tests passed **13/13 VM and 13/13 native**. The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive collisions have unit coverage only.
+- Targeted Blood checks passed. Combined routing and FFI tests passed **27/27 VM and 27/27 native** at `607beef`.
+- The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive violations in this comparison have unit coverage only.
+- Three actors planned disjoint FCC edits against one revision, merged and independently undid them in memory with byte-exact restoration (`aa53f24`, `fcea3d1`). On QPP, FCC and FM1 the [compiled handle test](pkg/kicad_ffi/router_abi_test.py) verified collinear merges, holds on either UUID, stale rejection, hit-set invalidation and byte-exact undo (`0ad7027`, `607beef`).
+- The board index found all 12,750 straight tracks queried against themselves as anonymous copper (`5a16560`). This measures coverage only. A single-segment C ABI collision query measured the following latencies in milliseconds. Warm samples repeat the same request 100 times on one revision.
 
-Open gaps include arbitrary polygon obstacles, recursive shove, automatic lane assignment, arc corners and general skew tuning. C ABI and IPC registration, interactive routing parity, performance targets and KiCad reopening of saved edits remain unverified.
+| Board | First call | Warm median | Warm p95 |
+| --- | ---: | ---: | ---: |
+| QPP | 114.134 | 0.0069 | 0.0072 |
+| FCC | 9.768 | 0.0034 | 0.0036 |
+| FM1 | 15.608 | 0.0036 | 0.0037 |
+
+QPP exceeds 50 ms on first use. An edit invalidates the snapshot and requires a rebuild on the next query. Open gaps include general routing commits, recursive shove, automatic lane assignment, arc corners, general skew tuning, full rule resolution, interactive parity, transport verification and independent KiCad reopening of merged edits.
 
 ### Eeschema symlib, annotator, netlist/BOM/SPICE & PCB stackup/ratsnest/update
 
