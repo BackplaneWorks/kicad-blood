@@ -12,5 +12,5 @@ if (($# == 0)); then
         "$HOME/Documents/KiCad/kicad-footprints/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod"
 fi
 mkdir -p .blood
-blood build kicad_sexpr.main -o .blood/roundtrip
+blood build kicad_roundtrip.main -o .blood/roundtrip
 .blood/roundtrip "$@"
