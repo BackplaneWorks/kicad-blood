@@ -93,13 +93,13 @@ impl Batch {
 }
 
 const MARGIN: f64 = 112.;
-const CHUNK: usize = 1024;
+pub(super) const CHUNK: usize = 1024;
 
 #[derive(Debug)]
 struct Mesh {
     transform: Transform,
     size: XY,
-    paths: Batch,
+    chunks: Vec<Batch>,
 }
 
 impl Mesh {
@@ -120,7 +120,7 @@ impl Mesh {
     }
     fn paint(&self, w: &mut Window, t: Transform) {
         let (zoom, delta) = self.placement(t);
-        for (path, color) in &self.paths.paths {
+        for (path, color) in self.chunks.iter().flat_map(|c| &c.paths) {
             w.paint_path_zoomed(path, screen(delta), zoom as f32, rgba(*color));
         }
     }
@@ -137,15 +137,51 @@ pub(super) struct Cache {
 
 impl Cache {
     fn matches(&self, scene: &Scene) -> bool {
-        std::sync::Arc::ptr_eq(&scene.items, &self.scene.items)
+        self.same_source(scene) && std::sync::Arc::ptr_eq(&scene.revisions, &self.scene.revisions)
+    }
+    fn same_source(&self, scene: &Scene) -> bool {
+        std::sync::Arc::ptr_eq(&scene.document, &self.scene.document)
             && scene.hidden == self.scene.hidden
             && scene.colors == self.scene.colors
     }
+    /// Local edits typically affect a single chunk. Update it atomically
+    /// before painting. Larger changes stream while the old mesh stays visible.
+    fn patch(&mut self, scene: &Scene) {
+        if self.stream.is_some() || self.failed || !self.same_source(scene) || self.matches(scene) {
+            return;
+        }
+        let mut dirty = scene
+            .revisions
+            .iter()
+            .enumerate()
+            .filter(|(i, rev)| {
+                self.scene
+                    .revisions
+                    .get(*i)
+                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, rev))
+            })
+            .map(|(i, _)| i);
+        let first = dirty.next();
+        if dirty.next().is_some() {
+            return;
+        }
+        if let Some(i) = first {
+            let batch = chunk(scene, self.mesh.transform, self.mesh.size, i * CHUNK);
+            if i == self.mesh.chunks.len() {
+                self.mesh.chunks.push(batch);
+            } else {
+                self.mesh.chunks[i] = batch;
+            }
+        }
+        self.mesh.chunks.truncate(scene.revisions.len());
+        self.scene.revisions = scene.revisions.clone();
+    }
+
     fn receive(&mut self) {
         if let Some(rx) = &self.stream {
             loop {
                 use std::sync::mpsc::TryRecvError;
-                let (mut chunk, last) = match rx.try_recv() {
+                let (chunk, last) = match rx.try_recv() {
                     Ok(message) => message,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -155,7 +191,7 @@ impl Cache {
                         break;
                     }
                 };
-                self.mesh.paths.paths.append(&mut chunk.paths);
+                self.mesh.chunks.push(chunk);
                 if last {
                     self.stream = None;
                     self.previous = None;
@@ -174,23 +210,29 @@ impl Batch {
     }
 }
 
+fn chunk(scene: &Scene, t: Transform, size: XY, start: usize) -> Batch {
+    let end = (start + CHUNK).min(scene.items.len());
+    let mut paths = Batch::default();
+    geometry(
+        &mut paths,
+        scene,
+        t,
+        [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
+        scene.items[start..end]
+            .iter()
+            .zip(scene.boxes[start..end].iter().copied()),
+    );
+    paths.flush();
+    paths
+}
+
 /// Dropping the receiver cancels a stale camera or document build at the
 /// next chunk boundary. Each chunk preserves the display list's paint order.
 fn tessellate(scene: &Scene, t: Transform, size: XY, mut emit: impl FnMut(Batch, bool) -> bool) {
     let len = scene.items.len();
     for start in (0..len).step_by(CHUNK) {
         let end = (start + CHUNK).min(len);
-        let mut paths = Batch::default();
-        geometry(
-            &mut paths,
-            scene,
-            t,
-            [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
-            scene.items[start..end]
-                .iter()
-                .zip(scene.boxes[start..end].iter().copied()),
-        );
-        paths.flush();
+        let paths = chunk(scene, t, size, start);
         if !emit(paths, end == len) {
             break;
         }
@@ -209,12 +251,13 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let mut slot = view.cache.borrow_mut();
     if let Some(c) = slot.as_mut() {
         c.receive();
+        c.patch(scene);
     }
     if !slot
         .as_ref()
         .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame))
     {
-        let previous = slot.take().filter(|c| c.matches(scene)).and_then(|c| {
+        let previous = slot.take().filter(|c| c.same_source(scene)).and_then(|c| {
             if c.stream.is_none() {
                 Some(c.mesh)
             } else {
@@ -229,9 +272,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         let mut mesh = Mesh {
             transform,
             size,
-            paths: Batch::default(),
+            chunks: Vec::new(),
         };
         let base = Scene {
+            document: scene.document.clone(),
+            revisions: scene.revisions.clone(),
             items: scene.items.clone(),
             boxes: scene.boxes.clone(),
             bounds: scene.bounds,
@@ -252,13 +297,21 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             Some(rx)
         } else {
             tessellate(&base, transform, size, |paths, _| {
-                mesh.paths = paths;
+                mesh.chunks.push(paths);
                 true
             });
             None
         };
+        // Cache identity and colour state only. Retaining coordinates here
+        // would force a deep clone on each Arc::make_mut during live edits.
         *slot = Some(Cache {
-            scene: base,
+            scene: Scene {
+                document: base.document,
+                revisions: base.revisions,
+                hidden: base.hidden,
+                colors: base.colors,
+                ..Scene::default()
+            },
             mesh,
             previous: previous.filter(|_| stream.is_some()),
             stream,
@@ -302,6 +355,36 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
 }
 
 fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect) {
+    let badges = super::presence::layout(&scene.presence, t, [x, y, width, height]);
+    for badge in &badges {
+        let [a, b, r, d] = badge.region;
+        let color = (badge.color & 0xffffff00) | if badge.active { 0xdb } else { 0xa0 };
+        let step = if badge.active { f64::INFINITY } else { 10. };
+        // Clip each edge before dashing. Only draw true boundaries, even
+        // when a high zoom puts the other corners far outside the viewport.
+        for row in [b, d] {
+            if row < y || row > y + height {
+                continue;
+            }
+            let mut left = a.max(x);
+            while left < r.min(x + width) {
+                let end = if badge.active { r } else { left + 6. };
+                batch.rect(color, [left, row, end.min(r).min(x + width), row + 1.5]);
+                left += step;
+            }
+        }
+        for col in [a, r] {
+            if col < x || col > x + width {
+                continue;
+            }
+            let mut top = b.max(y);
+            while top < d.min(y + height) {
+                let end = if badge.active { d } else { top + 6. };
+                batch.rect(color, [col, top, col + 1.5, end.min(d).min(y + height)]);
+                top += step;
+            }
+        }
+    }
     // Selection and highlight changes must not invalidate board geometry.
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() {
         geometry(
@@ -325,6 +408,23 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         [x, y, x + width, y + height],
         scene.overlay.iter().map(|i| (i, i.bounds())),
     );
+    for badge in badges {
+        let [a, b, r, d] = badge.rect;
+        batch.rect(0x111c29f8, badge.rect);
+        batch.rect(badge.color, [a, b, a + 2., d]);
+        if badge.active {
+            batch.disk(badge.color, [a + 9., b + 10.], 3.);
+        } else {
+            batch.arc(badge.color, [a + 9., b + 10.], 3., 0., 360., 1.);
+        }
+        batch.text(
+            badge.color,
+            [(a + r + 10.) * 0.5, b + 10.],
+            &badge.label,
+            9.,
+            0.,
+        );
+    }
     for marker in &scene.markers {
         let [a, b] = t.project(marker.at);
         if a < x - 10. || a > x + width + 10. || b < y - 10. || b > y + height + 10. {
@@ -2004,7 +2104,7 @@ fn cached_zoom_matches_new_projection() {
             offset: [6., 3.],
         },
         size: [800., 600.],
-        paths: Batch::default(),
+        chunks: Vec::new(),
     };
     let t = Transform {
         scale: 12.,

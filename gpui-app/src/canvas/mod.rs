@@ -1,9 +1,11 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
 mod paint;
+mod presence;
 pub use paint::capture_png;
 /// Newstroke advance in multiples of the requested text height.
 pub use paint::text_width;
+pub use presence::Presence;
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{FrameStats, Rect, Viewport, XY};
@@ -99,12 +101,17 @@ pub struct Marker {
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     items: Arc<[Item]>,
+    // Stable across edits of one document. Never reuse a previous document's mesh.
+    document: Arc<()>,
+    revisions: Arc<[Arc<()>]>,
+
     boxes: Arc<[Rect]>,
     bounds: Option<Rect>,
     pub hidden: HashSet<i32>,
     pub selected: HashSet<u64>,
     pub highlighted: HashSet<u64>,
     pub markers: Vec<Marker>,
+    pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
     pub colors: HashMap<i32, u32>,
 }
@@ -113,10 +120,81 @@ impl Scene {
         let boxes: Arc<[Rect]> = items.iter().map(Item::bounds).collect();
         let bounds = boxes.iter().copied().reduce(union);
         Self {
+            revisions: (0..items.len().div_ceil(paint::CHUNK))
+                .map(|_| Arc::new(()))
+                .collect(),
             items: items.into(),
             boxes,
             bounds,
             ..Self::default()
+        }
+    }
+    /// Replace all primitives belonging to each changed parent id. Existing
+    /// slots keep painter order, new primitives append in engine order. A
+    /// replacement wins if its id also appears in the deletion list.
+    pub fn apply_delta(&mut self, removed_ids: &[u64], replacements: Vec<Item>) {
+        use std::collections::VecDeque;
+        if removed_ids.is_empty() && replacements.is_empty() {
+            return;
+        }
+        let mut edits: HashMap<u64, VecDeque<usize>> = removed_ids
+            .iter()
+            .map(|id| (*id, VecDeque::new()))
+            .collect();
+        for (i, item) in replacements.iter().enumerate() {
+            edits.entry(item.id).or_default().push_back(i);
+        }
+        let mut deleted_ids: HashSet<_> = removed_ids.iter().copied().collect();
+        for item in &replacements {
+            deleted_ids.remove(&item.id);
+        }
+        let mut pending: Vec<_> = replacements.into_iter().map(Some).collect();
+        let mut remove = Vec::new();
+        let mut changed = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if let Some(queue) = edits.get_mut(&item.id) {
+                if let Some(j) = queue.pop_front() {
+                    changed.push((i, pending[j].take().unwrap()));
+                } else {
+                    remove.push(i);
+                }
+            }
+        }
+        let mut revisions = self.revisions.to_vec();
+        if !changed.is_empty() {
+            let items = Arc::make_mut(&mut self.items);
+            let boxes = Arc::make_mut(&mut self.boxes);
+            for (i, item) in changed {
+                boxes[i] = item.bounds();
+                items[i] = item;
+                revisions[i / paint::CHUNK] = Arc::new(());
+            }
+        }
+        if !remove.is_empty() || pending.iter().any(Option::is_some) {
+            let first = remove.first().copied().unwrap_or(self.items.len());
+            revisions.truncate(first / paint::CHUNK);
+            let mut deleted = remove.into_iter().peekable();
+            let mut items = Vec::with_capacity(self.items.len() + pending.len());
+            let mut boxes = Vec::with_capacity(items.capacity());
+            for (i, item) in self.items.iter().enumerate() {
+                if deleted.next_if_eq(&i).is_none() {
+                    items.push(item.clone());
+                    boxes.push(self.boxes[i]);
+                }
+            }
+            for item in pending.into_iter().flatten() {
+                boxes.push(item.bounds());
+                items.push(item);
+            }
+            revisions.resize_with(items.len().div_ceil(paint::CHUNK), || Arc::new(()));
+            self.items = items.into();
+            self.boxes = boxes.into();
+        }
+        self.revisions = revisions.into();
+        self.bounds = self.boxes.iter().copied().reduce(union);
+        for id in deleted_ids {
+            self.selected.remove(&id);
+            self.highlighted.remove(&id);
         }
     }
     pub fn items(&self) -> &[Item] {
