@@ -84,6 +84,8 @@ pub struct Pad {
     pub thermal_gap: i64 = 0
     pub thermal_width: i64 = 0
     pub normal: bool = true
+    pub paste_margin: i64 = 0
+    pub paste_ratio: f64 = 0.0
     /// Thermal spokes drawn by hand in a custom pad.
     pub spokes: u64 = 0
 }
@@ -97,6 +99,7 @@ pub struct Via {
     pub no_zone: u64 = 0
     pub normal: bool = true
     pub free: bool = false
+    pub filled: bool = false
     /// Mask layers where the via is not covered by solder mask.
     pub open: u64 = 0
 }
@@ -191,6 +194,9 @@ pub struct Setup {
     pub exclusions: Vec<str>
 }
 
+@derive(Copy, Eq)
+pub enum Slab { Copper, Core, Prepreg }
+
 pub struct Board {
     pub geo: pcbnew.geom.Geo
     pub items: Vec<Item>
@@ -214,6 +220,9 @@ pub struct Board {
     pub mask_min_width: i64 = 0
     /// Mask layers where vias are open unless they say otherwise.
     pub vias_open: u64 = 0
+    pub vias_filled: bool = false
+    /// Copper and dielectrics of the stackup, top to bottom; empty when the file has none.
+    pub stack: Vec<Slab>
     pub mask_bridges_in_fp: bool = false
     pub setup: Setup
 }
@@ -557,6 +566,8 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
     v.keep_ends = flag(d, i, "keep_end_layers")
+    let full = string(d, i, "filling")
+    v.filled = if full.is_empty() { b.vias_filled } else { full == "yes" }
     let z = kid(d, i, "zone_layer_connections")
     if z != NONE {
         let j = z + 2
@@ -783,6 +794,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
         }
         p.no_zone = it.layers & ALL_CU & ~p.forced
     }
+    p.paste_margin = length(d, i, "solder_paste_margin")
+    p.paste_ratio = num_at(d, kid_arg(d, i, "solder_paste_margin_ratio"))
     let prims = kid(d, i, "primitives")
     if prims != NONE {
         let j = prims + 2
@@ -1206,7 +1219,7 @@ pub fn parse(src: str) -> Board fails { Bad } {
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
-        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: []
+        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: [], stack: []
         setup: Setup { severities: Map.new(), exclusions: [] }
     }
     for i in 0..64 { b.names.push(layer_name(i)) }
@@ -1233,6 +1246,18 @@ pub fn parse(src: str) -> Board fails { Bad } {
         b.mask_min_width = length(d, su, "solder_mask_min_width")
         let tent = kid(d, su, "tenting")
         if tent != NONE { b.vias_open = tented(d, tent, bit(F_MASK) | bit(B_MASK)) }
+        b.vias_filled = string(d, su, "filling") == "yes"
+        let layers = kid(d, su, "stackup")
+        if layers != NONE {
+            let j = layers + 2
+            while j < d.n[layers].after {
+                if d.n[j].list && head(d, j) == "layer" {
+                    let t = string(d, j, "type")
+                    if t == "copper" { b.stack.push(.Copper) } else if t == "core" { b.stack.push(.Core) } else if word(d, j, 0).starts_with("dielectric") { b.stack.push(.Prepreg) }
+                }
+                j = d.n[j].after
+            }
+        }
         b.mask_bridges_in_fp = string(d, su, "allow_soldermask_bridges_in_footprints") == "yes"
     }
     let world = Frame { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0, fp: NONE }
@@ -1254,6 +1279,12 @@ pub fn parse(src: str) -> Board fails { Bad } {
                 read_text(mut b, d, j, world, .Text, word(d, j, 0), "")
             } else if h == "gr_text_box" {
                 read_text(mut b, d, j, world, .TextBox, word(d, j, 0), "")
+            } else if h == "dimension" || h == "table" || h == "barcode" || h == "target" {
+                let it = blank(if h == "dimension" { .Dimension } else { .Other }, uuid(d, j))
+                it.at = point(d, kid(d, j, "at"))
+                it.layers = mask_of(d, j, copper_mask(b.copper))
+                it.end = it.at
+                let _ = put(mut b, move it)
             } else if h == "group" {
                 let g = Group { name: word(d, j, 0), members: [] }
                 let m = kid(d, j, "members")
