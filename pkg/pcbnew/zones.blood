@@ -64,24 +64,71 @@ priv fn hatch(paths: Vec<Vec<Point>>, pitch: i64, width: i64) -> Vec<Vec<Point>>
     boolean(paths, cuts, .Difference)
 }
 
-priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
-    let keep: Vec<Vec<Point>> = []
-    for ring in paths {
-        let shell: Vec<Vec<Point>> = [ring.clone()]
-        let area = area2(shell)
-        if area <= 0 { continue }
-        let component = shell.clone()
-        for other in paths {
-            let hole: Vec<Vec<Point>> = [other.clone()]
-            if area2(hole) < 0 && contains(shell, other[0]) {
-                component.push(other.clone())
-            }
+priv fn in_ring(path: Vec<Point>, p: Point) -> bool {
+    let a = path[path.len()-1]
+    let hit = false
+    for b in path {
+        if (a.y > p.y) != (b.y > p.y) && (cross(sub(b,a),sub(p,a)) > 0) == (b.y > a.y) {
+            hit = !hit
         }
-        let connected = for p in z.anchors {
-            if contains(component, p) { break true }
-        } else { false }
-        if connected || (z.island_area_nm2 > 0 && area2(component) >= 2 * z.island_area_nm2) {
-            for r in component { keep.push(r.clone()) }
+        a = b
+    }
+    hit
+}
+
+// The innermost enclosing ring owns an anchor. A negative owner is a
+// void. A hole is attached only to its immediate exterior, even if nested.
+priv fn owner(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>,
+              p: Point, min_area: i64) -> u64 {
+    let pos = kicad_geom.Point { x: p.x, y: p.y }
+    let best = paths.len()
+    let limit = std.i64.MAX
+    for i in kicad_geom.query(tree,kicad_geom.bounds(pos,pos)) {
+        let size = if areas[i] < 0 { -areas[i] } else { areas[i] }
+        if size <= min_area || size >= limit { continue }
+        if in_ring(paths[i],p) {
+            best = i
+            limit = size
+        }
+    }
+    best
+}
+
+priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let entries: Vec<kicad_geom.Entry> = []
+    let areas: Vec<i64> = []
+    let parent: Vec<u64> = []
+    let connected: Set<u64> = Set.new()
+    for i in 0..paths.len() {
+        let p = paths[i][0]
+        let q = kicad_geom.Point { x: p.x, y: p.y }
+        let box = kicad_geom.bounds(q,q)
+        for v in paths[i] {
+            let a = kicad_geom.Point { x: v.x, y: v.y }
+            box = kicad_geom.merge(box,kicad_geom.bounds(a,a))
+        }
+        entries.push(kicad_geom.Entry { area: box, id: i })
+        areas.push(area2([paths[i].clone()]))
+        parent.push(i)
+    }
+    let tree = kicad_geom.pack(move entries)
+    let total = areas.clone()
+    for i in 0..paths.len() {
+        if areas[i] >= 0 { continue }
+        let id = owner(paths,tree,areas,paths[i][0],-areas[i])
+        parent[i] = id
+        if id < paths.len() { total[id] += areas[i] }
+    }
+    for p in z.anchors {
+        let id = owner(paths,tree,areas,p,0)
+        if id < paths.len() && areas[id] > 0 { let _ = connected.insert(id) }
+    }
+    let keep: Vec<Vec<Point>> = []
+    for i in 0..paths.len() {
+        let id = parent[i]
+        if id >= paths.len() { continue }
+        if connected.contains(id) || (z.island_area_nm2 > 0 && total[id] / 2 >= z.island_area_nm2) {
+            keep.push(paths[i].clone())
         }
     }
     keep
@@ -101,15 +148,17 @@ priv fn relief(t: Thermal, steps: u64) -> Vec<Vec<Point>> {
 
 pub fn fill(z: Zone) -> Vec<Vec<Point>> {
     let copper = boolean(z.outline, [], .Union)
+    let cuts: Vec<Vec<Point>> = []
     for item in z.obstacles {
         if !overlaps(z.outline, item.rings, item.gap) { continue }
         let exclusion = offset(item.rings, item.gap, z.half_steps)
-        copper = boolean(copper, exclusion, .Difference)
+        for path in exclusion { cuts.push(path.clone()) }
     }
     for t in z.thermals {
         if !overlaps(z.outline, [[t.center]], t.radius + t.gap) { continue }
-        copper = boolean(copper, relief(t, z.half_steps), .Difference)
+        for path in relief(t, z.half_steps) { cuts.push(path.clone()) }
     }
+    if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
     copper = hatch(copper, z.hatch_pitch, z.hatch_width)
     // KiCad zone_filler.cpp retains a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
