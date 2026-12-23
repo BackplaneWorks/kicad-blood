@@ -99,7 +99,7 @@ impl ToolKind {
             Self::Label => "L",
             Self::RouteTrack => "X",
             Self::PlaceVia => "V",
-            Self::DrawZone => "Z",
+            Self::DrawZone => "Shift+Z",
             Self::DrawGraphic => "G",
             Self::Measure => "C+S+M",
         }
@@ -120,7 +120,7 @@ impl ToolKind {
             Self::Label => "Net Label (L) · Click wire or pin",
             Self::RouteTrack => "Route Track (X) · Click pad, V for via, Esc to cancel",
             Self::PlaceVia => "Place Via (V) · Click to drop through-via",
-            Self::DrawZone => "Copper Zone (Z) · Click outline vertices",
+            Self::DrawZone => "Copper Zone (Shift+Z) · Click outline vertices",
             Self::DrawGraphic => "Graphic (G) · Draw line/rect on active layer",
             Self::Measure => "Measure · Click two points",
         }
