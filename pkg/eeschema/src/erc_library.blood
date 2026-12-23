@@ -60,37 +60,61 @@ priv fn split_id(id: str) -> (str, str) {
     (id[0..k].clone(), id[(k + 1)..id.len()].clone())
 }
 
-/// The names in a `.lib` file from before KiCad 6.
-priv fn legacy_names(text: str) -> Set<str> {
-    let out: Set<str> = Set.new()
-    for line in text.split("\n") {
-        let words = line.split(" ")
-        if words.len() < 2 || !(words[0] == "DEF" || words[0] == "ALIAS") { continue }
-        for i in 1..words.len() {
-            let w = words[i].trim()
-            if w.starts_with("~") { w = w[1..w.len()].clone() }
-            if !w.is_empty() { out.insert(escape_net(w)) }
-            if words[0] == "DEF" { break }
-        }
-    }
-    out
+/// A symbol library file: its text and the place of each symbol in it.
+priv struct Library {
+    src: Src
+    symbols: Map<str, u64>
+    /// The symbols of a `.lib` file, which has no `src`.
+    legacy: Map<str, SymbolBody>
 }
 
-/// The names a symbol library file holds; None when it can't be read.
-priv fn symbol_names(path: str) -> Option<Set<str>> needs { std.sys.Fs } {
+/// None when the file can't be read.
+priv fn read_library(path: str) -> Option<Library> needs { std.sys.Fs } {
     let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
-    if text.starts_with("EESchema-LIBRARY") { return .Some(legacy_names(text)) }
+    let symbols: Map<str, u64> = Map.new()
+    if text.starts_with("EESchema-LIBRARY") {
+        let docs = (try std.sys.Fs.read_text("${path[0..(path.len() - 4)]}.dcm")).ok() ?? ""
+        let legacy = read_legacy(text, docs)
+        return .Some(Library { src: Src { text: "", nodes: [], ids: Map.new(), version: 0 }, symbols, legacy })
+    }
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => { return .None } }
     let s = Src { text, nodes, ids: Map.new(), version: 0 }
     if s.nodes.is_empty() || !s.is(0, "kicad_symbol_lib") { return .None }
-    let out: Set<str> = Set.new()
-    for i in s.args(0) { if s.is(i, "symbol") { out.insert(split_id(s.arg(i, 0)).1.clone()) } }
-    .Some(out)
+    s.version = std.text.parse_u64(s.value(0, "version")) ?? 0
+    for i in s.args(0) { if s.is(i, "symbol") { symbols.insert(split_id(s.arg(i, 0)).1.replace("{slash}", "/"), i) } }
+    .Some(Library { src: move s, symbols, legacy: Map.new() })
+}
+
+/// The key of the library that holds a symbol. A `.kicad_symdir` folder has one file for each.
+priv fn library_key(row: TableRow, lib: str, name: str) -> str {
+    if row.uri.ends_with(".kicad_symdir") { "$lib/$name" } else { lib.clone() }
+}
+
+/// The library's symbol with everything its parents give it.
+priv fn library_body(row: TableRow, lib: str, name: str, mut cache: Map<str, Option<Library>>, depth: u64) -> Option<SymbolBody>
+    needs { std.sys.Fs }
+{
+    let key = library_key(row, lib, name)
+    if !cache.contains(key) {
+        cache.insert(key.clone(), read_library(if key == lib { row.uri.clone() } else { "${row.uri}/$name.kicad_sym" }))
+    }
+    let own = read_own(cache, key, name.replace("{slash}", "/"))?
+    if own.parent.is_empty() || depth > 20 { return .Some(own) }
+    let base = library_body(row, lib, own.parent, mut cache, depth + 1)?
+    .Some(own.over(move base))
+}
+
+priv fn read_own(cache: Map<str, Option<Library>>, key: str, name: str) -> Option<SymbolBody> {
+    let .Some(found) = cache.get_view(key) else { return .None }
+    let .Some(l) = found else { return .None }
+    if l.legacy.lookup(name) is .Some(b) { return .Some(b) }
+    let .Some(at) = l.symbols.lookup(name) else { return .None }
+    .Some(read_body(l.src, at))
 }
 
 /// Looks up every symbol and footprint the schematic names. Each library is read once.
 /// `tables` is false for a schematic without a project file, whose folder's own tables don't count.
-pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tables: bool) needs { std.sys.Fs } {
+pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tables: bool, how: SymbolParity) needs { std.sys.Fs } {
     let symbols: Map<str, TableRow> = Map.new()
     let footprints: Map<str, TableRow> = Map.new()
     if tables {
@@ -100,16 +124,39 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
     read_table(home, "${home.config}/sym-lib-table", project, 0, mut symbols)
     read_table(home, "${home.config}/fp-lib-table", project, 0, mut footprints)
 
-    let names: Map<str, Option<Set<str>>> = Map.new()
+    let cache: Map<str, Option<Library>> = Map.new()
+    // Library symbols with their parents merged in, and which copies match them.
+    let bodies: Map<str, Option<SymbolBody>> = Map.new()
+    let same: Map<str, bool> = Map.new()
     let known: Map<str, LibraryState> = Map.new()
     let placed: Map<str, FootprintState> = Map.new()
     for i in 0..m.symbols.len() {
         let id = m.symbols[i].lib_id.clone()
         if !known.contains(id) {
             let part = split_id(id)
-            known.insert(id.clone(), find_symbol(symbols, part.0, part.1, mut names))
+            known.insert(id.clone(), find_symbol(symbols, part.0, part.1, mut cache))
         }
         m.symbols[i].library_state = known.lookup(id) ?? .Unchecked
+        let k = m.symbols[i].body
+        if m.symbols[i].library_state is .Ok && k != NONE {
+            let pair = "$k $id"
+            if !same.contains(pair) {
+                if !bodies.contains(id) {
+                    let part = split_id(id)
+                    let body: Option<SymbolBody> = .None
+                    if symbols.lookup(part.0) is .Some(row) { body = library_body(row, part.0, part.1, mut cache, 0) }
+                    bodies.insert(id.clone(), body)
+                }
+                let ok = true
+                if bodies.get_view(id) is .Some(found) {
+                    if found is .Some(lib) {
+                        if m.bodies[k].jumpers || !m.bodies[k].repeats_pins() { ok = lib.matches(m.bodies[k], how) }
+                    }
+                }
+                same.insert(pair.clone(), ok)
+            }
+            if !(same.lookup(pair) ?? true) { m.symbols[i].library_state = .Mismatch }
+        }
         let fp = m.symbols[i].footprint.clone()
         if fp.is_empty() { continue }
         if !placed.contains(fp) {
@@ -127,7 +174,7 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
 }
 
 priv fn find_symbol(
-    rows: Map<str, TableRow>, lib: str, name: str, mut names: Map<str, Option<Set<str>>>,
+    rows: Map<str, TableRow>, lib: str, name: str, mut cache: Map<str, Option<Library>>,
 ) -> LibraryState needs { std.sys.Fs } {
     let .Some(row) = rows.lookup(lib) else { return .NoLibrary }
     if row.disabled { return .NoLibrary }
@@ -136,9 +183,12 @@ priv fn find_symbol(
         if exists("${row.uri}/$name.kicad_sym") { return .Ok }
         return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.uri.clone() } }
     }
-    if !names.contains(lib) { names.insert(lib.clone(), symbol_names(row.uri)) }
-    if names.lookup(lib) is .Some(found) {
-        if found is .Some(set) { return if set.contains(name) { .Ok } else { .NoSymbol } }
+    if !cache.contains(lib) { cache.insert(lib.clone(), read_library(row.uri)) }
+    if cache.get_view(lib) is .Some(found) {
+        if found is .Some(l) { 
+            let plain = name.replace("{slash}", "/")
+            return if l.symbols.contains(plain) || l.legacy.contains(plain) { .Ok } else { .NoSymbol }
+        }
     }
     .Unloadable { uri: row.uri.clone() }
 }

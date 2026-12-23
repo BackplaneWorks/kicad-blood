@@ -90,3 +90,65 @@ test "a scan of the same file gives the same keys" {
     let body = "(wire (pts (xy 0 0) (xy 12.7 0)) (uuid a1))"
     assert(findings(body)? == findings(body)?)
 }
+
+priv fn one_symbol(kind: str, body: str, version: u64) -> SymbolBody {
+    let text = "($kind (version $version) $body)"
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => { return empty_body() } }
+    let s = Src { text, nodes, ids: Map.new(), version }
+    for i in s.args(0) { if s.is(i, "symbol") { return read_body(s, i) } }
+    empty_body()
+}
+
+test "library comparison: rounding, order and optional differences" {
+    let how = SymbolParity {}
+    let pin = "(pin passive line (at 0 3.81 270) (length 1.27) (name \"A\") (number \"1\"))"
+    let a = "(rectangle (start -1 -2) (end 1 2) (stroke (width 0.254) (type default)) (fill (type none)))"
+    let b = "(circle (center 0 0) (radius 0.5) (stroke (width 0) (type default)) (fill (type none)))"
+    let lib = one_symbol("kicad_symbol_lib", "(symbol \"R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $a $b) (symbol \"R_1_1\" $pin))", 20250827)
+    let own = one_symbol("kicad_sch", "(symbol \"Device:R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $b $a) (symbol \"R_1_1\" $pin))", 20250827)
+    assert(lib.matches(own, how))
+
+    let near = one_symbol("kicad_sch", "(symbol \"R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $b ${a.replace("(end 1 2)", "(end 1.0002 2)")}) (symbol \"R_1_1\" $pin))", 20250827)
+    assert(lib.matches(near, how))
+    let far = one_symbol("kicad_sch", "(symbol \"R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $b ${a.replace("(end 1 2)", "(end 1.0004 2)")}) (symbol \"R_1_1\" $pin))", 20250827)
+    assert(!lib.matches(far, how))
+
+    // The pin's name doesn't count, its type does.
+    let named = one_symbol("kicad_sch", "(symbol \"R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $a $b) (symbol \"R_1_1\" ${pin.replace("\"A\"", "\"B\"")}))", 20250827)
+    assert(lib.matches(named, how))
+    let typed = one_symbol("kicad_sch", "(symbol \"R\" (property \"Value\" \"R\") (symbol \"R_0_1\" $a $b) (symbol \"R_1_1\" ${pin.replace("passive", "input")}))", 20250827)
+    assert(!lib.matches(typed, how))
+
+    // A field only the schematic has counts by default, one only the library has doesn't.
+    let more = one_symbol("kicad_sch", "(symbol \"R\" (property \"Value\" \"R\") (property \"MPN\" \"x\") (symbol \"R_0_1\" $a $b) (symbol \"R_1_1\" $pin))", 20250827)
+    assert(!lib.matches(more, how))
+    assert(more.matches(lib, how))
+}
+
+test "an old arc and its new form are one shape" {
+    let v = "(arc (start 0 1) (mid 1 0) (end 0 -1) (stroke (width 0) (type default)) (fill (type none)))"
+    let w = "(arc (start 0 -1) (mid 1 0) (end 0 1) (stroke (width 0) (type default)) (fill (type none)))"
+    let a = one_symbol("kicad_symbol_lib", "(symbol \"D\" (symbol \"D_0_1\" $v))", 20250827)
+    let b = one_symbol("kicad_symbol_lib", "(symbol \"D\" (symbol \"D_0_1\" $w))", 20250827)
+    assert(a.matches(b, SymbolParity {}))
+}
+
+test "repeated pins and old overbars" {
+    let two = "(pin passive line (at 0 0 0) (length 1) (name \"\") (number \"[1,2]\")) (pin passive line (at 0 1 0) (length 1) (name \"\") (number \"2\"))"
+    assert(one_symbol("kicad_sch", "(symbol \"R\" (symbol \"R_1_1\" $two))", 20250827).repeats_pins())
+    assert(!one_symbol("kicad_sch", "(symbol \"R\" (symbol \"R_1_1\" ${two.replace("\"2\"", "\"3\"")}))", 20250827).repeats_pins())
+    assert(new_overbars("~RST~x") == "~{RST}x")
+    assert(new_overbars("~RST") == "~{RST}")
+    assert(new_overbars("~{A}") == "~{A}")
+}
+
+test "a .lib file and its descriptions" {
+    let all = read_legacy(
+        "EESchema-LIBRARY Version 2.4\nDEF C C 0 10 N Y 1 F N\nF0 \"C\" 25 100 50 H V L CNN\nF1 \"C\" 25 -100 50 H V L CNN\nALIAS CAP\n$$FPLIST\n C_*\n$$ENDFPLIST\nDRAW\nP 2 0 1 20 -80 -30 80 -30 N\nX ~ 1 0 150 110 D 50 50 1 1 P\nENDDRAW\nENDDEF\n",
+        "EESchema-DOCLIB  Version 2.0\n#\n$$CMP C\nD Capacitor\nK cap\n$$ENDCMP\n",
+    )
+    assert(all.len() == 2)
+    let c = all.lookup("C") ?? empty_body()
+    assert(c.keywords == "cap" && c.name_offset == 2540 && c.pins.len() == 1 && c.shapes.len() == 1)
+    assert(c.filters == ["C_*"])
+}
