@@ -21,6 +21,7 @@ pub fn index(board: pcbnew.board.Board, layer_id: u64) -> Index {
         if it.kind == .Zone && !it.uuid.is_empty() { zones.insert(it.uuid.clone(), i) }
         if it.kind == .Footprint { continue }
         let gap = std.num.max(it.clearance ?? 0, board.setup.hole_clearance)
+        if it.kind == .Pad { gap = std.num.max(gap, board.pads[it.sub].thermal_gap) }
         entries.push(kicad_geom.Entry { area: bounds(pcbnew.geom.box_grow(it.bb, gap)), id: i })
     }
     Index { layer, tree: kicad_geom.pack(move entries), zones: move zones }
@@ -77,10 +78,10 @@ pub fn prepare(b: pcbnew.board.Board, idx: Index, uuid: str) -> Option<pcbnew.po
     let z = b.zones[owner.sub]
     if z.rule_area || z.teardrop || z.area.len == 0 { return .None }
     let gap = std.num.max(b.setup.clearance, owner.clearance ?? 0)
-    let job = pcbnew.polygon.Zone { outline: outlines(z), priority: z.priority, net: owner.net.to_i64(),
+    let job = pcbnew.polygon.Zone { uuid: uuid.clone(), outline: outlines(z), priority: z.priority, net: owner.net.to_i64(),
         clearance: gap, minimum: z.min_thickness, remove_islands: z.island_mode == 0 }
     let area = pcbnew.geom.span_box(b.geo, z.area)
-    let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, gap)))
+    let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, std.num.max(gap + b.setup.max_error + 500, z.thermal_gap))))
     ids.sort()
     for i in ids {
         if i == id { continue }
@@ -92,7 +93,15 @@ pub fn prepare(b: pcbnew.board.Board, idx: Index, uuid: str) -> Option<pcbnew.po
             if other.rule_area {
                 if !other.no_pour { continue }
                 clearance = 0
-            } else if same || other.priority <= z.priority { continue }
+            } else {
+                // ZONE::HigherPriority breaks ties by descending UUID.
+                if same { continue }
+                if !other.teardrop && (other.priority < z.priority ||
+                    (other.priority == z.priority && it.uuid <= owner.uuid)) { continue }
+                // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
+                // clearance by the project arc error and the 0.5 um margin.
+                clearance += b.setup.max_error + 500
+            }
             if pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
                 job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(other), gap: clearance })
             }
@@ -111,9 +120,23 @@ pub fn prepare(b: pcbnew.board.Board, idx: Index, uuid: str) -> Option<pcbnew.po
                 let pad = b.pads[it.sub]
                 let thermal_gap = if pad.thermal_gap > 0 { pad.thermal_gap } else { z.thermal_gap }
                 let width = if pad.thermal_width > 0 { pad.thermal_width } else { z.thermal_width }
-                if thermal_gap > 0 && width > 0 {
-                    job.thermals.push(pcbnew.polygon.Thermal { center: pt(it.at),
-                        radius: std.num.max(pad.size.x, pad.size.y)/2, gap: thermal_gap, width,
+                if thermal_gap > 0 {
+                    let shape = for candidate in it.shapes {
+                        if (candidate.mask & idx.layer) != 0 { break candidate.span }
+                    } else { pcbnew.geom.Span {} }
+                    if shape.len == 0 { continue }
+                    let bb = pcbnew.geom.span_box(b.geo,shape)
+                    let center = pcbnew.geom.pt((bb.x0+bb.x1)/2,(bb.y0+bb.y1)/2)
+                    let half = pcbnew.geom.norm(center, pcbnew.geom.pt(bb.x1,bb.y1))
+                    width = std.num.min(width, std.num.min(pad.size.x,pad.size.y))
+                    if width < z.min_thickness { width = 0 }
+                    // Preserve rotated pad geometry including the roundrect
+                    // corner radius. A disk would overcut the short axis.
+                    let cut = pcbnew.polygon.Zone { outline: [], half_steps: job.half_steps }
+                    exclude(mut cut,b.geo,shape,thermal_gap)
+                    job.thermals.push(pcbnew.polygon.Thermal { center: pt(center),
+                        radius: pcbnew.geom.round(half), gap: thermal_gap, width,
+                        knockout: move cut.obstacles,
                         angle_rad: ((if pad.shape == .Circle { 45.0 } else { 0.0 }) - it.deg) * 0.017453292519943295 })
                 }
             }

@@ -108,6 +108,9 @@ def compare(board, args):
             copper = copper.symmetric_difference(shape)
         ref = unary_union(regions[net])
         errors.append(copper.symmetric_difference(ref).area / max(1, ref.area))
+        if args.details and errors[-1] > .01:
+            print(f"{net}: error {errors[-1]:.3%}, missing {(ref-copper).area/1e12:.5f} mm²,"
+                  f" excess {(copper-ref).area/1e12:.5f} mm²")
     print(board.name, 'single-layer F.Cu zones', len(front), 'eligible', len(errors),
           'regions', sum(len(regions[net]) for net, _ in cases), 'exact', errors.count(0), 'within 1% symmetric difference', sum(e <= .01 for e in errors),
           'max relative error', max(errors))
@@ -116,6 +119,7 @@ def compare(board, args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cli', default='kicad-cli')
+    parser.add_argument('--details', action='store_true')
     parser.add_argument('--board-engine', type=Path)
     parser.add_argument('engine', type=Path)
     parser.add_argument('boards', type=Path, nargs='+')
