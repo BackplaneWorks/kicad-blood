@@ -96,3 +96,47 @@ test "log rolls over in sequence order and detects a stale cursor" {
     assert changes(d, 0)[0].seq == 3
     assert changes(d, 4096)[1].seq == 4098
 }
+
+test "strict failure rolls back all operations and emits no events" {
+    let d = new()
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let missing = Edit { id: b.clone(), value: .None }
+    assert atomic(mut d, 0, "agent:t", "fail", [put(a,"1","2"), missing]).status == "MISSING_ITEM"
+    assert atomic(mut d, 0, "agent:t", "bad", [put(a,"1","2"), raw(b, "(pad (uuid $a))")]).status == "INVALID_ITEM"
+    assert d.held.insert(b.clone())
+    assert atomic(mut d, 0, "agent:t", "busy", [put(a,"1","2"), put(b,"3","4")]).status == "BUSY"
+    assert inspect(d, false).is_empty() && changes(d, 0).is_empty()
+    assert count(d) == 0 && pending_count(d) == 0
+    assert d.held.remove(b)
+    let r = atomic(mut d, 0, "agent:t", "pair", [put(a,"1","2"), put(b,"3","4"), put(a,"4","5")])
+    assert r.status == "OK" && r.seq == 1 && r.changed == 2
+    assert d.items.get(a)?.fields.get("x")? == "4"
+    assert inspect(d, false)[0].ids.len() == 2
+    assert atomic(mut d, 0, "agent:t", "old", [put(b,"9","9")]).status == "STALE"
+    assert undo(mut d, "agent:t") && count(d) == 0
+    assert inspect(d, true)[0].actor == "agent:t"
+    assert redo(mut d, "agent:t") && count(d) == 2
+}
+
+test "named checkpoint restores modified, missing and additional items in one undo group" {
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let c = "00000000-0000-4000-8000-000000000003"
+    let text = "(board (via (uuid $a)) (pad (uuid $b)))"
+    let s = open(text)?
+    assert atomic(mut s.doc, 0, "", "bad", [put(a,"1","2")]).status == "INVALID_ITEM"
+    assert checkpoint(mut s.doc, "original")
+    assert !checkpoint(mut s.doc, "original")
+    assert revision(s.doc, "original") == .Some(0)
+    let batch = [raw(a, "(via (at 1 2) (uuid $a))"), Edit { id: b.clone(), value: .None }, raw(c,"(pad (uuid $c))")]
+    assert atomic(mut s.doc, 0, "", "edit", batch).changed == 3
+    let edited = render(s)?
+    assert restore(mut s.doc, 0, "", "original").status == "STALE"
+    assert restore(mut s.doc, 1, "", "original").changed == 3
+    assert render(s)? == text && sequence(s.doc) == 2
+    assert restore(mut s.doc, 2, "", "original").changed == 0
+    assert undo(mut s.doc, "") && render(s)? == edited
+    assert forget(mut s.doc, "original")
+    assert restore(mut s.doc, 3, "", "original").status == "UNKNOWN_CHECKPOINT"
+}

@@ -28,3 +28,24 @@ snapshot. History and queued edits live in memory only.
 
 Run `scripts/test-core.sh` with board and schematic paths, or omit them to
 exercise the local three-project corpus. The probe changes only memory.
+
+## Strict transactions
+
+Use `atomic(mut doc, expected, actor, description, edits)` for an all-or-none
+batch. Pass the last observed `sequence(doc)` as `expected`. The returned
+`Outcome` contains a status string, the current sequence and the number of
+distinct items changed. Repeated IDs compose in request order. A net no-op
+does not advance the sequence. A failed batch changes neither the undo
+stack nor the deferred queue. Possible failures are `STALE`, `BUSY`,
+`INVALID_ID`, `INVALID_ITEM` and `MISSING_ITEM`. For file-backed documents
+use `raw` for every upsert. The model validates a supplied sexpr field's
+syntax and UUID, without interpreting its KiCad-specific payload.
+
+`checkpoint(mut doc, name)` captures a named in-memory copy of committed
+items. Neither a blank nor a duplicate name is accepted. `revision(doc, name)`
+reports its sequence and `forget(mut doc, name)` releases it. Restoring via
+`restore(mut doc, expected, actor, name)` commits the difference as one
+undoable transaction. It refuses pending deferred work, conflicting holds,
+stale revisions or an `UNKNOWN_CHECKPOINT`. Holds, notices and log cursors
+are live state and do not rewind. Use `inspect(doc, false)` for undo groups
+and `inspect(doc, true)` for redo groups, oldest first.

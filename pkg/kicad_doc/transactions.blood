@@ -1,0 +1,129 @@
+namespace kicad_doc
+
+priv struct Snapshot {
+    revision: u64
+    items: Map<str, Item>
+}
+
+pub struct Summary {
+    pub seq: u64
+    pub actor: str
+    pub description: str
+    pub ids: Vec<str>
+}
+
+pub struct Outcome {
+    pub status: str
+    pub seq: u64
+    pub changed: u64
+}
+
+priv fn outcome(doc: Document, status: str, changed: u64) -> Outcome {
+    Outcome { status: status.clone(), seq: doc.seq, changed }
+}
+
+pub fn inspect(doc: Document, redo_stack: bool) -> Vec<Summary> {
+    let result: Vec<Summary> = []
+    let groups = if redo_stack { doc.future.view_of() } else { doc.history.view_of() }
+    for g in groups {
+        let keys: Vec<str> = []
+        for edit in g.edits { keys.push(edit.id.clone()) }
+        result.push(Summary {
+            seq: g.seq, actor: g.actor.clone(), description: g.description.clone(), ids: move keys
+        })
+    }
+    result
+}
+
+priv fn same(a: Item, b: Item) -> bool {
+    if a.fields.len() != b.fields.len() { return false }
+    for key in a.fields.keys_view() {
+        if a.fields.lookup(key) != b.fields.lookup(key) { return false }
+    }
+    true
+}
+
+priv fn unchanged(doc: Document, edit: Edit) -> bool {
+    if doc.items.get_view(edit.id) is .Some(old) {
+        if edit.value is .Some(v) { return same(old, v) }
+        return false
+    }
+    edit.value is .None
+}
+
+// Strict transactions never queue a subset. The staged map holds the final
+// value per ID, so a create followed by an update or delete is one operation
+// for history and observers. On every failure path only local data is dropped.
+pub fn atomic(mut doc: Document, expected: u64, actor: str, description: str, edits: [Edit]) -> Outcome {
+    if doc.seq != expected { return outcome(doc, "STALE", 0) }
+    if doc.exclusive { return outcome(doc, "BUSY", 0) }
+    let staged: Map<str, Edit> = Map.new()
+    for e in edits {
+        if !valid_uuid(e.id) { return outcome(doc, "INVALID_ID", 0) }
+        if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
+            return outcome(doc, "BUSY", 0)
+        }
+        if e.value is .Some(v) {
+            if doc.file_backed || v.fields.contains("sexpr") {
+                let text = checked(v, e.id, 0) ?? ""
+                if text.is_empty() { return outcome(doc, "INVALID_ITEM", 0) }
+            }
+        } else {
+            let present = if staged.get_view(e.id) is .Some(last) {
+                last.value is .Some(_)
+            } else { doc.items.contains(e.id) }
+            if !present { return outcome(doc, "MISSING_ITEM", 0) }
+        }
+        staged.insert(e.id.clone(), e.clone())
+    }
+    let ready: Vec<Edit> = []
+    for key in staged.keys_view() {
+        if staged.get_view(key) is .Some(e) {
+            if !unchanged(doc, e) { ready.push(e.to_owned()) }
+        }
+    }
+    let changed = ready.len()
+    if changed > 0 {
+        commit(mut doc, Group {
+            actor: actor.clone(), description: description.clone(), edits: move ready, seq: 0
+        }, false)
+    }
+    outcome(doc, "OK", changed)
+}
+
+pub fn checkpoint(mut doc: Document, name: str) -> bool {
+    if name.trim().is_empty() || doc.snapshots.contains(name) { return false }
+    doc.snapshots.insert(name.clone(), Snapshot { revision: doc.seq, items: doc.items.clone() })
+    true
+}
+
+pub fn revision(doc: Document, name: str) -> Option<u64> {
+    if doc.snapshots.get_view(name) is .Some(s) { return .Some(s.revision) }
+    .None
+}
+
+pub fn forget(mut doc: Document, name: str) -> bool {
+    doc.snapshots.remove(name) is .Some(_)
+}
+
+// Restoration is itself an undoable change; the sequence never rewinds.
+pub fn restore(mut doc: Document, expected: u64, actor: str, name: str) -> Outcome {
+    if doc.seq != expected { return outcome(doc, "STALE", 0) }
+    if pending_count(doc) > 0 || doc.exclusive { return outcome(doc, "BUSY", 0) }
+    let edits: Vec<Edit> = []
+    {
+        let .Some(s) = doc.snapshots.get_view(name) else { return outcome(doc, "UNKNOWN_CHECKPOINT", 0) }
+        for key in doc.items.keys_view() {
+            if !s.items.contains(key) { edits.push(Edit { id: key.clone(), value: .None }) }
+        }
+        for key in s.items.keys_view() {
+            if s.items.get_view(key) is .Some(v) {
+                if doc.items.get_view(key) is .Some(current) {
+                    if same(current, v) { continue }
+                }
+                edits.push(Edit { id: key.clone(), value: .Some(v.to_owned()) })
+            }
+        }
+    }
+    atomic(mut doc, expected, actor, "Restore $name", edits)
+}
