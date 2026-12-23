@@ -1,0 +1,144 @@
+namespace eeschema.erc
+
+// Symbol and footprint library lookups, through KiCad's library tables.
+
+/// Where the tables live: the user's settings folder, KiCad's own data folder and the path variables.
+pub struct LibraryHome {
+    pub config: str
+    pub stock: str
+    pub vars: Map<str, str>
+}
+
+priv struct TableRow { uri: str, disabled: bool }
+
+/// The settings and data folders of one KiCad install.
+pub fn LibraryHome.new(config: str, stock: str) -> LibraryHome {
+    let vars: Map<str, str> = Map.new()
+    for v in ["10", "9", "8", "7", "6"] {
+        vars.insert("KICAD${v}_SYMBOL_DIR", "$stock/symbols")
+        vars.insert("KICAD${v}_FOOTPRINT_DIR", "$stock/footprints")
+        vars.insert("KICAD${v}_TEMPLATE_DIR", "$stock/template")
+        vars.insert("KICAD${v}_3DMODEL_DIR", "$stock/3dmodels")
+    }
+    LibraryHome { config: config.clone(), stock: stock.clone(), vars }
+}
+
+priv fn LibraryHome.path(h: LibraryHome, uri: str, project: str) -> str {
+    let open = r"${"
+    let out = uri.replace(r"${KIPRJMOD}", project)
+    if !out.contains(open) { return out }
+    for name in h.vars.keys() {
+        let mark = open.clone()
+        mark.push(name)
+        mark.push("}")
+        out = out.replace(mark, h.vars.lookup(name) ?? "")
+    }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok().is_some() }
+
+/// Adds a table's rows, and those of the tables it names. A name that is already there stays.
+priv fn read_table(h: LibraryHome, path: str, project: str, depth: u64, mut out: Map<str, TableRow>) needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => { return } }
+    let s = Src { text, nodes, ids: Map.new(), version: 0 }
+    for i in s.args(0) {
+        if !s.is(i, "lib") { continue }
+        let uri = h.path(s.value(i, "uri"), project)
+        if s.value(i, "type") == "Table" {
+            if depth < 4 { read_table(h, uri, project, depth + 1, mut out) }
+            continue
+        }
+        let name = s.value(i, "name")
+        if !out.contains(name) { out.insert(name, TableRow { uri, disabled: s.flag(i, "disabled", false) }) }
+    }
+}
+
+priv fn split_id(id: str) -> (str, str) {
+    let k = std.text.find_from(id, ":", 0) catch { _ => return ("", id.clone()) }
+    (id[0..k].clone(), id[(k + 1)..id.len()].clone())
+}
+
+/// The names in a `.lib` file from before KiCad 6.
+priv fn legacy_names(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in text.split("\n") {
+        let words = line.split(" ")
+        if words.len() < 2 || !(words[0] == "DEF" || words[0] == "ALIAS") { continue }
+        for i in 1..words.len() {
+            let w = words[i].trim()
+            if w.starts_with("~") { w = w[1..w.len()].clone() }
+            if !w.is_empty() { out.insert(escape_net(w)) }
+            if words[0] == "DEF" { break }
+        }
+    }
+    out
+}
+
+/// The names a symbol library file holds; None when it can't be read.
+priv fn symbol_names(path: str) -> Option<Set<str>> needs { std.sys.Fs } {
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    if text.starts_with("EESchema-LIBRARY") { return .Some(legacy_names(text)) }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    let s = Src { text, nodes, ids: Map.new(), version: 0 }
+    if s.nodes.is_empty() || !s.is(0, "kicad_symbol_lib") { return .None }
+    let out: Set<str> = Set.new()
+    for i in s.args(0) { if s.is(i, "symbol") { out.insert(split_id(s.arg(i, 0)).1.clone()) } }
+    .Some(out)
+}
+
+/// Looks up every symbol and footprint the schematic names. Each library is read once.
+/// `tables` is false for a schematic without a project file, whose folder's own tables don't count.
+pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tables: bool) needs { std.sys.Fs } {
+    let symbols: Map<str, TableRow> = Map.new()
+    let footprints: Map<str, TableRow> = Map.new()
+    if tables {
+        read_table(home, "$project/sym-lib-table", project, 0, mut symbols)
+        read_table(home, "$project/fp-lib-table", project, 0, mut footprints)
+    }
+    read_table(home, "${home.config}/sym-lib-table", project, 0, mut symbols)
+    read_table(home, "${home.config}/fp-lib-table", project, 0, mut footprints)
+
+    let names: Map<str, Option<Set<str>>> = Map.new()
+    let known: Map<str, LibraryState> = Map.new()
+    let placed: Map<str, FootprintState> = Map.new()
+    for i in 0..m.symbols.len() {
+        let id = m.symbols[i].lib_id.clone()
+        if !known.contains(id) {
+            let part = split_id(id)
+            known.insert(id.clone(), find_symbol(symbols, part.0, part.1, mut names))
+        }
+        m.symbols[i].library_state = known.lookup(id) ?? .Unchecked
+        let fp = m.symbols[i].footprint.clone()
+        if fp.is_empty() { continue }
+        if !placed.contains(fp) {
+            let part = split_id(fp)
+            let state: FootprintState = .Ok
+            if footprints.lookup(part.0) is .Some(row) {
+                if row.disabled { state = .Disabled }
+                else if !exists(row.uri) { state = .NoLibrary }
+                else if !exists("${row.uri}/${part.1}.kicad_mod") { state = .NoFootprint }
+            } else { state = .NoLibrary }
+            placed.insert(fp.clone(), state)
+        }
+        m.symbols[i].footprint_state = placed.lookup(fp) ?? .Unchecked
+    }
+}
+
+priv fn find_symbol(
+    rows: Map<str, TableRow>, lib: str, name: str, mut names: Map<str, Option<Set<str>>>,
+) -> LibraryState needs { std.sys.Fs } {
+    let .Some(row) = rows.lookup(lib) else { return .NoLibrary }
+    if row.disabled { return .NoLibrary }
+    if row.uri.ends_with(".kicad_symdir") {
+        // One file for each symbol.
+        if exists("${row.uri}/$name.kicad_sym") { return .Ok }
+        return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.uri.clone() } }
+    }
+    if !names.contains(lib) { names.insert(lib.clone(), symbol_names(row.uri)) }
+    if names.lookup(lib) is .Some(found) {
+        if found is .Some(set) { return if set.contains(name) { .Ok } else { .NoSymbol } }
+    }
+    .Unloadable { uri: row.uri.clone() }
+}

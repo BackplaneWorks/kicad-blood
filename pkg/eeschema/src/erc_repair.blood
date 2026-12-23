@@ -1,0 +1,325 @@
+namespace eeschema.erc
+
+// What KiCad changes in a schematic while loading it, before any connection is traced.
+
+/// The current `.kicad_sch` version. Older files get the junctions they only imply.
+pub const CURRENT_VERSION: u64 = 20261130
+
+/// Adds one to a uuid, as KiCad does for the second item that claims it.
+pub fn next_id(id: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..id.len() { out.push(id.byte(i)) }
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        let c = out[i]
+        if c == '-' { continue }
+        if c == 'f' { out[i] = '0'; continue }
+        out[i] = if c == '9' { 'a' } else { c + 1 }
+        break
+    }
+    join_bytes(out)
+}
+
+/// A name-based uuid in KiCad's own namespace.
+pub fn id_from_name(name: str) -> str {
+    let h = std.crypto.Sha1.new()
+    let space: Vec<u8> = [
+        0x8b, 0x8b, 0x58, 0xe2, 0x3d, 0x21, 0x4a, 0x24, 0x9d, 0xcf, 0x42, 0xe0, 0xf1, 0x40, 0x01, 0xa2,
+    ]
+    h.update(space)
+    h.update(std.bytes.of_str(name))
+    let sum = h.finish()
+    let out: Vec<u8> = []
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        let b = sum[i]
+        if i == 6 { b = b & 0x0f | 0x50 }
+        if i == 8 { b = b & 0x3f | 0x80 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push('-') }
+        out.push(digits.byte((b >> 4).to_u64()))
+        out.push(digits.byte((b & 15).to_u64()))
+    }
+    join_bytes(out)
+}
+
+priv fn on_line(l: RawLine, p: Point) -> bool {
+    let vx = l.b.x / 100 - l.a.x / 100
+    let vy = l.b.y / 100 - l.a.y / 100
+    let px = p.x / 100 - l.a.x / 100
+    let py = p.y / 100 - l.a.y / 100
+    vx * py == vy * px && vx * px + vy * py >= px * px + py * py
+}
+
+/// Lines by the row or column they run along, so a point asks only the lines that can hold it.
+priv struct Lines {
+    all: Vec<RawLine>
+    alive: Vec<bool>
+    rows: Map<i64, Vec<u64>>
+    columns: Map<i64, Vec<u64>>
+    slanted: Vec<u64>
+}
+
+priv fn Lines.add(mut t: Lines, l: RawLine) {
+    let i = t.all.len()
+    if l.a.y == l.b.y { Map.push_entry(mut t.rows, l.a.y, i) }
+    else if l.a.x == l.b.x { Map.push_entry(mut t.columns, l.a.x, i) }
+    else { t.slanted.push(i) }
+    t.all.push(l.clone())
+    t.alive.push(true)
+}
+
+priv fn Lines.at(t: Lines, p: Point) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in t.rows.lookup(p.y) ?? [] { if t.alive[i] && on_line(t.all[i], p) { out.push(i) } }
+    for i in t.columns.lookup(p.x) ?? [] { if t.alive[i] && on_line(t.all[i], p) { out.push(i) } }
+    for i in t.slanted { if t.alive[i] && on_line(t.all[i], p) { out.push(i) } }
+    out
+}
+
+/// What other than lines sits at a point: pins, bus entry ends, labels and junctions.
+@derive(Copy)
+priv struct Spot { pins: u64 = 0, entries: u64 = 0, wire_labels: u64 = 0, bus_labels: u64 = 0, dots: u64 = 0 }
+
+priv fn angle(from: Point, to: Point) -> i64 {
+    let dx = (to.x - from.x).to_f64()
+    let dy = (to.y - from.y).to_f64()
+    std.f64.round(std.f64.atan2(dy, dx) * 57.29577951308232).to_i64()
+}
+
+@derive(Copy)
+priv struct Meeting { junction: bool, dot: bool, allowed: bool }
+
+/// KiCad's test for a junction at a point: three or more directions of one kind.
+priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bool) -> Meeting {
+    let here = spots.lookup(p) ?? Spot {}
+    let found = t.at(p)
+    let out = Meeting { junction: false, dot: here.dots > 0, allowed: false }
+    if found.len() + here.pins + here.entries + here.wire_labels + here.bus_labels + here.dots < 2 { return out }
+    let ends: [Set<i64>; 2] = [Set.new(), Set.new()]
+    for i in found {
+        let l = t.all[i]
+        if l.a == l.b || !(l.a == p || l.b == p) { continue }
+        let way = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
+        if l.bus { ends[1].insert(way) } else { ends[0].insert(way) }
+    }
+    let keep = out.dot || break_crossings || ends[0].len() >= 3 || ends[1].len() >= 3
+    let total: [u64; 2] = [0, 0]
+    let real_bus: u64 = 0
+    let bus_ends = false
+    for kind in 0..2 {
+        // Two collinear lines that meet here count as one line passing through.
+        let through: Vec<Set<i64>> = []
+        let stops = ends[kind].clone()
+        if !keep {
+            for i in found {
+                let l = t.all[i]
+                if l.bus != (kind == 1) || l.a == l.b || !(l.a == p || l.b == p) { continue }
+                let a = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
+                for j in found {
+                    let o = t.all[j]
+                    if o.bus != l.bus || o.stroke != l.stroke || o.a == o.b { continue }
+                    let b = if o.a == p { angle(p, o.b) } else { angle(p, o.a) }
+                    let back = if o.a == p || o.b == p { b } else { a }
+                    let straight = back - a == 180 || a - back == 180
+                    if !(o.a == p || o.b == p) {
+                        let r = angle(p, o.b)
+                        straight = b == a || r == a
+                    }
+                    if straight && stops.contains(a) {
+                        stops.remove(a)
+                        if o.a == p || o.b == p {
+                            stops.remove(b)
+                            let pair: Set<i64> = Set.new()
+                            pair.insert(a)
+                            pair.insert(b)
+                            through.push(pair)
+                        }
+                    }
+                }
+            }
+        }
+        for i in found {
+            let l = t.all[i]
+            if l.bus != (kind == 1) || l.a == l.b || l.a == p || l.b == p { continue }
+            let pair: Set<i64> = Set.new()
+            pair.insert(angle(p, l.a))
+            pair.insert(angle(p, l.b))
+            through.push(pair)
+        }
+        let labels = if kind == 0 { here.wire_labels } else { here.bus_labels }
+        let breaks = !stops.is_empty() || here.entries > 0 || labels > 0 || (kind == 0 && here.pins > 0)
+            || (break_crossings && !through.is_empty())
+        if kind == 1 { bus_ends = !stops.is_empty() }
+        if breaks { for pair in through { for a in pair.items() { stops.insert(a) } } }
+        if kind == 1 { real_bus = stops.len() }
+        total[kind] = stops.len() + here.entries + if kind == 0 { here.pins } else { 0 }
+    }
+    out.junction = total[0] >= 3 || total[1] >= 3
+    let fork = here.entries > 0 && ((total[0] > 2 && total[1] == 1) || (real_bus >= 3 && bus_ends))
+    out.allowed = out.junction && (here.entries == 0 || fork)
+    out
+}
+
+priv fn spot(mut m: Map<Point, Spot>, mut order: Vec<Point>, p: Point, add: Spot) {
+    let s = m.lookup(p) ?? Spot {}
+    if !m.contains(p) { order.push(p) }
+    m.insert(p, Spot {
+        pins: s.pins + add.pins, entries: s.entries + add.entries, wire_labels: s.wire_labels + add.wire_labels,
+        bus_labels: s.bus_labels + add.bus_labels, dots: s.dots + add.dots,
+    })
+}
+
+priv fn point_cmp(a: Point, b: Point) -> Ordering {
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } }
+    .Equal
+}
+
+priv fn in_order(l: RawLine) -> (Point, Point) {
+    if point_cmp(l.a, l.b) == Ordering.Greater { (l.b, l.a) } else { (l.a, l.b) }
+}
+
+/// One line for two that overlap or touch end to end, unless a junction holds them apart.
+priv fn merge(t: Lines, spots: Map<Point, Spot>, first: RawLine, second: RawLine) -> Option<RawLine> {
+    let left = in_order(first)
+    let right = in_order(second)
+    if point_cmp(right.0, left.0) == Ordering.Less { let keep = left; left = right; right = keep }
+    if point_cmp(left.1, right.0) == Ordering.Less { return .None }
+    let l = RawLine { id: first.id.clone(), bus: first.bus, a: left.0, b: left.1, stroke: first.stroke.clone() }
+    let dx = (left.1.x - left.0.x) / 100
+    let dy = (left.1.y - left.0.y) / 100
+    for p in [right.0, right.1] {
+        if (p.y - left.0.y) / 100 * dx != (p.x - left.0.x) / 100 * dy { return .None }
+    }
+    if left.1 == right.0 && meeting(t, spots, left.1, false).junction { return .None }
+    if point_cmp(right.1, left.1) == Ordering.Greater { l.b = right.1 }
+    .Some(l)
+}
+
+priv fn line_key(l: RawLine) -> str {
+    let kind = if l.bus { "b" } else { "w" }
+    if l.a.y == l.b.y { return "$kind y${l.a.y} ${l.stroke}" }
+    if l.a.x == l.b.x { return "$kind x${l.a.x} ${l.stroke}" }
+    "$kind ${angle(l.a, l.b) % 180} ${l.stroke}"
+}
+
+priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..t.all.len() {
+        if t.all[i].a == t.all[i].b { t.alive[i] = false; continue }
+        Map.push_entry(mut groups, line_key(t.all[i]), i)
+    }
+    for g in groups.values_view() {
+        if g.len() < 2 { continue }
+        let group = g.clone()
+        let changed = true
+        while changed {
+            changed = false
+            let live: Vec<u64> = []
+            for i in group { if t.alive[i] { live.push(i) } }
+            live.sort_by { a, b => {
+                let x = if t.all[a].a.x < t.all[a].b.x { t.all[a].a.x } else { t.all[a].b.x }
+                let y = if t.all[b].a.x < t.all[b].b.x { t.all[b].a.x } else { t.all[b].b.x }
+                if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { num_cmp(a, b) }
+            } }
+            for i in 0..live.len() {
+                let a = live[i]
+                if !t.alive[a] { continue }
+                for j in (i + 1)..live.len() {
+                    let b = live[j]
+                    if !t.alive[b] { continue }
+                    let x = t.all[a].clone()
+                    let y = t.all[b].clone()
+                    if (y.a == x.a && y.b == x.b) || (y.a == x.b && y.b == x.a) { t.alive[b] = false; changed = true; continue }
+                    if merge(t, spots, x, y) is .Some(l) {
+                        t.alive[a] = false
+                        t.alive[b] = false
+                        group.push(t.all.len())
+                        t.add(l)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds implied junctions, splits the wires under them and joins collinear wires.
+pub fn Screen.repair(mut s: Screen) {
+    let t = Lines { all: [], alive: [], rows: Map.new(), columns: Map.new(), slanted: [] }
+    for l in s.lines { t.add(l) }
+    let spots: Map<Point, Spot> = Map.new()
+    let points: Vec<Point> = []
+    for y in s.symbols {
+        let .Some(part) = s.parts.get_view(y.part) else { continue }
+        for p in part.pins {
+            if (p.unit != 0 && p.unit != y.unit) || (p.style != 0 && p.style != y.style) { continue }
+            spot(mut spots, mut points, y.place(p.at), Spot { pins: 1 })
+        }
+    }
+    for c in s.sheets { for p in c.pins { spot(mut spots, mut points, p.at, Spot { pins: 1 }) } }
+    for l in s.labels {
+        let bus = l.kind == Kind.Label && (parse_vector(l.text).is_some() || parse_group(l.text).is_some())
+        spot(mut spots, mut points, l.at, if l.kind == Kind.Directive { Spot {} } else if bus { Spot { bus_labels: 1 } } else { Spot { wire_labels: 1 } })
+    }
+    let marks: Vec<RawMark> = []
+    let flags: Set<Point> = Set.new()
+    for m in s.marks {
+        if m.kind == Kind.Junction {
+            let had = if spots.lookup(m.at) is .Some(x) { x.dots } else { 0 }
+            if had > 0 { continue }
+            spot(mut spots, mut points, m.at, Spot { dots: 1 })
+        } else if m.kind == Kind.NoConnect {
+            if !flags.insert(m.at) { continue }
+            spot(mut spots, mut points, m.at, Spot {})
+        } else {
+            spot(mut spots, mut points, m.at, Spot { entries: 1 })
+            spot(mut spots, mut points, m.end, Spot { entries: 1 })
+        }
+        marks.push(m.clone())
+    }
+    for l in s.lines { spot(mut spots, mut points, l.a, Spot {}); spot(mut spots, mut points, l.b, Spot {}) }
+    if s.version < CURRENT_VERSION {
+        let needed: Vec<Point> = []
+        for p in points {
+            let m = meeting(t, spots, p, false)
+            if m.allowed && !m.dot { needed.push(p) }
+        }
+        needed.sort_by { a, b => point_cmp(a, b) }
+        let parts = s.file.split("/")
+        let file = parts[parts.len() - 1].clone()
+        for p in needed {
+            let at = "${p.x / 100},${p.y / 100}"
+            marks.push(RawMark { id: id_from_name("implied-junction:${s.id}:$file:$at"), kind: .Junction, at: p, end: p })
+            spot(mut spots, mut points, p, Spot { dots: 1 })
+            for i in t.at(p) {
+                if t.all[i].a == p || t.all[i].b == p { continue }
+                let rest = t.all[i].clone()
+                rest.id = id_from_name("implied-junction-split:${rest.id}:$at")
+                rest.a = p
+                t.all[i].b = p
+                t.add(rest)
+            }
+        }
+    }
+    clean(mut t, spots)
+    let lines: Vec<RawLine> = []
+    for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
+    s.lines = lines
+    s.marks = marks
+}
+
+/// Files from before editable power symbols: the hidden pin's name is the net, whatever the value says.
+pub fn Screen.repair_power(mut s: Screen) {
+    for i in 0..s.symbols.len() {
+        let .Some(part) = s.parts.get_view(s.symbols[i].part) else { continue }
+        if part.power != 1 || part.pins.is_empty() { continue }
+        let pin = part.pins[0]
+        if !pin.hidden || pin.etype != PinType.PowerIn { continue }
+        for k in 0..s.symbols[i].fields.len() {
+            if s.symbols[i].fields[k].name == "Value" { s.symbols[i].fields[k].text = pin.name.clone() }
+        }
+    }
+}
