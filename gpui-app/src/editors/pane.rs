@@ -108,15 +108,18 @@ fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
     ids
 }
 
+/// What the reading thread hands over.
+type Read = (Document, Scene, Vec<LayerInfo>);
+
 impl Sheet {
     /// The part of opening that runs off the UI thread.
-    fn load(path: &Path) -> Result<(Document, Scene, Vec<LayerInfo>), String> {
+    fn load(path: &Path) -> Result<Read, String> {
         let mut doc = Document::open(path)?;
         let scene = doc.scene()?;
         let layers = doc.layers()?;
         Ok((doc, scene, layers))
     }
-    fn new((doc, scene, layers): (Document, Scene, Vec<LayerInfo>)) -> Self {
+    fn new((doc, scene, layers): Read) -> Self {
         let mut view = Viewport::default();
         view.fit(scene.bounds());
         Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), stale: true }
@@ -230,7 +233,7 @@ pub struct KicadBloodPane {
 }
 
 enum Loaded {
-    Sheet(Box<(Document, Scene, Vec<LayerInfo>)>),
+    Sheet(Box<Read>),
     Library(LibDoc),
 }
 /// What was read, and how long reading took in ms.
@@ -490,7 +493,10 @@ impl KicadBloodPane {
                             last = Some(mode);
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
-                            this.sheets.insert(mode, Sheet::new(*loaded));
+                            if let Some(old) = this.sheets.insert(mode, Sheet::new(*loaded)) {
+                                // Freeing a large document is slow enough to miss a frame.
+                                cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+                            }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
                             }
@@ -523,7 +529,16 @@ impl KicadBloodPane {
             });
         })
         .detach();
-        cx.notify();
+        // Most files are up before a notice could be read, and drawing one delays them.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.loading.is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
@@ -544,18 +559,27 @@ impl KicadBloodPane {
                 })
                 .collect();
             self.ui.layers.active_layer = sheet.tools.layer.clone();
-            match sheet.doc.nets() {
-                Ok(nets) => {
-                    self.ui.layers.nets =
-                        nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
-                }
-                Err(e) => self.message = Some(e),
-            }
+            self.ui.layers.nets.clear();
+            self.list_nets();
         }
         if mode == EditorMode::Viewer3D {
             self.open_3d(cx);
         }
         self.sync();
+    }
+
+    /// Counting nets walks the whole board, so it waits until the Nets tab is on screen.
+    fn list_nets(&mut self) {
+        if self.ui.layers.tab != ui::AppearanceTab::Nets || !self.ui.layers.nets.is_empty() {
+            return;
+        }
+        match self.sheet().and_then(|s| s.doc.nets()) {
+            Ok(nets) => {
+                self.ui.layers.nets =
+                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
+            }
+            Err(e) => self.message = Some(e),
+        }
     }
 
     /// The name and unsaved mark of what is on screen.
@@ -1318,6 +1342,7 @@ impl KicadBloodPane {
             }
             _ => {
                 self.ui.apply_local(&action);
+                self.list_nets();
                 if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
                     let panel = &self.ui.layers;
                     let mode = self.ui.toolbar.mode;
@@ -1406,8 +1431,14 @@ impl KicadBloodPane {
     // IPC
 
     fn serve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut only_opening = true;
         for request in self.ipc.drain_requests() {
+            only_opening &= matches!(request.command, IpcCommand::Open { .. });
             self.handle(request, window, cx);
+        }
+        // Redrawing the old document would hold up the new one.
+        if only_opening {
+            return;
         }
         self.sync();
         self.expire_later(cx);
