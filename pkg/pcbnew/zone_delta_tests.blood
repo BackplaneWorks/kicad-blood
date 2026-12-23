@@ -1,0 +1,103 @@
+namespace pcbnew.zone_delta
+
+priv fn fixture() -> str {
+    r#"(kicad_pcb
+    (zone (uuid "00000000-0000-0000-0000-000000000001") (net "A") (layer "F.Cu")
+        (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))
+    (zone (uuid "00000000-0000-0000-0000-000000000002") (net "B") (layer "F.Cu")
+        (polygon (pts (xy 5 5) (xy 6 5) (xy 6 6))))
+    (zone (uuid "00000000-0000-0000-0000-000000000003") (net "C") (layer "F.Cu")
+        (polygon (pts (xy 10 10) (xy 11 10) (xy 11 11)))))"#
+}
+
+priv fn request(row: pcbnew.zone_io.Record) -> Replacement {
+    Replacement { uuid: row.uuid.clone(), layer: row.layer.clone(),
+        pours: [pcbnew.zone_io.Pour { points: row.outline[0].clone() }] }
+}
+
+test "three actors merge from the same snapshot and undo independently" {
+    let text = fixture()
+    let .Ok(src) = try kicad_doc.open(text) else { assert false
+        return }
+    let ns = kicad_sexpr.parse(text) ?? []
+    let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
+    let .Some(a) = prepare(src.doc, "power", 0, [request(rows[0])]) else { assert false
+        return }
+    let .Some(b) = prepare(src.doc, "rf", 0, [request(rows[1])]) else { assert false
+        return }
+    let .Some(c) = prepare(src.doc, "", 0, [request(rows[2])]) else { assert false
+        return }
+    let log = journal()
+    assert apply(mut src.doc, mut log, 5, a).changed == 1
+    assert apply(mut src.doc, mut log, 6, c).changed == 1
+    assert apply(mut src.doc, mut log, 7, b).changed == 1
+    assert apply(mut src.doc, mut log, 8, c).status == "STALE"
+    assert kicad_doc.undo(mut src.doc, "power")
+    assert !((source(src.doc, rows[0].uuid) ?? "").contains("filled_polygon"))
+    assert (source(src.doc, rows[1].uuid) ?? "").contains("filled_polygon")
+    assert (source(src.doc, rows[2].uuid) ?? "").contains("filled_polygon")
+    assert kicad_doc.undo(mut src.doc, "rf")
+    assert kicad_doc.undo(mut src.doc, "")
+    assert (kicad_doc.render(src) ?? "") == text
+}
+
+test "late human lease blocks entire batch and expired leases permit retry" {
+    let text = fixture()
+    let .Ok(src) = try kicad_doc.open(text) else { assert false
+        return }
+    let ns = kicad_sexpr.parse(text) ?? []
+    let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
+    let .Some(batch) = prepare(src.doc, "rf", 0, [request(rows[0]), request(rows[1])]) else { assert false
+        return }
+    let log = journal()
+    let area = footprint_of_change(batch).dirty_bbox[1]
+    assert kicad_doc.claim(mut src.doc.leases, "", true, [], [area], 10, 20).status == "ok"
+    assert apply(mut src.doc, mut log, 11, batch).status == "BUSY"
+    assert kicad_doc.sequence(src.doc) == 0
+    assert kicad_doc.claim(mut src.doc.leases, "", true, [rows[0].uuid.clone()], [], 12, 22).status == "ok"
+    assert apply(mut src.doc, mut log, 31, batch).status == "BUSY"
+    assert apply(mut src.doc, mut log, 34, batch).changed == 2
+    assert kicad_doc.undo(mut src.doc, "rf")
+    assert (kicad_doc.render(src) ?? "") == text
+    let names: Map<str,i64> = Map.new()
+    names.insert("A",1)
+    names.insert("B",2)
+    let .Some(op) = operation(batch,names) else { assert false
+        return }
+    assert op.touched_nets.len() == 2 && op.touched_uuids.len() == 2
+    assert op.dirty_bbox.min_x == 0 && op.dirty_bbox.max_y == 6000000
+}
+
+test "region and distant net invalidation are combined without duplicates" {
+    let s = fixture()
+    let ns = kicad_sexpr.parse(s) ?? []
+    let rows = pcbnew.zone_io.query(s, ns, "F.Cu", .None) ?? []
+    let idx = index(rows)
+    let ids = dirty(idx, .Some(influence(rows[0], [])), ["A","C"])
+    assert ids.len() == 2 && ids[0] == 0 && ids[1] == 2
+}
+
+test "a foreign route invalidates nearby copper and permits a distant zone" {
+    let s = fixture()
+    let .Ok(src) = try kicad_doc.open(s) else { assert false
+        return }
+    let ns = kicad_sexpr.parse(s) ?? []
+    let rows = pcbnew.zone_io.query(s, ns, "F.Cu", .None) ?? []
+    let .Some(a) = prepare(src.doc, "power", 0, [request(rows[0])]) else { assert false
+        return }
+    let .Some(b) = prepare(src.doc, "remote", 0, [request(rows[2])]) else { assert false
+        return }
+    let log = journal()
+    let id = "00000000-0000-0000-0000-000000000004"
+    let text = "(segment (start 0 0) (end 1 0) (width 0.1) (net \"B\") (layer \"F.Cu\") (uuid \"$id\"))"
+    let route = pcbnew.coedit.OperationDelta.new("rf", 0, "Add trace")
+    route.push_item(pcbnew.coedit.ItemDelta { uuid: id.clone(), kind: "segment", op: .Upsert,
+        bbox: pcbnew.coedit.BBoxNm.from_rect(-50000,-50000,1050000,50000), sexpr: text.clone(), net_id: 2 })
+    assert kicad_doc.atomic(mut src.doc, 0, "rf", "Add trace", [kicad_doc.raw(id,text)]).changed == 1
+    assert apply(mut src.doc, mut log, 0, b).status == "STALE"
+    assert observe(src.doc, mut log, route, ["B"])
+    assert apply(mut src.doc, mut log, 0, a).status == "STALE"
+    assert apply(mut src.doc, mut log, 0, b).changed == 1
+    assert kicad_doc.undo(mut src.doc, "rf")
+    assert (source(src.doc, rows[2].uuid) ?? "").contains("filled_polygon")
+}

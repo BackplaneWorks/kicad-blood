@@ -1,0 +1,280 @@
+namespace pcbnew.zone_delta
+
+priv fn grow(area: kicad_geom.Box, gap: i64) -> kicad_geom.Box {
+    let g = std.num.clamp(gap, 0, 2147483647)
+    kicad_geom.Box {
+        lo: kicad_geom.Point { x: area.lo.x - g, y: area.lo.y - g }
+        hi: kicad_geom.Point { x: area.hi.x + g, y: area.hi.y + g }
+    }
+}
+
+priv fn extend(area: kicad_geom.Box, p: pcbnew.polygon.Point) -> kicad_geom.Box {
+    let q = kicad_geom.Point { x: p.x, y: p.y }
+    kicad_geom.merge(area, kicad_geom.bounds(q, q))
+}
+
+// Include the previous fill (even if stale outside the outline), new fill,
+// and influence radius. Arc extrema can exceed the control points, so use
+// the full board domain for those outlines until exact sweep bounds exist.
+pub fn influence(row: pcbnew.zone_io.Record, next: Vec<pcbnew.zone_io.Pour>) -> kicad_geom.Box {
+    let lo = kicad_geom.Point { x: -2147483648, y: -2147483648 }
+    let hi = kicad_geom.Point { x: 2147483647, y: 2147483647 }
+    if !row.sweeps.is_empty() || row.outline.is_empty() || row.outline[0].is_empty() {
+        return kicad_geom.bounds(lo, hi)
+    }
+    let p = row.outline[0][0]
+    let q = kicad_geom.Point { x: p.x, y: p.y }
+    let area = kicad_geom.bounds(q, q)
+    for path in row.outline {
+        for vertex in path { area = extend(area, vertex) }
+    }
+    for pour in row.pours {
+        for vertex in pour.points { area = extend(area, vertex) }
+    }
+    for pour in next {
+        for vertex in pour.points { area = extend(area, vertex) }
+    }
+    grow(area, std.num.max(row.clearance, row.minimum))
+}
+
+pub struct Index {
+    priv tree: kicad_geom.RTree
+    priv nets: Map<str, Vec<u64>>
+}
+
+/// Build once per layer snapshot. Keep the same order as the fill job.
+pub fn index(rows: Vec<pcbnew.zone_io.Record>) -> Index {
+    let entries: Vec<kicad_geom.Entry> = []
+    let nets: Map<str, Vec<u64>> = Map.new()
+    for i in 0..rows.len() {
+        if rows[i].keepout { continue }
+        entries.push(kicad_geom.Entry { area: influence(rows[i], []), id: i })
+        let ids = nets.remove(rows[i].net) ?? []
+        ids.push(i)
+        nets.insert(rows[i].net.clone(), move ids)
+    }
+    Index { tree: kicad_geom.pack(move entries), nets: move nets }
+}
+
+/// Union geometric invalidation (including foreign nets) with net-wide
+/// invalidation for connectivity changes such as removal of a remote anchor.
+pub fn dirty(idx: Index, area: Option<kicad_geom.Box>, nets: Vec<str>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if area is .Some(box) { ids = kicad_geom.query(idx.tree, box) }
+    for name in nets {
+        if idx.nets.get_view(name) is .Some(group) {
+            for id in group.view_of() { ids.push(id) }
+        }
+    }
+    ids.sort()
+    let unique: Vec<u64> = []
+    for id in ids {
+        if unique.is_empty() || unique[unique.len()-1] != id { unique.push(id) }
+    }
+    unique
+}
+
+@derive(std.Json)
+pub struct Replacement {
+    pub uuid: str
+    pub layer: str
+    pub pours: Vec<pcbnew.zone_io.Pour>
+}
+
+pub struct Scope {
+    pub actor_id: str
+    pub base_seq: u64
+    pub touched_uuids: Vec<str>
+    pub touched_nets: Vec<str>
+    pub dirty_bbox: Vec<kicad_doc.Region>
+}
+
+pub struct Delta {
+    priv scope: Scope
+    priv edits: Vec<kicad_doc.Edit>
+}
+
+pub fn footprint_of_change(delta: Delta) -> Scope { delta.scope.clone() }
+
+priv fn source(doc: kicad_doc.Document, id: str) -> Option<str> {
+    let .Some(item) = kicad_doc.item(doc, id) else { return .None }
+    item.fields.lookup("sexpr")
+}
+
+/// Only the trusted adapter sets actor_id. Require a snapshot at the
+/// computation's base sequence. All envelopes are derived from the original
+/// record and checked replacement geometry, never supplied by the client.
+pub fn prepare(doc: kicad_doc.Document, actor_id: str, base_seq: u64,
+               replacements: Vec<Replacement>) -> Option<Delta> {
+    if kicad_doc.sequence(doc) != base_seq || replacements.is_empty() { return .None }
+    let info = Scope { actor_id: actor_id.clone(), base_seq, touched_uuids: [], touched_nets: [], dirty_bbox: [] }
+    let edits: Vec<kicad_doc.Edit> = []
+    for change in replacements {
+        if info.touched_uuids.contains(change.uuid) { return .None }
+        let .Some(text) = source(doc, change.uuid) else { return .None }
+        let row = pcbnew.zone_io.single(text, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
+        let next = pcbnew.zone_io.patch(text, change.uuid, change.layer, change.pours) catch {
+            kicad_sexpr.Bad { .. } => { return .None }
+        }
+        let area = influence(row, change.pours)
+        info.touched_uuids.push(change.uuid.clone())
+        info.touched_nets.push(row.net.clone())
+        // A zone UUID may span several layers. Protect its full stack.
+        info.dirty_bbox.push(kicad_doc.Region { x1: area.lo.x, y1: area.lo.y, x2: area.hi.x, y2: area.hi.y, layers: 0 })
+        edits.push(kicad_doc.raw(change.uuid, next))
+    }
+    .Some(Delta { scope: move info, edits: move edits })
+}
+
+/// One bounded journal per document. An edit from a different subsystem,
+/// an undo, or a missing entry forces a new snapshot instead of guessing.
+pub struct Journal { priv events: Map<u64, Scope> }
+
+pub fn journal() -> Journal { Journal { events: Map.new() } }
+
+priv fn intersects(a: Scope, b: Scope) -> bool {
+    for id in a.touched_uuids {
+        if b.touched_uuids.contains(id) { return true }
+    }
+    for x in a.dirty_bbox {
+        for y in b.dirty_bbox {
+            if x.x1 <= y.x2 && y.x1 <= x.x2 && x.y1 <= y.y2 && y.y1 <= x.y2 { return true }
+        }
+    }
+    // Connectivity and island pruning can depend on a distant anchor.
+    for name in a.touched_nets {
+        if !name.is_empty() && b.touched_nets.contains(name) { return true }
+    }
+    false
+}
+
+/// Call while holding the host's document write token. Probe live leases
+/// immediately before the single atomic mutation, never queue partial fills.
+pub fn apply(mut doc: kicad_doc.Document, mut log: Journal,
+             now: u64, delta: Delta) -> kicad_doc.Outcome {
+    let seq = kicad_doc.sequence(doc)
+    let base = delta.scope.base_seq
+    let stale = kicad_doc.Outcome { status: "STALE", seq, changed: 0, conflict_actor: "", conflict_id: "", conflict_seq: 0, delta: kicad_doc.subscribe(doc, base, 256) }
+    if seq < base || seq - base > 4096 || kicad_doc.lost(doc, base) { return stale }
+    for k in base..seq {
+        let .Some(event) = log.events.get_view(k + 1) else { return stale }
+        if intersects(event, delta.scope) { return stale }
+    }
+    let result = kicad_doc.atomic_at(mut doc, base, delta.scope.actor_id, "Update zone fills",
+                                     delta.edits, delta.scope.dirty_bbox, now)
+    if result.status == "OK" && result.changed > 0 {
+        if log.events.len() >= 4096 { log.events = Map.new() }
+        log.events.insert(result.seq, delta.scope.clone())
+    }
+    result
+}
+
+/// Bridge KiCad 10 net names to the host's stable net IDs. Missing entries
+/// must be resolved by the host before publishing an incremental net event.
+pub fn operation(delta: Delta, net_ids: Map<str,i64>) -> Option<pcbnew.coedit.OperationDelta> {
+    let op = pcbnew.coedit.OperationDelta.new(delta.scope.actor_id, delta.scope.base_seq, "Update zone fills")
+    for i in 0..delta.edits.len() {
+        let edit = delta.edits[i]
+        let .Some(item) = edit.value else { return .None }
+        let .Some(text) = item.fields.lookup("sexpr") else { return .None }
+        let r = delta.scope.dirty_bbox[i]
+        let name = delta.scope.touched_nets[i]
+        let code: i64 = if name.is_empty() { 0 } else { net_ids.lookup(name) ?? -1 }
+        if code < 0 { return .None }
+        op.push_item(pcbnew.coedit.ItemDelta { uuid: edit.id.clone(), op: .Upsert, kind: "zone",
+            bbox: pcbnew.coedit.BBoxNm.from_rect(r.x1,r.y1,r.x2,r.y2), net_id: code, sexpr: move text })
+    }
+    .Some(move op)
+}
+
+/// Read-only real-board replay. Rotate the start vertex of three stored
+/// contours so each UUID changes, preserving every directed copper edge.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let text = std.sys.Fs.read_text(args[0]) ?? ""
+        let ns = kicad_sexpr.parse(text) ?? []
+        let rows = pcbnew.zone_io.query(text, ns, "F.Cu", .None) ?? []
+        let .Ok(src) = try kicad_doc.open(text) else { return 3 }
+        let idx = index(rows)
+        let staged: Vec<Delta> = []
+        let expected: Vec<Replacement> = []
+        let actors: Vec<str> = ["power","rf",""]
+        let start = std.sys.Clock.now()
+        for row in rows {
+            if row.keepout || row.pours.is_empty() || row.pours[0].points.len() < 3 { continue }
+            let p = row.pours[0].points
+            let path = p.slice(1, p.len())
+            path.push(p[0])
+            let next = row.pours.clone()
+            next[0].points = move path
+            let req = Replacement { uuid: row.uuid.clone(), layer: row.layer.clone(), pours: move next }
+            let .Some(d) = prepare(src.doc, actors[staged.len()], 0, [req.clone()]) else { return 4 }
+            let conflict = for prior in staged {
+                if intersects(prior.scope, d.scope) { break true }
+            } else { false }
+            if conflict { continue }
+            expected.push(move req)
+            staged.push(move d)
+            if staged.len() == 3 { break }
+        }
+        if staged.len() != 3 { return 5 }
+        let log = journal()
+        let human = staged[2].scope
+        let hold = kicad_doc.claim(mut src.doc.leases, "", true, human.touched_uuids, human.dirty_bbox, 1, 1000)
+        if hold.status != "ok" { return 6 }
+        let ready = std.sys.Clock.now()
+        let order: Vec<u64> = [2,0,1]
+        for i in order {
+            let result = apply(mut src.doc, mut log, 2, staged[i])
+            if result.changed != 1 { return 7 }
+            let r = staged[i].scope.dirty_bbox[0]
+            let bounds = kicad_geom.Box { lo: kicad_geom.Point { x: r.x1, y: r.y1 }, hi: kicad_geom.Point { x: r.x2, y: r.y2 } }
+            let ids = dirty(idx, .Some(bounds), staged[i].scope.touched_nets)
+            if ids.is_empty() { return 8 }
+        }
+        let committed = std.sys.Clock.now()
+        if apply(mut src.doc, mut log, 3, staged[0]).status != "STALE" { return 9 }
+        let merged = kicad_doc.render(src) ?? ""
+        let merged_ns = kicad_sexpr.parse(merged) ?? []
+        let actual = pcbnew.zone_io.query(merged, merged_ns, "F.Cu", .None) ?? []
+        if actual.len() != rows.len() { return 10 }
+        for i in 0..rows.len() {
+            let wanted = for req in expected {
+                if req.uuid == rows[i].uuid { break req.pours.clone() }
+            } else { rows[i].pours.clone() }
+            if actual[i].uuid != rows[i].uuid || actual[i].pours != wanted { return 11 }
+        }
+        for actor in actors {
+            if !kicad_doc.undo(mut src.doc, actor) { return 12 }
+        }
+        if (kicad_doc.render(src) ?? "") != text { return 13 }
+        let report = "rows=${rows.len()} merged=3 stale_rejected=1 undo=3 prepare_us=${(ready-start)/1000} commit_and_dirty_us=${(committed-ready)/1000}\n"
+        std.sys.Stdio.write_out(report) catch { std.sys.IoError { .. } => { return 14 } }
+        0
+    }
+}
+
+/// Accept a trusted host's route/placement notification immediately after a
+/// successful commit. The adapter supplies swept bounds (old AND new), plus
+/// affected net names from its net table. Unknown edits remain barriers.
+pub fn observe(doc: kicad_doc.Document, mut log: Journal, op: pcbnew.coedit.OperationDelta,
+               nets: Vec<str>) -> bool {
+    let seq = kicad_doc.sequence(doc)
+    if seq == 0 || log.events.contains(seq) || op.dirty_bbox.empty || nets.is_empty() { return false }
+    let recent = kicad_doc.changes(doc, seq - 1)
+    if recent.len() != 1 { return false }
+    let c = recent[0]
+    if c.undo || c.base_seq != op.base_seq || c.actor != op.actor_id ||
+        c.created.len() + c.modified.len() + c.deleted.len() != op.touched_uuids.len() { return false }
+    for id in c.created { if !op.touched_uuids.contains(id) { return false } }
+    for id in c.modified { if !op.touched_uuids.contains(id) { return false } }
+    for id in c.deleted { if !op.touched_uuids.contains(id) { return false } }
+    let b = op.dirty_bbox
+    let r = kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: 0 }
+    if log.events.len() >= 4096 { log.events = Map.new() }
+    log.events.insert(seq, Scope { actor_id: op.actor_id.clone(), base_seq: op.base_seq,
+        touched_uuids: op.touched_uuids.clone(), touched_nets: nets.clone(), dirty_bbox: [r] })
+    true
+}
