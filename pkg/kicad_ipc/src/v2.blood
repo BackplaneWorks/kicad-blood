@@ -283,13 +283,7 @@ priv fn grant(mut d: Open, c: Call, ids: Vec<str>, regions: Vec<kicad_doc.Region
     let human = c.actor.is_empty()
     let r = kicad_doc.claim(mut d.src.doc.leases, c.actor, human, ids, regions, c.now, ttl)
     if r.status != "ok" { return r }
-    let kept: Vec<Claim> = []
-    for l in d.claims {
-        if r.preempted.contains(l.token) { d.lost.push(Lost { actor: l.actor.clone(), token: l.token, seq: kicad_doc.sequence(d.src.doc) }) }
-        else { kept.push(Claim { token: l.token, actor: l.actor.clone(), human: l.human, ids: l.ids.clone(), regions: l.regions.clone(), expires: l.expires }) }
-    }
-    d.claims = move kept
-    d.claims.push(Claim { token: r.token, actor: c.actor.clone(), human, ids: ids.clone(), regions: regions.clone(), expires: c.now + ttl })
+    if !human { d.grants.push(Grant { token: r.token, actor: c.actor.clone(), expires: c.now + ttl }) }
     r
 }
 
@@ -311,7 +305,7 @@ priv fn granted(d: Open, r: kicad_doc.LeaseResult) -> str {
 
 priv fn drop_claim(mut d: Open, actor: str, token: u64) -> bool {
     let ok = kicad_doc.release_claim(mut d.src.doc.leases, actor, token)
-    if ok { d.claims.retain { l => l.token != token } }
+    if ok { d.grants.retain { g => g.token != token } }
     ok
 }
 
@@ -414,13 +408,13 @@ priv fn commit_edits(mut d: Open, c: Call, v: std.json.Value) -> Reply {
 }
 
 /// Another actor's live claim, named; restoring a checkpoint may touch any item.
-priv fn foreign(d: Open, actor: str) -> Option<str> {
-    for l in d.claims { if l.actor != actor { return .Some(if l.actor.is_empty() { "the person" } else { l.actor.clone() }) } }
+priv fn foreign(d: Open, actor: str, now: u64) -> Option<str> {
+    for l in kicad_doc.claims(d.src.doc.leases, now) { if l.actor != actor { return .Some(if l.actor.is_empty() { "the person" } else { l.actor.clone() }) } }
     .None
 }
 
 priv fn restore(mut d: Open, c: Call, v: std.json.Value) -> Reply {
-    if foreign(d, c.actor) is .Some(who) { return refuse(BUSY, "$who holds a claim; a checkpoint is restored over the whole document") }
+    if foreign(d, c.actor, c.now) is .Some(who) { return refuse(BUSY, "$who holds a claim; a checkpoint is restored over the whole document") }
     let name = js(v, "name")
     let base = if v.get_view("base_seq").is_some() { ju(v, "base_seq") } else { ju(v, "expected_seq") }
     let o = kicad_doc.restore(mut d.src.doc, base, c.actor, name)
@@ -471,7 +465,7 @@ priv fn co_edit(mut d: Open, c: Call, rpc: str, v: std.json.Value, mut again: u6
             let token = ju(v, "token")
             let ttl = lifetime(v)
             let ok = kicad_doc.heartbeat(mut d.src.doc.leases, c.actor, token, c.now, ttl)
-            if ok { for i in 0..d.claims.len() { if d.claims[i].token == token { d.claims[i].expires = c.now + ttl } } }
+            if ok { for i in 0..d.grants.len() { if d.grants[i].token == token { d.grants[i].expires = c.now + ttl } } }
             answer(c, "{\"ok\":$ok}")
         }
         "ReleaseClaim" => {
@@ -482,7 +476,7 @@ priv fn co_edit(mut d: Open, c: Call, rpc: str, v: std.json.Value, mut again: u6
         }
         "ListClaims" => {
             let out: Vec<ClaimJson> = []
-            for l in d.claims {
+            for l in kicad_doc.claims(d.src.doc.leases, c.now) {
                 out.push(ClaimJson { token: l.token, actor_id: l.actor.clone(), human: l.human, uuids: l.ids.clone(),
                     regions: [boxed(r) for r in l.regions], expires_in_ms: l.expires - c.now })
             }
