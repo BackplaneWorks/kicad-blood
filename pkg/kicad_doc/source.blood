@@ -1,0 +1,144 @@
+namespace kicad_doc
+
+priv struct Span { id: str, start: u64, end: u64 }
+
+pub struct Source {
+    pub doc: Document
+    text: str
+    spans: Vec<Span>
+    close: u64
+}
+
+pub fn count(doc: Document) -> u64 { doc.items.len() }
+
+priv fn uuid(text: str, nodes: [kicad_sexpr.Node], i: u64) -> Option<str> {
+    let .Some(j) = kicad_sexpr.child(text, nodes, i, "uuid") else { return .None }
+    if j + 3 != nodes[j].after { return .None }
+    let n = nodes[j + 2]
+    let s = text[n.start..n.end]
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return .Some(s[1..s.len()-1].clone())
+    }
+    .Some(s.clone())
+}
+
+pub fn raw(id: str, text: str) -> Edit {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("sexpr", text.clone())
+    Edit { id: id.clone(), value: .Some(Item { fields: move fields }) }
+}
+
+// Top-level UUID owners are the undo granularity. Their children stay attached.
+pub fn open(text: str) -> Source fails { kicad_sexpr.Bad } {
+    let nodes = kicad_sexpr.parse(text)?
+    if nodes[0].after != nodes.len() { fail kicad_sexpr.Bad { at: nodes[0].end } }
+    let doc = new()
+    let spans: Vec<Span> = []
+    let i: u64 = 1
+    while i < nodes.len() {
+        let n = nodes[i]
+        if n.list {
+            if uuid(text, nodes, i) is .Some(id) {
+                if !valid_uuid(id) || doc.items.contains(id) { fail kicad_sexpr.Bad { at: n.start } }
+                let e = raw(id, text[n.start..n.end].clone())
+                if e.value is .Some(v) { doc.items.insert(id.clone(), v.clone()) }
+                spans.push(Span { id: id.clone(), start: n.start, end: n.end })
+            }
+        }
+        i = n.after
+    }
+    Source { doc: move doc, text: text.clone(), spans: move spans, close: nodes[0].end - 1 }
+}
+
+priv fn checked(v: Item, id: str, at: u64) -> str fails { kicad_sexpr.Bad } {
+    let .Some(s) = v.fields.lookup("sexpr") else { fail kicad_sexpr.Bad { at } }
+    if v.fields.len() != 1 { fail kicad_sexpr.Bad { at } }
+    let nodes = kicad_sexpr.parse(s)?
+    if nodes[0].start != 0 || nodes[0].end != s.len() || uuid(s, nodes, 0) != .Some(id.clone()) {
+        fail kicad_sexpr.Bad { at }
+    }
+    s.clone()
+}
+
+pub fn render(src: Source) -> str fails { kicad_sexpr.Bad } {
+    let result = ""
+    let cursor: u64 = 0
+    let seen: Set<str> = Set.new()
+    for span in src.spans {
+        result.push(src.text[cursor..span.start])
+        if src.doc.items.get_view(span.id) is .Some(v) {
+            let original = src.text[span.start..span.end]
+            if v.fields.len() == 1 && v.fields.lookup("sexpr") == .Some(original.clone()) {
+                result.push(original)
+            } else { result.push(checked(v, span.id, span.start)?) }
+        }
+        let _ = seen.insert(span.id.clone())
+        cursor = span.end
+    }
+    result.push(src.text[cursor..src.close])
+    for id in src.doc.items.keys_view() {
+        if !seen.contains(id) {
+            if src.doc.items.get_view(id) is .Some(v) {
+                result.push("\n\t")
+                result.push(checked(v, id, src.close)?)
+                result.push("\n")
+            }
+        }
+    }
+    result.push(src.text[src.close..src.text.len()])
+    result
+}
+
+// Use the person's text as the template. Only replace unambiguous, uniquely
+// named sublists. A structural edit or repeated field requires resolution.
+priv struct Parts { skeleton: str, ranges: Map<str, kicad_sexpr.Node>, order: Vec<str> }
+
+priv fn parts(s: str) -> Option<Parts> {
+    let nodes = kicad_sexpr.parse(s) ?? []
+    if nodes.len() < 2 || nodes[0].end != s.len() { return .None }
+    let ranges: Map<str, kicad_sexpr.Node> = Map.new()
+    let skeleton = ""
+    let order: Vec<str> = []
+    let i: u64 = 2
+    let cursor: u64 = 0
+    while i < nodes.len() {
+        let n = nodes[i]
+        if n.list && i+1 < n.after {
+            let head = nodes[i+1]
+            let name = s[head.start..head.end].clone()
+            if ranges.contains(name) { return .None }
+            skeleton.push(s[cursor..n.start])
+            cursor = n.end
+            order.push(name.clone())
+            ranges.insert(name.clone(), n)
+        }
+        i = n.after
+    }
+    skeleton.push(s[cursor..s.len()])
+    .Some(Parts { skeleton: move skeleton, ranges: move ranges, order: move order })
+}
+
+priv fn rebase_text(base: str, person: str, agent: str) -> Option<str> {
+    if base == person || person == agent { return .Some(agent.clone()) }
+    if base == agent { return .Some(person.clone()) }
+    let .Some(b) = parts(base) else { return .None }
+    let .Some(p) = parts(person) else { return .None }
+    let .Some(a) = parts(agent) else { return .None }
+    if b.skeleton != a.skeleton || b.order != a.order || b.order != p.order { return .None }
+    let out = ""
+    let cursor: u64 = 0
+    for name in p.order {
+        let .Some(bn) = b.ranges.lookup(name) else { return .None }
+        let .Some(pn) = p.ranges.lookup(name) else { return .None }
+        let .Some(an) = a.ranges.lookup(name) else { return .None }
+        if base[bn.start..bn.end] != agent[an.start..an.end] {
+            if base[bn.start..bn.end] != person[pn.start..pn.end] &&
+               agent[an.start..an.end] != person[pn.start..pn.end] { return .None }
+            out.push(person[cursor..pn.start])
+            out.push(agent[an.start..an.end])
+            cursor = pn.end
+        }
+    }
+    out.push(person[cursor..person.len()])
+    .Some(move out)
+}

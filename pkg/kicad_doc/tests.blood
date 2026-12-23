@@ -1,0 +1,98 @@
+namespace kicad_doc
+
+priv fn put(id: str, x: str, y: str) -> Edit {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("x", x.clone())
+    fields.insert("y", y.clone())
+    Edit { id: id.clone(), value: .Some(Item { fields: move fields }) }
+}
+
+test "deferred agent patch keeps unrelated personal changes" {
+    let d = new()
+    let id = "11111111-2222-3333-4444-555555555555"
+    assert submit(mut d, "", "create", [put(id, "1", "2")])[0] == "ISC_OK"
+    assert d.held.insert(id.clone())
+    assert submit(mut d, "agent:a", "x", [put(id, "3", "2")])[0] == "ISC_DEFERRED"
+    assert submit(mut d, "", "y", [put(id, "1", "4")])[0] == "ISC_OK"
+    assert d.held.remove(id)
+    release(mut d)
+    let v = d.items.get(id)?
+    assert v.fields.get("x")? == "3"
+    assert v.fields.get("y")? == "4"
+    assert changes(d, 2)[0].rebased
+    assert notices(mut d, "agent:a", true)[1].kind == "rebased"
+    assert undo(mut d, "")
+    assert notices(mut d, "agent:a", true)[0].kind == "undo_took_back"
+    assert !undo(mut d, "agent:a")
+    assert redo(mut d, "")
+}
+
+test "batch validation is atomic and structural hold rejects agent writes" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let edits = [put(id, "1", "2"), put(id, "2", "3")]
+    assert submit(mut d, "", "duplicate", edits)[0] == "AS_BAD_REQUEST"
+    assert count(d) == 0 && sequence(d) == 0
+    d.exclusive = true
+    assert submit(mut d, "agent:b", "add", [put(id, "1", "2")])[0] == "AS_BUSY"
+    assert count(d) == 0 && pending_count(d) == 0
+}
+
+test "delete deferral drops vanished items and reports to requesting actor" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let del = Edit { id: id.clone(), value: .None }
+    let _ = submit(mut d, "", "add", [put(id, "1", "2")])
+    d.defer_deletes = true
+    assert submit(mut d, "agent:a", "delete", [del.clone()])[0] == "IDS_DEFERRED"
+    release(mut d)
+    assert pending_count(d) == 1
+    assert submit(mut d, "", "delete", [del])[0] == "IDS_OK"
+    d.defer_deletes = false
+    release(mut d)
+    assert pending_count(d) == 0 && sequence(d) == 2
+    assert notices(mut d, "agent:b", true).is_empty()
+    assert notices(mut d, "agent:a", true)[1].kind == "dropped"
+    assert notices(mut d, "agent:a", false).is_empty()
+}
+
+test "source edits preserve trivia, undo and redo disjoint from agent work" {
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let start = "(board\n (pad (uuid $a)) ; note\n)"
+    let src = open(start)?
+    let _ = submit(mut src.doc, "", "move", [raw(a, "(pad (at 1 2) (uuid $a))")])
+    assert render(src)? == "(board\n (pad (at 1 2) (uuid $a)) ; note\n)"
+    assert undo(mut src.doc, "")
+    assert render(src)? == start
+    let _ = submit(mut src.doc, "agent:a", "add", [raw(b, "(via (uuid $b))")])
+    assert redo(mut src.doc, "")
+    assert count(src.doc) == 2
+    assert render(src)?.contains("(at 1 2)")
+    assert undo(mut src.doc, "agent:a")
+    assert count(src.doc) == 1
+}
+
+test "rebase disjoint sublists and refuse to overwrite a contested move" {
+    let id = "00000000-0000-4000-8000-000000000001"
+    let src = open("(board (via (at 1 2) (size 3) (uuid $id)))")?
+    assert src.doc.held.insert(id.clone())
+    let _ = submit(mut src.doc, "agent:a", "resize", [raw(id, "(via (at 1 2) (size 5) (uuid $id))")])
+    let _ = submit(mut src.doc, "agent:b", "move", [raw(id, "(via (at 7 7) (size 3) (uuid $id))")])
+    let _ = submit(mut src.doc, "", "move", [raw(id, "(via (at 4 6) (size 3) (uuid $id))")])
+    assert src.doc.held.remove(id)
+    release(mut src.doc)
+    assert render(src)? == "(board (via (at 4 6) (size 5) (uuid $id)))"
+    assert notices(mut src.doc, "agent:b", true)[1].kind == "dropped"
+}
+
+test "log rolls over in sequence order and detects a stale cursor" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    for i in 0..4098 {
+        let _ = submit(mut d, "", "move", [put(id, "$i", "0")])
+    }
+    assert lost(d, 1) && !lost(d, 2)
+    assert changes(d, 0)[0].seq == 3
+    assert changes(d, 4096)[1].seq == 4098
+}
