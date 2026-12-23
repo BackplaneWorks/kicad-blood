@@ -154,6 +154,11 @@ pub fn preview(op: &str, input: &Value) -> Result<Value, String> {
     {
         return Err(format!("Unsupported routing preview: {op}"));
     }
+    dispatch(name, input)
+}
+
+/// An engine request that needs no open document, so it can run on a worker.
+pub(super) fn dispatch(name: &str, input: &Value) -> Result<Value, String> {
     let a = library()?;
     let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
     let reply = read(4096, |p, n, r| unsafe {
@@ -167,7 +172,7 @@ pub fn preview(op: &str, input: &Value) -> Result<Value, String> {
             r,
         )
     })?;
-    serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood preview: {e}"))
+    serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))
 }
 
 struct Profile(Option<std::time::Instant>);
@@ -1012,6 +1017,7 @@ fn real_board() {
     let both = doc.text().unwrap();
     assert!(both != moved);
     doc.undo().unwrap();
+    assert!(doc.dirty());
     assert!(doc.text().unwrap().as_bytes() != initial);
     doc.redo().unwrap();
     assert!(doc.text().unwrap() == both);
@@ -1019,6 +1025,11 @@ fn real_board() {
     assert!(doc.text().unwrap() == moved);
     doc.undo().unwrap();
     assert!(doc.text().unwrap().as_bytes() == initial);
+    assert!(!doc.dirty());
+    doc.redo_actor("agent-rf").unwrap();
+    assert!(doc.dirty());
+    doc.undo_actor("agent-rf").unwrap();
+    assert!(!doc.dirty());
 }
 
 #[test]

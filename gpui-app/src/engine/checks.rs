@@ -1,6 +1,8 @@
-//! Temporary live snapshot for KiCad 10's CLI until Blood exposes rule checks.
+//! Rule checks on the live document. Blood runs the ERC; KiCad 10's CLI runs the DRC, and the ERC
+//! whenever Blood could not apply every rule, on a snapshot.
 use super::*;
 use crate::editors::{library::uuid, sexpr::parse};
+use serde_json::json;
 use std::{collections::HashSet, path::Component, process::Command};
 
 struct Scratch(PathBuf);
@@ -110,6 +112,10 @@ pub struct Check {
 
 pub struct Report {
     data: Value,
+    /// The checked text, which tells its own findings from another sheet's.
+    text: String,
+    /// Whether that text was the root sheet, or a board.
+    root: bool,
     schematic: bool,
     revision: u64,
 }
@@ -137,6 +143,73 @@ impl Check {
     }
 }
 
+/// KiCad's settings and data folders, which hold the library tables.
+fn home() -> Option<(PathBuf, PathBuf)> {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let settings = var("KICAD_CONFIG_HOME").or_else(|| {
+        let base = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?;
+        Some(base.join("kicad"))
+    })?;
+    let version = |p: &PathBuf| {
+        let (major, minor) = p.file_name()?.to_str()?.split_once('.')?;
+        let version = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+        (version.0 == 10 && p.join("sym-lib-table").is_file()).then_some(version)
+    };
+    let settings = fs::read_dir(settings)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| version(p).is_some())
+        .max_by_key(version)?;
+    let data = [
+        var("KICAD10_SYMBOL_DIR").and_then(|p| Some(p.parent()?.to_owned())),
+        ["KICAD_CLI", "BACKPLANE_KICAD_CLI"]
+            .into_iter()
+            .find_map(var)
+            .and_then(|p| Some(p.parent()?.parent()?.join("share/kicad"))),
+        Some("/usr/share/kicad".into()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.join("symbols").is_dir() && p.join("footprints").is_dir())?;
+    Some((settings, data))
+}
+
+/// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
+fn blood_erc(root: &Path, text: &str) -> Option<Value> {
+    let (config, data) = home()?;
+    let reply = blood::dispatch(
+        "SchRunErc",
+        &json!({
+            "path": root,
+            "texts": { root.to_str()?: text },
+            "libraries": { "config": config, "data": data },
+        }),
+    )
+    .ok()?;
+    if reply["ok"] != true {
+        return None;
+    }
+    let mut sheets = vec![json!({ "path": "/", "violations": [] })];
+    for v in reply["violations"].as_array()? {
+        if v["excluded"] == true {
+            continue;
+        }
+        let mut items = Vec::new();
+        for i in v["items"].as_array()? {
+            let mm = |axis: usize| Some(i["at_nm"][axis].as_f64()? / 1e6);
+            items.push(json!({ "uuid": i["uuid"], "pos": { "x": mm(0)?, "y": mm(1)? } }));
+        }
+        let found = json!({ "severity": v["severity"], "description": v["message"], "items": items });
+        let at = sheets.iter().position(|s| s["path"] == v["sheet_path"]);
+        let at = at.unwrap_or_else(|| {
+            sheets.push(json!({ "path": v["sheet_path"], "violations": [] }));
+            sheets.len() - 1
+        });
+        sheets[at]["violations"].as_array_mut()?.push(found);
+    }
+    Some(json!({ "sheets": sheets }))
+}
+
 fn run(check: Check) -> Result<Report, String> {
     let Check {
         text,
@@ -150,6 +223,20 @@ fn run(check: Check) -> Result<Report, String> {
         live.clone()
     };
     let path = root.as_path();
+    // Unsaved text of a sub-sheet goes to the CLI, whose snapshot proves that the root uses it.
+    let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
+    if schematic
+        && root == live
+        && let Some(data) = blood_erc(path, &text)
+    {
+        return Ok(Report {
+            data,
+            text,
+            root: true,
+            schematic,
+            revision,
+        });
+    }
     let root_text = if root == live {
         None
     } else {
@@ -226,7 +313,9 @@ fn run(check: Check) -> Result<Report, String> {
     }
     Ok(Report {
         data,
-        schematic: args[0] == "sch",
+        root: root == live,
+        text,
+        schematic,
         revision,
     })
 }
@@ -238,6 +327,7 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
             let mut ids = Vec::new();
             let mut at = None;
+            let mut here = !group.starts_with('/') || (group == "/" && report.root);
             for i in v["items"].as_array().into_iter().flatten() {
                 if let Some(uid) = i["uuid"].as_str()
                     && let Ok(id) = doc.find(uid)
@@ -246,6 +336,11 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
                 }
                 if let (Some(x), Some(y)) = (i["pos"]["x"].as_f64(), i["pos"]["y"].as_f64()) {
                     at.get_or_insert([x, y]);
+                    // The first item on this sheet gives the place, if any is.
+                    if !here && i["uuid"].as_str().is_some_and(|u| report.text.contains(u)) {
+                        here = true;
+                        at = Some([x, y]);
+                    }
                 }
             }
             let severity = if group == "unconnected" {
@@ -256,10 +351,12 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
             let desc = v["description"]
                 .as_str()
                 .ok_or("Missing check description")?;
-            let sheet = (group.starts_with('/') && group != "/").then(|| group.to_string());
-            let message = sheet
-                .as_ref()
-                .map_or_else(|| desc.to_string(), |s| format!("{s} {desc}"));
+            let sheet = (!here).then(|| group.to_string());
+            let message = if group.starts_with('/') && group != "/" {
+                format!("{group} {desc}")
+            } else {
+                desc.to_string()
+            };
             markers.push(Marker {
                 at: at.unwrap_or_default(),
                 severity: severity.into(),
@@ -298,4 +395,36 @@ fn cli_reports() {
         eprintln!("{ext}: {} markers", markers.len());
         assert!(!doc.dirty());
     }
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD's schematic, KiCad CLI, its libraries and real Blood"]
+fn blood_erc_equals_the_cli() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap()).with_extension("kicad_sch");
+    let root = path.canonicalize().unwrap();
+    let text = fs::read_to_string(&root).unwrap();
+    let ours = blood_erc(&root, &text).expect("Blood could not run the ERC");
+    let out = std::env::temp_dir().join(format!("erc-{}.json", uuid().text()));
+    let cli = std::env::var_os("KICAD_CLI").unwrap();
+    let ran = Command::new(cli)
+        .args(["sch", "erc", "--format", "json", "--units", "mm", "--output"])
+        .args([&out, &root])
+        .output()
+        .unwrap();
+    assert!(ran.status.success());
+    let theirs: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    fs::remove_file(out).unwrap();
+    let list = |report: &Value| {
+        let mut all = Vec::new();
+        for s in report["sheets"].as_array().unwrap() {
+            for v in s["violations"].as_array().unwrap() {
+                let items: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| (&i["uuid"], &i["pos"])).collect();
+                all.push(format!("{} {} {} {items:?}", s["path"], v["severity"], v["description"]));
+            }
+        }
+        all.sort();
+        all
+    };
+    assert!(!list(&ours).is_empty());
+    assert_eq!(list(&ours), list(&theirs));
 }
