@@ -75,7 +75,7 @@ def run(board):
         minimum = pair_gap(project['net_settings'], net, other, gap)
         rows.append(a + b + [max(0, minimum - 500)])
         keys.append(frozenset((u, v)))
-    result = subprocess.check_output(['blood', 'run', 'pcbnew.router.main'],
+    result = subprocess.check_output(['blood', 'run', 'router_probe.oracle.main'],
                                      input=json.dumps(rows).encode()).decode().strip()
     if len(result) != len(keys) or set(result) - set('01'):
         raise ValueError(result[:100])

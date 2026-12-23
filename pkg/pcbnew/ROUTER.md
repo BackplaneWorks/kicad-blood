@@ -31,12 +31,12 @@ fixed junctions and rule changes before optimization.
 Missing features include board selection and IPC commit, arbitrary polygons,
 automatic lane assignment, recursive shove, mid-leg vias, arcs, general skew
 tuning and drill, annulus and topology verification. Review candidates with
-full DRC. Distance comparisons use f64. FFI integration remains pending.
+full DRC. Distance comparisons use f64. Stateless C ABI previews are available. Document writes require the trusted co-edit adapter.
 
 ## Verification
 
-Run blood test src/router_tests.blood and blood check src/router.blood
-src/router_oracle.blood. With blood on PATH and KICAD_CLI set to the fork,
+From the workspace root, run `blood test pkg/pcbnew/src/router*tests.blood`
+and `blood check pkg/pcbnew/src/router*.blood pkg/router_probe/src/*.blood`. With blood on PATH and KICAD_CLI set to the fork,
 run python3 router_oracle.py BOARD.kicad_pcb ... from pkg/pcbnew. The
 driver reads tab-indented boards with UUIDs, matching projects and uniform
 clearance. It compares straight track UUID pairs against clearance and
@@ -122,7 +122,7 @@ Leave it empty to reject all stale previews. Overlapping dirty boxes,
 missing history and undo events require replanning. On success forward
 dirty_bbox, touched_nets and touched_uuids to incremental consumers.
 
-Run `blood run pcbnew.router_probe.main -- PATH_TO_FCC_BOARD` for the
+Run `blood run router_probe.board.main -- PATH_TO_FCC_BOARD` for the
 in-memory three-actor probe on usb-test-board. Three original
 straight segments receive fresh UUIDs with unchanged copper geometry.
 The probe parses the merged result with kicad_doc, undoes independent
@@ -131,3 +131,23 @@ board. It does not test CLI reopening, zone refill or merged DRC.
 
 Targeted check, 17/17 VM tests, 17/17 native tests and the FCC probe
 passed. The tests simulate interleaved edits from one common snapshot.
+
+## C ABI previews
+
+Call `kb_engine_dispatch` with any of the five job names above, optionally
+prefixed by `kiapi.backplane.v2.`. Pass a JSON payload without an op field.
+An outer RPC always takes precedence. Use `route.dispatch` for legacy
+requests that specify op in the payload. The explicit aliases are
+`route.batch`, `route.additions`, `route.highlight`, `route.shove`,
+`route.optimize-tracks`, `route.diff-pair`, `route.meander` and
+`route.SketchRoute`.
+
+An undersized output buffer yields KB_E_SMALL and the required byte
+count. Repeat with that capacity and read exactly the returned number
+of bytes. A rejected preview returns JSON null. Unknown operations
+return KB_E_NOT_FOUND and malformed routing JSON returns KB_E_PARSE.
+This synchronous preview does not stream progress or change a document.
+
+An external caller verified sizing and geometry for all five qualified
+job names against the compiled shared library. The combined FFI and
+routing suites passed 20/20 VM and 20/20 native tests.
