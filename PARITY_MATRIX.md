@@ -44,7 +44,7 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | --- | --- | --- | --- |
 | Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols | Planned |
 | Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, KiCad `.net` (vE), BOM CSV, ngspice SPICE export, `sym-lib-table` + `.kicad_sym` (`extends`) | Verified (`netlist_test.blood`, 3-board BOM parity) |
-| Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`annotate.blood`), ERC rules & diagnostics (`erc*.blood`) | In Progress (annotator Implemented, ERC in progress) |
+| Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`annotate.blood`), ERC rules, library comparison, JSON report and incremental stream (`erc*.blood`) | Annotator Implemented; ERC matches `kicad-cli` on 6442 of 6464 QA findings, gaps below |
 | PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, Clipper-equivalent polygon booleans & offsetting | In Progress |
 | Copper Zone Filler & Teardrops | `pkg/pcbnew` | Thermal reliefs, islands removal, priority fill, pad/via/T-junction teardrops | In Progress |
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest | Verified (`ratsnest_test.blood`, 3-board stackup/netclass) |
@@ -188,3 +188,16 @@ Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`:
 Run `blood test zone_delta_tests.blood zone_io_tests.blood polygon_test.blood` from `pkg/pcbnew` (17/17 native and 17/17 VM). Coverage includes late human leases, whole-batch rejection, actor undo, and a synthetic route invalidating nearby copper while allowing a distant edit.
 
 Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Quad Power Profiler. In five runs, three actors starting at one snapshot changed three disjoint contour start vertices, preserving copper. Each run merged all three changes, rejected a stale retry, verified the resulting contours across all 82 front-layer zone records and restored byte-identical text after three actor undos. Median preparation was 69 µs. Median commit plus dirty-index query time for all three changes was 21 µs. These measurements exclude loading, indexing, rendering and fill computation. The replay simulates interleaved commits in memory. Live IPC, concurrent mixed routing/placement and ERC/DRC after a geometry-changing refill remain unverified.
+
+### ERC against `kicad-cli sch erc`
+
+Compared by rule, severity, message, sheet, items and position with `pkg/eeschema/src/erc_oracle.py`, KiCad 10.99.0-bp.17.4, `--severity-all`.
+
+| Set | kicad-cli findings | Identical | Missing or different | Extra | Files identical |
+| --- | --- | --- | --- | --- | --- |
+| 4 real projects | 1595 | 1595 | 0 | 0 | 4 of 4 |
+| 233 KiCad QA schematics | 6464 | 6442 | 22 | 2 | 226 of 233 |
+
+`pkg/kicad_ffi/erc_abi_test.py` runs `SchRunErc` and `StreamIncrementalErc` through `kb_engine_dispatch`. On the 4 projects the findings equal `kicad-cli`'s, a stream after each of 91 in-memory edits equals a full run, and 8 concurrent callers get the same replies as one. Median time per edit, with library checks and JSON: 9.1, 10.3, 16.1 and 52.3 ms (largest project, 1265 findings; slowest single edit 129.8 ms). `kicad-cli` takes 0.6 to 2.9 s for a full run. Each edit re-checks the whole design; nothing is cached between calls.
+
+Not implemented: simulation model checks, pin maps, variant symbols, reused-sheet suffixes, unreleased parts, net chains, several top-level sheets, drawing-sheet texts, title-block variables, `${REF:FIELD}` references, and the text (`.rpt`) report. The other known differences are sheets whose empty page numbers tie, and which of two no-connect items at one point is named.
