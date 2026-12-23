@@ -1,8 +1,8 @@
 namespace pcbnew.drc
 
 // Rule checks over a loaded board, following KiCad's DRC providers. A violation is
-// identified by its type and the uuids of its items. With a dirty box, only
-// pairs that involve an item inside the box are looked at again.
+// identified by its type and the uuids of its items. After an edit only the
+// violations that `stale` names are worked out again; the others still hold.
 
 pub const NONE: u64 = 18446744073709551615
 const EPS: i64 = 500
@@ -53,6 +53,37 @@ pub struct State {
     /// Mask openings of pads, front and back, where they differ from the pad.
     mouths: Vec<(pcbnew.geom.Span, pcbnew.geom.Span)>
     pub links: Links
+    /// Every item with its box, footprints included.
+    whole: kicad_geom.RTree
+    /// Holes, by the box of the hole.
+    drills: kicad_geom.RTree
+    /// Footprints with their courtyards; ids are footprint numbers.
+    yards: kicad_geom.RTree
+    /// Castellated pads.
+    teeth: Vec<u64>
+    pub micro: Vec<u64>
+    /// Tracks and vias on nets that are half of a differential pair.
+    pub paired: Vec<u64>
+    /// Does the cluster of this node hold a pad?
+    rooted: Vec<bool>
+    /// Largest distance asked for by any rule.
+    far: Far
+    /// Do rules depend on where items lie relative to zones or courtyards?
+    spatial: bool = false
+}
+
+/// Largest distance per rule kind; no pair further apart can break the rule.
+@derive(Copy)
+struct Far { copper: i64 = 0, hole: i64 = 0, drill: i64 = 0, edge: i64 = 0, silk: i64 = 0, yard: i64 = 0 }
+
+/// An edit, seen from the board after it.
+pub struct Change {
+    /// Items that are new or differ in any way.
+    pub items: Vec<u64>
+    /// Covers those items before and after the edit, and items that are gone.
+    pub area: pcbnew.geom.Box2
+    /// Was a zone or footprint removed? Rules may depend on where it was.
+    pub removed_area: bool = false
 }
 
 /// Electrical contacts between same-net copper.
@@ -113,7 +144,8 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State {
     let nothing: Vec<kicad_geom.Entry> = []
     let s = State {
         rules: move rules, copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
-        all: kicad_geom.pack([]), mouths: [], edges: [], edge_tree: kicad_geom.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
+        all: kicad_geom.pack([]), whole: kicad_geom.pack([]), drills: kicad_geom.pack([]), yards: kicad_geom.pack([])
+        teeth: [], micro: [], paired: [], rooted: [], far: Far {}, mouths: [], edges: [], edge_tree: kicad_geom.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
     }
     edge_shapes(mut s, mut b)
     let trees: Vec<Vec<kicad_geom.Entry>> = []
@@ -154,6 +186,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State {
         s.swell = std.num.max(s.swell, mask_extra(b, i))
     }
     s.all = kicad_geom.pack(move every)
+    tables(mut s, b)
     for i in 0..b.items.len() {
         let pair = (pcbnew.geom.Span {}, pcbnew.geom.Span {})
         if b.items[i].kind == .Pad && b.items[i].layers & MASKS != 0 {
@@ -172,7 +205,48 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State {
     for t in pours { s.pours.push(kicad_geom.pack(t.clone())) }
     link(mut s, b)
     settle_flash(mut s, b)
+    roots(mut s, b)
     s
+}
+
+/// Lists and trees that several checks need.
+priv fn tables(mut s: State, b: pcbnew.board.Board) {
+    let whole: Vec<kicad_geom.Entry> = []
+    let drills: Vec<kicad_geom.Entry> = []
+    let yards: Vec<kicad_geom.Entry> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        whole.push(entry(it.bb, i))
+        if holed(b, i) { drills.push(entry(b.geo.prims[it.hole.first].bb, i)) }
+        if it.kind == .Pad && b.pads[it.sub].prop == "pad_prop_castellated" { s.teeth.push(i) }
+        if it.kind == .Via && b.vias[it.sub].kind == .Micro { s.micro.push(i) }
+        if (it.kind is .Track | .Arc | .Via) && it.net != 0 {
+            let mate = s.rules.nets[it.net].mate
+            if mate != NONE && mate != 0 { s.paired.push(i) }
+        }
+    }
+    for f in 0..b.fps.len() {
+        yards.push(entry(pcbnew.geom.box_union(b.items[b.fps[f].item].bb, pcbnew.geom.box_union(s.rules.front[f].bb, s.rules.back[f].bb)), f))
+    }
+    s.whole = kicad_geom.pack(move whole)
+    s.spatial = pcbnew.rules.spatial(s.rules)
+    s.drills = kicad_geom.pack(move drills)
+    s.yards = kicad_geom.pack(move yards)
+    s.far = Far {
+        copper: pcbnew.rules.worst(s.rules, b, .Clearance), hole: pcbnew.rules.worst(s.rules, b, .HoleClearance)
+        drill: pcbnew.rules.worst(s.rules, b, .HoleToHole), edge: pcbnew.rules.worst(s.rules, b, .Edge)
+        silk: pcbnew.rules.worst(s.rules, b, .Silk), yard: pcbnew.rules.worst(s.rules, b, .Courtyard)
+    }
+}
+
+/// Points every node straight at its cluster and marks the clusters with a pad.
+priv fn roots(mut s: State, b: pcbnew.board.Board) {
+    for k in 0..s.links.root.len() {
+        let q = seek(mut s.links.root, k)
+        s.links.root[k] = q
+        s.rooted.push(false)
+    }
+    for i in 0..b.items.len() { if b.items[i].kind == .Pad { s.rooted[s.links.root[i]] = true } }
 }
 
 /// Collects the board edge: closed region for inside tests, thin pieces for distances.
@@ -377,17 +451,127 @@ priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
 
 // ---- running ----
 
-pub struct Run { pub out: Vec<Violation>, pub area: Option<pcbnew.geom.Box2> }
-
-/// Is the item part of this run? Everything is when there is no dirty box.
-pub fn live(run: Run, b: pcbnew.board.Board, i: u64) -> bool {
-    if run.area is .Some(a) { pcbnew.geom.box_hits(a, b.items[i].bb) } else { true }
+pub struct Run {
+    pub out: Vec<Violation>
+    /// A check of the whole board?
+    pub whole: bool
+    /// Changed items; empty for a whole run.
+    hot: Vec<bool>
+    /// The change with the largest rule distance around it.
+    area: pcbnew.geom.Box2
+    /// Nets with a track or via in the area, and their pair mates.
+    nets: Map<u64, bool>
+    /// Pads whose thermal spokes the change can affect.
+    pads: Map<u64, bool>
 }
+
+/// Did the item change? Pairs count when either side did. Everything counts in a whole run.
+pub fn live(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || run.hot[i] }
+
+/// Is the item close enough to a change to be affected by it?
+pub fn near(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || pcbnew.geom.box_hits(run.area, b.items[i].bb) }
+
+/// Is a pair that contains this track or via affected?
+pub fn paired(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || run.nets.contains(b.items[i].net) }
+
+/// Can the change behind this run make `v` appear, vanish or differ? Violations of the
+/// board before the change for which this holds are to be dropped; the run lists their successors.
+pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
+    if run.whole || v.items.is_empty() { return true }
+    let k: view str = v.kind
+    // Clusters and via columns reach across the board.
+    if k == "unconnected_items" || k == "isolated_copper" || k.starts_with("microvia_stack_") { return true }
+    let i = v.items[0]
+    if k.starts_with("diff_pair_") { return paired(run, b, i) }
+    if k == "starved_thermal" { return run.pads.contains(v.items[1]) }
+    if v.items.len() == 1 { return near(run, b, i) }
+    if k == "copper_edge_clearance" || k == "silk_edge_clearance" { return near(run, b, v.items[1]) }
+    if k == "track_not_centered_on_via" { return near(run, b, i) || near(run, b, v.items[1]) }
+    for x in v.items { if live(run, b, x) { return true } }
+    k == "solder_mask_bridge" && aperture(b, i) && near(run, b, i)
+}
+
+/// Works out what a change affects.
+pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run {
+    let run = Run { out: [], whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), pads: Map.new() }
+    let c = change ?? return run
+    // The board edge decides about every item.
+    for i in c.items { if b.items[i].kind == .Shape && b.items[i].layers & EDGES != 0 { return run } }
+    run.whole = false
+    for _ in 0..b.items.len() { run.hot.push(false) }
+    let area = c.area
+    let broad = c.removed_area
+    let poured = false
+    for i in c.items {
+        let it = b.items[i]
+        run.hot[i] = true
+        area = pcbnew.geom.box_union(area, it.bb)
+        if it.kind is .Zone | .Footprint { broad = true }
+        if it.kind == .Zone { poured = true }
+        if it.fp == NONE { continue }
+        // Net ties, courtyards and pad numbers tie the parts of a footprint together.
+        let fp = b.fps[it.fp]
+        run.hot[fp.item] = true
+        broad = true
+        area = pcbnew.geom.box_union(area, b.items[fp.item].bb)
+        for k in fp.first..fp.first + fp.count {
+            run.hot[k] = true
+            area = pcbnew.geom.box_union(area, b.items[k].bb)
+        }
+    }
+    let far = std.num.max(std.num.max(s.far.copper, s.far.hole), std.num.max(s.far.drill, s.far.edge))
+    far = std.num.max(far, std.num.max(s.far.yard, std.num.max(s.far.silk, 0) + s.swell))
+    far = std.num.max(far, s.swell * 2 + std.num.max(b.mask_min_width, b.setup.mask_to_copper))
+    // Items that did not change themselves but whose rules or copper may have.
+    let first = area
+    for i in kicad_geom.query(s.whole, cell(pcbnew.geom.box_grow(first, far + EPS))) {
+        if run.hot[i] { continue }
+        let it = b.items[i]
+        // Unused rings come and go with the tracks that end on them.
+        let ring = (it.kind == .Pad && b.pads[it.sub].remove_unused) || (it.kind == .Via && b.vias[it.sub].remove_unused)
+        let cut = poured && (it.kind is .Text | .Field) && b.texts[it.sub].knockout
+        if !ring && !cut && !(s.spatial && broad) { continue }
+        run.hot[i] = true
+        area = pcbnew.geom.box_union(area, it.bb)
+        if it.kind == .Pad {
+            // Holes are compared with courtyards footprint by footprint.
+            let own = b.fps[it.fp].item
+            run.hot[own] = true
+            area = pcbnew.geom.box_union(area, b.items[own].bb)
+        }
+    }
+    run.area = pcbnew.geom.box_grow(area, far + EPS)
+    for i in kicad_geom.query(s.whole, cell(run.area)) {
+        let it = b.items[i]
+        if (it.kind is .Track | .Arc | .Via) && it.net != 0 && !run.nets.contains(it.net) {
+            run.nets.insert(it.net, true)
+            let mate = s.rules.nets[it.net].mate
+            if mate != NONE { run.nets.insert(mate, true) }
+        }
+    }
+    for i in kicad_geom.query(s.whole, cell(pcbnew.geom.box_grow(area, THERMAL))) {
+        if b.items[i].kind == .Pad { run.pads.insert(i, true) }
+    }
+    // Spokes on an island count differently while the island has a single contact.
+    let n = b.items.len()
+    for l in 0..b.copper {
+        for f in kicad_geom.query(s.pours[l], cell(run.area)) {
+            if s.links.near[n + f].len() > c.items.len() + 1 { continue }
+            let bb = pcbnew.geom.box_grow(b.geo.prims[s.fills[f].span.first].bb, THERMAL)
+            for i in kicad_geom.query(s.copper[l], cell(bb)) { if b.items[i].kind == .Pad { run.pads.insert(i, true) } }
+        }
+    }
+    run
+}
+
+/// How far from a pad its thermal spokes are looked for.
+const THERMAL: i64 = 2000000
+const EDGES: u64 = pcbnew.board.bit(pcbnew.board.EDGE) | pcbnew.board.bit(pcbnew.board.MARGIN)
 
 /// Should the pair be tested from the side of `i`? Each pair is tested once.
 priv fn mine(run: Run, b: pcbnew.board.Board, i: u64, j: u64) -> bool {
     if i == j { return false }
-    if run.area.is_some() && !live(run, b, j) { return true }
+    if !run.whole && run.hot[i] != run.hot[j] { return run.hot[i] }
     b.items[i].uuid < b.items[j].uuid || (b.items[i].uuid == b.items[j].uuid && i < j)
 }
 
@@ -439,31 +623,50 @@ pub fn both(kind: str, i: u64, j: u64, at: pcbnew.geom.P, layer: u64) -> Violati
     Violation { kind: kind.clone(), severity: "", items: [i, j], at, layer }
 }
 
-/// Runs the checks, over the whole board or for the surroundings of `area` only.
-pub fn check(s: State, b: pcbnew.board.Board, area: Option<pcbnew.geom.Box2>) -> Report {
-    let run = Run { out: [], area }
-    let on: Vec<u64> = []
-    for i in 0..b.items.len() { if live(run, b, i) { on.push(i) } }
-    sizes(mut run, s, b, on)
-    texts(mut run, s, b, on)
-    holes(mut run, s, b, on)
-    copper_gaps(mut run, s, b, on)
-    pour_gaps(mut run, s, b)
-    edge_gaps(mut run, s, b, on)
-    courtyards(mut run, s, b, on)
-    keepouts(mut run, s, b, on)
-    asserts(mut run, s, b, on)
-    loose_ends(mut run, s, b, on)
-    silk(mut run, s, b, on)
-    masks(mut run, s, b, on)
-    thermals(mut run, s, b)
-    pcbnew.parts.run(mut run, s, b, on)
-    if area.is_none() || !s.open_edge.is_empty() { outline_ok(mut run, s, b) }
+/// Runs the checks over the whole board, or lists the current state of every
+/// violation the change can affect: exactly those of a whole run that are `stale`.
+pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report {
+    let run = affected(s, b, change)
+    run_all(mut run, s, b)
+    if !run.whole {
+        let keep: Vec<Violation> = []
+        for v in run.out { if stale(run, s, b, v) { keep.push(v.clone()) } }
+        run.out = keep
+    }
     let skipped: Vec<str> = [
         "connection width", "copper slivers"
         "differential pair arcs", "length and skew", "creepage", "library and schematic parity"
     ]
     Report { found: move run.out, skipped: move skipped }
+}
+
+priv fn run_all(mut run: Run, s: State, b: pcbnew.board.Board) {
+    // Changed items lead pair checks; items around them are looked at on their own.
+    let on: Vec<u64> = []
+    let around: Vec<u64> = []
+    if run.whole {
+        for i in 0..b.items.len() { around.push(i) }
+        on = around.clone()
+    } else {
+        around = kicad_geom.query(s.whole, cell(run.area))
+        around.sort()
+        for i in around { if run.hot[i] { on.push(i) } }
+    }
+    sizes(mut run, s, b, around)
+    texts(mut run, s, b, around)
+    holes(mut run, s, b, on)
+    copper_gaps(mut run, s, b, around)
+    pour_gaps(mut run, s, b, on)
+    edge_gaps(mut run, s, b, around)
+    courtyards(mut run, s, b, around)
+    keepouts(mut run, s, b, around)
+    asserts(mut run, s, b, around)
+    loose_ends(mut run, s, b, around)
+    silk(mut run, s, b, around)
+    masks(mut run, s, b, around)
+    thermals(mut run, s, b)
+    pcbnew.parts.run(mut run, s, b, around)
+    outline_ok(mut run, s, b)
 }
 
 /// Reports a value outside its rule.
@@ -692,15 +895,12 @@ priv fn texts(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
 }
 
 priv fn holes(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
-    let worst = pcbnew.rules.worst(s.rules, b, .HoleToHole)
-    let es: Vec<kicad_geom.Entry> = []
-    for i in 0..b.items.len() { if holed(b, i) { es.push(entry(b.geo.prims[b.items[i].hole.first].bb, i)) } }
-    let tree = kicad_geom.pack(move es)
+    let worst = s.far.drill
     for i in on {
         if !holed(b, i) { continue }
         let it = b.items[i]
         let q = pcbnew.geom.box_grow(b.geo.prims[it.hole.first].bb, worst)
-        for j in kicad_geom.query(tree, cell(q)) {
+        for j in kicad_geom.query(s.drills, cell(q)) {
             if !mine(run, b, i, j) { continue }
             let o = b.items[j]
             if it.kind == .Via && o.kind == .Via {
@@ -933,7 +1133,7 @@ priv fn pour_meet(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, l: u64,
     zones.sort()
     let cut_out = (it.kind is .Text | .Field) && b.texts[it.sub].knockout
     for z in zones {
-        if z == i { continue }
+        if z == i || !(live(run, b, i) || live(run, b, z)) { continue }
         let zi = b.items[z]
         if cut_out {
             // Knockout text takes the net of the first zone it sits in.
@@ -983,66 +1183,65 @@ priv fn pour_meet(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, l: u64,
 }
 
 priv fn copper_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
-    let far = std.num.max(pcbnew.rules.worst(s.rules, b, .Clearance), pcbnew.rules.worst(s.rules, b, .HoleClearance))
-    let cu = pcbnew.board.copper_mask(b.copper)
+    let far = std.num.max(s.far.copper, s.far.hole)
     for l in 0..b.copper {
-        let layer = pcbnew.board.stack_layer(b, l)
-        let bit = pcbnew.board.bit(layer)
+        let bit = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
         for i in on {
             let it = b.items[i]
-            let wire = it.kind is .Track | .Arc | .Via
-            if it.kind == .Footprint || it.layers & bit == 0 || (it.shapes.is_empty() && it.hr == 0) { continue }
-            if it.kind == .Zone {
-                if b.zones[it.sub].teardrop { pour_meet(mut run, s, b, i, l, far) }
+            if it.kind == .Footprint || (it.shapes.is_empty() && it.hr == 0) { continue }
+            if it.layers & bit == 0 {
+                // A bare hole goes through this layer without copper: others test against it.
+                if it.kind != .Pad || it.hr == 0 || run.whole || !live(run, b, i) { continue }
+                for j in kicad_geom.query(s.copper[l], cell(pcbnew.geom.box_grow(it.bb, far))) {
+                    if !live(run, b, j) && b.items[j].layers & bit != 0 { copper_pair(mut run, s, b, j, i, l) }
+                }
                 continue
             }
-            if it.kind is .Text | .Field { pour_meet(mut run, s, b, i, l, far) }
-            if !wire && it.kind != .Pad && it.kind != .Shape { continue }
+            if it.kind == .Zone && !b.zones[it.sub].teardrop { continue }
+            if it.kind is .Zone | .Track | .Arc | .Via | .Pad | .Shape | .Text | .Field { pour_meet(mut run, s, b, i, l, far) }
+            if it.kind == .Zone || !live(run, b, i) { continue }
             for j in kicad_geom.query(s.copper[l], cell(pcbnew.geom.box_grow(it.bb, far))) {
                 if i == j { continue }
-                let o = b.items[j]
-                let other_wire = o.kind is .Track | .Arc | .Via
-                if wire {
-                    if pcbnew.rules.connected(b, j) && o.net == it.net { continue }
-                    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { continue }
-                    if other_wire && !mine(run, b, i, j) { continue }
-                    if it.kind == .Via && o.kind == .Via && layer != low_stack(b, it.layers & o.layers & cu) { continue }
-                    if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { continue }
-                    meet(mut run, s, b, i, j, layer)
-                } else if it.kind == .Pad {
-                    if o.kind == .Pad && !mine(run, b, i, j) { continue }
-                    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { continue }
-                    pad_meet(mut run, s, b, i, j, layer)
-                } else {
-                    if o.kind == .Shape && it.fp != NONE && it.fp == o.fp { continue }
-                    // With a dirty box the track or via may lie outside it, so test from this side.
-                    if other_wire {
-                        if run.area.is_some() && !live(run, b, j) && !(net_of(b, i) == o.net) { meet(mut run, s, b, j, i, layer) }
-                        continue
-                    }
-                    let ni = net_of(b, i)
-                    if ni != NONE && ni != 0 && ni == net_of(b, j) { continue }
-                    if o.kind == .Shape && !mine(run, b, i, j) { continue }
-                    if !(o.kind is .Pad | .Shape | .Text | .Field) { continue }
-                    meet(mut run, s, b, i, j, layer)
-                }
+                copper_pair(mut run, s, b, i, j, l)
+                // An unchanged item does not get a turn of its own.
+                if !live(run, b, j) && b.items[j].layers & bit != 0 { copper_pair(mut run, s, b, j, i, l) }
             }
-            pour_meet(mut run, s, b, i, l, far)
         }
     }
 }
 
-priv fn low_stack(b: pcbnew.board.Board, m: u64) -> u64 {
-    // KiCad walks layer numbers, so F.Cu comes first and B.Cu before the inner layers.
-    low(m)
+/// Item `i` leads a pair of copper items. Tracks lead pads, both lead graphics, and all lead text.
+priv fn copper_pair(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, j: u64, l: u64) {
+    let layer = pcbnew.board.stack_layer(b, l)
+    let it = b.items[i]
+    let o = b.items[j]
+    let wire = it.kind is .Track | .Arc | .Via
+    if !wire && it.kind != .Pad && it.kind != .Shape { return }
+    let other_wire = o.kind is .Track | .Arc | .Via
+    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { return }
+    if wire {
+        if pcbnew.rules.connected(b, j) && o.net == it.net { return }
+        if other_wire && !mine(run, b, i, j) { return }
+        if it.kind == .Via && o.kind == .Via && layer != low(it.layers & o.layers & pcbnew.board.copper_mask(b.copper)) { return }
+        if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
+        meet(mut run, s, b, i, j, layer)
+    } else if it.kind == .Pad {
+        if o.kind == .Pad && !mine(run, b, i, j) { return }
+        pad_meet(mut run, s, b, i, j, layer)
+    } else {
+        if other_wire || (o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
+        let ni = net_of(b, i)
+        if ni != NONE && ni != 0 && ni == net_of(b, j) { return }
+        if o.kind == .Shape && !mine(run, b, i, j) { return }
+        meet(mut run, s, b, i, j, layer)
+    }
 }
 
-priv fn pour_gaps(mut run: Run, s: State, b: pcbnew.board.Board) {
-    let far = pcbnew.rules.worst(s.rules, b, .Clearance)
-    for z in 0..b.items.len() {
+priv fn pour_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
+    let far = s.far.copper
+    for z in on {
         let zi = b.items[z]
         if zi.kind != .Zone || b.zones[zi.sub].teardrop || b.zones[zi.sub].rule_area { continue }
-        if !live(run, b, z) { continue }
         for l in 0..b.copper {
             let layer = pcbnew.board.stack_layer(b, l)
             let fill = copper(b, z, pcbnew.board.bit(layer))
@@ -1073,11 +1272,7 @@ priv fn pour_gaps(mut run: Run, s: State, b: pcbnew.board.Board) {
 
 priv fn edge_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     if s.edges.is_empty() { return }
-    let far = std.num.max(pcbnew.rules.worst(s.rules, b, .Edge), pcbnew.rules.worst(s.rules, b, .Silk))
-    let teeth: Vec<u64> = []
-    for i in 0..b.items.len() {
-        if b.items[i].kind == .Pad && b.pads[b.items[i].sub].prop == "pad_prop_castellated" { teeth.push(i) }
-    }
+    let far = std.num.max(s.far.edge, s.far.silk)
     for i in on {
         let it = b.items[i]
         if it.kind == .Footprint || it.shapes.is_empty() { continue }
@@ -1103,7 +1298,7 @@ priv fn edge_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     let wire = it.kind is .Track | .Arc
                     if wire {
                         let ok = false
-                        for t in teeth {
+                        for t in s.teeth {
                             let p = b.items[t]
                             if p.hr > 0 && pcbnew.geom.point_seg(h.at, p.ha, p.hb).d.sqrt() <= p.hr.to_f64() { ok = true }
                         }
@@ -1135,13 +1330,7 @@ priv fn edge_gaps(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
 
 priv fn courtyards(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
-    let far = pcbnew.rules.worst(r, b, .Courtyard)
-    let es: Vec<kicad_geom.Entry> = []
-    for f in 0..b.fps.len() {
-        let bb = pcbnew.geom.box_union(b.items[b.fps[f].item].bb, pcbnew.geom.box_union(r.front[f].bb, r.back[f].bb))
-        es.push(entry(bb, f))
-    }
-    let tree = kicad_geom.pack(move es)
+    let far = s.far.yard
     for i in on {
         let it = b.items[i]
         if it.kind != .Footprint { continue }
@@ -1152,7 +1341,8 @@ priv fn courtyards(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
             add(mut run, b, s, single("missing_courtyard", i, it.at, 64))
         }
         let bb = pcbnew.geom.box_union(it.bb, pcbnew.geom.box_union(r.front[f].bb, r.back[f].bb))
-        for g in kicad_geom.query(tree, cell(pcbnew.geom.box_grow(bb, far))) {
+        if !live(run, b, i) { continue }
+        for g in kicad_geom.query(s.yards, cell(pcbnew.geom.box_grow(bb, far))) {
             let j = b.fps[g].item
             if !mine(run, b, i, j) { continue }
             for side in 0..2 {
@@ -1334,22 +1524,13 @@ priv fn loose_ends(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
             add(mut run, b, s, move v)
         }
     }
-    if run.area.is_some() { return }
     // Islands of copper without a pad.
-    let rooted: Vec<bool> = []
-    let root: Vec<u64> = []
-    for k in 0..s.links.root.len() {
-        rooted.push(false)
-        let q = k
-        while s.links.root[q] != q { q = s.links.root[q] }
-        root.push(q)
-    }
-    for i in 0..n { if b.items[i].kind == .Pad { rooted[root[i]] = true } }
+    let root = s.links.root
     for f in 0..s.fills.len() {
         let z = s.fills[f]
         let k = b.zones[b.items[z.item].sub]
         if k.teardrop || k.thieving || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
-        if !rooted[root[n + f]] { add(mut run, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
+        if !s.rooted[root[n + f]] { add(mut run, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
     }
     // One gap per extra cluster of a net.
     let seen: Map<u64, u64> = Map.new()
@@ -1499,19 +1680,15 @@ priv fn hidden_text(b: pcbnew.board.Board, i: u64) -> bool {
 }
 
 priv fn silk(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
-    let far = pcbnew.rules.worst(s.rules, b, .Silk) + s.swell
+    let far = s.far.silk + s.swell
     let single_masks = b.mask_min_width <= 0
     let custom = pcbnew.rules.has_rules(s.rules, .Silk)
-    let whole = !run.area.is_some()
-    for i in 0..b.items.len() {
+    for i in on {
         let it = b.items[i]
         if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         // The silk side of a pair leads, so look from every silk item near the change.
         let mine_on = live(run, b, i)
-        if !whole && !mine_on {
-            if run.area is .Some(a) { if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(a, far), it.bb) { continue } }
-        }
         let near = kicad_geom.query(s.all, cell(pcbnew.geom.box_grow(it.bb, far)))
         for side in 0..2 {
             let first: u64 = if side == 0 { 5 } else { 7 }
@@ -1520,7 +1697,7 @@ priv fn silk(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                 if j == i || hidden_text(b, j) { continue }
                 let o = b.items[j]
                 if o.kind == .Zone && b.zones[o.sub].rule_area { continue }
-                if !whole && !mine_on && !live(run, b, j) { continue }
+                if !mine_on && !live(run, b, j) { continue }
                 if it.kind == .Shape && o.kind == .Shape && it.fp == o.fp { continue }
                 let mask = o.layers | on_mask(b, j)
                 for l in if side == 0 { FRONT_SIDE } else { BACK_SIDE } {
@@ -1551,7 +1728,7 @@ priv fn silk(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     }
                 }
             }
-            if !single_masks && mine_on { silk_on_mask(mut run, s, b, i, first, near) }
+            if !single_masks { silk_on_mask(mut run, s, b, i, first, near) }
         }
     }
 }
@@ -1642,7 +1819,6 @@ priv fn masks(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let web = b.mask_min_width
     let bare_gap = b.setup.mask_to_copper
     let far = s.swell * 2 + std.num.max(web, bare_gap)
-    let whole = !run.area.is_some()
     let ignored = pcbnew.rules.has_rules(s.rules, .BridgedMask)
     for side in 0..2 {
         let mask_l: u64 = if side == 0 { 1 } else { 3 }
@@ -1656,16 +1832,15 @@ priv fn masks(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                 opening(mut run, s, b, i, mask_l, cu_l)
                 continue
             }
-            for j in kicad_geom.query(s.all, cell(pcbnew.geom.box_grow(it.bb, far))) {
+            let around: Vec<u64> = []
+            if live(run, b, i) { around = kicad_geom.query(s.all, cell(pcbnew.geom.box_grow(it.bb, far))) }
+            for j in around {
                 let o = b.items[j]
                 if i == j || (o.kind is .Zone | .TextBox) || hidden_text(b, j) { continue }
                 let other_open = pcbnew.board.has(on_mask(b, j), mask_l) && !(o.kind == .Pad && bare_hole(b, j))
                 if !other_open && !(open && pcbnew.board.has(o.layers, cu_l)) { continue }
-                if other_open && aperture(b, j) {
-                    // Openings gather everything they expose; rerun the ones this change touches.
-                    if !whole && !live(run, b, j) && i == first_live(run, s, b, j, far) { opening(mut run, s, b, j, mask_l, cu_l) }
-                    continue
-                }
+                // Openings gather everything they expose, on their own turn.
+                if other_open && aperture(b, j) { continue }
                 if !mine(run, b, i, j) || mask_pair_ok(s, b, i, j) { continue }
                 let c = if open && other_open { web } else { bare_gap }
                 let h = face_gap(s, b, i, if open { mask_l } else { cu_l }, j, if other_open { mask_l } else { cu_l }, c)
@@ -1683,15 +1858,6 @@ priv fn waived(s: State, b: pcbnew.board.Board, i: u64, l: u64) -> bool {
     pcbnew.rules.find(s.rules, b, .BridgedMask, i, NONE, l).severity == .Ignore
 }
 
-/// Lowest-numbered changed item near an opening, so the opening runs once.
-priv fn first_live(run: Run, s: State, b: pcbnew.board.Board, j: u64, far: i64) -> u64 {
-    let best = NONE
-    for k in kicad_geom.query(s.all, cell(pcbnew.geom.box_grow(b.items[j].bb, far))) {
-        if k != j && k < best && live(run, b, k) && !(b.items[k].kind is .Zone | .TextBox) { best = k }
-    }
-    best
-}
-
 /// A pad or via opening over the copper pour of another net.
 priv fn mask_on_pour(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u64, side: u64) {
     let extra = extra_of(s, b, i)
@@ -1701,7 +1867,7 @@ priv fn mask_on_pour(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask
     let done: Vec<u64> = []
     for f in kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(b.items[i].bb, std.num.max(0, extra) + c))) {
         let z = s.fills[f].item
-        if done.contains(z) || (net != NONE && net > 0 && b.items[z].net == net) { continue }
+        if done.contains(z) || !(live(run, b, i) || live(run, b, z)) || (net != NONE && net > 0 && b.items[z].net == net) { continue }
         let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, mask_l), s.fills[f].span, std.num.max(0, c + extra)), extra)
         if hits(h, c) {
             done.push(z)
@@ -1810,13 +1976,11 @@ priv fn in_ring(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
 /// Pads tied to a pour by too few spokes.
 priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
     let n = b.items.len()
-    // An island on a net with no pad in its cluster is orphaned, which KiCad lists apart.
-    let padded: Vec<bool> = []
-    for _ in 0..s.links.root.len() { padded.push(false) }
-    for i in 0..n { if b.items[i].kind == .Pad { padded[top(s, i)] = true } }
-    for i in 0..n {
+    let on: Vec<u64> = []
+    if run.whole { for i in 0..n { on.push(i) } } else { on = run.pads.keys() }
+    for i in on {
         let it = b.items[i]
-        if it.kind != .Pad || it.net == 0 || !live(run, b, i) { continue }
+        if it.kind != .Pad || it.net == 0 { continue }
         let p = b.pads[it.sub]
         for l in 0..b.copper {
             let layer = pcbnew.board.stack_layer(b, l)
@@ -1832,7 +1996,7 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
             let mb = b.geo.prims[main].bb
             if mb.x0 > whole.x0 || mb.y0 > whole.y0 || mb.x1 < whole.x1 || mb.y1 < whole.y1 { continue }
             let zones: Vec<u64> = []
-            let hits = kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(it.bb, 2000000)))
+            let hits = kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(it.bb, THERMAL)))
             for f in hits {
                 let z = s.fills[f].item
                 if b.items[z].net == it.net && !b.zones[b.items[z].sub].teardrop && !zones.contains(z) { zones.push(z) }
@@ -1858,9 +2022,10 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
                 let lone: u64 = 0
                 for f in hits {
                     if s.fills[f].item != z { continue }
+                    // An island on a net with no pad in its cluster is orphaned, which KiCad lists apart.
                     let k = crossings(b, b.geo.prims[s.fills[f].span.first], ring, bb)
                     if k < 2 { continue }
-                    if s.links.near[n + f].len() == 1 && padded[top(s, n + f)] { lone += k / 2 } else { spokes += k / 2 }
+                    if s.links.near[n + f].len() == 1 && s.rooted[s.links.root[n + f]] { lone += k / 2 } else { spokes += k / 2 }
                 }
                 if spokes == 0 && lone == 0 { continue }
                 if p.spokes > 0 {
@@ -1897,10 +2062,4 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
             }
         }
     }
-}
-
-priv fn top(s: State, i: u64) -> u64 {
-    let q = i
-    while s.links.root[q] != q { q = s.links.root[q] }
-    q
 }

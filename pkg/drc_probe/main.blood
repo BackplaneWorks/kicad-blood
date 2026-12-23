@@ -25,10 +25,12 @@ pub fn main() -> u8 {
 namespace drc_probe.check
 
 /// Checks a board and prints one line per violation: type, severity, position, layer, uuids.
+/// With a second argument it moves that many items instead and tests the partial checks.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1]) }
         let base: view str = args[0][0..args[0].len() - 10]
         let text = std.sys.Fs.read_text(args[0]) ?? ""
         let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
@@ -52,4 +54,120 @@ pub fn main() -> u8 {
         std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
         0
     }
+}
+
+namespace drc_probe.dirty
+
+/// Which items a violation names, sorted, as one line.
+priv fn line(b: pcbnew.board.Board, v: pcbnew.drc.Violation) -> str {
+    let ids: Vec<str> = []
+    for i in v.items { ids.push("$i:${b.items[i].kind}") }
+    ids.sort()
+    let out = "${v.kind} ${v.severity} ${v.layer} ${v.actual}"
+    for x in ids { out = "$out $x" }
+    out
+}
+
+/// Moves the drawing of one item by `d`.
+priv fn nudge(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
+    let spans: Vec<pcbnew.geom.Span> = []
+    for s in b.items[i].shapes {
+        let known = false
+        for o in spans { if o.first == s.span.first { known = true } }
+        if !known { spans.push(s.span) }
+    }
+    let hole = b.items[i].hole
+    if b.items[i].hr > 0 {
+        let known = false
+        for o in spans { if hole.first >= o.first && hole.first < o.first + o.len { known = true } }
+        if !known { spans.push(hole) }
+    }
+    for s in spans {
+        for k in s.first..s.first + s.len {
+            let q = b.geo.prims[k]
+            for e in q.first..q.first + q.len { b.geo.pts[e] = pcbnew.geom.add(b.geo.pts[e], d) }
+            b.geo.prims[k].bb = slid(q.bb, d)
+            if q.grid != pcbnew.geom.NONE { b.geo.grids[q.grid].y0 += d.y }
+        }
+    }
+    b.items[i].at = pcbnew.geom.add(b.items[i].at, d)
+    b.items[i].mid = pcbnew.geom.add(b.items[i].mid, d)
+    b.items[i].end = pcbnew.geom.add(b.items[i].end, d)
+    b.items[i].ha = pcbnew.geom.add(b.items[i].ha, d)
+    b.items[i].hb = pcbnew.geom.add(b.items[i].hb, d)
+    b.items[i].bb = slid(b.items[i].bb, d)
+}
+
+priv fn slid(q: pcbnew.geom.Box2, d: pcbnew.geom.P) -> pcbnew.geom.Box2 {
+    pcbnew.geom.Box2 { x0: q.x0 + d.x, y0: q.y0 + d.y, x1: q.x1 + d.x, y1: q.y1 + d.y }
+}
+
+/// Moves sample items one after another. After each move, the violations that are not
+/// stale plus the partial check must equal a check of the whole moved board. Prints the
+/// differences, then `#box count slowest_ns total_ns` and `#full ns prepare ns`.
+pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host } {
+    let base: view str = path[0..path.len() - 10]
+    let samples = std.num.parse_u64(count) ?? 20
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return 5 } } }
+    let s = pcbnew.drc.prepare(mut b, project, dru)
+    let old = pcbnew.drc.check(s, b, .None).found
+    let out = std.bytes.Bytes.new()
+    let n = b.items.len()
+    let step = std.num.max(n / std.num.max(samples, 1), 1)
+    let zero = std.sys.Clock.now()
+    let slow = zero - zero
+    let sum = slow
+    let full_time = slow
+    let prep_time = slow
+    let boxes: u64 = 0
+    let i: u64 = step / 2
+    while i < n {
+        let k = i
+        i += step
+        if b.items[k].kind == .Footprint || (b.items[k].shapes.is_empty() && b.items[k].hr == 0) { continue }
+        let area = b.items[k].bb
+        nudge(mut b, k, pcbnew.geom.pt(150000, if boxes % 2 == 0 { 100000 } else { -250000 }))
+        let t0 = std.sys.Clock.now()
+        let now = pcbnew.drc.prepare(mut b, project, dru)
+        let t1 = std.sys.Clock.now()
+        let full = pcbnew.drc.check(now, b, .None).found
+        let t2 = std.sys.Clock.now()
+        let part = pcbnew.drc.check(now, b, .Some(pcbnew.drc.Change { items: [k], area })).found
+        let d = std.sys.Clock.now() - t2
+        prep_time = t1 - t0
+        full_time = t2 - t1
+        boxes += 1
+        sum = sum + d
+        if d > slow { slow = d }
+        let run = pcbnew.drc.affected(now, b, .Some(pcbnew.drc.Change { items: [k], area }))
+        let want: Vec<str> = []
+        for v in full { want.push(line(b, v)) }
+        let got: Vec<str> = []
+        for v in part { got.push(line(b, v)) }
+        for v in old { if !pcbnew.drc.stale(run, now, b, v) { got.push(line(b, v)) } }
+        want.sort()
+        got.sort()
+        let p: u64 = 0
+        let q: u64 = 0
+        while p < want.len() || q < got.len() {
+            if q == got.len() || (p < want.len() && want[p] < got[q]) {
+                out.push_str("- $k:${b.items[k].kind} ${want[p]}\n")
+                p += 1
+            } else if p == want.len() || got[q] < want[p] {
+                out.push_str("+ $k:${b.items[k].kind} ${got[q]}\n")
+                q += 1
+            } else {
+                p += 1
+                q += 1
+            }
+        }
+        old = full
+    }
+    out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n")
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    0
 }
