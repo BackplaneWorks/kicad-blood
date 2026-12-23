@@ -1,0 +1,276 @@
+namespace kicad_cli.main;
+
+fn basename_stem(path: str) -> str {
+    let parts = path.split("/")
+    let last = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    if last.ends_with(".kicad_pcb") {
+        return last[0..last.len() - 10].clone()
+    }
+    if last.ends_with(".kicad_sch") {
+        return last[0..last.len() - 10].clone()
+    }
+    last
+}
+
+fn parse_layers_arg(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.is_empty() {
+        out.push("F.Cu")
+        out.push("B.Cu")
+        out.push("F.SilkS")
+        out.push("B.SilkS")
+        out.push("F.Mask")
+        out.push("B.Mask")
+        out.push("Edge.Cuts")
+        return out
+    }
+    let parts = s.split(",")
+    let i: u64 = 0
+    while i < parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(t) }
+        i = i + 1
+    }
+    out
+}
+
+fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("error: failed to write ${path}")
+    }
+    ok
+}
+
+fn run_cli(args: [str]) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        let msg = "Usage: blood-kicad-cli [--version] {pcb,sch} export {gerbers,drill,pos,bom,python-bom,svg,dxf,pdf} [options] INPUT\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-v" || args[0] == "version" {
+        let msg = "0.1.0-blood (KiCad 10.99.0-bp.17.4 parity)\n"
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write failed") }
+        return 0
+    }
+    if args.len() < 4 || args[1] != "export" {
+        std.sys.Stdio.eprintln("error: expected `<pcb|sch> export <format> [options] <input>`")
+        return 2
+    }
+    let domain = args[0]
+    let fmt = args[2]
+    let out_path = ""
+    let layers_arg = ""
+    let format_arg = "csv"
+    let units_arg = "mm"
+    let side_arg = "both"
+    let no_x2 = false
+    let no_protel = false
+    let split_pth = false
+    let exclude_dnp = false
+    let smd_only = false
+    let group_bom = false
+    let input_path = ""
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i = i + 2
+        } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
+            layers_arg = args[i + 1].clone()
+            i = i + 2
+        } else if a == "--format" && i + 1 < args.len() {
+            format_arg = args[i + 1].clone()
+            i = i + 2
+        } else if (a == "--units" || a == "-u") && i + 1 < args.len() {
+            units_arg = args[i + 1].clone()
+            i = i + 2
+        } else if a == "--side" && i + 1 < args.len() {
+            side_arg = args[i + 1].clone()
+            i = i + 2
+        } else if a == "--no-x2" {
+            no_x2 = true
+            i = i + 1
+        } else if a == "--no-protel-ext" {
+            no_protel = true
+            i = i + 1
+        } else if a == "--excellon-separate-th" {
+            split_pth = true
+            i = i + 1
+        } else if a == "--exclude-dnp" {
+            exclude_dnp = true
+            i = i + 1
+        } else if a == "--smd-only" {
+            smd_only = true
+            i = i + 1
+        } else if a == "--group-by" && i + 1 < args.len() {
+            group_bom = !args[i + 1].is_empty()
+            i = i + 2
+        } else if !a.starts_with("-") {
+            input_path = a.clone()
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+
+    if input_path.is_empty() {
+        std.sys.Stdio.eprintln("error: missing input file")
+        return 2
+    }
+
+    let src = try {
+        std.sys.Fs.read_text(input_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read ${input_path}")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid UTF-8 in ${input_path}")
+            return 1
+        },
+    }
+
+    let stem = basename_stem(input_path)
+    let inches = units_arg == "in" || units_arg == "inch" || units_arg == "inches"
+
+    if domain == "pcb" {
+        let board = kicad_cli.model.parse_board(src, stem)
+        let layers = parse_layers_arg(layers_arg)
+
+        if fmt == "gerbers" {
+            let dir = if out_path.is_empty() { "." } else { out_path.clone() }
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: mkdir ${dir}") }
+            let base_opts = kicad_cli.gerber.default_options()
+            let opts = kicad_cli.gerber.GerberOptions {
+                x2: !no_x2 && base_opts.x2,
+                protel_ext: !no_protel && base_opts.protel_ext,
+                precision: base_opts.precision,
+            }
+            let li: u64 = 0
+            while li < layers.len() {
+                let lay = layers[li]
+                let gbr = kicad_cli.gerber.export_layer_gerber(board, lay, opts)
+                let fname = kicad_cli.gerber.gerber_filename(board.name, lay, board.copper_layers, opts.protel_ext)
+                let full = std.path.join(dir, fname)
+                if !write_or_err(full, gbr) { return 1 }
+                li = li + 1
+            }
+            let job = kicad_cli.gerber.export_gbrjob(board, layers, opts.protel_ext)
+            let job_path = std.path.join(dir, "${board.name}-job.gbrjob")
+            if !write_or_err(job_path, job) { return 1 }
+            return 0
+        }
+
+        if fmt == "drill" {
+            let dir = if out_path.is_empty() { "." } else { out_path.clone() }
+            let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: mkdir ${dir}") }
+            let opts = kicad_cli.drill.DrillOptions {
+                inches: inches,
+                split_pth_npth: split_pth,
+                x2: !no_x2,
+            }
+            let res = kicad_cli.drill.export_excellon(board, opts)
+            if split_pth {
+                if !write_or_err(std.path.join(dir, "${board.name}-PTH.drl"), res.pth) { return 1 }
+                if !write_or_err(std.path.join(dir, "${board.name}-NPTH.drl"), res.npth) { return 1 }
+            } else {
+                if !write_or_err(std.path.join(dir, "${board.name}.drl"), res.merged) { return 1 }
+            }
+            return 0
+        }
+
+        if fmt == "pos" {
+            let dest = if out_path.is_empty() { "${stem}-pos.csv" } else { out_path.clone() }
+            let opts = kicad_cli.pos.PosOptions {
+                ascii: format_arg == "ascii",
+                inches: inches,
+                side: side_arg,
+                exclude_dnp: exclude_dnp,
+                smd_only: smd_only,
+            }
+            let content = kicad_cli.pos.export_pos(board, opts)
+            if !write_or_err(dest, content) { return 1 }
+            return 0
+        }
+
+        if fmt == "bom" {
+            let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
+            let opts = kicad_cli.bom.BomOptions {
+                group: group_bom,
+                exclude_dnp: exclude_dnp,
+                include_mpn: false,
+            }
+            let content = kicad_cli.bom.export_pcb_bom_csv(board, opts)
+            if !write_or_err(dest, content) { return 1 }
+            return 0
+        }
+
+        if fmt == "svg" {
+            let dest = if out_path.is_empty() { "${stem}.svg" } else { out_path.clone() }
+            let svg = kicad_cli.svg.export_board_svg(board, layers)
+            if !write_or_err(dest, svg) { return 1 }
+            return 0
+        }
+
+        if fmt == "dxf" {
+            let dest = if out_path.is_empty() { "${stem}.dxf" } else { out_path.clone() }
+            let opts = kicad_cli.dxf.DxfOptions {
+                inches: inches,
+                layers: layers,
+            }
+            let dxf = kicad_cli.dxf.export_dxf(board, opts)
+            if !write_or_err(dest, dxf) { return 1 }
+            return 0
+        }
+
+        if fmt == "pdf" {
+            let dest = if out_path.is_empty() { "${stem}.pdf" } else { out_path.clone() }
+            let pdf = kicad_cli.pdf.export_board_pdf(board, layers)
+            if !write_or_err(dest, pdf) { return 1 }
+            return 0
+        }
+    }
+
+    if domain == "sch" {
+        let sch = kicad_cli.model.parse_schematic(src, stem)
+        if fmt == "bom" {
+            let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
+            let opts = kicad_cli.bom.BomOptions {
+                group: group_bom,
+                exclude_dnp: exclude_dnp,
+                include_mpn: false,
+            }
+            let content = kicad_cli.bom.export_sch_bom_csv(sch, opts)
+            if !write_or_err(dest, content) { return 1 }
+            return 0
+        }
+        if fmt == "python-bom" {
+            let dest = if out_path.is_empty() { "${stem}-bom.xml" } else { out_path.clone() }
+            let content = kicad_cli.bom.export_sch_bom_xml(sch, input_path)
+            if !write_or_err(dest, content) { return 1 }
+            return 0
+        }
+    }
+
+    std.sys.Stdio.eprintln("error: unknown export '${domain} export ${fmt}'")
+    2
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let code = run_cli(args)
+        if code != 0 {
+            std.sys.Stdio.eprintln("blood-kicad-cli exited with status ${code}")
+        }
+    }
+}

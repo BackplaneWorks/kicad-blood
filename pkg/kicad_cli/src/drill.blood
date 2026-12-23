@@ -1,0 +1,346 @@
+namespace kicad_cli.drill;
+
+@derive(Copy)
+pub struct DrillOptions {
+    pub inches: bool = false
+    pub split_pth_npth: bool = false
+    pub x2: bool = true
+}
+
+pub struct DrillOutput {
+    pub merged: str
+    pub pth: str
+    pub npth: str
+    pub tool_count: u64
+    pub hole_count: u64
+    pub pth_count: u64
+    pub npth_count: u64
+}
+
+@derive(Copy)
+priv struct DrillHit {
+    // 0 = ViaDrill (PTH), 1 = ComponentDrill (PTH), 2 = ComponentDrill (NPTH)
+    kind: i64
+    diam_nm: i64
+    x1_nm: i64
+    y1_nm: i64
+    x2_nm: i64
+    y2_nm: i64
+    is_slot: bool
+}
+
+@derive(Copy)
+priv struct DrillTool {
+    kind: i64
+    diam_nm: i64
+}
+
+priv fn push_coord(mut out: std.bytes.Bytes, nm: i64, inches: bool) {
+    if inches {
+        // 1 inch = 25_400_000 nm; format to 4 decimal places (0.0001 in)
+        let scaled = (nm.to_f64() / 25400000.0 * 10000.0)
+        let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+        // Reuse push_nm_mm by scaling 1e-4 -> 1e-6 (*100)
+        kicad_cli.model.push_nm_mm(mut out, rounded * 100, 4)
+    } else {
+        // Metric mm, trim trailing zeros after decimal like kicad-cli (keep at least 1 decimal digit)
+        let tmp = std.bytes.Bytes.new()
+        kicad_cli.model.push_nm_mm(mut tmp, nm, 4)
+        let s = try { tmp.to_str()? } catch { std.Malformed { .. } => "0.0" }
+        let end = s.len()
+        while end > 2 && s.byte(end - 1) == 48 && s.byte(end - 2) != 46 {
+            end = end - 1
+        }
+        let i: u64 = 0
+        while i < end {
+            out.push_byte(s.byte(i))
+            i = i + 1
+        }
+    }
+}
+
+priv fn push_diam(mut out: std.bytes.Bytes, nm: i64, inches: bool) {
+    if inches {
+        let scaled = (nm.to_f64() / 25400000.0 * 10000.0)
+        let rounded: i64 = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+        kicad_cli.model.push_nm_mm(mut out, rounded * 100, 4)
+    } else {
+        kicad_cli.model.push_nm_mm(mut out, nm, 3)
+    }
+}
+
+priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
+    let hits: Vec<DrillHit> = []
+    let i: u64 = 0
+    while i < board.vias.len() {
+        let v = board.vias[i]
+        if v.drill_nm > 0 {
+            hits.push(DrillHit {
+                kind: 0,
+                diam_nm: v.drill_nm,
+                x1_nm: v.x,
+                y1_nm: v.y,
+                x2_nm: v.x,
+                y2_nm: v.y,
+                is_slot: false,
+            })
+        }
+        i = i + 1
+    }
+
+    let fi: u64 = 0
+    while fi < board.footprints.len() {
+        let fp = board.footprints[fi]
+        let pi: u64 = 0
+        while pi < fp.pads.len() {
+            let p = fp.pads[pi]
+            if p.drill_nm > 0 && (p.kind == "thru_hole" || p.kind == "np_thru_hole") {
+                let kind: i64 = if p.kind == "np_thru_hole" { 2 } else { 1 }
+                // Note: kicad_cli.model already transforms pad (x, y, angle_mdeg) into board coordinates.
+                if p.drill_oval && p.drill_y_nm > 0 && p.drill_y_nm != p.drill_nm {
+                    let dx_local: i64 = 0
+                    let dy_local: i64 = 0
+                    let tool_d: i64 = p.drill_nm
+                    if p.drill_nm > p.drill_y_nm {
+                        tool_d = p.drill_y_nm
+                        dx_local = (p.drill_nm - p.drill_y_nm) / 2
+                    } else {
+                        tool_d = p.drill_nm
+                        dy_local = (p.drill_y_nm - p.drill_nm) / 2
+                    }
+                    let rad = p.angle_mdeg.to_f64() * 0.001 * 3.141592653589793 / 180.0
+                    let pc = std.f64.cos(rad)
+                    let ps = std.f64.sin(rad)
+                    let ox = (dx_local.to_f64() * pc + dy_local.to_f64() * ps).to_i64()
+                    let oy = (-dx_local.to_f64() * ps + dy_local.to_f64() * pc).to_i64()
+                    hits.push(DrillHit {
+                        kind: kind,
+                        diam_nm: tool_d,
+                        x1_nm: p.x - ox,
+                        y1_nm: p.y - oy,
+                        x2_nm: p.x + ox,
+                        y2_nm: p.y + oy,
+                        is_slot: true,
+                    })
+                } else {
+                    hits.push(DrillHit {
+                        kind: kind,
+                        diam_nm: p.drill_nm,
+                        x1_nm: p.x,
+                        y1_nm: p.y,
+                        x2_nm: p.x,
+                        y2_nm: p.y,
+                        is_slot: false,
+                    })
+                }
+            }
+            pi = pi + 1
+        }
+        fi = fi + 1
+    }
+    hits
+}
+
+priv fn sort_tools(mut tools: Vec<DrillTool>) {
+    // Insertion sort by (kind, diam_nm)
+    let i: u64 = 1
+    while i < tools.len() {
+        let key = tools[i]
+        let j = i
+        while j > 0 {
+            let prev = tools[j - 1]
+            let greater = prev.kind > key.kind || (prev.kind == key.kind && prev.diam_nm > key.diam_nm)
+            if greater {
+                tools[j] = prev
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        tools[j] = key
+        i = i + 1
+    }
+}
+
+priv fn render_excellon(
+    hits: [DrillHit],
+    copper_layers: i64,
+    file_func: str,
+    opts: DrillOptions,
+) -> (str, u64) {
+    let tools: Vec<DrillTool> = []
+    let i: u64 = 0
+    while i < hits.len() {
+        let h = hits[i]
+        let found = false
+        let t: u64 = 0
+        while t < tools.len() {
+            if tools[t].kind == h.kind && tools[t].diam_nm == h.diam_nm {
+                found = true
+                break
+            }
+            t = t + 1
+        }
+        if !found {
+            tools.push(DrillTool { kind: h.kind, diam_nm: h.diam_nm })
+        }
+        i = i + 1
+    }
+    sort_tools(mut tools)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("M48\n")
+    out.push_str("; DRILL file blood-kicad-cli 10.99.0-bp.17.4\n")
+    if opts.inches {
+        out.push_str("; FORMAT={-:-/ absolute / inch / decimal}\n")
+    } else {
+        out.push_str("; FORMAT={-:-/ absolute / metric / decimal}\n")
+    }
+    if opts.x2 {
+        out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.99.0-bp.17.4\n")
+        let cu = if copper_layers > 0 { copper_layers } else { 2 }
+        out.push_str("; #@! TF.FileFunction,")
+        out.push_str(file_func)
+        out.push_str(",1,")
+        out.push_i64(cu)
+        out.push_str("\n")
+    }
+    out.push_str("FMAT,2\n")
+    if opts.inches {
+        out.push_str("INCH\n")
+    } else {
+        out.push_str("METRIC\n")
+    }
+
+    let ti: u64 = 0
+    while ti < tools.len() {
+        let tool = tools[ti]
+        if opts.x2 {
+            if tool.kind == 0 {
+                out.push_str("; #@! TA.AperFunction,Plated,PTH,ViaDrill\n")
+            } else if tool.kind == 1 {
+                out.push_str("; #@! TA.AperFunction,Plated,PTH,ComponentDrill\n")
+            } else {
+                out.push_str("; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill\n")
+            }
+        }
+        out.push_byte(84) // 'T'
+        out.push_u64(ti + 1)
+        out.push_byte(67) // 'C'
+        push_diam(mut out, tool.diam_nm, opts.inches)
+        out.push_byte(10)
+        ti = ti + 1
+    }
+
+    out.push_str("%\nG90\nG05\n")
+
+    ti = 0
+    while ti < tools.len() {
+        let tool = tools[ti]
+        out.push_byte(84) // 'T'
+        out.push_u64(ti + 1)
+        out.push_byte(10)
+        let hi: u64 = 0
+        while hi < hits.len() {
+            let h = hits[hi]
+            if h.kind == tool.kind && h.diam_nm == tool.diam_nm {
+                if h.is_slot {
+                    out.push_byte(88) // 'X'
+                    push_coord(mut out, h.x1_nm, opts.inches)
+                    out.push_byte(89) // 'Y'
+                    push_coord(mut out, -h.y1_nm, opts.inches)
+                    out.push_str("G85X")
+                    push_coord(mut out, h.x2_nm, opts.inches)
+                    out.push_byte(89) // 'Y'
+                    push_coord(mut out, -h.y2_nm, opts.inches)
+                    out.push_str("\nG05\n")
+                } else {
+                    out.push_byte(88) // 'X'
+                    push_coord(mut out, h.x1_nm, opts.inches)
+                    out.push_byte(89) // 'Y'
+                    push_coord(mut out, -h.y1_nm, opts.inches)
+                    out.push_byte(10)
+                }
+            }
+            hi = hi + 1
+        }
+        ti = ti + 1
+    }
+
+    out.push_str("T0\nM30\n")
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    (text, tools.len())
+}
+
+pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> DrillOutput {
+    let all_hits = collect_hits(board)
+    let pth_hits: Vec<DrillHit> = []
+    let npth_hits: Vec<DrillHit> = []
+    let i: u64 = 0
+    while i < all_hits.len() {
+        let h = all_hits[i]
+        if h.kind == 2 {
+            npth_hits.push(h)
+        } else {
+            pth_hits.push(h)
+        }
+        i = i + 1
+    }
+
+    let (merged, tool_count) = render_excellon(all_hits, board.copper_layers, "MixedPlating", opts)
+    let pth_text = ""
+    let npth_text = ""
+    if opts.split_pth_npth {
+        let (pt, _) = render_excellon(pth_hits, board.copper_layers, "Plated,PTH", opts)
+        let (nt, _) = render_excellon(npth_hits, board.copper_layers, "NonPlated,NPTH", opts)
+        pth_text = pt
+        npth_text = nt
+    }
+
+    DrillOutput {
+        merged: merged,
+        pth: pth_text,
+        npth: npth_text,
+        tool_count: tool_count,
+        hole_count: all_hits.len(),
+        pth_count: pth_hits.len(),
+        npth_count: npth_hits.len(),
+    }
+}
+
+pub fn export_excellon_merged(board: kicad_cli.model.BoardModel) -> str {
+    export_excellon(board, DrillOptions {}).merged
+}
+
+test "excellon drill vias pth npth and oval slot" {
+    let src = r#"(kicad_pcb
+      (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+      (via (at 10.5 20.25) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+      (footprint "Lib:Conn"
+        (layer "F.Cu")
+        (transform (translate 30 40) (rotate 0) (scale 1 1))
+        (property "Reference" "J1")
+        (property "Value" "HDR")
+        (pad "1" thru_hole circle (at 0 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))
+        (pad "2" thru_hole oval (at 2.54 0) (size 1.7 2.2) (drill oval 0.8 1.4) (layers "*.Cu" "*.Mask"))
+        (pad "" np_thru_hole circle (at -2.0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
+      )
+    )"#
+    let board = kicad_cli.model.parse_board(src, "test")
+    let out = export_excellon(board, DrillOptions { split_pth_npth: true })
+    assert out.hole_count == 4
+    assert out.pth_count == 3
+    assert out.npth_count == 1
+    assert out.tool_count == 4
+    assert out.merged.contains("M48\n")
+    assert out.merged.contains("T1C0.300\n")
+    assert out.merged.contains("T2C0.800\n")
+    assert out.merged.contains("T3C1.000\n")
+    assert out.merged.contains("T4C3.200\n")
+    assert out.merged.contains("X10.5Y-20.25\n")
+    assert out.merged.contains("G85")
+    assert out.merged.contains("M30\n")
+    assert out.pth.contains("TF.FileFunction,Plated,PTH,1,2")
+    assert out.npth.contains("TF.FileFunction,NonPlated,NPTH,1,2")
+}

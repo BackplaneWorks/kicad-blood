@@ -1,0 +1,550 @@
+namespace kicad_cli.gerber;
+
+@derive(Copy)
+pub struct GerberOptions {
+    pub x2: bool
+    pub protel_ext: bool
+    pub precision: u64
+}
+
+pub fn default_options() -> GerberOptions {
+    GerberOptions { x2: true, protel_ext: true, precision: 6 }
+}
+
+pub fn protel_extension(layer: str, copper_layers: i64) -> str {
+    if layer == "F.Cu" { return "gtl" }
+    if layer == "B.Cu" { return "gbl" }
+    if layer == "F.SilkS" || layer == "F.Silkscreen" { return "gto" }
+    if layer == "B.SilkS" || layer == "B.Silkscreen" { return "gbo" }
+    if layer == "F.Mask" { return "gts" }
+    if layer == "B.Mask" { return "gbs" }
+    if layer == "F.Paste" { return "gtp" }
+    if layer == "B.Paste" { return "gbp" }
+    if layer == "Edge.Cuts" { return "gm1" }
+    if layer == "In1.Cu" { return "g2" }
+    if layer == "In2.Cu" { return "g3" }
+    if layer == "In3.Cu" { return "g4" }
+    if layer == "In4.Cu" { return "g5" }
+    if layer == "In5.Cu" { return "g6" }
+    if layer == "In6.Cu" { return "g7" }
+    if layer == "In7.Cu" { return "g8" }
+    if layer == "In8.Cu" { return "g9" }
+    if copper_layers > 0 { return "gbr" }
+    "gbr"
+}
+
+pub fn layer_filename_tag(layer: str) -> str {
+    layer.replace(".", "_")
+}
+
+pub fn gerber_filename(board_name: str, layer: str, copper_layers: i64, protel_ext: bool) -> str {
+    let ext = if protel_ext { protel_extension(layer, copper_layers) } else { "gbr" }
+    let tag = layer_filename_tag(layer)
+    "${board_name}-${tag}.${ext}"
+}
+
+pub fn x2_file_function(layer: str, copper_layers: i64) -> str {
+    if layer == "F.Cu" { return "Copper,L1,Top" }
+    if layer == "B.Cu" { return "Copper,L${copper_layers},Bot" }
+    if layer == "In1.Cu" { return "Copper,L2,Inr" }
+    if layer == "In2.Cu" { return "Copper,L3,Inr" }
+    if layer == "In3.Cu" { return "Copper,L4,Inr" }
+    if layer == "In4.Cu" { return "Copper,L5,Inr" }
+    if layer == "In5.Cu" { return "Copper,L6,Inr" }
+    if layer == "In6.Cu" { return "Copper,L7,Inr" }
+    if layer == "F.Mask" { return "Soldermask,Top" }
+    if layer == "B.Mask" { return "Soldermask,Bot" }
+    if layer == "F.Paste" { return "Paste,Top" }
+    if layer == "B.Paste" { return "Paste,Bot" }
+    if layer == "F.SilkS" || layer == "F.Silkscreen" { return "Legend,Top" }
+    if layer == "B.SilkS" || layer == "B.Silkscreen" { return "Legend,Bot" }
+    if layer == "F.Fab" { return "AssemblyDrawing,Top" }
+    if layer == "B.Fab" { return "AssemblyDrawing,Bot" }
+    if layer == "Edge.Cuts" { return "Profile,NP" }
+    "Other,${layer}"
+}
+
+pub fn x2_file_polarity(layer: str) -> str {
+    if layer == "F.Mask" || layer == "B.Mask" { return "Negative" }
+    "Positive"
+}
+
+struct ApertureDef {
+    pub code: u64
+    pub key: str
+    pub kind: str       // "C", "R", "O"
+    pub p1_nm: i64
+    pub p2_nm: i64
+    pub aper_func: str
+}
+
+struct ApertureTable {
+    pub defs: Vec<ApertureDef>
+    pub index: Map<str, u64>
+}
+
+fn new_aperture_table() -> ApertureTable {
+    ApertureTable {
+        defs: Vec.new<ApertureDef>(),
+        index: Map.new<str, u64>(),
+    }
+}
+
+fn intern_aperture(mut tab: ApertureTable, kind: str, p1_nm: i64, p2_nm: i64, aper_func: str) -> u64 {
+    let w = if p1_nm <= 0 { 10000 } else { p1_nm }
+    let h = if p2_nm <= 0 { w } else { p2_nm }
+    let key = "${kind}:${w}:${h}:${aper_func}"
+    if tab.index.lookup(key) is .Some(code) {
+        return code
+    }
+    let code: u64 = 10 + tab.defs.len()
+    tab.index.insert(key.clone(), code)
+    tab.defs.push(ApertureDef {
+        code: code,
+        key: key,
+        kind: kind.clone(),
+        p1_nm: w,
+        p2_nm: h,
+        aper_func: aper_func.clone(),
+    })
+    code
+}
+
+fn push_coord(mut out: std.bytes.Bytes, x_nm: i64, y_nm: i64, d_op: str) {
+    // KiCad Y-down -> Gerber Y-up: negate Y. In 4.6 mm format, 1 nm == 1 integer unit.
+    out.push_byte(88) // 'X'
+    out.push_i64(x_nm)
+    out.push_byte(89) // 'Y'
+    out.push_i64(-y_nm)
+    out.push_str(d_op)
+    out.push_str("*\n")
+}
+
+fn push_arc_3pt(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) {
+    // Work in Gerber Y-up coordinates
+    let ax = x1.to_f64()
+    let ay = (-y1).to_f64()
+    let bx = mx.to_f64()
+    let by = (-my).to_f64()
+    let cx = x2.to_f64()
+    let cy = (-y2).to_f64()
+
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d > -1.0 && d < 1.0 {
+        // Collinear fallback
+        push_coord(mut out, x1, y1, "D02")
+        push_coord(mut out, mx, my, "D01")
+        push_coord(mut out, x2, y2, "D01")
+        return
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+
+    let i_off = (ux - ax).to_i64()
+    let j_off = (uy - ay).to_i64()
+
+    // Cross product of (B-A) x (C-A) determines CCW (>0 -> G03) vs CW (<0 -> G02)
+    let cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    let g_dir = if cross < 0.0 { "G02*" } else { "G03*" }
+
+    push_coord(mut out, x1, y1, "D02")
+    out.push_str("G75*\n")
+    out.push_str(g_dir)
+    out.push_byte(10)
+    out.push_byte(88) // X
+    out.push_i64(x2)
+    out.push_byte(89) // Y
+    out.push_i64(-y2)
+    out.push_byte(73) // I
+    out.push_i64(i_off)
+    out.push_byte(74) // J
+    out.push_i64(j_off)
+    out.push_str("D01*\nG01*\n")
+}
+
+fn push_region_poly(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt]) {
+    if pts.len() < 3 { return }
+    out.push_str("G36*\n")
+    push_coord(mut out, pts[0].x, pts[0].y, "D02")
+    let i: u64 = 1
+    while i < pts.len() {
+        push_coord(mut out, pts[i].x, pts[i].y, "D01")
+        i = i + 1
+    }
+    push_coord(mut out, pts[0].x, pts[0].y, "D01")
+    out.push_str("G37*\n")
+}
+
+fn push_rotated_rect_region(mut out: std.bytes.Bytes, cx: i64, cy: i64, sx: i64, sy: i64, angle_mdeg: i64) {
+    let hx = sx / 2
+    let hy = sy / 2
+    let p0 = kicad_cli.model.transform_fp_pt(cx, cy, angle_mdeg, -hx, -hy)
+    let p1 = kicad_cli.model.transform_fp_pt(cx, cy, angle_mdeg, hx, -hy)
+    let p2 = kicad_cli.model.transform_fp_pt(cx, cy, angle_mdeg, hx, hy)
+    let p3 = kicad_cli.model.transform_fp_pt(cx, cy, angle_mdeg, -hx, hy)
+    let pts = Vec.with_capacity<kicad_cli.model.Pt>(4)
+    pts.push(p0)
+    pts.push(p1)
+    pts.push(p2)
+    pts.push(p3)
+    push_region_poly(mut out, pts)
+}
+
+fn is_copper_layer(layer: str) -> bool {
+    layer.ends_with(".Cu")
+}
+
+fn default_stroke_func(layer: str) -> str {
+    if layer == "Edge.Cuts" { return "Profile" }
+    if is_copper_layer(layer) { return "Conductor" }
+    "NonConductor"
+}
+
+fn pad_aper_func(kind: str, layer: str) -> str {
+    if !is_copper_layer(layer) { return "NonConductor" }
+    if kind == "smd" { return "SMDPad,CuDef" }
+    if kind == "thru_hole" { return "ComponentPad" }
+    "SMDPad,CuDef"
+}
+
+fn emit_dcode(mut body: std.bytes.Bytes, mut active: u64, code: u64) {
+    if active != code {
+        body.push_byte(68) // 'D'
+        body.push_u64(code)
+        body.push_str("*\n")
+        active = code
+    }
+}
+
+pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
+    let tab = new_aperture_table()
+    let body = std.bytes.Bytes.with_capacity(65536)
+    let active_d: u64 = 0
+    let stroke_fn = default_stroke_func(layer)
+
+    // 1. Copper tracks (segments)
+    let i: u64 = 0
+    while i < board.segments.len() {
+        if board.segments[i].layer == layer {
+            let code = intern_aperture(mut tab, "C", board.segments[i].width_nm, 0, "Conductor")
+            emit_dcode(mut body, mut active_d, code)
+            push_coord(mut body, board.segments[i].x1, board.segments[i].y1, "D02")
+            push_coord(mut body, board.segments[i].x2, board.segments[i].y2, "D01")
+        }
+        i = i + 1
+    }
+
+    // 2. Copper track arcs
+    i = 0
+    while i < board.arcs.len() {
+        if board.arcs[i].layer == layer {
+            let code = intern_aperture(mut tab, "C", board.arcs[i].width_nm, 0, "Conductor")
+            emit_dcode(mut body, mut active_d, code)
+            push_arc_3pt(mut body, board.arcs[i].x1, board.arcs[i].y1, board.arcs[i].mx, board.arcs[i].my, board.arcs[i].x2, board.arcs[i].y2)
+        }
+        i = i + 1
+    }
+
+    // 3. Vias (on copper layers)
+    if is_copper_layer(layer) {
+        i = 0
+        while i < board.vias.len() {
+            let code = intern_aperture(mut tab, "C", board.vias[i].size_nm, 0, "ViaPad")
+            emit_dcode(mut body, mut active_d, code)
+            push_coord(mut body, board.vias[i].x, board.vias[i].y, "D03")
+            i = i + 1
+        }
+    }
+
+    // 4. Footprint pads & footprint graphics
+    i = 0
+    while i < board.footprints.len() {
+        let j: u64 = 0
+        while j < board.footprints[i].pads.len() {
+            if kicad_cli.model.pad_on_layer(board.footprints[i].pads[j], layer) {
+                let shape = board.footprints[i].pads[j].shape
+                let af = pad_aper_func(board.footprints[i].pads[j].kind, layer)
+                let ang = board.footprints[i].pads[j].angle_mdeg % 360000
+                if ang < 0 { ang = ang + 360000 }
+                if shape == "circle" {
+                    let code = intern_aperture(mut tab, "C", board.footprints[i].pads[j].sx, 0, af)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                } else if ang == 0 || ang == 180000 {
+                    let kind = if shape == "oval" { "O" } else { "R" }
+                    let code = intern_aperture(mut tab, kind, board.footprints[i].pads[j].sx, board.footprints[i].pads[j].sy, af)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                } else if ang == 90000 || ang == 270000 {
+                    let kind = if shape == "oval" { "O" } else { "R" }
+                    let code = intern_aperture(mut tab, kind, board.footprints[i].pads[j].sy, board.footprints[i].pads[j].sx, af)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, board.footprints[i].pads[j].x, board.footprints[i].pads[j].y, "D03")
+                } else {
+                    push_rotated_rect_region(
+                        mut body,
+                        board.footprints[i].pads[j].x,
+                        board.footprints[i].pads[j].y,
+                        board.footprints[i].pads[j].sx,
+                        board.footprints[i].pads[j].sy,
+                        ang,
+                    )
+                }
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < board.footprints[i].lines.len() {
+            if board.footprints[i].lines[j].layer == layer {
+                let code = intern_aperture(mut tab, "C", board.footprints[i].lines[j].width_nm, 0, stroke_fn)
+                emit_dcode(mut body, mut active_d, code)
+                push_coord(mut body, board.footprints[i].lines[j].x1, board.footprints[i].lines[j].y1, "D02")
+                push_coord(mut body, board.footprints[i].lines[j].x2, board.footprints[i].lines[j].y2, "D01")
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < board.footprints[i].rects.len() {
+            if board.footprints[i].rects[j].layer == layer {
+                let r = board.footprints[i].rects[j]
+                if r.fill {
+                    let pts = Vec.with_capacity<kicad_cli.model.Pt>(4)
+                    pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y1 })
+                    pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y1 })
+                    pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y2 })
+                    pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y2 })
+                    push_region_poly(mut body, pts)
+                } else {
+                    let code = intern_aperture(mut tab, "C", r.width_nm, 0, stroke_fn)
+                    emit_dcode(mut body, mut active_d, code)
+                    push_coord(mut body, r.x1, r.y1, "D02")
+                    push_coord(mut body, r.x2, r.y1, "D01")
+                    push_coord(mut body, r.x2, r.y2, "D01")
+                    push_coord(mut body, r.x1, r.y2, "D01")
+                    push_coord(mut body, r.x1, r.y1, "D01")
+                }
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < board.footprints[i].polys.len() {
+            if board.footprints[i].polys[j].layer == layer {
+                if board.footprints[i].polys[j].fill {
+                    push_region_poly(mut body, board.footprints[i].polys[j].pts)
+                } else if board.footprints[i].polys[j].pts.len() >= 2 {
+                    let code = intern_aperture(mut tab, "C", board.footprints[i].polys[j].width_nm, 0, stroke_fn)
+                    emit_dcode(mut body, mut active_d, code)
+                    let k: u64 = 0
+                    push_coord(mut body, board.footprints[i].polys[j].pts[0].x, board.footprints[i].polys[j].pts[0].y, "D02")
+                    k = 1
+                    while k < board.footprints[i].polys[j].pts.len() {
+                        push_coord(mut body, board.footprints[i].polys[j].pts[k].x, board.footprints[i].polys[j].pts[k].y, "D01")
+                        k = k + 1
+                    }
+                    push_coord(mut body, board.footprints[i].polys[j].pts[0].x, board.footprints[i].polys[j].pts[0].y, "D01")
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    // 5. Board-level graphics (Edge.Cuts, SilkS, Fab, etc.)
+    i = 0
+    while i < board.gr_lines.len() {
+        if board.gr_lines[i].layer == layer {
+            let code = intern_aperture(mut tab, "C", board.gr_lines[i].width_nm, 0, stroke_fn)
+            emit_dcode(mut body, mut active_d, code)
+            push_coord(mut body, board.gr_lines[i].x1, board.gr_lines[i].y1, "D02")
+            push_coord(mut body, board.gr_lines[i].x2, board.gr_lines[i].y2, "D01")
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_arcs.len() {
+        if board.gr_arcs[i].layer == layer {
+            let code = intern_aperture(mut tab, "C", board.gr_arcs[i].width_nm, 0, stroke_fn)
+            emit_dcode(mut body, mut active_d, code)
+            push_arc_3pt(mut body, board.gr_arcs[i].x1, board.gr_arcs[i].y1, board.gr_arcs[i].mx, board.gr_arcs[i].my, board.gr_arcs[i].x2, board.gr_arcs[i].y2)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_rects.len() {
+        if board.gr_rects[i].layer == layer {
+            let r = board.gr_rects[i]
+            if r.fill {
+                let pts = Vec.with_capacity<kicad_cli.model.Pt>(4)
+                pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y1 })
+                pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y1 })
+                pts.push(kicad_cli.model.Pt { x: r.x2, y: r.y2 })
+                pts.push(kicad_cli.model.Pt { x: r.x1, y: r.y2 })
+                push_region_poly(mut body, pts)
+            } else {
+                let code = intern_aperture(mut tab, "C", r.width_nm, 0, stroke_fn)
+                emit_dcode(mut body, mut active_d, code)
+                push_coord(mut body, r.x1, r.y1, "D02")
+                push_coord(mut body, r.x2, r.y1, "D01")
+                push_coord(mut body, r.x2, r.y2, "D01")
+                push_coord(mut body, r.x1, r.y2, "D01")
+                push_coord(mut body, r.x1, r.y1, "D01")
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_circles.len() {
+        if board.gr_circles[i].layer == layer {
+            let c = board.gr_circles[i]
+            let dx = (c.ex - c.cx).to_f64()
+            let dy = (c.ey - c.cy).to_f64()
+            let r = std.f64.sqrt(dx * dx + dy * dy).to_i64()
+            if c.fill {
+                let code = intern_aperture(mut tab, "C", r * 2, 0, stroke_fn)
+                emit_dcode(mut body, mut active_d, code)
+                push_coord(mut body, c.cx, c.cy, "D03")
+            } else {
+                let code = intern_aperture(mut tab, "C", c.width_nm, 0, stroke_fn)
+                emit_dcode(mut body, mut active_d, code)
+                push_coord(mut body, c.cx + r, c.cy, "D02")
+                body.push_str("G75*\nG03*\n")
+                body.push_byte(88)
+                body.push_i64(c.cx + r)
+                body.push_byte(89)
+                body.push_i64(-c.cy)
+                body.push_byte(73)
+                body.push_i64(-r)
+                body.push_str("J0D01*\nG01*\n")
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < board.gr_polys.len() {
+        if board.gr_polys[i].layer == layer {
+            if board.gr_polys[i].fill {
+                push_region_poly(mut body, board.gr_polys[i].pts)
+            } else if board.gr_polys[i].pts.len() >= 2 {
+                let code = intern_aperture(mut tab, "C", board.gr_polys[i].width_nm, 0, stroke_fn)
+                emit_dcode(mut body, mut active_d, code)
+                push_coord(mut body, board.gr_polys[i].pts[0].x, board.gr_polys[i].pts[0].y, "D02")
+                let k: u64 = 1
+                while k < board.gr_polys[i].pts.len() {
+                    push_coord(mut body, board.gr_polys[i].pts[k].x, board.gr_polys[i].pts[k].y, "D01")
+                    k = k + 1
+                }
+                push_coord(mut body, board.gr_polys[i].pts[0].x, board.gr_polys[i].pts[0].y, "D01")
+            }
+        }
+        i = i + 1
+    }
+
+    // 6. Filled zones
+    i = 0
+    while i < board.zones.len() {
+        if board.zones[i].layer == layer {
+            let j: u64 = 0
+            while j < board.zones[i].polys.len() {
+                push_region_poly(mut body, board.zones[i].polys[j])
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+
+    // Assemble final Gerber document
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2048)
+    if opts.x2 {
+        out.push_str("%TF.GenerationSoftware,Backplane,kicad-blood,0.1.0*%\n")
+        out.push_str("%TF.SameCoordinates,Original*%\n")
+        let ff = x2_file_function(layer, board.copper_layers)
+        out.push_str("%TF.FileFunction,${ff}*%\n")
+        if layer != "Edge.Cuts" {
+            let fp = x2_file_polarity(layer)
+            out.push_str("%TF.FilePolarity,${fp}*%\n")
+        }
+    }
+    out.push_str("%FSLAX46Y46*%\n")
+    out.push_str("G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*\n")
+    out.push_str("G04 Created by kicad-blood (Blood CLI)*\n")
+    out.push_str("%MOMM*%\n")
+    out.push_str("%LPD*%\n")
+    out.push_str("G01*\n")
+    out.push_str("G04 APERTURE LIST*\n")
+    let a: u64 = 0
+    while a < tab.defs.len() {
+        let d = tab.defs[a]
+        if opts.x2 {
+            out.push_str("%TA.AperFunction,${d.aper_func}*%\n")
+        }
+        out.push_str("%ADD")
+        out.push_u64(d.code)
+        out.push_str(d.kind)
+        out.push_byte(44) // ','
+        kicad_cli.model.push_nm_mm(mut out, d.p1_nm, 6)
+        if d.kind != "C" {
+            out.push_byte(88) // 'X'
+            kicad_cli.model.push_nm_mm(mut out, d.p2_nm, 6)
+        }
+        out.push_str("*%\n")
+        if opts.x2 {
+            out.push_str("%TD*%\n")
+        }
+        a = a + 1
+    }
+    out.push_str("G04 APERTURE END LIST*\n")
+    out.push_bytes(body.view_of())
+    out.push_str("M02*\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "M02*\n" }
+}
+
+pub fn export_gbrjob(board: kicad_cli.model.BoardModel, layers: [str], protel_ext: bool) -> str {
+    let bb: kicad_cli.model.BBox = kicad_cli.model.board_edge_bbox(board)
+    let sx = if bb.valid { kicad_cli.model.nm_to_mm_fixed(bb.max_x - bb.min_x, 3) } else { "0.000" }
+    let sy = if bb.valid { kicad_cli.model.nm_to_mm_fixed(bb.max_y - bb.min_y, 3) } else { "0.000" }
+    let th = kicad_cli.model.nm_to_mm_fixed(board.thickness_nm, 3)
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\n")
+    out.push_str("  \"Header\": {\n")
+    out.push_str("    \"GenerationSoftware\": {\n")
+    out.push_str("      \"Vendor\": \"Backplane\",\n")
+    out.push_str("      \"Application\": \"kicad-blood\",\n")
+    out.push_str("      \"Version\": \"0.1.0\"\n")
+    out.push_str("    }\n")
+    out.push_str("  },\n")
+    out.push_str("  \"GeneralSpecs\": {\n")
+    out.push_str("    \"ProjectId\": {\n")
+    out.push_str("      \"Name\": \"${board.name}\"\n")
+    out.push_str("    },\n")
+    out.push_str("    \"Size\": {\n")
+    out.push_str("      \"X\": ${sx},\n")
+    out.push_str("      \"Y\": ${sy}\n")
+    out.push_str("    },\n")
+    out.push_str("    \"LayerNumber\": ")
+    out.push_i64(board.copper_layers)
+    out.push_str(",\n")
+    out.push_str("    \"BoardThickness\": ${th}\n")
+    out.push_str("  },\n")
+    out.push_str("  \"FilesAttributes\": [\n")
+    let i: u64 = 0
+    while i < layers.len() {
+        let lay = layers[i]
+        let fname = gerber_filename(board.name, lay, board.copper_layers, protel_ext)
+        let ff = x2_file_function(lay, board.copper_layers)
+        let fp = x2_file_polarity(lay)
+        out.push_str("    {\n")
+        out.push_str("      \"Path\": \"${fname}\",\n")
+        out.push_str("      \"FileFunction\": \"${ff}\",\n")
+        out.push_str("      \"FilePolarity\": \"${fp}\"\n")
+        out.push_str("    }")
+        if i + 1 < layers.len() { out.push_byte(44) }
+        out.push_byte(10)
+        i = i + 1
+    }
+    out.push_str("  ]\n")
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

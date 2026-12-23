@@ -1,0 +1,282 @@
+namespace kicad_cli.pos;
+
+pub struct PosOptions {
+    pub ascii: bool = false
+    pub inches: bool = false
+    pub side: str = "both"
+    pub exclude_dnp: bool = false
+    pub smd_only: bool = false
+}
+
+pub struct PosRow {
+    pub refdes: str
+    pub value: str
+    pub package: str
+    pub x_nm: i64
+    pub y_nm: i64
+    pub rot_mdeg: i64
+    pub side: str
+}
+
+priv fn strip_lib_prefix(lib_id: str) -> str {
+    let n = lib_id.len()
+    let i: u64 = 0
+    while i < n {
+        if lib_id.byte(i) == 58 { // ':'
+            return lib_id[i + 1..n].clone()
+        }
+        i = i + 1
+    }
+    lib_id.clone()
+}
+
+priv fn normalize_rot_mdeg(mdeg: i64) -> i64 {
+    let a = mdeg % 360000
+    if a > 180000 { a = a - 360000 }
+    if a <= -180000 { a = a + 360000 }
+    if a == -180000 { a = 180000 }
+    a
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    na < nb
+}
+
+priv fn push_csv_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34) // '"'
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(34)
+            out.push_byte(34)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+}
+
+priv fn push_unit_fixed(mut out: std.bytes.Bytes, nm: i64, inches: bool, decimals: u64) {
+    if inches {
+        let scale: f64 = 1.0
+        let k: u64 = 0
+        while k < decimals {
+            scale = scale * 10.0
+            k = k + 1
+        }
+        let val = nm.to_f64() / 25400000.0 * scale
+        let rounded: i64 = if val >= 0.0 { (val + 0.5).to_i64() } else { (val - 0.5).to_i64() }
+        // Convert rounded * 10^(6-decimals) into nm-scale for push_nm_mm
+        let mult: i64 = 1
+        let m: u64 = decimals
+        while m < 6 {
+            mult = mult * 10
+            m = m + 1
+        }
+        kicad_cli.model.push_nm_mm(mut out, rounded * mult, decimals)
+    } else {
+        kicad_cli.model.push_nm_mm(mut out, nm, decimals)
+    }
+}
+
+priv fn push_padded_left(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    let len = s.len()
+    while len < width {
+        out.push_byte(32)
+        len = len + 1
+    }
+}
+
+priv fn push_padded_right(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let len = s.len()
+    while len < width {
+        out.push_byte(32)
+        len = len + 1
+    }
+    out.push_str(s)
+}
+
+pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> Vec<PosRow> {
+    let rows: Vec<PosRow> = []
+    let i: u64 = 0
+    while i < board.footprints.len() {
+        let fp = board.footprints[i]
+        let keep = !fp.exclude_from_pos && fp.refdes.len() > 0
+        if keep && opts.exclude_dnp && fp.dnp { keep = false }
+        if keep && opts.smd_only && !fp.smd { keep = false }
+        let side = if fp.layer == "B.Cu" { "bottom" } else { "top" }
+        if keep && (opts.side == "front" || opts.side == "top") && side != "top" {
+            keep = false
+        }
+        if keep && (opts.side == "back" || opts.side == "bottom") && side != "bottom" {
+            keep = false
+        }
+        if keep {
+            rows.push(PosRow {
+                refdes: fp.refdes.clone(),
+                value: fp.value.clone(),
+                package: strip_lib_prefix(fp.lib_id),
+                x_nm: fp.x,
+                y_nm: -fp.y,
+                rot_mdeg: normalize_rot_mdeg(fp.angle_mdeg),
+                side: side,
+            })
+        }
+        i = i + 1
+    }
+
+    // Sort by refdes using index permutation to avoid live-view borrow on non-Copy PosRow
+    let order: Vec<u64> = []
+    let idx: u64 = 0
+    while idx < rows.len() {
+        order.push(idx)
+        idx = idx + 1
+    }
+    let k: u64 = 1
+    while k < order.len() {
+        let key = order[k]
+        let j = k
+        while j > 0 && str_less(rows[key].refdes, rows[order[j - 1]].refdes) {
+            order[j] = order[j - 1]
+            j = j - 1
+        }
+        order[j] = key
+        k = k + 1
+    }
+    let sorted: Vec<PosRow> = []
+    let oi: u64 = 0
+    while oi < order.len() {
+        let r = rows[order[oi]]
+        sorted.push(PosRow {
+            refdes: r.refdes.clone(),
+            value: r.value.clone(),
+            package: r.package.clone(),
+            x_nm: r.x_nm,
+            y_nm: r.y_nm,
+            rot_mdeg: r.rot_mdeg,
+            side: r.side.clone(),
+        })
+        oi = oi + 1
+    }
+    sorted
+}
+
+pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
+    let rows = collect_pos_rows(board, opts)
+    let out = std.bytes.Bytes.new()
+
+    if opts.ascii {
+        out.push_str("### Footprint positions - created by blood-kicad-cli 10.99.0-bp.17.4 ###\n")
+        if opts.inches {
+            out.push_str("## Unit = inches, Angle = deg.\n")
+        } else {
+            out.push_str("## Unit = mm, Angle = deg.\n")
+        }
+        out.push_str("## Side : ")
+        if opts.side == "front" || opts.side == "top" {
+            out.push_str("Top\n")
+        } else if opts.side == "back" || opts.side == "bottom" {
+            out.push_str("Bottom\n")
+        } else {
+            out.push_str("All\n")
+        }
+        out.push_str("# Ref     Val                   Package                                        PosX       PosY       Rot  Side\n")
+        let i: u64 = 0
+        while i < rows.len() {
+            let r = rows[i]
+            push_padded_left(mut out, r.refdes, 10)
+            push_padded_left(mut out, r.value, 22)
+            push_padded_left(mut out, r.package, 42)
+            let bx = std.bytes.Bytes.new()
+            push_unit_fixed(mut bx, r.x_nm, opts.inches, 4)
+            let sx = try { bx.to_str()? } catch { std.Malformed { .. } => "0.0000" }
+            push_padded_right(mut out, sx, 11)
+            let by = std.bytes.Bytes.new()
+            push_unit_fixed(mut by, r.y_nm, opts.inches, 4)
+            let sy = try { by.to_str()? } catch { std.Malformed { .. } => "0.0000" }
+            push_padded_right(mut out, sy, 11)
+            let br = std.bytes.Bytes.new()
+            kicad_cli.model.push_mdeg_deg(mut br, r.rot_mdeg, 4)
+            let sr = try { br.to_str()? } catch { std.Malformed { .. } => "0.0000" }
+            push_padded_right(mut out, sr, 10)
+            out.push_str("  ")
+            out.push_str(r.side)
+            out.push_byte(10)
+            i = i + 1
+        }
+    } else {
+        out.push_str("Ref,Val,Package,PosX,PosY,Rot,Side\n")
+        let i: u64 = 0
+        while i < rows.len() {
+            let r = rows[i]
+            push_csv_quoted(mut out, r.refdes)
+            out.push_byte(44)
+            push_csv_quoted(mut out, r.value)
+            out.push_byte(44)
+            push_csv_quoted(mut out, r.package)
+            out.push_byte(44)
+            push_unit_fixed(mut out, r.x_nm, opts.inches, 6)
+            out.push_byte(44)
+            push_unit_fixed(mut out, r.y_nm, opts.inches, 6)
+            out.push_byte(44)
+            kicad_cli.model.push_mdeg_deg(mut out, r.rot_mdeg, 6)
+            out.push_byte(44)
+            out.push_str(r.side)
+            out.push_byte(10)
+            i = i + 1
+        }
+    }
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn export_pos_csv(board: kicad_cli.model.BoardModel) -> str {
+    export_pos(board, PosOptions {})
+}
+
+pub fn export_pos_ascii(board: kicad_cli.model.BoardModel) -> str {
+    export_pos(board, PosOptions { ascii: true })
+}
+
+test "pos csv and ascii parity formatting" {
+    let src = r#"(kicad_pcb
+      (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+      (footprint "QPP:C_0603_1608Metric"
+        (layer "F.Cu")
+        (at 90.2 60.65 270)
+        (attr smd)
+        (property "Reference" "C206")
+        (property "Value" "100nF")
+      )
+      (footprint "QPP:C_1206_3216Metric"
+        (layer "B.Cu")
+        (at 48 59 90)
+        (attr smd)
+        (property "Reference" "C201")
+        (property "Value" "10uF")
+      )
+    )"#
+    let board = kicad_cli.model.parse_board(src, "qpp")
+    let csv = export_pos_csv(board)
+    assert csv.starts_with("Ref,Val,Package,PosX,PosY,Rot,Side\n")
+    assert csv.contains("\"C201\",\"10uF\",\"C_1206_3216Metric\",48.000000,-59.000000,90.000000,bottom\n")
+    assert csv.contains("\"C206\",\"100nF\",\"C_0603_1608Metric\",90.200000,-60.650000,-90.000000,top\n")
+    let ascii = export_pos_ascii(board)
+    assert ascii.contains("## Unit = mm, Angle = deg.\n")
+    assert ascii.contains("C201")
+    assert ascii.contains("bottom")
+}

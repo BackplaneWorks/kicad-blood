@@ -1,0 +1,383 @@
+namespace kicad_cli.bom;
+
+@derive(Copy)
+pub struct BomOptions {
+    pub group: bool = false
+    pub exclude_dnp: bool = false
+    pub include_mpn: bool = false
+}
+
+pub struct BomItem {
+    pub refdes: str
+    pub value: str
+    pub footprint: str
+    pub mpn: str
+    pub dnp: bool
+}
+
+priv struct BomGroup {
+    refs: Vec<str>
+    value: str
+    footprint: str
+    mpn: str
+    dnp: bool
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    na < nb
+}
+
+priv fn push_csv_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34) // '"'
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(34)
+            out.push_byte(34)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+}
+
+priv fn sorted_indices(items: [BomItem]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < items.len() {
+        order.push(i)
+        i = i + 1
+    }
+    let k: u64 = 1
+    while k < order.len() {
+        let key = order[k]
+        let j = k
+        while j > 0 && str_less(items[key].refdes, items[order[j - 1]].refdes) {
+            order[j] = order[j - 1]
+            j = j - 1
+        }
+        order[j] = key
+        k = k + 1
+    }
+    order
+}
+
+priv fn render_bom_csv(items: [BomItem], opts: BomOptions) -> str {
+    let order = sorted_indices(items)
+    let out = std.bytes.Bytes.new()
+    if opts.include_mpn {
+        out.push_str("\"Refs\",\"Value\",\"Footprint\",\"Qty\",\"DNP\",\"MPN\"\n")
+    } else {
+        out.push_str("\"Refs\",\"Value\",\"Footprint\",\"Qty\",\"DNP\"\n")
+    }
+
+    if !opts.group {
+        let i: u64 = 0
+        while i < order.len() {
+            let it = items[order[i]]
+            push_csv_quoted(mut out, it.refdes)
+            out.push_byte(44)
+            push_csv_quoted(mut out, it.value)
+            out.push_byte(44)
+            push_csv_quoted(mut out, it.footprint)
+            out.push_str(",\"1\",")
+            push_csv_quoted(mut out, if it.dnp { "DNP" } else { "" })
+            if opts.include_mpn {
+                out.push_byte(44)
+                push_csv_quoted(mut out, it.mpn)
+            }
+            out.push_byte(10)
+            i = i + 1
+        }
+    } else {
+        let groups: Vec<BomGroup> = []
+        let i: u64 = 0
+        while i < order.len() {
+            let it = items[order[i]]
+            let found = false
+            let g: u64 = 0
+            while g < groups.len() {
+                if groups[g].value == it.value &&
+                   groups[g].footprint == it.footprint &&
+                   groups[g].dnp == it.dnp &&
+                   (!opts.include_mpn || groups[g].mpn == it.mpn) {
+                    groups[g].refs.push(it.refdes.clone())
+                    found = true
+                    break
+                }
+                g = g + 1
+            }
+            if !found {
+                let r: Vec<str> = []
+                r.push(it.refdes.clone())
+                groups.push(BomGroup {
+                    refs: move r,
+                    value: it.value.clone(),
+                    footprint: it.footprint.clone(),
+                    mpn: it.mpn.clone(),
+                    dnp: it.dnp,
+                })
+            }
+            i = i + 1
+        }
+
+        let gi: u64 = 0
+        while gi < groups.len() {
+            let grp = groups[gi]
+            let joined = std.bytes.Bytes.new()
+            let ri: u64 = 0
+            while ri < grp.refs.len() {
+                if ri > 0 { joined.push_byte(44) }
+                joined.push_str(grp.refs[ri])
+                ri = ri + 1
+            }
+            let refs_str = try { joined.to_str()? } catch { std.Malformed { .. } => "" }
+            push_csv_quoted(mut out, refs_str)
+            out.push_byte(44)
+            push_csv_quoted(mut out, grp.value)
+            out.push_byte(44)
+            push_csv_quoted(mut out, grp.footprint)
+            out.push_str(",\"")
+            out.push_u64(grp.refs.len())
+            out.push_str("\",")
+            push_csv_quoted(mut out, if grp.dnp { "DNP" } else { "" })
+            if opts.include_mpn {
+                out.push_byte(44)
+                push_csv_quoted(mut out, grp.mpn)
+            }
+            out.push_byte(10)
+            gi = gi + 1
+        }
+    }
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn export_pcb_bom_csv(board: kicad_cli.model.BoardModel, opts: BomOptions) -> str {
+    let items: Vec<BomItem> = []
+    let i: u64 = 0
+    while i < board.footprints.len() {
+        let fp = board.footprints[i]
+        let keep = !fp.exclude_from_bom && fp.refdes.len() > 0
+        if keep && opts.exclude_dnp && fp.dnp { keep = false }
+        if keep {
+            items.push(BomItem {
+                refdes: fp.refdes.clone(),
+                value: fp.value.clone(),
+                footprint: fp.lib_id.clone(),
+                mpn: fp.mpn.clone(),
+                dnp: fp.dnp,
+            })
+        }
+        i = i + 1
+    }
+    render_bom_csv(items, opts)
+}
+
+pub fn export_sch_bom_csv(sch: kicad_cli.model.SchModel, opts: BomOptions) -> str {
+    let items: Vec<BomItem> = []
+    let i: u64 = 0
+    while i < sch.symbols.len() {
+        let sym = sch.symbols[i]
+        let is_power = sym.refdes.starts_with("#")
+        let keep = sym.in_bom && !sym.exclude_from_bom && !is_power && sym.refdes.len() > 0
+        if keep && opts.exclude_dnp && sym.dnp { keep = false }
+        if keep {
+            // Avoid duplicating multi-unit symbols with identical refdes
+            let dup = false
+            let j: u64 = 0
+            while j < items.len() {
+                if items[j].refdes == sym.refdes {
+                    dup = true
+                    break
+                }
+                j = j + 1
+            }
+            if !dup {
+                items.push(BomItem {
+                    refdes: sym.refdes.clone(),
+                    value: sym.value.clone(),
+                    footprint: sym.footprint.clone(),
+                    mpn: sym.mpn.clone(),
+                    dnp: sym.dnp,
+                })
+            }
+        }
+        i = i + 1
+    }
+    render_bom_csv(items, opts)
+}
+
+pub fn export_sch_bom_xml(sch: kicad_cli.model.SchModel, source_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<export version=\"E\">\n")
+    out.push_str("  <design>\n")
+    out.push_str("    <source>")
+    push_xml_escaped(mut out, source_path)
+    out.push_str("</source>\n")
+    out.push_str("    <tool>Eeschema 10.99.0-bp.17.4 (blood-kicad-cli)</tool>\n")
+    out.push_str("  </design>\n")
+    out.push_str("  <components>\n")
+
+    // Collect deduplicated, sorted symbol indices
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < sch.symbols.len() {
+        let s = sch.symbols[i]
+        if s.in_bom && !s.exclude_from_bom && !s.refdes.starts_with("#") && s.refdes.len() > 0 {
+            let dup = false
+            let j: u64 = 0
+            while j < order.len() {
+                if sch.symbols[order[j]].refdes == s.refdes {
+                    dup = true
+                    break
+                }
+                j = j + 1
+            }
+            if !dup {
+                order.push(i)
+            }
+        }
+        i = i + 1
+    }
+
+    let k: u64 = 1
+    while k < order.len() {
+        let key = order[k]
+        let j = k
+        while j > 0 && str_less(sch.symbols[key].refdes, sch.symbols[order[j - 1]].refdes) {
+            order[j] = order[j - 1]
+            j = j - 1
+        }
+        order[j] = key
+        k = k + 1
+    }
+
+    let si: u64 = 0
+    while si < order.len() {
+        let s = sch.symbols[order[si]]
+        out.push_str("    <comp ref=\"")
+        push_xml_escaped(mut out, s.refdes)
+        out.push_str("\">\n")
+        out.push_str("      <value>")
+        push_xml_escaped(mut out, s.value)
+        out.push_str("</value>\n")
+        if s.footprint.len() > 0 {
+            out.push_str("      <footprint>")
+            push_xml_escaped(mut out, s.footprint)
+            out.push_str("</footprint>\n")
+        }
+        if s.datasheet.len() > 0 {
+            out.push_str("      <datasheet>")
+            push_xml_escaped(mut out, s.datasheet)
+            out.push_str("</datasheet>\n")
+        }
+        if s.props.len() > 0 {
+            out.push_str("      <fields>\n")
+            let pi: u64 = 0
+            while pi < s.props.len() {
+                let p = s.props[pi]
+                if p.key != "Reference" && p.key != "Value" {
+                    out.push_str("        <field name=\"")
+                    push_xml_escaped(mut out, p.key)
+                    out.push_str("\">")
+                    push_xml_escaped(mut out, p.val)
+                    out.push_str("</field>\n")
+                }
+                pi = pi + 1
+            }
+            out.push_str("      </fields>\n")
+        }
+        out.push_str("    </comp>\n")
+        si = si + 1
+    }
+
+    out.push_str("  </components>\n")
+    out.push_str("</export>\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "pcb and sch bom csv and xml" {
+    let pcb_src = r#"(kicad_pcb
+      (version 20261031)
+      (footprint "QPP:C_0603_1608Metric"
+        (layer "F.Cu")
+        (property "Reference" "C2")
+        (property "Value" "100nF")
+        (property "MPN" "CL10B104KB8NNNC")
+      )
+      (footprint "QPP:C_0603_1608Metric"
+        (layer "F.Cu")
+        (property "Reference" "C1")
+        (property "Value" "100nF")
+        (property "MPN" "CL10B104KB8NNNC")
+      )
+      (footprint "QPP:R_0603_1608Metric"
+        (layer "F.Cu")
+        (attr smd dnp)
+        (property "Reference" "R1")
+        (property "Value" "10k")
+      )
+    )"#
+    let board = kicad_cli.model.parse_board(pcb_src, "test")
+    let ungrouped = export_pcb_bom_csv(board, BomOptions {})
+    assert ungrouped.starts_with("\"Refs\",\"Value\",\"Footprint\",\"Qty\",\"DNP\"\n")
+    assert ungrouped.contains("\"C1\",\"100nF\",\"QPP:C_0603_1608Metric\",\"1\",\"\"\n")
+    assert ungrouped.contains("\"R1\",\"10k\",\"QPP:R_0603_1608Metric\",\"1\",\"DNP\"\n")
+
+    let grouped = export_pcb_bom_csv(board, BomOptions { group: true, exclude_dnp: true, include_mpn: true })
+    assert grouped.contains("\"C1,C2\",\"100nF\",\"QPP:C_0603_1608Metric\",\"2\",\"\",\"CL10B104KB8NNNC\"\n")
+    assert !grouped.contains("R1")
+
+    let sch_src = r##"(kicad_sch
+      (version 20261130)
+      (symbol (lib_id "Device:R") (in_bom yes) (dnp no)
+        (property "Reference" "R10")
+        (property "Value" "4.7k")
+        (property "Footprint" "QPP:R_0603")
+        (property "MPN" "RC0603FR-074K7L")
+      )
+      (symbol (lib_id "power:GND") (in_bom yes)
+        (property "Reference" "#PWR01")
+        (property "Value" "GND")
+      )
+    )"##
+    let sch = kicad_cli.model.parse_schematic(sch_src, "test")
+    let xml = export_sch_bom_xml(sch, "test.kicad_sch")
+    assert xml.contains("<export version=\"E\">")
+    assert xml.contains("<comp ref=\"R10\">")
+    assert xml.contains("<field name=\"MPN\">RC0603FR-074K7L</field>")
+    assert !xml.contains("#PWR01")
+}

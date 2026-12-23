@@ -1,0 +1,200 @@
+namespace kicad_cli.pdf;
+
+// 1 mm = 72 / 25.4 pt = 2.834645669291339 pt
+// In nanometer units: pt = nm * 72 / 25_400_000.
+// We express pt scaled by 1_000_000 (micro-pt) so push_nm_mm(..., 3) prints exact points with 3 decimals!
+fn nm_to_upt(nm: i64) -> i64 {
+    (nm.to_f64() * 2.834645669291339).to_i64()
+}
+
+fn push_pt(mut out: std.bytes.Bytes, nm: i64) {
+    kicad_cli.model.push_nm_mm(mut out, nm_to_upt(nm), 3)
+}
+
+fn push_xref_entry(mut out: std.bytes.Bytes, offset: u64) {
+    // 10-digit zero-padded offset + " 00000 n \n"
+    let s = std.bytes.Bytes.new()
+    s.push_u64(offset)
+    let len = s.len()
+    let pad: u64 = if len < 10 { 10 - len } else { 0 }
+    let k: u64 = 0
+    while k < pad {
+        out.push_byte(48)
+        k = k + 1
+    }
+    out.push_bytes(s.view_of())
+    out.push_str(" 00000 n \n")
+}
+
+fn layer_rgb(layer: str) -> str {
+    if layer == "F.Cu" { return "0.78 0.20 0.20" }
+    if layer == "B.Cu" { return "0.30 0.50 0.77" }
+    if layer == "Edge.Cuts" { return "0.75 0.75 0.00" }
+    if layer == "F.SilkS" || layer == "F.Silkscreen" { return "0.20 0.20 0.20" }
+    "0.35 0.35 0.35"
+}
+
+pub fn export_board_pdf(board: kicad_cli.model.BoardModel, layers: [str]) -> str {
+    let bb: kicad_cli.model.BBox = kicad_cli.model.board_edge_bbox(board)
+    let margin: i64 = 5000000 // 5 mm
+    let min_x = if bb.valid { bb.min_x - margin } else { 0 }
+    let min_y = if bb.valid { bb.min_y - margin } else { 0 }
+    let w_nm = if bb.valid { (bb.max_x - bb.min_x) + margin * 2 } else { 100000000 }
+    let h_nm = if bb.valid { (bb.max_y - bb.min_y) + margin * 2 } else { 100000000 }
+
+    // Build PDF content stream (PDF Y increases upward: py = h_nm - (y - min_y))
+    let stream = std.bytes.Bytes.with_capacity(65536)
+    stream.push_str("1 J 1 j\n") // round line cap & join
+
+    let li: u64 = 0
+    while li < layers.len() {
+        let lay = layers[li]
+        let rgb = layer_rgb(lay)
+        stream.push_str("${rgb} RG ${rgb} rg\n")
+
+        // Zones
+        let i: u64 = 0
+        while i < board.zones.len() {
+            if board.zones[i].layer == lay {
+                let j: u64 = 0
+                while j < board.zones[i].polys.len() {
+                    let poly = board.zones[i].polys[j]
+                    if poly.len() >= 3 {
+                        push_pt(mut stream, poly[0].x - min_x)
+                        stream.push_byte(32)
+                        push_pt(mut stream, h_nm - (poly[0].y - min_y))
+                        stream.push_str(" m\n")
+                        let k: u64 = 1
+                        while k < poly.len() {
+                            push_pt(mut stream, poly[k].x - min_x)
+                            stream.push_byte(32)
+                            push_pt(mut stream, h_nm - (poly[k].y - min_y))
+                            stream.push_str(" l\n")
+                            k = k + 1
+                        }
+                        stream.push_str("h f\n")
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+
+        // Segments
+        i = 0
+        while i < board.segments.len() {
+            if board.segments[i].layer == lay {
+                let s = board.segments[i]
+                push_pt(mut stream, s.width_nm)
+                stream.push_str(" w ")
+                push_pt(mut stream, s.x1 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (s.y1 - min_y))
+                stream.push_str(" m ")
+                push_pt(mut stream, s.x2 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (s.y2 - min_y))
+                stream.push_str(" l S\n")
+            }
+            i = i + 1
+        }
+
+        // Pads (axis-aligned bounding boxes)
+        i = 0
+        while i < board.footprints.len() {
+            let j: u64 = 0
+            while j < board.footprints[i].pads.len() {
+                if kicad_cli.model.pad_on_layer(board.footprints[i].pads[j], lay) {
+                    let p = board.footprints[i].pads[j]
+                    push_pt(mut stream, p.x - p.sx / 2 - min_x)
+                    stream.push_byte(32)
+                    push_pt(mut stream, h_nm - (p.y + p.sy / 2 - min_y))
+                    stream.push_byte(32)
+                    push_pt(mut stream, p.sx)
+                    stream.push_byte(32)
+                    push_pt(mut stream, p.sy)
+                    stream.push_str(" re f\n")
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        // Graphic lines
+        i = 0
+        while i < board.gr_lines.len() {
+            if board.gr_lines[i].layer == lay {
+                let l = board.gr_lines[i]
+                push_pt(mut stream, l.width_nm)
+                stream.push_str(" w ")
+                push_pt(mut stream, l.x1 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (l.y1 - min_y))
+                stream.push_str(" m ")
+                push_pt(mut stream, l.x2 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (l.y2 - min_y))
+                stream.push_str(" l S\n")
+            }
+            i = i + 1
+        }
+
+        // Graphic arcs
+        i = 0
+        while i < board.gr_arcs.len() {
+            if board.gr_arcs[i].layer == lay {
+                let a = board.gr_arcs[i]
+                push_pt(mut stream, a.width_nm)
+                stream.push_str(" w ")
+                push_pt(mut stream, a.x1 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (a.y1 - min_y))
+                stream.push_str(" m ")
+                push_pt(mut stream, a.mx - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (a.my - min_y))
+                stream.push_str(" l ")
+                push_pt(mut stream, a.x2 - min_x)
+                stream.push_byte(32)
+                push_pt(mut stream, h_nm - (a.y2 - min_y))
+                stream.push_str(" l S\n")
+            }
+            i = i + 1
+        }
+
+        li = li + 1
+    }
+
+    // Assemble PDF 1.4 objects with exact xref offsets
+    let out = std.bytes.Bytes.with_capacity(stream.len() + 1024)
+    out.push_str("%PDF-1.4\n")
+    let off1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let off3 = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    push_pt(mut out, w_nm)
+    out.push_byte(32)
+    push_pt(mut out, h_nm)
+    out.push_str("] /Contents 4 0 R >>\nendobj\n")
+    let off4 = out.len()
+    out.push_str("4 0 obj\n<< /Length ")
+    out.push_u64(stream.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(stream.view_of())
+    out.push_str("endstream\nendobj\n")
+
+    let xref_off = out.len()
+    out.push_str("xref\n0 5\n")
+    out.push_str("0000000000 65535 f \n")
+    push_xref_entry(mut out, off1)
+    push_xref_entry(mut out, off2)
+    push_xref_entry(mut out, off3)
+    push_xref_entry(mut out, off4)
+    out.push_str("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "%PDF-1.4\n%%EOF\n" }
+}
