@@ -178,8 +178,11 @@ impl BladePipelines {
             write_mask: gpu::ColorWrites::default(),
         }];
 
-        Self {
-            quads: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+        // Compile independent pipelines on the Vulkan driver concurrently.
+        // Descriptors borrow the local shader and layouts, so join every
+        // worker before leaving this scope. Keep non-Linux backends serial.
+        let quads = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "quads",
                 data_layouts: &[&ShaderQuadsData::layout()],
                 vertex: shader.at("vs_quad"),
@@ -192,8 +195,10 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_quad")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            shadows: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let shadows = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "shadows",
                 data_layouts: &[&ShaderShadowsData::layout()],
                 vertex: shader.at("vs_shadow"),
@@ -206,8 +211,10 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_shadow")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            path_rasterization: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let path_rasterization = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "path_rasterization",
                 data_layouts: &[&ShaderPathRasterizationData::layout()],
                 vertex: shader.at("vs_path_rasterization"),
@@ -234,8 +241,10 @@ impl BladePipelines {
                     sample_count: path_sample_count,
                     ..Default::default()
                 },
-            }),
-            paths: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let paths = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "paths",
                 data_layouts: &[&ShaderPathsData::layout()],
                 vertex: shader.at("vs_path"),
@@ -255,8 +264,10 @@ impl BladePipelines {
                     write_mask: gpu::ColorWrites::default(),
                 }],
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            underlines: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let underlines = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "underlines",
                 data_layouts: &[&ShaderUnderlinesData::layout()],
                 vertex: shader.at("vs_underline"),
@@ -269,8 +280,10 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_underline")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            mono_sprites: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let mono_sprites = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "mono-sprites",
                 data_layouts: &[&ShaderMonoSpritesData::layout()],
                 vertex: shader.at("vs_mono_sprite"),
@@ -283,8 +296,10 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_mono_sprite")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            poly_sprites: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let poly_sprites = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "poly-sprites",
                 data_layouts: &[&ShaderPolySpritesData::layout()],
                 vertex: shader.at("vs_poly_sprite"),
@@ -297,8 +312,10 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_poly_sprite")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
-            surfaces: gpu.create_render_pipeline(gpu::RenderPipelineDesc {
+            })
+        };
+        let surfaces = || {
+            gpu.create_render_pipeline(gpu::RenderPipelineDesc {
                 name: "surfaces",
                 data_layouts: &[&ShaderSurfacesData::layout()],
                 vertex: shader.at("vs_surface"),
@@ -311,7 +328,40 @@ impl BladePipelines {
                 fragment: Some(shader.at("fs_surface")),
                 color_targets,
                 multisample_state: gpu::MultisampleState::default(),
-            }),
+            })
+        };
+
+        #[cfg(target_os = "linux")]
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+            return std::thread::scope(|scope| {
+                let a = scope.spawn(|| (quads(), shadows()));
+                let b = scope.spawn(|| (path_rasterization(), paths()));
+                let c = scope.spawn(|| (mono_sprites(), poly_sprites()));
+                let (underlines, surfaces) = (underlines(), surfaces());
+                let (quads, shadows) = a.join().unwrap();
+                let (path_rasterization, paths) = b.join().unwrap();
+                let (mono_sprites, poly_sprites) = c.join().unwrap();
+                Self {
+                    quads,
+                    shadows,
+                    path_rasterization,
+                    paths,
+                    underlines,
+                    mono_sprites,
+                    poly_sprites,
+                    surfaces,
+                }
+            });
+        }
+        Self {
+            quads: quads(),
+            shadows: shadows(),
+            path_rasterization: path_rasterization(),
+            paths: paths(),
+            underlines: underlines(),
+            mono_sprites: mono_sprites(),
+            poly_sprites: poly_sprites(),
+            surfaces: surfaces(),
         }
     }
 
@@ -364,6 +414,15 @@ impl BladeRenderer {
         window: &I,
         config: BladeSurfaceConfig,
     ) -> anyhow::Result<Self> {
+        // Opt-in stage durations for the standalone startup benchmark.
+        let mut stamp = std::env::var_os("KB_PROFILE_GPU").map(|_| std::time::Instant::now());
+        let mut stage = |name: &str| {
+            if let Some(start) = stamp.as_mut() {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(r#"{{"timing":"{name}","ms":{ms:.3}}}"#);
+                *start = std::time::Instant::now();
+            }
+        };
         let surface_config = gpu::SurfaceConfig {
             size: config.size,
             usage: gpu::TextureUsage::TARGET,
@@ -377,6 +436,7 @@ impl BladeRenderer {
             .create_surface_configured(window, surface_config)
             .map_err(|err| anyhow::anyhow!("Failed to create surface: {err:?}"))?;
 
+        stage("blade_surface");
         let command_encoder = context.gpu.create_command_encoder(gpu::CommandEncoderDesc {
             name: "main",
             buffer_count: 2,
@@ -387,6 +447,7 @@ impl BladeRenderer {
             surface.info(),
             rendering_parameters.path_sample_count,
         );
+        stage("blade_pipelines");
         let instance_belt = BufferBelt::new(BufferBeltDescriptor {
             memory: gpu::Memory::Shared,
             min_chunk_size: 0x1000,
