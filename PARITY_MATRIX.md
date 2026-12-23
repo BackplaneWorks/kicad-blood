@@ -145,3 +145,9 @@ Blood 0.0.20 passed 13/13 tests (`blood check` OK; `blood test pkg/pcbnew/ratsne
 JSON IPC dispatch entrypoints ready for Wing 1 `pkg/kicad_ffi`:
 - `eeschema.netlist.dispatch`: `sch.export_netlist`, `sch.export_bom`, `sch.export_spice`, `sch.annotate`, `sch.symlib_lookup` (typed `LookupResult`: `Found`, `MissingTableRow`, `UnloadableFile`, `MissingSymbol`).
 - `pcbnew.stackup.dispatch`: `pcb.query_stackup`, `pcb.query_impedance`, `pcb.query_netclass`.
+
+### Reading stored zone geometry (a98f2ec)
+
+The Blood reader matched 1,941/1,941 cached copper regions across 16 layers against KiCad CLI 10.99.0-bp.17.4 Gerbers exported without refill. Quad Power Profiler matched 1,750/1,750 over six layers, usb test board 74/74 over six, and MVAVE FM1 117/117 over four. The comparison checks the multiset of undirected nonzero edges per region in nm, including repeated hole bridges. It ignores winding, start index, net identity and region order. Regeneration results remain separate in the polygon section above.
+
+From `pkg/pcbnew`, run `blood build pcbnew.zone_io.main -o PROBE` and `python3 zone_io_oracle.py --cli KICAD_CLI PROBE BOARD...`. The combined polygon and zone suites passed 13/13 on both VM and native. The in-memory `pcbnew.zone_io.dispatch` supports `QueryNetPoursAndIslands` on board text and `zone.patch` on one UUID-checked zone. The host must supply resolved net names, pre-fractured contours and transaction checks. Transport binding, footprint-local zones, thermal spoke classification and reopening changed boards in KiCad remain unverified.
