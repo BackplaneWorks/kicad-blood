@@ -105,6 +105,7 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    locked: HashMap<u64, bool>,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
     kind: u32,
@@ -242,6 +243,7 @@ impl Doc {
         self.ids.clear();
         self.index.clear();
         self.refs = None;
+        self.locked.clear();
         for (i, t) in self.items.iter().enumerate() {
             let id = if t.parent != KB_NONE {
                 *self
@@ -786,8 +788,14 @@ impl Session for Doc {
         let t = self.get(id)?;
         let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
             false
+        } else if let Some(&value) = self.locked.get(&id) {
+            value
         } else {
-            self.expression(t)?.flag("locked")
+            // Hundreds of filled contours can share a single large zone.
+            // Read its source once per revision, including for marquee picks.
+            let value = self.expression(t)?.flag("locked");
+            self.locked.insert(id, value);
+            value
         };
         Ok((kind_name(t).into(), locked))
     }
