@@ -1,0 +1,320 @@
+namespace pcbnew.polygon
+
+/// One layer at a time. Obstacles are actual copper outlines (including tracks,
+/// vias and pads). Keepouts and already resolved priority pours use gap zero
+/// when they already include their clearance.
+@derive(std.Json)
+pub struct Obstacle {
+    pub rings: Vec<Vec<Point>>
+    pub gap: i64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct Thermal {
+    pub center: Point
+    pub radius: i64
+    pub gap: i64
+    pub width: i64
+    pub angle_rad: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Zone {
+    pub outline: Vec<Vec<Point>>
+    pub priority: i64 = 0
+    pub net: i64 = 0
+    pub clearance: i64 = 0
+    pub minimum: i64 = 0
+    pub half_steps: u64 = 8
+    pub obstacles: Vec<Obstacle> = []
+    pub thermals: Vec<Thermal> = []
+    pub anchors: Vec<Point> = []
+    pub remove_islands: bool = false
+    pub island_area_nm2: i64 = 0
+    pub hatch_pitch: i64 = 0
+    pub hatch_width: i64 = 0
+}
+
+priv fn hatch(paths: Vec<Vec<Point>>, pitch: i64, width: i64) -> Vec<Vec<Point>> {
+    if paths.is_empty() || pitch <= width || width <= 0 { return paths.clone() }
+    let first = paths[0][0]
+    let x0 = first.x
+    let y0 = first.y
+    let x1 = x0
+    let y1 = y0
+    for ring in paths {
+        for p in ring {
+            x0 = std.num.min(x0, p.x)
+            y0 = std.num.min(y0, p.y)
+            x1 = std.num.max(x1, p.x)
+            y1 = std.num.max(y1, p.y)
+        }
+    }
+    let cuts: Vec<Vec<Point>> = []
+    let x = x0 + width
+    while x < x1 - width {
+        let y = y0 + width
+        while y < y1 - width {
+            cuts.push(rectangle(x, y, std.num.min(x + pitch - width, x1 - width),
+                                std.num.min(y + pitch - width, y1 - width)))
+            y += pitch
+        }
+        x += pitch
+    }
+    boolean(paths, cuts, .Difference)
+}
+
+priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let keep: Vec<Vec<Point>> = []
+    for ring in paths {
+        let shell: Vec<Vec<Point>> = [ring.clone()]
+        let area = area2(shell)
+        if area <= 0 { continue }
+        let component = shell.clone()
+        for other in paths {
+            let hole: Vec<Vec<Point>> = [other.clone()]
+            if area2(hole) < 0 && contains(shell, other[0]) {
+                component.push(other.clone())
+            }
+        }
+        let connected = for p in z.anchors {
+            if contains(component, p) { break true }
+        } else { false }
+        if connected || (z.island_area_nm2 > 0 && area2(component) >= 2 * z.island_area_nm2) {
+            for r in component { keep.push(r.clone()) }
+        }
+    }
+    keep
+}
+
+priv fn relief(t: Thermal, steps: u64) -> Vec<Vec<Point>> {
+    let reach = t.radius + t.gap
+    let disk: Vec<Vec<Point>> = [capsule(t.center, t.center, reach, steps)]
+    let bars: Vec<Vec<Point>> = []
+    for i in 0..2 {
+        let angle = t.angle_rad + i.to_f64() * 1.5707963267948966
+        bars.push(capsule(radial(t.center, reach, angle),
+                          radial(t.center, -reach, angle), t.width / 2, steps))
+    }
+    boolean(disk, bars, .Difference)
+}
+
+pub fn fill(z: Zone) -> Vec<Vec<Point>> {
+    let copper = boolean(z.outline, [], .Union)
+    for item in z.obstacles {
+        if !overlaps(z.outline, item.rings, item.gap) { continue }
+        let exclusion = offset(item.rings, item.gap, z.half_steps)
+        copper = boolean(copper, exclusion, .Difference)
+    }
+    for t in z.thermals {
+        if !overlaps(z.outline, [[t.center]], t.radius + t.gap) { continue }
+        copper = boolean(copper, relief(t, z.half_steps), .Difference)
+    }
+    copper = hatch(copper, z.hatch_pitch, z.hatch_width)
+    // KiCad zone_filler.cpp retains a 1 um tolerance on either side.
+    let radius = z.minimum / 2 - 1000
+    if radius > 1000 {
+        let core = offset(copper, -radius, z.half_steps)
+        copper = boolean(copper, offset(core, radius, z.half_steps), .Intersection)
+    }
+    if z.remove_islands { return islands(copper, z) }
+    copper
+}
+
+/// A layer transaction owns its staging buffer. Abandoning the job has no
+/// effect on the caller's committed fills. One advance produces one progress
+/// event, allowing cancellation between pours.
+pub struct Refill {
+    priv order: Vec<u64>
+    priv pending: Vec<bool>
+    priv cursor: u64
+    priv staged: Vec<Vec<Vec<Point>>>
+}
+
+priv fn overlaps(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, gap: i64) -> bool {
+    if a.is_empty() || a[0].is_empty() { return false }
+    let lo = a[0][0]
+    let hi = lo
+    for ring in a {
+        for p in ring {
+            lo.x = std.num.min(lo.x, p.x)
+            lo.y = std.num.min(lo.y, p.y)
+            hi.x = std.num.max(hi.x, p.x)
+            hi.y = std.num.max(hi.y, p.y)
+        }
+    }
+    let left = true
+    let right = true
+    let top = true
+    let bottom = true
+    for ring in b {
+        for p in ring {
+            left = left && p.x < lo.x - gap
+            right = right && p.x > hi.x + gap
+            top = top && p.y < lo.y - gap
+            bottom = bottom && p.y > hi.y + gap
+        }
+    }
+    !(left || right || top || bottom)
+}
+
+/// Pass previous fills in zone index order and invalidate each directly
+/// edited zone. Reorder, net, priority or clearance changes require a fresh
+/// layer (empty previous). Geometry edits propagate via old and new extents.
+pub fn begin(zones: Vec<Zone>, move previous: Vec<Vec<Vec<Point>>>, dirty: Vec<u64>) -> Refill {
+    let order: Vec<u64> = []
+    let pending: Vec<bool> = []
+    let full = previous.len() != zones.len()
+    if full { previous.clear() }
+    for i in 0..zones.len() {
+        order.push(i)
+        pending.push(full)
+        if full { previous.push([]) }
+    }
+    for i in dirty {
+        if i < zones.len() { pending[i] = true }
+    }
+    order.sort_by { i, j => if zones[i].priority > zones[j].priority { .Less }
+        else if zones[i].priority < zones[j].priority { .Greater } else { .Equal } }
+    Refill { order: move order, pending: move pending, cursor: 0, staged: move previous }
+}
+
+pub fn advance(mut job: Refill, zones: Vec<Zone>) -> Option<u64> {
+    while job.cursor < job.order.len() {
+        let i = job.order[job.cursor]
+        job.cursor += 1
+        if !job.pending[i] { continue }
+        let z = zones[i].clone()
+        for j in job.order {
+            if j == i { break }
+            if z.net != 0 && z.net == zones[j].net { continue }
+            let gap = std.num.max(z.clearance, zones[j].clearance)
+            if overlaps(z.outline, job.staged[j], gap) {
+                z.obstacles.push(Obstacle { rings: job.staged[j].clone(), gap })
+            }
+        }
+        let output = fill(z)
+        for k in job.cursor..job.order.len() {
+            let j = job.order[k]
+            if job.pending[j] || (z.net != 0 && z.net == zones[j].net) { continue }
+            let gap = std.num.max(z.clearance, zones[j].clearance)
+            if overlaps(zones[j].outline, job.staged[i], gap) || overlaps(zones[j].outline, output, gap) {
+                job.pending[j] = true
+            }
+        }
+        job.staged[i] = move output
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn commit(move job: Refill) -> Option<Vec<Vec<Vec<Point>>>> {
+    if job.cursor < job.order.len() { return .None }
+    .Some(move job.staged)
+}
+
+pub fn fill_layer(zones: Vec<Zone>) -> Vec<Vec<Vec<Point>>> {
+    let job = begin(zones, [], [])
+    while advance(mut job, zones).is_some() {}
+    job.staged
+}
+
+/// Taper from a round pad's perpendicular diameter to the track edges.
+pub fn teardrop(center: Point, end: Point, radius: i64, width: i64, length: i64) -> Vec<Point> {
+    let u = sub(end, center)
+    let distance = std.f64.sqrt((u.x * u.x + u.y * u.y).to_f64()).to_i64()
+    if width <= 0 || width >= radius * 2 || distance <= radius || length <= 0 { return [] }
+    let angle = std.f64.atan2(u.y.to_f64(), u.x.to_f64())
+    let normal = angle + 1.5707963267948966
+    let tip = radial(center, std.num.min(distance, radius + length), angle)
+    [radial(center, -radius, normal), radial(tip, -width / 2, normal),
+     radial(tip, width / 2, normal), radial(center, radius, normal)]
+}
+
+pub fn fill_json(input: str) -> str fails { std.json.Bad } {
+    let z = std.json.decode<Zone>(input)?
+    std.json.encode(fill(z))
+}
+
+/// Standalone JSON batch driver for the zone oracle.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut data) ?? 0) > 0 {}
+        let input = data.to_str() ?? ""
+        let args = std.os.args()
+        let op = if args.is_empty() { "zone.fill" } else { args[0].clone() }
+        for line in input.lines() {
+            let result = dispatch(op, line) catch { std.json.Bad { .. } => { return 2 } }
+            let .Some(output) = result else { return 2 }
+            std.sys.Stdio.write_out("$output\n") catch { std.sys.IoError { .. } => { return 3 } }
+        }
+        0
+    }
+}
+
+@derive(std.Json)
+priv struct ClipRequest {
+    a: Vec<Vec<Point>>
+    b: Vec<Vec<Point>>
+    op: Op
+}
+
+@derive(std.Json)
+priv struct OffsetRequest {
+    paths: Vec<Vec<Point>>
+    distance: i64
+    half_steps: u64 = 8
+}
+
+@derive(Copy, std.Json)
+priv struct DropRequest {
+    center: Point
+    end: Point
+    radius: i64
+    width: i64
+    length: i64
+}
+
+@derive(std.Json)
+priv struct Incremental {
+    zones: Vec<Zone>
+    previous: Vec<Vec<Vec<Point>>>
+    dirty: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct Batch {
+    changed: Vec<u64>
+    fills: Vec<Vec<Vec<Point>>>
+}
+
+/// Text boundary for kicad_ffi. None indicates an unknown operation.
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "zone.fill" { return .Some(fill_json(input)?) }
+    if op == "zone.fill_layer" {
+        let zones = std.json.decode<Vec<Zone>>(input)?
+        return .Some(std.json.encode(fill_layer(zones)))
+    }
+    if op == "zone.refill" {
+        let req = std.json.decode<Incremental>(input)?
+        let job = begin(req.zones, move req.previous, req.dirty)
+        let changed: Vec<u64> = []
+        while advance(mut job, req.zones) is .Some(i) { changed.push(i) }
+        let .Some(fills) = commit(move job) else { return .None }
+        return .Some(std.json.encode(Batch { changed: move changed, fills: move fills }))
+    }
+    if op == "zone.teardrop" {
+        let d = std.json.decode<DropRequest>(input)?
+        return .Some(std.json.encode(teardrop(d.center, d.end, d.radius, d.width, d.length)))
+    }
+    if op == "polygon.boolean" {
+        let c = std.json.decode<ClipRequest>(input)?
+        return .Some(std.json.encode(boolean(c.a, c.b, c.op)))
+    }
+    if op == "polygon.offset" {
+        let c = std.json.decode<OffsetRequest>(input)?
+        return .Some(std.json.encode(offset(c.paths, c.distance, c.half_steps)))
+    }
+    .None
+}

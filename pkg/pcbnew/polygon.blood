@@ -1,0 +1,264 @@
+namespace pcbnew.polygon
+
+@derive(Copy, Eq, std.Json)
+pub struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Op {
+    Union
+    Intersection
+    Difference
+    Xor
+}
+
+@derive(Copy)
+priv struct Edge {
+    a: Point
+    b: Point
+    second: bool
+}
+
+pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
+
+priv fn sub(a: Point, b: Point) -> Point { point(a.x - b.x, a.y - b.y) }
+priv fn cross(a: Point, b: Point) -> i64 { a.x * b.y - a.y * b.x }
+priv fn between(x: i64, a: i64, b: i64) -> bool {
+    (a <= x && x <= b) || (b <= x && x <= a)
+}
+
+// Compute round(x*n/d) by long division. Avoid the 96-bit intermediate.
+// n in [0,d], board span <= 1e9 nm on either axis.
+priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
+    if x < 0 { return -scaled(-x, n, d) }
+    let q: i64 = 0
+    let r: i64 = 0
+    let bit: i64 = 1073741824
+    while bit > 0 {
+        r = r * 2 + (x / bit % 2) * n
+        q = q * 2 + r / d
+        r %= d
+        bit /= 2
+    }
+    q + (if r * 2 >= d { 1 } else { 0 })
+}
+
+priv fn split(e: Edge, f: Edge, mut cuts: Vec<Point>) {
+    if std.num.max(e.a.x, e.b.x) < std.num.min(f.a.x, f.b.x)
+        || std.num.max(f.a.x, f.b.x) < std.num.min(e.a.x, e.b.x)
+        || std.num.max(e.a.y, e.b.y) < std.num.min(f.a.y, f.b.y)
+        || std.num.max(f.a.y, f.b.y) < std.num.min(e.a.y, e.b.y) { return }
+    let u = sub(e.b, e.a)
+    let v = sub(f.b, f.a)
+    let w = sub(f.a, e.a)
+    let d = cross(u, v)
+    let n = cross(w, v)
+    if d == 0 {
+        if n == 0 {
+            for p in [f.a, f.b] {
+                if between(p.x, e.a.x, e.b.x) && between(p.y, e.a.y, e.b.y) {
+                    cuts.push(p)
+                }
+            }
+        }
+        return
+    }
+    if !between(n, 0, d) || !between(cross(w, u), 0, d) { return }
+    if n == 0 || n == d { return }
+    let m = cross(w, u)
+    if m == 0 || m == d {
+        cuts.push(if m == 0 { f.a } else { f.b })
+        return
+    }
+    let sign: i64 = if d < 0 { -1 } else { 1 }
+    // Always round from the smaller coordinate for direction-independent ties.
+    cuts.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign),
+                    interpolate(e.a.y, e.b.y, n * sign, d * sign)))
+}
+
+priv fn interpolate(a: i64, b: i64, n: i64, d: i64) -> i64 {
+    if a <= b { a + scaled(b - a, n, d) } else { b + scaled(a - b, d - n, d) }
+}
+
+priv fn collect_edges(paths: Vec<Vec<Point>>, second: bool, mut edges: Vec<Edge>) {
+    for path in paths {
+        if path.len() < 3 { continue }
+        let a = path[path.len() - 1]
+        for b in path {
+            if a != b { edges.push(Edge { a, b, second }) }
+            a = b
+        }
+    }
+}
+
+// Sign at the midpoint plus a symbolic infinitesimal in direction normal.
+// Doubling coordinates preserves half-nm midpoints without floating point.
+priv fn positive(v: i64, eps: i64) -> bool { v > 0 || (v == 0 && eps > 0) }
+
+priv fn inside(edges: Vec<Edge>, mid: Point, normal: Point, op: Op) -> bool {
+    let a: i64 = 0
+    let b: i64 = 0
+    for e in edges {
+        let above = positive(2 * e.a.y - mid.y, -normal.y)
+        if above == positive(2 * e.b.y - mid.y, -normal.y) { continue }
+        let u = sub(e.b, e.a)
+        let w = point(mid.x - 2 * e.a.x, mid.y - 2 * e.a.y)
+        if positive(cross(u, w), cross(u, normal)) == above { continue }
+        let step: i64 = if above { -1 } else { 1 }
+        if e.second { b += step } else { a += step }
+    }
+    match op {
+        .Union => a != 0 || b != 0
+        .Intersection => a != 0 && b != 0
+        .Difference => a != 0 && b == 0
+        .Xor => (a != 0) != (b != 0)
+    }
+}
+
+pub fn contains(paths: Vec<Vec<Point>>, p: Point) -> bool {
+    let edges: Vec<Edge> = []
+    collect_edges(paths, false, mut edges)
+    inside(edges, point(2 * p.x, 2 * p.y), point(0, 0), .Union)
+}
+
+priv fn fragments(edges: Vec<Edge>) -> Vec<Edge> {
+    let result: Vec<Edge> = []
+    for e in edges {
+        let cuts: Vec<Point> = [e.a, e.b]
+        for f in edges { split(e, f, mut cuts) }
+        let u = sub(e.b, e.a)
+        cuts.sort_by { a, b =>
+            let delta = sub(a, b)
+            let projection = delta.x * u.x + delta.y * u.y
+            if projection < 0 { .Less } else if projection > 0 { .Greater } else { .Equal }
+        }
+        for i in 1..cuts.len() {
+            let a = cuts[i - 1]
+            let b = cuts[i]
+            if a != b { result.push(Edge { a, b, second: e.second }) }
+        }
+    }
+    result
+}
+
+priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
+    let used: Vec<bool> = []
+    let paths: Vec<Vec<Point>> = []
+    for e in edges { used.push(false) }
+    for start in 0..edges.len() {
+        if used[start] { continue }
+        let path: Vec<Point> = []
+        let next = start
+        while next < edges.len() {
+            used[next] = true
+            let e = edges[next]
+            path.push(e.a)
+            if e.b == path[0] {
+                if path.len() >= 3 { paths.push(move path) }
+                break
+            }
+            next = edges.len()
+            let best: f64 = -4.0
+            let u = sub(e.b, e.a)
+            for i in 0..edges.len() {
+                if used[i] || edges[i].a != e.b { continue }
+                let v = sub(edges[i].b, e.b)
+                let angle = std.f64.atan2(cross(u, v).to_f64(), (u.x * v.x + u.y * v.y).to_f64())
+                if angle > best {
+                    next = i
+                    best = angle
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Nonzero winding fill. Implicitly closed rings in nm, positive exterior,
+/// negative holes. Intersections snap to the nearest nm before classification.
+pub fn boolean(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
+    if subject.is_empty() && (op == .Difference || op == .Intersection) { return [] }
+    if clip.is_empty() && op == .Intersection { return [] }
+    let edges: Vec<Edge> = []
+    collect_edges(subject, false, mut edges)
+    collect_edges(clip, true, mut edges)
+    let pieces = fragments(edges)
+    // Snapping can place another vertex on a fragment. Split again until stable.
+    for pass in 0..4 {
+        let refined = fragments(pieces)
+        if refined.len() == pieces.len() { break }
+        pieces = move refined
+    }
+    let boundary: Vec<Edge> = []
+    for e in pieces {
+        let mid = point(e.a.x + e.b.x, e.a.y + e.b.y)
+        let u = sub(e.b, e.a)
+        let left = inside(pieces, mid, point(-u.y, u.x), op)
+        let right = inside(pieces, mid, point(u.y, -u.x), op)
+        if left == right { continue }
+        let a = if left { e.a } else { e.b }
+        let b = if left { e.b } else { e.a }
+        let duplicate = for f in boundary {
+            if a == f.a && b == f.b { break true }
+        } else { false }
+        if !duplicate { boundary.push(Edge { a, b, second: false }) }
+    }
+    trace(boundary)
+}
+
+pub fn area2(paths: Vec<Vec<Point>>) -> i64 {
+    let area: i64 = 0
+    for p in paths {
+        if p.len() < 3 { continue }
+        for i in 2..p.len() { area += cross(sub(p[i - 1], p[0]), sub(p[i], p[0])) }
+    }
+    area
+}
+
+pub fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
+    [point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)]
+}
+
+priv fn radial(center: Point, radius: i64, angle: f64) -> Point {
+    point(center.x + std.f64.round(radius.to_f64() * std.f64.cos(angle)).to_i64(),
+          center.y + std.f64.round(radius.to_f64() * std.f64.sin(angle)).to_i64())
+}
+
+/// Swept disk for tracks and vias. half_steps controls the semicircle resolution.
+pub fn capsule(a: Point, b: Point, radius: i64, half_steps: u64) -> Vec<Point> {
+    let ring: Vec<Point> = []
+    if radius <= 0 { return ring }
+    let steps = std.num.clamp(half_steps, 2, 512)
+    let pi: f64 = 3.141592653589793
+    let u = sub(b, a)
+    let angle = if a == b { 0.0 } else { std.f64.atan2(u.y.to_f64(), u.x.to_f64()) }
+    for i in 0..=steps {
+        ring.push(radial(b, radius, angle + pi * (i.to_f64() / steps.to_f64() - 0.5)))
+    }
+    for i in 0..=steps {
+        if a != b || (i > 0 && i < steps) {
+            ring.push(radial(a, radius, angle + pi * (i.to_f64() / steps.to_f64() + 0.5)))
+        }
+    }
+    ring
+}
+
+/// Minkowski dilation/erosion by the swept boundary, including hole boundaries.
+/// Normalizing first removes interior seams that would cut into an erosion.
+pub fn offset(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64) -> Vec<Vec<Point>> {
+    if paths.is_empty() { return [] }
+    let base = boolean(paths, [], .Union)
+    if distance == 0 { return base }
+    let radius = if distance > 0 { distance } else { -distance }
+    let strokes: Vec<Vec<Point>> = []
+    for path in base {
+        let a = path[path.len() - 1]
+        for b in path {
+            strokes.push(capsule(a, b, radius, half_steps))
+            a = b
+        }
+    }
+    boolean(base, strokes, if distance > 0 { .Union } else { .Difference })
+}
