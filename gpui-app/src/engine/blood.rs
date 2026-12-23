@@ -1,0 +1,632 @@
+//! Blood owns the document. All arrays below are owned copies, valid for one
+//! revision. Handles never escape this module or have concurrent callers.
+use super::*;
+use crate::canvas::{Item, Shape, text_width};
+use kicad_blood_sys::*;
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::CStr,
+    sync::OnceLock,
+};
+
+type R<T> = Result<T, String>;
+type Raw = kicad_scene_Item;
+type Api = &'static Blood;
+
+// The runtime installs thread exit hooks, so never unload it while worker
+// threads still exist. A failed load may be retried.
+static LIB: OnceLock<Blood> = OnceLock::new();
+struct Thread(Api);
+impl Drop for Thread {
+    fn drop(&mut self) {
+        unsafe { self.0.blood_thread_leave() }
+    }
+}
+thread_local! { static THREAD: Thread = Thread(LIB.get().unwrap()); }
+
+fn api() -> Api {
+    THREAD.with(|t| t.0)
+}
+
+fn status(op: &str, code: i32) -> R<()> {
+    if code == KB_OK as i32 {
+        return Ok(());
+    }
+    let detail = match code {
+        0 => unsafe {
+            let msg = api().blood_last_trap_msg();
+            if msg.is_null() {
+                "runtime trap".into()
+            } else {
+                CStr::from_ptr(msg).to_string_lossy().into_owned()
+            }
+        },
+        KB_E_BUSY => "document busy".into(),
+        KB_E_STALE => "stale edit".into(),
+        KB_E_NOT_FOUND => "item or history entry not found".into(),
+        KB_E_PARSE => "parse failed".into(),
+        KB_E_REFUSED => "edit refused".into(),
+        KB_E_INVALID => "invalid operation".into(),
+        KB_E_IO => "file I/O error".into(),
+        _ => format!("status {code}"),
+    };
+    Err(format!("Blood {op}: {detail}"))
+}
+
+// FFI writes to an exclusive allocation and reports element counts. Start
+// with doc_info's known length, or retry the size query for variable results.
+fn read<T: Default + Clone>(
+    size: u64,
+    mut call: impl FnMut(*mut T, usize, *mut u64) -> i32,
+) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    let mut n = size;
+    for _ in 0..2 {
+        let len = usize::try_from(n).map_err(|e| e.to_string())?;
+        out.try_reserve(len).map_err(|e| e.to_string())?;
+        out.resize(len, T::default());
+        let code = call(out.as_mut_ptr(), len, &mut n);
+        if code == KB_E_SMALL {
+            continue;
+        }
+        status("read", code)?;
+        if n > len as u64 {
+            return Err("Blood returned invalid length".into());
+        }
+        out.truncate(n as usize);
+        return Ok(out);
+    }
+    Err("Blood result grew during read".into())
+}
+
+fn mm(n: i64) -> f64 {
+    n as f64 / 1e6
+}
+fn xy(x: i64, y: i64) -> XY {
+    [mm(x), mm(y)]
+}
+fn units(n: f64) -> R<i64> {
+    if !n.is_finite() || n.abs() > 1e10 {
+        return Err("Coordinate or angle out of range".into());
+    }
+    Ok((n * 1e6).round() as i64)
+}
+fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
+    v.get(start as usize..)
+        .and_then(|s| s.get(..n as usize))
+        .ok_or_else(|| "Invalid Blood array range".into())
+}
+
+#[derive(Default)]
+struct Doc {
+    h: u64,
+    rev: u64,
+    items: Vec<Raw>,
+    ids: Vec<u64>,
+    index: HashMap<u64, usize>,
+    stable: HashMap<(u64, u64), u64>,
+    strings: Vec<u8>,
+    layers: Vec<LayerInfo>,
+    scene: Option<Scene>,
+}
+impl Drop for Doc {
+    fn drop(&mut self) {
+        unsafe {
+            api().kb_doc_close(self.h);
+        }
+    }
+}
+
+pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    if LIB.get().is_none() {
+        // Only load the installed engine or an explicitly selected developer build.
+        let lib = unsafe { load()? };
+        if unsafe { lib.kb_abi_version() } != 1 {
+            return Err("Unsupported Blood ABI".into());
+        }
+        let _ = LIB.set(lib);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = 0;
+    status("open", unsafe {
+        api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h)
+    })?;
+    let mut doc = Doc::default();
+    doc.h = h;
+    doc.refresh()?;
+    Ok(Box::new(doc))
+}
+
+impl Doc {
+    fn text_at(&self, off: u32, len: u32) -> R<&str> {
+        std::str::from_utf8(slice(&self.strings, off, len)?).map_err(|e| e.to_string())
+    }
+    fn get(&self, id: u64) -> R<Raw> {
+        self.index
+            .get(&id)
+            .map(|&i| self.items[i])
+            .ok_or_else(|| format!("Unknown item {id}"))
+    }
+    fn refresh(&mut self) -> R<()> {
+        let h = self.h;
+        let a = api();
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
+        self.rev = info.revision;
+        self.scene = None;
+        self.items = read(info.item_count, |p, n, r| unsafe {
+            a.kb_scene_items(h, p, n, r)
+        })?;
+        self.strings = read(info.string_bytes, |p, n, r| unsafe {
+            a.kb_scene_strings(h, p, n, r)
+        })?;
+        self.ids.clear();
+        self.index.clear();
+        for (i, t) in self.items.iter().enumerate() {
+            let id = if t.parent != KB_NONE {
+                *self
+                    .ids
+                    .get(t.parent as usize)
+                    .ok_or("Invalid Blood parent")?
+            } else {
+                let next = self.stable.len() as u64 + 1;
+                let id = if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+                    (1 << 63) | i as u64
+                } else {
+                    *self.stable.entry((t.uuid_hi, t.uuid_lo)).or_insert(next)
+                };
+                self.index.insert(id, i);
+                id
+            };
+            self.ids.push(id)
+        }
+        let layers = read(info.layer_count, |p, n, r| unsafe {
+            a.kb_scene_layers(h, p, n, r)
+        })?;
+        self.layers.clear();
+        for l in layers {
+            self.layers.push(LayerInfo::new(
+                l.id,
+                self.text_at(l.name_off, l.name_len)?.to_owned(),
+            ));
+        }
+        let prims = read(info.prim_count, |p, n, r| unsafe {
+            a.kb_scene_prims(h, p, n, r)
+        })?;
+        let pts = read(info.point_count, |p, n, r| unsafe {
+            a.kb_scene_points(h, p, n, r)
+        })?;
+        let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
+        // File order often puts filled zones last, obscuring all traces.
+        // Preserve source order within each paint pass.
+        let mut passes: [Vec<Item>; 6] = Default::default();
+        for p in prims {
+            let id = *self
+                .ids
+                .get(p.item as usize)
+                .ok_or("Invalid Blood primitive owner")?;
+            let layer = p.layer;
+            let color = if p.flags & (KB_FLAG_HOLE | KB_FLAG_BACKGROUND) != 0
+                || layer == KB_LAYER_HOLE as i32
+            {
+                0x10161eff
+            } else {
+                *colors.get(&layer).unwrap_or(&0x9ca3afff)
+            };
+            let kind = self.items[p.item as usize].kind;
+            let pass = if info.kind != KB_DOC_BOARD {
+                1
+            } else if layer == KB_LAYER_HOLE as i32 {
+                5
+            } else if kind == KB_ITEM_ZONE {
+                0
+            } else if kind == KB_ITEM_TRACK {
+                1
+            } else if kind == KB_ITEM_PAD || kind == KB_ITEM_VIA {
+                if layer == 0 { 3 } else { 2 }
+            } else {
+                4
+            };
+            let color = if pass == 0 && p.flags & KB_FLAG_FILLED != 0 {
+                (color & 0xffffff00) | 0x52
+            } else {
+                color
+            };
+            let out = &mut passes[pass];
+            let mut emit = |shape| {
+                out.push(Item {
+                    id,
+                    layer,
+                    color,
+                    shape,
+                })
+            };
+            let a = xy(p.x0, p.y0);
+            let b = xy(p.x1, p.y1);
+            let w = mm(p.width);
+            let stroke = if p.flags & KB_FLAG_FILLED != 0 {
+                0.
+            } else {
+                w.max(0.001)
+            };
+            match p.kind {
+                KB_PRIM_LINE => emit(Shape::Line(a, b, w)),
+                KB_PRIM_CIRCLE => emit(Shape::Circle(a, b[0], stroke)),
+                KB_PRIM_ARC => emit(arc(a, b, xy(p.x2, p.y2), w)),
+                KB_PRIM_TEXT => {
+                    let text = self.text_at(p.first, p.count)?.to_owned();
+                    let angle = mm(p.x2);
+                    let (s, c) = angle.to_radians().sin_cos();
+                    let shift = |left, right| {
+                        if p.flags & left != 0 {
+                            0.5
+                        } else if p.flags & right != 0 {
+                            -0.5
+                        } else {
+                            0.
+                        }
+                    };
+                    let x = shift(KB_FLAG_LEFT, KB_FLAG_RIGHT) * text_width(&text) * b[1];
+                    let y = shift(KB_FLAG_TOP, KB_FLAG_BOTTOM) * b[1];
+                    emit(Shape::Text(
+                        [a[0] + c * x + s * y, a[1] - s * x + c * y],
+                        text,
+                        b[1],
+                        angle,
+                    ));
+                }
+                KB_PRIM_POLYGON | KB_PRIM_POLYLINE | KB_PRIM_BEZIER => {
+                    let v: Vec<_> = slice(&pts, p.first, p.count)?
+                        .iter()
+                        .map(|pt| xy(pt.x, pt.y))
+                        .collect();
+                    if p.kind == KB_PRIM_POLYGON {
+                        emit(Shape::Polygon(v, stroke))
+                    } else if p.kind == KB_PRIM_BEZIER && v.len() == 4 {
+                        let mut prev = v[0];
+                        for i in 1..=32 {
+                            let t = i as f64 / 32.;
+                            let u = 1. - t;
+                            let next = [0, 1].map(|k| {
+                                u * u * u * v[0][k]
+                                    + 3. * u * u * t * v[1][k]
+                                    + 3. * u * t * t * v[2][k]
+                                    + t * t * t * v[3][k]
+                            });
+                            emit(Shape::Line(prev, next, w));
+                            prev = next;
+                        }
+                    } else {
+                        for pair in v.windows(2) {
+                            emit(Shape::Line(pair[0], pair[1], w))
+                        }
+                    }
+                }
+                k => return Err(format!("Unsupported Blood primitive {k}")),
+            }
+        }
+        let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
+        for pass in passes {
+            out.extend(pass);
+        }
+        self.scene = Some(Scene::new(out));
+        Ok(())
+    }
+    fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
+        let (x, y, t) = (units(x)?, units(y)?, units(t)?);
+        read(16, |p, n, r| unsafe {
+            api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
+        })
+    }
+}
+
+fn arc(a: XY, b: XY, c: XY, w: f64) -> Shape {
+    let [x, y] = [b[0] - a[0], b[1] - a[1]];
+    let [u, v] = [c[0] - a[0], c[1] - a[1]];
+    let det = 2. * (x * v - u * y);
+    if det.abs() < 1e-14 {
+        return Shape::Line(a, c, w);
+    }
+    let (p, q) = (x * x + y * y, u * u + v * v);
+    let center = [a[0] + (p * v - q * y) / det, a[1] + (x * q - u * p) / det];
+    let angle = |pt: XY| (center[1] - pt[1]).atan2(pt[0] - center[0]).to_degrees();
+    let start = angle(a);
+    let mut sweep = (angle(c) - start).rem_euclid(360.);
+    if (angle(b) - start).rem_euclid(360.) > sweep {
+        sweep -= 360.
+    }
+    Shape::Arc(
+        center,
+        (a[0] - center[0]).hypot(a[1] - center[1]),
+        start,
+        sweep,
+        w,
+    )
+}
+
+use crate::editors::sexpr;
+
+fn kind_name(t: Raw) -> &'static str {
+    match t.kind {
+        KB_ITEM_FOOTPRINT => "footprint",
+        KB_ITEM_PAD => "pad",
+        KB_ITEM_TRACK => "track",
+        KB_ITEM_VIA => "via",
+        KB_ITEM_ZONE => "zone",
+        KB_ITEM_SYMBOL => "symbol",
+        KB_ITEM_WIRE => "wire",
+        KB_ITEM_BUS => "bus",
+        KB_ITEM_JUNCTION => "junction",
+        KB_ITEM_LABEL => "label",
+        KB_ITEM_FIELD | KB_ITEM_TEXT => "text",
+        KB_ITEM_PIN => "pin",
+        KB_ITEM_SHEET => "sheet",
+        KB_ITEM_NO_CONNECT => "no_connect",
+        _ => "graphic",
+    }
+}
+impl Doc {
+    fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
+        let raw = read(256, |p, n, r| unsafe {
+            api().kb_item_sexpr(self.h, 0, t.uuid_hi, t.uuid_lo, p, n, r)
+        })?;
+        sexpr::parse(&decode_snapshot(raw)?).map_err(|e| format!("Item parse: {e:?}"))
+    }
+    fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
+        let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
+        let a = api();
+        let code = match edit {
+            Edit::Move { delta: [x, y], .. } => unsafe {
+                a.kb_tx_move(h, tx, hi, lo, units(*x)?, units(*y)?)
+            },
+            Edit::Rotate {
+                center: [x, y],
+                degrees,
+                ..
+            } => unsafe { a.kb_tx_rotate(h, tx, hi, lo, units(*degrees)?, units(*x)?, units(*y)?) },
+            Edit::Delete { .. } => unsafe { a.kb_tx_delete(h, tx, hi, lo) },
+            Edit::SetProperty { key, value, .. } => {
+                let mut node = self.expression(t)?;
+                let field = node
+                    .items_mut()
+                    .iter_mut()
+                    .find(|n| n.key() == "property" && n.arg(0) == *key)
+                    .ok_or("Property missing")?;
+                *field
+                    .items_mut()
+                    .get_mut(2)
+                    .ok_or("Missing property value")? = sexpr::quote(value);
+                let text = node.compact();
+                unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
+            }
+            _ => return Err("Unsupported edit".into()),
+        };
+        status("stage", code)
+    }
+}
+
+impl Session for Doc {
+    fn mark_saved(&mut self) -> R<()> {
+        status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
+    }
+    fn revision(&self) -> u64 {
+        self.rev
+    }
+    fn render(&mut self) -> R<Vec<u8>> {
+        read(0, |p, n, r| unsafe {
+            api().kb_doc_serialize(self.h, p, n, r)
+        })
+    }
+    fn scene(&mut self) -> R<Scene> {
+        self.scene
+            .clone()
+            .ok_or_else(|| "No Blood scene available".into())
+    }
+    fn hit(&mut self, at: XY, t: f64) -> R<Option<u64>> {
+        self.hits(at, t)?
+            .first()
+            .map(|&i| {
+                self.ids
+                    .get(i as usize)
+                    .copied()
+                    .ok_or_else(|| "Invalid Blood hit".into())
+            })
+            .transpose()
+    }
+    fn connects(&mut self, at: XY) -> R<bool> {
+        for i in self.hits(at, 0.01)? {
+            let t = self.items.get(i as usize).ok_or("Invalid hit")?;
+            if matches!(
+                t.kind,
+                KB_ITEM_PIN
+                    | KB_ITEM_PAD
+                    | KB_ITEM_TRACK
+                    | KB_ITEM_VIA
+                    | KB_ITEM_JUNCTION
+                    | KB_ITEM_WIRE
+                    | KB_ITEM_SHEET_PIN
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn kind(&mut self, id: u64) -> R<(String, bool)> {
+        let t = self.get(id)?;
+        let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
+            false
+        } else {
+            self.expression(t)?.flag("locked")
+        };
+        Ok((kind_name(t).into(), locked))
+    }
+    fn nets(&mut self) -> R<Vec<(String, usize)>> {
+        let mut counts = BTreeMap::new();
+        for t in &self.items {
+            if t.net_len > 0 {
+                *counts
+                    .entry(self.text_at(t.net_off, t.net_len)?.to_owned())
+                    .or_default() += usize::from(t.kind == KB_ITEM_PAD);
+            }
+        }
+        Ok(counts.into_iter().collect())
+    }
+    fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
+        let mut out = Vec::new();
+        for (i, t) in self.items.iter().enumerate() {
+            if t.net_len > 0 && self.text_at(t.net_off, t.net_len)? == name {
+                out.push(self.ids[i])
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+    fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        let (label, ids): (&str, &[u64]) = match edit {
+            Edit::Move { ids, .. } => ("Move", ids),
+            Edit::Rotate { ids, .. } => ("Rotate", ids),
+            Edit::Delete { ids } => ("Delete", ids),
+            Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
+            _ => {
+                return Err(format!(
+                    "Blood does not support {} yet",
+                    format!("{edit:?}")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("edit")
+                ));
+            }
+        };
+        if ids.is_empty() {
+            return Err("No items selected".into());
+        }
+        let a = api();
+        let mut tx = 0;
+        status("begin", unsafe {
+            a.kb_tx_begin(
+                self.h,
+                actor.as_ptr(),
+                actor.len(),
+                label.as_ptr(),
+                label.len(),
+                &mut tx,
+            )
+        })?;
+        for &id in ids {
+            if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
+                status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
+                return Err(e);
+            }
+        }
+        status("commit", unsafe {
+            a.kb_tx_commit(self.h, tx, &mut self.rev)
+        })?;
+        self.refresh()?;
+        Ok(ids.to_vec())
+    }
+    fn undo(&mut self, actor: &str) -> R<()> {
+        status("undo", unsafe {
+            api().kb_undo(self.h, actor.as_ptr(), actor.len())
+        })?;
+        self.refresh()
+    }
+    fn redo(&mut self, actor: &str) -> R<()> {
+        status("redo", unsafe {
+            api().kb_redo(self.h, actor.as_ptr(), actor.len())
+        })?;
+        self.refresh()
+    }
+    fn layers(&mut self) -> R<Vec<LayerInfo>> {
+        Ok(self.layers.clone())
+    }
+    fn properties(&mut self, id: u64) -> R<Properties> {
+        let t = self.get(id)?;
+        let mut fields = vec![
+            ("Kind".into(), kind_name(t).into(), false),
+            (
+                "Name".into(),
+                self.text_at(t.name_off, t.name_len)?.into(),
+                false,
+            ),
+            ("X".into(), mm(t.at_x).to_string(), false),
+            ("Y".into(), mm(t.at_y).to_string(), false),
+            ("Angle".into(), mm(t.angle.into()).to_string(), false),
+            (
+                "Net".into(),
+                self.text_at(t.net_off, t.net_len)?.into(),
+                false,
+            ),
+        ];
+        if t.uuid_hi != 0 || t.uuid_lo != 0 {
+            let node = self.expression(t)?;
+            for f in node.all("property") {
+                fields.push((f.arg(0), f.arg(1), true))
+            }
+        }
+        Ok(fields)
+    }
+    fn check(&mut self) -> R<Vec<Marker>> {
+        Err("Blood ABI does not yet expose ERC/DRC".into())
+    }
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood shared library"]
+fn real_board() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let initial = fs::read(&path).unwrap();
+    let now = std::time::Instant::now();
+    let mut doc = std::thread::spawn(move || Document::open(&path).unwrap())
+        .join()
+        .unwrap();
+    let scene = doc.scene().unwrap();
+    eprintln!(
+        "{} items in {:?}, {} layers",
+        scene.items().len(),
+        now.elapsed(),
+        doc.layers().unwrap().len()
+    );
+    assert!(doc.text().unwrap().as_bytes() == initial);
+    let mut ids = Vec::new();
+    for item in scene.items() {
+        let Shape::Line(a, b, _) = item.shape else {
+            continue;
+        };
+        let at = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        if let Some(id) = doc.hit(at, 0.001).unwrap() {
+            if !ids.contains(&id) && doc.kind(id).unwrap() == ("track".into(), false) {
+                ids.push(id)
+            }
+        }
+        if ids.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    let movement = |id| Edit::Move {
+        ids: vec![id],
+        delta: [0.25, 0.0],
+    };
+    let failed = Edit::Move {
+        ids: vec![ids[0], u64::MAX],
+        delta: [1., 0.],
+    };
+    assert!(doc.apply(&failed).is_err());
+    assert!(!doc.dirty());
+    assert!(doc.text().unwrap().as_bytes() == initial);
+    doc.apply(&movement(ids[0])).unwrap();
+    let moved = doc.text().unwrap();
+    assert!(moved.as_bytes() != initial);
+    doc.apply_actor("agent-rf", &movement(ids[1])).unwrap();
+    let both = doc.text().unwrap();
+    assert!(both != moved);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap().as_bytes() != initial);
+    doc.redo().unwrap();
+    assert!(doc.text().unwrap() == both);
+    doc.undo_actor("agent-rf").unwrap();
+    assert!(doc.text().unwrap() == moved);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap().as_bytes() == initial);
+}

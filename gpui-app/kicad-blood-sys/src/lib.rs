@@ -2,7 +2,6 @@
 //! document handle exists. No search relative to a design's working directory.
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
-#![cfg(blood_header)]
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 use std::path::PathBuf;
@@ -18,7 +17,13 @@ fn library_path() -> Result<PathBuf, String> {
     if adjacent.is_file() {
         return Ok(adjacent);
     }
-    #[cfg(debug_assertions)]
+    // A release run from this checkout also uses scripts/build-ffi.sh.
+    // Installed binaries use the adjacent library or an explicit override.
+    if exe.starts_with(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap(),
+    ) || cfg!(debug_assertions)
     {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for dir in ["build", "ffi", "."] {

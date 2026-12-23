@@ -53,7 +53,7 @@ use std::{
 
 /// Commit a complete Blood writer result in the destination directory. Do not
 /// truncate a live design on failed writes, or replace a user's symlink.
-fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if bytes.is_empty() {
@@ -134,8 +134,7 @@ use std::path::PathBuf;
 type Properties = Vec<(String, String, bool)>;
 
 /// A document is opened by the background executor and moved to the pane.
-/// Mutations always happen through a unique borrow. The save point tracks
-/// history identities so undo back to the saved version clears the dirty flag.
+/// Mutations require a unique borrow. The save point tracks Blood revisions.
 pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
@@ -167,6 +166,7 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn mark_saved(&mut self) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
@@ -212,6 +212,7 @@ impl Document {
         }
         let text = self.text()?;
         persist(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
+        self.engine.mark_saved()?;
         self.path = path.to_owned();
         self.saved = self.engine.revision();
         Ok(())
@@ -278,12 +279,8 @@ impl Document {
     }
 }
 
-fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
-    Err(format!(
-        "Cannot open {}: Blood document ABI unavailable (ffi/kicad_blood.h missing at build time)",
-        path.display()
-    ))
-}
+mod blood;
+use blood::open_session;
 
 #[test]
 fn document_can_move_from_worker_to_ui() {
