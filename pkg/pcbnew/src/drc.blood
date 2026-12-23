@@ -50,6 +50,8 @@ pub struct State {
     all: kicad_geom.RTree
     /// Largest solder mask expansion.
     swell: i64 = 0
+    /// Mask openings of pads, front and back, where they differ from the pad.
+    mouths: Vec<(pcbnew.geom.Span, pcbnew.geom.Span)>
     links: Links
 }
 
@@ -111,7 +113,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State {
     let nothing: Vec<kicad_geom.Entry> = []
     let s = State {
         rules: move rules, copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
-        all: kicad_geom.pack([]), edges: [], edge_tree: kicad_geom.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
+        all: kicad_geom.pack([]), mouths: [], edges: [], edge_tree: kicad_geom.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
     }
     edge_shapes(mut s, mut b)
     let trees: Vec<Vec<kicad_geom.Entry>> = []
@@ -152,6 +154,20 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State {
         s.swell = std.num.max(s.swell, mask_extra(b, i))
     }
     s.all = kicad_geom.pack(move every)
+    for i in 0..b.items.len() {
+        let pair = (pcbnew.geom.Span {}, pcbnew.geom.Span {})
+        if b.items[i].kind == .Pad && b.items[i].layers & MASKS != 0 {
+            let extra = mask_extra(b, i)
+            if extra != 0 {
+                let front = on_layer(b, i, 1)
+                let back = on_layer(b, i, 3)
+                pair.0 = opened(mut b, front, extra)
+                pair.1 = if back.first == front.first { pair.0 } else { opened(mut b, back, extra) }
+            }
+        }
+        s.mouths.push(pair)
+    }
+    if s.swell > 0 { s.swell += 10000 }
     for t in trees { s.copper.push(kicad_geom.pack(t.clone())) }
     for t in pours { s.pours.push(kicad_geom.pack(t.clone())) }
     link(mut s, b)
@@ -1414,18 +1430,50 @@ priv fn mask_extra(b: pcbnew.board.Board, i: u64) -> i64 {
     std.num.max(v, -half)
 }
 
+/// Largest distance between an arc and the chords that stand in for it.
+const ARC_ERROR: i64 = 5000
+
+priv fn opened(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
+    let first = b.geo.prims.len()
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        if sp.len == 1 && (q.len < 3 || q.fill) {
+            let ring = pcbnew.outgrow.ring(b.geo, q, extra, ARC_ERROR)
+            let f = b.geo.pts.len()
+            for p in ring { b.geo.pts.push(p) }
+            let _ = b.geo.seal(f, 0, true, true)
+            continue
+        }
+        // Custom pads are merged first and then grown a little further.
+        q.r = std.num.max(0, q.r + extra + if extra > 0 { ARC_ERROR } else { 0 })
+        let f = b.geo.pts.len()
+        for e in q.first..q.first + q.len { b.geo.pts.push(b.geo.pts[e]) }
+        let _ = b.geo.seal(f, q.r, q.closed, q.fill)
+    }
+    pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
+}
+
+/// Expansion still to be added to what `face` gives on a mask layer.
+priv fn extra_of(s: State, b: pcbnew.board.Board, i: u64) -> i64 {
+    if b.items[i].kind == .Pad { 0 } else { mask_extra(b, i) }
+}
+
 /// Shape of an item on a technical or outer copper layer.
 priv fn face(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.Span {
     let it = b.items[i]
     if it.kind == .Via { return copper(b, i, if layer is 0 | 1 { 1u64 } else if layer is 2 | 3 { 4u64 } else { it.layers }) }
     if it.kind is .Track | .Arc { return it.shapes[0].span }
+    if it.kind == .Pad && (layer is 1 | 3) {
+        let m = if layer == 1 { s.mouths[i].0 } else { s.mouths[i].1 }
+        if m.len > 0 { return m }
+    }
     if layer is 0 | 2 { return shape(s, b, i, layer) }
     on_layer(b, i, layer)
 }
 
 /// Distance between two items on given layers, counting mask expansion.
 priv fn face_gap(s: State, b: pcbnew.board.Board, i: u64, li: u64, j: u64, lj: u64, limit: i64) -> pcbnew.geom.Hit {
-    let grow = (if li is 1 | 3 { mask_extra(b, i) } else { 0 }) + (if lj is 1 | 3 { mask_extra(b, j) } else { 0 })
+    let grow = (if li is 1 | 3 { extra_of(s, b, i) } else { 0 }) + (if lj is 1 | 3 { extra_of(s, b, j) } else { 0 })
     let h = pcbnew.geom.gap(b.geo, face(s, b, i, li), face(s, b, j, lj), std.num.max(0, limit + grow))
     swollen(h, grow)
 }
@@ -1488,7 +1536,7 @@ priv fn silk(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     let c: i64 = if f.severity == .Ignore { -1 } else { f.min ?? -1 }
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
                     if c < 0 { continue }
-                    let extra = if is_mask { mask_extra(b, j) } else { 0 }
+                    let extra = if is_mask { extra_of(s, b, j) } else { 0 }
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
                     if hits(h, c) {
                         let v = both(if is_mask { "silk_over_copper" } else { "silk_overlap" }, i, j, h.at, l)
@@ -1514,7 +1562,7 @@ priv fn silk_on_mask(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, firs
     for j in near {
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
-        let extra = mask_extra(b, j)
+        let extra = extra_of(s, b, j)
         let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, c + extra)), extra)
         if hits(h, c) {
             let v = single("silk_over_copper", i, h.at, first)
@@ -1643,7 +1691,7 @@ priv fn first_live(run: Run, s: State, b: pcbnew.board.Board, j: u64, far: i64) 
 
 /// A pad or via opening over the copper pour of another net.
 priv fn mask_on_pour(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u64, side: u64) {
-    let extra = mask_extra(b, i)
+    let extra = extra_of(s, b, i)
     let c = b.setup.mask_to_copper
     let l = if side == 0 { 0 } else { b.copper - 1 }
     let net = net_of(b, i)
@@ -1674,7 +1722,7 @@ priv fn opening(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u
         if i == j || net == NONE || net == 0 || !pcbnew.board.has(o.layers, cu_l) { continue }
         if o.kind == .Zone {
             if b.zones[o.sub].rule_area { continue }
-            let extra = mask_extra(b, i)
+            let extra = extra_of(s, b, i)
             let me = face(s, b, i, mask_l)
             let l = if cu_l == 0 { 0 } else { b.copper - 1 }
             for f in kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + c))) {
@@ -1727,40 +1775,6 @@ priv fn tie_pair(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
 }
 
 // ---- thermal reliefs ----
-
-/// Outline of a convex shape grown by `extra`.
-priv fn grown(b: pcbnew.board.Board, q: pcbnew.geom.Prim, extra: i64) -> Vec<pcbnew.geom.P> {
-    let out: Vec<pcbnew.geom.P> = []
-    let r = (q.r + extra).to_f64()
-    let side = 0.0
-    for e in 0..q.len {
-        let u = b.geo.pts[q.first + e]
-        let v = b.geo.pts[q.first + (e + 1) % q.len]
-        side += u.x.to_f64() * v.y.to_f64() - v.x.to_f64() * u.y.to_f64()
-    }
-    // Walk so that the outside is to the right.
-    for e in 0..q.len {
-        let k = if side < 0.0 { q.len - 1 - e } else { e }
-        let p = b.geo.pts[q.first + k]
-        let before = b.geo.pts[q.first + (if side < 0.0 { (k + 1) % q.len } else { (k + q.len - 1) % q.len })]
-        let after = b.geo.pts[q.first + (if side < 0.0 { (k + q.len - 1) % q.len } else { (k + 1) % q.len })]
-        let a0 = 0.0
-        let turn = 6.283185307179586
-        if q.len > 1 {
-            a0 = std.f64.atan2(-(p.x - before.x).to_f64(), (p.y - before.y).to_f64())
-            turn = std.f64.atan2(-(after.x - p.x).to_f64(), (after.y - p.y).to_f64()) - a0
-            while turn < 0.0 { turn += 6.283185307179586 }
-            if q.len == 2 { turn = 3.141592653589793 }
-        }
-        let steps = std.num.max((turn / 0.13).to_i64() + 1, 1)
-        for i in 0..=steps {
-            if q.len == 1 && i == steps { continue }
-            let t = a0 + turn * i.to_f64() / steps.to_f64()
-            out.push(pcbnew.geom.pt(p.x + pcbnew.geom.round(t.cos() * r), p.y + pcbnew.geom.round(t.sin() * r)))
-        }
-    }
-    out
-}
 
 /// Points where a fill outline crosses the ring.
 priv fn crossings(b: pcbnew.board.Board, f: pcbnew.geom.Prim, ring: [pcbnew.geom.P], bb: pcbnew.geom.Box2) -> u64 {
@@ -1834,7 +1848,7 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
                 if need.severity == .Ignore || least <= 0 { continue }
                 let relief = p.thermal_gap
                 if relief == 0 { relief = pcbnew.rules.find(s.rules, b, .ThermalGap, i, z, layer).min ?? zo.thermal_gap }
-                let ring = grown(b, b.geo.prims[main], relief / 2)
+                let ring = pcbnew.outgrow.ring(b.geo, b.geo.prims[main], relief / 2, 20000)
                 let bb = pcbnew.geom.box_empty()
                 for q in ring { bb = pcbnew.geom.box_add(bb, q, 0) }
                 let spokes: u64 = 0
