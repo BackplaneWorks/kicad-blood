@@ -1,0 +1,84 @@
+/// Wing 2 EDA engine C-ABI dispatch (`eeschema` + `pcbnew`).
+/// Routes JSON RPCs from `docs/IPC_10X.md` into Blood engines in-process with zero subprocesses.
+namespace kicad_ffi
+
+priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if eeschema.connectivity.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if eeschema.netlist.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.stackup.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.ratsnest.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.coedit.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.polygon.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if op == "route.dispatch" || op.starts_with("route.") {
+        return .Some(pcbnew.router.dispatch(input))
+    }
+    .None
+}
+
+/// Dispatch a stateless Wing 2 EDA engine RPC (`op`, JSON `input`) into `eeschema` or `pcbnew`.
+/// Writes UTF-8 JSON response into `out` and full byte length into `needed`.
+/// Returns KB_OK (1), KB_E_SMALL (-5) if buffer too small, KB_E_NOT_FOUND (-7) if unknown op,
+/// KB_E_UTF8 (-2) or KB_E_PARSE (-3) on malformed input.
+@export("kb_engine_dispatch")
+pub fn c_engine_dispatch(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let .Some(op_s) = utf8(op) else { return E_UTF8 }
+    let .Some(in_s) = utf8(input) else { return E_UTF8 }
+    provide { std.sys.SystemFs } {
+        let res = try { dispatch_stateless(op_s, in_s)? } catch {
+            std.json.Bad { .. } => return E_PARSE
+        }
+        match res {
+            .Some(payload) => copy_bytes(payload, mut out, mut needed)
+            .None => E_NOT_FOUND
+        }
+    }
+}
+
+/// Dispatch a document-handle-backed Wing 2 EDA engine RPC (e.g. `QueryNetPoursAndIslands`,
+/// `zone.patch`) against an open `kb_doc_*` handle's current serialized source.
+@export("kb_doc_engine_dispatch")
+pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    let .Some(op_s) = utf8(op) else { return E_UTF8 }
+    let .Some(in_s) = utf8(input) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = match text_of(s) {
+        .Some(src_text) => {
+            let res = try { pcbnew.zone_io.dispatch(op_s, src_text, in_s)? } catch {
+                kicad_sexpr.Bad { .. } => {
+                    std.hot.box_restore(move lease, move s)
+                    return E_PARSE
+                }
+                std.json.Bad { .. } => {
+                    std.hot.box_restore(move lease, move s)
+                    return E_PARSE
+                }
+            }
+            match res {
+                .Some(payload) => copy_bytes(payload, mut out, mut needed)
+                .None => E_NOT_FOUND
+            }
+        }
+        .None => E_PARSE
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
