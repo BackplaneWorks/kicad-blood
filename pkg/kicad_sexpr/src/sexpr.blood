@@ -1,0 +1,132 @@
+namespace kicad_sexpr;
+
+// Preorder. Keep the original UTF-8 buffer alive for all span lookups.
+// A list owns [index + 1, after). Trivia lives in gaps between tokens.
+@derive(Copy)
+pub struct Node { pub start: u64, pub end: u64, pub after: u64, pub list: bool }
+@derive(Copy)
+pub struct Bad { pub at: u64 }
+
+pub fn parse(source: str) -> Vec<Node> fails { Bad } {
+    let nodes: Vec<Node> = []
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    if source.starts_with("﻿") { i = 3 }
+    while i < source.len() {
+        let start = i
+        let c = source.byte(i)
+        i += 1
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { continue }
+        if c == '#' || c == ';' {
+            while i < source.len() && source.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == ')' {
+            let j = stack.pop() catch { NotFound { .. } => fail Bad { at: start } }
+            let after = nodes.len()
+            nodes[j].end = i
+            nodes[j].after = after
+            continue
+        }
+        if c == '(' {
+            stack.push(nodes.len())
+        } else {
+            if stack.is_empty() { fail Bad { at: start } }
+            if c == '"' {
+                loop {
+                    if i >= source.len() { fail Bad { at: start } }
+                    let b = source.byte(i)
+                    i += 1
+                    if b == '"' { break }
+                    if b == '\\' { i += 1 }
+                }
+            } else {
+                while i < source.len() {
+                    let b = source.byte(i)
+                    if b <= 32 || b == '(' || b == ')' || b == '"' { break }
+                    i += 1
+                }
+            }
+        }
+        let after = nodes.len() + 1
+        nodes.push(Node { start, end: i, after, list: c == '(' })
+    }
+    if !stack.is_empty() { fail Bad { at: nodes[stack[0]].start } }
+    if nodes.is_empty() { fail Bad { at: i } }
+    nodes
+}
+
+pub fn child(source: str, nodes: [Node], parent: u64, name: str) -> Option<u64> {
+    let j = parent + 1
+    while j < nodes[parent].after {
+        let n = nodes[j]
+        if n.list && j + 1 < n.after {
+            let head = nodes[j + 1]
+            if source[head.start..head.end] == name { return .Some(j) }
+        }
+        j = n.after
+    }
+    .None
+}
+
+// Render delimiters from structure and preserve intervening trivia verbatim.
+pub fn write(source: str, nodes: [Node]) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    let ends: Vec<u64> = []
+    for n in nodes {
+        while !ends.is_empty() && ends[ends.len()-1] <= n.start {
+            let end = ends.pop() ?? 0
+            out.push(source[cursor..end-1])
+            out.push(")")
+            cursor = end
+        }
+        out.push(source[cursor..n.start])
+        if n.list {
+            ends.push(n.end)
+            out.push("(")
+            cursor = n.start + 1
+        } else {
+            out.push(source[n.start..n.end])
+            cursor = n.end
+        }
+    }
+    while !ends.is_empty() {
+        let end = ends.pop() ?? 0
+        out.push(source[cursor..end-1])
+        out.push(")")
+        cursor = end
+    }
+    out.push(source[cursor..source.len()])
+    out
+}
+
+pub fn replace(source: str, n: Node, replacement: str) -> str {
+    let out = source[0..n.start].clone()
+    out.push(replacement)
+    out.push(source[n.end..source.len()])
+    out
+}
+
+// .kicad_pro uses JSON. Retain the exact source after validation.
+pub fn project(source: str) -> str fails { std.json.Bad } {
+    let _doc = std.json.Doc.parse(source)?
+    source.clone()
+}
+
+test "siblings, escaped quotes, comments, multiple roots" {
+    let src = "# (\r\n(board (nested (at 1)) (at \"µ\\\"()\")) ()\n"
+    let tree = parse(src)?
+    assert write(src, tree) == src
+    let j = child(src, tree, 0, "at") ?? 0
+    assert j == 7
+    assert replace(src, tree[j], "(at 2)") == "# (\r\n(board (nested (at 1)) (at 2)) ()\n"
+    assert tree[0].after == tree.len()-1
+}
+
+test "reject incomplete input" {
+    for s in ["", "(", ")", "())", "(\"a\\", "(\"a)", "atom"] {
+        assert (try parse(s)).is_err()
+    }
+    assert (try project("{")).is_err()
+}
