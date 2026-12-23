@@ -198,6 +198,11 @@ impl Document {
     pub fn dirty(&self) -> bool {
         self.saved != self.engine.revision()
     }
+    /// Render the current in-memory revision, including unsaved edits by every
+    /// actor. A snapshot never advances the save point or changes the path.
+    pub fn text(&mut self) -> Result<String, String> {
+        decode_snapshot(self.engine.render()?)
+    }
     pub fn save(&mut self) -> Result<(), String> {
         self.save_as(&self.path.clone())
     }
@@ -205,8 +210,8 @@ impl Document {
         if self.path.extension() != path.extension() {
             return Err("Save As requires the original KiCad file type".into());
         }
-        let bytes = self.engine.render()?;
-        persist(path, &bytes).map_err(|e| format!("Saving {}: {e}", path.display()))?;
+        let text = self.text()?;
+        persist(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.path = path.to_owned();
         self.saved = self.engine.revision();
         Ok(())
@@ -295,4 +300,20 @@ fn ipc_history_cannot_fall_back_to_person() {
     for id in ["agent-power", "agent-rf", "human", "機器"] {
         assert_eq!(Actor::agent(id).unwrap().blood_id(), id);
     }
+}
+
+fn decode_snapshot(bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Blood returned an empty document".into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("Invalid Blood document encoding: {}", e.utf8_error()))
+}
+
+#[test]
+fn live_snapshot_preserves_utf8_and_line_endings() {
+    let input = "; Ω  元件\r\n(kicad_pcb)\r\n";
+    assert_eq!(decode_snapshot(input.as_bytes().to_vec()).unwrap(), input);
+    assert!(decode_snapshot(vec![]).is_err());
+    assert!(decode_snapshot(vec![0xff]).is_err());
 }
