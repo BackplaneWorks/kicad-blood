@@ -1,6 +1,6 @@
 //! KiCad Appearance Manager: Layers, Objects, and Nets visibility & presets.
 
-use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb};
+use gpui::{MouseButton, SharedString, div, prelude::*, px, relative, rgb};
 
 use crate::theme::{Theme, layer_color_u32};
 use crate::ui::{UiAction, UiCallback};
@@ -265,7 +265,7 @@ pub fn render_layers_panel(
             .child(label)
     };
 
-    let mut body = div().flex_1().flex().flex_col().overflow_hidden();
+    let mut body = div().flex_1().min_h_0().flex().flex_col().overflow_hidden();
 
     match state.tab {
         AppearanceTab::Layers => {
@@ -307,7 +307,14 @@ pub fn render_layers_panel(
             }
             body = body.child(preset_bar);
 
-            let mut list = div().flex_1().flex().flex_col().py_1();
+            let mut list = div()
+                .id("layers-panel-layers-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .py_1();
             for layer in &state.layers {
                 let is_active = layer.name == state.active_layer;
                 let name_for_active = layer.name.clone();
@@ -393,7 +400,14 @@ pub fn render_layers_panel(
             body = body.child(list);
         }
         AppearanceTab::Objects => {
-            let mut list = div().flex_1().flex().flex_col().py_1();
+            let mut list = div()
+                .id("layers-panel-objects-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .py_1();
             for obj in &state.objects {
                 let name = obj.name.clone();
                 let cb = on_action.clone();
@@ -435,7 +449,14 @@ pub fn render_layers_panel(
             body = body.child(list);
         }
         AppearanceTab::Nets => {
-            let mut list = div().flex_1().flex().flex_col().py_1();
+            let mut list = div()
+                .id("layers-panel-nets-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .py_1();
             if state.highlighted_net.is_some() {
                 let cb = on_action.clone();
                 list = list.child(
@@ -523,9 +544,12 @@ pub fn render_layers_panel(
 
     div()
         .w(px(248.0))
-        .flex_shrink_0()
+        .flex_1()
+        .min_h_0()
+        .max_h(relative(0.45))
         .flex()
         .flex_col()
+        .overflow_hidden()
         .bg(theme.panel())
         .border_l_1()
         .border_color(theme.line())
