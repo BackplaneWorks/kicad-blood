@@ -1,5 +1,5 @@
 use gpui::{App, Application, Bounds, PromptLevel, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
-use kicad_blood_gpui::editors::pane::{KicadBloodPane, Options};
+use kicad_blood_gpui::editors::pane::{KicadBloodPane, Options, Preload};
 use std::{path::PathBuf, time::Instant};
 
 const USAGE: &str = "kicad-blood [--ipc SOCKET] [--timings] [--exit-after SECONDS] [FILE.kicad_pro|.kicad_sch|.kicad_pcb]";
@@ -23,6 +23,7 @@ fn main() {
             _ => options.path = Some(std::path::absolute(&arg).unwrap_or(arg.into())),
         }
     }
+    let early = options.path.clone().map(Preload::start);
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1500.), px(950.)), cx);
         let window = WindowOptions {
@@ -37,11 +38,11 @@ fn main() {
         })
         .detach();
         let opened = cx.open_window(window, |window, cx| {
-            let pane = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+            let pane = cx.new(|cx| KicadBloodPane::preloaded(options, early, window, cx));
             let editor = pane.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let Some(pane) = editor.upgrade() else { return true };
-                let unsaved = pane.read(cx).unsaved();
+                let unsaved = pane.read(cx).unsaved(cx);
                 if unsaved.is_empty() {
                     return true;
                 }
@@ -56,7 +57,7 @@ fn main() {
                 cx.spawn(async move |cx| {
                     let choice = answer.await.unwrap_or(2);
                     let _ = cx.update(|cx| match choice {
-                        0 if pane.update(cx, |p, _| p.save_all()).is_ok() => cx.quit(),
+                        0 if pane.update(cx, |p, cx| p.save_all(cx)).is_ok() => cx.quit(),
                         1 => cx.quit(),
                         _ => {}
                     });
