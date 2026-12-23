@@ -300,7 +300,11 @@ impl Doc {
     }
 }
 
+/// A new part's reference: `R12` becomes `R?`. A library footprint's `REF**` stays, as in KiCad.
 fn ref_placeholder(reference: &str) -> String {
+    if reference.ends_with("**") {
+        return reference.to_string();
+    }
     format!(
         "{}?",
         reference.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?')
@@ -698,4 +702,11 @@ fn insert_and_reopen() {
     }
     assert!(sheet.text().unwrap() == original);
     assert!(sheet.find(&uid).is_err());
+}
+
+#[test]
+fn new_parts_have_no_number() {
+    assert_eq!(ref_placeholder("R12"), "R?");
+    assert_eq!(ref_placeholder("U?"), "U?");
+    assert_eq!(ref_placeholder("REF**"), "REF**");
 }
