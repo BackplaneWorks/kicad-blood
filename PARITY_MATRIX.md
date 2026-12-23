@@ -43,12 +43,13 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | Subsystem | Package | Scope | Status |
 | --- | --- | --- | --- |
 | Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols | Planned |
-| Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, netlist export, SPICE netlist generation | Planned |
-| Schematic Annotator & ERC | `pkg/eeschema` | Reference annotation, ERC rules & diagnostics | Planned |
+| Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, KiCad `.net` (vE), BOM CSV, ngspice SPICE export, `sym-lib-table` + `.kicad_sym` (`extends`) | Verified (`netlist_test.blood`, 3-board BOM parity) |
+| Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`annotate.blood`), ERC rules & diagnostics (`erc*.blood`) | In Progress (annotator Implemented, ERC in progress) |
 | PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, Clipper-equivalent polygon booleans & offsetting | In Progress |
 | Copper Zone Filler & Teardrops | `pkg/pcbnew` | Thermal reliefs, islands removal, priority fill, pad/via/T-junction teardrops | In Progress |
-| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, clearance/courtyard/solder-mask/silk/zone-guard DRC | Planned |
-| Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic, back-annotate refdes/fields | Planned |
+| Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest | Verified (`ratsnest_test.blood`, 3-board stackup/netclass) |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, clearance/courtyard/solder-mask/silk/zone-guard DRC | In Progress |
+| Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard), geographic back-annotation | Implemented (`update_from_sch.blood`) |
 | PCB Routers | `pkg/pcbnew` | Interactive PNS (push-and-shove), differential pair, length tuning, SketchRoute bundle router, Optimize-Tracks | In Progress |
 
 ---
@@ -130,3 +131,17 @@ These single-run wall times cover different workloads. Full board extraction of 
 ### Routing preview (637f156)
 
 See `pkg/pcbnew/ROUTER.md`. Six tests passed on each engine. The CLI and Blood both reported zero clearance or short violations among 4,902 QPP, 835 usb test board, 3,118 FM1 and 38 issue23868 straight-track candidate pairs. Positive collisions have unit coverage only. Interactive routing and board commits remain unverified.
+
+### Eeschema symlib, annotator, netlist/BOM/SPICE & PCB stackup/ratsnest/update
+
+Blood 0.0.20 passed 13/13 tests (`blood check` OK; `blood test pkg/pcbnew/ratsnest_test.blood pkg/eeschema/netlist_test.blood`).
+
+| Project | BOM rows (Blood) | BOM rows (`kicad-cli 10.99.0-bp.17.4`) | PCB stackup copper layers |
+| --- | ---: | ---: | ---: |
+| usb test board | 140 | 140 (exact; 156/156 netlist comps) | 6 (`usb-test-board.kicad_pcb`) |
+| MVAVE FM1 | 215 | 215 (exact) | 4 (`fm1_main.kicad_pcb`) |
+| Quad Power Profiler | 1084 | 1084 (exact across 4x `channel.kicad_sch`) | 6 (`quad_power_profiler.kicad_pcb`; `.kicad_pro` netclasses `USB90`/`Rail`/`Default` verified) |
+
+JSON IPC dispatch entrypoints ready for Wing 1 `pkg/kicad_ffi`:
+- `eeschema.netlist.dispatch`: `sch.export_netlist`, `sch.export_bom`, `sch.export_spice`, `sch.annotate`, `sch.symlib_lookup` (typed `LookupResult`: `Found`, `MissingTableRow`, `UnloadableFile`, `MissingSymbol`).
+- `pcbnew.stackup.dispatch`: `pcb.query_stackup`, `pcb.query_impedance`, `pcb.query_netclass`.

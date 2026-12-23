@@ -1,0 +1,339 @@
+namespace pcbnew.update_from_sch
+
+// Forward annotation ("Update PCB from Schematic") and geographic back-annotation
+// matching KiCad's UUID/path + optional reference-relink semantics.
+
+pub struct SchSymbol {
+    pub ref_des: str,
+    pub uuid: str,
+    pub sheet_path: str,
+    pub value: str,
+    pub footprint: str,
+    pub dnp: bool = false,
+    pub exclude_from_board: bool = false,
+    pub is_power: bool = false,
+}
+
+pub struct SchPinNet {
+    pub ref_des: str,
+    pub pin_num: str,
+    pub net_name: str,
+}
+
+pub struct SchNetlistInput {
+    pub symbols: Vec<SchSymbol>,
+    pub pin_nets: Vec<SchPinNet>,
+}
+
+pub struct PcbPad {
+    pub num: str,
+    pub net_name: str,
+}
+
+pub struct PcbFootprint {
+    pub ref_des: str,
+    pub uuid: str,
+    pub sheet_path: str,
+    pub value: str,
+    pub footprint: str,
+    pub x_nm: i64 = 0,
+    pub y_nm: i64 = 0,
+    pub rot_mdeg: i64 = 0,
+    pub layer: str = "F.Cu",
+    pub dnp: bool = false,
+    pub locked: bool = false,
+    pub pads: Vec<PcbPad>,
+}
+
+@derive(Copy)
+pub struct UpdateOptions {
+    pub relink_by_ref: bool = false,
+    pub delete_extra_footprints: bool = false,
+    pub replace_footprints: bool = false,
+    pub update_values: bool = true,
+    pub update_dnp: bool = true,
+}
+
+@derive(Copy, Eq)
+pub enum UpdateKind {
+    AddFootprint,
+    RemoveFootprint,
+    ChangeFootprint,
+    UpdateRef,
+    UpdateValue,
+    UpdateDnp,
+    UpdatePadNet,
+}
+
+pub struct UpdateChange {
+    pub kind: UpdateKind,
+    pub ref_des: str,
+    pub detail: str,
+}
+
+pub struct UpdatePlan {
+    pub changes: Vec<UpdateChange>,
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+    pub footprint_changed: u64 = 0,
+    pub ref_updated: u64 = 0,
+    pub value_updated: u64 = 0,
+    pub dnp_updated: u64 = 0,
+    pub pad_nets_updated: u64 = 0,
+}
+
+pub struct RefRename {
+    pub old_ref: str,
+    pub new_ref: str,
+    pub uuid: str,
+}
+
+priv fn find_pcb_match(pcb: Vec<PcbFootprint>, sym: SchSymbol, used: Vec<bool>, relink_by_ref: bool) -> Option<u64> {
+    if !relink_by_ref {
+        // Primary: exact sheet_path match, then uuid match
+        if !sym.sheet_path.is_empty() {
+            for i in 0..pcb.len() {
+                if !used[i] && pcb[i].sheet_path == sym.sheet_path {
+                    return .Some(i)
+                }
+            }
+        }
+        if !sym.uuid.is_empty() {
+            for i in 0..pcb.len() {
+                if !used[i] && pcb[i].uuid == sym.uuid {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    // Fallback / explicit relink: match by reference designator
+    for i in 0..pcb.len() {
+        if !used[i] && pcb[i].ref_des == sym.ref_des {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lookup_pin_net(pin_nets: Vec<SchPinNet>, ref_des: str, pin_num: str) -> str {
+    for pn in pin_nets {
+        if pn.ref_des == ref_des && pn.pin_num == pin_num {
+            return pn.net_name.clone()
+        }
+    }
+    ""
+}
+
+priv fn collect_pads_for_symbol(pin_nets: Vec<SchPinNet>, ref_des: str) -> Vec<PcbPad> {
+    let pads: Vec<PcbPad> = []
+    for pn in pin_nets {
+        if pn.ref_des == ref_des {
+            pads.push(PcbPad { num: pn.pin_num.clone(), net_name: pn.net_name.clone() })
+        }
+    }
+    pads
+}
+
+// Compute the deterministic diff between schematic netlist and current PCB without mutating.
+pub fn plan_update_pcb(sch: SchNetlistInput, pcb: Vec<PcbFootprint>, opts: UpdateOptions) -> UpdatePlan {
+    let copy = pcb.clone()
+    apply_update_pcb(sch, mut copy, opts)
+}
+
+// Apply Update PCB from Schematic in place and return the exact UpdatePlan summary.
+pub fn apply_update_pcb(
+    sch: SchNetlistInput,
+    mut pcb: Vec<PcbFootprint>,
+    opts: UpdateOptions,
+) -> UpdatePlan {
+    let plan = UpdatePlan { changes: [] }
+    let orig_len = pcb.len()
+    let used: Vec<bool> = Vec.with_capacity(orig_len)
+    for _ in 0..orig_len { used.push(false) }
+
+    let to_add: Vec<PcbFootprint> = []
+
+    for sym in sch.symbols {
+        if sym.is_power || sym.exclude_from_board || sym.ref_des.starts_with("#") {
+            continue
+        }
+        match find_pcb_match(pcb, sym, used, opts.relink_by_ref) {
+            .Some(idx) => {
+                used[idx] = true
+                if pcb[idx].ref_des != sym.ref_des {
+                    let old = pcb[idx].ref_des.clone()
+                    pcb[idx].ref_des = sym.ref_des.clone()
+                    plan.ref_updated += 1
+                    plan.changes.push(UpdateChange {
+                        kind: .UpdateRef,
+                        ref_des: sym.ref_des.clone(),
+                        detail: "$old -> ${sym.ref_des}",
+                    })
+                }
+                if opts.relink_by_ref && !sym.uuid.is_empty() {
+                    pcb[idx].uuid = sym.uuid.clone()
+                    pcb[idx].sheet_path = sym.sheet_path.clone()
+                }
+                if opts.replace_footprints && !sym.footprint.is_empty() && pcb[idx].footprint != sym.footprint {
+                    let old_fp = pcb[idx].footprint.clone()
+                    pcb[idx].footprint = sym.footprint.clone()
+                    plan.footprint_changed += 1
+                    plan.changes.push(UpdateChange {
+                        kind: .ChangeFootprint,
+                        ref_des: sym.ref_des.clone(),
+                        detail: "$old_fp -> ${sym.footprint}",
+                    })
+                }
+                if opts.update_values && pcb[idx].value != sym.value {
+                    let old_v = pcb[idx].value.clone()
+                    pcb[idx].value = sym.value.clone()
+                    plan.value_updated += 1
+                    plan.changes.push(UpdateChange {
+                        kind: .UpdateValue,
+                        ref_des: sym.ref_des.clone(),
+                        detail: "$old_v -> ${sym.value}",
+                    })
+                }
+                if opts.update_dnp && pcb[idx].dnp != sym.dnp {
+                    pcb[idx].dnp = sym.dnp
+                    plan.dnp_updated += 1
+                    plan.changes.push(UpdateChange {
+                        kind: .UpdateDnp,
+                        ref_des: sym.ref_des.clone(),
+                        detail: if sym.dnp { "dnp=true" } else { "dnp=false" },
+                    })
+                }
+                for p in 0..pcb[idx].pads.len() {
+                    let want_net = lookup_pin_net(sch.pin_nets, sym.ref_des, pcb[idx].pads[p].num)
+                    if pcb[idx].pads[p].net_name != want_net {
+                        let old_net = pcb[idx].pads[p].net_name.clone()
+                        let pnum = pcb[idx].pads[p].num.clone()
+                        pcb[idx].pads[p].net_name = want_net.clone()
+                        plan.pad_nets_updated += 1
+                        plan.changes.push(UpdateChange {
+                            kind: .UpdatePadNet,
+                            ref_des: sym.ref_des.clone(),
+                            detail: "pad $pnum: $old_net -> $want_net",
+                        })
+                    }
+                }
+            }
+            .None => {
+                if !sym.footprint.is_empty() {
+                    let pads = collect_pads_for_symbol(sch.pin_nets, sym.ref_des)
+                    to_add.push(PcbFootprint {
+                        ref_des: sym.ref_des.clone(),
+                        uuid: sym.uuid.clone(),
+                        sheet_path: sym.sheet_path.clone(),
+                        value: sym.value.clone(),
+                        footprint: sym.footprint.clone(),
+                        dnp: sym.dnp,
+                        pads,
+                    })
+                    plan.added += 1
+                    plan.changes.push(UpdateChange {
+                        kind: .AddFootprint,
+                        ref_des: sym.ref_des.clone(),
+                        detail: sym.footprint.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    // Remove unmatched footprints if requested (skipping locked ones)
+    if opts.delete_extra_footprints {
+        let kept: Vec<PcbFootprint> = []
+        for i in 0..orig_len {
+            if !used[i] && !pcb[i].locked {
+                plan.removed += 1
+                plan.changes.push(UpdateChange {
+                    kind: .RemoveFootprint,
+                    ref_des: pcb[i].ref_des.clone(),
+                    detail: pcb[i].footprint.clone(),
+                })
+            } else {
+                kept.push(pcb[i].clone())
+            }
+        }
+        pcb.clear()
+        for fp in move kept {
+            pcb.push(move fp)
+        }
+    }
+
+    for fp in move to_add {
+        pcb.push(move fp)
+    }
+
+    plan
+}
+
+priv fn split_ref_prefix(ref_des: str) -> str {
+    let i: u64 = 0
+    while i < ref_des.len() {
+        let b = ref_des.byte(i)
+        if b >= 48 && b <= 57 { break }
+        i += 1
+    }
+    ref_des[0..i].clone()
+}
+
+// Geographic PCB back-annotation: renumbers footprints per reference prefix in
+// spatial reading order (top-to-bottom or left-to-right quantized by `grid_band_nm`).
+pub fn back_annotate_geographic(
+    mut pcb: Vec<PcbFootprint>,
+    sort_y_first: bool,
+    grid_band_nm: i64,
+) -> Vec<RefRename> {
+    let band = if grid_band_nm > 0 { grid_band_nm } else { 1 }
+    let order: Vec<u64> = []
+    for i in 0..pcb.len() {
+        if !pcb[i].locked && !pcb[i].ref_des.starts_with("#") {
+            order.push(i)
+        }
+    }
+    // Insertion sort by quantized primary axis, then secondary axis
+    for i in 1..order.len() {
+        let idx = order[i]
+        let j = i
+        while j > 0 && geo_less(pcb[idx], pcb[order[j - 1]], sort_y_first, band) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = idx
+    }
+
+    let next_num: Map<str, u64> = Map.new()
+    let renames: Vec<RefRename> = []
+    for idx in order {
+        let prefix = split_ref_prefix(pcb[idx].ref_des)
+        if prefix.is_empty() { continue }
+        let n = (next_num.lookup(prefix) ?? 0) + 1
+        next_num.insert(prefix.clone(), n)
+        let new_ref = "$prefix$n"
+        if new_ref != pcb[idx].ref_des {
+            renames.push(RefRename {
+                old_ref: pcb[idx].ref_des.clone(),
+                new_ref: new_ref.clone(),
+                uuid: pcb[idx].uuid.clone(),
+            })
+            pcb[idx].ref_des = new_ref
+        }
+    }
+    renames
+}
+
+priv fn geo_less(a: PcbFootprint, b: PcbFootprint, sort_y_first: bool, band: i64) -> bool {
+    if sort_y_first {
+        let ay = a.y_nm / band
+        let by = b.y_nm / band
+        if ay != by { return ay < by }
+        a.x_nm < b.x_nm
+    } else {
+        let ax = a.x_nm / band
+        let bx = b.x_nm / band
+        if ax != bx { return ax < bx }
+        a.y_nm < b.y_nm
+    }
+}

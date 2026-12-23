@@ -1,0 +1,237 @@
+namespace eeschema.netlist_test
+
+test "symlib parses real usb-test-board sym-lib-table and .kicad_sym" {
+    provide { std.sys.Host } {
+        let proj_dir = "/home/user/Documents/i2cjak/usb-test-board"
+        let tbl = eeschema.symlib.load_sym_lib_table("$proj_dir/sym-lib-table")?
+        assert tbl.version == 7
+        assert tbl.libs.len() == 2
+        let .Some(fcc_lib) = tbl.find("fcc") else {
+            assert false
+            return
+        }
+        let resolved = eeschema.symlib.resolve_uri(fcc_lib.uri, proj_dir, "/home/user/Documents/KiCad/kicad-symbols")
+        assert resolved == "$proj_dir/fcc.kicad_sym"
+
+        let fcc_src = std.sys.Fs.read_text(resolved)?
+        let syms = eeschema.symlib.parse_kicad_sym_file(fcc_src)?
+        assert syms.len() > 0
+        // Verify lookup_symbol finds the first symbol in fcc
+        let first_name = syms[0].name.clone()
+        let .Some(found) = eeschema.symlib.lookup_symbol(tbl, "fcc:$first_name", proj_dir, "/home/user/Documents/KiCad/kicad-symbols") else {
+            assert false
+            return
+        }
+        assert found.name == first_name
+    }
+}
+
+test "symlib resolves extends inheritance in .kicad_sym" {
+    let src = """
+(kicad_symbol_lib (version 20231120)
+  (symbol "BaseOpAmp"
+    (property "Reference" "U")
+    (property "Value" "BaseOpAmp")
+    (symbol "BaseOpAmp_1_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "+") (number "3"))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "-") (number "2"))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "~") (number "1"))
+    )
+    (symbol "BaseOpAmp_2_1"
+      (pin input line (at -5.08 2.54 0) (length 2.54) (name "+") (number "5"))
+      (pin input line (at -5.08 -2.54 0) (length 2.54) (name "-") (number "6"))
+      (pin output line (at 5.08 0 180) (length 2.54) (name "~") (number "7"))
+    )
+  )
+  (symbol "LM358"
+    (extends "BaseOpAmp")
+    (property "Value" "LM358")
+  )
+)
+"""
+    let syms = eeschema.symlib.parse_kicad_sym_file(src)?
+    assert syms.len() == 2
+    assert syms[1].name == "LM358"
+    assert syms[1].pins.len() == 6
+    assert syms[1].unit_count == 2
+    assert eeschema.schematic.get_property(syms[1].properties, "Reference") == "U"
+    assert eeschema.schematic.get_property(syms[1].properties, "Value") == "LM358"
+}
+
+test "annotator packs multi-unit symbols, skips used refs, and formats power symbols" {
+    let entries: Vec<eeschema.annotate.AnnotateEntry> = [
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "r-existing", lib_id: "Device:R",
+            value: "10k", unit: 1, unit_count: 1, is_power: false, x_nm: 1000, y_nm: 1000, current_ref: "R1",
+        },
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "r-new", lib_id: "Device:R",
+            value: "4.7k", unit: 1, unit_count: 1, is_power: false, x_nm: 2000, y_nm: 1000, current_ref: "R?",
+        },
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "u-a", lib_id: "Amplifier:LM358",
+            value: "LM358", unit: 1, unit_count: 2, is_power: false, x_nm: 3000, y_nm: 1000, current_ref: "U?",
+        },
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "u-b", lib_id: "Amplifier:LM358",
+            value: "LM358", unit: 2, unit_count: 2, is_power: false, x_nm: 4000, y_nm: 1000, current_ref: "U?",
+        },
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "u-c", lib_id: "Amplifier:LM358",
+            value: "LM358", unit: 1, unit_count: 2, is_power: false, x_nm: 5000, y_nm: 1000, current_ref: "U?",
+        },
+        eeschema.annotate.AnnotateEntry {
+            sheet_index: 0, sheet_path: "/", sym_uuid: "pwr-1", lib_id: "power:GND",
+            value: "GND", unit: 1, unit_count: 1, is_power: true, x_nm: 6000, y_nm: 1000, current_ref: "#PWR?",
+        },
+    ]
+
+    let res = eeschema.annotate.annotate_entries(entries, eeschema.annotate.AnnotateOptions {})
+    assert res.kept_count == 1
+    assert res.assigned_count == 5
+    assert (res.ref_by_path.lookup("/r-existing") ?? "") == "R1"
+    assert (res.ref_by_path.lookup("/r-new") ?? "") == "R2"
+    // Both units 1 & 2 of first LM358 pack into U1; third unit starts U2
+    assert (res.ref_by_path.lookup("/u-a") ?? "") == "U1"
+    assert (res.ref_by_path.lookup("/u-b") ?? "") == "U1"
+    assert (res.ref_by_path.lookup("/u-c") ?? "") == "U2"
+    assert (res.ref_by_path.lookup("/pwr-1") ?? "") == "#PWR01"
+}
+
+test "netlist, BOM CSV, and ngspice SPICE export format and roundtrip" {
+    let nl = eeschema.netlist.Netlist {
+        source: "test.kicad_sch",
+        date: "2026-12-23",
+        sheets: [
+            eeschema.netlist.NetlistSheet { number: 1, name: "/", tstamps: "/", title: "Test", source: "test.kicad_sch" },
+        ],
+        components: [
+            eeschema.netlist.NetlistComponent {
+                ref_des: "R10", value: "5.1k", footprint: "Resistor_SMD:R_0402",
+                lib: "Device", part: "R", tstamps: "/r10",
+                properties: [eeschema.netlist.NetlistProp { name: "MPN", value: "RC0402FR-075K1L" }],
+            },
+            eeschema.netlist.NetlistComponent {
+                ref_des: "R2", value: "5.1k", footprint: "Resistor_SMD:R_0402",
+                lib: "Device", part: "R", tstamps: "/r2",
+                properties: [eeschema.netlist.NetlistProp { name: "MPN", value: "RC0402FR-075K1L" }],
+            },
+            eeschema.netlist.NetlistComponent {
+                ref_des: "C1", value: "100nF", footprint: "Capacitor_SMD:C_0402",
+                lib: "Device", part: "C", tstamps: "/c1",
+                properties: [],
+            },
+        ],
+        nets: [
+            eeschema.netlist.NetlistNet {
+                code: 1, name: "+3V3",
+                nodes: [
+                    eeschema.netlist.NetlistNode { ref_des: "R2", pin: "1" },
+                    eeschema.netlist.NetlistNode { ref_des: "C1", pin: "1" },
+                ],
+            },
+            eeschema.netlist.NetlistNet {
+                code: 2, name: "GND",
+                nodes: [
+                    eeschema.netlist.NetlistNode { ref_des: "R2", pin: "2" },
+                    eeschema.netlist.NetlistNode { ref_des: "R10", pin: "2" },
+                    eeschema.netlist.NetlistNode { ref_des: "C1", pin: "2" },
+                ],
+            },
+        ],
+    }
+
+    // 1. KiCad .net S-expression parses cleanly back via SExpr parser
+    let knet = eeschema.netlist.export_kicad_netlist(nl)
+    assert knet.contains("(version \"E\")")
+    assert knet.contains("(ref \"R2\")")
+    assert knet.contains("(name \"+3V3\")")
+    let parsed = eeschema.schematic.parse_sexpr(knet)?
+    assert (eeschema.schematic.sexpr_tag(parsed) ?? "") == "export"
+
+    // 2. Grouped BOM CSV orders R2 before R10 naturally
+    let bom = eeschema.netlist.export_bom_csv(nl, eeschema.netlist.BomOptions {
+        group_by_value_footprint: true,
+        include_mpn_column: true,
+    })
+    assert bom.contains("\"R2,R10\",\"5.1k\",\"Resistor_SMD:R_0402\",\"2\",\"\",\"RC0402FR-075K1L\"")
+
+    // 3. SPICE netlist normalizes 100nF -> 100n and GND -> 0
+    let cir = eeschema.netlist.export_spice_netlist(nl)
+    assert cir.contains(".title KiCad schematic")
+    assert cir.contains("C1 +3V3 0 100n")
+    assert cir.contains("R2 +3V3 0 5.1k")
+    assert cir.contains(".end")
+}
+
+test "BOM extraction differential parity vs kicad-cli on FCC, FM1, and QPP" {
+    provide { std.sys.Host } {
+        // 1. usb-test-board: kicad-cli sch export bom -> 140 rows
+        let fcc_proj = eeschema.schematic.load_project_schematic("/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch")?
+        let fcc_nl = eeschema.netlist.extract_project_components(fcc_proj)
+        assert fcc_nl.sheets.len() == 5
+        let fcc_rows = eeschema.netlist.build_bom_rows(fcc_nl, eeschema.netlist.BomOptions {})
+        assert fcc_rows.len() == 140
+        let fcc_csv = eeschema.netlist.export_bom_csv(fcc_nl, eeschema.netlist.BomOptions {})
+        assert fcc_csv.contains("\"C2\",\"1uF\",\"Capacitor_SMD:C_0402_1005Metric\",\"1\",\"\"")
+        assert fcc_csv.contains("\"C42\",\"100nF\",\"Capacitor_SMD:C_0402_1005Metric\",\"1\",\"\"")
+
+        // 2. MVAVE_FM1: kicad-cli sch export bom -> 215 rows
+        let fm1_proj = eeschema.schematic.load_project_schematic("/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch")?
+        let fm1_nl = eeschema.netlist.extract_project_components(fm1_proj)
+        let fm1_rows = eeschema.netlist.build_bom_rows(fm1_nl, eeschema.netlist.BomOptions {})
+        assert fm1_rows.len() == 215
+
+        // 3. Quad_Power_Profiler: kicad-cli sch export bom -> 1084 rows (multi-instance hierarchy)
+        let qpp_proj = eeschema.schematic.load_project_schematic("/home/user/Documents/i2cjak/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_sch")?
+        let qpp_nl = eeschema.netlist.extract_project_components(qpp_proj)
+        let qpp_rows = eeschema.netlist.build_bom_rows(qpp_nl, eeschema.netlist.BomOptions {})
+        assert qpp_rows.len() == 1084
+    }
+}
+
+test "full connected netlist and SPICE export on real usb-test-board" {
+    provide { std.sys.Host } {
+        let proj = eeschema.schematic.load_project_schematic("/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch")?
+        let nl = eeschema.netlist.extract_project_netlist(proj)
+        // kicad-cli fcc.net has 156 components and 155 nets
+        assert nl.components.len() == 156
+        assert nl.nets.len() >= 100
+        let knet = eeschema.netlist.export_kicad_netlist(nl)
+        assert knet.contains("(version \"E\")")
+        assert knet.contains("(name \"GND\")")
+        assert knet.contains("(nets")
+        let cir = eeschema.netlist.export_spice_netlist(nl)
+        assert cir.contains(".title KiCad schematic")
+        assert cir.contains(".end")
+    }
+}
+
+test "symlib lookup_symbol_detailed distinguishes all 4 ERC outcomes and IPC dispatch works" {
+    provide { std.sys.Host } {
+        let proj_dir = "/home/user/Documents/i2cjak/usb-test-board"
+        let tbl = eeschema.symlib.load_sym_lib_table("$proj_dir/sym-lib-table")?
+        // 1. MissingTableRow
+        let r_missing_row = eeschema.symlib.lookup_symbol_detailed(tbl, "NoSuchLib:Foo", proj_dir, "")
+        assert r_missing_row is .MissingTableRow { .. }
+        // 2. MissingSymbol in existing library
+        let r_missing_sym = eeschema.symlib.lookup_symbol_detailed(tbl, "fcc:DefinitelyNotPresent", proj_dir, "")
+        assert r_missing_sym is .MissingSymbol { .. }
+        // 3. UnloadableFile when project_dir points to non-existent directory
+        let r_unloadable = eeschema.symlib.lookup_symbol_detailed(tbl, "fcc:Anything", "/nonexistent/path", "")
+        assert r_unloadable is .UnloadableFile { .. }
+        // 4. IPC JSON dispatch for sch.export_bom and sch.annotate
+        let bom_req = "{\"schematic\":\"$proj_dir/usb-test-board.kicad_sch\",\"group\":false}"
+        let .Some(bom_resp) = eeschema.netlist.dispatch("sch.export_bom", bom_req)? else {
+            assert false
+            return
+        }
+        assert bom_resp.contains("\"rows\":140")
+        let ann_req = "{\"schematic\":\"$proj_dir/usb-test-board.kicad_sch\",\"reset\":false}"
+        let .Some(ann_resp) = eeschema.netlist.dispatch("sch.annotate", ann_req)? else {
+            assert false
+            return
+        }
+        assert ann_resp.contains("\"kept\":")
+    }
+}

@@ -1,0 +1,609 @@
+namespace pcbnew.stackup
+
+// Exact nanometer (i64) PCB stackup, impedance estimation, and KiCad .kicad_pro
+// netclass + wildcard pattern resolution.
+
+@derive(Copy, Eq)
+pub enum StackupLayerKind {
+    Copper,
+    Core,
+    Prepreg,
+    SolderMask,
+    SilkScreen,
+    SolderPaste,
+    Adhesive,
+    Other,
+}
+
+pub struct StackupLayer {
+    pub name: str,
+    pub kind: StackupLayerKind,
+    pub thickness_nm: i64,
+    pub epsilon_r: f64 = 0.0,
+    pub loss_tangent: f64 = 0.0,
+    pub material: str = "",
+}
+
+pub struct Stackup {
+    pub layers: Vec<StackupLayer>,
+    pub copper_finish: str = "",
+    pub edge_connector: str = "",
+    pub dielectric_constraints: bool = false,
+    pub castellated_pads: bool = false,
+    pub edge_plating: bool = false,
+}
+
+pub fn Stackup.new() -> Stackup {
+    Stackup { layers: [] }
+}
+
+pub fn Stackup.copper_layer_count(s: Stackup) -> u64 {
+    let n: u64 = 0
+    for layer in s.layers {
+        if layer.kind == .Copper {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Stackup.total_thickness_nm(s: Stackup) -> i64 {
+    let total: i64 = 0
+    for layer in s.layers {
+        if layer.kind == .Copper || layer.kind == .Core || layer.kind == .Prepreg {
+            total += layer.thickness_nm
+        }
+    }
+    total
+}
+
+pub fn Stackup.find_layer(s: Stackup, name: str) -> Option<u64> {
+    for i in 0..s.layers.len() {
+        if s.layers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Total dielectric thickness (nm) and thickness-weighted average epsilon_r between
+// two copper layers. Returns (thickness_nm, avg_epsilon_r).
+pub fn Stackup.dielectric_between(s: Stackup, layer_a: str, layer_b: str) -> Option<(i64, f64)> {
+    let .Some(ia) = s.find_layer(layer_a) else { return .None }
+    let .Some(ib) = s.find_layer(layer_b) else { return .None }
+    if ia == ib { return .None }
+    let lo = std.num.min(ia, ib)
+    let hi = std.num.max(ia, ib)
+    let thick: i64 = 0
+    let weighted_er: f64 = 0.0
+    for i in (lo + 1)..hi {
+        let l = s.layers[i]
+        if l.kind == .Core || l.kind == .Prepreg {
+            thick += l.thickness_nm
+            let er = if l.epsilon_r > 0.0 { l.epsilon_r } else { 4.4 }
+            weighted_er += l.thickness_nm.to_f64() * er
+        }
+    }
+    if thick <= 0 { return .None }
+    .Some((thick, weighted_er / thick.to_f64()))
+}
+
+// IPC-2141A microstrip single-ended characteristic impedance approximation (ohms).
+// Z0 ≈ (87 / sqrt(er + 1.41)) * ln(5.98 * H / (0.8 * W + T))
+pub fn microstrip_z0_ohm(width_nm: i64, height_nm: i64, copper_thick_nm: i64, er: f64) -> f64 {
+    if width_nm <= 0 || height_nm <= 0 || er <= 0.0 { return 0.0 }
+    let w = width_nm.to_f64()
+    let h = height_nm.to_f64()
+    let t = copper_thick_nm.to_f64()
+    let denom = 0.8 * w + t
+    if denom <= 0.0 { return 0.0 }
+    let ratio = (5.98 * h) / denom
+    if ratio <= 1.0 { return 0.0 }
+    (87.0 / sqrt_f64(er + 1.41)) * ln_f64(ratio)
+}
+
+// IPC-2141A symmetric stripline single-ended characteristic impedance (ohms).
+// Z0 ≈ (60 / sqrt(er)) * ln(4 * B / (0.67 * pi * (0.8 * W + T)))
+pub fn stripline_z0_ohm(width_nm: i64, plane_sep_nm: i64, copper_thick_nm: i64, er: f64) -> f64 {
+    if width_nm <= 0 || plane_sep_nm <= 0 || er <= 0.0 { return 0.0 }
+    let w = width_nm.to_f64()
+    let b = plane_sep_nm.to_f64()
+    let t = copper_thick_nm.to_f64()
+    let denom = 0.67 * 3.141592653589793 * (0.8 * w + t)
+    if denom <= 0.0 { return 0.0 }
+    let ratio = (4.0 * b) / denom
+    if ratio <= 1.0 { return 0.0 }
+    (60.0 / sqrt_f64(er)) * ln_f64(ratio)
+}
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = x
+    for _ in 0..32 {
+        g = 0.5 * (g + x / g)
+    }
+    g
+}
+
+priv fn ln_f64(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    // Range reduction: x = m * 2^k with m in [0.5, 1.5]
+    let m = x
+    let k: i64 = 0
+    while m > 1.5 {
+        m = m * 0.5
+        k += 1
+    }
+    while m < 0.5 {
+        m = m * 2.0
+        k -= 1
+    }
+    // atanh series: ln(m) = 2 * (y + y^3/3 + y^5/5 + ...) where y = (m-1)/(m+1)
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = 0.0
+    for i in 0..20 {
+        sum += term / (2 * i + 1).to_f64()
+        term = term * y2
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+pub fn mm_to_nm(mm: f64) -> i64 {
+    if mm >= 0.0 {
+        (mm * 1000000.0 + 0.5).to_i64()
+    } else {
+        (mm * 1000000.0 - 0.5).to_i64()
+    }
+}
+
+priv fn classify_layer_kind(type_str: str) -> StackupLayerKind {
+    if type_str == "copper" { return .Copper }
+    if type_str == "core" { return .Core }
+    if type_str == "prepreg" { return .Prepreg }
+    if type_str.contains("Mask") || type_str.contains("mask") { return .SolderMask }
+    if type_str.contains("Silk") || type_str.contains("silk") { return .SilkScreen }
+    if type_str.contains("Paste") || type_str.contains("paste") { return .SolderPaste }
+    if type_str.contains("Adhes") || type_str.contains("adhes") { return .Adhesive }
+    .Other
+}
+
+// Parse a `(stackup ...)` block from a `.kicad_pcb` S-expression document.
+pub fn parse_stackup_sexpr(pcb_text: str) -> Stackup {
+    let out = Stackup.new()
+    let start = pcb_text.find("(stackup") catch { NotFound => return out }
+    let bytes = pcb_text
+    let n = bytes.len()
+    // Extract balanced `(stackup ...)` substring
+    let depth: i64 = 0
+    let in_str = false
+    let esc = false
+    let end = n
+    for i in start..n {
+        let b = bytes.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else {
+            if b == 34 {
+                in_str = true
+            } else if b == 40 {
+                depth += 1
+            } else if b == 41 {
+                depth -= 1
+                if depth == 0 {
+                    end = i + 1
+                    break
+                }
+            }
+        }
+    }
+    let block = pcb_text[start..end]
+    let pos: u64 = 8
+    while pos < block.len() {
+        let next_layer = block.find_from("(layer ", pos) catch { NotFound => break }
+        // Find matching closing paren of this (layer ...)
+        let ld: i64 = 0
+        let ls = false
+        let le = false
+        let lend = block.len()
+        for j in next_layer..block.len() {
+            let b = block.byte(j)
+            if ls {
+                if le { le = false }
+                else if b == 92 { le = true }
+                else if b == 34 { ls = false }
+            } else {
+                if b == 34 { ls = true }
+                else if b == 40 { ld += 1 }
+                else if b == 41 {
+                    ld -= 1
+                    if ld == 0 {
+                        lend = j + 1
+                        break
+                    }
+                }
+            }
+        }
+        let lsub = block[next_layer..lend]
+        let lname = extract_first_quoted(lsub, 7)
+        let ltype = extract_child_atom(lsub, "(type ")
+        let lthick_str = extract_child_atom(lsub, "(thickness ")
+        let ler_str = extract_child_atom(lsub, "(epsilon_r ")
+        let ltan_str = extract_child_atom(lsub, "(loss_tangent ")
+        let lmat = extract_child_atom(lsub, "(material ")
+        let thick_mm = std.num.parse_f64(lthick_str) catch { Malformed => 0.0 }
+        let er = std.num.parse_f64(ler_str) catch { Malformed => 0.0 }
+        let lt = std.num.parse_f64(ltan_str) catch { Malformed => 0.0 }
+        out.layers.push(StackupLayer {
+            name: lname,
+            kind: classify_layer_kind(ltype),
+            thickness_nm: mm_to_nm(thick_mm),
+            epsilon_r: er,
+            loss_tangent: lt,
+            material: lmat,
+        })
+        pos = lend
+    }
+    let finish = extract_child_atom(block, "(copper_finish ")
+    if !finish.is_empty() { out.copper_finish = finish }
+    let dc = extract_child_atom(block, "(dielectric_constraints ")
+    if dc == "yes" { out.dielectric_constraints = true }
+    let cp = extract_child_atom(block, "(castellated_pads ")
+    if cp == "yes" { out.castellated_pads = true }
+    let ep = extract_child_atom(block, "(edge_plating ")
+    if ep == "yes" { out.edge_plating = true }
+    out
+}
+
+priv fn extract_first_quoted(s: str, from: u64) -> str {
+    let q1 = s.find_from("\"", from) catch { NotFound => return "" }
+    let q2 = s.find_from("\"", q1 + 1) catch { NotFound => return "" }
+    s[(q1 + 1)..q2].clone()
+}
+
+priv fn extract_child_atom(s: str, key: str) -> str {
+    let idx = s.find(key) catch { NotFound => return "" }
+    let start = idx + key.len()
+    if start >= s.len() { return "" }
+    if s.byte(start) == 34 {
+        let q2 = s.find_from("\"", start + 1) catch { NotFound => return "" }
+        return s[(start + 1)..q2].clone()
+    }
+    let end = start
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == 41 || b == 32 || b == 9 || b == 10 || b == 13 { break }
+        end += 1
+    }
+    s[start..end].clone()
+}
+
+// ============================================================================
+// Netclasses & KiCad .kicad_pro net_settings
+// ============================================================================
+
+pub struct Netclass {
+    pub name: str,
+    pub priority: i64 = 2147483647,
+    pub clearance_nm: Option<i64> = .None,
+    pub track_width_nm: Option<i64> = .None,
+    pub via_diameter_nm: Option<i64> = .None,
+    pub via_drill_nm: Option<i64> = .None,
+    pub uvia_diameter_nm: Option<i64> = .None,
+    pub uvia_drill_nm: Option<i64> = .None,
+    pub diff_pair_width_nm: Option<i64> = .None,
+    pub diff_pair_gap_nm: Option<i64> = .None,
+    pub diff_pair_via_gap_nm: Option<i64> = .None,
+    pub wire_width_nm: Option<i64> = .None,
+    pub bus_width_nm: Option<i64> = .None,
+}
+
+pub struct NetclassPattern {
+    pub pattern: str,
+    pub netclass: str,
+}
+
+pub struct NetSettings {
+    pub classes: Vec<Netclass>,
+    pub patterns: Vec<NetclassPattern>,
+}
+
+pub struct ResolvedNetclass {
+    pub primary_name: str,
+    pub matched_classes: Vec<str>,
+    pub clearance_nm: i64,
+    pub track_width_nm: i64,
+    pub via_diameter_nm: i64,
+    pub via_drill_nm: i64,
+    pub uvia_diameter_nm: i64,
+    pub uvia_drill_nm: i64,
+    pub diff_pair_width_nm: i64,
+    pub diff_pair_gap_nm: i64,
+    pub diff_pair_via_gap_nm: i64,
+}
+
+pub fn NetSettings.new() -> NetSettings {
+    NetSettings { classes: [], patterns: [] }
+}
+
+// KiCad wildcard glob matching: `*` matches 0+ chars, `?` matches any single byte.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pn = pattern.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == 63 || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pattern.byte(pi) == 42 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == 42 {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn find_class_idx(classes: Vec<Netclass>, name: str) -> Option<u64> {
+    for i in 0..classes.len() {
+        if classes[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Resolve effective netclass properties for a net name using KiCad's priority-ordered
+// composite netclass rules (lowest numeric priority wins per field; Default is fallback).
+pub fn NetSettings.resolve(ns: NetSettings, net_name: str) -> ResolvedNetclass {
+    let matched_idx: Vec<u64> = []
+    for pat in ns.patterns {
+        if glob_match(pat.pattern, net_name) {
+            if find_class_idx(ns.classes, pat.netclass) is .Some(ci) {
+                if !matched_idx.contains(ci) {
+                    matched_idx.push(ci)
+                }
+            }
+        }
+    }
+    // Always append Default as lowest-priority fallback if present
+    if find_class_idx(ns.classes, "Default") is .Some(di) {
+        if !matched_idx.contains(di) {
+            matched_idx.push(di)
+        }
+    }
+    // Insertion sort matched indices by ascending priority
+    for i in 1..matched_idx.len() {
+        let key = matched_idx[i]
+        let key_prio = ns.classes[key].priority
+        let j = i
+        while j > 0 && ns.classes[matched_idx[j - 1]].priority > key_prio {
+            matched_idx[j] = matched_idx[j - 1]
+            j -= 1
+        }
+        matched_idx[j] = key
+    }
+
+    let clearance: Option<i64> = .None
+    let track_w: Option<i64> = .None
+    let via_d: Option<i64> = .None
+    let via_dr: Option<i64> = .None
+    let uvia_d: Option<i64> = .None
+    let uvia_dr: Option<i64> = .None
+    let dp_w: Option<i64> = .None
+    let dp_g: Option<i64> = .None
+    let dp_vg: Option<i64> = .None
+    let names: Vec<str> = []
+
+    for idx in matched_idx {
+        let c = ns.classes[idx]
+        names.push(c.name.clone())
+        if clearance.is_none() { clearance = c.clearance_nm }
+        if track_w.is_none() { track_w = c.track_width_nm }
+        if via_d.is_none() { via_d = c.via_diameter_nm }
+        if via_dr.is_none() { via_dr = c.via_drill_nm }
+        if uvia_d.is_none() { uvia_d = c.uvia_diameter_nm }
+        if uvia_dr.is_none() { uvia_dr = c.uvia_drill_nm }
+        if dp_w.is_none() { dp_w = c.diff_pair_width_nm }
+        if dp_g.is_none() { dp_g = c.diff_pair_gap_nm }
+        if dp_vg.is_none() { dp_vg = c.diff_pair_via_gap_nm }
+    }
+
+    let primary = if names.len() > 0 { names[0].clone() } else { "Default" }
+    ResolvedNetclass {
+        primary_name: primary,
+        matched_classes: names,
+        clearance_nm: clearance ?? 200000,
+        track_width_nm: track_w ?? 200000,
+        via_diameter_nm: via_d ?? 600000,
+        via_drill_nm: via_dr ?? 300000,
+        uvia_diameter_nm: uvia_d ?? 300000,
+        uvia_drill_nm: uvia_dr ?? 100000,
+        diff_pair_width_nm: dp_w ?? 200000,
+        diff_pair_gap_nm: dp_g ?? 250000,
+        diff_pair_via_gap_nm: dp_vg ?? 250000,
+    }
+}
+
+priv fn opt_mm_field(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    let .Some(mm) = fv.as_f64() else { return .None }
+    .Some(mm_to_nm(mm))
+}
+
+// Parse `net_settings` (`classes` + `netclass_patterns`) from a `.kicad_pro` JSON file.
+pub fn parse_kicad_pro_net_settings(json_text: str) -> NetSettings fails { std.json.Bad } {
+    let root = std.json.Value.parse(json_text)?
+    let out = NetSettings.new()
+    let .Some(ns) = root.get_view("net_settings") else { return out }
+
+    if ns.get_view("classes") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(cv) {
+                let name = match cv.get_view("name") {
+                    .Some(nv) => nv.as_str() ?? "",
+                    .None => "",
+                }
+                let prio = match cv.get_view("priority") {
+                    .Some(pv) => pv.as_i64() ?? 2147483647,
+                    .None => 2147483647,
+                }
+                out.classes.push(Netclass {
+                    name,
+                    priority: prio,
+                    clearance_nm: opt_mm_field(cv, "clearance"),
+                    track_width_nm: opt_mm_field(cv, "track_width"),
+                    via_diameter_nm: opt_mm_field(cv, "via_diameter"),
+                    via_drill_nm: opt_mm_field(cv, "via_drill"),
+                    uvia_diameter_nm: opt_mm_field(cv, "microvia_diameter"),
+                    uvia_drill_nm: opt_mm_field(cv, "microvia_drill"),
+                    diff_pair_width_nm: opt_mm_field(cv, "diff_pair_width"),
+                    diff_pair_gap_nm: opt_mm_field(cv, "diff_pair_gap"),
+                    diff_pair_via_gap_nm: opt_mm_field(cv, "diff_pair_via_gap"),
+                    wire_width_nm: opt_mm_field(cv, "wire_width"),
+                    bus_width_nm: opt_mm_field(cv, "bus_width"),
+                })
+            }
+        }
+    }
+
+    if ns.get_view("netclass_patterns") is .Some(parr) {
+        for i in 0..parr.len() {
+            if parr.at_view(i) is .Some(pv) {
+                let pattern = match pv.get_view("pattern") {
+                    .Some(s) => s.as_str() ?? "",
+                    .None => "",
+                }
+                let netclass = match pv.get_view("netclass") {
+                    .Some(s) => s.as_str() ?? "",
+                    .None => "",
+                }
+                if !pattern.is_empty() && !netclass.is_empty() {
+                    out.patterns.push(NetclassPattern { pattern, netclass })
+                }
+            }
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// IPC 10x JSON Dispatch (for Wing 1 pkg/kicad_ffi & kicad_ipc)
+// ============================================================================
+
+// Handles:
+//   - `pcb.query_stackup`:   {"pcb": "..."} -> {"copper_layers": N, "total_thickness_nm": T, "layer_count": L}
+//   - `pcb.query_impedance`: {"pcb": "...", "layer": "F.Cu", "ref_layer": "In1.Cu", "width_nm": W} -> {"z0_ohm": Z, "dielectric_nm": H, "epsilon_r": Er}
+//   - `pcb.query_netclass`:  {"project": "...", "net": "..."} -> {"primary": ..., "clearance_nm": ..., "track_width_nm": ..., "via_diameter_nm": ..., "via_drill_nm": ...}
+pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    let v = std.json.Value.parse(input_json)?
+    if op == "pcb.query_stackup" || op == "pcb.query_impedance" {
+        let pcb_path = match v.get_view("pcb") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let text = std.sys.Fs.read_text(pcb_path) catch {
+            std.sys.IoError { .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("error", "io_error")
+                w.end_object()
+                return .Some(w.finish())
+            }
+            Malformed { .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("error", "invalid_utf8")
+                w.end_object()
+                return .Some(w.finish())
+            }
+        }
+        let st = parse_stackup_sexpr(text)
+        if op == "pcb.query_stackup" {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("copper_layers", st.copper_layer_count())
+            w.field_i64("total_thickness_nm", st.total_thickness_nm())
+            w.field_u64("layer_count", st.layers.len())
+            w.field_str("copper_finish", st.copper_finish)
+            w.end_object()
+            return .Some(w.finish())
+        }
+        if op == "pcb.query_impedance" {
+            let layer = match v.get_view("layer") { .Some(s) => s.as_str() ?? "F.Cu", .None => "F.Cu" }
+            let ref_layer = match v.get_view("ref_layer") { .Some(s) => s.as_str() ?? "In1.Cu", .None => "In1.Cu" }
+            let width_nm = match v.get_view("width_nm") { .Some(n) => n.as_i64() ?? 200000, .None => 200000 }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            match st.dielectric_between(layer, ref_layer) {
+                .Some(diel) => {
+                    let cu_t: i64 = match st.find_layer(layer) {
+                        .Some(idx) => if st.layers[idx].thickness_nm > 0 { st.layers[idx].thickness_nm } else { 35000 }
+                        .None => 35000
+                    }
+                    let z0 = microstrip_z0_ohm(width_nm, diel.0, cu_t, diel.1)
+                    w.field_f64("z0_ohm", z0)
+                    w.field_i64("dielectric_nm", diel.0)
+                    w.field_f64("epsilon_r", diel.1)
+                    w.field_i64("copper_thickness_nm", cu_t)
+                }
+                .None => {
+                    w.field_str("error", "layer_pair_not_found")
+                }
+            }
+            w.end_object()
+            return .Some(w.finish())
+        }
+    }
+    if op == "pcb.query_netclass" {
+        let pro_path = match v.get_view("project") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let net_name = match v.get_view("net") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let text = std.sys.Fs.read_text(pro_path) catch {
+            std.sys.IoError { .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("error", "io_error")
+                w.end_object()
+                return .Some(w.finish())
+            }
+            Malformed { .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("error", "invalid_utf8")
+                w.end_object()
+                return .Some(w.finish())
+            }
+        }
+        let ns = parse_kicad_pro_net_settings(text)?
+        let r = ns.resolve(net_name)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("primary", r.primary_name)
+        w.field_i64("clearance_nm", r.clearance_nm)
+        w.field_i64("track_width_nm", r.track_width_nm)
+        w.field_i64("via_diameter_nm", r.via_diameter_nm)
+        w.field_i64("via_drill_nm", r.via_drill_nm)
+        w.field_i64("diff_pair_width_nm", r.diff_pair_width_nm)
+        w.field_i64("diff_pair_gap_nm", r.diff_pair_gap_nm)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    .None
+}

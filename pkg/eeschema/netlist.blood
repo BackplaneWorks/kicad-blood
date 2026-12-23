@@ -1,0 +1,615 @@
+namespace eeschema.netlist
+
+// KiCad `.net` (version E S-expression), BOM CSV, and ngspice/SPICE netlist exporters,
+// plus natural reference sorting and SchematicProject component/BOM extraction.
+
+pub struct NetlistSheet {
+    pub number: u64
+    pub name: str
+    pub tstamps: str
+    pub title: str = ""
+    pub company: str = ""
+    pub rev: str = ""
+    pub date: str = ""
+    pub source: str = ""
+}
+
+pub struct NetlistProp {
+    pub name: str
+    pub value: str
+}
+
+pub struct NetlistComponent {
+    pub ref_des: str
+    pub value: str
+    pub footprint: str
+    pub datasheet: str = ""
+    pub description: str = ""
+    pub lib: str = ""
+    pub part: str = ""
+    pub sheet_name: str = "/"
+    pub sheet_file: str = ""
+    pub tstamps: str = ""
+    pub dnp: bool = false
+    pub in_bom: bool = true
+    pub on_board: bool = true
+    pub exclude_from_sim: bool = false
+    pub properties: Vec<NetlistProp>
+}
+
+pub struct NetlistNode {
+    pub ref_des: str
+    pub pin: str
+    pub pinfunction: str = ""
+    pub pintype: str = "passive"
+}
+
+pub struct NetlistNet {
+    pub code: u64
+    pub name: str
+    pub netclass: str = "Default"
+    pub nodes: Vec<NetlistNode>
+}
+
+pub struct Netlist {
+    pub source: str
+    pub date: str = ""
+    pub tool: str = "Eeschema (kicad-blood)"
+    pub sheets: Vec<NetlistSheet>
+    pub components: Vec<NetlistComponent>
+    pub nets: Vec<NetlistNet>
+}
+
+pub struct BomRow {
+    pub refs: Vec<str>
+    pub value: str
+    pub footprint: str
+    pub qty: u64
+    pub dnp: bool
+    pub mpn: str = ""
+}
+
+@derive(Copy)
+pub struct BomOptions {
+    pub group_by_value_footprint: bool = false
+    pub include_dnp: bool = true
+    pub include_mpn_column: bool = false
+}
+
+// Natural reference designator comparison (e.g. C2 < C10, R1 < R2 < R10).
+pub fn compare_refs(a: str, b: str) -> Ordering {
+    let pa = eeschema.annotate.ref_prefix(a)
+    let pb = eeschema.annotate.ref_prefix(b)
+    if pa != pb {
+        return if pa < pb { .Less } else { .Greater }
+    }
+    let na = eeschema.annotate.ref_number(a)
+    let nb = eeschema.annotate.ref_number(b)
+    match (na, nb) {
+        (.Some(va), .Some(vb)) => {
+            if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+        }
+        _ => if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+
+priv fn escape_sexpr_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn escape_csv(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(34)
+            out.push_byte(34)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+// Export KiCad S-expression `.net` (version E), matching `kicad-cli sch export netlist --format kicadsexpr`.
+pub fn export_kicad_netlist(nl: Netlist) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("(export\n\t(version \"E\")\n\t(design\n")
+    b.push_str("\t\t(source \"${escape_sexpr_str(nl.source)}\")\n")
+    b.push_str("\t\t(date \"${escape_sexpr_str(nl.date)}\")\n")
+    b.push_str("\t\t(tool \"${escape_sexpr_str(nl.tool)}\")\n")
+
+    for sh in nl.sheets {
+        b.push_str("\t\t(sheet\n")
+        b.push_str("\t\t\t(number \"${sh.number}\")\n")
+        b.push_str("\t\t\t(name \"${escape_sexpr_str(sh.name)}\")\n")
+        b.push_str("\t\t\t(tstamps \"${escape_sexpr_str(sh.tstamps)}\")\n")
+        b.push_str("\t\t\t(title_block\n")
+        b.push_str("\t\t\t\t(title \"${escape_sexpr_str(sh.title)}\")\n")
+        b.push_str("\t\t\t\t(company \"${escape_sexpr_str(sh.company)}\")\n")
+        b.push_str("\t\t\t\t(rev \"${escape_sexpr_str(sh.rev)}\")\n")
+        b.push_str("\t\t\t\t(date \"${escape_sexpr_str(sh.date)}\")\n")
+        b.push_str("\t\t\t\t(source \"${escape_sexpr_str(sh.source)}\")\n")
+        b.push_str("\t\t\t)\n\t\t)\n")
+    }
+    b.push_str("\t)\n")
+
+    // Components sorted by natural reference order
+    let comps = nl.components.clone()
+    comps.sort_by { x, y => compare_refs(x.ref_des, y.ref_des) }
+
+    b.push_str("\t(components\n")
+    for c in comps {
+        if c.ref_des.starts_with("#") { continue }
+        b.push_str("\t\t(comp\n")
+        b.push_str("\t\t\t(ref \"${escape_sexpr_str(c.ref_des)}\")\n")
+        b.push_str("\t\t\t(value \"${escape_sexpr_str(c.value)}\")\n")
+        if !c.footprint.is_empty() {
+            b.push_str("\t\t\t(footprint \"${escape_sexpr_str(c.footprint)}\")\n")
+        }
+        if !c.datasheet.is_empty() {
+            b.push_str("\t\t\t(datasheet \"${escape_sexpr_str(c.datasheet)}\")\n")
+        }
+        if !c.description.is_empty() {
+            b.push_str("\t\t\t(description \"${escape_sexpr_str(c.description)}\")\n")
+        }
+        if c.dnp {
+            b.push_str("\t\t\t(fields\n\t\t\t\t(field (name \"DNP\") \"DNP\")\n\t\t\t)\n")
+        }
+        for p in c.properties {
+            b.push_str("\t\t\t(property (name \"${escape_sexpr_str(p.name)}\") (value \"${escape_sexpr_str(p.value)}\"))\n")
+        }
+        b.push_str("\t\t\t(libsource (lib \"${escape_sexpr_str(c.lib)}\") (part \"${escape_sexpr_str(c.part)}\"))\n")
+        b.push_str("\t\t\t(property (name \"Sheetname\") (value \"${escape_sexpr_str(c.sheet_name)}\"))\n")
+        b.push_str("\t\t\t(property (name \"Sheetfile\") (value \"${escape_sexpr_str(c.sheet_file)}\"))\n")
+        b.push_str("\t\t\t(sheetpath (names \"${escape_sexpr_str(c.sheet_name)}\") (tstamps \"${escape_sexpr_str(c.tstamps)}\"))\n")
+        b.push_str("\t\t\t(tstamps \"${escape_sexpr_str(c.tstamps)}\")\n")
+        b.push_str("\t\t)\n")
+    }
+    b.push_str("\t)\n")
+
+    // Nets
+    b.push_str("\t(nets\n")
+    for net in nl.nets {
+        b.push_str("\t\t(net\n")
+        b.push_str("\t\t\t(code \"${net.code}\")\n")
+        b.push_str("\t\t\t(name \"${escape_sexpr_str(net.name)}\")\n")
+        b.push_str("\t\t\t(class \"${escape_sexpr_str(net.netclass)}\")\n")
+        let nodes = net.nodes.clone()
+        nodes.sort_by { a, b =>
+            let rc = compare_refs(a.ref_des, b.ref_des)
+            if rc != .Equal { rc } else if a.pin < b.pin { .Less } else if a.pin > b.pin { .Greater } else { .Equal }
+        }
+        for nd in nodes {
+            b.push_str("\t\t\t(node\n")
+            b.push_str("\t\t\t\t(ref \"${escape_sexpr_str(nd.ref_des)}\")\n")
+            b.push_str("\t\t\t\t(pin \"${escape_sexpr_str(nd.pin)}\")\n")
+            if !nd.pinfunction.is_empty() {
+                b.push_str("\t\t\t\t(pinfunction \"${escape_sexpr_str(nd.pinfunction)}\")\n")
+            }
+            b.push_str("\t\t\t\t(pintype \"${escape_sexpr_str(nd.pintype)}\")\n")
+            b.push_str("\t\t\t)\n")
+        }
+        b.push_str("\t\t)\n")
+    }
+    b.push_str("\t)\n)\n")
+    b.to_str() catch { _ => "" }
+}
+
+priv fn find_prop(props: Vec<NetlistProp>, name: str) -> str {
+    for p in props {
+        if p.name == name { return p.value.clone() }
+    }
+    ""
+}
+
+// Build BOM rows from a Netlist (excluding power symbols and `in_bom == false`).
+pub fn build_bom_rows(nl: Netlist, opts: BomOptions) -> Vec<BomRow> {
+    let comps = nl.components.clone()
+    comps.sort_by { x, y => compare_refs(x.ref_des, y.ref_des) }
+
+    let rows: Vec<BomRow> = []
+    for c in comps {
+        if !c.in_bom || c.ref_des.starts_with("#") { continue }
+        if !opts.include_dnp && c.dnp { continue }
+        let mpn = find_prop(c.properties, "MPN")
+        if opts.group_by_value_footprint {
+            let merged = false
+            for r in mut rows {
+                if r.value == c.value && r.footprint == c.footprint && r.dnp == c.dnp && r.mpn == mpn {
+                    r.refs.push(c.ref_des.clone())
+                    r.qty += 1
+                    merged = true
+                    break
+                }
+            }
+            if !merged {
+                rows.push(BomRow {
+                    refs: [c.ref_des.clone()],
+                    value: c.value.clone(),
+                    footprint: c.footprint.clone(),
+                    qty: 1,
+                    dnp: c.dnp,
+                    mpn,
+                })
+            }
+        } else {
+            rows.push(BomRow {
+                refs: [c.ref_des.clone()],
+                value: c.value.clone(),
+                footprint: c.footprint.clone(),
+                qty: 1,
+                dnp: c.dnp,
+                mpn,
+            })
+        }
+    }
+    rows
+}
+
+// Export BOM CSV matching `kicad-cli sch export bom` default header `"Refs","Value","Footprint","Qty","DNP"`.
+pub fn export_bom_csv(nl: Netlist, opts: BomOptions) -> str {
+    let rows = build_bom_rows(nl, opts)
+    let b = std.bytes.Bytes.with_capacity(2048)
+    if opts.include_mpn_column {
+        b.push_str("\"Refs\",\"Value\",\"Footprint\",\"Qty\",\"DNP\",\"MPN\"\n")
+    } else {
+        b.push_str("\"Refs\",\"Value\",\"Footprint\",\"Qty\",\"DNP\"\n")
+    }
+    for r in rows {
+        let refs_joined = std.text.join(r.refs, ",")
+        let dnp_str = if r.dnp { "DNP" } else { "" }
+        b.push_str(escape_csv(refs_joined))
+        b.push_byte(44)
+        b.push_str(escape_csv(r.value))
+        b.push_byte(44)
+        b.push_str(escape_csv(r.footprint))
+        b.push_byte(44)
+        b.push_str("\"${r.qty}\"")
+        b.push_byte(44)
+        b.push_str(escape_csv(dnp_str))
+        if opts.include_mpn_column {
+            b.push_byte(44)
+            b.push_str(escape_csv(r.mpn))
+        }
+        b.push_byte(10)
+    }
+    b.to_str() catch { _ => "" }
+}
+
+// Normalize KiCad component values for ngspice (e.g. "1uF" -> "1u", "100nF" -> "100n", "4.7kOhm" -> "4.7k").
+pub fn normalize_spice_value(val: str) -> str {
+    let s = val.trim()
+    if s.ends_with("Ohm") || s.ends_with("ohm") {
+        return s[0..(s.len() - 3)].clone()
+    }
+    if s.len() >= 2 {
+        let last = s.byte(s.len() - 1)
+        let prev = s.byte(s.len() - 2)
+        // Strip trailing 'F' (Farad) or 'H' (Henry) when preceded by a metric prefix or digit
+        if (last == 70 || last == 72) && (prev == 117 || prev == 110 || prev == 112 || prev == 109 || (prev >= 48 && prev <= 57)) {
+            return s[0..(s.len() - 1)].clone()
+        }
+    }
+    s
+}
+
+priv fn spice_node_name(net_name: str) -> str {
+    if net_name.is_empty() { return "NC" }
+    if net_name == "GND" || net_name == "0" { return "0" }
+    net_name.replace(" ", "_")
+}
+
+// Export an ngspice-compatible SPICE netlist matching `kicad-cli sch export netlist --format spice`.
+pub fn export_spice_netlist(nl: Netlist) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str(".title KiCad schematic\n")
+
+    // Index pin -> net_name per component ref
+    let pin_map: Map<str, str> = Map.new()
+    for net in nl.nets {
+        for nd in net.nodes {
+            pin_map.insert("${nd.ref_des}:${nd.pin}", net.name.clone())
+        }
+    }
+
+    let comps = nl.components.clone()
+    comps.sort_by { x, y => compare_refs(x.ref_des, y.ref_des) }
+
+    for c in comps {
+        if c.ref_des.starts_with("#") || c.exclude_from_sim || c.dnp { continue }
+        let pref = eeschema.annotate.ref_prefix(c.ref_des)
+        if pref == "R" || pref == "C" || pref == "L" || pref == "D" {
+            let n1 = spice_node_name(pin_map.lookup("${c.ref_des}:1") ?? "")
+            let n2 = spice_node_name(pin_map.lookup("${c.ref_des}:2") ?? "")
+            let sval = normalize_spice_value(c.value)
+            b.push_str("${c.ref_des} $n1 $n2 $sval\n")
+        } else {
+            let model_name = find_prop(c.properties, "Sim.Name")
+            let m = if !model_name.is_empty() { model_name } else { "__${c.ref_des}" }
+            b.push_str("${c.ref_des} $m\n")
+        }
+    }
+    b.push_str(".end\n")
+    b.to_str() catch { _ => "" }
+}
+
+priv fn pin_type_to_str(pt: eeschema.schematic.PinType) -> str {
+    match pt {
+        .Input => "input"
+        .Output => "output"
+        .Bidirectional => "bidirectional"
+        .TriState => "tri_state"
+        .Passive => "passive"
+        .Free => "free"
+        .Unspecified => "unspecified"
+        .PowerIn => "power_in"
+        .PowerOut => "power_out"
+        .OpenCollector => "open_collector"
+        .OpenEmitter => "open_emitter"
+        .NoConnect => "no_connect"
+    }
+}
+
+// Build a full connected `Netlist` (sheets, deduplicated components, and solved nets)
+// from a `SchematicProject` using `eeschema.connectivity.solve`.
+pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Netlist {
+    let nl = extract_project_components(proj.clone())
+    let conn = eeschema.connectivity.solve(proj)
+    let code: u64 = 1
+    for rnet in conn.nets {
+        let nodes: Vec<NetlistNode> = []
+        for p in rnet.pins {
+            if p.is_power_sym || p.refdes.starts_with("#") { continue }
+            nodes.push(NetlistNode {
+                ref_des: p.refdes.clone(),
+                pin: p.pin_number.clone(),
+                pinfunction: if p.pin_name == "~" { "" } else { p.pin_name.clone() },
+                pintype: pin_type_to_str(p.pin_type),
+            })
+        }
+        if !nodes.is_empty() {
+            nl.nets.push(NetlistNet {
+                code,
+                name: rnet.name.clone(),
+                netclass: "Default",
+                nodes,
+            })
+            code += 1
+        }
+    }
+    nl
+}
+
+// Extract unique components & sheets directly from a loaded `SchematicProject`
+// (deduplicating multi-unit symbols by reference designator, matching KiCad BOM semantics).
+pub fn extract_project_components(proj: eeschema.schematic.SchematicProject) -> Netlist {
+    let sheets: Vec<NetlistSheet> = []
+    let comps: Vec<NetlistComponent> = []
+    let seen_refs: Set<str> = Set.new()
+    let sheet_num: u64 = 1
+    let root_inst_path = "/${proj.root_uuid}"
+    collect_project_rec(proj, proj.root_path, "/", "/", root_inst_path, mut sheet_num, mut sheets, mut comps, mut seen_refs)
+    Netlist {
+        source: proj.root_path.clone(),
+        sheets,
+        components: comps,
+        nets: [],
+    }
+}
+
+priv fn collect_project_rec(
+    proj: eeschema.schematic.SchematicProject,
+    file_path: str,
+    sheet_name: str,
+    sheet_tstamps: str,
+    inst_path: str,
+    mut sheet_num: u64,
+    mut sheets: Vec<NetlistSheet>,
+    mut comps: Vec<NetlistComponent>,
+    mut seen_refs: Set<str>,
+) {
+    let .Some(sh) = proj.sheets_by_file.lookup(file_path) else { return }
+    let my_num = sheet_num
+    sheet_num += 1
+    sheets.push(NetlistSheet {
+        number: my_num,
+        name: sheet_name.clone(),
+        tstamps: sheet_tstamps.clone(),
+        title: sh.title_block.title.clone(),
+        company: sh.title_block.company.clone(),
+        rev: sh.title_block.rev.clone(),
+        date: sh.title_block.date.clone(),
+        source: file_path.clone(),
+    })
+
+    for sym in sh.symbols {
+        let r = eeschema.schematic.resolve_symbol_ref(sym, inst_path)
+        if r.is_empty() || r.starts_with("#") { continue }
+        if seen_refs.contains(r) { continue }
+        seen_refs.insert(r.clone())
+        let parts = eeschema.symlib.split_lib_id(sym.lib_id)
+        let extra_props: Vec<NetlistProp> = []
+        for p in sym.properties {
+            if p.name != "Reference" && p.name != "Value" && p.name != "Footprint" && p.name != "Datasheet" && p.name != "Description" {
+                extra_props.push(NetlistProp { name: p.name.clone(), value: p.value.clone() })
+            }
+        }
+        comps.push(NetlistComponent {
+            ref_des: r,
+            value: eeschema.schematic.get_property(sym.properties, "Value"),
+            footprint: eeschema.schematic.get_property(sym.properties, "Footprint"),
+            datasheet: eeschema.schematic.get_property(sym.properties, "Datasheet"),
+            description: eeschema.schematic.get_property(sym.properties, "Description"),
+            lib: parts.0,
+            part: parts.1,
+            sheet_name: sheet_name.clone(),
+            sheet_file: file_path.clone(),
+            tstamps: "${sheet_tstamps}${sym.uuid}",
+            dnp: sym.dnp,
+            in_bom: sym.in_bom,
+            on_board: sym.on_board,
+            exclude_from_sim: sym.exclude_from_sim,
+            properties: extra_props,
+        })
+    }
+
+    let dir = std.path.parent(file_path) catch { NotFound => "" }
+    for sub in sh.sheets {
+        let child_file = if dir.is_empty() { sub.file.clone() } else { std.path.join(dir, sub.file) }
+        let child_name = "${sheet_name}${sub.name}/"
+        let child_ts = "${sheet_tstamps}${sub.uuid}/"
+        let child_inst = "${inst_path}/${sub.uuid}"
+        collect_project_rec(proj, child_file, child_name, child_ts, child_inst, mut sheet_num, mut sheets, mut comps, mut seen_refs)
+    }
+}
+
+// ============================================================================
+// IPC 10x JSON Dispatch (for Wing 1 pkg/kicad_ffi & kicad_ipc)
+// ============================================================================
+
+// Handles:
+//   - `sch.export_netlist`: {"schematic": "..."} -> {"components": N, "nets": M, "netlist": "..."}
+//   - `sch.export_bom`:     {"schematic": "...", "group": bool, "include_mpn": bool} -> {"rows": N, "csv": "..."}
+//   - `sch.export_spice`:   {"schematic": "..."} -> {"spice": "..."}
+//   - `sch.annotate`:       {"schematic": "...", "reset": bool, "order": "x"|"y"} -> {"assigned": N, "kept": M}
+//   - `sch.symlib_lookup`:  {"table": "...", "lib_id": "...", "project_dir": "...", "kicad_sym_dir": "..."} -> {"status": ...}
+pub fn dispatch(op: str, input_json: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    let v = std.json.Value.parse(input_json)?
+    if op == "sch.export_netlist" || op == "sch.export_bom" || op == "sch.export_spice" || op == "sch.annotate" {
+        let sch_path = match v.get_view("schematic") {
+            .Some(sv) => sv.as_str() ?? ""
+            .None => ""
+        }
+        let proj = eeschema.schematic.load_project_schematic(sch_path) catch {
+            eeschema.schematic.ParseError { msg, .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("error", msg)
+                w.end_object()
+                return .Some(w.finish())
+            }
+        }
+        if op == "sch.export_netlist" {
+            let nl = extract_project_netlist(proj)
+            let knet = export_kicad_netlist(nl)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("components", nl.components.len())
+            w.field_u64("nets", nl.nets.len())
+            w.field_str("netlist", knet)
+            w.end_object()
+            return .Some(w.finish())
+        }
+        if op == "sch.export_bom" {
+            let group = match v.get_view("group") {
+                .Some(gv) => gv.as_bool() ?? false
+                .None => false
+            }
+            let inc_mpn = match v.get_view("include_mpn") {
+                .Some(mv) => mv.as_bool() ?? false
+                .None => false
+            }
+            let nl = extract_project_components(proj)
+            let opts = BomOptions { group_by_value_footprint: group, include_mpn_column: inc_mpn }
+            let rows = build_bom_rows(nl, opts)
+            let csv = export_bom_csv(nl, opts)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("rows", rows.len())
+            w.field_str("csv", csv)
+            w.end_object()
+            return .Some(w.finish())
+        }
+        if op == "sch.export_spice" {
+            let nl = extract_project_netlist(proj)
+            let cir = export_spice_netlist(nl)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("spice", cir)
+            w.end_object()
+            return .Some(w.finish())
+        }
+        if op == "sch.annotate" {
+            let reset = match v.get_view("reset") {
+                .Some(rv) => rv.as_bool() ?? false
+                .None => false
+            }
+            let ord_s = match v.get_view("order") {
+                .Some(ov) => ov.as_str() ?? "x"
+                .None => "x"
+            }
+            let aopts = eeschema.annotate.AnnotateOptions {
+                order: if ord_s == "y" { .ByY } else { .ByX },
+                scope: if reset { .ResetAll } else { .UnannotatedOnly },
+            }
+            let res = eeschema.annotate.annotate_project(proj, aopts)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("assigned", res.assigned_count)
+            w.field_u64("kept", res.kept_count)
+            w.end_object()
+            return .Some(w.finish())
+        }
+    }
+    if op == "sch.symlib_lookup" {
+        let tbl_path = match v.get_view("table") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let lib_id = match v.get_view("lib_id") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let proj_dir = match v.get_view("project_dir") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let kdir = match v.get_view("kicad_sym_dir") { .Some(s) => s.as_str() ?? "", .None => "" }
+        let tbl = eeschema.symlib.load_sym_lib_table(tbl_path) catch {
+            eeschema.schematic.ParseError { msg, .. } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("status", "table_error")
+                w.field_str("reason", msg)
+                w.end_object()
+                return .Some(w.finish())
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        match eeschema.symlib.lookup_symbol_detailed(tbl, lib_id, proj_dir, kdir) {
+            .Found(sym) => {
+                w.field_str("status", "found")
+                w.field_str("name", sym.name)
+                w.field_u64("pin_count", sym.pins.len())
+                w.field_i64("unit_count", sym.unit_count)
+            }
+            .MissingTableRow { lib_name } => {
+                w.field_str("status", "missing_table_row")
+                w.field_str("lib_name", lib_name)
+            }
+            .UnloadableFile { lib_name, path, reason } => {
+                w.field_str("status", "unloadable_file")
+                w.field_str("lib_name", lib_name)
+                w.field_str("path", path)
+                w.field_str("reason", reason)
+            }
+            .MissingSymbol { lib_name, symbol_name } => {
+                w.field_str("status", "missing_symbol")
+                w.field_str("lib_name", lib_name)
+                w.field_str("symbol_name", symbol_name)
+            }
+        }
+        w.end_object()
+        return .Some(w.finish())
+    }
+    .None
+}

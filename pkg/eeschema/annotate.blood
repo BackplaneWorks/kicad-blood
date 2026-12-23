@@ -1,0 +1,321 @@
+namespace eeschema.annotate
+
+// Schematic annotator supporting X/Y spatial order, unannotated-only vs reset-all,
+// sheet-based numbering, power symbol numbering (`#PWR01`), and multi-unit packing.
+
+@derive(Copy, Eq)
+pub enum AnnotateOrder {
+    ByX,
+    ByY,
+}
+
+@derive(Copy, Eq)
+pub enum AnnotateScope {
+    UnannotatedOnly,
+    ResetAll,
+}
+
+@derive(Copy)
+pub struct AnnotateOptions {
+    pub order: AnnotateOrder = .ByX
+    pub scope: AnnotateScope = .UnannotatedOnly
+    pub start_index: u64 = 1
+    // 0 = continuous across all sheets; 100 = sheet 1 starts at 101, sheet 2 at 201, etc.
+    pub sheet_multiplier: u64 = 0
+}
+
+pub struct AnnotateEntry {
+    pub sheet_index: u64
+    pub sheet_path: str
+    pub sym_uuid: str
+    pub lib_id: str
+    pub value: str
+    pub unit: i64
+    pub unit_count: i64
+    pub is_power: bool
+    pub x_nm: i64
+    pub y_nm: i64
+    pub current_ref: str
+}
+
+pub struct AnnotationAssignment {
+    pub full_path: str
+    pub old_ref: str
+    pub new_ref: str
+    pub unit: i64
+}
+
+pub struct AnnotationResult {
+    pub assignments: Vec<AnnotationAssignment>
+    pub ref_by_path: Map<str, str>
+    pub assigned_count: u64 = 0
+    pub kept_count: u64 = 0
+}
+
+// Extract the alphabetic/symbol prefix of a reference designator (e.g. "R12" -> "R",
+// "U?" -> "U", "#PWR01" -> "#PWR").
+pub fn ref_prefix(ref_des: str) -> str {
+    let n = ref_des.len()
+    let end = n
+    while end > 0 {
+        let b = ref_des.byte(end - 1)
+        if (b >= 48 && b <= 57) || b == 63 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == 0 { "U" } else { ref_des[0..end].clone() }
+}
+
+// Parse trailing integer of a reference designator, or None if unannotated ("R?").
+pub fn ref_number(ref_des: str) -> Option<u64> {
+    let pref = ref_prefix(ref_des)
+    if pref.len() >= ref_des.len() { return .None }
+    let tail = ref_des[pref.len()..ref_des.len()]
+    if tail.contains("?") { return .None }
+    let n = std.num.parse_u64(tail) catch { _ => return .None }
+    .Some(n)
+}
+
+pub fn is_unannotated(ref_des: str) -> bool {
+    ref_des.is_empty() || ref_des.ends_with("?") || ref_number(ref_des).is_none()
+}
+
+priv fn format_ref(prefix: str, num: u64, is_power: bool) -> str {
+    if is_power && num < 10 {
+        "${prefix}0$num"
+    } else {
+        "$prefix$num"
+    }
+}
+
+priv fn entry_less(a: AnnotateEntry, b: AnnotateEntry, order: AnnotateOrder) -> bool {
+    if a.sheet_index != b.sheet_index { return a.sheet_index < b.sheet_index }
+    match order {
+        .ByX => {
+            if a.x_nm != b.x_nm { return a.x_nm < b.x_nm }
+            if a.y_nm != b.y_nm { return a.y_nm < b.y_nm }
+        }
+        .ByY => {
+            if a.y_nm != b.y_nm { return a.y_nm < b.y_nm }
+            if a.x_nm != b.x_nm { return a.x_nm < b.x_nm }
+        }
+    }
+    if a.unit != b.unit { return a.unit < b.unit }
+    a.sym_uuid < b.sym_uuid
+}
+
+priv struct MultiUnitSlot {
+    priv ref_des: str
+    priv lib_id: str
+    priv value: str
+    priv sheet_path: str
+    priv used_units: Vec<i64>
+    priv unit_count: i64
+}
+
+// Annotate a flat list of schematic symbol instances.
+pub fn annotate_entries(entries: Vec<AnnotateEntry>, opts: AnnotateOptions) -> AnnotationResult {
+    let n = entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    // Deterministic insertion sort by sheet + spatial order
+    for i in 1..n {
+        let idx = order[i]
+        let j = i
+        while j > 0 && entry_less(entries[idx], entries[order[j - 1]], opts.order) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = idx
+    }
+
+    // Track already-used numbers per prefix when keeping existing annotations
+    let used_refs: Set<str> = Set.new()
+    let ref_by_path: Map<str, str> = Map.new()
+    let assignments: Vec<AnnotationAssignment> = []
+    let kept: u64 = 0
+    let assigned: u64 = 0
+
+    let open_slots: Vec<MultiUnitSlot> = []
+
+    // Pass 1: reserve existing valid annotations when UnannotatedOnly
+    if opts.scope == .UnannotatedOnly {
+        for idx in order {
+            let e = entries[idx]
+            if !is_unannotated(e.current_ref) {
+                used_refs.insert(e.current_ref.clone())
+                let full_path = "${e.sheet_path}${e.sym_uuid}"
+                ref_by_path.insert(full_path.clone(), e.current_ref.clone())
+                assignments.push(AnnotationAssignment {
+                    full_path,
+                    old_ref: e.current_ref.clone(),
+                    new_ref: e.current_ref.clone(),
+                    unit: e.unit,
+                })
+                kept += 1
+                // Register open multi-unit slot so unannotated sibling units can join it
+                if e.unit_count > 1 {
+                    let found_slot = false
+                    for s in mut open_slots {
+                        if s.ref_des == e.current_ref {
+                            if !s.used_units.contains(e.unit) {
+                                s.used_units.push(e.unit)
+                            }
+                            found_slot = true
+                            break
+                        }
+                    }
+                    if !found_slot {
+                        open_slots.push(MultiUnitSlot {
+                            ref_des: e.current_ref.clone(),
+                            lib_id: e.lib_id.clone(),
+                            value: e.value.clone(),
+                            sheet_path: e.sheet_path.clone(),
+                            used_units: [e.unit],
+                            unit_count: e.unit_count,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: assign references to remaining entries
+    let next_by_key: Map<str, u64> = Map.new()
+    for idx in order {
+        let e = entries[idx]
+        let full_path = "${e.sheet_path}${e.sym_uuid}"
+        if opts.scope == .UnannotatedOnly && !is_unannotated(e.current_ref) {
+            continue
+        }
+
+        // Try to pack into an existing multi-unit symbol of the same lib_id + value + sheet
+        let packed_ref: Option<str> = .None
+        if e.unit_count > 1 && !e.is_power {
+            for s in mut open_slots {
+                if s.lib_id == e.lib_id && s.value == e.value && s.sheet_path == e.sheet_path {
+                    if !s.used_units.contains(e.unit) && s.used_units.len().to_i64() < s.unit_count {
+                        s.used_units.push(e.unit)
+                        packed_ref = .Some(s.ref_des.clone())
+                        break
+                    }
+                }
+            }
+        }
+
+        let chosen = match packed_ref {
+            .Some(r) => r,
+            .None => {
+                let prefix = ref_prefix(e.current_ref)
+                let base_start = if opts.sheet_multiplier > 0 && !e.is_power {
+                    (e.sheet_index + 1) * opts.sheet_multiplier + opts.start_index
+                } else {
+                    opts.start_index
+                }
+                let key = if opts.sheet_multiplier > 0 && !e.is_power {
+                    "${prefix}@${e.sheet_index}"
+                } else {
+                    prefix.clone()
+                }
+                let num = next_by_key.lookup(key) ?? base_start
+                let cand = format_ref(prefix, num, e.is_power)
+                while used_refs.contains(cand) {
+                    num += 1
+                    cand = format_ref(prefix, num, e.is_power)
+                }
+                used_refs.insert(cand.clone())
+                next_by_key.insert(key, num + 1)
+                if e.unit_count > 1 && !e.is_power {
+                    open_slots.push(MultiUnitSlot {
+                        ref_des: cand.clone(),
+                        lib_id: e.lib_id.clone(),
+                        value: e.value.clone(),
+                        sheet_path: e.sheet_path.clone(),
+                        used_units: [e.unit],
+                        unit_count: e.unit_count,
+                    })
+                }
+                cand
+            }
+        }
+
+        ref_by_path.insert(full_path.clone(), chosen.clone())
+        assignments.push(AnnotationAssignment {
+            full_path,
+            old_ref: e.current_ref.clone(),
+            new_ref: chosen,
+            unit: e.unit,
+        })
+        assigned += 1
+    }
+
+    AnnotationResult {
+        assignments,
+        ref_by_path,
+        assigned_count: assigned,
+        kept_count: kept,
+    }
+}
+
+// Collect all placed symbols across a hierarchical `SchematicProject` and annotate them.
+pub fn annotate_project(
+    proj: eeschema.schematic.SchematicProject,
+    opts: AnnotateOptions,
+) -> AnnotationResult {
+    let entries: Vec<AnnotateEntry> = []
+    let sheet_idx: u64 = 0
+    let root_inst_path = "/${proj.root_uuid}"
+    collect_sheet_entries(proj, proj.root_path, root_inst_path, mut sheet_idx, mut entries)
+    annotate_entries(entries, opts)
+}
+
+priv fn find_lib_unit_count(sheet: eeschema.schematic.SchematicSheet, lib_id: str) -> (i64, bool) {
+    for ls in sheet.lib_symbols {
+        if ls.name == lib_id {
+            return (ls.unit_count, ls.power_scope != .None)
+        }
+    }
+    (1, false)
+}
+
+priv fn collect_sheet_entries(
+    proj: eeschema.schematic.SchematicProject,
+    file_path: str,
+    inst_path: str,
+    mut sheet_idx: u64,
+    mut out: Vec<AnnotateEntry>,
+) {
+    let .Some(sheet) = proj.sheets_by_file.lookup(file_path) else { return }
+    let my_idx = sheet_idx
+    sheet_idx += 1
+
+    for sym in sheet.symbols {
+        let cur_ref = eeschema.schematic.resolve_symbol_ref(sym, inst_path)
+        let cur_unit = eeschema.schematic.resolve_symbol_unit(sym, inst_path)
+        let val = eeschema.schematic.get_property(sym.properties, "Value")
+        let info = find_lib_unit_count(sheet, sym.lib_id)
+        let is_pwr = info.1 || cur_ref.starts_with("#")
+        out.push(AnnotateEntry {
+            sheet_index: my_idx,
+            sheet_path: "${inst_path}/",
+            sym_uuid: sym.uuid.clone(),
+            lib_id: sym.lib_id.clone(),
+            value: val,
+            unit: cur_unit,
+            unit_count: info.0,
+            is_power: is_pwr,
+            x_nm: sym.at.x,
+            y_nm: sym.at.y,
+            current_ref: cur_ref,
+        })
+    }
+
+    let dir = std.path.parent(file_path) catch { NotFound => "" }
+    for sub in sheet.sheets {
+        let child_file = if dir.is_empty() { sub.file.clone() } else { std.path.join(dir, sub.file) }
+        let child_inst = "${inst_path}/${sub.uuid}"
+        collect_sheet_entries(proj, child_file, child_inst, mut sheet_idx, mut out)
+    }
+}

@@ -1,0 +1,398 @@
+namespace pcbnew.ratsnest
+
+// Exact nanometer PCB copper connectivity (Union-Find) and Minimum Spanning Tree
+// (Prim's MST) ratsnest solver.
+
+pub struct PadNode {
+    pub id: u64,
+    pub ref_des: str,
+    pub pad_num: str,
+    pub net_id: i64,
+    pub x_nm: i64,
+    pub y_nm: i64,
+    pub layer_mask: u64,
+    pub radius_nm: i64 = 250000,
+}
+
+@derive(Copy)
+pub struct TrackSeg {
+    pub net_id: i64,
+    pub ax: i64,
+    pub ay: i64,
+    pub bx: i64,
+    pub by: i64,
+    pub width_nm: i64 = 200000,
+    pub layer_mask: u64,
+}
+
+@derive(Copy)
+pub struct ViaNode {
+    pub net_id: i64,
+    pub x_nm: i64,
+    pub y_nm: i64,
+    pub diameter_nm: i64 = 600000,
+    pub layer_mask: u64,
+}
+
+@derive(Copy, Eq)
+pub struct RatsnestLine {
+    pub net_id: i64,
+    pub from_pad: u64,
+    pub to_pad: u64,
+    pub ax: i64,
+    pub ay: i64,
+    pub bx: i64,
+    pub by: i64,
+    pub length_nm: i64,
+}
+
+pub struct NetRatsnest {
+    pub net_id: i64,
+    pub pad_count: u64,
+    pub cluster_count: u64,
+    pub unconnected_count: u64,
+    pub lines: Vec<RatsnestLine>,
+    pub total_length_nm: i64,
+}
+
+pub struct BoardRatsnest {
+    pub nets: Vec<NetRatsnest>,
+    pub total_unconnected: u64,
+    pub total_length_nm: i64,
+}
+
+priv struct Dsu {
+    priv parent: Vec<u64>,
+    priv rank: Vec<u64>,
+}
+
+priv fn Dsu.new(n: u64) -> Dsu {
+    let p: Vec<u64> = Vec.with_capacity(n)
+    let r: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        p.push(i)
+        r.push(0)
+    }
+    Dsu { parent: p, rank: r }
+}
+
+priv fn Dsu.find(mut d: Dsu, x: u64) -> u64 {
+    let cur = x
+    while d.parent[cur] != cur {
+        d.parent[cur] = d.parent[d.parent[cur]]
+        cur = d.parent[cur]
+    }
+    cur
+}
+
+priv fn Dsu.union(mut d: Dsu, a: u64, b: u64) {
+    let ra = d.find(a)
+    let rb = d.find(b)
+    if ra == rb { return }
+    if d.rank[ra] < d.rank[rb] {
+        d.parent[ra] = rb
+    } else if d.rank[ra] > d.rank[rb] {
+        d.parent[rb] = ra
+    } else {
+        d.parent[rb] = ra
+        d.rank[ra] += 1
+    }
+}
+
+priv fn dist_sq_f64(ax: i64, ay: i64, bx: i64, by: i64) -> f64 {
+    let dx = (bx - ax).to_f64()
+    let dy = (by - ay).to_f64()
+    dx * dx + dy * dy
+}
+
+priv fn dist_nm(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let d2 = dist_sq_f64(ax, ay, bx, by)
+    if d2 <= 0.0 { return 0 }
+    let g = d2
+    // Fast initial guess via rough scaling
+    let x = d2
+    if x > 1.0 {
+        let s = 1.0
+        while s * s < x { s = s * 16.0 }
+        g = s
+    }
+    for _ in 0..40 {
+        g = 0.5 * (g + d2 / g)
+    }
+    (g + 0.5).to_i64()
+}
+
+// Squared distance from point (px, py) to segment (ax, ay)-(bx, by).
+priv fn point_seg_dist_sq(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> f64 {
+    let dx = (bx - ax).to_f64()
+    let dy = (by - ay).to_f64()
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 {
+        return dist_sq_f64(px, py, ax, ay)
+    }
+    let t = ((px - ax).to_f64() * dx + (py - ay).to_f64() * dy) / len2
+    let tc = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let cx = ax.to_f64() + tc * dx
+    let cy = ay.to_f64() + tc * dy
+    let ex = px.to_f64() - cx
+    let ey = py.to_f64() - cy
+    ex * ex + ey * ey
+}
+
+priv fn point_touches_seg(px: i64, py: i64, radius_nm: i64, seg: TrackSeg) -> bool {
+    let tol = (radius_nm + seg.width_nm / 2).to_f64()
+    point_seg_dist_sq(px, py, seg.ax, seg.ay, seg.bx, seg.by) <= tol * tol
+}
+
+priv fn segs_touch(a: TrackSeg, b: TrackSeg) -> bool {
+    if (a.layer_mask & b.layer_mask) == 0 { return false }
+    let tol = ((a.width_nm + b.width_nm) / 2 + 1000).to_f64()
+    let tol2 = tol * tol
+    if point_seg_dist_sq(a.ax, a.ay, b.ax, b.ay, b.bx, b.by) <= tol2 { return true }
+    if point_seg_dist_sq(a.bx, a.by, b.ax, b.ay, b.bx, b.by) <= tol2 { return true }
+    if point_seg_dist_sq(b.ax, b.ay, a.ax, a.ay, a.bx, a.by) <= tol2 { return true }
+    if point_seg_dist_sq(b.bx, b.by, a.ax, a.ay, a.bx, a.by) <= tol2 { return true }
+    // Proper segment-segment intersection
+    let d1 = orient(a.ax, a.ay, a.bx, a.by, b.ax, b.ay)
+    let d2 = orient(a.ax, a.ay, a.bx, a.by, b.bx, b.by)
+    let d3 = orient(b.ax, b.ay, b.bx, b.by, a.ax, a.ay)
+    let d4 = orient(b.ax, b.ay, b.bx, b.by, a.bx, a.by)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) &&
+        ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+priv fn orient(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> f64 {
+    (bx - ax).to_f64() * (cy - ay).to_f64() - (by - ay).to_f64() * (cx - ax).to_f64()
+}
+
+// Compute connected copper clusters and exact Prim MST ratsnest for a single net.
+pub fn solve_net_ratsnest(
+    net_id: i64,
+    pads: Vec<PadNode>,
+    tracks: Vec<TrackSeg>,
+    vias: Vec<ViaNode>,
+) -> NetRatsnest {
+    let np = pads.len()
+    let nt = tracks.len()
+    let nv = vias.len()
+    if np <= 1 || net_id <= 0 {
+        return NetRatsnest {
+            net_id,
+            pad_count: np,
+            cluster_count: if np == 1 { 1 } else { 0 },
+            unconnected_count: 0,
+            lines: [],
+            total_length_nm: 0,
+        }
+    }
+
+    // DSU indices: [0..np) pads, [np..np+nt) tracks, [np+nt..np+nt+nv) vias
+    let dsu = Dsu.new(np + nt + nv)
+
+    // 1. Pad-to-pad overlap on shared layers
+    for i in 0..np {
+        for j in (i + 1)..np {
+            if (pads[i].layer_mask & pads[j].layer_mask) != 0 {
+                let r = (pads[i].radius_nm + pads[j].radius_nm).to_f64()
+                if dist_sq_f64(pads[i].x_nm, pads[i].y_nm, pads[j].x_nm, pads[j].y_nm) <= r * r {
+                    dsu.union(i, j)
+                }
+            }
+        }
+    }
+
+    // 2. Pad-to-track connectivity
+    for i in 0..np {
+        for t in 0..nt {
+            if (pads[i].layer_mask & tracks[t].layer_mask) != 0 {
+                if point_touches_seg(pads[i].x_nm, pads[i].y_nm, pads[i].radius_nm, tracks[t]) {
+                    dsu.union(i, np + t)
+                }
+            }
+        }
+    }
+
+    // 3. Pad-to-via connectivity
+    for i in 0..np {
+        for v in 0..nv {
+            if (pads[i].layer_mask & vias[v].layer_mask) != 0 {
+                let r = (pads[i].radius_nm + vias[v].diameter_nm / 2).to_f64()
+                if dist_sq_f64(pads[i].x_nm, pads[i].y_nm, vias[v].x_nm, vias[v].y_nm) <= r * r {
+                    dsu.union(i, np + nt + v)
+                }
+            }
+        }
+    }
+
+    // 4. Track-to-track connectivity
+    for a in 0..nt {
+        for b in (a + 1)..nt {
+            if segs_touch(tracks[a], tracks[b]) {
+                dsu.union(np + a, np + b)
+            }
+        }
+    }
+
+    // 5. Track-to-via connectivity
+    for t in 0..nt {
+        for v in 0..nv {
+            if (tracks[t].layer_mask & vias[v].layer_mask) != 0 {
+                if point_touches_seg(vias[v].x_nm, vias[v].y_nm, vias[v].diameter_nm / 2, tracks[t]) {
+                    dsu.union(np + t, np + nt + v)
+                }
+            }
+        }
+    }
+
+    // 6. Via-to-via overlap
+    for a in 0..nv {
+        for b in (a + 1)..nv {
+            if (vias[a].layer_mask & vias[b].layer_mask) != 0 {
+                let r = ((vias[a].diameter_nm + vias[b].diameter_nm) / 2).to_f64()
+                if dist_sq_f64(vias[a].x_nm, vias[a].y_nm, vias[b].x_nm, vias[b].y_nm) <= r * r {
+                    dsu.union(np + nt + a, np + nt + b)
+                }
+            }
+        }
+    }
+
+    // Group pads into distinct copper clusters
+    let cluster_roots: Vec<u64> = []
+    let pad_cluster: Vec<u64> = Vec.with_capacity(np)
+    for i in 0..np {
+        let root = dsu.find(i)
+        let cid: Option<u64> = .None
+        for k in 0..cluster_roots.len() {
+            if cluster_roots[k] == root {
+                cid = .Some(k)
+                break
+            }
+        }
+        match cid {
+            .Some(k) => pad_cluster.push(k),
+            .None => {
+                pad_cluster.push(cluster_roots.len())
+                cluster_roots.push(root)
+            }
+        }
+    }
+
+    let nc = cluster_roots.len()
+    if nc <= 1 {
+        return NetRatsnest {
+            net_id,
+            pad_count: np,
+            cluster_count: nc,
+            unconnected_count: 0,
+            lines: [],
+            total_length_nm: 0,
+        }
+    }
+
+    // Prim's MST over clusters: each edge picks the closest pair of pads between
+    // an in-tree cluster and an out-of-tree cluster.
+    let in_tree: Vec<bool> = Vec.with_capacity(nc)
+    for _ in 0..nc { in_tree.push(false) }
+    in_tree[0] = true
+
+    let lines: Vec<RatsnestLine> = []
+    let total_len: i64 = 0
+
+    for _ in 1..nc {
+        let best_d2: f64 = 1.0e38
+        let best_from: u64 = 0
+        let best_to: u64 = 0
+        let best_to_cluster: u64 = 0
+        let found = false
+
+        for i in 0..np {
+            if !in_tree[pad_cluster[i]] { continue }
+            for j in 0..np {
+                let cj = pad_cluster[j]
+                if in_tree[cj] { continue }
+                let d2 = dist_sq_f64(pads[i].x_nm, pads[i].y_nm, pads[j].x_nm, pads[j].y_nm)
+                if !found || d2 < best_d2 {
+                    found = true
+                    best_d2 = d2
+                    best_from = i
+                    best_to = j
+                    best_to_cluster = cj
+                }
+            }
+        }
+
+        if found {
+            in_tree[best_to_cluster] = true
+            let len = dist_nm(
+                pads[best_from].x_nm,
+                pads[best_from].y_nm,
+                pads[best_to].x_nm,
+                pads[best_to].y_nm,
+            )
+            total_len += len
+            lines.push(RatsnestLine {
+                net_id,
+                from_pad: pads[best_from].id,
+                to_pad: pads[best_to].id,
+                ax: pads[best_from].x_nm,
+                ay: pads[best_from].y_nm,
+                bx: pads[best_to].x_nm,
+                by: pads[best_to].y_nm,
+                length_nm: len,
+            })
+        }
+    }
+
+    NetRatsnest {
+        net_id,
+        pad_count: np,
+        cluster_count: nc,
+        unconnected_count: lines.len(),
+        lines,
+        total_length_nm: total_len,
+    }
+}
+
+// Compute ratsnest across all nets on a board.
+pub fn solve_board_ratsnest(
+    pads: Vec<PadNode>,
+    tracks: Vec<TrackSeg>,
+    vias: Vec<ViaNode>,
+) -> BoardRatsnest {
+    let net_ids: Vec<i64> = []
+    for p in pads {
+        if p.net_id > 0 && !net_ids.contains(p.net_id) {
+            net_ids.push(p.net_id)
+        }
+    }
+    net_ids.sort()
+
+    let nets: Vec<NetRatsnest> = []
+    let total_unconn: u64 = 0
+    let total_len: i64 = 0
+
+    for nid in net_ids {
+        let npads: Vec<PadNode> = []
+        for p in pads {
+            if p.net_id == nid { npads.push(p.clone()) }
+        }
+        let ntracks: Vec<TrackSeg> = []
+        for t in tracks {
+            if t.net_id == nid { ntracks.push(t) }
+        }
+        let nvias: Vec<ViaNode> = []
+        for v in vias {
+            if v.net_id == nid { nvias.push(v) }
+        }
+        let nr = solve_net_ratsnest(nid, npads, ntracks, nvias)
+        total_unconn += nr.unconnected_count
+        total_len += nr.total_length_nm
+        nets.push(nr)
+    }
+
+    BoardRatsnest {
+        nets,
+        total_unconnected: total_unconn,
+        total_length_nm: total_len,
+    }
+}

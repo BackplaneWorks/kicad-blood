@@ -1,0 +1,458 @@
+namespace eeschema.symlib
+
+// KiCad `sym-lib-table` parser, environment variable URI resolver, and
+// `.kicad_sym` symbol library loader with `extends` inheritance support.
+
+pub struct SymLibEntry {
+    pub name: str
+    pub lib_type: str
+    pub uri: str
+    pub options: str
+    pub descr: str
+}
+
+pub struct SymLibTable {
+    pub version: i64 = 7
+    pub libs: Vec<SymLibEntry>
+}
+
+pub fn SymLibTable.new() -> SymLibTable {
+    SymLibTable { version: 7, libs: [] }
+}
+
+pub fn SymLibTable.find(t: SymLibTable, lib_name: str) -> Option<SymLibEntry> {
+    for lib in t.libs {
+        if lib.name == lib_name {
+            return .Some(lib.clone())
+        }
+    }
+    .None
+}
+
+// Parse a KiCad `sym-lib-table` S-expression file.
+pub fn parse_sym_lib_table(src: str) -> SymLibTable fails { eeschema.schematic.ParseError } {
+    let root = eeschema.schematic.parse_sexpr(src)?
+    let out = SymLibTable.new()
+    if eeschema.schematic.sexpr_child_str(root, "version") is .Some(vstr) {
+        out.version = eeschema.schematic.parse_i64_or(vstr, 7)
+    }
+    match root {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if eeschema.schematic.sexpr_tag(items[i]) is .Some(tag) {
+                    if tag == "lib" {
+                        let name = eeschema.schematic.sexpr_child_str(items[i], "name") ?? ""
+                        let lib_type = eeschema.schematic.sexpr_child_str(items[i], "type") ?? "KiCad"
+                        let uri = eeschema.schematic.sexpr_child_str(items[i], "uri") ?? ""
+                        let options = eeschema.schematic.sexpr_child_str(items[i], "options") ?? ""
+                        let descr = eeschema.schematic.sexpr_child_str(items[i], "descr") ?? ""
+                        if !name.is_empty() {
+                            out.libs.push(SymLibEntry {
+                                name,
+                                lib_type,
+                                uri,
+                                options,
+                                descr,
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn load_sym_lib_table(path: str) -> SymLibTable needs { std.sys.Fs } fails { eeschema.schematic.ParseError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail eeschema.schematic.ParseError { msg: "failed to read sym-lib-table: $path", pos: 0 }
+    }
+    parse_sym_lib_table(text)?
+}
+
+// Resolve KiCad path variables (`${KIPRJMOD}`, `${KICAD*_SYMBOL_DIR}`) in a library URI.
+pub fn resolve_uri(uri: str, project_dir: str, kicad_sym_dir: str) -> str {
+    let s = uri.replace(r"${KIPRJMOD}", project_dir)
+    s = s.replace(r"${KICAD10_SYMBOL_DIR}", kicad_sym_dir)
+    s = s.replace(r"${KICAD9_SYMBOL_DIR}", kicad_sym_dir)
+    s = s.replace(r"${KICAD8_SYMBOL_DIR}", kicad_sym_dir)
+    s = s.replace(r"${KICAD7_SYMBOL_DIR}", kicad_sym_dir)
+    s = s.replace(r"${KICAD_SYMBOL_DIR}", kicad_sym_dir)
+    s
+}
+
+// Split a KiCad `lib_id` ("Library:SymbolName") into `(library, symbol)`.
+pub fn split_lib_id(lib_id: str) -> (str, str) {
+    let idx = lib_id.find(":") catch { NotFound => return ("", lib_id.clone()) }
+    (lib_id[0..idx].clone(), lib_id[(idx + 1)..lib_id.len()].clone())
+}
+
+// Parse a standalone `.kicad_sym` library file into `LibSymbol` definitions,
+// resolving single-level and chained `(extends "Parent")` inheritance.
+pub fn parse_kicad_sym_file(src: str) -> Vec<eeschema.schematic.LibSymbol> fails { eeschema.schematic.ParseError } {
+    let root = eeschema.schematic.parse_sexpr(src)?
+    let syms: Vec<eeschema.schematic.LibSymbol> = []
+    match root {
+        .List(items) => {
+            let i: u64 = 1
+            while i < items.len() {
+                if eeschema.schematic.sexpr_tag(items[i]) is .Some(tag) {
+                    if tag == "symbol" {
+                        syms.push(parse_lib_symbol_expr(items[i]))
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    resolve_extends(mut syms)
+    syms
+}
+
+priv fn parse_lib_symbol_expr(expr: eeschema.schematic.SExpr) -> eeschema.schematic.LibSymbol {
+    let name = ""
+    let extends_name = ""
+    let power_scope = eeschema.schematic.PowerScope.None
+    let pin_numbers_hide = false
+    let pin_names_hide = false
+    let in_bom = true
+    let on_board = true
+    let exclude_from_sim = false
+    let props: Vec<eeschema.schematic.Property> = []
+    let pins: Vec<eeschema.schematic.LibPin> = []
+    let max_unit: i64 = 1
+
+    match expr {
+        .List(items) => {
+            if items.len() >= 2 {
+                name = eeschema.schematic.sexpr_as_str(items[1]) ?? ""
+            }
+            let i: u64 = 2
+            while i < items.len() {
+                if eeschema.schematic.sexpr_tag(items[i]) is .Some(tag) {
+                    if tag == "extends" {
+                        extends_name = first_arg(items[i])
+                    } else if tag == "power" {
+                        let scope_str = first_arg(items[i])
+                        power_scope = if scope_str == "local" {
+                            eeschema.schematic.PowerScope.Local
+                        } else {
+                            eeschema.schematic.PowerScope.Global
+                        }
+                    } else if tag == "pin_numbers" {
+                        if has_atom_or_hide(items[i]) { pin_numbers_hide = true }
+                    } else if tag == "pin_names" {
+                        if has_atom_or_hide(items[i]) { pin_names_hide = true }
+                    } else if tag == "in_bom" {
+                        in_bom = first_arg(items[i]) != "no"
+                    } else if tag == "on_board" {
+                        on_board = first_arg(items[i]) != "no"
+                    } else if tag == "exclude_from_sim" {
+                        exclude_from_sim = first_arg(items[i]) == "yes"
+                    } else if tag == "property" {
+                        props.push(parse_prop_expr(items[i]))
+                    } else if tag == "symbol" {
+                        // Sub-symbol unit `Name_U_B`
+                        let sub_name = first_arg(items[i])
+                        let ub = parse_unit_body(sub_name)
+                        if ub.0 > max_unit { max_unit = ub.0 }
+                        collect_pins_from_sub(items[i], ub.0, ub.1, mut pins)
+                    } else if tag == "pin" {
+                        pins.push(parse_pin_expr(items[i], 0, 0))
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+
+    eeschema.schematic.LibSymbol {
+        name,
+        extends: extends_name,
+        power_scope,
+        pin_numbers_hide,
+        pin_names_hide,
+        in_bom,
+        on_board,
+        exclude_from_sim,
+        properties: props,
+        pins,
+        unit_count: max_unit,
+    }
+}
+
+priv fn first_arg(e: eeschema.schematic.SExpr) -> str {
+    match e {
+        .List(items) => {
+            if items.len() >= 2 {
+                eeschema.schematic.sexpr_as_str(items[1]) ?? ""
+            } else {
+                ""
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn has_atom_or_hide(e: eeschema.schematic.SExpr) -> bool {
+    match e {
+        .List(items) => {
+            for item in items {
+                if eeschema.schematic.sexpr_as_str(item) is .Some(s) {
+                    if s == "hide" { return true }
+                }
+                if eeschema.schematic.sexpr_tag(item) is .Some(t) {
+                    if t == "hide" && first_arg(item) == "yes" { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn parse_prop_expr(e: eeschema.schematic.SExpr) -> eeschema.schematic.Property {
+    let pname = ""
+    let pval = ""
+    let hide = false
+    match e {
+        .List(items) => {
+            if items.len() >= 2 { pname = eeschema.schematic.sexpr_as_str(items[1]) ?? "" }
+            if items.len() >= 3 { pval = eeschema.schematic.sexpr_as_str(items[2]) ?? "" }
+            if eeschema.schematic.sexpr_child(e, "effects") is .Some(eff) {
+                hide = has_atom_or_hide(eff)
+            }
+        }
+        _ => {}
+    }
+    eeschema.schematic.Property {
+        name: pname,
+        value: pval,
+        at: eeschema.schematic.pt(0, 0),
+        hide,
+    }
+}
+
+priv fn parse_unit_body(sub_name: str) -> (i64, i64) {
+    // Sub-symbol names end with `_<unit>_<body_style>`
+    let n = sub_name.len()
+    let last_u: Option<u64> = .None
+    let prev_u: Option<u64> = .None
+    for i in 0..n {
+        if sub_name.byte(i) == 95 {
+            prev_u = last_u
+            last_u = .Some(i)
+        }
+    }
+    let .Some(lu) = last_u else { return (0, 0) }
+    let .Some(pu) = prev_u else { return (0, 0) }
+    let u = eeschema.schematic.parse_i64_or(sub_name[(pu + 1)..lu], 0)
+    let b = eeschema.schematic.parse_i64_or(sub_name[(lu + 1)..n], 0)
+    (u, b)
+}
+
+priv fn collect_pins_from_sub(
+    sub: eeschema.schematic.SExpr,
+    unit: i64,
+    body_style: i64,
+    mut pins: Vec<eeschema.schematic.LibPin>,
+) {
+    match sub {
+        .List(items) => {
+            let i: u64 = 2
+            while i < items.len() {
+                if eeschema.schematic.sexpr_tag(items[i]) is .Some(tag) {
+                    if tag == "pin" {
+                        pins.push(parse_pin_expr(items[i], unit, body_style))
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_pin_expr(e: eeschema.schematic.SExpr, unit: i64, body_style: i64) -> eeschema.schematic.LibPin {
+    let ptype = eeschema.schematic.PinType.Unspecified
+    let pshape = eeschema.schematic.PinShape.Line
+    let at_pt = eeschema.schematic.pt(0, 0)
+    let angle: i64 = 0
+    let length: i64 = 0
+    let pname = ""
+    let pnum = ""
+    let hide = false
+    let alts: Vec<str> = []
+
+    match e {
+        .List(items) => {
+            if items.len() >= 2 {
+                ptype = eeschema.schematic.parse_pin_type(eeschema.schematic.sexpr_as_str(items[1]) ?? "")
+            }
+            if items.len() >= 3 {
+                pshape = eeschema.schematic.parse_pin_shape(eeschema.schematic.sexpr_as_str(items[2]) ?? "")
+            }
+            let i: u64 = 3
+            while i < items.len() {
+                if eeschema.schematic.sexpr_as_str(items[i]) is .Some(s) {
+                    if s == "hide" { hide = true }
+                }
+                if eeschema.schematic.sexpr_tag(items[i]) is .Some(tag) {
+                    if tag == "hide" && first_arg(items[i]) == "yes" {
+                        hide = true
+                    } else if tag == "at" {
+                        match items[i] {
+                            .List(at_items) => {
+                                if at_items.len() >= 3 {
+                                    let x = eeschema.schematic.parse_mm_to_nm(eeschema.schematic.sexpr_as_str(at_items[1]) ?? "0")
+                                    let y = eeschema.schematic.parse_mm_to_nm(eeschema.schematic.sexpr_as_str(at_items[2]) ?? "0")
+                                    at_pt = eeschema.schematic.pt(x, y)
+                                }
+                                if at_items.len() >= 4 {
+                                    angle = eeschema.schematic.parse_angle_deg(eeschema.schematic.sexpr_as_str(at_items[3]) ?? "0")
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if tag == "length" {
+                        length = eeschema.schematic.parse_mm_to_nm(first_arg(items[i]))
+                    } else if tag == "name" {
+                        pname = first_arg(items[i])
+                    } else if tag == "number" {
+                        pnum = first_arg(items[i])
+                    } else if tag == "alternate" {
+                        let an = first_arg(items[i])
+                        if !an.is_empty() { alts.push(an) }
+                    }
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+
+    eeschema.schematic.LibPin {
+        pin_type: ptype,
+        shape: pshape,
+        at: at_pt,
+        angle,
+        length,
+        name: pname,
+        number: pnum,
+        unit,
+        body_style,
+        hide,
+        alternates: alts,
+    }
+}
+
+priv fn resolve_extends(mut syms: Vec<eeschema.schematic.LibSymbol>) {
+    // Up to 4 passes for chained inheritance
+    for _ in 0..4 {
+        let changed = false
+        for i in 0..syms.len() {
+            if syms[i].extends.is_empty() { continue }
+            let parent_name = syms[i].extends.clone()
+            let pidx: Option<u64> = .None
+            for j in 0..syms.len() {
+                if syms[j].name == parent_name {
+                    pidx = .Some(j)
+                    break
+                }
+            }
+            if pidx is .Some(pi) {
+                if syms[i].pins.is_empty() && !syms[pi].pins.is_empty() {
+                    syms[i].pins = syms[pi].pins.clone()
+                    syms[i].unit_count = syms[pi].unit_count
+                    changed = true
+                }
+                if syms[i].power_scope == .None && syms[pi].power_scope != .None {
+                    syms[i].power_scope = syms[pi].power_scope
+                    changed = true
+                }
+                // Inherit missing properties from parent
+                let parent_props = syms[pi].properties.clone()
+                for pp in parent_props {
+                    let has_prop = false
+                    for cp in syms[i].properties {
+                        if cp.name == pp.name {
+                            has_prop = true
+                            break
+                        }
+                    }
+                    if !has_prop {
+                        syms[i].properties.push(pp.clone())
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+// Typed lookup result distinguishing table, file, and symbol errors for ERC
+// (`lib_symbol_issues` / `lib_symbol_mismatch`).
+pub enum LookupResult {
+    Found(eeschema.schematic.LibSymbol)
+    MissingTableRow { lib_name: str }
+    UnloadableFile { lib_name: str, path: str, reason: str }
+    MissingSymbol { lib_name: str, symbol_name: str }
+}
+
+// Look up a symbol by `"Library:SymbolName"` with distinct error variants for ERC.
+pub fn lookup_symbol_detailed(
+    table: SymLibTable,
+    lib_id: str,
+    project_dir: str,
+    kicad_sym_dir: str,
+) -> LookupResult needs { std.sys.Fs } {
+    let parts = split_lib_id(lib_id)
+    let .Some(entry) = table.find(parts.0) else {
+        return .MissingTableRow { lib_name: parts.0 }
+    }
+    let path = resolve_uri(entry.uri, project_dir, kicad_sym_dir)
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .UnloadableFile {
+            lib_name: parts.0,
+            path,
+            reason: "io_error",
+        }
+        Malformed { .. } => return .UnloadableFile {
+            lib_name: parts.0,
+            path,
+            reason: "invalid_utf8",
+        }
+    }
+    let syms = parse_kicad_sym_file(src) catch {
+        eeschema.schematic.ParseError { msg, .. } => return .UnloadableFile {
+            lib_name: parts.0,
+            path,
+            reason: msg,
+        }
+    }
+    for sym in syms {
+        if sym.name == parts.1 {
+            return .Found(sym.clone())
+        }
+    }
+    .MissingSymbol { lib_name: parts.0, symbol_name: parts.1 }
+}
+
+// Convenience wrapper returning `Option<LibSymbol>`.
+pub fn lookup_symbol(
+    table: SymLibTable,
+    lib_id: str,
+    project_dir: str,
+    kicad_sym_dir: str,
+) -> Option<eeschema.schematic.LibSymbol> needs { std.sys.Fs } {
+    match lookup_symbol_detailed(table, lib_id, project_dir, kicad_sym_dir) {
+        .Found(sym) => .Some(sym)
+        _ => .None
+    }
+}
