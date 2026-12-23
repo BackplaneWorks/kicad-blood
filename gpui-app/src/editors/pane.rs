@@ -39,6 +39,10 @@ struct Sheet {
     tools: Tools,
     layers: Vec<LayerInfo>,
     shared: Shared,
+    /// Which items are zones, as they are asked about.
+    zones: HashMap<u64, bool>,
+    /// The selection last published, and its area, so a mouse move does not measure it again.
+    held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
     stale: bool,
 }
@@ -122,7 +126,7 @@ impl Sheet {
     fn new((doc, scene, layers): Read) -> Self {
         let mut view = Viewport::default();
         view.fit(scene.bounds());
-        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), stale: true }
+        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -132,26 +136,39 @@ impl Sheet {
         self.tools.selection.retain(|id| live.contains(id));
         Ok(())
     }
-    fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
+    fn zone(&mut self, id: u64) -> bool {
+        let doc = &mut self.doc;
+        *self.zones.entry(id).or_insert_with(|| doc.kind(id).is_ok_and(|k| k.0 == "zone"))
+    }
+    /// Where these items are, for keeping out of each other's way. A pour can span the board while
+    /// others work inside it, so zones are guarded by id and add no area.
+    fn bounds_of(&mut self, ids: &[u64]) -> Option<Rect> {
+        let ids: std::collections::HashSet<u64> = ids.iter().copied().filter(|&id| !self.zone(id)).collect();
+        if ids.is_empty() {
+            return None;
+        }
         self.scene.items().iter().filter(|i| ids.contains(&i.id)).map(|i| i.bounds()).reduce(shared::union)
     }
     /// The items an edit changes and the area it covers.
-    fn reach(&self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
+    fn reach(&mut self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
         let ids = shared::touches(edit).0;
-        let area = shared::area(edit, if ids.is_empty() { None } else { self.bounds_of(&ids) });
+        let area = shared::area(edit, self.bounds_of(&ids));
         (ids, area)
     }
     /// Tell the others what the person holds or is drawing.
     fn publish(&mut self) -> Option<String> {
         let editing = self.tools.busy() && !self.tools.selecting();
-        let mut held = self.scene.selection_bounds();
-        if editing {
-            held = self.scene.overlay.iter().map(|i| i.bounds()).fold(held, |a, b| {
-                Some(a.map_or(b, |a| shared::union(a, b)))
-            });
-        }
         let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
-        let taken = self.shared.person(held.map(|area| (area, ids)), editing);
+        if (editing, &ids) != (self.held.0, &self.held.1) || self.stale {
+            self.held = (editing, ids.clone(), self.bounds_of(&ids));
+        }
+        let mut area = self.held.2;
+        // What is being drawn, or where a carried part would land.
+        if editing && (area.is_some() || ids.is_empty()) {
+            area = self.scene.overlay.iter().map(|i| i.bounds()).chain(area).reduce(shared::union);
+        }
+        let held = area.is_some() || !ids.is_empty();
+        let taken = self.shared.person(held.then(|| (area.unwrap_or(shared::NOWHERE), ids)), editing);
         self.scene.presence = self.shared.presence();
         taken.first().map(|t| t.displaced_actor_id.clone())
     }

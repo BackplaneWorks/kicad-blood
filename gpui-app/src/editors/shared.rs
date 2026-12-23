@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const LEASE: Duration = Duration::from_secs(30);
 /// How long a finished edit stays marked on the canvas.
 pub const MARK: Duration = Duration::from_secs(2);
+/// An area nothing overlaps, for items guarded by id alone.
+pub const NOWHERE: Rect = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 const EVENTS: usize = 4096;
 
 struct Event {
@@ -259,6 +261,15 @@ mod tests {
         assert_eq!((&heard["events"][0]["op"], &heard["events"][0]["actor"]), (&json!("takeover"), &json!("power")));
         s.person(None, false);
         assert!(s.allows("power", &[1], Some(LEFT)).is_ok());
+    }
+
+    #[test]
+    fn holding_a_zone_guards_the_zone_and_not_what_is_inside_it() {
+        let mut s = Shared::default();
+        s.lease("power", "", LEFT, vec![1], "").unwrap();
+        assert!(s.person(Some((NOWHERE, vec![9])), true).is_empty());
+        assert!(s.allows("power", &[1], Some(LEFT)).is_ok());
+        assert!(s.allows("power", &[9], None).is_err());
     }
 
     #[test]
