@@ -252,8 +252,29 @@ impl Board3dSummary {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("board")
-            .to_string();
+            .unwrap_or("board");
+        Self::from_text_named(name, &text, Some(path.to_path_buf()))
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    }
+
+    /// Parse board 3D geometry directly from an in-memory `.kicad_pcb` S-expression string
+    /// (e.g. `Document::text()` from Blood FFI), so unsaved human and agent edits render live
+    /// in 3D without touching disk.
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::from_text_named("board", text, None)
+    }
+
+    /// Like [`Self::from_text`], preserving a display name and optional source path (used to
+    /// locate cached SexyRendr `scene.json` assets).
+    pub fn from_text_named(
+        name: &str,
+        text: &str,
+        source_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if !text.contains("(kicad_pcb") {
+            return Err("not a kicad_pcb S-expression".to_string());
+        }
+        let name = name.to_string();
 
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -364,7 +385,7 @@ impl Board3dSummary {
 
         Ok(Self {
             name,
-            source_path: Some(path.to_path_buf()),
+            source_path,
             bounds_mm: [min_x, min_y, max_x, max_y],
             thickness_mm: 1.6,
             mask_color: MaskColor::Green,
@@ -1101,5 +1122,28 @@ mod tests {
         // Already fired -> does not fire twice.
         assert!(!d.take_pending_after_drag());
         assert!(!d.should_fire(g3, false));
+    }
+
+    #[test]
+    fn from_text_parses_live_unsaved_kicad_pcb() {
+        let sexp = r#"
+(kicad_pcb (version 20241229) (generator "kicad-blood")
+  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts"))
+  (segment (start 10 10) (end 30 20) (width 0.3) (layer "F.Cu"))
+  (footprint "Package_SO:SOIC-8"
+    (layer "F.Cu")
+    (at 25 20 0)
+    (property "Reference" "U1")
+    (pad "1" smd roundrect (at -2.5 -1.9) (size 1.5 0.6) (layers "F.Cu"))
+  )
+)
+"#;
+        let b = Board3dSummary::from_text(sexp).expect("parse in-memory kicad_pcb");
+        assert_eq!(b.bounds_mm, [0.0, 0.0, 50.0, 40.0]);
+        assert_eq!(b.tracks.len(), 1);
+        assert_eq!(b.components.len(), 1);
+        assert_eq!(b.components[0].reference, "U1");
+        assert_eq!(b.pads.len(), 1);
+        assert!(Board3dSummary::from_text("(kicad_sch)").is_err());
     }
 }
