@@ -1,0 +1,162 @@
+namespace kicad_doc
+
+// UUID-less pad/via teardrops are generated copper. Keep the original bytes
+// and derive visibility from active edits so actor undo restores them exactly.
+priv fn generated_drop(s: str, ns: [kicad_sexpr.Node], i: u64) -> bool {
+    let .Some(a) = kicad_sexpr.child(s, ns, i, "attr") else { return false }
+    let .Some(t) = kicad_sexpr.child(s, ns, a, "teardrop") else { return false }
+    drop_token(s, ns, t, "type") == "padvia"
+}
+
+priv fn drop_token(s: str, ns: [kicad_sexpr.Node], i: u64, name: str) -> str {
+    let .Some(k) = kicad_sexpr.child(s, ns, i, name) else { return "" }
+    if k+2 >= ns[k].after || ns[k+2].list { return "" }
+    s[ns[k+2].start..ns[k+2].end].clone()
+}
+
+priv fn drop_coord(s: str, n: kicad_sexpr.Node) -> Option<i64> {
+    let v = (std.num.parse_f64(s[n.start..n.end]) ?? 1.0e20) * 1000000.0
+    if !(v >= -2147483648.0 && v <= 2147483647.0) { return .None }
+    .Some(if v < 0.0 { (v-0.5).to_i64() } else { (v+0.5).to_i64() })
+}
+
+priv fn drop_point(s: str, ns: [kicad_sexpr.Node], i: u64) -> Option<kicad_geom.Point> {
+    if i+3 >= ns[i].after { return .None }
+    let .Some(x) = drop_coord(s, ns[i+2]) else { return .None }
+    let .Some(y) = drop_coord(s, ns[i+3]) else { return .None }
+    .Some(kicad_geom.Point { x, y })
+}
+
+priv fn drop_track(s: str, ns: [kicad_sexpr.Node]) -> Option<kicad_geom.Segment> {
+    let .Some(i) = kicad_sexpr.child(s, ns, 0, "start") else { return .None }
+    let .Some(j) = kicad_sexpr.child(s, ns, 0, "end") else { return .None }
+    let .Some(a) = drop_point(s, ns, i) else { return .None }
+    let .Some(b) = drop_point(s, ns, j) else { return .None }
+    .Some(kicad_geom.Segment { a, b })
+}
+
+priv fn drop_hit(s: str, ns: [kicad_sexpr.Node], tracks: [kicad_geom.Segment]) -> bool {
+    let .Some(i) = kicad_sexpr.child(s, ns, 0, "polygon") else { return false }
+    let .Some(p) = kicad_sexpr.child(s, ns, i, "pts") else { return false }
+    let points: Vec<kicad_geom.Point> = []
+    let j = p+2
+    while j < ns[p].after {
+        if !ns[j].list || j+1 >= ns[j].after || s[ns[j+1].start..ns[j+1].end] != "xy" { return false }
+        let .Some(v) = drop_point(s, ns, j) else { return false }
+        points.push(v)
+        j = ns[j].after
+    }
+    if points.len() < 3 { return false }
+    for t in tracks {
+        if kicad_geom.ring(points, t.a) != .Outside { return true }
+        let a = points[points.len()-1]
+        for b in points {
+            if kicad_geom.intersects(t, kicad_geom.Segment { a, b }) { return true }
+            a = b
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct DropTrace { line: kicad_geom.Segment, width: i64 }
+
+priv fn reaches_trace(p: kicad_geom.Point, t: kicad_geom.Segment, radius: f64) -> bool {
+    let x = (p.x-t.a.x).to_f64()
+    let y = (p.y-t.a.y).to_f64()
+    let dx = (t.b.x-t.a.x).to_f64()
+    let dy = (t.b.y-t.a.y).to_f64()
+    let len2 = dx*dx+dy*dy
+    let scale = if len2 == 0.0 { 0.0 } else { (x*dx+y*dy)/len2 }
+    if scale < 0.0 { scale = 0.0 }
+    if scale > 1.0 { scale = 1.0 }
+    let u = x-scale*dx
+    let v = y-scale*dy
+    u*u+v*v <= radius*radius
+}
+
+priv fn touches_trace(a: DropTrace, b: DropTrace) -> bool {
+    let r = (a.width+b.width).to_f64()/2.0
+    kicad_geom.intersects(a.line,b.line) ||
+        reaches_trace(a.line.a,b.line,r) || reaches_trace(a.line.b,b.line,r) ||
+        reaches_trace(b.line.a,a.line,r) || reaches_trace(b.line.b,a.line,r)
+}
+
+priv fn stale_drops(src: Source) -> Set<u64> {
+    let stale: Set<u64> = Set.new()
+    let dirty: Vec<(str,str)> = []
+    for span in src.spans {
+        if span.id.is_empty() || src.doc.items.contains(span.id) { continue }
+        let s = src.text[span.start..span.end]
+        if !s.starts_with("(segment") { continue }
+        let ns = kicad_sexpr.parse(s) ?? []
+        if ns.is_empty() { continue }
+        let net = drop_token(s, ns, 0, "net")
+        let layer = drop_token(s, ns, 0, "layer")
+        if !net.is_empty() && net != "0" && net != "\"\"" && !layer.is_empty() {
+            if !dirty.contains((net.clone(),layer.clone())) { dirty.push((net,layer)) }
+        }
+    }
+    for key in dirty {
+        let pending: Vec<DropTrace> = []
+        let removed: Vec<DropTrace> = []
+        let chain: Vec<kicad_geom.Segment> = []
+        for span in src.spans {
+            let s = src.text[span.start..span.end]
+            if !s.starts_with("(segment") || !s.contains(key.0) || !s.contains(key.1) { continue }
+            let ns = kicad_sexpr.parse(s) ?? []
+            if ns.is_empty() || drop_token(s, ns, 0, "net") != key.0 || drop_token(s, ns, 0, "layer") != key.1 { continue }
+            let .Some(t) = drop_track(s, ns) else { continue }
+            let .Some(w) = kicad_sexpr.child(s, ns, 0, "width") else { continue }
+            if w+2 >= ns[w].after { continue }
+            let .Some(width) = drop_coord(s, ns[w+2]) else { continue }
+            if width <= 0 { continue }
+            let trace = DropTrace { line: t, width }
+            if src.doc.items.contains(span.id) { pending.push(trace) } else { removed.push(trace); chain.push(t) }
+        }
+        // Include direct copper contacts even when a track lands midway along
+        // another. Do not fan out along the net to unrelated junctions.
+        for t in pending {
+            for old in removed {
+                if touches_trace(t, old) { chain.push(t.line); break }
+            }
+        }
+        for span in src.spans {
+            if !span.id.is_empty() { continue }
+            let s = src.text[span.start..span.end]
+            if !s.contains(key.0) || !s.contains(key.1) { continue }
+            let ns = kicad_sexpr.parse(s) ?? []
+            if !ns.is_empty() && drop_token(s, ns, 0, "net") == key.0 &&
+                drop_token(s, ns, 0, "layer") == key.1 && drop_hit(s, ns, chain) {
+                let _ = stale.insert(span.start)
+            }
+        }
+    }
+    stale
+}
+
+test "a deleted branch invalidates only nearby generated copper and actor undo restores it" {
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let c = "00000000-0000-4000-8000-000000000003"
+    let front = "(net \"N\") (layer \"F.Cu\")"
+    let back = "(net \"N\") (layer \"B.Cu\")"
+    let points = "(polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0)))"
+    let attr = "(attr (teardrop (type padvia)))"
+    let cut = "(segment $front (start 0 0.15) (end 0 2) (width 0.2) (uuid $a))"
+    let branch = "(segment $front (start -1 0) (end 3 0) (width 0.2) (uuid $b))"
+    let next = "(segment $front (start 3 0) (end 6 0) (width 0.2) (uuid $c))"
+    let drop = "(zone $front $attr $points)"
+    let keep = "(zone $back $attr $points)(zone $front $points)(zone $front $attr (polygon (pts (xy 4 -1) (xy 4 1) (xy 5 0))))"
+    let text = "(kicad_pcb $cut$branch$next$drop$keep)"
+    let src = open(text)?
+    assert render(src)? == text
+    let del = Edit { id: a.clone(), value: .None }
+    assert submit(mut src.doc, "agent:a", "delete", [del])[0] == "IDS_OK"
+    let after = "(kicad_pcb $branch$next$keep)"
+    assert render(src)? == after
+    assert undo(mut src.doc, "agent:a")
+    assert render(src)? == text
+    assert redo(mut src.doc, "agent:a")
+    assert render(src)? == after
+}
