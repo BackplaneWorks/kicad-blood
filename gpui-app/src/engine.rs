@@ -19,7 +19,16 @@ pub struct Marker {
 
 impl LayerInfo {
     pub fn new(id: i32, name: String) -> Self {
-        let color = (crate::theme::layer_color_u32(&name) << 8) | 0xff;
+        let rgb = match name.as_str() {
+            "Junctions" => crate::theme::layer_color_u32("Wires"),
+            "Global labels" | "Hierarchical labels" => 0xffcc80,
+            "Symbol bodies" | "Pins" => 0xff9494,
+            "Pin names" | "Values" => 0x70dbda,
+            "References" | "Fields" => 0xe5edf4,
+            "Pin numbers" | "No connects" => 0xa3bffa,
+            _ => crate::theme::layer_color_u32(&name),
+        };
+        let color = (rgb << 8) | 0xff;
         let copper = name.ends_with(".Cu");
         Self {
             id,
@@ -160,6 +169,9 @@ impl<'a> Actor<'a> {
             Ok(Self::Agent(id))
         }
     }
+    fn from_optional(id: Option<&'a str>) -> Result<Self, String> {
+        id.map_or(Ok(Self::Person), Self::agent)
+    }
     fn blood_id(self) -> &'a str {
         match self {
             Self::Person => "",
@@ -169,6 +181,20 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn claim(
+        &mut self,
+        actor: Actor<'_>,
+        ids: &[u64],
+        areas: &[[f64; 4]],
+        ttl_ms: u64,
+    ) -> Result<u64, String>;
+    fn heartbeat(&mut self, actor: &str, token: u64, ttl_ms: u64) -> Result<(), String>;
+    fn release(&mut self, actor: &str, token: u64) -> Result<(), String>;
+    fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String>;
+    fn conflict(&mut self, actor: &str) -> Result<Value, String>;
+    fn notices(&mut self, actor: &str, clear: bool) -> Result<Value, String>;
+    fn hold(&mut self, id: u64, on: bool) -> Result<(), String>;
+
     fn mark_saved(&mut self) -> Result<(), String>;
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
     fn commit_zones(
@@ -207,6 +233,46 @@ impl Document {
     }
     pub fn revision(&self) -> u64 {
         self.engine.revision()
+    }
+    /// Areas are [left, top, right, bottom] in mm. Only local human input
+    /// should use None, which asks Blood to take over overlapping claims.
+    pub fn claim(
+        &mut self,
+        actor: Option<&str>,
+        ids: &[u64],
+        areas: &[[f64; 4]],
+        ttl_ms: u64,
+    ) -> Result<u64, String> {
+        self.engine
+            .claim(Actor::from_optional(actor)?, ids, areas, ttl_ms)
+    }
+    pub fn heartbeat(
+        &mut self,
+        actor: Option<&str>,
+        token: u64,
+        ttl_ms: u64,
+    ) -> Result<(), String> {
+        self.engine
+            .heartbeat(Actor::from_optional(actor)?.blood_id(), token, ttl_ms)
+    }
+    pub fn release(&mut self, actor: Option<&str>, token: u64) -> Result<(), String> {
+        self.engine
+            .release(Actor::from_optional(actor)?.blood_id(), token)
+    }
+    /// The event page keeps Blood's native UUIDs and nanometres.
+    pub fn changes(&mut self, since: u64, limit: u32) -> Result<Value, String> {
+        self.engine.changes(since, limit)
+    }
+    pub fn conflict(&mut self, actor: Option<&str>) -> Result<Value, String> {
+        self.engine
+            .conflict(Actor::from_optional(actor)?.blood_id())
+    }
+    pub fn notices(&mut self, actor: Option<&str>, clear: bool) -> Result<Value, String> {
+        self.engine
+            .notices(Actor::from_optional(actor)?.blood_id(), clear)
+    }
+    pub fn hold(&mut self, id: u64, on: bool) -> Result<(), String> {
+        self.engine.hold(id, on)
     }
     pub fn zone_query(&mut self, input: &Value) -> Result<Value, String> {
         let reply = self.engine.zone_read("QueryNetPoursAndIslands", input)?;

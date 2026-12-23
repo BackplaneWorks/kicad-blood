@@ -41,6 +41,7 @@ fn status(op: &str, code: i32) -> R<()> {
                 CStr::from_ptr(msg).to_string_lossy().into_owned()
             }
         },
+        KB_E_CLAIMED => "item or region claimed by another actor".into(),
         KB_E_BUSY => "document busy".into(),
         KB_E_STALE => "stale edit".into(),
         KB_E_NOT_FOUND => "item or history entry not found".into(),
@@ -161,13 +162,39 @@ pub fn preview(op: &str, input: &Value) -> Result<Value, String> {
     serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood preview: {e}"))
 }
 
+struct Profile(Option<std::time::Instant>);
+impl Profile {
+    fn start() -> Self {
+        Self(std::env::var_os("KB_PROFILE_ENGINE").map(|_| std::time::Instant::now()))
+    }
+    fn mark(&mut self, stage: &str) {
+        if let Some(last) = &mut self.0 {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "{{\"timing\":\"{stage}\",\"ms\":{:.3}}}",
+                now.duration_since(*last).as_secs_f64() * 1000.
+            );
+            *last = std::time::Instant::now();
+        }
+    }
+}
+
 pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    let mut profile = Profile::start();
     library()?;
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    profile.mark("engine_load");
     let mut h = 0;
-    status("open", unsafe {
-        api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h)
-    })?;
+    let code = if let Some(name) = path.to_str() {
+        if name.contains('\0') {
+            return Err("Invalid path".into());
+        }
+        unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+    } else {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
+    };
+    status("open", code).map_err(|e| format!("{}: {e}", path.display()))?;
+    profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
     doc.refresh()?;
@@ -185,10 +212,12 @@ impl Doc {
             .ok_or_else(|| format!("Unknown item {id}"))
     }
     fn refresh(&mut self) -> R<()> {
+        let mut profile = Profile::start();
         let h = self.h;
         let a = api();
         let mut info = kicad_ffi_Info::default();
         status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
+        profile.mark("blood_info");
         self.rev = info.revision;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
@@ -227,12 +256,14 @@ impl Doc {
                 self.text_at(l.name_off, l.name_len)?.to_owned(),
             ));
         }
+        profile.mark("scene_index");
         let prims = read(info.prim_count, |p, n, r| unsafe {
             a.kb_scene_prims(h, p, n, r)
         })?;
         let pts = read(info.point_count, |p, n, r| unsafe {
             a.kb_scene_points(h, p, n, r)
         })?;
+        profile.mark("scene_arrays");
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -254,7 +285,17 @@ impl Doc {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
             let kind = self.items[p.item as usize].kind;
-            let pass = if info.kind != KB_DOC_BOARD {
+            let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
+                match layer as u32 {
+                    KB_LAYER_NOTES | KB_LAYER_SHEET => 0,
+                    KB_LAYER_WIRE | KB_LAYER_BUS => 1,
+                    KB_LAYER_SYMBOL if p.flags & KB_FLAG_BACKGROUND != 0 => 2,
+                    KB_LAYER_SYMBOL => 3,
+                    KB_LAYER_PIN => 4,
+                    KB_LAYER_JUNCTION | KB_LAYER_NO_CONNECT => 5,
+                    _ => 6,
+                }
+            } else if info.kind != KB_DOC_BOARD {
                 1
             } else if layer == KB_LAYER_HOLE as i32 {
                 8
@@ -272,7 +313,7 @@ impl Doc {
             } else {
                 7
             };
-            let color = if pass == 0 && p.flags & KB_FLAG_FILLED != 0 {
+            let color = if info.kind == KB_DOC_BOARD && pass == 0 && p.flags & KB_FLAG_FILLED != 0 {
                 (color & 0xffffff00) | 0x52
             } else {
                 color
@@ -354,7 +395,9 @@ impl Doc {
         for pass in passes {
             out.extend(pass);
         }
+        profile.mark("scene_convert");
         let mut scene = Scene::new(out);
+        profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
             scene.hidden.extend(
                 self.layers
@@ -463,7 +506,90 @@ impl Doc {
     }
 }
 
+fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
+    let bytes = read(4096, call)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
+}
+
 impl Session for Doc {
+    fn claim(&mut self, actor: Actor<'_>, ids: &[u64], areas: &[[f64; 4]], ttl_ms: u64) -> R<u64> {
+        let mut items = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let t = self.get(id)?;
+            if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+                return Err("Cannot claim an item without a UUID".into());
+            }
+            items.push(kicad_ffi_Uuid {
+                hi: t.uuid_hi,
+                lo: t.uuid_lo,
+            });
+        }
+        let mut boxes = Vec::with_capacity(areas.len());
+        for &[x0, y0, x1, y1] in areas {
+            boxes.push(kicad_ffi_Region {
+                x0: units(x0)?,
+                y0: units(y0)?,
+                x1: units(x1)?,
+                y1: units(y1)?,
+                layers: u64::MAX,
+            });
+        }
+        let mut token = 0;
+        let name = actor.blood_id();
+        status("claim", unsafe {
+            api().kb_claim(
+                self.h,
+                name.as_ptr(),
+                name.len(),
+                u32::from(actor == Actor::Person),
+                items.as_ptr(),
+                items.len(),
+                boxes.as_ptr(),
+                boxes.len(),
+                ttl_ms,
+                &mut token,
+            )
+        })?;
+        Ok(token)
+    }
+    fn heartbeat(&mut self, actor: &str, token: u64, ttl_ms: u64) -> R<()> {
+        status("renew claim", unsafe {
+            api().kb_claim_heartbeat(self.h, actor.as_ptr(), actor.len(), token, ttl_ms)
+        })
+    }
+    fn release(&mut self, actor: &str, token: u64) -> R<()> {
+        status("release claim", unsafe {
+            api().kb_claim_release(self.h, actor.as_ptr(), actor.len(), token)
+        })
+    }
+    fn changes(&mut self, since: u64, limit: u32) -> R<Value> {
+        json_result(|p, n, r| unsafe { api().kb_changes(self.h, since, limit, p, n, r) })
+    }
+    fn conflict(&mut self, actor: &str) -> R<Value> {
+        json_result(|p, n, r| unsafe {
+            api().kb_conflict(self.h, actor.as_ptr(), actor.len(), p, n, r)
+        })
+    }
+    fn notices(&mut self, actor: &str, clear: bool) -> R<Value> {
+        json_result(|p, n, r| unsafe {
+            api().kb_notices(
+                self.h,
+                actor.as_ptr(),
+                actor.len(),
+                u32::from(clear),
+                p,
+                n,
+                r,
+            )
+        })
+    }
+    fn hold(&mut self, id: u64, on: bool) -> R<()> {
+        let t = self.get(id)?;
+        status("hold", unsafe {
+            api().kb_hold(self.h, t.uuid_hi, t.uuid_lo, u32::from(on))
+        })
+    }
+
     fn mark_saved(&mut self) -> R<()> {
         status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
     }
@@ -715,6 +841,25 @@ fn real_board() {
         ids: vec![id],
         delta: [0.25, 0.0],
     };
+    let rf = Some("agent-rf");
+    let claim = doc.claim(rf, &ids[..1], &[], 30000).unwrap();
+    doc.heartbeat(rf, claim, 30000).unwrap();
+    assert!(doc.apply_actor("agent-power", &movement(ids[0])).is_err());
+    assert_eq!(
+        doc.conflict(Some("agent-power")).unwrap()["actor"],
+        "agent-rf"
+    );
+    let human = doc.claim(None, &ids[..1], &[], 30000).unwrap();
+    assert!(doc.heartbeat(rf, claim, 30000).is_err());
+    doc.release(None, human).unwrap();
+    let area = [[1., 1., 2., 2.]];
+    let token = doc.claim(rf, &[], &area, 30000).unwrap();
+    assert!(doc.claim(Some("agent-power"), &[], &area, 30000).is_err());
+    doc.release(rf, token).unwrap();
+    doc.hold(ids[0], true).unwrap();
+    assert!(doc.apply_actor("agent-power", &movement(ids[0])).is_err());
+    doc.hold(ids[0], false).unwrap();
+    assert!(doc.notices(rf, true).unwrap().is_array());
     let failed = Edit::Move {
         ids: vec![ids[0], u64::MAX],
         delta: [1., 0.],
@@ -726,6 +871,12 @@ fn real_board() {
     let moved = doc.text().unwrap();
     assert!(moved.as_bytes() != initial);
     doc.apply_actor("agent-rf", &movement(ids[1])).unwrap();
+    let events = doc.changes(0, 256).unwrap();
+    assert_eq!(events["lost"], false);
+    assert_eq!(events["changes"][0]["actor"], "");
+    assert_eq!(events["changes"][1]["actor"], "agent-rf");
+    assert!(events["changes"][1]["bounds"].is_array());
+    assert!(events["changes"][1]["nets"].is_array());
     let both = doc.text().unwrap();
     assert!(both != moved);
     doc.undo().unwrap();
@@ -793,4 +944,60 @@ fn zone_transaction() {
         doc.undo_actor("agent-power").unwrap();
     }
     assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+#[ignore = "requires KB_PROFILE_ENGINE=1, KICAD_TEST_BOARD and real Blood library"]
+fn profile_open() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    for _ in 0..5 {
+        let mut elapsed = Profile::start();
+        let mut doc = Document::open(&path).unwrap();
+        assert!(!doc.scene().unwrap().items().is_empty());
+        elapsed.mark("open_total");
+    }
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_SHEETS directory and real Blood library"]
+fn real_sheets() {
+    let mut count = 0;
+    for entry in fs::read_dir(std::env::var_os("KICAD_TEST_SHEETS").unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("kicad_sch") {
+            continue;
+        }
+        let before = fs::read(&path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let scene = doc.scene().unwrap();
+        assert!(!scene.items().is_empty());
+        assert!(doc.text().unwrap().as_bytes() == before);
+        let item = scene
+            .items()
+            .iter()
+            .find(|i| {
+                matches!(
+                    i.layer as u32,
+                    KB_LAYER_WIRE | KB_LAYER_SYMBOL | KB_LAYER_SHEET
+                )
+            })
+            .unwrap();
+        let id = item.id;
+        eprintln!(
+            "{}: {} primitives, moving {}",
+            path.display(),
+            scene.items().len(),
+            doc.kind(id).unwrap().0
+        );
+        doc.apply(&Edit::Move {
+            ids: vec![id],
+            delta: [1.27, 0.],
+        })
+        .unwrap();
+        assert!(doc.text().unwrap().as_bytes() != before);
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap().as_bytes() == before);
+        count += 1;
+    }
+    assert!(count > 0);
 }
