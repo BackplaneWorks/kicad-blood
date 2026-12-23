@@ -101,6 +101,7 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
     items: Vec<Raw>,
     ids: Vec<u64>,
@@ -228,6 +229,7 @@ impl Doc {
         })?;
         self.ids.clear();
         self.index.clear();
+        self.refs = None;
         for (i, t) in self.items.iter().enumerate() {
             let id = if t.parent != KB_NONE {
                 *self
@@ -511,7 +513,91 @@ fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
 }
 
+fn uuid_words(address: &str) -> Option<(u64, u64)> {
+    let bytes = address.as_bytes();
+    if bytes.len() != 36
+        || !bytes.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let n = u128::from_str_radix(&address.replace('-', ""), 16).ok()?;
+    Some(((n >> 64) as u64, n as u64))
+}
+
 impl Session for Doc {
+    fn uuid(&self, id: u64) -> R<String> {
+        let t = self.get(id)?;
+        if (t.uuid_hi, t.uuid_lo) == (0, 0) {
+            return Err(format!("Item {id} has no UUID"));
+        }
+        let digits = format!("{:016x}{:016x}", t.uuid_hi, t.uuid_lo);
+        Ok(format!(
+            "{}-{}-{}-{}-{}",
+            &digits[..8],
+            &digits[8..12],
+            &digits[12..16],
+            &digits[16..20],
+            &digits[20..]
+        ))
+    }
+    fn find(&mut self, address: &str) -> R<u64> {
+        let address = address.trim();
+        if address.is_empty() {
+            return Err("Expected a UUID or reference".into());
+        }
+        if let Some(pair) = uuid_words(address) {
+            return self
+                .stable
+                .get(&pair)
+                .copied()
+                .filter(|id| self.index.contains_key(id))
+                .ok_or_else(|| format!("Unknown item UUID {address}"));
+        }
+        // Fields may be hidden. Read the actual property, never infer an
+        // address from a component's value or the visible text primitives.
+        if self.refs.is_none() {
+            let mut refs = HashMap::new();
+            for (&id, &i) in &self.index {
+                let t = self.items[i];
+                if !matches!(t.kind, KB_ITEM_FOOTPRINT | KB_ITEM_SYMBOL)
+                    || (t.uuid_hi, t.uuid_lo) == (0, 0)
+                {
+                    continue;
+                }
+                let node = self.expression(t)?;
+                let Some(field) = node
+                    .all("property")
+                    .find(|p| p.arg(0) == "Reference")
+                    .or_else(|| node.all("fp_text").find(|p| p.arg(0) == "reference"))
+                else {
+                    continue;
+                };
+                refs.entry(field.arg(1).to_ascii_uppercase())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+            self.refs = Some(refs);
+        }
+        match self
+            .refs
+            .as_ref()
+            .unwrap()
+            .get(&address.to_ascii_uppercase())
+        {
+            Some(Some(id)) => Ok(*id),
+            Some(None) => Err(format!(
+                "Ambiguous reference {address}, specify an item UUID"
+            )),
+            None => Err(format!("Unknown reference {address}")),
+        }
+    }
+
     fn claim(&mut self, actor: Actor<'_>, ids: &[u64], areas: &[[f64; 4]], ttl_ms: u64) -> R<u64> {
         let mut items = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -821,6 +907,23 @@ fn real_board() {
         doc.layers().unwrap().len()
     );
     assert!(doc.text().unwrap().as_bytes() == initial);
+    let part = scene
+        .items()
+        .iter()
+        .find(|item| doc.kind(item.id).is_ok_and(|(kind, _)| kind == "footprint"))
+        .unwrap()
+        .id;
+    let reference = doc
+        .properties(part)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.0 == "Reference")
+        .unwrap()
+        .1;
+    assert_eq!(doc.find(&reference).unwrap(), part);
+    let uid = doc.uuid(part).unwrap();
+    assert_eq!(doc.find(&uid.to_uppercase()).unwrap(), part);
+    assert!(doc.find("NOT_A_PART").is_err());
     let mut ids = Vec::new();
     for item in scene.items() {
         let Shape::Line(a, b, _) = item.shape else {

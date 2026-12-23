@@ -181,6 +181,8 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn find(&mut self, address: &str) -> Result<u64, String>;
+    fn uuid(&self, id: u64) -> Result<String, String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -227,6 +229,13 @@ impl Document {
             saved: engine.revision(),
             engine,
         })
+    }
+    /// Resolve an editable top-level UUID or an unambiguous reference.
+    pub fn find(&mut self, address: &str) -> Result<u64, String> {
+        self.engine.find(address)
+    }
+    pub fn uuid(&self, id: u64) -> Result<String, String> {
+        self.engine.uuid(id)
     }
     pub fn path(&self) -> &Path {
         &self.path
