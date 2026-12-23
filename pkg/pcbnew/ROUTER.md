@@ -176,3 +176,43 @@ each UUID, geometry and style comparison, transaction consumption,
 stale rejection, byte-exact undo and closed-handle rejection. This
 test operates in memory. The CLI has not reopened the merged result.
 The combined router and engine suite passed 23/23 VM and native tests.
+
+## Open-board obstacle queries
+
+Call `kb_doc_engine_dispatch` with `route.board_hits` to return unique
+item indices and UUIDs, or `route.board_walk` to detour one segment on
+one copper layer. Both are read-only. Example payload in nm:
+
+```json
+{"net":"","copper":150000,"edge":250000,"hole":200000,"path":[{"a":{"x":0,"y":0},"b":{"x":5000000,"y":0},"trace":{"net":0,"width":150000,"layers":1}}]}
+```
+
+The outer net name is authoritative for every leg. Empty means anonymous.
+Layer masks use KiCad bit indices (F.Cu 1, B.Cu 4, In1.Cu 16). For walking,
+optional keepouts are rectangles with min_x, min_y, max_x and max_y.
+Cached copper is included unless cached_pours is false. The obstacle
+index covers loaded layer primitives, hole spans, edge strokes and
+track/via keepouts. These checks do not establish board containment or
+resolve custom rule priorities. Candidate detours enclose blocking shapes
+in capsules and may miss feasible paths. Each result is rechecked against
+the parsed shapes. Final DRC and commit-time lease checks remain necessary.
+
+Blood callers can retain board_index for an unchanged parsed board and
+call board_hits or board_walk on the same worker. Queries temporarily
+append a stroke to that snapshot's geometry pool. Use independent snapshots
+for parallel workers. The handle ABI currently renders and parses the
+document per call, including sizing. Batch hit requests where practical.
+
+A release probe built with `blood build router_probe.obstacles.main` checked
+each existing straight track as anonymous copper against its own layer.
+Single-run measurements in milliseconds on this machine:
+
+| Board | Self hits | Parse | Index | All queries | One ABI hit call |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| QPP | 9289/9289 | 109.76 | 1.91 | 55.63 | 123.0 |
+| FCC | 1468/1468 | 9.53 | 0.27 | 5.71 | 9.3 |
+| FM1 | 1993/1993 | 17.17 | 0.39 | 13.03 | 16.9 |
+
+The ABI column includes serialization and parsing with a preallocated
+buffer. The QPP call exceeds 50 ms. Self hits verify obstacle coverage
+only and provide no evidence about false positives or DRC parity.

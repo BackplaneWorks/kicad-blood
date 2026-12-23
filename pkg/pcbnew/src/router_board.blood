@@ -1,0 +1,210 @@
+namespace pcbnew.router;
+
+// One immutable index per parsed geometry revision. Preserve item indices
+// as well as UUIDs because some board-generated copper lacks a UUID.
+@derive(Copy)
+priv struct Obstacle {
+    item: u64, prim: u64, layers: u64, net: i64, gap: i64,
+    tracks: bool, vias: bool,
+}
+
+pub struct BoardIndex {
+    priv entries: Vec<Obstacle>,
+    priv tree: kicad_geom.RTree,
+}
+
+@derive(Copy)
+pub struct BoardLimits {
+    pub copper: i64,
+    pub edge: i64,
+    pub hole: i64,
+    pub cached_pours: bool = true,
+}
+
+priv fn rect_of(b: pcbnew.geom.Box2, pad: i64) -> kicad_geom.Box {
+    kicad_geom.Box {
+        lo: kicad_geom.Point { x: b.x0-pad, y: b.y0-pad },
+        hi: kicad_geom.Point { x: b.x1+pad, y: b.y1+pad },
+    }
+}
+
+priv fn insert_span(mut entries: Vec<Obstacle>, s: pcbnew.geom.Span, template: Obstacle) {
+    if template.layers == 0 { return }
+    for i in 0..s.len {
+        let o = template
+        o.prim = s.first + i
+        entries.push(o)
+    }
+}
+
+pub fn board_index(b: pcbnew.board.Board, limits: BoardLimits) -> BoardIndex {
+    let entries: Vec<Obstacle> = []
+    let edge = pcbnew.board.bit(pcbnew.board.EDGE) | pcbnew.board.bit(pcbnew.board.MARGIN)
+    for i in 0..b.items.len() {
+        let .Some(item) = b.items.get_view(i) else { continue }
+        let copper = item.layers & pcbnew.board.ALL_CU
+        let gap = std.num.max(0, item.clearance ?? limits.copper)
+        let base = Obstacle { item: i, prim: 0, layers: copper, net: item.net.to_i64(), gap, tracks: true, vias: true }
+        if item.kind == .Zone {
+            let .Some(z) = b.zones.get_view(item.sub) else { continue }
+            if z.rule_area {
+                if z.no_tracks || z.no_vias {
+                    base.gap = 0
+                    base.net = 0
+                    base.tracks = z.no_tracks
+                    base.vias = z.no_vias
+                    insert_span(mut entries, z.area, base)
+                }
+                continue
+            }
+            if !limits.cached_pours { continue }
+        }
+        for shape in item.shapes {
+            let o = base
+            o.layers = shape.mask & pcbnew.board.ALL_CU
+            if (shape.mask & edge) != 0 {
+                o.layers = pcbnew.board.ALL_CU
+                o.net = 0
+                o.gap = limits.edge
+            }
+            insert_span(mut entries, shape.span, o)
+        }
+        if item.hr > 0 {
+            base.gap = limits.hole
+            if item.kind == .Pad {
+                base.layers = pcbnew.board.ALL_CU
+                if b.pads[item.sub].kind == .Unplated { base.net = 0 }
+            }
+            insert_span(mut entries, item.hole, base)
+        }
+    }
+    let boxes: Vec<kicad_geom.Entry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        boxes.push(kicad_geom.Entry { area: rect_of(b.geo.prims[e.prim].bb, e.gap), id: i })
+    }
+    BoardIndex { entries: move entries, tree: kicad_geom.pack(move boxes) }
+}
+
+// A query appends one temporary two-point stroke to the geometry pool.
+// It never seals a grid and removes its own points before returning.
+priv fn blockers(mut g: pcbnew.geom.Geo, idx: BoardIndex, s: Segment) -> Vec<u64> {
+    let via = s.a == s.b
+    let at = g.pts.len()
+    let id = g.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
+    let test_prim = g.prims[id]
+    let found: Vec<u64> = []
+    for i in kicad_geom.query(idx.tree, rect_of(test_prim.bb, s.trace.clearance)) {
+        let e = idx.entries[i]
+        if (e.layers & s.trace.layers) == 0 || (e.net > 0 && e.net == s.trace.net) { continue }
+        if (via && !e.vias) || (!via && !e.tracks) { continue }
+        let gap = std.num.max(s.trace.clearance, e.gap)
+        let hit = pcbnew.geom.prim_gap(g, test_prim, g.prims[e.prim], gap)
+        if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push(i) }
+    }
+    let _discard = g.prims.pop() ?? test_prim
+    while g.pts.len() > at { let _ = g.pts.pop() ?? pcbnew.geom.pt(0,0) }
+    move found
+}
+
+pub fn board_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let hits: Vec<u64> = []
+    for s in path {
+        for i in blockers(mut b.geo, idx, s) {
+            let owner = idx.entries[i].item
+            if seen.insert(owner) { hits.push(owner) }
+        }
+    }
+    hits.sort()
+    move hits
+}
+
+// Refine only around actual hits. A filled shape supplies a conservative
+// bounding capsule for the next detour. Validate every final leg against
+// the original primitives, including shapes absent from the first pass.
+pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
+                  leases: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    if !valid_point(c.start) || !valid_point(c.finish) || !valid_trace(c.trace) || c.start == c.finish { return .None }
+    let proxies = leases.clone()
+    let seen: Set<u64> = Set.new()
+    for _ in 0..budget {
+        let .Some(path) = walk(c.start, c.finish, c.trace, proxies, margin, budget) else { return .None }
+        let blocked = false
+        let added = false
+        for s in path {
+            for i in blockers(mut b.geo, idx, s) {
+                blocked = true
+                if !seen.insert(i) { continue }
+                added = true
+                let e = idx.entries[i]
+                let p = b.geo.prims[e.prim]
+                let box = p.bb
+                let guard = Guard { actor_id: "", layers: e.layers,
+                    area: Area { min_x: box.x0, min_y: box.y0, max_x: box.x1, max_y: box.y1 } }
+                let .Some(proxy) = fence(guard) else { return .None }
+                proxy.trace.clearance = e.gap
+                proxies.push(proxy)
+            }
+        }
+        if !blocked { return .Some(move path) }
+        if !added { return .None }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct BoardQuery {
+    priv net: str,
+    priv path: Vec<Segment>,
+    priv copper: i64,
+    priv edge: i64,
+    priv hole: i64,
+    priv cached_pours: bool = true,
+    priv margin: i64 = 2000000,
+    priv budget: u64 = 64,
+    priv keepouts: Vec<Area> = [],
+}
+
+@derive(std.Json)
+priv struct BoardHit {
+    priv uuid: str,
+    priv item: u64,
+}
+
+// Resolve the net by name on every new revision. The numeric codes in
+// user-supplied trace records never select same-net exceptions.
+pub fn board_preview(mut b: pcbnew.board.Board, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
+    let q = std.json.decode<BoardQuery>(input)?
+    if q.path.is_empty() || !valid_segments(q.path) { return .None }
+    for n in [q.copper, q.edge, q.hole, q.margin] {
+        if n < 0 || n > 1000000000 { return .None }
+    }
+    if q.budget > 512 { return .None }
+    let net = if q.net.is_empty() { 0u64 } else {
+        let .Some(id) = b.net_ids.lookup(q.net) else { return .None }
+        id
+    }
+    for s in mut q.path {
+        if (s.trace.layers & b.enabled & pcbnew.board.ALL_CU) != s.trace.layers { return .None }
+        s.trace.net = net.to_i64()
+    }
+    let idx = board_index(b, BoardLimits { copper: q.copper, edge: q.edge, hole: q.hole, cached_pours: q.cached_pours })
+    if walk_mode {
+        if q.path.len() != 1 { return .None }
+        let s = q.path[0]
+        if (s.trace.layers & (s.trace.layers-1)) != 0 { return .None }
+        let c = Connection { start: s.a, finish: s.b, trace: s.trace, offset: Point { x: 0, y: 0 } }
+        let guards: Vec<Segment> = []
+        for box in q.keepouts {
+            let .Some(k) = fence(Guard { actor_id: "", area: box }) else { return .None }
+            guards.push(k)
+        }
+        return .Some(std.json.encode(board_walk(mut b,idx,c,guards,q.margin,q.budget)))
+    }
+    let result: Vec<BoardHit> = []
+    for i in board_hits(mut b,idx,q.path) {
+        result.push(BoardHit { item: i, uuid: b.items[i].uuid.clone() })
+    }
+    .Some(std.json.encode(result))
+}
