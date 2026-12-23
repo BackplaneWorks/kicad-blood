@@ -47,3 +47,25 @@ Blood 0.0.20 isolated package passed 6/6 VM and 6/6 native tests. Against
 CLI 10.99.0-bp.17.4 candidate counts were 4,902 QPP, 835 usb-test-board,
 3,118 FM1 and 38 issue23868. Both sides reported zero violations for these
 pairs. Positive cases are unit tests only. Router parity remains unverified.
+
+## Atomic IPC previews
+
+`route.batch` accepts SketchRoute arguments and returns all new segments
+or null. Blood callers may retain `index(world)` for an unchanged snapshot,
+query `collisions(tree, world, segment)`, and call
+`batch(tree, world, connections, guide, margin, budget, progress)`.
+Progress receives completed and total counts. Return false to cancel.
+Failure and cancellation leave the original snapshot intact. Never reuse
+an index after changing the world or its ordering.
+
+`route.additions` accepts path, ids (one fresh lowercase UUID per item),
+names (net and name), layers (mask and name in stack order) and drill in
+nm. It returns id and sexpr for each addition or null on invalid input.
+The caller must check that IDs are fresh against the snapshot and pass
+all edits through kicad_doc.raw and a single revision-checked atomic
+transaction. Only straight segments and through vias are supported.
+No file is written. Actual KiCad reopen and commit parity remains untested.
+
+After adding the index, atomic batch and record preparation, the shared
+workspace passed targeted blood check and 9/9 router tests on each of
+the VM and native engines. Lint advises that Segment copies 72 bytes.

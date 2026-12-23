@@ -1,0 +1,203 @@
+namespace pcbnew.router;
+
+// Packed R-tree. Leaf records retain the source segment index so a
+// snapshot can be queried repeatedly without copying board geometry.
+@derive(Copy)
+priv struct Bounds {
+    priv left: i64, priv top: i64, priv right: i64, priv bottom: i64,
+}
+
+@derive(Copy)
+priv struct Page {
+    priv bounds: Bounds,
+    priv start: u64,
+    priv end: u64,
+}
+
+pub struct Index { priv pages: Vec<Page> }
+
+priv fn bounds(a: Point, b: Point, r: i64) -> Bounds {
+    Bounds {
+        left: std.num.min(a.x,b.x) - r,
+        right: std.num.max(a.x,b.x) + r,
+        top: std.num.min(a.y,b.y) - r,
+        bottom: std.num.max(a.y,b.y) + r,
+    }
+}
+
+priv fn merge(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { left: std.num.min(a.left,b.left), top: std.num.min(a.top,b.top),
+        right: std.num.max(a.right,b.right), bottom: std.num.max(a.bottom,b.bottom) }
+}
+
+priv fn radius(t: Trace) -> i64 { (t.width + 1) / 2 + t.clearance }
+
+pub fn index(world: Vec<Segment>) -> Index {
+    let pages: Vec<Page> = []
+    for i in 0..world.len() {
+        let s = world[i]
+        pages.push(Page { bounds: bounds(s.a, s.b, radius(s.trace)), start: i, end: 0 })
+    }
+    pages.sort_by { a, b =>
+        if a.bounds.left < b.bounds.left { .Less }
+        else if a.bounds.left > b.bounds.left { .Greater }
+        else { .Equal }
+    }
+    let start: u64 = 0
+    while pages.len() - start > 1 {
+        let limit = pages.len()
+        while start < limit {
+            let end = std.num.min(start + 8, limit)
+            let box = pages[start].bounds
+            for j in (start + 1)..end { box = merge(box, pages[j].bounds) }
+            pages.push(Page { bounds: box, start, end })
+            start = end
+        }
+    }
+    Index { pages: move pages }
+}
+
+priv fn query(tree: Index, rect: Bounds) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if tree.pages.is_empty() { return move out }
+    let stack: Vec<u64> = [tree.pages.len() - 1]
+    while !stack.is_empty() {
+        let page = tree.pages[stack.pop() ?? 0]
+        let b = page.bounds
+        if rect.left > b.right || rect.right < b.left || rect.top > b.bottom || rect.bottom < b.top { continue }
+        if page.end == 0 {
+            out.push(page.start)
+        } else {
+            for j in page.start..page.end { stack.push(j) }
+        }
+    }
+    out.sort()
+    move out
+}
+
+pub fn collisions(tree: Index, world: Vec<Segment>, s: Segment) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in query(tree, bounds(s.a, s.b, radius(s.trace))) {
+        if collision(s, world[i]) { hits.push(i) }
+    }
+    move hits
+}
+
+priv fn nearby(tree: Index, world: Vec<Segment>, c: Connection, guide: Vec<Point>, margin: i64) -> Vec<Segment> {
+    let pad = margin + std.num.max(radius(c.trace), c.via_width + c.trace.clearance)
+    let area = bounds(c.start, c.finish, pad)
+    for p in guide {
+        let q = shift(p, c.offset.x, c.offset.y)
+        area = merge(area, bounds(q, q, pad))
+    }
+    let out: Vec<Segment> = []
+    for i in query(tree, area) { out.push(world[i]) }
+    move out
+}
+
+// Only publish a replacement after every lane has passed. A false
+// progress acknowledgement cancels even on the final lane.
+pub fn batch(tree: Index, world: Vec<Segment>, connections: Vec<Connection>, guide: Vec<Point>,
+             margin: i64, budget: u64, progress: (u64, u64) -> bool) -> Option<Vec<Segment>> {
+    let placed: Vec<Segment> = []
+    for i in 0..connections.len() {
+        let local = nearby(tree, world, connections[i], guide, margin)
+        for s in placed { local.push(s) }
+        let .Some(path) = lane(connections[i], guide, local, margin, budget) else { return .None }
+        for s in path { placed.push(s) }
+        if !progress(i + 1, connections.len()) { return .None }
+    }
+    .Some(move placed)
+}
+
+// KiCad 10 uses millimetres and quoted net names. Never round through
+// a float or let arbitrary quotes escape into the surrounding document.
+priv fn mm(value: i64) -> str {
+    let n = abs_nm(value)
+    let whole = n / 1000000
+    let digits = std.text.show(1000000 + n % 1000000)
+    let sign = if value < 0 { "-" } else { "" }
+    "${sign}${whole}.${digits[1..7]}"
+}
+
+priv fn coord(p: Point) -> str { "${mm(p.x)} ${mm(p.y)}" }
+
+priv fn uuid_ok(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct Names {
+    pub net: i64,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct Layer {
+    pub mask: u64,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct RawEdit {
+    pub id: str,
+    pub sexpr: str,
+}
+
+priv fn net_name(names: Vec<Names>, net: i64) -> Option<str> {
+    for n in names {
+        if n.net == net && net > 0 && !n.name.is_empty() {
+            for c in n.name.chars() {
+                if c < 32 { return .None }
+            }
+            return .Some(n.name.replace("\\", "\\\\").replace("\"", "\\\""))
+        }
+    }
+    .None
+}
+
+// Prepare additions for kicad_doc.raw followed by one kicad_doc.atomic.
+// Layers arrive in physical stack order. Only through-vias are emitted.
+pub fn additions(path: Vec<Segment>, ids: Vec<str>, names: Vec<Names>, layers: Vec<Layer>, drill: i64) -> Option<Vec<RawEdit>> {
+    if path.len() != ids.len() || !valid_segments(path) || layers.is_empty() { return .None }
+    let mask: u64 = 0
+    for layer in layers {
+        let bit = layer.mask
+        if bit == 0 || (bit & (bit - 1)) != 0 || (mask & bit) != 0 { return .None }
+        mask = mask | bit
+        if !layer.name.ends_with(".Cu") { return .None }
+        for c in layer.name.chars() {
+            if c < 32 || c == 34 || c == 92 { return .None }
+        }
+    }
+    let edits: Vec<RawEdit> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..path.len() {
+        if !uuid_ok(ids[i]) || !seen.insert(ids[i].clone()) { return .None }
+        let s = path[i]
+        let .Some(net) = net_name(names, s.trace.net) else { return .None }
+        let w = mm(s.trace.width)
+        let body = ""
+        if s.a == s.b {
+            if layers.len() < 2 || drill <= 0 || drill >= s.trace.width || s.trace.layers != mask { return .None }
+            body = "(via (at ${coord(s.a)}) (size $w) (drill ${mm(drill)}) (layers \"${layers[0].name}\" \"${layers[layers.len()-1].name}\")"
+        } else {
+            for layer in layers {
+                if layer.mask == s.trace.layers {
+                    body = "(segment (start ${coord(s.a)}) (end ${coord(s.b)}) (width $w) (layer \"${layer.name}\")"
+                }
+            }
+            if body.is_empty() { return .None }
+        }
+        body.push(" (net \"$net\") (uuid \"${ids[i]}\"))")
+        edits.push(RawEdit { id: ids[i].clone(), sexpr: move body })
+    }
+    .Some(move edits)
+}
