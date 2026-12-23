@@ -105,6 +105,9 @@ pub struct StatusActorPill {
 /// Live status bar state.
 #[derive(Debug, Clone)]
 pub struct StatusBarState {
+    /// A canvas of the app's own is showing. The other pages have their own coordinates, grid,
+    /// layer and zoom, so the bar leaves those out.
+    pub drawing: bool,
     pub cursor_mm: [f64; 2],
     pub origin_mm: [f64; 2],
     pub grid_mm: f64,
@@ -124,6 +127,7 @@ pub struct StatusBarState {
 impl Default for StatusBarState {
     fn default() -> Self {
         Self {
+            drawing: true,
             cursor_mm: [0.0, 0.0],
             origin_mm: [0.0, 0.0],
             grid_mm: 0.25,
@@ -193,6 +197,7 @@ pub fn render_status_bar(
         .summary_for_ipc(ipc_live)
         .or_else(|| state.startup_ms.map(|ms| format!("boot {:.0}ms", ms)));
     let perf_text = match (state.fps, timing_str) {
+        (_, timing) if !state.drawing => timing.unwrap_or_default(),
         (Some(fps), Some(t)) => format!("{:.0}% · {:.0} fps · {}", state.zoom_pct, fps, t),
         (Some(fps), None) => format!("{:.0}% · {:.0} fps", state.zoom_pct, fps),
         (None, Some(t)) => format!("{:.0}% · {}", state.zoom_pct, t),
@@ -222,7 +227,7 @@ pub fn render_status_bar(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(
+                .when(state.drawing, |el| el.child(
                     div()
                         .flex()
                         .flex_row()
@@ -244,7 +249,7 @@ pub fn render_status_bar(
                     div()
                         .text_color(theme.accent())
                         .child(SharedString::from(state.active_tool.clone())),
-                )
+                ))
                 .child(
                     div()
                         .px_1()
@@ -294,7 +299,7 @@ pub fn render_status_bar(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(div().text_color(theme.dim()).child(SharedString::from(coords)))
+                .when(state.drawing, |el| el.child(div().text_color(theme.dim()).child(SharedString::from(coords)))
                 .child(
                     div()
                         .px_1()
@@ -333,7 +338,7 @@ pub fn render_status_bar(
                             cb_style(UiAction::ToggleGridStyle, window, cx);
                         })
                         .child(state.grid_style.label()),
-                )
+                ))
                 .child(
                     div()
                         .cursor_pointer()

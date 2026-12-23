@@ -7,6 +7,9 @@ pub struct Source {
     text: str
     spans: Vec<Span>
     close: u64
+    // Where new symbol definitions go in a sheet.
+    defs: Option<u64> = .None
+    sheet: bool = false
 }
 
 pub fn count(doc: Document) -> u64 { doc.items.len() }
@@ -49,7 +52,11 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     doc.file_backed = true
     let spans: Vec<Span> = []
     let parent: u64 = 0
-    if nodes.len() > 1 && text[nodes[1].start..nodes[1].end] == "kicad_footprint_lib" {
+    let root = if nodes.len() > 1 { text[nodes[1].start..nodes[1].end].clone() } else { "" }
+    let sheet = root == "kicad_sch"
+    let defs: Option<u64> = .None
+    doc.definitions = sheet || root == "kicad_symbol_lib"
+    if root == "kicad_footprint_lib" {
         let .Some(fp) = kicad_sexpr.child(text, nodes, 0, "footprint") else {
             fail kicad_sexpr.Bad { at: nodes[0].start }
         }
@@ -59,7 +66,16 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     while i < nodes[parent].after {
         let n = nodes[i]
         if n.list {
-            if uuid(text, nodes, i) is .Some(id) {
+            if sheet && defs is .None && i + 1 < n.after && text[nodes[i + 1].start..nodes[i + 1].end] == "lib_symbols" {
+                // After the last definition, or after the name of an empty list.
+                let last = i + 1
+                while nodes[last].after < n.after { last = nodes[last].after }
+                defs = .Some(nodes[last].end)
+                // Walk its children next, as if they stood at the top level.
+                i += 2
+                continue
+            }
+            if owner(text, nodes, i, doc.definitions) is .Some(id) {
                 // Ambiguous owners stay in the original text. Never choose a
                 // winner or let an upsert append another copy of their ID.
                 let key = if valid_uuid(id) { id.clone() } else { std.text.ascii_lower_str(id) }
@@ -84,14 +100,21 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     if doc.ambiguous.len() > 0 {
         spans.retain { span => !doc.ambiguous.contains(span.id) }
     }
-    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1 }
+    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, sheet }
+}
+
+priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool) -> Option<str> {
+    if uuid(text, nodes, i) is .Some(id) { return .Some(id) }
+    if !definitions { return .None }
+    let .Some(name) = name_at(text, nodes, i) else { return .None }
+    .Some(definition_id(name))
 }
 
 priv fn checked(v: Item, id: str, at: u64) -> str fails { kicad_sexpr.Bad } {
     let .Some(s) = v.fields.lookup("sexpr") else { fail kicad_sexpr.Bad { at } }
     if v.fields.len() != 1 { fail kicad_sexpr.Bad { at } }
     let nodes = kicad_sexpr.parse(s)?
-    let .Some(key) = uuid(s, nodes, 0) else { fail kicad_sexpr.Bad { at } }
+    let .Some(key) = owner(s, nodes, 0, true) else { fail kicad_sexpr.Bad { at } }
     if nodes[0].start != 0 || nodes[0].end != s.len() || std.text.ascii_lower_str(key) != id {
         fail kicad_sexpr.Bad { at }
     }
@@ -102,7 +125,28 @@ pub fn render(src: Source) -> str fails { kicad_sexpr.Bad } {
     let result = ""
     let cursor: u64 = 0
     let seen: Set<str> = Set.new()
+    for span in src.spans { let _ = seen.insert(span.id.clone()) }
+    let added = ""
+    if src.sheet {
+        for id in src.doc.items.keys_view() {
+            if seen.contains(id) { continue }
+            if src.doc.items.get_view(id) is .Some(v) {
+                if definition_name(v.fields.lookup("sexpr") ?? "") is .None { continue }
+                added.push("\n\t\t")
+                added.push(checked(v, id, src.close)?)
+                let _ = seen.insert(id.clone())
+            }
+        }
+    }
+    let at = src.defs ?? src.close
+    if src.defs is .None && !added.is_empty() { added = "\n\t(lib_symbols$added\n\t)\n" }
     for span in src.spans {
+        if span.start >= at && !added.is_empty() {
+            result.push(src.text[cursor..at])
+            result.push(added)
+            added = ""
+            cursor = at
+        }
         result.push(src.text[cursor..span.start])
         if src.doc.items.get_view(span.id) is .Some(v) {
             let original = src.text[span.start..span.end]
@@ -110,8 +154,12 @@ pub fn render(src: Source) -> str fails { kicad_sexpr.Bad } {
                 result.push(original)
             } else { result.push(checked(v, span.id, span.start)?) }
         }
-        let _ = seen.insert(span.id.clone())
         cursor = span.end
+    }
+    if !added.is_empty() {
+        result.push(src.text[cursor..at])
+        result.push(added)
+        cursor = at
     }
     result.push(src.text[cursor..src.close])
     for id in src.doc.items.keys_view() {

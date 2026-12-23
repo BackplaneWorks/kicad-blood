@@ -178,3 +178,34 @@ test "10.99 footprint wrapper edits and inserts inside the footprint" {
     assert result == "(kicad_footprint_lib (version 20261031) (footprint X (pad 2 (uuid $key))\n\t(pad 3 (uuid $added))\n) (future data))"
     assert count(open(result)?.doc) == 2
 }
+
+test "symbol definitions are items, and stay while a symbol uses them" {
+    let text = "(kicad_sch (version 20250114)\n\t(lib_symbols\n\t\t(symbol \"D:R\" (pin 1))\n\t)\n\t(wire (uuid \"00000000-0000-0000-0000-000000000001\"))\n)\n"
+    let s = open(text)?
+    let r = definition_id("D:R")
+    assert valid_uuid(r) && count(s.doc) == 2 && s.doc.items.contains(r) && render(s)? == text
+    let c = definition_id("D:C")
+    let use_id = "00000000-0000-0000-0000-000000000002"
+    assert atomic(mut s.doc, 0, "agent:a", "define", [raw(c, "(symbol \"D:C\" (pin 2))")]).status == "OK"
+    assert render(s)?.contains("(pin 1))\n\t\t(symbol \"D:C\" (pin 2))\n\t)\n\t(wire")
+    assert count(open(render(s)?)?.doc) == 3
+    assert atomic(mut s.doc, 1, "agent:b", "place", [raw(use_id, "(symbol (lib_id \"D:C\") (uuid \"$use_id\"))")]).status == "OK"
+    let blocked_undo = undo_actor(mut s.doc, "agent:a")
+    assert blocked_undo.status == "DEPENDENCY" && blocked_undo.conflict_actor == "agent:b" && blocked_undo.conflict_id == use_id
+    assert atomic(mut s.doc, 2, "", "drop", [Edit { id: c.clone(), value: .None }]).status == "DEPENDENCY"
+    assert undo(mut s.doc, "agent:b") && undo(mut s.doc, "agent:a") && render(s)? == text
+    // Together they are one step.
+    let both = [raw(use_id, "(symbol (lib_id \"D:C\") (uuid \"$use_id\"))"), raw(c, "(symbol \"D:C\" (pin 2))")]
+    assert atomic(mut s.doc, sequence(s.doc), "agent:a", "both", both).changed == 2
+    assert undo(mut s.doc, "agent:a") && render(s)? == text
+    // The name decides the id, and boards have no definitions.
+    assert atomic(mut s.doc, sequence(s.doc), "", "wrong", [raw(r, "(symbol \"D:X\")")]).status == "INVALID_ITEM"
+    let b = open("(kicad_pcb)")?
+    assert atomic(mut b.doc, 0, "", "no", [raw(r, "(symbol \"D:R\")")]).status == "INVALID_ITEM"
+    let none = open("(kicad_sch)")?
+    assert atomic(mut none.doc, 0, "", "add", [raw(r, "(symbol \"D:R\")")]).status == "OK"
+    assert count(open(render(none)?)?.doc) == 1
+    let lib = open("(kicad_symbol_lib (symbol \"R\") (symbol \"R2\" (extends \"R\")))")?
+    assert count(lib.doc) == 2
+    assert atomic(mut lib.doc, 0, "", "drop", [Edit { id: definition_id("R"), value: .None }]).status == "DEPENDENCY"
+}

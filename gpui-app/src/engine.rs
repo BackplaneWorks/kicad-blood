@@ -388,12 +388,14 @@ impl Document {
         self.engine.properties(id)
     }
     pub fn check(&mut self) -> Result<Vec<Marker>, String> {
-        checks::run(self)
+        let report = self.start_check()?.run()?;
+        self.markers(&report)
     }
 }
 
 mod blood;
 mod checks;
+pub use checks::{Check, Report};
 use blood::open_session;
 
 #[test]

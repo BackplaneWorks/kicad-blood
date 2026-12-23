@@ -12,7 +12,56 @@ impl Drop for Scratch {
 
 // Preserve sheet-relative file names. A missing dependency must fail the
 // check, rather than quietly reducing the number of sheets checked.
-fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Result<(), String> {
+// KiCad 10.99 requires the hierarchy root. Resolve it from the sheet's
+// instance path and verify that a dependency actually uses this live sheet.
+fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
+    let tree = parse(text).map_err(|e| e.to_string())?;
+    let Some(project) = tree
+        .items()
+        .iter()
+        .find_map(|n| n.at(&["instances", "project"]))
+    else {
+        return Ok(path.to_owned());
+    };
+    let name = project.arg(0);
+    let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+    let owner = project.get("path").map(|p| p.arg(0)).unwrap_or_default();
+    let Some(root_id) = owner
+        .split('/')
+        .nth(1)
+        .filter(|s| !s.is_empty() && *s != id)
+    else {
+        return Ok(path.to_owned());
+    };
+    if !name.is_empty() && !name.contains(['/', '\\']) {
+        for base in path.ancestors().skip(1).take(12) {
+            let root = base.join(format!("{name}.kicad_sch"));
+            if root.is_file() && root != path {
+                let raw = fs::read_to_string(&root).map_err(|e| e.to_string())?;
+                if parse(&raw)
+                    .ok()
+                    .and_then(|n| n.get("uuid").map(|v| v.arg(0)))
+                    .as_deref()
+                    == Some(root_id)
+                {
+                    return Ok(root);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Cannot locate root schematic for {}",
+        path.display()
+    ))
+}
+
+fn sheets(
+    live: (&Path, &str),
+    src: &Path,
+    dst: &Path,
+    text: &str,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
         let field = sheet
@@ -33,11 +82,15 @@ fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Re
         if !seen.insert(source.clone()) {
             continue;
         }
-        let child =
-            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let child = if source == live.0 {
+            live.1.to_owned()
+        } else {
+            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
+        };
         fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
         persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
         sheets(
+            live,
             source.parent().unwrap(),
             target.parent().unwrap(),
             &child,
@@ -47,9 +100,62 @@ fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Re
     Ok(())
 }
 
-pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
-    let text = doc.text()?;
-    let path = doc.path();
+/// The document as it was when a check was asked for. `run` needs no document, so it belongs on
+/// a worker; `Document::markers` then ties the report to the live items.
+pub struct Check {
+    text: String,
+    path: PathBuf,
+    revision: u64,
+}
+
+pub struct Report {
+    data: Value,
+    schematic: bool,
+    revision: u64,
+}
+
+impl Document {
+    pub fn start_check(&mut self) -> Result<Check, String> {
+        Ok(Check {
+            text: self.text()?,
+            path: self.path().to_owned(),
+            revision: self.engine.revision(),
+        })
+    }
+    /// Whether the document has changed since the check began.
+    pub fn outdates(&self, report: &Report) -> bool {
+        report.revision != self.engine.revision()
+    }
+    pub fn markers(&mut self, report: &Report) -> Result<Vec<Marker>, String> {
+        markers(self, report)
+    }
+}
+
+impl Check {
+    pub fn run(self) -> Result<Report, String> {
+        run(self)
+    }
+}
+
+fn run(check: Check) -> Result<Report, String> {
+    let Check {
+        text,
+        path,
+        revision,
+    } = check;
+    let live = path.canonicalize().map_err(|e| e.to_string())?;
+    let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
+        root_sheet(&live, &text)?
+    } else {
+        live.clone()
+    };
+    let path = root.as_path();
+    let root_text = if root == live {
+        None
+    } else {
+        Some(fs::read_to_string(path).map_err(|e| e.to_string())?)
+    };
+    let source = root_text.as_deref().unwrap_or(&text);
     let args = match path.extension().and_then(|s| s.to_str()) {
         Some("kicad_pcb") => ["pcb", "drc"],
         Some("kicad_sch") => ["sch", "erc"],
@@ -65,7 +171,7 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
     builder.create(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
     let input = dir.join(path.file_name().ok_or("Missing filename")?);
-    persist(&input, text.as_bytes()).map_err(|e| e.to_string())?;
+    persist(&input, source.as_bytes()).map_err(|e| e.to_string())?;
     let base = path.parent().unwrap();
     for ext in ["kicad_pro", "kicad_dru"] {
         let from = path.with_extension(ext);
@@ -89,7 +195,11 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
         }
     }
     if args[0] == "sch" {
-        sheets(base, &dir, &text, &mut HashSet::new())?;
+        let mut seen = HashSet::from([root.clone()]);
+        sheets((&live, &text), base, &dir, source, &mut seen)?;
+        if !seen.contains(&live) {
+            return Err("Root does not reference the live sheet".into());
+        }
     }
     let report = dir.join("report.json");
     let cli = std::env::var_os("KICAD_CLI").unwrap_or_else(|| "kicad-cli".into());
@@ -114,6 +224,15 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
+    Ok(Report {
+        data,
+        schematic: args[0] == "sch",
+        revision,
+    })
+}
+
+fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
+    let data = &report.data;
     let mut markers = Vec::new();
     let mut append = |list: &Value, group: &str| -> Result<(), String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
@@ -151,7 +270,7 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
         }
         Ok(())
     };
-    if args[0] == "sch" {
+    if report.schematic {
         for sheet in data["sheets"]
             .as_array()
             .filter(|a| !a.is_empty())

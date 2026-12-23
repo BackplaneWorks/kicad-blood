@@ -123,6 +123,17 @@ pub struct GrPoly {
     pub fill: bool
 }
 
+pub struct GrText {
+    pub text: str
+    pub x: i64
+    pub y: i64
+    pub angle_mdeg: i64
+    pub size_x_nm: i64
+    pub size_y_nm: i64
+    pub thickness_nm: i64
+    pub layer: str
+}
+
 pub struct Pad {
     pub num: str
     pub kind: str
@@ -156,9 +167,11 @@ pub struct Footprint {
     pub through_hole: bool
     pub pads: Vec<Pad>
     pub lines: Vec<GrLine>
+    pub arcs: Vec<GrArc>
     pub rects: Vec<GrRect>
     pub circles: Vec<GrCircle>
     pub polys: Vec<GrPoly>
+    pub texts: Vec<GrText>
 }
 
 pub struct ZoneFill {
@@ -168,6 +181,8 @@ pub struct ZoneFill {
 }
 
 pub struct BoardModel {
+    // Inner copper and dielectric only. Zero if no stackup is declared.
+    pub substrate_nm: i64 = 0
     pub name: str
     pub version: i64
     pub generator: str
@@ -183,6 +198,7 @@ pub struct BoardModel {
     pub gr_rects: Vec<GrRect>
     pub gr_circles: Vec<GrCircle>
     pub gr_polys: Vec<GrPoly>
+    pub gr_texts: Vec<GrText>
     pub footprints: Vec<Footprint>
     pub zones: Vec<ZoneFill>
 }
@@ -192,6 +208,12 @@ pub struct Prop {
     pub val: str
 }
 
+pub struct SchInstance {
+    pub path: str
+    pub refdes: str
+    pub unit: i64
+}
+
 pub struct SchSymbol {
     pub refdes: str
     pub value: str
@@ -199,23 +221,35 @@ pub struct SchSymbol {
     pub datasheet: str
     pub mpn: str
     pub lib_id: str
+    pub x: i64
+    pub y: i64
     pub dnp: bool
     pub exclude_from_bom: bool
     pub in_bom: bool
     pub unit: i64
     pub props: Vec<Prop>
+    pub instances: Vec<SchInstance>
 }
 
 pub struct SchSheet {
+    pub uuid: str
     pub name: str
     pub file: str
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
 }
 
 pub struct SchModel {
     pub name: str
+    pub uuid: str
     pub version: i64
     pub symbols: Vec<SchSymbol>
     pub sheets: Vec<SchSheet>
+    pub wires: Vec<GrLine>
+    pub junctions: Vec<Pt>
+    pub labels: Vec<GrText>
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +638,30 @@ pub fn checked_board(src: str, name: str) -> BoardModel fails { kicad_sexpr.Bad 
     board_from_nodes(src, name, nodes)
 }
 
+priv fn substrate(src: str, nodes: [kicad_sexpr.Node], setup: u64) -> i64 {
+    let .Some(stack) = find_child(src, nodes, setup, "stackup") else { return 0 }
+    let sum: i64 = 0
+    let i = stack + 2
+    while i < nodes[stack].after {
+        if list_head(src, nodes, i) == "layer" {
+            let name = nth_arg(src, nodes, i, 0)
+            if name.starts_with("dielectric ") || (name.starts_with("In") && name.ends_with(".Cu")) {
+                // Multiple prepreg sublayers each carry a thickness.
+                let j = i + 2
+                while j < nodes[i].after {
+                    if list_head(src, nodes, j) == "thickness" {
+                        let t = mm_to_nm(nth_arg(src, nodes, j, 0))
+                        if t > 0 && t <= std.i64.MAX - sum { sum += t }
+                    }
+                    j = nodes[j].after
+                }
+            }
+        }
+        i = nodes[i].after
+    }
+    sum
+}
+
 priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> BoardModel {
     let board = BoardModel {
         name: name.clone(),
@@ -621,6 +679,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
         gr_rects: Vec.new<GrRect>(),
         gr_circles: Vec.new<GrCircle>(),
         gr_polys: Vec.new<GrPoly>(),
+        gr_texts: Vec.new<GrText>(),
         footprints: Vec.new<Footprint>(),
         zones: Vec.new<ZoneFill>(),
     }
@@ -638,6 +697,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 board.version = parse_i64_loose(nth_arg(src, nodes, cur, 0))
             } else if h == "generator" {
                 board.generator = nth_arg(src, nodes, cur, 0)
+            } else if h == "setup" {
+                board.substrate_nm = substrate(src, nodes, cur)
             } else if h == "general" {
                 let th = child_arg(src, nodes, cur, "thickness", 0)
                 if !th.is_empty() { board.thickness_nm = mm_to_nm(th) }
@@ -743,6 +804,21 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     pts = parse_pts_list(src, nodes, pidx)
                 }
                 board.gr_polys.push(GrPoly { pts: pts, width_nm: w, layer: lay, fill: fill })
+            } else if h == "gr_text" {
+                if !is_text_hidden(src, nodes, cur) {
+                    let txt = nth_arg(src, nodes, cur, 0)
+                    let lay = child_arg(src, nodes, cur, "layer", 0)
+                    let tx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                    let ty = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                    let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                    let sz = parse_font_size(src, nodes, cur)
+                    if !txt.is_empty() && !lay.is_empty() {
+                        board.gr_texts.push(GrText {
+                            text: txt, x: tx, y: ty, angle_mdeg: tang,
+                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
+                        })
+                    }
+                }
             } else if h == "footprint" {
                 board.footprints.push(parse_footprint(src, nodes, cur))
             } else if h == "zone" {
@@ -803,9 +879,11 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64) -> Footprin
         through_hole: false,
         pads: Vec.new<Pad>(),
         lines: Vec.new<GrLine>(),
+        arcs: Vec.new<GrArc>(),
         rects: Vec.new<GrRect>(),
         circles: Vec.new<GrCircle>(),
         polys: Vec.new<GrPoly>(),
+        texts: Vec.new<GrText>(),
     }
 
     let cur = fp_idx + 1
@@ -817,16 +895,44 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64) -> Footprin
             if h == "property" {
                 let k = nth_arg(src, nodes, cur, 0)
                 let v = nth_arg(src, nodes, cur, 1)
-                if k == "Reference" { fp.refdes = v }
-                else if k == "Value" { fp.value = v }
+                if k == "Reference" { fp.refdes = v.clone() }
+                else if k == "Value" { fp.value = v.clone() }
                 else if k == "MPN" || k == "Mfr. No." || k == "Manufacturer_Part_Number" {
-                    if fp.mpn.is_empty() { fp.mpn = v }
+                    if fp.mpn.is_empty() { fp.mpn = v.clone() }
+                }
+                if !is_text_hidden(src, nodes, cur) && !v.is_empty() {
+                    let tlay = child_arg(src, nodes, cur, "layer", 0)
+                    if !tlay.is_empty() {
+                        let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                        let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                        let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                        let pt = transform_fp_pt(fx, fy, fang, lx, ly)
+                        let sz = parse_font_size(src, nodes, cur)
+                        fp.texts.push(GrText {
+                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
+                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
+                        })
+                    }
                 }
             } else if h == "fp_text" {
                 let k = nth_arg(src, nodes, cur, 0)
                 let v = nth_arg(src, nodes, cur, 1)
-                if k == "reference" && fp.refdes.is_empty() { fp.refdes = v }
-                else if k == "value" && fp.value.is_empty() { fp.value = v }
+                if k == "reference" && fp.refdes.is_empty() { fp.refdes = v.clone() }
+                else if k == "value" && fp.value.is_empty() { fp.value = v.clone() }
+                if !is_text_hidden(src, nodes, cur) && !v.is_empty() {
+                    let tlay = child_arg(src, nodes, cur, "layer", 0)
+                    if !tlay.is_empty() {
+                        let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                        let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                        let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                        let pt = transform_fp_pt(fx, fy, fang, lx, ly)
+                        let sz = parse_font_size(src, nodes, cur)
+                        fp.texts.push(GrText {
+                            text: v, x: pt.x, y: pt.y, angle_mdeg: tang,
+                            size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: tlay,
+                        })
+                    }
+                }
             } else if h == "attr" {
                 let ac = cur + 1
                 let aend = nodes[cur].after
@@ -902,6 +1008,13 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64) -> Footprin
                 let w = parse_stroke_width(src, nodes, cur)
                 let fl = child_arg(src, nodes, cur, "layer", 0)
                 fp.lines.push(GrLine { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
+            } else if h == "fp_arc" {
+                let p1 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "start", 0)), mm_to_nm(child_arg(src, nodes, cur, "start", 1)))
+                let pm = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "mid", 0)), mm_to_nm(child_arg(src, nodes, cur, "mid", 1)))
+                let p2 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))
+                let w = parse_stroke_width(src, nodes, cur)
+                let fl = child_arg(src, nodes, cur, "layer", 0)
+                fp.arcs.push(GrArc { x1: p1.x, y1: p1.y, mx: pm.x, my: pm.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
             } else if h == "fp_rect" {
                 let p1 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "start", 0)), mm_to_nm(child_arg(src, nodes, cur, "start", 1)))
                 let p2 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))
@@ -951,12 +1064,59 @@ pub fn checked_schematic(src: str, name: str) -> SchModel fails { kicad_sexpr.Ba
     schematic_from_nodes(src, name, nodes)
 }
 
+priv fn is_text_hidden(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> bool {
+    if child_arg(src, nodes, idx, "hide", 0) == "yes" { return true }
+    if find_child(src, nodes, idx, "effects") is .Some(eff) {
+        if child_arg(src, nodes, eff, "hide", 0) == "yes" { return true }
+        let ec = eff + 1
+        let eend = nodes[eff].after
+        if ec < eend && !nodes[ec].list { ec = nodes[ec].after }
+        while ec < eend {
+            if !nodes[ec].list && atom_str(src, nodes, ec) == "hide" { return true }
+            ec = nodes[ec].after
+        }
+    }
+    let c = idx + 1
+    let end = nodes[idx].after
+    if c < end && !nodes[c].list { c = nodes[c].after }
+    while c < end {
+        if !nodes[c].list && atom_str(src, nodes, c) == "hide" { return true }
+        c = nodes[c].after
+    }
+    false
+}
+
+priv fn parse_font_size(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> Pt {
+    if find_child(src, nodes, idx, "effects") is .Some(eff) {
+        if find_child(src, nodes, eff, "font") is .Some(fnt) {
+            let sx = mm_to_nm(child_arg(src, nodes, fnt, "size", 0))
+            let sy = mm_to_nm(child_arg(src, nodes, fnt, "size", 1))
+            if sx > 0 && sy > 0 { return Pt { x: sx, y: sy } }
+        }
+    }
+    Pt { x: 1000000, y: 1000000 }
+}
+
+priv fn parse_font_thickness(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i64 {
+    if find_child(src, nodes, idx, "effects") is .Some(eff) {
+        if find_child(src, nodes, eff, "font") is .Some(fnt) {
+            let th = mm_to_nm(child_arg(src, nodes, fnt, "thickness", 0))
+            if th > 0 { return th }
+        }
+    }
+    150000
+}
+
 priv fn schematic_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> SchModel {
     let sch = SchModel {
         name: name.clone(),
+        uuid: "",
         version: 0,
         symbols: Vec.new<SchSymbol>(),
         sheets: Vec.new<SchSheet>(),
+        wires: Vec.new<GrLine>(),
+        junctions: Vec.new<Pt>(),
+        labels: Vec.new<GrText>(),
     }
     if nodes.is_empty() || !nodes[0].list { return sch }
 
@@ -969,9 +1129,35 @@ priv fn schematic_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> 
             let h = list_head(src, nodes, cur)
             if h == "version" {
                 sch.version = parse_i64_loose(nth_arg(src, nodes, cur, 0))
+            } else if h == "uuid" {
+                sch.uuid = nth_arg(src, nodes, cur, 0)
+            } else if h == "wire" {
+                if find_child(src, nodes, cur, "pts") is .Some(pidx) {
+                    let pts = parse_pts_list(src, nodes, pidx)
+                    if pts.len() >= 2 {
+                        sch.wires.push(GrLine { x1: pts[0].x, y1: pts[0].y, x2: pts[1].x, y2: pts[1].y, width_nm: 152400, layer: "wire" })
+                    }
+                }
+            } else if h == "junction" {
+                let jx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                let jy = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                sch.junctions.push(Pt { x: jx, y: jy })
+            } else if h == "label" || h == "global_label" || h == "hierarchical_label" || h == "text" {
+                let txt = nth_arg(src, nodes, cur, 0)
+                let lx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                let ly = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                let lang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
+                if !txt.is_empty() {
+                    sch.labels.push(GrText { text: txt, x: lx, y: ly, angle_mdeg: lang, size_x_nm: 1270000, size_y_nm: 1270000, thickness_nm: 152400, layer: h })
+                }
             } else if h == "sheet" {
                 let sname = ""
                 let sfile = ""
+                let suuid = child_arg(src, nodes, cur, "uuid", 0)
+                let sx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
+                let sy = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
+                let sw = mm_to_nm(child_arg(src, nodes, cur, "size", 0))
+                let sh = mm_to_nm(child_arg(src, nodes, cur, "size", 1))
                 let sc = cur + 1
                 let send = nodes[cur].after
                 if sc < send && !nodes[sc].list { sc = nodes[sc].after }
@@ -985,7 +1171,7 @@ priv fn schematic_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> 
                     sc = nodes[sc].after
                 }
                 if !sfile.is_empty() {
-                    sch.sheets.push(SchSheet { name: sname, file: sfile })
+                    sch.sheets.push(SchSheet { uuid: suuid, name: sname, file: sfile, x: sx, y: sy, w: sw, h: sh })
                 }
             } else if h == "symbol" {
                 let lib_id = child_arg(src, nodes, cur, "lib_id", 0)
@@ -997,27 +1183,56 @@ priv fn schematic_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> 
                         datasheet: "",
                         mpn: "",
                         lib_id: lib_id,
+                        x: mm_to_nm(child_arg(src, nodes, cur, "at", 0)),
+                        y: mm_to_nm(child_arg(src, nodes, cur, "at", 1)),
                         dnp: child_arg(src, nodes, cur, "dnp", 0) == "yes",
                         exclude_from_bom: child_arg(src, nodes, cur, "exclude_from_bom", 0) == "yes",
                         in_bom: child_arg(src, nodes, cur, "in_bom", 0) != "no",
                         unit: parse_i64_loose(child_arg(src, nodes, cur, "unit", 0)),
                         props: Vec.new<Prop>(),
+                        instances: Vec.new<SchInstance>(),
                     }
                     let sc = cur + 1
                     let send = nodes[cur].after
                     if sc < send && !nodes[sc].list { sc = nodes[sc].after }
                     while sc < send {
-                        if nodes[sc].list && list_head(src, nodes, sc) == "property" {
-                            let k = nth_arg(src, nodes, sc, 0)
-                            let v = nth_arg(src, nodes, sc, 1)
-                            if k == "Reference" { sym.refdes = v.clone() }
-                            else if k == "Value" { sym.value = v.clone() }
-                            else if k == "Footprint" { sym.footprint = v.clone() }
-                            else if k == "Datasheet" { sym.datasheet = v.clone() }
-                            else if k == "MPN" || k == "Mfr. No." || k == "Manufacturer_Part_Number" {
-                                if sym.mpn.is_empty() { sym.mpn = v.clone() }
+                        if nodes[sc].list {
+                            let sh = list_head(src, nodes, sc)
+                            if sh == "property" {
+                                let k = nth_arg(src, nodes, sc, 0)
+                                let v = nth_arg(src, nodes, sc, 1)
+                                if k == "Reference" { sym.refdes = v.clone() }
+                                else if k == "Value" { sym.value = v.clone() }
+                                else if k == "Footprint" { sym.footprint = v.clone() }
+                                else if k == "Datasheet" { sym.datasheet = v.clone() }
+                                else if k == "MPN" || k == "Mfr. No." || k == "Manufacturer_Part_Number" {
+                                    if sym.mpn.is_empty() { sym.mpn = v.clone() }
+                                }
+                                sym.props.push(Prop { key: k, val: v })
+                            } else if sh == "instances" {
+                                let pc = sc + 1
+                                let pend = nodes[sc].after
+                                if pc < pend && !nodes[pc].list { pc = nodes[pc].after }
+                                while pc < pend {
+                                    if nodes[pc].list && list_head(src, nodes, pc) == "project" {
+                                        let jc = pc + 1
+                                        let jend = nodes[pc].after
+                                        if jc < jend && !nodes[jc].list { jc = nodes[jc].after }
+                                        while jc < jend {
+                                            if nodes[jc].list && list_head(src, nodes, jc) == "path" {
+                                                let ipath = nth_arg(src, nodes, jc, 0)
+                                                let iref = child_arg(src, nodes, jc, "reference", 0)
+                                                let iunit = parse_i64_loose(child_arg(src, nodes, jc, "unit", 0))
+                                                if !ipath.is_empty() && !iref.is_empty() {
+                                                    sym.instances.push(SchInstance { path: ipath, refdes: iref, unit: iunit })
+                                                }
+                                            }
+                                            jc = nodes[jc].after
+                                        }
+                                    }
+                                    pc = nodes[pc].after
+                                }
                             }
-                            sym.props.push(Prop { key: k, val: v })
                         }
                         sc = nodes[sc].after
                     }
@@ -1028,4 +1243,40 @@ priv fn schematic_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> 
         cur = nodes[cur].after
     }
     sch
+}
+
+pub fn resolve_symbol_for_path(sym: SchSymbol, sheet_path: str) -> SchSymbol {
+    let refdes = sym.refdes.clone()
+    let unit = sym.unit
+    let i: u64 = 0
+    while i < sym.instances.len() {
+        if sym.instances[i].path == sheet_path {
+            refdes = sym.instances[i].refdes.clone()
+            if sym.instances[i].unit > 0 { unit = sym.instances[i].unit }
+            break
+        }
+        i = i + 1
+    }
+    let props = Vec.with_capacity<Prop>(sym.props.len())
+    i = 0
+    while i < sym.props.len() {
+        props.push(Prop { key: sym.props[i].key.clone(), val: sym.props[i].val.clone() })
+        i = i + 1
+    }
+    SchSymbol {
+        refdes: refdes,
+        value: sym.value.clone(),
+        footprint: sym.footprint.clone(),
+        datasheet: sym.datasheet.clone(),
+        mpn: sym.mpn.clone(),
+        lib_id: sym.lib_id.clone(),
+        x: sym.x,
+        y: sym.y,
+        dnp: sym.dnp,
+        exclude_from_bom: sym.exclude_from_bom,
+        in_bom: sym.in_bom,
+        unit: unit,
+        props: props,
+        instances: Vec.new<SchInstance>(),
+    }
 }
