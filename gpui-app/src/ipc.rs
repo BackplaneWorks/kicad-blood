@@ -145,6 +145,58 @@ struct WireRequest {
     cmd: String,
     #[serde(default)]
     params: Value,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    actor_id: Option<String>,
+    #[serde(default)]
+    document: Option<String>,
+    #[serde(default)]
+    tx_id: Option<u64>,
+}
+
+/// Optional routing/attribution context attached to every IPC call so concurrent agents
+/// target a specific document and transaction without touching the person's active tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IpcContext {
+    pub actor: Option<String>,
+    pub document: Option<String>,
+    pub tx_id: Option<u64>,
+}
+
+impl WireRequest {
+    fn extract_context(&self) -> IpcContext {
+        let actor = self
+            .actor_id
+            .clone()
+            .or_else(|| self.actor.clone())
+            .or_else(|| {
+                self.params
+                    .get("actor_id")
+                    .or_else(|| self.params.get("actor"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .filter(|s| !s.is_empty());
+        let document = self
+            .document
+            .clone()
+            .or_else(|| {
+                self.params
+                    .get("document")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .filter(|s| !s.is_empty());
+        let tx_id = self
+            .tx_id
+            .or_else(|| self.params.get("tx_id").and_then(|v| v.as_u64()));
+        IpcContext {
+            actor,
+            document,
+            tx_id,
+        }
+    }
 }
 
 impl IpcCommand {
@@ -445,6 +497,9 @@ impl IpcCommand {
 /// An incoming IPC request waiting to be executed on the UI/editor thread.
 pub struct IpcEnvelope {
     pub command: IpcCommand,
+    pub actor: Option<String>,
+    pub document: Option<String>,
+    pub tx_id: Option<u64>,
     reply_tx: mpsc::SyncSender<Result<Value, String>>,
 }
 
@@ -471,10 +526,26 @@ pub struct IpcClient {
 impl IpcClient {
     /// Send a command to the GPUI editor and wait up to `timeout` for its response.
     pub fn call(&self, command: IpcCommand, timeout: Duration) -> Result<Value, String> {
+        self.call_with(command, IpcContext::default(), timeout)
+    }
+
+    /// Send a command with explicit actor/document/transaction routing context.
+    pub fn call_with(
+        &self,
+        command: IpcCommand,
+        ctx: IpcContext,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx_count.fetch_add(1, Ordering::Relaxed);
         self.tx
-            .send(IpcEnvelope { command, reply_tx })
+            .send(IpcEnvelope {
+                command,
+                actor: ctx.actor,
+                document: ctx.document,
+                tx_id: ctx.tx_id,
+                reply_tx,
+            })
             .map_err(|_| "IPC bridge closed".to_string())?;
         fire_waker(&self.waker);
         reply_rx
@@ -658,23 +729,39 @@ fn handle_unix_stream(
             continue;
         }
         let resp = match serde_json::from_str::<WireRequest>(trimmed) {
-            Ok(req) => match IpcCommand::from_wire(&req.cmd, req.params) {
-                Ok(command) => {
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                    if tx.send(IpcEnvelope { command, reply_tx }).is_err() {
-                        json!({"id": req.id, "ok": false, "error": "editor shutting down"})
-                    } else {
-                        fire_waker(&waker);
-                        match reply_rx.recv_timeout(Duration::from_secs(30)) {
-                            Ok(Ok(result)) => json!({"id": req.id, "ok": true, "result": result}),
-                            Ok(Err(err)) => json!({"id": req.id, "ok": false, "error": err}),
-                            Err(_) => json!({"id": req.id, "ok": false, "error": "ipc timeout"}),
+            Ok(req) => {
+                let ctx = req.extract_context();
+                match IpcCommand::from_wire(&req.cmd, req.params) {
+                    Ok(command) => {
+                        tx_count.fetch_add(1, Ordering::Relaxed);
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        if tx
+                            .send(IpcEnvelope {
+                                command,
+                                actor: ctx.actor,
+                                document: ctx.document,
+                                tx_id: ctx.tx_id,
+                                reply_tx,
+                            })
+                            .is_err()
+                        {
+                            json!({"id": req.id, "ok": false, "error": "editor shutting down"})
+                        } else {
+                            fire_waker(&waker);
+                            match reply_rx.recv_timeout(Duration::from_secs(30)) {
+                                Ok(Ok(result)) => {
+                                    json!({"id": req.id, "ok": true, "result": result})
+                                }
+                                Ok(Err(err)) => json!({"id": req.id, "ok": false, "error": err}),
+                                Err(_) => {
+                                    json!({"id": req.id, "ok": false, "error": "ipc timeout"})
+                                }
+                            }
                         }
                     }
+                    Err(err) => json!({"id": req.id, "ok": false, "error": err}),
                 }
-                Err(err) => json!({"id": req.id, "ok": false, "error": err}),
-            },
+            }
             Err(err) => json!({"id": null, "ok": false, "error": format!("invalid json: {err}")}),
         };
 
@@ -737,13 +824,26 @@ mod tests {
         }));
         let client = bridge.in_process_client();
 
-        let h = thread::spawn(move || client.call(IpcCommand::Ping, Duration::from_secs(2)));
+        let h = thread::spawn(move || {
+            client.call_with(
+                IpcCommand::Ping,
+                IpcContext {
+                    actor: Some("agent-power".into()),
+                    document: Some("boards/main.kicad_pcb".into()),
+                    tx_id: Some(9),
+                },
+                Duration::from_secs(2),
+            )
+        });
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
             let reqs = bridge.drain_requests();
             if !reqs.is_empty() {
                 for env in reqs {
                     assert_eq!(env.command, IpcCommand::Ping);
+                    assert_eq!(env.actor.as_deref(), Some("agent-power"));
+                    assert_eq!(env.document.as_deref(), Some("boards/main.kicad_pcb"));
+                    assert_eq!(env.tx_id, Some(9));
                     env.reply_ok(json!({"pong": true, "engine": "kicad-blood"}));
                 }
                 break;
@@ -776,7 +876,7 @@ mod tests {
             writeln!(
                 stream,
                 "{}",
-                json!({"id": 42, "cmd": "camera.set", "params": {"x_mm": 12.0, "y_mm": 34.0, "px_per_mm": 8.0}})
+                json!({"id": 42, "cmd": "camera.set", "params": {"actor_id": "agent-rf", "document": "rf.kicad_pcb", "tx_id": 7, "x_mm": 12.0, "y_mm": 34.0, "px_per_mm": 8.0}})
             )
             .unwrap();
             stream.flush().unwrap();
@@ -792,11 +892,20 @@ mod tests {
             if !reqs.is_empty() {
                 for env in reqs {
                     let cmd = env.command.clone();
+                    let actor = env.actor.clone();
+                    let doc = env.document.clone();
+                    let tx_id = env.tx_id;
                     match cmd {
                         IpcCommand::CameraSet {
                             center_mm,
                             px_per_mm,
-                        } => env.reply_ok(json!({"center_mm": center_mm, "px_per_mm": px_per_mm})),
+                        } => env.reply_ok(json!({
+                            "center_mm": center_mm,
+                            "px_per_mm": px_per_mm,
+                            "actor": actor,
+                            "document": doc,
+                            "tx_id": tx_id,
+                        })),
                         other => env.reply_err(format!("unexpected: {:?}", other)),
                     }
                 }
@@ -809,6 +918,9 @@ mod tests {
         assert_eq!(resp["id"], 42);
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["result"]["px_per_mm"], 8.0);
+        assert_eq!(resp["result"]["actor"], "agent-rf");
+        assert_eq!(resp["result"]["document"], "rf.kicad_pcb");
+        assert_eq!(resp["result"]["tx_id"], 7);
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
