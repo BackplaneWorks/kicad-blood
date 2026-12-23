@@ -66,11 +66,25 @@ def board(server, root, path):
     change = lambda i, nm: {"id": segs[i]["id"], "sexpr": width(segs[i]["sexpr"], nm)}
     text = lambda i: a.ask("GetItem", uuids=[segs[i]["id"]])["items"][0]["sexpr"]
 
+    a.ask("PcbRunDrc", want="AS_BAD_REQUEST", text="ignored")
+    full = a.ask("PcbRunDrc")
+    ok("board DRC", full["ok"], full)
+    known = {row["key"]: row["rev"] for row in full["violations"]}
+    delta = b.ask("StreamIncrementalDrc", known=known)
+    ok("unchanged board DRC", not delta["changed"] and not delta["removed"], delta)
+
     # Edits made from the same revision to different tracks all go in.
     r = a.ask("AtomicCommit", base_seq=seq, edits=[change(0, 211000)], description="a widens")
     ok("first commit", r["status"] == "OK" and r["seq"] == seq + 1, r)
     r = b.ask("AtomicCommit", base_seq=seq, edits=[{"id": fresh(1), "sexpr": segment(segs[0]["sexpr"], 1, 500)}])
     ok("disjoint commit rebases", r["status"] == "OK" and r["seq"] == seq + 2, r)
+    delta = a.ask("StreamIncrementalDrc", known=known)
+    current = b.ask("PcbRunDrc")
+    for key in delta["removed"]:
+        del known[key]
+    known.update((row["key"], row["rev"]) for row in delta["changed"])
+    ok("unsaved board DRC sees the added track", any(fresh(1) in row["uuids"] for row in current["violations"]))
+    ok("incremental matches full DRC", known == {row["key"]: row["rev"] for row in current["violations"]})
     ev = a.ask("SubscribeEvents", since_seq=seq, max_events=10)["events"]
     ok("events", [e["actor"] for e in ev] == ["agent:a", "agent:b"] and ev[1]["rebased"] and ev[1]["created"] == [fresh(1)], ev)
     ok("event nets", ev[1]["touched_nets"] and ev[1]["dirty_bbox"], ev[1])
