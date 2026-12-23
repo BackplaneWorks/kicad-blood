@@ -10,6 +10,7 @@ pub type Rect = [f64; 4];
 #[derive(Clone, Debug)]
 pub struct Viewport {
     pub(super) cache: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
+    pub(super) stats: Rc<Cell<FrameStats>>,
     frame: Rc<Cell<Rect>>,
     center: XY,
     scale: f64,
@@ -25,6 +26,7 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             cache: Default::default(),
+            stats: Default::default(),
             frame: Rc::new(Cell::new([0., 0., 1., 1.])),
             center: [0.; 2],
             scale: 8.,
@@ -63,11 +65,40 @@ impl Transform {
     }
 }
 
+/// Monotonic CPU paint measurements. The GPU presents after submission.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    pub submitted: Option<std::time::Instant>,
+    pub paint_time: std::time::Duration,
+    pub complete: bool,
+    pub frames: u64,
+    pub items: usize,
+}
+pub(super) fn valid_camera(center: XY, scale: f64) -> bool {
+    center.iter().all(|v| v.is_finite() && v.abs() <= 1e9) && (0.001..=100000.).contains(&scale)
+}
+
 impl Viewport {
+    pub fn frame_stats(&self) -> FrameStats {
+        self.stats.get()
+    }
+
     pub(super) fn measure(&self, frame: Rect) {
         self.frame.set(frame);
     }
-    fn camera(&self) -> (XY, f64) {
+    /// Apply an absolute remote camera atomically. Invalid inputs leave
+    /// auto-fit and the local pointer unchanged.
+    pub fn set_camera(&mut self, center: XY, scale: f64) -> bool {
+        if !valid_camera(center, scale) {
+            return false;
+        }
+        self.auto_fit = None;
+        self.center = center;
+        self.scale = scale;
+        self.cursor = None;
+        true
+    }
+    pub fn camera(&self) -> (XY, f64) {
         if let Some([x, y, r, b]) = self.auto_fit {
             let [_, _, w, h] = self.frame.get();
             let scale = 0.9 * (w / (r - x).abs().max(0.01)).min(h / (b - y).abs().max(0.01));
@@ -184,4 +215,13 @@ mod tests {
         v.grid_mm = 0.;
         assert_eq!(v.grid_step(), None);
     }
+}
+
+#[test]
+fn remote_camera_validates_before_replacing() {
+    let mut view = Viewport::default();
+    assert!(view.set_camera([-17., 0.1], 3.));
+    assert!(!view.set_camera([f64::NAN, 0.], 11.));
+    assert!(!view.set_camera([0., 1.], 0.));
+    assert_eq!(view.camera(), ([-17., 0.1], 3.));
 }

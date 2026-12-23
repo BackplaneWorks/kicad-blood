@@ -9,6 +9,7 @@ fn screen([x, y]: XY) -> Point<Pixels> {
 /// per wire, glyph or grid dot. Preserve painter order across colour changes.
 #[derive(Default, Debug)]
 struct Batch {
+    capture: Option<image::RgbImage>,
     paths: Vec<(Path<Pixels>, u32)>,
     color: u32,
     path: Option<Path<Pixels>>,
@@ -21,6 +22,10 @@ impl Batch {
         }
     }
     fn convex(&mut self, color: u32, vertices: &[XY]) {
+        if let Some(surface) = self.capture.as_mut() {
+            raster_polygon(surface, vertices, color);
+            return;
+        }
         if color != self.color {
             self.flush();
             self.color = color;
@@ -87,12 +92,78 @@ impl Batch {
     }
 }
 
+const MARGIN: f64 = 112.;
+const CHUNK: usize = 1024;
+
 #[derive(Debug)]
-pub(super) struct Cache {
-    scene: Scene,
+struct Mesh {
     transform: Transform,
     size: XY,
     paths: Batch,
+}
+
+impl Mesh {
+    fn placement(&self, t: Transform) -> (f64, XY) {
+        let z = t.scale / self.transform.scale;
+        (
+            z,
+            std::array::from_fn(|i| t.offset[i] - self.transform.offset[i] * z),
+        )
+    }
+    fn covers(&self, t: Transform, [x, y, w, h]: Rect) -> bool {
+        let (z, [a, b]) = self.placement(t);
+        z == 1.
+            && a - MARGIN <= x
+            && b - MARGIN <= y
+            && a + self.size[0] + MARGIN >= x + w
+            && b + self.size[1] + MARGIN >= y + h
+    }
+    fn paint(&self, w: &mut Window, t: Transform) {
+        let (zoom, delta) = self.placement(t);
+        for (path, color) in &self.paths.paths {
+            w.paint_path_zoomed(path, screen(delta), zoom as f32, rgba(*color));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Cache {
+    scene: Scene,
+    mesh: Mesh,
+    previous: Option<Mesh>,
+    stream: Option<std::sync::mpsc::Receiver<(Batch, bool)>>,
+    failed: bool,
+}
+
+impl Cache {
+    fn matches(&self, scene: &Scene) -> bool {
+        std::sync::Arc::ptr_eq(&scene.items, &self.scene.items)
+            && scene.hidden == self.scene.hidden
+            && scene.colors == self.scene.colors
+    }
+    fn receive(&mut self) {
+        if let Some(rx) = &self.stream {
+            loop {
+                use std::sync::mpsc::TryRecvError;
+                let (mut chunk, last) = match rx.try_recv() {
+                    Ok(message) => message,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.failed = true;
+                        self.stream = None;
+                        eprintln!("Canvas worker stopped before completing the scene");
+                        break;
+                    }
+                };
+                self.mesh.paths.paths.append(&mut chunk.paths);
+                if last {
+                    self.stream = None;
+                    self.previous = None;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl Batch {
@@ -103,9 +174,31 @@ impl Batch {
     }
 }
 
-/// Keep a small margin around the visible area so short pans can reuse
-/// tessellation. Tool previews and the cursor change independently.
-pub(super) fn draw(w: &mut Window, view: &Viewport, scene: &Scene, frame: Rect) {
+/// Dropping the receiver cancels a stale camera or document build at the
+/// next chunk boundary. Each chunk preserves the display list's paint order.
+fn tessellate(scene: &Scene, t: Transform, size: XY, mut emit: impl FnMut(Batch, bool) -> bool) {
+    let len = scene.items.len();
+    for start in (0..len).step_by(CHUNK) {
+        let end = (start + CHUNK).min(len);
+        let mut paths = Batch::default();
+        geometry(
+            &mut paths,
+            scene,
+            t,
+            [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
+            scene.items[start..end]
+                .iter()
+                .zip(scene.boxes[start..end].iter().copied()),
+        );
+        paths.flush();
+        if !emit(paths, end == len) {
+            break;
+        }
+    }
+}
+
+pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect) {
+    let start = std::time::Instant::now();
     let mut batch = Batch::default();
     batch.grid(view, frame);
     batch.flush();
@@ -114,56 +207,72 @@ pub(super) fn draw(w: &mut Window, view: &Viewport, scene: &Scene, frame: Rect) 
     let t = view.transform();
     let [x, y, width, height] = frame;
     let mut slot = view.cache.borrow_mut();
-    const M: f64 = 96.;
-    let reuse = slot.as_ref().filter(|c| {
-        c.transform.scale == t.scale
-            && c.size == [width, height]
-            && (c.transform.offset[0] - t.offset[0] + x).abs() <= M
-            && (c.transform.offset[1] - t.offset[1] + y).abs() <= M
-            && std::sync::Arc::ptr_eq(&scene.items, &c.scene.items)
-            && scene.selected == c.scene.selected
-            && scene.hidden == c.scene.hidden
-            && scene.colors == c.scene.colors
-    });
-    if let Some(c) = reuse {
-        c.paths.paint(
-            w,
-            [
-                t.offset[0] - c.transform.offset[0],
-                t.offset[1] - c.transform.offset[1],
-            ],
-        );
-    } else {
-        let mut paths = Batch::default();
+    if let Some(c) = slot.as_mut() {
+        c.receive();
+    }
+    if !slot
+        .as_ref()
+        .is_some_and(|c| c.matches(scene) && c.mesh.covers(t, frame))
+    {
+        let previous = slot.take().filter(|c| c.matches(scene)).and_then(|c| {
+            if c.stream.is_none() {
+                Some(c.mesh)
+            } else {
+                c.previous
+            }
+        });
         let transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
         };
-        geometry(
-            &mut paths,
-            scene,
+        let size = [width, height];
+        let mut mesh = Mesh {
             transform,
-            [-M, -M, width + M, height + M],
-            scene.items.iter().zip(scene.boxes.iter().copied()),
-        );
-        paths.flush();
-        paths.paint(w, [x, y]);
-        let mut base = scene.clone();
-        base.overlay.clear();
+            size,
+            paths: Batch::default(),
+        };
+        let base = Scene {
+            items: scene.items.clone(),
+            boxes: scene.boxes.clone(),
+            bounds: scene.bounds,
+            hidden: scene.hidden.clone(),
+            colors: scene.colors.clone(),
+            ..Scene::default()
+        };
+        let stream = if base.items.len() > CHUNK {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let input = base.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    tessellate(&input, transform, size, |chunk, last| {
+                        tx.send((chunk, last)).is_ok()
+                    });
+                })
+                .detach();
+            Some(rx)
+        } else {
+            tessellate(&base, transform, size, |paths, _| {
+                mesh.paths = paths;
+                true
+            });
+            None
+        };
         *slot = Some(Cache {
             scene: base,
-            transform,
-            size: [width, height],
-            paths,
+            mesh,
+            previous: previous.filter(|_| stream.is_some()),
+            stream,
+            failed: false,
         });
     }
-    geometry(
-        &mut batch,
-        scene,
-        t,
-        [x, y, x + width, y + height],
-        scene.overlay.iter().map(|i| (i, i.bounds())),
-    );
+    let cache = slot.as_mut().unwrap();
+    cache.receive();
+    if cache.stream.is_some() {
+        w.request_animation_frame();
+    }
+    cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t);
+
+    overlays(&mut batch, scene, t, frame);
     if let Some(cursor) = view.cursor {
         let [a, b] = t.project(view.snap(cursor)).map(f64::floor);
         batch.rect(0xcbf1ffa0, [x, b, x + width, b + 1.]);
@@ -171,6 +280,49 @@ pub(super) fn draw(w: &mut Window, view: &Viewport, scene: &Scene, frame: Rect) 
     }
     batch.flush();
     batch.paint(w, [0.; 2]);
+    let submitted = std::time::Instant::now();
+    view.stats.set(super::FrameStats {
+        submitted: Some(submitted),
+        paint_time: submitted - start,
+        complete: cache.stream.is_none() && !cache.failed,
+        frames: view.stats.get().frames + 1,
+        items: scene.items.len(),
+    });
+}
+
+fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect) {
+    // Selection and highlight changes must not invalidate board geometry.
+    if !scene.selected.is_empty() || !scene.highlighted.is_empty() {
+        geometry(
+            batch,
+            scene,
+            t,
+            [x, y, x + width, y + height],
+            scene
+                .items
+                .iter()
+                .zip(scene.boxes.iter().copied())
+                .filter(|(item, _)| {
+                    scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id)
+                }),
+        );
+    }
+    geometry(
+        batch,
+        scene,
+        t,
+        [x, y, x + width, y + height],
+        scene.overlay.iter().map(|i| (i, i.bounds())),
+    );
+    for marker in &scene.markers {
+        let [a, b] = t.project(marker.at);
+        if a < x - 10. || a > x + width + 10. || b < y - 10. || b > y + height + 10. {
+            continue;
+        }
+        batch.arc(0x10161eff, [a, b], 7., 0., 360., 4.);
+        batch.arc(marker.color, [a, b], 7., 0., 360., 2.);
+        batch.disk(marker.color, [a, b], 2.);
+    }
 }
 
 use super::{Shape, view::Transform};
@@ -290,6 +442,8 @@ fn geometry<'a>(
         }
         let color = if scene.selected.contains(&item.id) {
             0xffe26aff
+        } else if scene.highlighted.contains(&item.id) {
+            0x48fff3ff
         } else {
             scene.colors.get(&item.layer).copied().unwrap_or(item.color)
         };
@@ -320,6 +474,11 @@ fn geometry<'a>(
                     }
                 } else {
                     batch.flush();
+                    if let Some(surface) = batch.capture.as_mut() {
+                        let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                        raster_polygon(surface, &pts, color);
+                        continue;
+                    }
                     let mut pb = gpui::PathBuilder::fill();
                     pb.move_to(screen(t.project(v[0])));
                     for &pt in &v[1..] {
@@ -1670,4 +1829,180 @@ fn geometry_culls_and_batches_while_preserving_layer_order() {
         batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
         vec![42, 0xffe26aff, 5]
     );
+}
+
+/// Encode an offscreen software snapshot of the document and live overlays.
+/// Intended for a background IPC worker. Uses the current display list and
+/// camera (logical pixels/mm), excluding UI chrome, grid and pointer. This
+/// is independent of GPU presentation and does not measure frame latency.
+pub fn capture_png(
+    scene: &Scene,
+    camera: (XY, f64),
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let ([cx, cy], scale) = camera;
+    if width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+        || u64::from(width) * u64::from(height) > 32 * 1024 * 1024
+    {
+        return Err("Invalid capture dimensions (maximum 16384 per side and 32 megapixels)".into());
+    }
+    if !super::view::valid_camera([cx, cy], scale) {
+        return Err("Invalid capture camera".into());
+    }
+    let frame = [0., 0., width as f64, height as f64];
+    let t = Transform {
+        offset: [frame[2] * 0.5 - cx * scale, frame[3] * 0.5 - cy * scale],
+        scale,
+    };
+    let mut batch = Batch {
+        capture: Some(image::RgbImage::from_pixel(
+            width,
+            height,
+            image::Rgb([16, 22, 30]),
+        )),
+        ..Batch::default()
+    };
+    let mut base = scene.clone();
+    base.selected.clear();
+    base.highlighted.clear();
+    geometry(
+        &mut batch,
+        &base,
+        t,
+        frame,
+        scene.items.iter().zip(scene.boxes.iter().copied()),
+    );
+    overlays(&mut batch, scene, t, frame);
+    let mut data = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut data)
+        .write_image(
+            batch.capture.as_ref().unwrap().as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+/// Pixel-centre even/odd scan conversion. Clip the loop limits before
+/// iterating so zooming into a large copper pour stays bounded by the image.
+fn raster_polygon(surface: &mut image::RgbImage, pts: &[XY], color: u32) {
+    let [red, green, blue, alpha] = color.to_be_bytes();
+    if alpha == 0 || pts.len() < 3 {
+        return;
+    }
+    let alpha = alpha as u32;
+    let (mut low, mut high) = (surface.height(), 0);
+    let index = |x: f64| (x - 0.5).ceil() as u32;
+    for &[_x, y] in pts {
+        low = low.min(index(y));
+        high = high.max(index(y));
+    }
+    let mut hits = Vec::with_capacity(4);
+    for row in low..high.min(surface.height()) {
+        let line = row as f64 + 0.5;
+        hits.clear();
+        let mut prev = pts[pts.len() - 1];
+        for &q in pts {
+            if (prev[1] > line) != (q[1] > line) {
+                hits.push(index(
+                    prev[0] + (q[0] - prev[0]) * (line - prev[1]) / (q[1] - prev[1]),
+                ));
+            }
+            prev = q;
+        }
+        hits.sort_unstable();
+        for pair in hits.chunks_exact(2) {
+            for col in pair[0]..pair[1].min(surface.width()) {
+                let pixel = surface.get_pixel_mut(col, row);
+                for (d, s) in pixel.0.iter_mut().zip([red, green, blue]) {
+                    *d = ((alpha * s as u32 + (255 - alpha) * (*d as u32) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_tracks_camera_visibility_highlights_and_markers() {
+    let mut scene = Scene::new(vec![super::Item {
+        id: 5,
+        layer: 3,
+        color: 0xff00ffff,
+        shape: Shape::Rect([15., 4.], [4., 4.], 0., 0.),
+    }]);
+    let capture = |scene: &Scene| {
+        image::load_from_memory(&capture_png(scene, ([15., 4.], 10.), 80, 60).unwrap())
+            .unwrap()
+            .to_rgb8()
+    };
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [255, 0, 255]);
+    scene.highlighted.insert(5);
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [72, 255, 243]);
+    scene.hidden.insert(3);
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [16, 22, 30]);
+    scene.markers.push(super::Marker {
+        at: [15., 4.],
+        color: 0xff0000ff,
+    });
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [255, 0, 0]);
+    assert!(capture_png(&scene, ([0., 0.], 1.), u32::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn chunking_retains_order_and_observes_cancellation() {
+    let scene = Scene::new(
+        (0..CHUNK * 2 + 1)
+            .map(|i| super::Item {
+                id: i as u64,
+                layer: 0,
+                color: (i / CHUNK) as u32,
+                shape: Shape::Line([0., 0.], [1., 1.], 0.1),
+            })
+            .collect(),
+    );
+    let t = Transform {
+        scale: 1.,
+        offset: [0., 0.],
+    };
+    let mut seen = Vec::new();
+    tessellate(&scene, t, [100.; 2], |batch, last| {
+        seen.push((batch.paths[0].1, last));
+        true
+    });
+    assert_eq!(seen, [(0, false), (1, false), (2, true)]);
+    let mut n = 0;
+    tessellate(&scene, t, [100.; 2], |_, _| {
+        n += 1;
+        false
+    });
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn cached_zoom_matches_new_projection() {
+    let mesh = Mesh {
+        transform: Transform {
+            scale: 5.,
+            offset: [6., 3.],
+        },
+        size: [800., 600.],
+        paths: Batch::default(),
+    };
+    let t = Transform {
+        scale: 12.,
+        offset: [-8., 66.],
+    };
+    let (zoom, delta) = mesh.placement(t);
+    let p = [-10., 3.];
+    let a = mesh.transform.project(p);
+    for i in 0..2 {
+        assert!((a[i] * zoom + delta[i] - t.project(p)[i]).abs() < 1e-10);
+    }
 }

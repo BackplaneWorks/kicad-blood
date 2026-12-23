@@ -1,11 +1,12 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
 mod paint;
+pub use paint::capture_png;
 /// Newstroke advance in multiples of the requested text height.
 pub use paint::text_width;
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
-pub use view::{Rect, Viewport, XY};
+pub use view::{FrameStats, Rect, Viewport, XY};
 
 pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
     let measured = view.clone();
@@ -23,10 +24,10 @@ pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
             measured.measure(frame);
             frame
         },
-        move |bounds, frame, w, _| {
+        move |bounds, frame, w, cx| {
             w.with_content_mask(Some(ContentMask { bounds }), |w| {
                 w.paint_quad(gpui::fill(bounds, gpui::rgb(0x10161e)));
-                paint::draw(w, &view, &scene, frame);
+                paint::draw(w, cx, &view, &scene, frame);
             });
         },
     )
@@ -88,6 +89,13 @@ impl Item {
     }
 }
 
+/// An ERC/DRC marker has a fixed screen radius and stays legible at board fit.
+#[derive(Clone, Copy, Debug)]
+pub struct Marker {
+    pub at: XY,
+    pub color: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     items: Arc<[Item]>,
@@ -95,6 +103,8 @@ pub struct Scene {
     bounds: Option<Rect>,
     pub hidden: HashSet<i32>,
     pub selected: HashSet<u64>,
+    pub highlighted: HashSet<u64>,
+    pub markers: Vec<Marker>,
     pub overlay: Vec<Item>,
     pub colors: HashMap<i32, u32>,
 }
@@ -147,4 +157,94 @@ mod tests {
             assert!((x - want).abs() < 1e-8);
         }
     }
+}
+
+/// Isolated process only, as GPUI's headless platform switch is global.
+/// Exercises actual GPUI layout and paint, without any GPU presentation.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "run separately with --ignored and a temporary HOME"]
+fn headless_camera_stream() {
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, Bounds, WindowBounds, WindowOptions, point, px,
+        size,
+    };
+    use std::time::{Duration, Instant};
+    struct Surface(Viewport, Scene);
+    impl gpui::Render for Surface {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            render(&self.0, &self.1)
+        }
+    }
+    gpui::enable_headless_windows();
+    Application::headless().run(|cx| {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let scene = Scene::new(
+            (0..2049)
+                .map(|i| Item {
+                    id: i,
+                    layer: 0,
+                    color: 0xc83434ff,
+                    shape: Shape::Rect([(i % 64) as f64, (i / 64) as f64], [0.8, 0.6], 45., 0.1),
+                })
+                .collect(),
+        );
+        let mut view = Viewport::default();
+        view.fit(scene.bounds());
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Surface(view.clone(), scene)),
+            )
+            .unwrap();
+        let mut samples = Vec::new();
+        let mut elapsed = Vec::new();
+        for i in 0..25 {
+            window
+                .update(cx, |s, _, _| {
+                    if i % 5 == 0 {
+                        s.0.zoom(point(px(430.), px(260.)), 1.08);
+                    } else {
+                        s.0.pan([4., -2.]);
+                    }
+                })
+                .unwrap();
+            let before = view.frame_stats().frames;
+            let start = Instant::now();
+            loop {
+                AnyWindowHandle::from(window)
+                    .update(cx, |_, w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear();
+                    })
+                    .unwrap();
+                let stats = view.frame_stats();
+                assert!(stats.frames > before);
+                if stats.complete {
+                    assert_eq!(stats.items, 2049);
+                    samples.push(stats.paint_time);
+                    elapsed.push(start.elapsed());
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+        }
+        samples.sort();
+        elapsed.sort();
+        eprintln!(
+            "Time to complete headless draw p50 {:?}, p95 {:?}",
+            elapsed[12], elapsed[23]
+        );
+        eprintln!("CPU paint p50 {:?}, p95 {:?}", samples[12], samples[23]);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+    });
 }
