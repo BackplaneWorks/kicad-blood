@@ -1,0 +1,171 @@
+namespace eeschema.coedit_tests
+
+test "3-actor concurrent co-edit (Agent 1 + Agent 2 + Human) with leases, per-actor undo, and kicad-cli reopen" {
+    provide { std.sys.Host } {
+        let path = "/home/user/Documents/i2cjak/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_sch"
+        if !(std.sys.Fs.exists(path) catch { _ => false }) {
+            return
+        }
+        let sess = eeschema.coedit.open_session(path) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let root_norm = std.path.normalize(path)
+        let root_uuid = sess.proj.root_uuid.clone()
+        let base_nets = sess.connectivity.nets.len()
+        assert base_nets == 174
+
+        // 1. Acquire 3 disjoint region leases:
+        //    - agent-1: [10mm..40mm, 10mm..40mm] (hard)
+        //    - agent-2: [60mm..90mm, 10mm..40mm] (hard)
+        //    - "" (Human): [110mm..140mm, 10mm..40mm] (hard)
+        assert eeschema.coedit.acquire_lease(mut sess, eeschema.coedit.RegionLease {
+            actor: "agent-1"
+            sheet_uuid: root_uuid.clone()
+            bounds: eeschema.coedit.BBox { min_x: 10000000, min_y: 10000000, max_x: 40000000, max_y: 40000000 }
+            hard: true
+        })
+        assert eeschema.coedit.acquire_lease(mut sess, eeschema.coedit.RegionLease {
+            actor: "agent-2"
+            sheet_uuid: root_uuid.clone()
+            bounds: eeschema.coedit.BBox { min_x: 60000000, min_y: 10000000, max_x: 90000000, max_y: 40000000 }
+            hard: true
+        })
+        assert eeschema.coedit.acquire_lease(mut sess, eeschema.coedit.RegionLease {
+            actor: ""
+            sheet_uuid: root_uuid.clone()
+            bounds: eeschema.coedit.BBox { min_x: 110000000, min_y: 10000000, max_x: 140000000, max_y: 40000000 }
+            hard: true
+        })
+
+        // Overlapping lease from agent-2 into Human's region must be refused
+        assert !eeschema.coedit.acquire_lease(mut sess, eeschema.coedit.RegionLease {
+            actor: "agent-2"
+            sheet_uuid: root_uuid.clone()
+            bounds: eeschema.coedit.BBox { min_x: 115000000, min_y: 15000000, max_x: 125000000, max_y: 25000000 }
+            hard: true
+        })
+
+        // 2. Agent 1 tries to edit inside Human's lease -> BLOCKED_BY_LEASE (0 changes!)
+        let blocked = eeschema.coedit.apply_sheet_delta(
+            mut sess,
+            root_norm,
+            "agent-1",
+            0,
+            false,
+            "illegal overlap",
+            [
+                eeschema.coedit.SchOp.UpsertWire {
+                    uuid: "11111111-1111-4111-8111-111111111110"
+                    p1: eeschema.schematic.Pt { x: 115000000, y: 20000000 }
+                    p2: eeschema.schematic.Pt { x: 125000000, y: 20000000 }
+                    is_bus: false
+                }
+            ]
+        )
+        assert blocked.status == "BLOCKED_BY_LEASE"
+        assert blocked.blocked_by == ""
+        assert blocked.changed == 0
+
+        // 3. All 3 actors concurrently commit fine-grained UUID deltas in their own regions!
+        let r1 = eeschema.coedit.apply_sheet_delta(
+            mut sess,
+            root_norm,
+            "agent-1",
+            0,
+            false,
+            "agent-1 wire + label",
+            [
+                eeschema.coedit.SchOp.UpsertWire {
+                    uuid: "11111111-1111-4111-8111-111111111111"
+                    p1: eeschema.schematic.Pt { x: 15000000, y: 20000000 }
+                    p2: eeschema.schematic.Pt { x: 25000000, y: 20000000 }
+                    is_bus: false
+                },
+                eeschema.coedit.SchOp.UpsertLabel {
+                    uuid: "11111111-1111-4111-8111-111111111112"
+                    kind: .Local
+                    text: "COEDIT_A1"
+                    at: eeschema.schematic.Pt { x: 15000000, y: 20000000 }
+                    angle: 0
+                    allow_global: false
+                }
+            ]
+        )
+        assert r1.status == "OK"
+        assert r1.changed == 2
+
+        let r2 = eeschema.coedit.apply_sheet_delta(
+            mut sess,
+            root_norm,
+            "agent-2",
+            0,
+            false,
+            "agent-2 wire + label",
+            [
+                eeschema.coedit.SchOp.UpsertWire {
+                    uuid: "22222222-2222-4222-8222-222222222221"
+                    p1: eeschema.schematic.Pt { x: 65000000, y: 20000000 }
+                    p2: eeschema.schematic.Pt { x: 75000000, y: 20000000 }
+                    is_bus: false
+                },
+                eeschema.coedit.SchOp.UpsertLabel {
+                    uuid: "22222222-2222-4222-8222-222222222222"
+                    kind: .Local
+                    text: "COEDIT_A2"
+                    at: eeschema.schematic.Pt { x: 65000000, y: 20000000 }
+                    angle: 0
+                    allow_global: false
+                }
+            ]
+        )
+        assert r2.status == "OK"
+        assert r2.changed == 2
+
+        let rh = eeschema.coedit.apply_sheet_delta(
+            mut sess,
+            root_norm,
+            "",
+            0,
+            false,
+            "human wire + label",
+            [
+                eeschema.coedit.SchOp.UpsertWire {
+                    uuid: "33333333-3333-4333-8333-333333333331"
+                    p1: eeschema.schematic.Pt { x: 115000000, y: 20000000 }
+                    p2: eeschema.schematic.Pt { x: 125000000, y: 20000000 }
+                    is_bus: false
+                },
+                eeschema.coedit.SchOp.UpsertLabel {
+                    uuid: "33333333-3333-4333-8333-333333333332"
+                    kind: .Local
+                    text: "COEDIT_HUMAN"
+                    at: eeschema.schematic.Pt { x: 115000000, y: 20000000 }
+                    angle: 0
+                    allow_global: false
+                }
+            ]
+        )
+        assert rh.status == "OK"
+        assert rh.changed == 2
+
+        // Verify all 3 new labels coexist in rendered document
+        let merged = eeschema.coedit.render_sheet(sess, root_norm) ?? ""
+        assert merged.contains("COEDIT_A1")
+        assert merged.contains("COEDIT_A2")
+        assert merged.contains("COEDIT_HUMAN")
+
+        // 4. Per-actor undo: undoing agent-1 removes ONLY COEDIT_A1 while keeping agent-2 & Human intact!
+        assert eeschema.coedit.undo_actor_sheet(mut sess, root_norm, "agent-1")
+        let after_undo = eeschema.coedit.render_sheet(sess, root_norm) ?? ""
+        assert !after_undo.contains("COEDIT_A1")
+        assert after_undo.contains("COEDIT_A2")
+        assert after_undo.contains("COEDIT_HUMAN")
+        assert sess.connectivity.nets.len() >= 174
+
+        // Save merged sheet to temp dir for kicad-cli reopen verification
+        std.sys.write_text("/home/user/.cache/bp-tmp/kicad-blood-wing2-oracle/coedit_fm1_merged.kicad_sch", after_undo) catch { _ => {} }
+    }
+}

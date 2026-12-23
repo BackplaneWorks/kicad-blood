@@ -1,0 +1,358 @@
+namespace eeschema.coedit
+
+// Axis-aligned bounding box in exact nanometers.
+@derive(Copy, Eq, Show, Default)
+pub struct BBox {
+    pub min_x: i64 = 0
+    pub min_y: i64 = 0
+    pub max_x: i64 = 0
+    pub max_y: i64 = 0
+}
+
+pub fn bbox_pt(p: eeschema.schematic.Pt) -> BBox {
+    BBox { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+}
+
+pub fn bbox_seg(a: eeschema.schematic.Pt, b: eeschema.schematic.Pt) -> BBox {
+    BBox {
+        min_x: if a.x <= b.x { a.x } else { b.x }
+        min_y: if a.y <= b.y { a.y } else { b.y }
+        max_x: if a.x >= b.x { a.x } else { b.x }
+        max_y: if a.y >= b.y { a.y } else { b.y }
+    }
+}
+
+pub fn bbox_intersects(a: BBox, b: BBox) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+pub fn bbox_union(a: BBox, b: BBox) -> BBox {
+    BBox {
+        min_x: if a.min_x <= b.min_x { a.min_x } else { b.min_x }
+        min_y: if a.min_y <= b.min_y { a.min_y } else { b.min_y }
+        max_x: if a.max_x >= b.max_x { a.max_x } else { b.max_x }
+        max_y: if a.max_y >= b.max_y { a.max_y } else { b.max_y }
+    }
+}
+
+// Region lease held by an actor ("" = human, non-empty = agent id) on a schematic sheet.
+// Hard leases block foreign actors from editing inside `bounds`; soft leases emit warnings.
+pub struct RegionLease {
+    pub actor: str
+    pub sheet_uuid: str
+    pub bounds: BBox
+    pub hard: bool
+}
+
+// Fine-grained UUID-level schematic mutation operation.
+pub enum SchOp {
+    UpsertWire { uuid: str, p1: eeschema.schematic.Pt, p2: eeschema.schematic.Pt, is_bus: bool }
+    UpsertLabel { uuid: str, kind: eeschema.schematic.LabelKind, text: str, at: eeschema.schematic.Pt, angle: i64, allow_global: bool }
+    UpsertJunction { uuid: str, at: eeschema.schematic.Pt }
+    UpsertNoConnect { uuid: str, at: eeschema.schematic.Pt }
+    Delete { uuid: str, at: eeschema.schematic.Pt }
+}
+
+pub struct DeltaResult {
+    pub status: str
+    pub actor: str
+    pub base_seq: u64
+    pub new_seq: u64
+    pub changed: u64
+    pub touched_uuids: Vec<str>
+    pub dirty_bbox: Option<BBox>
+    pub blocked_by: str
+    pub soft_warnings: Vec<str>
+}
+
+priv fn op_bbox(op: SchOp) -> BBox {
+    match op {
+        .UpsertWire { p1, p2, .. } => bbox_seg(p1, p2)
+        .UpsertLabel { at, .. } => bbox_pt(at)
+        .UpsertJunction { at, .. } => bbox_pt(at)
+        .UpsertNoConnect { at, .. } => bbox_pt(at)
+        .Delete { at, .. } => bbox_pt(at)
+    }
+}
+
+priv fn op_uuid(op: SchOp) -> str {
+    match op {
+        .UpsertWire { uuid, .. } => uuid.clone()
+        .UpsertLabel { uuid, .. } => uuid.clone()
+        .UpsertJunction { uuid, .. } => uuid.clone()
+        .UpsertNoConnect { uuid, .. } => uuid.clone()
+        .Delete { uuid, .. } => uuid.clone()
+    }
+}
+
+priv fn op_to_edit(op: SchOp) -> kicad_doc.Edit {
+    match op {
+        .UpsertWire { uuid, p1, p2, is_bus } => {
+            let expr = eeschema.schematic.make_wire_sexpr(p1, p2, uuid, is_bus)
+            let txt = eeschema.schematic.serialize_sexpr(expr).trim()
+            kicad_doc.raw(uuid, txt)
+        }
+        .UpsertLabel { uuid, kind, text, at, angle, .. } => {
+            let expr = eeschema.schematic.make_label_sexpr(kind, text, at, angle, uuid)
+            let txt = eeschema.schematic.serialize_sexpr(expr).trim()
+            kicad_doc.raw(uuid, txt)
+        }
+        .UpsertJunction { uuid, at } => {
+            let expr = eeschema.schematic.make_junction_sexpr(at, uuid)
+            let txt = eeschema.schematic.serialize_sexpr(expr).trim()
+            kicad_doc.raw(uuid, txt)
+        }
+        .UpsertNoConnect { uuid, at } => {
+            let expr = eeschema.schematic.make_no_connect_sexpr(at, uuid)
+            let txt = eeschema.schematic.serialize_sexpr(expr).trim()
+            kicad_doc.raw(uuid, txt)
+        }
+        .Delete { uuid, .. } => {
+            kicad_doc.Edit { id: uuid.clone(), value: .None }
+        }
+    }
+}
+
+// Validate operations against foreign actor leases and global-label policy, then apply
+// as fine-grained UUID-level `kicad_doc.Edit` deltas (never wholesale schematic replacement).
+// If `strict_base_seq` is true, uses `kicad_doc.atomic(expected = base_seq)`;
+// otherwise uses `kicad_doc.submit` for optimistic co-edit merging across disjoint regions.
+pub fn apply_delta(
+    mut src: kicad_doc.Source,
+    sheet_uuid: str,
+    actor: str,
+    base_seq: u64,
+    strict_base_seq: bool,
+    description: str,
+    ops: Vec<SchOp>,
+    leases: Vec<RegionLease>
+) -> DeltaResult {
+    let cur_seq = kicad_doc.sequence(src.doc)
+    let touched: Vec<str> = []
+    let soft_warnings: Vec<str> = []
+    let dirty: Option<BBox> = .None
+    let edits: Vec<kicad_doc.Edit> = []
+
+    for op in ops {
+        // House style: reject global_label unless explicitly allowed
+        if op is .UpsertLabel { kind, allow_global, .. } {
+            if kind == .Global && !allow_global {
+                return DeltaResult {
+                    status: "GLOBAL_LABEL_REJECTED"
+                    actor: actor.clone()
+                    base_seq
+                    new_seq: cur_seq
+                    changed: 0
+                    touched_uuids: []
+                    dirty_bbox: .None
+                    blocked_by: ""
+                    soft_warnings: []
+                }
+            }
+        }
+
+        let ob = op_bbox(op)
+        // Check foreign actor region leases on this sheet
+        for lease in leases {
+            if lease.actor == actor {
+                continue
+            }
+            if !lease.sheet_uuid.is_empty() && lease.sheet_uuid != sheet_uuid {
+                continue
+            }
+            if bbox_intersects(ob, lease.bounds) {
+                if lease.hard {
+                    return DeltaResult {
+                        status: "BLOCKED_BY_LEASE"
+                        actor: actor.clone()
+                        base_seq
+                        new_seq: cur_seq
+                        changed: 0
+                        touched_uuids: []
+                        dirty_bbox: .None
+                        blocked_by: lease.actor.clone()
+                        soft_warnings
+                    }
+                } else {
+                    soft_warnings.push("soft_lease_overlap:${lease.actor}")
+                }
+            }
+        }
+
+        dirty = match dirty {
+            .Some(prev) => .Some(bbox_union(prev, ob))
+            .None => .Some(ob)
+        }
+        touched.push(op_uuid(op))
+        edits.push(op_to_edit(op))
+    }
+
+    if strict_base_seq {
+        let out = kicad_doc.atomic(mut src.doc, base_seq, actor, description, edits.view_of())
+        return DeltaResult {
+            status: out.status
+            actor: actor.clone()
+            base_seq
+            new_seq: out.seq
+            changed: out.changed
+            touched_uuids: touched
+            dirty_bbox: dirty
+            blocked_by: ""
+            soft_warnings
+        }
+    } else {
+        let _ = kicad_doc.submit(mut src.doc, actor, description, edits.view_of())
+        let new_seq = kicad_doc.sequence(src.doc)
+        let changed = if new_seq > cur_seq { edits.len() } else { 0 }
+        return DeltaResult {
+            status: "OK"
+            actor: actor.clone()
+            base_seq
+            new_seq
+            changed
+            touched_uuids: touched
+            dirty_bbox: dirty
+            blocked_by: ""
+            soft_warnings
+        }
+    }
+}
+
+// ============================================================================
+// Incremental Co-Edit Schematic Session (Dirty-Sheet Recompute + Per-Actor Undo)
+// ============================================================================
+
+pub struct IncrementalSession {
+    pub proj: eeschema.schematic.SchematicProject
+    pub sources: Map<str, kicad_doc.Source>
+    pub leases: Vec<RegionLease>
+    pub connectivity: eeschema.connectivity.ConnectivityResult
+}
+
+pub fn open_session(root_sch_path: str) -> IncrementalSession needs { std.sys.Fs } fails { eeschema.schematic.ParseError } {
+    let proj = eeschema.schematic.load_project_schematic(root_sch_path)?
+    let sources: Map<str, kicad_doc.Source> = Map.new()
+    let keys = proj.sheets_by_file.keys_view()
+    for k in keys {
+        let raw = std.sys.Fs.read_text(k) catch {
+            _ => fail eeschema.schematic.ParseError { msg: "failed to read $k", pos: 0 }
+        }
+        let src = kicad_doc.open(raw) catch {
+            _ => fail eeschema.schematic.ParseError { msg: "kicad_doc.open failed on $k", pos: 0 }
+        }
+        sources.insert(k.clone(), move src)
+    }
+    let connectivity = eeschema.connectivity.solve(proj)
+    IncrementalSession {
+        proj
+        sources
+        leases: []
+        connectivity
+    }
+}
+
+pub fn acquire_lease(mut sess: IncrementalSession, lease: RegionLease) -> bool {
+    // Reject if a foreign actor already holds a hard lease intersecting `lease.bounds` on the same sheet
+    if lease.hard {
+        for existing in sess.leases {
+            if existing.actor != lease.actor && existing.sheet_uuid == lease.sheet_uuid && existing.hard {
+                if bbox_intersects(existing.bounds, lease.bounds) {
+                    return false
+                }
+            }
+        }
+    }
+    sess.leases.push(lease.clone())
+    true
+}
+
+pub fn release_leases(mut sess: IncrementalSession, actor: str) {
+    let kept: Vec<RegionLease> = []
+    for l in sess.leases {
+        if l.actor != actor {
+            kept.push(l.clone())
+        }
+    }
+    sess.leases = kept
+}
+
+// Apply a fine-grained UUID delta to a single sheet, re-parse ONLY that dirty sheet,
+// and recompute connectivity.
+pub fn apply_sheet_delta(
+    mut sess: IncrementalSession,
+    sheet_path: str,
+    actor: str,
+    base_seq: u64,
+    strict_base_seq: bool,
+    description: str,
+    ops: Vec<SchOp>
+) -> DeltaResult {
+    let norm = std.path.normalize(sheet_path)
+    let sheet_uuid = if sess.proj.sheets_by_file.get_view(norm) is .Some(sh) {
+        sh.uuid.clone()
+    } else {
+        ""
+    }
+    let .Some(src) = sess.sources.remove(norm) else {
+        return DeltaResult {
+            status: "SHEET_NOT_FOUND"
+            actor: actor.clone()
+            base_seq
+            new_seq: 0
+            changed: 0
+            touched_uuids: []
+            dirty_bbox: .None
+            blocked_by: ""
+            soft_warnings: []
+        }
+    }
+
+    let res = apply_delta(mut src, sheet_uuid, actor, base_seq, strict_base_seq, description, ops, sess.leases)
+    if res.status == "OK" && res.changed > 0 {
+        let rendered = kicad_doc.render(src) catch { _ => "" }
+        if !rendered.is_empty() {
+            let reparsed = eeschema.schematic.parse_schematic_str(rendered, norm) catch {
+                _ => {
+                    sess.sources.insert(norm, move src)
+                    return res
+                }
+            }
+            sess.proj.sheets_by_file.insert(norm.clone(), move reparsed)
+            sess.connectivity = eeschema.connectivity.solve(sess.proj)
+        }
+    }
+    sess.sources.insert(norm, move src)
+    res
+}
+
+// Per-actor undo on a single sheet: reverts ONLY `actor`'s newest group, preserving other
+// actors' and the human's edits, then incrementally re-parses that sheet and updates connectivity.
+pub fn undo_actor_sheet(mut sess: IncrementalSession, sheet_path: str, actor: str) -> bool {
+    let norm = std.path.normalize(sheet_path)
+    let .Some(src) = sess.sources.remove(norm) else { return false }
+    let ok = kicad_doc.undo(mut src.doc, actor)
+    if ok {
+        let rendered = kicad_doc.render(src) catch { _ => "" }
+        if !rendered.is_empty() {
+            let reparsed = eeschema.schematic.parse_schematic_str(rendered, norm) catch {
+                _ => {
+                    sess.sources.insert(norm, move src)
+                    return false
+                }
+            }
+            sess.proj.sheets_by_file.insert(norm.clone(), move reparsed)
+            sess.connectivity = eeschema.connectivity.solve(sess.proj)
+        }
+    }
+    sess.sources.insert(norm, move src)
+    ok
+}
+
+pub fn render_sheet(sess: IncrementalSession, sheet_path: str) -> Option<str> {
+    let norm = std.path.normalize(sheet_path)
+    if sess.sources.get_view(norm) is .Some(src) {
+        let txt = kicad_doc.render(src) catch { _ => return .None }
+        return .Some(txt)
+    }
+    .None
+}
