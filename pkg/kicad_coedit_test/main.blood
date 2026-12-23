@@ -1,0 +1,215 @@
+namespace kicad_coedit_test.main;
+
+fn pick_four_segments(doc: kicad_doc.Document) -> Vec<str> {
+    let out = Vec.with_capacity<str>(4)
+    let all = kicad_doc.ids(doc)
+    let i: u64 = 0
+    while i < all.len() && out.len() < 4 {
+        let id = all[i]
+        if kicad_doc.item(doc, id) is .Some(it) {
+            if it.fields.lookup("sexpr") is .Some(sx) {
+                if sx.starts_with("(segment") {
+                    out.push(id.clone())
+                }
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn item_sexpr(doc: kicad_doc.Document, id: str) -> str {
+    if kicad_doc.item(doc, id) is .Some(it) {
+        if it.fields.lookup("sexpr") is .Some(sx) {
+            return sx
+        }
+    }
+    ""
+}
+
+fn bump_segment_width(sx: str, new_w: str) -> str {
+    // Replace "(width <old>)" with "(width <new_w>)" preserving exact KiCad 10 syntax & UUID
+    let pos = try { sx.find("(width ")? } catch { std.NotFound { .. } => return sx.clone() }
+    let end = try { sx.find_from(")", pos)? } catch { std.NotFound { .. } => return sx.clone() }
+    let prefix = sx[0..pos]
+    let suffix = sx[end..sx.len()]
+    "${prefix}(width ${new_w}${suffix}"
+}
+
+fn fail_msg(msg: str) -> i64 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("COEDIT FAIL: ${msg}")
+    1
+}
+
+fn verify_board(in_path: str, out_path: str) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try {
+        std.sys.Fs.read_text(in_path)?
+    } catch {
+        std.sys.IoError { .. } => return fail_msg("cannot read ${in_path}"),
+        std.Malformed { .. } => return fail_msg("invalid utf-8 in ${in_path}"),
+    }
+
+    let src = try {
+        kicad_doc.open_owned(move text)?
+    } catch {
+        kicad_sexpr.Bad { .. } => return fail_msg("failed to parse ${in_path}"),
+    }
+
+    let segs = pick_four_segments(src.doc)
+    if segs.len() < 4 {
+        return fail_msg("expected >= 4 segments in ${in_path}")
+    }
+    let id_h = segs[0].clone()
+    let id_1 = segs[1].clone()
+    let id_2 = segs[2].clone()
+    let id_3 = segs[3].clone()
+
+    let orig_h = item_sexpr(src.doc, id_h)
+    let orig_1 = item_sexpr(src.doc, id_1)
+    let orig_2 = item_sexpr(src.doc, id_2)
+    let orig_3 = item_sexpr(src.doc, id_3)
+
+    let mod_h = bump_segment_width(orig_h, "0.211")
+    let mod_1 = bump_segment_width(orig_1, "0.222")
+    let mod_2 = bump_segment_width(orig_2, "0.233")
+    let mod_3 = bump_segment_width(orig_3, "0.244")
+    if mod_h == orig_h || mod_1 == orig_1 || mod_2 == orig_2 || mod_3 == orig_3 {
+        return fail_msg("segment width bump produced no change")
+    }
+
+    // 4 disjoint spatial quadrants (in nm, layer mask 1 = F.Cu)
+    let r_h = kicad_doc.Region { x1: 0, y1: 0, x2: 100000000, y2: 100000000, layers: 1 }
+    let r_1 = kicad_doc.Region { x1: 120000000, y1: 0, x2: 220000000, y2: 100000000, layers: 1 }
+    let r_2 = kicad_doc.Region { x1: 0, y1: 120000000, x2: 100000000, y2: 220000000, layers: 1 }
+    let r_3 = kicad_doc.Region { x1: 120000000, y1: 120000000, x2: 220000000, y2: 220000000, layers: 1 }
+
+    // 1. Concurrent disjoint lease claims: 1 human + 3 agents
+    let t0: u64 = 1000
+    let ttl: u64 = 5000
+    let ch = kicad_doc.claim(mut src.doc.leases, "", true, [id_h.clone()], [r_h], t0, ttl)
+    let c1 = kicad_doc.claim(mut src.doc.leases, "agent-1", false, [id_1.clone()], [r_1], t0, ttl)
+    let c2 = kicad_doc.claim(mut src.doc.leases, "agent-2", false, [id_2.clone()], [r_2], t0, ttl)
+    let c3 = kicad_doc.claim(mut src.doc.leases, "agent-3", false, [id_3.clone()], [r_3], t0, ttl)
+    if ch.status != "ok" || c1.status != "ok" || c2.status != "ok" || c3.status != "ok" {
+        return fail_msg("disjoint 4-actor claims failed: ${ch.status}/${c1.status}/${c2.status}/${c3.status}")
+    }
+
+    // 2. Deterministic overlap conflict detection (spatial bbox + foreign item lease)
+    let overlap_r = kicad_doc.Region { x1: 10000000, y1: 130000000, x2: 50000000, y2: 170000000, layers: 1 }
+    let c_ov = kicad_doc.claim(mut src.doc.leases, "agent-1", false, [], [overlap_r], t0 + 10, ttl)
+    if c_ov.status != "conflict" || c_ov.owner != "agent-2" {
+        return fail_msg("expected spatial conflict with agent-2, got ${c_ov.status} owner=${c_ov.owner}")
+    }
+    let bad_edit = kicad_doc.atomic_at(
+        mut src.doc,
+        0,
+        "agent-2",
+        "trespass",
+        [kicad_doc.raw(id_1.clone(), mod_1.clone())],
+        [r_1],
+        t0 + 20,
+    )
+    if bad_edit.status != "BUSY" || bad_edit.conflict_actor != "agent-1" {
+        return fail_msg("expected BUSY conflict with agent-1, got ${bad_edit.status} actor=${bad_edit.conflict_actor}")
+    }
+
+    // 3. Optimistic concurrency + disjoint auto-rebase from shared base_seq = 0
+    let base_seq = kicad_doc.sequence(src.doc)
+    let oh = kicad_doc.atomic_at(mut src.doc, base_seq, "", "human edit Q1", [kicad_doc.raw(id_h.clone(), mod_h.clone())], [r_h], t0 + 30)
+    let o1 = kicad_doc.atomic_at(mut src.doc, base_seq, "agent-1", "agent-1 edit Q2", [kicad_doc.raw(id_1.clone(), mod_1.clone())], [r_1], t0 + 40)
+    let o2 = kicad_doc.atomic_at(mut src.doc, base_seq, "agent-2", "agent-2 edit Q3", [kicad_doc.raw(id_2.clone(), mod_2.clone())], [r_2], t0 + 50)
+    let o3 = kicad_doc.atomic_at(mut src.doc, base_seq, "agent-3", "agent-3 edit Q4", [kicad_doc.raw(id_3.clone(), mod_3.clone())], [r_3], t0 + 60)
+    if oh.status != "OK" || o1.status != "OK" || o2.status != "OK" || o3.status != "OK" {
+        return fail_msg("4-actor disjoint rebase failed: ${oh.status}/${o1.status}/${o2.status}/${o3.status}")
+    }
+    // Verify 0 lost edits
+    if item_sexpr(src.doc, id_h) != mod_h || item_sexpr(src.doc, id_1) != mod_1 || item_sexpr(src.doc, id_2) != mod_2 || item_sexpr(src.doc, id_3) != mod_3 {
+        return fail_msg("lost edit after 4-actor convergence")
+    }
+
+    // 4. Same-UUID stale conflict detection (agent-2 re-submits id_2 at stale base_seq = 0)
+    let mod_2b = bump_segment_width(orig_2, "0.299")
+    let stale = kicad_doc.atomic_at(mut src.doc, base_seq, "agent-2", "stale edit", [kicad_doc.raw(id_2.clone(), mod_2b.clone())], [r_2], t0 + 70)
+    if stale.status != "STALE" || stale.conflict_id != id_2 {
+        return fail_msg("expected STALE conflict on ${id_2}, got ${stale.status} id=${stale.conflict_id}")
+    }
+
+    // 5. Human-priority preemption over agent-3's active lease
+    let pre = kicad_doc.claim(mut src.doc.leases, "", true, [id_3.clone()], [r_3], t0 + 80, ttl)
+    if pre.status != "ok" || pre.preempted.len() != 1 || pre.preempted[0] != c3.token {
+        return fail_msg("human preemption did not preempt agent-3 token")
+    }
+    let blocked = kicad_doc.atomic_at(mut src.doc, o3.seq, "agent-3", "after preempt", [kicad_doc.raw(id_3.clone(), orig_3.clone())], [r_3], t0 + 90)
+    if blocked.status != "BUSY" || blocked.conflict_actor != "" {
+        return fail_msg("agent-3 should be blocked by human lease, got ${blocked.status}")
+    }
+    let _ = kicad_doc.release_claim(mut src.doc.leases, "", pre.token)
+
+    // 6. Isolated per-actor UndoActor / RedoActor
+    let uh = kicad_doc.undo_actor(mut src.doc, "")
+    if uh.status != "OK" {
+        return fail_msg("human undo_actor failed: ${uh.status}")
+    }
+    if item_sexpr(src.doc, id_h) != orig_h {
+        return fail_msg("human undo did not revert human item")
+    }
+    if item_sexpr(src.doc, id_1) != mod_1 || item_sexpr(src.doc, id_2) != mod_2 || item_sexpr(src.doc, id_3) != mod_3 {
+        return fail_msg("human undo clobbered parallel agent edits")
+    }
+    let rh = kicad_doc.redo_actor(mut src.doc, "")
+    if rh.status != "OK" || item_sexpr(src.doc, id_h) != mod_h {
+        return fail_msg("human redo_actor failed: ${rh.status}")
+    }
+
+    // 7. Cross-actor DEPENDENCY reporting on undo
+    let _ = kicad_doc.release_claim(mut src.doc.leases, "agent-2", c2.token)
+    let mod_2c = bump_segment_width(orig_2, "0.255")
+    let dep_commit = kicad_doc.atomic_at(mut src.doc, rh.seq, "agent-1", "agent-1 builds on id_2", [kicad_doc.raw(id_2.clone(), mod_2c.clone())], [r_2], t0 + 100)
+    if dep_commit.status != "OK" {
+        return fail_msg("agent-1 follow-up commit failed: ${dep_commit.status}")
+    }
+    let dep_undo = kicad_doc.undo_actor(mut src.doc, "agent-2")
+    if dep_undo.status != "DEPENDENCY" || dep_undo.conflict_actor != "agent-1" {
+        return fail_msg("expected DEPENDENCY with agent-1, got ${dep_undo.status} actor=${dep_undo.conflict_actor}")
+    }
+
+    // 8. SubscribeEvents bounded delta replay
+    let page = kicad_doc.subscribe(src.doc, 0, 100)
+    if page.lost || page.events.len() < 6 {
+        return fail_msg("subscribe replay unexpected: lost=${page.lost} len=${page.events.len()}")
+    }
+
+    // 9. Lossless KiCad 10 round-trip save
+    let rendered = try {
+        kicad_doc.render(src)?
+    } catch {
+        kicad_sexpr.Bad { .. } => return fail_msg("render failed"),
+    }
+    let ok = try {
+        std.sys.write_text(out_path, rendered)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        return fail_msg("failed to write ${out_path}")
+    }
+
+    let msg = "OK ${in_path}: 4-actor converge (seq=${dep_commit.seq}, events=${page.events.len()}), overlap+stale+preempt+undo_actor+DEPENDENCY+render verified -> ${out_path}\n"
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(msg))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: stdout write") }
+    0
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: kicad_coedit_test <in.kicad_pcb> <out.kicad_pcb>")
+            return
+        }
+        let code = verify_board(args[0], args[1])
+        if code != 0 {
+            std.sys.Stdio.eprintln("kicad_coedit_test failed with code ${code}")
+        }
+    }
+}
