@@ -1,0 +1,53 @@
+namespace pcbnew.router;
+
+test "routing jobs respect cancellation and ignore nested operation overrides" {
+    let input = r#"{"op":"highlight","world":[],"connections":[{"start":{"x":0,"y":0},"finish":{"x":200,"y":0},"trace":{"net":1,"width":10,"layers":1},"offset":{"x":0,"y":0}}]}"#
+    let completed = run_job(7, "kiapi.backplane.v2.RunSketchRoute", input) { p =>
+        p.job_id == 7 && p.routed_count + p.remaining_count == 1 && p.percent == p.routed_count * 100
+    }
+    assert (completed ?? "").contains(r#""width":10"#)
+    let cancelled = run_job(7, "RunInteractiveRoute", input) { p => p.percent < 100 }
+    assert cancelled.is_none()
+    let unknown = run_job(7, "unknown", input) { _ => true }
+    assert unknown.is_none()
+}
+
+test "ratsnest snapshots retain layer masks and clearance precedence" {
+    let gaps: Map<i64,i64> = Map.new()
+    gaps.insert(1, 30)
+    let p = pcbnew.ratsnest.PadNode { id: 1, ref_des: "J1", pad_num: "1", net_id: 1,
+        x_nm: 10, y_nm: 20, layer_mask: 3, radius_nm: 5 }
+    let t = pcbnew.ratsnest.TrackSeg { net_id: 2, ax: 0, ay: 0, bx: 80, by: 0, width_nm: 10, layer_mask: 2 }
+    let v = pcbnew.ratsnest.ViaNode { net_id: 3, x_nm: 90, y_nm: 90, diameter_nm: 20, layer_mask: 3 }
+    let items = obstacles([p], [t], [v], gaps, 2)
+    assert items[0].trace.clearance == 30
+    assert items[1].trace.clearance == 2
+    assert items[2].trace.layers == 3
+    assert collision(items[0], items[1])
+}
+
+test "job adapters optimize, tune and enforce pair gap" {
+    let input = r#"{"world":[],"path":[{"a":{"x":0,"y":0},"b":{"x":200,"y":0},"trace":{"net":1,"width":10,"layers":1}}],"extra":60,"net":2,"gap":5,"dy":15}"#
+    let tuned = run_job(42, "RunLengthTune", input) { p => p.job_id == 42 }
+    assert (tuned ?? "").contains(r#""y":30"#)
+    let optimized = run_job(43, "RunOptimizeTracks", input) { _ => true }
+    assert (optimized ?? "").contains(r#""x":200"#)
+    let paired = run_job(44, "RunDiffPairRoute", input) { _ => true }
+    assert (paired ?? "").contains(r#""negative""#)
+    let narrow = input.replace("15", "14")
+    let rejected = run_job(45, "RunDiffPairRoute", narrow) { _ => true }
+    assert rejected.is_none()
+}
+
+test "resolved rule widths reach the airwire request" {
+    let settings = pcbnew.stackup.NetSettings.new()
+    let rules = settings.resolve("CLK")
+    let line = pcbnew.ratsnest.RatsnestLine { net_id: 3, from_pad: 1, to_pad: 2, ax: 10, ay: 20,
+        bx: 1000, by: 20, length_nm: 990 }
+    let c = connection(line, 2, rules)
+    assert c.trace.width == rules.track_width_nm
+    assert c.trace.clearance == rules.clearance_nm
+    assert c.via_width == rules.via_diameter_nm
+    assert c.start.x == line.ax
+    assert c.finish.x == line.bx
+}

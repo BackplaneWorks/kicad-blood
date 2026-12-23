@@ -1,0 +1,97 @@
+namespace pcbnew.router;
+
+// Preserve the ratsnest layer mask convention. Supply resolved netclass
+// values once per net, after any board-specific rule overrides.
+pub fn connection(line: pcbnew.ratsnest.RatsnestLine, layer: u64,
+                  rules: pcbnew.stackup.ResolvedNetclass) -> Connection {
+    Connection {
+        start: Point { x: line.ax, y: line.ay },
+        finish: Point { x: line.bx, y: line.by },
+        offset: Point { x: 0, y: 0 },
+        trace: Trace { net: line.net_id, layers: layer, width: rules.track_width_nm,
+                       clearance: rules.clearance_nm },
+        via_width: rules.via_diameter_nm,
+    }
+}
+
+priv fn obstacle(net: i64, layers: u64, width: i64, gaps: Map<i64,i64>, fallback: i64) -> Trace {
+    Trace { net, layers, width, clearance: gaps.lookup(net) ?? fallback }
+}
+
+pub fn obstacles(pads: Vec<pcbnew.ratsnest.PadNode>, tracks: Vec<pcbnew.ratsnest.TrackSeg>,
+                 vias: Vec<pcbnew.ratsnest.ViaNode>, gaps: Map<i64,i64>, fallback: i64) -> Vec<Segment> {
+    let world: Vec<Segment> = []
+    for p in pads {
+        let a = Point { x: p.x_nm, y: p.y_nm }
+        let trace = obstacle(p.net_id, p.layer_mask, p.radius_nm * 2, gaps, fallback)
+        world.push(Segment { a, b: a, trace })
+    }
+    for t in tracks {
+        let trace = obstacle(t.net_id, t.layer_mask, t.width_nm, gaps, fallback)
+        world.push(Segment { a: Point { x: t.ax, y: t.ay }, b: Point { x: t.bx, y: t.by }, trace })
+    }
+    for v in vias {
+        let a = Point { x: v.x_nm, y: v.y_nm }
+        let trace = obstacle(v.net_id, v.layer_mask, v.diameter_nm, gaps, fallback)
+        world.push(Segment { a, b: a, trace })
+    }
+    move world
+}
+
+@derive(std.Json)
+pub struct Progress {
+    pub job_id: u64,
+    pub percent: u64,
+    pub stage: str,
+    pub routed_count: u64,
+    pub remaining_count: u64,
+}
+
+priv fn frame(job_id: u64, stage: str, completed: u64, total: u64) -> Progress {
+    Progress { job_id, stage: stage.clone(), percent: 100 * completed / total,
+               routed_count: completed, remaining_count: total - completed }
+}
+
+priv fn operation(name: str, mode: str) -> str {
+    match name {
+        "RunInteractiveRoute" => match mode {
+            "walk" => "route.batch",
+            "shove" => "shove",
+            "highlight" => "highlight",
+            _ => "",
+        },
+        "RunSketchRoute" => "route.batch",
+        "RunOptimizeTracks" => "optimize-tracks",
+        "RunDiffPairRoute" => "diff-pair",
+        "RunLengthTune" => "meander",
+        _ => "",
+    }
+}
+
+// The IPC owner assigns a job ID and retains the snapshot until the
+// caller accepts the final frame. No intermediate segment escapes.
+pub fn run_job(job_id: u64, rpc: str, input: str, emit: Progress -> bool) -> Option<str> {
+    let r = std.json.decode<Request>(input) catch { std.json.Bad { .. } => { return .None } }
+    if !valid_request(r) { return .None }
+    let prefix = "kiapi.backplane.v2."
+    if rpc.starts_with(prefix) {
+        r.op = operation(rpc[prefix.len()..rpc.len()], r.mode)
+    } else {
+        r.op = operation(rpc, r.mode)
+    }
+    if r.op.is_empty() { return .None }
+    if r.op == "route.batch" {
+        let total = r.connections.len()
+        if total == 0 || !emit(frame(job_id, "index", 0, total)) { return .None }
+        let tree = index(r.world)
+        let result = batch(tree, r.world, r.connections, r.guide, r.margin, r.budget) { n, count =>
+            emit(frame(job_id, "route", n, count))
+        }
+        let .Some(path) = result else { return .None }
+        return .Some(std.json.encode(path))
+    }
+    if r.path.is_empty() || !emit(frame(job_id, "preview", 0, 1)) { return .None }
+    let text = execute(r)
+    if text == "null" || !emit(frame(job_id, "preview", 1, 1)) { return .None }
+    .Some(move text)
+}

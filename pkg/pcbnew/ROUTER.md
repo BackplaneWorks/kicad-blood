@@ -69,3 +69,28 @@ No file is written. Actual KiCad reopen and commit parity remains untested.
 After adding the index, atomic batch and record preparation, the shared
 workspace passed targeted blood check and 9/9 router tests on each of
 the VM and native engines. Lint advises that Segment copies 72 bytes.
+
+## IPC v2 job adapter
+
+For docs/IPC_10X.md §2.4, call
+`pcbnew.router.run_job(job_id, rpc, input, emit)` with a caller-assigned
+u64 job ID and a short or fully qualified kiapi.backplane.v2 RPC name.
+The payload matches the preview JSON above. The RPC overrides any op
+field. RunInteractiveRoute takes mode walk (connections), shove (path),
+or highlight (path). RunSketchRoute routes a batch atomically.
+RunDiffPairRoute, RunOptimizeTracks and RunLengthTune consume a path.
+Supply the resolved paths, obstacles and applicable rule values upstream.
+The optional JSON result is tentative. None means rejected or cancelled.
+
+The callback receives job_id, percent, stage, routed_count and
+remaining_count. Return false to discard the job. Counts refer to lanes
+in a batch and to one operation for single previews. The callback runs
+synchronously. The IPC layer owns scheduling, framing, and terminal status.
+
+Use connection(line, layer_mask, rules) with a ratsnest line and resolved
+netclass to initialize a lane. Use obstacles(pads, tracks, vias, gaps,
+fallback) to convert ratsnest inputs with per-net clearances. Circular
+pad approximations and the absence of zone polygons require final DRC.
+
+Shared workspace verification reached 13/13 VM and 13/13 native router
+tests with targeted blood check. No transport registration is implied.
