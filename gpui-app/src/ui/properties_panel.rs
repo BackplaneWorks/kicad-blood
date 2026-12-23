@@ -47,6 +47,15 @@ impl PropertyValue {
         }
     }
 
+    /// Current editable string for fields that open an inline prompt on click (`Text` / `NumberMm`).
+    pub fn prompt_seed(&self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s.clone()),
+            Self::NumberMm(v) => Some(format!("{:.3}", v)),
+            _ => None,
+        }
+    }
+
     /// Cycle boolean, angle (+90°), or choice values on click.
     pub fn next_value(&self) -> Option<Self> {
         match self {
@@ -234,7 +243,12 @@ pub fn render_properties_panel(
             } else {
                 field.value.next_value()
             };
-            let interactive = next.is_some();
+            let prompt_seed = if field.read_only || next.is_some() {
+                None
+            } else {
+                field.value.prompt_seed()
+            };
+            let interactive = next.is_some() || prompt_seed.is_some();
 
             let mut val_el = div()
                 .px_1()
@@ -260,6 +274,25 @@ pub fn render_properties_panel(
                                 item_id,
                                 key: key.clone(),
                                 value: next_val.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+            } else if let Some(seed) = prompt_seed {
+                let key = field.key.clone();
+                let cb = on_action.clone();
+                val_el = val_el
+                    .cursor_pointer()
+                    .bg(theme.raise())
+                    .border_1()
+                    .border_color(theme.line())
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cb(
+                            UiAction::EditProperty {
+                                item_id,
+                                key: key.clone(),
+                                value: seed.clone(),
                             },
                             window,
                             cx,
@@ -315,6 +348,15 @@ mod tests {
                 options: vec!["F.Cu".into(), "B.Cu".into()],
             })
         );
+        assert_eq!(
+            PropertyValue::Text("10k".into()).prompt_seed(),
+            Some("10k".into())
+        );
+        assert_eq!(
+            PropertyValue::NumberMm(2.54).prompt_seed(),
+            Some("2.540".into())
+        );
+        assert_eq!(PropertyValue::Bool(true).prompt_seed(), None);
     }
 
     #[test]

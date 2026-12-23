@@ -57,6 +57,11 @@ pub enum UiAction {
         key: String,
         value: PropertyValue,
     },
+    EditProperty {
+        item_id: u64,
+        key: String,
+        value: String,
+    },
 
     // Selection Filter
     ToggleSelectionFilter(FilterCategory),
