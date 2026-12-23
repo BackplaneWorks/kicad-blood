@@ -1,7 +1,17 @@
 # KiCad document transactions
 
-Use `kicad_doc.open(text)?` for a single board or schematic expression.
-`Source.doc` indexes immediate children with canonical lowercase UUIDs.
+Use `kicad_doc.open(text)?` for one KiCad expression. For a KiCad 10.99
+`kicad_footprint_lib` file the editable container is the first enclosed
+footprint. Insertions stay inside that footprint. Other documents use the
+root expression. The editor indexes direct children by lowercase UUID and
+preserves original spelling on disk. Repeated UUIDs (including case variants)
+and malformed identifiers remain verbatim outside the editable index.
+Attempts to upsert an ambiguous ID fail. Unique neighbors remain editable.
+
+After building the C ABI, `python3 scripts/test-doc-library.py` checks exact
+open/serialize round trips on local symbol and footprint libraries. Pass
+directory paths to select other libraries or set `KB_LIBRARY` to test a
+specific shared library.
 Children such as footprint pads travel with their parent. Use
 `submit(mut src.doc, actor, description, edits)` with `raw(id, expression)`
 for a creation or replacement, or `Edit { id, value: .None }` for deletion.
