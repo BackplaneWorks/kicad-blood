@@ -197,7 +197,11 @@ impl Shared {
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
         let leases = self.coedit.leases.values().filter(|l| l.actor_id != HUMAN_ACTOR_ID).map(|l| l.updated_at + LEASE);
         let cursors = self.coedit.presences.values().map(|p| p.updated_at + LEASE);
-        let marks = self.marks.iter().map(|m| m.2 + MARK);
+        // Inside its own region an edit needs no second label.
+        let outside = |actor: &str, m: Rect| {
+            !self.coedit.leases.values().any(|l| l.actor_id == actor && union(l.bbox_mm, m) == l.bbox_mm)
+        };
+        let marks = self.marks.iter().filter(move |m| outside(&m.0, m.1)).map(|m| m.2 + MARK);
         let next = leases.chain(cursors).chain(marks).min()?;
         Some(next.saturating_duration_since(now).max(Duration::from_millis(50)))
     }
@@ -211,7 +215,11 @@ impl Shared {
             color: color(l.color_rgb()),
             active: !l.op_label.is_empty(),
         });
-        let marks = self.marks.iter().map(|(actor, area, _)| Presence {
+        // Inside its own region an edit needs no second label.
+        let outside = |actor: &str, m: Rect| {
+            !self.coedit.leases.values().any(|l| l.actor_id == actor && union(l.bbox_mm, m) == l.bbox_mm)
+        };
+        let marks = self.marks.iter().filter(move |m| outside(&m.0, m.1)).map(|(actor, area, _)| Presence {
             actor: actor.clone(),
             bounds: *area,
             color: color(actor_color_rgb(actor)),
@@ -258,6 +266,8 @@ mod tests {
         let mut s = Shared::default();
         s.lease("power", "", LEFT, vec![], "").unwrap();
         s.mark("power", Some([1., 1., 2., 2.]));
+        assert_eq!(s.presence().len(), 1);
+        s.mark("power", Some([20., 1., 22., 2.]));
         assert_eq!(s.presence().len(), 2);
         let now = Instant::now();
         assert!(!s.expire(now));

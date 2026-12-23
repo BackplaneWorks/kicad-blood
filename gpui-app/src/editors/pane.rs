@@ -121,12 +121,7 @@ impl Sheet {
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
-        let old = std::mem::replace(&mut self.scene, self.doc.scene()?);
-        self.scene.hidden = old.hidden;
-        self.scene.colors = old.colors;
-        self.scene.highlighted = old.highlighted;
-        self.scene.markers = old.markers;
-        self.scene.presence = old.presence;
+        self.scene.refresh_from(self.doc.scene()?);
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
