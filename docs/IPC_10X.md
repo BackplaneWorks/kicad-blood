@@ -41,17 +41,17 @@ All v2 RPCs travel inside the same `ApiRequest` / `ApiResponse` `google.protobuf
 
 #### Co-Editing RPCs (`kiapi.backplane.v2.*`)
 
-| RPC | Request Fields | Response Fields |
-| --- | --- | --- |
-| `ClaimRegion` | `doc_id`, `actor_id`, `bbox_nm: {min_x, min_y, max_x, max_y}`, `layers: [str]`, `ttl_ms: u64`, `preempt: bool` (human-only) | `status` (`OK`/`CONFLICT`), `claim_id`, `expires_ms`, `current_seq`, `conflict?: ConflictDiagnostic` |
-| `ClaimItems` | `doc_id`, `actor_id`, `uuids: [str]`, `ttl_ms: u64`, `preempt: bool` (human-only) | `status` (`OK`/`CONFLICT`), `claim_id`, `expires_ms`, `current_seq`, `conflict?: ConflictDiagnostic` |
-| `HeartbeatClaim` | `doc_id`, `actor_id`, `claim_id`, `ttl_ms: u64` | `status` (`OK`/`EXPIRED`/`UNKNOWN`), `expires_ms` |
-| `ReleaseClaim` | `doc_id`, `actor_id`, `claim_id` | `ok: bool` |
-| `ListClaims` | `doc_id` | `claims: [{claim_id, actor_id, kind, bbox_nm?, layers?, uuids?, expires_ms}]`, `current_seq` |
-| `UpdatePresence` | `doc_id`, `actor_id`, `is_human: bool`, `cursor_nm: {x, y}`, `active_layer: str`, `selected_uuids: [str]`, `editing_bbox_nm?`, `ttl_ms: u64` | `ok`, `preempted_claims: [str]`, `current_seq` |
-| `GetPresence` | `doc_id` | `actors: [{actor_id, is_human, cursor_nm, active_layer, selected_uuids, editing_bbox_nm?, expires_ms}]` |
-| `UndoActor` | `doc_id`, `actor_id`, `force: bool` | `status` (`OK`/`EMPTY`/`DEPENDENCY_CONFLICT`), `seq`, `undone_seq`, `dependency?: {dependent_actor, dependent_seq, shared_uuids}` |
-| `RedoActor` | `doc_id`, `actor_id` | `status` (`OK`/`EMPTY`/`CONFLICT`), `seq`, `redone_seq` |
+| RPC | Request Fields | Response Fields | Blood Backing (`pkg/kicad_doc`) |
+| --- | --- | --- | --- |
+| `ClaimRegion` | `doc_id`, `actor_id`, `bbox_nm: {x1, y1, x2, y2}`, `layer_mask: u64` (`0` = all), `ttl_ms: u64`, `is_human: bool` | `status` (`ok`/`conflict`/`invalid`), `token: u64`, `owner`, `id`, `region?`, `preempted: [u64]` | `kicad_doc.claim` (`LeaseBook`) |
+| `ClaimItems` | `doc_id`, `actor_id`, `uuids: [str]`, `ttl_ms: u64`, `is_human: bool` | `status` (`ok`/`conflict`/`invalid`), `token: u64`, `owner`, `id`, `preempted: [u64]` | `kicad_doc.claim` (`LeaseBook`) |
+| `HeartbeatClaim` | `doc_id`, `actor_id`, `token: u64`, `ttl_ms: u64` | `ok: bool` | `kicad_doc.heartbeat` |
+| `ReleaseClaim` | `doc_id`, `actor_id`, `token: u64` | `ok: bool` | `kicad_doc.release_claim` |
+| `ListClaims` | `doc_id` | `claims: [{token, actor_id, human, uuids, regions, expires_at}]`, `current_seq` | `Document.leases` (`LeaseBook`) |
+| `UpdatePresence` | `doc_id`, `actor_id`, `is_human: bool`, `cursor_nm: {x, y}`, `active_layer: str`, `selected_uuids: [str]`, `editing_bbox_nm?`, `ttl_ms: u64` | `ok`, `preempted_tokens: [u64]`, `current_seq` | `kicad_doc.claim` (human preemption) |
+| `GetPresence` | `doc_id` | `actors: [{actor_id, is_human, cursor_nm, active_layer, selected_uuids, editing_bbox_nm?, expires_ms}]` | `Document.leases` + presence state |
+| `UndoActor` | `doc_id`, `actor_id` | `Outcome {status: OK\|EMPTY\|DEPENDENCY, seq, changed, conflict_actor, conflict_id, conflict_seq, delta: EventPage}` | `kicad_doc.undo_actor` |
+| `RedoActor` | `doc_id`, `actor_id` | `Outcome {status: OK\|EMPTY\|STALE\|BUSY, seq, changed, conflict_actor, conflict_id, conflict_seq, delta: EventPage}` | `kicad_doc.redo_actor` |
 
 #### Structured Conflict Diagnostic (`ConflictDiagnostic`)
 Returned on any overlapping `ClaimRegion`, `ClaimItems`, or `AtomicCommit` (`base_seq` conflict / foreign lease violation):
@@ -175,4 +175,4 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 | Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`44.41–65.12 ms`) |
 | Library startup scans | `0` eager scans (lazy indexed lookup only) | Architectural invariant |
 | Export parity vs `kicad-cli 10.99.0-bp.17.4` | 100% tool/component/layer/bbox match | `scripts/test-parity.sh`, `scripts/test-format-oracle.sh` |
-| Live 1-human + 3-agent concurrency | 0 lost edits, deterministic overlap conflict, isolated actor undo, lossless KiCad 10 save | `scripts/test-coedit-concurrency.sh` |
+| Live 1-human + 3-agent concurrency | 0 lost edits, deterministic overlap conflict, isolated actor undo, lossless KiCad 10 save | `scripts/test-coedit.sh` (`pkg/kicad_coedit_test`) |
