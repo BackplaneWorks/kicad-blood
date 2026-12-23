@@ -131,7 +131,7 @@ pub(super) struct Cache {
     scene: Scene,
     mesh: Mesh,
     previous: Option<Mesh>,
-    stream: Option<std::sync::mpsc::Receiver<(std::sync::Arc<Batch>, bool)>>,
+    stream: Option<Stream>,
     failed: bool,
 }
 
@@ -163,10 +163,10 @@ impl Cache {
     }
 
     fn receive(&mut self) {
-        if let Some(rx) = &self.stream {
+        if let Some(stream) = &mut self.stream {
             loop {
                 use std::sync::mpsc::TryRecvError;
-                let (chunk, last) = match rx.try_recv() {
+                let (index, chunk) = match stream.rx.try_recv() {
                     Ok(message) => message,
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -176,8 +176,9 @@ impl Cache {
                         break;
                     }
                 };
-                self.mesh.chunks.push(chunk);
-                if last {
+                self.mesh.chunks[index] = chunk;
+                stream.remaining -= 1;
+                if stream.remaining == 0 {
                     self.stream = None;
                     self.previous = None;
                     break;
@@ -211,8 +212,120 @@ fn chunk(scene: &Scene, t: Transform, size: XY, range: std::ops::Range<usize>) -
     paths
 }
 
-/// Dropping the receiver cancels a stale camera or document build at the
-/// next chunk boundary. Each chunk preserves the display list's paint order.
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+struct Stream {
+    started: std::time::Instant,
+    // Dropping this queue cancels pending work at the next job boundary.
+    _jobs: Arc<Mutex<Vec<(usize, std::ops::Range<usize>)>>>,
+    rx: std::sync::mpsc::Receiver<(usize, Arc<Batch>)>,
+    remaining: usize,
+}
+
+/// A pour can have many more vertices than an entire run of tracks. Split
+/// those runs by vertex count without changing the revision cache boundaries.
+#[derive(Default)]
+struct Parts {
+    batches: Vec<(usize, Batch)>,
+    remaining: usize,
+}
+
+impl Parts {
+    fn finish(&mut self, start: usize, batch: Batch) -> Option<Batch> {
+        self.remaining -= 1;
+        if self.remaining == 0 && self.batches.is_empty() {
+            return Some(batch);
+        }
+        self.batches.push((start, batch));
+        if self.remaining != 0 {
+            return None;
+        }
+        self.batches.sort_unstable_by_key(|p| p.0);
+        let paths = self.batches.drain(..).flat_map(|(_, b)| b.paths).collect();
+        Some(Batch {
+            paths,
+            ..Batch::default()
+        })
+    }
+}
+
+fn stream_mesh(
+    executor: &gpui::BackgroundExecutor,
+    scene: Scene,
+    mesh: &mut Mesh,
+    mut reuse: Vec<Option<Arc<Batch>>>,
+) -> Stream {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut jobs = Vec::new();
+    let mut remaining = 0;
+    let mut parts = Vec::new();
+    let empty = Arc::new(Batch::default());
+    reuse.resize(scene.revisions.len(), None);
+    for (i, (run, cached)) in scene.revisions.iter().zip(reuse).enumerate() {
+        let mut part = Parts::default();
+        if let Some(batch) = cached {
+            mesh.chunks.push(batch);
+        } else {
+            mesh.chunks.push(empty.clone());
+            remaining += 1;
+            let mut start = run.range.start;
+            let mut points = 0;
+            for j in run.range.clone() {
+                if let Shape::Polygon(v, _) = &scene.items[j].shape {
+                    points += v.len();
+                }
+                if points >= 8192 || j + 1 == run.range.end {
+                    jobs.push((points, i, start..j + 1));
+                    part.remaining += 1;
+                    start = j + 1;
+                    points = 0;
+                }
+            }
+        }
+        parts.push(Mutex::new(part));
+    }
+    // Start the largest pours first to reduce the tail. Each completed
+    // run has its own slot, so foreground items can appear independently.
+    jobs.sort_by_key(|job| job.0);
+    let workers = executor.num_cpus().clamp(1, 8).min(jobs.len());
+    let pending = Arc::new(Mutex::new(
+        jobs.into_iter()
+            .map(|(_, i, range)| (i, range))
+            .collect::<Vec<_>>(),
+    ));
+    let queue = Arc::downgrade(&pending);
+    let parts = Arc::new(parts);
+    let scene = Arc::new(scene);
+    let (t, size) = (mesh.transform, mesh.size);
+    for _ in 0..workers {
+        let (queue, parts, scene, tx) = (queue.clone(), parts.clone(), scene.clone(), tx.clone());
+        executor
+            .spawn(async move {
+                loop {
+                    let Some((i, range)) = queue.upgrade().and_then(|q| q.lock().unwrap().pop())
+                    else {
+                        break;
+                    };
+                    let start = range.start;
+                    let batch = chunk(&scene, t, size, range);
+                    if let Some(batch) = parts[i].lock().unwrap().finish(start, batch) {
+                        if tx.send((i, Arc::new(batch))).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+    }
+    Stream {
+        started: std::time::Instant::now(),
+        _jobs: pending,
+        rx,
+        remaining,
+    }
+}
+
 fn tessellate(
     scene: &Scene,
     t: Transform,
@@ -256,7 +369,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         let mut size = [width, height];
         let mut reuse = Vec::new();
         let previous = slot.take().filter(|c| c.same_source(scene)).and_then(|c| {
-            if !c.failed && c.mesh.covers(t, frame) {
+            if !c.failed && c.stream.is_none() && c.mesh.covers(t, frame) {
                 transform = c.mesh.transform;
                 size = c.mesh.size;
                 reuse = c.reuse(scene);
@@ -294,16 +407,12 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let input = base.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    tessellate(&input, transform, size, reuse, |chunk, last| {
-                        tx.send((chunk, last)).is_ok()
-                    });
-                })
-                .detach();
-            Some(rx)
+            Some(stream_mesh(
+                cx.background_executor(),
+                base.clone(),
+                &mut mesh,
+                reuse,
+            ))
         } else {
             tessellate(&base, transform, size, reuse, |paths, _| {
                 mesh.chunks.push(paths);
@@ -332,7 +441,18 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     if cache.stream.is_some() {
         w.request_animation_frame();
     }
-    cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t);
+    // Avoid submitting a nearly full mesh twice on consecutive frames.
+    // Keep the previous picture during edits, but allow progressive display
+    // on slow opens after the typical board's first-frame budget.
+    if let Some(previous) = &cache.previous {
+        previous.paint(w, t);
+    } else if cache
+        .stream
+        .as_ref()
+        .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
+    {
+        cache.mesh.paint(w, t);
+    }
 
     overlays(&mut batch, scene, t, frame);
     if let Some(cursor) = view.cursor {
@@ -356,8 +476,17 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     let stats = std::rc::Rc::downgrade(&view.stats);
     w.after_present(move |_, _| {
         if let Some(stats) = stats.upgrade() {
+            let presented = std::time::Instant::now();
             let mut latest = stats.get();
-            latest.record_present(frame, std::time::Instant::now());
+            if std::env::var_os("KB_PROFILE_GPU").is_some() {
+                eprintln!(
+                    "canvas frame {frame} complete={} paint={:?} present={:?}",
+                    latest.complete,
+                    submitted - start,
+                    presented - submitted
+                );
+            }
+            latest.record_present(frame, presented);
             stats.set(latest);
         }
     });
@@ -2103,6 +2232,27 @@ fn chunking_retains_order_and_observes_cancellation() {
         false
     });
     assert_eq!(n, 1);
+}
+
+#[test]
+fn split_pours_merge_in_source_order_even_when_workers_finish_in_reverse() {
+    let mut parts = Parts {
+        remaining: 3,
+        ..Default::default()
+    };
+    let batch = |color| {
+        let mut batch = Batch::default();
+        batch.rect(color, [0., 0., 1., 1.]);
+        batch.flush();
+        batch
+    };
+    assert!(parts.finish(900, batch(3)).is_none());
+    assert!(parts.finish(20, batch(2)).is_none());
+    let ready = parts.finish(0, batch(1)).unwrap();
+    assert_eq!(
+        ready.paths.iter().map(|p| p.1).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
 }
 
 #[test]
