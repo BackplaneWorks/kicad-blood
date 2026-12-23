@@ -114,19 +114,21 @@ Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backp
 
 ## 8. PCB engine measurements
 
-### Polygon and zone kernel (9e9ef41)
+### Polygon and zone kernel (9e9ef41, 069b94b, 0568b5d)
 
-Blood 0.0.20 passed 10/10 focused tests on both native and VM engines, plus targeted check and lint. Run `blood test polygon_test.blood` in `pkg/pcbnew`. Tests include all four nonzero winding operations, round offsets, clearance, spokes, hatch, island removal, priority, a straight taper, incremental invalidation and cancellation. The kernel assumes a span of at most 1,000,000,000 nm per axis. Round offsets approximate arcs. Exact Clipper equivalence remains open.
+Blood 0.0.20 passed 23/23 native and 23/23 VM tests across `polygon_test.blood zone_board_tests.blood zone_io_tests.blood zone_delta_tests.blood`. Targeted check and lint passed. The kernel uses integer predicates with a maximum 1,000,000,000 nm span per axis, round joins approximated by line segments, R-tree intersection and winding queries, and a positive-winding union for parallel offsets. Exact Clipper equivalence remains open.
 
-Build `blood build zone_probe.fill.main -o PATH`, then run `python3 zone_oracle.py --cli KICAD_CLI PATH BOARD...` with sexpdata and Shapely. The comparison pairs single-layer solid front copper zones of 3–12 vertices with one uniquely identified net region in KiCad 10.99.0-bp.17.4 Gerbers exported with `--check-zones`. Blood received outline and minimum width only. The error is area of symmetric difference divided by KiCad copper area.
+From `pkg/pcbnew`, build `blood build zone_probe.fill.main -o FILL` and `blood build zone_probe.board.main -o BOARD_READER`. With sexpdata and Shapely installed, run `python3 zone_oracle.py --cli KICAD_CLI --board-engine BOARD_READER FILL BOARD...`. Omit `--board-engine BOARD_READER` for the outline and minimum width baseline.
 
-| Project | Eligible / F.Cu | Exact | Within 1% | Worst error | Blood selected batch | CLI full F.Cu export |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Quad Power Profiler | 33/78 | 0 | 16 | 3.35% | 156.0 ms | 2527.1 ms |
-| usb test board | 2/2 | 0 | 1 | 42.98% | 2.8 ms | 276.9 ms |
-| MVAVE FM1 | 1/1 | 0 | 0 | 85.06% | 0.8 ms | 359.9 ms |
+The oracle compares single-layer solid F.Cu zones with one 3–12 vertex outline and a unique front-layer net against KiCad 10.99.0-bp.17.4 Gerbers exported with `--check-zones`. Error is symmetric difference area divided by reference copper area. Earlier measurements counted only the first Gerber region on some nets. These corrected runs include every region until the net attribute is replaced or cleared, including all 59 FM1 ground regions.
 
-These single-run wall times cover different workloads. Full board extraction of obstacles, rules and anchors, KiCad save interoperability, IPC registration, complex teardrops and exact fill parity remain open. `pcbnew.polygon.dispatch` accepts polygon.boolean, polygon.offset, zone.fill, zone.fill_layer, zone.refill and zone.teardrop.
+| Project | Zones / F.Cu | Reference regions | Baseline within 1% | Board within 1% | Board exact | Worst baseline | Worst board | Board batch | CLI F.Cu export |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quad Power Profiler | 33/78 | 33 | 16 | 30 | 0 | 3.35% | 3.19% | 146.5 ms | 2831.5 ms |
+| usb test board | 2/2 | 3 | 1 | 2 | 0 | 21.26% | 0.21% | 17.5 ms | 348.9 ms |
+| MVAVE FM1 | 1/1 | 59 | 0 | 0 | 0 | 36.51% | 1.16% | 3503.8 ms | 407.7 ms |
+
+The single-run times cover different workloads. Board batch includes parsing, spatial selection, JSON transfer and selected fills. CLI exports the full front layer. The adapter uses track, pad, via and drill geometry, keepouts, priority outlines and same-net anchors. Remaining gaps include exact thermal shapes, custom rule resolution, area-based island pruning, board perimeter clipping, complex teardrops, performance on dense pours and full refill parity. Treat the output as preview geometry.
 
 ### Routing preview (637f156, af2a20d, 8b72701)
 
