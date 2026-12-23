@@ -1,0 +1,301 @@
+//! Native GPUI chrome and panels for the KiCad Blood editor.
+//!
+//! All panels are pure-data views that render from `UiState` (or their own slice structs)
+//! and emit `UiAction` values through a single `UiCallback`, keeping UI logic testable
+//! and decoupled from `KicadBloodPane` and Blood FFI internals.
+
+pub mod command_palette;
+pub mod erc_drc_panel;
+pub mod export_dialog;
+pub mod layers_panel;
+pub mod properties_panel;
+pub mod selection_filter;
+pub mod status_bar;
+pub mod toolbar;
+
+use std::rc::Rc;
+
+use gpui::{App, Window};
+
+pub use command_palette::{CommandEntry, CommandPaletteState, default_commands, filter_commands};
+pub use erc_drc_panel::{
+    ErcDrcPanelState, ViolationEntry, ViolationFilter, ViolationKind, ViolationSeverity,
+};
+pub use export_dialog::{ExportDialogState, ExportFormat};
+pub use layers_panel::{
+    AppearanceTab, LayerEntry, LayerPreset, LayersPanelState, NetEntry, ObjectVisibility,
+    default_object_visibilities, default_pcb_layers, default_schematic_layers,
+};
+pub use properties_panel::{
+    PropertyField, PropertyValue, PropertiesPanelState, SelectedItemSummary,
+};
+pub use selection_filter::{FilterCategory, SelectionFilterState};
+pub use status_bar::{GridStyle, IpcStatus, StartupTimings, StatusBarState, format_coord};
+pub use toolbar::{EditorMode, ToolKind, ToolbarState};
+
+/// Callback invoked by any panel when the user triggers an action.
+pub type UiCallback = Rc<dyn Fn(UiAction, &mut Window, &mut App)>;
+
+/// All user actions emitted by the editor chrome and dockable panels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiAction {
+    // Workspace / Editor modes
+    SwitchMode(EditorMode),
+    SelectTool(ToolKind),
+
+    // Layer & Appearance Manager
+    SetAppearanceTab(AppearanceTab),
+    ToggleLayerVisibility(String),
+    SetActiveLayer(String),
+    ApplyLayerPreset(LayerPreset),
+    ToggleObjectVisibility(String),
+    HighlightNet(Option<String>),
+
+    // Properties Inspector
+    SetProperty {
+        item_id: u64,
+        key: String,
+        value: PropertyValue,
+    },
+
+    // Selection Filter
+    ToggleSelectionFilter(FilterCategory),
+    SetAllSelectionFilters(bool),
+
+    // Command Palette
+    OpenCommandPalette,
+    CloseCommandPalette,
+    SetPaletteQuery(String),
+    ExecuteCommand(String),
+
+    // ERC / DRC Panel
+    RunErc,
+    RunDrc,
+    SetViolationFilter(ViolationFilter),
+    FocusViolation {
+        id: u64,
+        x_mm: f64,
+        y_mm: f64,
+    },
+
+    // Status Bar / Viewport controls
+    ToggleUnits,
+    CycleGrid,
+    SetGridMm(f64),
+    ToggleGridStyle,
+    ZoomFit,
+    ZoomIn,
+    ZoomOut,
+
+    // Top-level document actions
+    Undo,
+    Redo,
+    Save,
+    SaveAs,
+    OpenExportDialog,
+    CloseExportDialog,
+    Export(ExportFormat),
+    Annotate,
+    UpdatePcbFromSchematic,
+    TogglePanel(PanelId),
+}
+
+/// Dockable panel identifiers for show/hide toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelId {
+    Layers,
+    Properties,
+    SelectionFilter,
+    ErcDrc,
+}
+
+/// Combined state for all UI chrome and panels, held by `KicadBloodPane`.
+#[derive(Debug, Clone)]
+pub struct UiState {
+    pub toolbar: ToolbarState,
+    pub layers: LayersPanelState,
+    pub properties: PropertiesPanelState,
+    pub selection_filter: SelectionFilterState,
+    pub command_palette: CommandPaletteState,
+    pub export_dialog: ExportDialogState,
+    pub erc_drc: ErcDrcPanelState,
+    pub status_bar: StatusBarState,
+    pub show_layers: bool,
+    pub show_properties: bool,
+    pub show_selection_filter: bool,
+    pub show_erc_drc: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            toolbar: ToolbarState::default(),
+            layers: LayersPanelState::new_pcb(),
+            properties: PropertiesPanelState::default(),
+            selection_filter: SelectionFilterState::default(),
+            command_palette: CommandPaletteState::default(),
+            export_dialog: ExportDialogState::default(),
+            erc_drc: ErcDrcPanelState::default(),
+            status_bar: StatusBarState::default(),
+            show_layers: true,
+            show_properties: true,
+            show_selection_filter: true,
+            show_erc_drc: false,
+        }
+    }
+}
+
+impl UiState {
+    /// Apply pure UI-local state transitions for a `UiAction`.
+    /// Returns `true` if the action mutated UI state (callers also forward engine mutations to Blood).
+    pub fn apply_local(&mut self, action: &UiAction) -> bool {
+        match action {
+            UiAction::SwitchMode(mode) => {
+                self.toolbar.mode = *mode;
+                self.toolbar.active_tool = ToolKind::Select;
+                match mode {
+                    EditorMode::Schematic | EditorMode::Symbol => {
+                        self.layers.layers = default_schematic_layers();
+                        self.layers.active_layer = "Wires".to_string();
+                        self.status_bar.active_layer = "Wires".to_string();
+                    }
+                    EditorMode::Pcb | EditorMode::Footprint => {
+                        self.layers.layers = default_pcb_layers();
+                        self.layers.active_layer = "F.Cu".to_string();
+                        self.status_bar.active_layer = "F.Cu".to_string();
+                    }
+                    EditorMode::Project | EditorMode::Viewer3D => {}
+                }
+                true
+            }
+            UiAction::SelectTool(tool) => {
+                self.toolbar.active_tool = *tool;
+                self.status_bar.active_tool = tool.status_hint().to_string();
+                true
+            }
+            UiAction::SetAppearanceTab(tab) => {
+                self.layers.tab = *tab;
+                true
+            }
+            UiAction::ToggleLayerVisibility(name) => self.layers.toggle_layer(name),
+            UiAction::SetActiveLayer(name) => {
+                if self.layers.set_active_layer(name) {
+                    self.status_bar.active_layer = name.clone();
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::ApplyLayerPreset(preset) => {
+                self.layers.apply_preset(*preset);
+                true
+            }
+            UiAction::ToggleObjectVisibility(name) => self.layers.toggle_object(name),
+            UiAction::HighlightNet(net) => {
+                self.layers.highlighted_net = net.clone();
+                true
+            }
+            UiAction::ToggleSelectionFilter(cat) => {
+                self.selection_filter.toggle(*cat);
+                true
+            }
+            UiAction::SetAllSelectionFilters(enabled) => {
+                self.selection_filter.set_all(*enabled);
+                true
+            }
+            UiAction::OpenCommandPalette => {
+                self.command_palette.open();
+                true
+            }
+            UiAction::CloseCommandPalette => {
+                self.command_palette.close();
+                true
+            }
+            UiAction::SetPaletteQuery(q) => {
+                self.command_palette.set_query(q.clone());
+                true
+            }
+            UiAction::ExecuteCommand(_) => {
+                self.command_palette.close();
+                true
+            }
+            UiAction::OpenExportDialog => {
+                self.export_dialog.is_open = true;
+                true
+            }
+            UiAction::CloseExportDialog => {
+                self.export_dialog.close();
+                true
+            }
+            UiAction::SetViolationFilter(filter) => {
+                self.erc_drc.filter = *filter;
+                true
+            }
+            UiAction::FocusViolation { id, .. } => {
+                self.erc_drc.selected_id = Some(*id);
+                true
+            }
+            UiAction::ToggleUnits => {
+                self.status_bar.use_mils = !self.status_bar.use_mils;
+                true
+            }
+            UiAction::CycleGrid => {
+                self.status_bar.cycle_grid();
+                true
+            }
+            UiAction::SetGridMm(g) => {
+                self.status_bar.grid_mm = *g;
+                true
+            }
+            UiAction::ToggleGridStyle => {
+                self.status_bar.grid_style = self.status_bar.grid_style.toggle();
+                true
+            }
+            UiAction::TogglePanel(panel) => {
+                match panel {
+                    PanelId::Layers => self.show_layers = !self.show_layers,
+                    PanelId::Properties => self.show_properties = !self.show_properties,
+                    PanelId::SelectionFilter => {
+                        self.show_selection_filter = !self.show_selection_filter
+                    }
+                    PanelId::ErcDrc => self.show_erc_drc = !self.show_erc_drc,
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_state_switches_modes_and_syncs_layers() {
+        let mut state = UiState::default();
+        assert_eq!(state.toolbar.mode, EditorMode::Pcb);
+        assert_eq!(state.layers.active_layer, "F.Cu");
+
+        state.apply_local(&UiAction::SwitchMode(EditorMode::Schematic));
+        assert_eq!(state.toolbar.mode, EditorMode::Schematic);
+        assert_eq!(state.layers.active_layer, "Wires");
+        assert_eq!(state.status_bar.active_layer, "Wires");
+    }
+
+    #[test]
+    fn ui_state_toggles_units_grid_and_panels() {
+        let mut state = UiState::default();
+        assert!(!state.status_bar.use_mils);
+        state.apply_local(&UiAction::ToggleUnits);
+        assert!(state.status_bar.use_mils);
+
+        let initial_grid = state.status_bar.grid_mm;
+        state.apply_local(&UiAction::CycleGrid);
+        assert_ne!(state.status_bar.grid_mm, initial_grid);
+
+        assert!(!state.show_erc_drc);
+        state.apply_local(&UiAction::TogglePanel(PanelId::ErcDrc));
+        assert!(state.show_erc_drc);
+    }
+}

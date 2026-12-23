@@ -1,0 +1,354 @@
+//! Live ERC / DRC Violations panel with severity filters and click-to-focus markers.
+
+use gpui::{MouseButton, SharedString, div, prelude::*, px};
+
+use crate::theme::Theme;
+use crate::ui::{UiAction, UiCallback};
+
+/// Whether the panel is showing Schematic ERC or PCB DRC results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViolationKind {
+    Erc,
+    #[default]
+    Drc,
+}
+
+/// Violation severity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationSeverity {
+    Error,
+    Warning,
+    Unconnected,
+}
+
+impl ViolationSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "ERR",
+            Self::Warning => "WARN",
+            Self::Unconnected => "UNCONN",
+        }
+    }
+}
+
+/// Filter chips for the ERC/DRC list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViolationFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+    Unconnected,
+}
+
+impl ViolationFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Errors => "Errors",
+            Self::Warnings => "Warnings",
+            Self::Unconnected => "Unconnected",
+        }
+    }
+
+    pub fn matches(self, severity: ViolationSeverity) -> bool {
+        match self {
+            Self::All => true,
+            Self::Errors => severity == ViolationSeverity::Error,
+            Self::Warnings => severity == ViolationSeverity::Warning,
+            Self::Unconnected => severity == ViolationSeverity::Unconnected,
+        }
+    }
+}
+
+/// A single ERC or DRC violation reported by Blood's engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViolationEntry {
+    pub id: u64,
+    pub severity: ViolationSeverity,
+    pub code: String,
+    pub message: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub layer: Option<String>,
+}
+
+/// State of the ERC/DRC panel.
+#[derive(Debug, Clone, Default)]
+pub struct ErcDrcPanelState {
+    pub kind: ViolationKind,
+    pub filter: ViolationFilter,
+    pub violations: Vec<ViolationEntry>,
+    pub selected_id: Option<u64>,
+}
+
+impl ErcDrcPanelState {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut errors = 0;
+        let mut warnings = 0;
+        let mut unconnected = 0;
+        for v in &self.violations {
+            match v.severity {
+                ViolationSeverity::Error => errors += 1,
+                ViolationSeverity::Warning => warnings += 1,
+                ViolationSeverity::Unconnected => unconnected += 1,
+            }
+        }
+        (errors, warnings, unconnected)
+    }
+
+    pub fn filtered(&self) -> Vec<&ViolationEntry> {
+        self.violations
+            .iter()
+            .filter(|v| self.filter.matches(v.severity))
+            .collect()
+    }
+}
+
+/// Render the bottom-docked ERC/DRC violations drawer.
+pub fn render_erc_drc_panel(
+    state: &ErcDrcPanelState,
+    use_mils: bool,
+    theme: &Theme,
+    on_action: &UiCallback,
+) -> impl IntoElement {
+    let (err_count, warn_count, unconn_count) = state.counts();
+    let run_label = match state.kind {
+        ViolationKind::Erc => "Run ERC",
+        ViolationKind::Drc => "Run DRC",
+    };
+    let run_action = match state.kind {
+        ViolationKind::Erc => UiAction::RunErc,
+        ViolationKind::Drc => UiAction::RunDrc,
+    };
+    let cb_run = on_action.clone();
+
+    let mut filter_bar = div().flex().flex_row().items_center().gap_1();
+    for f in [
+        ViolationFilter::All,
+        ViolationFilter::Errors,
+        ViolationFilter::Warnings,
+        ViolationFilter::Unconnected,
+    ] {
+        let active = state.filter == f;
+        let cb = on_action.clone();
+        filter_bar = filter_bar.child(
+            div()
+                .px_2()
+                .py(px(2.0))
+                .cursor_pointer()
+                .bg(if active { theme.active() } else { theme.bg() })
+                .border_1()
+                .border_color(if active { theme.accent() } else { theme.line() })
+                .text_size(px(10.0))
+                .text_color(if active { theme.text() } else { theme.dim() })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cb(UiAction::SetViolationFilter(f), window, cx);
+                })
+                .child(f.label()),
+        );
+    }
+
+    let visible = state.filtered();
+    let mut rows = div().flex_1().flex().flex_col().overflow_hidden();
+
+    if visible.is_empty() {
+        rows = rows.child(
+            div()
+                .px_3()
+                .py_3()
+                .text_size(px(11.0))
+                .text_color(theme.ok())
+                .child("0 violations matching current filter."),
+        );
+    } else {
+        for v in visible.into_iter().take(40) {
+            let selected = state.selected_id == Some(v.id);
+            let sev_color = match v.severity {
+                ViolationSeverity::Error => theme.danger(),
+                ViolationSeverity::Warning => theme.warn(),
+                ViolationSeverity::Unconnected => theme.info(),
+            };
+            let coord = if use_mils {
+                format!(
+                    "({:.1}, {:.1}) mil",
+                    v.x_mm / 0.0254,
+                    v.y_mm / 0.0254
+                )
+            } else {
+                format!("({:.2}, {:.2}) mm", v.x_mm, v.y_mm)
+            };
+            let id = v.id;
+            let x_mm = v.x_mm;
+            let y_mm = v.y_mm;
+            let cb = on_action.clone();
+
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .bg(if selected {
+                        theme.active()
+                    } else {
+                        theme.panel()
+                    })
+                    .border_b_1()
+                    .border_color(theme.bg())
+                    .hover(|s| s.bg(theme.hover()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cb(UiAction::FocusViolation { id, x_mm, y_mm }, window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(46.0))
+                                    .text_size(px(10.0))
+                                    .text_color(sev_color)
+                                    .child(v.severity.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.faint())
+                                    .child(SharedString::from(v.code.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text())
+                                    .child(SharedString::from(v.message.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.dim())
+                            .child(SharedString::from(coord)),
+                    ),
+            );
+        }
+    }
+
+    div()
+        .h(px(172.0))
+        .flex()
+        .flex_col()
+        .bg(theme.panel())
+        .border_t_1()
+        .border_color(theme.line())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .bg(theme.raise())
+                .border_b_1()
+                .border_color(theme.line())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .bg(theme.accent())
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme.on_accent())
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cb_run(run_action.clone(), window, cx);
+                                })
+                                .child(run_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if err_count > 0 {
+                                    theme.danger()
+                                } else {
+                                    theme.ok()
+                                })
+                                .child(SharedString::from(format!("Errors: {}", err_count))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.warn())
+                                .child(SharedString::from(format!("Warnings: {}", warn_count))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.info())
+                                .child(SharedString::from(format!(
+                                    "Unconnected: {}",
+                                    unconn_count
+                                ))),
+                        ),
+                )
+                .child(filter_bar),
+        )
+        .child(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn erc_drc_counts_and_filters_accurately() {
+        let state = ErcDrcPanelState {
+            kind: ViolationKind::Drc,
+            filter: ViolationFilter::Errors,
+            selected_id: None,
+            violations: vec![
+                ViolationEntry {
+                    id: 1,
+                    severity: ViolationSeverity::Error,
+                    code: "clearance".into(),
+                    message: "Track too close to pad".into(),
+                    x_mm: 12.5,
+                    y_mm: 8.0,
+                    layer: Some("F.Cu".into()),
+                },
+                ViolationEntry {
+                    id: 2,
+                    severity: ViolationSeverity::Warning,
+                    code: "silk_over_copper".into(),
+                    message: "Silkscreen clipped by solder mask".into(),
+                    x_mm: 4.0,
+                    y_mm: 2.0,
+                    layer: Some("F.SilkS".into()),
+                },
+                ViolationEntry {
+                    id: 3,
+                    severity: ViolationSeverity::Unconnected,
+                    code: "unconnected_items".into(),
+                    message: "Missing connection on net GND".into(),
+                    x_mm: 1.0,
+                    y_mm: 1.0,
+                    layer: None,
+                },
+            ],
+        };
+        assert_eq!(state.counts(), (1, 1, 1));
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.filtered()[0].id, 1);
+    }
+}

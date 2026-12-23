@@ -1,0 +1,328 @@
+//! Command Palette overlay (`Ctrl+K` / `Ctrl+Shift+P`) with fuzzy subsequence matching
+//! and KiCad-compatible hotkey hints.
+
+use gpui::{MouseButton, SharedString, div, prelude::*, px};
+
+use crate::theme::Theme;
+use crate::ui::{UiAction, UiCallback};
+
+/// A single executable command in the Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub shortcut: String,
+}
+
+impl CommandEntry {
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        category: impl Into<String>,
+        shortcut: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            category: category.into(),
+            shortcut: shortcut.into(),
+        }
+    }
+}
+
+/// Command Palette open/query/selection state.
+#[derive(Debug, Clone)]
+pub struct CommandPaletteState {
+    pub is_open: bool,
+    pub query: String,
+    pub selected_index: usize,
+    pub commands: Vec<CommandEntry>,
+}
+
+impl Default for CommandPaletteState {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            query: String::new(),
+            selected_index: 0,
+            commands: default_commands(),
+        }
+    }
+}
+
+impl CommandPaletteState {
+    pub fn open(&mut self) {
+        self.is_open = true;
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.is_open = false;
+        self.query.clear();
+        self.selected_index = 0;
+    }
+
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.selected_index = 0;
+    }
+
+    pub fn filtered(&self) -> Vec<&CommandEntry> {
+        filter_commands(&self.query, &self.commands)
+    }
+}
+
+/// Default KiCad command catalog.
+pub fn default_commands() -> Vec<CommandEntry> {
+    vec![
+        CommandEntry::new("file.save", "Save Document", "File", "Ctrl+S"),
+        CommandEntry::new("file.save_as", "Save Document As...", "File", "Ctrl+Shift+S"),
+        CommandEntry::new(
+            "file.export",
+            "Export Gerbers / Drill / BOM / POS / PDF / SVG / STEP",
+            "File",
+            "Ctrl+E",
+        ),
+        CommandEntry::new("file.export_gerbers", "Export Gerbers (RS-274X)", "Export", ""),
+        CommandEntry::new("file.export_drill", "Export Excellon Drill", "Export", ""),
+        CommandEntry::new("file.export_bom", "Export BOM (.csv)", "Export", ""),
+        CommandEntry::new("file.export_pos", "Export Component Position (.pos)", "Export", ""),
+        CommandEntry::new("file.export_step", "Export STEP 3D Model", "Export", ""),
+        CommandEntry::new("edit.undo", "Undo", "Edit", "Ctrl+Z"),
+        CommandEntry::new("edit.redo", "Redo", "Edit", "Ctrl+Y"),
+        CommandEntry::new("view.fit", "Zoom to Fit Board / Sheet", "View", "Home"),
+        CommandEntry::new("view.3d", "Open 3D Viewer (SexyRendr)", "View", "Alt+3"),
+        CommandEntry::new("view.units", "Toggle Units (mm / mil)", "View", "Ctrl+U"),
+        CommandEntry::new("view.grid_style", "Toggle Grid Style (Dots / Lines)", "View", ""),
+        CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
+        CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
+        CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
+        CommandEntry::new("mode.symbol", "Switch to Symbol Editor", "Mode", "Alt+4"),
+        CommandEntry::new("mode.footprint", "Switch to Footprint Editor", "Mode", "Alt+5"),
+        CommandEntry::new("tool.select", "Select Tool", "Tool", "Esc"),
+        CommandEntry::new("tool.move", "Move Selection", "Tool", "M"),
+        CommandEntry::new("tool.drag", "Drag Selection", "Tool", "D"),
+        CommandEntry::new("tool.rotate", "Rotate Selection 90°", "Tool", "R"),
+        CommandEntry::new("tool.flip", "Flip to Other Side", "Tool", "F"),
+        CommandEntry::new("tool.delete", "Delete Selection", "Tool", "Del"),
+        CommandEntry::new("tool.place", "Place Symbol / Footprint", "Tool", "A"),
+        CommandEntry::new("tool.wire", "Draw Wire", "Tool", "W"),
+        CommandEntry::new("tool.bus", "Draw Bus", "Tool", "B"),
+        CommandEntry::new("tool.route", "Route Track (Interactive)", "Tool", "X"),
+        CommandEntry::new("tool.via", "Place Via", "Tool", "V"),
+        CommandEntry::new("tool.zone", "Add Filled Copper Zone", "Tool", "Ctrl+Shift+Z"),
+        CommandEntry::new("tool.properties", "Edit Item Properties", "Tool", "E"),
+        CommandEntry::new("tools.annotate", "Annotate Schematic", "Tools", ""),
+        CommandEntry::new(
+            "tools.update_pcb",
+            "Update PCB from Schematic",
+            "Tools",
+            "F8",
+        ),
+        CommandEntry::new("inspect.erc", "Run Electrical Rules Check (ERC)", "Inspect", ""),
+        CommandEntry::new("inspect.drc", "Run Design Rules Check (DRC)", "Inspect", ""),
+    ]
+}
+
+/// Fuzzy subsequence score (higher is better; `None` if query is not a subsequence).
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let c = candidate.to_lowercase();
+    let mut c_chars = c.char_indices().peekable();
+    let mut score: i32 = 0;
+    let mut prev_match: Option<usize> = None;
+
+    for qc in q.chars() {
+        let mut found = None;
+        for (idx, cc) in c_chars.by_ref() {
+            if cc == qc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let idx = found?;
+        score += 10;
+        if idx == 0 {
+            score += 15;
+        }
+        if let Some(prev) = prev_match {
+            if idx == prev + 1 {
+                score += 12;
+            }
+        }
+        prev_match = Some(idx);
+    }
+    if c.contains(&q) {
+        score += 40;
+    }
+    Some(score - (c.len() as i32 / 8))
+}
+
+/// Filter and rank commands by fuzzy match against label, category, and shortcut.
+pub fn filter_commands<'a>(query: &str, commands: &'a [CommandEntry]) -> Vec<&'a CommandEntry> {
+    if query.trim().is_empty() {
+        return commands.iter().collect();
+    }
+    let mut scored: Vec<(i32, usize, &CommandEntry)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cmd)| {
+            let haystack = format!("{} {} {}", cmd.category, cmd.label, cmd.shortcut);
+            let score = fuzzy_score(query, &cmd.label)
+                .map(|s| s + 20)
+                .or_else(|| fuzzy_score(query, &haystack))?;
+            Some((score, idx, cmd))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
+}
+
+/// Render the Command Palette modal overlay when open.
+pub fn render_command_palette(
+    state: &CommandPaletteState,
+    theme: &Theme,
+    on_action: &UiCallback,
+) -> impl IntoElement {
+    if !state.is_open {
+        return div();
+    }
+
+    let cb_close = on_action.clone();
+    let matches = state.filtered();
+
+    let mut list = div().flex().flex_col().max_h(px(340.0)).overflow_hidden();
+    if matches.is_empty() {
+        list = list.child(
+            div()
+                .px_3()
+                .py_3()
+                .text_size(px(12.0))
+                .text_color(theme.faint())
+                .child("No matching commands"),
+        );
+    } else {
+        for (idx, cmd) in matches.iter().take(12).enumerate() {
+            let selected = idx == state.selected_index;
+            let cmd_id = cmd.id.clone();
+            let cb = on_action.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        theme.active()
+                    } else {
+                        theme.panel()
+                    })
+                    .hover(|s| s.bg(theme.hover()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cb(UiAction::ExecuteCommand(cmd_id.clone()), window, cx);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .bg(theme.bg())
+                                    .text_size(px(10.0))
+                                    .text_color(theme.faint())
+                                    .child(SharedString::from(cmd.category.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text())
+                                    .child(SharedString::from(cmd.label.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.accent())
+                            .child(SharedString::from(cmd.shortcut.clone())),
+                    ),
+            );
+        }
+    }
+
+    let query_display = if state.query.is_empty() {
+        "Type a KiCad command or hotkey (e.g. route, drc, F8)...".to_string()
+    } else {
+        state.query.clone()
+    };
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(px(56.0))
+        .bg(theme.overlay_backdrop())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cb_close(UiAction::CloseCommandPalette, window, cx);
+        })
+        .child(
+            div()
+                .w(px(520.0))
+                .flex()
+                .flex_col()
+                .bg(theme.panel())
+                .border_1()
+                .border_color(theme.rule())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .bg(theme.raise())
+                        .border_b_1()
+                        .border_color(theme.line())
+                        .text_size(px(12.0))
+                        .text_color(if state.query.is_empty() {
+                            theme.faint()
+                        } else {
+                            theme.text()
+                        })
+                        .child(SharedString::from(query_display)),
+                )
+                .child(list),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_filter_ranks_route_and_drc_queries() {
+        let cmds = default_commands();
+        let route = filter_commands("route", &cmds);
+        assert!(!route.is_empty());
+        assert_eq!(route[0].id, "tool.route");
+
+        let drc = filter_commands("drc", &cmds);
+        assert!(!drc.is_empty());
+        assert_eq!(drc[0].id, "inspect.drc");
+
+        let f8 = filter_commands("F8", &cmds);
+        assert!(f8.iter().any(|c| c.id == "tools.update_pcb"));
+    }
+}

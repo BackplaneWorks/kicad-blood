@@ -1,0 +1,312 @@
+//! KiCad bottom status bar: live cursor coordinates, dx/dy, grid, mm/mil toggle,
+//! active layer indicator, zoom, and startup latency / FPS telemetry.
+
+use gpui::{MouseButton, SharedString, div, prelude::*, px};
+
+use crate::theme::{Theme, layer_color};
+use crate::ui::{UiAction, UiCallback};
+
+/// Grid rendering style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridStyle {
+    #[default]
+    Dots,
+    Lines,
+}
+
+impl GridStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dots => "Dots",
+            Self::Lines => "Lines",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Dots => Self::Lines,
+            Self::Lines => Self::Dots,
+        }
+    }
+}
+
+/// Standard KiCad grid steps in mm.
+pub const GRID_STEPS_MM: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 1.27, 2.54];
+
+/// Monotonic startup timing breakdown (all in milliseconds since `t_main`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StartupTimings {
+    pub t_window_ms: Option<f64>,
+    pub t_first_frame_ms: Option<f64>,
+    pub t_board_loaded_ms: Option<f64>,
+    pub t_ipc_ready_ms: Option<f64>,
+}
+
+impl StartupTimings {
+    /// Compact telemetry summary for the status bar.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(ff) = self.t_first_frame_ms {
+            parts.push(format!("boot {:.0}ms", ff));
+        }
+        if let Some(bl) = self.t_board_loaded_ms {
+            parts.push(format!("open {:.0}ms", bl));
+        }
+        if let Some(ipc) = self.t_ipc_ready_ms {
+            parts.push(format!("ipc {:.0}ms", ipc));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+/// Live 10× IPC server status shown in the status bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum IpcStatus {
+    #[default]
+    Disconnected,
+    Listening { socket: String, tx_count: u64 },
+}
+
+impl IpcStatus {
+    pub fn badge_text(&self) -> String {
+        match self {
+            Self::Disconnected => "IPC: off".to_string(),
+            Self::Listening { tx_count, .. } if *tx_count > 0 => {
+                format!("IPC: live ({})", tx_count)
+            }
+            Self::Listening { .. } => "IPC: live".to_string(),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Listening { .. })
+    }
+}
+
+/// Live status bar state.
+#[derive(Debug, Clone)]
+pub struct StatusBarState {
+    pub cursor_mm: [f64; 2],
+    pub origin_mm: [f64; 2],
+    pub grid_mm: f64,
+    pub grid_style: GridStyle,
+    pub use_mils: bool,
+    pub zoom_pct: f64,
+    pub active_layer: String,
+    pub active_tool: String,
+    pub startup_ms: Option<f64>,
+    pub timings: StartupTimings,
+    pub ipc: IpcStatus,
+    pub fps: Option<f32>,
+}
+
+impl Default for StatusBarState {
+    fn default() -> Self {
+        Self {
+            cursor_mm: [0.0, 0.0],
+            origin_mm: [0.0, 0.0],
+            grid_mm: 0.25,
+            grid_style: GridStyle::Dots,
+            use_mils: false,
+            zoom_pct: 100.0,
+            active_layer: "F.Cu".to_string(),
+            active_tool: "Select (Esc)".to_string(),
+            startup_ms: None,
+            timings: StartupTimings::default(),
+            ipc: IpcStatus::Disconnected,
+            fps: None,
+        }
+    }
+}
+
+impl StatusBarState {
+    pub fn delta_mm(&self) -> [f64; 2] {
+        [
+            self.cursor_mm[0] - self.origin_mm[0],
+            self.cursor_mm[1] - self.origin_mm[1],
+        ]
+    }
+
+    pub fn cycle_grid(&mut self) {
+        let next = GRID_STEPS_MM
+            .iter()
+            .position(|&g| (g - self.grid_mm).abs() < 1e-6)
+            .map(|i| GRID_STEPS_MM[(i + 1) % GRID_STEPS_MM.len()])
+            .unwrap_or(0.25);
+        self.grid_mm = next;
+    }
+}
+
+/// Format a coordinate in mm or mils with KiCad precision.
+pub fn format_coord(mm: f64, use_mils: bool) -> String {
+    if use_mils {
+        format!("{:.2} mil", mm / 0.0254)
+    } else {
+        format!("{:.3} mm", mm)
+    }
+}
+
+/// Render the bottom status bar.
+pub fn render_status_bar(
+    state: &StatusBarState,
+    theme: &Theme,
+    on_action: &UiCallback,
+) -> impl IntoElement {
+    let [dx, dy] = state.delta_mm();
+    let coords = format!(
+        "X {}  Y {}   dx {}  dy {}",
+        format_coord(state.cursor_mm[0], state.use_mils),
+        format_coord(state.cursor_mm[1], state.use_mils),
+        format_coord(dx, state.use_mils),
+        format_coord(dy, state.use_mils),
+    );
+    let grid_text = format!("Grid: {}", format_coord(state.grid_mm, state.use_mils));
+    let unit_text = if state.use_mils { "mil" } else { "mm" };
+
+    let timing_str = state
+        .timings
+        .summary()
+        .or_else(|| state.startup_ms.map(|ms| format!("boot {:.0}ms", ms)));
+    let perf_text = match (state.fps, timing_str) {
+        (Some(fps), Some(t)) => format!("{:.0}% · {:.0} fps · {}", state.zoom_pct, fps, t),
+        (Some(fps), None) => format!("{:.0}% · {:.0} fps", state.zoom_pct, fps),
+        (None, Some(t)) => format!("{:.0}% · {}", state.zoom_pct, t),
+        (None, None) => format!("{:.0}%", state.zoom_pct),
+    };
+    let ipc_text = state.ipc.badge_text();
+    let ipc_live = state.ipc.is_live();
+
+    let cb_units = on_action.clone();
+    let cb_grid = on_action.clone();
+    let cb_style = on_action.clone();
+    let cb_fit = on_action.clone();
+
+    div()
+        .h(px(24.0))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_2()
+        .bg(theme.raise())
+        .border_t_1()
+        .border_color(theme.line())
+        .text_size(px(11.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .bg(layer_color(&state.active_layer)),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.text())
+                                .child(SharedString::from(state.active_layer.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(theme.accent())
+                        .child(SharedString::from(state.active_tool.clone())),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .bg(theme.panel())
+                        .border_1()
+                        .border_color(if ipc_live { theme.ok() } else { theme.line() })
+                        .text_size(px(10.0))
+                        .text_color(if ipc_live { theme.ok() } else { theme.faint() })
+                        .child(SharedString::from(ipc_text)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(div().text_color(theme.dim()).child(SharedString::from(coords)))
+                .child(
+                    div()
+                        .px_1()
+                        .bg(theme.panel())
+                        .border_1()
+                        .border_color(theme.line())
+                        .cursor_pointer()
+                        .text_color(theme.text())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cb_units(UiAction::ToggleUnits, window, cx);
+                        })
+                        .child(unit_text),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .bg(theme.panel())
+                        .border_1()
+                        .border_color(theme.line())
+                        .cursor_pointer()
+                        .text_color(theme.text())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cb_grid(UiAction::CycleGrid, window, cx);
+                        })
+                        .child(SharedString::from(grid_text)),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .bg(theme.panel())
+                        .border_1()
+                        .border_color(theme.line())
+                        .cursor_pointer()
+                        .text_color(theme.dim())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cb_style(UiAction::ToggleGridStyle, window, cx);
+                        })
+                        .child(state.grid_style.label()),
+                )
+                .child(
+                    div()
+                        .cursor_pointer()
+                        .text_color(theme.faint())
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cb_fit(UiAction::ZoomFit, window, cx);
+                        })
+                        .child(SharedString::from(perf_text)),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_formats_coords_and_cycles_grid() {
+        assert_eq!(format_coord(2.54, false), "2.540 mm");
+        assert_eq!(format_coord(2.54, true), "100.00 mil");
+
+        let mut sb = StatusBarState::default();
+        assert!((sb.grid_mm - 0.25).abs() < 1e-6);
+        sb.cycle_grid();
+        assert!((sb.grid_mm - 0.5).abs() < 1e-6);
+    }
+}
