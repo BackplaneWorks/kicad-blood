@@ -1,0 +1,231 @@
+/// Tracks, arcs and vias as kiapi.board.types messages, field for field what
+/// KiCad 10.99's own server writes.
+namespace kicad_ipc
+
+pub fn type_name(kind: u64) -> str {
+    match kind {
+        11 => "kiapi.board.types.Track",
+        12 => "kiapi.board.types.Via",
+        13 => "kiapi.board.types.Arc",
+        _ => "",
+    }
+}
+
+pub fn type_kind(name: str) -> u64 {
+    if name.ends_with("kiapi.board.types.Track") { TRACE } else if name.ends_with("kiapi.board.types.Via") { VIA }
+    else if name.ends_with("kiapi.board.types.Arc") { ARC } else { 0 }
+}
+
+priv fn put_pos(mut o: std.bytes.Bytes, num: u64, p: Pos) {
+    let m = std.bytes.Bytes.new()
+    put_int(mut m, 1, p.x)
+    put_int(mut m, 2, p.y)
+    put_message(mut o, num, m)
+}
+
+priv fn put_distance(mut o: std.bytes.Bytes, num: u64, v: i64) {
+    let m = std.bytes.Bytes.new()
+    put_int(mut m, 1, v)
+    put_message(mut o, num, m)
+}
+
+priv fn put_net(mut o: std.bytes.Bytes, num: u64, name: str) {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 2, name)
+    put_message(mut o, num, m)
+}
+
+priv fn put_side(mut o: std.bytes.Bytes, num: u64, s: Side) {
+    if s.mask == 0 && s.cover == 0 && s.plug == 0 { return }
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, s.mask)
+    put_uint(mut m, 5, s.plug)
+    put_uint(mut m, 6, s.cover)
+    put_message(mut o, num, m)
+}
+
+priv fn put_drill(mut o: std.bytes.Bytes, num: u64, d: Drill) {
+    if d.size <= 0 { return }
+    let m = std.bytes.Bytes.new()
+    put_uint(mut m, 1, d.top)
+    put_uint(mut m, 2, d.bottom)
+    put_pos(mut m, 3, Pos { x: d.size, y: d.size })
+    // KiCad leaves the shape of these drills undefined.
+    put_uint(mut m, 4, 3)
+    put_message(mut o, num, m)
+}
+
+priv fn drilled(b: [u8]) -> Drill fails { Unsupported } {
+    if b.len() == 0 { return NO_DRILL }
+    let p = pos(part(b, 3))?
+    need(p.x == p.y && uint(b, 5) == 0 && uint(b, 6) == 0, "oval, capped or filled backdrill")?
+    need(p.x <= 0 || (!layer_text(uint(b, 1)).is_empty() && !layer_text(uint(b, 2)).is_empty()), "backdrill without layers")?
+    if p.x <= 0 { NO_DRILL } else { Drill { size: p.x, top: uint(b, 1), bottom: uint(b, 2) } }
+}
+
+/// `parent` is the open board's id.
+pub fn to_proto(c: Copper, parent: str, b: Sheet) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(256)
+    put_id(mut o, 1, c.id)
+    let lock: u64 = if c.locked { 2 } else { 1 }
+    if c.kind != VIA {
+        // An arc has one more point, which moves every later field by one.
+        let k: u64 = if c.kind == ARC { 1 } else { 0 }
+        put_pos(mut o, 2, c.start)
+        if c.kind == ARC { put_pos(mut o, 3, c.mid) }
+        put_pos(mut o, 3 + k, c.end)
+        put_distance(mut o, 4 + k, c.width)
+        put_uint(mut o, 5 + k, lock)
+        put_uint(mut o, 6 + k, c.layer)
+        put_net(mut o, 7 + k, c.net)
+        put_id(mut o, 8 + k, parent)
+        return o
+    }
+    put_pos(mut o, 2, c.start)
+    let s = std.bytes.Bytes.with_capacity(128)
+    put_uint(mut s, 1, 1)
+    let layers = std.bytes.Bytes.new()
+    for l in span(c, b) { push_varint(mut layers, l) }
+    if layers.len() > 0 { put_message(mut s, 2, layers) }
+    let d = std.bytes.Bytes.new()
+    put_uint(mut d, 1, c.layer)
+    put_uint(mut d, 2, c.bottom)
+    put_pos(mut d, 3, Pos { x: c.drill, y: c.drill })
+    put_uint(mut d, 4, c.drill_shape)
+    put_uint(mut d, 5, c.cap)
+    put_uint(mut d, 6, c.fill)
+    put_message(mut s, 3, d)
+    put_uint(mut s, 4, c.rings)
+    let l = std.bytes.Bytes.new()
+    put_uint(mut l, 1, F_CU)
+    put_uint(mut l, 2, 1)
+    put_pos(mut l, 3, Pos { x: c.width, y: c.width })
+    put_uint(mut l, 8, c.anchor)
+    put_part(mut l, 11, [])
+    put_message(mut s, 5, l)
+    put_part(mut s, 6, [])
+    put_side(mut s, 7, c.front)
+    put_side(mut s, 8, c.back)
+    let angle = std.bytes.Bytes.new()
+    put_double(mut angle, 1, 45.0)
+    let spokes = std.bytes.Bytes.new()
+    put_message(mut spokes, 2, angle)
+    let zone = std.bytes.Bytes.new()
+    put_uint(mut zone, 1, 1)
+    put_message(mut zone, 2, spokes)
+    put_message(mut s, 9, zone)
+    put_drill(mut s, 10, c.second)
+    put_drill(mut s, 11, c.third)
+    put_message(mut o, 3, s)
+    put_uint(mut o, 4, lock)
+    put_net(mut o, 5, c.net)
+    put_uint(mut o, 6, c.via_type)
+    put_id(mut o, 7, parent)
+    let t = std.bytes.Bytes.new()
+    put_uint(mut t, 1, if c.teardrop.enabled { 2 } else { 1 })
+    put_bool(mut t, 2, c.teardrop.curved)
+    put_bool(mut t, 3, c.teardrop.two)
+    put_bool(mut t, 4, c.teardrop.prefer_zone)
+    put_distance(mut t, 5, c.teardrop.max_length)
+    put_distance(mut t, 6, c.teardrop.max_width)
+    put_double(mut t, 7, c.teardrop.length_ratio)
+    put_double(mut t, 8, c.teardrop.width_ratio)
+    put_double(mut t, 9, c.teardrop.track_ratio)
+    put_message(mut o, 8, t)
+    put_bool(mut o, 10, c.free)
+    o
+}
+
+priv fn need(ok: bool, what: str) fails { Unsupported } {
+    if !ok { fail Unsupported { what: what.clone() } }
+}
+
+/// Nanometres KiCad's own 32-bit coordinates can hold.
+priv fn sized(v: i64) -> i64 fails { Unsupported } {
+    if v > 2147483647 || v < -2147483648 { fail Unsupported { what: "coordinate $v" } }
+    v
+}
+
+priv fn pos(b: [u8]) -> Pos fails { Unsupported } { Pos { x: sized(int(b, 1))?, y: sized(int(b, 2))? } }
+
+priv fn side(b: [u8]) -> Side fails { Unsupported } {
+    need(only(b, [1, 5, 6]), "solder mask or paste overrides on a via")?
+    let s = Side { mask: uint(b, 1), cover: uint(b, 6), plug: uint(b, 5) }
+    need(s.mask <= 2 && s.cover <= 2 && s.plug <= 2, "outer layer mode")?
+    s
+}
+
+/// Read a message of API type `kind`. `id` is empty when it carried none.
+pub fn from_proto(kind: u64, b: [u8]) -> Copper fails { Unsupported } {
+    need(fields(b).is_some(), "malformed message")?
+    let c = Copper { kind }
+    c.id = text(part(b, 1), 1)
+    c.start = pos(part(b, 2))?
+    if kind != VIA {
+        c.via_type = 0
+        let k: u64 = if kind == ARC { 1 } else { 0 }
+        // Beyond these come solder mask overrides and custom properties.
+        for n in 9 + k..11 + k { need(part(b, n).len() == 0, "solder mask overrides or custom properties")? }
+        if kind == ARC { c.mid = pos(part(b, 3))? }
+        c.end = pos(part(b, 3 + k))?
+        c.width = sized(int(part(b, 4 + k), 1))?
+        c.locked = uint(b, 5 + k) == 2
+        c.layer = uint(b, 6 + k)
+        c.net = text(part(b, 7 + k), 2)
+        return c
+    }
+    need(!has(b, 9) && !has(b, 11), "zone layer overrides or custom properties")?
+    let s = part(b, 3)
+    need(uint(s, 1) <= 1, "padstack with different sizes per layer")?
+    need(only(s, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "post machining")?
+    c.second = drilled(part(s, 10))?
+    c.third = drilled(part(s, 11))?
+    let d = part(s, 3)
+    c.layer = uint(d, 1)
+    c.bottom = uint(d, 2)
+    // KiCad drills a via with no padstack through the whole board.
+    if c.layer == 0 { c.layer = F_CU }
+    if c.bottom == 0 { c.bottom = B_CU }
+    let size = pos(part(d, 3))?
+    need(size.x == size.y, "oval via drill")?
+    c.drill = size.x
+    c.drill_shape = if uint(d, 4) == 0 { 3 } else { uint(d, 4) }
+    c.cap = uint(d, 5)
+    c.fill = uint(d, 6)
+    need(c.cap <= 2 && c.fill <= 2, "drill mode")?
+    c.rings = if uint(s, 4) == 0 { 1 } else { uint(s, 4) }
+    need(c.rings == 1 || c.rings == 4, "removal of unconnected rings")?
+    for f in every(s, 5) {
+        let l = s[f.from..f.to]
+        need(uint(l, 1) == F_CU, "padstack with different sizes per layer")?
+        need(uint(l, 2) <= 1, "via that is not round")?
+        let w = pos(part(l, 3))?
+        need(w.x == w.y, "via that is not round")?
+        let off = pos(part(l, 11))?
+        need(off.x == 0 && off.y == 0 && !has(l, 7) && part(l, 9).len() == 0, "custom via shape")?
+        c.width = w.x
+        c.anchor = if uint(l, 8) == 0 { 1 } else { uint(l, 8) }
+    }
+    need(double(part(s, 6), 1) == 0.0, "turned via")?
+    c.front = side(part(s, 7))?
+    c.back = side(part(s, 8))?
+    let z = part(s, 9)
+    let spokes = part(z, 2)
+    need(uint(z, 1) <= 1 && !has(spokes, 1) && !has(spokes, 3), "zone connection of its own")?
+    c.locked = uint(b, 4) == 2
+    c.net = text(part(b, 5), 2)
+    c.via_type = if uint(b, 6) == 0 { 1 } else { uint(b, 6) }
+    need(c.via_type <= 5, "via type")?
+    // The old "blind or buried" is one of the two, told apart by its layers.
+    if c.via_type == 2 { c.via_type = if c.layer == F_CU || c.bottom == B_CU { 4 } else { 5 } }
+    if has(b, 8) {
+        let t = part(b, 8)
+        c.teardrop = Teardrop {
+            enabled: uint(t, 1) == 2, curved: uint(t, 2) != 0, two: uint(t, 3) != 0, prefer_zone: uint(t, 4) != 0,
+            max_length: sized(int(part(t, 5), 1))?, max_width: sized(int(part(t, 6), 1))?,
+            length_ratio: double(t, 7), width_ratio: double(t, 8), track_ratio: double(t, 9),
+        }
+    }
+    c.free = uint(b, 10) != 0
+    c
+}

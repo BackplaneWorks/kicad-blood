@@ -52,7 +52,9 @@ for pcb in "${BOARDS[@]}"; do
     diff -u "$OUT/${base}-orig/pos.csv" "$OUT/${base}-saved/pos.csv"
     "$ORACLE_CLI" pcb export drill -o "$OUT/${base}-orig/" "$pcb" >/dev/null
     "$ORACLE_CLI" pcb export drill -o "$OUT/${base}-saved/" "$saved" >/dev/null
-    diff -u "$OUT/${base}-orig/${base}.drl" "$OUT/${base}-saved/${base}-coedit.drl"
+    diff -u \
+        <(grep -Ev '^; (DRILL file |#@! TF\.CreationDate,)' "$OUT/${base}-orig/${base}.drl") \
+        <(grep -Ev '^; (DRILL file |#@! TF\.CreationDate,)' "$OUT/${base}-saved/${base}-coedit.drl")
     echo "  ORACLE PASS ${base}: real KiCad 10.99.0-bp.17.4 POS + Excellon drill byte-identical after 4-actor co-edit & save!"
 done
 

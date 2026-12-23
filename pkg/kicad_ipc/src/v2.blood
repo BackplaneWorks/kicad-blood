@@ -1,0 +1,547 @@
+/// Extended commands, docs/IPC_10X.md. Every request message `X` is wire
+/// identical to `message X { string json = 1; }`, its answer to
+/// `message XResponse { string json = 1; }`. A command that ran answers AS_OK
+/// with a `status` or `ok` in its JSON; AS_BAD_REQUEST means the request itself
+/// made no sense.
+namespace kicad_ipc
+
+priv const V2: str = "kiapi.backplane.v2."
+
+pub const RPCS: [(str, str); 40] = [
+    ("DescribeApi", "Commands with their fields: {} -> {commands, version, latency}"),
+    ("ListDocuments", "{} -> {documents: [{doc_id, kind, path, seq, modified, items}]}"),
+    ("ClaimRegion", "Hold areas: {doc_id?, bbox_nm | regions, layers?: [name] | layer_mask?, ttl_ms?, is_human?} -> {status, token, preempted, conflict?}"),
+    ("ClaimItems", "Hold items: {doc_id?, uuids, ttl_ms?, is_human?} -> {status, token, preempted, conflict?}"),
+    ("HeartbeatClaim", "{doc_id?, token, ttl_ms?} -> {ok}"),
+    ("ReleaseClaim", "{doc_id?, token} -> {ok}"),
+    ("ListClaims", "{doc_id?} -> {claims, current_seq}"),
+    ("UpdatePresence", "Show cursor and selection; the person's also claims them: {doc_id?, cursor_nm?, active_layer?, selected_uuids?, editing_bbox_nm?, ttl_ms?} -> {ok, preempted_tokens, current_seq}"),
+    ("GetPresence", "{doc_id?} -> {actors}"),
+    ("SetHolds", "Person only. UpdateItems and DeleteItems of agents wait on these items, AtomicCommit is refused: {doc_id?, uuids, defer_deletes?} -> {ok, deferred}"),
+    ("AtomicCommit", "All or nothing: {doc_id?, base_seq, description?, edits: [{id, sexpr} | {id, delete: true}], allow_global_labels?} -> {status, seq, changed, conflict?}"),
+    ("UndoActor", "Undo the caller's own newest change: {doc_id?} -> {status, seq, changed, conflict?}"),
+    ("RedoActor", "{doc_id?} -> {status, seq, changed, conflict?}"),
+    ("CreateCheckpoint", "{doc_id?, name} -> {ok, seq}"),
+    ("RestoreCheckpoint", "{doc_id?, base_seq, name} -> {status, seq, changed}"),
+    ("ForgetCheckpoint", "{doc_id?, name} -> {ok}"),
+    ("InspectUndoRedo", "{doc_id?, redo?} -> {groups}"),
+    ("SubscribeEvents", "Changes after since_seq, waiting up to wait_ms (at most 25000) for one: {doc_id?, since_seq, max_events?, wait_ms?} -> {events, current_seq, lost}"),
+    ("GetItem", "Items as file text: {doc_id?, uuids} -> {items: [{id, kind, sexpr}], missing, seq}"),
+    ("ListItems", "{doc_id?, kinds?: [\"segment\"], sexpr?} -> {items, seq}"),
+    ("SpatialBBoxQuery", "Items whose bounds meet a box: {doc_id?, box_nm, kinds?, layers?} -> {hits, seq}"),
+    ("SpatialNearest", "Nearest drawn shape: {doc_id?, point_nm, kinds?, layers?} -> {hit, dist_nm, seq}"),
+    ("SpatialWithinClearance", "Items whose bounds lie within a distance of a box: {doc_id?, target_box_nm, clearance_nm, exclude_net?, kinds?, layers?} -> {hits, seq}"),
+    ("QueryRatsnest", "Geometry given by the caller, see pkg/pcbnew/ratsnest.blood"),
+    ("QueryConnectivityGraph", "Geometry given by the caller, see pkg/pcbnew/ratsnest.blood"),
+    ("QueryTraceLengthSkew", "Geometry given by the caller, see pkg/pcbnew/ratsnest.blood"),
+    ("QueryNetPoursAndIslands", "Filled copper of the open board: {doc_id?, layer, net?}"),
+    ("QueryStackupImpedance", "Reads the saved board: {doc_id?, ...}, see pkg/pcbnew/stackup.blood"),
+    ("RunInteractiveRoute", "Preview, see pkg/pcbnew/ROUTER.md -> {job_id, status, progress, result}"),
+    ("RunSketchRoute", "Preview, as RunInteractiveRoute"),
+    ("RunDiffPairRoute", "Preview, as RunInteractiveRoute"),
+    ("RunOptimizeTracks", "Preview, as RunInteractiveRoute"),
+    ("RunLengthTune", "Preview, as RunInteractiveRoute"),
+    ("CommitRoute", "Plan a route around others' claims and commit it: {doc_id?, base_seq, input: router request with op, ids, names, layers} -> {status, seq, dirty_bbox_nm, touched_uuids}"),
+    ("SchGetHierarchy", "Reads the saved sheets: {doc_id?}"),
+    ("SchQueryConnectivity", "Reads the saved sheets: {doc_id?}"),
+    ("SchExportNetlist", "Reads the saved sheets: {doc_id?}"),
+    ("SchRunErc", "Checks the open schematic, unsaved edits included: {doc_id?, sheet_path?}"),
+    ("StreamIncrementalErc", "As SchRunErc, only what changed: {doc_id?, known: {key: rev}}"),
+    ("Export", "Files made from the open document in memory: {doc_id?, format: gerbers | drill | pos | bom | dxf | svg | pdf | step, layers?, inches?} -> {files: [{name, contents}]}"),
+]
+
+priv const DEFAULT_TTL: u64 = 30000
+priv const MAX_TTL: u64 = 600000
+/// Below the 60 s after which a request socket asks again by itself.
+priv const MAX_WAIT: u64 = 25000
+
+// ---- JSON ----
+
+priv fn js(v: std.json.Value, k: str) -> str { if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn ju(v: std.json.Value, k: str) -> u64 { if v.get_view(k) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+priv fn ji(v: std.json.Value, k: str) -> i64 { if v.get_view(k) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+priv fn jb(v: std.json.Value, k: str) -> bool { if v.get_view(k) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+priv fn jl(v: std.json.Value, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(k) is .Some(x) {
+        for i in 0..x.len() { if x.at_view(i) is .Some(e) { out.push(e.as_str() ?? "") } }
+    }
+    out
+}
+
+/// {x1, y1, x2, y2} or {min_x, min_y, max_x, max_y}, in either corner order.
+priv fn jbox(v: std.json.Value) -> Option<kicad_doc.Region> {
+    let old = v.get_view("x1").is_some()
+    let names = if old { ["x1", "y1", "x2", "y2"] } else { ["min_x", "min_y", "max_x", "max_y"] }
+    let n: Vec<i64> = []
+    for k in names {
+        let .Some(x) = v.get_view(k) else { return .None }
+        let .Some(i) = x.as_i64() else { return .None }
+        n.push(i)
+    }
+    .Some(kicad_doc.Region { x1: std.num.min(n[0], n[2]), y1: std.num.min(n[1], n[3]), x2: std.num.max(n[0], n[2]), y2: std.num.max(n[1], n[3]), layers: ju(v, "layer_mask") })
+}
+
+@derive(std.Json)
+priv struct BoxJson { x1: i64, y1: i64, x2: i64, y2: i64, layer_mask: u64 }
+
+@derive(std.Json)
+priv struct EventJson {
+    seq: u64
+    base_seq: u64
+    actor: str
+    description: str
+    created: Vec<str>
+    modified: Vec<str>
+    deleted: Vec<str>
+    regions: Vec<BoxJson>
+    dirty_bbox: Option<BoxJson>
+    touched_nets: Vec<str>
+    rebased: bool
+    undo: bool
+}
+
+@derive(std.Json)
+priv struct Events { events: Vec<EventJson>, current_seq: u64, lost: bool }
+
+@derive(std.Json)
+priv struct Conflict {
+    code: str
+    conflicting_actor: str
+    conflicting_token: u64
+    conflicting_uuids: Vec<str>
+    conflicting_bbox_nm: Option<BoxJson>
+    conflicting_seq: u64
+    current_seq: u64
+    delta: Events
+}
+
+@derive(std.Json)
+priv struct Result2 { status: str, seq: u64, changed: u64, conflict: Option<Conflict> }
+
+@derive(std.Json)
+priv struct Granted { status: str, token: u64, owner: str, id: str, preempted: Vec<u64>, current_seq: u64, conflict: Option<Conflict> }
+
+@derive(std.Json)
+priv struct ClaimJson { token: u64, actor_id: str, human: bool, uuids: Vec<str>, regions: Vec<BoxJson>, expires_in_ms: u64 }
+
+@derive(std.Json)
+priv struct ItemJson { id: str, kind: str, sexpr: Option<str> }
+
+@derive(std.Json)
+priv struct Hit { uuid: str, parent: str, kind: str, net: str, bbox_nm: BoxJson }
+
+@derive(std.Json)
+priv struct Group { seq: u64, actor: str, description: str, item_ids: Vec<str> }
+
+@derive(std.Json)
+priv struct FileJson { name: str, contents: str }
+
+priv fn boxed(r: kicad_doc.Region) -> BoxJson { BoxJson { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, layer_mask: r.layers } }
+
+priv fn events(p: kicad_doc.EventPage) -> Events {
+    let out: Vec<EventJson> = []
+    for c in p.events {
+        out.push(EventJson {
+            seq: c.seq, base_seq: c.base_seq, actor: c.actor.clone(), description: c.description.clone(),
+            created: c.created.clone(), modified: c.modified.clone(), deleted: c.deleted.clone(),
+            regions: [boxed(r) for r in c.regions], dirty_bbox: if c.dirty_bbox is .Some(b) { .Some(boxed(b)) } else { .None },
+            touched_nets: c.touched_nets.clone(), rebased: c.rebased, undo: c.undo,
+        })
+    }
+    Events { events: move out, current_seq: p.current_seq, lost: p.lost }
+}
+
+priv fn result_json(d: Open, edits: [kicad_doc.Edit], o: kicad_doc.Outcome) -> str {
+    let conflict: Option<Conflict> = .None
+    if o.status != "OK" && o.status != "EMPTY" {
+        let code = if o.status == "BUSY" { "LEASE_CONFLICT" } else if o.status == "STALE" && outline(d, edits) { "GLOBAL_INVARIANT_CONFLICT" }
+            else if o.status == "STALE" { "MERGE_CONFLICT" } else { o.status.clone() }
+        let ids: Vec<str> = []
+        if !o.conflict_id.is_empty() { ids.push(o.conflict_id.clone()) }
+        else if o.status == "BUSY" && o.conflict_token == 0 {
+            // No claim: the person holds these items themselves.
+            for e in edits { if d.src.doc.held.contains(e.id) || (e.value is .None && d.src.doc.defer_deletes) { ids.push(e.id.clone()) } }
+        }
+        conflict = .Some(Conflict {
+            code, conflicting_actor: o.conflict_actor.clone(), conflicting_token: o.conflict_token, conflicting_uuids: move ids,
+            conflicting_bbox_nm: if o.conflict_region is .Some(r) { .Some(boxed(r)) } else { .None },
+            conflicting_seq: o.conflict_seq, current_seq: o.seq, delta: events(o.delta),
+        })
+    }
+    std.json.encode(Result2 { status: o.status.clone(), seq: o.seq, changed: o.changed, conflict: move conflict })
+}
+
+// ---- dispatch ----
+
+priv fn answer(c: Call, json: str) -> Reply {
+    let o = std.bytes.Bytes.with_capacity(json.len() + 8)
+    put_text(mut o, 1, json)
+    good("${c.kind}Response", move o)
+}
+
+priv fn pick_doc(s: Server, id: str, kind: u64) -> Option<u64> {
+    for i in 0..s.docs.len() {
+        if kind != 0 && s.docs[i].kind != kind { continue }
+        if id.is_empty() {
+            if kind != 0 || s.docs.len() == 1 { return .Some(i) }
+        } else if id == s.docs[i].path || id == s.docs[i].file || id == doc_word(s.docs[i].kind) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn run_v2(mut s: Server, c: Call, body: [u8], mut again: u64) -> Reply needs { std.sys.Fs } {
+    let rpc = c.kind[V2.len()..c.kind.len()].clone()
+    let known = false
+    for r in RPCS { if r.0 == rpc { known = true } }
+    if !known { return unhandled(c.kind) }
+    let input = text(body, 1)
+    if input.is_empty() { input = "{}" }
+    let v = std.json.Value.parse(input) catch { std.json.Bad { at, .. } => return refuse(BAD, "field 1 is not JSON: byte $at") }
+    if !v.is_object() { return refuse(BAD, "field 1 must hold a JSON object") }
+    // Who acts is who asks. A request may repeat its name, never borrow one.
+    for k in ["actor_id", "actor"] {
+        let who = js(v, k)
+        if !who.is_empty() && who != c.actor && who != c.client && !(c.actor.is_empty() && (who == "human" || who.starts_with("human:"))) {
+            return refuse(BAD, "$k is $who, but this client is ${c.client}")
+        }
+    }
+    if jb(v, "is_human") && !c.actor.is_empty() { return refuse(BAD, "this client is not the person; the server is started with --human-client to name theirs") }
+    if rpc == "DescribeApi" { return describe_v2(c) }
+    if rpc == "ListDocuments" { return list_documents(s, c) }
+    if rpc.starts_with("Run") { return route_job(mut s, c, rpc, input) }
+    if rpc == "QueryRatsnest" || rpc == "QueryConnectivityGraph" || rpc == "QueryTraceLengthSkew" {
+        let r = pcbnew.ratsnest.dispatch(rpc, input) catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
+        return answer(c, r ?? "null")
+    }
+    let need_kind = if rpc.starts_with("Sch") || rpc.ends_with("Erc") { DOC_SCH } else if rpc == "CommitRoute" || rpc.starts_with("Query") { DOC_PCB } else { 0 }
+    let .Some(i) = pick_doc(s, js(v, "doc_id"), need_kind) else {
+        return refuse(BAD, if s.docs.is_empty() { "no document is open" } else { "doc_id names no open document; ListDocuments gives them" })
+    }
+    if need_kind == DOC_SCH || rpc == "QueryStackupImpedance" || rpc == "QueryNetPoursAndIslands" { return engine(s.docs[i], c, rpc, input, v) }
+    if rpc == "Export" { return export(s.docs[i], c, v) }
+    co_edit(mut s.docs[i], c, rpc, v, mut again)
+}
+
+priv fn describe_v2(c: Call) -> Reply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("version", VERSION)
+    w.field_str("message", "string json = 1")
+    w.key("commands")
+    w.begin_array()
+    for r in RPCS {
+        w.begin_object()
+        w.field_str("name", "$V2${r.0}")
+        w.field_str("summary", r.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    answer(c, w.finish())
+}
+
+priv fn list_documents(s: Server, c: Call) -> Reply {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("documents")
+    w.begin_array()
+    for d in s.docs {
+        w.begin_object()
+        w.field_str("doc_id", d.path)
+        w.field_str("kind", doc_word(d.kind))
+        w.field_u64("seq", kicad_doc.sequence(d.src.doc))
+        w.field_bool("modified", modified(d))
+        w.field_u64("items", kicad_doc.count(d.src.doc))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    answer(c, w.finish())
+}
+
+// ---- claims and presence ----
+
+priv fn lifetime(v: std.json.Value) -> u64 {
+    let t = ju(v, "ttl_ms")
+    if t == 0 { DEFAULT_TTL } else { std.num.min(t, MAX_TTL) }
+}
+
+priv fn mask(names: [str]) -> u64 {
+    let m: u64 = 0
+    for n in names {
+        let id = pcbnew.board.layer_id(n)
+        // A layer past the 64 a mask can hold widens the claim to all.
+        if id >= 64 { return 0 }
+        m = m | (1 << id)
+    }
+    m
+}
+
+priv fn grant(mut d: Open, c: Call, ids: Vec<str>, regions: Vec<kicad_doc.Region>, ttl: u64) -> kicad_doc.LeaseResult {
+    let human = c.actor.is_empty()
+    let r = kicad_doc.claim(mut d.src.doc.leases, c.actor, human, ids, regions, c.now, ttl)
+    if r.status != "ok" { return r }
+    if !human { d.grants.push(Grant { token: r.token, actor: c.actor.clone(), expires: c.now + ttl }) }
+    r
+}
+
+priv fn granted(d: Open, r: kicad_doc.LeaseResult) -> str {
+    let conflict: Option<Conflict> = .None
+    let seq = kicad_doc.sequence(d.src.doc)
+    if r.status == "conflict" {
+        let ids: Vec<str> = []
+        if !r.id.is_empty() { ids.push(r.id.clone()) }
+        conflict = .Some(Conflict {
+            code: "LEASE_CONFLICT", conflicting_actor: r.owner.clone(), conflicting_token: r.token, conflicting_uuids: move ids,
+            conflicting_bbox_nm: if r.r#region is .Some(q) { .Some(boxed(q)) } else { .None },
+            conflicting_seq: 0, current_seq: seq, delta: Events { events: [], current_seq: seq, lost: false },
+        })
+    }
+    std.json.encode(Granted { status: r.status.clone(), token: if r.status == "ok" { r.token } else { 0 }, owner: r.owner.clone(), id: r.id.clone(),
+        preempted: r.preempted.clone(), current_seq: seq, conflict: move conflict })
+}
+
+priv fn drop_claim(mut d: Open, actor: str, token: u64) -> bool {
+    let ok = kicad_doc.release_claim(mut d.src.doc.leases, actor, token)
+    if ok { d.grants.retain { g => g.token != token } }
+    ok
+}
+
+priv fn presence(mut d: Open, c: Call, v: std.json.Value) -> Reply {
+    let ttl = lifetime(v)
+    let regions: Vec<kicad_doc.Region> = []
+    if v.get_view("editing_bbox_nm") is .Some(b) {
+        if !b.is_null() {
+            let .Some(r) = jbox(b) else { return refuse(BAD, "editing_bbox_nm needs x1, y1, x2 and y2") }
+            regions.push(r)
+        }
+    }
+    let ids = jl(v, "selected_uuids")
+    let token: u64 = 0
+    let before: u64 = 0
+    for p in d.people { if p.actor == c.actor { before = p.token } }
+    let taken: Vec<u64> = []
+    // The person's selection is theirs to edit; an agent's only shows.
+    if c.actor.is_empty() && (!ids.is_empty() || !regions.is_empty()) {
+        let r = grant(mut d, c, ids, regions, ttl)
+        if r.status != "ok" { return refuse(BAD, "selected_uuids or editing_bbox_nm is malformed") }
+        token = r.token
+        taken = r.preempted.clone()
+    }
+    if before != 0 { let _ = drop_claim(mut d, c.actor, before) }
+    d.people.retain { p => p.actor != c.actor }
+    d.people.push(Person { actor: c.actor.clone(), json: v.encode(), token, expires: c.now + ttl })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.key("preempted_tokens")
+    w.begin_array()
+    for t in taken { w.u64(t) }
+    w.end_array()
+    w.field_u64("current_seq", kicad_doc.sequence(d.src.doc))
+    w.end_object()
+    answer(c, w.finish())
+}
+
+priv fn present(d: Open, c: Call) -> Reply {
+    let o = "{\"actors\":["
+    let first = true
+    for p in d.people {
+        if !first { o.push(",") }
+        first = false
+        let v = std.json.Value.parse(p.json) catch { _ => continue }
+        o.push("{\"actor_id\":${std.json.encode(p.actor)},\"is_human\":${p.actor.is_empty()},\"expires_in_ms\":${p.expires - c.now}")
+        for k in ["cursor_nm", "active_layer", "selected_uuids", "editing_bbox_nm"] {
+            if v.get_view(k) is .Some(x) { o.push(",\"$k\":${x.encode()}") }
+        }
+        o.push("}")
+    }
+    o.push("]}")
+    answer(c, o)
+}
+
+// ---- editing ----
+
+/// What may stand at the top of each kind of file, so that a commit cannot
+/// leave one KiCad refuses to open.
+priv const BOARD_ITEMS: [str; 21] = [
+    "footprint", "segment", "arc", "via", "zone", "gr_line", "gr_arc", "gr_circle", "gr_rect", "gr_poly", "gr_curve", "gr_text", "gr_text_box",
+    "dimension", "group", "image", "generated", "target", "table", "gr_bbox", "point",
+]
+priv const SHEET_ITEMS: [str; 22] = [
+    "symbol", "wire", "bus", "junction", "no_connect", "bus_entry", "label", "hierarchical_label", "global_label", "directive_label", "netclass_flag",
+    "text", "text_box", "sheet", "polyline", "arc", "circle", "rectangle", "bezier", "image", "table", "rule_area",
+]
+
+priv fn commit_edits(mut d: Open, c: Call, v: std.json.Value) -> Reply {
+    let .Some(list) = v.get_view("edits") else { return refuse(BAD, "AtomicCommit needs edits") }
+    if !list.is_array() || list.len() == 0 { return refuse(BAD, "edits must be a list of at least one") }
+    let base = if v.get_view("base_seq").is_some() { ju(v, "base_seq") } else if v.get_view("expected_seq").is_some() { ju(v, "expected_seq") }
+        else { return refuse(BAD, "AtomicCommit needs base_seq, the sequence these edits were made from") }
+    let edits: Vec<kicad_doc.Edit> = []
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let id = js(e, "id").lower()
+        let item = js(e, "sexpr")
+        if item.is_empty() {
+            if !jb(e, "delete") { return refuse(BAD, "edit $i has neither sexpr nor delete") }
+            edits.push(edit(d, id, .None))
+            continue
+        }
+        item = item.trim()
+        let head = opening(item)
+        let name = if head.len() > 1 { head[1..head.len()].clone() } else { "" }
+        let fits = false
+        if d.kind == DOC_PCB { for k in BOARD_ITEMS { if k == name { fits = true } } } else { for k in SHEET_ITEMS { if k == name { fits = true } } }
+        if !fits { return refuse(BAD, "edit $i: ($name ..) is no item of a ${if d.kind == DOC_PCB { "board" } else { "schematic" }}") }
+        if name == "global_label" && !jb(v, "allow_global_labels") {
+            return refuse(BAD, "edit $i: global labels join nets across the whole design; use a local or hierarchical label, or send allow_global_labels")
+        }
+        edits.push(edit(d, id, .Some(item)))
+    }
+    let label = js(v, "description")
+    if label.is_empty() { label = "Edit" }
+    let o = commit(mut d, c.actor, label, edits, base, c.now)
+    answer(c, result_json(d, edits, o))
+}
+
+/// Another actor's live claim, named; restoring a checkpoint may touch any item.
+priv fn foreign(d: Open, actor: str, now: u64) -> Option<str> {
+    for l in kicad_doc.claims(d.src.doc.leases, now) { if l.actor != actor { return .Some(if l.actor.is_empty() { "the person" } else { l.actor.clone() }) } }
+    .None
+}
+
+priv fn restore(mut d: Open, c: Call, v: std.json.Value) -> Reply {
+    if foreign(d, c.actor, c.now) is .Some(who) { return refuse(BUSY, "$who holds a claim; a checkpoint is restored over the whole document") }
+    let name = js(v, "name")
+    let base = if v.get_view("base_seq").is_some() { ju(v, "base_seq") } else { ju(v, "expected_seq") }
+    let o = kicad_doc.restore(mut d.src.doc, base, c.actor, name)
+    answer(c, result_json(d, [], o))
+}
+
+priv fn holds(mut d: Open, c: Call, v: std.json.Value) -> Reply {
+    if !c.actor.is_empty() { return refuse(BAD, "only the person's client sets holds") }
+    let held: Set<str> = Set.new()
+    for id in jl(v, "uuids") {
+        if !kicad_doc.valid_uuid(id.lower()) { return refuse(BAD, "$id is not a UUID") }
+        let _ = held.insert(id.lower())
+    }
+    d.src.doc.held = move held
+    d.src.doc.defer_deletes = jb(v, "defer_deletes")
+    kicad_doc.release_at(mut d.src.doc, c.now)
+    answer(c, "{\"ok\":true,\"deferred\":${kicad_doc.pending_count(d.src.doc)}}")
+}
+
+priv fn co_edit(mut d: Open, c: Call, rpc: str, v: std.json.Value, mut again: u64) -> Reply {
+    match rpc {
+        "ClaimRegion" => {
+            let regions: Vec<kicad_doc.Region> = []
+            let named = jl(v, "layers")
+            let wide = if named.is_empty() { ju(v, "layer_mask") } else { mask(named) }
+            if v.get_view("bbox_nm") is .Some(b) {
+                let .Some(r) = jbox(b) else { return refuse(BAD, "bbox_nm needs x1, y1, x2 and y2") }
+                r.layers = wide
+                regions.push(r)
+            }
+            if v.get_view("regions") is .Some(l) {
+                for i in 0..l.len() {
+                    let .Some(b) = l.at_view(i) else { continue }
+                    let .Some(r) = jbox(b) else { return refuse(BAD, "region $i needs x1, y1, x2 and y2") }
+                    regions.push(r)
+                }
+            }
+            if regions.is_empty() { return refuse(BAD, "ClaimRegion needs bbox_nm") }
+            let r = grant(mut d, c, [], regions, lifetime(v))
+            answer(c, granted(d, r))
+        }
+        "ClaimItems" => {
+            let ids = [id.lower() for id in jl(v, "uuids")]
+            let r = grant(mut d, c, ids, [], lifetime(v))
+            answer(c, granted(d, r))
+        }
+        "HeartbeatClaim" => {
+            let token = ju(v, "token")
+            let ttl = lifetime(v)
+            let ok = kicad_doc.heartbeat(mut d.src.doc.leases, c.actor, token, c.now, ttl)
+            if ok { for i in 0..d.grants.len() { if d.grants[i].token == token { d.grants[i].expires = c.now + ttl } } }
+            answer(c, "{\"ok\":$ok}")
+        }
+        "ReleaseClaim" => {
+            let ok = drop_claim(mut d, c.actor, ju(v, "token"))
+            // What waited behind the claim can go in now.
+            if ok { kicad_doc.release_at(mut d.src.doc, c.now) }
+            answer(c, "{\"ok\":$ok}")
+        }
+        "ListClaims" => {
+            let out: Vec<ClaimJson> = []
+            for l in kicad_doc.claims(d.src.doc.leases, c.now) {
+                out.push(ClaimJson { token: l.token, actor_id: l.actor.clone(), human: l.human, uuids: l.ids.clone(),
+                    regions: [boxed(r) for r in l.regions], expires_in_ms: l.expires - c.now })
+            }
+            answer(c, "{\"claims\":${std.json.encode(out)},\"current_seq\":${kicad_doc.sequence(d.src.doc)}}")
+        }
+        "UpdatePresence" => presence(mut d, c, v),
+        "GetPresence" => present(d, c),
+        "SetHolds" => holds(mut d, c, v),
+        "AtomicCommit" => commit_edits(mut d, c, v),
+        "UndoActor" | "RedoActor" => {
+            let o = if rpc == "UndoActor" { kicad_doc.undo_actor(mut d.src.doc, c.actor) } else { kicad_doc.redo_actor(mut d.src.doc, c.actor) }
+            answer(c, result_json(d, [], o))
+        }
+        "CreateCheckpoint" => {
+            let ok = kicad_doc.checkpoint(mut d.src.doc, js(v, "name"))
+            answer(c, "{\"ok\":$ok,\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+        }
+        "ForgetCheckpoint" => {
+            let ok = kicad_doc.forget(mut d.src.doc, js(v, "name"))
+            answer(c, "{\"ok\":$ok}")
+        }
+        "RestoreCheckpoint" => restore(mut d, c, v),
+        "InspectUndoRedo" => {
+            let out: Vec<Group> = []
+            for g in kicad_doc.inspect(d.src.doc, jb(v, "redo")) {
+                out.push(Group { seq: g.seq, actor: g.actor.clone(), description: g.description.clone(), item_ids: g.ids.clone() })
+            }
+            answer(c, "{\"groups\":${std.json.encode(out)}}")
+        }
+        "SubscribeEvents" => {
+            let n = std.num.min(ju(v, "max_events"), 4096)
+            let since = ju(v, "since_seq")
+            let p = kicad_doc.subscribe(d.src.doc, since, n.to_u32())
+            let until = c.arrived + std.num.min(ju(v, "wait_ms"), MAX_WAIT)
+            if p.events.is_empty() && !p.lost && until > c.now { again = until }
+            answer(c, std.json.encode(events(p)))
+        }
+        "GetItem" => {
+            let out: Vec<ItemJson> = []
+            let missing: Vec<str> = []
+            for id in jl(v, "uuids") {
+                let key = id.lower()
+                if seen_by(d, c.actor, key) is .Some(t) { out.push(ItemJson { id: key, kind: item_kind(t), sexpr: .Some(t.clone()) }) } else { missing.push(key) }
+            }
+            answer(c, "{\"items\":${std.json.encode(out)},\"missing\":${std.json.encode(missing)},\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+        }
+        "ListItems" => {
+            let out: Vec<ItemJson> = []
+            let kinds = jl(v, "kinds")
+            let whole = jb(v, "sexpr")
+            for id in visible(d, c.actor) {
+                let .Some(t) = seen_by(d, c.actor, id) else { continue }
+                let k = item_kind(t)
+                if !kinds.is_empty() && !kinds.contains(k) { continue }
+                out.push(ItemJson { id: id.clone(), kind: k, sexpr: if whole { .Some(t.clone()) } else { .None } })
+            }
+            answer(c, "{\"items\":${std.json.encode(out)},\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+        }
+        "SpatialBBoxQuery" | "SpatialNearest" | "SpatialWithinClearance" => spatial(mut d, c, rpc, v),
+        "CommitRoute" => commit_route(mut d, c, v),
+        _ => unhandled(c.kind),
+    }
+}
+
+priv fn item_kind(item: str) -> str {
+    let h = opening(item)
+    if h.len() > 1 { h[1..h.len()].clone() } else { "" }
+}
