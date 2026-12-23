@@ -1,0 +1,174 @@
+namespace pcbnew.router;
+
+// Routing snapshot projection of active leases. The host supplies only
+// unexpired holds and refreshes them again at commit under its writer lock.
+@derive(Copy, std.Json)
+pub struct Area {
+    pub min_x: i64, pub min_y: i64, pub max_x: i64, pub max_y: i64,
+}
+
+@derive(std.Json)
+pub struct Guard {
+    pub actor_id: str,
+    pub item_id: str = "",
+    pub area: Area,
+    pub layers: u64 = 18446744073709551615,
+    pub soft: bool = false,
+}
+
+// Enclose a lease rectangle in a capsule aligned with its longer side.
+// Net zero makes even same-net extensions stop at the foreign boundary.
+priv fn fence(g: Guard) -> Option<Segment> {
+    let b = g.area
+    let a = Point { x: b.min_x, y: b.min_y }
+    let z = Point { x: b.max_x, y: b.max_y }
+    if !valid_point(a) || !valid_point(z) || g.layers == 0 || a.x > z.x || a.y > z.y { return .None }
+    let dx = z.x - a.x
+    let dy = z.y - a.y
+    let trace = Trace { net: 0, width: std.num.min(dx,dy) + 2, layers: g.layers }
+    if dx >= dy {
+        return .Some(Segment { a: shift(a, 0, dy/2), b: shift(a, dx, dy/2), trace })
+    }
+    .Some(Segment { a: shift(a, dx/2, 0), b: shift(a, dx/2, dy), trace })
+}
+
+priv fn protect(mut r: Request) -> bool {
+    if r.guards.is_empty() { return true }
+    // Do not let an omitted actor silently inherit the human lease.
+    if r.actor_id.is_empty() && !r.human_input { return false }
+    if !r.world_ids.is_empty() && r.world_ids.len() != r.world.len() { return false }
+    for g in r.guards {
+        if g.actor_id == r.actor_id { continue }
+        if !g.item_id.is_empty() {
+            if r.world_ids.is_empty() && !r.world.is_empty() { return false }
+            if r.replace_ids.contains(g.item_id) || r.ids.contains(g.item_id) { return false }
+            for i in 0..r.world_ids.len() {
+                if r.world_ids[i] == g.item_id {
+                    r.world[i].trace.net = 0
+                    r.world[i].trace.movable = false
+                }
+            }
+        }
+        if !g.item_id.is_empty() { continue }
+        if g.soft && r.allow_soft && g.item_id.is_empty() { continue }
+        let .Some(s) = fence(g) else { return false }
+        r.world.push(s)
+    }
+    true
+}
+
+
+priv fn add_guards(mut r: Request, reg: pcbnew.coedit.LeaseRegistry) {
+    for l in reg.foreign_keepouts(r.actor_id) {
+        let b = l.bbox
+        let a = Area { min_x: b.min_x, min_y: b.min_y, max_x: b.max_x, max_y: b.max_y }
+        for id in l.held_uuids {
+            r.guards.push(Guard { actor_id: l.actor_id.clone(), item_id: id.clone(), area: a })
+        }
+        if !b.empty {
+            r.guards.push(Guard { actor_id: l.actor_id.clone(), area: a, layers: l.layer_mask,
+                                  soft: l.kind == .SoftKeepout })
+        }
+    }
+}
+
+priv fn item_delta(s: Segment, id: str, text: str) -> pcbnew.coedit.ItemDelta {
+    let b = bounds(s.a, s.b, radius(s.trace))
+    pcbnew.coedit.ItemDelta {
+        uuid: id.clone(), net_id: s.trace.net, layer_mask: s.trace.layers,
+        kind: if s.a == s.b { "via" } else { "segment" },
+        bbox: pcbnew.coedit.BBoxNm.from_rect(b.left,b.top,b.right,b.bottom),
+        op: if text.is_empty() { .Delete } else { .Upsert }, sexpr: text.clone()
+    }
+}
+
+// The document adapter supplies trusted source UUIDs in path order for
+// optimization/tuning, and fresh UUIDs for the exact preview geometry.
+pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
+    let r = std.json.decode<Request>(input) catch { std.json.Bad { .. } => { return .None } }
+    if !valid_request(r) { return .None }
+    r.actor_id = actor_id.clone()
+    r.human_input = actor_id.is_empty()
+    add_guards(mut r, reg)
+    if !protect(mut r) { return .None }
+    if r.op == "shove" && r.path.is_empty() { return .None }
+    let d = pcbnew.coedit.OperationDelta.new(actor_id, base_seq, "Route")
+    let created: Vec<Segment> = []
+    if r.op == "optimize-tracks" || r.op == "meander" {
+        if r.path.len() != r.replace_ids.len() { return .None }
+        for i in 0..r.path.len() {
+            d.push_item(item_delta(r.path[i], r.replace_ids[i], ""))
+        }
+    }
+    match r.op {
+        "route.batch" => {
+            let result = batch(index(r.world), r.world, r.connections, r.guide, r.margin, r.budget) { _, _ => true }
+            let .Some(path) = result else { return .None }
+            created = move path
+        },
+        "shove" => {
+            let hits = highlight(r.path, r.world)
+            let .Some(result) = shove(r.path, r.world, r.margin, r.budget) else { return .None }
+            for i in hits {
+                if i >= r.world_ids.len() { return .None }
+                d.push_item(item_delta(r.world[i], r.world_ids[i], ""))
+            }
+            // shove orders new tracks, unchanged world, then replacements.
+            created = r.path.clone()
+            let start = r.path.len() + r.world.len() - hits.len()
+            for i in start..result.len() { created.push(result[i]) }
+        },
+        "diff-pair" => {
+            let .Some(pair) = diff_pair(r.path, Point { x: r.dx, y: r.dy }, r.net, r.gap, r.world) else { return .None }
+            for s in pair.positive { created.push(s) }
+            for s in pair.negative { created.push(s) }
+        },
+        "optimize-tracks" => { created = optimize_tracks(r.path, r.world) ?? [] },
+        "meander" if r.path.len() == 1 => { created = meander(r.path[0], r.extra, r.count, r.world) ?? [] },
+        _ => { return .None },
+    }
+    if created.is_empty() { return .None }
+    let .Some(raw) = additions(created, r.ids, r.names, r.layers, r.drill) else { return .None }
+    for i in 0..created.len() { d.push_item(item_delta(created[i], raw[i].id, raw[i].sexpr)) }
+    if d.touched_uuids.len() != d.deltas.len() { return .None }
+    let conflicts = pcbnew.coedit.check_delta_conflicts(d, reg)
+    if pcbnew.coedit.has_hard_conflict(conflicts) || (!r.allow_soft && !conflicts.is_empty()) { return .None }
+    .Some(move d)
+}
+
+// Call under the document writer lock with trusted deltas from the
+// incremental invalidation journal. Reuse an older preview only if all
+// intervening operations are identified and their dirty boxes disjoint.
+pub fn commit_route(mut doc: kicad_doc.Document, prior: Vec<pcbnew.coedit.OperationDelta>,
+                    d: pcbnew.coedit.OperationDelta, now: u64) -> str {
+    if kicad_doc.sequence(doc) != d.base_seq {
+        if kicad_doc.lost(doc, d.base_seq) { return "STALE" }
+        let changes = kicad_doc.changes(doc, d.base_seq)
+        if changes.len() != prior.len() { return "STALE" }
+        for i in 0..changes.len() {
+            let c = changes[i]
+            let p = prior[i]
+            if c.undo || c.actor != p.actor_id || p.dirty_bbox.empty || p.dirty_bbox.intersects(d.dirty_bbox) { return "STALE" }
+            if c.created.len() + c.modified.len() + c.deleted.len() != p.touched_uuids.len() { return "STALE" }
+            for id in p.touched_uuids {
+                if !c.created.contains(id) && !c.modified.contains(id) && !c.deleted.contains(id) { return "STALE" }
+            }
+        }
+    }
+    let boxes: Vec<kicad_doc.Region> = []
+    let edits: Vec<kicad_doc.Edit> = []
+    for item in d.deltas {
+        let b = item.bbox
+        boxes.push(kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: item.layer_mask })
+        if item.op == .Delete {
+            let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            if !text.starts_with("(segment") { return "INVALID_ITEM" }
+            edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None })
+        } else {
+            if kicad_doc.item(doc, item.uuid).is_some() { return "UUID_CONFLICT" }
+            edits.push(kicad_doc.raw(item.uuid, item.sexpr))
+        }
+    }
+    kicad_doc.atomic_at(mut doc, d.base_seq, d.actor_id, d.description, edits, boxes, now).status
+}

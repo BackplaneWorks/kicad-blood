@@ -94,3 +94,40 @@ pad approximations and the absence of zone polygons require final DRC.
 
 Shared workspace verification reached 13/13 VM and 13/13 native router
 tests with targeted blood check. No transport registration is implied.
+
+## Co-editing and operation deltas
+
+Use `pcbnew.router.plan_delta(actor_id, base_seq, input, registry)`
+on a trusted board snapshot. It returns a shared
+`pcbnew.coedit.OperationDelta` for route.batch, shove, diff-pair,
+optimize-tracks or meander. Provide fresh ids for the added segments in
+preview order, world_ids parallel to world for shove and item holds, and
+replace_ids parallel to path for optimization and tuning. The adapter
+must derive source geometry and UUIDs from the same snapshot and preserve
+all locked or metadata-bearing items outside the replacement scope.
+
+A foreign region becomes a conservative enclosing capsule on its layers.
+An item hold makes its obstacle fixed even for same-net extensions. Soft
+regions block by default. Set allow_soft only for explicitly advisory
+boundaries. Preview calls can pass guards with actor_id, area (min_x,
+min_y, max_x, max_y), layers, soft and optional item_id. Only a trusted
+human adapter can supply human_input for an empty actor. Never apply a
+preview world as a board replacement.
+
+Call `commit_route(mut doc, prior, delta, now_ms)` under the document
+writer lock. Mirror active hard holds in the document lease book.
+The document checks UUIDs and per-item regions again via atomic_at.
+The prior list is the trusted ordered delta journal since base_seq.
+Leave it empty to reject all stale previews. Overlapping dirty boxes,
+missing history and undo events require replanning. On success forward
+dirty_bbox, touched_nets and touched_uuids to incremental consumers.
+
+Run `blood run pcbnew.router_probe.main -- PATH_TO_FCC_BOARD` for the
+in-memory three-actor probe on usb-test-board. Three original
+straight segments receive fresh UUIDs with unchanged copper geometry.
+The probe parses the merged result with kicad_doc, undoes independent
+actors out of order, and requires byte-exact restoration. It writes no
+board. It does not test CLI reopening, zone refill or merged DRC.
+
+Targeted check, 17/17 VM tests, 17/17 native tests and the FCC probe
+passed. The tests simulate interleaved edits from one common snapshot.

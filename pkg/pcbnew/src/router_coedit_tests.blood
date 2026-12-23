@@ -1,0 +1,82 @@
+namespace pcbnew.router;
+
+priv fn sample_lane(y: i64, id: str) -> str {
+    let text = r#"{"op":"route.batch","world":[],"connections":[{"start":{"x":0,"y":Y},"finish":{"x":200,"y":Y},"trace":{"net":1,"width":10,"layers":1},"offset":{"x":0,"y":0}}],"layers":[{"name":"F.Cu","mask":1}],"names":[{"name":"GND","net":1}],"ids":["ID"]}"#
+    text.replace("Y", std.text.show(y)).replace("ID", id)
+}
+
+test "hard and soft boundaries, owner access and held UUIDs" {
+    let leases = pcbnew.coedit.LeaseRegistry.new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let input = sample_lane(0, id)
+    let hold = pcbnew.coedit.RegionLease { lease_id: "cursor", actor_id: "",
+        bbox: pcbnew.coedit.BBoxNm.from_rect(-20,-20,30,30), held_uuids: [] }
+    assert leases.acquire(hold)
+    assert plan_delta("a", 0, input, leases).is_none()
+    assert plan_delta("", 0, input, leases).is_some()
+    assert plan_delta("a", 0, sample_lane(200,id), leases).is_some()
+    assert leases.release("cursor")
+    hold.kind = .SoftKeepout
+    assert leases.acquire(hold)
+    let relaxed = input.replace(r#""world":[]"#, r#""world":[],"allow_soft":true"#)
+    assert plan_delta("a", 0, input, leases).is_none()
+    assert plan_delta("a", 0, relaxed, leases).is_some()
+    assert leases.release("cursor")
+    hold.kind = .ItemHold
+    hold.held_uuids.push(id.clone())
+    assert leases.acquire(hold)
+    assert plan_delta("a", 0, sample_lane(200,id), leases).is_none()
+}
+
+test "two agents and human plan at seq zero, rebase safely and undo separately" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let doc = kicad_doc.new()
+    let a = plan_delta("power", 0, sample_lane(0, "00000000-0000-4000-8000-000000000001"), reg).unwrap_or(pcbnew.coedit.OperationDelta.new("",0,""))
+    let b = plan_delta("rf", 0, sample_lane(100, "00000000-0000-4000-8000-000000000002"), reg).unwrap_or(pcbnew.coedit.OperationDelta.new("",0,""))
+    let h = plan_delta("", 0, sample_lane(200, "00000000-0000-4000-8000-000000000003"), reg).unwrap_or(pcbnew.coedit.OperationDelta.new("",0,""))
+    let contested = plan_delta("rf", 0, sample_lane(0, "00000000-0000-4000-8000-000000000004"), reg).unwrap_or(pcbnew.coedit.OperationDelta.new("",0,""))
+    assert a.touched_uuids.len() == 1 && a.touched_nets[0] == 1
+    let hold = kicad_doc.Region { x1: -1, y1: -1, x2: 1, y2: 1, layers: 1 }
+    assert kicad_doc.claim(mut doc.leases, "", true, [], [hold], 0, 10).status == "ok"
+    assert commit_route(mut doc, [], a, 1) == "BUSY"
+    assert kicad_doc.sequence(doc) == 0
+    assert commit_route(mut doc, [], a, 11) == "OK"
+    assert commit_route(mut doc, [a.clone()], contested, 12) == "STALE"
+    assert commit_route(mut doc, [a.clone()], h, 13) == "OK"
+    assert commit_route(mut doc, [a.clone(), h.clone()], b, 14) == "OK"
+    assert kicad_doc.count(doc) == 3
+    assert kicad_doc.undo(mut doc, "power")
+    assert kicad_doc.item(doc, a.touched_uuids[0]).is_none()
+    assert kicad_doc.item(doc, b.touched_uuids[0]).is_some()
+    assert kicad_doc.item(doc, h.touched_uuids[0]).is_some()
+}
+
+test "foreign item hold stops shove and same-net pair extension" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let id = "00000000-0000-4000-8000-000000000005"
+    let lease = pcbnew.coedit.RegionLease { lease_id: "active", actor_id: "",
+        bbox: pcbnew.coedit.BBoxNm.empty_box(), held_uuids: [id.clone()], kind: .ItemHold }
+    assert reg.acquire(lease)
+    let input = r#"{"op":"shove","world_ids":["ID"],"world":[{"a":{"x":100,"y":-25},"b":{"x":100,"y":25},"trace":{"net":2,"width":10,"layers":1,"movable":true}}],"path":[{"a":{"x":0,"y":0},"b":{"x":200,"y":0},"trace":{"net":1,"width":10,"layers":1}}]}"#.replace("ID",id)
+    let r = std.json.decode<Request>(input)?
+    r.actor_id = "rf"
+    assert shove(r.path, r.world, 200, 20).is_some()
+    add_guards(mut r, reg)
+    assert protect(mut r)
+    assert shove(r.path, r.world, 200, 20).is_none()
+    assert diff_pair(r.path, pt(0, 20), 2, 5, r.world).is_none()
+}
+
+test "optimizer cannot shortcut through a foreign region" {
+    let input = r#"{"op":"optimize-tracks","world":[],"actor_id":"a","guards":[{"actor_id":"","area":{"min_x":90,"min_y":-10,"max_x":110,"max_y":10}}]}"#
+    let r = std.json.decode<Request>(input)?
+    assert protect(mut r)
+    let t = copper(1)
+    let path: Vec<Segment> = [
+        Segment { a: pt(0,0), b: pt(50,50), trace: t },
+        Segment { a: pt(50,50), b: pt(150,50), trace: t },
+        Segment { a: pt(150,50), b: pt(200,0), trace: t },
+    ]
+    assert (optimize_tracks(path, []) ?? []).len() == 1
+    assert (optimize_tracks(path, r.world) ?? []).len() == 3
+}
