@@ -281,12 +281,23 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     batch.flush();
     batch.paint(w, [0.; 2]);
     let submitted = std::time::Instant::now();
+    let last = view.stats.get();
+    let frame = last.frames + 1;
     view.stats.set(super::FrameStats {
         submitted: Some(submitted),
         paint_time: submitted - start,
         complete: cache.stream.is_none() && !cache.failed,
-        frames: view.stats.get().frames + 1,
+        frames: frame,
         items: scene.items.len(),
+        ..last
+    });
+    let stats = std::rc::Rc::downgrade(&view.stats);
+    w.after_present(move |_, _| {
+        if let Some(stats) = stats.upgrade() {
+            let mut latest = stats.get();
+            latest.record_present(frame, std::time::Instant::now());
+            stats.set(latest);
+        }
     });
 }
 

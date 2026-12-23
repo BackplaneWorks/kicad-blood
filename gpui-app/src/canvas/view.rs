@@ -65,15 +65,41 @@ impl Transform {
     }
 }
 
-/// Monotonic CPU paint measurements. The GPU presents after submission.
+/// Monotonic times for a single viewport. GPUI invokes after_present after
+/// its platform present/flush, which does not measure physical scan-out.
+/// An idle gap is part of the interval; sample it only during active gestures.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     pub submitted: Option<std::time::Instant>,
+    pub last_presented: Option<std::time::Instant>,
+    /// First complete display list presented since viewport creation.
+    pub first_complete: Option<std::time::Instant>,
+    pub present_interval: Option<std::time::Duration>,
+    /// Number of the most recent submitted frame to reach present.
+    pub presented_frame: u64,
     pub paint_time: std::time::Duration,
     pub complete: bool,
     pub frames: u64,
     pub items: usize,
 }
+impl FrameStats {
+    pub(super) fn record_present(&mut self, frame: u64, at: std::time::Instant) {
+        // A later draw can supersede an unpresented one. GPUI drains both
+        // callbacks on the same present, so only the newest draw counts.
+        if frame != self.frames || frame <= self.presented_frame {
+            return;
+        }
+        self.presented_frame = frame;
+        self.present_interval = self
+            .last_presented
+            .map(|prev| at.saturating_duration_since(prev));
+        self.last_presented = Some(at);
+        if self.complete {
+            self.first_complete.get_or_insert(at);
+        }
+    }
+}
+
 pub(super) fn valid_camera(center: XY, scale: f64) -> bool {
     center.iter().all(|v| v.is_finite() && v.abs() <= 1e9) && (0.001..=100000.).contains(&scale)
 }
@@ -224,4 +250,28 @@ fn remote_camera_validates_before_replacing() {
     assert!(!view.set_camera([f64::NAN, 0.], 11.));
     assert!(!view.set_camera([0., 1.], 0.));
     assert_eq!(view.camera(), ([-17., 0.1], 3.));
+}
+
+#[test]
+fn presentation_skips_superseded_and_incomplete_draws() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut stats = FrameStats {
+        frames: 2,
+        ..Default::default()
+    };
+    stats.record_present(1, t);
+    assert_eq!(stats.last_presented, None);
+    stats.record_present(2, t);
+    assert_eq!(stats.last_presented, Some(t));
+    assert_eq!(stats.first_complete, None);
+    let dt = Duration::from_millis(8);
+    stats.frames = 3;
+    stats.complete = true;
+    stats.record_present(3, t + dt);
+    assert_eq!(stats.present_interval, Some(dt));
+    stats.frames = 4;
+    stats.record_present(4, t + dt * 2);
+    assert_eq!(stats.first_complete, Some(t + dt));
+    assert_eq!(stats.presented_frame, 4);
 }
