@@ -142,6 +142,30 @@ pub struct Document {
     saved: u64,
 }
 
+/// Blood reserves the empty actor for the local person. Never let an absent
+/// or malformed IPC identity silently use the person's undo stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Actor<'a> {
+    Person,
+    Agent(&'a str),
+}
+
+impl<'a> Actor<'a> {
+    fn agent(id: &'a str) -> Result<Self, String> {
+        if id.trim().is_empty() || id != id.trim() || id.chars().any(char::is_control) {
+            Err("Expected a nonempty agent identity without surrounding whitespace or control characters".into())
+        } else {
+            Ok(Self::Agent(id))
+        }
+    }
+    fn blood_id(self) -> &'a str {
+        match self {
+            Self::Person => "",
+            Self::Agent(id) => id,
+        }
+    }
+}
+
 trait Session {
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
@@ -151,9 +175,9 @@ trait Session {
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
     fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String>;
-    fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String>;
-    fn undo(&mut self) -> Result<(), String>;
-    fn redo(&mut self) -> Result<(), String>;
+    fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
+    fn undo(&mut self, actor: &str) -> Result<(), String>;
+    fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
     fn properties(&mut self, id: u64) -> Result<Properties, String>;
     fn check(&mut self) -> Result<Vec<Marker>, String>;
@@ -221,13 +245,22 @@ impl Document {
         self.engine.net_items(name)
     }
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
-        self.engine.apply(edit)
+        self.engine.apply(Actor::Person.blood_id(), edit)
     }
     pub fn undo(&mut self) -> Result<(), String> {
-        self.engine.undo()
+        self.engine.undo(Actor::Person.blood_id())
     }
     pub fn redo(&mut self) -> Result<(), String> {
-        self.engine.redo()
+        self.engine.redo(Actor::Person.blood_id())
+    }
+    pub fn apply_actor(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String> {
+        self.engine.apply(Actor::agent(actor)?.blood_id(), edit)
+    }
+    pub fn undo_actor(&mut self, actor: &str) -> Result<(), String> {
+        self.engine.undo(Actor::agent(actor)?.blood_id())
+    }
+    pub fn redo_actor(&mut self, actor: &str) -> Result<(), String> {
+        self.engine.redo(Actor::agent(actor)?.blood_id())
     }
     pub fn layers(&mut self) -> Result<Vec<LayerInfo>, String> {
         self.engine.layers()
@@ -251,4 +284,15 @@ fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
 fn document_can_move_from_worker_to_ui() {
     fn assert_send<T: Send>() {}
     assert_send::<Document>();
+}
+
+#[test]
+fn ipc_history_cannot_fall_back_to_person() {
+    assert_eq!(Actor::Person.blood_id(), "");
+    for invalid in ["", " ", "agent\0power", "\n", " agent-rf"] {
+        assert!(Actor::agent(invalid).is_err());
+    }
+    for id in ["agent-power", "agent-rf", "human", "機器"] {
+        assert_eq!(Actor::agent(id).unwrap().blood_id(), id);
+    }
 }
