@@ -84,6 +84,41 @@ pub enum IpcCommand {
     },
     Undo,
     Redo,
+    UndoActor {
+        actor_id: String,
+    },
+    RedoActor {
+        actor_id: String,
+    },
+    SubscribeEvents {
+        since_seq: u64,
+    },
+    LeaseAcquire {
+        actor_id: String,
+        label: String,
+        bbox_mm: [f64; 4],
+        item_ids: Vec<u64>,
+        op_label: String,
+    },
+    LeaseRelease {
+        lease_id: Option<u64>,
+        actor_id: Option<String>,
+    },
+    PresenceUpdate {
+        actor_id: String,
+        label: String,
+        cursor_mm: Option<[f64; 2]>,
+        op_label: String,
+    },
+    DeltaApply {
+        seq: u64,
+        actor_id: String,
+        op: String,
+        added_ids: Vec<u64>,
+        updated_ids: Vec<u64>,
+        removed_ids: Vec<u64>,
+        affected_bbox_mm: Option<[f64; 4]>,
+    },
     RunErc,
     RunDrc,
     EditApply {
@@ -225,6 +260,145 @@ impl IpcCommand {
             }
             "undo" => Ok(Self::Undo),
             "redo" => Ok(Self::Redo),
+            "undo.actor" | "UndoActor" => {
+                let actor_id = params
+                    .get("actor_id")
+                    .or_else(|| params.get("actor"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("human")
+                    .to_string();
+                Ok(Self::UndoActor { actor_id })
+            }
+            "redo.actor" | "RedoActor" => {
+                let actor_id = params
+                    .get("actor_id")
+                    .or_else(|| params.get("actor"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("human")
+                    .to_string();
+                Ok(Self::RedoActor { actor_id })
+            }
+            "events.subscribe" | "SubscribeEvents" => {
+                let since_seq = params.get("since_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                Ok(Self::SubscribeEvents { since_seq })
+            }
+            "lease.acquire" | "AcquireLease" => {
+                let actor_id = params
+                    .get("actor_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "lease.acquire requires 'actor_id'".to_string())?
+                    .to_string();
+                let label = params
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&actor_id)
+                    .to_string();
+                let b = params
+                    .get("bbox_mm")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 4)
+                    .ok_or_else(|| "lease.acquire requires 'bbox_mm' [x0,y0,x1,y1]".to_string())?;
+                let bbox_mm = [
+                    b[0].as_f64().unwrap_or(0.0),
+                    b[1].as_f64().unwrap_or(0.0),
+                    b[2].as_f64().unwrap_or(0.0),
+                    b[3].as_f64().unwrap_or(0.0),
+                ];
+                let item_ids = params
+                    .get("item_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+                    .unwrap_or_default();
+                let op_label = params
+                    .get("op_label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(Self::LeaseAcquire {
+                    actor_id,
+                    label,
+                    bbox_mm,
+                    item_ids,
+                    op_label,
+                })
+            }
+            "lease.release" | "ReleaseLease" => {
+                let lease_id = params.get("lease_id").and_then(|v| v.as_u64());
+                let actor_id = params
+                    .get("actor_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                Ok(Self::LeaseRelease { lease_id, actor_id })
+            }
+            "presence.update" | "UpdatePresence" => {
+                let actor_id = params
+                    .get("actor_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "presence.update requires 'actor_id'".to_string())?
+                    .to_string();
+                let label = params
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&actor_id)
+                    .to_string();
+                let cursor_mm = params
+                    .get("cursor_mm")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 2)
+                    .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]));
+                let op_label = params
+                    .get("op_label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(Self::PresenceUpdate {
+                    actor_id,
+                    label,
+                    cursor_mm,
+                    op_label,
+                })
+            }
+            "delta.apply" | "DeltaEvent" => {
+                let seq = params.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let actor_id = params
+                    .get("actor_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("agent")
+                    .to_string();
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mutate")
+                    .to_string();
+                let ids_field = |k: &str| {
+                    params
+                        .get(k)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+                        .unwrap_or_default()
+                };
+                let affected_bbox_mm = params
+                    .get("affected_bbox_mm")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 4)
+                    .and_then(|a| {
+                        Some([
+                            a[0].as_f64()?,
+                            a[1].as_f64()?,
+                            a[2].as_f64()?,
+                            a[3].as_f64()?,
+                        ])
+                    });
+                Ok(Self::DeltaApply {
+                    seq,
+                    actor_id,
+                    op,
+                    added_ids: ids_field("added_ids"),
+                    updated_ids: ids_field("updated_ids"),
+                    removed_ids: ids_field("removed_ids"),
+                    affected_bbox_mm,
+                })
+            }
             "erc.run" | "RunErc" => Ok(Self::RunErc),
             "drc.run" | "RunDrc" => Ok(Self::RunDrc),
             "edit.apply" | "CreateItems" | "UpdateItems" | "DeleteItems" => {

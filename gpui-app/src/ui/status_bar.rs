@@ -1,7 +1,7 @@
 //! KiCad bottom status bar: live cursor coordinates, dx/dy, grid, mm/mil toggle,
 //! active layer indicator, zoom, and startup latency / FPS telemetry.
 
-use gpui::{MouseButton, SharedString, div, prelude::*, px};
+use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb};
 
 use crate::theme::{Theme, layer_color};
 use crate::ui::{UiAction, UiCallback};
@@ -87,6 +87,14 @@ impl IpcStatus {
     }
 }
 
+/// Compact live presence pill for a concurrent agent editing another board area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusActorPill {
+    pub label: String,
+    pub op_label: String,
+    pub color_rgb: u32,
+}
+
 /// Live status bar state.
 #[derive(Debug, Clone)]
 pub struct StatusBarState {
@@ -101,6 +109,8 @@ pub struct StatusBarState {
     pub startup_ms: Option<f64>,
     pub timings: StartupTimings,
     pub ipc: IpcStatus,
+    pub active_actors: Vec<StatusActorPill>,
+    pub takeover_banner: Option<String>,
     pub fps: Option<f32>,
 }
 
@@ -118,6 +128,8 @@ impl Default for StatusBarState {
             startup_ms: None,
             timings: StartupTimings::default(),
             ipc: IpcStatus::Disconnected,
+            active_actors: Vec::new(),
+            takeover_banner: None,
             fps: None,
         }
     }
@@ -235,7 +247,39 @@ pub fn render_status_bar(
                         .text_size(px(10.0))
                         .text_color(if ipc_live { theme.ok() } else { theme.faint() })
                         .child(SharedString::from(ipc_text)),
-                ),
+                )
+                .children(state.active_actors.iter().take(4).map(|actor| {
+                    let text = if actor.op_label.is_empty() {
+                        actor.label.clone()
+                    } else {
+                        format!("{}: {}", actor.label, actor.op_label)
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .bg(theme.panel())
+                        .border_1()
+                        .border_color(rgb(actor.color_rgb))
+                        .text_size(px(10.0))
+                        .text_color(theme.text())
+                        .child(div().w(px(6.0)).h(px(6.0)).bg(rgb(actor.color_rgb)))
+                        .child(SharedString::from(text))
+                }))
+                .when_some(state.takeover_banner.clone(), |el, banner| {
+                    el.child(
+                        div()
+                            .px_1()
+                            .bg(theme.active())
+                            .border_1()
+                            .border_color(theme.warn())
+                            .text_size(px(10.0))
+                            .text_color(theme.warn())
+                            .child(SharedString::from(banner)),
+                    )
+                }),
         )
         .child(
             div()
