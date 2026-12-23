@@ -1,5 +1,6 @@
 //! KiCad's default hotkeys. Which command a key means depends on the editor (`B` draws a bus in a
 //! schematic and fills zones on a board).
+//! One departure: Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Schematic,
@@ -89,7 +90,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "v") if kind == Pcb => Via,
         (true, true, false, "x") if kind == Pcb => Via,
         (false, _, false, "/") => Posture,
-        (true, true, false, "z") if kind == Pcb => Zone,
+        (false, true, false, "z") if kind == Pcb => Zone,
         (false, false, false, "b") if kind == Pcb => FillZones,
         (true, true, false, "l") if kind == Pcb => Line,
         (true, true, false, "m") => Measure,
@@ -97,7 +98,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "a") => SelectAll,
         (true, false, false, "z") => Undo,
         (true, false, false, "y") => Redo,
-        (true, true, false, "z") if kind == Schematic => Redo,
+        (true, true, false, "z") => Redo,
         (true, false, false, "s") => Save,
         (true, true, false, "s") => SaveAs,
         (false, false, false, "home") | (true, false, false, "0") => Fit,
@@ -129,7 +130,8 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "x"), Some(Command::Flip));
         assert_eq!(at(Kind::Pcb, "x"), Some(Command::Route));
         assert_eq!(at(Kind::Pcb, "w"), None);
-        assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Zone));
+        assert_eq!(command(Kind::Pcb, "z", false, true, false), Some(Command::Zone));
+        assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));
         assert_eq!(command(Kind::Schematic, "z", true, true, false), Some(Command::Redo));
     }
 }
