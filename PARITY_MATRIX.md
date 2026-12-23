@@ -169,3 +169,11 @@ Blood 0.0.20 passed `blood check` (`ok: check`) and **11/11** tests in `pkg/eesc
 
 Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`: `SchGetHierarchy`, `SchQueryConnectivity`, `SchUpsertWire`, `SchUpsertBus`, `SchUpsertLocalLabel` rejecting `global_label` by default) were verified by reopening saved `.kicad_sch` output in real `kicad-cli sch export netlist` with zero errors. Auto-generated unnamed-net name matching (e.g. unit-letter suffix ordering) and `pkg/kicad_ffi` C-ABI transport binding remain open.
 
+
+### Concurrent zone edits (52b57cd)
+
+`pcbnew.zone_delta.prepare` stages UUID edits with the trusted actor, base sequence, net names and old/new extents. `operation` maps these to `pcbnew.coedit.OperationDelta` using host net IDs. `apply` checks recorded intervening changes and calls `kicad_doc.atomic_at` with live item and region leases. Use one journal per document, calling `observe` with trusted swept extents and affected nets for commits from other engines. Missing history, changed shared nets or overlapping edits require a fresh plan. The layer R-tree and net lookup return dirty zone indices. Arc outlines conservatively reserve the entire board.
+
+Run `blood test zone_delta_tests.blood zone_io_tests.blood polygon_test.blood` from `pkg/pcbnew` (17/17 native and 17/17 VM). Coverage includes late human leases, whole-batch rejection, actor undo, and a synthetic route invalidating nearby copper while allowing a distant edit.
+
+Build `blood build pcbnew.zone_delta.main -o PROBE` and run `PROBE BOARD` on Quad Power Profiler. In five runs, three actors starting at one snapshot changed three disjoint contour start vertices, preserving copper. Each run merged all three changes, rejected a stale retry, verified the resulting contours across all 82 front-layer zone records and restored byte-identical text after three actor undos. Median preparation was 69 µs. Median commit plus dirty-index query time for all three changes was 21 µs. These measurements exclude loading, indexing, rendering and fill computation. The replay simulates interleaved commits in memory. Live IPC, concurrent mixed routing/placement and ERC/DRC after a geometry-changing refill remain unverified.
