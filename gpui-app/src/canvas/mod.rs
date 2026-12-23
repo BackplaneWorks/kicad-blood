@@ -1,6 +1,8 @@
 //! GPUI drawing surface. Input belongs to the embedding pane so that menus,
 //! keyboard focus and tools can share one editor state.
 mod paint;
+/// Newstroke advance in multiples of the requested text height.
+pub use paint::text_width;
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{Rect, Viewport, XY};
