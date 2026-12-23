@@ -2,4 +2,5 @@
 pub mod keymap;
 pub mod pane;
 pub mod sexpr;
+pub mod shared;
 pub mod tools;

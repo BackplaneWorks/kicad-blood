@@ -1,6 +1,7 @@
 //! KiCad editor in Rust and GPUI over the Blood engine. No wxWidgets, GTK or Qt.
 #![recursion_limit = "256"]
 pub mod canvas;
+pub mod coedit;
 pub mod editors;
 pub mod engine;
 pub mod ipc;

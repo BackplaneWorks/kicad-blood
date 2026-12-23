@@ -1,9 +1,11 @@
 //! `KicadBloodPane`: the whole editor as one GPUI view, for the standalone window and for embedding
 //! in Backplane. Keys, menus and IPC requests all end in the same methods here.
 use super::keymap::{self, Command, Kind};
+use super::shared::{self, Shared};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::engine::{Document, LayerInfo};
+use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID};
 use crate::ipc::{IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
@@ -34,6 +36,9 @@ struct Sheet {
     view: Viewport,
     tools: Tools,
     layers: Vec<LayerInfo>,
+    shared: Shared,
+    /// Changed since the panels last read it.
+    stale: bool,
 }
 
 struct Pick<'a> {
@@ -112,7 +117,7 @@ impl Sheet {
     fn new((doc, scene, layers): (Document, Scene, Vec<LayerInfo>)) -> Self {
         let mut view = Viewport::default();
         view.fit(scene.bounds());
-        Self { doc, scene, view, tools: Tools::default(), layers }
+        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), stale: true }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -121,9 +126,34 @@ impl Sheet {
         self.scene.colors = old.colors;
         self.scene.highlighted = old.highlighted;
         self.scene.markers = old.markers;
+        self.scene.presence = old.presence;
+        self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
         Ok(())
+    }
+    fn bounds_of(&self, ids: &[u64]) -> Option<Rect> {
+        self.scene.items().iter().filter(|i| ids.contains(&i.id)).map(|i| i.bounds()).reduce(shared::union)
+    }
+    /// The items an edit changes and the area it covers.
+    fn reach(&self, edit: &Edit) -> (Vec<u64>, Option<Rect>) {
+        let ids = shared::touches(edit).0;
+        let area = shared::area(edit, if ids.is_empty() { None } else { self.bounds_of(&ids) });
+        (ids, area)
+    }
+    /// Tell the others what the person holds or is drawing.
+    fn publish(&mut self) -> Option<String> {
+        let editing = self.tools.busy() && !self.tools.selecting();
+        let mut held = self.scene.selection_bounds();
+        if editing {
+            held = self.scene.overlay.iter().map(|i| i.bounds()).fold(held, |a, b| {
+                Some(a.map_or(b, |a| shared::union(a, b)))
+            });
+        }
+        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+        let taken = self.shared.person(held.map(|area| (area, ids)), editing);
+        self.scene.presence = self.shared.presence();
+        taken.first().map(|t| t.displaced_actor_id.clone())
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
@@ -166,11 +196,12 @@ struct Prompt {
     value: String,
 }
 
-/// An IPC transaction: edits so far, and whether the person has edited in between.
+/// An agent's open transaction. It can be rolled back whole, whatever others did meanwhile,
+/// because undo is kept per actor.
 struct Transaction {
-    id: u64,
+    actor: String,
+    mode: EditorMode,
     edits: usize,
-    mixed: bool,
 }
 
 pub struct KicadBloodPane {
@@ -182,8 +213,12 @@ pub struct KicadBloodPane {
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     ipc: IpcBridge,
-    transaction: Option<Transaction>,
-    transactions: u64,
+    transactions: HashMap<u64, Transaction>,
+    transaction_count: u64,
+    /// A timer is waiting to clear marks and expired regions.
+    expiring: bool,
+    /// The board changed since the 3D page last drew it.
+    stale_3d: bool,
     message: Option<String>,
     loading: Option<PathBuf>,
     panning: Option<Point<Pixels>>,
@@ -194,6 +229,32 @@ pub struct KicadBloodPane {
 
 const FRONT: &str = "F.Cu";
 const BACK: &str = "B.Cu";
+
+/// An edit's name on the wire.
+fn op_name(edit: &Edit) -> &'static str {
+    match edit {
+        Edit::Move { .. } => "move",
+        Edit::Drag { .. } => "drag",
+        Edit::Rotate { .. } => "rotate",
+        Edit::Flip { .. } => "flip",
+        Edit::Delete { .. } => "delete",
+        Edit::Duplicate { .. } => "duplicate",
+        Edit::PlaceSymbol { .. } => "place_symbol",
+        Edit::PlaceFootprint { .. } => "place_footprint",
+        Edit::Wire { .. } => "wire",
+        Edit::Junction { .. } => "junction",
+        Edit::NoConnect { .. } => "no_connect",
+        Edit::Label { .. } => "label",
+        Edit::Route { .. } => "route",
+        Edit::Zone { .. } => "zone",
+        Edit::Graphic { .. } => "graphic",
+        Edit::Text { .. } => "text",
+        Edit::SetProperty { .. } => "set_property",
+        Edit::Annotate => "annotate",
+        Edit::FillZones => "fill_zones",
+        Edit::UpdateFromSchematic { .. } => "update_from_schematic",
+    }
+}
 
 fn editor_for(path: &Path) -> Result<EditorMode, String> {
     match path.extension().and_then(|e| e.to_str()) {
@@ -234,8 +295,10 @@ impl KicadBloodPane {
             viewer: None,
             prompt: None,
             ipc,
-            transaction: None,
-            transactions: 0,
+            transactions: HashMap::new(),
+            transaction_count: 0,
+            expiring: false,
+            stale_3d: false,
             message,
             loading: None,
             panning: None,
@@ -357,6 +420,10 @@ impl KicadBloodPane {
                     this.enter(mode, cx);
                     this.opening = Some((asked, asked.elapsed().as_secs_f64() * 1e3));
                 }
+                if last.is_none() {
+                    this.ui.toolbar.project_title =
+                        path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                }
                 if !errors.is_empty() {
                     this.message = Some(errors.join("; "));
                 }
@@ -406,17 +473,22 @@ impl KicadBloodPane {
         self.sync();
     }
 
-    /// The 3D page shows the board as last saved.
+    /// The board as it stands, unsaved edits included.
+    fn board_3d(&mut self) -> Result<impl FnOnce() -> Result<viewer3d::Board3dSummary, String> + Send + use<>, String> {
+        let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
+        let (text, path) = (sheet.doc.text()?, sheet.doc.path().to_owned());
+        Ok(move || {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            viewer3d::Board3dSummary::from_text_named(&name, &text, Some(path))
+        })
+    }
     fn open_3d(&mut self, cx: &mut Context<Self>) {
-        let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else {
-            self.message = Some("Open a board to see it in 3D".into());
-            return;
+        self.stale_3d = false;
+        let read = match self.board_3d() {
+            Ok(read) => read,
+            Err(e) => return self.message = Some(format!("3D: {e}")),
         };
-        if sheet.doc.dirty() {
-            self.message = Some("3D shows the board as last saved".into());
-        }
-        let path = sheet.doc.path().to_owned();
-        let task = cx.background_executor().spawn(async move { viewer3d::Board3dSummary::from_kicad_pcb(&path) });
+        let task = cx.background_executor().spawn(async move { read() });
         cx.spawn(async move |this, cx| {
             let board = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -429,6 +501,17 @@ impl KicadBloodPane {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+    /// After a change, while the 3D page is showing. A burst of edits makes one update.
+    fn update_3d(&mut self, cx: &mut Context<Self>) {
+        if self.mode() != EditorMode::Viewer3D || !std::mem::take(&mut self.stale_3d) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            let _ = this.update(cx, |this, cx| this.open_3d(cx));
         })
         .detach();
     }
@@ -451,21 +534,24 @@ impl KicadBloodPane {
 
     // Edits
 
-    /// Everything that changes a document comes through here.
-    fn apply(&mut self, edits: &[Edit], from_ipc: bool) -> Result<Vec<u64>, String> {
+    /// The person's edits. An agent's region under one is taken over.
+    fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         if edits.is_empty() {
             return Ok(vec![]);
         }
         let sheet = self.sheet()?;
-        let (mut changed, mut done, mut failed) = (vec![], 0, None);
+        let (mut changed, mut failed, mut displaced) = (vec![], None, None);
         for edit in edits {
+            let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
-                Ok(ids) => {
+                Ok(made) => {
                     if matches!(edit, Edit::Duplicate { .. }) {
-                        sheet.tools.selection = ids.iter().copied().collect();
+                        sheet.tools.selection = made.iter().copied().collect();
                     }
-                    changed.extend(ids);
-                    done += 1;
+                    let taken = sheet.shared.person_edited(&ids, area);
+                    sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
+                    changed.extend(made);
+                    displaced = displaced.or(taken.first().map(|t| t.displaced_actor_id.clone()));
                 }
                 Err(e) => {
                     failed = Some(e);
@@ -473,29 +559,92 @@ impl KicadBloodPane {
                 }
             }
         }
+        if let Some(actor) = displaced {
+            self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
+        }
+        let mode = self.mode();
         // Even after a failure, show what the document now holds.
-        let refreshed = if done > 0 { sheet.refresh() } else { Ok(()) };
-        if done > 0 {
-            if let Some(tx) = &mut self.transaction {
-                if from_ipc { tx.edits += done } else { tx.mixed = true }
-            }
+        let refreshed = self.refresh(mode);
+        failed.map_or(refreshed.map(|_| changed), Err)
+    }
+    /// An agent's edit, on the document it named, whatever the person has on screen.
+    fn apply_agent(
+        &mut self,
+        mode: EditorMode,
+        actor: &str,
+        tx: Option<u64>,
+        edit: &Edit,
+    ) -> Result<Vec<u64>, String> {
+        let open = self.transactions.iter().find(|(_, t)| t.actor == actor && t.mode == mode).map(|(id, _)| *id);
+        if open != tx {
+            return Err(match open {
+                Some(id) => format!("Transaction {id} is open; pass its tx_id"),
+                None => "No such transaction".into(),
+            });
         }
-        match failed {
-            Some(e) => Err(e),
-            None => refreshed.map(|_| changed),
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        let (ids, area) = sheet.reach(edit);
+        sheet.shared.allows(actor, &ids, area)?;
+        let made = sheet.doc.apply_actor(actor, edit)?;
+        sheet.shared.record(actor, op_name(edit), made.clone());
+        if let Some(tx) = tx.and_then(|id| self.transactions.get_mut(&id)) {
+            tx.edits += 1;
         }
+        self.refresh(mode)?;
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        let after = sheet.bounds_of(&made);
+        sheet.shared.mark(actor, after.or(area));
+        Ok(made)
+    }
+    fn refresh(&mut self, mode: EditorMode) -> Result<(), String> {
+        self.stale_3d |= mode == EditorMode::Pcb;
+        self.sheets.get_mut(&mode).ok_or("That document is not open")?.refresh()
     }
     fn commit(&mut self, edits: Vec<Edit>) {
-        let result = self.apply(&edits, false).map(|_| ());
+        let result = self.apply(&edits).map(|_| ());
         self.say(result);
     }
+    /// The person's own undo and redo. Agents' work stays.
     fn history(&mut self, redo: bool) -> Result<(), String> {
-        if let Some(tx) = &mut self.transaction {
-            tx.mixed = true;
-        }
         let sheet = self.sheet()?;
         if redo { sheet.doc.redo()? } else { sheet.doc.undo()? }
-        sheet.refresh()
+        sheet.shared.record(HUMAN_ACTOR_ID, if redo { "redo" } else { "undo" }, vec![]);
+        let mode = self.mode();
+        self.refresh(mode)
+    }
+    fn history_agent(&mut self, mode: EditorMode, actor: &str, redo: bool) -> Result<(), String> {
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        if redo { sheet.doc.redo_actor(actor)? } else { sheet.doc.undo_actor(actor)? }
+        sheet.shared.record(actor, if redo { "redo" } else { "undo" }, vec![]);
+        self.refresh(mode)
+    }
+
+    /// Clears marks and expired regions when they are due, without a running clock.
+    fn expire_later(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let Some(wait) = self.sheets.values().filter_map(|s| s.shared.next_expiry(now)).min() else { return };
+        if std::mem::replace(&mut self.expiring, true) {
+            return;
+        }
+        // A newer mark can fall due before a long region does.
+        let wait = wait.min(shared::MARK);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.expiring = false;
+                let now = Instant::now();
+                let mut changed = false;
+                for sheet in this.sheets.values_mut() {
+                    changed |= sheet.shared.expire(now);
+                }
+                if changed {
+                    this.sync();
+                    cx.notify();
+                }
+                this.expire_later(cx);
+            });
+        })
+        .detach();
     }
 
     /// Bring the panels and the canvas in line with the document and the tools.
@@ -509,6 +658,16 @@ impl KicadBloodPane {
         sheet.view.mil = self.ui.status_bar.use_mils;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         sheet.show_tools();
+        if let Some(actor) = sheet.publish() {
+            self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
+        }
+        self.ui.status_bar.active_actors = sheet
+            .shared
+            .coedit
+            .remote_actor_badges()
+            .into_iter()
+            .map(|b| ui::status_bar::StatusActorPill { label: b.label, op_label: b.op_label, color_rgb: b.color_rgb })
+            .collect();
         self.ui.toolbar.dirty = sheet.doc.dirty();
         self.ui.toolbar.active_tool = match sheet.tools.mode() {
             Mode::Select => ToolKind::Select,
@@ -538,7 +697,7 @@ impl KicadBloodPane {
 
         let shown = self.ui.properties.selected.as_ref().map(|s| (s.id, s.selection_count));
         let first = sheet.tools.selection.first().copied();
-        if shown != first.map(|id| (id, sheet.tools.selection.len())) || self.ui.toolbar.dirty {
+        if shown != first.map(|id| (id, sheet.tools.selection.len())) || std::mem::take(&mut sheet.stale) {
             match first.map(|id| (id, sheet.doc.properties(id))) {
                 None => self.ui.properties.clear(),
                 Some((id, Ok(fields))) => {
@@ -570,9 +729,9 @@ impl KicadBloodPane {
         }
     }
 
-    fn check(&mut self) -> Result<usize, String> {
-        let kind = if self.mode() == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
-        let sheet = self.sheet()?;
+    fn check(&mut self, mode: EditorMode) -> Result<usize, String> {
+        let kind = if mode == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.check()?;
         sheet.scene.markers = found
             .iter()
@@ -704,7 +863,7 @@ impl KicadBloodPane {
             Ask::Text => Mode::Text(value),
             Ask::Part => place(value),
             Ask::SaveAs => {
-                let result = self.save_as(PathBuf::from(value));
+                let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
             }
             Ask::Property { id, fields, index } => {
@@ -719,14 +878,16 @@ impl KicadBloodPane {
         }
         let _ = (window, cx);
     }
-    fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
-        let sheet = self.sheet()?;
+    fn save_as(&mut self, mode: EditorMode, path: PathBuf) -> Result<(), String> {
+        let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         let path = sheet.doc.path().parent().unwrap_or(Path::new(".")).join(path);
         if path.exists() && path != sheet.doc.path() {
             return Err(format!("{} exists; choose another name", path.display()));
         }
         sheet.doc.save_as(&path)?;
-        self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if mode == self.mode() {
+            self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        }
         Ok(())
     }
 
@@ -815,6 +976,7 @@ impl KicadBloodPane {
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
+        self.ui.status_bar.takeover_banner = None;
         let result = self.run_inner(command, window, cx);
         self.say(result);
         self.sync();
@@ -863,7 +1025,7 @@ impl KicadBloodPane {
                     return Err("Open the board too".into());
                 }
                 self.enter(EditorMode::Pcb, cx);
-                self.apply(&[Edit::UpdateFromSchematic { path }], false)?;
+                self.apply(&[Edit::UpdateFromSchematic { path }])?;
             }
             Highlight => {
                 let sheet = self.sheet()?;
@@ -880,7 +1042,7 @@ impl KicadBloodPane {
                 self.ui.layers.highlighted_net = net;
             }
             FillZones => {
-                self.apply(&[Edit::FillZones], false)?;
+                self.apply(&[Edit::FillZones])?;
             }
             Properties => {
                 let sheet = self.sheet()?;
@@ -899,7 +1061,7 @@ impl KicadBloodPane {
             }
             _ => {
                 let edits = self.tool_command(command, window)?;
-                self.apply(&edits, false)?;
+                self.apply(&edits)?;
             }
         }
         Ok(())
@@ -992,7 +1154,7 @@ impl KicadBloodPane {
             UiAction::RunErc | UiAction::RunDrc => {
                 let mode = if action == UiAction::RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
                 self.enter(mode, cx);
-                let result = self.check().map(|_| ());
+                let result = self.check(mode).map(|_| ());
                 self.say(result);
             }
             UiAction::Export(format) => {
@@ -1121,6 +1283,8 @@ impl KicadBloodPane {
             self.handle(request, window, cx);
         }
         self.sync();
+        self.expire_later(cx);
+        self.update_3d(cx);
         cx.notify();
     }
     fn handle(&mut self, request: IpcEnvelope, _: &mut Window, cx: &mut Context<Self>) {
@@ -1135,16 +1299,75 @@ impl KicadBloodPane {
             IpcCommand::RenderCapture { mode, out_path, width, height } => {
                 return self.capture(&mode, out_path, width, height, request, cx);
             }
-            command => self.answer_ipc(command, cx),
+            command => {
+                let from = (request.actor.clone(), request.document.clone(), request.tx_id);
+                self.answer_ipc(command, from)
+            }
         };
         match result {
             Ok(value) => request.reply_ok(value),
             Err(e) => request.reply_err(e),
         }
     }
-    fn answer_ipc(&mut self, command: IpcCommand, cx: &mut Context<Self>) -> Result<Value, String> {
+    fn close(&mut self, id: u64, actor: &str) -> Result<Transaction, String> {
+        match self.transactions.get(&id) {
+            Some(tx) if tx.actor == actor => Ok(self.transactions.remove(&id).expect("just found")),
+            _ => Err("No such transaction".into()),
+        }
+    }
+    /// The document a request means. One that changes a document must name it when two are open,
+    /// so an agent never edits whichever tab the person has turned to.
+    fn target(&self, document: Option<&str>, changes: bool) -> Result<EditorMode, String> {
+        let modes = [EditorMode::Schematic, EditorMode::Pcb];
+        let open = |m: &EditorMode| self.sheets.contains_key(m);
+        if let Some(name) = document {
+            return modes
+                .into_iter()
+                .filter(open)
+                .find(|m| {
+                    let path = self.sheets[m].doc.path();
+                    Path::new(name) == path
+                        || path.file_name().is_some_and(|f| f == name)
+                        || match m {
+                            EditorMode::Pcb => matches!(name, "pcb" | "board"),
+                            _ => matches!(name, "sch" | "schematic"),
+                        }
+                })
+                .ok_or_else(|| format!("{name} is not open"));
+        }
+        let mut found = modes.into_iter().filter(open);
+        match (found.next(), found.next()) {
+            (None, _) => Err("No document is open".into()),
+            (Some(only), None) => Ok(only),
+            _ if changes => Err("Two documents are open: name one in \"document\"".into()),
+            _ if open(&self.mode()) => Ok(self.mode()),
+            _ => Ok(EditorMode::Pcb),
+        }
+    }
+    fn answer_ipc(
+        &mut self,
+        command: IpcCommand,
+        (actor, document, tx): (Option<String>, Option<String>, Option<u64>),
+    ) -> Result<Value, String> {
         use IpcCommand::*;
         let done = || Ok(json!({}));
+        let changes = !matches!(
+            command,
+            CameraGet | CameraSet { .. } | CameraFit | SelectionGet | SelectionSet { .. } | HighlightSet { .. }
+                | HighlightClear | MarkersSet { .. } | MarkersClear | SubscribeEvents { .. }
+        );
+        let target = self.target(document.as_deref(), changes);
+        macro_rules! sheet {
+            () => {{
+                let mode = target.clone()?;
+                self.sheets.get_mut(&mode).ok_or("That document is not open")?
+            }};
+        }
+        // An agent that gives no name still has its own undo, apart from the person's.
+        let actor = actor.unwrap_or_else(|| "agent".into());
+        if actor == HUMAN_ACTOR_ID {
+            return Err("\"human\" is the person at the editor; use another actor name".into());
+        }
         match command {
             Ping => Ok(json!("pong")),
             Version => Ok(json!({ "editor": env!("CARGO_PKG_VERSION"), "format": 10 })),
@@ -1155,82 +1378,113 @@ impl KicadBloodPane {
                     "loaded_ms": t.t_board_loaded_ms, "ipc_ready_ms": t.t_ipc_ready_ms,
                 }))
             }
-            Save => self.sheet()?.doc.save().and_then(|_| done()),
-            SaveAs { path } => self.save_as(path).and_then(|_| done()),
+            Save => sheet!().doc.save().and_then(|_| done()),
+            SaveAs { path } => {
+                let mode = target?;
+                self.save_as(mode, path).and_then(|_| done())
+            }
             CameraGet => {
-                let (center, scale) = self.sheet()?.view.camera();
+                let (center, scale) = sheet!().view.camera();
                 Ok(json!({ "center_mm": center, "px_per_mm": scale }))
             }
             CameraSet { center_mm, px_per_mm } => {
-                if self.sheet()?.view.set_camera(center_mm, px_per_mm) {
+                if sheet!().view.set_camera(center_mm, px_per_mm) {
                     done()
                 } else {
                     Err("The camera is out of range".into())
                 }
             }
             CameraFit => {
-                let sheet = self.sheet()?;
+                let sheet = sheet!();
                 sheet.view.fit(sheet.scene.bounds());
                 done()
             }
-            SelectionGet => Ok(json!({ "ids": self.sheet()?.tools.selection })),
+            SelectionGet => Ok(json!({ "ids": sheet!().tools.selection })),
             SelectionSet { ids } => {
-                self.sheet()?.tools.selection = ids.into_iter().collect();
+                sheet!().tools.selection = ids.into_iter().collect();
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
-                self.sheet()?.highlight(Some(&net))?;
+                sheet!().highlight(Some(&net))?;
                 self.ui.layers.highlighted_net = Some(net);
                 done()
             }
             HighlightSet { ids, net: None } => {
-                self.sheet()?.scene.highlighted = ids.into_iter().collect();
+                sheet!().scene.highlighted = ids.into_iter().collect();
                 done()
             }
             HighlightClear => {
-                self.sheet()?.highlight(None)?;
+                sheet!().highlight(None)?;
                 self.ui.layers.highlighted_net = None;
                 done()
             }
             MarkersSet { markers } => {
-                self.sheet()?.scene.markers =
+                sheet!().scene.markers =
                     markers.iter().map(|m| canvas::Marker { at: m.at, color: m.color }).collect();
                 done()
             }
             MarkersClear => {
-                self.sheet()?.scene.markers.clear();
+                sheet!().scene.markers.clear();
                 done()
             }
             TxBegin { .. } => {
-                if self.transaction.is_some() {
-                    return Err("A transaction is already open".into());
+                let mode = target?;
+                if self.transactions.values().any(|t| t.actor == actor && t.mode == mode) {
+                    return Err(format!("{actor} already has a transaction open"));
                 }
-                self.sheet()?;
-                self.transactions += 1;
-                self.transaction = Some(Transaction { id: self.transactions, edits: 0, mixed: false });
-                Ok(json!({ "tx_id": self.transactions }))
+                self.transaction_count += 1;
+                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0 });
+                Ok(json!({ "tx_id": self.transaction_count }))
             }
             TxCommit { tx_id } => {
-                let tx = self.transaction.take_if(|t| t.id == tx_id).ok_or("No such transaction")?;
+                let tx = self.close(tx_id, &actor)?;
                 Ok(json!({ "edits": tx.edits }))
             }
             TxRollback { tx_id } => {
-                let tx = self.transaction.take_if(|t| t.id == tx_id).ok_or("No such transaction")?;
-                if tx.mixed {
-                    return Err("The person edited meanwhile, so nothing was rolled back".into());
-                }
-                let sheet = self.sheet()?;
+                let tx = self.close(tx_id, &actor)?;
                 for _ in 0..tx.edits {
-                    sheet.doc.undo()?;
+                    self.history_agent(tx.mode, &actor, false)?;
                 }
-                sheet.refresh()?;
                 Ok(json!({ "undone": tx.edits }))
             }
-            Undo => self.history(false).and_then(|_| done()),
-            Redo => self.history(true).and_then(|_| done()),
+            Undo => self.history_agent(target?, &actor, false).and_then(|_| done()),
+            Redo => self.history_agent(target?, &actor, true).and_then(|_| done()),
+            UndoActor { actor_id } | RedoActor { actor_id } if actor_id != actor => {
+                Err(format!("{actor} cannot undo {actor_id}'s work"))
+            }
+            UndoActor { .. } => self.history_agent(target?, &actor, false).and_then(|_| done()),
+            RedoActor { .. } => self.history_agent(target?, &actor, true).and_then(|_| done()),
+            SubscribeEvents { since_seq } => Ok(sheet!().shared.since(since_seq)),
+            LeaseAcquire { label, bbox_mm, item_ids, op_label, .. } => {
+                let id = sheet!().shared.lease(&actor, &label, bbox_mm, item_ids, &op_label)?;
+                Ok(json!({ "lease_id": id, "seconds": shared::LEASE.as_secs() }))
+            }
+            LeaseRelease { .. } => Ok(json!({ "released": sheet!().shared.coedit.release_lease(None, Some(&actor)) })),
+            PresenceUpdate { label, cursor_mm, op_label, .. } => {
+                sheet!().shared.cursor(ActorPresence {
+                    actor_id: actor,
+                    label,
+                    cursor_mm,
+                    op_label,
+                    color_rgb: None,
+                    updated_at: Instant::now(),
+                });
+                done()
+            }
+            // The document changed underneath, through the engine's own server.
+            DeltaApply { op, added_ids, updated_ids, removed_ids, affected_bbox_mm, .. } => {
+                let mode = target?;
+                self.refresh(mode)?;
+                let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+                let ids: Vec<u64> = added_ids.into_iter().chain(updated_ids).collect();
+                let area = affected_bbox_mm.or_else(|| sheet.bounds_of(&ids));
+                sheet.shared.mark(&actor, area);
+                sheet.shared.record(&actor, &op, ids.into_iter().chain(removed_ids).collect());
+                done()
+            }
             RunErc | RunDrc => {
-                self.enter(if command == RunErc { EditorMode::Schematic } else { EditorMode::Pcb }, cx);
-                let count = self.check()?;
+                let mode = if command == RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
+                let count = self.check(mode)?;
                 let found: Vec<_> = self
                     .ui
                     .erc_drc
@@ -1244,7 +1498,7 @@ impl KicadBloodPane {
                 let fields = params.as_object_mut().ok_or("params must be an object")?;
                 fields.insert("op".into(), op.into());
                 let edit: Edit = serde_json::from_value(params).map_err(|e| e.to_string())?;
-                let ids = self.apply(&[edit], true)?;
+                let ids = self.apply_agent(target?, &actor, tx, &edit)?;
                 Ok(json!({ "ids": ids }))
             }
             Raw { cmd, .. } => Err(format!("Unknown command {cmd}")),
@@ -1261,15 +1515,13 @@ impl KicadBloodPane {
         cx: &mut Context<Self>,
     ) {
         if mode == "3d" {
-            let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else {
-                return request.reply_err("No board is open");
+            let read = match self.board_3d() {
+                Ok(read) => read,
+                Err(e) => return request.reply_err(e),
             };
-            let path = sheet.doc.path().to_owned();
             cx.background_executor()
                 .spawn(async move {
-                    let made = viewer3d::Board3dSummary::from_kicad_pcb(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| viewer3d::Viewer3dView::new(b).capture_png(&out, width, height));
+                    let made = read().and_then(|b| viewer3d::Viewer3dView::new(b).capture_png(&out, width, height));
                     match made {
                         Ok(_) => request.reply_ok(json!({ "path": out })),
                         Err(e) => request.reply_err(e),
@@ -1278,7 +1530,8 @@ impl KicadBloodPane {
                 .detach();
             return;
         }
-        let (scene, camera) = match self.sheet() {
+        let shown = self.target(request.document.as_deref(), false).map(|m| &self.sheets[&m]);
+        let (scene, camera) = match shown {
             Ok(sheet) => (sheet.scene.clone(), sheet.view.camera()),
             Err(e) => return request.reply_err(e),
         };

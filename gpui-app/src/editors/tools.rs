@@ -224,6 +224,10 @@ impl Tools {
     pub fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
     }
+    /// Only choosing items: a press or a marquee, or two points being measured.
+    pub fn selecting(&self) -> bool {
+        self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. })
+    }
     pub fn set_mode(&mut self, mode: Mode) {
         self.phase = Phase::Idle;
         self.mode = mode;
