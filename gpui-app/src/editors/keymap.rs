@@ -1,6 +1,8 @@
 //! KiCad's default hotkeys. Which command a key means depends on the editor (`B` draws a bus in a
 //! schematic and fills zones on a board).
 //! One departure: Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
+use crate::ui::EditorMode;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Schematic,
@@ -52,7 +54,7 @@ pub enum Command {
     ResetOrigin,
     FrontLayer,
     BackLayer,
-    Viewer3d,
+    Page(EditorMode),
     UpdatePcb,
     Palette,
     Export,
@@ -111,7 +113,12 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "space") => ResetOrigin,
         (false, false, false, "pageup") if kind == Pcb => FrontLayer,
         (false, false, false, "pagedown") if kind == Pcb => BackLayer,
-        (false, false, true, "3") => Viewer3d,
+        (false, false, true, "0") => Page(EditorMode::Project),
+        (false, false, true, "1") => Page(EditorMode::Schematic),
+        (false, false, true, "2") => Page(EditorMode::Pcb),
+        (false, false, true, "3") => Page(EditorMode::Viewer3D),
+        (false, false, true, "4") => Page(EditorMode::Symbol),
+        (false, false, true, "5") => Page(EditorMode::Footprint),
         (false, false, false, "f8") => UpdatePcb,
         (true, false, false, "k") | (true, true, false, "p") => Palette,
         (true, false, false, "e") => Export,

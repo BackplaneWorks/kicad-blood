@@ -47,9 +47,50 @@ fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Re
     Ok(())
 }
 
-pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
-    let text = doc.text()?;
-    let path = doc.path();
+/// The document as it was when a check was asked for. `run` needs no document, so it belongs on
+/// a worker; `Document::markers` then ties the report to the live items.
+pub struct Check {
+    text: String,
+    path: PathBuf,
+    revision: u64,
+}
+
+pub struct Report {
+    data: Value,
+    schematic: bool,
+    revision: u64,
+}
+
+impl Document {
+    pub fn start_check(&mut self) -> Result<Check, String> {
+        Ok(Check {
+            text: self.text()?,
+            path: self.path().to_owned(),
+            revision: self.engine.revision(),
+        })
+    }
+    /// Whether the document has changed since the check began.
+    pub fn outdates(&self, report: &Report) -> bool {
+        report.revision != self.engine.revision()
+    }
+    pub fn markers(&mut self, report: &Report) -> Result<Vec<Marker>, String> {
+        markers(self, report)
+    }
+}
+
+impl Check {
+    pub fn run(self) -> Result<Report, String> {
+        run(self)
+    }
+}
+
+fn run(check: Check) -> Result<Report, String> {
+    let Check {
+        text,
+        path,
+        revision,
+    } = check;
+    let path = path.as_path();
     let args = match path.extension().and_then(|s| s.to_str()) {
         Some("kicad_pcb") => ["pcb", "drc"],
         Some("kicad_sch") => ["sch", "erc"],
@@ -114,6 +155,15 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
+    Ok(Report {
+        data,
+        schematic: args[0] == "sch",
+        revision,
+    })
+}
+
+fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
+    let data = &report.data;
     let mut markers = Vec::new();
     let mut append = |list: &Value, group: &str| -> Result<(), String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
@@ -151,7 +201,7 @@ pub(super) fn run(doc: &mut Document) -> Result<Vec<Marker>, String> {
         }
         Ok(())
     };
-    if args[0] == "sch" {
+    if report.schematic {
         for sheet in data["sheets"]
             .as_array()
             .filter(|a| !a.is_empty())
