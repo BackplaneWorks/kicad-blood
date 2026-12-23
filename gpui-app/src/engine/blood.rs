@@ -9,6 +9,9 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "placement.rs"]
+mod placement;
+
 type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
 type Api = &'static Blood;
@@ -42,6 +45,7 @@ fn status(op: &str, code: i32) -> R<()> {
             }
         },
         KB_E_CLAIMED => "item or region claimed by another actor".into(),
+        KB_E_DEPENDENCY => "symbol definition is still in use".into(),
         KB_E_BUSY => "document busy".into(),
         KB_E_STALE => "stale edit".into(),
         KB_E_NOT_FOUND => "item or history entry not found".into(),
@@ -101,8 +105,11 @@ fn slice<T>(v: &[T], start: u32, n: u32) -> R<&[T]> {
 #[derive(Default)]
 struct Doc {
     h: u64,
+    locked: HashMap<u64, bool>,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    kind: u32,
+    project: String,
     items: Vec<Raw>,
     ids: Vec<u64>,
     index: HashMap<u64, usize>,
@@ -198,6 +205,11 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
+    doc.project = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     doc.refresh()?;
     Ok(Box::new(doc))
 }
@@ -219,6 +231,7 @@ impl Doc {
         let mut info = kicad_ffi_Info::default();
         status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
         profile.mark("blood_info");
+        self.kind = info.kind;
         self.rev = info.revision;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
@@ -230,6 +243,7 @@ impl Doc {
         self.ids.clear();
         self.index.clear();
         self.refs = None;
+        self.locked.clear();
         for (i, t) in self.items.iter().enumerate() {
             let id = if t.parent != KB_NONE {
                 *self
@@ -774,8 +788,14 @@ impl Session for Doc {
         let t = self.get(id)?;
         let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
             false
+        } else if let Some(&value) = self.locked.get(&id) {
+            value
         } else {
-            self.expression(t)?.flag("locked")
+            // Hundreds of filled contours can share a single large zone.
+            // Read its source once per revision, including for marquee picks.
+            let value = self.expression(t)?.flag("locked");
+            self.locked.insert(id, value);
+            value
         };
         Ok((kind_name(t).into(), locked))
     }
@@ -802,6 +822,18 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        if matches!(
+            edit,
+            Edit::Route { .. }
+                | Edit::Wire { .. }
+                | Edit::Junction { .. }
+                | Edit::NoConnect { .. }
+                | Edit::PlaceSymbol { .. }
+                | Edit::PlaceFootprint { .. }
+                | Edit::Label { .. }
+        ) {
+            return self.insert(actor, edit);
+        }
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),

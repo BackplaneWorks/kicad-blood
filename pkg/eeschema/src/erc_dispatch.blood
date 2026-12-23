@@ -1,0 +1,181 @@
+namespace eeschema.erc
+
+// ERC over JSON, as docs/IPC_10X.md names it.
+//
+// SchRunErc             {path, texts?, libraries?, sheet_path?}
+// StreamIncrementalErc  the same and known?: {key: rev}
+//
+// `path` is the root sheet. `texts` maps file paths to unsaved text, which wins over the file, so
+// a live editor needs no save. `libraries` is {config, data}: KiCad's settings and data folders;
+// without it the library rules don't run. `sheet_path` is a human path such as `/Power/`.
+//
+// Every finding has a `key` that stays the same while the finding does, and a `rev` that changes
+// with its text, place or severity. A stream sends back what it has as `known` and gets only
+// `changed` findings and `removed` keys.
+
+/// One ERC run.
+pub struct ErcRun { pub model: Model, pub settings: Settings, pub report: Report }
+
+/// The project file beside a root sheet.
+fn project_file(root: str) -> str {
+    if root.ends_with(".kicad_sch") { "${root[0..(root.len() - 10)]}.kicad_pro" } else { "$root.kicad_pro" }
+}
+
+/// Checks the design under a root sheet. `texts` holds unsaved files by path.
+pub fn run_erc(path: str, texts: Map<str, str>, home: Option<LibraryHome>) -> ErcRun
+    needs { std.sys.Fs } fails { BadSheet }
+{
+    let project = project_file(path)
+    let settings = Settings.new()
+    let found = texts.lookup(project)
+    if found.is_none() { found = (try std.sys.Fs.read_text(project)).ok() }
+    let has_project = found.is_some()
+    if found is .Some(text) {
+        settings = Settings.parse(text) catch { std.json.Bad { .. } => { fail BadSheet { file: project, at: 0 } } }
+    }
+    let screens = load_screens_with(path, texts)?
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    let name = if file.ends_with(".kicad_sch") { file[0..(file.len() - 10)].clone() } else { file }
+    let model = Model.build(move screens, settings, name)
+    if home is .Some(h) {
+        let dir = std.path.parent(path) catch { _ => "." }
+        model.check_libraries(h, dir, has_project, settings.symbol_parity)
+    }
+    let report = report(model, settings, check(model, settings))
+    ErcRun { model, settings, report }
+}
+
+/// What to do about a finding, or empty when the message says it all.
+fn Rule.hint(r: Rule) -> str {
+    match r {
+        .PinNotConnected => "Wire the pin, or put a no-connect flag on it."
+        .PinNotDriven => "Connect an output to this net, or change the pin type."
+        .PowerpinNotDriven => "Drive the net from a power output, or add a PWR_FLAG where the supply enters."
+        .NoConnectConnected => "Remove the no-connect flag, or the wire."
+        .NoConnectDangling => "Move the flag onto a pin, or delete it."
+        .LabelDangling => "Move the label onto a wire or pin, or delete it."
+        .IsolatedPinLabel => "Add the label to the other end of the net, or delete it."
+        .SingleGlobalLabel => "Use the label a second time, or make it a local label."
+        .WireDangling => "Connect the wire, or delete it."
+        .UnconnectedWireEndpoint => "Extend the wire to a pin or wire, or shorten it."
+        .EndpointOffGrid => "Move the item onto the connection grid."
+        .FourWayJunction => "Offset one of the wires so that three meet at a point."
+        .MultipleNetNames => "Keep one of the names on this net."
+        .HierLabelMismatch => "Match the sheet's pins with the hierarchical labels inside it."
+        .DuplicateReference => "Annotate again, or change one of the references."
+        .Unannotated => "Annotate the schematic."
+        .DifferentUnitValue => "Give every unit of the symbol the same value."
+        .DifferentUnitFootprint => "Give every unit of the symbol the same footprint."
+        .PinTableError | .PinTableWarning => "Separate the two pins, or correct a pin type."
+        .UnresolvedVariable => "Define the variable, or correct its name."
+        .UndefinedNetclass => "Add the net class to the project, or correct its name."
+        .SimilarLabels | .SimilarPower | .SimilarLabelAndPower => "Use one spelling for both if they are one net."
+        .LibSymbolIssues => "Correct the symbol's library link or the symbol library table."
+        .LibSymbolMismatch => "Update the symbol from its library."
+        .FootprintLinkIssues => "Correct the footprint name or the footprint library table."
+        .FootprintFilters => "Choose a footprint the symbol's filters allow."
+        .MissingUnits | .MissingInputPin | .MissingBidiPin | .MissingPowerInputPin => "Place the missing unit."
+        _ => ""
+    }
+}
+
+priv struct Sent { key: str, rev: str, text: str }
+
+priv fn Row.sent(w: Row, m: Model, key: str) -> Sent {
+    let v = w.violation
+    let o = "\"code\":${std.json.encode(v.rule.key())},\"severity\":${std.json.encode(w.severity.text())}"
+    o.push(",\"message\":${std.json.encode(v.message)},\"excluded\":${w.excluded}")
+    o.push(",\"sheet_path\":${std.json.encode(m.sheets[v.sheet].human_path)}")
+    o.push(",\"sheet_uuid_path\":${std.json.encode(m.sheets[v.sheet].uuid_path)}")
+    let ids = ""
+    let items = ""
+    for i in w.items {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"uuid\":${if i.id.starts_with("~") { "null" } else { std.json.encode(i.id) }},\"text\":${std.json.encode(i.text)},\"at_nm\":[${i.at.x},${i.at.y}]}")
+        if i.id.starts_with("~") { continue }
+        if !ids.is_empty() { ids.push(",") }
+        ids.push(std.json.encode(i.id))
+    }
+    let hint = v.rule.hint()
+    o.push(",\"uuids\":[$ids],\"at_nm\":[${v.at.x},${v.at.y}],\"items\":[$items]")
+    o.push(",\"fix_hint\":${if hint.is_empty() { "null" } else { std.json.encode(hint) }}")
+    let rev = id_from_name(o)
+    Sent { key: key.clone(), rev: rev.clone(), text: "{\"key\":${std.json.encode(key)},\"rev\":\"$rev\",$o}" }
+}
+
+/// Every finding with its own key, in report order.
+priv fn ErcRun.sent(r: ErcRun, sheet: Option<str>) -> Vec<Sent> {
+    let out: Vec<Sent> = []
+    let seen: Map<str, u64> = Map.new()
+    for w in r.report.rows {
+        let n = (seen.lookup(w.key) ?? 0) + 1
+        seen.insert(w.key.clone(), n)
+        if sheet is .Some(p) { if r.model.sheets[w.violation.sheet].human_path != p { continue } }
+        // Findings that share a rule and items are told apart by number.
+        out.push(w.sent(r.model, if n == 1 { w.key.clone() } else { "${w.key} #$n" }))
+    }
+    out
+}
+
+fn json_text(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn text_map(v: std.json.Value, name: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(x) = v.get_view(name) else { return out }
+    if x is .Object { keys, values } {
+        for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].as_str() ?? "") }
+    }
+    out
+}
+
+/// Answers the ERC ops, or None for another op.
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    let name = op.replace("kiapi.backplane.v2.", "")
+    if name != "SchRunErc" && name != "StreamIncrementalErc" { return .None }
+    let v = std.json.Value.parse(input)?
+    let home: Option<LibraryHome> = .None
+    if v.get_view("libraries") is .Some(l) { home = .Some(LibraryHome.new(json_text(l, "config"), json_text(l, "data"))) }
+    let r = run_erc(json_text(v, "path"), text_map(v, "texts"), home) catch {
+        BadSheet { file, at } => return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(file)},\"byte\":$at}")
+    }
+    let sheet: Option<str> = .None
+    if !json_text(v, "sheet_path").is_empty() {
+        let path = json_text(v, "sheet_path")
+        let known = false
+        for s in r.model.sheets { if s.human_path == path { known = true } }
+        if !known { return .Some("{\"ok\":false,\"error\":\"no such sheet\",\"sheet_path\":${std.json.encode(path)}}") }
+        sheet = .Some(path)
+    }
+    let all = r.sent(sheet)
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"ok\":true,\"errors\":${r.report.errors},\"warnings\":${r.report.warnings},\"exclusions\":${r.report.exclusions}")
+    let stream = name == "StreamIncrementalErc"
+    let known = text_map(v, "known")
+    o.push_str(if stream { ",\"changed\":[" } else { ",\"violations\":[" })
+    let first = true
+    let live: Set<str> = Set.new()
+    for f in all {
+        live.insert(f.key.clone())
+        if stream { if known.lookup(f.key) is .Some(rev) { if rev == f.rev { continue } } }
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(f.text)
+    }
+    o.push_str("]")
+    if stream {
+        o.push_str(",\"removed\":[")
+        first = true
+        for k in known.keys() {
+            if live.contains(k) { continue }
+            if !first { o.push_str(",") }
+            first = false
+            o.push_str(std.json.encode(k))
+        }
+        o.push_str("],\"total\":${all.len()}")
+    }
+    o.push_str("}")
+    .Some(o.to_str() ?? "")
+}

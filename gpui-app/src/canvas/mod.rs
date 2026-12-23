@@ -2,9 +2,9 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
-pub use paint::capture_png;
 /// Newstroke advance in multiples of the requested text height.
 pub use paint::text_width;
+pub use paint::{Prepared, capture_png, prepare};
 pub use presence::Presence;
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
@@ -353,8 +353,31 @@ fn headless_camera_stream() {
                 })
                 .collect(),
         );
+        // Optionally exercise a real Blood scene on the document thread.
+        let (scene, prepared) = std::thread::spawn(move || {
+            let scene = if let Some(path) = std::env::var_os("KB_TEST_BOARD") {
+                crate::engine::Document::open(std::path::Path::new(&path))
+                    .unwrap()
+                    .scene()
+                    .unwrap()
+            } else {
+                scene
+            };
+            let start = Instant::now();
+            let prepared = prepare(&scene, [0., 0., 1280., 800.]);
+            eprintln!(
+                "Prepared {} items in {:?}",
+                scene.items.len(),
+                start.elapsed()
+            );
+            (scene, prepared)
+        })
+        .join()
+        .unwrap();
+        let count = scene.items.len();
+        assert!(count > 0);
         let mut view = Viewport::default();
-        view.fit(scene.bounds());
+        view.adopt(prepared);
         let window = cx
             .open_window(
                 WindowOptions {
@@ -364,6 +387,17 @@ fn headless_camera_stream() {
                 |_, cx| cx.new(|_| Surface(view.clone(), scene)),
             )
             .unwrap();
+        AnyWindowHandle::from(window)
+            .update(cx, |_, w, cx| {
+                w.refresh();
+                w.draw(cx).clear();
+            })
+            .unwrap();
+        assert!(
+            view.frame_stats().complete,
+            "prepared view streamed on first draw"
+        );
+        assert_eq!(view.frame_stats().items, count);
         let mut samples = Vec::new();
         let mut elapsed = Vec::new();
         for i in 0..25 {
@@ -388,7 +422,7 @@ fn headless_camera_stream() {
                 let stats = view.frame_stats();
                 assert!(stats.frames > before);
                 if stats.complete {
-                    assert_eq!(stats.items, 2049);
+                    assert_eq!(stats.items, count);
                     samples.push(stats.paint_time);
                     elapsed.push(start.elapsed());
                     break;

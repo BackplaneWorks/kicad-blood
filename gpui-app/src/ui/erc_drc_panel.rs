@@ -71,6 +71,8 @@ pub struct ViolationEntry {
     pub x_mm: f64,
     pub y_mm: f64,
     pub layer: Option<String>,
+    /// The sub-sheet it is on, when that is not the open document.
+    pub sheet: Option<String>,
 }
 
 /// State of the ERC/DRC panel.
@@ -326,6 +328,7 @@ mod tests {
                     x_mm: 12.5,
                     y_mm: 8.0,
                     layer: Some("F.Cu".into()),
+                    sheet: None,
                 },
                 ViolationEntry {
                     id: 2,
@@ -335,6 +338,7 @@ mod tests {
                     x_mm: 4.0,
                     y_mm: 2.0,
                     layer: Some("F.SilkS".into()),
+                    sheet: None,
                 },
                 ViolationEntry {
                     id: 3,
@@ -344,6 +348,7 @@ mod tests {
                     x_mm: 1.0,
                     y_mm: 1.0,
                     layer: None,
+                    sheet: None,
                 },
             ],
         };

@@ -12,7 +12,56 @@ impl Drop for Scratch {
 
 // Preserve sheet-relative file names. A missing dependency must fail the
 // check, rather than quietly reducing the number of sheets checked.
-fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Result<(), String> {
+// KiCad 10.99 requires the hierarchy root. Resolve it from the sheet's
+// instance path and verify that a dependency actually uses this live sheet.
+fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
+    let tree = parse(text).map_err(|e| e.to_string())?;
+    let Some(project) = tree
+        .items()
+        .iter()
+        .find_map(|n| n.at(&["instances", "project"]))
+    else {
+        return Ok(path.to_owned());
+    };
+    let name = project.arg(0);
+    let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+    let owner = project.get("path").map(|p| p.arg(0)).unwrap_or_default();
+    let Some(root_id) = owner
+        .split('/')
+        .nth(1)
+        .filter(|s| !s.is_empty() && *s != id)
+    else {
+        return Ok(path.to_owned());
+    };
+    if !name.is_empty() && !name.contains(['/', '\\']) {
+        for base in path.ancestors().skip(1).take(12) {
+            let root = base.join(format!("{name}.kicad_sch"));
+            if root.is_file() && root != path {
+                let raw = fs::read_to_string(&root).map_err(|e| e.to_string())?;
+                if parse(&raw)
+                    .ok()
+                    .and_then(|n| n.get("uuid").map(|v| v.arg(0)))
+                    .as_deref()
+                    == Some(root_id)
+                {
+                    return Ok(root);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Cannot locate root schematic for {}",
+        path.display()
+    ))
+}
+
+fn sheets(
+    live: (&Path, &str),
+    src: &Path,
+    dst: &Path,
+    text: &str,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
         let field = sheet
@@ -33,11 +82,15 @@ fn sheets(src: &Path, dst: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> Re
         if !seen.insert(source.clone()) {
             continue;
         }
-        let child =
-            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let child = if source == live.0 {
+            live.1.to_owned()
+        } else {
+            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
+        };
         fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
         persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
         sheets(
+            live,
             source.parent().unwrap(),
             target.parent().unwrap(),
             &child,
@@ -90,7 +143,19 @@ fn run(check: Check) -> Result<Report, String> {
         path,
         revision,
     } = check;
-    let path = path.as_path();
+    let live = path.canonicalize().map_err(|e| e.to_string())?;
+    let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
+        root_sheet(&live, &text)?
+    } else {
+        live.clone()
+    };
+    let path = root.as_path();
+    let root_text = if root == live {
+        None
+    } else {
+        Some(fs::read_to_string(path).map_err(|e| e.to_string())?)
+    };
+    let source = root_text.as_deref().unwrap_or(&text);
     let args = match path.extension().and_then(|s| s.to_str()) {
         Some("kicad_pcb") => ["pcb", "drc"],
         Some("kicad_sch") => ["sch", "erc"],
@@ -106,7 +171,7 @@ fn run(check: Check) -> Result<Report, String> {
     builder.create(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
     let input = dir.join(path.file_name().ok_or("Missing filename")?);
-    persist(&input, text.as_bytes()).map_err(|e| e.to_string())?;
+    persist(&input, source.as_bytes()).map_err(|e| e.to_string())?;
     let base = path.parent().unwrap();
     for ext in ["kicad_pro", "kicad_dru"] {
         let from = path.with_extension(ext);
@@ -130,7 +195,11 @@ fn run(check: Check) -> Result<Report, String> {
         }
     }
     if args[0] == "sch" {
-        sheets(base, &dir, &text, &mut HashSet::new())?;
+        let mut seen = HashSet::from([root.clone()]);
+        sheets((&live, &text), base, &dir, source, &mut seen)?;
+        if !seen.contains(&live) {
+            return Err("Root does not reference the live sheet".into());
+        }
     }
     let report = dir.join("report.json");
     let cli = std::env::var_os("KICAD_CLI").unwrap_or_else(|| "kicad-cli".into());
@@ -187,16 +256,16 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
             let desc = v["description"]
                 .as_str()
                 .ok_or("Missing check description")?;
-            let message = if group.starts_with('/') && group != "/" {
-                format!("{group} {desc}")
-            } else {
-                desc.to_string()
-            };
+            let sheet = (group.starts_with('/') && group != "/").then(|| group.to_string());
+            let message = sheet
+                .as_ref()
+                .map_or_else(|| desc.to_string(), |s| format!("{s} {desc}"));
             markers.push(Marker {
                 at: at.unwrap_or_default(),
                 severity: severity.into(),
                 ids,
                 message,
+                sheet,
             });
         }
         Ok(())

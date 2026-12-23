@@ -1,0 +1,1151 @@
+namespace eeschema.erc
+
+/// One finding. Item sheets are set only when KiCad records them, because saved exclusions depend on that.
+pub struct Violation {
+    pub rule: Rule
+    pub message: str
+    pub sheet: u64
+    /// False for findings KiCad lists under the first sheet.
+    pub sheet_specific: bool = true
+    pub at: Point
+    pub items: Vec<str>
+    pub main_sheet: u64 = NONE
+    pub aux_sheet: u64 = NONE
+}
+
+priv struct Out { found: Vec<Violation> }
+
+priv fn Out.add(mut o: Out, rule: Rule, sheet: u64, at: Point, items: Vec<str>, main: bool, message: str) {
+    o.found.push(Violation {
+        rule, message: if message.is_empty() { rule.title() } else { message.clone() }, sheet, at,
+        items: items.clone(), main_sheet: if main { sheet } else { NONE },
+    })
+}
+
+priv fn Out.add_pair(
+    mut o: Out, rule: Rule, sheet: u64, at: Point, a: str, b: str, b_sheet: u64, message: str,
+) {
+    o.found.push(Violation {
+        rule, message: if message.is_empty() { rule.title() } else { message.clone() }, sheet, at,
+        items: [a.clone(), b.clone()], main_sheet: sheet, aux_sheet: b_sheet,
+    })
+}
+
+/// Islands that report: repeats of a sheet report once, from the first instance in page order.
+pub fn Model.reporting(m: Model) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let seen: Set<str> = Set.new()
+    for i in m.islands {
+        if i.claims.is_empty() { out.push(true); continue }
+        let screen = m.sheets[i.sheet].screen
+        out.push(seen.insert("$screen ${m.facts[i.claims[0].fact].id}"))
+    }
+    out
+}
+
+/// (net, sheet) pairs whose bus carries a no-connect flag.
+priv fn bus_flagged(m: Model) -> Set<(u64, u64)> {
+    let out: Set<(u64, u64)> = Set.new()
+    for i in m.islands {
+        if !i.bus_no_connect || i.component == NONE { continue }
+        for c in m.components[i.component].slot_members { out.insert((c, i.sheet)) }
+    }
+    out
+}
+
+priv fn is_wire(f: Fact) -> bool { f.kind == Kind.Wire }
+
+priv fn label_or_port(k: Kind) -> bool { k.is_label() || k == Kind.SheetPin }
+
+priv fn power_flag(f: Fact) -> bool { if f.pin is .Some(p) { p.power_flag() } else { false } }
+
+priv fn power_symbol(f: Fact) -> bool { if f.pin is .Some(p) { p.power_symbol() } else { false } }
+
+priv fn nc_pin(f: Fact) -> bool { if f.pin is .Some(p) { p.etype == PinType.NoConnect } else { false } }
+
+priv fn has_schema(m: Model, island: Island, f: u64) -> bool {
+    for c in island.claims { if c.fact == f { return c.schema.is_some() } }
+    false
+}
+
+// Sheets and annotation.
+
+priv fn duplicate_sheets(m: Model, mut o: Out) {
+    for i in 0..m.sheet_symbols.len() {
+        for j in (i + 1)..m.sheet_symbols.len() {
+            let a = m.sheet_symbols[i]
+            let b = m.sheet_symbols[j]
+            if a.sheet != b.sheet { break }
+            if lower(a.name) == lower(b.name) { o.add_pair(.DuplicateSheetName, a.sheet, a.at, a.id, b.id, a.sheet, "") }
+        }
+    }
+}
+
+priv struct Mark { symbol: u64, base: str, digits: str, number: i64, open: bool }
+
+priv fn split_reference(m: Model, i: u64) -> Mark {
+    let r = m.symbols[i].reference.clone()
+    let out = Mark { symbol: i, base: r.clone(), digits: "", number: -1, open: true }
+    if r.ends_with("?") { out.base = r[0..(r.len() - 1)].clone(); return out }
+    if r.is_empty() || !is_digit(r.byte(r.len() - 1)) { return out }
+    out.open = false
+    let k = r.len()
+    while k > 0 && (is_digit(r.byte(k - 1)) || r.byte(k - 1) <= ' ') { k -= 1 }
+    if k == 0 { return out }
+    out.base = r[0..k].clone()
+    out.digits = r[k..r.len()].clone()
+    out.number = std.text.parse_i64(out.digits) ?? 0
+    out
+}
+
+priv fn mark_cmp(m: Model, a: Mark, b: Mark) -> Ordering {
+    let x = m.symbols[a.symbol]
+    let y = m.symbols[b.symbol]
+    let o = natural_cmp(x.reference, y.reference)
+    if o != Ordering.Equal { return o }
+    o = natural_cmp(x.value, y.value)
+    if o != Ordering.Equal { return o }
+    o = num_cmp(x.unit, y.unit)
+    if o != Ordering.Equal { return o }
+    o = num_cmp(x.sheet, y.sheet)
+    if o != Ordering.Equal { return o }
+    if x.at.x != y.at.x { return if x.at.x < y.at.x { .Less } else { .Greater } }
+    if x.at.y != y.at.y { return if x.at.y < y.at.y { .Less } else { .Greater } }
+    std.text.cmp(x.id, y.id)
+}
+
+priv fn Out.mark(mut o: Out, m: Model, rule: Rule, a: u64, b: u64, message: str) {
+    let s = m.symbols[a]
+    let items: Vec<str> = [s.id.clone()]
+    if b != NONE { items.push(m.symbols[b].id.clone()) }
+    o.found.push(Violation { rule, message: message.clone(), sheet: s.sheet, sheet_specific: false, at: s.at, items })
+}
+
+priv fn annotation(m: Model, s: Settings, mut o: Out) {
+    let marks: Vec<Mark> = []
+    for i in 0..m.symbols.len() {
+        if m.symbols[i].reference.starts_with("#") || m.symbols[i].power { continue }
+        marks.push(split_reference(m, i))
+    }
+    marks.sort_by { a, b => mark_cmp(m, a, b) }
+    for k in marks {
+        let y = m.symbols[k.symbol]
+        let digits = if k.number >= 0 { k.digits.clone() } else { "?" }
+        if k.open {
+            let msg = "Item not annotated: ${k.base}$digits"
+            if y.unit > 0 && y.units.len() > 1 { msg.push(" (unit ${y.unit})") }
+            o.mark(m, .Unannotated, k.symbol, NONE, msg)
+            break
+        }
+        if y.embedded && y.units.len() < y.unit {
+            let sub = s.unit_text(y.unit)
+            o.mark(m, .ExtraUnits, k.symbol, NONE,
+                "Error: symbol ${k.base}$digits$sub (unit ${y.unit}) exceeds units defined (${y.units.len()})")
+            break
+        }
+    }
+    for i in 1..marks.len() {
+        let a = marks[i - 1]
+        let b = marks[i]
+        if a.base != b.base || a.number != b.number { continue }
+        let x = m.symbols[a.symbol]
+        let y = m.symbols[b.symbol]
+        let digits = if a.number >= 0 { a.digits.clone() } else { "?" }
+        if x.unit == y.unit {
+            let sub = if x.units.len() > 1 { s.unit_text(x.unit) } else { "" }
+            o.mark(m, .DuplicateReference, a.symbol, b.symbol, "Duplicate items ${a.base}$digits$sub\n")
+        } else if x.embedded && y.embedded && x.units.len() != y.units.len() {
+            let other = if b.number >= 0 { b.digits.clone() } else { "?" }
+            o.mark(m, .DuplicateReference, a.symbol, b.symbol,
+                "Differing unit counts for item ${a.base}$digits${s.unit_text(x.unit)} and ${b.base}$other${s.unit_text(y.unit)}\n")
+        } else if x.value != y.value {
+            o.mark(m, .DifferentUnitValue, a.symbol, b.symbol,
+                "Different values for ${a.base}${a.number}${s.unit_text(x.unit)} (${x.value}) and ${b.base}${b.number}${s.unit_text(y.unit)} (${y.value})")
+        }
+    }
+}
+
+// Units of one part.
+
+priv fn unit_groups(m: Model) -> Vec<Vec<u64>> {
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<Vec<u64>> = []
+    for i in 0..m.symbols.len() {
+        let y = m.symbols[i]
+        if y.units.len() < 2 || y.reference.is_empty() || y.reference.ends_with("?") { continue }
+        if at.lookup(y.reference) is .Some(k) { out[k].push(i); continue }
+        at.insert(y.reference.clone(), out.len())
+        out.push([i])
+    }
+    out
+}
+
+priv fn unit_checks(m: Model, s: Settings, mut o: Out) {
+    for g in unit_groups(m) {
+        let first = NONE
+        for i in g { if first == NONE && !m.symbols[i].footprint.is_empty() { first = i } }
+        if first != NONE {
+            let a = m.symbols[first]
+            for i in g {
+                let b = m.symbols[i]
+                if b.footprint.is_empty() || a.footprint == b.footprint { continue }
+                o.found.push(Violation {
+                    rule: .DifferentUnitFootprint, sheet: b.sheet, at: b.at, items: [a.id.clone(), b.id.clone()],
+                    message: "Different footprints assigned to ${a.with_unit} and ${b.with_unit}",
+                    main_sheet: a.sheet, aux_sheet: b.sheet,
+                })
+            }
+        }
+        let base = m.symbols[g[0]]
+        let missing: Vec<u64> = []
+        for u in 1..(base.units.len() + 1) {
+            let placed = false
+            for i in g { if m.symbols[i].unit == u { placed = true } }
+            if !placed { missing.push(u) }
+        }
+        for kind in 0..4 {
+            let names = ""
+            let n: u64 = 0
+            for u in missing {
+                let x = base.units[u - 1]
+                let hit = match kind { 0 => true, 1 => x.power_input, 2 => x.input, _ => x.bidi }
+                if !hit { continue }
+                if n < 3 { names = if n == 0 { x.name.clone() } else { "$names, ${x.name}" } }
+                n += 1
+            }
+            if n == 0 { continue }
+            if n > 3 { names.push(", ...") }
+            let r = base.reference.clone()
+            let units = "[ $names ]"
+            let rule = match kind { 0 => Rule.MissingUnits, 1 => Rule.MissingPowerInputPin, 2 => Rule.MissingInputPin, _ => Rule.MissingBidiPin }
+            let msg = match kind {
+                0 => "Symbol $r has unplaced units $units"
+                1 => "Symbol $r has input power pins in units $units that are not placed"
+                2 => "Symbol $r has input pins in units $units that are not placed"
+                _ => "Symbol $r has bidirectional pins in units $units that are not placed"
+            }
+            o.add(rule, base.sheet, base.at, [base.id.clone()], true, msg)
+        }
+    }
+}
+
+// Wires, buses and labels.
+
+priv fn wiring(m: Model, live: Vec<bool>, mut o: Out) {
+    for k in 0..m.islands.len() {
+        let x = m.islands[k]
+        let named = x.component != NONE && m.components[x.component].priority > 0
+        if live[k] {
+            // Two names on one net.
+            if !x.claims.is_empty() {
+                let a = x.claims[0]
+                for c in x.claims {
+                    if !c.strong() || c.name == a.name || !a.strong() { continue }
+                    let at = m.facts[c.fact].at()
+                    o.add_pair(.MultipleNetNames, x.sheet, at, m.facts[a.fact].id, m.facts[c.fact].id, x.sheet,
+                        "Both ${a.name} and ${c.name} are attached to the same items; ${a.name} will be used in the netlist")
+                    break
+                }
+            }
+            for i in x.items {
+                let f = m.facts[i]
+                if f.dangling == 0 || !(f.kind is .Wire | .BusEntry) { continue }
+                for e in 0..f.ports.len() {
+                    if f.dangling & (1 << e) == 0 { continue }
+                    if e != 0 && f.dangling & 1 != 0 && f.ports[e].at == f.ports[0].at { continue }
+                    let msg = if f.kind == Kind.BusEntry { "Unconnected wire to bus entry" } else { "Unconnected wire endpoint" }
+                    o.add(.UnconnectedWireEndpoint, x.sheet, f.ports[e].at, [f.id.clone()], false, msg)
+                }
+            }
+            if x.kind_conflict { bus_net(m, x, mut o) }
+            bus_bus(m, x, mut o)
+            bus_entries(m, k, mut o)
+        }
+        if !named {
+            let items: Vec<str> = []
+            let at = Point { x: 0, y: 0 }
+            for i in x.items {
+                let f = m.facts[i]
+                if !(f.kind is .Wire | .BusEntry) || items.len() == 4 { continue }
+                if items.is_empty() { at = f.at() }
+                items.push(f.id.clone())
+            }
+            if !items.is_empty() { o.add(.WireDangling, x.sheet, at, items, false, "") }
+        }
+        for i in x.items {
+            let f = m.facts[i]
+            if f.kind == Kind.Directive && f.dangling != 0 { o.add(.LabelDangling, x.sheet, f.at(), [f.id.clone()], false, "") }
+        }
+    }
+}
+
+priv fn bus_net(m: Model, x: Island, mut o: Out) {
+    let net = NONE
+    let bus = NONE
+    for i in x.items {
+        let f = m.facts[i]
+        let is_bus = false
+        if f.kind is .Wire | .Bus { is_bus = f.kind == Kind.Bus }
+        else if label_or_port(f.kind) { is_bus = has_schema(m, x, i) }
+        else { continue }
+        if is_bus && bus == NONE { bus = i }
+        if !is_bus && net == NONE { net = i }
+    }
+    if net != NONE && bus != NONE {
+        o.add(.BusToNetConflict, x.sheet, m.facts[net].at(), [m.facts[net].id.clone(), m.facts[bus].id.clone()], false, "")
+    }
+}
+
+priv fn bus_bus(m: Model, x: Island, mut o: Out) {
+    if x.mixed_bus_shapes {
+        let a = NONE
+        let b = NONE
+        let shape = false
+        for i in 0..x.claims.len() {
+            let .Some(s) = x.claims[i].schema else { continue }
+            if a == NONE { a = i; shape = s.group } else if b == NONE && s.group != shape { b = i }
+        }
+        if a != NONE && b != NONE {
+            let f = m.facts[x.claims[a].fact]
+            o.add(.BusToBusConflict, x.sheet, f.at(), [f.id.clone(), m.facts[x.claims[b].fact].id.clone()], false,
+                "Bus vector and bus group are graphically connected")
+        }
+        return
+    }
+    if x.claims.len() < 2 || x.claims[0].schema.is_none() { return }
+    let first = NONE
+    let names: Set<str> = Set.new()
+    for c in x.claims {
+        let .Some(s) = c.schema else { continue }
+        if !label_or_port(m.facts[c.fact].kind) { continue }
+        if first == NONE {
+            first = c.fact
+            for l in s.leaves { names.insert(l.name.clone()) }
+            continue
+        }
+        let shared = false
+        for l in s.leaves { if names.contains(l.name) { shared = true } }
+        if shared { continue }
+        o.add(.BusToBusConflict, x.sheet, m.facts[first].at(), [m.facts[first].id.clone(), m.facts[c.fact].id.clone()], false, "")
+        return
+    }
+}
+
+priv fn bus_entries(m: Model, k: u64, mut o: Out) {
+    let x = m.islands[k]
+    let last = NONE
+    for p in x.bus_entry_links {
+        if m.facts[p.0].island != k || p.0 == last || m.facts[p.1].kind != Kind.Bus { continue }
+        last = p.0
+        let net = m.facts[p.0].component
+        let bus = m.facts[p.1].component
+        if m.components[net].bundle || !m.components[bus].bundle { continue }
+        if m.components[net].priority == 0 || m.components[net].priority >= PRIORITY_GLOBAL_POWER { continue }
+        if m.components[bus].members.contains(net) { continue }
+        o.add(.NetNotBusMember, x.sheet, m.facts[p.0].at(), [m.facts[p.0].id.clone(), m.facts[p.1].id.clone()], false,
+            "Net ${unescape(m.components[net].name)} is graphically connected to bus ${unescape(m.components[bus].name)} but is not a member of that bus")
+    }
+}
+
+priv struct Counts {
+    count: u64
+    flagged: bool
+    sheets: Map<u64, u64>
+    slots: u64
+    pins: u64
+    local_pins: Map<u64, u64>
+    hierarchy: Map<u64, u64>
+    member: bool
+}
+
+priv fn bump(mut m: Map<u64, u64>, k: u64) { m.insert(k, (m.lookup(k) ?? 0) + 1) }
+
+priv fn count_net(m: Model, c: u64) -> Counts {
+    let n = Counts {
+        count: 0, flagged: false, sheets: Map.new(), slots: 0, pins: 0, local_pins: Map.new(),
+        hierarchy: Map.new(), member: !m.components[c].slots.is_empty(),
+    }
+    let ports: Set<(u64, str)> = Set.new()
+    for k in m.components[c].islands {
+        let x = m.islands[k]
+        n.count += x.pin_count
+        if x.no_connect != NONE { n.flagged = true }
+        for i in x.items {
+            let f = m.facts[i]
+            if f.kind == Kind.Pin {
+                n.pins += 1
+                bump(mut n.local_pins, x.sheet)
+            } else if f.kind == Kind.SheetPin {
+                n.count += 1
+                bump(mut n.hierarchy, x.sheet)
+            } else if f.kind == Kind.HierLabel && ports.insert((x.sheet, f.name.clone())) {
+                bump(mut n.hierarchy, x.sheet)
+                if m.sheets[x.sheet].parent != NONE { n.count += 1 }
+            }
+        }
+    }
+    let names: Set<(u64, str)> = Set.new()
+    for s in m.components[c].slots {
+        for e in s.sheet_names {
+            if names.insert(e.clone()) { bump(mut n.sheets, e.0); n.slots += 1 }
+        }
+    }
+    n
+}
+
+priv fn labels(m: Model, live: Vec<bool>, flagged: Set<(u64, u64)>, mut o: Out) {
+    let nets: Map<u64, Counts> = Map.new()
+    for k in 0..m.islands.len() {
+        if !live[k] { continue }
+        let x = m.islands[k]
+        if m.components[x.component].bundle { continue }
+        for i in x.items {
+            let f = m.facts[i]
+            if !f.kind.is_label() { continue }
+            if !nets.contains(x.component) { nets.insert(x.component, count_net(m, x.component)) }
+            let .Some(n) = nets.get_view(x.component) else { continue }
+            let count = n.count + n.slots - (n.sheets.lookup(x.sheet) ?? 0)
+            let bus = flagged.contains((x.component, x.sheet))
+            let routes = (n.hierarchy.lookup(x.sheet) ?? 0) > (if n.member { 0 } else { 1 })
+            let orphan = f.kind == Kind.Label && !n.local_pins.contains(x.sheet) && n.pins > 1 && !n.flagged && !bus && !routes
+            if f.dangling != 0 || count == 0 || orphan { o.add(.LabelDangling, x.sheet, f.at(), [f.id.clone()], false, "") }
+            if count == 1 && !n.flagged && !bus { o.add(.IsolatedPinLabel, x.sheet, f.at(), [f.id.clone()], false, "") }
+        }
+    }
+}
+
+priv fn hierarchy(m: Model, mut o: Out) {
+    // By sheet: hierarchical labels by name; by sheet symbol: its pins by name.
+    let labels: Map<(u64, str), u64> = Map.new()
+    let pins: Map<(str, str), u64> = Map.new()
+    let label_list: Vec<u64> = []
+    let pin_list: Vec<u64> = []
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        if f.kind == Kind.HierLabel {
+            if m.sheets[f.sheet].parent == NONE {
+                o.found.push(Violation {
+                    rule: .PinNotConnected, sheet: f.sheet, sheet_specific: false, at: f.at(), items: [f.id.clone()],
+                    message: "Hierarchical label '${unescape(f.name)}' in root sheet cannot be connected to non-existent parent sheet",
+                })
+            } else if !labels.contains((f.sheet, f.name.clone())) {
+                labels.insert((f.sheet, f.name.clone()), i)
+                label_list.push(i)
+            }
+        }
+        if f.kind == Kind.SheetPin {
+            if f.dangling != 0 { o.add(.PinNotConnected, f.sheet, f.at(), [f.id.clone()], true, "") }
+            let child = "${m.sheets[f.sheet].uuid_path}/${f.owner}"
+            if !pins.contains((child.clone(), f.name.clone())) {
+                pins.insert((child, f.name.clone()), i)
+                pin_list.push(i)
+            }
+        }
+    }
+    for i in label_list {
+        let f = m.facts[i]
+        if pins.contains((m.sheets[f.sheet].uuid_path.clone(), f.name.clone())) { continue }
+        o.add(.HierLabelMismatch, f.sheet, f.at(), [f.id.clone()], true,
+            "Hierarchical label ${unescape(f.name)} has no matching sheet pin in the parent sheet")
+    }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..m.sheets.len() { index.insert(m.sheets[i].uuid_path.clone(), i) }
+    for i in pin_list {
+        let f = m.facts[i]
+        if index.lookup("${m.sheets[f.sheet].uuid_path}/${f.owner}") is .Some(s) {
+            if labels.contains((s, f.name.clone())) { continue }
+        }
+        o.add(.HierLabelMismatch, f.sheet, f.at(), [f.id.clone()], true,
+            "Sheet pin ${unescape(f.name)} has no matching hierarchical label inside the sheet")
+    }
+}
+
+// No-connect flags and unconnected pins.
+
+priv fn flags(m: Model, live: Vec<bool>, mut o: Out) {
+    for k in 0..m.islands.len() {
+        let x = m.islands[k]
+        if x.no_connect == NONE || x.bus_no_connect || !live[k] { continue }
+        let at = m.facts[x.no_connect].at()
+        let hier = false
+        let clean = true
+        let attached = false
+        let pin = NONE
+        for i in x.items {
+            let f = m.facts[i]
+            let port = f.kind is .SheetPin | .HierLabel
+            let counts = f.kind == Kind.Pin && !power_flag(f)
+            if port { hier = true; if f.at() == at { attached = true } }
+            if counts || f.kind is .Label | .GlobalLabel | .Directive { clean = false }
+            if counts && pin == NONE { pin = i }
+        }
+        for c in x.nc_contacts {
+            if c.0 == x.no_connect && nc_pin(m.facts[c.1]) { attached = true }
+            if c.1 == x.no_connect && nc_pin(m.facts[c.0]) { attached = true }
+        }
+        if attached || (hier && clean) { continue }
+        let pins: u64 = 0
+        let label = false
+        for j in m.components[x.component].islands {
+            pins += m.islands[j].pin_count
+            for i in m.islands[j].items { if m.facts[i].kind.is_label() { label = true } }
+        }
+        let flag = m.facts[x.no_connect].id.clone()
+        if pins > 1 {
+            if pin == NONE { o.add(.NoConnectConnected, x.sheet, at, [flag], true, "") }
+            else { o.add(.NoConnectConnected, x.sheet, m.facts[pin].at(), [m.facts[pin].id.clone(), flag], true, "") }
+        } else if pins == 0 && !label {
+            o.add(.NoConnectDangling, x.sheet, at, [flag], true, "")
+        }
+    }
+}
+
+priv struct Clash { sheet: u64, at: Point, pins: Vec<u64>, others: Vec<u64> }
+
+priv fn nc_pins(m: Model, mut o: Out) {
+    let at: Map<(u64, Point), u64> = Map.new()
+    let list: Vec<Clash> = []
+    for x in m.islands {
+        for c in x.nc_contacts {
+            let a = nc_pin(m.facts[c.0])
+            let b = nc_pin(m.facts[c.1])
+            if a == b || power_flag(m.facts[c.0]) || power_flag(m.facts[c.1]) { continue }
+            let pin = if a { c.0 } else { c.1 }
+            let other = if a { c.1 } else { c.0 }
+            if m.facts[other].kind == Kind.NoConnect { continue }
+            let key = (x.sheet, m.facts[pin].at())
+            let k = at.lookup(key) ?? NONE
+            if k == NONE {
+                k = list.len()
+                at.insert(key, k)
+                list.push(Clash { sheet: x.sheet, at: m.facts[pin].at(), pins: [], others: [] })
+            }
+            if !list[k].pins.contains(pin) { list[k].pins.push(pin) }
+            if !list[k].others.contains(other) { list[k].others.push(other) }
+        }
+    }
+    for c in list {
+        let pins = c.pins.clone()
+        let others = c.others.clone()
+        pins.sort()
+        others.sort()
+        let items: Vec<str> = []
+        for p in pins { if items.len() < 3 { items.push(m.facts[p].id.clone()) } }
+        for p in others { if items.len() < 4 { items.push(m.facts[p].id.clone()) } }
+        o.add(.NoConnectConnected, c.sheet, c.at, items, false, "Pin with 'no connection' type is connected")
+    }
+}
+
+priv fn quiet(t: PinType) -> bool { t is .Passive | .Free }
+
+priv fn same_pin(a: Fact, b: Fact) -> bool {
+    if a.group == b.group && a.owner == b.owner { return true }
+    let .Some(p) = a.pin else { return false }
+    let .Some(q) = b.pin else { return false }
+    a.owner == b.owner && a.at() == b.at() && p.name == q.name && (p.etype == q.etype || quiet(p.etype) || quiet(q.etype))
+}
+
+/// Claims that may name a net: every claim of its islands.
+priv fn electrical(m: Model, c: u64) -> bool {
+    for k in m.components[c].islands {
+        for i in m.islands[k].items {
+            let f = m.facts[i]
+            if label_or_port(f.kind) || (f.kind == Kind.Pin && !power_symbol(f)) { return true }
+        }
+    }
+    for s in m.components[c].slots { if label_or_port(m.facts[s.claim.fact].kind) { return true } }
+    false
+}
+
+priv fn touches(f: Fact, other: Fact) -> bool {
+    if other.kind == Kind.Pin { return !power_flag(other) && other.owner != f.owner }
+    label_or_port(other.kind) || other.kind is .Directive | .Junction | .NoConnect | .Wire
+}
+
+priv fn unconnected(m: Model, live: Vec<bool>, flagged: Set<(u64, u64)>, mut o: Out) {
+    for k in 0..m.islands.len() {
+        let x = m.islands[k]
+        if x.no_connect != NONE || !x.has_symbol_pin || !live[k] || flagged.contains((x.component, x.sheet)) { continue }
+        let pins: Vec<u64> = []
+        let connected = false
+        for i in x.items {
+            let f = m.facts[i]
+            if label_or_port(f.kind) { connected = true }
+            if f.kind == Kind.Pin && !power_flag(f) { pins.push(i) }
+        }
+        let chosen = NONE
+        for i in pins {
+            let f = m.facts[i]
+            let .Some(p) = f.pin else { continue }
+            if p.etype is .NoConnect | .Free { continue }
+            if !p.power_symbol() {
+                if chosen == NONE { chosen = i; continue }
+                let .Some(q) = m.facts[chosen].pin else { continue }
+                if (q.invisible && !p.invisible)
+                    || (q.invisible == p.invisible && p.etype == PinType.PowerIn && q.etype != PinType.PowerIn) { chosen = i }
+                continue
+            }
+            let attached = false
+            if f.dangling == 0 {
+                for n in f.neighbors { if touches(f, m.facts[n]) { attached = true } }
+                for c in x.nc_contacts {
+                    if c.0 == i && touches(f, m.facts[c.1]) { attached = true }
+                    if c.1 == i && touches(f, m.facts[c.0]) { attached = true }
+                }
+            }
+            if !attached || !electrical(m, x.component) { o.add(.PinNotConnected, x.sheet, f.at(), [f.id.clone()], true, "") }
+        }
+        if chosen == NONE || connected { continue }
+        for a in 0..pins.len() {
+            if power_symbol(m.facts[pins[a]]) { continue }
+            for b in (a + 1)..pins.len() {
+                if !power_symbol(m.facts[pins[b]]) && !same_pin(m.facts[pins[a]], m.facts[pins[b]]) { connected = true }
+            }
+        }
+        if !connected { connected = driven_elsewhere(m, x, chosen) }
+        if !connected { o.add(.PinNotConnected, x.sheet, m.facts[chosen].at(), [m.facts[chosen].id.clone()], true, "") }
+    }
+}
+
+priv fn driven_elsewhere(m: Model, x: Island, chosen: u64) -> bool {
+    for k in m.components[x.component].islands {
+        for c in m.islands[k].claims {
+            if !c.strong() || power_flag(m.facts[c.fact]) { continue }
+            if m.facts[c.fact].sheet != x.sheet || !same_pin(m.facts[c.fact], m.facts[chosen]) { return true }
+        }
+    }
+    for s in m.components[x.component].slots {
+        if m.facts[s.claim.fact].sheet != x.sheet || !same_pin(m.facts[s.claim.fact], m.facts[chosen]) { return true }
+    }
+    false
+}
+
+// Pin types.
+
+priv fn drives(t: PinType, power: bool) -> bool {
+    if power { t == PinType.PowerOut } else { t is .Output | .PowerOut | .Passive | .TriState | .Bidi }
+}
+
+priv fn weight(t: PinType) -> u64 {
+    match t {
+        .Free => 11, .Unspecified => 10, .Passive => 9, .OpenCollector => 8, .OpenEmitter => 7, .Input => 6
+        .TriState => 5, .Bidi => 4, .Output => 3, .PowerIn => 2, .PowerOut => 1, .NoConnect => 0
+    }
+}
+
+priv fn pin_cmp(m: Model, a: u64, b: u64) -> Ordering {
+    let x = m.facts[a]
+    let y = m.facts[b]
+    let o = natural_cmp(x.reference, y.reference)
+    if o != Ordering.Equal { return o }
+    let p = if x.pin is .Some(v) { v.number.clone() } else { "" }
+    let q = if y.pin is .Some(v) { v.number.clone() } else { "" }
+    o = natural_cmp(p, q)
+    if o != Ordering.Equal { return o }
+    if x.sheet != y.sheet { return path_cmp(m.sheets[x.sheet].uuid_path, m.sheets[y.sheet].uuid_path) }
+    std.text.cmp(x.id, y.id)
+}
+
+priv struct Mismatch { a: u64, b: u64, level: u64, done: bool }
+
+priv fn pin_types(m: Model, s: Settings, only: Option<Set<str>>, mut o: Out) {
+    for c in m.components {
+        if c.bundle || c.name.is_empty() { continue }
+        if only is .Some(names) { if !names.contains(c.name) { continue } }
+        let pins: Vec<u64> = []
+        let flagged = false
+        for k in c.islands {
+            for i in m.islands[k].items {
+                if m.facts[i].kind == Kind.Pin { pins.push(i) }
+                if m.facts[i].kind == Kind.NoConnect || nc_pin(m.facts[i]) { flagged = true }
+            }
+        }
+        if pins.is_empty() { continue }
+        pins.sort_by { a, b => pin_cmp(m, a, b) }
+        let types: Vec<PinType> = []
+        for i in pins { types.push(if m.facts[i].pin is .Some(p) { p.etype } else { .Unspecified }) }
+        let power = false
+        for t in types { if t == PinType.PowerIn { power = true } }
+        pin_conflicts(m, s, pins, types, mut o)
+
+        let driven = false
+        let chosen = NONE
+        let first_power = NONE
+        for i in 0..pins.len() {
+            if drives(types[i], power) { driven = true }
+            if !(types[i] is .Input | .PowerIn) { continue }
+            if first_power == NONE && types[i] == PinType.PowerIn { first_power = i }
+            if chosen == NONE { chosen = i; continue }
+            let hid = if m.facts[pins[chosen]].pin is .Some(p) { p.invisible } else { false }
+            let hides = if m.facts[pins[i]].pin is .Some(p) { p.invisible } else { false }
+            if (hid && !hides) || (power != (types[chosen] == PinType.PowerIn) && power == (types[i] == PinType.PowerIn)) { chosen = i }
+        }
+        if chosen == NONE || driven || flagged { continue }
+        if power && first_power != NONE { chosen = first_power }
+        let f = m.facts[pins[chosen]]
+        o.add(if power { .PowerpinNotDriven } else { .PinNotDriven }, f.sheet, f.at(), [f.id.clone()], true, "")
+    }
+}
+
+priv fn pin_conflicts(m: Model, s: Settings, pins: Vec<u64>, types: Vec<PinType>, mut o: Out) {
+    // Most nets hold no pair that can clash, so look at the types before the pins.
+    let present: Vec<PinType> = []
+    let repeated: Vec<PinType> = []
+    for t in types { if present.contains(t) { repeated.push(t) } else { present.push(t) } }
+    let any = false
+    for a in 0..present.len() {
+        for b in a..present.len() {
+            if a == b && !repeated.contains(present[a]) { continue }
+            if s.pin_error(present[a], present[b]) != 0 || s.pin_error(present[b], present[a]) != 0 { any = true }
+        }
+    }
+    if !any { return }
+    let bad: Vec<Mismatch> = []
+    let hit: Vec<bool> = Vec.filled(pins.len(), false)
+    for i in 0..pins.len() {
+        for j in (i + 1)..pins.len() {
+            let level = s.pin_error(types[i], types[j])
+            if level == 0 { continue }
+            if !s.enabled(if level == 1 { .PinTableWarning } else { .PinTableError }) { continue }
+            let x = m.facts[pins[i]]
+            let y = m.facts[pins[j]]
+            if x.sheet == y.sheet && x.owner == y.owner && x.at() == y.at() && (types[i] == types[j] || quiet(types[i]) || quiet(types[j])) {
+                let n = if x.pin is .Some(p) { p.name.clone() } else { "" }
+                let q = if y.pin is .Some(p) { p.name.clone() } else { "" }
+                if n == q { continue }
+            }
+            bad.push(Mismatch { a: i, b: j, level, done: false })
+            hit[i] = true
+            hit[j] = true
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..pins.len() { if hit[i] { order.push(i) } }
+    order.sort_by { a, b =>
+        let w = num_cmp(weight(types[b]), weight(types[a]))
+        if w == Ordering.Equal { num_cmp(a, b) } else { w }
+    }
+    for i in order {
+        let near = NONE
+        let level: u64 = 0
+        let best: f64 = -1.0
+        for k in 0..bad.len() {
+            if bad[k].done || (bad[k].a != i && bad[k].b != i) { continue }
+            bad[k].done = true
+            let j = if bad[k].a == i { bad[k].b } else { bad[k].a }
+            let x = m.facts[pins[i]]
+            let y = m.facts[pins[j]]
+            if x.sheet != y.sheet {
+                if best < 0.0 { near = j; level = bad[k].level }
+                continue
+            }
+            let dx = (x.at().x - y.at().x).to_f64()
+            let dy = (x.at().y - y.at().y).to_f64()
+            let d = dx * dx + dy * dy
+            if best < 0.0 || d < best { best = d; near = j; level = bad[k].level }
+        }
+        if near == NONE { continue }
+        let x = m.facts[pins[i]]
+        let y = m.facts[pins[near]]
+        o.add_pair(if level == 1 { .PinTableWarning } else { .PinTableError }, x.sheet, x.at(), x.id, y.id, y.sheet,
+            "Pins of type ${types[i].text()} and ${types[near].text()} are connected")
+    }
+}
+
+// Pins of one symbol or part.
+
+priv fn net_name(m: Model, f: Fact) -> str { if f.component == NONE { "" } else { m.components[f.component].name.clone() } }
+
+priv fn part_pins(m: Model, mut o: Out) {
+    let groups: Map<(str, str), Vec<u64>> = Map.new()
+    let owned: Map<(u64, str), Vec<u64>> = Map.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        let .Some(p) = f.pin else { continue }
+        Map.push_entry(mut owned, (f.sheet, f.owner.clone()), i)
+        if p.multi_unit && !net_name(m, f).is_empty() {
+            Map.push_entry(mut groups, (f.reference.clone(), p.shown_number.clone()), i)
+        }
+    }
+    for list in groups.values_view() {
+        let pins = list.clone()
+        pins.sort_by { a, b =>
+            let n = std.text.cmp(net_name(m, m.facts[a]), net_name(m, m.facts[b]))
+            if n != Ordering.Equal { n } else {
+                let i = std.text.cmp(m.facts[a].id, m.facts[b].id)
+                if i != Ordering.Equal { i }
+                else { path_cmp(m.sheets[m.facts[a].sheet].uuid_path, m.sheets[m.facts[b].sheet].uuid_path) }
+            }
+        }
+        let a = m.facts[pins[0]]
+        let first = net_name(m, a)
+        for i in pins {
+            let b = m.facts[i]
+            let other = net_name(m, b)
+            if other == first { continue }
+            let number = if b.pin is .Some(p) { p.shown_number.clone() } else { "" }
+            o.add_pair(.DifferentUnitNet, b.sheet, b.at(), b.id, a.id, a.sheet, "Pin $number is connected to both $other and $first")
+            break
+        }
+    }
+    for y in m.symbols {
+        if y.duplicate_pins_are_jumpers || !y.embedded { continue }
+        let pins = owned.lookup((y.sheet, y.id.clone())) ?? []
+        pins.sort_by { a, b =>
+            let p = if m.facts[a].pin is .Some(v) { v.order } else { 0 }
+            let q = if m.facts[b].pin is .Some(v) { v.order } else { 0 }
+            num_cmp(p, q)
+        }
+        let numbers: Map<str, Vec<u64>> = Map.new()
+        for i in pins { if m.facts[i].pin is .Some(p) { Map.push_entry(mut numbers, p.number.clone(), i) } }
+        for number in numbers.keys() {
+            let same = numbers.lookup(number) ?? []
+            let first = net_name(m, m.facts[same[0]])
+            for i in same {
+                if net_name(m, m.facts[i]) == first { continue }
+                let a = m.facts[same[0]]
+                let left = if first.is_empty() { "<no net>" } else { first.clone() }
+                let second = net_name(m, m.facts[same[1]])
+                if second.is_empty() { second = "<no net>" }
+                o.add_pair(.DuplicatePinError, y.sheet, a.at(), a.id, m.facts[i].id, y.sheet,
+                    "Pin $number on symbol '${y.reference}' is connected to different nets: $left and $second")
+                break
+            }
+        }
+    }
+}
+
+priv fn ground_name(s: str) -> bool {
+    let u = upper(s)
+    u.contains("GND") || u == "EARTH" || u.starts_with("EARTH_") || u == "VSS" || u == "VSSA"
+}
+
+priv fn ground(m: Model, mut o: Out) {
+    let bad: Map<(u64, str), Vec<u64>> = Map.new()
+    let good: Set<(u64, str)> = Set.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        let .Some(p) = f.pin else { continue }
+        if !(p.etype is .PowerIn | .PowerOut) { continue }
+        let name = net_name(m, f)
+        if f.component != NONE {
+            let skip = m.components[f.component].path.len()
+            if skip <= name.len() { name = name[skip..name.len()].clone() }
+        }
+        let key = (f.sheet, f.owner.clone())
+        if ground_name(name) { good.insert(key) }
+        else if ground_name(p.name) { Map.push_entry(mut bad, key, i) }
+    }
+    for key in bad.keys() {
+        if !good.contains(key) { continue }
+        for i in bad.lookup(key) ?? [] {
+            let f = m.facts[i]
+            let name = if f.pin is .Some(p) { p.name.clone() } else { "" }
+            o.add(.GroundPinNotGround, f.sheet, f.at(), [f.id.clone()], true, "Pin $name not connected to ground net")
+        }
+    }
+}
+
+// Single items.
+
+priv fn single_items(m: Model, s: Settings, mut o: Out) {
+    let screens: Set<u64> = Set.new()
+    let reports: Vec<bool> = []
+    for x in m.sheets { reports.push(screens.insert(x.screen)) }
+    let empty_owner: Set<str> = Set.new()
+    let grid_pin: Map<(u64, str), u64> = Map.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        if f.kind.is_label() {
+            if f.raw_text.trim().is_empty() { o.add(.EmptyLabelName, f.sheet, f.at(), [f.id.clone()], true, "") }
+        }
+        if f.kind is .Wire | .Bus && reports[f.sheet] {
+            for p in f.ports {
+                if off_grid(p.at, s.grid) { o.add(.EndpointOffGrid, f.sheet, p.at, [f.id.clone()], true, ""); break }
+            }
+        }
+        if f.kind == Kind.BusEntry && reports[f.sheet] {
+            for p in f.ports { if off_grid(p.at, s.grid) { o.add(.EndpointOffGrid, f.sheet, p.at, [f.id.clone()], true, "") } }
+        }
+        let .Some(p) = f.pin else { continue }
+        if p.etype != PinType.NoConnect && reports[f.sheet] && off_grid(f.at(), s.grid) && !grid_pin.contains((f.sheet, f.owner.clone())) {
+            grid_pin.insert((f.sheet, f.owner.clone()), i)
+            o.add(.EndpointOffGrid, f.sheet, f.at(), [f.id.clone()], true, "")
+        }
+        if expand_pins(p.shown_number).is_none() { o.add(.StackedPinName, f.sheet, f.at(), [f.id.clone()], true, "") }
+        if (p.global_power || p.local_power) && p.power_symbol() && f.name.trim().is_empty() {
+            if empty_owner.insert("${f.sheet} ${f.owner} ${f.group}") { o.add(.EmptyPowerValue, f.sheet, f.at(), [f.id.clone()], true, "") }
+        }
+        if p.can_drive && p.global_power && p.invisible && !p.power_symbol() && m.islands[f.island].invisible_power_wired {
+            if empty_owner.insert("${f.sheet} ${f.owner} ${f.group}") { o.add(.WiredImplicitPower, f.sheet, f.at(), [f.id.clone()], true, "") }
+        }
+    }
+}
+
+priv fn off_grid(p: Point, grid: i64) -> bool { grid > 0 && (p.x % grid != 0 || p.y % grid != 0) }
+
+priv struct Crossing { sheet: u64, at: Point, pins: Map<str, u64>, lines: Vec<u64> }
+
+priv fn crossings(m: Model, mut o: Out) {
+    let at: Map<(u64, Point), u64> = Map.new()
+    let list: Vec<Crossing> = []
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        if !(f.kind is .Pin | .Wire | .Bus) { continue }
+        for p in f.ports {
+            let k = at.lookup((f.sheet, p.at)) ?? NONE
+            if k == NONE {
+                k = list.len()
+                at.insert((f.sheet, p.at), k)
+                list.push(Crossing { sheet: f.sheet, at: p.at, pins: Map.new(), lines: [] })
+            }
+            if f.kind != Kind.Pin { list[k].lines.push(i); continue }
+            let have = list[k].pins.lookup(f.owner) ?? NONE
+            let hides = if f.pin is .Some(q) { q.invisible } else { false }
+            let hid = if have == NONE { true } else if m.facts[have].pin is .Some(q) { q.invisible } else { false }
+            if have == NONE || (hid && !hides) { list[k].pins.insert(f.owner.clone(), i) }
+        }
+    }
+    for c in list {
+        if c.pins.len() + c.lines.len() < 4 { continue }
+        let pins = c.pins.values()
+        let lines = c.lines.clone()
+        pins.sort()
+        lines.sort()
+        let items: Vec<str> = []
+        for i in pins { if items.len() < 4 { items.push(m.facts[i].id.clone()) } }
+        for i in lines { if items.len() < 4 { items.push(m.facts[i].id.clone()) } }
+        o.add(.FourWayJunction, c.sheet, c.at, items, false, "Four items connected at ${c.at.x / 100}, ${c.at.y / 100}")
+    }
+}
+
+priv fn label_wires(m: Model, mut o: Out) {
+    let seen: Set<(u64, Point)> = Set.new()
+    for f in m.facts {
+        if !f.kind.is_label() { continue }
+        let at = f.at()
+        let items: Vec<str> = [f.id.clone()]
+        for n in f.neighbors {
+            let w = m.facts[n]
+            if w.kind is .Wire | .Bus && w.ports[0].at != at && w.ports[1].at != at { items.push(w.id.clone()) }
+        }
+        if items.len() < 3 || !seen.insert((f.sheet, at)) { continue }
+        let n = items.len() - 1
+        while items.len() > 4 { let _ = items.pop() ?? "" }
+        o.add(.LabelMultipleWires, f.sheet, at, items, false, "Label connects more than one wire at ${at.x / 100}, ${at.y / 100}")
+        if n == 0 { return }
+    }
+}
+
+// Names.
+
+priv struct Named { fact: u64, name: str, global: bool }
+
+priv fn named_items(m: Model) -> Vec<Named> {
+    let out: Vec<Named> = []
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        let shown = f.name.replace("{slash}", "/")
+        if f.kind.is_label() { out.push(Named { fact: i, name: shown, global: f.kind == Kind.GlobalLabel }) }
+        else if f.pin is .Some(p) { if p.global_power || p.local_power { out.push(Named { fact: i, name: shown, global: p.global_power }) } }
+    }
+    out
+}
+
+priv fn Out.clash(mut o: Out, m: Model, rule: Rule, a: Fact, b: Fact) {
+    o.add_pair(rule, a.sheet, a.at(), a.id, b.id, b.sheet, "")
+}
+
+priv fn earlier(m: Model, a: Fact, b: Fact) -> bool {
+    let c = std.text.cmp(a.id, b.id)
+    c == Ordering.Less || (c == Ordering.Equal && path_cmp(m.sheets[a.sheet].uuid_path, m.sheets[b.sheet].uuid_path) == Ordering.Less)
+}
+
+priv fn global_locals(m: Model, names: Vec<Named>, mut o: Out) {
+    let global: Map<str, u64> = Map.new()
+    let local: Map<str, u64> = Map.new()
+    for n in names {
+        let f = m.facts[n.fact]
+        if f.kind == Kind.HierLabel { continue }
+        let have = (if n.global { global.lookup(n.name) } else { local.lookup(n.name) }) ?? NONE
+        if have != NONE && !earlier(m, f, m.facts[have]) { continue }
+        if n.global { global.insert(n.name.clone(), n.fact) } else { local.insert(n.name.clone(), n.fact) }
+    }
+    for name in global.keys() {
+        let a = global.lookup(name) ?? 0
+        let .Some(b) = local.lookup(name) else { continue }
+        let both = m.facts[a].kind == Kind.Pin && m.facts[b].kind == Kind.Pin
+        o.clash(m, if both { .SameLocalGlobalPower } else { .SameLocalGlobalLabel }, m.facts[a], m.facts[b])
+    }
+}
+
+priv fn similar(m: Model, names: Vec<Named>, mut o: Out) {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let mixed: Set<str> = Set.new()
+    let keys: Map<str, str> = Map.new()
+    for i in 0..names.len() {
+        if !keys.contains(names[i].name) { keys.insert(names[i].name.clone(), similar_key(names[i].name)) }
+        let key = keys.lookup(names[i].name) ?? ""
+        if groups.get_view(key) is .Some(g) { if names[g[0]].name != names[i].name { mixed.insert(key.clone()) } }
+        Map.push_entry(mut groups, key, i)
+    }
+    // A group with one spelling has nothing to report, however large it is.
+    for key in mixed.items() {
+        let g = groups.lookup(key) ?? []
+        g.sort_by { a, b =>
+            let x = m.facts[names[a].fact]
+            let y = m.facts[names[b].fact]
+            let c = std.text.cmp(m.sheets[x.sheet].uuid_path, m.sheets[y.sheet].uuid_path)
+            if c == Ordering.Equal { std.text.cmp(x.id, y.id) } else { c }
+        }
+        for i in 0..g.len() {
+            for j in (i + 1)..g.len() {
+                if names[g[i]].name == names[g[j]].name { continue }
+                let a = m.facts[names[g[i]].fact]
+                let b = m.facts[names[g[j]].fact]
+                if a.kind == Kind.Label && b.kind == Kind.Label && a.sheet != b.sheet { continue }
+                let p = a.kind == Kind.Pin
+                let q = b.kind == Kind.Pin
+                o.clash(m, if p && q { .SimilarPower } else if p || q { .SimilarLabelAndPower } else { .SimilarLabels }, a, b)
+            }
+        }
+    }
+}
+
+priv fn single_globals(m: Model, mut o: Out) {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        if f.kind == Kind.GlobalLabel { seen.insert(f.name.clone(), if seen.contains(f.name) { NONE } else { i }) }
+    }
+    for i in seen.values() {
+        if i == NONE { continue }
+        o.add(.SingleGlobalLabel, m.facts[i].sheet, m.facts[i].at(), [m.facts[i].id.clone()], true, "")
+    }
+}
+
+// Texts, fields and libraries.
+
+/// `${ERC_ERROR text}` assertions: (is a warning, message).
+priv fn assertions(text: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for warning in [true, false] {
+        let open = if warning { r"${ERC_WARNING" } else { r"${ERC_ERROR" }
+        let from: u64 = 0
+        while true {
+            let i = std.text.find_from(text, open, from) catch { _ => break }
+            let start = i + open.len()
+            let end = std.text.find_from(text, "}", start) catch { _ => break }
+            from = end + 1
+            if i > 0 && text.byte(i - 1) == '\\' { continue }
+            out.push((warning, text[start..end].clone().trim_start()))
+        }
+    }
+    out
+}
+
+/// A `${` that no backslash guards, with a `}` after it.
+priv fn unresolved(text: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) == '$' && text.byte(i + 1) == '{' && (i == 0 || text.byte(i - 1) != '\\') {
+            return text[i..text.len()].contains("}")
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn texts(m: Model, s: Settings, mut o: Out) {
+    for t in m.texts {
+        let found = assertions(t.text)
+        for a in found {
+            o.add(if a.0 { .GenericWarning } else { .GenericError }, t.sheet, t.assertion_at, [t.assertion_item.clone()], true, a.1)
+        }
+        if found.is_empty() && unresolved(t.shown) { o.add(.UnresolvedVariable, t.sheet, t.at, [t.item.clone()], true, "") }
+    }
+    for r in m.netclass_refs {
+        if r.name == s.default_netclass || s.netclasses.contains(r.name) { continue }
+        o.add(.UndefinedNetclass, r.sheet, r.at, [r.item.clone()], true, "Netclass ${r.name} is not defined")
+    }
+    for y in m.symbols { for f in y.fields { field_name(y.id, y.sheet, f, mut o) } }
+    for y in m.sheet_symbols { for f in y.fields { field_name(y.id, y.sheet, f, mut o) } }
+}
+
+priv fn field_name(owner: str, sheet: u64, f: Field, mut o: Out) {
+    if f.name.trim() == f.name { return }
+    o.add(.FieldNameWhitespace, sheet, f.at, [owner.clone()], true,
+        "Field name has leading or trailing whitespace: '${f.name}'")
+}
+
+priv fn libraries(m: Model, s: Settings, mut o: Out) {
+    for y in m.symbols {
+        let parts = y.lib_id.split(":")
+        let lib = if parts.len() > 1 { unescape(parts[0]) } else { "" }
+        let name = unescape(if parts.len() > 1 { y.lib_id[(parts[0].len() + 1)..y.lib_id.len()].clone() } else { y.lib_id.clone() })
+        if y.embedded {
+            let msg = match y.library_state {
+                .NoLibrary => "The current configuration does not include the symbol library '$lib'"
+                .Unloadable { uri } => "The symbol library '$lib' was not found at '$uri'"
+                .NoSymbol => "Symbol '$name' not found in symbol library '$lib'"
+                .Mismatch => "Symbol '$name' doesn't match copy in library '$lib'"
+                _ => ""
+            }
+            if !msg.is_empty() {
+                let rule = if y.library_state is .Mismatch { Rule.LibSymbolMismatch } else { Rule.LibSymbolIssues }
+                o.add(rule, y.sheet, y.at, [y.id.clone()], true, msg)
+            }
+        }
+        let cut = split_id(y.footprint)
+        let fp = [cut.0, cut.1]
+        let msg = match y.footprint_state {
+            .BadId => "'${y.footprint}' is not a valid footprint identifier"
+            .NoLibrary => "The current configuration does not include the footprint library '${fp[0]}'"
+            .Disabled => "The footprint library '${fp[0]}' is not enabled in the current configuration"
+            .NoFootprint => "Footprint '${fp[1]}' not found in library '${fp[0]}'"
+            _ => ""
+        }
+        if !msg.is_empty() { o.add(.FootprintLinkIssues, y.sheet, y.at, [y.id.clone()], true, msg) }
+        if y.footprint_filters.is_empty() || !s.enabled(.FootprintFilters) { continue }
+        let id = lower(y.footprint)
+        let item = fp[1].clone()
+        let ok = false
+        for f in y.footprint_filters { if wildcard(lower(f), if f.contains(":") { id.clone() } else { lower(item) }) { ok = true } }
+        if ok { continue }
+        let all = ""
+        for f in y.footprint_filters { all = if all.is_empty() { f.clone() } else { "$all $f" } }
+        o.add(.FootprintFilters, y.sheet, y.at, [y.id.clone()], true,
+            "Assigned footprint (${lower(item)}) doesn't match footprint filters ($all)")
+    }
+}
+
+/// Runs every enabled check. The list is unordered; `report` puts it in KiCad's order.
+pub fn check(m: Model, s: Settings) -> Vec<Violation> {
+    let o = Out { found: [] }
+    let live = m.reporting()
+    let flagged = bus_flagged(m)
+    duplicate_sheets(m, mut o)
+    annotation(m, s, mut o)
+    unit_checks(m, s, mut o)
+    wiring(m, live, mut o)
+    labels(m, live, flagged, mut o)
+    hierarchy(m, mut o)
+    flags(m, live, mut o)
+    nc_pins(m, mut o)
+    unconnected(m, live, flagged, mut o)
+    pin_types(m, s, .None, mut o)
+    part_pins(m, mut o)
+    ground(m, mut o)
+    single_items(m, s, mut o)
+    if s.enabled(.FourWayJunction) { crossings(m, mut o) }
+    label_wires(m, mut o)
+    let names = named_items(m)
+    global_locals(m, names, mut o)
+    similar(m, names, mut o)
+    if s.enabled(.SingleGlobalLabel) { single_globals(m, mut o) }
+    texts(m, s, mut o)
+    libraries(m, s, mut o)
+    let out: Vec<Violation> = []
+    for v in o.found { if s.enabled(v.rule) { out.push(v.clone()) } }
+    out
+}

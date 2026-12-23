@@ -1,0 +1,407 @@
+namespace eeschema.erc
+
+/// Marks an unset index in `Model`.
+pub const NONE: u64 = 18446744073709551615
+
+/// Item kinds that carry connectivity or that an ERC item can point at.
+@derive(Copy, Eq)
+pub enum Kind {
+    Wire
+    Bus
+    BusEntry
+    BusBusEntry
+    Junction
+    NoConnect
+    Label
+    GlobalLabel
+    HierLabel
+    Directive
+    Symbol
+    Pin
+    Sheet
+    SheetPin
+}
+
+/// KiCad's electrical pin types, in the order of the pin conflict matrix.
+@derive(Copy, Eq)
+pub enum PinType {
+    Input
+    Output
+    Bidi
+    TriState
+    Passive
+    Free
+    Unspecified
+    PowerIn
+    PowerOut
+    OpenCollector
+    OpenEmitter
+    NoConnect
+}
+
+/// What a connection point can join, as in `PORT_KIND` of conn_facts.h.
+@derive(Copy, Eq)
+pub enum PortKind {
+    Anchor
+    Wire
+    Bus
+    Entry
+    EntryBus
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+@derive(Copy)
+pub struct Port {
+    pub at: Point
+    pub kind: PortKind
+}
+
+pub struct Pin {
+    pub number: str
+    pub shown_number: str
+    /// The name as shown, with `~` already read as empty.
+    pub name: str
+    pub shape: str
+    pub etype: PinType
+    pub invisible: bool = false
+    /// The pin names a global net: a power symbol's pin, or a hidden power input.
+    pub global_power: bool = false
+    pub local_power: bool = false
+    /// The owning symbol is a global (or local) power symbol.
+    pub global_parent: bool = false
+    pub local_parent: bool = false
+    pub can_drive: bool = false
+    pub multi_unit: bool = false
+    /// The pin's place in its symbol, which orders pins that share a number.
+    pub order: u64 = 0
+}
+
+/// One item in one sheet instance. Pins of units that are not placed are left out.
+pub struct Fact {
+    pub id: str
+    pub kind: Kind
+    /// Index into `Model.sheets`.
+    pub sheet: u64
+    /// The uuid of the parent symbol or sheet, or empty.
+    pub owner: str = ""
+    /// The smallest uuid of the pins that share this pin's number and position, or `id`.
+    pub group: str = ""
+    pub ports: Vec<Port>
+    /// Text as written in the file.
+    pub raw_text: str = ""
+    /// The text with its variables filled in, for messages.
+    pub shown: str = ""
+    /// Resolved net name text, escaped for a net name (`/` is `{slash}`).
+    pub name: str = ""
+    /// The name a pin gives a net that a no-connect or a single pin leaves open.
+    pub nc_name: str = ""
+    /// An output-shaped sheet pin.
+    pub output: bool = false
+    /// The symbol's reference in this instance, for a pin.
+    pub reference: str = ""
+    pub pin: Option<Pin> = .None
+    /// Index into `Model.islands`, or `NONE`.
+    pub island: u64 = NONE
+    /// Index into `Model.components`, or `NONE`.
+    pub component: u64 = NONE
+    /// Dangling ends in port order: start is bit 0, end is bit 1.
+    pub dangling: u64 = 0
+    /// Facts that touch this one directly.
+    pub neighbors: Vec<u64>
+}
+
+/// Claim priorities of conn_claims.h, in order.
+pub const PRIORITY_PIN: u64 = 1
+pub const PRIORITY_SHEET_PIN: u64 = 2
+pub const PRIORITY_HIER_LABEL: u64 = 3
+pub const PRIORITY_LOCAL_LABEL: u64 = 4
+pub const PRIORITY_LOCAL_POWER: u64 = 5
+pub const PRIORITY_BUS_MEMBER: u64 = 6
+pub const PRIORITY_GLOBAL_POWER: u64 = 7
+pub const PRIORITY_GLOBAL: u64 = 8
+
+/// The parsed bus of a claim.
+pub struct BusSchema {
+    /// True for a group (`{A B}`), false for a vector (`D[0..7]`).
+    pub group: bool
+    pub prefix: str
+    pub leaves: Vec<Leaf>
+}
+
+pub struct Leaf {
+    /// Net name with every group prefix.
+    pub name: str
+    pub local: str
+    /// Prefixes of nested groups, without the outermost.
+    pub groups: Vec<str>
+}
+
+/// One item that can name an island.
+pub struct Claim {
+    pub fact: u64
+    pub priority: u64
+    /// Item text without the sheet prefix.
+    pub name: str
+    pub nc_name: str = ""
+    /// The sheet prefix, or empty for a name that is not scoped to a sheet.
+    pub path: str = ""
+    pub depth: u64 = 0
+    pub global_parent: bool = false
+    pub local_parent: bool = false
+    pub output: bool = false
+    pub schema: Option<BusSchema> = .None
+}
+
+/// The smallest set of items of one sheet instance that the drawing connects.
+pub struct Island {
+    pub sheet: u64
+    /// Member facts in uuid order.
+    pub items: Vec<u64>
+    /// The first claim drives the island; the rest descend by priority.
+    pub claims: Vec<Claim>
+    pub component: u64
+    /// (bus entry, bus item) contacts.
+    pub bus_entry_links: Vec<(u64, u64)>
+    /// Contacts with a no-connect flag or a no-connect pin.
+    pub nc_contacts: Vec<(u64, u64)>
+    /// The no-connect flag with the smallest uuid, or `NONE`.
+    pub no_connect: u64 = NONE
+    /// Pins of ordinary symbols, counting one per group.
+    pub pin_count: u64 = 0
+    pub has_symbol_pin: bool = false
+    /// The island joins a bus item and a net item.
+    pub kind_conflict: bool = false
+    pub mixed_bus_shapes: bool = false
+    pub invisible_power_wired: bool = false
+    /// The no-connect flag sits on a bus.
+    pub bus_no_connect: bool = false
+}
+
+/// One member position of a bus that is joined to a net.
+pub struct Slot {
+    pub claim: Claim
+    /// Sheet-scoped names through which the slot joins nets.
+    pub sheet_names: Vec<(u64, str)>
+}
+
+/// A whole net or a whole bus, across sheets.
+pub struct Component {
+    pub bundle: bool
+    /// The published name, or empty when nothing names it.
+    pub name: str
+    /// The sheet path prefix of the winning claim, as text.
+    pub path: str = ""
+    /// The winning claim's priority, or 0 without a claim.
+    pub priority: u64 = 0
+    pub islands: Vec<u64>
+    /// For a net: the bus positions that joined it.
+    pub slots: Vec<Slot>
+    /// For a bus: the net component of each member.
+    pub members: Vec<u64>
+    /// For a bus: the net components of `members` and of positions only other labels name.
+    pub slot_members: Vec<u64>
+}
+
+/// One sheet instance.
+pub struct Sheet {
+    /// `/root-uuid/sheet-uuid/...`
+    pub uuid_path: str
+    /// `/`, `/Power/`, ...
+    pub human_path: str
+    /// Instances that show the same file share this.
+    pub screen: u64
+    /// Index of the parent sheet, or `NONE` for a top-level sheet.
+    pub parent: u64 = NONE
+    /// The uuid of the sheet symbol, or the root uuid.
+    pub id: str
+    /// Steps from the root; the root is 1.
+    pub depth: u64
+    pub page: str = ""
+}
+
+pub struct Field {
+    pub id: str = ""
+    pub name: str
+    pub text: str
+    /// Text with variables resolved for this instance.
+    pub shown: str
+    pub at: Point
+}
+
+pub struct UnitInfo {
+    pub name: str
+    pub power_input: bool = false
+    pub input: bool = false
+    pub bidi: bool = false
+}
+
+/// What the library lookup says about a placed symbol.
+pub enum LibraryState {
+    Ok
+    /// No usable row in the symbol library table.
+    NoLibrary
+    /// The table row points at a file that can't be read.
+    Unloadable { uri: str }
+    NoSymbol
+    Mismatch
+    /// Nothing was checked, so nothing is reported.
+    Unchecked
+}
+
+pub enum FootprintState {
+    Ok
+    BadId
+    NoLibrary
+    Disabled
+    NoFootprint
+    Unchecked
+}
+
+/// One symbol in one sheet instance.
+pub struct SymbolInfo {
+    pub id: str
+    pub sheet: u64
+    pub at: Point
+    /// `library:name` as in the file.
+    pub lib_id: str
+    /// The full reference in this instance, without a unit letter.
+    pub reference: str
+    pub with_unit: str = ""
+    /// The file holds a library copy of the symbol.
+    pub embedded: bool = false
+    pub value: str
+    pub unit: u64
+    pub units: Vec<UnitInfo>
+    pub power: bool = false
+    pub fields: Vec<Field>
+    pub footprint: str
+    pub footprint_filters: Vec<str>
+    pub duplicate_pins_are_jumpers: bool = false
+    /// Index into `Model.bodies`, or `NONE`.
+    pub body: u64 = NONE
+    pub library_state: LibraryState = .Unchecked
+    pub footprint_state: FootprintState = .Unchecked
+}
+
+/// One sheet symbol in one sheet instance.
+pub struct SheetInfo {
+    pub id: str
+    pub sheet: u64
+    pub at: Point
+    pub name: str
+    pub fields: Vec<Field>
+}
+
+/// A text that may hold variables: a field, a text box or a graphic text.
+pub struct TextCheck {
+    pub sheet: u64
+    /// The item an unresolved variable is reported on.
+    pub item: str
+    /// The item an `${ERC_ERROR}` assertion is reported on.
+    pub assertion_item: str
+    pub text: str
+    pub shown: str
+    pub at: Point
+    pub assertion_at: Point
+}
+
+/// Netclass names used by labels and fields.
+pub struct NetclassRef {
+    pub sheet: u64
+    pub item: str
+    pub at: Point
+    pub name: str
+}
+
+/// Everything the checks read. Every list is in KiCad's order: sheets by page, items by uuid.
+pub struct Model {
+    pub sheets: Vec<Sheet>
+    pub facts: Vec<Fact>
+    pub islands: Vec<Island>
+    pub components: Vec<Component>
+    pub symbols: Vec<SymbolInfo>
+    pub sheet_symbols: Vec<SheetInfo>
+    pub texts: Vec<TextCheck>
+    pub netclass_refs: Vec<NetclassRef>
+    /// The symbol copies the files hold, each once.
+    pub bodies: Vec<SymbolBody>
+    /// Places in `bodies`, by screen and name.
+    pub body_index: Map<str, u64>
+}
+
+pub fn Model.new() -> Model {
+    Model {
+        sheets: [], facts: [], islands: [], components: [],
+        symbols: [], sheet_symbols: [], texts: [], netclass_refs: [], bodies: [], body_index: Map.new(),
+    }
+}
+
+pub fn PinType.text(t: PinType) -> str {
+    match t {
+        .Input => "Input"
+        .Output => "Output"
+        .Bidi => "Bidirectional"
+        .TriState => "Tri-state"
+        .Passive => "Passive"
+        .Free => "Free"
+        .Unspecified => "Unspecified"
+        .PowerIn => "Power input"
+        .PowerOut => "Power output"
+        .OpenCollector => "Open collector"
+        .OpenEmitter => "Open emitter"
+        .NoConnect => "Unconnected"
+    }
+}
+
+/// The row and column of the type in the pin conflict matrix.
+pub fn PinType.index(t: PinType) -> u64 {
+    match t {
+        .Input => 0
+        .Output => 1
+        .Bidi => 2
+        .TriState => 3
+        .Passive => 4
+        .Free => 5
+        .Unspecified => 6
+        .PowerIn => 7
+        .PowerOut => 8
+        .OpenCollector => 9
+        .OpenEmitter => 10
+        .NoConnect => 11
+    }
+}
+
+/// Reads the pin type keyword of a `.kicad_sym` file.
+pub fn PinType.parse(s: str) -> PinType {
+    if s == "input" { return .Input }
+    if s == "output" { return .Output }
+    if s == "bidirectional" { return .Bidi }
+    if s == "tri_state" { return .TriState }
+    if s == "passive" { return .Passive }
+    if s == "free" { return .Free }
+    if s == "power_in" { return .PowerIn }
+    if s == "power_out" { return .PowerOut }
+    if s == "open_collector" { return .OpenCollector }
+    if s == "open_emitter" { return .OpenEmitter }
+    if s == "no_connect" || s == "unconnected" { return .NoConnect }
+    .Unspecified
+}
+
+pub fn Kind.is_label(k: Kind) -> bool { k is .Label | .GlobalLabel | .HierLabel }
+
+pub fn Fact.at(f: Fact) -> Point {
+    if f.ports.is_empty() { return Point { x: 0, y: 0 } }
+    f.ports[0].at
+}
+
+pub fn Claim.strong(c: Claim) -> bool { c.priority >= PRIORITY_HIER_LABEL }
+
+pub fn Pin.power_symbol(p: Pin) -> bool { p.global_parent || p.local_parent }
+
+/// A PWR_FLAG: it drives a net but isn't a consumer of it.
+pub fn Pin.power_flag(p: Pin) -> bool { p.power_symbol() && p.etype == PinType.PowerOut }

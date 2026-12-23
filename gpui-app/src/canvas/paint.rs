@@ -251,7 +251,7 @@ impl Parts {
 }
 
 fn stream_mesh(
-    executor: &gpui::BackgroundExecutor,
+    executor: Option<&gpui::BackgroundExecutor>,
     scene: Scene,
     mesh: &mut Mesh,
     mut reuse: Vec<Option<Arc<Batch>>>,
@@ -288,7 +288,13 @@ fn stream_mesh(
     // Start the largest pours first to reduce the tail. Each completed
     // run has its own slot, so foreground items can appear independently.
     jobs.sort_by_key(|job| job.0);
-    let workers = executor.num_cpus().clamp(1, 8).min(jobs.len());
+    let workers = executor
+        .map_or_else(
+            || std::thread::available_parallelism().map_or(1, usize::from),
+            |pool| pool.num_cpus(),
+        )
+        .clamp(1, 8)
+        .min(jobs.len());
     let pending = Arc::new(Mutex::new(
         jobs.into_iter()
             .map(|(_, i, range)| (i, range))
@@ -298,25 +304,39 @@ fn stream_mesh(
     let parts = Arc::new(parts);
     let scene = Arc::new(scene);
     let (t, size) = (mesh.transform, mesh.size);
-    for _ in 0..workers {
-        let (queue, parts, scene, tx) = (queue.clone(), parts.clone(), scene.clone(), tx.clone());
-        executor
-            .spawn(async move {
-                loop {
-                    let Some((i, range)) = queue.upgrade().and_then(|q| q.lock().unwrap().pop())
-                    else {
-                        break;
-                    };
-                    let start = range.start;
-                    let batch = chunk(&scene, t, size, range);
-                    if let Some(batch) = parts[i].lock().unwrap().finish(start, batch) {
-                        if tx.send((i, Arc::new(batch))).is_err() {
-                            break;
-                        }
-                    }
+    let worker = move || {
+        loop {
+            let Some((i, range)) = queue.upgrade().and_then(|q| q.lock().unwrap().pop()) else {
+                break;
+            };
+            let start = range.start;
+            let batch = chunk(&scene, t, size, range);
+            if let Some(batch) = parts[i].lock().unwrap().finish(start, batch) {
+                if tx.send((i, Arc::new(batch))).is_err() {
+                    break;
                 }
-            })
-            .detach();
+            }
+        }
+    };
+    if let Some(pool) = executor {
+        for _ in 0..workers {
+            let work = worker.clone();
+            pool.spawn(async move { work() }).detach();
+        }
+    } else {
+        // Loading has no GPUI runtime. Count the reading thread as a worker
+        // and keep draining the queue even if a helper cannot be started.
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, &worker)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            worker();
+        });
     }
     Stream {
         started: std::time::Instant::now(),
@@ -345,13 +365,49 @@ fn tessellate(
     }
 }
 
-pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect) {
-    let start = std::time::Instant::now();
-    let mut batch = Batch::default();
-    batch.grid(view, frame);
-    batch.flush();
-    batch.paint(w, [0.; 2]);
-    batch.paths.clear();
+/// A fitted mesh prepared on a document reader. No window or GPUI entity
+/// crosses threads. Only the scene revision keys and style are retained.
+#[derive(Debug)]
+pub struct Prepared {
+    frame: Rect,
+    bounds: Rect,
+    cache: Cache,
+}
+
+/// Build the initial display list on a worker thread. The frame uses logical
+/// window coordinates [left, top, width, height]. The first paint validates
+/// the actual layout, document, revisions and layer state before reuse.
+pub fn prepare(scene: &Scene, frame: Rect) -> Prepared {
+    let mut view = Viewport::default();
+    let bounds = scene.bounds();
+    view.measure(frame);
+    view.fit(bounds);
+    ensure_mesh(None, &view, scene, frame);
+    let cache = view.cache.take().expect("mesh initialized");
+    debug_assert!(cache.stream.is_none() && !cache.failed);
+    Prepared {
+        frame,
+        bounds,
+        cache,
+    }
+}
+
+impl Viewport {
+    /// Install a worker's fitted view for a newly opened document.
+    pub fn adopt(&mut self, prepared: Prepared) {
+        self.measure(prepared.frame);
+        self.fit(prepared.bounds);
+        self.stats.set(Default::default());
+        self.cache.replace(Some(prepared.cache));
+    }
+}
+
+fn ensure_mesh(
+    executor: Option<&gpui::BackgroundExecutor>,
+    view: &Viewport,
+    scene: &Scene,
+    frame: Rect,
+) {
     let t = view.transform();
     let [x, y, width, height] = frame;
     let mut slot = view.cache.borrow_mut();
@@ -407,12 +463,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
-            Some(stream_mesh(
-                cx.background_executor(),
-                base.clone(),
-                &mut mesh,
-                reuse,
-            ))
+            Some(stream_mesh(executor, base.clone(), &mut mesh, reuse))
         } else {
             tessellate(&base, transform, size, reuse, |paths, _| {
                 mesh.chunks.push(paths);
@@ -438,6 +489,20 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     }
     let cache = slot.as_mut().unwrap();
     cache.receive();
+}
+
+pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect) {
+    let start = std::time::Instant::now();
+    let mut batch = Batch::default();
+    batch.grid(view, frame);
+    batch.flush();
+    batch.paint(w, [0.; 2]);
+    batch.paths.clear();
+    let t = view.transform();
+    let [x, y, width, height] = frame;
+    ensure_mesh(Some(cx.background_executor()), view, scene, frame);
+    let slot = view.cache.borrow();
+    let cache = slot.as_ref().unwrap();
     if cache.stream.is_some() {
         w.request_animation_frame();
     }
@@ -2252,6 +2317,59 @@ fn split_pours_merge_in_source_order_even_when_workers_finish_in_reverse() {
     assert_eq!(
         ready.paths.iter().map(|p| p.1).collect::<Vec<_>>(),
         [1, 2, 3]
+    );
+}
+
+#[test]
+fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
+    let mut scene = Scene::new(
+        (0..CHUNK * 2 + 1)
+            .map(|i| super::Item {
+                id: i as u64,
+                layer: 1,
+                color: 0xffffffff,
+                shape: Shape::Line([0., 0.], [10., 5.], 0.01),
+            })
+            .collect(),
+    );
+    let frame = [44., 32., 1208., 894.];
+    let prepared =
+        std::thread::scope(|scope| scope.spawn(|| prepare(&scene, frame)).join().unwrap());
+    assert_eq!(prepared.cache.mesh.chunks.len(), 3);
+    assert!(
+        prepared
+            .cache
+            .mesh
+            .chunks
+            .iter()
+            .all(|batch| !batch.paths.is_empty())
+    );
+    let first = prepared.cache.mesh.chunks[0].clone();
+    let mut view = Viewport::default();
+    view.adopt(prepared);
+    ensure_mesh(None, &view, &scene, frame);
+    let reused = || {
+        Arc::ptr_eq(
+            &first,
+            &view.cache.borrow().as_ref().unwrap().mesh.chunks[0],
+        )
+    };
+    assert!(reused());
+    let smaller = [44., 32., 500., 350.];
+    view.measure(smaller);
+    ensure_mesh(None, &view, &scene, smaller);
+    assert!(!reused());
+    scene.hidden.insert(1);
+    ensure_mesh(None, &view, &scene, smaller);
+    assert!(
+        view.cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .mesh
+            .chunks
+            .iter()
+            .all(|batch| batch.paths.is_empty())
     );
 }
 

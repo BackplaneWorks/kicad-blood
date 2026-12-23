@@ -1,0 +1,710 @@
+namespace eeschema.erc
+
+// Compares a schematic's own copy of a symbol with the one in its library.
+// Lengths here are eeschema's units of 100 nm, with Y down.
+
+/// Which differences count, from `compare_symbols` of the project file.
+@derive(Copy)
+pub struct SymbolParity {
+    pub missing_fields: bool = true
+    pub extra_fields: bool = false
+    pub field_texts: bool = true
+    pub field_visibilities: bool = false
+    pub field_styles: bool = false
+    pub field_positions: bool = false
+    pub pin_visibilities: bool = false
+    pub pin_alternates: bool = true
+    pub on_board: bool = true
+    pub in_bom: bool = false
+    pub in_pos_files: bool = true
+}
+
+/// Shape kinds, in KiCad's order.
+const RECTANGLE: i64 = 1
+const ARC: i64 = 2
+const CIRCLE: i64 = 3
+const POLY: i64 = 4
+const BEZIER: i64 = 5
+const ELLIPSE: i64 = 6
+const ELLIPSE_ARC: i64 = 7
+
+struct BodyShape {
+    kind: i64
+    hidden: bool
+    unit: i64
+    style: i64
+    /// The point KiCad calls the position, which has to match exactly.
+    pos: Point
+    a: Point
+    b: Point
+    radius: i64 = 0
+    /// Center, radii and angles of an ellipse.
+    ellipse: Vec<i64>
+    /// Corners, an arc's middle, or a curve's control points.
+    points: Vec<Point>
+    width: i64 = 0
+    line: str = "default"
+    fill: str = "none"
+}
+
+struct BodyPin {
+    number: str
+    unit: i64
+    style: i64
+    /// Position, length, angle, shape, type, text sizes and stack display, as one text.
+    look: str
+    hidden: bool
+    /// Alternate functions by name.
+    alts: str
+}
+
+struct BodyField {
+    name: str
+    /// Reference is 1; the other fields every symbol has follow. 0 is a user field.
+    fixed: u64
+    text: str
+    hidden: bool
+    /// The privacy flag.
+    secret: bool
+    named: bool
+    at: Point
+    look: str
+}
+
+/// Everything the comparison reads of one library symbol.
+pub struct SymbolBody {
+    parent: str = ""
+    power: u64 = 0
+    units: i64 = 1
+    unit_names: str = ""
+    style_names: str = ""
+    filters: Vec<str>
+    keywords: str = ""
+    maps: str = ""
+    footprints: str = ""
+    name_offset: i64 = 5080
+    hide_names: bool = false
+    hide_numbers: bool = false
+    in_bom: bool = true
+    on_board: bool = true
+    in_pos_files: bool = true
+    locked: bool = false
+    jumpers: bool = false
+    fields: Vec<BodyField>
+    pins: Vec<BodyPin>
+    shapes: Vec<BodyShape>
+}
+
+priv fn mm_units(s: str) -> i64 {
+    let nm = eeschema.schematic.parse_mm_to_nm(s)
+    let half: i64 = if nm < 0 { -50 } else { 50 }
+    (nm + half) / 100
+}
+
+priv fn Src.units_point(s: Src, list: u64) -> Point {
+    Point { x: mm_units(s.arg(list, 0)), y: -mm_units(s.arg(list, 1)) }
+}
+
+priv fn Src.units_at(s: Src, list: u64, name: str, missing: Point) -> Point {
+    let .Some(c) = s.child(list, name) else { return missing }
+    s.units_point(c)
+}
+
+/// A list's atoms and nesting, without its layout.
+priv fn Src.flat(s: Src, list: u64) -> str {
+    let out = "("
+    for i in s.args(list) {
+        if s.nodes[i].list { out.push(s.flat(i)) } else { out.push("\"${s.atom(i)}\"") }
+    }
+    out.push(")")
+    out
+}
+
+priv fn num(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+
+// Arcs. KiCad keeps the center and turns every arc the same way round.
+
+const RADIAN: f64 = 57.29577951308232
+
+priv fn angle_of(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    if y == 0.0 { return if x >= 0.0 { 0.0 } else { -180.0 } }
+    if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
+    if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y, x) * RADIAN
+}
+
+priv fn sweep(a: Point, b: Point, c: Point) -> f64 {
+    let from = angle_of((a.x - c.x).to_f64(), (a.y - c.y).to_f64())
+    let to = angle_of((b.x - c.x).to_f64(), (b.y - c.y).to_f64())
+    if to == from { return 360.0 }
+    while to < from { to += 360.0 }
+    to - from
+}
+
+fn arc_middle(a: Point, b: Point, c: Point) -> Point {
+    let angle = -sweep(a, b, c) / 2.0
+    while angle < 0.0 { angle += 360.0 }
+    let x = (a.x - c.x).to_f64()
+    let y = (a.y - c.y).to_f64()
+    if angle == 180.0 { return Point { x: c.x - a.x + c.x, y: c.y - a.y + c.y } }
+    if angle == 90.0 { return Point { x: c.x + a.y - c.y, y: c.y - a.x + c.x } }
+    if angle == 270.0 { return Point { x: c.x - a.y + c.y, y: c.y + a.x - c.x } }
+    let sin = std.f64.sin(angle / RADIAN)
+    let cos = std.f64.cos(angle / RADIAN)
+    Point {
+        x: c.x + std.f64.round(y * sin + x * cos).to_i64(),
+        y: c.y + std.f64.round(y * cos - x * sin).to_i64(),
+    }
+}
+
+priv fn close(a: Point, b: Point) -> bool {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y < 4
+}
+
+priv fn distance(x: f64, y: f64, p: Point) -> f64 { std.f64.hypot(x - p.x.to_f64(), y - p.y.to_f64()) }
+
+priv fn halfway(p: Point, q: Point) -> Point {
+    Point {
+        x: std.f64.round((p.x + q.x).to_f64() / 2.0).to_i64(), y: std.f64.round((p.y + q.y).to_f64() / 2.0).to_i64(),
+    }
+}
+
+/// The center of the circle through three points; None when they lie on a line.
+priv fn circle_center(a: Point, m: Point, b: Point) -> Option<Point> {
+    if close(a, m) || close(m, b) { return .Some(halfway(a, b)) }
+    if close(a, b) { return .Some(halfway(a, m)) }
+    let bx = (m.x - a.x).to_f64()
+    let by = (m.y - a.y).to_f64()
+    let cx = (b.x - a.x).to_f64()
+    let cy = (b.y - a.y).to_f64()
+    let d = 2.0 * (bx * cy - by * cx)
+    if d == 0.0 { return .None }
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let x = a.x.to_f64() + (b2 * cy - c2 * by) / d
+    let y = a.y.to_f64() + (c2 * bx - b2 * cx) / d
+    if x < -2147483548.0 || x > 2147483547.0 || y < -2147483548.0 || y > 2147483547.0 { return .None }
+    // A round center wins when it still fits all three points.
+    for grid in [100.0f64, 10.0f64] {
+        let gx = std.f64.floor(x / grid + 0.5) * grid
+        let gy = std.f64.floor(y / grid + 0.5) * grid
+        let r = distance(gx, gy, a)
+        let lo = r
+        let hi = r
+        for p in [m, b] {
+            let q = distance(gx, gy, p)
+            if q < lo { lo = q }
+            if q > hi { hi = q }
+        }
+        if hi - lo <= 1.0 { return .Some(Point { x: gx.to_i64(), y: gy.to_i64() }) }
+    }
+    .Some(Point { x: std.f64.round(x).to_i64(), y: std.f64.round(y).to_i64() })
+}
+
+/// The center of an arc that turns `angle` degrees, at most 180, from one point to the other.
+priv fn swept_center(from: Point, to: Point, angle: f64) -> Point {
+    let a = from
+    let b = to
+    let turn = angle
+    if turn > 180.0 { a = to; b = from; turn = 360.0 - turn }
+    let x = (b.x - a.x).to_f64()
+    let y = (b.y - a.y).to_f64()
+    let half = turn / 2.0 / RADIAN
+    let k = if std.f64.sin(half) == 0.0 { 0.0 } else { std.f64.cos(half) / std.f64.sin(half) / 2.0 }
+    // `RotatePoint( vec, -90 )` turns (x, y) into (-y, x).
+    Point {
+        x: std.f64.trunc(a.x.to_f64() + x / 2.0 - y * k).to_i64(),
+        y: std.f64.trunc(a.y.to_f64() + y / 2.0 + x * k).to_i64(),
+    }
+}
+
+/// Sets an arc from three points. A straight one becomes a line and gives false.
+fn BodyShape.lay_arc(mut out: BodyShape, start: Point, mid: Point, end: Point) -> bool {
+    let .Some(c) = circle_center(start, mid, end) else {
+        out.kind = POLY
+        out.points = [start, end]
+        out.pos = start
+        return false
+    }
+    out.a = start
+    out.b = end
+    let guess = arc_middle(start, end, c)
+    if distance(guess.x.to_f64(), guess.y.to_f64(), mid) > distance(guess.x.to_f64(), guess.y.to_f64(), c) {
+        out.a = end
+        out.b = start
+    }
+    out.points = [mid]
+    out.pos = c
+    true
+}
+
+priv fn read_arc(s: Src, i: u64, mut out: BodyShape) {
+    let start = s.units_at(i, "start", Point { x: 1, y: 0 })
+    let end = s.units_at(i, "end", Point { x: 0, y: 1 })
+    if s.child(i, "mid") is .Some(k) {
+        if !out.lay_arc(start, s.units_point(k), end) || s.version > 20230121 { return }
+        let c = out.pos
+        // Arcs in older files turn by less than half a circle.
+        let turn = sweep(out.a, out.b, c)
+        if turn > 180.0 {
+            out.a = end
+            out.b = start
+            out.pos = swept_center(end, start, 360.0 - turn)
+        } else if turn == 180.0 { out.pos = swept_center(out.a, out.b, 179.5) } else { return }
+        out.points = [arc_middle(out.a, out.b, out.pos)]
+        return
+    }
+    let .Some(r) = s.child(i, "radius") else { return }
+    let c = s.units_at(r, "at", Point { x: 0, y: 0 })
+    out.a = end
+    out.b = start
+    if sweep(end, start, c) > 180.0 { out.a = start; out.b = end }
+    out.pos = c
+    out.points = [arc_middle(out.a, out.b, c)]
+}
+
+priv fn read_shape(s: Src, i: u64, kind: i64, unit: i64, style: i64) -> BodyShape {
+    let zero = Point { x: 0, y: 0 }
+    let out = BodyShape {
+        kind, hidden: s.arg(i, 0) == "private", unit, style, pos: zero, a: zero, b: zero, ellipse: [], points: [],
+    }
+    if s.child(i, "stroke") is .Some(k) {
+        out.width = mm_units(s.value(k, "width"))
+        let line = s.value(k, "type")
+        if !line.is_empty() { out.line = line }
+    }
+    if s.child(i, "fill") is .Some(k) {
+        let fill = s.value(k, "type")
+        if !fill.is_empty() { out.fill = fill }
+    }
+    if kind == RECTANGLE {
+        out.a = s.units_at(i, "start", zero)
+        out.b = s.units_at(i, "end", zero)
+        out.pos = out.a
+        out.radius = std.f64.trunc(num(s.value(i, "radius")) * 10000.0).to_i64()
+    } else if kind == CIRCLE {
+        out.a = s.units_at(i, "center", zero)
+        let r = s.value(i, "radius")
+        out.b = Point { x: out.a.x + if r.is_empty() { 1 } else { mm_units(r) }, y: out.a.y }
+        out.pos = out.a
+    } else if kind == ARC {
+        read_arc(s, i, mut out)
+    } else if kind == ELLIPSE || kind == ELLIPSE_ARC {
+        out.pos = s.units_at(i, "center", zero)
+        out.ellipse = [out.pos.x, out.pos.y, mm_units(s.value(i, "major_radius")), mm_units(s.value(i, "minor_radius"))]
+        for name in ["rotation_angle", "start_angle", "end_angle"] {
+            out.ellipse.push(std.f64.round(num(s.value(i, name)) * 10.0).to_i64())
+        }
+    } else {
+        if s.child(i, "pts") is .Some(p) {
+            for k in s.args(p) { if s.is(k, "xy") { out.points.push(s.units_point(k)) } }
+        }
+        let n = out.points.len()
+        if kind == BEZIER && n >= 4 {
+            out.a = out.points[0]
+            out.b = out.points[3]
+            out.points = [out.points[1], out.points[2]]
+            out.pos = out.a
+        } else if n > 0 {
+            if kind == POLY && out.fill != "none" && n >= 3 && out.points[n - 1] == out.points[n - 2] {
+                out.points[n - 1] = out.points[0]
+            }
+            out.pos = out.points[0]
+        }
+    }
+    out
+}
+
+priv fn text_height(s: Src, list: u64, name: str) -> str {
+    let missing = "12700"
+    let .Some(k) = s.child(list, name) else { return missing }
+    let .Some(e) = s.child(k, "effects") else { return missing }
+    let .Some(f) = s.child(e, "font") else { return missing }
+    let .Some(z) = s.child(f, "size") else { return missing }
+    "${mm_units(s.arg(z, 0))}"
+}
+
+/// `~RST~` becomes `~{RST}`, as KiCad 5.99 changed it.
+pub fn new_overbars(s: str) -> str {
+    if s == "~" { return s.clone() }
+    let out: Vec<u8> = []
+    let open = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '~' {
+            let next = if i + 1 < s.len() { s.byte(i + 1) } else { ' ' }
+            if i + 1 < s.len() && next == '~' {
+                out.push_byte('~')
+                if i + 2 < s.len() && s.byte(i + 2) == '{' { out.push_byte('~'); out.push_byte('{'); out.push_byte('}'); i += 1; continue }
+                i += 2
+                continue
+            }
+            if i + 1 < s.len() && next == '{' { return s.clone() }
+            if open { out.push_byte('}') } else { out.push_byte('~'); out.push_byte('{') }
+            open = !open
+            i += 1
+            continue
+        }
+        if open && (c == ' ' || c == '}' || c == ')') { out.push_byte('}'); open = false }
+        out.push_byte(c)
+        i += 1
+    }
+    if open { out.push_byte('}') }
+    join_bytes(move out)
+}
+
+/// What two pins with the same number must share, as one text. `sizes` is number then name.
+fn pin_look(at: Point, angle: str, length: i64, shape: str, kind: PinType, sizes: str, display: str, icon: bool) -> str {
+    "${at.x} ${at.y} $angle $length $shape ${kind.index()} $sizes $display $icon"
+}
+
+priv fn read_body_pin(s: Src, i: u64, unit: i64, style: i64) -> BodyPin {
+    let number = s.plain(s.value(i, "number"))
+    if s.version < 20210606 { number = new_overbars(number) }
+    let at = s.units_at(i, "at", Point { x: 0, y: 0 })
+    let angle = if s.child(i, "at") is .Some(k) { s.arg(k, 2) } else { "" }
+    let kind = PinType.parse(s.arg(i, 0))
+    if angle.is_empty() { angle = "0" }
+    let sizes = "${text_height(s, i, "number")} ${text_height(s, i, "name")}"
+    let display = if s.child(i, "number_display").is_some() { s.value(i, "number_display") } else { "all" }
+    let look = pin_look(at, angle, mm_units(s.value(i, "length")), s.arg(i, 1), kind, sizes, display, s.flag(i, "stack_icon_on_name", false))
+    let alts: Vec<str> = []
+    for a in s.args(i) {
+        if s.is(a, "alternate") { alts.push("${s.arg(a, 0)}\t${PinType.parse(s.arg(a, 1)).index()}\t${s.arg(a, 2)}") }
+    }
+    alts.sort()
+    let all = ""
+    for a in alts { all.push("$a\n") }
+    BodyPin { number, unit, style, look, hidden: s.flag(i, "hide", false), alts: all }
+}
+
+/// The field's number among those every symbol has, or 0.
+priv fn fixed_field(name: str) -> u64 {
+    let n = lower(name)
+    if n == "reference" { return 1 }
+    if n == "value" { return 2 }
+    if n == "footprint" { return 3 }
+    if n == "datasheet" { return 4 }
+    if n == "description" { return 5 }
+    0
+}
+
+fn SymbolBody.set_field(mut b: SymbolBody, move f: BodyField) {
+    for i in 0..b.fields.len() {
+        if if f.fixed != 0 { b.fields[i].fixed == f.fixed } else { b.fields[i].fixed == 0 && b.fields[i].name == f.name } {
+            b.fields[i] = move f
+            return
+        }
+    }
+    b.fields.push(move f)
+}
+
+fn SymbolBody.has_field(b: SymbolBody, name: str) -> bool {
+    for f in b.fields { if f.name == name { return true } }
+    false
+}
+
+fn empty_field(name: str) -> BodyField {
+    BodyField {
+        name: name.clone(), fixed: fixed_field(name), text: "", hidden: false, secret: false, named: false,
+        at: Point { x: 0, y: 0 }, look: "",
+    }
+}
+
+priv fn read_body_field(s: Src, i: u64, mut out: SymbolBody) {
+    let secret = s.arg(i, 0) == "private" && s.nodes[s.args(i)[0]].end - s.nodes[s.args(i)[0]].start == 7
+    let shift: u64 = if secret { 1 } else { 0 }
+    let name = s.arg(i, shift)
+    let text = s.plain(s.arg(i, shift + 1))
+    if name == "ki_keywords" { out.keywords = text; return }
+    if name == "ki_fp_filters" {
+        out.filters = []
+        for f in text.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+            if !f.is_empty() { out.filters.push(unescape(f)) }
+        }
+        return
+    }
+    if name == "ki_locked" { out.locked = true; return }
+    let f = empty_field(name)
+    if name == "ki_description" {
+        for d in out.fields { if d.fixed == 5 { f = d.clone() } }
+        f.name = "Description"
+        f.fixed = 5
+        f.text = text
+        out.set_field(move f)
+        return
+    }
+    f.text = text
+    f.secret = secret
+    f.hidden = s.flag(i, "hide", false)
+    f.named = s.flag(i, "show_name", false)
+    f.at = s.units_at(i, "at", f.at)
+    if s.child(i, "effects") is .Some(e) {
+        if s.flag(e, "hide", false) { f.hidden = true }
+        for k in s.args(e) { if s.is(k, "font") || s.is(k, "justify") { f.look.push(s.flat(k)) } }
+        if f.fixed == 2 && s.version < 20210606 { f.text = new_overbars(f.text) }
+    }
+    if f.fixed == 0 && out.has_field(name) {
+        // A repeated name gets a number.
+        for n in 1..10 {
+            f.name = "${name}_$n"
+            if !out.has_field(f.name) { break }
+        }
+        if out.has_field(f.name) { return }
+    }
+    out.set_field(move f)
+}
+
+priv fn read_drawing(s: Src, i: u64, unit: i64, style: i64, mut out: SymbolBody) {
+    if s.is(i, "pin") { out.pins.push(read_body_pin(s, i, unit, style)) }
+    else if s.is(i, "rectangle") { out.shapes.push(read_shape(s, i, RECTANGLE, unit, style)) }
+    else if s.is(i, "polyline") { out.shapes.push(read_shape(s, i, POLY, unit, style)) }
+    else if s.is(i, "arc") { out.shapes.push(read_shape(s, i, ARC, unit, style)) }
+    else if s.is(i, "circle") { out.shapes.push(read_shape(s, i, CIRCLE, unit, style)) }
+    else if s.is(i, "bezier") { out.shapes.push(read_shape(s, i, BEZIER, unit, style)) }
+    else if s.is(i, "ellipse") { out.shapes.push(read_shape(s, i, ELLIPSE, unit, style)) }
+    else if s.is(i, "ellipse_arc") { out.shapes.push(read_shape(s, i, ELLIPSE_ARC, unit, style)) }
+}
+
+fn empty_body() -> SymbolBody {
+    let out = SymbolBody { filters: [], fields: [], pins: [], shapes: [] }
+    for name in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { out.fields.push(empty_field(name)) }
+    out
+}
+
+/// Reads a `(symbol ...)` of a library or of a schematic's `lib_symbols`.
+fn read_body(s: Src, list: u64) -> SymbolBody {
+    let out = empty_body()
+    out.parent = s.value(list, "extends").replace("{slash}", "/")
+    if s.child(list, "power") is .Some(p) { out.power = if s.arg(p, 0) == "local" { 2 } else { 1 } }
+    if s.child(list, "pin_names") is .Some(p) {
+        if s.child(p, "offset") is .Some(k) { out.name_offset = mm_units(s.arg(k, 0)) }
+        out.hide_names = s.flag(p, "hide", false)
+    }
+    if s.child(list, "pin_numbers") is .Some(p) { out.hide_numbers = s.flag(p, "hide", false) }
+    out.in_bom = s.flag(list, "in_bom", true)
+    out.on_board = s.flag(list, "on_board", true)
+    out.in_pos_files = s.flag(list, "in_pos_files", true)
+    out.jumpers = s.flag(list, "duplicate_pin_numbers_are_jumpers", false)
+    if s.child(list, "pin_maps") is .Some(k) { out.maps = s.flat(k) }
+    if s.child(list, "associated_footprints") is .Some(k) { out.footprints = s.flat(k) }
+
+    let styles: i64 = 1
+    let top_style: i64 = 1
+    let named: i64 = 0
+    if s.child(list, "body_styles") is .Some(k) {
+        for i in s.args(k) {
+            if s.text.byte(s.nodes[i].start) != '"' && s.atom(i) == "demorgan" { styles = 2; continue }
+            named += 1
+            out.style_names.push("${s.atom(i)}\t")
+        }
+        if named > styles { styles = named }
+    }
+    let unit_names: Map<i64, str> = Map.new()
+    for i in s.args(list) {
+        if s.is(i, "property") { read_body_field(s, i, mut out); continue }
+        if !s.is(i, "symbol") { read_drawing(s, i, 1, 1, mut out); continue }
+        let words = s.arg(i, 0).split("_")
+        let unit: i64 = 0
+        let style: i64 = 0
+        if words.len() >= 2 {
+            unit = std.text.parse_i64(words[words.len() - 2]) ?? 0
+            style = std.text.parse_i64(words[words.len() - 1]) ?? 0
+        }
+        if unit > out.units { out.units = unit }
+        if style > top_style && s.args(i).len() > 1 { top_style = style }
+        if s.child(i, "unit_name") is .Some(n) { unit_names.insert(unit, s.arg(n, 0)) }
+        for k in s.args(i) { read_drawing(s, k, unit, style, mut out) }
+    }
+    for u in 0..(out.units + 1) {
+        if unit_names.lookup(u) is .Some(name) { out.unit_names.push("$u\t$name\n") }
+    }
+    // Before version 10 the drawings said how many body styles there are.
+    if s.version < 20250827 && styles < 2 && top_style > 1 { styles = 2 }
+    out.pins.retain { p => p.style <= styles }
+    out.shapes.retain { p => p.style <= styles }
+    out
+}
+
+/// Lays a derived symbol over its parent.
+fn SymbolBody.over(own: SymbolBody, move base: SymbolBody) -> SymbolBody {
+    let out = move base
+    out.parent = ""
+    for f in own.fields {
+        if f.fixed != 0 && f.text.is_empty() { continue }
+        out.set_field(f.clone())
+    }
+    if !own.keywords.is_empty() { out.keywords = own.keywords.clone() }
+    if !own.filters.is_empty() { out.filters = own.filters.clone() }
+    if !own.maps.is_empty() { out.maps = own.maps.clone() }
+    if !own.footprints.is_empty() { out.footprints = own.footprints.clone() }
+    out
+}
+
+// Comparison.
+
+/// Rounding may move a calculated point this far.
+priv const SLACK: i64 = 2
+
+priv fn off(a: i64, b: i64) -> i64 {
+    let d = a - b
+    if d > SLACK || d < -SLACK { d } else { 0 }
+}
+
+priv fn text_diff(a: str, b: str) -> i64 { if a == b { 0 } else if a < b { -1 } else { 1 } }
+
+priv fn shape_diff(a: BodyShape, b: BodyShape, units: bool) -> i64 {
+    if units {
+        if a.unit != b.unit { return a.unit - b.unit }
+        if a.style != b.style { return a.style - b.style }
+    }
+    if a.hidden != b.hidden { return if a.hidden { 1 } else { -1 } }
+    if a.pos.x != b.pos.x { return a.pos.x - b.pos.x }
+    if a.pos.y != b.pos.y { return a.pos.y - b.pos.y }
+    for d in [off(a.a.x, b.a.x), off(a.a.y, b.a.y), off(a.b.x, b.b.x), off(a.b.y, b.b.y)] { if d != 0 { return d } }
+    if a.kind != b.kind { return a.kind - b.kind }
+    if a.radius != b.radius { return a.radius - b.radius }
+    for i in 0..a.ellipse.len() {
+        let d = off(a.ellipse[i], b.ellipse[i])
+        if d != 0 { return d }
+    }
+    if a.points.len() != b.points.len() { return a.points.len().to_i64() - b.points.len().to_i64() }
+    for i in 0..a.points.len() {
+        let x = off(a.points[i].x, b.points[i].x)
+        if x != 0 { return x }
+        let y = off(a.points[i].y, b.points[i].y)
+        if y != 0 { return y }
+    }
+    let w = off(a.width, b.width)
+    if w != 0 { return w }
+    let l = text_diff(a.line, b.line)
+    if l != 0 { return l }
+    text_diff(a.fill, b.fill)
+}
+
+/// Indexes of the shapes in order, without repeats.
+priv fn ordered(all: Vec<BodyShape>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        let lo: u64 = 0
+        let hi = out.len()
+        let same = false
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let d = shape_diff(all[out[mid]], all[i], true)
+            if d == 0 { same = true; break }
+            if d < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        if same { continue }
+        out.push(i)
+        let k = out.len() - 1
+        while k > lo { out[k] = out[k - 1]; k -= 1 }
+        out[lo] = i
+    }
+    out
+}
+
+priv fn pin_same(a: BodyPin, b: BodyPin, how: SymbolParity) -> bool {
+    a.look == b.look && (!how.pin_visibilities || a.hidden == b.hidden) && (!how.pin_alternates || a.alts == b.alts)
+}
+
+priv fn both(a: i64, b: i64) -> bool { a == 0 || b == 0 || a == b }
+
+/// Takes an unused pin with the same number, one that matches if there is any.
+priv fn take_pin(all: Vec<BodyPin>, near: Map<str, Vec<u64>>, p: BodyPin, how: SymbolParity, mut used: Set<u64>) -> u64 {
+    let found = NONE
+    if near.get_view(p.number) is .Some(list) {
+        for n in 0..list.len() {
+            let i = list[n]
+            if used.contains(i) || !both(p.unit, all[i].unit) || !both(p.style, all[i].style) { continue }
+            if pin_same(p, all[i], how) { found = i; break }
+            if found == NONE { found = i }
+        }
+    }
+    if found != NONE { used.insert(found) }
+    found
+}
+
+priv fn by_number(pins: Vec<BodyPin>) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for i in 0..pins.len() {
+        let list = out.lookup(pins[i].number) ?? []
+        list.push(i)
+        out.insert(pins[i].number.clone(), list)
+    }
+    out
+}
+
+/// Two pins of one body style share a pad.
+fn SymbolBody.repeats_pins(b: SymbolBody) -> bool {
+    // By pad: body styles seen so far, one bit each.
+    let seen: Map<str, u64> = Map.new()
+    for p in b.pins {
+        let pads = expand_pins(p.number) ?? [p.number.clone()]
+        let shift: u64 = if p.style > 62 { 62 } else { p.style.to_u64() }
+        let one: u64 = 1
+        let bit = one << shift
+        for pad in pads {
+            let old = seen.lookup(pad) ?? 0
+            if old != 0 && (p.style == 0 || old % 2 == 1 || (old & bit) != 0) { return true }
+            seen.insert(pad.clone(), old | bit)
+        }
+    }
+    false
+}
+
+/// Whether the library's symbol equals the schematic's copy.
+fn SymbolBody.matches(lib: SymbolBody, own: SymbolBody, how: SymbolParity) -> bool {
+    if lib.power != own.power || lib.units != own.units || lib.filters != own.filters || lib.maps != own.maps
+        || lib.footprints != own.footprints || lib.keywords != own.keywords || lib.name_offset != own.name_offset
+        || lib.locked != own.locked || lib.unit_names != own.unit_names || lib.style_names != own.style_names {
+        return false
+    }
+    if how.pin_visibilities && (lib.hide_names != own.hide_names || lib.hide_numbers != own.hide_numbers) { return false }
+    if how.in_bom && lib.in_bom != own.in_bom { return false }
+    if how.on_board && lib.on_board != own.on_board { return false }
+    if how.in_pos_files && lib.in_pos_files != own.in_pos_files { return false }
+
+    let a = ordered(lib.shapes)
+    let b = ordered(own.shapes)
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if shape_diff(lib.shapes[a[i]], own.shapes[b[i]], false) != 0 { return false } }
+
+    let own_pins = by_number(own.pins)
+    let used: Set<u64> = Set.new()
+    for p in lib.pins {
+        let k = take_pin(own.pins, own_pins, p, how, mut used)
+        if k == NONE || !pin_same(p, own.pins[k], how) { return false }
+    }
+    let lib_pins = by_number(lib.pins)
+    let taken: Set<u64> = Set.new()
+    for p in own.pins { if take_pin(lib.pins, lib_pins, p, how, mut taken) == NONE { return false } }
+
+    for f in lib.fields {
+        let found = false
+        for g in own.fields {
+            if if f.fixed != 0 { g.fixed != f.fixed } else { g.name != f.name } { continue }
+            found = true
+            if how.field_texts && f.fixed != 1 && f.text != g.text { return false }
+            if how.field_styles && f.look != g.look { return false }
+            if how.field_visibilities && (f.hidden != g.hidden || f.named != g.named) { return false }
+            if f.secret != g.secret { return false }
+            if how.field_positions && f.at != g.at { return false }
+            break
+        }
+        if !found && how.extra_fields { return false }
+    }
+    if how.missing_fields {
+        for g in own.fields {
+            let found = false
+            for f in lib.fields { if if g.fixed != 0 { g.fixed == f.fixed } else { g.name == f.name } { found = true; break } }
+            if !found { return false }
+        }
+    }
+    true
+}

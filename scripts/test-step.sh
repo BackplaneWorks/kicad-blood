@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compare real STEP substrate solids through a test-only OpenCascade reader.
-# This checks topology and outer dimensions. Volume differences are reported
-# separately because drilled holes and internal contours affect material mass.
+# This checks topology and outer dimensions. The volume limit allows
+# 10 parts per million for the chord approximation of arcs and slots.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -29,5 +29,15 @@ for board in "$@"; do
         cat "$output/log" >&2
         exit 1
     }
-    "$TMPDIR/verify" "$output/blood.step" "$output/kicad.step"
+    "$TMPDIR/verify" "$output/blood.step" "$output/kicad.step" | tee "$output/measured"
+    awk -F= '
+        /kicad.step volume_mm3=/ { reference = $2 + 0 }
+        /^volume_delta_mm3=/ { delta = $2 + 0; found = 1 }
+        END {
+            if (!found || reference <= 0 || (delta < 0 ? -delta : delta) > reference * 0.00001) {
+                print "STEP volume differs by more than 10 ppm or was unavailable" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$output/measured"
 done

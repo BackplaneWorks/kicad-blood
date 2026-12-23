@@ -23,7 +23,7 @@ fn main() {
             _ => options.path = Some(std::path::absolute(&arg).unwrap_or(arg.into())),
         }
     }
-    let early = options.path.clone().map(Preload::start);
+    let early = options.path.clone().map(|p| Preload::start(p, None));
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1500.), px(950.)), cx);
         let window = WindowOptions {

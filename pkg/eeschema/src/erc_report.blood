@@ -1,0 +1,214 @@
+namespace eeschema.erc
+
+/// An item as the report shows it.
+pub struct Shown { pub id: str, pub text: str, pub at: Point }
+
+pub struct Row {
+    pub violation: Violation
+    pub severity: Severity
+    pub excluded: bool
+    pub comment: str
+    pub items: Vec<Shown>
+    /// Stays the same while the finding does: rule, sheet and item ids. A stream compares by it.
+    pub key: str
+}
+
+pub struct Report {
+    /// The most errors first inside a sheet, then position, as KiCad lists them.
+    pub rows: Vec<Row>
+    pub errors: u64
+    pub warnings: u64
+    pub exclusions: u64
+}
+
+/// Millimetres with no trailing zeros.
+pub fn mm(nm: i64) -> str {
+    let n = if nm < 0 { -nm } else { nm }
+    let part = "${n % 1_000_000 + 1_000_000}"
+    let end = part.len()
+    while end > 1 && part.byte(end - 1) == '0' { end -= 1 }
+    let sign = if nm < 0 { "-" } else { "" }
+    if end == 1 { "$sign${n / 1_000_000}" } else { "$sign${n / 1_000_000}.${part[1..end]}" }
+}
+
+/// Three decimals, with a last zero dropped: `2.54`, `15.00`, `10.414`.
+priv fn short_mm(nm: i64) -> str {
+    let um = (nm + 500) / 1000
+    let part = "${um % 1000 + 1000}"
+    let end: u64 = if part.byte(3) == '0' { 3 } else { 4 }
+    "${um / 1000}.${part[1..end]}"
+}
+
+priv fn shape_text(s: str) -> str {
+    match s {
+        "line" => "Line", "inverted" => "Inverted", "clock" => "Clock", "inverted_clock" => "Inverted clock"
+        "input_low" => "Input low", "clock_low" => "Clock low", "output_low" => "Output low"
+        "edge_clock_high" => "Falling edge clock", "non_logic" => "NonLogic", _ => s.clone()
+    }
+}
+
+priv fn line_text(f: Fact) -> str {
+    let a = f.ports[0].at
+    let b = f.ports[f.ports.len() - 1].at
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    let length = std.f64.round(std.f64.sqrt(dx * dx + dy * dy) / 100.0).to_i64() * 100
+    let way = if a.x == b.x { "Vertical " } else if a.y == b.y { "Horizontal " } else { "" }
+    "$way${if f.kind == Kind.Bus { "Bus" } else { "Wire" }}, length ${short_mm(length)} mm"
+}
+
+priv fn fact_text(f: Fact) -> str {
+    match f.kind {
+        .Wire | .Bus => line_text(f)
+        .Label => "Label '${f.shown}'"
+        .GlobalLabel => "Global Label '${f.shown}'"
+        .HierLabel => "Hierarchical Label '${f.shown}'"
+        .SheetPin => "Hierarchical Sheet Pin '${f.shown}'"
+        .Directive => if f.shown.is_empty() { "Directive Label" } else { "Directive Label ${f.shown}" }
+        .NoConnect => "No Connect"
+        .Junction => "Junction"
+        .BusEntry => "Bus to wire entry"
+        .Pin => {
+            let .Some(p) = f.pin else { return "" }
+            let name = if p.name.is_empty() { "" } else { "${unescape(p.name)}, " }
+            "Symbol ${f.reference} ${if p.invisible { "Hidden pin" } else { "Pin" }} ${p.shown_number} [$name${p.etype.text()}, ${shape_text(p.shape)}]"
+        }
+        _ => ""
+    }
+}
+
+priv struct Lookup {
+    shown: Map<(u64, str), Shown>
+    /// The last sheet that holds an id. KiCad finds items by id alone, so when two files share one the last wins.
+    last: Map<str, u64>
+}
+
+priv fn library_name(id: str) -> str {
+    let parts = id.split(":")
+    if parts.len() < 2 { id.clone() } else { id[(parts[0].len() + 1)..id.len()].clone() }
+}
+
+/// Texts for the items the findings name, not for every item.
+priv fn describe(m: Model, found: Vec<Violation>) -> Lookup {
+    let wanted: Set<str> = Set.new()
+    for v in found { for i in v.items { wanted.insert(i.clone()) } }
+    let l = Lookup { shown: Map.new(), last: Map.new() }
+    for f in m.facts {
+        if wanted.contains(f.id) { l.shown.insert((f.sheet, f.id.clone()), Shown { id: f.id.clone(), text: fact_text(f), at: f.at() }) }
+    }
+    for y in m.symbols {
+        if !wanted.contains(y.id) { continue }
+        l.shown.insert((y.sheet, y.id.clone()), Shown { id: y.id.clone(), text: "Symbol ${ellipsize(y.reference)} [${ellipsize(library_name(y.lib_id))}]", at: y.at })
+    }
+    for y in m.sheet_symbols {
+        if wanted.contains(y.id) { l.shown.insert((y.sheet, y.id.clone()), Shown { id: y.id.clone(), text: "Hierarchical Sheet '${y.name}'", at: y.at }) }
+    }
+    for t in m.texts {
+        let key = (t.sheet, t.assertion_item.clone())
+        if !wanted.contains(t.assertion_item) || l.shown.contains(key) { continue }
+        let text = if t.assertion_item.starts_with("~f") {
+            let slash = std.text.find_from(t.assertion_item, "/", 0) ?? 0
+            "Field ${t.assertion_item[(slash + 1)..t.assertion_item.len()]} '${t.shown}'"
+        } else { "Graphic Text '${t.shown}'" }
+        l.shown.insert(key, Shown { id: t.assertion_item.clone(), text, at: t.assertion_at })
+    }
+    for key in l.shown.keys() {
+        if key.0 >= (l.last.lookup(key.1) ?? 0) { l.last.insert(key.1.clone(), key.0) }
+    }
+    l
+}
+
+priv fn accepted(s: Settings, v: Violation) -> Option<str> {
+    for x in s.exclusions {
+        if x.rule != v.rule.key() || x.at != v.at || x.items.is_empty() || v.items.is_empty() { continue }
+        if x.items[0] != v.items[0] { continue }
+        if x.items.len() > 1 && (v.items.len() < 2 || x.items[1] != v.items[1]) { continue }
+        return .Some(x.comment.clone())
+    }
+    .None
+}
+
+pub fn report(m: Model, s: Settings, found: Vec<Violation>) -> Report {
+    let l = describe(m, found)
+    let r = Report { rows: [], errors: 0, warnings: 0, exclusions: 0 }
+    let seen: Set<str> = Set.new()
+    for given in found {
+        let v = given.clone()
+        if !v.sheet_specific { v.sheet = 0 }
+        let key = "${v.rule.key()} ${m.sheets[v.sheet].uuid_path}"
+        for i in v.items { key.push(" $i") }
+        if !seen.insert("$key ${v.at.x} ${v.at.y} ${v.message}") { continue }
+        let items: Vec<Shown> = []
+        for i in 0..v.items.len() {
+            if i > 1 { break }
+            let on = if i == 1 && v.aux_sheet != NONE { v.aux_sheet } else { v.sheet }
+            let last = l.last.lookup(v.items[i]) ?? on
+            if !v.items[i].starts_with("~") && m.sheets[last].screen != m.sheets[on].screen { on = last }
+            let hit = l.shown.lookup((on, v.items[i].clone()))
+            if hit.is_none() {
+                for k in 0..m.sheets.len() { if hit.is_none() { hit = l.shown.lookup((k, v.items[i].clone())) } }
+            }
+            items.push(hit ?? Shown { id: v.items[i].clone(), text: "", at: v.at })
+        }
+        let severity = s.severity(v.rule)
+        let comment = accepted(s, v)
+        if comment.is_some() { r.exclusions += 1 }
+        else if severity == Severity.Error { r.errors += 1 }
+        else { r.warnings += 1 }
+        r.rows.push(Row { violation: move v, severity, excluded: comment.is_some(), comment: comment ?? "", items, key })
+    }
+    r.rows.sort_by { a, b =>
+        let x = a.violation
+        let y = b.violation
+        if x.sheet != y.sheet { num_cmp(x.sheet, y.sheet) }
+        else if a.severity != b.severity { if a.severity == Severity.Error { Ordering.Less } else { Ordering.Greater } }
+        else if x.at.x != y.at.x { if x.at.x < y.at.x { Ordering.Less } else { Ordering.Greater } }
+        else if x.at.y != y.at.y { if x.at.y < y.at.y { Ordering.Less } else { Ordering.Greater } }
+        else { std.text.cmp("${x.rule.key()} ${x.message}", "${y.rule.key()} ${y.message}") }
+    }
+    r
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+/// The JSON report of `kicad-cli sch erc --format json --severity-all`.
+pub fn Report.json(r: Report, m: Model, s: Settings, source: str, date: str, version: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str(r#"{"$schema": "https://schemas.kicad.org/erc.v1.json", "coordinate_units": "mm", "date": "#)
+    o.push_str("${quote(date)}, \"ignored_checks\": [")
+    let first = true
+    let i: u64 = 0
+    for rule in Rule.all() {
+        if i < SETTABLE_RULES && !s.enabled(rule) {
+            if !first { o.push_str(", ") }
+            first = false
+            o.push_str("{\"description\": ${quote(rule.title())}, \"key\": ${quote(rule.key())}}")
+        }
+        i += 1
+    }
+    o.push_str("], \"included_severities\": [\"error\", \"warning\", \"exclusion\"], \"kicad_version\": ${quote(version)}, \"sheets\": [")
+    let at: u64 = 0
+    for k in 0..m.sheets.len() {
+        if k > 0 { o.push_str(",") }
+        o.push_str("\n{\"path\": ${quote(m.sheets[k].human_path)}, \"uuid_path\": ${quote(m.sheets[k].uuid_path)}, \"violations\": [")
+        let some = false
+        while at < r.rows.len() && r.rows[at].violation.sheet == k {
+            let w = r.rows[at]
+            at += 1
+            if some { o.push_str(",") }
+            some = true
+            o.push_str("\n {\"description\": ${quote(w.violation.message)}, ")
+            if w.excluded { o.push_str("\"comment\": ${quote(w.comment)}, \"excluded\": true, ") }
+            o.push_str("\"items\": [")
+            for j in 0..w.items.len() {
+                let x = w.items[j]
+                if j > 0 { o.push_str(", ") }
+                o.push_str("{\"description\": ${quote(x.text)}, \"pos\": {\"x\": ${mm(x.at.x)}, \"y\": ${mm(x.at.y)}}, \"uuid\": ${quote(x.id)}}")
+            }
+            o.push_str("], \"severity\": ${quote(w.severity.text())}, \"type\": ${quote(w.violation.rule.key())}}")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("], \"source\": ${quote(source)}}\n")
+    o.to_str() ?? ""
+}
