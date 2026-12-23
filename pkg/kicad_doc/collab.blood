@@ -1,0 +1,69 @@
+namespace kicad_doc
+
+// Retain tombstones independently of the bounded event ring, including for
+// delete/recreate cycles where comparing only the current value is unsafe.
+priv struct Stamp { seq: u64, actor: str }
+
+priv fn conflict(doc: Document, status: str, id: str, writer: Stamp, base: u64) -> Outcome {
+    Outcome {
+        status: status.clone(), seq: doc.seq, changed: 0,
+        conflict_actor: writer.actor.clone(), conflict_id: id.clone(),
+        conflict_seq: writer.seq, delta: subscribe(doc, base, 256)
+    }
+}
+
+// The caller marks whole-board invariants (stackup/outline). No lock is held
+// across the preparation of a transaction. A structural change requires a
+// current base and invalidates older proposals even on disjoint UUIDs.
+pub fn structural(mut doc: Document, base: u64, actor: str, label: str, edits: [Edit]) -> Outcome {
+    if base != doc.seq {
+        if doc.seq == 0 { return outcome(doc, "STALE", 0) }
+        let last = doc.log[(doc.seq - 1) % 4096]
+        return conflict(doc, "STALE", "", Stamp { actor: last.actor.clone(), seq: last.seq }, base)
+    }
+    let result = atomic(mut doc, base, actor, label, edits)
+    if result.changed > 0 {
+        doc.barrier = Stamp { seq: doc.seq, actor: actor.clone() }
+        doc.history[doc.history.len()-1].structural = true
+    }
+    result
+}
+
+// The expected state is checked before changing either stack. Undoing a
+// dependent operation can make a previously blocked inverse safe again.
+priv fn replay(mut doc: Document, actor: str, forward: bool) -> Outcome {
+    let stack = if forward { doc.future.view_of() } else { doc.history.view_of() }
+    let .Some(i) = index(stack, actor) else { return outcome(doc, "EMPTY", 0) }
+    let target = stack[i].clone()
+    for e in target.expected {
+        if !unchanged(doc, e) {
+            if doc.writes.get_view(e.id) is .Some(w) {
+                return conflict(doc, "DEPENDENCY", e.id, w, target.seq)
+            }
+            return outcome(doc, "DEPENDENCY", 0)
+        }
+    }
+    for e in target.edits {
+        if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
+            return outcome(doc, "BUSY", 0)
+        }
+    }
+    let keep: Vec<Group> = []
+    for j in 0..stack.len() {
+        if i != j { keep.push(stack[j].clone()) }
+    }
+    let changed = target.edits.len()
+    let inverse = apply(mut doc, target, false, true)
+    if target.structural { doc.barrier = Stamp { seq: doc.seq, actor: actor.clone() } }
+    if forward {
+        doc.future = move keep
+        doc.history.push(move inverse)
+    } else {
+        doc.history = move keep
+        doc.future.push(move inverse)
+    }
+    outcome(doc, "OK", changed)
+}
+
+pub fn undo_actor(mut doc: Document, actor: str) -> Outcome { replay(mut doc, actor, false) }
+pub fn redo_actor(mut doc: Document, actor: str) -> Outcome { replay(mut doc, actor, true) }

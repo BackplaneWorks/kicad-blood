@@ -11,6 +11,7 @@ pub struct Edit {
 }
 
 pub struct Change {
+    pub base_seq: u64
     pub seq: u64
     pub actor: str
     pub description: str
@@ -29,6 +30,8 @@ pub struct Notice {
 }
 
 priv struct Group {
+    structural: bool
+    expected: Vec<Edit>
     actor: str
     description: str
     edits: Vec<Edit>
@@ -36,6 +39,7 @@ priv struct Group {
 }
 
 priv struct Pending {
+    base_seq: u64
     actor: str
     description: str
     base: Item
@@ -43,6 +47,8 @@ priv struct Pending {
 }
 
 pub struct Document {
+    writes: Map<str, Stamp>
+    barrier: Stamp
     file_backed: bool,
     items: Map<str, Item>
     snapshots: Map<str, Snapshot>
@@ -53,14 +59,14 @@ pub struct Document {
     log: Vec<Change>
     seq: u64
     pub held: Set<str>
-    pub exclusive: bool
     pub defer_deletes: bool
 }
 
 pub fn new() -> Document {
     Document {
+        writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
         file_backed: false, items: Map.new(), snapshots: Map.new(), history: [], future: [], pending: [], notices: [],
-        log: [], seq: 0, held: Set.new(), exclusive: false, defer_deletes: false
+        log: [], seq: 0, held: Set.new(), defer_deletes: false
     }
 }
 
@@ -107,24 +113,16 @@ priv fn notify(mut doc: Document, actor: str, kind: str, id: str) {
     doc.notices.push(Notice { actor: actor.clone(), kind: kind.clone(), id: id.clone(), seq: doc.seq })
 }
 
-priv fn overlap(a: Group, b: Group) -> Option<str> {
-    for x in a.edits {
-        for y in b.edits {
-            if x.id == y.id { return .Some(x.id.clone()) }
-        }
-    }
-    .None
-}
-
 // Apply an already validated group and produce its inverse.
 priv fn apply(mut doc: Document, g: Group, rebased: bool, undoing: bool) -> Group {
     doc.seq += 1
     let c = Change {
-        seq: doc.seq, actor: g.actor.clone(), description: g.description.clone(),
+        base_seq: g.seq, seq: doc.seq, actor: g.actor.clone(), description: g.description.clone(),
         created: [], modified: [], deleted: [], rebased: rebased, undo: undoing
     }
     let inverse: Vec<Edit> = []
     for e in g.edits {
+        doc.writes.insert(e.id.clone(), Stamp { seq: doc.seq, actor: g.actor.clone() })
         let old = doc.items.remove(e.id)
         if e.value is .Some(v) {
             if old is .Some(_) { c.modified.push(e.id.clone()) }
@@ -136,13 +134,13 @@ priv fn apply(mut doc: Document, g: Group, rebased: bool, undoing: bool) -> Grou
     if doc.log.len() == 4096 {
         doc.log[(doc.seq - 1) % 4096] = move c
     } else { doc.log.push(move c) }
-    Group { actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
+    Group { structural: g.structural, expected: g.edits.clone(), actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
 }
 
 priv fn commit(mut doc: Document, g: Group, rebased: bool) {
     let keep: Vec<Group> = []
     for r in doc.future {
-        if r.actor != g.actor && overlap(r, g) is .None { keep.push(r.clone()) }
+        if r.actor != g.actor { keep.push(r.clone()) }
     }
     doc.future = move keep
     let inverse = apply(mut doc, g, rebased, false)
@@ -152,7 +150,6 @@ priv fn commit(mut doc: Document, g: Group, rebased: bool) {
 // Reject the whole batch on malformed IDs, duplicates or missing deletes.
 // Otherwise statuses correspond positionally to edits in the request.
 pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) -> Vec<str> {
-    if doc.exclusive && !actor.is_empty() { return ["AS_BUSY"] }
     let seen: Set<str> = Set.new()
     for e in edits {
         if !valid_uuid(e.id) || !seen.insert(e.id.clone()) ||
@@ -164,7 +161,7 @@ pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) ->
         let deleting = e.value is .None
         if !actor.is_empty() && (doc.held.contains(e.id) || (deleting && doc.defer_deletes)) {
             if doc.items.lookup(e.id) is .Some(base) {
-                doc.pending.push(Pending {
+                doc.pending.push(Pending { base_seq: doc.seq,
                     actor: actor.clone(), description: description.clone(), base: base.clone(), edit: e.clone()
                 })
                 notify(mut doc, actor, "deferred", e.id)
@@ -176,7 +173,7 @@ pub fn submit(mut doc: Document, actor: str, description: str, edits: [Edit]) ->
         result.push(if deleting { "IDS_OK" } else { "ISC_OK" })
     }
     if !ready.is_empty() {
-        commit(mut doc, Group { actor: actor.clone(), description: description.clone(), edits: move ready, seq: 0 }, false)
+        commit(mut doc, Group { structural: false, expected: [], actor: actor.clone(), description: description.clone(), edits: move ready, seq: doc.seq }, false)
     }
     result
 }
@@ -198,7 +195,6 @@ priv fn merge(base: Item, person: Item, proposed: Item) -> Item {
 }
 
 pub fn release(mut doc: Document) {
-    if doc.exclusive { return }
     let remaining: Vec<Pending> = []
     let queue = std.mem.replace(mut doc.pending, [])
     for p in queue {
@@ -225,8 +221,8 @@ pub fn release(mut doc: Document) {
             .Some(move merged)
         } else { .None }
         commit(mut doc, Group {
-            actor: p.actor.clone(), description: p.description.clone(),
-            edits: [Edit { id: id.clone(), value: move value }], seq: 0
+            structural: false, expected: [], actor: p.actor.clone(), description: p.description.clone(),
+            edits: [Edit { id: id.clone(), value: move value }], seq: p.base_seq
         }, true)
         notify(mut doc, p.actor, "rebased", id)
     }
@@ -243,40 +239,11 @@ priv fn index(groups: [Group], actor: str) -> Option<u64> {
 }
 
 pub fn undo(mut doc: Document, actor: str) -> bool {
-    if doc.exclusive { return false }
-    let .Some(i) = index(doc.history, actor) else { return false }
-    let target = doc.history[i].clone()
-    let keep: Vec<Group> = []
-    for j in 0..doc.history.len() {
-        if j == i { continue }
-        let g = doc.history[j].clone()
-        if j > i {
-            if overlap(g, target) is .Some(id) {
-                if !actor.is_empty() && g.actor != actor { return false }
-                if !g.actor.is_empty() { notify(mut doc, g.actor, "undo_took_back", id) }
-                continue
-            }
-        }
-        keep.push(move g)
-    }
-    doc.history = move keep
-    let inverse = apply(mut doc, target, false, true)
-    doc.future.push(move inverse)
-    true
+    undo_actor(mut doc, actor).status == "OK"
 }
 
 pub fn redo(mut doc: Document, actor: str) -> bool {
-    if doc.exclusive { return false }
-    let .Some(i) = index(doc.future, actor) else { return false }
-    let target = doc.future[i].clone()
-    let keep: Vec<Group> = []
-    for j in 0..doc.future.len() {
-        if j != i { keep.push(doc.future[j].clone()) }
-    }
-    doc.future = move keep
-    let inverse = apply(mut doc, target, false, true)
-    doc.history.push(move inverse)
-    true
+    redo_actor(mut doc, actor).status == "OK"
 }
 
 pub fn ids(doc: Document) -> Vec<str> {

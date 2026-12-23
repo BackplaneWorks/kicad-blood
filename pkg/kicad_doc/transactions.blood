@@ -13,13 +13,21 @@ pub struct Summary {
 }
 
 pub struct Outcome {
+    pub conflict_actor: str
+    pub conflict_id: str
+    pub conflict_seq: u64
+    pub delta: EventPage
     pub status: str
     pub seq: u64
     pub changed: u64
 }
 
 priv fn outcome(doc: Document, status: str, changed: u64) -> Outcome {
-    Outcome { status: status.clone(), seq: doc.seq, changed }
+    Outcome {
+        status: status.clone(), seq: doc.seq, changed,
+        conflict_actor: "", conflict_id: "", conflict_seq: 0,
+        delta: EventPage { events: [], current_seq: doc.seq, lost: false }
+    }
 }
 
 pub fn inspect(doc: Document, redo_stack: bool) -> Vec<Summary> {
@@ -55,11 +63,14 @@ priv fn unchanged(doc: Document, edit: Edit) -> bool {
 // value per ID, so a create followed by an update or delete is one operation
 // for history and observers. On every failure path only local data is dropped.
 pub fn atomic(mut doc: Document, expected: u64, actor: str, description: str, edits: [Edit]) -> Outcome {
-    if doc.seq != expected { return outcome(doc, "STALE", 0) }
-    if doc.exclusive { return outcome(doc, "BUSY", 0) }
+    if expected > doc.seq { return outcome(doc, "STALE", 0) }
+    if doc.barrier.seq > expected { return conflict(doc, "STALE", "", doc.barrier, expected) }
     let staged: Map<str, Edit> = Map.new()
     for e in edits {
         if !valid_uuid(e.id) { return outcome(doc, "INVALID_ID", 0) }
+        if doc.writes.get_view(e.id) is .Some(w) {
+            if w.seq > expected { return conflict(doc, "STALE", e.id, w, expected) }
+        }
         if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
             return outcome(doc, "BUSY", 0)
         }
@@ -84,9 +95,10 @@ pub fn atomic(mut doc: Document, expected: u64, actor: str, description: str, ed
     }
     let changed = ready.len()
     if changed > 0 {
-        commit(mut doc, Group {
-            actor: actor.clone(), description: description.clone(), edits: move ready, seq: 0
-        }, false)
+        let rebased = expected != doc.seq
+        commit(mut doc, Group { structural: false, expected: [],
+            actor: actor.clone(), description: description.clone(), edits: move ready, seq: expected
+        }, rebased)
     }
     outcome(doc, "OK", changed)
 }
@@ -109,7 +121,6 @@ pub fn forget(mut doc: Document, name: str) -> bool {
 // Restoration is itself an undoable change; the sequence never rewinds.
 pub fn restore(mut doc: Document, expected: u64, actor: str, name: str) -> Outcome {
     if doc.seq != expected { return outcome(doc, "STALE", 0) }
-    if pending_count(doc) > 0 || doc.exclusive { return outcome(doc, "BUSY", 0) }
     let edits: Vec<Edit> = []
     {
         let .Some(s) = doc.snapshots.get_view(name) else { return outcome(doc, "UNKNOWN_CHECKPOINT", 0) }
