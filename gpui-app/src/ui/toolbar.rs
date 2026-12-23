@@ -6,7 +6,7 @@ use crate::theme::Theme;
 use crate::ui::{PanelId, UiAction, UiCallback};
 
 /// Active KiCad sub-editor view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EditorMode {
     Project,
     Schematic,

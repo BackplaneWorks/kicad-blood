@@ -1,0 +1,1556 @@
+//! `KicadBloodPane`: the whole editor as one GPUI view, for the standalone window and for embedding
+//! in Backplane. Keys, menus and IPC requests all end in the same methods here.
+use super::keymap::{self, Command, Kind};
+use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
+use crate::canvas::{self, Rect, Scene, Viewport, XY};
+use crate::engine::{Document, LayerInfo};
+use crate::ipc::{IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
+use crate::theme::Theme;
+use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
+use crate::viewer3d;
+use gpui::{prelude::*, *};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct Options {
+    /// Process start, the zero of every startup timing.
+    pub started: Instant,
+    /// A `.kicad_pro`, `.kicad_sch` or `.kicad_pcb` to open.
+    pub path: Option<PathBuf>,
+    /// Unix socket to serve IPC on; in-process clients work without one.
+    pub socket: Option<PathBuf>,
+    /// Print each startup timing to stderr as a JSON line.
+    pub timings: bool,
+}
+
+/// One open document and everything the person has set on it.
+struct Sheet {
+    doc: Document,
+    scene: Scene,
+    view: Viewport,
+    tools: Tools,
+    layers: Vec<LayerInfo>,
+}
+
+struct Pick<'a> {
+    doc: &'a mut Document,
+    scene: &'a Scene,
+    filter: &'a ui::SelectionFilterState,
+    tolerance: f64,
+    error: Option<String>,
+}
+impl Pick<'_> {
+    fn ok<T: Default>(&mut self, result: Result<T, String>) -> T {
+        result.unwrap_or_else(|e| {
+            self.error = Some(e);
+            T::default()
+        })
+    }
+    fn allowed(&mut self, id: u64) -> bool {
+        let kind = self.doc.kind(id);
+        let (kind, locked) = self.ok(kind);
+        self.error.is_none() && self.filter.allows_kind(&kind, locked)
+    }
+}
+impl Picker for Pick<'_> {
+    fn hit(&mut self, at: XY) -> Option<u64> {
+        let found = self.doc.hit(at, self.tolerance);
+        self.ok(found).filter(|&id| self.allowed(id))
+    }
+    fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
+        let mut ids = within(self.scene, area, touching);
+        ids.retain(|&id| self.allowed(id));
+        ids
+    }
+    fn connects(&mut self, at: XY) -> bool {
+        let found = self.doc.connects(at);
+        self.ok(found)
+    }
+}
+
+/// Ids whose combined visible outline lies in `area`, or overlaps it when `touching`.
+fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
+    let mut boxes: HashMap<u64, Rect> = HashMap::new();
+    for item in scene.items() {
+        if scene.hidden.contains(&item.layer) {
+            continue;
+        }
+        let b = item.bounds();
+        boxes
+            .entry(item.id)
+            .and_modify(|a| *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            .or_insert(b);
+    }
+    let [x, y, r, b] = area;
+    let mut ids: Vec<u64> = boxes
+        .into_iter()
+        .filter(|(_, i)| {
+            if touching {
+                i[0] <= r && i[2] >= x && i[1] <= b && i[3] >= y
+            } else {
+                i[0] >= x && i[1] >= y && i[2] <= r && i[3] <= b
+            }
+        })
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+impl Sheet {
+    /// The part of opening that runs off the UI thread.
+    fn load(path: &Path) -> Result<(Document, Scene, Vec<LayerInfo>), String> {
+        let mut doc = Document::open(path)?;
+        let scene = doc.scene()?;
+        let layers = doc.layers()?;
+        Ok((doc, scene, layers))
+    }
+    fn new((doc, scene, layers): (Document, Scene, Vec<LayerInfo>)) -> Self {
+        let mut view = Viewport::default();
+        view.fit(scene.bounds());
+        Self { doc, scene, view, tools: Tools::default(), layers }
+    }
+    /// Fresh geometry from the engine under the same camera, selection and visibility.
+    fn refresh(&mut self) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.scene, self.doc.scene()?);
+        self.scene.hidden = old.hidden;
+        self.scene.colors = old.colors;
+        self.scene.highlighted = old.highlighted;
+        self.scene.markers = old.markers;
+        let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
+        self.tools.selection.retain(|id| live.contains(id));
+        Ok(())
+    }
+    fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
+        let tolerance = 5. / self.view.px_per_mm();
+        (&mut self.tools, Pick { doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+    }
+    /// Highlight a net; its name again, or `None`, clears it.
+    fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
+        self.scene.highlighted = match net {
+            Some(net) => self.doc.net_items(net)?.into_iter().collect(),
+            None => Default::default(),
+        };
+        Ok(())
+    }
+    fn color(layers: &[LayerInfo], name: &str) -> u32 {
+        layers
+            .iter()
+            .find(|l| l.name == name)
+            .map_or((crate::theme::layer_color_u32(name) << 8) | 0xff, |l| l.color)
+    }
+    fn show_tools(&mut self) {
+        let layers = &self.layers;
+        self.scene.selected = self.tools.selection.iter().copied().collect();
+        self.scene.overlay =
+            self.tools.preview(self.scene.items(), self.view.px_per_mm(), &|name| Self::color(layers, name));
+    }
+}
+
+/// What the one-line prompt is collecting.
+#[derive(Clone, Debug, PartialEq)]
+enum Ask {
+    Label(LabelKind),
+    Text,
+    Part,
+    SaveAs,
+    /// The item's editable properties, and which one is showing. Tab moves on.
+    Property { id: u64, fields: Vec<(String, String)>, index: usize },
+}
+struct Prompt {
+    ask: Ask,
+    value: String,
+}
+
+/// An IPC transaction: edits so far, and whether the person has edited in between.
+struct Transaction {
+    id: u64,
+    edits: usize,
+    mixed: bool,
+}
+
+pub struct KicadBloodPane {
+    options: Options,
+    focus: FocusHandle,
+    theme: Theme,
+    ui: UiState,
+    sheets: HashMap<EditorMode, Sheet>,
+    viewer: Option<Entity<viewer3d::Viewer3dView>>,
+    prompt: Option<Prompt>,
+    ipc: IpcBridge,
+    transaction: Option<Transaction>,
+    transactions: u64,
+    message: Option<String>,
+    loading: Option<PathBuf>,
+    panning: Option<Point<Pixels>>,
+    painted: bool,
+    /// When the document now on its way to the screen was asked for, and its read time in ms.
+    opening: Option<(Instant, f64)>,
+}
+
+const FRONT: &str = "F.Cu";
+const BACK: &str = "B.Cu";
+
+fn editor_for(path: &Path) -> Result<EditorMode, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("kicad_pcb") => Ok(EditorMode::Pcb),
+        Some("kicad_sch") => Ok(EditorMode::Schematic),
+        _ => Err(format!("{} is not a KiCad schematic or board", path.display())),
+    }
+}
+
+impl KicadBloodPane {
+    pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let (mut ipc, mut message) = (IpcBridge::in_process(), None);
+        if options.socket.is_some() {
+            match IpcBridge::start(options.socket.clone()) {
+                Ok(bridge) => ipc = bridge,
+                Err(e) => message = Some(format!("IPC is off: {e}")),
+            }
+        }
+        let (wake, woken) = async_channel::bounded(1);
+        ipc.set_waker(Arc::new(move || {
+            let _ = wake.try_send(());
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            while woken.recv().await.is_ok() {
+                if this.update_in(cx, |this, window, cx| this.serve(window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mut pane = Self {
+            focus,
+            theme: Theme::default(),
+            ui: UiState::default(),
+            sheets: HashMap::new(),
+            viewer: None,
+            prompt: None,
+            ipc,
+            transaction: None,
+            transactions: 0,
+            message,
+            loading: None,
+            panning: None,
+            painted: false,
+            opening: None,
+            options,
+        };
+        pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
+        pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
+        pane.report("window", pane.elapsed());
+        if let Some(path) = pane.options.path.clone() {
+            pane.open(path, None, cx);
+        }
+        pane
+    }
+
+    /// Calls the editor directly, for a host in the same process.
+    pub fn client(&self) -> IpcClient {
+        self.ipc.in_process_client()
+    }
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    /// Documents with unsaved changes.
+    pub fn unsaved(&self) -> Vec<PathBuf> {
+        self.sheets.values().filter(|s| s.doc.dirty()).map(|s| s.doc.path().to_owned()).collect()
+    }
+    pub fn save_all(&mut self) -> Result<(), String> {
+        self.sheets.values_mut().filter(|s| s.doc.dirty()).try_for_each(|s| s.doc.save())
+    }
+
+    fn elapsed(&self) -> f64 {
+        self.options.started.elapsed().as_secs_f64() * 1e3
+    }
+    fn report(&self, event: &str, ms: f64) {
+        if self.options.timings {
+            eprintln!("{}", json!({ "timing": event, "ms": ms }));
+        }
+    }
+    fn mode(&self) -> EditorMode {
+        self.ui.toolbar.mode
+    }
+    /// The sheet with the selection filter beside it, for picking.
+    fn picked(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
+        let mode = self.mode();
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+        Ok((sheet, &self.ui.selection_filter))
+    }
+    fn sheet(&mut self) -> Result<&mut Sheet, String> {
+        let mode = self.mode();
+        self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))
+    }
+    fn say(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.message = Some(e);
+        }
+    }
+
+    // Documents
+
+    /// Opens off the UI thread. A project opens its schematic and its board.
+    pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        let paths = if path.extension().is_some_and(|e| e == "kicad_pro") {
+            ["kicad_sch", "kicad_pcb"].map(|e| path.with_extension(e)).into_iter().filter(|p| p.is_file()).collect()
+        } else {
+            vec![path.clone()]
+        };
+        let replaced = paths.iter().filter_map(|p| editor_for(p).ok());
+        let unsaved = replaced.into_iter().find(|m| self.sheets.get(m).is_some_and(|s| s.doc.dirty()));
+        if let Some(mode) = unsaved {
+            let e = format!("Save the open {} first", mode.label());
+            self.message = Some(e.clone());
+            if let Some(reply) = reply {
+                reply.reply_err(e);
+            }
+            return cx.notify();
+        }
+        self.message = None;
+        self.loading = Some(path.clone());
+        let asked = Instant::now();
+        let task = cx.background_executor().spawn(async move {
+            if paths.is_empty() {
+                return vec![Err("The project has no schematic or board".to_string())];
+            }
+            paths
+                .iter()
+                .map(|p| {
+                    let mode = editor_for(p)?;
+                    Sheet::load(p).map(|s| (mode, s)).map_err(|e| format!("{}: {e}", p.display()))
+                })
+                .collect()
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.loading.as_ref() != Some(&path) {
+                    // A later open took over.
+                    if let Some(reply) = reply {
+                        reply.reply_err("Another file was opened meanwhile");
+                    }
+                    return;
+                }
+                this.loading = None;
+                let mut errors = Vec::new();
+                let mut last = None;
+                for one in loaded {
+                    match one {
+                        Ok((mode, loaded)) => {
+                            this.sheets.insert(mode, Sheet::new(loaded));
+                            if mode == EditorMode::Pcb {
+                                this.viewer = None;
+                            }
+                            last = Some(mode);
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                if let Some(mode) = last {
+                    this.enter(mode, cx);
+                    this.opening = Some((asked, asked.elapsed().as_secs_f64() * 1e3));
+                }
+                if !errors.is_empty() {
+                    this.message = Some(errors.join("; "));
+                }
+                if let Some(reply) = reply {
+                    if errors.is_empty() {
+                        reply.reply_ok(json!({ "path": path }));
+                    } else {
+                        reply.reply_err(errors.join("; "));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+        self.prompt = None;
+        self.ui.apply_local(&UiAction::SwitchMode(mode));
+        if let Some(sheet) = self.sheets.get_mut(&mode) {
+            self.ui.toolbar.project_title =
+                sheet.doc.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+            self.ui.layers.layers = sheet
+                .layers
+                .iter()
+                .map(|l| {
+                    let mut entry =
+                        ui::LayerEntry::new(&l.name, l.copper, l.name.starts_with("F."), l.name.starts_with("B."));
+                    entry.color = l.color >> 8;
+                    entry.visible = !sheet.scene.hidden.contains(&l.id);
+                    entry
+                })
+                .collect();
+            self.ui.layers.active_layer = sheet.tools.layer.clone();
+            match sheet.doc.nets() {
+                Ok(nets) => {
+                    self.ui.layers.nets =
+                        nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None }).collect();
+                }
+                Err(e) => self.message = Some(e),
+            }
+        }
+        if mode == EditorMode::Viewer3D {
+            self.open_3d(cx);
+        }
+        self.sync();
+    }
+
+    /// The 3D page shows the board as last saved.
+    fn open_3d(&mut self, cx: &mut Context<Self>) {
+        let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else {
+            self.message = Some("Open a board to see it in 3D".into());
+            return;
+        };
+        if sheet.doc.dirty() {
+            self.message = Some("3D shows the board as last saved".into());
+        }
+        let path = sheet.doc.path().to_owned();
+        let task = cx.background_executor().spawn(async move { viewer3d::Board3dSummary::from_kicad_pcb(&path) });
+        cx.spawn(async move |this, cx| {
+            let board = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match board {
+                    Ok(board) => match &this.viewer {
+                        Some(viewer) => viewer.update(cx, |v, cx| v.sync_board_live(board, cx)),
+                        None => this.viewer = Some(cx.new(|_| viewer3d::Viewer3dView::new(board))),
+                    },
+                    Err(e) => this.message = Some(format!("3D: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open-to-screen time, once every item of a newly opened document has been presented.
+    fn time_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = self.mode();
+        let (Some((asked, read_ms)), Some(sheet)) = (self.opening, self.sheets.get(&mode)) else { return };
+        let Some(shown) = sheet.view.frame_stats().first_complete else {
+            // The canvas streams a dense board over several frames.
+            return window.request_animation_frame();
+        };
+        self.opening = None;
+        let ms = shown.duration_since(asked).as_secs_f64() * 1e3;
+        self.ui.status_bar.timings.t_board_loaded_ms = Some(ms);
+        self.report("document_read", read_ms);
+        self.report("document_shown", ms);
+        cx.notify();
+    }
+
+    // Edits
+
+    /// Everything that changes a document comes through here.
+    fn apply(&mut self, edits: &[Edit], from_ipc: bool) -> Result<Vec<u64>, String> {
+        if edits.is_empty() {
+            return Ok(vec![]);
+        }
+        let sheet = self.sheet()?;
+        let (mut changed, mut done, mut failed) = (vec![], 0, None);
+        for edit in edits {
+            match sheet.doc.apply(edit) {
+                Ok(ids) => {
+                    if matches!(edit, Edit::Duplicate { .. }) {
+                        sheet.tools.selection = ids.iter().copied().collect();
+                    }
+                    changed.extend(ids);
+                    done += 1;
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // Even after a failure, show what the document now holds.
+        let refreshed = if done > 0 { sheet.refresh() } else { Ok(()) };
+        if done > 0 {
+            if let Some(tx) = &mut self.transaction {
+                if from_ipc { tx.edits += done } else { tx.mixed = true }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => refreshed.map(|_| changed),
+        }
+    }
+    fn commit(&mut self, edits: Vec<Edit>) {
+        let result = self.apply(&edits, false).map(|_| ());
+        self.say(result);
+    }
+    fn history(&mut self, redo: bool) -> Result<(), String> {
+        if let Some(tx) = &mut self.transaction {
+            tx.mixed = true;
+        }
+        let sheet = self.sheet()?;
+        if redo { sheet.doc.redo()? } else { sheet.doc.undo()? }
+        sheet.refresh()
+    }
+
+    /// Bring the panels and the canvas in line with the document and the tools.
+    fn sync(&mut self) {
+        let mode = self.mode();
+        let Some(sheet) = self.sheets.get_mut(&mode) else {
+            self.ui.properties.clear();
+            return;
+        };
+        sheet.view.grid_mm = self.ui.status_bar.grid_mm;
+        sheet.view.mil = self.ui.status_bar.use_mils;
+        sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
+        sheet.show_tools();
+        self.ui.toolbar.dirty = sheet.doc.dirty();
+        self.ui.toolbar.active_tool = match sheet.tools.mode() {
+            Mode::Select => ToolKind::Select,
+            Mode::Wire { bus: false } | Mode::Junction | Mode::NoConnect => ToolKind::Wire,
+            Mode::Wire { bus: true } => ToolKind::Bus,
+            Mode::Route => ToolKind::RouteTrack,
+            Mode::Via => ToolKind::PlaceVia,
+            Mode::Zone => ToolKind::DrawZone,
+            Mode::Graphic(_) | Mode::Text(_) => ToolKind::DrawGraphic,
+            Mode::Label { .. } => ToolKind::Label,
+            Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
+            Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
+            Mode::Measure => ToolKind::Measure,
+        };
+        let status = &mut self.ui.status_bar;
+        status.active_tool = match sheet.tools.measured() {
+            Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
+            None => self.ui.toolbar.active_tool.status_hint().to_string(),
+        };
+        if mode == EditorMode::Pcb {
+            self.ui.layers.active_layer = sheet.tools.layer.clone();
+            status.active_layer = sheet.tools.layer.clone();
+        }
+        status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.snap(c));
+        status.origin_mm = sheet.view.origin;
+        status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
+
+        let shown = self.ui.properties.selected.as_ref().map(|s| (s.id, s.selection_count));
+        let first = sheet.tools.selection.first().copied();
+        if shown != first.map(|id| (id, sheet.tools.selection.len())) || self.ui.toolbar.dirty {
+            match first.map(|id| (id, sheet.doc.properties(id))) {
+                None => self.ui.properties.clear(),
+                Some((id, Ok(fields))) => {
+                    let title = fields.iter().find(|f| f.0 == "Reference").map_or(String::new(), |f| f.1.clone());
+                    self.ui.properties.set_selection(
+                        ui::SelectedItemSummary {
+                            id,
+                            kind: "Item".into(),
+                            title,
+                            selection_count: sheet.tools.selection.len(),
+                        },
+                        fields
+                            .into_iter()
+                            .map(|(key, value, editable)| ui::PropertyField {
+                                group: "Properties".into(),
+                                label: key.clone(),
+                                key,
+                                value: ui::PropertyValue::Text(value),
+                                read_only: !editable,
+                            })
+                            .collect(),
+                    );
+                }
+                Some((_, Err(e))) => {
+                    self.ui.properties.clear();
+                    self.message = Some(e);
+                }
+            }
+        }
+    }
+
+    fn check(&mut self) -> Result<usize, String> {
+        let kind = if self.mode() == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
+        let sheet = self.sheet()?;
+        let found = sheet.doc.check()?;
+        sheet.scene.markers = found
+            .iter()
+            .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
+            .collect();
+        let count = found.len();
+        self.ui.erc_drc.kind = kind;
+        self.ui.erc_drc.selected_id = None;
+        self.ui.erc_drc.violations = found
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| ui::ViolationEntry {
+                id: i as u64,
+                severity: match m.severity.as_str() {
+                    "error" => ui::ViolationSeverity::Error,
+                    "unconnected" => ui::ViolationSeverity::Unconnected,
+                    _ => ui::ViolationSeverity::Warning,
+                },
+                code: String::new(),
+                message: m.message,
+                x_mm: m.at[0],
+                y_mm: m.at[1],
+                layer: None,
+            })
+            .collect();
+        self.ui.show_erc_drc = true;
+        Ok(count)
+    }
+
+    /// Runs the Blood command-line exporter on the saved file.
+    fn export(&mut self, format: ui::ExportFormat, dir: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        use ui::ExportFormat::*;
+        let mode = match format {
+            BomCsv => EditorMode::Schematic,
+            Pdf | Svg if self.mode() == EditorMode::Schematic => EditorMode::Schematic,
+            _ => EditorMode::Pcb,
+        };
+        let started = (|| {
+            let sheet = self.sheets.get(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+            if sheet.doc.dirty() {
+                return Err("Save before exporting".to_string());
+            }
+            let path = sheet.doc.path().to_owned();
+            let dir = path.parent().unwrap_or(Path::new(".")).join(dir);
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let domain = if mode == EditorMode::Pcb { "pcb" } else { "sch" };
+            let (verb, file) = match format {
+                Gerbers => ("gerbers", None),
+                ExcellonDrill => ("drill", None),
+                BomCsv => ("bom", Some("csv")),
+                PositionCpl => ("pos", Some("csv")),
+                Pdf => ("pdf", Some("pdf")),
+                Svg => ("svg", if domain == "pcb" { Some("svg") } else { None }),
+                Step3d => ("step", Some("step")),
+                Render3dPng => ("render", Some("png")),
+            };
+            let out = file.map_or(dir.clone(), |e| dir.join(format!("{stem}.{e}")));
+            Ok((path, dir, out, domain, verb))
+        })();
+        let (path, dir, out, domain, verb) = match started {
+            Ok(v) => v,
+            Err(e) => {
+                self.ui.export_dialog.last_status = Some(e.clone());
+                if let Some(reply) = reply {
+                    reply.reply_err(e);
+                }
+                return cx.notify();
+            }
+        };
+        self.ui.export_dialog.busy = true;
+        self.ui.export_dialog.last_status = None;
+        let made = out.clone();
+        let task = cx.background_executor().spawn(async move {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            if verb == "render" {
+                let board = viewer3d::Board3dSummary::from_kicad_pcb(&path).map_err(|e| e.to_string())?;
+                return viewer3d::Viewer3dView::new(board).capture_png(&out, 1920, 1200).map(|_| ());
+            }
+            let cli = std::env::var_os("KICAD_BLOOD_CLI").map(PathBuf::from).or_else(|| {
+                let beside = std::env::current_exe().ok()?.with_file_name("blood-kicad-cli");
+                beside.is_file().then_some(beside)
+            });
+            let cli = cli.ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+            let run = std::process::Command::new(&cli)
+                .args([domain, "export", verb, "-o"])
+                .arg(&out)
+                .arg(&path)
+                .output()
+                .map_err(|e| format!("{}: {e}", cli.display()))?;
+            if run.status.success() {
+                Ok(())
+            } else {
+                Err(format!("{domain} export {verb} failed: {}", String::from_utf8_lossy(&run.stderr).trim()))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ui.export_dialog.busy = false;
+                this.ui.export_dialog.last_status =
+                    Some(result.clone().map_or_else(|e| e, |_| format!("Wrote {}", made.display())));
+                cx.notify();
+            });
+            if let Some(reply) = reply {
+                match result {
+                    Ok(()) => reply.reply_ok(json!({ "path": made })),
+                    Err(e) => reply.reply_err(e),
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // Input
+
+    fn ask(&mut self, ask: Ask, value: impl Into<String>) {
+        self.prompt = Some(Prompt { ask, value: value.into() });
+    }
+    fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Prompt { ask, value }) = self.prompt.take() else { return };
+        let value = value.trim().to_string();
+        if value.is_empty() && !matches!(ask, Ask::Property { .. }) {
+            return;
+        }
+        let place = if self.mode() == EditorMode::Schematic { Mode::PlaceSymbol } else { Mode::PlaceFootprint };
+        let mode = match ask {
+            Ask::Label(kind) => Mode::Label { text: value, kind },
+            Ask::Text => Mode::Text(value),
+            Ask::Part => place(value),
+            Ask::SaveAs => {
+                let result = self.save_as(PathBuf::from(value));
+                return self.say(result);
+            }
+            Ask::Property { id, fields, index } => {
+                if fields[index].1 != value {
+                    self.commit(vec![Edit::SetProperty { id, key: fields[index].0.clone(), value }]);
+                }
+                return;
+            }
+        };
+        if let Ok(sheet) = self.sheet() {
+            sheet.tools.set_mode(mode);
+        }
+        let _ = (window, cx);
+    }
+    fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let path = sheet.doc.path().parent().unwrap_or(Path::new(".")).join(path);
+        if path.exists() && path != sheet.doc.path() {
+            return Err(format!("{} exists; choose another name", path.display()));
+        }
+        sheet.doc.save_as(&path)?;
+        self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(())
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        let m = k.modifiers;
+        let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        let typed = k.key_char.clone().filter(|c| !cmd && !m.alt && !c.chars().any(char::is_control));
+        cx.stop_propagation();
+        cx.notify();
+        if self.prompt.is_some() {
+            return self.prompt_key(&k.key, typed, window, cx);
+        }
+        if self.ui.command_palette.is_open {
+            return self.palette_key(&k.key, typed, window, cx);
+        }
+        if self.ui.export_dialog.is_open {
+            if k.key == "escape" {
+                self.ui.apply_local(&UiAction::CloseExportDialog);
+            }
+            return;
+        }
+        let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
+        match keymap::command(kind, &k.key, cmd, m.shift, m.alt) {
+            Some(command) => self.run(command, window, cx),
+            None => cx.propagate(),
+        }
+    }
+    fn prompt_key(&mut self, key: &str, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &mut self.prompt else { return };
+        match key {
+            "escape" => self.prompt = None,
+            "enter" => {
+                self.answer(window, cx);
+                self.sync();
+            }
+            "backspace" => {
+                prompt.value.pop();
+            }
+            "tab" => {
+                if let Ask::Property { id, fields, index } = prompt.ask.clone() {
+                    let value = std::mem::take(&mut prompt.value);
+                    let mut fields = fields;
+                    if fields[index].1 != value {
+                        self.commit(vec![Edit::SetProperty {
+                            id,
+                            key: fields[index].0.clone(),
+                            value: value.clone(),
+                        }]);
+                        fields[index].1 = value;
+                    }
+                    let index = (index + 1) % fields.len();
+                    let value = fields[index].1.clone();
+                    self.ask(Ask::Property { id, fields, index }, value);
+                    self.sync();
+                }
+            }
+            _ => prompt.value.extend(typed),
+        }
+    }
+    fn palette_key(&mut self, key: &str, typed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = &mut self.ui.command_palette;
+        let count = palette.filtered().len();
+        match key {
+            "escape" => palette.close(),
+            "enter" => {
+                let id = palette.filtered().get(palette.selected_index).map(|c| c.id.clone());
+                if let Some(id) = id {
+                    self.act(UiAction::ExecuteCommand(id), window, cx);
+                }
+            }
+            "down" if count > 0 => palette.selected_index = (palette.selected_index + 1) % count,
+            "up" if count > 0 => palette.selected_index = (palette.selected_index + count - 1) % count,
+            "backspace" => {
+                let mut query = palette.query.clone();
+                query.pop();
+                palette.set_query(query);
+            }
+            _ => {
+                if let Some(c) = typed {
+                    palette.set_query(format!("{}{c}", palette.query));
+                }
+            }
+        }
+    }
+
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.message = None;
+        let result = self.run_inner(command, window, cx);
+        self.say(result);
+        self.sync();
+        cx.notify();
+    }
+    fn run_inner(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        use Command::*;
+        match command {
+            Palette => self.ui.command_palette.open(),
+            Export => {
+                self.ui.apply_local(&UiAction::OpenExportDialog);
+            }
+            Units => {
+                self.ui.apply_local(&UiAction::ToggleUnits);
+            }
+            GridNext => self.ui.status_bar.cycle_grid(),
+            GridPrevious => {
+                // The steps wrap, so one back is all but one forward.
+                for _ in 1..ui::status_bar::GRID_STEPS_MM.len() {
+                    self.ui.status_bar.cycle_grid();
+                }
+            }
+            Viewer3d => self.enter(EditorMode::Viewer3D, cx),
+            Undo => self.history(false)?,
+            Redo => self.history(true)?,
+            Save => self.sheet()?.doc.save()?,
+            SaveAs => {
+                let path = self.sheet()?.doc.path().to_string_lossy().into_owned();
+                self.ask(Ask::SaveAs, path);
+            }
+            Label => self.ask(Ask::Label(LabelKind::Local), ""),
+            GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
+            HierLabel => self.ask(Ask::Label(LabelKind::Hier), ""),
+            Text => self.ask(Ask::Text, ""),
+            Place => {
+                self.sheet()?;
+                self.ask(Ask::Part, "");
+            }
+            UpdatePcb => {
+                let sch = self.sheets.get(&EditorMode::Schematic).ok_or("Open the schematic too")?;
+                if sch.doc.dirty() {
+                    return Err("Save the schematic first".into());
+                }
+                let path = sch.doc.path().to_owned();
+                if !self.sheets.contains_key(&EditorMode::Pcb) {
+                    return Err("Open the board too".into());
+                }
+                self.enter(EditorMode::Pcb, cx);
+                self.apply(&[Edit::UpdateFromSchematic { path }], false)?;
+            }
+            Highlight => {
+                let sheet = self.sheet()?;
+                let id = match sheet.view.cursor {
+                    Some(at) => sheet.doc.hit(at, 5. / sheet.view.px_per_mm())?,
+                    None => None,
+                };
+                // Over empty space it clears.
+                let net = match id {
+                    Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1),
+                    None => None,
+                };
+                sheet.highlight(net.as_deref())?;
+                self.ui.layers.highlighted_net = net;
+            }
+            FillZones => {
+                self.apply(&[Edit::FillZones], false)?;
+            }
+            Properties => {
+                let sheet = self.sheet()?;
+                let mut id = sheet.tools.selection.first().copied();
+                if id.is_none() {
+                    if let Some(at) = sheet.view.cursor {
+                        id = sheet.doc.hit(at, 5. / sheet.view.px_per_mm())?;
+                    }
+                }
+                let id = id.ok_or("Nothing is selected")?;
+                sheet.tools.selection = [id].into();
+                let fields: Vec<_> =
+                    sheet.doc.properties(id)?.into_iter().filter(|p| p.2).map(|p| (p.0, p.1)).collect();
+                let value = fields.first().ok_or("This item has nothing to edit")?.1.clone();
+                self.ask(Ask::Property { id, fields, index: 0 }, value);
+            }
+            _ => {
+                let edits = self.tool_command(command, window)?;
+                self.apply(&edits, false)?;
+            }
+        }
+        Ok(())
+    }
+    /// Commands that act on the open sheet's tools or camera.
+    fn tool_command(&mut self, command: Command, window: &Window) -> Result<Vec<Edit>, String> {
+        use Command::*;
+        let (sheet, filter) = self.picked()?;
+        let center = match sheet.scene.selection_bounds() {
+            // One item turns about its middle on the grid, so its pins stay on the grid.
+            Some([x, y, r, b]) => Some(sheet.view.snap([(x + r) / 2., (y + b) / 2.])),
+            None => None,
+        };
+        let (tools, mut pick) = sheet.picking(filter);
+        let mut edits = vec![];
+        match command {
+            Cancel => tools.cancel(),
+            Finish => edits = tools.finish(),
+            StepBack => tools.step_back(),
+            Delete => edits = tools.delete(&mut pick),
+            Move => tools.pick_up(false, false, &mut pick),
+            Drag => tools.pick_up(true, false, &mut pick),
+            Duplicate => tools.pick_up(false, true, &mut pick),
+            Rotate => edits = tools.rotate(90., center, &mut pick),
+            RotateBack => edits = tools.rotate(-90., center, &mut pick),
+            Flip => edits = tools.flip(center, &mut pick),
+            Wire => tools.set_mode(Mode::Wire { bus: false }),
+            Bus => tools.set_mode(Mode::Wire { bus: true }),
+            Junction => tools.set_mode(Mode::Junction),
+            NoConnect => tools.set_mode(Mode::NoConnect),
+            Route => tools.set_mode(Mode::Route),
+            Via => tools.via(),
+            Posture => tools.swap_posture(),
+            Zone => tools.set_mode(Mode::Zone),
+            Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
+            Measure => tools.set_mode(Mode::Measure),
+            FrontLayer => tools.layer = FRONT.into(),
+            BackLayer => tools.layer = BACK.into(),
+            SelectAll => {
+                let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+                tools.selection = pick.within(all, true).into_iter().collect();
+            }
+            _ => {}
+        }
+        if let Some(e) = pick.error.take() {
+            return Err(e);
+        }
+        match command {
+            Fit => sheet.view.fit(sheet.scene.bounds()),
+            FitSelection => sheet.view.fit(sheet.scene.selection_bounds().unwrap_or(sheet.scene.bounds())),
+            ZoomIn | ZoomOut => {
+                let factor = if command == ZoomIn { 1.3 } else { 1. / 1.3 };
+                sheet.view.zoom(window.mouse_position(), factor);
+            }
+            ResetOrigin => sheet.view.origin = sheet.view.cursor.map_or([0.; 2], |c| sheet.view.snap(c)),
+            _ => {}
+        }
+        Ok(edits)
+    }
+
+    /// A click in the chrome.
+    fn act(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.message = None;
+        self.focus.focus(window);
+        match action {
+            UiAction::SwitchMode(mode) => self.enter(mode, cx),
+            UiAction::SelectTool(tool) => return self.run(tool_command(tool), window, cx),
+            UiAction::ExecuteCommand(id) => {
+                self.ui.command_palette.close();
+                match palette(&id) {
+                    Some(Entry::Run(command)) => return self.run(command, window, cx),
+                    Some(Entry::Act(action)) => return self.act(action, window, cx),
+                    None => self.message = Some(format!("{id} is not available")),
+                }
+            }
+            UiAction::Undo => return self.run(Command::Undo, window, cx),
+            UiAction::Redo => return self.run(Command::Redo, window, cx),
+            UiAction::Save => return self.run(Command::Save, window, cx),
+            UiAction::SaveAs => return self.run(Command::SaveAs, window, cx),
+            UiAction::ZoomFit => return self.run(Command::Fit, window, cx),
+            UiAction::UpdatePcbFromSchematic => return self.run(Command::UpdatePcb, window, cx),
+            UiAction::ZoomIn | UiAction::ZoomOut => {
+                if let Ok(sheet) = self.sheet() {
+                    let ([x, y], scale) = sheet.view.camera();
+                    let factor = if action == UiAction::ZoomIn { 1.3 } else { 1. / 1.3 };
+                    sheet.view.set_camera([x, y], scale * factor);
+                }
+            }
+            UiAction::Annotate => self.commit(vec![Edit::Annotate]),
+            UiAction::RunErc | UiAction::RunDrc => {
+                let mode = if action == UiAction::RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
+                self.enter(mode, cx);
+                let result = self.check().map(|_| ());
+                self.say(result);
+            }
+            UiAction::Export(format) => {
+                self.ui.export_dialog.is_open = true;
+                return self.export(format, PathBuf::from(self.ui.export_dialog.output_dir.clone()), None, cx);
+            }
+            UiAction::SetProperty { item_id, key, value } => {
+                let value = value.display(false);
+                self.commit(vec![Edit::SetProperty { id: item_id, key, value }]);
+            }
+            UiAction::HighlightNet(ref net) => {
+                let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
+                if result.is_ok() {
+                    self.ui.apply_local(&action);
+                }
+                self.say(result);
+            }
+            UiAction::EditProperty { item_id, key, value } => {
+                let ask = Ask::Property { id: item_id, fields: vec![(key, value.clone())], index: 0 };
+                self.ask(ask, value);
+            }
+            UiAction::FocusViolation { x_mm, y_mm, .. } => {
+                self.ui.apply_local(&action);
+                if let Ok(sheet) = self.sheet() {
+                    let scale = sheet.view.px_per_mm().max(20.);
+                    sheet.view.set_camera([x_mm, y_mm], scale);
+                }
+            }
+            UiAction::SetActiveLayer(ref name) => {
+                if let Ok(sheet) = self.sheet() {
+                    sheet.tools.layer = name.clone();
+                }
+                self.ui.apply_local(&action);
+            }
+            _ => {
+                self.ui.apply_local(&action);
+                if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
+                    let panel = &self.ui.layers;
+                    let mode = self.ui.toolbar.mode;
+                    if let Some(sheet) = self.sheets.get_mut(&mode) {
+                        sheet.scene.hidden = sheet
+                            .layers
+                            .iter()
+                            .filter(|l| !panel.is_layer_visible(&l.name))
+                            .map(|l| l.id)
+                            .collect();
+                    }
+                }
+            }
+        }
+        self.sync();
+        cx.notify();
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window);
+        cx.notify();
+        if e.button != MouseButton::Left {
+            self.panning = Some(e.position);
+            return;
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let raw = sheet.view.pointer(e.position);
+        let at = sheet.view.snap(raw);
+        let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
+        let (tools, mut pick) = sheet.picking(filter);
+        let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
+        let error = pick.error;
+        self.message = error;
+        self.commit(edits);
+        self.sync();
+    }
+    fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let from = if matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
+            self.panning.replace(e.position)
+        } else {
+            self.panning = None;
+            None
+        };
+        let Ok(sheet) = self.sheet() else { return };
+        if let Some(from) = from {
+            let d = e.position - from;
+            sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
+        }
+        let raw = sheet.view.pointer(e.position);
+        let at = sheet.view.snap(raw);
+        let threshold = 4. / sheet.view.px_per_mm();
+        sheet.tools.moved(at, threshold);
+        self.sync();
+        cx.notify();
+    }
+    fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let raw = sheet.view.pointer(e.position);
+        let at = sheet.view.snap(raw);
+        let (tools, mut pick) = sheet.picking(filter);
+        let edits = tools.up(at, &mut pick);
+        if pick.error.is_some() {
+            self.message = pick.error;
+        }
+        self.commit(edits);
+        self.sync();
+        cx.notify();
+    }
+    /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
+    fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Ok(sheet) = self.sheet() else { return };
+        let (dx, dy, wheel) = match e.delta {
+            ScrollDelta::Lines(d) => (d.x as f64 * 40., d.y as f64 * 40., true),
+            ScrollDelta::Pixels(d) => (f32::from(d.x) as f64, f32::from(d.y) as f64, false),
+        };
+        match (wheel, e.modifiers.shift, e.modifiers.secondary()) {
+            (true, true, _) => sheet.view.pan([0., dy + dx]),
+            (true, _, true) => sheet.view.pan([dy + dx, 0.]),
+            (true, ..) | (false, _, true) => sheet.view.zoom(e.position, 1.0035f64.powf(dy)),
+            _ => sheet.view.pan([dx, dy]),
+        }
+        self.sync();
+        cx.notify();
+    }
+
+    // IPC
+
+    fn serve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for request in self.ipc.drain_requests() {
+            self.handle(request, window, cx);
+        }
+        self.sync();
+        cx.notify();
+    }
+    fn handle(&mut self, request: IpcEnvelope, _: &mut Window, cx: &mut Context<Self>) {
+        let result = match request.command.clone() {
+            IpcCommand::Open { path } => return self.open(path, Some(request), cx),
+            IpcCommand::Export { format, output_dir } => {
+                let Some(format) = export_format(&format) else {
+                    return request.reply_err(format!("Unknown export format {format}"));
+                };
+                return self.export(format, output_dir, Some(request), cx);
+            }
+            IpcCommand::RenderCapture { mode, out_path, width, height } => {
+                return self.capture(&mode, out_path, width, height, request, cx);
+            }
+            command => self.answer_ipc(command, cx),
+        };
+        match result {
+            Ok(value) => request.reply_ok(value),
+            Err(e) => request.reply_err(e),
+        }
+    }
+    fn answer_ipc(&mut self, command: IpcCommand, cx: &mut Context<Self>) -> Result<Value, String> {
+        use IpcCommand::*;
+        let done = || Ok(json!({}));
+        match command {
+            Ping => Ok(json!("pong")),
+            Version => Ok(json!({ "editor": env!("CARGO_PKG_VERSION"), "format": 10 })),
+            Timings => {
+                let t = self.ui.status_bar.timings;
+                Ok(json!({
+                    "window_ms": t.t_window_ms, "first_frame_ms": t.t_first_frame_ms,
+                    "loaded_ms": t.t_board_loaded_ms, "ipc_ready_ms": t.t_ipc_ready_ms,
+                }))
+            }
+            Save => self.sheet()?.doc.save().and_then(|_| done()),
+            SaveAs { path } => self.save_as(path).and_then(|_| done()),
+            CameraGet => {
+                let (center, scale) = self.sheet()?.view.camera();
+                Ok(json!({ "center_mm": center, "px_per_mm": scale }))
+            }
+            CameraSet { center_mm, px_per_mm } => {
+                if self.sheet()?.view.set_camera(center_mm, px_per_mm) {
+                    done()
+                } else {
+                    Err("The camera is out of range".into())
+                }
+            }
+            CameraFit => {
+                let sheet = self.sheet()?;
+                sheet.view.fit(sheet.scene.bounds());
+                done()
+            }
+            SelectionGet => Ok(json!({ "ids": self.sheet()?.tools.selection })),
+            SelectionSet { ids } => {
+                self.sheet()?.tools.selection = ids.into_iter().collect();
+                done()
+            }
+            HighlightSet { net: Some(net), .. } => {
+                self.sheet()?.highlight(Some(&net))?;
+                self.ui.layers.highlighted_net = Some(net);
+                done()
+            }
+            HighlightSet { ids, net: None } => {
+                self.sheet()?.scene.highlighted = ids.into_iter().collect();
+                done()
+            }
+            HighlightClear => {
+                self.sheet()?.highlight(None)?;
+                self.ui.layers.highlighted_net = None;
+                done()
+            }
+            MarkersSet { markers } => {
+                self.sheet()?.scene.markers =
+                    markers.iter().map(|m| canvas::Marker { at: m.at, color: m.color }).collect();
+                done()
+            }
+            MarkersClear => {
+                self.sheet()?.scene.markers.clear();
+                done()
+            }
+            TxBegin { .. } => {
+                if self.transaction.is_some() {
+                    return Err("A transaction is already open".into());
+                }
+                self.sheet()?;
+                self.transactions += 1;
+                self.transaction = Some(Transaction { id: self.transactions, edits: 0, mixed: false });
+                Ok(json!({ "tx_id": self.transactions }))
+            }
+            TxCommit { tx_id } => {
+                let tx = self.transaction.take_if(|t| t.id == tx_id).ok_or("No such transaction")?;
+                Ok(json!({ "edits": tx.edits }))
+            }
+            TxRollback { tx_id } => {
+                let tx = self.transaction.take_if(|t| t.id == tx_id).ok_or("No such transaction")?;
+                if tx.mixed {
+                    return Err("The person edited meanwhile, so nothing was rolled back".into());
+                }
+                let sheet = self.sheet()?;
+                for _ in 0..tx.edits {
+                    sheet.doc.undo()?;
+                }
+                sheet.refresh()?;
+                Ok(json!({ "undone": tx.edits }))
+            }
+            Undo => self.history(false).and_then(|_| done()),
+            Redo => self.history(true).and_then(|_| done()),
+            RunErc | RunDrc => {
+                self.enter(if command == RunErc { EditorMode::Schematic } else { EditorMode::Pcb }, cx);
+                let count = self.check()?;
+                let found: Vec<_> = self
+                    .ui
+                    .erc_drc
+                    .violations
+                    .iter()
+                    .map(|v| json!({ "message": v.message, "at": [v.x_mm, v.y_mm], "severity": format!("{:?}", v.severity) }))
+                    .collect();
+                Ok(json!({ "count": count, "violations": found }))
+            }
+            EditApply { op, mut params } => {
+                let fields = params.as_object_mut().ok_or("params must be an object")?;
+                fields.insert("op".into(), op.into());
+                let edit: Edit = serde_json::from_value(params).map_err(|e| e.to_string())?;
+                let ids = self.apply(&[edit], true)?;
+                Ok(json!({ "ids": ids }))
+            }
+            Raw { cmd, .. } => Err(format!("Unknown command {cmd}")),
+            Open { .. } | Export { .. } | RenderCapture { .. } => unreachable!("answered in handle"),
+        }
+    }
+    fn capture(
+        &mut self,
+        mode: &str,
+        out: PathBuf,
+        width: u32,
+        height: u32,
+        request: IpcEnvelope,
+        cx: &mut Context<Self>,
+    ) {
+        if mode == "3d" {
+            let Some(sheet) = self.sheets.get(&EditorMode::Pcb) else {
+                return request.reply_err("No board is open");
+            };
+            let path = sheet.doc.path().to_owned();
+            cx.background_executor()
+                .spawn(async move {
+                    let made = viewer3d::Board3dSummary::from_kicad_pcb(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| viewer3d::Viewer3dView::new(b).capture_png(&out, width, height));
+                    match made {
+                        Ok(_) => request.reply_ok(json!({ "path": out })),
+                        Err(e) => request.reply_err(e),
+                    }
+                })
+                .detach();
+            return;
+        }
+        let (scene, camera) = match self.sheet() {
+            Ok(sheet) => (sheet.scene.clone(), sheet.view.camera()),
+            Err(e) => return request.reply_err(e),
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let made = canvas::capture_png(&scene, camera, width, height)
+                    .and_then(|png| std::fs::write(&out, png).map_err(|e| format!("{}: {e}", out.display())));
+                match made {
+                    Ok(()) => request.reply_ok(json!({ "path": out })),
+                    Err(e) => request.reply_err(e),
+                }
+            })
+            .detach();
+    }
+
+    fn note(&self) -> Option<String> {
+        if let Some(path) = &self.loading {
+            return Some(format!("Opening {}", path.display()));
+        }
+        match self.mode() {
+            EditorMode::Schematic | EditorMode::Pcb if !self.sheets.contains_key(&self.mode()) => {
+                Some(format!("No {} is open", self.mode().label()))
+            }
+            EditorMode::Viewer3D if self.viewer.is_none() => Some("No board is open".into()),
+            EditorMode::Project | EditorMode::Symbol | EditorMode::Footprint => {
+                Some(format!("{} view is not connected yet", self.mode().label()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn tool_command(tool: ToolKind) -> Command {
+    match tool {
+        ToolKind::Select => Command::Cancel,
+        ToolKind::Move => Command::Move,
+        ToolKind::Drag => Command::Drag,
+        ToolKind::Rotate => Command::Rotate,
+        ToolKind::Flip => Command::Flip,
+        ToolKind::Delete => Command::Delete,
+        ToolKind::PlaceSymbol | ToolKind::PlaceFootprint => Command::Place,
+        ToolKind::Wire => Command::Wire,
+        ToolKind::Bus => Command::Bus,
+        ToolKind::Label => Command::Label,
+        ToolKind::RouteTrack => Command::Route,
+        ToolKind::PlaceVia => Command::Via,
+        ToolKind::DrawZone => Command::Zone,
+        ToolKind::DrawGraphic => Command::Line,
+        ToolKind::Measure => Command::Measure,
+    }
+}
+
+enum Entry {
+    Run(Command),
+    Act(UiAction),
+}
+/// The command palette's ids.
+fn palette(id: &str) -> Option<Entry> {
+    use Entry::*;
+    let mode = |m| Some(Act(UiAction::SwitchMode(m)));
+    let export = |f| Some(Act(UiAction::Export(f)));
+    Some(Run(match id {
+        "file.save" => Command::Save,
+        "file.save_as" => Command::SaveAs,
+        "file.export" => Command::Export,
+        "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
+        "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
+        "file.export_bom" => return export(ui::ExportFormat::BomCsv),
+        "file.export_pos" => return export(ui::ExportFormat::PositionCpl),
+        "file.export_step" => return export(ui::ExportFormat::Step3d),
+        "edit.undo" => Command::Undo,
+        "edit.redo" => Command::Redo,
+        "view.fit" => Command::Fit,
+        "view.3d" => Command::Viewer3d,
+        "view.units" => Command::Units,
+        "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
+        "mode.project" => return mode(EditorMode::Project),
+        "mode.schematic" => return mode(EditorMode::Schematic),
+        "mode.pcb" => return mode(EditorMode::Pcb),
+        "mode.symbol" => return mode(EditorMode::Symbol),
+        "mode.footprint" => return mode(EditorMode::Footprint),
+        "tool.select" => Command::Cancel,
+        "tool.move" => Command::Move,
+        "tool.drag" => Command::Drag,
+        "tool.rotate" => Command::Rotate,
+        "tool.flip" => Command::Flip,
+        "tool.delete" => Command::Delete,
+        "tool.place" => Command::Place,
+        "tool.wire" => Command::Wire,
+        "tool.bus" => Command::Bus,
+        "tool.route" => Command::Route,
+        "tool.via" => Command::Via,
+        "tool.zone" => Command::Zone,
+        "tool.properties" => Command::Properties,
+        "tools.annotate" => return Some(Act(UiAction::Annotate)),
+        "tools.update_pcb" => Command::UpdatePcb,
+        "inspect.erc" => return Some(Act(UiAction::RunErc)),
+        "inspect.drc" => return Some(Act(UiAction::RunDrc)),
+        _ => return None,
+    }))
+}
+
+fn export_format(name: &str) -> Option<ui::ExportFormat> {
+    use ui::ExportFormat::*;
+    Some(match name {
+        "gerbers" | "gerber" => Gerbers,
+        "drill" | "excellon" => ExcellonDrill,
+        "bom" => BomCsv,
+        "pos" => PositionCpl,
+        "pdf" => Pdf,
+        "svg" => Svg,
+        "step" => Step3d,
+        "render" | "png" => Render3dPng,
+        _ => return None,
+    })
+}
+
+impl Render for KicadBloodPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.painted {
+            self.painted = true;
+            let weak = cx.weak_entity();
+            window.after_present(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let ms = this.elapsed();
+                    this.ui.status_bar.timings.t_first_frame_ms = Some(ms);
+                    this.report("first_frame", ms);
+                    cx.notify();
+                });
+            });
+        }
+        self.time_document(window, cx);
+        self.ui.status_bar.ipc = match self.ipc.socket_path() {
+            Some(p) => ui::status_bar::IpcStatus::Listening {
+                socket: p.display().to_string(),
+                tx_count: self.ipc.tx_count(),
+            },
+            None => ui::status_bar::IpcStatus::Disconnected,
+        };
+        let weak = cx.weak_entity();
+        let cb: UiCallback = Rc::new(move |action, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.act(action, window, cx));
+        });
+        let theme = &self.theme;
+        let mode = self.mode();
+        let strip = |text: String, color: Rgba| {
+            div().px_2().py_1().bg(theme.raise()).border_1().border_color(theme.line()).text_color(color).child(text)
+        };
+        let mut middle = div().relative().flex_1().h_full().overflow_hidden().bg(theme.canvas_bg());
+        if let (EditorMode::Viewer3D, Some(viewer)) = (mode, &self.viewer) {
+            middle = middle.child(viewer.clone());
+        } else if let Some(sheet) = self.sheets.get(&mode) {
+            middle = middle
+                .cursor(CursorStyle::Crosshair)
+                .child(canvas::render(&sheet.view, &sheet.scene))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+                .on_mouse_move(cx.listener(Self::mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                .on_scroll_wheel(cx.listener(Self::scroll));
+        }
+        if let Some(note) = self.note() {
+            middle = middle.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme.dim())
+                    .child(note),
+            );
+        }
+        if let Some(message) = &self.message {
+            middle = middle
+                .child(div().absolute().left_2().right_2().bottom_2().child(strip(message.clone(), theme.warn())));
+        }
+        if let Some(prompt) = &self.prompt {
+            let title = match &prompt.ask {
+                Ask::Label(LabelKind::Local) => "Label".to_string(),
+                Ask::Label(LabelKind::Global) => "Global label".to_string(),
+                Ask::Label(LabelKind::Hier) => "Hierarchical label".to_string(),
+                Ask::Text => "Text".to_string(),
+                Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
+                Ask::Part => "Footprint (library:name)".to_string(),
+                Ask::SaveAs => "Save as".to_string(),
+                Ask::Property { fields, index, .. } => fields[*index].0.clone(),
+            };
+            middle = middle.child(
+                div().absolute().left_2().right_2().top_2().child(
+                    strip(String::new(), theme.text())
+                        .flex()
+                        .gap_2()
+                        .child(div().text_color(theme.dim()).child(title))
+                        .child(format!("{}|", prompt.value)),
+                ),
+            );
+        }
+        let editing = matches!(mode, EditorMode::Schematic | EditorMode::Pcb);
+        let mils = self.ui.status_bar.use_mils;
+        let mut side = div().flex().flex_col().h_full().overflow_hidden();
+        if editing && self.ui.show_layers {
+            side = side.child(ui::layers_panel::render_layers_panel(&self.ui.layers, theme, &cb));
+        }
+        if editing && self.ui.show_properties {
+            side = side.child(ui::properties_panel::render_properties_panel(&self.ui.properties, mils, theme, &cb));
+        }
+        if editing && self.ui.show_selection_filter {
+            side =
+                side.child(ui::selection_filter::render_selection_filter(&self.ui.selection_filter, mode, theme, &cb));
+        }
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme.bg())
+            .text_color(theme.text())
+            .text_size(px(12.))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(ui::toolbar::render_top_bar(&self.ui.toolbar, theme, &cb))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb))
+                    .child(middle)
+                    .child(side),
+            )
+            .when(self.ui.show_erc_drc, |d| {
+                d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
+            })
+            .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
+            .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
+            .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::{Item, Shape};
+    // gpui exports a `test` macro of its own.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn every_palette_command_is_wired() {
+        for command in ui::default_commands() {
+            assert!(palette(&command.id).is_some(), "{} does nothing", command.id);
+        }
+    }
+
+    #[test]
+    fn a_part_is_inside_only_when_all_of_it_is_and_hidden_layers_do_not_count() {
+        let pad = |id, layer, x| Item { id, layer, color: 0, shape: Shape::Circle([x, 0.], 1., 0.) };
+        let mut scene = Scene::new(vec![pad(1, 0, 0.), pad(1, 0, 10.), pad(2, 1, 0.)]);
+        let left = [-2., -2., 5., 2.];
+        assert_eq!(within(&scene, left, false), [2]);
+        assert_eq!(within(&scene, left, true), [1, 2]);
+        scene.hidden.insert(1);
+        assert_eq!(within(&scene, left, true), [1]);
+    }
+
+    #[test]
+    fn ipc_edits_have_a_stable_wire_form() {
+        let edit: Edit = serde_json::from_value(json!({ "op": "move", "ids": [7], "delta": [1.0, 0.0] })).unwrap();
+        assert_eq!(edit, Edit::Move { ids: vec![7], delta: [1., 0.] });
+        let label = json!({ "op": "label", "at": [0.0, 0.0], "text": "VCC", "kind": "global" });
+        assert!(matches!(serde_json::from_value(label).unwrap(), Edit::Label { kind: LabelKind::Global, .. }));
+    }
+}

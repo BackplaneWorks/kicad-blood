@@ -2,22 +2,25 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use crate::canvas::{Item, Rect, Shape, XY};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LabelKind {
     Local,
     Global,
     Hier,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Leg {
     pub layer: String,
     pub points: Vec<XY>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Graphic {
     Line(XY, XY),
     Rect(XY, XY),
@@ -26,7 +29,9 @@ pub enum Graphic {
 }
 
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
-#[derive(Clone, Debug, PartialEq)]
+/// Over IPC an edit is `{"op": "move", "ids": [7], "delta": [1, 0]}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
     Move { ids: Vec<u64>, delta: XY },
     /// Move, keeping attached wires or tracks connected.
