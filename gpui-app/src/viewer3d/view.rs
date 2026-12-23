@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     div, img, px, rgb, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -13,8 +14,8 @@ use gpui::{
 };
 
 use super::bridge::{
-    capture_3d_png, rasterize_board_bgra, Board3dSummary, CaptureReport, RenderRequest,
-    RenderedFrame, SexcrandrBridge,
+    capture_3d_png, rasterize_board_bgra, ActorLease3d, Board3dSummary, CaptureReport,
+    DeltaDebouncer, RenderRequest, RenderedFrame, SexcrandrBridge,
 };
 use super::camera::{CameraShot, OrbitCamera, RenderMode, StudioBackdrop};
 
@@ -32,6 +33,7 @@ pub struct Viewer3dView {
     pub mode: RenderMode,
     pub bridge: SexcrandrBridge,
     pub scene_json: Option<PathBuf>,
+    pub active_actors: Vec<ActorLease3d>,
     image: Option<Arc<RenderImage>>,
     last_backend: &'static str,
     last_render_ms: f64,
@@ -39,6 +41,7 @@ pub struct Viewer3dView {
     viewport_px: [u32; 2],
     drag: Option<(DragKind, [f32; 2])>,
     render_ticket: u64,
+    debouncer: DeltaDebouncer,
     discovered: bool,
     dirty: bool,
 }
@@ -62,6 +65,7 @@ impl Viewer3dView {
             mode: RenderMode::Instant,
             bridge: SexcrandrBridge::default(),
             scene_json: None,
+            active_actors: Vec::new(),
             image: None,
             last_backend: "Instant 3D",
             last_render_ms: 0.0,
@@ -69,6 +73,7 @@ impl Viewer3dView {
             viewport_px: [640, 400],
             drag: None,
             render_ticket: 0,
+            debouncer: DeltaDebouncer::default(),
             discovered: false,
             dirty: true,
         }
@@ -87,13 +92,37 @@ impl Viewer3dView {
         cx.notify();
     }
 
-    /// Live-sync board geometry from Blood FFI / 10x IPC mutations while preserving the active camera
-    /// (zero reload jitter).
+    /// Live-sync board geometry from Blood FFI / 10x IPC / multi-actor delta streams while
+    /// preserving the active camera and never interrupting an in-progress drag.
+    /// Instant 3D updates immediately; SexyRendr PBR/PathTrace re-renders are debounced (250 ms)
+    /// so burst agent edits coalesce into a single GPU pass.
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
         self.board = board;
         self.dirty = true;
         self.refresh_instant();
+        if self.mode != RenderMode::Instant {
+            let generation = self.debouncer.note_delta();
+            let delay = Duration::from_millis(self.debouncer.debounce_ms);
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.debouncer.should_fire(generation, this.drag.is_some()) {
+                        this.kick_sexcrandr_render(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    /// Update the live multi-actor presence list displayed in the 3D status strip.
+    pub fn set_active_actors(&mut self, actors: Vec<ActorLease3d>, cx: &mut Context<Self>) {
+        if self.active_actors != actors {
+            self.active_actors = actors;
+            cx.notify();
+        }
     }
 
     /// Programmatic camera control for 10x IPC live camera sync.
@@ -300,7 +329,8 @@ impl Viewer3dView {
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
-            if self.mode != RenderMode::Instant {
+            let had_live_delta = self.debouncer.take_pending_after_drag();
+            if self.mode != RenderMode::Instant && (had_live_delta || self.bridge.is_available()) {
                 self.kick_sexcrandr_render(cx);
             }
             cx.notify();
@@ -472,15 +502,22 @@ impl Render for Viewer3dView {
             );
         }
 
-        // Bottom status strip.
+        // Bottom status strip (includes live co-editing actor badges when active).
+        let actors_suffix = if self.active_actors.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<&str> = self.active_actors.iter().map(|a| a.actor.as_str()).collect();
+            format!("  |  Live: {}", names.join(", "))
+        };
         let status_left = format!(
-            "{}  |  {:.1} x {:.1} mm  |  {} parts, {} pads, {} tracks",
+            "{}  |  {:.1} x {:.1} mm  |  {} parts, {} pads, {} tracks{}",
             self.board.name,
             bw,
             bh,
             self.board.components.len(),
             self.board.pads.len(),
-            self.board.tracks.len()
+            self.board.tracks.len(),
+            actors_suffix
         );
         let status_right = if let Some(note) = &self.status_note {
             note.clone()

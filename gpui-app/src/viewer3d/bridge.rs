@@ -14,6 +14,76 @@ use super::camera::{
     dot, normalize, CameraBasis, CameraShot, MaskColor, OrbitCamera, RenderMode, StudioBackdrop,
 };
 
+/// Live multi-actor region lease badge displayed in the 3D viewer during concurrent co-editing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorLease3d {
+    pub actor: String,
+    pub color_rgb: [u8; 3],
+    pub bounds_mm: [f32; 4],
+}
+
+/// Coalesces burst multi-actor PCB deltas into a single debounced SexyRendr GPU re-render
+/// without resetting the camera or interrupting an active user orbit/pan drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaDebouncer {
+    pub debounce_ms: u64,
+    generation: u64,
+    last_fired: u64,
+    pending_after_drag: bool,
+}
+
+impl Default for DeltaDebouncer {
+    fn default() -> Self {
+        Self::new(250)
+    }
+}
+
+impl DeltaDebouncer {
+    pub fn new(debounce_ms: u64) -> Self {
+        Self {
+            debounce_ms,
+            generation: 0,
+            last_fired: 0,
+            pending_after_drag: false,
+        }
+    }
+
+    /// Record an incoming live board delta and return the new generation token.
+    pub fn note_delta(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Check whether a scheduled debounce timer for `generation` should trigger SexyRendr now.
+    /// Returns `false` if a newer delta arrived or if the user is actively dragging (in which case
+    /// `pending_after_drag` is latched so `on_mouse_up` triggers one clean render).
+    pub fn should_fire(&mut self, generation: u64, dragging: bool) -> bool {
+        if generation != self.generation || generation == self.last_fired {
+            return false;
+        }
+        if dragging {
+            self.pending_after_drag = true;
+            return false;
+        }
+        self.last_fired = generation;
+        self.pending_after_drag = false;
+        true
+    }
+
+    /// Returns `true` if a live delta arrived while the user was orbiting/panning and now needs
+    /// one debounced SexyRendr sync after mouse-up.
+    pub fn take_pending_after_drag(&mut self) -> bool {
+        if self.pending_after_drag && self.generation != self.last_fired {
+            self.pending_after_drag = false;
+            self.last_fired = self.generation;
+            true
+        } else {
+            self.pending_after_drag = false;
+            false
+        }
+    }
+}
+
 /// Minimal 3D component body extruded on the top or bottom of the PCB.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentBox3d {
@@ -1014,5 +1084,22 @@ mod tests {
             assert!(w > 5.0 && h > 5.0, "expected valid board dims, got {w}x{h}");
             assert!(!b.components.is_empty(), "expected footprints on real board");
         }
+    }
+
+    #[test]
+    fn delta_debouncer_coalesces_bursts_and_defers_during_drag() {
+        let mut d = DeltaDebouncer::new(250);
+        let g1 = d.note_delta();
+        let g2 = d.note_delta();
+        let g3 = d.note_delta();
+        // Earlier generations in a burst are skipped; only latest fires.
+        assert!(!d.should_fire(g1, false));
+        assert!(!d.should_fire(g2, false));
+        // If user is actively orbiting, defer cleanly until mouse-up.
+        assert!(!d.should_fire(g3, true));
+        assert!(d.take_pending_after_drag());
+        // Already fired -> does not fire twice.
+        assert!(!d.take_pending_after_drag());
+        assert!(!d.should_fire(g3, false));
     }
 }
