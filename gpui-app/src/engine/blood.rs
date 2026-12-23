@@ -199,7 +199,10 @@ impl Doc {
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
-        let mut passes: [Vec<Item>; 6] = Default::default();
+        let mut passes: [Vec<Item>; 9] = Default::default();
+        let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
+        let front = layer_id("F.Cu");
+        let back = layer_id("B.Cu");
         for p in prims {
             let id = *self
                 .ids
@@ -217,15 +220,20 @@ impl Doc {
             let pass = if info.kind != KB_DOC_BOARD {
                 1
             } else if layer == KB_LAYER_HOLE as i32 {
-                5
+                8
             } else if kind == KB_ITEM_ZONE {
                 0
-            } else if kind == KB_ITEM_TRACK {
-                1
-            } else if kind == KB_ITEM_PAD || kind == KB_ITEM_VIA {
-                if layer == 0 { 3 } else { 2 }
+            } else if matches!(kind, KB_ITEM_TRACK | KB_ITEM_PAD | KB_ITEM_VIA) {
+                let base = if Some(layer) == front {
+                    5
+                } else if Some(layer) == back {
+                    3
+                } else {
+                    1
+                };
+                base + usize::from(kind != KB_ITEM_TRACK)
             } else {
-                4
+                7
             };
             let color = if pass == 0 && p.flags & KB_FLAG_FILLED != 0 {
                 (color & 0xffffff00) | 0x52
@@ -309,7 +317,20 @@ impl Doc {
         for pass in passes {
             out.extend(pass);
         }
-        self.scene = Some(Scene::new(out));
+        let mut scene = Scene::new(out);
+        if info.kind == KB_DOC_BOARD {
+            scene.hidden.extend(
+                self.layers
+                    .iter()
+                    .filter(|layer| {
+                        layer.name.rsplit_once('.').is_some_and(|(_, name)| {
+                            matches!(name, "Mask" | "Paste" | "CrtYd" | "Courtyard" | "Fab")
+                        })
+                    })
+                    .map(|layer| layer.id),
+            );
+        }
+        self.scene = Some(scene);
         Ok(())
     }
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
