@@ -46,3 +46,88 @@ pub fn query(tree: RTree, target: Box) -> Vec<u64> {
     if !tree.levels.is_empty() { visit(tree,target,tree.levels.len()-1,0,mut hits) }
     hits
 }
+
+// Squared distances between i64 coordinates need 129 bits in two dimensions.
+// Keep the carry and compare lexicographically, without sqrt or rounding.
+@derive(Copy, Eq, Ord)
+priv struct Squared { top: u64, hi: u64, lo: u64 }
+
+priv fn gap(a: i64, b: i64, c: i64, d: i64) -> u64 {
+    if b < c { return distance(c,b) }
+    if d < a { return distance(a,d) }
+    0
+}
+
+priv fn separation(a: Box, b: Box) -> Squared {
+    let x = gap(a.lo.x,a.hi.x,b.lo.x,b.hi.x)
+    let y = gap(a.lo.y,a.hi.y,b.lo.y,b.hi.y)
+    let u = std.u64.mul_wide(x,x)
+    let v = std.u64.mul_wide(y,y)
+    let lo = u.lo.wrapping_add(v.lo)
+    let high = u.hi.wrapping_add(v.hi)
+    let hi = if lo < u.lo { high.wrapping_add(1) } else { high }
+    Squared { top: if high < u.hi || hi < high { 1 } else { 0 }, hi, lo }
+}
+
+@derive(Copy)
+priv struct Best { dist: Squared, id: u64 }
+
+priv fn closest(tree: RTree, target: Box, level: u64, index: u64, mut best: Best) {
+    let page = tree.levels[level][index]
+    if separation(page.area,target) > best.dist { return }
+    if level == 0 {
+        for i in page.first..page.end {
+            let entry = tree.entries[i]
+            let dist = separation(entry.area,target)
+            if dist < best.dist || (dist == best.dist && entry.id < best.id) {
+                best = Best { dist, id: entry.id }
+            }
+        }
+        return
+    }
+    // Visit the most promising child first to tighten the pruning threshold.
+    let pages = tree.levels[level-1].view_of()
+    let first = page.first
+    let min_dist = separation(pages[first].area,target)
+    for i in page.first+1..page.end {
+        let dist = separation(pages[i].area,target)
+        if dist < min_dist { first = i; min_dist = dist }
+    }
+    if min_dist > best.dist { return }
+    closest(tree,target,level-1,first,mut best)
+    for i in page.first..page.end {
+        if i != first { closest(tree,target,level-1,i,mut best) }
+    }
+}
+
+/// Nearest indexed rectangle by Euclidean distance. Lowest ID breaks ties.
+pub fn nearest(tree: RTree, point: Point) -> Option<u64> {
+    if tree.levels.is_empty() { return .None }
+    let target = bounds(point,point)
+    let seed = tree.entries[0]
+    let best = Best { dist: separation(seed.area,target), id: seed.id }
+    closest(tree,target,tree.levels.len()-1,0,mut best)
+    .Some(best.id)
+}
+
+priv fn collect_near(tree: RTree, target: Box, limit: Squared, level: u64, index: u64, mut hits: Vec<u64>) {
+    let page = tree.levels[level][index]
+    if separation(page.area,target) > limit { return }
+    for i in page.first..page.end {
+        if level > 0 { collect_near(tree,target,limit,level-1,i,mut hits) }
+        else if separation(tree.entries[i].area,target) <= limit { hits.push(tree.entries[i].id) }
+    }
+}
+
+/// Inclusive rectangle-to-rectangle clearance in nm. For curved or rotated
+/// copper these are candidates requiring a subsequent shape-specific test.
+pub fn within(tree: RTree, target: Box, clearance: u64) -> Vec<u64> {
+    if clearance == 0 { return query(tree,target) }
+    let hits: Vec<u64> = []
+    if !tree.levels.is_empty() {
+        let r = std.u64.mul_wide(clearance,clearance)
+        let limit = Squared { top: 0, hi: r.hi, lo: r.lo }
+        collect_near(tree,target,limit,tree.levels.len()-1,0,mut hits)
+    }
+    hits
+}
