@@ -1,0 +1,221 @@
+namespace pcbnew.outline
+
+// Closed regions built from rings: board edge, courtyards, rule areas.
+// A point is inside when it is inside an odd number of rings.
+
+/// `edges` holds the rings as unfilled outlines, `fills` the same rings filled.
+pub struct Area {
+    pub edges: pcbnew.geom.Span
+    pub fills: pcbnew.geom.Span
+    pub bb: pcbnew.geom.Box2
+}
+
+pub struct Rings { pub rings: Vec<Vec<pcbnew.geom.P>>, pub open: Vec<pcbnew.geom.P> }
+
+pub fn none() -> Area {
+    Area { edges: pcbnew.geom.Span {}, fills: pcbnew.geom.Span {}, bb: pcbnew.geom.box_empty() }
+}
+
+pub fn is_empty(a: Area) -> bool { a.edges.len == 0 }
+
+/// Joins the graphics in `ids` end to end. Ends within `eps` count as touching.
+/// `open` lists where a chain stops short; the region is malformed when it is not empty.
+pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
+    let out = Rings { rings: [], open: [] }
+    let runs: Vec<Vec<pcbnew.geom.P>> = []
+    for id in ids {
+        let it = b.items[id]
+        let sh = b.shapes[it.sub]
+        if it.shapes.is_empty() { continue }
+        let span = it.shapes[0].span
+        if sh.form == .Circle {
+            out.rings.push(circle(it.at, sh.radius))
+            continue
+        }
+        for k in 0..span.len {
+            let p = b.geo.prims[span.first + k]
+            let run: Vec<pcbnew.geom.P> = []
+            for i in 0..p.len { run.push(b.geo.pts[p.first + i]) }
+            if p.closed || (p.len > 2 && run[0] == run[p.len - 1]) {
+                out.rings.push(move run)
+            } else if p.len > 1 {
+                runs.push(move run)
+            }
+        }
+    }
+    let used: Vec<bool> = []
+    for _ in 0..runs.len() { used.push(false) }
+    let limit = eps.to_f64()
+    for s in 0..runs.len() {
+        if used[s] { continue }
+        used[s] = true
+        let ring = runs[s].clone()
+        let closed = false
+        loop {
+            let tail = ring[ring.len() - 1]
+            // The nearest free end wins, as in KiCad.
+            let best = pcbnew.geom.NONE
+            let flip = false
+            let d = limit
+            for i in 0..runs.len() {
+                if used[i] { continue }
+                let n = runs[i].len()
+                let da = pcbnew.geom.norm(tail, runs[i][0])
+                let db = pcbnew.geom.norm(tail, runs[i][n - 1])
+                if da <= d && (best == pcbnew.geom.NONE || da < d) {
+                    best = i
+                    flip = false
+                    d = da
+                }
+                if db <= d && (best == pcbnew.geom.NONE || db < d) {
+                    best = i
+                    flip = true
+                    d = db
+                }
+            }
+            if ring.len() > 2 && pcbnew.geom.norm(tail, ring[0]) <= d {
+                closed = true
+                break
+            }
+            if best == pcbnew.geom.NONE { break }
+            used[best] = true
+            let n = runs[best].len()
+            for i in 1..n { ring.push(runs[best][if flip { n - 1 - i } else { i }]) }
+        }
+        if closed {
+            out.rings.push(move ring)
+        } else {
+            out.open.push(ring[ring.len() - 1])
+        }
+    }
+    out
+}
+
+priv fn circle(c: pcbnew.geom.P, r: i64) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    let n = std.num.clamp((r / 30000).to_u64() + 32, 32, 720)
+    for i in 0..n {
+        let t = 6.28318530717958647692 * i.to_f64() / n.to_f64()
+        out.push(pcbnew.geom.pt(
+            c.x + pcbnew.geom.round(r.to_f64() * t.cos()), c.y + pcbnew.geom.round(r.to_f64() * t.sin())
+        ))
+    }
+    out
+}
+
+/// Twice the signed area.
+pub fn area2(ring: [pcbnew.geom.P]) -> f64 {
+    let s = 0.0
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        s += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+    }
+    s
+}
+
+/// Moves every corner of a ring inward by `d`. For the small steps used here corners stay simple.
+pub fn shrink(ring: [pcbnew.geom.P], d: i64) -> Vec<pcbnew.geom.P> {
+    let pts: Vec<pcbnew.geom.P> = []
+    for p in ring {
+        if pts.is_empty() || pts[pts.len() - 1] != p { pts.push(p) }
+    }
+    while pts.len() > 1 && pts[0] == pts[pts.len() - 1] { let _ = pts.pop() catch { NotFound { .. } => { break } } }
+    let n = pts.len()
+    if n < 3 || d == 0 { return pts }
+    let turn = if area2(pts) > 0.0 { 1.0 } else { -1.0 }
+    let out: Vec<pcbnew.geom.P> = []
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n]
+        let p = pts[i]
+        let b = pts[(i + 1) % n]
+        let la = std.f64.max(1.0, pcbnew.geom.norm(a, p))
+        let lb = std.f64.max(1.0, pcbnew.geom.norm(p, b))
+        // Inward normals of the two edges.
+        let nx = -(p.y - a.y).to_f64() / la * turn
+        let ny = (p.x - a.x).to_f64() / la * turn
+        let mx = -(b.y - p.y).to_f64() / lb * turn
+        let my = (b.x - p.x).to_f64() / lb * turn
+        let k = d.to_f64() / std.f64.max(0.1, 1.0 + nx * mx + ny * my)
+        out.push(pcbnew.geom.pt(
+            p.x + pcbnew.geom.round((nx + mx) * k), p.y + pcbnew.geom.round((ny + my) * k)
+        ))
+    }
+    out
+}
+
+/// Stores rings in the shape pool. The largest ring shrinks by `inset`, the others grow by it.
+pub fn store(mut g: pcbnew.geom.Geo, rings: [Vec<pcbnew.geom.P>], inset: i64) -> Area {
+    let a = none()
+    a.edges.first = g.prims.len()
+    for pass in 0..2 {
+        if pass == 1 { a.fills.first = g.prims.len() }
+        for ring in rings {
+            let nested = false
+            for other in rings {
+                if other.len() > 2 && ring.len() > 2 && contains(other, ring) { nested = !nested }
+            }
+            let pts = shrink(ring, if nested { -inset } else { inset })
+            if pts.len() < 3 { continue }
+            let first = g.pts.len()
+            for p in pts { g.pts.push(p) }
+            let id = g.seal(first, 0, true, pass == 1)
+            a.bb = pcbnew.geom.box_union(a.bb, g.prims[id].bb)
+        }
+        let made = g.prims.len()
+        if pass == 0 { a.edges.len = made - a.edges.first } else { a.fills.len = made - a.fills.first }
+    }
+    a
+}
+
+/// Is `inner` a different ring whose first point lies inside `outer`?
+priv fn contains(outer: [pcbnew.geom.P], inner: [pcbnew.geom.P]) -> bool {
+    let q = inner[0]
+    if outer[0] == q { return false }
+    let odd = false
+    for i in 0..outer.len() {
+        let a = outer[i]
+        let b = outer[(i + 1) % outer.len()]
+        if (a.y > q.y) == (b.y > q.y) { continue }
+        let t = (q.y - a.y).to_f64() / (b.y - a.y).to_f64()
+        if q.x.to_f64() < a.x.to_f64() + t * (b.x - a.x).to_f64() { odd = !odd }
+    }
+    odd
+}
+
+pub fn holds(g: pcbnew.geom.Geo, a: Area, p: pcbnew.geom.P) -> bool {
+    let odd = false
+    for i in 0..a.fills.len {
+        if pcbnew.geom.inside(g, g.prims[a.fills.first + i], p) { odd = !odd }
+    }
+    odd
+}
+
+/// Gap between a region and a shape; zero when they overlap, `FAR` beyond `limit`.
+pub fn gap(g: pcbnew.geom.Geo, a: Area, s: pcbnew.geom.Span, limit: i64) -> pcbnew.geom.Hit {
+    let far = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: pcbnew.geom.pt(0, 0) }
+    if s.len == 0 || a.edges.len == 0 { return far }
+    for i in 0..s.len {
+        let p = g.prims[s.first + i]
+        if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(p.bb, limit), a.bb) { continue }
+        let at = g.pts[p.first]
+        if holds(g, a, at) { return pcbnew.geom.Hit { d: 0.0, at } }
+    }
+    pcbnew.geom.gap(g, a.edges, s, limit)
+}
+
+/// Gap between two regions.
+pub fn between(g: pcbnew.geom.Geo, a: Area, b: Area, limit: i64) -> pcbnew.geom.Hit {
+    let far = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: pcbnew.geom.pt(0, 0) }
+    if a.edges.len == 0 || b.edges.len == 0 { return far }
+    if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(a.bb, limit), b.bb) { return far }
+    for i in 0..b.edges.len {
+        let at = g.pts[g.prims[b.edges.first + i].first]
+        if holds(g, a, at) { return pcbnew.geom.Hit { d: 0.0, at } }
+    }
+    for i in 0..a.edges.len {
+        let at = g.pts[g.prims[a.edges.first + i].first]
+        if holds(g, b, at) { return pcbnew.geom.Hit { d: 0.0, at } }
+    }
+    pcbnew.geom.gap(g, a.edges, b.edges, limit)
+}

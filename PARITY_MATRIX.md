@@ -48,7 +48,7 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, Clipper-equivalent polygon booleans & offsetting | In Progress |
 | Copper Zone Filler & Teardrops | `pkg/pcbnew` | Thermal reliefs, islands removal, priority fill, pad/via/T-junction teardrops | In Progress |
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest | Verified (`ratsnest_test.blood`, 3-board stackup/netclass) |
-| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, clearance/courtyard/solder-mask/silk/zone-guard DRC | In Progress |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC; numbers and gaps under "DRC against `kicad-cli pcb drc`" | In Progress |
 | Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard), geographic back-annotation | Implemented (`update_from_sch.blood`) |
 | PCB Routers | `pkg/pcbnew` | Interactive PNS (push-and-shove), differential pair, length tuning, SketchRoute bundle router, Optimize-Tracks | In Progress |
 
@@ -188,6 +188,32 @@ Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`:
 Run `blood test zone_delta_tests.blood zone_io_tests.blood polygon_test.blood` from `pkg/pcbnew` (17/17 native and 17/17 VM). Coverage includes late human leases, whole-batch rejection, actor undo, and a synthetic route invalidating nearby copper while allowing a distant edit.
 
 Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Quad Power Profiler. In five runs, three actors starting at one snapshot changed three disjoint contour start vertices, preserving copper. Each run merged all three changes, rejected a stale retry, verified the resulting contours across all 82 front-layer zone records and restored byte-identical text after three actor undos. Median preparation was 69 µs. Median commit plus dirty-index query time for all three changes was 21 µs. These measurements exclude loading, indexing, rendering and fill computation. The replay simulates interleaved commits in memory. Live IPC, concurrent mixed routing/placement and ERC/DRC after a geometry-changing refill remain unverified.
+
+### DRC against `kicad-cli pcb drc`
+
+Compared by type and item uuids with `pkg/pcbnew/drc_oracle.py`, KiCad 10.99.0-bp.17.4, `--severity-all --all-track-errors`. KiCad lists at most 199 violations of a type; beyond that only missing ones count.
+
+| Set | Result |
+| --- | --- |
+| FM1 main (7.9k items) | identical apart from the library checks |
+| Quad Power Profiler (40k items) | identical apart from the library checks |
+| usb-test-board (5.2k items) | 3 `line_width` missing, all TrueType text strokes; the rest identical apart from the library checks |
+| 374 KiCad QA and plugin boards | 165 with no difference at all, library checks included |
+
+On the 374 boards, matched of KiCad's / extra: clearance 4760 of 4791 / 9, unconnected 2633 of 2638 / 0, hole clearance 2292 of 2294 / 0, silk over copper 1397 of 1412 / 4, dangling vias 1306 of 1307 / 0, silk overlap 1065 of 1065 / 7, solder mask bridges 894 of 897 / 8, dangling tracks 731 of 732 / 0, shorts 630 of 633 / 0, silk to edge 465 of 468 / 11, annular width 363 of 363 / 5, copper to edge 361 of 362 / 14, copper outside board 204 of 212 / 0, invalid outline 101 of 109 / 0.
+
+Incremental: `drc_probe.check BOARD COUNT` moves items one after another and requires the kept violations plus the partial check to equal a check of the whole board. 12,716 moves over the 374 boards gave no difference; the test moves items and does not add or delete them. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
+
+| Board | Items | Partial check, worst of the moves | Rebuild of lookup tables | File to full result | `kicad-cli` |
+| --- | --- | --- | --- | --- | --- |
+| VCU118 | 254k | 8 to 18 ms | 222 ms | 846 ms | 3398 ms |
+| vme-wren | 133k | 1.5 to 2 ms | 53 ms | 223 ms | 1704 ms |
+| Quad Power Profiler | 40k | 3.9 ms | 21 ms | 279 ms | 2481 ms |
+| FM1 main | 7.9k | 1.6 ms | 5 ms | 33 ms | 489 ms |
+
+`kicad-cli` times include its start-up and the checks missing here. The lookup tables are rebuilt after every edit, so an edit costs the third and fourth columns together: over 100 ms on VCU118. `StreamIncrementalDrc` keeps nothing between calls and parses the board each time: median 38 ms on FM1 main and 337 ms on Quad Power Profiler with 12 edits.
+
+Not implemented: library parity (`lib_footprint_issues`, `lib_footprint_mismatch`), tuning profiles and differential pair arcs, length and skew, creepage, connection width, copper slivers, TrueType stroke widths, drawing-sheet text, exclusions, schematic parity. Replies list these under `not_checked`.
 
 ### ERC against `kicad-cli sch erc`
 

@@ -1,0 +1,76 @@
+namespace pcbnew.drc
+
+// A partial check after an edit must agree with a check of the whole board.
+
+/// Two pads of one net, a hole without copper, a pour, silkscreen, and a track with one end at `x`, `y` mm.
+priv fn sample(x: str, y: str) -> str {
+    let layers = "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (5 \"F.SilkS\" user) (7 \"B.SilkS\" user) (25 \"Edge.Cuts\" user))"
+    let edge = "(gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type solid)) (fill no) (layer \"Edge.Cuts\") (uuid \"e1\"))"
+    let one = "(footprint \"T\" (layer \"F.Cu\") (uuid \"f1\") (at 5 5) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (net \"A\") (uuid \"p1\")))"
+    let two = "(footprint \"T\" (layer \"F.Cu\") (uuid \"f2\") (at 15 5) (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (net \"A\") (uuid \"p2\")) (pad \"\" np_thru_hole circle (at 0 4) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\") (uuid \"p3\")))"
+    let silk = "(gr_line (start 4 5) (end 6 5) (stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"s1\"))"
+    let other = "(segment (start 10 2) (end 10 8) (width 0.25) (layer \"F.Cu\") (net \"B\") (uuid \"t2\"))"
+    let track = "(segment (start 5 5) (end $x $y) (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"t1\"))"
+    let pour = "(zone (net \"B\") (layer \"F.Cu\") (uuid \"z1\") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 20 2) (xy 28 2) (xy 28 18) (xy 20 18))) (filled_polygon (layer \"F.Cu\") (pts (xy 20 2) (xy 28 2) (xy 28 18) (xy 20 18))))"
+    "(kicad_pcb (version 20250926) (generator \"test\") (general (thickness 1.6)) $layers (setup (pad_to_mask_clearance 0)) $edge $one $two $silk $other $track $pour)"
+}
+
+/// Violations by type and item uuid, sorted.
+priv fn names(b: pcbnew.board.Board, v: Violation) -> str {
+    let ids: Vec<str> = []
+    for i in v.items { ids.push(b.items[i].uuid.clone()) }
+    ids.sort()
+    let out = "${v.kind} ${v.layer} ${v.actual}"
+    for x in ids { out = "$out $x" }
+    out
+}
+
+/// Moves the track end from one place to another and compares both ways of checking.
+priv fn agrees(x0: str, y0: str, x1: str, y1: str) -> bool needs { std.tasks.Tasks } {
+    let a = pcbnew.board.parse(sample(x0, y0)) catch { pcbnew.board.Bad { .. } => { return false } }
+    let b = pcbnew.board.parse(sample(x1, y1)) catch { pcbnew.board.Bad { .. } => { return false } }
+    let t: u64 = NONE
+    for i in 0..b.items.len() { if b.items[i].uuid == "t1" { t = i } }
+    if t == NONE { return false }
+    let area = a.items[t].bb
+    let s0 = prepare(mut a, "", "")
+    let s1 = prepare(mut b, "", "")
+    let change = Change { items: [t], area }
+    let run = affected(s1, b, .Some(Change { items: [t], area }))
+    let got: Vec<str> = []
+    for v in check(s0, a, .None).found { if !stale(run, s1, b, v) { got.push(names(a, v)) } }
+    for v in check(s1, b, .Some(move change)).found { got.push(names(b, v)) }
+    let want: Vec<str> = []
+    for v in check(s1, b, .None).found { want.push(names(b, v)) }
+    got.sort()
+    want.sort()
+    !want.is_empty() && got == want
+}
+
+test "moving a track gives the same violations as a full check" {
+    provide { std.tasks.PoolTasks } {
+        // Away from everything, then across another net to the second pad and back.
+        assert agrees("8", "5", "15", "5")
+        assert agrees("15", "5", "8", "5")
+        // Into the pour, over the bare hole, past the board edge.
+        assert agrees("8", "5", "22", "10")
+        assert agrees("22", "10", "15", "8.2")
+        assert agrees("15", "8.2", "5", "25")
+    }
+}
+
+test "a partial check leaves far away results alone" {
+    provide { std.tasks.PoolTasks } {
+        let b = pcbnew.board.parse(sample("8", "5")) catch { pcbnew.board.Bad { .. } => { assert false
+            return } }
+        let s = prepare(mut b, "", "")
+        let t: u64 = 0
+        for i in 0..b.items.len() { if b.items[i].uuid == "t2" { t = i } }
+        let run = affected(s, b, .Some(Change { items: [t], area: b.items[t].bb }))
+        let p: u64 = 0
+        for i in 0..b.items.len() { if b.items[i].uuid == "p3" { p = i } }
+        assert stale(run, s, b, single("via_dangling", t, b.items[t].at, 0))
+        assert !stale(run, s, b, single("padstack", p, b.items[p].at, 0))
+        assert stale(run, s, b, both("unconnected_items", p, p, b.items[p].at, 64))
+    }
+}

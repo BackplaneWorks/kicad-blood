@@ -1,0 +1,214 @@
+namespace pcbnew.stroke
+
+// Text as KiCad's built-in stroke font draws it: the same line segments, at the
+// same nanometre positions, for collision checks and for drawing.
+
+@derive(Copy, Eq)
+pub enum HAlign { Left, Center, Right }
+@derive(Copy, Eq)
+pub enum VAlign { Top, Center, Bottom }
+
+@derive(Copy)
+pub struct Style {
+    pub width: i64
+    pub height: i64
+    /// Thickness as stored in the file; it shifts the text a little.
+    pub thick: i64 = 0
+    pub deg: f64 = 0.0
+    pub spacing: f64 = 1.0
+    pub italic: bool = false
+    pub mirrored: bool = false
+    pub h: HAlign = .Center
+    pub v: VAlign = .Center
+}
+
+@derive(Copy)
+pub struct Line { pub a: pcbnew.geom.P, pub b: pcbnew.geom.P }
+
+/// Glyph offsets into the font data. Make one and reuse it.
+pub struct Font { latin: Vec<u64>, symbols: Vec<u64> }
+
+priv fn starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..s.len() { if s.byte(i) == '\n' { out.push(i + 1) } }
+    out.push(s.len() + 1)
+    out
+}
+
+pub fn Font.new() -> Font {
+    Font { latin: starts(pcbnew.stroke_data.LATIN), symbols: starts(pcbnew.stroke_data.SYMBOLS) }
+}
+
+priv fn glyph(f: Font, c: u32) -> str {
+    let k = c.to_u64()
+    if k >= 7680 && k < 11264 {
+        let i = k - 7680
+        return pcbnew.stroke_data.SYMBOLS[f.symbols[i]..f.symbols[i + 1] - 1].clone()
+    }
+    let i: u64 = if k >= 32 && k < 1280 { k - 32 } else { 31 }
+    pcbnew.stroke_data.LATIN[f.latin[i]..f.latin[i + 1] - 1].clone()
+}
+
+const UNIT: f64 = 21.0
+/// Super- and subscripts: size factor and baseline shift.
+const SMALL: f64 = 0.8
+const SUB_DROP: f64 = 0.15
+const SUPER_DROP: f64 = -0.35
+
+priv fn coord(c: u8) -> f64 { c.to_f64() - 82.0 }
+
+/// Width of a glyph relative to the text width.
+priv fn advance(g: str) -> f64 { coord(g.byte(1)) / UNIT - coord(g.byte(0)) / UNIT }
+
+/// One pen run: text between markup changes. `shift` is -1 for subscript, 1 for superscript.
+struct Pen {
+    out: Vec<Line>
+    draw: bool
+    origin: pcbnew.geom.P
+    st: Style
+}
+
+priv fn settle(p: Pen, x: f64, y: f64) -> pcbnew.geom.P {
+    let q = pcbnew.geom.pt(pcbnew.geom.round(x), pcbnew.geom.round(y))
+    if p.st.mirrored { q.x = p.origin.x * 2 - q.x }
+    if p.st.deg == 0.0 { q } else { pcbnew.geom.rotate_about(q, p.origin, p.st.deg) }
+}
+
+priv fn run(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) -> pcbnew.geom.P {
+    let w = p.st.width.to_f64()
+    let h = p.st.height.to_f64()
+    let cur = at
+    if shift != 0 {
+        w *= SMALL
+        h *= SMALL
+        cur.y += (h * (if shift < 0 { SUB_DROP } else { SUPER_DROP })).to_i64()
+    }
+    let space = advance(glyph(f, 32))
+    let count: i64 = 0
+    for c in text.chars() {
+        if c == 9 {
+            count = (count / 4 + 1) * 4 - 1
+            let to = at.x + p.st.width * count + (p.st.width.to_f64() * space).to_i64()
+            while p.st.width > 0 && to <= cur.x {
+                count += 4
+                to += p.st.width * 4
+            }
+            cur.x = to
+        } else if c == 32 {
+            cur.x += pcbnew.geom.round(w * space)
+        } else {
+            let g = glyph(f, c)
+            if p.draw { ink(mut p, g, cur, w, h) }
+            cur.x += pcbnew.geom.round(advance(g) * w)
+        }
+        count += 1
+    }
+    pcbnew.geom.pt(cur.x, at.y)
+}
+
+priv fn ink(mut p: Pen, g: str, cur: pcbnew.geom.P, w: f64, h: f64) {
+    let start = coord(g.byte(0)) / UNIT
+    let tilt = if p.st.italic { 0.125 } else { 0.0 }
+    let last: Option<pcbnew.geom.P> = .None
+    let alone = true
+    let i: u64 = 2
+    while i + 1 < g.len() {
+        if g.byte(i) == ' ' && g.byte(i + 1) == 'R' {
+            if last is .Some(q) { if alone { p.out.push(Line { a: q, b: q }) } }
+            last = .None
+            alone = true
+        } else {
+            let y = (coord(g.byte(i + 1)) - 8.0) / UNIT * h
+            let x = (coord(g.byte(i)) / UNIT - start) * w - y * tilt
+            let q = settle(p, x + cur.x.to_f64(), y + cur.y.to_f64())
+            if last is .Some(o) {
+                p.out.push(Line { a: o, b: q })
+                alone = false
+            }
+            last = .Some(q)
+        }
+        i += 2
+    }
+    if last is .Some(q) { if alone { p.out.push(Line { a: q, b: q }) } }
+}
+
+priv fn bar(mut p: Pen, x0: i64, x1: i64, y: i64) {
+    let trim = p.st.width.to_f64() * 0.1
+    let top = y.to_f64() - p.st.height.to_f64() * 1.23
+    let a = settle(p, x0.to_f64() + trim, top)
+    let b = settle(p, x1.to_f64() - trim, top)
+    if p.draw { p.out.push(Line { a, b }) }
+}
+
+/// Position after the closing brace of a group opened at `i`, or `NONE` when it never closes.
+priv fn closing(b: str, i: u64) -> u64 {
+    let depth: u64 = 1
+    let k = i
+    while k < b.len() {
+        if b.byte(k) == '{' { depth += 1 }
+        if b.byte(k) == '}' {
+            depth -= 1
+            if depth == 0 { return k }
+        }
+        k += 1
+    }
+    pcbnew.geom.NONE
+}
+
+/// Draws text with its `~{}`, `_{}` and `^{}` groups and returns the next position.
+priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) -> pcbnew.geom.P {
+    let cur = at
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if (c == '~' || c == '_' || c == '^') && i + 1 < text.len() && text.byte(i + 1) == '{' {
+            let end = closing(text, i + 2)
+            if end != pcbnew.geom.NONE {
+                if i > from { cur = run(f, mut p, text[from..i], cur, shift) }
+                let start = cur
+                let level = if c == '_' { -1 } else if c == '^' { 1 } else { shift }
+                cur = marked(f, mut p, text[i + 2..end], cur, level)
+                if c == '~' { bar(mut p, start.x, cur.x, start.y) }
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if from < text.len() { cur = run(f, mut p, text[from..text.len()], cur, shift) }
+    cur
+}
+
+/// Width of one line, as KiCad measures it for alignment.
+pub fn width(f: Font, text: str, st: Style) -> i64 {
+    let p = Pen { out: [], draw: false, origin: pcbnew.geom.pt(0, 0), st }
+    marked(f, mut p, text, pcbnew.geom.pt(0, 0), 0).x
+}
+
+/// The strokes of a text at `at`. Lines are split at newlines.
+pub fn lines(f: Font, text: str, at: pcbnew.geom.P, st: Style) -> Vec<Line> {
+    let rows: Vec<str> = []
+    for r in text.split("\n") { rows.push(r.clone()) }
+    let step = (st.height.to_f64() * 1.68 * 0.9583 * st.spacing).to_i64()
+    let tall = (st.height.to_f64() * 1.17).to_i64()
+    if rows.len() > 1 { tall += step * (rows.len() - 1).to_i64() }
+    let dx = (st.thick.to_f64() / 1.52).to_i64()
+    let dy = (st.height.to_f64() - st.thick.to_f64() * 0.052).to_i64()
+    match st.v {
+        .Top => {}
+        .Center => { dy -= tall / 2 }
+        .Bottom => { dy -= tall }
+    }
+    let p = Pen { out: [], draw: true, origin: at, st }
+    for i in 0..rows.len() {
+        let x = match st.h {
+            .Left => dx
+            .Center => -width(f, rows[i], st) / 2
+            .Right => -(width(f, rows[i], st) + dx)
+        }
+        let _ = marked(f, mut p, rows[i], pcbnew.geom.pt(at.x + x, at.y + dy + i.to_i64() * step), 0)
+    }
+    move p.out
+}

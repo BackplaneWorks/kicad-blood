@@ -1,0 +1,1417 @@
+namespace pcbnew.rules
+
+// Design rules: board setup and net classes in closed form, then the custom rules
+// of a .kicad_dru in file order. A later match overrides an earlier one value by value.
+
+pub const NONE: u64 = 18446744073709551615
+pub const ANY_LAYER: u64 = 64
+/// KiCad's DRC epsilon.
+pub const EPS: i64 = 500
+
+@derive(Copy, Eq)
+pub enum Ct {
+    Assertion, Clearance, Creepage, HoleClearance, Edge, HoleSize, HoleToHole, Courtyard, Silk, LineWidth
+    TextHeight, TrackWidth, TrackAngle, TrackLength, Connection, Annular, ViaDiameter, ViaDangling
+    ZoneConnect, ThermalGap, ThermalWidth, StackDepth, AspectRatio, Spokes, MaskExpansion, MaskSliver
+    PasteAbs, PasteRel, Disallow, Length, ChainLength, StubLength, ReturnPath, Skew, ViaCount, PairGap
+    Uncoupled, Physical, PhysicalHole, BridgedMask
+}
+
+const NAMES: [str; 40] = [
+    "assertion", "clearance", "creepage", "hole_clearance", "edge_clearance", "hole_size", "hole_to_hole"
+    "courtyard_clearance", "silk_clearance", "line_width", "text_height", "track_width", "track_angle"
+    "track_segment_length", "connection_width", "annular_width", "via_diameter", "via_dangling"
+    "zone_connection", "thermal_relief_gap", "thermal_spoke_width", "microvia_stack_depth"
+    "hole_aspect_ratio", "min_resolved_spokes", "solder_mask_expansion", "solder_mask_sliver"
+    "solder_paste_abs_margin", "solder_paste_rel_margin", "disallow", "length", "net_chain_length"
+    "stub_length", "return_path", "skew", "via_count", "diff_pair_gap", "diff_pair_uncoupled"
+    "physical_clearance", "physical_hole_clearance", "bridged_mask"
+]
+
+const KINDS: [Ct; 40] = [
+    .Assertion, .Clearance, .Creepage, .HoleClearance, .Edge, .HoleSize, .HoleToHole, .Courtyard, .Silk
+    .LineWidth, .TextHeight, .TrackWidth, .TrackAngle, .TrackLength, .Connection, .Annular, .ViaDiameter
+    .ViaDangling, .ZoneConnect, .ThermalGap, .ThermalWidth, .StackDepth, .AspectRatio, .Spokes
+    .MaskExpansion, .MaskSliver, .PasteAbs, .PasteRel, .Disallow, .Length, .ChainLength, .StubLength
+    .ReturnPath, .Skew, .ViaCount, .PairGap, .Uncoupled, .Physical, .PhysicalHole, .BridgedMask
+]
+
+pub fn kind_of(word: str) -> Option<Ct> {
+    if word == "text_thickness" { return .Some(.LineWidth) }
+    if word == "hole" { return .Some(.HoleSize) }
+    if word == "mechanical_clearance" { return .Some(.Physical) }
+    if word == "mechanical_hole_clearance" { return .Some(.PhysicalHole) }
+    for i in 0..40 {
+        if NAMES[i] == word { return .Some(KINDS[i]) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Severity { Unset, Ignore, Warning, Error, Exclusion }
+
+pub const NO_TRACK: u64 = 1
+pub const NO_THROUGH: u64 = 2
+pub const NO_BLIND: u64 = 4
+pub const NO_BURIED: u64 = 8
+pub const NO_MICRO: u64 = 16
+pub const NO_PAD: u64 = 32
+pub const NO_ZONE: u64 = 64
+pub const NO_TEXT: u64 = 128
+pub const NO_GRAPHIC: u64 = 256
+pub const NO_HOLE: u64 = 512
+pub const NO_FOOTPRINT: u64 = 1024
+
+@derive(Copy)
+pub struct Limit {
+    pub kind: Ct
+    pub min: Option<i64> = .None
+    pub opt: Option<i64> = .None
+    pub max: Option<i64> = .None
+    /// Forbidden item kinds, or the zone connection style.
+    pub flags: u64 = 0
+    /// Root of the assertion expression.
+    pub check: u64 = NONE
+}
+
+pub struct Rule {
+    pub name: str
+    pub layers: u64 = 0xffffffffffffffff
+    pub severity: Severity = .Unset
+    pub when: u64 = NONE
+    pub source: str = ""
+    pub limits: Vec<Limit>
+}
+
+/// The value that applies to an item or a pair.
+@derive(Copy)
+pub struct Found {
+    pub min: Option<i64> = .None
+    pub opt: Option<i64> = .None
+    pub max: Option<i64> = .None
+    pub flags: u64 = 0
+    pub severity: Severity = .Unset
+    /// Custom rule that decided it, or `NONE` for board setup and net classes.
+    pub rule: u64 = NONE
+    pub any: bool = false
+}
+
+pub struct Class {
+    pub name: str
+    pub priority: i64
+    pub clearance: Option<i64> = .None
+    pub track: Option<i64> = .None
+    pub pair_gap: Option<i64> = .None
+    pub pair_width: Option<i64> = .None
+}
+
+/// Net class values that apply to one net.
+pub struct NetRule {
+    pub name: str
+    pub classes: Vec<str>
+    pub clearance: i64
+    pub track: i64
+    pub pair_gap: i64
+    /// Net on the other side of a differential pair, or `NONE`.
+    pub mate: u64 = NONE
+}
+
+@derive(Copy, Eq)
+priv enum Op { Num, Str, Null, Bare, Prop, Call, Not, And, Or, Eq, Ne, Lt, Gt, Le, Ge, Add, Sub, Mul, Div }
+
+/// `who` is 0 for A, 1 for B, 2 for AB, 3 for L. `up` steps to the parent first.
+priv struct Node {
+    op: Op
+    a: u64 = NONE
+    b: u64 = NONE
+    who: u8 = 0
+    up: bool = false
+    num: f64 = 0.0
+    text: str = ""
+    args: Vec<u64>
+}
+
+pub struct Rules {
+    pub rules: Vec<Rule>
+    pub nets: Vec<NetRule>
+    /// Rule numbers and limit numbers per constraint kind, in file order.
+    pub index: Vec<Vec<(u64, u64)>>
+    /// Problems found while reading the rule file.
+    pub notes: Vec<str>
+    priv nodes: Vec<Node>
+    /// Per zone: its outline shrunk by the DRC epsilon.
+    pub areas: Vec<pcbnew.outline.Area>
+    pub front: Vec<pcbnew.outline.Area>
+    pub back: Vec<pcbnew.outline.Area>
+    /// Open courtyard chains per footprint.
+    pub bad_courtyard: Vec<u64>
+    pub keepouts: Vec<u64>
+    pub ties: Vec<Vec<u64>>
+    pub has_pair_gap: bool = false
+}
+
+/// Does a condition ask where an item lies relative to zones or courtyards?
+pub fn spatial(r: Rules) -> bool {
+    for n in r.nodes {
+        if n.op != .Call { continue }
+        let f: view str = n.text
+        if f.contains("courtyard") || f.contains("area") || f.contains("keepout") { return true }
+    }
+    false
+}
+
+// ---- expressions ----
+
+struct Lex { s: str, at: u64, bad: str }
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn skip(mut x: Lex) {
+    while x.at < x.s.len() {
+        let c = x.s.byte(x.at)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+        x.at += 1
+    }
+}
+
+priv fn take(mut x: Lex, t: str) -> bool {
+    skip(mut x)
+    if x.at + t.len() > x.s.len() { return false }
+    if x.s[x.at..x.at + t.len()] != t { return false }
+    x.at += t.len()
+    true
+}
+
+priv fn name_at(mut x: Lex) -> str {
+    skip(mut x)
+    let from = x.at
+    while x.at < x.s.len() && (letter(x.s.byte(x.at)) || (x.at > from && digit(x.s.byte(x.at)))) { x.at += 1 }
+    x.s[from..x.at].clone()
+}
+
+priv fn put(mut r: Rules, move n: Node) -> u64 {
+    r.nodes.push(move n)
+    r.nodes.len() - 1
+}
+
+priv fn two(mut r: Rules, op: Op, a: u64, b: u64) -> u64 { put(mut r, Node { op, a, b, args: [] }) }
+
+priv fn parse_or(mut r: Rules, mut x: Lex) -> u64 {
+    let a = parse_and(mut r, mut x)
+    while take(mut x, "||") {
+        let b = parse_and(mut r, mut x)
+        a = two(mut r, .Or, a, b)
+    }
+    a
+}
+
+priv fn parse_and(mut r: Rules, mut x: Lex) -> u64 {
+    let a = parse_cmp(mut r, mut x)
+    while take(mut x, "&&") {
+        let b = parse_cmp(mut r, mut x)
+        a = two(mut r, .And, a, b)
+    }
+    a
+}
+
+priv fn parse_cmp(mut r: Rules, mut x: Lex) -> u64 {
+    let a = parse_sum(mut r, mut x)
+    let op = Op.Null
+    if take(mut x, "==") {
+        op = .Eq
+    } else if take(mut x, "!=") {
+        op = .Ne
+    } else if take(mut x, "<=") {
+        op = .Le
+    } else if take(mut x, ">=") {
+        op = .Ge
+    } else if take(mut x, "<") {
+        op = .Lt
+    } else if take(mut x, ">") {
+        op = .Gt
+    }
+    if op == .Null { return a }
+    let b = parse_sum(mut r, mut x)
+    two(mut r, op, a, b)
+}
+
+priv fn parse_sum(mut r: Rules, mut x: Lex) -> u64 {
+    let a = parse_product(mut r, mut x)
+    loop {
+        if take(mut x, "+") {
+            let b = parse_product(mut r, mut x)
+            a = two(mut r, .Add, a, b)
+        } else if take(mut x, "-") {
+            let b = parse_product(mut r, mut x)
+            a = two(mut r, .Sub, a, b)
+        } else {
+            return a
+        }
+    }
+}
+
+priv fn parse_product(mut r: Rules, mut x: Lex) -> u64 {
+    let a = parse_unit(mut r, mut x)
+    loop {
+        if take(mut x, "*") {
+            let b = parse_unit(mut r, mut x)
+            a = two(mut r, .Mul, a, b)
+        } else if take(mut x, "/") {
+            let b = parse_unit(mut r, mut x)
+            a = two(mut r, .Div, a, b)
+        } else {
+            return a
+        }
+    }
+}
+
+priv fn fail_at(mut x: Lex, why: str) -> u64 {
+    if x.bad.is_empty() { x.bad = "$why at character ${x.at}" }
+    x.at = x.s.len()
+    NONE
+}
+
+priv fn parse_unit(mut r: Rules, mut x: Lex) -> u64 {
+    skip(mut x)
+    if x.at >= x.s.len() { return fail_at(mut x, "missing operand") }
+    let c = x.s.byte(x.at)
+    if c == '!' {
+        x.at += 1
+        let a = parse_sum(mut r, mut x)
+        return put(mut r, Node { op: .Not, a, args: [] })
+    }
+    if c == '-' {
+        x.at += 1
+        let zero = put(mut r, Node { op: .Num, args: [] })
+        let a = parse_unit(mut r, mut x)
+        return two(mut r, .Sub, zero, a)
+    }
+    if c == '+' {
+        x.at += 1
+        return parse_unit(mut r, mut x)
+    }
+    if c == '(' {
+        x.at += 1
+        let a = parse_or(mut r, mut x)
+        if !take(mut x, ")") { return fail_at(mut x, "missing )") }
+        return a
+    }
+    if c == '\'' {
+        let out = std.bytes.Bytes.new()
+        x.at += 1
+        while x.at < x.s.len() && x.s.byte(x.at) != '\'' {
+            if x.s.byte(x.at) == '\\' && x.at + 1 < x.s.len() && x.s.byte(x.at + 1) == '\'' { x.at += 1 }
+            out.push_byte(x.s.byte(x.at))
+            x.at += 1
+        }
+        if x.at >= x.s.len() { return fail_at(mut x, "unterminated string") }
+        x.at += 1
+        return put(mut r, Node { op: .Str, text: out.to_str() ?? "", args: [] })
+    }
+    if digit(c) || c == '.' {
+        let from = x.at
+        while x.at < x.s.len() && (digit(x.s.byte(x.at)) || x.s.byte(x.at) == '.') { x.at += 1 }
+        let v = std.num.parse_f64(x.s[from..x.at]) ?? 0.0
+        let back = x.at
+        let unit = name_at(mut x)
+        let num = match unit {
+            "mm" => v * 1000000.0
+            "mil" => v * 25400.0
+            "in" => v * 25400000.0
+            "deg" => v
+            "fs" => v
+            "ps" => v * 1000.0
+            _ => {
+                x.at = back
+                v
+            }
+        }
+        return put(mut r, Node { op: .Num, num, args: [] })
+    }
+    if !letter(c) { return fail_at(mut x, "unexpected character") }
+    let base = name_at(mut x)
+    if base.lower() == "null" { return put(mut r, Node { op: .Null, args: [] }) }
+    let who: u8 = match base {
+        "A" => 0
+        "B" => 1
+        "AB" => 2
+        "L" => 3
+        _ => { return fail_at(mut x, "unknown name '$base'") }
+    }
+    let up = false
+    loop {
+        if !take(mut x, ".") { return put(mut r, Node { op: .Bare, who, up, args: [] }) }
+        let field = name_at(mut x)
+        if take(mut x, "(") {
+            let args: Vec<u64> = []
+            if !take(mut x, ")") {
+                loop {
+                    args.push(parse_or(mut r, mut x))
+                    if take(mut x, ",") { continue }
+                    if take(mut x, ")") { break }
+                    return fail_at(mut x, "missing )")
+                }
+            }
+            let f = field.lower()
+            if !known(f) { return fail_at(mut x, "unknown function '$field'") }
+            return put(mut r, Node { op: .Call, who, up, text: f, args })
+        }
+        let next = x.at
+        if field.lower() == "parent" && take(mut x, ".") {
+            x.at = next
+            up = true
+            continue
+        }
+        return put(mut r, Node { op: .Prop, who, up, text: field.lower().replace("_", " "), args: [] })
+    }
+}
+
+priv fn known(f: str) -> bool {
+    for n in [
+        "existsonlayer", "isplated", "insidecourtyard", "intersectscourtyard", "insidefrontcourtyard"
+        "intersectsfrontcourtyard", "insidebackcourtyard", "intersectsbackcourtyard", "insidearea"
+        "intersectsarea", "intersectskeepout", "enclosedbyarea", "ismicrovia", "isblindvia", "isburiedvia"
+        "isblindburiedvia", "memberof", "memberofgroup", "memberoffootprint", "memberofsheet"
+        "memberofsheetorchildren", "iscoupleddiffpair", "indiffpair", "getfield", "hasnetclass"
+        "hasexactnetclass", "hascomponentclass"
+    ] {
+        if n == f { return true }
+    }
+    false
+}
+
+/// `*` and `?` wildcards over the whole text.
+pub fn wild(p: str, t: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = NONE
+    let mark: u64 = 0
+    while j < t.len() {
+        if i < p.len() && (p.byte(i) == '?' || (p.byte(i) == t.byte(j) && p.byte(i) != '*')) {
+            i += 1
+            j += 1
+        } else if i < p.len() && p.byte(i) == '*' {
+            star = i
+            mark = j
+            i += 1
+        } else if star != NONE {
+            i = star + 1
+            mark += 1
+            j = mark
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p.byte(i) == '*' { i += 1 }
+    i == p.len()
+}
+
+// ---- rule file ----
+
+priv fn word(s: str, n: Vec<kicad_sexpr.Node>, i: u64) -> str {
+    let t: view str = s[n[i].start..n[i].end]
+    if t.len() >= 2 && t.byte(0) == '"' {
+        let inner = t[1..t.len() - 1].clone()
+        return inner.replace("\\\"", "\"")
+    }
+    t.to_owned()
+}
+
+/// Blanks comment lines and gives quoted strings KiCad's own rules a plain form.
+priv fn strip(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in src.lines() {
+        if !line.trim().starts_with("#") { out.push_str(line) }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads a `.kicad_dru`. Problems land in `notes`; a rule with one is left out.
+pub fn load(mut r: Rules, b: pcbnew.board.Board, src: str) {
+    let body = strip(src)
+    let text = "(rules $body)"
+    let n = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
+        r.notes.push("rule file: syntax error at byte $at")
+        return
+    } }
+    let i: u64 = 2
+    while i < n[0].after {
+        if n[i].list && i + 1 < n[i].after && word(text, n, i + 1) == "rule" { read_rule(mut r, b, text, n, i) }
+        i = n[i].after
+    }
+}
+
+priv fn read_rule(mut r: Rules, b: pcbnew.board.Board, s: str, n: Vec<kicad_sexpr.Node>, at: u64) {
+    if at + 2 >= n[at].after { return }
+    let rule = Rule { name: word(s, n, at + 2), limits: [] }
+    let i = n[at + 2].after
+    while i < n[at].after {
+        if !n[i].list || i + 1 >= n[i].after {
+            i = n[i].after
+            continue
+        }
+        let h = word(s, n, i + 1)
+        let v = if i + 2 < n[i].after { word(s, n, i + 2) } else { "" }
+        if h == "condition" {
+            rule.source = v.clone()
+            let x = Lex { s: v, at: 0, bad: "" }
+            let root = parse_or(mut r, mut x)
+            skip(mut x)
+            if x.bad.is_empty() && x.at < x.s.len() { x.bad = "unexpected text at character ${x.at}" }
+            if !x.bad.is_empty() {
+                r.notes.push("rule '${rule.name}': ${x.bad}")
+                return
+            }
+            rule.when = root
+        } else if h == "layer" {
+            rule.layers = layer_match(b, v)
+            if v == "outer" { rule.layers = 5 }
+            if v == "inner" { rule.layers = pcbnew.board.ALL_CU & ~5u64 }
+        } else if h == "severity" {
+            rule.severity = match v {
+                "ignore" => Severity.Ignore
+                "warning" => Severity.Warning
+                "error" => Severity.Error
+                "exclusion" => Severity.Exclusion
+                _ => Severity.Unset
+            }
+        } else if h == "constraint" {
+            let .Some(kind) = kind_of(v) else {
+                r.notes.push("rule '${rule.name}': unknown constraint '$v'")
+                return
+            }
+            let l = Limit { kind }
+            let j = i + 3
+            while j < n[i].after {
+                if n[j].list && j + 1 < n[j].after {
+                    let what = word(s, n, j + 1)
+                    let expr: view str = s[n[j + 1].end..n[j].end - 1]
+                    let x = Lex { s: expr.to_owned(), at: 0, bad: "" }
+                    if what == "min" || what == "max" || what == "opt" {
+                        let root = parse_or(mut r, mut x)
+                        if !x.bad.is_empty() {
+                            r.notes.push("rule '${rule.name}': ${x.bad}")
+                            return
+                        }
+                        let num = number(value(r, b, root, Case { kind, a: NONE, b: NONE, layer: ANY_LAYER }))
+                        let q = pcbnew.geom.round(if kind == .AspectRatio { num * 1000.0 } else { num })
+                        if what == "min" { l.min = .Some(q) }
+                        if what == "max" { l.max = .Some(q) }
+                        if what == "opt" { l.opt = .Some(q) }
+                    }
+                } else {
+                    let w = word(s, n, j)
+                    if kind == .Disallow {
+                        l.flags |= match w {
+                            "track" => NO_TRACK
+                            "via" => NO_THROUGH | NO_BLIND | NO_BURIED | NO_MICRO
+                            "through_via" => NO_THROUGH
+                            "blind_via" => NO_BLIND
+                            "buried_via" => NO_BURIED
+                            "micro_via" => NO_MICRO
+                            "pad" => NO_PAD
+                            "zone" => NO_ZONE
+                            "text" => NO_TEXT
+                            "graphic" => NO_GRAPHIC
+                            "hole" => NO_HOLE
+                            "footprint" => NO_FOOTPRINT
+                            _ => 0
+                        }
+                    } else if kind == .ZoneConnect {
+                        l.flags = if w == "solid" { 2 } else if w == "none" { 0 } else { 1 }
+                    } else if kind == .Spokes {
+                        l.min = .Some(std.num.parse_i64(w) ?? 0)
+                    } else if kind == .Assertion {
+                        let x = Lex { s: w, at: 0, bad: "" }
+                        let root = parse_or(mut r, mut x)
+                        if !x.bad.is_empty() {
+                            r.notes.push("rule '${rule.name}': ${x.bad}")
+                            return
+                        }
+                        l.check = root
+                    }
+                }
+                j = n[j].after
+            }
+            rule.limits.push(l)
+        }
+        i = n[i].after
+    }
+    let id = r.rules.len()
+    for k in 0..rule.limits.len() {
+        let slot = slot_of(rule.limits[k].kind)
+        r.index[slot].push((id, k))
+    }
+    r.rules.push(move rule)
+}
+
+priv fn slot_of(k: Ct) -> u64 {
+    for i in 0..40 {
+        if KINDS[i] == k { return i }
+    }
+    0
+}
+
+pub fn has_rules(r: Rules, k: Ct) -> bool { !r.index[slot_of(k)].is_empty() }
+
+const LONG: [str; 32] = [
+    "", "F.Mask", "", "B.Mask", "", "F.Silkscreen", "", "B.Silkscreen", "", "F.Adhesive", "", "B.Adhesive", ""
+    "F.Paste", "", "B.Paste", "", "User.Drawings", "", "User.Comments", "", "User.Eco1", "", "User.Eco2", ""
+    "Edge.Cuts", "", "Margin", "", "B.Courtyard", "", "F.Courtyard"
+]
+
+/// Layers whose canonical, default or user name matches the wildcard.
+pub fn layer_match(b: pcbnew.board.Board, p: str) -> u64 {
+    let m: u64 = 0
+    for i in 0..64 {
+        let long = if i < 32 { LONG[i].clone() } else if i == 33 { "B.Fab" } else { "F.Fab" }
+        if wild(p, pcbnew.board.layer_name(i)) || wild(p, b.names[i]) || (i < 36 && !long.is_empty() && wild(p, long)) {
+            m |= pcbnew.board.bit(i)
+        }
+    }
+    m
+}
+
+// ---- net classes ----
+
+priv fn mm(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let .Some(f) = x.as_f64() else { return .None }
+    .Some(pcbnew.geom.round(f * 1000000.0))
+}
+
+priv fn read_classes(root: std.json.Value) -> Vec<Class> {
+    let out: Vec<Class> = []
+    if root.get_view("net_settings") is .Some(ns) {
+        if ns.get_view("classes") is .Some(cs) {
+            for i in 0..cs.len() {
+                let .Some(c) = cs.at_view(i) else { continue }
+                let name = if c.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+                let priority = if c.get_view("priority") is .Some(p) { p.as_i64() ?? 2147483647 } else { 2147483647 }
+                out.push(Class {
+                    name, priority
+                    clearance: mm(c, "clearance"), track: mm(c, "track_width")
+                    pair_gap: mm(c, "diff_pair_gap"), pair_width: mm(c, "diff_pair_width")
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Classes given to each net by patterns and by labels.
+priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
+    let classes = read_classes(root)
+    let base = Class {
+        name: "Default", priority: 2147483647
+        clearance: .Some(200000), track: .Some(200000), pair_gap: .Some(250000), pair_width: .Some(200000)
+    }
+    let fallback = NONE
+    for i in 0..classes.len() {
+        if classes[i].name == "Default" { fallback = i }
+    }
+    if fallback == NONE {
+        fallback = classes.len()
+        classes.push(move base)
+    }
+    let pats: Vec<(str, str)> = []
+    let labels: Map<str, Vec<str>> = Map.new()
+    if root.get_view("net_settings") is .Some(ns) {
+        if ns.get_view("netclass_patterns") is .Some(ps) {
+            for i in 0..ps.len() {
+                let .Some(p) = ps.at_view(i) else { continue }
+                let pat = if p.get_view("pattern") is .Some(q) { q.as_str() ?? "" } else { "" }
+                let to = if p.get_view("netclass") is .Some(q) { q.as_str() ?? "" } else { "" }
+                pats.push((pat, to))
+            }
+        }
+        if ns.get_view("netclass_assignments") is .Some(q) {
+            if q is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let names: Vec<str> = []
+                    if values[i].is_array() {
+                        for k in 0..values[i].len() {
+                            if values[i].at_view(k) is .Some(e) { names.push(e.as_str() ?? "") }
+                        }
+                    } else {
+                        names.push(values[i].as_str() ?? "")
+                    }
+                    labels.insert(keys[i].clone(), move names)
+                }
+            }
+        }
+    }
+    for id in 0..b.nets.len() {
+        let net: view str = b.nets[id].name
+        let names: Vec<str> = []
+        if !net.is_empty() {
+            if labels.get_view(net) is .Some(ls) {
+                for k in 0..ls.len() { if !names.contains(ls[k]) { names.push(ls[k].clone()) } }
+            }
+            for p in pats {
+                if wild(p.0, net) && !names.contains(p.1) { names.push(p.1.clone()) }
+            }
+        }
+        let hit: Vec<u64> = []
+        for i in 0..classes.len() {
+            if names.contains(classes[i].name) { hit.push(i) }
+        }
+        // Classes used but never defined still have a name to match on.
+        let loose: Vec<str> = []
+        for x in names {
+            let found = false
+            for c in classes { if c.name == x { found = true } }
+            if !found { loose.push(x.clone()) }
+        }
+        let full = false
+        for h in hit {
+            let c = classes[h]
+            if c.clearance.is_some() && c.track.is_some() && c.pair_gap.is_some() { full = true }
+        }
+        if hit.is_empty() || !full { if !hit.contains(fallback) { hit.push(fallback) } }
+        for i in 1..hit.len() {
+            let j = i
+            while j > 0 && before(classes[hit[j]], classes[hit[j - 1]]) {
+                let t = hit[j]
+                hit[j] = hit[j - 1]
+                hit[j - 1] = t
+                j -= 1
+            }
+        }
+        let clearance: Option<i64> = .None
+        let track: Option<i64> = .None
+        let gap: Option<i64> = .None
+        let member: Vec<str> = []
+        for h in hit {
+            let c = classes[h]
+            member.push(c.name.clone())
+            if clearance.is_none() { clearance = c.clearance }
+            if track.is_none() { track = c.track }
+            if gap.is_none() { gap = c.pair_gap }
+        }
+        for l in loose { member.push(l.clone()) }
+        let name = if member.len() == 1 { member[0].clone() } else { "Effective for net: $net" }
+        if (gap ?? 0) < (clearance ?? 0) { r.has_pair_gap = true }
+        let mate = NONE
+        if mate_name(net) is .Some(m) {
+            if b.net_ids.get_view(m) is .Some(k) { mate = k.to_owned() }
+        }
+        r.nets.push(NetRule {
+            name, classes: move member, clearance: clearance ?? 0, track: track ?? 0, pair_gap: gap ?? 0, mate
+        })
+    }
+}
+
+priv fn before(a: Class, b: Class) -> bool {
+    if a.priority != b.priority { return a.priority < b.priority }
+    a.name < b.name
+}
+
+/// Name of the other half of a differential pair, following KiCad's suffix rules.
+pub fn mate_name(net: str) -> Option<str> {
+    let i = net.len()
+    while i > 0 {
+        i -= 1
+        let c = net.byte(i)
+        if digit(c) || c == '_' && i + 1 < net.len() { continue }
+        let head: view str = net[0..i]
+        let tail: view str = net[i + 1..net.len()]
+        if c == '+' { return .Some("$head-$tail") }
+        if c == '-' { return .Some("$head+$tail") }
+        if (c == 'P' || c == 'N') && tail.is_empty() || (i > 0 && (c == 'P' || c == 'N') && net.byte(i - 1) == '_') {
+            let other = if c == 'P' { "N" } else { "P" }
+            return .Some("$head$other$tail")
+        }
+        return .None
+    }
+    .None
+}
+
+// ---- preparation ----
+
+/// Builds everything rule lookups need. `project` and `dru` may be empty.
+pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> Rules {
+    let r = Rules {
+        rules: [], nets: [], index: [], notes: [], nodes: [], areas: [], front: [], back: []
+        bad_courtyard: [], keepouts: [], ties: []
+    }
+    for _ in 0..40 { r.index.push([]) }
+    let root = std.json.Value.parse(if project.is_empty() { "{}" } else { project }) ?? std.json.Value.Null
+    assign(mut r, b, root)
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Zone { continue }
+        let z = b.items[i].sub
+        while r.areas.len() <= z { r.areas.push(pcbnew.outline.none()) }
+        let rings = b.zones[z].outline.clone()
+        r.areas[z] = pcbnew.outline.store(mut b.geo, rings, EPS)
+        let k = b.zones[z]
+        if k.rule_area && (k.no_tracks || k.no_vias || k.no_pads || k.no_pour || k.no_footprints) { r.keepouts.push(i) }
+    }
+    for f in 0..b.fps.len() {
+        let fp = b.fps[f]
+        let sides: [Vec<u64>; 2] = [[], []]
+        for i in fp.first..fp.first + fp.count {
+            let it = b.items[i]
+            if it.kind != .Shape { continue }
+            if pcbnew.board.has(it.layers, pcbnew.board.F_CRTYD) { sides[0].push(i) }
+            if pcbnew.board.has(it.layers, pcbnew.board.B_CRTYD) { sides[1].push(i) }
+        }
+        let fr = pcbnew.outline.join(b, sides[0], 20000)
+        let bk = pcbnew.outline.join(b, sides[1], 20000)
+        r.bad_courtyard.push(fr.open.len() + bk.open.len())
+        r.front.push(if fr.open.is_empty() { pcbnew.outline.store(mut b.geo, fr.rings, 5000) } else { pcbnew.outline.none() })
+        r.back.push(if bk.open.is_empty() { pcbnew.outline.store(mut b.geo, bk.rings, 5000) } else { pcbnew.outline.none() })
+    }
+    for i in 0..b.items.len() { r.ties.push(tie_nets(b, i)) }
+    load(mut r, b, dru)
+    r
+}
+
+/// Nets a footprint's net tie lets item `i` touch.
+priv fn tie_nets(b: pcbnew.board.Board, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let it = b.items[i]
+    if it.fp == NONE || (it.kind != .Pad && it.kind != .Shape) { return out }
+    let fp = b.fps[it.fp]
+    for group in fp.net_ties {
+        if group.len() < 2 { continue }
+        if it.kind == .Pad && !group.contains(b.pads[it.sub].number) { continue }
+        if it.kind == .Shape && (it.layers & pcbnew.board.ALL_CU) == 0 { continue }
+        for k in fp.first..fp.first + fp.count {
+            if b.items[k].kind != .Pad { continue }
+            let p = b.items[k]
+            if !group.contains(b.pads[p.sub].number) { continue }
+            if it.kind == .Shape {
+                let s = pcbnew.drc.copper(b, i, it.layers & p.layers)
+                let t = pcbnew.drc.copper(b, k, it.layers & p.layers)
+                if s.len == 0 || t.len == 0 || pcbnew.geom.gap(b.geo, s, t, 0).d > 0.0 { continue }
+            }
+            if !out.contains(p.net) { out.push(p.net) }
+        }
+    }
+    out
+}
+
+// ---- evaluation ----
+
+@derive(Copy)
+pub struct Case { pub kind: Ct, pub a: u64, pub b: u64, pub layer: u64, pub hole: bool = false }
+
+priv enum Val { Undef, Nothing, Num { n: f64 }, Text { s: str }, Layer { id: u64 }, Class { net: u64 }, Parts { fp: u64 } }
+
+priv fn number(v: Val) -> f64 { if v is .Num { n } { n } else { 0.0 } }
+
+priv fn text_of(r: Rules, v: Val) -> str {
+    match v {
+        .Text { s } => s.clone()
+        .Class { net } => r.nets[net].name.clone()
+        _ => ""
+    }
+}
+
+priv fn like(p: str, t: str) -> bool {
+    let a = p.lower()
+    let c = t.lower()
+    if a.contains("*") || a.contains("?") { wild(a, c) } else { a == c }
+}
+
+/// `.None` when either side is undefined, which makes both == and != false.
+priv fn same(r: Rules, b: pcbnew.board.Board, x: Val, y: Val) -> Option<bool> {
+    if x is .Undef || y is .Undef { return .None }
+    if x is .Layer { id } {
+        if y is .Layer { id: other } { return .Some(id == other) }
+        return .Some(pcbnew.board.has(layer_match(b, text_of(r, y)), id))
+    }
+    if x is .Class { net } {
+        if y is .Class { net: other } { return .Some(r.nets[net].name == r.nets[other].name) }
+        if y is .Text { s } {
+            for c in r.nets[net].classes { if like(s, c) { return .Some(true) } }
+        }
+        return .Some(like(text_of(r, y), r.nets[net].name))
+    }
+    if x is .Parts { fp } {
+        if y is .Parts { fp: other } { return .Some(b.fps[fp].classes == b.fps[other].classes) }
+        if y is .Text { s } {
+            for c in b.fps[fp].classes { if like(s, c) { return .Some(true) } }
+        }
+        return .Some(false)
+    }
+    if x is .Nothing && y is .Nothing { return .Some(true) }
+    if x is .Num { n } {
+        if y is .Num { n: m } { return .Some(n == m) }
+    }
+    if x is .Text { s } {
+        if y is .Text { s: t } { return .Some(like(t, s)) }
+    }
+    .Some(false)
+}
+
+priv fn truth(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> bool { number(value(r, b, i, c)) != 0.0 }
+
+priv fn yes(x: bool) -> Val { Val.Num { n: if x { 1.0 } else { 0.0 } } }
+
+priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
+    if i == NONE { return .Undef }
+    let n = r.nodes[i]
+    match n.op {
+        .Num => Val.Num { n: n.num }
+        .Str => Val.Text { s: n.text.clone() }
+        .Null => .Nothing
+        .Bare => .Undef
+        .Not => yes(!truth(r, b, n.a, c))
+        .And => yes(truth(r, b, n.a, c) && truth(r, b, n.b, c))
+        .Or => yes(truth(r, b, n.a, c) || truth(r, b, n.b, c))
+        .Eq => yes(same(r, b, value(r, b, n.a, c), value(r, b, n.b, c)) ?? false)
+        .Ne => yes(!(same(r, b, value(r, b, n.a, c), value(r, b, n.b, c)) ?? true))
+        .Lt => yes(number(value(r, b, n.a, c)) < number(value(r, b, n.b, c)))
+        .Gt => yes(number(value(r, b, n.a, c)) > number(value(r, b, n.b, c)))
+        .Le => yes(number(value(r, b, n.a, c)) <= number(value(r, b, n.b, c)))
+        .Ge => yes(number(value(r, b, n.a, c)) >= number(value(r, b, n.b, c)))
+        .Add => Val.Num { n: number(value(r, b, n.a, c)) + number(value(r, b, n.b, c)) }
+        .Sub => Val.Num { n: number(value(r, b, n.a, c)) - number(value(r, b, n.b, c)) }
+        .Mul => Val.Num { n: number(value(r, b, n.a, c)) * number(value(r, b, n.b, c)) }
+        .Div => Val.Num { n: number(value(r, b, n.a, c)) / number(value(r, b, n.b, c)) }
+        .Prop => {
+            if n.who == 3 { return if n.text == "layer" { Val.Layer { id: c.layer } } else { Val.Undef } }
+            let it = subject(b, n, c)
+            if it == NONE { return .Undef }
+            property(r, b, it, n.text, c)
+        }
+        .Call => yes(call(r, b, n, c))
+    }
+}
+
+priv fn subject(b: pcbnew.board.Board, n: Node, c: Case) -> u64 {
+    let it = if n.who == 1 { c.b } else { c.a }
+    if it == NONE || !n.up { return it }
+    let fp = b.items[it].fp
+    if fp == NONE || b.items[it].kind == .Footprint { NONE } else { b.fps[fp].item }
+}
+
+/// Does the item carry a net? Footprint graphics do not.
+pub fn connected(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    match it.kind {
+        .Track | .Arc | .Via | .Pad | .Zone => true
+        .Shape => it.fp == NONE && (it.layers & pcbnew.board.ALL_CU) != 0
+        _ => false
+    }
+}
+
+priv fn type_name(b: pcbnew.board.Board, i: u64) -> str {
+    let it = b.items[i]
+    match it.kind {
+        .Track | .Arc => "Track"
+        .Via => "Via"
+        .Pad => "Pad"
+        .Shape => "Graphic"
+        .Text | .Field => "Text"
+        .TextBox => "Text Box"
+        .Zone => if b.zones[it.sub].teardrop { "Track" } else { "Zone" }
+        .Footprint => "Footprint"
+        .Dimension => "Dimension"
+        .Other => ""
+    }
+}
+
+priv fn num(x: i64) -> Val { Val.Num { n: x.to_f64() } }
+priv fn txt(s: str) -> Val { Val.Text { s: s.clone() } }
+
+priv fn first_layer(m: u64) -> u64 {
+    for i in 0..64 { if pcbnew.board.has(m, i) { return i } }
+    ANY_LAYER
+}
+
+priv fn property(r: Rules, b: pcbnew.board.Board, i: u64, p: str, c: Case) -> Val {
+    let it = b.items[i]
+    if p == "type" { return txt(type_name(b, i)) }
+    if p == "netclass" || p == "net class" {
+        return if connected(b, i) { Val.Class { net: it.net } } else { Val.Undef }
+    }
+    if p == "netname" || p == "net name" { return if connected(b, i) { txt(b.nets[it.net].name) } else { Val.Undef } }
+    if p == "net" { return if connected(b, i) { Val.Num { n: it.net.to_f64() } } else { Val.Undef } }
+    if p == "componentclass" { return if it.fp == NONE { Val.Undef } else { Val.Parts { fp: it.fp } } }
+    if p == "layer" || p == "layer top" {
+        if it.kind != .Pad && it.kind != .Zone { return Val.Layer { id: first_layer(it.layers) } }
+    }
+    if p == "layer bottom" && it.kind == .Via {
+        return Val.Layer { id: if pcbnew.board.has(it.layers, 2) { 2 } else { 63 - lead(it.layers) } }
+    }
+    if p == "position x" { return num(it.at.x) }
+    if p == "position y" { return num(it.at.y) }
+    if p == "start x" { return num(it.at.x) }
+    if p == "start y" { return num(it.at.y) }
+    if p == "end x" { return num(it.end.x) }
+    if p == "end y" { return num(it.end.y) }
+    if p == "locked" { return yes(it.locked) }
+    if p == "orientation" && (it.kind == .Pad || it.kind == .Footprint) { return Val.Num { n: it.deg } }
+    if (p == "width" || p == "line width") && (it.kind is .Track | .Arc | .Shape) { return num(it.width) }
+    if it.kind == .Pad {
+        let q = b.pads[it.sub]
+        if p == "pad type" {
+            return txt(match q.kind {
+                .Plated => "Through-hole"
+                .Surface => "SMD"
+                .Edge => "Edge connector"
+                .Unplated => "NPTH, mechanical"
+            })
+        }
+        if p == "pad number" { return txt(q.number) }
+        if p == "pin name" { return txt(q.pin_function) }
+        if p == "pin type" { return txt(q.pin_type) }
+        if p == "size x" { return num(q.size.x) }
+        if p == "size y" { return num(q.size.y) }
+        if p == "hole size x" { return num(q.drill.x) }
+        if p == "hole size y" { return num(q.drill.y) }
+        if p == "pad shape" {
+            return txt(match q.shape {
+                .Circle => "Circle"
+                .Oval => "Oval"
+                .Rect => "Rectangle"
+                .Trapezoid => "Trapezoid"
+                .RoundRect => "Rounded rectangle"
+                .Chamfered => "Chamfered rectangle"
+                .Custom => "Custom"
+            })
+        }
+        if p == "fabrication property" {
+            return txt(match q.prop {
+                "pad_prop_bga" => "BGA pad"
+                "pad_prop_fiducial_glob" => "Fiducial, global to board"
+                "pad_prop_fiducial_loc" => "Fiducial, local to footprint"
+                "pad_prop_testpoint" => "Test point pad"
+                "pad_prop_heatsink" => "Heatsink pad"
+                "pad_prop_castellated" => "Castellated pad"
+                "pad_prop_mechanical" => "Mechanical pad"
+                "pad_prop_pressfit" => "Press-fit pad"
+                _ => "None"
+            })
+        }
+    }
+    if it.kind == .Via {
+        if p == "diameter" { return num(it.width) }
+        if p == "hole" || p == "drill" { return num(it.hr * 2) }
+        if p == "via type" {
+            return txt(match b.vias[it.sub].kind {
+                .Through => "Through"
+                .Blind => "Blind"
+                .Buried => "Buried"
+                .Micro => "Micro"
+            })
+        }
+    }
+    if it.kind == .Zone {
+        if p == "name" { return txt(b.zones[it.sub].name) }
+        if p == "priority" { return num(b.zones[it.sub].priority) }
+        if p == "min thickness" || p == "minimum width" { return num(b.zones[it.sub].min_thickness) }
+    }
+    if it.kind is .Text | .Field {
+        let t = b.texts[it.sub]
+        if p == "text" { return txt(t.text) }
+        if p == "height" { return num(t.height) }
+        if p == "thickness" { return num(t.thick) }
+        if p == "visible" { return yes(t.visible) }
+        if p == "name" && it.kind == .Field { return txt(t.name) }
+    }
+    if it.fp != NONE {
+        let f = b.fps[it.fp]
+        if p == "reference" { return txt(f.reference) }
+        if p == "value" { return txt(f.value) }
+        if p == "library link" { return txt(f.lib_id) }
+        if p == "do not populate" { return yes(f.dnp) }
+        if p == "component class" {
+            let s = ""
+            for k in f.classes { s = if s.is_empty() { k.clone() } else { "$s,$k" } }
+            return txt(s)
+        }
+        if it.kind != .Footprint { return property(r, b, f.item, p, c) }
+    }
+    .Undef
+}
+
+priv fn lead(m: u64) -> u64 {
+    let n: u64 = 0
+    while n < 64 && (m >> (63 - n)) & 1 == 0 { n += 1 }
+    n
+}
+
+priv fn call(r: Rules, b: pcbnew.board.Board, n: Node, c: Case) -> bool {
+    let i = subject(b, n, c)
+    if n.text == "iscoupleddiffpair" {
+        if c.a == NONE || c.b == NONE || !connected(b, c.a) || !connected(b, c.b) { return false }
+        let x = b.items[c.a].net
+        return x != 0 && r.nets[x].mate == b.items[c.b].net
+    }
+    if i == NONE { return false }
+    let it = b.items[i]
+    let arg = if n.args.is_empty() { "" } else { text_of(r, value(r, b, n.args[0], c)) }
+    let f: view str = n.text
+    match f {
+        "existsonlayer" => (it.layers & layer_match(b, arg)) != 0
+        "isplated" => (it.kind == .Pad && b.pads[it.sub].kind == .Plated) || it.kind == .Via
+        "insidecourtyard" | "intersectscourtyard" => in_courtyard(r, b, i, arg, c, 3)
+        "insidefrontcourtyard" | "intersectsfrontcourtyard" => in_courtyard(r, b, i, arg, c, 1)
+        "insidebackcourtyard" | "intersectsbackcourtyard" => in_courtyard(r, b, i, arg, c, 2)
+        "insidearea" | "intersectsarea" => in_areas(r, b, i, arg, c, false)
+        "intersectskeepout" => in_areas(r, b, i, arg, c, true)
+        "enclosedbyarea" => enclosed(r, b, i, arg)
+        "ismicrovia" => it.kind == .Via && b.vias[it.sub].kind == .Micro
+        "isblindvia" => it.kind == .Via && b.vias[it.sub].kind == .Blind
+        "isburiedvia" => it.kind == .Via && b.vias[it.sub].kind == .Buried
+        "isblindburiedvia" => it.kind == .Via && (b.vias[it.sub].kind is .Blind | .Buried)
+        "memberof" | "memberofgroup" => {
+            let up = if it.fp == NONE { it.uuid.clone() } else { b.items[b.fps[it.fp].item].uuid.clone() }
+            for g in b.groups {
+                if wild(arg, g.name) && (g.members.contains(it.uuid) || g.members.contains(up)) { return true }
+            }
+            false
+        }
+        "memberoffootprint" => it.fp != NONE && it.kind != .Footprint && selects(b, it.fp, arg)
+        "memberofsheet" => it.fp != NONE && (wild(arg, b.fps[it.fp].sheet) || wild("$arg/", b.fps[it.fp].sheet))
+        "memberofsheetorchildren" => it.fp != NONE && (wild("$arg*", b.fps[it.fp].sheet))
+        "indiffpair" => {
+            if !connected(b, i) || it.net == 0 || r.nets[it.net].mate == NONE { return false }
+            let name: view str = b.nets[it.net].name
+            if wild(arg, name) { return true }
+            // The base name, without its last polarity character, also counts.
+            wild(arg, name[0..name.len() - 1]) || (name.len() > 2 && wild(arg, name[0..name.len() - 2]))
+        }
+        "hasnetclass" => {
+            if !connected(b, i) { return false }
+            for k in r.nets[it.net].classes { if wild(arg, k) { return true } }
+            false
+        }
+        "hasexactnetclass" => connected(b, i) && r.nets[it.net].name == arg
+        "hascomponentclass" => {
+            if it.fp == NONE { return false }
+            for k in b.fps[it.fp].classes { if wild(arg, k) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn selects(b: pcbnew.board.Board, fp: u64, arg: str) -> bool {
+    let f = b.fps[fp]
+    if arg.starts_with(r"${Class:") {
+        let k: view str = arg[8..arg.len() - 1]
+        for c in f.classes { if like(k, c) { return true } }
+        return false
+    }
+    if arg.contains(":") { wild(arg, f.lib_id) } else { wild(arg, f.reference) }
+}
+
+priv fn in_courtyard(r: Rules, b: pcbnew.board.Board, i: u64, arg: str, c: Case, sides: u8) -> bool {
+    let it = b.items[i]
+    let from: u64 = 0
+    let to = b.fps.len()
+    if arg == "A" || arg == "B" {
+        let o = if arg == "A" { c.a } else { c.b }
+        if o == NONE || b.items[o].kind != .Footprint { return false }
+        from = b.items[o].fp
+        to = from + 1
+    }
+    for f in from..to {
+        if it.kind == .Footprint && it.fp == f { continue }
+        let fr = r.front[f]
+        let bk = r.back[f]
+        let near = pcbnew.geom.box_hits(it.bb, fr.bb) || pcbnew.geom.box_hits(it.bb, bk.bb)
+        if !near { continue }
+        if to - from > 1 && !selects(b, f, arg) { continue }
+        let flip = b.fps[f].back
+        let use_front = sides == 3 || (sides == 1) != flip
+        let use_back = sides == 3 || (sides == 2) != flip
+        if use_front && meets(r, b, i, fr, c, 0) { return true }
+        if use_back && meets(r, b, i, bk, c, 2) { return true }
+    }
+    false
+}
+
+priv fn meets(r: Rules, b: pcbnew.board.Board, i: u64, a: pcbnew.outline.Area, c: Case, side: u64) -> bool {
+    let it = b.items[i]
+    if pcbnew.outline.is_empty(a) { return false }
+    if it.kind == .Footprint {
+        let own = if side == 0 { r.front[it.fp] } else { r.back[it.fp] }
+        return pcbnew.outline.between(b.geo, a, own, 0).d == 0.0
+    }
+    if c.hole { return pcbnew.outline.gap(b.geo, a, it.hole, 0).d == 0.0 }
+    let s = pcbnew.drc.on_layer(b, i, c.layer)
+    pcbnew.outline.gap(b.geo, a, s, 0).d == 0.0
+}
+
+priv fn in_areas(r: Rules, b: pcbnew.board.Board, i: u64, arg: str, c: Case, keepout: bool) -> bool {
+    if arg == "A" || arg == "B" {
+        let o = if arg == "A" { c.a } else { c.b }
+        return o != NONE && b.items[o].kind == .Zone && in_area(r, b, i, o, c, keepout)
+    }
+    for z in 0..b.items.len() {
+        if b.items[z].kind != .Zone { continue }
+        if !pcbnew.geom.box_hits(b.items[z].bb, b.items[i].bb) { continue }
+        if (wild(arg, b.zones[b.items[z].sub].name) || b.items[z].uuid == arg) && in_area(r, b, i, z, c, keepout) { return true }
+    }
+    false
+}
+
+/// Does item `i` reach into rule area `z`?
+pub fn in_area(r: Rules, b: pcbnew.board.Board, i: u64, z: u64, c: Case, keepout: bool) -> bool {
+    let it = b.items[i]
+    let zi = b.items[z]
+    if i == z || (it.kind == .Footprint && zi.fp == it.fp) { return false }
+    let zone_layers = zi.layers
+    if c.kind == .Silk && c.layer < 64 {
+        let front = c.layer == 0 || c.layer == 1 || c.layer == 5 || c.layer == 9 || c.layer == 13 || c.layer == 31 || c.layer == 35
+        let back = c.layer == 2 || c.layer == 3 || c.layer == 7 || c.layer == 11 || c.layer == 15 || c.layer == 29 || c.layer == 33
+        if (pcbnew.board.has(zi.layers, 5) && front) || (pcbnew.board.has(zi.layers, 7) && back) {
+            zone_layers |= pcbnew.board.bit(c.layer)
+        }
+    }
+    let mine = it.layers
+    if it.kind == .Footprint {
+        if !pcbnew.outline.is_empty(r.front[it.fp]) { mine |= 1 }
+        if !pcbnew.outline.is_empty(r.back[it.fp]) { mine |= 4 }
+    }
+    let common = zone_layers & mine
+    if common == 0 { return false }
+    if !pcbnew.geom.box_hits(it.bb, zi.bb) { return false }
+    let a = r.areas[zi.sub]
+    if c.hole {
+        if it.hr == 0 { return false }
+        return pcbnew.outline.gap(b.geo, a, it.hole, 0).d == 0.0
+    }
+    if it.kind == .Footprint {
+        if zone_layers & 1 != 0 && pcbnew.outline.between(b.geo, a, r.front[it.fp], 0).d == 0.0 { return true }
+        return zone_layers & 4 != 0 && pcbnew.outline.between(b.geo, a, r.back[it.fp], 0).d == 0.0
+    }
+    if it.kind == .Zone {
+        if !keepout { return pcbnew.outline.between(b.geo, a, r.areas[it.sub], 0).d == 0.0 }
+        for s in it.shapes {
+            let m = if c.layer < 64 { pcbnew.board.bit(c.layer) } else { common }
+            if s.mask & m != 0 && pcbnew.outline.gap(b.geo, a, s.span, 0).d == 0.0 { return true }
+        }
+        return false
+    }
+    let want = if c.layer < 64 { pcbnew.board.bit(c.layer) & zone_layers } else { common }
+    if want == 0 { return false }
+    if it.kind is .Text | .Field | .TextBox {
+        let s = pcbnew.drc.on_layer(b, i, first_layer(want))
+        return pcbnew.outline.gap(b.geo, a, s, 0).d == 0.0
+    }
+    for s in it.shapes {
+        if s.mask & want != 0 && pcbnew.outline.gap(b.geo, a, s.span, 0).d == 0.0 { return true }
+    }
+    false
+}
+
+priv fn enclosed(r: Rules, b: pcbnew.board.Board, i: u64, arg: str) -> bool {
+    let it = b.items[i]
+    for z in 0..b.items.len() {
+        let zi = b.items[z]
+        if zi.kind != .Zone || z == i || !wild(arg, b.zones[zi.sub].name) || zi.layers & it.layers == 0 { continue }
+        let a = r.areas[zi.sub]
+        let all = !it.shapes.is_empty()
+        for s in it.shapes {
+            for k in 0..s.span.len {
+                let p = b.geo.prims[s.span.first + k]
+                for q in 0..p.len { if !pcbnew.outline.holds(b.geo, a, b.geo.pts[p.first + q]) { all = false } }
+            }
+            // Wholly inside means the border is nowhere nearer than the shape itself.
+            if all && pcbnew.geom.gap(b.geo, a.edges, s.span, 0).d == 0.0 { all = false }
+        }
+        if all { return true }
+    }
+    false
+}
+
+/// Does the expression hold for the pair, in either order?
+pub fn holds(r: Rules, b: pcbnew.board.Board, root: u64, c: Case) -> bool {
+    if truth(r, b, root, c) { return true }
+    if c.b == NONE { return false }
+    truth(r, b, root, Case { kind: c.kind, a: c.b, b: c.a, layer: c.layer, hole: c.hole })
+}
+
+pub fn coupled(r: Rules, b: pcbnew.board.Board, x: u64, y: u64) -> bool {
+    let n = b.items[x].net
+    n != 0 && r.nets[n].mate == b.items[y].net
+}
+
+priv fn bare_copper(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.layers & pcbnew.board.ALL_CU == 0 { return true }
+    it.kind == .Zone && b.zones[it.sub].rule_area
+}
+
+/// A pad's own clearance, or its footprint's.
+priv fn own_clearance(b: pcbnew.board.Board, i: u64) -> Option<i64> {
+    let it = b.items[i]
+    if it.kind != .Pad { return .None }
+    if it.clearance.is_some() { return it.clearance }
+    if it.fp == NONE { return .None }
+    b.fps[it.fp].clearance
+}
+
+/// KiCad's `EvalRules`: the constraint of kind `k` between `x` and `y` (`NONE` for a single item).
+pub fn find(r: Rules, b: pcbnew.board.Board, k: Ct, x: u64, y: u64, layer: u64) -> Found {
+    find_case(r, b, Case { kind: k, a: x, b: y, layer })
+}
+
+pub fn find_case(r: Rules, b: pcbnew.board.Board, c: Case) -> Found {
+    let k = c.kind
+    let x = c.a
+    let y = c.b
+    let out = Found {}
+    let pair = y != NONE
+    let su = b.setup
+    let near = k is .Clearance | .HoleClearance
+    let dry = near && (bare_copper(b, x) || (pair && bare_copper(b, y)))
+    if near && pair && !dry {
+        let ax = connected(b, x)
+        let ay = connected(b, y)
+        let fx = b.items[x].fp
+        let fy = b.items[y].fp
+        if k == .Clearance && (ax != ay || (fx == fy && fx != NONE)) {
+            if (ay && r.ties[x].contains(b.items[y].net)) || (ax && r.ties[y].contains(b.items[x].net)) {
+                return Found { min: .Some(0), any: true }
+            }
+        }
+        let p = own_clearance(b, x)
+        let q = own_clearance(b, y)
+        let v = std.num.max(p ?? 0, q ?? 0)
+        if v > 0 {
+            let floor = if k == .Clearance { su.clearance } else { su.hole_clearance }
+            return Found { min: .Some(std.num.max(v, floor)), any: true }
+        }
+    }
+    match k {
+        .Clearance => {
+            if !dry {
+                let cx = if connected(b, x) { r.nets[b.items[x].net].clearance } else { 0 }
+                let cy = if pair && connected(b, y) { r.nets[b.items[y].net].clearance } else { 0 }
+                out.min = .Some(std.num.max(cx, cy))
+                out.any = true
+                if r.has_pair_gap && pair && connected(b, x) && connected(b, y) && coupled(r, b, x, y) {
+                    let nx = r.nets[b.items[x].net]
+                    if nx.pair_gap < nx.clearance { out.min = .Some(nx.pair_gap) }
+                }
+            }
+        }
+        .HoleClearance => { out.min = .Some(su.hole_clearance) }
+        .Edge => { out.min = .Some(su.edge) }
+        .HoleToHole => { out.min = .Some(su.hole_to_hole) }
+        .Silk => { if c.layer is 5 | 7 || c.layer >= 64 { out.min = .Some(su.silk_clearance) } }
+        .Courtyard => { out.min = .Some(0) }
+        .Annular => { out.min = .Some(su.ring) }
+        .Connection => { out.min = .Some(su.connection) }
+        .Spokes => { out.min = .Some(su.spokes) }
+        .TrackWidth => {
+            out.min = .Some(su.track)
+            out.opt = .Some(r.nets[b.items[x].net].track)
+        }
+        .ViaDiameter => { out.min = .Some(if micro(b, x) { su.uvia_diameter } else { su.via }) }
+        .HoleSize => { out.min = .Some(if micro(b, x) { su.uvia_drill } else { su.hole }) }
+        .TextHeight => { if c.layer == 5 || c.layer == 7 { out.min = .Some(su.text_height) } }
+        .LineWidth => { if c.layer == 5 || c.layer == 7 { out.min = .Some(su.text_thickness) } }
+        .PairGap => {
+            let nx = r.nets[b.items[x].net]
+            out.min = .Some(su.clearance)
+            out.opt = .Some(nx.pair_gap)
+        }
+        _ => {}
+    }
+    if out.min.is_some() { out.any = true }
+    for e in r.index[slot_of(k)] {
+        let rule = r.rules[e.0]
+        let l = rule.limits[e.1]
+        if k == .Clearance && dry { continue }
+        if k == .Disallow {
+            if l.flags & item_flag(b, x, c.hole) == 0 { continue }
+            if rule.layers & covers(r, b, x) == 0 { continue }
+        }
+        if c.layer < 64 && !pcbnew.board.has(rule.layers, c.layer) { continue }
+        if rule.layers & b.enabled == 0 { continue }
+        if k == .HoleToHole && (b.items[x].hr == 0 || !pair || b.items[y].hr == 0) { continue }
+        if rule.when != NONE && !holds(r, b, rule.when, c) { continue }
+        if l.min.is_some() { out.min = l.min }
+        if l.opt.is_some() { out.opt = l.opt }
+        if l.max.is_some() { out.max = l.max }
+        out.flags = l.flags
+        out.rule = e.0
+        out.severity = rule.severity
+        out.any = true
+    }
+    if k == .PairGap && pair {
+        let m = find(r, b, .Clearance, x, y, c.layer).min ?? 0
+        if (out.min ?? 0) < m { out.min = .Some(m) }
+        return out
+    }
+    if out.rule != NONE { return out }
+    if k == .Clearance {
+        for i in [x, y] {
+            if i == NONE || b.items[i].kind != .Zone { continue }
+            if b.items[i].clearance is .Some(v) {
+                if v > (out.min ?? 0) { out.min = .Some(v) }
+            }
+        }
+        if !dry && (out.min ?? 0) < su.clearance { out.min = .Some(su.clearance) }
+        out.any = true
+    }
+    out
+}
+
+priv fn micro(b: pcbnew.board.Board, i: u64) -> bool {
+    b.items[i].kind == .Via && b.vias[b.items[i].sub].kind == .Micro
+}
+
+/// Layers an item counts as being on for keepouts.
+pub fn covers(r: Rules, b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    let m = it.layers
+    if it.kind == .Footprint {
+        if !pcbnew.outline.is_empty(r.front[it.fp]) { m |= 1 }
+        if !pcbnew.outline.is_empty(r.back[it.fp]) { m |= 4 }
+    }
+    m
+}
+
+pub fn item_flag(b: pcbnew.board.Board, i: u64, hole: bool) -> u64 {
+    if hole { return NO_HOLE }
+    let it = b.items[i]
+    match it.kind {
+        .Track | .Arc => NO_TRACK
+        .Via => match b.vias[it.sub].kind {
+            .Through => NO_THROUGH
+            .Blind => NO_BLIND
+            .Buried => NO_BURIED
+            .Micro => NO_MICRO
+        }
+        .Pad => NO_PAD
+        .Footprint => NO_FOOTPRINT
+        .Shape => NO_GRAPHIC
+        .Text | .Field | .TextBox => NO_TEXT
+        .Zone => if b.zones[it.sub].teardrop { NO_TRACK } else { NO_ZONE }
+        _ => 0
+    }
+}
+
+/// Largest minimum any rule of this kind can ask for; the search radius for pair checks.
+pub fn worst(r: Rules, b: pcbnew.board.Board, k: Ct) -> i64 {
+    let su = b.setup
+    let w: i64 = match k {
+        .Clearance => su.clearance
+        .HoleClearance => su.hole_clearance
+        .Edge => su.edge
+        .HoleToHole => su.hole_to_hole
+        .Silk => su.silk_clearance
+        _ => 0
+    }
+    if k == .Clearance { for n in r.nets { w = std.num.max(w, n.clearance) } }
+    if k is .Clearance | .HoleClearance {
+        for it in b.items { if it.clearance is .Some(v) { w = std.num.max(w, v) } }
+        for f in b.fps { if f.clearance is .Some(v) { w = std.num.max(w, v) } }
+    }
+    for e in r.index[slot_of(k)] {
+        if r.rules[e.0].limits[e.1].min is .Some(v) { w = std.num.max(w, v) }
+    }
+    std.num.min(w, 500000000)
+}

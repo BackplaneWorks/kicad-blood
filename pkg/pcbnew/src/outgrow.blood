@@ -1,0 +1,171 @@
+namespace pcbnew.outgrow
+
+// Pad outlines grown into polygons the way KiCad draws them: every arc becomes
+// chords that lie outside the true curve. Gaps of a few hundred nanometres
+// depend on where those chords fall, so the vertices follow KiCad's own order.
+
+const PI: f64 = 3.141592653589793
+
+/// Chords for a full circle whose sagitta stays under `err`.
+pub fn chords(r: i64, err: i64) -> i64 {
+    let rel = std.num.max(1, err).to_f64() / std.num.max(1, r).to_f64()
+    let step = std.f64.min(45.0, 180.0 / PI * std.f64.acos(std.f64.max(-1.0, 1.0 - rel)) * 2.0)
+    std.num.max(pcbnew.geom.round(360.0 / step), 2)
+}
+
+/// Extra radius that puts the chords of an `n`-gon outside the circle.
+pub fn lift(r: i64, n: i64) -> i64 {
+    let k = 1.0 - 1.0 / (PI / n.to_f64()).cos()
+    pcbnew.geom.round(std.f64.max(r.to_f64() * k, -(r.to_f64() * k)))
+}
+
+priv fn even(r: i64, err: i64) -> i64 { (std.num.max(16, chords(r, err)) + 7) / 8 * 8 }
+
+priv fn circle(c: pcbnew.geom.P, r: i64, err: i64) -> Vec<pcbnew.geom.P> {
+    let n = even(r, err)
+    let big = (r + lift(r, n)).to_f64()
+    let out: Vec<pcbnew.geom.P> = []
+    for k in 0..n {
+        let a = 2.0 * PI * (k.to_f64() + 0.5) / n.to_f64()
+        out.push(pcbnew.geom.pt(c.x + pcbnew.geom.round(big * a.cos()), c.y - pcbnew.geom.round(big * a.sin())))
+    }
+    out
+}
+
+priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, r: i64, err: i64) -> Vec<pcbnew.geom.P> {
+    let n = even(r, err)
+    let big = (r + lift(r, n)).to_f64()
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let len = (dx * dx + dy * dy).sqrt()
+    let flat: Vec<(f64, f64)> = [(len, big)]
+    for k in 0..n / 2 {
+        let t = 2.0 * PI * (k.to_f64() + 0.5) / n.to_f64()
+        flat.push((len + big * t.sin(), big * t.cos()))
+    }
+    flat.push((len, -big))
+    flat.push((0.0, -big))
+    for k in 0..n / 2 {
+        let t = 2.0 * PI * (k.to_f64() + 0.5) / n.to_f64()
+        flat.push((-big * t.sin(), -big * t.cos()))
+    }
+    flat.push((0.0, big))
+    // The straight sides keep the exact width.
+    let top = clip(flat, r.to_f64(), 1.0)
+    let both = clip(top, r.to_f64(), -1.0)
+    let out: Vec<pcbnew.geom.P> = []
+    for p in both {
+        out.push(pcbnew.geom.pt(
+            a.x + pcbnew.geom.round((p.0 * dx - p.1 * dy) / len), a.y + pcbnew.geom.round((p.0 * dy + p.1 * dx) / len)
+        ))
+    }
+    out
+}
+
+/// Keeps the part of a polygon where `sign * y <= lim`.
+priv fn clip(ps: [(f64, f64)], lim: f64, sign: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..ps.len() {
+        let p = ps[i]
+        let q = ps[(i + 1) % ps.len()]
+        let u = p.1 * sign
+        let v = q.1 * sign
+        if u <= lim { out.push(p) }
+        if (u <= lim) != (v <= lim) {
+            let t = (lim - u) / (v - u)
+            out.push((p.0 + t * (q.0 - p.0), lim * sign))
+        }
+    }
+    out
+}
+
+/// A convex polygon with every corner rounded by `r`; negative `r` moves the sides in.
+priv fn corners(ps: [pcbnew.geom.P], r: i64, err: i64) -> Vec<pcbnew.geom.P> {
+    let n = ps.len()
+    let area = 0.0
+    for i in 0..n {
+        let q = ps[(i + 1) % n]
+        area += ps[i].x.to_f64() * q.y.to_f64() - q.x.to_f64() * ps[i].y.to_f64()
+    }
+    let out: Vec<pcbnew.geom.P> = []
+    let full = if r > 0 { std.num.max(16, chords(r, err)) } else { 16 }
+    let more = if r > 0 { lift(r, full).to_f64() } else { 0.0 }
+    let rad = r.to_f64()
+    for i in 0..n {
+        let at = if area > 0.0 { i } else { n - 1 - i }
+        let c = ps[at]
+        let before = ps[if area > 0.0 { (at + n - 1) % n } else { (at + 1) % n }]
+        let after = ps[if area > 0.0 { (at + 1) % n } else { (at + n - 1) % n }]
+        let il = pcbnew.geom.norm(before, c)
+        let ol = pcbnew.geom.norm(c, after)
+        if il == 0.0 || ol == 0.0 { continue }
+        let ux = (c.x - before.x).to_f64() / il
+        let uy = (c.y - before.y).to_f64() / il
+        let vx = (after.x - c.x).to_f64() / ol
+        let vy = (after.y - c.y).to_f64() / ol
+        let turn = std.f64.acos(std.f64.clamp(ux * vx + uy * vy, -1.0, 1.0))
+        let far = rad * (turn / 2.0).tan()
+        // Sharp corner of the grown shape, relative to the arc centre `c`.
+        let kx = uy * rad + ux * far
+        let ky = -ux * rad + uy * far
+        if r <= 0 {
+            out.push(shift(c, kx, ky))
+            continue
+        }
+        let step = 360.0 / full.to_f64()
+        let end = turn * 180.0 / PI
+        let last = end
+        while last > step { last -= step }
+        let pos = if last == 0.0 { step } else { (step + last) / 2.0 }
+        let sx = uy * (rad + more)
+        let sy = -ux * (rad + more)
+        let px = sx
+        let py = sy
+        let ex = kx
+        let ey = ky
+        while pos < end {
+            let t = pos * PI / 180.0
+            let x = sx * t.cos() - sy * t.sin()
+            let y = sx * t.sin() + sy * t.cos()
+            pos += step
+            // Distance past the incoming side, positive while outside it.
+            let now = x * uy - y * ux - rad
+            if now < 0.0 {
+                let was = px * uy - py * ux - rad
+                let f = if was > now { was / (was - now) } else { 0.0 }
+                let hx = px + f * (x - px)
+                let hy = py + f * (y - py)
+                out.push(shift(c, hx, hy))
+                out.push(shift(c, x, y))
+                // The far end mirrors the near one across the corner's bisector.
+                let kk = kx * kx + ky * ky
+                let dot = 2.0 * (hx * kx + hy * ky) / kk
+                ex = dot * kx - hx
+                ey = dot * ky - hy
+                break
+            }
+            end -= step
+            px = x
+            py = y
+        }
+        while pos < end {
+            let t = pos * PI / 180.0
+            out.push(shift(c, sx * t.cos() - sy * t.sin(), sx * t.sin() + sy * t.cos()))
+            pos += step
+        }
+        out.push(shift(c, ex, ey))
+    }
+    out
+}
+
+priv fn shift(c: pcbnew.geom.P, x: f64, y: f64) -> pcbnew.geom.P { pcbnew.geom.pt(c.x + pcbnew.geom.round(x), c.y + pcbnew.geom.round(y)) }
+
+/// Outline of one convex prim grown by `extra`, chords within `err` of the arcs.
+pub fn ring(g: pcbnew.geom.Geo, q: pcbnew.geom.Prim, extra: i64, err: i64) -> Vec<pcbnew.geom.P> {
+    let r = q.r + extra
+    if q.len == 1 { return circle(g.pts[q.first], std.num.max(r, 1), err) }
+    if q.len == 2 { return oval(g.pts[q.first], g.pts[q.first + 1], std.num.max(r, 1), err) }
+    let ps: Vec<pcbnew.geom.P> = []
+    for k in q.first..q.first + q.len { ps.push(g.pts[k]) }
+    corners(ps, r, err)
+}

@@ -26,14 +26,21 @@ pub struct Prim {
     pub bb: Box2
 }
 
-/// Edges bucketed by horizontal band, so a query touches only nearby edges.
+/// Speeds up large polygons. Bands list the edges at a height, for inside tests. Boxes
+/// around runs of edges, and around runs of those, leave out what is far away.
 pub struct Grid {
     pub y0: i64
     pub h: i64
     pub n: u64
     pub start: Vec<u64>
     pub edges: Vec<u64>
+    /// One box per `RUN` edges, in outline order.
+    pub runs: Vec<Box2>
+    /// One box per `RUN` of `runs`.
+    pub tops: Vec<Box2>
 }
+
+const RUN: u64 = 16
 
 pub struct Geo {
     pub pts: Vec<P>
@@ -46,7 +53,12 @@ pub struct Geo {
 pub struct Span { pub first: u64 = 0, pub len: u64 = 0 }
 
 @derive(Copy)
-pub struct Hit { pub d: f64, pub at: P }
+pub struct Hit {
+    pub d: f64
+    pub at: P
+    /// Only the rounded rims come near; the outlines themselves do not cross.
+    pub rim: bool = false
+}
 
 pub fn Geo.new() -> Geo { Geo { pts: [], prims: [], grids: [] } }
 
@@ -116,9 +128,9 @@ pub fn Geo.seal(mut g: Geo, first: u64, r: i64, closed: bool, fill: bool) -> u64
     let bb = box_empty()
     for i in first..g.pts.len() { bb = box_add(bb, g.pts[i], r) }
     let grid = NONE
-    if closed && n > 48 {
+    if n > 48 {
         grid = g.grids.len()
-        let made = band(g.pts, first, n, bb, r)
+        let made = band(g.pts, first, n, bb, r, closed)
         g.grids.push(move made)
     }
     let id = g.prims.len()
@@ -126,7 +138,21 @@ pub fn Geo.seal(mut g: Geo, first: u64, r: i64, closed: bool, fill: bool) -> u64
     id
 }
 
-priv fn band(pts: Vec<P>, first: u64, n: u64, bb: Box2, r: i64) -> Grid {
+priv fn band(pts: Vec<P>, first: u64, n: u64, bb: Box2, r: i64, closed: bool) -> Grid {
+    let runs: Vec<Box2> = []
+    for i in 0..if closed { n } else { n - 1 } {
+        if i % RUN == 0 { runs.push(box_add(box_empty(), pts[first + i], 0)) }
+        let last = runs.len() - 1
+        runs[last] = box_add(runs[last], pts[first + (i + 1) % n], 0)
+    }
+    let tops: Vec<Box2> = []
+    for i in 0..runs.len() {
+        if i % RUN == 0 { tops.push(runs[i]) }
+        let last = tops.len() - 1
+        tops[last] = box_union(tops[last], runs[i])
+    }
+    // An open chain has no inside.
+    if !closed { return Grid { y0: 0, h: 1, n: 0, start: [0], edges: [], runs, tops } }
     let rows = std.num.min(n / 4 + 1, 1024)
     let y0 = bb.y0 + r
     let h = (bb.y1 - r - y0) / rows.to_i64() + 1
@@ -154,8 +180,21 @@ priv fn band(pts: Vec<P>, first: u64, n: u64, bb: Box2, r: i64) -> Grid {
             fill[k] += 1
         }
     }
-    Grid { y0, h, n: rows, start, edges }
+    Grid { y0, h, n: rows, start, edges, runs, tops }
 }
+
+/// Moves a prim that shares no points with others.
+pub fn Geo.slide(mut g: Geo, k: u64, d: P) {
+    let q = g.prims[k]
+    for e in q.first..q.first + q.len { g.pts[e] = add(g.pts[e], d) }
+    g.prims[k].bb = box_slide(q.bb, d)
+    if q.grid == NONE { return }
+    g.grids[q.grid].y0 += d.y
+    for i in 0..g.grids[q.grid].runs.len() { g.grids[q.grid].runs[i] = box_slide(g.grids[q.grid].runs[i], d) }
+    for i in 0..g.grids[q.grid].tops.len() { g.grids[q.grid].tops[i] = box_slide(g.grids[q.grid].tops[i], d) }
+}
+
+pub fn box_slide(q: Box2, d: P) -> Box2 { Box2 { x0: q.x0 + d.x, y0: q.y0 + d.y, x1: q.x1 + d.x, y1: q.y1 + d.y } }
 
 pub fn Geo.seg(mut g: Geo, a: P, b: P, r: i64) -> u64 {
     let f = g.pts.len()
@@ -365,21 +404,18 @@ priv fn edges_gap(g: Geo, a: Prim, b: Prim, limit: i64) -> Hit {
     let reach = a.r + b.r + limit
     let best = Hit { d: reach.to_f64() * reach.to_f64() + 1.0, at: pt(0, 0) }
     let found = false
+    let far = box_grow(b.bb, reach)
+    let near: Vec<u64> = []
     for i in 0..edge_count(a) {
+        // Most edges of a large shape are nowhere near the other one.
+        if a.grid != NONE && !box_hits(g.grids[a.grid].runs[i / RUN], far) { continue }
         let e = edge(g, a, i)
-        let x0 = std.num.min(e.0.x, e.1.x) - reach
-        let x1 = std.num.max(e.0.x, e.1.x) + reach
-        let y0 = std.num.min(e.0.y, e.1.y) - reach
-        let y1 = std.num.max(e.0.y, e.1.y) + reach
-        if b.grid != NONE {
-            let gr = g.grids[b.grid]
-            let top = gr.y0 + gr.h * gr.n.to_i64()
-            if y1 < gr.y0 || y0 >= top { continue }
-            let lo = if y0 <= gr.y0 { 0 } else { ((y0 - gr.y0) / gr.h).to_u64() }
-            let hi = if y1 >= top { gr.n - 1 } else { ((y1 - gr.y0) / gr.h).to_u64() }
-            for s in gr.start[lo]..gr.start[hi + 1] {
-                let f = edge(g, b, gr.edges[s])
-                if (f.0.x < x0 && f.1.x < x0) || (f.0.x > x1 && f.1.x > x1) { continue }
+        let q = box_grow(box_add(box_add(box_empty(), e.0, 0), e.1, 0), reach)
+        if !box_hits(q, b.bb) { continue }
+        if b.grid == NONE {
+            for j in 0..edge_count(b) {
+                let f = edge(g, b, j)
+                if !beside(q, f) { continue }
                 let h = seg_seg(e.0, e.1, f.0, f.1)
                 if h.d < best.d {
                     best = h
@@ -387,21 +423,36 @@ priv fn edges_gap(g: Geo, a: Prim, b: Prim, limit: i64) -> Hit {
                 }
             }
         } else {
-            for j in 0..edge_count(b) {
-                let f = edge(g, b, j)
-                if (f.0.x < x0 && f.1.x < x0) || (f.0.x > x1 && f.1.x > x1) { continue }
-                if (f.0.y < y0 && f.1.y < y0) || (f.0.y > y1 && f.1.y > y1) { continue }
-                let h = seg_seg(e.0, e.1, f.0, f.1)
-                if h.d < best.d {
-                    best = h
-                    found = true
+            near.clear()
+            close_runs(g.grids[b.grid], q, mut near)
+            for c in near {
+                for j in c * RUN..std.num.min((c + 1) * RUN, edge_count(b)) {
+                    let f = edge(g, b, j)
+                    if !beside(q, f) { continue }
+                    let h = seg_seg(e.0, e.1, f.0, f.1)
+                    if h.d < best.d {
+                        best = h
+                        found = true
+                    }
                 }
             }
         }
         if best.d == 0.0 { break }
     }
     if !found { return Hit { d: FAR, at: pt(0, 0) } }
-    Hit { d: std.f64.max(0.0, best.d.sqrt() - radii), at: best.at }
+    Hit { d: std.f64.max(0.0, best.d.sqrt() - radii), at: best.at, rim: best.d > 0.0 && a.r + b.r > 0 && best.d.sqrt() >= radii }
+}
+
+/// Can the edge reach into the box?
+priv fn beside(q: Box2, f: (P, P)) -> bool {
+    !((f.0.x < q.x0 && f.1.x < q.x0) || (f.0.x > q.x1 && f.1.x > q.x1) || (f.0.y < q.y0 && f.1.y < q.y0) || (f.0.y > q.y1 && f.1.y > q.y1))
+}
+
+priv fn close_runs(gr: Grid, q: Box2, mut out: Vec<u64>) {
+    for t in 0..gr.tops.len() {
+        if !box_hits(gr.tops[t], q) { continue }
+        for c in t * RUN..std.num.min((t + 1) * RUN, gr.runs.len()) { if box_hits(gr.runs[c], q) { out.push(c) } }
+    }
 }
 
 /// Smallest gap between two runs of prims.
@@ -410,8 +461,8 @@ pub fn gap(g: Geo, a: Span, b: Span, limit: i64) -> Hit {
     for i in 0..a.len {
         for j in 0..b.len {
             let h = prim_gap(g, g.prims[a.first + i], g.prims[b.first + j], limit)
-            if h.d < best.d { best = h }
-            if best.d == 0.0 { return best }
+            if h.d < best.d || (h.d == best.d && best.rim) { best = h }
+            if best.d == 0.0 && !best.rim { return best }
         }
     }
     best
