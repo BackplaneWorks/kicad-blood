@@ -468,6 +468,14 @@ priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 needs { std.sy
     let now = millis()
     // Always recorded, not only while claims exist: a later undo of this step
     // is checked against the claims of that moment.
+        // Symbols placed together with their definition need it to have an area.
+        let known = s.scene.context.clone()
+        for e in t.edits {
+            if e.value is .Some(v) {
+                let text = v.fields.lookup("sexpr") ?? ""
+                if s.scene.kind == kicad_scene.SCHEMATIC && kicad_doc.definition_name(text) is .Some(_) { define(mut s.scene, text) }
+            }
+        }
         for k in 0..t.edits.len() {
             let id = t.edits[k].id.clone()
             let boxes: Vec<kicad_doc.Region> = []
@@ -475,13 +483,22 @@ priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 needs { std.sy
             if t.edits[k].value is .Some(v) { cover(s, v.fields.lookup("sexpr") ?? "", mut boxes) }
             t.edits[k].regions = move boxes
         }
+        s.scene.context = move known
     let r = kicad_doc.atomic_at(mut s.source.doc, t.base, t.actor, t.label, t.edits, [], now)
     revision = r.seq
     if r.changed > 0 { s.fresh = false }
     settle(mut s, t.actor, r)
 }
 
+priv fn define(mut scene: kicad_scene.Scene, text: str) {
+    let c = scene.context.trim().clone()
+    // The last definition of a name wins.
+    scene.context = if c.ends_with(")") { "${c[0..c.len() - 1]} $text)" } else { "(lib_symbols $text)" }
+}
+
 priv fn cover(s: Session, item: str, mut out: Vec<kicad_doc.Region>) {
+    // A definition is not in any one place: claim it by its id.
+    if kicad_doc.definition_name(item) is .Some(_) { return }
     if kicad_scene.reach(s.scene, item) is .Some(r) {
         out.push(kicad_doc.Region { x1: r.area.lo.x, y1: r.area.lo.y, x2: r.area.hi.x, y2: r.area.hi.y, layers: r.layers })
     }
@@ -507,6 +524,7 @@ priv fn turn(mut s: Session, tx: u64, hi: u64, lo: u64, udeg: i64, cx: i64, cy: 
     let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
     let id = kicad_scene.uuid_text(hi, lo)
     let .Some(old) = staged(s, tx, id) else { return E_NOT_FOUND }
+    if kicad_doc.definition_name(old) is .Some(_) { return E_REFUSED }
     let legacy = s.scene.version < 20260616
     let next = try {
         if udeg == 0 { kicad_scene.moved(old, dx, dy, legacy)? }
@@ -570,8 +588,30 @@ priv fn remove(mut s: Session, tx: u64, hi: u64, lo: u64) -> i32 {
     OK
 }
 
+/// Id of the symbol definition called `name`: `(symbol "Lib:Name" ..)` in a
+/// sheet's lib_symbols, or a symbol of a library file. The id depends on the
+/// name alone and works in kb_tx_put, kb_tx_delete, kb_item_sexpr, kb_hold and
+/// kb_claim. A definition cannot be deleted, or its creation undone, while
+/// another symbol uses it: KB_E_DEPENDENCY.
+@export("kb_definition_id")
+pub fn c_definition(name: [u8], mut uuid_hi: u64, mut uuid_lo: u64) -> i32 {
+    uuid_hi = 0
+    uuid_lo = 0
+    let .Some(n) = utf8(name) else { return E_UTF8 }
+    if n.is_empty() { return E_INVALID }
+    let id = kicad_doc.definition_id(n)
+    let digits: [u8] = id
+    for c in digits {
+        if c == '-' { continue }
+        uuid_hi = (uuid_hi << 4) | (uuid_lo >> 60)
+        uuid_lo = (uuid_lo << 4) | (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+    }
+    OK
+}
+
 /// Create or replace a top-level item with its KiCad s-expression, whose
-/// (uuid) must equal the one given. Covers every item type KiCad has.
+/// (uuid) must equal the one given. Covers every item type KiCad has. A new
+/// symbol needs its definition in the sheet: see kb_definition_id.
 @export("kb_tx_put")
 pub fn c_put(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, sexpr: [u8]) -> i32 {
     let .Some(t) = utf8(sexpr) else { return E_UTF8 }

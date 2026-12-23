@@ -1,0 +1,104 @@
+/// Symbol definitions: `(symbol "Lib:Name" ..)` in a sheet's lib_symbols or in
+/// a .kicad_sym. They carry no uuid, so they get an id computed from the name
+/// and are otherwise edited, claimed and undone like every other item.
+namespace kicad_doc
+
+@overflow(wrap)
+priv fn fnv(name: str, seed: u64) -> u64 {
+    let h = seed
+    let t: [u8] = name
+    for c in t { h = (h ^ c.to_u64()) * 1099511628211 }
+    // Spread the last bytes over the whole word.
+    h = (h ^ (h >> 32)) * 0x9e3779b97f4a7c15
+    h ^ (h >> 29)
+}
+
+/// Id of the definition called `name`, the same in every file and session.
+/// UUID version 8, so it cannot equal the random ids KiCad makes.
+pub fn definition_id(name: str) -> str {
+    let hi = (fnv(name, 14695981039346656037) & ~0xf000u64) | 0x8000
+    let lo = (fnv(name, 7809847782465536322) & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push_byte('-') }
+        let word = if i < 16 { hi } else { lo }
+        out.push_byte(digits.byte((word >> (60 - (i % 16) * 4)) & 15))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn bare(token: str) -> str {
+    if !token.starts_with("\"") { return token.clone() }
+    std.json.decode<str>(token) ?? token[1..token.len() - 1].clone()
+}
+
+priv fn name_at(text: str, nodes: [kicad_sexpr.Node], i: u64) -> Option<str> {
+    if i + 2 >= nodes[i].after || nodes[i + 2].list { return .None }
+    let head = nodes[i + 1]
+    if text[head.start..head.end] != "symbol" { return .None }
+    let n = nodes[i + 2]
+    .Some(bare(text[n.start..n.end].clone()))
+}
+
+/// Name of a definition's text. None for anything else, placed symbols included.
+pub fn definition_name(text: str) -> Option<str> {
+    if !text.starts_with("(symbol") { return .None }
+    let nodes = kicad_sexpr.parse(text) ?? []
+    if nodes.is_empty() { return .None }
+    name_at(text, nodes, 0)
+}
+
+// The definition an item draws or derives from.
+priv fn uses(text: str) -> str {
+    if !text.starts_with("(symbol") { return "" }
+    let nodes = kicad_sexpr.parse(text) ?? []
+    if nodes.is_empty() { return "" }
+    for key in ["lib_name", "extends", "lib_id"] {
+        if kicad_sexpr.child(text, nodes, 0, key) is .Some(j) {
+            if j + 2 < nodes[j].after { return bare(text[nodes[j + 2].start..nodes[j + 2].end].clone()) }
+        }
+    }
+    ""
+}
+
+// The first item left without its definition by these edits. Applying them
+// would leave a symbol that nothing can draw.
+priv fn orphan(doc: Document, edits: [Edit]) -> Option<str> {
+    if !doc.definitions { return .None }
+    let gone: Set<str> = Set.new()
+    let later: Map<str, Option<str>> = Map.new()
+    for e in edits {
+        if e.value is .Some(v) {
+            later.insert(e.id.clone(), v.fields.lookup("sexpr"))
+            let _ = gone.remove(e.id)
+            continue
+        }
+        later.insert(e.id.clone(), .None)
+        if item(doc, e.id) is .Some(old) {
+            if definition_name(old.fields.lookup("sexpr") ?? "") is .Some(_) { let _ = gone.insert(e.id.clone()) }
+        }
+    }
+    // Include new UUIDs as well as the owners present in the original file.
+    // A queued placement can outlive a definition deleted while it waited.
+    for id in later.keys_view() {
+        if later.lookup(id) is .Some(.Some(text)) {
+            let name = uses(text)
+            if name.is_empty() { continue }
+            let key = definition_id(name)
+            if gone.contains(key) || (!doc.items.contains(key) && doc.writes.contains(key) && !later.contains(key)) {
+                return .Some(id.clone())
+            }
+        }
+    }
+    if gone.is_empty() { return .None }
+    for id in doc.items.keys_view() {
+        if later.contains(id) { continue }
+        let text: Option<str> = if item(doc, id) is .Some(v) { v.fields.lookup("sexpr") } else { .None }
+        if text is .Some(t) {
+            let name = uses(t)
+            if !name.is_empty() && gone.contains(definition_id(name)) { return .Some(id.clone()) }
+        }
+    }
+    .None
+}

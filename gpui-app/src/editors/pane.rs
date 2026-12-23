@@ -6,7 +6,7 @@ use super::project::{self, ProjectManager};
 use super::shared::{self, Shared};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Document, LayerInfo};
+use crate::engine::{Document, LayerInfo, Report};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -261,7 +261,9 @@ pub struct KicadBloodPane {
     panning: Option<Point<Pixels>>,
     painted: bool,
     /// When the document now on its way to the screen was asked for, and its read time in ms.
-    opening: Option<(Instant, f64)>,
+    /// When a document still to be shown was asked for, its read time, and whether that was launch.
+    opening: Option<(Instant, f64, bool)>,
+    launching: bool,
 }
 
 enum Loaded {
@@ -408,12 +410,14 @@ impl KicadBloodPane {
             panning: None,
             painted: false,
             opening: None,
+            launching: false,
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
         pane.report("window", pane.elapsed());
         if let Some(early) = early {
+            pane.launching = true;
             pane.receive(early, None, cx);
         }
         pane
@@ -540,7 +544,7 @@ impl KicadBloodPane {
                 if let Some(mode) = last {
                     this.enter(mode, cx);
                     if this.sheets.contains_key(&mode) {
-                        this.opening = Some((asked, read_ms));
+                        this.opening = Some((asked, read_ms, std::mem::take(&mut this.launching)));
                     }
                 }
                 if last.is_none() {
@@ -675,16 +679,18 @@ impl KicadBloodPane {
     /// Open-to-screen time, once every item of a newly opened document has been presented.
     fn time_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.mode();
-        let (Some((asked, read_ms)), Some(sheet)) = (self.opening, self.sheets.get(&mode)) else { return };
+        let (Some((asked, read_ms, launch)), Some(sheet)) = (self.opening, self.sheets.get(&mode)) else { return };
         let Some(shown) = sheet.view.frame_stats().first_complete else {
             // The canvas streams a dense board over several frames.
             return window.request_animation_frame();
         };
         self.opening = None;
-        let ms = shown.duration_since(asked).as_secs_f64() * 1e3;
+        // At launch the wait began with the program; in a running editor, with the request.
+        let (event, from) = if launch { ("launch_to_document", self.options.started) } else { ("document_shown", asked) };
+        let ms = shown.duration_since(from).as_secs_f64() * 1e3;
         self.ui.status_bar.timings.t_board_loaded_ms = Some(ms);
         self.report("document_read", read_ms);
-        self.report("document_shown", ms);
+        self.report(event, ms);
         cx.notify();
     }
 
@@ -885,10 +891,63 @@ impl KicadBloodPane {
         }
     }
 
-    fn check(&mut self, mode: EditorMode) -> Result<usize, String> {
+    /// Runs KiCad's rules on a copy of the document, off the UI thread: it takes seconds.
+    fn check(&mut self, mode: EditorMode, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        const CHECKING: &str = "Checking the design rules...";
+        let started = self
+            .sheets
+            .get_mut(&mode)
+            .ok_or_else(|| format!("No {} is open", mode.label()))
+            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned())));
+        let (check, path) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                return match reply {
+                    Some(reply) => reply.reply_err(e),
+                    None => self.message = Some(e),
+                };
+            }
+        };
+        self.message = Some(CHECKING.into());
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { check.run() });
+        cx.spawn(async move |this, cx| {
+            let report = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.message.as_deref() == Some(CHECKING) {
+                    this.message = None;
+                }
+                let result = report.and_then(|report| {
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == path);
+                    let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
+                    let count = this.show_report(mode, &report)?;
+                    if outdated {
+                        this.message = Some("The document changed during the check; run it again".into());
+                    }
+                    let found: Vec<_> = this
+                        .ui
+                        .erc_drc
+                        .violations
+                        .iter()
+                        .map(|v| json!({ "message": v.message, "at": [v.x_mm, v.y_mm], "severity": format!("{:?}", v.severity) }))
+                        .collect();
+                    Ok(json!({ "count": count, "violations": found, "outdated": outdated }))
+                });
+                match (reply, result) {
+                    (Some(reply), Ok(found)) => reply.reply_ok(found),
+                    (Some(reply), Err(e)) => reply.reply_err(e),
+                    (None, Err(e)) => this.message = Some(e),
+                    (None, Ok(_)) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn show_report(&mut self, mode: EditorMode, report: &Report) -> Result<usize, String> {
         let kind = if mode == EditorMode::Schematic { ui::ViolationKind::Erc } else { ui::ViolationKind::Drc };
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-        let found = sheet.doc.check()?;
+        let found = sheet.doc.markers(report)?;
         sheet.scene.markers = found
             .iter()
             .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
@@ -1083,7 +1142,7 @@ impl KicadBloodPane {
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         match keymap::command(kind, &k.key, cmd, m.shift, m.alt) {
-            Some(command) if drawing || matches!(command, Command::Palette | Command::Viewer3d) => self.run(command, window, cx),
+            Some(command) if drawing || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
             _ => cx.propagate(),
         }
     }
@@ -1194,7 +1253,7 @@ impl KicadBloodPane {
                     self.ui.status_bar.cycle_grid();
                 }
             }
-            Viewer3d => self.enter(EditorMode::Viewer3D, cx),
+            Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
             Save => self.sheet()?.doc.save()?,
@@ -1350,8 +1409,7 @@ impl KicadBloodPane {
             UiAction::RunErc | UiAction::RunDrc => {
                 let mode = if action == UiAction::RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
                 self.enter(mode, cx);
-                let result = self.check(mode).map(|_| ());
-                self.say(result);
+                self.check(mode, None, cx);
             }
             UiAction::Export(format) => {
                 self.ui.export_dialog.is_open = true;
@@ -1499,6 +1557,8 @@ impl KicadBloodPane {
                 };
                 return self.export(format, output_dir, Some(request), cx);
             }
+            IpcCommand::RunErc => return self.check(EditorMode::Schematic, Some(request), cx),
+            IpcCommand::RunDrc => return self.check(EditorMode::Pcb, Some(request), cx),
             IpcCommand::RenderCapture { mode, out_path, width, height } => {
                 return self.capture(&mode, out_path, width, height, request, cx);
             }
@@ -1695,18 +1755,6 @@ impl KicadBloodPane {
                 sheet.shared.record(&actor, &op, ids.into_iter().chain(removed).collect());
                 done()
             }
-            RunErc | RunDrc => {
-                let mode = if command == RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
-                let count = self.check(mode)?;
-                let found: Vec<_> = self
-                    .ui
-                    .erc_drc
-                    .violations
-                    .iter()
-                    .map(|v| json!({ "message": v.message, "at": [v.x_mm, v.y_mm], "severity": format!("{:?}", v.severity) }))
-                    .collect();
-                Ok(json!({ "count": count, "violations": found }))
-            }
             EditApply { op, mut params } => {
                 let fields = params.as_object_mut().ok_or("params must be an object")?;
                 fields.insert("op".into(), op.into());
@@ -1744,7 +1792,7 @@ impl KicadBloodPane {
                 Ok(json!({ "items": found }))
             }
             Raw { cmd, .. } => Err(format!("Unknown command {cmd}")),
-            Open { .. } | Export { .. } | RenderCapture { .. } => unreachable!("answered in handle"),
+            Open { .. } | Export { .. } | RenderCapture { .. } | RunErc | RunDrc => unreachable!("answered in handle"),
         }
     }
     fn capture(
@@ -1848,7 +1896,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.undo" => Command::Undo,
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
-        "view.3d" => Command::Viewer3d,
+        "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
         "mode.project" => return mode(EditorMode::Project),
@@ -1921,6 +1969,7 @@ impl Render for KicadBloodPane {
                 _ => self.focus.focus(window),
             }
         }
+        self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         self.ui.status_bar.ipc = match self.ipc.socket_path() {
             Some(p) => ui::status_bar::IpcStatus::Listening {
                 socket: p.display().to_string(),
@@ -2045,7 +2094,15 @@ mod tests {
     #[test]
     fn every_palette_command_is_wired() {
         for command in ui::default_commands() {
-            assert!(palette(&command.id).is_some(), "{} does nothing", command.id);
+            let entry = palette(&command.id);
+            assert!(entry.is_some(), "{} does nothing", command.id);
+            // A page's key must open that page.
+            if let Some(key) = command.shortcut.strip_prefix("Alt+") {
+                let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
+                    panic!("{} is not a page", command.id)
+                };
+                assert_eq!(keymap::command(Kind::Pcb, key, false, false, true), Some(Command::Page(mode)));
+            }
         }
     }
 
