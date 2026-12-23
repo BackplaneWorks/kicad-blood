@@ -79,13 +79,13 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
         return finish_refill(doc, in_s, jobs, mut out, mut needed)
     }
     // Board previews read the same document revision as the transaction handlers.
-    let code = if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
+    let code = provide { std.sys.Clock.Live } { if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
         route_command(mut s, op_s == "route.optimize.commit", in_s, mut out, mut needed)
     } else if op_s == "route.board_hits" || op_s == "route.board_walk" {
         board_command(mut s, op_s == "route.board_walk", in_s, mut out, mut needed)
     } else {
         zone_command(mut s, op_s, in_s, mut out, mut needed)
-    }
+    } }
     std.hot.box_restore(move lease, move s)
     code
 }
@@ -100,7 +100,7 @@ priv struct ZoneCommit {
 // Use a dedicated empty transaction so the actor comes from kb_tx_begin.
 // Buffer sizing never modifies the document or consumes the transaction.
 // On rejection the caller can roll back. A successful commit closes it.
-priv fn commit_zones(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
+priv fn commit_zones(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock } {
     let req = std.json.decode<ZoneCommit>(input) catch { std.json.Bad { .. } => return E_PARSE }
     let .Some(i) = find_tx(s, req.tx) else { return E_NO_TX }
     if !s.txs[i].edits.is_empty() { return E_INVALID }
@@ -113,15 +113,17 @@ priv fn commit_zones(mut s: Session, input: str, mut out: [u8], mut needed: u64)
         return E_SMALL
     }
     let log = pcbnew.zone_delta.journal()
-    // The host advances lease time. Zero retains the current document clock.
-    let result = pcbnew.zone_delta.apply(mut s.source.doc, mut log, 0, delta)
-    if result.status != "OK" { return status(result.status) }
+    // The current time lets claims that ran out stop blocking the refill.
+    let result = pcbnew.zone_delta.apply(mut s.source.doc, mut log, millis(), delta)
+    let actor = s.txs[i].actor.clone()
+    let code = settle(mut s, actor, result)
+    if code != OK { return code }
     if result.changed > 0 { s.fresh = false }
     let _closed = drop_tx(mut s, req.tx)
     copy_bytes(reply, mut out, mut needed)
 }
 
-priv fn zone_command(mut s: Session, op: str, input: str, mut out: [u8], mut needed: u64) -> i32 {
+priv fn zone_command(mut s: Session, op: str, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock } {
     if op == "zone.commit" { return commit_zones(mut s, input, mut out, mut needed) }
     if op == "zone.patch" {
         let req = std.json.decode<pcbnew.zone_delta.Replacement>(input) catch { std.json.Bad { .. } => return E_PARSE }

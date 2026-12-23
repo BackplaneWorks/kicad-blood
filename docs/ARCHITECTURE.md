@@ -66,6 +66,7 @@ which also builds `build/libkicad_blood.{so,a}`. Do not edit it by hand.
   and after the edit. `human` takes agents' claims over. A refused call explains
   itself in `kb_conflict`, kept per actor.
 - **Following others**: poll `kb_changes` from the last revision seen, then reread
-  the scene. `kb_notices` reports edits that waited on a held item.
+  the scene. Each change lists its items, `areas`, their union `bounds` (empty when
+  unknown) and `nets`, so DRC, ratsnest and canvas can refresh only that part. `kb_notices` reports edits that waited on a held item.
 - The ABI is additive within a version: new functions and constants may appear,
   existing layouts do not change without raising `kb_abi_version`.

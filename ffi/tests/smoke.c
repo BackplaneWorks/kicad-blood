@@ -48,7 +48,7 @@ static void claims(uint64_t doc, const kicad_scene_Item *a, const kicad_scene_It
     CHECK(kb_claim_release(doc, S(""), t2) == KB_OK);
     CHECK(kb_changes(doc, 0, 0, j, sizeof j - 1, &n) == KB_OK);
     j[n] = 0;
-    CHECK(has(j, "\"lost\":false") && has(j, "agent move") && !has(j, "trespass"));
+    CHECK(has(j, "\"lost\":false") && has(j, "agent move") && !has(j, "trespass") && has(j, "\"bounds\":[{"));
 }
 
 /* Rotate, replace, delete and roll back, ending where it started. */
