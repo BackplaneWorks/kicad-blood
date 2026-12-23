@@ -240,6 +240,7 @@ extern int32_t kb_claim(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len
 extern int32_t kb_claim_heartbeat(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint64_t token, uint64_t ttl_ms);
 extern int32_t kb_claim_release(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint64_t token);
 extern int32_t kb_conflict(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_definition_id(const uint8_t *name_ptr, size_t name_len, uint64_t *uuid_hi, uint64_t *uuid_lo);
 extern int32_t kb_doc_close(uint64_t doc);
 extern int32_t kb_doc_engine_dispatch(uint64_t doc, const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_error(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);

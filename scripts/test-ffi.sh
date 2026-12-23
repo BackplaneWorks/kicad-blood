@@ -14,6 +14,8 @@ P=${KICAD_TEST_PROJECTS:-$HOME/Documents/i2cjak}
     "$P"/usb-test-board/usb-test-board.kicad_pcb "$P"/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb \
     "$P"/MVAVE_FM1/boards/fm1_main/*.kicad_sch \
     "$P"/private_ring/boards/private_ring/private.pretty/*.kicad_mod
+[ -d "$P/MVAVE_FM1" ] && python3 ffi/tests/definitions.py build/libkicad_blood.so \
+    "${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}" "$P/MVAVE_FM1/boards/fm1_main" power.kicad_sch
 # Files are independent: four at a time, each report printed whole.
 printf '%s\0' "$@" | xargs -0 -n 1 -P 4 scripts/test-ffi.sh --one
 exit

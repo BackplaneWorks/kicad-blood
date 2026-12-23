@@ -1,0 +1,86 @@
+"""Place a symbol whose definition is new to the sheet, through the C ABI, and
+have KiCad read it. Usage: definitions.py LIB KICAD_CLI PROJECT_DIR SHEET"""
+import ctypes as c, re, shutil, subprocess, sys, tempfile, uuid
+from pathlib import Path
+
+lib, cli, project, sheet = c.CDLL(str(Path(sys.argv[1]).resolve())), sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+U, Z = c.c_uint64, c.c_size_t
+OK, SMALL, CLAIMED, DEPENDENCY = 1, -5, -14, -15
+
+def s(text):
+    raw = text.encode()
+    return raw, Z(len(raw))
+
+def halves(n): return U(n >> 64), U(n & (1 << 64) - 1)
+
+def definition(name):
+    hi, lo = U(), U()
+    assert lib.kb_definition_id(*s(name), c.byref(hi), c.byref(lo)) == OK
+    return hi.value << 64 | lo.value
+
+def tx(doc, actor, *edits):
+    t, rev = U(), U()
+    assert lib.kb_tx_begin(doc, *s(actor), *s("place"), c.byref(t)) == OK
+    for n, text in edits:
+        if text is None: assert lib.kb_tx_delete(doc, t, *halves(n)) == OK
+        else: assert lib.kb_tx_put(doc, t, *halves(n), *s(text)) == OK
+    return lib.kb_tx_commit(doc, t, c.byref(rev))
+
+def text(doc):
+    n = U()
+    assert lib.kb_doc_serialize(doc, None, Z(0), c.byref(n)) == SMALL
+    buf = c.create_string_buffer(n.value)
+    assert lib.kb_doc_serialize(doc, buf, Z(n.value), c.byref(n)) == OK
+    return buf.raw.decode()
+
+def netlist(root):
+    out = root.with_suffix(".net")
+    subprocess.run([cli, "sch", "export", "netlist", "-o", out, root], check=True, capture_output=True)
+    return out.read_text()
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    for f in [*project.glob("*.kicad_sch"), *project.glob("*.kicad_pro")]: shutil.copy(f, tmp)
+    root, path = tmp / f"{project.name}.kicad_sch", tmp / sheet
+    before = netlist(root)
+    source = path.read_text()
+    # Copy a drawn part and its definition under a new name.
+    placed = next(m for m in re.findall(r"^\t\(symbol\n.*?^\t\)", source, re.M | re.S)
+                  if '(lib_name' not in m and '(reference "#' not in m).strip()
+    old = re.search(r'\(lib_id "([^"]+)"\)', placed)[1]
+    drawn = re.search(r'^\t\t(\(symbol "%s"\n.*?^\t\t\))' % re.escape(old), source, re.M | re.S)[1]
+    name = "kb_test:Fresh"
+    body = drawn.replace(f'"{old}"', f'"{name}"', 1).replace('(symbol "%s_' % old.split(":")[-1], '(symbol "Fresh_')
+    part = re.sub(r'\(uuid "[^"]+"\)', lambda _: f'(uuid "{uuid.uuid4()}")', placed.replace(f'"{old}"', f'"{name}"', 1))
+    part = re.sub(r'\(reference "[^"]+"\)', '(reference "KBT9")', part)
+    pid = uuid.UUID(re.findall(r'^\t\t\(uuid "([^"]+)"\)', part, re.M)[0]).int
+    did = definition(name)
+
+    doc = U()
+    assert lib.kb_doc_open(*s(str(path)), c.byref(doc)) == OK
+    start = text(doc)
+    assert start == source
+    n = U()
+    assert lib.kb_item_sexpr(doc, U(0), *halves(definition(old)), None, Z(0), c.byref(n)) == SMALL
+    assert n.value == len(drawn.encode())
+    # An area claim over the part must stop it, also when its definition comes along.
+    class Region(c.Structure): _fields_ = [(k, c.c_int64) for k in ("x0", "y0", "x1", "y1")] + [("layers", U)]
+    x, y = (round(float(v) * 1e6) for v in re.search(r"\(at (\S+) (\S+)", part).groups())
+    token = U()
+    area = Region(x - 100, y - 100, x + 100, y + 100, 0)
+    assert lib.kb_claim(doc, *s("agent:c"), c.c_uint32(0), None, Z(0), c.byref(area), Z(1), U(60000), c.byref(token)) == OK
+    assert tx(doc, "agent:a", (did, body), (pid, part)) == CLAIMED
+    assert lib.kb_claim_release(doc, *s("agent:c"), token) == OK
+    # One actor defines, another places: neither can pull the definition away.
+    assert tx(doc, "agent:a", (did, body)) == OK
+    assert tx(doc, "agent:b", (pid, part)) == OK
+    assert lib.kb_undo(doc, *s("agent:a")) == DEPENDENCY
+    assert tx(doc, "", (did, None)) == DEPENDENCY
+    assert lib.kb_doc_save(doc, *s(str(path))) == OK
+    after = netlist(root)
+    parts = lambda t: len(re.findall(r"\(comp\s", t))
+    assert parts(after) == parts(before) + 1 and '"KBT9"' in after and '"Fresh"' in after
+    assert lib.kb_undo(doc, *s("agent:b")) == OK and lib.kb_undo(doc, *s("agent:a")) == OK
+    assert text(doc) == start
+    assert lib.kb_doc_close(doc) == OK
+    print(f"{sheet}: new definition placed, KiCad lists {parts(after)} parts, undone to the original text")
