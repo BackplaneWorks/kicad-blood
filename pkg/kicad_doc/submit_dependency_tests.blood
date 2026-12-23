@@ -1,0 +1,46 @@
+namespace kicad_doc
+
+test "legacy submit validates the immediate subset before publishing deferred edits" {
+    let id = "00000000-0000-4000-8000-000000000001"
+    let src = "(kicad_sch (lib_symbols (symbol \"D:R\")) (symbol (lib_id \"D:R\") (uuid \"$id\")))"
+    let s = open(src)?
+    let erase = [Edit { id: definition_id("D:R"), value: .None },Edit { id: id.clone(), value: .None }]
+    assert submit(mut s.doc,"","remove definition",erase[0..1])[0] == "AS_BAD_REQUEST"
+    assert s.doc.held.insert(id.clone())
+    assert submit(mut s.doc,"agent","both",erase)[0] == "AS_BAD_REQUEST"
+    assert pending_count(s.doc) == 0 && notices(mut s.doc,"agent",false).is_empty()
+    assert sequence(s.doc) == 0 && render(s)? == src
+    assert s.doc.held.remove(id)
+    assert submit(mut s.doc,"agent","both",erase)[0] == "IDS_OK"
+    assert count(s.doc) == 0 && undo(mut s.doc,"agent") && render(s)? == src
+}
+
+test "release rechecks references added while a delete waited" {
+    let s = open("(kicad_sch (lib_symbols (symbol \"D:C\")))")?
+    let id = "00000000-0000-4000-8000-000000000002"
+    let erase = Edit { id: definition_id("D:C"), value: .None }
+    let placement = raw(id,"(symbol (lib_id \"D:C\") (uuid \"$id\"))")
+    let both = [erase.clone(),placement.clone()]
+    assert atomic(mut s.doc,0,"agent","replace",both).status == "DEPENDENCY"
+    assert submit(mut s.doc,"agent","replace",both)[0] == "AS_BAD_REQUEST"
+    s.doc.defer_deletes = true
+    assert submit(mut s.doc,"agent","delete",[erase])[0] == "IDS_DEFERRED"
+    assert submit(mut s.doc,"","place",[placement])[0] == "ISC_OK"
+    s.doc.defer_deletes = false
+    release(mut s.doc)
+    assert count(s.doc) == 2 && sequence(s.doc) == 1 && pending_count(s.doc) == 0
+    assert notices(mut s.doc,"agent",true)[1].kind == "dropped"
+}
+
+test "queued symbol cannot switch to a definition deleted while held" {
+    let s = open("(kicad_symbol_lib (symbol \"R\") (symbol \"R2\"))")?
+    let id = definition_id("R2")
+    assert s.doc.held.insert(id.clone())
+    let derive = raw(id,"(symbol \"R2\" (extends \"R\"))")
+    assert submit(mut s.doc,"agent","derive",[derive])[0] == "ISC_DEFERRED"
+    assert submit(mut s.doc,"","remove",[Edit { id: definition_id("R"), value: .None }])[0] == "IDS_OK"
+    assert s.doc.held.remove(id)
+    release(mut s.doc)
+    assert !render(s)?.contains("extends")
+    assert notices(mut s.doc,"agent",true)[1].kind == "dropped"
+}
