@@ -9,6 +9,9 @@ use std::{
     sync::OnceLock,
 };
 
+#[path = "placement.rs"]
+mod placement;
+
 type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
 type Api = &'static Blood;
@@ -103,6 +106,7 @@ struct Doc {
     h: u64,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    kind: u32,
     items: Vec<Raw>,
     ids: Vec<u64>,
     index: HashMap<u64, usize>,
@@ -219,6 +223,7 @@ impl Doc {
         let mut info = kicad_ffi_Info::default();
         status("info", unsafe { a.kb_doc_info(h, &mut info) })?;
         profile.mark("blood_info");
+        self.kind = info.kind;
         self.rev = info.revision;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
@@ -802,6 +807,18 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        if matches!(
+            edit,
+            Edit::Route { .. }
+                | Edit::Wire { .. }
+                | Edit::Junction { .. }
+                | Edit::NoConnect { .. }
+                | Edit::PlaceSymbol { .. }
+                | Edit::PlaceFootprint { .. }
+                | Edit::Label { .. }
+        ) {
+            return self.insert(actor, edit);
+        }
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
