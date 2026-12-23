@@ -212,9 +212,21 @@ def main():
                 failures.append(f"{name}: empty PCB BOM CSV")
 
             if os.path.isfile(sch_path):
+                bt_sb, _, _ = run_timed([blood_cli, "sch", "export", "bom", "-o", str(bdir / "sch-bom.csv"), sch_path])
+                ot_sb, _, _ = run_timed([ORACLE_CLI, "sch", "export", "bom", "-o", str(odir / "sch-bom.csv"), sch_path])
+                b_sb_rows = max(0, len([l for l in (bdir / "sch-bom.csv").read_text().splitlines() if l.strip()]) - 1)
+                o_sb_rows = max(0, len([l for l in (odir / "sch-bom.csv").read_text().splitlines() if l.strip()]) - 1)
+                print(f"  sch-bom : blood={bt_sb:6.1f}ms  oracle={ot_sb:6.1f}ms  rows: blood={b_sb_rows}, oracle={o_sb_rows}")
+                if o_sb_rows > 0 and abs(b_sb_rows - o_sb_rows) > max(2, int(o_sb_rows * 0.05)):
+                    failures.append(f"{name}: schematic BOM row mismatch blood={b_sb_rows} vs oracle={o_sb_rows}")
+
                 bt_bx, _, _ = run_timed([blood_cli, "sch", "export", "python-bom", "-o", str(bdir / "sch-bom.xml"), sch_path])
                 ET.fromstring((bdir / "sch-bom.xml").read_text())
-                print(f"  sch-xml : blood={bt_bx:6.1f}ms  valid XML")
+                bt_ss, _, _ = run_timed([blood_cli, "sch", "export", "svg", "-o", str(bdir / "sch.svg"), sch_path])
+                bt_sp, _, _ = run_timed([blood_cli, "sch", "export", "pdf", "-o", str(bdir / "sch.pdf"), sch_path])
+                if "<svg " not in (bdir / "sch.svg").read_text() or not (bdir / "sch.pdf").read_text(errors="replace").startswith("%PDF-1.4"):
+                    failures.append(f"{name}: invalid schematic SVG/PDF")
+                print(f"  sch-doc : xml={bt_bx:5.1f}ms  svg={bt_ss:5.1f}ms  pdf={bt_sp:5.1f}ms")
 
     print("\n=== Parity Summary ===")
     if failures:
