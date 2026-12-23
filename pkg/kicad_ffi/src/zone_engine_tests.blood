@@ -1,0 +1,50 @@
+namespace kicad_ffi
+
+priv fn zone_call(mut s: Session, name: str, input: str, cap: u64) -> (i32, u64, str) {
+    let buf: Vec<u8> = []
+    for _ in 0..cap { buf.push(0) }
+    let size: u64 = 0
+    let code = zone_command(mut s, name, input,
+        mut buf.items.slice_mut(0,cap), mut size)
+    if code != OK { return (code, size, "") }
+    (code, size, std.text.from_utf8(buf.slice(0,size)) ?? "")
+}
+
+test "zone patch is one item and commit observes holds and sizing" {
+    let board = r#"(kicad_pcb (version 20261031) (generator "test")
+        (zone (uuid "00000000-0000-0000-0000-000000000001") (net "A") (layer "F.Cu")
+        (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#
+    let replacement = r#"{"uuid":"00000000-0000-0000-0000-000000000001","layer":"F.Cu","pours":[{"points":[{"x":0,"y":0},{"x":10,"y":0},{"x":10,"y":10}]}]}"#
+    let query = r#"{"layer":"F.Cu","net":"A"}"#
+    let .Ok(source) = try kicad_doc.open(board) else { assert false
+        return }
+    let scene_opt: Option<kicad_scene.Scene> = try kicad_scene.build(board.clone())
+    let .Some(scene) = scene_opt else { assert false
+        return }
+    let s = Session { source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "" }
+    let (small, n, _) = zone_call(mut s, "zone.patch", replacement, 0)
+    assert small == E_SMALL && n > 0
+    let (rc, _, result) = zone_call(mut s, "zone.patch", replacement, n)
+    assert rc == OK && result.starts_with("(zone") && result.contains("filled_polygon")
+    let (bad, _, _) = zone_call(mut s, "zone.patch", "{", 128)
+    assert bad == E_PARSE
+    let (ok, _, before) = zone_call(mut s, "kiapi.backplane.v2.QueryNetPoursAndIslands", query, 2048)
+    assert ok == OK && before.contains(r#""pours":[]"#)
+    let tx = begin(mut s, "power", "pour")
+    let request = "{\"tx\":$tx,\"base_seq\":0,\"replacements\":[$replacement]}"
+    let (short, needed, _) = zone_call(mut s, "zone.commit", request, 0)
+    assert short == E_SMALL
+    assert s.source.doc.held.insert("00000000-0000-0000-0000-000000000001")
+    let (busy, _, _) = zone_call(mut s, "zone.commit", request, needed)
+    assert busy == E_BUSY
+    assert s.source.doc.held.remove("00000000-0000-0000-0000-000000000001")
+    let (done, _, _) = zone_call(mut s, "zone.commit", request, needed)
+    assert done == OK
+    let (duplicate, _, _) = zone_call(mut s, "zone.commit", request, needed)
+    assert duplicate == E_NO_TX
+    let (_, _, after) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
+    assert after != before && after.contains(r#""x":10"#)
+    assert step(mut s, "power", true) == OK
+    let (_, _, restored) = zone_call(mut s, "QueryNetPoursAndIslands", query, 2048)
+    assert restored == before
+}
