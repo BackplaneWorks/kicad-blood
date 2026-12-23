@@ -1,0 +1,783 @@
+//! Interactive tools as a state machine. Pointer and key input goes in, `Edit`s for the engine
+//! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
+//! contents come through `Picker`, and an edit is only emitted once the person commits it.
+use crate::canvas::{Item, Rect, Shape, XY};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelKind {
+    Local,
+    Global,
+    Hier,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leg {
+    pub layer: String,
+    pub points: Vec<XY>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Graphic {
+    Line(XY, XY),
+    Rect(XY, XY),
+    Circle(XY, f64),
+    Poly(Vec<XY>),
+}
+
+/// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    Move { ids: Vec<u64>, delta: XY },
+    /// Move, keeping attached wires or tracks connected.
+    Drag { ids: Vec<u64>, delta: XY },
+    Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
+    /// PCB: to the other side. Schematic: mirror left to right.
+    Flip { ids: Vec<u64>, center: XY },
+    Delete { ids: Vec<u64> },
+    Duplicate { ids: Vec<u64>, delta: XY },
+    PlaceSymbol { lib_id: String, at: XY, angle: f64 },
+    PlaceFootprint { lib_id: String, at: XY, angle: f64 },
+    Wire { points: Vec<XY>, bus: bool },
+    Junction { at: XY },
+    NoConnect { at: XY },
+    Label { at: XY, text: String, kind: LabelKind },
+    Route { legs: Vec<Leg>, vias: Vec<XY>, width: f64, via_size: f64, via_drill: f64 },
+    Zone { layer: String, points: Vec<XY> },
+    Graphic { layer: String, width: f64, shape: Graphic },
+    Text { layer: String, at: XY, text: String, height: f64 },
+    SetProperty { id: u64, key: String, value: String },
+    Annotate,
+    FillZones,
+    UpdateFromSchematic { path: std::path::PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicKind {
+    Line,
+    Rect,
+    Circle,
+    Poly,
+}
+
+/// The tool in hand.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    Select,
+    Wire { bus: bool },
+    Route,
+    Via,
+    Zone,
+    Graphic(GraphicKind),
+    Text(String),
+    Label { text: String, kind: LabelKind },
+    Junction,
+    NoConnect,
+    PlaceSymbol(String),
+    PlaceFootprint(String),
+    Measure,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+/// What the tools ask of the open document.
+pub trait Picker {
+    fn hit(&mut self, at: XY) -> Option<u64>;
+    /// Items wholly inside `area`, or touching it when `touching`.
+    fn within(&mut self, area: Rect, touching: bool) -> Vec<u64>;
+    /// Whether a wire or track clicked here has reached something to connect to.
+    fn connects(&mut self, at: XY) -> bool;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteRules {
+    pub width: f64,
+    pub via_size: f64,
+    pub via_drill: f64,
+    /// `V` switches between these two copper layers.
+    pub pair: [String; 2],
+}
+impl Default for RouteRules {
+    fn default() -> Self {
+        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, pair: ["F.Cu".into(), "B.Cu".into()] }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Phase {
+    Idle,
+    /// Button down, not yet moved past the drag threshold.
+    Pressed { at: XY, hit: Option<u64>, mods: Mods },
+    Marquee { from: XY, to: XY, mods: Mods },
+    /// `picked`: started by the key, so a click drops it; otherwise a button release does.
+    Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
+    /// Vertices fixed so far; the free end follows the cursor.
+    Path { points: Vec<XY> },
+    Routing { legs: Vec<Leg>, vias: Vec<XY> },
+}
+
+pub struct Tools {
+    mode: Mode,
+    phase: Phase,
+    pub selection: BTreeSet<u64>,
+    pub layer: String,
+    pub graphic_width: f64,
+    pub text_height: f64,
+    pub rules: RouteRules,
+    /// Angle for the next placed part.
+    pub angle: f64,
+    /// Straight run first, then the bend (`/` swaps).
+    straight_first: bool,
+    cursor: XY,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Select,
+            phase: Phase::Idle,
+            selection: BTreeSet::new(),
+            layer: "F.Cu".into(),
+            graphic_width: 0.1,
+            text_height: 1.0,
+            rules: RouteRules::default(),
+            angle: 0.,
+            straight_first: true,
+            cursor: [0.; 2],
+        }
+    }
+}
+
+fn sub(a: XY, b: XY) -> XY {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn dist(a: XY, b: XY) -> f64 {
+    let [x, y] = sub(a, b);
+    x.hypot(y)
+}
+fn same(a: XY, b: XY) -> bool {
+    dist(a, b) < 1e-6
+}
+pub fn normal(a: XY, b: XY) -> Rect {
+    [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
+}
+
+/// The vertices after `a` that reach `b` at right angles.
+pub fn elbow90(a: XY, b: XY, horizontal_first: bool) -> Vec<XY> {
+    let knee = if horizontal_first { [b[0], a[1]] } else { [a[0], b[1]] };
+    let mut out = Vec::new();
+    for p in [knee, b] {
+        if !same(p, *out.last().unwrap_or(&a)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The vertices after `a` that reach `b` with one straight and one 45-degree run.
+pub fn elbow45(a: XY, b: XY, straight_first: bool) -> Vec<XY> {
+    let [dx, dy] = sub(b, a);
+    let diagonal = dx.abs().min(dy.abs());
+    let step = [diagonal * dx.signum(), diagonal * dy.signum()];
+    let knee = if straight_first { sub(b, step) } else { [a[0] + step[0], a[1] + step[1]] };
+    let mut out = Vec::new();
+    for p in [knee, b] {
+        if !same(p, *out.last().unwrap_or(&a)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Drop repeated points and the middle point of collinear runs that keep their direction.
+pub fn simplify(points: &[XY]) -> Vec<XY> {
+    let mut out: Vec<XY> = Vec::new();
+    for &p in points {
+        if out.last().is_some_and(|&q| same(p, q)) {
+            continue;
+        }
+        if let [.., a, b] = out[..] {
+            let (u, v) = (sub(b, a), sub(p, b));
+            let cross = u[0] * v[1] - u[1] * v[0];
+            if cross.abs() < 1e-9 && u[0] * v[0] + u[1] * v[1] > 0. {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+impl Tools {
+    pub fn mode(&self) -> &Mode {
+        &self.mode
+    }
+    pub fn busy(&self) -> bool {
+        !matches!(self.phase, Phase::Idle)
+    }
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.phase = Phase::Idle;
+        self.mode = mode;
+    }
+
+    /// Escape: drop the operation, then the tool, then the selection, one per press.
+    pub fn cancel(&mut self) {
+        if self.busy() {
+            self.phase = Phase::Idle;
+        } else if self.mode != Mode::Select {
+            self.mode = Mode::Select;
+        } else {
+            self.selection.clear();
+        }
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.selection.iter().copied().collect()
+    }
+    fn select(&mut self, ids: impl IntoIterator<Item = u64>, mods: Mods) {
+        if !mods.shift && !mods.ctrl {
+            self.selection.clear();
+        }
+        for id in ids {
+            if !(mods.ctrl && self.selection.remove(&id)) {
+                self.selection.insert(id);
+            }
+        }
+    }
+    /// Take what is under the cursor when nothing is selected, as KiCad's hotkeys do.
+    fn ensure_selection(&mut self, doc: &mut dyn Picker) -> bool {
+        if self.selection.is_empty() {
+            self.selection.extend(doc.hit(self.cursor));
+        }
+        !self.selection.is_empty()
+    }
+
+    /// `M`, `D` or Ctrl+D: the selection follows the cursor until a click.
+    pub fn pick_up(&mut self, drag: bool, copy: bool, doc: &mut dyn Picker) {
+        self.set_mode(Mode::Select);
+        if self.ensure_selection(doc) {
+            self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
+        }
+    }
+    /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
+    pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
+        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceFootprint(_)) {
+            self.angle = (self.angle + degrees).rem_euclid(360.);
+            return vec![];
+        }
+        if !self.ensure_selection(doc) {
+            return vec![];
+        }
+        vec![Edit::Rotate { ids: self.ids(), center: center.unwrap_or(self.cursor), degrees }]
+    }
+    pub fn flip(&mut self, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
+        if !self.ensure_selection(doc) {
+            return vec![];
+        }
+        vec![Edit::Flip { ids: self.ids(), center: center.unwrap_or(self.cursor) }]
+    }
+    pub fn delete(&mut self, doc: &mut dyn Picker) -> Vec<Edit> {
+        if self.busy() {
+            self.step_back();
+            return vec![];
+        }
+        if !self.ensure_selection(doc) {
+            return vec![];
+        }
+        let ids = self.ids();
+        self.selection.clear();
+        vec![Edit::Delete { ids }]
+    }
+    /// Backspace while drawing: undo the last vertex.
+    pub fn step_back(&mut self) {
+        match &mut self.phase {
+            Phase::Path { points } => {
+                points.pop();
+                if points.is_empty() {
+                    self.phase = Phase::Idle;
+                }
+            }
+            Phase::Routing { legs, vias } => {
+                let leg = legs.last_mut().expect("a route has a leg");
+                leg.points.pop();
+                if leg.points.is_empty() {
+                    legs.pop();
+                    vias.pop();
+                }
+                match legs.last() {
+                    Some(leg) => self.layer = leg.layer.clone(),
+                    None => self.phase = Phase::Idle,
+                }
+            }
+            _ => {}
+        }
+    }
+    pub fn swap_posture(&mut self) {
+        self.straight_first = !self.straight_first;
+    }
+
+    fn route_tail(&self, legs: &[Leg]) -> Vec<XY> {
+        let from = *legs.last().and_then(|l| l.points.last()).expect("a route has a start");
+        elbow45(from, self.cursor, self.straight_first)
+    }
+
+    /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
+    pub fn via(&mut self) {
+        let tail = match &self.phase {
+            Phase::Routing { legs, .. } => self.route_tail(legs),
+            _ => {
+                self.set_mode(Mode::Via);
+                return;
+            }
+        };
+        let other = usize::from(self.layer == self.rules.pair[0]);
+        let next = self.rules.pair[other].clone();
+        let at = self.cursor;
+        if let Phase::Routing { legs, vias } = &mut self.phase {
+            legs.last_mut().expect("a route has a leg").points.extend(tail);
+            legs.push(Leg { layer: next.clone(), points: vec![at] });
+            vias.push(at);
+        }
+        self.layer = next;
+    }
+
+    pub fn moved(&mut self, at: XY, threshold: f64) {
+        self.cursor = at;
+        match &mut self.phase {
+            Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
+                let (from, hit, mods) = (*from, *hit, *mods);
+                self.phase = match hit {
+                    Some(id) => {
+                        if !self.selection.contains(&id) {
+                            self.select([id], mods);
+                        }
+                        Phase::Carry { from, to: at, drag: false, picked: false, copy: false }
+                    }
+                    None => Phase::Marquee { from, to: at, mods },
+                };
+            }
+            Phase::Marquee { to, .. } | Phase::Carry { to, .. } => *to = at,
+            _ => {}
+        }
+    }
+
+    /// Left button down. `raw` is the pointer for picking, `at` the same point on the grid.
+    pub fn down(&mut self, raw: XY, at: XY, clicks: usize, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
+        self.cursor = at;
+        if let Phase::Carry { picked: true, .. } = self.phase {
+            return self.drop_carried();
+        }
+        if clicks > 1 && matches!(self.phase, Phase::Path { .. } | Phase::Routing { .. }) {
+            return self.finish();
+        }
+        match self.mode.clone() {
+            Mode::Select => {
+                self.phase = Phase::Pressed { at, hit: doc.hit(raw), mods };
+                vec![]
+            }
+            Mode::Wire { .. } => {
+                let started = matches!(self.phase, Phase::Path { .. });
+                self.add_vertex(at);
+                if started && doc.connects(at) { self.finish() } else { vec![] }
+            }
+            Mode::Route => {
+                if let Phase::Routing { legs, .. } = &self.phase {
+                    let tail = self.route_tail(legs);
+                    if let Phase::Routing { legs, .. } = &mut self.phase {
+                        legs.last_mut().expect("a route has a leg").points.extend(tail);
+                    }
+                    if doc.connects(at) { self.finish() } else { vec![] }
+                } else {
+                    let leg = Leg { layer: self.layer.clone(), points: vec![at] };
+                    self.phase = Phase::Routing { legs: vec![leg], vias: vec![] };
+                    vec![]
+                }
+            }
+            Mode::Zone | Mode::Graphic(GraphicKind::Poly) => {
+                let closes = matches!(&self.phase, Phase::Path { points } if points.len() > 2 && same(points[0], at));
+                if closes {
+                    return self.finish();
+                }
+                self.add_vertex(at);
+                vec![]
+            }
+            Mode::Graphic(kind) => {
+                let Phase::Path { points } = &self.phase else {
+                    self.phase = Phase::Path { points: vec![at] };
+                    return vec![];
+                };
+                let from = points[0];
+                if same(from, at) {
+                    return vec![];
+                }
+                let shape = match kind {
+                    GraphicKind::Line => Graphic::Line(from, at),
+                    GraphicKind::Rect => Graphic::Rect(from, at),
+                    _ => Graphic::Circle(from, dist(from, at)),
+                };
+                // A line carries on from its end, as KiCad's does.
+                self.phase = if kind == GraphicKind::Line { Phase::Path { points: vec![at] } } else { Phase::Idle };
+                vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }]
+            }
+            Mode::Measure => {
+                self.phase = match &self.phase {
+                    Phase::Path { points } if points.len() == 1 => Phase::Path { points: vec![points[0], at] },
+                    _ => Phase::Path { points: vec![at] },
+                };
+                vec![]
+            }
+            Mode::Via => vec![Edit::Route {
+                legs: vec![],
+                vias: vec![at],
+                width: self.rules.width,
+                via_size: self.rules.via_size,
+                via_drill: self.rules.via_drill,
+            }],
+            Mode::Junction => vec![Edit::Junction { at }],
+            Mode::NoConnect => vec![Edit::NoConnect { at }],
+            Mode::Text(text) => {
+                vec![Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height }]
+            }
+            Mode::Label { text, kind } => vec![Edit::Label { at, text, kind }],
+            Mode::PlaceSymbol(lib_id) => vec![Edit::PlaceSymbol { lib_id, at, angle: self.angle }],
+            Mode::PlaceFootprint(lib_id) => vec![Edit::PlaceFootprint { lib_id, at, angle: self.angle }],
+        }
+    }
+
+    /// Left button up.
+    pub fn up(&mut self, at: XY, doc: &mut dyn Picker) -> Vec<Edit> {
+        self.cursor = at;
+        match self.phase.clone() {
+            Phase::Pressed { hit, mods, .. } => {
+                self.phase = Phase::Idle;
+                self.select(hit, mods);
+                vec![]
+            }
+            Phase::Marquee { from, to, mods } => {
+                self.phase = Phase::Idle;
+                // Left to right takes what is inside, right to left what it touches.
+                let found = doc.within(normal(from, to), to[0] < from[0]);
+                self.select(found, mods);
+                vec![]
+            }
+            Phase::Carry { picked: false, .. } => self.drop_carried(),
+            _ => vec![],
+        }
+    }
+
+    fn drop_carried(&mut self) -> Vec<Edit> {
+        let Phase::Carry { from, drag, copy, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
+            return vec![];
+        };
+        let (ids, delta) = (self.ids(), sub(self.cursor, from));
+        if same(delta, [0.; 2]) && !copy {
+            return vec![];
+        }
+        vec![match (copy, drag) {
+            (true, _) => Edit::Duplicate { ids, delta },
+            (_, true) => Edit::Drag { ids, delta },
+            _ => Edit::Move { ids, delta },
+        }]
+    }
+
+    fn add_vertex(&mut self, at: XY) {
+        let ortho = matches!(self.mode, Mode::Wire { .. });
+        let flip = self.straight_first;
+        if let Phase::Path { points } = &mut self.phase {
+            let last = *points.last().expect("a path has a start");
+            if ortho {
+                points.extend(elbow90(last, at, flip));
+            } else if !same(last, at) {
+                points.push(at);
+            }
+        } else {
+            self.phase = Phase::Path { points: vec![at] };
+        }
+    }
+
+    /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
+    pub fn finish(&mut self) -> Vec<Edit> {
+        match (std::mem::replace(&mut self.phase, Phase::Idle), &self.mode) {
+            (Phase::Path { points }, Mode::Wire { bus }) => {
+                let points = simplify(&points);
+                if points.len() < 2 { vec![] } else { vec![Edit::Wire { points, bus: *bus }] }
+            }
+            (Phase::Path { points }, Mode::Zone | Mode::Graphic(GraphicKind::Poly)) => {
+                let points = simplify(&points);
+                if points.len() < 3 {
+                    return vec![];
+                }
+                let layer = self.layer.clone();
+                vec![if self.mode == Mode::Zone {
+                    Edit::Zone { layer, points }
+                } else {
+                    Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) }
+                }]
+            }
+            (Phase::Routing { mut legs, vias }, _) => {
+                for leg in &mut legs {
+                    leg.points = simplify(&leg.points);
+                }
+                legs.retain(|l| l.points.len() > 1);
+                if legs.is_empty() && vias.is_empty() {
+                    return vec![];
+                }
+                vec![Edit::Route {
+                    legs,
+                    vias,
+                    width: self.rules.width,
+                    via_size: self.rules.via_size,
+                    via_drill: self.rules.via_drill,
+                }]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Distance and angle for the status bar while measuring.
+    pub fn measured(&self) -> Option<(f64, f64)> {
+        let (Mode::Measure, Phase::Path { points }) = (&self.mode, &self.phase) else { return None };
+        let [dx, dy] = sub(*points.get(1).unwrap_or(&self.cursor), points[0]);
+        Some((dx.hypot(dy), (-dy).atan2(dx).to_degrees()))
+    }
+
+    /// Preview for `Scene::overlay`. `items` is the scene, for ghosts of what is being moved;
+    /// `color` gives a layer's RRGGBBAA.
+    pub fn preview(&self, items: &[Item], px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
+        const HINT: u32 = 0x8ab4f8ff;
+        let hair = 1. / px_per_mm.max(1e-6);
+        let item = |color, shape| Item { id: 0, layer: i32::MAX, color, shape };
+        let run = |points: &[XY], width: f64, color: u32| -> Vec<Item> {
+            points.windows(2).map(|p| item(color, Shape::Line(p[0], p[1], width))).collect()
+        };
+        let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
+        match &self.phase {
+            Phase::Idle | Phase::Pressed { .. } => vec![],
+            Phase::Marquee { from, to, .. } => {
+                boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
+            }
+            Phase::Carry { from, to, .. } => {
+                let d = sub(*to, *from);
+                items
+                    .iter()
+                    .filter(|i| self.selection.contains(&i.id))
+                    .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i })
+                    .collect()
+            }
+            Phase::Routing { legs, vias } => {
+                let last = legs.last().expect("a route has a leg");
+                let mut out = Vec::new();
+                for leg in legs {
+                    out.extend(run(&leg.points, self.rules.width, color(&leg.layer)));
+                }
+                let mut tail = vec![*last.points.last().expect("a leg has a start")];
+                tail.extend(self.route_tail(legs));
+                out.extend(run(&tail, self.rules.width, (color(&last.layer) & !0xff) | 0xb0));
+                for &at in vias {
+                    out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
+                    out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
+                }
+                out
+            }
+            Phase::Path { points } => {
+                let mut path = points.clone();
+                let last = *path.last().expect("a path has a start");
+                match &self.mode {
+                    Mode::Wire { bus } => {
+                        path.extend(elbow90(last, self.cursor, self.straight_first));
+                        let (layer, width) = if *bus { ("Buses", 0.3) } else { ("Wires", 0.1524) };
+                        run(&path, width, color(layer))
+                    }
+                    Mode::Graphic(GraphicKind::Rect) => boxed(normal(last, self.cursor), color(&self.layer)),
+                    Mode::Graphic(GraphicKind::Circle) => {
+                        let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
+                        vec![item(color(&self.layer), shape)]
+                    }
+                    Mode::Measure => {
+                        if path.len() == 1 {
+                            path.push(self.cursor);
+                        }
+                        run(&path, hair, HINT)
+                    }
+                    _ => {
+                        path.push(self.cursor);
+                        run(&path, self.graphic_width.max(hair), color(&self.layer))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn shifted(shape: &Shape, [dx, dy]: XY) -> Shape {
+    let m = |p: &XY| [p[0] + dx, p[1] + dy];
+    match shape {
+        Shape::Line(a, b, w) => Shape::Line(m(a), m(b), *w),
+        Shape::Circle(p, r, w) => Shape::Circle(m(p), *r, *w),
+        Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(m).collect(), *w),
+        Shape::Text(p, s, h, a) => Shape::Text(m(p), s.clone(), *h, *a),
+        Shape::Rect(p, s, a, r) => Shape::Rect(m(p), *s, *a, *r),
+        Shape::Arc(p, r, a, s, w) => Shape::Arc(m(p), *r, *a, *s, *w),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 1 at the origin, item 2 at (10, 0); wires and tracks connect at x = 20.
+    struct Fake;
+    impl Picker for Fake {
+        fn hit(&mut self, at: XY) -> Option<u64> {
+            [(1, [0., 0.]), (2, [10., 0.])].into_iter().find(|(_, p)| dist(*p, at) < 1.).map(|(id, _)| id)
+        }
+        fn within(&mut self, [x, _, r, _]: Rect, touching: bool) -> Vec<u64> {
+            let mut out = vec![];
+            for (id, at) in [(1, 0.), (2, 10.)] {
+                if (x <= at - 1. && r >= at + 1.) || (touching && x <= at + 1. && r >= at - 1.) {
+                    out.push(id);
+                }
+            }
+            out
+        }
+        fn connects(&mut self, at: XY) -> bool {
+            at[0] == 20.
+        }
+    }
+    fn click(t: &mut Tools, at: XY, clicks: usize, mods: Mods) -> Vec<Edit> {
+        t.moved(at, 0.1);
+        let mut out = t.down(at, at, clicks, mods, &mut Fake);
+        out.extend(t.up(at, &mut Fake));
+        out
+    }
+    const NONE: Mods = Mods { shift: false, ctrl: false };
+
+    #[test]
+    fn click_shift_ctrl_and_empty_space_select() {
+        let mut t = Tools::default();
+        click(&mut t, [0., 0.], 1, NONE);
+        click(&mut t, [10., 0.], 1, Mods { shift: true, ctrl: false });
+        assert_eq!(t.ids(), [1, 2]);
+        click(&mut t, [0., 0.], 1, Mods { shift: false, ctrl: true });
+        assert_eq!(t.ids(), [2]);
+        click(&mut t, [50., 50.], 1, NONE);
+        assert!(t.selection.is_empty());
+    }
+
+    #[test]
+    fn marquee_direction_decides_inside_or_touching() {
+        for (from, to, want) in [([-2., -2.], [10., 2.], vec![1]), ([10., 2.], [-2., -2.], vec![1, 2])] {
+            let mut t = Tools::default();
+            // press off any item so it starts a marquee
+            t.down([5., 5.], from, 1, NONE, &mut Fake);
+            t.moved(to, 0.1);
+            t.up(to, &mut Fake);
+            assert_eq!(t.ids(), want);
+        }
+    }
+
+    #[test]
+    fn dragging_moves_and_a_click_does_not() {
+        let mut t = Tools::default();
+        t.down([0., 0.], [0., 0.], 1, NONE, &mut Fake);
+        t.moved([0.05, 0.], 0.1);
+        assert!(t.up([0.05, 0.], &mut Fake).is_empty());
+        t.down([0., 0.], [0., 0.], 1, NONE, &mut Fake);
+        t.moved([3., 4.], 0.1);
+        assert_eq!(t.up([3., 4.], &mut Fake), [Edit::Move { ids: vec![1], delta: [3., 4.] }]);
+    }
+
+    #[test]
+    fn m_picks_up_under_the_cursor_and_escape_puts_it_back() {
+        let mut t = Tools::default();
+        t.moved([0., 0.], 0.1);
+        t.pick_up(true, false, &mut Fake);
+        t.moved([5., 0.], 0.1);
+        t.cancel();
+        assert!(!t.busy());
+        t.moved([0., 0.], 0.1);
+        t.pick_up(true, false, &mut Fake);
+        assert_eq!(click(&mut t, [5., 0.], 1, NONE), [Edit::Drag { ids: vec![1], delta: [5., 0.] }]);
+    }
+
+    #[test]
+    fn wire_bends_once_and_ends_on_a_connection() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Wire { bus: false });
+        assert!(click(&mut t, [0., 0.], 1, NONE).is_empty());
+        let made = click(&mut t, [20., 5.], 1, NONE);
+        assert_eq!(made, [Edit::Wire { points: vec![[0., 0.], [20., 0.], [20., 5.]], bus: false }]);
+        assert_eq!(t.mode(), &Mode::Wire { bus: false });
+    }
+
+    #[test]
+    fn double_click_ends_a_wire_in_open_space() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Wire { bus: true });
+        click(&mut t, [0., 0.], 1, NONE);
+        click(&mut t, [8., 0.], 1, NONE);
+        let made = click(&mut t, [8., 0.], 2, NONE);
+        assert_eq!(made, [Edit::Wire { points: vec![[0., 0.], [8., 0.]], bus: true }]);
+    }
+
+    #[test]
+    fn route_changes_layer_at_a_via() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.moved([10., 4.], 0.1);
+        t.via();
+        assert_eq!(t.layer, "B.Cu");
+        let made = click(&mut t, [20., 4.], 1, NONE);
+        let [Edit::Route { legs, vias, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!(vias, &[[10., 4.]]);
+        assert_eq!(legs[0], Leg { layer: "F.Cu".into(), points: vec![[0., 0.], [6., 0.], [10., 4.]] });
+        assert_eq!(legs[1], Leg { layer: "B.Cu".into(), points: vec![[10., 4.], [20., 4.]] });
+    }
+
+    #[test]
+    fn stepping_back_past_a_via_returns_to_its_layer() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.moved([10., 0.], 0.1);
+        t.via();
+        t.step_back();
+        assert_eq!(t.layer, "F.Cu");
+        assert!(t.busy());
+        t.step_back();
+        t.step_back();
+        assert!(!t.busy());
+    }
+
+    #[test]
+    fn zone_needs_three_corners_and_closes_on_its_start() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Zone);
+        for p in [[0., 0.], [5., 0.], [5., 5.]] {
+            assert!(click(&mut t, p, 1, NONE).is_empty());
+        }
+        let made = click(&mut t, [0., 0.], 1, NONE);
+        assert_eq!(made, [Edit::Zone { layer: "F.Cu".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]] }]);
+        click(&mut t, [0., 0.], 1, NONE);
+        assert!(t.finish().is_empty());
+    }
+
+    #[test]
+    fn escape_unwinds_operation_then_tool_then_selection() {
+        let mut t = Tools::default();
+        click(&mut t, [0., 0.], 1, NONE);
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.cancel();
+        assert_eq!((t.busy(), t.mode()), (false, &Mode::Route));
+        t.cancel();
+        assert_eq!((t.mode(), t.selection.len()), (&Mode::Select, 1));
+        t.cancel();
+        assert!(t.selection.is_empty());
+    }
+}
