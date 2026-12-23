@@ -1308,9 +1308,15 @@ pub fn parse(src: str) -> Board fails { Bad } {
         b.vars.insert("ISSUE_DATE", string(d, tb, "date"))
         b.vars.insert("REVISION", string(d, tb, "rev"))
         b.vars.insert("COMPANY", string(d, tb, "company"))
+        let c = tb + 1
+        while c < d.n[tb].after {
+            if d.n[c].list && head(d, c) == "comment" { b.vars.insert("COMMENT${word(d, c, 0)}", word(d, c, 1)) }
+            c = d.n[c].after
+        }
     }
     let pj: u64 = 2
     while pj < d.n[0].after {
+        // The project's own variables are read later and win over these.
         if d.n[pj].list && head(d, pj) == "property" { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
         pj = d.n[pj].after
     }
@@ -1371,13 +1377,72 @@ priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option
         for l in 0..64 { if has(layers, l) { return .Some(if b.names[l].is_empty() { layer_name(l) } else { b.names[l].clone() }) } }
     }
     if fp != NONE {
-        let f = b.fps[fp]
-        if key == "REFERENCE" { return .Some(f.reference.clone()) }
-        if key == "VALUE" { return .Some(expand(b, fp, layers, f.value, depth + 1)) }
-        if f.fields.get_view(key) is .Some(v) { return .Some(expand(b, fp, layers, v.to_owned(), depth + 1)) }
+        if own(b, fp, key, depth) is .Some(v) { return .Some(v) }
+    }
+    if refers(b, key) is .Some(x) {
+        // Another footprint's field, by uuid or reference. KiCad shows a failed one as `<Unresolved: ...>`.
+        let name: view str = key[x.1..key.len()]
+        if x.0 != NONE {
+            if own(b, x.0, name.to_owned(), depth) is .Some(v) { return .Some(v) }
+        }
+        return .Some("<Unresolved: $key>")
     }
     if b.vars.get_view(key) is .Some(v) { return .Some(expand(b, fp, layers, v.to_owned(), depth + 1)) }
+    // Nothing is selected while a board is checked, so the variant is the default one, without a name.
+    if key == "VARIANT" || key == "VARIANT_DESC" { return .Some("") }
+    // Title block fields that are not in the file are empty. The clock is not read here:
+    // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
+    if key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" { return .Some("") }
+    if key == "CURRENT_DATE" { return .Some("2000-01-01") }
+    if key == "CURRENT_TIME_HH_MM_SS" || key == "CURRENT_TIME_LOCALE" { return .Some("00:00:00") }
+    if key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9' { return .Some("") }
     .None
+}
+
+/// A variable of a footprint.
+priv fn own(b: Board, fp: u64, key: str, depth: u64) -> Option<str> {
+    let f = b.fps[fp]
+    let layers = bit(if f.back { 2 } else { 0 })
+    if key == "REFERENCE" { return .Some(f.reference.clone()) }
+    if key == "VALUE" { return .Some(expand(b, fp, layers, f.value, depth + 1)) }
+    if key == "LAYER" { return variable(b, NONE, layers, key, depth + 1) }
+    if key == "DNP" { return .Some(if f.dnp { "DNP" } else { "" }) }
+    if key == "FOOTPRINT_LIBRARY" || key == "FOOTPRINT_NAME" {
+        let colon: u64 = 0
+        while colon < f.lib_id.len() && f.lib_id.byte(colon) != ':' { colon += 1 }
+        let named = colon < f.lib_id.len()
+        if key == "FOOTPRINT_NAME" { return .Some("${f.lib_id[if named { colon + 1 } else { 0 }..f.lib_id.len()]}") }
+        return .Some("${f.lib_id[0..if named { colon } else { 0 }]}")
+    }
+    let paren: u64 = 0
+    while paren < key.len() && key.byte(paren) != '(' { paren += 1 }
+    if paren + 1 < key.len() && key.byte(key.len() - 1) == ')' {
+        let what: view str = key[0..paren]
+        let number: view str = key[paren + 1..key.len() - 1]
+        for k in f.first..f.first + f.count {
+            if b.items[k].kind != .Pad || b.pads[b.items[k].sub].number != number { continue }
+            let net: view str = b.nets[b.items[k].net].name
+            if what == "NET_NAME" { return .Some(net.to_owned()) }
+            if what == "SHORT_NET_NAME" {
+                let from: u64 = 0
+                for i in 0..net.len() { if net.byte(i) == '/' { from = i + 1 } }
+                return .Some("${net[from..net.len()]}")
+            }
+        }
+    }
+    if f.fields.get_view(key) is .Some(v) { return .Some(expand(b, fp, layers, v.to_owned(), depth + 1)) }
+    .None
+}
+
+/// Splits `U1:VALUE` into a footprint number, `NONE` when there is no such part, and where the field name starts.
+priv fn refers(b: Board, key: str) -> Option<(u64, u64)> {
+    let c: u64 = 0
+    while c < key.len() && key.byte(c) != ':' { c += 1 }
+    if c == key.len() { return .None }
+    let who: view str = key[0..c]
+    for f in 0..b.fps.len() { if b.items[b.fps[f].item].uuid.lower() == who.lower() { return .Some((f, c + 1)) } }
+    for f in 0..b.fps.len() { if b.fps[f].reference.lower() == who.lower() { return .Some((f, c + 1)) } }
+    .Some((NONE, c + 1))
 }
 
 /// Gives texts their drawn shape. With `again`, only those that use variables.
