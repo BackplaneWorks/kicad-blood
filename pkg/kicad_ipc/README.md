@@ -9,6 +9,13 @@ socket, so the C ABI can call it directly. `kicad_ipc_server` puts it behind a U
 An `Answer` with `again` set is waiting for a change: ask again with the same bytes after any other request, or at
 that time.
 
+## Inside another program
+
+`src/embed.blood` serves documents that a program already has open, so its person and the agents edit the same one.
+`attach` registers a document. Each request is wrapped in `lend` and `take_back`. The C ABI does this in
+`kb_ipc_dispatch`. Clients cannot open, close or revert documents there, or shut the server down (`AS_BUSY`). Routing
+previews (`Run*`) use `handle_apart`, which lends nothing, so a new `Run*` command must not touch `docs`.
+
 ## Who edits
 
 The client name in the request header is the actor. Only the name given by `--human-client` is the person; a request
@@ -25,6 +32,8 @@ wait instead (`ISC_DEFERRED`, `IDS_DEFERRED`), with the outcome in `GetNotices`.
 - Progress during a routing request. REQ/REP carries one reply, so the frames come back with the result.
 - Commands that read the saved files (`QueryStackupImpedance`, `SchGetHierarchy`, `SchQueryConnectivity`,
   `SchExportNetlist`) answer `AS_BUSY` while the open document has unsaved changes.
+- Teardrops are not regenerated. Deleting a track drops the generated ones it touched, and undo brings them back.
+  Moving or resizing a track leaves the old ones: refill in KiCad before fabrication.
 - `CommitRoute` keeps off every copper layer of a claimed area, also when the claim names one layer.
 
 `scripts/test-ipc.sh` runs all checks. `test/oracle_diff.py` compares answers byte for byte with `kicad-cli
