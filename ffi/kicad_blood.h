@@ -253,6 +253,12 @@ extern int32_t kb_doc_serialize(uint64_t doc, uint8_t *out_ptr, size_t out_len, 
 extern int32_t kb_engine_dispatch(const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hit_test(uint64_t doc, int64_t x, int64_t y, int64_t slack, const int32_t *layers_ptr, size_t layers_len, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hold(uint64_t doc, uint64_t uuid_hi, uint64_t uuid_lo, uint32_t on);
+extern int32_t kb_ipc_attach(uint64_t server, uint64_t doc, const uint8_t *path_ptr, size_t path_len);
+extern int32_t kb_ipc_close(uint64_t server);
+extern int32_t kb_ipc_detach(uint64_t server, uint64_t doc);
+extern int32_t kb_ipc_dispatch(uint64_t server, const uint8_t *request_ptr, size_t request_len, uint64_t waited_ms, uint64_t *reply, uint64_t *len, uint64_t *retry_ms);
+extern int32_t kb_ipc_new(const uint8_t *human_ptr, size_t human_len, uint64_t *server);
+extern int32_t kb_ipc_reply(uint64_t server, uint64_t reply, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_item_sexpr(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64_t uuid_lo, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_notices(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint32_t clear, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_redo(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len);
