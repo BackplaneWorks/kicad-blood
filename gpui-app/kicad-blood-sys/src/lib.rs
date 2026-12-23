@@ -1,0 +1,43 @@
+//! Generated dynamic bindings. Keep the loaded library alive as long as any
+//! document handle exists. No search relative to a design's working directory.
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
+
+#![cfg(blood_header)]
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+
+use std::path::PathBuf;
+
+/// KICAD_BLOOD_LIB overrides both packaged and development locations.
+fn library_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("KICAD_BLOOD_LIB") {
+        return std::fs::canonicalize(&path).map_err(|e| format!("KICAD_BLOOD_LIB {path:?}: {e}"));
+    }
+    let name = libloading::library_filename("kicad_blood");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let adjacent = exe.with_file_name(&name);
+    if adjacent.is_file() {
+        return Ok(adjacent);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for dir in ["build", "ffi", "."] {
+            let candidate = root.join(dir).join(&name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!(
+        "Missing {}. Set KICAD_BLOOD_LIB to the Blood shared library.",
+        adjacent.display()
+    ))
+}
+
+/// # Safety
+/// The installed library (including any environment override) must be trusted
+/// and implement the C ABI from the header used to build this crate.
+pub unsafe fn load() -> Result<Blood, String> {
+    let path = library_path()?;
+    unsafe { Blood::new(&path) }.map_err(|e| format!("Loading {}: {e}", path.display()))
+}

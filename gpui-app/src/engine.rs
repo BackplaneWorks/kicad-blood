@@ -1,0 +1,226 @@
+//! Safe document boundary between the GPUI editor and Blood.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerInfo {
+    pub id: i32,
+    pub name: String,
+    /// Packed RRGGBBAA, matching canvas::Item.
+    pub color: u32,
+    pub copper: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marker {
+    pub at: [f64; 2],
+    pub severity: String,
+    pub message: String,
+    pub ids: Vec<u64>,
+}
+
+impl LayerInfo {
+    pub fn new(id: i32, name: String) -> Self {
+        let color = (crate::theme::layer_color_u32(&name) << 8) | 0xff;
+        let copper = name.ends_with(".Cu");
+        Self {
+            id,
+            name,
+            color,
+            copper,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_uses_canvas_alpha_and_flags_copper() {
+        let front = LayerInfo::new(0, "F.Cu".into());
+        assert_eq!(front.color >> 8, crate::theme::layer_color_u32("F.Cu"));
+        assert_eq!(front.color & 255, 255);
+        assert!(front.copper);
+        assert!(LayerInfo::new(4, "In1.Cu".into()).copper);
+        assert!(!LayerInfo::new(42, "Edge.Cuts".into()).copper);
+    }
+}
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
+
+/// Commit a complete Blood writer result in the destination directory. Do not
+/// truncate a live design on failed writes, or replace a user's symlink.
+fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty writer output",
+        ));
+    }
+    let (target, permissions) = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
+            (fs::canonicalize(path)?, Some(meta.permissions()))
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "destination is not a writable file",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            (path.to_owned(), None)
+        }
+        Err(e) => return Err(e),
+    };
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".blood-{}-{n}.tmp", std::process::id()));
+        if tmp == target {
+            continue;
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        if let Some(mode) = permissions {
+            file.set_permissions(mode)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+#[test]
+fn writer_preserves_existing_bytes_on_invalid_output() {
+    let dir = std::env::temp_dir().join(format!("blood-save-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.data");
+    persist(&path, b"first\r\n").unwrap();
+    assert!(persist(&path, b"").is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"first\r\n");
+    persist(&path, b"second\r\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"second\r\n");
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+use crate::{
+    canvas::{Scene, XY},
+    editors::tools::Edit,
+};
+use std::path::PathBuf;
+
+type Properties = Vec<(String, String, bool)>;
+
+/// A document is opened by the background executor and moved to the pane.
+/// Mutations always happen through a unique borrow. The save point tracks
+/// history identities so undo back to the saved version clears the dirty flag.
+pub struct Document {
+    path: PathBuf,
+    engine: Box<dyn Session + Send>,
+    saved: u64,
+}
+
+trait Session {
+    fn revision(&self) -> u64;
+    fn render(&mut self) -> Result<Vec<u8>, String>;
+    fn scene(&mut self) -> Result<Scene, String>;
+    fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String>;
+    fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String>;
+    fn undo(&mut self) -> Result<(), String>;
+    fn redo(&mut self) -> Result<(), String>;
+    fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
+    fn properties(&mut self, id: u64) -> Result<Properties, String>;
+    fn check(&mut self) -> Result<Vec<Marker>, String>;
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let engine = open_session(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            saved: engine.revision(),
+            engine,
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn dirty(&self) -> bool {
+        self.saved != self.engine.revision()
+    }
+    pub fn save(&mut self) -> Result<(), String> {
+        self.save_as(&self.path.clone())
+    }
+    pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+        if self.path.extension() != path.extension() {
+            return Err("Save As requires the original KiCad file type".into());
+        }
+        let bytes = self.engine.render()?;
+        persist(path, &bytes).map_err(|e| format!("Saving {}: {e}", path.display()))?;
+        self.path = path.to_owned();
+        self.saved = self.engine.revision();
+        Ok(())
+    }
+    pub fn scene(&mut self) -> Result<Scene, String> {
+        self.engine.scene()
+    }
+    pub fn hit(&mut self, at: XY, tolerance_mm: f64) -> Result<Option<u64>, String> {
+        if !at.into_iter().all(f64::is_finite) || !tolerance_mm.is_finite() || tolerance_mm < 0. {
+            return Err("Invalid hit-test coordinates or tolerance".into());
+        }
+        self.engine.hit(at, tolerance_mm)
+    }
+    pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
+        self.engine.apply(edit)
+    }
+    pub fn undo(&mut self) -> Result<(), String> {
+        self.engine.undo()
+    }
+    pub fn redo(&mut self) -> Result<(), String> {
+        self.engine.redo()
+    }
+    pub fn layers(&mut self) -> Result<Vec<LayerInfo>, String> {
+        self.engine.layers()
+    }
+    pub fn properties(&mut self, id: u64) -> Result<Properties, String> {
+        self.engine.properties(id)
+    }
+    pub fn check(&mut self) -> Result<Vec<Marker>, String> {
+        self.engine.check()
+    }
+}
+
+fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    Err(format!(
+        "Cannot open {}: Blood document ABI unavailable (ffi/kicad_blood.h missing at build time)",
+        path.display()
+    ))
+}
+
+#[test]
+fn document_can_move_from_worker_to_ui() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Document>();
+}
