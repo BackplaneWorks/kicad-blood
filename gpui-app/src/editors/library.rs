@@ -804,8 +804,9 @@ impl LibraryEditor {
         const GHOST: u32 = 0xcbf1ffc0;
         let line = |shape| Item { id: 0, layer: 0, color: GHOST, shape };
         let hair = 1.5 / self.view.px_per_mm();
-        let [ox, oy] = [6. / self.view.px_per_mm(); 2];
-        let mut out = vec![line(Shape::Line([-ox, 0.], [ox, 0.], hair)), line(Shape::Line([0., -oy], [0., oy], hair))];
+        // The origin cross is in millimetres: the zoom is not known until the first layout. No width draws a hairline.
+        let o = self.kind.grid();
+        let mut out = vec![line(Shape::Line([-o, 0.], [o, 0.], 0.)), line(Shape::Line([0., -o], [0., o], 0.))];
         match &self.drag {
             Some(Drag::Move { from, to }) if from != to => {
                 let d = [to[0] - from[0], to[1] - from[1]];
@@ -1083,6 +1084,13 @@ impl LibraryEditor {
         self.sync(cx);
     }
 
+    /// Pointer position in the file's own axes, so it agrees with the X and Y fields.
+    fn status(&self) -> String {
+        let [x, y] = self.view.snap(self.view.cursor.unwrap_or_default());
+        // Adding zero turns -0 into 0.
+        format!("X {:.3}   Y {:.3}   Grid {} mm (N)", x + 0., y * self.kind.y() + 0., self.view.grid_mm)
+    }
+
     fn fields(&self) -> Vec<Field> {
         let Some(cell) = self.doc.cell(self.current) else { return vec![] };
         match self.selected.len() {
@@ -1198,7 +1206,7 @@ impl LibraryEditor {
             .bg(t.panel())
             .border_r_1()
             .border_color(t.line())
-            .child(div().px_2().py_1().text_color(t.dim()).child(format!("{} symbols", parts.len())))
+            .child(div().px_2().py_1().text_color(t.dim()).child(if parts.len() == 1 { "1 symbol".into() } else { format!("{} symbols", parts.len()) }))
             .child(
                 uniform_list(
                     "parts",
@@ -1403,7 +1411,7 @@ impl Render for LibraryEditor {
                     .border_t_1()
                     .border_color(t.line())
                     .text_color(t.dim())
-                    .child(self.view.status()),
+                    .child(self.status()),
             )
     }
 }

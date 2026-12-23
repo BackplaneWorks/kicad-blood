@@ -101,7 +101,7 @@ fn draw_pad(pen: &mut Pen, key: u64, n: &Sexpr) {
         // Fits the pad along its longer side and stays readable from the bottom or the right.
         let tall = size[1] > size[0];
         let long = size[0].max(size[1]);
-        let fit = (long * 0.8 / crate::canvas::text_width(&number).max(0.1)).min(least * 0.6);
+        let fit = (long * 0.8 / crate::canvas::text_width(&number).max(0.1)).min(least * 0.6).min(1.);
         let turn = (angle + if tall { 90. } else { 0. }).rem_euclid(180.);
         pen.text(key, NUMBER, c, &number, fit, turn, &[]);
     }
