@@ -1,0 +1,322 @@
+/// Tracks, arcs and vias between KiCad's file text and its API messages.
+/// Whatever either side can say that this model has no field for is refused by
+/// name, so writing an item back never drops part of it.
+namespace kicad_ipc
+
+pub const TRACE: u64 = 11
+pub const VIA: u64 = 12
+pub const ARC: u64 = 13
+
+/// KiCad's BoardLayer numbers.
+pub const F_CU: u64 = 3
+pub const B_CU: u64 = 34
+
+pub struct Unsupported { pub what: str }
+
+/// A setting that may be unset: 0 unset, 1 yes, 2 no, numbered as in the API.
+@derive(Copy, Eq)
+pub struct Side { pub mask: u64, pub cover: u64, pub plug: u64 }
+
+@derive(Copy, Eq)
+pub struct Teardrop {
+    pub enabled: bool
+    pub curved: bool
+    pub two: bool
+    pub prefer_zone: bool
+    pub max_length: i64
+    pub max_width: i64
+    pub length_ratio: f64
+    pub width_ratio: f64
+    pub track_ratio: f64
+}
+
+pub const TEARDROP: Teardrop = Teardrop {
+    enabled: false, curved: false, two: true, prefer_zone: true, max_length: 1000000, max_width: 2000000,
+    length_ratio: 0.5, width_ratio: 1.0, track_ratio: 0.9,
+}
+
+@derive(Copy)
+pub struct Pos { pub x: i64, pub y: i64 }
+
+pub struct Copper {
+    pub kind: u64
+    pub id: str = ""
+    pub start: Pos = Pos { x: 0, y: 0 }
+    pub mid: Pos = Pos { x: 0, y: 0 }
+    pub end: Pos = Pos { x: 0, y: 0 }
+    /// Track width or via diameter.
+    pub width: i64 = 0
+    pub locked: bool = false
+    /// Track layer, or a via's upper layer.
+    pub layer: u64 = 0
+    pub net: str = ""
+    pub drill: i64 = 0
+    /// API DrillShape. Files always mean a circle.
+    pub drill_shape: u64 = 1
+    pub bottom: u64 = 0
+    /// API ViaType: 1 through, 2 blind and buried (old), 3 micro, 4 blind, 5 buried.
+    pub via_type: u64 = 1
+    /// API UnconnectedLayerRemoval; 1 keeps every ring.
+    pub rings: u64 = 1
+    pub free: bool = false
+    pub front: Side = Side { mask: 0, cover: 0, plug: 0 }
+    pub back: Side = Side { mask: 0, cover: 0, plug: 0 }
+    pub cap: u64 = 0
+    pub fill: u64 = 0
+    pub teardrop: Teardrop = TEARDROP
+}
+
+priv const TECH: [str; 16] = [
+    "B.Adhes", "F.Adhes", "B.Paste", "F.Paste", "B.SilkS", "F.SilkS", "B.Mask", "F.Mask",
+    "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User", "Edge.Cuts", "Margin", "B.CrtYd", "F.CrtYd",
+]
+
+/// File name of an API layer number, "" for a number that is no layer.
+pub fn layer_text(n: u64) -> str {
+    if n == F_CU { return "F.Cu" }
+    if n == B_CU { return "B.Cu" }
+    if n > F_CU && n < B_CU { return "In${n - 3}.Cu" }
+    if n >= 35 && n <= 50 { return TECH[n - 35].clone() }
+    if n == 51 { return "B.Fab" }
+    if n == 52 { return "F.Fab" }
+    if n >= 53 && n <= 61 { return "User.${n - 52}" }
+    if n >= 63 && n <= 98 { return "User.${n - 53}" }
+    ""
+}
+
+/// API layer number of a file layer name, 0 when there is none.
+pub fn layer_number(name: str) -> u64 {
+    for n in 3u64..99 { if layer_text(n) == name { return n } }
+    0
+}
+
+pub fn quoted(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 2)
+    o.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' { o.push_byte('\\') }
+        if c == '\n' { o.push_str("\\n") }
+        else if c == '\r' { o.push_str("\\r") }
+        else { o.push_byte(c) }
+    }
+    o.push_byte('"')
+    o.to_str() ?? "\"\""
+}
+
+priv struct Reader { text: str, nodes: Vec<kicad_sexpr.Node> }
+
+/// Word `k` after a list's name, unquoted; "" when there is none.
+priv fn word(r: Reader, list: u64, k: u64) -> str {
+    let j = list + 2 + k
+    if j >= r.nodes[list].after || r.nodes[j].list { return "" }
+    let n = r.nodes[j]
+    let raw = r.text[n.start..n.end].clone()
+    kicad_scene.unquote(raw)
+}
+
+priv fn mm(r: Reader, list: u64, k: u64) -> i64 { kicad_scene.nano(word(r, list, k)) }
+
+priv fn point(r: Reader, list: u64) -> Pos { Pos { x: mm(r, list, 0), y: mm(r, list, 1) } }
+
+priv fn truth(r: Reader, list: u64) -> bool fails { Unsupported } {
+    let w = word(r, list, 0)
+    if w == "yes" || w == "true" || w.is_empty() { return true }
+    if w == "no" || w == "false" { return false }
+    fail Unsupported { what: w }
+}
+
+priv fn tri(r: Reader, list: u64) -> u64 fails { Unsupported } {
+    if word(r, list, 0) == "none" { return 0 }
+    if truth(r, list)? { 1 } else { 2 }
+}
+
+priv fn sides(r: Reader, list: u64) -> (u64, u64) fails { Unsupported } {
+    let front: u64 = 0
+    let back: u64 = 0
+    let j = list + 2
+    while j < r.nodes[list].after {
+        let n = r.nodes[j]
+        if !n.list {
+            // Before 2025 the sides were bare words, each meaning yes.
+            let w: view str = r.text[n.start..n.end]
+            if w == "front" { front = 1 } else if w == "back" { back = 1 }
+            else if w != "none" { fail Unsupported { what: w.to_owned() } }
+        } else {
+            let h = r.nodes[j + 1]
+            let w: view str = r.text[h.start..h.end]
+            if w == "front" { front = tri(r, j)? } else if w == "back" { back = tri(r, j)? }
+            else { fail Unsupported { what: w.to_owned() } }
+        }
+        j = n.after
+    }
+    (front, back)
+}
+
+priv fn number(s: str) -> f64 fails { Unsupported } {
+    try { std.num.parse_f64(s)? } catch { _ => fail Unsupported { what: s.clone() } }
+}
+
+priv fn teardrop(r: Reader, list: u64) -> Teardrop fails { Unsupported } {
+    // The writer leaves the node out when every value is the default.
+    let t = TEARDROP
+    let j = list + 2
+    while j < r.nodes[list].after {
+        if !r.nodes[j].list { fail Unsupported { what: "teardrops" } }
+        let h = r.nodes[j + 1]
+        let w = r.text[h.start..h.end].clone()
+        match w {
+            "enabled" => { t.enabled = truth(r, j)? }
+            "curved_edges" => { t.curved = truth(r, j)? }
+            "allow_two_segments" => { t.two = truth(r, j)? }
+            "prefer_zone_connections" => { t.prefer_zone = truth(r, j)? }
+            "max_length" => { t.max_length = mm(r, j, 0) }
+            "max_width" => { t.max_width = mm(r, j, 0) }
+            "best_length_ratio" => { t.length_ratio = number(word(r, j, 0))? }
+            "best_width_ratio" => { t.width_ratio = number(word(r, j, 0))? }
+            "filter_ratio" => { t.track_ratio = number(word(r, j, 0))? }
+            _ => fail Unsupported { what: "teardrops $w" }
+        }
+        j = r.nodes[j].after
+    }
+    t
+}
+
+/// The API type a serialized item has, 0 for all but tracks, arcs and vias.
+pub fn kind_of(text: str) -> u64 {
+    if text.starts_with("(segment") { TRACE } else if text.starts_with("(via") { VIA }
+    else if text.starts_with("(arc") { ARC } else { 0 }
+}
+
+/// Read a serialized track, arc or via. `numbered` holds the names of a file
+/// from before nets were named in place.
+pub fn from_text(text: str, numbered: Map<str, str>) -> Copper fails { Unsupported } {
+    let kind = kind_of(text)
+    if kind == 0 { fail Unsupported { what: "this kind of item" } }
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => fail Unsupported { what: "malformed text" } }
+    let r = Reader { text: text.clone(), nodes: move nodes }
+    let c = Copper { kind }
+    if kind != VIA { c.via_type = 0 }
+    let j: u64 = 2
+    while j < r.nodes.len() {
+        let n = r.nodes[j]
+        if !n.list {
+            let w = r.text[n.start..n.end].clone()
+            match w {
+                "blind" => { c.via_type = 4 }
+                "buried" => { c.via_type = 5 }
+                "micro" => { c.via_type = 3 }
+                "locked" => { c.locked = true }
+                _ => fail Unsupported { what: w }
+            }
+            j = n.after
+            continue
+        }
+        let h = r.nodes[j + 1]
+        let w = r.text[h.start..h.end].clone()
+        match w {
+            "start" | "at" => { c.start = point(r, j) }
+            "mid" => { c.mid = point(r, j) }
+            "end" => { c.end = point(r, j) }
+            "width" | "size" => { c.width = mm(r, j, 0) }
+            "drill" => { c.drill = mm(r, j, 0) }
+            "locked" => { c.locked = truth(r, j)? }
+            "free" => { c.free = truth(r, j)? }
+            "uuid" | "tstamp" => { c.id = word(r, j, 0) }
+            "layer" => { c.layer = named(word(r, j, 0))? }
+            "layers" => {
+                if kind != VIA || !word(r, j, 2).is_empty() { fail Unsupported { what: "track on several layers" } }
+                c.layer = named(word(r, j, 0))?
+                c.bottom = named(word(r, j, 1))?
+            }
+            "net" => {
+                let name = word(r, j, 0)
+                let atom = r.nodes[j + 2]
+                c.net = if r.text.byte(atom.start) == '"' { name } else { numbered.lookup(name) ?? "" }
+            }
+            "remove_unused_layers" => { if truth(r, j)? { fail Unsupported { what: w } } }
+            "keep_end_layers" => {}
+            "start_end_only" => { if truth(r, j)? { c.rings = 4 } }
+            "tenting" => { let (f, b) = sides(r, j)?; c.front.mask = f; c.back.mask = b }
+            "covering" => { let (f, b) = sides(r, j)?; c.front.cover = f; c.back.cover = b }
+            "plugging" => { let (f, b) = sides(r, j)?; c.front.plug = f; c.back.plug = b }
+            "capping" => { c.cap = tri(r, j)? }
+            "filling" => { c.fill = tri(r, j)? }
+            "teardrops" => { c.teardrop = teardrop(r, j)? }
+            _ => fail Unsupported { what: w }
+        }
+        j = n.after
+    }
+    c
+}
+
+priv fn named(name: str) -> u64 fails { Unsupported } {
+    let n = layer_number(name)
+    if n == 0 { fail Unsupported { what: "layer $name" } }
+    n
+}
+
+priv fn pair(p: Pos) -> str { "${kicad_scene.millimetres(p.x)} ${kicad_scene.millimetres(p.y)}" }
+
+priv fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
+
+priv fn tri_word(v: u64) -> str { if v == 1 { "yes" } else if v == 2 { "no" } else { "none" } }
+
+priv fn ratio(v: f64) -> str {
+    let s = "$v"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+priv fn sides_text(mut o: str, name: str, front: u64, back: u64) {
+    if front == 0 && back == 0 { return }
+    o.push("\n\t\t($name\n\t\t\t(front ${tri_word(front)})\n\t\t\t(back ${tri_word(back)})\n\t\t)")
+}
+
+/// KiCad 10 file text, in its writer's order and indentation.
+pub fn to_text(c: Copper) -> str {
+    let o = ""
+    let at = "\n\t\t"
+    if c.kind == VIA {
+        o.push("(via")
+        o.push(match c.via_type { 3 => " micro", 4 => " blind", 5 => " buried", _ => "" })
+        o.push("$at(at ${pair(c.start)})$at(size ${kicad_scene.millimetres(c.width)})$at(drill ${kicad_scene.millimetres(c.drill)})")
+        o.push("$at(layers ${quoted(layer_text(c.layer))} ${quoted(layer_text(c.bottom))})")
+        if c.rings == 4 { o.push("$at(start_end_only yes)") }
+        if c.locked { o.push("$at(locked yes)") }
+        if c.free { o.push("$at(free yes)") }
+        sides_text(mut o, "tenting", c.front.mask, c.back.mask)
+        if c.cap != 0 { o.push("$at(capping ${tri_word(c.cap)})") }
+        sides_text(mut o, "covering", c.front.cover, c.back.cover)
+        sides_text(mut o, "plugging", c.front.plug, c.back.plug)
+        if c.fill != 0 { o.push("$at(filling ${tri_word(c.fill)})") }
+        if c.teardrop != TEARDROP {
+            let t = c.teardrop
+            let sub = "\n\t\t\t"
+            o.push("$at(teardrops$sub(best_length_ratio ${ratio(t.length_ratio)})$sub(max_length ${kicad_scene.millimetres(t.max_length)})")
+            o.push("$sub(best_width_ratio ${ratio(t.width_ratio)})$sub(max_width ${kicad_scene.millimetres(t.max_width)})")
+            o.push("$sub(curved_edges ${yes(t.curved)})$sub(filter_ratio ${ratio(t.track_ratio)})$sub(enabled ${yes(t.enabled)})")
+            o.push("$sub(allow_two_segments ${yes(t.two)})$sub(prefer_zone_connections ${yes(t.prefer_zone)})$at)")
+        }
+    } else {
+        o.push(if c.kind == ARC { "(arc" } else { "(segment" })
+        o.push("$at(start ${pair(c.start)})")
+        if c.kind == ARC { o.push("$at(mid ${pair(c.mid)})") }
+        o.push("$at(end ${pair(c.end)})$at(width ${kicad_scene.millimetres(c.width)})")
+        if c.locked { o.push("$at(locked yes)") }
+        o.push("$at(layer ${quoted(layer_text(c.layer))})")
+    }
+    o.push("$at(net ${quoted(c.net)})$at(uuid \"${c.id}\")\n\t)")
+    o
+}
+
+/// Copper layers a via crosses on a board with `copper` layers, ordered by
+/// KiCad's internal layer ids: front, back, then inner.
+pub fn span(top: u64, bottom: u64, copper: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if top == F_CU { out.push(F_CU) }
+    if bottom == B_CU { out.push(B_CU) }
+    let last = if bottom == B_CU { copper + 1 } else { bottom }
+    let n = if top == F_CU { F_CU + 1 } else { top }
+    while n <= last && n < B_CU { out.push(n); n += 1 }
+    out
+}

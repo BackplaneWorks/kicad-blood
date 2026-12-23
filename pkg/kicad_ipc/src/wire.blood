@@ -1,0 +1,194 @@
+/// Protobuf wire format, by field number. Messages are read in place from the
+/// request bytes; the few KiCad messages served here need no generated code.
+namespace kicad_ipc
+
+/// One field. `n` is the varint or fixed value; `from..to` the bytes of a
+/// length-delimited one.
+@derive(Copy)
+pub struct Field { pub num: u64, pub wire: u64, pub n: u64, pub from: u64, pub to: u64 }
+
+priv const STOP: Field = Field { num: 0, wire: 9, n: 0, from: 0, to: 0 }
+
+priv fn varint(b: [u8], mut at: u64, mut ok: bool) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() && shift < 64 {
+        let c = b[at].to_u64()
+        at += 1
+        let part = c & 127
+        // The tenth byte holds one bit.
+        if shift == 63 && part > 1 { ok = false; return 0 }
+        v = v | (part << shift)
+        if c < 128 { return v }
+        shift += 7
+    }
+    ok = false
+    0
+}
+
+/// The field at `at`, moving past it. Field number 0 means the end or, with
+/// `ok` cleared, bytes that are no message.
+pub fn step(b: [u8], mut at: u64, mut ok: bool) -> Field {
+    if at >= b.len() { return STOP }
+    let key = varint(b, mut at, mut ok)
+    if !ok { return STOP }
+    let f = Field { num: key >> 3, wire: key & 7, n: 0, from: 0, to: 0 }
+    if f.num == 0 { ok = false; return STOP }
+    if f.wire == 0 {
+        f.n = varint(b, mut at, mut ok)
+    } else if f.wire == 2 {
+        let n = varint(b, mut at, mut ok)
+        if ok && n > b.len() - at { ok = false }
+        if ok { f.from = at; f.to = at + n; at += n }
+    } else if f.wire == 1 || f.wire == 5 {
+        let n: u64 = if f.wire == 1 { 8 } else { 4 }
+        if n > b.len() - at { ok = false; return STOP }
+        for i in 0..n { f.n = f.n | (b[at + i].to_u64() << (8 * i)) }
+        at += n
+    } else { ok = false }
+    if ok { f } else { STOP }
+}
+
+/// All fields, or none when the bytes are no message.
+pub fn fields(b: [u8]) -> Option<Vec<Field>> {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if !ok { return .None }
+        if f.num == 0 { break }
+        out.push(f)
+    }
+    .Some(move out)
+}
+
+/// The last field `num`: proto3 keeps the last value of a singular field.
+pub fn find(b: [u8], num: u64) -> Option<Field> {
+    let hit: Option<Field> = .None
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if f.num == 0 { break }
+        if f.num == num { hit = .Some(f) }
+    }
+    hit
+}
+
+pub fn has(b: [u8], num: u64) -> bool { find(b, num).is_some() }
+
+pub fn uint(b: [u8], num: u64) -> u64 {
+    if find(b, num) is .Some(f) { f.n } else { 0 }
+}
+
+pub fn int(b: [u8], num: u64) -> i64 { signed(uint(b, num)) }
+
+pub fn double(b: [u8], num: u64) -> f64 { std.f64.from_bits(uint(b, num)) }
+
+/// Bytes of a submessage or string, empty when absent.
+pub fn part(b: [u8], num: u64) -> [u8] from b {
+    if find(b, num) is .Some(f) { b[f.from..f.to] } else { b[0..0] }
+}
+
+pub fn text(b: [u8], num: u64) -> str { std.bytes.to_str(part(b, num)) ?? "" }
+
+pub fn every(b: [u8], num: u64) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if f.num == 0 { break }
+        if f.num == num { out.push(f) }
+    }
+    out
+}
+
+/// A repeated enum or integer, packed or not.
+pub fn uints(b: [u8], num: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in every(b, num) {
+        if f.wire != 2 { out.push(f.n); continue }
+        let inner = b[f.from..f.to]
+        let at: u64 = 0
+        let ok = true
+        while ok && at < inner.len() {
+            let v = varint(inner, mut at, mut ok)
+            if ok { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Whether every field of `b` is one of `known`.
+pub fn only(b: [u8], known: [u64]) -> bool {
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(b, mut at, mut ok)
+        if f.num == 0 { break }
+        let hit = false
+        for k in known { if k == f.num { hit = true } }
+        if !hit { return false }
+    }
+    ok
+}
+
+pub fn signed(v: u64) -> i64 {
+    if v < 9223372036854775808 { v.to_i64() } else { -((18446744073709551615 - v).to_i64()) - 1 }
+}
+
+pub fn unsigned(v: i64) -> u64 {
+    if v >= 0 { v.to_u64() } else { 18446744073709551615 - (-(v + 1)).to_u64() }
+}
+
+pub fn push_varint(mut o: std.bytes.Bytes, value: u64) {
+    let v = value
+    while v >= 128 {
+        o.push_byte(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    o.push_byte(v.to_u8())
+}
+
+/// Zero, false and "" are left out, as proto3 does.
+pub fn put_uint(mut o: std.bytes.Bytes, num: u64, v: u64) {
+    if v == 0 { return }
+    push_varint(mut o, num << 3)
+    push_varint(mut o, v)
+}
+
+pub fn put_int(mut o: std.bytes.Bytes, num: u64, v: i64) { put_uint(mut o, num, unsigned(v)) }
+
+pub fn put_bool(mut o: std.bytes.Bytes, num: u64, v: bool) { if v { put_uint(mut o, num, 1) } }
+
+pub fn put_double(mut o: std.bytes.Bytes, num: u64, v: f64) {
+    let bits = std.f64.to_bits(v)
+    if bits == 0 { return }
+    push_varint(mut o, (num << 3) | 1)
+    o.push_u64_le(bits)
+}
+
+pub fn put_text(mut o: std.bytes.Bytes, num: u64, s: str) {
+    if s.is_empty() { return }
+    push_varint(mut o, (num << 3) | 2)
+    push_varint(mut o, s.len())
+    o.push_str(s)
+}
+
+/// A string of a repeated field, or a submessage: written even when empty.
+pub fn put_part(mut o: std.bytes.Bytes, num: u64, b: [u8]) {
+    push_varint(mut o, (num << 3) | 2)
+    push_varint(mut o, b.len())
+    o.push_bytes(b)
+}
+
+pub fn put_message(mut o: std.bytes.Bytes, num: u64, m: std.bytes.Bytes) { put_part(mut o, num, m.view_of()) }
+
+/// A message whose only field is string 1: KIID, and the v2 JSON carrier.
+pub fn put_id(mut o: std.bytes.Bytes, num: u64, id: str) {
+    let m = std.bytes.Bytes.new()
+    put_text(mut m, 1, id)
+    put_message(mut o, num, m)
+}
