@@ -686,7 +686,7 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
 /// What a clean report does not vouch for.
 const NOT_CHECKED: [str; 10] = [
     "connection width", "copper slivers", "differential pair arcs", "tuning profiles", "length and skew"
-    "creepage", "library and schematic parity", "TrueType text strokes", "drawing sheet text", "exclusions"
+    "creepage", "library and schematic parity", "uncached and multi-contour TrueType glyphs", "drawing sheet text", "exclusions"
 ]
 
 /// One kind of check over a stretch of its item list.
@@ -924,6 +924,33 @@ priv fn rim(b: pcbnew.board.Board, q: pcbnew.geom.Prim) -> Vec<pcbnew.geom.P> {
     out
 }
 
+/// KiCad's outline font check measures loss of contours or more than 10%
+/// area after opening each cached character by half the minimum line width.
+/// Cached outlines may contain holes joined to the exterior by a doubled edge.
+priv fn collapsed(geo: pcbnew.geom.Geo, cache: pcbnew.geom.Span, width: i64) -> bool {
+    let radius = width / 2
+    if radius <= 0 { return false }
+    for j in cache.first..cache.first + cache.len {
+        let prim = geo.prims[j]
+        let points: Vec<pcbnew.polygon.Point> = []
+        for k in prim.first..prim.first + prim.len {
+            let p = geo.pts[k]
+            points.push(pcbnew.polygon.point(p.x, p.y))
+        }
+        let glyph = pcbnew.polygon.boolean([move points], [], .Union)
+        let inner = pcbnew.polygon.offset(glyph, -radius, 2)
+        // The file stores one outline per primitive. Simplification can
+        // split a doubled bridge into an explicit hole during deflation.
+        if inner.len() != 1 { return true }
+        let area = pcbnew.polygon.area2(glyph)
+        if area == 0 { continue }
+        let opened = pcbnew.polygon.offset(inner, radius, 2)
+        let diff = pcbnew.polygon.area2(opened) - area
+        if diff > area / 10 || diff < -(area / 10) { return true }
+    }
+    false
+}
+
 priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     for i in on {
@@ -939,8 +966,16 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         let t = b.texts[it.sub]
         if !t.visible { continue }
         let l = low(it.layers)
-        if !t.outline_font {
-            let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
+        let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
+        if t.outline_font {
+            let minimum = f.min ?? 0
+            if f.severity != .Ignore && collapsed(b.geo, t.cache, minimum) {
+                let v = single("line_width", i, it.at, l)
+                v.limit = minimum
+                v.rule = f.rule
+                add(mut log, b, s, move v)
+            }
+        } else {
             range(mut log, run, s, b, "line_width", i, f, t.thick, t.thick, it.at, l)
         }
         let g = pcbnew.rules.find(r, b, .TextHeight, i, NONE, l)
