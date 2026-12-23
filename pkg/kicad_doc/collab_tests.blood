@@ -1,0 +1,96 @@
+namespace kicad_doc
+
+priv fn edit_area(x: i64) -> Region {
+    Region { x1: x, x2: x+9, y1: 0, y2: 10, layers: 1 }
+}
+
+test "one human and three agents commit the same base in every delivery order" {
+    let actors = ["", "agent:a", "agent:b", "agent:c"]
+    let keys = [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+        "00000000-0000-4000-8000-000000000004"
+    ]
+    let runs: u64 = 0
+    for i in 0..4 {
+        for j in 0..4 {
+            if j == i { continue }
+            for k in 0..4 {
+                if k == i || k == j { continue }
+                let order = [i, j, k, 6-i-j-k]
+                let d = new()
+                for n in 0..4 {
+                    let r = claim(mut d.leases, actors[n], n == 0, [keys[n].clone()], [edit_area(n.to_i64()*10)], 1, 100)
+                    assert r.status == "ok"
+                }
+                for n in order {
+                    let op = put(keys[n], "$n", "0")
+                    let r = atomic_at(mut d, 0, actors[n], "place", [op], [edit_area(n.to_i64()*10)], 2)
+                    assert r.status == "OK"
+                }
+                assert sequence(d) == 4 && count(d) == 4
+                let events = subscribe(d, 0, 4)
+                for n in 0..4 {
+                    assert events.events[n].base_seq == 0
+                    assert events.events[n].rebased == (n > 0)
+                    assert events.events[n].actor == actors[order[n]]
+                    assert undo_actor(mut d, actors[n]).status == "OK"
+                    for m in 0..4 { assert d.items.contains(keys[m]) == (m != n) }
+                    assert redo_actor(mut d, actors[n]).status == "OK"
+                    assert d.items.get(keys[n])?.fields.get("x")? == "$n"
+                }
+                runs += 1
+            }
+        }
+    }
+    assert runs == 24
+}
+
+test "preemption blocks foreign moves and undo until heartbeat expiry" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let other = "00000000-0000-4000-8000-000000000002"
+    let a = claim(mut d.leases, "agent:a", false, [id.clone()], [edit_area(20)], 1, 100)
+    assert atomic_at(mut d, 0, "agent:a", "move", [put(id,"20","0")], [edit_area(0), edit_area(20)], 2).status == "OK"
+    let h = claim(mut d.leases, "", true, [id.clone()], [edit_area(20)], 3, 10)
+    assert h.preempted.contains(a.token)
+    assert heartbeat(mut d.leases, "", h.token, 10, 10)
+    let busy = atomic_at(mut d, 1, "agent:b", "enter", [put(other,"20","2")], [edit_area(20)], 15)
+    assert busy.status == "BUSY" && busy.conflict_token == h.token
+    assert busy.conflict_region == .Some(edit_area(20))
+    assert undo_actor(mut d, "agent:a").status == "BUSY"
+    assert atomic(mut d, 1, "agent:a", "overwrite", [put(id,"1","0")]).conflict_id == id
+    assert atomic_at(mut d, 1, "agent:b", "elsewhere", [put(other,"40","2")], [edit_area(40)], 16).status == "OK"
+    advance_time(mut d, 20)
+    assert undo_actor(mut d, "agent:a").status == "OK"
+    assert d.items.contains(other)
+}
+
+test "same UUID conflict reports deletion even when an item has been recreated" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let _ = atomic(mut d, 0, "", "create", [put(id,"1","2")])
+    let _ = atomic(mut d, 1, "agent:b", "remove", [Edit { id: id.clone(), value: .None }])
+    let failure = atomic(mut d, 1, "agent:c", "stale", [put(id,"3","4")])
+    assert failure.status == "STALE" && failure.conflict_id == id && failure.conflict_actor == "agent:b"
+    assert failure.conflict_seq == 2 && failure.delta.events[0].deleted[0] == id
+    assert undo_actor(mut d, "").status == "DEPENDENCY"
+    assert undo_actor(mut d, "agent:b").status == "OK"
+    assert atomic(mut d, 1, "agent:c", "old", [put(id,"3","4")]).status == "STALE"
+    assert atomic(mut d, 3, "agent:c", "new", [put(id,"3","4")]).status == "OK"
+    assert redo_actor(mut d, "agent:b").status == "DEPENDENCY"
+}
+
+test "equal bytes after a foreign rewrite are still a dependency" {
+    let d = new()
+    let id = "00000000-0000-4000-8000-000000000001"
+    let _ = atomic(mut d, 0, "", "create", [put(id,"1","2")])
+    let _ = atomic(mut d, 1, "agent:b", "move", [put(id,"2","2")])
+    let _ = atomic(mut d, 2, "agent:b", "move back", [put(id,"1","2")])
+    assert undo_actor(mut d, "").status == "DEPENDENCY"
+    assert undo(mut d, "agent:b") && undo(mut d, "agent:b")
+    assert undo(mut d, "") && count(d) == 0
+    assert redo_actor(mut d, "agent:b").status == "DEPENDENCY"
+    assert redo(mut d, "") && redo(mut d, "agent:b") && redo(mut d, "agent:b")
+}

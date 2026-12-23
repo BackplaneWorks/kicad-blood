@@ -32,7 +32,8 @@ pub struct Notice {
 priv struct Group {
     regions: Vec<Region>
     structural: bool
-    expected: Vec<Edit>
+    expected: Vec<u64>
+    restore_versions: Vec<u64> = []
     actor: str
     description: str
     edits: Vec<Edit>
@@ -51,6 +52,7 @@ pub struct Document {
     pub leases: LeaseBook
     clock: u64
     writes: Map<str, Stamp>
+    versions: Map<str, u64>
     barrier: Stamp
     file_backed: bool,
     items: Map<str, Item>
@@ -67,7 +69,7 @@ pub struct Document {
 
 pub fn new() -> Document {
     Document {
-        leases: lease_book(), clock: 0, writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
+        leases: lease_book(), clock: 0, versions: Map.new(), writes: Map.new(), barrier: Stamp { seq: 0, actor: "" },
         file_backed: false, items: Map.new(), snapshots: Map.new(), history: [], future: [], pending: [], notices: [],
         log: [], seq: 0, held: Set.new(), defer_deletes: false
     }
@@ -120,11 +122,19 @@ priv fn notify(mut doc: Document, actor: str, kind: str, id: str) {
 priv fn apply(mut doc: Document, g: Group, rebased: bool, undoing: bool) -> Group {
     doc.seq += 1
     let c = Change {
-        base_seq: g.seq, seq: doc.seq, actor: g.actor.clone(), description: g.description.clone(),
+        base_seq: if undoing { doc.seq-1 } else { g.seq }, seq: doc.seq, actor: g.actor.clone(), description: g.description.clone(),
         created: [], modified: [], deleted: [], rebased: rebased, undo: undoing
     }
     let inverse: Vec<Edit> = []
-    for e in g.edits {
+    let expected: Vec<u64> = []
+    let restore_versions: Vec<u64> = []
+    for i in 0..g.edits.len() {
+        let e = g.edits[i]
+        let previous = doc.versions.get(e.id) ?? 0
+        let version = if undoing { g.restore_versions[i] } else { doc.seq }
+        restore_versions.push(previous)
+        expected.push(version)
+        doc.versions.insert(e.id.clone(), version)
         doc.writes.insert(e.id.clone(), Stamp { seq: doc.seq, actor: g.actor.clone() })
         let old = doc.items.remove(e.id)
         if e.value is .Some(v) {
@@ -137,15 +147,11 @@ priv fn apply(mut doc: Document, g: Group, rebased: bool, undoing: bool) -> Grou
     if doc.log.len() == 4096 {
         doc.log[(doc.seq - 1) % 4096] = move c
     } else { doc.log.push(move c) }
-    Group { regions: g.regions.clone(), structural: g.structural, expected: g.edits.clone(), actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
+    Group { regions: g.regions.clone(), structural: g.structural, expected: move expected, restore_versions: move restore_versions, actor: g.actor.clone(), description: g.description.clone(), edits: move inverse, seq: doc.seq }
 }
 
 priv fn commit(mut doc: Document, g: Group, rebased: bool) {
-    let keep: Vec<Group> = []
-    for r in doc.future {
-        if r.actor != g.actor { keep.push(r.clone()) }
-    }
-    doc.future = move keep
+    doc.future.retain { r => r.actor != g.actor }
     let inverse = apply(mut doc, g, rebased, false)
     doc.history.push(move inverse)
 }

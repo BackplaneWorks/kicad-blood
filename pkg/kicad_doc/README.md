@@ -10,19 +10,21 @@ expression and UUID and retains the original gaps, comments and other nodes.
 It does not check KiCad's item schema. The standalone `new()` model also
 accepts named field maps, which have no automatic S-expression encoding.
 
-The empty actor means the person. An exclusive hold rejects agent batches.
+The empty actor means the local person. Give every other session its own actor ID.
 Duplicate IDs, noncanonical IDs and missing deletes reject the entire batch.
 Otherwise each unheld edit commits in one group and each deferred edit queues
 individually. Set `held` and `defer_deletes` from editor state, clear them as
 tools finish and call `release(mut doc)` to retry queued work in arrival order.
-Read `notices(mut doc, actor, clear)` for deferred, dropped, rebased and
-undo_took_back outcomes. For raw items, concurrent edits to distinct unique
+Read `notices(mut doc, actor, clear)` for deferred, dropped and rebased outcomes. For raw items, concurrent edits to distinct unique
 child lists can merge. Conflicts, repeated names and structural changes can
 drop the queued edit with a notice. The editor collision prompt and full
 protobuf field merge remain separate integration work.
 
-`undo` and `redo` select the newest group for an actor. A person's undo can
-invalidate later overlapping agent groups. `changes(doc, since)` returns up
+`undo` and `redo` select the newest group for an actor. Use
+`undo_actor` and `redo_actor` for structured outcomes. A later dependent
+edit returns `DEPENDENCY` with the blocking UUID, actor and sequence.
+Inverse operations restore per-item version IDs so a later write of identical
+bytes still blocks undo, while undoing that write releases the dependency. `changes(doc, since)` returns up
 to 4096 recent change summaries. If `lost(doc, since)` is true, refresh the
 snapshot. History and queued edits live in memory only.
 
@@ -45,7 +47,7 @@ syntax and UUID, without interpreting its KiCad-specific payload.
 items. Neither a blank nor a duplicate name is accepted. `revision(doc, name)`
 reports its sequence and `forget(mut doc, name)` releases it. Restoring via
 `restore(mut doc, expected, actor, name)` commits the difference as one
-undoable transaction. It refuses pending deferred work, conflicting holds,
+undoable transaction. It refuses conflicting item holds,
 stale revisions or an `UNKNOWN_CHECKPOINT`. Holds, notices and log cursors
 are live state and do not rewind. Use `inspect(doc, false)` for undo groups
 and `inspect(doc, true)` for redo groups, oldest first.
@@ -55,3 +57,33 @@ processed sequence. Zero requests the default page size of 256. Resume
 from the last delivered event, even when `current_seq` is larger. A stale
 or future cursor returns `lost` and no events. Fetch a fresh snapshot and
 use its sequence before resuming. Reset cursors on document replacement.
+
+
+## Concurrent editors
+
+A single document owner applies short commits in delivery order. Actors prepare
+proposals concurrently from any revision. No transaction holds a document lock
+while its client is working. The caller must serialize calls on the same mutable
+Blood object and authenticate the actor and human flag.
+
+Pass the observed revision and all touched UUIDs to `atomic`. A stale base can
+commit if none of its UUIDs has changed since that revision. Deletions leave
+version stamps beyond the 4,096-event window. Use `structural` for edits to
+whole-board invariants such as the outline. These require a current revision
+and invalidate older proposals. Each change records the actor, base and result
+sequence, affected IDs and whether the operation rebased. On conflict, inspect
+`conflict_actor`, `conflict_id`, `conflict_seq`, `conflict_region`,
+`conflict_token` and the first page of `delta`.
+
+To protect a selection, call `claim(mut doc.leases, actor, human, ids, boxes,
+now, ttl)`. Use server monotonic milliseconds for both times and all renewals.
+Only trusted human input can preempt agent claims. Pass `atomic_at(mut doc,
+base, actor, label, edits, boxes, now)` the old and new occupied rectangles
+for every movement. They use closed nanometer bounds and a layer bit mask
+where zero spans all layers. The caller supplies geometry from its scene.
+The UUID-only entry points cannot infer spatial overlap from arbitrary item
+payloads. Include IDs of selected objects in area claims to cover those paths.
+Advance the clock with `advance_time(mut doc, now)` before time-sensitive
+undo, redo or UUID-only edits. The model remembers transaction envelopes for
+lease checks during undo and redo. Claim results carry preempted tokens for
+the transport to notify affected clients.
