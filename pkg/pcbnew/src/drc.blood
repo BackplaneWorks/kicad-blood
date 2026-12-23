@@ -1418,6 +1418,7 @@ priv fn mask_extra(b: pcbnew.board.Board, i: u64) -> i64 {
 priv fn face(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.Span {
     let it = b.items[i]
     if it.kind == .Via { return copper(b, i, if layer is 0 | 1 { 1u64 } else if layer is 2 | 3 { 4u64 } else { it.layers }) }
+    if it.kind is .Track | .Arc { return it.shapes[0].span }
     if layer is 0 | 2 { return shape(s, b, i, layer) }
     on_layer(b, i, layer)
 }
@@ -1426,8 +1427,19 @@ priv fn face(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom
 priv fn face_gap(s: State, b: pcbnew.board.Board, i: u64, li: u64, j: u64, lj: u64, limit: i64) -> pcbnew.geom.Hit {
     let grow = (if li is 1 | 3 { mask_extra(b, i) } else { 0 }) + (if lj is 1 | 3 { mask_extra(b, j) } else { 0 })
     let h = pcbnew.geom.gap(b.geo, face(s, b, i, li), face(s, b, j, lj), std.num.max(0, limit + grow))
-    if h.d < pcbnew.geom.FAR && h.d > 0.0 { h.d = std.f64.max(0.0, h.d - grow.to_f64()) }
-    h
+    swollen(h, grow)
+}
+
+/// The gap left once one side grows by `extra`.
+priv fn swollen(h: pcbnew.geom.Hit, extra: i64) -> pcbnew.geom.Hit {
+    if h.d == pcbnew.geom.FAR || extra == 0 || (h.d == 0.0 && !h.rim) { return h }
+    let d = h.d - extra.to_f64()
+    pcbnew.geom.Hit { d: std.f64.max(0.0, d), at: h.at, rim: d >= 0.0 }
+}
+
+/// KiCad's collision test: round shapes that only touch do not collide.
+priv fn hits(h: pcbnew.geom.Hit, limit: i64) -> bool {
+    h.d < pcbnew.geom.FAR && ((h.d == 0.0 && !h.rim) || h.d < limit.to_f64())
 }
 
 const FRONT_SIDE: [u64; 9] = [5, 1, 9, 13, 31, 35, 0, 25, 27]
@@ -1477,12 +1489,10 @@ priv fn silk(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
                     if c < 0 { continue }
                     let extra = if is_mask { mask_extra(b, j) } else { 0 }
-                    let h = pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra))
-                    if h.d == pcbnew.geom.FAR { continue }
-                    let d = std.f64.max(0.0, h.d - extra.to_f64())
-                    if h.d == 0.0 || d == 0.0 || d < c.to_f64() {
+                    let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
+                    if hits(h, c) {
                         let v = both(if is_mask { "silk_over_copper" } else { "silk_overlap" }, i, j, h.at, l)
-                        v.actual = d.to_i64()
+                        v.actual = h.d.to_i64()
                         v.limit = c
                         v.rule = f.rule
                         add(mut run, b, s, move v)
@@ -1505,12 +1515,10 @@ priv fn silk_on_mask(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, firs
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
         let extra = mask_extra(b, j)
-        let h = pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, c + extra))
-        if h.d == pcbnew.geom.FAR { continue }
-        let d = std.f64.max(0.0, h.d - extra.to_f64())
-        if h.d == 0.0 || d == 0.0 || d < c.to_f64() {
+        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, c + extra)), extra)
+        if hits(h, c) {
             let v = single("silk_over_copper", i, h.at, first)
-            v.actual = d.to_i64()
+            v.actual = h.d.to_i64()
             v.limit = c
             v.rule = f.rule
             add(mut run, b, s, move v)
@@ -1610,7 +1618,7 @@ priv fn masks(mut run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
                 if !mine(run, b, i, j) || mask_pair_ok(s, b, i, j) { continue }
                 let c = if open && other_open { web } else { bare_gap }
                 let h = face_gap(s, b, i, if open { mask_l } else { cu_l }, j, if other_open { mask_l } else { cu_l }, c)
-                if h.d == pcbnew.geom.FAR || !(h.d == 0.0 || h.d < c.to_f64()) { continue }
+                if !hits(h, c) { continue }
                 if ignored && waived(s, b, i, mask_l) && waived(s, b, j, mask_l) { continue }
                 if !mask_item_ok(b, j, net_of(b, i)) || !mask_item_ok(b, i, net_of(b, j)) { continue }
                 add(mut run, b, s, both("solder_mask_bridge", i, j, h.at, mask_l))
@@ -1643,10 +1651,8 @@ priv fn mask_on_pour(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask
     for f in kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(b.items[i].bb, std.num.max(0, extra) + c))) {
         let z = s.fills[f].item
         if done.contains(z) || (net != NONE && net > 0 && b.items[z].net == net) { continue }
-        let h = pcbnew.geom.gap(b.geo, face(s, b, i, mask_l), s.fills[f].span, std.num.max(0, c + extra))
-        if h.d == pcbnew.geom.FAR { continue }
-        let d = std.f64.max(0.0, h.d - extra.to_f64())
-        if h.d == 0.0 || d == 0.0 || d < c.to_f64() {
+        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, mask_l), s.fills[f].span, std.num.max(0, c + extra)), extra)
+        if hits(h, c) {
             done.push(z)
             add(mut run, b, s, both("solder_mask_bridge", i, z, h.at, mask_l))
         }
@@ -1669,17 +1675,22 @@ priv fn opening(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u
         if o.kind == .Zone {
             if b.zones[o.sub].rule_area { continue }
             let extra = mask_extra(b, i)
-            let h = pcbnew.geom.gap(b.geo, face(s, b, i, mask_l), copper(b, j, pcbnew.board.bit(cu_l)), std.num.max(0, c + extra))
-            if h.d == pcbnew.geom.FAR { continue }
-            let d = std.f64.max(0.0, h.d - extra.to_f64())
-            if h.d == 0.0 || d == 0.0 || d < c.to_f64() { bare.push(Bare { item: j, net, at: h.at }) }
+            let me = face(s, b, i, mask_l)
+            let l = if cu_l == 0 { 0 } else { b.copper - 1 }
+            for f in kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(it.bb, std.num.max(0, extra) + c))) {
+                if s.fills[f].item != j { continue }
+                let h = swollen(pcbnew.geom.gap(b.geo, me, s.fills[f].span, std.num.max(0, c + extra)), extra)
+                if !hits(h, c) { continue }
+                bare.push(Bare { item: j, net, at: h.at })
+                break
+            }
             continue
         }
         if mask_pair_ok(s, b, i, j) { continue }
         let open = pcbnew.board.has(on_mask(b, j), mask_l)
         let lim = if open { web } else { c }
         let h = face_gap(s, b, i, mask_l, j, if open { mask_l } else { cu_l }, lim)
-        if h.d < pcbnew.geom.FAR && (h.d == 0.0 || h.d < lim.to_f64()) { bare.push(Bare { item: j, net, at: h.at }) }
+        if hits(h, lim) { bare.push(Bare { item: j, net, at: h.at }) }
     }
     if bare.is_empty() { return }
     let lead: u64 = 0
@@ -1695,8 +1706,9 @@ priv fn opening(mut run: Run, s: State, b: pcbnew.board.Board, i: u64, mask_l: u
             let key = if x.item < y.item { (x.item, y.item) } else { (y.item, x.item) }
             if done.contains(key) { continue }
             done.push(key)
-            let v = both("solder_mask_bridge", i, y.item, x.at, mask_l)
-            v.items.push(x.item)
+            let first = b.items[x.item].uuid < b.items[y.item].uuid
+            let v = both("solder_mask_bridge", i, if first { x.item } else { y.item }, x.at, mask_l)
+            v.items.push(if first { y.item } else { x.item })
             add(mut run, b, s, move v)
         }
     }
@@ -1781,9 +1793,10 @@ priv fn in_ring(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
 /// Pads tied to a pour by too few spokes.
 priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
     let n = b.items.len()
-    let pads: Vec<u64> = []
-    for _ in 0..s.links.root.len() { pads.push(0) }
-    for i in 0..n { if b.items[i].kind == .Pad { pads[top(s, i)] += 1 } }
+    // An island on a net with no pad in its cluster is orphaned, which KiCad lists apart.
+    let padded: Vec<bool> = []
+    for _ in 0..s.links.root.len() { padded.push(false) }
+    for i in 0..n { if b.items[i].kind == .Pad { padded[top(s, i)] = true } }
     for i in 0..n {
         let it = b.items[i]
         if it.kind != .Pad || it.net == 0 || !live(run, b, i) { continue }
@@ -1792,7 +1805,15 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
             let layer = pcbnew.board.stack_layer(b, l)
             if !pcbnew.board.has(s.flash[i], layer) || !pcbnew.board.has(it.layers, layer) { continue }
             let core = on_layer(b, i, layer)
-            if core.len != 1 { continue }
+            if core.len == 0 { continue }
+            // The outline of a custom pad is its widest part when that covers the rest.
+            let main = core.first
+            for q in core.first..core.first + core.len {
+                if b.geo.prims[q].bb.x1 - b.geo.prims[q].bb.x0 > b.geo.prims[main].bb.x1 - b.geo.prims[main].bb.x0 { main = q }
+            }
+            let whole = pcbnew.geom.span_box(b.geo, core)
+            let mb = b.geo.prims[main].bb
+            if mb.x0 > whole.x0 || mb.y0 > whole.y0 || mb.x1 < whole.x1 || mb.y1 < whole.y1 { continue }
             let zones: Vec<u64> = []
             let hits = kicad_geom.query(s.pours[l], cell(pcbnew.geom.box_grow(it.bb, 2000000)))
             for f in hits {
@@ -1813,7 +1834,7 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
                 if need.severity == .Ignore || least <= 0 { continue }
                 let relief = p.thermal_gap
                 if relief == 0 { relief = pcbnew.rules.find(s.rules, b, .ThermalGap, i, z, layer).min ?? zo.thermal_gap }
-                let ring = grown(b, b.geo.prims[core.first], relief / 2)
+                let ring = grown(b, b.geo.prims[main], relief / 2)
                 let bb = pcbnew.geom.box_empty()
                 for q in ring { bb = pcbnew.geom.box_add(bb, q, 0) }
                 let spokes: u64 = 0
@@ -1822,16 +1843,32 @@ priv fn thermals(mut run: Run, s: State, b: pcbnew.board.Board) {
                     if s.fills[f].item != z { continue }
                     let k = crossings(b, b.geo.prims[s.fills[f].span.first], ring, bb)
                     if k < 2 { continue }
-                    if pads[top(s, n + f)] == 1 { lone += k / 2 } else { spokes += k / 2 }
+                    if s.links.near[n + f].len() == 1 && padded[top(s, n + f)] { lone += k / 2 } else { spokes += k / 2 }
                 }
-                if (spokes == 0 && lone == 0) || spokes >= least.to_u64() { continue }
-                let fill = copper(b, z, pcbnew.board.bit(layer))
+                if spokes == 0 && lone == 0 { continue }
+                if p.spokes > 0 {
+                    if spokes < p.spokes {
+                        let v = both("starved_thermal", z, i, it.at, layer)
+                        v.actual = spokes.to_i64()
+                        v.limit = p.spokes.to_i64()
+                        v.rule = need.rule
+                        add(mut run, b, s, move v)
+                    }
+                    continue
+                }
+                if spokes >= least.to_u64() { continue }
                 for t in s.links.near[i] {
                     if t >= n || !(b.items[t].kind is .Track | .Arc | .Shape) { continue }
                     let o = b.items[t]
                     if !pcbnew.board.has(o.layers, layer) && o.kind == .Shape { continue }
                     let far_end = if in_ring(ring, o.at) { o.end } else if in_ring(ring, o.end) { o.at } else { continue }
-                    if near_point(b, fill, far_end, 0) { spokes += 1 }
+                    let e = pcbnew.geom.box_add(pcbnew.geom.box_empty(), far_end, 0)
+                    for f in kicad_geom.query(s.pours[l], cell(e)) {
+                        if s.fills[f].item == z && near_point(b, s.fills[f].span, far_end, 0) {
+                            spokes += 1
+                            break
+                        }
+                    }
                 }
                 if spokes == 0 { spokes = lone }
                 if spokes >= least.to_u64() { continue }

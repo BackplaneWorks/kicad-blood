@@ -29,7 +29,7 @@ def one(d):
     for line in r.stdout.splitlines():
         if line.startswith("#"): continue
         f = line.split(" ")
-        k = tuple(sorted(x.lower() for x in f[7:]))
+        k = tuple(sorted(x.lower() for x in f[7:9]))   # KiCad's JSON lists two items at most
         ours[f[0]][k] += 1; sev[f[0], k] = f[1]; info[f[0], k] = line
     ref = collections.defaultdict(collections.Counter); rsev = {}
     j = json.load(open(d + "/drc.json"))
@@ -37,7 +37,7 @@ def one(d):
     known = set(re.findall(r'"([0-9a-fA-F-]{36})"', open(pcb[0], errors="replace").read()))
     known = {x.lower() for x in known}
     for v in j["violations"] + j["unconnected_items"]:
-        k = tuple(sorted(i["uuid"].lower() if i["uuid"].lower() in known else "" for i in v["items"]))
+        k = tuple(sorted(i["uuid"].lower() if i["uuid"].lower() in known else "" for i in v["items"][:2]))
         if v["type"] == "invalid_outline": k = ()
         ref[v["type"]][k] += 1; rsev[v["type"], k] = v["severity"]
         info.setdefault((v["type"], k), v["description"] + " " + str([i.get("pos") for i in v["items"]]))
