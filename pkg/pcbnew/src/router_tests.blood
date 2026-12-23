@@ -1,0 +1,84 @@
+namespace pcbnew.router;
+
+priv fn pt(x: i64, y: i64) -> Point { Point { x, y } }
+
+priv fn copper(net: i64) -> Trace {
+    Trace { net, width: 10, layers: 1, clearance: 5 }
+}
+
+test "capsule crossing, tangency, vias and layer mask" {
+    let s = Segment { a: pt(0, 0), b: pt(200, 0), trace: copper(1) }
+    let t = Segment { a: pt(100, -100), b: pt(100, 100), trace: copper(2) }
+    assert collision(s, t)
+    t.trace.layers = 2
+    assert !collision(s, t)
+    t.trace.layers = 3
+    t.a = pt(50, 15)
+    t.b = t.a
+    assert !collision(s, t)
+    t.a.y -= 1
+    assert collision(s, t)
+    t.trace.net = 1
+    assert !collision(s, t)
+    assert elbow(s.a, s.b, s.trace, [t]).is_some()
+}
+
+test "walk, sketch anchors, shove rollback and fixed endpoints" {
+    let s = Segment { a: pt(0, 0), b: pt(200, 0), trace: copper(1) }
+    let t = Segment { a: pt(100, -50), b: pt(100, 50), trace: copper(2) }
+    assert walk(s.a, s.b, s.trace, [t], 100, 0).is_none()
+    let path = sketch_route([s.a, s.b, pt(210, 0)], s.trace, [t], 100, 20) ?? []
+    assert path.len() > 2
+    assert highlight(path, [t]).is_empty()
+    assert path[path.len()-1].a == s.b
+    assert shove([s], [t], 200, 20).is_none()
+    t.trace.movable = true
+    let result = shove([s], [t], 200, 20) ?? []
+    assert result.len() > 2
+    assert result[1].a == t.a
+    assert result[result.len()-1].b == t.b
+    assert highlight([s], result).is_empty()
+}
+
+test "zero skew, tuning and obstacle-safe shortening" {
+    let s = Segment { a: pt(300, 0), b: pt(0, 0), trace: copper(1) }
+    assert diff_pair([s], pt(0, 15), 2, 5, []).is_some()
+    assert diff_pair([s], pt(0, 14), 2, 5, []).is_none()
+    let path = meander(s, 102, 2, []) ?? []
+    assert path.len() == 9
+    let d: i64 = 0
+    for leg in path { d += cost(leg.a, leg.b) }
+    assert d == 402000
+    let short = optimize_tracks(path, []) ?? []
+    assert short.len() == 1
+    let via = Segment { a: pt(210, 0), b: pt(210, 0), trace: copper(2) }
+    let kept = optimize_tracks(path, [via]) ?? []
+    assert kept.len() > 1
+}
+
+test "guided bundle via fallback and failed lane index" {
+    let c = Connection { start: pt(0, 0), finish: pt(200, 0), trace: copper(1),
+        offset: pt(0, 0), alternate: 2, via_layers: 3, via_width: 20 }
+    let barrier = Segment { a: pt(100, -150), b: pt(100, 150), trace: copper(2) }
+    let blocked = c
+    blocked.alternate = 0
+    let result = bundle([blocked, c], [pt(100, 0)], [barrier], 40, 10)
+    assert result.failed.len() == 1
+    assert result.failed[0] == 0
+    assert result.placed.len() == 4
+    assert result.placed[0].trace.layers == 3
+    assert result.placed[1].trace.layers == 2
+    assert highlight(result.placed, [barrier]).is_empty()
+}
+
+test "JSON routing dispatch" {
+    assert dispatch(r#"{"op":"highlight","world":[]}"#) == "[]"
+    assert dispatch("bad") == "null"
+}
+
+test "dispatch a real lane and reject unsafe arithmetic" {
+    let result = dispatch(r#"{"op":"SketchRoute","world":[],"connections":[{"start":{"x":0,"y":0},"finish":{"x":200,"y":0},"trace":{"net":1,"width":10,"layers":1},"offset":{"x":0,"y":0}}]}"#)
+    assert result.contains(r#""placed":[{"#)
+    assert result.contains(r#""failed":[]"#)
+    assert dispatch(r#"{"op":"highlight","world":[],"dx":9223372036854775807}"#) == "null"
+}

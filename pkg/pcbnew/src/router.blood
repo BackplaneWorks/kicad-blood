@@ -1,0 +1,423 @@
+namespace pcbnew.router;
+
+// All geometry in nm. Layer masks intersect for vias. Net zero never joins.
+@derive(Copy, Eq, Hash, std.Json)
+pub struct Point { pub x: i64, pub y: i64 }
+
+@derive(Copy, Eq, std.Json)
+pub struct Trace {
+    pub net: i64,
+    pub width: i64,
+    pub layers: u64,
+    pub clearance: i64 = 0,
+    pub movable: bool = false,
+}
+
+@derive(Copy, std.Json)
+pub struct Segment { pub a: Point, pub b: Point, pub trace: Trace }
+
+priv fn shift(p: Point, x: i64, y: i64) -> Point {
+    Point { x: p.x + x, y: p.y + y }
+}
+
+priv fn cross(a: Point, b: Point, p: Point) -> f64 {
+    (b.x - a.x).to_f64() * (p.y - a.y).to_f64() - (b.y - a.y).to_f64() * (p.x - a.x).to_f64()
+}
+
+priv fn near(p: Point, s: Segment, radius: f64) -> bool {
+    let dx = (s.b.x - s.a.x).to_f64()
+    let dy = (s.b.y - s.a.y).to_f64()
+    let x = (p.x - s.a.x).to_f64()
+    let y = (p.y - s.a.y).to_f64()
+    let dot = x * dx + y * dy
+    let len = dx * dx + dy * dy
+    if dot > 0.0 && dot < len {
+        let c = cross(s.a, s.b, p)
+        return c * c < radius * radius * len
+    }
+    if dot > 0.0 {
+        x -= dx
+        y -= dy
+    }
+    x * x + y * y < radius * radius
+}
+
+priv fn spacing(a: Trace, b: Trace) -> i64 {
+    a.width + b.width + 2 * std.num.max(a.clearance, b.clearance)
+}
+
+pub fn collision(a: Segment, b: Segment) -> bool {
+    if (a.trace.layers & b.trace.layers) == 0 { return false }
+    if a.trace.net > 0 && a.trace.net == b.trace.net { return false }
+    let r = spacing(a.trace, b.trace).to_f64() / 2.0
+    if cross(a.a, a.b, b.a) * cross(a.a, a.b, b.b) < 0.0 &&
+        cross(b.a, b.b, a.a) * cross(b.a, b.b, a.b) < 0.0 { return true }
+    near(a.a, b, r) || near(a.b, b, r) || near(b.a, a, r) || near(b.b, a, r)
+}
+
+pub fn highlight(path: Vec<Segment>, world: Vec<Segment>) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..world.len() {
+        for s in path {
+            if collision(s, world[i]) {
+                hits.push(i)
+                break
+            }
+        }
+    }
+    hits
+}
+
+priv fn abs_nm(n: i64) -> i64 { if n < 0 { -n } else { n } }
+
+priv fn aligned(a: Point, b: Point) -> bool {
+    a.x == b.x || a.y == b.y || abs_nm(a.x - b.x) == abs_nm(a.y - b.y)
+}
+
+priv fn visible(s: Segment, world: Vec<Segment>) -> bool {
+    for item in world {
+        if collision(s, item) { return false }
+    }
+    true
+}
+
+// Try both postures for a 45-degree connection.
+priv fn elbow(a: Point, b: Point, trace: Trace, world: Vec<Segment>) -> Option<Point> {
+    if aligned(a, b) {
+        if visible(Segment { a, b, trace }, world) { return .Some(b) }
+        return .None
+    }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let d = std.num.min(abs_nm(dx), abs_nm(dy))
+    let x = if dx < 0 { -d } else { d }
+    let y = if dy < 0 { -d } else { d }
+    for p in [shift(a, x, y), shift(b, -x, -y)] {
+        if visible(Segment { a, b: p, trace }, world) && visible(Segment { a: p, b, trace }, world) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn cost(a: Point, b: Point) -> i64 {
+    let x = abs_nm(a.x - b.x)
+    let y = abs_nm(a.y - b.y)
+    1000 * std.num.max(x, y) + 414 * std.num.min(x, y)
+}
+
+priv fn append(mut out: Vec<Segment>, a: Point, b: Point, trace: Trace) {
+    if a != b { out.push(Segment { a, b, trace }) }
+}
+
+@derive(Copy)
+priv struct Node {
+    priv point: Point,
+    priv via: Point,
+    priv parent: u64,
+    priv distance: i64,
+    priv closed: bool = false,
+}
+
+// A* over the inflated corners of nearby capsule endpoints. Limit the
+// search window and number of expansions independently for preview use.
+pub fn walk(a: Point, b: Point, trace: Trace, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    let path: Vec<Segment> = []
+    if trace.width <= 0 || trace.clearance < 0 || trace.layers == 0 || margin < 0 { return .None }
+    if elbow(a, b, trace, world) is .Some(p) {
+        append(mut path, a, p, trace)
+        append(mut path, p, b, trace)
+        return .Some(move path)
+    }
+    let nodes: Vec<Node> = [Node { point: a, via: a, parent: 0, distance: 0 },
+                 Node { point: b, via: b, parent: 0, distance: std.i64.MAX }]
+    let seen: Set<Point> = Set.new()
+    for item in world {
+        if (item.trace.layers & trace.layers) == 0 || (trace.net > 0 && item.trace.net == trace.net) { continue }
+        let r = (spacing(trace, item.trace) + 1) / 2 + 1
+        for c in [item.a, item.b] {
+            for x in [-r, r] {
+                for y in [-r, r] {
+                    let p = shift(c, x, y)
+                    if p.x < std.num.min(a.x, b.x) - margin || p.x > std.num.max(a.x, b.x) + margin { continue }
+                    if p.y < std.num.min(a.y, b.y) - margin || p.y > std.num.max(a.y, b.y) + margin { continue }
+                    if seen.insert(p) {
+                        nodes.push(Node { point: p, via: p, parent: 0, distance: std.i64.MAX })
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..budget {
+        let best = std.i64.MAX
+        let at: u64 = 0
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.closed || n.distance == std.i64.MAX { continue }
+            let f = n.distance + cost(n.point, b)
+            if f < best {
+                best = f
+                at = i
+            }
+        }
+        if best == std.i64.MAX { break }
+        if at == 1 {
+            let rev: Vec<Segment> = []
+            while at != 0 {
+                let n = nodes[at]
+                at = n.parent
+                append(mut rev, n.via, n.point, trace)
+                append(mut rev, nodes[at].point, n.via, trace)
+            }
+            for i in 0..rev.len() { path.push(rev[rev.len() - 1 - i]) }
+            return .Some(move path)
+        }
+        nodes[at].closed = true
+        let n = nodes[at]
+        for i in 1..nodes.len() {
+            if nodes[i].closed { continue }
+            let p = nodes[i].point
+            let d = n.distance + cost(n.point, p)
+            if d >= nodes[i].distance { continue }
+            if elbow(n.point, p, trace, world) is .Some(via) {
+                nodes[i] = Node { point: p, via, parent: at, distance: d }
+            }
+        }
+    }
+    .None
+}
+
+// Keep gesture anchors, including start and finish. Fail atomically.
+pub fn sketch_route(points: Vec<Point>, trace: Trace, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    if points.len() < 2 { return .None }
+    let out: Vec<Segment> = []
+    for i in 1..points.len() {
+        let .Some(leg) = walk(points[i-1], points[i], trace, world, margin, budget) else { return .None }
+        for s in leg { out.push(s) }
+    }
+    .Some(move out)
+}
+
+// Return a replacement world. Reroute each movable blocker between its
+// original anchors, treating the new path and all other traces as fixed.
+pub fn shove(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    let hits = highlight(path, world)
+    let out = path.clone()
+    for i in 0..world.len() {
+        if !hits.contains(i) { out.push(world[i]) }
+    }
+    for i in hits {
+        let s = world[i]
+        if !s.trace.movable || s.a == s.b { return .None }
+        let .Some(leg) = walk(s.a, s.b, s.trace, out, margin, budget) else { return .None }
+        for t in leg { out.push(t) }
+    }
+    .Some(move out)
+}
+
+// Remove redundant bends from a single unbranched, uniform trace.
+// Caller splits at junctions, vias, locked vertices and rule transitions.
+pub fn optimize_tracks(path: Vec<Segment>, world: Vec<Segment>) -> Option<Vec<Segment>> {
+    let out: Vec<Segment> = []
+    if path.is_empty() { return .Some(move out) }
+    let trace = path[0].trace
+    for i in 0..path.len() {
+        let s = path[i]
+        if i > 0 && path[i-1].b != s.a { return .None }
+        if s.trace != trace { return .None }
+    }
+    let at: u64 = 0
+    while at < path.len() {
+        let j = path.len()
+        while j > at {
+            let s = Segment { a: path[at].a, b: path[j-1].b, trace }
+            if aligned(s.a, s.b) && visible(s, world) {
+                append(mut out, s.a, s.b, trace)
+                break
+            }
+            j -= 1
+        }
+        if j == at { return .None }
+        at = j
+    }
+    .Some(move out)
+}
+
+@derive(std.Json)
+pub struct Pair { pub positive: Vec<Segment>, pub negative: Vec<Segment> }
+
+// A translated pair has zero geometric skew. Reject bends that squeeze
+// the requested gap, even between non-corresponding legs.
+pub fn diff_pair(path: Vec<Segment>, offset: Point, net: i64, gap: i64, world: Vec<Segment>) -> Option<Pair> {
+    if path.is_empty() || gap < 0 || net <= 0 { return .None }
+    let negative: Vec<Segment> = []
+    for s in path {
+        if s.trace.net == net || !visible(s, world) { return .None }
+        let trace = s.trace
+        trace.net = net
+        let t = Segment { a: shift(s.a, offset.x, offset.y), b: shift(s.b, offset.x, offset.y), trace }
+        if !visible(t, world) { return .None }
+        for p in path {
+            let u = p
+            let v = t
+            u.trace.clearance = gap
+            v.trace.clearance = gap
+            if collision(u, v) { return .None }
+        }
+        negative.push(t)
+    }
+    .Some(Pair { positive: path.clone(), negative: move negative })
+}
+
+// Rectangular trombone tuning on an axis-aligned span. Distribute the
+// extra nm across lobes without rounding away the remainder.
+pub fn meander(s: Segment, extra: i64, count: i64, world: Vec<Segment>) -> Option<Vec<Segment>> {
+    if count <= 0 || extra <= 0 || extra % 2 != 0 { return .None }
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    if dx != 0 && dy != 0 { return .None }
+    let length = abs_nm(dx) + abs_nm(dy)
+    if extra / 2 < count || count > length / 2 { return .None }
+    let pitch = length / (2 * count + 1)
+    if pitch < s.trace.width + s.trace.clearance { return .None }
+    let ux = dx / length
+    let uy = dy / length
+    let sides: Vec<i64> = [1, -1]
+    for side in sides {
+        let out: Vec<Segment> = []
+        let last = s.a
+        let i: i64 = 0
+        while i < count {
+            let start = (2 * i + 1) * pitch
+            let h = extra / 2 / count + (if i < (extra / 2) % count { 1 } else { 0 })
+            let p = shift(s.a, ux * start, uy * start)
+            let q = shift(p, ux * pitch, uy * pitch)
+            let r = shift(p, -uy * h * side, ux * h * side)
+            let t = shift(q, -uy * h * side, ux * h * side)
+            append(mut out, last, p, s.trace)
+            append(mut out, p, r, s.trace)
+            append(mut out, r, t, s.trace)
+            append(mut out, t, q, s.trace)
+            last = q
+            i += 1
+        }
+        append(mut out, last, s.b, s.trace)
+        if highlight(out, world).is_empty() { return .Some(move out) }
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct Connection {
+    pub start: Point,
+    pub finish: Point,
+    pub trace: Trace,
+    pub offset: Point,
+    pub alternate: u64 = 0,
+    pub via_width: i64 = 0,
+    pub via_layers: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Bundle {
+    pub placed: Vec<Segment>,
+    pub failed: Vec<u64>,
+}
+
+// A lane may use an alternate copper layer via two through vias at the
+// anchors. Via spans include intermediate layers supplied by the caller.
+priv fn lane(c: Connection, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    let points: Vec<Point> = [c.start]
+    for p in guide { points.push(shift(p, c.offset.x, c.offset.y)) }
+    points.push(c.finish)
+    if sketch_route(points, c.trace, world, margin, budget) is .Some(path) { return .Some(move path) }
+    let mask = c.trace.layers | c.alternate
+    if c.alternate == 0 || (c.via_layers & mask) != mask || c.via_width < c.trace.width { return .None }
+    let trace = c.trace
+    trace.layers = c.via_layers
+    trace.width = c.via_width
+    let a = Segment { a: c.start, b: c.start, trace }
+    let b = Segment { a: c.finish, b: c.finish, trace }
+    if !visible(a, world) || !visible(b, world) { return .None }
+    trace.layers = c.alternate
+    trace.width = c.trace.width
+    let .Some(path) = sketch_route(points, trace, world, margin, budget) else { return .None }
+    let out: Vec<Segment> = [a]
+    for s in path { out.push(s) }
+    out.push(b)
+    .Some(move out)
+}
+
+pub fn bundle(connections: Vec<Connection>, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Bundle {
+    let occupied = world.clone()
+    let placed: Vec<Segment> = []
+    let failed: Vec<u64> = []
+    for i in 0..connections.len() {
+        if lane(connections[i], guide, occupied, margin, budget) is .Some(path) {
+            for s in path {
+                occupied.push(s)
+                placed.push(s)
+            }
+        } else {
+            failed.push(i)
+        }
+    }
+    Bundle { placed: move placed, failed: move failed }
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv op: str,
+    priv world: Vec<Segment>,
+    priv path: Vec<Segment> = [],
+    priv guide: Vec<Point> = [],
+    priv connections: Vec<Connection> = [],
+    priv margin: i64 = 2000000,
+    priv budget: u64 = 256,
+    priv dx: i64 = 0,
+    priv dy: i64 = 0,
+    priv net: i64 = 0,
+    priv gap: i64 = 0,
+    priv extra: i64 = 0,
+    priv count: i64 = 1,
+}
+
+// Bound JSON arithmetic before using signed differences and scaled costs.
+priv fn valid_point(p: Point) -> bool {
+    p.x >= -5000000000 && p.x <= 5000000000 && p.y >= -5000000000 && p.y <= 5000000000
+}
+
+priv fn valid_trace(t: Trace) -> bool {
+    t.width > 0 && t.width <= 1000000000 && t.clearance >= 0 && t.clearance <= 1000000000 && t.layers != 0
+}
+
+priv fn valid_segments(items: Vec<Segment>) -> bool {
+    for s in items {
+        if !valid_point(s.a) || !valid_point(s.b) || !valid_trace(s.trace) { return false }
+    }
+    true
+}
+
+pub fn dispatch(input: str) -> str {
+    let r = std.json.decode<Request>(input) catch { std.json.Bad { .. } => { return "null" } }
+    if !valid_segments(r.path) || !valid_segments(r.world) { return "null" }
+    if r.margin < 0 || r.margin > 5000000000 || r.budget > 65536 { return "null" }
+    if r.gap < 0 || r.gap > 1000000000 || r.extra > 5000000000 || r.count > 65536 { return "null" }
+    if !valid_point(Point { x: r.dx, y: r.dy }) { return "null" }
+    for p in r.guide {
+        if !valid_point(p) { return "null" }
+    }
+    for c in r.connections {
+        if !valid_point(c.start) || !valid_point(c.finish) || !valid_point(c.offset) { return "null" }
+        if !valid_trace(c.trace) || c.via_width > 1000000000 { return "null" }
+    }
+    match r.op {
+        "highlight" => std.json.encode(highlight(r.path, r.world)),
+        "SketchRoute" => std.json.encode(bundle(r.connections, r.guide, r.world, r.margin, r.budget)),
+        "shove" => std.json.encode(shove(r.path, r.world, r.margin, r.budget)),
+        "optimize-tracks" => std.json.encode(optimize_tracks(r.path, r.world)),
+        "diff-pair" => std.json.encode(diff_pair(r.path, Point { x: r.dx, y: r.dy }, r.net, r.gap, r.world)),
+        "meander" if r.path.len() == 1 => std.json.encode(meander(r.path[0], r.extra, r.count, r.world)),
+        _ => "null",
+    }
+}
