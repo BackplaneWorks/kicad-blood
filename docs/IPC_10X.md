@@ -24,6 +24,49 @@ The compatibility target follows Backplane's existing KiCad IPC client (`native/
 
 All v2 RPCs travel inside the same `ApiRequest` / `ApiResponse` `google.protobuf.Any` envelope so existing clients continue working untouched while v2-aware clients unlock the full engine.
 
+### 2.0 Live Human + Multi-Agent Concurrent Co-Editing (First-Class Pillar)
+
+`kicad-blood` replaces single-writer whole-document lockouts with **fine-grained multi-actor concurrent editing**: 1+ humans and N simultaneous agents edit different regions or UUIDs of the same schematic or PCB at the same time, without blocking saves or edits in disjoint areas.
+
+#### Core Invariants
+1. **No whole-document exclusive lockout:** Editing or saving by one actor never blocks another actor working on disjoint UUIDs/regions. Whole-document locks are replaced by scoped item/region leases and optimistic concurrency.
+2. **Actor identity + `base_seq`:** Every transaction carries `actor_id: str` (`""` or `"human:<id>"` for the person; `"agent:<id>"` for agents; v1 IPC clients map to a default actor ID for 100% backward compatibility) and `base_seq: u64`.
+3. **Scoped Leases with TTL/Heartbeat:** Actors may acquire spatial corridor leases (`ClaimRegion`: `bbox_nm` + `layers`) and/or UUID set leases (`ClaimItems`: `uuids`) with a bounded `ttl_ms` renewed via `HeartbeatClaim`. Disjoint leases succeed concurrently; overlapping leases fail fast with a structured `ConflictDiagnostic` (never silent clobber).
+4. **Optimistic Operation-Level Rebase & Merge:** If `base_seq < current_seq`, a transaction whose touched UUIDs and spatial footprint are disjoint from all commits in `(base_seq, current_seq]` and all foreign active leases **rebases and merges cleanly** onto `current_seq` (emitting `rebased: true` in the event log). Only true conflicts fail:
+   - Same UUID modified or deleted since `base_seq`
+   - Foreign active item or region lease overlap
+   - Global invariant mutation (e.g., copper stackup or `Edge.Cuts` board outline modified concurrently)
+5. **Human-Priority Presence & Preemption:** `UpdatePresence` publishes the person's active cursor, selection UUIDs, and active-tool edit envelope. Human presence automatically holds a high-priority soft/hard lease on the active selection/drag area and can preempt an overlapping agent lease (emitting a `preempted` notice to the agent via `GetNotices` / `SubscribeEvents`), while agents continue working uninterrupted everywhere else.
+6. **Isolated Per-Actor Undo / Redo (`UndoActor` / `RedoActor`):** Human `Ctrl+Z` undoes only the human's own newest group — never rolling back an agent's parallel work elsewhere — and vice versa. If a later actor built on an item touched by the target group, undo reports exact dependency metadata (`dependent_actor`, `dependent_seq`, `shared_uuids`) rather than silently corrupting the dependent edit.
+
+#### Co-Editing RPCs (`kiapi.backplane.v2.*`)
+
+| RPC | Request Fields | Response Fields |
+| --- | --- | --- |
+| `ClaimRegion` | `doc_id`, `actor_id`, `bbox_nm: {min_x, min_y, max_x, max_y}`, `layers: [str]`, `ttl_ms: u64`, `preempt: bool` (human-only) | `status` (`OK`/`CONFLICT`), `claim_id`, `expires_ms`, `current_seq`, `conflict?: ConflictDiagnostic` |
+| `ClaimItems` | `doc_id`, `actor_id`, `uuids: [str]`, `ttl_ms: u64`, `preempt: bool` (human-only) | `status` (`OK`/`CONFLICT`), `claim_id`, `expires_ms`, `current_seq`, `conflict?: ConflictDiagnostic` |
+| `HeartbeatClaim` | `doc_id`, `actor_id`, `claim_id`, `ttl_ms: u64` | `status` (`OK`/`EXPIRED`/`UNKNOWN`), `expires_ms` |
+| `ReleaseClaim` | `doc_id`, `actor_id`, `claim_id` | `ok: bool` |
+| `ListClaims` | `doc_id` | `claims: [{claim_id, actor_id, kind, bbox_nm?, layers?, uuids?, expires_ms}]`, `current_seq` |
+| `UpdatePresence` | `doc_id`, `actor_id`, `is_human: bool`, `cursor_nm: {x, y}`, `active_layer: str`, `selected_uuids: [str]`, `editing_bbox_nm?`, `ttl_ms: u64` | `ok`, `preempted_claims: [str]`, `current_seq` |
+| `GetPresence` | `doc_id` | `actors: [{actor_id, is_human, cursor_nm, active_layer, selected_uuids, editing_bbox_nm?, expires_ms}]` |
+| `UndoActor` | `doc_id`, `actor_id`, `force: bool` | `status` (`OK`/`EMPTY`/`DEPENDENCY_CONFLICT`), `seq`, `undone_seq`, `dependency?: {dependent_actor, dependent_seq, shared_uuids}` |
+| `RedoActor` | `doc_id`, `actor_id` | `status` (`OK`/`EMPTY`/`CONFLICT`), `seq`, `redone_seq` |
+
+#### Structured Conflict Diagnostic (`ConflictDiagnostic`)
+Returned on any overlapping `ClaimRegion`, `ClaimItems`, or `AtomicCommit` (`base_seq` conflict / foreign lease violation):
+```json
+{
+  "code": "LEASE_CONFLICT | MERGE_CONFLICT | GLOBAL_INVARIANT_CONFLICT",
+  "conflicting_actor": "agent:router-2",
+  "conflicting_claim_id": "clm_019...",
+  "conflicting_uuids": ["000c4856-936a-401a-87e2-5dab0ec21dd1"],
+  "conflicting_bbox_nm": {"min_x": 40000000, "min_y": 50000000, "max_x": 60000000, "max_y": 70000000},
+  "current_seq": 42,
+  "delta": { "events": [], "lost": false }
+}
+```
+
 ### 2.1 Transactions, Checkpoints & Event Streaming (`pkg/kicad_doc`)
 
 The document functions below are available in `pkg/kicad_doc`. The transport must associate each cursor with a live document instance.
@@ -113,6 +156,12 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 - **Opaque generation-checked handles** (`u64` via `std.hot` boxes; trapped calls return `0`, success returns `1`).
 - **Caller-allocated output buffers** (size query followed by single copy into Rust/C slice) for display lists, hit-test results, serialized S-expressions, and export payloads.
 - **Unified command dispatch**: `kb_ipc_dispatch(handle, req_bytes, req_len, out_buf, out_cap, &out_len)` executes any v1 or v2 `ApiRequest` protobuf payload in-process without opening a socket.
+- **Co-editing C-ABI surface** (for Wing 3 `gpui-app/` & Backplane):
+  - `kb_claim_region` / `kb_claim_items` / `kb_heartbeat_claim` / `kb_release_claim` / `kb_list_claims`
+  - `kb_update_presence` / `kb_get_presence` (drives live human + agent cursor/selection/region overlay badges on the GPUI canvas)
+  - `kb_tx_commit_actor(handle, actor_id, base_seq, ...)` (optimistic disjoint rebase/merge + structured conflict output)
+  - `kb_undo_actor(handle, actor_id, ...)` / `kb_redo_actor(handle, actor_id, ...)`
+  - `kb_subscribe_events(handle, since_seq, max_events, ...)` (incremental delta feed for live GPUI scene refresh without full re-parse)
 
 ---
 
@@ -120,9 +169,10 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 
 | Metric | Hard Budget | Verification Script |
 | --- | --- | --- |
-| CLI startup | `< 50 ms` | `scripts/bench-compare.sh` |
+| CLI startup | `< 50 ms` | `scripts/bench-compare.sh` (`blood-kicad-cli --version`: `0.38 ms` vs `kicad-cli` `94.77 ms`) |
 | IPC-ready startup | `< 50 ms` | Requires a successful request on a freshly launched server |
-| Typical board parse + syntax index (`usb-test-board`, `MVAVE_FM1`) | `< 50 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` |
-| Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` |
+| Typical board parse + syntax index (`usb-test-board`, `MVAVE_FM1`) | `< 50 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`3.25–9.20 ms`) |
+| Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`44.41–65.12 ms`) |
 | Library startup scans | `0` eager scans (lazy indexed lookup only) | Architectural invariant |
 | Export parity vs `kicad-cli 10.99.0-bp.17.4` | 100% tool/component/layer/bbox match | `scripts/test-parity.sh`, `scripts/test-format-oracle.sh` |
+| Live 1-human + 3-agent concurrency | 0 lost edits, deterministic overlap conflict, isolated actor undo, lossless KiCad 10 save | `scripts/test-coedit-concurrency.sh` |
