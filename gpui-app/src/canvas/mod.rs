@@ -43,7 +43,7 @@ use std::{
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise
 /// (KiCad rotation). A zero stroke on a closed contour requests solid fill.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Line(XY, XY, f64),
     Circle(XY, f64, f64),
@@ -53,7 +53,7 @@ pub enum Shape {
     Arc(XY, f64, f64, f64, f64),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub id: u64,
     pub layer: i32,
@@ -98,12 +98,27 @@ pub struct Marker {
     pub color: u32,
 }
 
+/// Stable mesh identity follows an unchanged run of primitives even
+/// when an insertion before it shifts its display-list indices.
+#[derive(Clone, Debug)]
+struct Run {
+    range: std::ops::Range<usize>,
+    key: Arc<()>,
+}
+
+fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
+    (start..end).step_by(paint::CHUNK).map(move |i| Run {
+        range: i..(i + paint::CHUNK).min(end),
+        key: Arc::new(()),
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     items: Arc<[Item]>,
     // Stable across edits of one document. Never reuse a previous document's mesh.
     document: Arc<()>,
-    revisions: Arc<[Arc<()>]>,
+    revisions: Arc<[Run]>,
 
     boxes: Arc<[Rect]>,
     bounds: Option<Rect>,
@@ -120,15 +135,77 @@ impl Scene {
         let boxes: Arc<[Rect]> = items.iter().map(Item::bounds).collect();
         let bounds = boxes.iter().copied().reduce(union);
         Self {
-            revisions: (0..items.len().div_ceil(paint::CHUNK))
-                .map(|_| Arc::new(()))
-                .collect(),
+            revisions: runs(0, items.len()).collect(),
             items: items.into(),
             boxes,
             bounds,
             ..Self::default()
         }
     }
+    /// Merge the confirmed display list for this same document, preserving
+    /// camera-independent state. Do not pass a router's speculative world.
+    /// Matching full slices guards against stale or incomplete dirty bounds.
+    pub fn refresh_from(&mut self, next: Scene) {
+        if self.items == next.items {
+            return;
+        }
+        let mut revisions = Vec::new();
+        let mut cursor = 0;
+        let mut shift = 0isize;
+        // Anchor old runs by parent id. A parent can have several primitives,
+        // so check the predicted index first, then its first occurrence.
+        let mut anchors = HashMap::new();
+        if self.items.len() != next.items.len()
+            || self
+                .revisions
+                .iter()
+                .any(|run| self.items[run.range.start].id != next.items[run.range.start].id)
+        {
+            for run in self.revisions.iter() {
+                anchors.insert(self.items[run.range.start].id, None);
+            }
+            for (i, item) in next.items.iter().enumerate() {
+                if let Some(slot) = anchors.get_mut(&item.id) {
+                    slot.get_or_insert(i);
+                }
+            }
+        }
+        for run in self.revisions.iter() {
+            let old = &self.items[run.range.clone()];
+            let predicted = run.range.start.checked_add_signed(shift);
+            let first = anchors.get(&old[0].id).copied().flatten();
+            let Some(at) = [predicted, first, Some(run.range.start)]
+                .into_iter()
+                .flatten()
+                .find(|&i| i >= cursor && next.items.get(i..i + old.len()) == Some(old))
+            else {
+                continue;
+            };
+            // Fold small old runs into the next dirty span to avoid a new
+            // tiny batch per appended primitive during continuous routing.
+            if old.len() < paint::CHUNK / 2 && at + old.len() != next.items.len() {
+                continue;
+            }
+            revisions.extend(runs(cursor, at));
+            cursor = at + old.len();
+            revisions.push(Run {
+                range: at..cursor,
+                key: run.key.clone(),
+            });
+            shift = at as isize - run.range.start as isize;
+        }
+        revisions.extend(runs(cursor, next.items.len()));
+        self.revisions = revisions.into();
+        self.items = next.items;
+        self.boxes = next.boxes;
+        self.bounds = next.bounds;
+        if !self.selected.is_empty() || !self.highlighted.is_empty() {
+            let live: HashSet<_> = self.items.iter().map(|it| it.id).collect();
+            self.selected.retain(|id| live.contains(id));
+            self.highlighted.retain(|id| live.contains(id));
+        }
+    }
+
     /// Replace all primitives belonging to each changed parent id. Existing
     /// slots keep painter order, new primitives append in engine order. A
     /// replacement wins if its id also appears in the deletion list.
@@ -167,12 +244,11 @@ impl Scene {
             for (i, item) in changed {
                 boxes[i] = item.bounds();
                 items[i] = item;
-                revisions[i / paint::CHUNK] = Arc::new(());
+                let index = revisions.partition_point(|run| run.range.end <= i);
+                revisions[index].key = Arc::new(());
             }
         }
         if !remove.is_empty() || pending.iter().any(Option::is_some) {
-            let first = remove.first().copied().unwrap_or(self.items.len());
-            revisions.truncate(first / paint::CHUNK);
             let mut deleted = remove.into_iter().peekable();
             let mut items = Vec::with_capacity(self.items.len() + pending.len());
             let mut boxes = Vec::with_capacity(items.capacity());
@@ -186,9 +262,15 @@ impl Scene {
                 boxes.push(item.bounds());
                 items.push(item);
             }
-            revisions.resize_with(items.len().div_ceil(paint::CHUNK), || Arc::new(()));
-            self.items = items.into();
-            self.boxes = boxes.into();
+            self.revisions = revisions.into();
+            let bounds = boxes.iter().copied().reduce(union);
+            self.refresh_from(Scene {
+                items: items.into(),
+                boxes: boxes.into(),
+                bounds,
+                ..Scene::default()
+            });
+            return;
         }
         self.revisions = revisions.into();
         self.bounds = self.boxes.iter().copied().reduce(union);
