@@ -1,0 +1,53 @@
+namespace pcbnew.zone_io
+
+priv fn sample() -> str {
+    r#"(zone (net "A") (uuid "abc") (layers "F.Cu" "B.Cu")
+        (priority 3) (connect_pads (clearance 0.223456)) (min_thickness 0.15)
+        (polygon (pts (xy 1 1) (xy 1 0) (xy -1.000001 -0.000002)))
+        (filled_polygon (layer "F.Cu") (island yes) (pts (xy 1 1) (xy 1 0) (xy 0 0)))
+        (filled_polygon (layer "B.Cu") (pts (xy 4 4) (xy 5 5) (xy 4 5)))
+        (property "vendor" "opaque"))"#
+}
+
+test "filter by layer and net without visiting footprint-local zone coordinates" {
+    let z = sample()
+    let s = "(kicad_pcb (footprint $z) $z)"
+    let ns = kicad_sexpr.parse(s) ?? []
+    let rows = query(s, ns, "F.Cu", .Some("A")) ?? []
+    assert rows.len() == 1
+    assert rows[0].priority == 3 && rows[0].minimum == 150000 && rows[0].clearance == 223456
+    assert rows[0].outline[0][2] == pcbnew.polygon.point(-1000001, -2)
+    assert rows[0].pours[0].island
+    assert (query(s, ns, "In1.Cu", .None) ?? []).is_empty()
+    assert (query(s, ns, "B.Cu", .Some("B")) ?? []).is_empty()
+    assert (patch(z, "abc", "F.Cu", rows[0].pours) ?? "") == z
+}
+
+test "one layer patch retains other cached pours and properties" {
+    let z = sample()
+    let replacement: Vec<Pour> = [Pour { points: pcbnew.polygon.rectangle(-1, -1500001, 2, 3), island: true }]
+    let changed = patch(z, "abc", "F.Cu", replacement) ?? ""
+    assert changed.contains(r#"(filled_polygon (layer "B.Cu") (pts (xy 4 4) (xy 5 5) (xy 4 5)))"#)
+    assert changed.contains(r#"(property "vendor" "opaque")"#)
+    assert changed.contains("(xy -0.000001 -1.500001)")
+    let ns = kicad_sexpr.parse(changed) ?? []
+    let row = record(changed, ns, 0, "F.Cu") catch { kicad_sexpr.Bad { .. } => { assert false
+        return } }
+    assert row.pours == replacement
+    assert (try patch(z, "wrong", "F.Cu", [])).is_err()
+    assert (try patch(z, "abc", "In1.Cu", [])).is_err()
+}
+
+test "arc metadata and filtered query dispatch preserve the original sweep" {
+    let s = r#"(kicad_pcb (zone (net "SIG") (layers "*.Cu") (uuid "abc")
+        (polygon (pts (xy 0 0) (arc (start 1 0) (mid 1.5 0.5) (end 1 1)) (xy 0 1)))))"#
+    let response = dispatch("QueryNetPoursAndIslands", s, r#"{"layer":"In1.Cu","net":"SIG"}"#) ?? .None
+    let rows = std.json.decode<Vec<Record>>(response ?? "") ?? []
+    assert rows.len() == 1
+    assert rows[0].sweeps.len() == 1
+    assert rows[0].sweeps[0].start_index == 1
+    assert rows[0].sweeps[0].mid == pcbnew.polygon.point(1500000,500000)
+    assert rows[0].outline[0][2] == pcbnew.polygon.point(1000000,1000000)
+    let edit = dispatch("zone.patch", sample(), r#"{"uuid":"abc","layer":"F.Cu","pours":[]}"#) ?? .None
+    assert (edit ?? "").contains(r#"(filled_polygon (layer "B.Cu")"#)
+}

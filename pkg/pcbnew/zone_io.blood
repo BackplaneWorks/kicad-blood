@@ -1,0 +1,227 @@
+namespace pcbnew.zone_io
+
+/// A KiCad filled_polygon is a single fractured contour with doubled
+/// bridges to holes. Preserve the point sequence, including repeated points.
+@derive(std.Json, Eq)
+pub struct Pour {
+    pub points: Vec<pcbnew.polygon.Point>
+    pub island: bool = false
+}
+
+/// Arc endpoints occupy consecutive outline vertices. This stores the exact
+/// intermediate point so an editor can recover the original circular sweep.
+@derive(Copy, std.Json)
+pub struct Sweep {
+    pub ring: u64
+    pub start_index: u64
+    pub mid: pcbnew.polygon.Point
+}
+
+@derive(std.Json)
+pub struct Record {
+    pub uuid: str
+    pub net: str
+    pub layer: str
+    pub outline: Vec<Vec<pcbnew.polygon.Point>>
+    pub sweeps: Vec<Sweep>
+    pub pours: Vec<Pour>
+    pub minimum: i64
+    pub clearance: i64
+    pub priority: i64
+    pub keepout: bool
+}
+
+priv fn atom(s: str, n: kicad_sexpr.Node) -> str {
+    let raw = s[n.start..n.end]
+    if raw.len() >= 2 && raw.starts_with("\"") {
+        return raw[1..raw.len()-1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    raw.clone()
+}
+
+priv fn field(s: str, ns: [kicad_sexpr.Node], parent: u64, key: str) -> str {
+    let .Some(i) = kicad_sexpr.child(s, ns, parent, key) else { return "" }
+    if i + 2 >= ns[i].after || ns[i+2].list { return "" }
+    atom(s, ns[i+2])
+}
+
+priv fn matches(s: str, ns: [kicad_sexpr.Node], i: u64, name: str) -> bool {
+    ns[i].list && i + 1 < ns[i].after && s[ns[i+1].start..ns[i+1].end] == name
+}
+
+priv fn on_layer(s: str, ns: [kicad_sexpr.Node], zone: u64, layer: str) -> bool {
+    if field(s, ns, zone, "layer") == layer { return true }
+    let .Some(i) = kicad_sexpr.child(s, ns, zone, "layers") else { return false }
+    for k in i+2..ns[i].after {
+        let name = atom(s, ns[k])
+        if name == layer || (name == "*.Cu" && layer.ends_with(".Cu")) { return true }
+        if name == "F&B.Cu" && (layer == "F.Cu" || layer == "B.Cu") { return true }
+    }
+    false
+}
+
+priv fn nm(raw: str) -> i64 fails { kicad_sexpr.Bad } {
+    let x = std.num.parse_f64(raw) catch { std.Malformed { .. } => fail kicad_sexpr.Bad { at: 0 } }
+    if !(x >= -2147.483648 && x <= 2147.483647) { fail kicad_sexpr.Bad { at: 0 } }
+    std.f64.round(x * 1000000.0).to_i64()
+}
+
+priv fn arc_point(s: str, ns: [kicad_sexpr.Node], arc: u64, key: str) -> pcbnew.polygon.Point fails { kicad_sexpr.Bad } {
+    let .Some(i) = kicad_sexpr.child(s, ns, arc, key) else { fail kicad_sexpr.Bad { at: ns[arc].start } }
+    if i + 4 != ns[i].after { fail kicad_sexpr.Bad { at: ns[i].start } }
+    pcbnew.polygon.point(nm(atom(s, ns[i+2]))?, nm(atom(s, ns[i+3]))?)
+}
+
+priv fn points(s: str, ns: [kicad_sexpr.Node], parent: u64, ring: u64, mut sweeps: Vec<Sweep>) -> Vec<pcbnew.polygon.Point> fails { kicad_sexpr.Bad } {
+    let .Some(i) = kicad_sexpr.child(s, ns, parent, "pts") else { fail kicad_sexpr.Bad { at: ns[parent].start } }
+    let out: Vec<pcbnew.polygon.Point> = []
+    let j = i + 2
+    while j < ns[i].after {
+        if matches(s, ns, parent, "polygon") && matches(s, ns, j, "arc") {
+            sweeps.push(Sweep { ring, start_index: out.len(), mid: arc_point(s, ns, j, "mid")? })
+            out.push(arc_point(s, ns, j, "start")?)
+            out.push(arc_point(s, ns, j, "end")?)
+            j = ns[j].after
+            continue
+        }
+        if !matches(s, ns, j, "xy") || j + 4 != ns[j].after { fail kicad_sexpr.Bad { at: ns[j].start } }
+        out.push(pcbnew.polygon.point(nm(s[ns[j+2].start..ns[j+2].end])?, nm(s[ns[j+3].start..ns[j+3].end])?))
+        j = ns[j].after
+    }
+    out
+}
+
+priv fn record(s: str, ns: [kicad_sexpr.Node], z: u64, layer: str) -> Record fails { kicad_sexpr.Bad } {
+    let outline: Vec<Vec<pcbnew.polygon.Point>> = []
+    let sweeps: Vec<Sweep> = []
+    let pours: Vec<Pour> = []
+    let i = z + 2
+    while i < ns[z].after {
+        if matches(s, ns, i, "polygon") {
+            let index = outline.len()
+            outline.push(points(s, ns, i, index, mut sweeps)?)
+        }
+        if matches(s, ns, i, "filled_polygon") && field(s, ns, i, "layer") == layer {
+            pours.push(Pour { points: points(s, ns, i, 0, mut sweeps)?, island: field(s, ns, i, "island") == "yes" })
+        }
+        i = ns[i].after
+    }
+    let clearance: i64 = 0
+    if kicad_sexpr.child(s, ns, z, "connect_pads") is .Some(pads) {
+        clearance = nm(field(s, ns, pads, "clearance")) ?? 0
+    }
+    let net = field(s, ns, z, "net_name")
+    if net.is_empty() { net = field(s, ns, z, "net") }
+    Record { uuid: field(s, ns, z, "uuid"), net: move net, layer: layer.clone(),
+             outline: move outline, sweeps: move sweeps, pours: move pours, minimum: nm(field(s, ns, z, "min_thickness")) ?? 0,
+             clearance, priority: std.num.parse_i64(field(s, ns, z, "priority")) ?? 0,
+             keepout: kicad_sexpr.child(s, ns, z, "keepout").is_some() }
+}
+
+/// Query only top-level zone records. The caller can reuse the document's
+/// preorder span index, skipping every unrelated subtree in constant time.
+pub fn query(s: str, ns: [kicad_sexpr.Node], layer: str, net: Option<str>) -> Vec<Record> fails { kicad_sexpr.Bad } {
+    let out: Vec<Record> = []
+    if ns.is_empty() || !matches(s, ns, 0, "kicad_pcb") { fail kicad_sexpr.Bad { at: 0 } }
+    let i: u64 = 2
+    while i < ns[0].after {
+        if matches(s, ns, i, "zone") && on_layer(s, ns, i, layer) {
+            let include = if net is .Some(name) {
+                field(s, ns, i, "net") == name || field(s, ns, i, "net_name") == name
+            } else { true }
+            if include { out.push(record(s, ns, i, layer)?) }
+        }
+        i = ns[i].after
+    }
+    out
+}
+
+priv fn mm(value: i64) -> str {
+    let magnitude = if value < 0 { -value } else { value }
+    let suffix = std.text.show(1000000 + magnitude % 1000000)
+    let sign = if value < 0 { "-" } else { "" }
+    "$sign${magnitude / 1000000}.${suffix[1..suffix.len()]}"
+}
+
+/// Prepare one replacement item for a caller's UUID/sequence-checked atomic
+/// document transaction. Only the selected layer's cached pours may change.
+/// Input is already fractured KiCad contours, never unbridged hole rings.
+pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(zone)?
+    if ns[0].after != ns.len() || !matches(zone, ns, 0, "zone") ||
+        uuid.is_empty() || field(zone, ns, 0, "uuid") != uuid ||
+        kicad_sexpr.child(zone, ns, 0, "keepout").is_some() ||
+        !layer.ends_with(".Cu") || layer.contains("\"") || layer.contains("\\") ||
+        layer.contains("\n") || layer.contains("\r") || layer.contains("*") ||
+        !on_layer(zone, ns, 0, layer) { fail kicad_sexpr.Bad { at: 0 } }
+    let old = record(zone, ns, 0, layer)?
+    if old.pours == pours { return zone.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    let i: u64 = 2
+    while i < ns[0].after {
+        if matches(zone, ns, i, "filled_polygon") && field(zone, ns, i, "layer") == layer {
+            out.push(zone[cursor..ns[i].start])
+            cursor = ns[i].end
+        }
+        i = ns[i].after
+    }
+    let close = ns[0].end - 1
+    out.push(zone[cursor..close])
+    for pour in pours {
+        if pour.points.len() < 3 { fail kicad_sexpr.Bad { at: close } }
+        out.push("\n (filled_polygon (layer \"$layer\")")
+        if pour.island { out.push(" (island yes)") }
+        out.push(" (pts")
+        for p in pour.points {
+            if p.x < -2147483648 || p.y < -2147483648 || p.x > 2147483647 || p.y > 2147483647 {
+                fail kicad_sexpr.Bad { at: close }
+            }
+            out.push(" (xy ${mm(p.x)} ${mm(p.y)})")
+        }
+        out.push("))")
+    }
+    out.push(zone[close..zone.len()])
+    out
+}
+
+/// Read-only probe for differential comparisons with Gerber conductor regions.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let s = std.sys.Fs.read_text(args[0]) ?? ""
+        let ns = kicad_sexpr.parse(s) ?? []
+        let rows = query(s, ns, args[1], .None) catch { kicad_sexpr.Bad { .. } => { return 3 } }
+        std.sys.Stdio.write_out(std.json.encode(rows)) catch { std.sys.IoError { .. } => { return 4 } }
+        0
+    }
+}
+
+@derive(std.Json)
+priv struct Query {
+    layer: str
+    net: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Replacement {
+    uuid: str
+    layer: str
+    pours: Vec<Pour>
+}
+
+/// The document host supplies the immutable source snapshot, resolving
+/// doc_id and numeric net IDs before invoking the engine.
+pub fn dispatch(op: str, source: str, input: str) -> Option<str> fails { kicad_sexpr.Bad, std.json.Bad } {
+    if op == "QueryNetPoursAndIslands" {
+        let q = std.json.decode<Query>(input)?
+        let ns = kicad_sexpr.parse(source)?
+        return .Some(std.json.encode(query(source, ns, q.layer, q.net)?))
+    }
+    if op == "zone.patch" {
+        let req = std.json.decode<Replacement>(input)?
+        return .Some(patch(source, req.uuid, req.layer, req.pours)?)
+    }
+    .None
+}
