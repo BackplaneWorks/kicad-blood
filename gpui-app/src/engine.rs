@@ -148,11 +148,84 @@ use serde_json::Value;
 type Properties = Vec<(String, String, bool)>;
 
 /// A document is opened by the background executor and moved to the pane.
-/// Mutations require a unique borrow. The save point tracks Blood revisions.
+/// Mutations require a unique borrow. Each actor has its own undo stack.
 pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
-    saved: u64,
+    saved: SavePoint,
+}
+
+// Blood revisions increase even on undo. A clean document requires every
+// actor to be back at the same point on the same branch as the last save.
+struct SavePoint {
+    observed: u64,
+    offsets: std::collections::HashMap<String, i64>,
+    unreachable: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Edit,
+    Undo,
+    Redo,
+}
+
+impl SavePoint {
+    fn at(observed: u64) -> Self {
+        Self {
+            observed,
+            offsets: Default::default(),
+            unreachable: false,
+        }
+    }
+
+    fn record(&mut self, actor: &str, step: Step, revision: u64) {
+        if revision == self.observed || self.unreachable {
+            return;
+        }
+        let offset = self.offsets.get(actor).copied().unwrap_or(0);
+        // A new edit before the saved position drops the redo branch.
+        // A gap means the local history cannot prove the document clean.
+        if self.observed.checked_add(1) != Some(revision)
+            || (matches!(step, Step::Edit) && offset < 0)
+        {
+            self.unreachable = true;
+            return;
+        }
+        self.observed = revision;
+        let next = offset + if matches!(step, Step::Undo) { -1 } else { 1 };
+        if next == 0 {
+            self.offsets.remove(actor);
+        } else {
+            self.offsets.insert(actor.to_owned(), next);
+        }
+    }
+
+    fn dirty(&self, revision: u64) -> bool {
+        self.unreachable || self.observed != revision || !self.offsets.is_empty()
+    }
+}
+
+#[test]
+fn save_point_tracks_independent_branches() {
+    let mut saved = SavePoint::at(8);
+    saved.record("", Step::Undo, 9);
+    saved.record("rf", Step::Edit, 10);
+    assert!(saved.dirty(10));
+    saved.record("", Step::Redo, 11);
+    assert!(saved.dirty(11));
+    saved.record("rf", Step::Undo, 12);
+    assert!(!saved.dirty(12));
+    saved.record("", Step::Undo, 13);
+    saved.record("", Step::Edit, 14);
+    assert!(saved.dirty(14));
+    saved.record("", Step::Undo, 15);
+    saved.record("", Step::Redo, 16);
+    assert!(saved.dirty(16));
+    let mut missed = SavePoint::at(0);
+    missed.record("", Step::Edit, 2);
+    missed.record("", Step::Undo, 3);
+    assert!(missed.dirty(3));
 }
 
 /// Blood reserves the empty actor for the local person. Never let an absent
@@ -227,7 +300,7 @@ impl Document {
         let engine = open_session(path)?;
         Ok(Self {
             path: path.to_owned(),
-            saved: engine.revision(),
+            saved: SavePoint::at(engine.revision()),
             engine,
         })
     }
@@ -307,11 +380,12 @@ impl Document {
         if replacements.is_empty() {
             return Err("No zone replacements".into());
         }
-        self.engine
-            .commit_zones(who.blood_id(), base_seq, replacements)
+        self.mutate(who, Step::Edit, |engine, id| {
+            engine.commit_zones(id, base_seq, replacements)
+        })
     }
     pub fn dirty(&self) -> bool {
-        self.saved != self.engine.revision()
+        self.saved.dirty(self.engine.revision())
     }
     /// Render the current in-memory revision, including unsaved edits by every
     /// actor. A snapshot never advances the save point or changes the path.
@@ -329,7 +403,7 @@ impl Document {
         persist(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
         self.path = path.to_owned();
-        self.saved = self.engine.revision();
+        self.saved = SavePoint::at(self.engine.revision());
         Ok(())
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
@@ -365,23 +439,43 @@ impl Document {
     pub fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String> {
         self.engine.net_items(name)
     }
+    fn mutate<T>(
+        &mut self,
+        actor: Actor<'_>,
+        step: Step,
+        f: impl FnOnce(&mut dyn Session, &str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let id = actor.blood_id();
+        let result = f(self.engine.as_mut(), id)?;
+        self.saved.record(id, step, self.engine.revision());
+        Ok(result)
+    }
+
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
-        self.engine.apply(Actor::Person.blood_id(), edit)
+        self.mutate(Actor::Person, Step::Edit, |engine, id| {
+            engine.apply(id, edit)
+        })
     }
     pub fn undo(&mut self) -> Result<(), String> {
-        self.engine.undo(Actor::Person.blood_id())
+        self.mutate(Actor::Person, Step::Undo, |engine, id| engine.undo(id))
     }
     pub fn redo(&mut self) -> Result<(), String> {
-        self.engine.redo(Actor::Person.blood_id())
+        self.mutate(Actor::Person, Step::Redo, |engine, id| engine.redo(id))
     }
     pub fn apply_actor(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String> {
-        self.engine.apply(Actor::agent(actor)?.blood_id(), edit)
+        self.mutate(Actor::agent(actor)?, Step::Edit, |engine, id| {
+            engine.apply(id, edit)
+        })
     }
     pub fn undo_actor(&mut self, actor: &str) -> Result<(), String> {
-        self.engine.undo(Actor::agent(actor)?.blood_id())
+        self.mutate(Actor::agent(actor)?, Step::Undo, |engine, id| {
+            engine.undo(id)
+        })
     }
     pub fn redo_actor(&mut self, actor: &str) -> Result<(), String> {
-        self.engine.redo(Actor::agent(actor)?.blood_id())
+        self.mutate(Actor::agent(actor)?, Step::Redo, |engine, id| {
+            engine.redo(id)
+        })
     }
     pub fn layers(&mut self) -> Result<Vec<LayerInfo>, String> {
         self.engine.layers()
@@ -397,8 +491,8 @@ impl Document {
 
 mod blood;
 mod checks;
-pub use checks::{Check, Report};
 use blood::open_session;
+pub use checks::{Check, Report};
 
 #[test]
 fn document_can_move_from_worker_to_ui() {

@@ -1017,6 +1017,7 @@ fn real_board() {
     let both = doc.text().unwrap();
     assert!(both != moved);
     doc.undo().unwrap();
+    assert!(doc.dirty());
     assert!(doc.text().unwrap().as_bytes() != initial);
     doc.redo().unwrap();
     assert!(doc.text().unwrap() == both);
@@ -1024,6 +1025,11 @@ fn real_board() {
     assert!(doc.text().unwrap() == moved);
     doc.undo().unwrap();
     assert!(doc.text().unwrap().as_bytes() == initial);
+    assert!(!doc.dirty());
+    doc.redo_actor("agent-rf").unwrap();
+    assert!(doc.dirty());
+    doc.undo_actor("agent-rf").unwrap();
+    assert!(!doc.dirty());
 }
 
 #[test]
