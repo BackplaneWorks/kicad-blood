@@ -55,7 +55,17 @@ which also builds `build/libkicad_blood.{so,a}`. Do not edit it by hand.
   `KB_LAYER_ZONE_OUTLINE`.
 - **Text** arrives unshaped (string, size, angle, justification flags). Its
   bounds and picking use an average glyph width.
+- **Draw order** is file order. Sort by layer yourself, or pours cover silkscreen.
+- **Markup** such as `~{RESET}` is left in strings for the text shaper.
+- **Symbol libraries** draw every symbol at the origin as unit 1; show one by its
+  primitive range.
 - **Transactions** belong to an actor and any number can be open at once. An
   empty actor is the person. `kb_tx_commit` applies all of it or none.
+- **Claims** (`kb_claim`) cover items, areas or both and expire without a
+  heartbeat. A commit is checked by UUID and by the area each item covers before
+  and after the edit. `human` takes agents' claims over. A refused call explains
+  itself in `kb_conflict`, kept per actor.
+- **Following others**: poll `kb_changes` from the last revision seen, then reread
+  the scene. `kb_notices` reports edits that waited on a held item.
 - The ABI is additive within a version: new functions and constants may appear,
   existing layouts do not change without raising `kb_abi_version`.

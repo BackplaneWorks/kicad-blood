@@ -23,6 +23,8 @@
 #define KB_DOC_SCHEMATIC 3u
 #define KB_DOC_SYMBOL_LIB 4u
 #define KB_E_BUSY (-10)
+#define KB_E_CLAIMED (-14)
+#define KB_E_DEPENDENCY (-15)
 #define KB_E_FORMAT (-4)
 #define KB_E_FULL (-12)
 #define KB_E_HANDLE (-1)
@@ -97,6 +99,33 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+typedef struct kicad_ffi_Uuid {
+    uint64_t hi;
+    uint64_t lo;
+} kicad_ffi_Uuid;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(kicad_ffi_Uuid) == 16, "kicad_ffi_Uuid size mismatch");
+static_assert(alignof(kicad_ffi_Uuid) == 8, "kicad_ffi_Uuid alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kicad_ffi_Uuid) == 16, "kicad_ffi_Uuid size mismatch");
+_Static_assert(_Alignof(kicad_ffi_Uuid) == 8, "kicad_ffi_Uuid alignment mismatch");
+#endif
+
+typedef struct kicad_ffi_Region {
+    int64_t x0;
+    int64_t y0;
+    int64_t x1;
+    int64_t y1;
+    uint64_t layers;
+} kicad_ffi_Region;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(kicad_ffi_Region) == 40, "kicad_ffi_Region size mismatch");
+static_assert(alignof(kicad_ffi_Region) == 8, "kicad_ffi_Region alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kicad_ffi_Region) == 40, "kicad_ffi_Region size mismatch");
+_Static_assert(_Alignof(kicad_ffi_Region) == 8, "kicad_ffi_Region alignment mismatch");
 #endif
 
 typedef struct kicad_ffi_Info {
@@ -206,6 +235,11 @@ _Static_assert(_Alignof(kicad_scene_Prim) == 8, "kicad_scene_Prim alignment mism
 
 extern uint32_t kb_abi_version(void);
 extern int32_t kb_box_query(uint64_t doc, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t inside, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_changes(uint64_t doc, uint64_t since, uint32_t limit, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_claim(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint32_t human, const kicad_ffi_Uuid *items_ptr, size_t items_len, const kicad_ffi_Region *areas_ptr, size_t areas_len, uint64_t ttl_ms, uint64_t *token);
+extern int32_t kb_claim_heartbeat(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint64_t token, uint64_t ttl_ms);
+extern int32_t kb_claim_release(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint64_t token);
+extern int32_t kb_conflict(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_close(uint64_t doc);
 extern int32_t kb_doc_engine_dispatch(uint64_t doc, const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_error(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
@@ -219,6 +253,7 @@ extern int32_t kb_engine_dispatch(const uint8_t *op_ptr, size_t op_len, const ui
 extern int32_t kb_hit_test(uint64_t doc, int64_t x, int64_t y, int64_t slack, const int32_t *layers_ptr, size_t layers_len, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hold(uint64_t doc, uint64_t uuid_hi, uint64_t uuid_lo, uint32_t on);
 extern int32_t kb_item_sexpr(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64_t uuid_lo, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_notices(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint32_t clear, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_redo(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len);
 extern int32_t kb_release_pending(uint64_t doc);
 extern int32_t kb_scene_items(uint64_t doc, kicad_scene_Item *out_ptr, size_t out_len, uint64_t *needed);

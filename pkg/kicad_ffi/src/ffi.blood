@@ -34,6 +34,12 @@ pub const E_NO_TX: i32 = -11
 pub const E_FULL: i32 = -12
 @export("KB_E_INVALID")
 pub const E_INVALID: i32 = -13
+/// Another actor's claim covers this item or area; see kb_conflict.
+@export("KB_E_CLAIMED")
+pub const E_CLAIMED: i32 = -14
+/// Undo would take back a later edit by another actor; see kb_conflict.
+@export("KB_E_DEPENDENCY")
+pub const E_DEPENDENCY: i32 = -15
 
 @repr(C) @derive(Copy)
 pub struct Info {
@@ -64,6 +70,8 @@ priv struct Session {
     txs: Vec<Tx>
     last_tx: u64
     error: str
+    /// Last conflict per actor, so one agent's failure never hides another's.
+    conflicts: Map<str, str>
 }
 
 /// One open transaction. Any number may be open at once, one or more per
@@ -97,7 +105,7 @@ priv fn start(move text: str, mut doc: u64) -> i32 {
         kicad_scene.Unsupported { .. } => return E_FORMAT,
     }
     let s = Session {
-        source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "",
+        source: move source, scene: move scene, fresh: true, saved: 0, txs: [], last_tx: 0, error: "", conflicts: Map.new(),
     }
     match std.hot.try_box_new_shared_with_key<Session>(move s, KEY) {
         .Ok(h) => {
@@ -446,27 +454,45 @@ pub fn c_commit(doc: u64, tx: u64, mut revision: u64) -> i32 {
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
-    let code = commit(mut s, tx, mut revision)
+    let code = provide { std.sys.Clock.Live } { commit(mut s, tx, mut revision) }
     std.hot.box_restore(move lease, move s)
     code
 }
 
-priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 {
+priv fn commit(mut s: Session, tx: u64, mut revision: u64) -> i32 needs { std.sys.Clock } {
     let .Some(i) = find_tx(s, tx) else { return E_NO_TX }
     let t = s.txs.remove(i) catch { NotFound { .. } => return E_NO_TX }
-    let r = kicad_doc.atomic(mut s.source.doc, t.base, t.actor, t.label, t.edits)
+    let now = millis()
+    // Always recorded, not only while claims exist: a later undo of this step
+    // is checked against the claims of that moment.
+        for k in 0..t.edits.len() {
+            let id = t.edits[k].id.clone()
+            let boxes: Vec<kicad_doc.Region> = []
+            if staged(s, 0, id) is .Some(old) { cover(s, old, mut boxes) }
+            if t.edits[k].value is .Some(v) { cover(s, v.fields.lookup("sexpr") ?? "", mut boxes) }
+            t.edits[k].regions = move boxes
+        }
+    let r = kicad_doc.atomic_at(mut s.source.doc, t.base, t.actor, t.label, t.edits, [], now)
     revision = r.seq
     if r.changed > 0 { s.fresh = false }
-    let code = status(r.status)
-    if code != OK { s.error = r.status.clone() }
-    code
+    settle(mut s, t.actor, r)
 }
 
+priv fn cover(s: Session, item: str, mut out: Vec<kicad_doc.Region>) {
+    if kicad_scene.reach(s.scene, item) is .Some(r) {
+        out.push(kicad_doc.Region { x1: r.area.lo.x, y1: r.area.lo.y, x2: r.area.hi.x, y2: r.area.hi.y, layers: r.layers })
+    }
+}
+
+priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
 priv fn status(s: str) -> i32 {
-    if s == "OK" { return OK }
+    if s == "OK" || s == "ok" { return OK }
     if s == "STALE" { return E_STALE }
     if s == "BUSY" { return E_BUSY }
-    if s == "MISSING_ITEM" || s == "UNKNOWN_CHECKPOINT" { return E_NOT_FOUND }
+    if s == "DEPENDENCY" { return E_DEPENDENCY }
+    if s == "conflict" { return E_CLAIMED }
+    if s == "MISSING_ITEM" || s == "UNKNOWN_CHECKPOINT" || s == "EMPTY" { return E_NOT_FOUND }
     E_INVALID
 }
 
@@ -582,13 +608,15 @@ pub fn c_item(doc: u64, tx: u64, uuid_hi: u64, uuid_lo: u64, mut out: [u8], mut 
     code
 }
 
-priv fn step(mut s: Session, actor: str, back: bool) -> i32 {
-    let done = if back { kicad_doc.undo(mut s.source.doc, actor) } else { kicad_doc.redo(mut s.source.doc, actor) }
-    if !done { return E_NOT_FOUND }
-    s.fresh = false
-    OK
+priv fn step(mut s: Session, actor: str, back: bool) -> i32 needs { std.sys.Clock } {
+    kicad_doc.advance_time(mut s.source.doc, millis())
+    let r = if back { kicad_doc.undo_actor(mut s.source.doc, actor) } else { kicad_doc.redo_actor(mut s.source.doc, actor) }
+    if r.changed > 0 || r.status == "OK" { s.fresh = false }
+    settle(mut s, actor, r)
 }
 
+/// Undo the actor's own last step. Others' edits stay; if one of them built
+/// on this step the answer is KB_E_DEPENDENCY and nothing changes.
 @export("kb_undo")
 pub fn c_undo(doc: u64, actor: [u8]) -> i32 {
     let .Some(a) = utf8(actor) else { return E_UTF8 }
@@ -598,7 +626,7 @@ pub fn c_undo(doc: u64, actor: [u8]) -> i32 {
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
-    let code = step(mut s, a, true)
+    let code = provide { std.sys.Clock.Live } { step(mut s, a, true) }
     std.hot.box_restore(move lease, move s)
     code
 }
@@ -612,7 +640,7 @@ pub fn c_redo(doc: u64, actor: [u8]) -> i32 {
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
-    let code = step(mut s, a, false)
+    let code = provide { std.sys.Clock.Live } { step(mut s, a, false) }
     std.hot.box_restore(move lease, move s)
     code
 }
@@ -645,7 +673,7 @@ pub fn c_release(doc: u64) -> i32 {
     }
     let (lease, s) = move held
     let code = {
-        kicad_doc.release(mut s.source.doc)
+        provide { std.sys.Clock.Live } { kicad_doc.release_at(mut s.source.doc, millis()) }
         s.fresh = false
         OK
     }
