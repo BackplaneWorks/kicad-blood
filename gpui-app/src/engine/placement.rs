@@ -182,9 +182,18 @@ impl Doc {
     }
 
     pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        let mut definition = None;
         let nodes = match edit {
             Edit::PlaceSymbol { lib_id, at, angle } if self.kind == KB_DOC_SCHEMATIC => {
-                vec![self.symbol(lib_id, *at, *angle)?]
+                let (placed, import) = self.symbol(lib_id, *at, *angle)?;
+                if let Some(def) = import {
+                    let (mut hi, mut lo) = (0, 0);
+                    status("symbol definition ID", unsafe {
+                        api().kb_definition_id(lib_id.as_ptr(), lib_id.len(), &mut hi, &mut lo)
+                    })?;
+                    definition = Some((def, (hi, lo)));
+                }
+                vec![placed]
             }
             Edit::PlaceFootprint { lib_id, at, angle } if self.kind == KB_DOC_BOARD => {
                 vec![self.footprint(lib_id, *at, *angle)?]
@@ -263,7 +272,11 @@ impl Doc {
                 &mut tx,
             )
         })?;
-        for (node, &(hi, lo)) in nodes.iter().zip(&keys) {
+        for (node, &(hi, lo)) in definition
+            .iter()
+            .map(|(n, k)| (n, k))
+            .chain(nodes.iter().zip(&keys))
+        {
             let text = node.compact();
             if let Err(e) = status("insert", unsafe {
                 api().kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len())
@@ -296,8 +309,18 @@ fn ref_placeholder(reference: &str) -> String {
 
 impl Doc {
     fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
-        let mut node = if lib.ends_with(".kicad_mod") {
-            let path = Path::new(lib);
+        let file = if lib.ends_with(".kicad_mod") {
+            Some(PathBuf::from(lib))
+        } else {
+            library_id(lib).and_then(|(group, part)| {
+                library_file(
+                    "FOOTPRINT",
+                    PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")),
+                )
+            })
+        };
+        let mut node = if let Some(path) = file {
+            let path = path.as_path();
             let mut n = sexpr::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
             if n.key() != "footprint" || n.items().len() < 2 {
@@ -390,15 +413,20 @@ impl Doc {
         Ok(node)
     }
 
-    fn symbol(&mut self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
+    fn symbol(&mut self, lib: &str, at: XY, angle: f64) -> R<(Sexpr, Option<Sexpr>)> {
         if angle % 90. != 0. {
             return Err("Symbols rotate in 90 degree steps".into());
         }
         let tree = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-        let def = tree
+        let existing = tree
             .get("lib_symbols")
-            .and_then(|n| n.all("symbol").find(|n| n.arg(0) == lib))
-            .ok_or("Symbol definition missing from this sheet's lib_symbols")?;
+            .and_then(|n| n.all("symbol").find(|n| n.arg(0) == lib));
+        let import = if existing.is_none() {
+            Some(load_definition(lib)?)
+        } else {
+            None
+        };
+        let def = existing.or(import.as_ref()).ok_or("Missing symbol")?;
         if def.get("extends").is_some() {
             return Err("Unresolved derived symbol".into());
         }
@@ -444,8 +472,116 @@ impl Doc {
                 }
             }
         }
-        Ok(node)
+        let reference = node
+            .all("property")
+            .find(|p| p.arg(0) == "Reference")
+            .ok_or("Missing library reference")?
+            .arg(1);
+        let mut instances =
+            if let Some(template) = tree.all("symbol").find_map(|s| s.get("instances")) {
+                template.clone()
+            } else {
+                let root = tree.get("uuid").ok_or("Missing root sheet UUID")?.arg(0);
+                list(
+                    "instances",
+                    [list(
+                        "project",
+                        [
+                            quote(&self.project),
+                            list("path", [quote(&format!("/{root}"))]),
+                        ],
+                    )],
+                )
+            };
+        for project in instances
+            .items_mut()
+            .iter_mut()
+            .filter(|p| p.key() == "project")
+        {
+            for path in project.items_mut().iter_mut().filter(|p| p.key() == "path") {
+                path.set(list("reference", [quote(&reference)]));
+                path.set(list("unit", [num(1.)]));
+            }
+        }
+        node.items_mut().push(instances);
+        Ok((node, import))
     }
+}
+
+fn library_id(id: &str) -> Option<(&str, &str)> {
+    let (lib, name) = id.split_once(':')?;
+    [lib, name]
+        .iter()
+        .all(|s| {
+            !s.is_empty() && !s.contains(['/', char::from(92), ':']) && *s != "." && *s != ".."
+        })
+        .then_some((lib, name))
+}
+
+fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
+    [format!("KICAD10_{kind}_DIR"), format!("KICAD_{kind}_DIR")]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain([PathBuf::from("/usr/share/kicad").join(format!("{}s", kind.to_ascii_lowercase()))])
+        .map(|base| base.join(&relative))
+        .find(|path| path.is_file())
+}
+
+fn load_definition(id: &str) -> R<Sexpr> {
+    let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
+    let file = library_file("SYMBOL", format!("{lib}.kicad_sym").into())
+        .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
+    let library = sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut def = resolve_symbol(&library, name, 0)?;
+    def.items_mut()[1] = quote(id);
+    Ok(def)
+}
+
+fn resolve_symbol(library: &Sexpr, name: &str, depth: usize) -> R<Sexpr> {
+    if depth >= 32 {
+        return Err("Cyclic or overly deep symbol inheritance".into());
+    }
+    let cell = library
+        .all("symbol")
+        .find(|s| s.arg(0) == name)
+        .ok_or_else(|| format!("Symbol {name} not found"))?;
+    let Some(base) = cell.get("extends") else {
+        return Ok(cell.clone());
+    };
+    let parent = base.arg(0);
+    let mut out = resolve_symbol(library, &parent, depth + 1)?;
+    out.items_mut()[1] = quote(name);
+    for unit in out.items_mut().iter_mut().filter(|u| u.key() == "symbol") {
+        let old = unit.arg(0);
+        let suffix = old
+            .strip_prefix(&parent)
+            .ok_or("Unexpected inherited unit name")?;
+        unit.items_mut()[1] = quote(&format!("{name}{suffix}"));
+    }
+    for child in cell.items().iter().skip(2) {
+        match child.key() {
+            "extends" => continue,
+            "property" | "symbol" => {
+                out.items_mut()
+                    .retain(|c| c.key() != child.key() || c.arg(0) != child.arg(0));
+                out.items_mut().push(child.clone());
+            }
+            _ => out.set(child.clone()),
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn derived_units_and_fields() {
+    let lib=sexpr::parse(r#"(kicad_symbol_lib (symbol "A" (property "Value" "A") (symbol "A_1_1")) (symbol "B" (extends "A") (property "Value" "B")) (symbol "C" (extends "C")))"#).unwrap();
+    let flat = resolve_symbol(&lib, "B", 0).unwrap();
+    assert_eq!(flat.get("symbol").unwrap().arg(0), "B_1_1");
+    assert_eq!(flat.get("property").unwrap().arg(1), "B");
+    assert!(flat.get("extends").is_none());
+    assert!(resolve_symbol(&lib, "C", 0).is_err());
 }
 
 #[test]
@@ -535,6 +671,11 @@ fn insert_and_reopen() {
             lib_id: "Device:C_Small".into(),
             at: [25., 25.],
             angle: 90.,
+        },
+        Edit::PlaceSymbol {
+            lib_id: "Device:R".into(),
+            at: [35., 25.],
+            angle: 0.,
         },
         Edit::Junction { at: [15., 10.] },
         Edit::NoConnect { at: [25., 25.] },
