@@ -1,0 +1,235 @@
+/// The v2 commands that look at or work on geometry: spatial queries on the
+/// drawn document, the Wing 2 engines, routing and exports. Nothing here
+/// starts another process.
+namespace kicad_ipc
+
+priv fn kind_name(k: u32) -> str {
+    match k {
+        1 => "footprint", 2 => "pad", 3 => "track", 4 => "via", 5 => "zone", 6 => "graphic", 7 => "text", 8 => "dimension",
+        20 => "symbol", 21 => "pin", 22 => "wire", 23 => "bus", 24 => "junction", 25 => "no_connect", 26 => "label", 27 => "sheet",
+        28 => "sheet_pin", 29 => "field", 30 => "image", _ => "other",
+    }
+}
+
+/// Draw the committed document if it changed since it was last drawn.
+priv fn draw(mut d: Open) -> bool {
+    let seq = kicad_doc.sequence(d.src.doc)
+    if !d.scene.is_empty() && d.scene_seq == seq { return true }
+    let out = kicad_doc.render(d.src) catch { _ => return false }
+    let one = kicad_scene.build(move out) catch { _ => return false }
+    d.scene.clear()
+    d.scene.push(move one)
+    d.scene_seq = seq
+    true
+}
+
+priv struct Filter { kinds: Vec<str>, layers: Vec<i32>, but_net: str }
+
+priv fn net_of(s: kicad_scene.Scene, i: u64) -> str {
+    let t = s.items[i]
+    if t.net_len == 0 { return "" }
+    s.strings.to_str_range(t.net_off.to_u64(), t.net_off.to_u64() + t.net_len.to_u64()) ?? ""
+}
+
+priv fn wanted(s: kicad_scene.Scene, i: u64, f: Filter) -> bool {
+    let t = s.items[i]
+    if !f.kinds.is_empty() && !f.kinds.contains(kind_name(t.kind)) { return false }
+    if !f.but_net.is_empty() && net_of(s, i) == f.but_net { return false }
+    if f.layers.is_empty() { return true }
+    for p in t.first_prim..t.first_prim + t.prim_count { if f.layers.contains(s.prims[p.to_u64()].layer) { return true } }
+    false
+}
+
+priv fn item_id(s: kicad_scene.Scene, i: u64) -> str {
+    let t = s.items[i]
+    if t.uuid_hi == 0 && t.uuid_lo == 0 { "" } else { kicad_scene.uuid_text(t.uuid_hi, t.uuid_lo) }
+}
+
+priv fn hit(s: kicad_scene.Scene, i: u64) -> Hit {
+    let t = s.items[i]
+    Hit {
+        uuid: item_id(s, i), parent: if t.parent == kicad_scene.NONE { "" } else { item_id(s, t.parent.to_u64()) },
+        kind: kind_name(t.kind), net: net_of(s, i), bbox_nm: BoxJson { x1: t.x0, y1: t.y0, x2: t.x1, y2: t.y1, layer_mask: 0 },
+    }
+}
+
+priv fn spatial(mut d: Open, c: Call, rpc: str, v: std.json.Value) -> Reply {
+    let f = Filter { kinds: jl(v, "kinds"), layers: [], but_net: js(v, "exclude_net") }
+    for n in jl(v, "layers") {
+        let id = pcbnew.board.layer_id(n)
+        if id >= 64 { return refuse(BAD, "no such layer: $n") }
+        f.layers.push(id.to_i32())
+    }
+    if !draw(mut d) { return refuse(INTERNAL, "the document cannot be drawn") }
+    let seq = kicad_doc.sequence(d.src.doc)
+    if rpc == "SpatialNearest" {
+        let .Some(p) = v.get_view("point_nm") else { return refuse(BAD, "SpatialNearest needs point_nm") }
+        let x = ji(p, "x")
+        let y = ji(p, "y")
+        let best: f64 = 0.0
+        let at: Option<u64> = .None
+        for i in 0..d.scene[0].items.len() {
+            let t = d.scene[0].items[i]
+            if t.prim_count == 0 || !wanted(d.scene[0], i, f) { continue }
+            // The bounds cannot be nearer than the shape: skip what they rule out.
+            let dx = if x < t.x0 { t.x0.to_f64() - x.to_f64() } else if x > t.x1 { x.to_f64() - t.x1.to_f64() } else { 0.0 }
+            let dy = if y < t.y0 { t.y0.to_f64() - y.to_f64() } else if y > t.y1 { y.to_f64() - t.y1.to_f64() } else { 0.0 }
+            if at.is_some() && dx * dx + dy * dy >= best * best && best > 0.0 { continue }
+            for k in t.first_prim..t.first_prim + t.prim_count {
+                let q = d.scene[0].prims[k.to_u64()]
+                if !f.layers.is_empty() && !f.layers.contains(q.layer) { continue }
+                let far = kicad_scene.distance(d.scene[0], q, x, y)
+                if at.is_none() || far < best { best = far; at = .Some(i) }
+            }
+        }
+        if at is .Some(i) { return answer(c, "{\"hit\":${std.json.encode(hit(d.scene[0], i))},\"dist_nm\":$best,\"seq\":$seq}") }
+        return answer(c, "{\"hit\":null,\"dist_nm\":null,\"seq\":$seq}")
+    }
+    let key = if rpc == "SpatialBBoxQuery" { "box_nm" } else { "target_box_nm" }
+    let .Some(b) = v.get_view(key) else { return refuse(BAD, "$rpc needs $key") }
+    let .Some(r) = jbox(b) else { return refuse(BAD, "$key needs x1, y1, x2 and y2") }
+    let area = kicad_geom.bounds(kicad_geom.Point { x: r.x1, y: r.y1 }, kicad_geom.Point { x: r.x2, y: r.y2 })
+    let found = kicad_geom.within(d.scene[0].tree, area, if rpc == "SpatialBBoxQuery" { 0 } else { ju(v, "clearance_nm") })
+    found.sort()
+    let hits: Vec<Hit> = []
+    for i in found { if wanted(d.scene[0], i, f) { hits.push(hit(d.scene[0], i)) } }
+    answer(c, "{\"hits\":${std.json.encode(hits)},\"seq\":$seq}")
+}
+
+/// Hand the engine the caller's fields after ours: the open document's path,
+/// and where it can take it, its unsaved text.
+priv fn with_fields(input: str, add: str) -> str {
+    let rest: view str = input.trim()
+    let inner: view str = rest[1..rest.len()]
+    if inner.trim() == "}" { "{$add}" } else { "{$add,$inner" }
+}
+
+priv fn engine(d: Open, c: Call, rpc: str, input: str, v: std.json.Value) -> Reply needs { std.sys.Fs } {
+    let out: Option<str> = .None
+    let path = std.json.encode(d.path)
+    if rpc == "QueryNetPoursAndIslands" {
+        let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
+        out = pcbnew.zone_io.dispatch(rpc, now, input) catch {
+            kicad_sexpr.Bad { at } => return refuse(INTERNAL, "malformed board at byte $at")
+            std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at")
+        }
+        return answer(c, out ?? "null")
+    }
+    for k in ["path", "pcb", "schematic", "texts"] { if v.get_view(k).is_some() { return refuse(BAD, "$k is taken from the open document; name another with doc_id") } }
+    if rpc == "SchRunErc" || rpc == "StreamIncrementalErc" {
+        let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
+        let full = with_fields(input, "\"path\":$path,\"texts\":{$path:${std.json.encode(now)}}")
+        out = eeschema.erc.dispatch(rpc, full) catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
+        return answer(c, out ?? "null")
+    }
+    if modified(d) { return refuse(BUSY, "$rpc reads the saved files, and this document has unsaved changes; save it first") }
+    let full = with_fields(input, "\"path\":$path,\"pcb\":$path,\"schematic\":$path")
+    out = try {
+        if rpc == "QueryStackupImpedance" { pcbnew.stackup.dispatch(rpc, full)? }
+        else if rpc == "SchExportNetlist" { eeschema.netlist.dispatch(rpc, full)? }
+        else { eeschema.connectivity.dispatch(rpc, full)? }
+    } catch { std.json.Bad { at, .. } => return refuse(BAD, "malformed input at byte $at") }
+    answer(c, out ?? "null")
+}
+
+/// A routing preview. It runs to its end inside this request, so progress
+/// comes back with the result.
+priv fn route_job(mut s: Server, c: Call, rpc: str, input: str) -> Reply {
+    s.jobs += 1
+    let frames: Vec<pcbnew.router.Progress> = []
+    let r = pcbnew.router.run_job(s.jobs, rpc, input) { p =>
+        frames.push(pcbnew.router.Progress { job_id: p.job_id, percent: p.percent, stage: p.stage.clone(), routed_count: p.routed_count, remaining_count: p.remaining_count })
+        true
+    }
+    let status = if r.is_some() { "done" } else { "no_route" }
+    answer(c, "{\"job_id\":${s.jobs},\"status\":\"$status\",\"progress\":${std.json.encode(frames)},\"result\":${r ?? "null"}}")
+}
+
+/// Others' claims as the router's keepouts. The router counts copper layers
+/// down the stack where claims use KiCad's layer ids, so a claim on some
+/// layers keeps the route off all of them.
+priv fn registry(d: Open, actor: str) -> pcbnew.coedit.LeaseRegistry {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    for l in d.claims {
+        for i in 0..l.regions.len() {
+            let r = l.regions[i]
+            reg.leases.push(pcbnew.coedit.RegionLease { lease_id: "${l.token}/$i", actor_id: l.actor.clone(),
+                bbox: pcbnew.coedit.BBoxNm.from_rect(r.x1, r.y1, r.x2, r.y2), held_uuids: [] })
+        }
+        if !l.ids.is_empty() {
+            reg.leases.push(pcbnew.coedit.RegionLease { lease_id: "${l.token}", actor_id: l.actor.clone(),
+                bbox: pcbnew.coedit.BBoxNm.empty_box(), kind: .ItemHold, held_uuids: l.ids.clone() })
+        }
+    }
+    if !actor.is_empty() && d.src.doc.held.len() > 0 {
+        let ids: Vec<str> = []
+        for id in d.src.doc.held.items_view() { ids.push(id.clone()) }
+        reg.leases.push(pcbnew.coedit.RegionLease { lease_id: "held", actor_id: "", bbox: pcbnew.coedit.BBoxNm.empty_box(), kind: .ItemHold, held_uuids: move ids })
+    }
+    reg
+}
+
+priv fn commit_route(mut d: Open, c: Call, v: std.json.Value) -> Reply {
+    let .Some(r) = v.get_view("input") else { return refuse(BAD, "CommitRoute needs input, a router request") }
+    if !d.numbered.is_empty() { return refuse(BAD, "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here") }
+    let base = ju(v, "base_seq")
+    let .Some(plan) = pcbnew.router.plan_delta(c.actor, base, r.encode(), registry(d, c.actor)) else {
+        return answer(c, "{\"status\":\"NO_ROUTE\",\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+    }
+    let ids: Vec<str> = []
+    let boxes: Vec<kicad_doc.Region> = []
+    for e in plan.deltas {
+        ids.push(e.uuid.clone())
+        boxes.push(kicad_doc.Region { x1: e.bbox.min_x, y1: e.bbox.min_y, x2: e.bbox.max_x, y2: e.bbox.max_y, layers: 0 })
+    }
+    let p = kicad_doc.probe(d.src.doc.leases, c.actor, ids, boxes, c.now)
+    let status = if p.status != "ok" { "BUSY" } else { pcbnew.router.commit_route(mut d.src.doc, [], plan, c.now) }
+    let b = plan.dirty_bbox
+    answer(c, "{\"status\":\"$status\",\"seq\":${kicad_doc.sequence(d.src.doc)},\"dirty_bbox_nm\":${std.json.encode(BoxJson { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layer_mask: 0 })},\"touched_uuids\":${std.json.encode(plan.touched_uuids)}}")
+}
+
+priv fn export(d: Open, c: Call, v: std.json.Value) -> Reply {
+    let now = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "the document cannot be written") }
+    let format = js(v, "format")
+    let inches = jb(v, "inches")
+    let files: Vec<FileJson> = []
+    let name = d.project.clone()
+    let bom = kicad_cli.bom.BomOptions { group: jb(v, "group"), exclude_dnp: jb(v, "exclude_dnp"), include_mpn: jb(v, "include_mpn") }
+    if d.kind == DOC_SCH {
+        let m = kicad_cli.model.checked_schematic(now, name) catch { kicad_sexpr.Bad { at } => return refuse(INTERNAL, "malformed schematic at byte $at") }
+        match format {
+            "bom" => files.push(FileJson { name: "$name.csv", contents: kicad_cli.bom.export_sch_bom_csv(m, bom) }),
+            "svg" => files.push(FileJson { name: "$name.svg", contents: kicad_cli.svg.export_schematic_svg(m) }),
+            "pdf" => files.push(FileJson { name: "$name.pdf", contents: kicad_cli.pdf.export_schematic_pdf(m) }),
+            _ => return refuse(BAD, "a schematic exports as bom, svg or pdf"),
+        }
+    } else {
+        let m = kicad_cli.model.checked_board(now, name) catch { kicad_sexpr.Bad { at } => return refuse(INTERNAL, "malformed board at byte $at") }
+        let layers = jl(v, "layers")
+        if layers.is_empty() {
+            for l in d.layers {
+                let n = layer_text(l)
+                if n.ends_with(".Cu") || n.ends_with(".Mask") || n.ends_with(".Paste") || n.ends_with(".SilkS") || n == "Edge.Cuts" { layers.push(n) }
+            }
+        }
+        for l in layers { if !d.layers.contains(layer_number(l)) { return refuse(BAD, "this board has no layer $l") } }
+        match format {
+            "gerbers" => {
+                let o = kicad_cli.gerber.default_options()
+                for l in layers {
+                    files.push(FileJson { name: kicad_cli.gerber.gerber_filename(name, l, m.copper_layers, o.protel_ext), contents: kicad_cli.gerber.export_layer_gerber(m, l, o) })
+                }
+                files.push(FileJson { name: "$name-job.gbrjob", contents: kicad_cli.gerber.export_gbrjob(m, layers, o.protel_ext) })
+            }
+            "drill" => files.push(FileJson { name: "$name.drl", contents: kicad_cli.drill.export_excellon(m, kicad_cli.drill.DrillOptions { inches }).merged }),
+            "pos" => files.push(FileJson { name: "$name-pos.csv", contents: kicad_cli.pos.export_pos(m, kicad_cli.pos.PosOptions { inches, exclude_dnp: jb(v, "exclude_dnp"), smd_only: jb(v, "smd_only") }) }),
+            "bom" => files.push(FileJson { name: "$name.csv", contents: kicad_cli.bom.export_pcb_bom_csv(m, bom) }),
+            "dxf" => files.push(FileJson { name: "$name.dxf", contents: kicad_cli.dxf.export_dxf(m, kicad_cli.dxf.DxfOptions { inches, layers: layers.clone() }) }),
+            "svg" => files.push(FileJson { name: "$name.svg", contents: kicad_cli.svg.export_board_svg(m, layers) }),
+            "pdf" => files.push(FileJson { name: "$name.pdf", contents: kicad_cli.pdf.export_board_pdf(m, layers) }),
+            "step" => files.push(FileJson { name: "$name.step", contents: kicad_cli.step.export_step_default(m) }),
+            _ => return refuse(BAD, "a board exports as gerbers, drill, pos, bom, dxf, svg, pdf or step"),
+        }
+    }
+    answer(c, "{\"files\":${std.json.encode(files)},\"seq\":${kicad_doc.sequence(d.src.doc)}}")
+}
