@@ -343,7 +343,18 @@ At `89aafd0`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispa
 
 For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. For a changed document, `prepare_reusing` retains fill tips and unchanged layer/net width candidates (`6cd4ffb`). Small edits can retain packed spatial order (`678571c`). Equal-size indexes refit changed pages. A size change rebuilds the page hierarchy. Single-item edits can also retain contact edges after checking copper, drill shapes and layer policies (`a3d0dd1`). The engine recomputes connected components because removing a bridge can split an island. Parsing and scanning the new board still take time.
 
-At `61c04a3`, `PROBE BOARD 8 splice` exercised retained preparation on both deletion and restoration, comparing each merged partial result with a full check from an independent parse. All 1,429 deletions and 1,429 restorations matched on 244 routed boards. Another 133 boards had no routes to sample and `fakeboard` failed to parse.
+At `35ea969`, the probe compared marker coordinates, measured value, limit, rule, description, layer, severity, exclusion and unordered item identities. All 4,426 sampled moves on 370 boards matched a full Blood check. Seven boards had no eligible sample. The same comparison passed for all 1,429 deletions and 1,429 restorations on 244 routed boards using `PROBE BOARD 8 splice`. Another 133 boards had no routes to sample. Since `918d525`, the splice probe releases each independent reference state before the next edit. The eight-pair run included VCU118 and peaked at 1.69 GiB of resident memory per process.
+
+At `90226ab`, `PROBE BOARD N route-verify` replays each accepted track, arc or via translation on a separately parsed board. It compares the merged report with a fresh full Blood check after **every** accepted edit. The release run requested six edits per readable QA board and 32 per project. All 1,178 accepted edits matched. Both this mode and the ordinary move comparison exit with status 1 on a mismatch. Separately, strict KiCad comparisons on the original boards matched all 374 readable QA boards and all three projects, subject to report caps. `fakeboard` failed to parse.
+
+| Board | Accepted | Rejected | Worst update and partial check (ms) |
+| --- | ---: | ---: | ---: |
+| VCU118 | 6 | 0 | 1.166 |
+| Quad Power Profiler | 32 | 0 | 1.030 |
+| MVAVE FM1 | 32 | 0 | 1.976 |
+| usb test board | 32 | 0 | 0.600 |
+
+These short samples exclude the merge and reference check. They miss some costly via edits. For example, at `4dfeb55` a longer FCC run of `PROBE BOARD 512 route-refit` peaked at 7.114 ms with one rejection. Only its final report was compared with a full check.
 
 For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. At `f5f687d`, the release build of `PROBE BOARD 512 route-profile` translated the first 512 accepted routes by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh Blood check. The probe times the update and partial check together. It excludes initial preparation, merging prior findings, serialization, rejected attempts and a separate serial replay of the checks.
 
