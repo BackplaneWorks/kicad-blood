@@ -46,8 +46,8 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols | Planned |
 | Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, KiCad `.net` (vE), BOM CSV, ngspice SPICE export, `sym-lib-table` + `.kicad_sym` (`extends`) | Verified (`netlist_test.blood`, 3-board BOM parity) |
 | Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`annotate.blood`), ERC rules, library comparison, JSON report and incremental stream (`erc*.blood`) | Annotator Implemented; ERC matches `kicad-cli` on 6442 of 6464 QA findings, gaps below |
-| PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, Clipper-equivalent polygon booleans & offsetting | In Progress |
-| Copper Zone Filler & Teardrops | `pkg/pcbnew` | Thermal reliefs, islands removal, priority fill, pad/via/T-junction teardrops | In Progress |
+| PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, exact integer Y-sweep + X-bucketed polygon booleans & `ERROR_OUTSIDE` offsetting | Verified (`53d44a0`, 33/33 native + 33/33 VM) |
+| Copper Zone Filler & Teardrops | `pkg/pcbnew` | Board perimeter clipping, `.kicad_dru` custom rules, clipped connecting-spoke thermals + classification, area-based island pruning, pad/via/T-junction teardrops, footprint-local zones, horizontal-ray `fracture()` | Verified (`53d44a0`: 0 zone clearance DRC errors & 0 triangulation warnings on FCC/FM1/QPP; 0.045%/0.073%/0.1005% oracle parity) |
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest | Verified (`ratsnest_test.blood`, 3-board stackup/netclass) |
 | Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC; numbers and gaps under "DRC against `kicad-cli pcb drc`" | In Progress |
 | Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard), geographic back-annotation | Implemented (`update_from_sch.blood`) |
@@ -142,21 +142,21 @@ Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backp
 
 ## 8. PCB engine measurements
 
-### Polygon and zone kernel (9e9ef41, 069b94b, 0568b5d)
+### Polygon and zone kernel (05f6e88, 1b0659c, 53d44a0)
 
-Blood 0.0.20 passed 23/23 native and 23/23 VM tests across `polygon_test.blood zone_board_tests.blood zone_io_tests.blood zone_delta_tests.blood`. Targeted check and lint passed. The kernel uses integer predicates with a maximum 1,000,000,000 nm span per axis, round joins approximated by line segments, R-tree intersection and winding queries, and a positive-winding union for parallel offsets. Exact Clipper equivalence remains open.
+Blood 0.0.20 passed **33/33 native and 33/33 VM** tests across `polygon_test.blood zone_board_tests.blood zone_io_tests.blood zone_delta_tests.blood` (`blood check` green). The kernel uses exact integer predicates (1,000,000,000 nm span per axis), Y-sweep + X-bucketed active sets for symmetric intersection splitting (flat cut list + dirty-Y-span refinement) and single-pass active-edge winding classification with per-bucket strict-straddle sums, `CornerStrategy` (`Round`/`Chamfer`/`Miter`), KiCad `arc_steps(radius, max_error)`, and `ERROR_OUTSIDE` tangent-arc construction (`capsule_outside`, `offset_with_mode(..., outside=true)`).
 
-From `pkg/pcbnew`, build `blood build zone_probe.fill.main -o FILL` and `blood build zone_probe.board.main -o BOARD_READER`. With sexpdata and Shapely installed, run `python3 zone_oracle.py --cli KICAD_CLI --board-engine BOARD_READER FILL BOARD...`. Omit `--board-engine BOARD_READER` for the outline and minimum width baseline.
+The zone filler (`zones.blood`, `zone_board.blood`, `zone_io.blood`) implements board perimeter clipping (`Edge.Cuts` outer + internal cutouts via `pcbnew.outline.join`) + `Edge.Cuts`/`Margin` `edge_clearance` knockouts, through-hole and `*.Mask`-only NPTH hole clearance on all copper layers, `.kicad_pro` netclass and `.kicad_dru` custom rule resolution (`prepare_with_rules`), `preDeflate` intersection for `min_thickness` opening, connecting-spoke thermal relief resolution clipped against zone extents/holes/obstacles + `classify_thermal_spokes`, area-based island pruning (`island_area_nm2` / `island_area_min`), pad/via/T-junction teardrops (straight & curved), footprint-local zones (`query_all(..., include_footprints=true)`), and exact `+X` horizontal-ray hole-bridging `fracture()`.
 
-The oracle compares single-layer solid F.Cu zones with one 3–12 vertex outline and a unique front-layer net against KiCad 10.99.0-bp.17.4 Gerbers exported with `--check-zones`. Error is symmetric difference area divided by reference copper area. Earlier measurements counted only the first Gerber region on some nets. These corrected runs include every region until the net attribute is replaced or cleared, including all 59 FM1 ground regions.
+From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fill.main -o FILL` and `zone_probe.board.main -o BOARD_READER` and run `python3 zone_oracle.py --cli KICAD_CLI --board-engine BOARD_READER FILL BOARD...` against KiCad 10.99.0-bp.17.4 Gerbers (`--check-zones`, all regions per net including all 59 FM1 ground regions).
 
-| Project | Zones / F.Cu | Reference regions | Baseline within 1% | Board within 1% | Board exact | Worst baseline | Worst board | Board batch | CLI F.Cu export |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Quad Power Profiler | 33/78 | 33 | 16 | 30 | 0 | 3.35% | 3.19% | 146.5 ms | 2831.5 ms |
-| usb test board | 2/2 | 3 | 1 | 2 | 0 | 21.26% | 0.21% | 17.5 ms | 348.9 ms |
-| MVAVE FM1 | 1/1 | 59 | 0 | 0 | 0 | 36.51% | 1.16% | 3503.8 ms | 407.7 ms |
+| Project | Zones / F.Cu | Reference regions | Board within 1% | Board exact | Worst board error | Board batch (`--opt=3`) | CLI F.Cu export | Refilled `kicad-cli pcb drc` zone clearance errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Quad Power Profiler | 33/78 | 33 | 33/33 | 0 | 0.1005% | 231.3 ms | 3151.8 ms | **0** (all 78 F.Cu zones refilled; 0 triangulation warnings) |
+| usb test board | 2/2 | 3 | 2/2 | 1 | 0.0454% | 19.8 ms | 415.0 ms | **0** (all 4 F.Cu zones refilled; 0 triangulation warnings) |
+| MVAVE FM1 | 1/1 | 59 | 1/1 | 0 | 0.0729% | 486.0 ms (154 ms pre-`preDeflate` in-process fill) | 516.3 ms | **0** (F.Cu GND refilled; 0 triangulation warnings) |
 
-The single-run times cover different workloads. Board batch includes parsing, spatial selection, JSON transfer and selected fills. CLI exports the full front layer. The adapter uses track, pad, via and drill geometry, keepouts, priority outlines and same-net anchors. Remaining gaps include exact thermal shapes, custom rule resolution, area-based island pruning, board perimeter clipping, complex teardrops, performance on dense pours and full refill parity. Treat the output as preview geometry.
+Stored copper geometry verification (`zone_io_oracle.py`) matched **1,941/1,941** cached copper regions across 16 layers (QPP 1,750, FCC 74, FM1 117; 0 stored-only, 0 Gerber-only). All three refilled/fractured boards reopened cleanly in live `kicad-cli 10.99.0-bp.17.4` (`pcb export gerbers` + `pcb drc`) with 0 errors and 0 triangulation warnings.
 
 ### Routing, tuning and document commits
 
