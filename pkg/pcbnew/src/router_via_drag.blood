@@ -131,7 +131,7 @@ priv fn spoke_taps(state: RuleBoard,seed: u64,i: u64,span: Segment,spokes: Vec<u
 
 // A landing can be a drill centre or a junction on a moving bridge.
 priv fn drag_lead(mut state: RuleBoard,seed: u64,i: u64,origin: Point,target: Point,
-                  spokes: Vec<u64>,mut changes: LineChanges) -> bool {
+                  spokes: Vec<u64>,mut changes: LineChanges,direct: bool) -> bool {
     let leg = state.board.items[i]
     let far = if leg.at == plane(origin) { leg.end } else { leg.at }
     let a = Point { x:far.x,y:far.y }
@@ -158,7 +158,18 @@ priv fn drag_lead(mut state: RuleBoard,seed: u64,i: u64,origin: Point,target: Po
         anchor = tap
     }
     if joined { return true }
-    let g = begin_gesture(anchor,trace,a.x != origin.x && a.y != origin.y)
+    let diagonal = a.x != origin.x && a.y != origin.y
+    if direct {
+        if !valid_trace(trace) || !valid_point(anchor) || (trace.layers & (trace.layers-1)) != 0 ||
+            (state.board.enabled & trace.layers) == 0 { return false }
+        // Reversing the elbow starts the new lead axially.
+        let bend = if diagonal { elbow(anchor,target,trace,[]) } else { elbow(target,anchor,trace,[]) }
+        let .Some(p) = bend else { return false }
+        append(mut changes.changed,anchor,p,trace)
+        append(mut changes.changed,p,target,trace)
+        return true
+    }
+    let g = begin_gesture(anchor,trace,diagonal)
     state.index.drag_track = i
     let routed = gesture_move(mut g,mut state.board,state.index,target,[],2000000,64)
     state.index.drag_track = pcbnew.board.NONE
@@ -173,7 +184,7 @@ priv fn drag_fanout(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,al
     if !via_target(mut state,seed,old,next) { return .None }
     let changes = LineChanges {}
     for i in spokes {
-        if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut changes) { return .None }
+        if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut changes,false) { return .None }
     }
     .Some(move changes)
 }
@@ -183,20 +194,31 @@ pub fn preview_via_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,
     preview_member(mut snap,seed,cursor,project,rules,allow_tracks,[],false)
 }
 
-// Prefer a normal drag. If the new landing is blocked, try to clear
-// it by moving foreign tracks in the same transaction as the fanout.
+// Prefer direct leads when a shove can eliminate a detour. Retain the
+// ordinary walk as fallback when a blocking object is fixed.
 pub fn preview_via_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
     preview_member(mut snap,seed,cursor,project,rules,true,[],true)
 }
 
 // The caller clears index.moving on all exits, including failed shoves.
 priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,q: BoardQuery,
-                      mut companions: Vec<pcbnew.coedit.ItemDelta>) -> Option<LineChanges> {
+                      mut companions: Vec<pcbnew.coedit.ItemDelta>,limit: u64) -> Option<LineChanges> {
     let item = state.board.items[seed]
     if state.board.vias[item.sub].kind != .Through || item.machined_hole != pcbnew.board.NONE { return .None }
     let .Some(spokes) = via_spokes(state,seed) else { return .None }
+    let plan = LineChanges {}
+    let leads: Vec<(Segment,u64)> = []
+    if limit > 0 {
+        for i in spokes {
+            let first = plan.changed.len()
+            if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan,true) { return .None }
+            for j in first..plan.changed.len() { leads.push((plan.changed[j],i)) }
+        }
+        if leads.is_empty() || leads.len() >= limit { return .None }
+        for i in spokes { state.index.moving.push(i) }
+    }
     state.index.moving.push(seed)
-    let .Some(r) = shove_world(mut state.board,state.index,q) else { return .None }
+    let .Some(r) = shove_fanout(mut state.board,state.index,q,leads) else { return .None }
     let .Some(change) = displaced(r) else { return .None }
     if change.removed.is_empty() || change.added.is_empty() { return .None }
     state.index.moving.clear()
@@ -246,9 +268,10 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
         }
     }
     if !via_target(mut state,seed,old,next) { return .None }
-    let plan = LineChanges {}
-    for i in spokes {
-        if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan) { return .None }
+    if limit == 0 {
+        for i in spokes {
+            if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan,false) { return .None }
+        }
     }
     // The lead walker saw the stationary board. Check the replacement
     // copper separately, including bore clearance and asymmetric rules.
@@ -305,8 +328,16 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
     }
     let result = drag_fanout(mut snap.configured[0],seed,old,next,allow_tracks)
     let companions: Vec<pcbnew.coedit.ItemDelta> = []
-    if shove && result.is_none() {
-        result = shove_landing(mut snap.configured[0],seed,old,next,q,mut companions)
+    if shove {
+        let limit = if result is .Some(walked) { walked.changed.len() } else { std.u64.MAX }
+        if limit > 1 {
+            let direct = shove_landing(mut snap.configured[0],seed,old,next,q,mut companions,limit)
+            snap.configured[0].index.moving.clear()
+            if direct.is_some() { result = move direct } else { companions.clear() }
+        }
+        if result.is_none() {
+            result = shove_landing(mut snap.configured[0],seed,old,next,q,mut companions,0)
+        }
     }
     snap.configured[0].index.moving.clear()
     let .Some(tracks) = result else { return .None }
@@ -355,7 +386,7 @@ priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,mut changes: LineC
     for (id,p) in taps {
         let target = shift(offset,p.x,p.y)
         if changes.removed.contains(state.board.items[id].uuid) ||
-            !drag_lead(mut state,i,id,p,target,[id],mut changes) { return .None }
+            !drag_lead(mut state,i,id,p,target,[id],mut changes,false) { return .None }
     }
     let edit = item_delta(next,it.uuid,"(offset ${coord(offset)})")
     edit.kind = "move_bridge"

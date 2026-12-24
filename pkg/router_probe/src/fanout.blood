@@ -100,7 +100,8 @@ pub fn main() -> u8 {
         let reg = pcbnew.coedit.LeaseRegistry.new()
         let snap = pcbnew.router.snapshot(b.clone())
         let companion = count == 2 && args[1] == "via-push-via"
-        let shove = companion || (count == 2 && args[1] == "via-shove")
+        let lead = count == 2 && args[1] == "via-push-lead"
+        let shove = lead || companion || (count == 2 && args[1] == "via-shove")
         if count == 2 && !shove {
             let .Ok(q) = try std.json.decode<Shove>(args[1]) else { return 15 }
             q.project = project.clone()
@@ -116,22 +117,41 @@ pub fn main() -> u8 {
         for i in 0..b.items.len() {
             let item = b.items[i]
             if item.kind != .Via { continue }
-            let cursor = pcbnew.router.Point { x:item.at.x+(if companion { 350000 } else { 100000 }),y:item.at.y }
-            let .Some(plan) = (if shove {
-                pcbnew.router.preview_via_shove(mut snap,i,cursor,project,rules)
-            } else { pcbnew.router.preview_via_drag(mut snap,i,cursor,project,rules,true) }) else { continue }
-            if companion {
-                if plan.companions.is_empty() { continue }
-            } else if shove {
-                let foreign = false
-                for s in plan.tracks.original { if s.trace.net != item.net.to_i64() { foreign = true } }
-                if !foreign { continue }
-            } else if plan.tracks.removed.len() < 2 { continue }
-            let ids: Vec<str> = []
-            for j in 0..plan.tracks.changed.len() { ids.push(kicad_doc.definition_id("via-drag-$j")) }
-            let .Some(delta) = pcbnew.router.via_drag_delta(snap,plan,"probe",0,ids,reg) else { return 5 }
-            let label = "${item.uuid} tracks ${plan.tracks.removed.len()} -> ${ids.len()}"
-            return verify(mut doc,delta,text,project,rules,before,label,emit,false)
+            let offsets: Vec<(i64,i64)> = []
+            if lead {
+                for d in [600000i64,1500000,2500000,4000000] {
+                    for v in [(d,0i64),(-d,0i64),(0i64,d),(0i64,-d),(d,d),(-d,d),(d,-d),(-d,-d)] { offsets.push(v) }
+                }
+            } else { offsets.push((if companion { 350000 } else { 100000 },0)) }
+            for offset in offsets {
+                let cursor = pcbnew.router.Point { x:item.at.x+offset.0,y:item.at.y+offset.1 }
+                let walked: u64 = 0
+                if lead {
+                    let .Some(walk) = pcbnew.router.preview_via_drag(mut snap,i,cursor,project,rules,true) else { continue }
+                    walked = walk.tracks.changed.len()
+                    if walked <= walk.tracks.original.len() { continue }
+                }
+                let .Some(plan) = (if shove {
+                    pcbnew.router.preview_via_shove(mut snap,i,cursor,project,rules)
+                } else { pcbnew.router.preview_via_drag(mut snap,i,cursor,project,rules,true) }) else { continue }
+                if lead {
+                    let own: u64 = 0
+                    for s in plan.tracks.changed { if s.trace.net == item.net.to_i64() { own += 1 } }
+                    if own >= walked || (own == plan.tracks.changed.len() && plan.companions.is_empty()) { continue }
+                    std.sys.Stdio.eprintln("lead segments $walked -> $own at ${cursor.x},${cursor.y}")
+                } else if companion {
+                    if plan.companions.is_empty() { continue }
+                } else if shove {
+                    let foreign = false
+                    for s in plan.tracks.original { if s.trace.net != item.net.to_i64() { foreign = true } }
+                    if !foreign { continue }
+                } else if plan.tracks.removed.len() < 2 { continue }
+                let ids: Vec<str> = []
+                for j in 0..plan.tracks.changed.len() { ids.push(kicad_doc.definition_id("via-drag-$j")) }
+                let .Some(delta) = pcbnew.router.via_drag_delta(snap,plan,"probe",0,ids,reg) else { return 5 }
+                let label = "${item.uuid} tracks ${plan.tracks.removed.len()} -> ${ids.len()}"
+                return verify(mut doc,delta,text,project,rules,before,label,emit,false)
+            }
         }
         13
     }
