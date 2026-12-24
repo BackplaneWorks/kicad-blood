@@ -145,6 +145,10 @@ struct Plotter {
     sheet: u64
     version: u64
     facts: Map<str, u64>
+    /// The model's symbols by sheet and id. Copies can share an id.
+    spots: Map<str, Vec<u64>>
+    /// Symbols of the page as they were last worked out, by what was known then.
+    ready: Map<str, Placed>
     texts: Map<str, str>
     bodies: Vec<Body>
     body_at: Map<str, u64>
@@ -428,6 +432,27 @@ fn first_place(x: kicad_sexpr.Tree) -> Option<(str, u64)> {
         }
     }
     .None
+}
+
+fn Plotter.find_spots(mut p: Plotter, model: eeschema.erc.Model) {
+    for k in 0..model.symbols.len() {
+        let key = "${model.symbols[k].sheet}|${model.symbols[k].id}"
+        let all = p.spots.lookup(key) ?? []
+        all.push(k)
+        p.spots.insert(key, all)
+    }
+}
+
+/// The model's symbols with an id on this sheet.
+fn Plotter.spots_of(p: Plotter, id: str) -> Vec<u64> { p.spots.lookup("${p.sheet}|$id") ?? [] }
+
+/// `place` for symbol `k` of the model, worked out once for each state of what is known about it.
+fn Plotter.placed(mut p: Plotter, x: kicad_sexpr.Tree, k: u64, model: eeschema.erc.Model) -> Placed fails { Unsupported } {
+    let key = "$k|${p.early}|${p.no_letter}|${p.bare && names_font(x)}"
+    if p.ready.lookup(key) is .Some(s) { return s.clone() }
+    let s = p.place(x, model.symbols[k])?
+    p.ready.insert(key, s.clone())
+    s
 }
 
 fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo) -> Placed fails { Unsupported } {
@@ -1319,9 +1344,8 @@ fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.e
         // With body style 0, which only other tools write, KiCad finds no pins at this point.
         if items[i].head() != "symbol" || items[i].value("body_style", 0) == "0" { continue }
         let id = eeschema.erc.lower(items[i].value("uuid", 0))
-        for k in 0..model.symbols.len() {
-            if model.symbols[k].sheet != p.sheet || model.symbols[k].id != id { continue }
-            let s = p.place(items[i], model.symbols[k])?
+        for k in p.spots_of(id) {
+            let s = p.placed(items[i], k, model)?
             let .Some(b) = s.body else { continue }
             // While it opens a sheet, KiCad takes the unit of the first place saved with the symbol.
             if items[i].find("instances") is .Some(all) {
@@ -1345,8 +1369,9 @@ fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.e
 
 // The nets come from a reading of its own, which may have joined a wire that is drawn in pieces.
 // A piece is on the net of the wire that covers it.
-fn Plotter.adopt(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.Model) fails { Unsupported } {
-    for x in items {
+fn Plotter.adopt(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], model: eeschema.erc.Model) fails { Unsupported } {
+    for n in ids {
+        let x = items[n]
         let kind = x.head()
         if kind != "wire" && kind != "bus" { continue }
         let key = "${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}"
@@ -1366,12 +1391,20 @@ fn Plotter.adopt(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.
 }
 
 fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
-    let items = p.settled(root, model)?
-    p.adopt(items, model)?
+    let k = p.settled(root, model)?
+    let t = std.mem.replace(mut p.sheets[k], SheetTree.new())
+    p.draw_page(t.items, t.shelf.items(), model)?
+    p.sheets[k] = t
+}
+
+/// Draws the `items` of a page that `ids` lists, in that order.
+fn Plotter.draw_page(mut p: Plotter, items: [kicad_sexpr.Tree], ids: [u64], model: eeschema.erc.Model) fails { Unsupported } {
+    p.adopt(items, ids, model)?
     p.runs = []
     p.taps = []
     if p.d.hops > 0.0 {
-        for x in items {
+        for n in ids {
+            let x = items[n]
             let kind = x.head()
             if kind == "junction" { p.taps.push(point(x, "at")) }
             if kind == "bus_entry" {
@@ -1390,7 +1423,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
     let order: Vec<(u64, u64)> = []
     let keys: Vec<u64> = []
     let last: Vec<(u64, u64)> = []
-    for i in 0..items.len() {
+    for i in ids {
         let r = rank(sort_of(items[i])?)
         if r == 12 || r == 16 { last.push((r, i)) } else {
             order.push((r, i))
@@ -1404,16 +1437,13 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
 
     let placed: Vec<Placed> = []
     let place_of: Map<u64, u64> = Map.new()
-    let info: Map<str, u64> = Map.new()
-    for i in 0..model.symbols.len() {
-        if model.symbols[i].sheet == p.sheet { info.insert(model.symbols[i].id.clone(), i) }
-    }
     for o in order {
         if o.0 != 1 { continue }
         let id = eeschema.erc.lower(items[o.1].value("uuid", 0))
-        let .Some(k) = info.lookup(id) else { fail Unsupported { what: "symbol id" } }
+        let spots = p.spots_of(id)
+        if spots.is_empty() { fail Unsupported { what: "symbol id" } }
         place_of.insert(o.1, placed.len())
-        placed.push(p.place(items[o.1], model.symbols[k])?)
+        placed.push(p.placed(items[o.1], spots[spots.len() - 1], model)?)
     }
     let layer = p.t.notes
     let over = model.sheets[p.sheet].parent
@@ -1458,7 +1488,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
         } } }
     }
     // Symbols that overlap get their texts and pins once more, on top.
-    for n in 0..items.len() {
+    for n in ids {
         let .Some(i) = place_of.lookup(n) else { continue }
         let .Some(a) = placed[i].box else { continue }
         let hit = false
@@ -1843,10 +1873,11 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let drawing_line = drawing.line
     let drawing_named = !pro.is_empty() && drawing.versioned
     let p = Plotter {
-        c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), texts: Map.new()
+        c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), held: Map.new(), sheets: [], footprints: Map.new(), root_name: base_name(path), world: world.clone(), links: options.links, popups: options.popups
     }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }
+    p.find_spots(model)
     for t in model.texts {
         p.texts.insert("${t.sheet}|${t.item}", t.shown.clone())
         if t.assertion_item != t.item { p.texts.insert("${t.sheet}|${t.assertion_item}", t.shown.clone()) }
@@ -1890,6 +1921,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
         p.file = model.sheets[i].file.clone()
         p.bodies = []
         p.body_at = Map.new()
+        p.ready = Map.new()
         if t.find("lib_symbols") is .Some(.List(libs)) {
             for x in libs {
                 if x is .Atom(_) { continue }
