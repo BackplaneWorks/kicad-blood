@@ -527,6 +527,19 @@ impl Doc {
                     continue;
                 }
             }
+            // A polyline may have an open outline. Close it only for the fill.
+            if self.kind == KB_DOC_SCHEMATIC && w > 0.
+                && matches!(p.kind, KB_PRIM_POLYGON | KB_PRIM_POLYLINE | KB_PRIM_CIRCLE)
+                && let Some(hatch) = self.hatching(self.items[p.item as usize], body, color)
+            {
+                let boundary = if p.kind == KB_PRIM_CIRCLE {
+                    Shape::Circle(a, b[0], w)
+                } else {
+                    let vertices = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
+                    Shape::Polygon(vertices, w)
+                };
+                out.extend(hatch(boundary).into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
+            }
             let mut edges = vec![];
             let mut emit = |shape: Shape| {
                 let border = match &shape {
