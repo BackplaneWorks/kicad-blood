@@ -30,6 +30,16 @@ priv struct Edge {
 
 pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
 
+/// KiCad's ERROR_OUTSIDE radius inflation so polygon chords stay >= `radius` from center.
+pub fn outer_radius(radius: i64, half_steps: u64) -> i64 {
+    if radius <= 0 { return radius }
+    let steps = std.num.clamp(half_steps, 2, 512)
+    let half_angle = 3.141592653589793 / (2.0 * steps.to_f64())
+    let c = std.f64.cos(half_angle)
+    if c <= 0.1 { return radius }
+    std.f64.round(radius.to_f64() / c).to_i64()
+}
+
 /// KiCad's GetArcToSegmentCount equivalent for half-circle (pi radians).
 /// Returns the number of segments for a 180-degree arc of `radius` with max sagitta `max_error`.
 pub fn arc_steps(radius: i64, max_error: i64) -> u64 {
@@ -214,17 +224,38 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
     let no_cut: u64 = 18446744073709551615
     let min_x = edges[0].a.x
     let max_x = min_x
+    let dirty_y_lo = std.i64.MAX
+    let dirty_y_hi = std.i64.MIN
+    if has_dirty {
+        for i in 0..n {
+            if dirty[i] {
+                let yl = std.num.min(edges[i].a.y, edges[i].b.y)
+                let yh = std.num.max(edges[i].a.y, edges[i].b.y)
+                if yl < dirty_y_lo { dirty_y_lo = yl }
+                if yh > dirty_y_hi { dirty_y_hi = yh }
+            }
+        }
+        if dirty_y_lo > dirty_y_hi {
+            let empty_dirty: Vec<bool> = []
+            for _ in 0..n { empty_dirty.push(false) }
+            return (edges.clone(), move empty_dirty, false)
+        }
+    }
     for i in 0..n {
         let e = edges[i]
         let xl = std.num.min(e.a.x, e.b.x)
         let xh = std.num.max(e.a.x, e.b.x)
+        let yl = std.num.min(e.a.y, e.b.y)
+        let yh = std.num.max(e.a.y, e.b.y)
         if xl < min_x { min_x = xl }
         if xh > max_x { max_x = xh }
         x_lo.push(xl)
         x_hi.push(xh)
-        y_lo.push(std.num.min(e.a.y, e.b.y))
-        y_hi.push(std.num.max(e.a.y, e.b.y))
-        order.push(i)
+        y_lo.push(yl)
+        y_hi.push(yh)
+        if !has_dirty || dirty[i] || (yh >= dirty_y_lo && yl <= dirty_y_hi) {
+            order.push(i)
+        }
         cut_head.push(no_cut)
     }
     order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
@@ -453,7 +484,6 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
     let next_enter: u64 = 0
     let next_strict: u64 = 0
     let next_exit: u64 = 0
-    let next_hi_touch: u64 = 0
     for qi in query_order {
         let my = mid_y[qi]
         let mx = mid_x[qi]
@@ -492,10 +522,6 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
                 in_strict[ei] = false
                 if y2_hi[ei] == my { touch_active.push(ei) }
             }
-        }
-        // Also ensure any single-bucket edge with y2_lo < my and y2_hi == my that was never strict (not possible) is covered
-        while next_hi_touch < m && y2_hi[end_order[next_hi_touch]] < my {
-            next_hi_touch += 1
         }
         let e = pieces[qi]
         let u = sub(e.b, e.a)
