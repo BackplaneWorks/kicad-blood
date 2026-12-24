@@ -20,6 +20,8 @@ pub fn main() -> u8 {
         let text = std.sys.Fs.read_text("${base}.kicad_pcb") ?? ""
         let project = std.sys.Fs.read_text("${base}.kicad_pro") ?? return 2
         let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let deletion = verify_deletions(text,b,project)
+        if deletion != 0 { return deletion }
         let retained = pcbnew.router.snapshot(b.clone())
         let appended = b.clone()
         let ids: Vec<str> = []
@@ -91,4 +93,53 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("tracks ${edits.len()} queries_per_stage ${queries.len()} append_ns $adding remove_ns $dropping update_ns $elapsed")
         0
     }
+}
+
+// Use document deletion and an independent parse as the slot-number oracle.
+priv fn verify_deletions(text: str,b: pcbnew.board.Board,project: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let retained = pcbnew.router.snapshot(b.clone())
+    let ids: Vec<str> = []
+    let edits: Vec<kicad_doc.Edit> = []
+    let queries: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+    for it in b.items {
+        if seen.insert(it.net) || it.kind != .Track || it.locked || it.at == it.end ||
+            b.group_of.contains(it.uuid) || !kicad_doc.valid_uuid(it.uuid) { continue }
+        let s = pcbnew.router.Segment {
+            a:pcbnew.router.Point { x:it.at.x,y:it.at.y },
+            b:pcbnew.router.Point { x:it.end.x,y:it.end.y },
+            trace:pcbnew.router.Trace { net:0,width:it.width,layers:it.layers & pcbnew.board.ALL_CU } }
+        let q = Probe { path:[s] }
+        queries.push(std.json.encode(q))
+        q.project = project.clone()
+        queries.push(std.json.encode(q))
+        ids.push(it.uuid.clone())
+        edits.push(kicad_doc.Edit { id:it.uuid.clone(),value:.None })
+        if ids.len() == 64 { break }
+    }
+    if ids.is_empty() { return 20 }
+    let .Ok(doc) = try kicad_doc.open(text) else { return 21 }
+    if kicad_doc.atomic(mut doc.doc,0,"probe","Remove tracks",edits).status != "OK" { return 22 }
+    let .Ok(changed) = try kicad_doc.render(doc) else { return 23 }
+    let .Ok(board) = try pcbnew.board.parse(changed) else { return 24 }
+    let fresh = pcbnew.router.snapshot(move board)
+    for j in 0..2 {
+        if (pcbnew.router.snapshot_preview(mut retained,false,queries[j]) ?? .None).is_none() { return 25 }
+    }
+    let start = std.sys.Clock.now()
+    if !pcbnew.router.delete_tracks(mut retained,ids) { return 26 }
+    let elapsed = std.sys.Clock.now()-start
+    let a = pcbnew.router.board_view(retained)
+    let z = pcbnew.router.board_view(fresh)
+    if a.items.len() != z.items.len() { return 27 }
+    for i in 0..a.items.len() {
+        if a.items[i].uuid != z.items[i].uuid || a.items[i].net != z.items[i].net { return 28 }
+    }
+    for input in queries {
+        let .Ok(actual) = try pcbnew.router.snapshot_preview(mut retained,false,input) else { return 29 }
+        let .Ok(expected) = try pcbnew.router.snapshot_preview(mut fresh,false,input) else { return 30 }
+        if actual.is_none() || actual != expected { return 31 }
+    }
+    std.sys.Stdio.eprintln("removed ${ids.len()} queries ${queries.len()} deletion_ns $elapsed")
+    0
 }
