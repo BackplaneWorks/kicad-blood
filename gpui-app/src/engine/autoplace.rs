@@ -474,15 +474,25 @@ pub(super) fn arrange(symbol: &mut Sexpr, library: &Sexpr, around: Option<(&[Thi
     symbol.items_mut().insert(before, list("fields_autoplaced", [atom("yes")]));
 }
 
+#[path = "label_fields.rs"]
+pub(super) mod labels;
+
 #[cfg(test)]
 #[path = "autoplace_tests.rs"]
 mod tests;
 
 impl Doc {
-    /// `symbol` has changed. Fields that KiCad put in place are put in place again.
+    /// `symbol`, or a label or sheet, has changed. Fields that KiCad put in place are put in place again.
     /// `symbols` keeps the sheet's definitions between calls.
     pub(super) fn resettle(&mut self, symbol: &mut Sexpr, symbols: &mut Option<Sexpr>) -> R<bool> {
-        if symbol.key() != "symbol" || !symbol.flag("fields_autoplaced") {
+        if !symbol.flag("fields_autoplaced") {
+            return Ok(false);
+        }
+        if labels::arranges(symbol) {
+            labels::arrange(symbol, &self.ratios());
+            return Ok(true);
+        }
+        if symbol.key() != "symbol" {
             return Ok(false);
         }
         if symbols.is_none() {
@@ -496,7 +506,7 @@ impl Doc {
     }
     /// The same for an item just written in a transaction.
     pub(super) fn settle(&mut self, tx: u64, t: Raw, symbols: &mut Option<Sexpr>) -> R<()> {
-        if self.kind != KB_DOC_SCHEMATIC || t.kind != KB_ITEM_SYMBOL {
+        if self.kind != KB_DOC_SCHEMATIC || !matches!(t.kind, KB_ITEM_SYMBOL | KB_ITEM_LABEL | KB_ITEM_SHEET) {
             return Ok(());
         }
         let (hi, lo) = (t.uuid_hi, t.uuid_lo);
@@ -513,21 +523,23 @@ impl Doc {
         let text = decode_snapshot(self.render()?)?;
         let mut sheet = sexpr::parse(&text).map_err(|e| e.to_string())?;
         let page = crate::editors::page_settings::parse_page_settings(&text).map_or((297., 210.), |p| p.dimensions_mm());
-        let mut batch = board_edits::Batch::default();
+        let (mut batch, mut ratios) = (board_edits::Batch::default(), None);
         for &id in ids {
-            // A field stands for its symbol.
+            // A field stands for its owner.
             let mut t = self.get(id)?;
             while t.parent != KB_NONE {
                 t = *self.items.get(t.parent as usize).ok_or("Invalid parent")?;
             }
-            if t.kind != KB_ITEM_SYMBOL {
-                continue;
-            }
             let uuid = uuid_text(t.uuid_hi, t.uuid_lo);
-            let own = |n: &Sexpr| n.key() == "symbol" && n.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&uuid));
+            let own = |n: &Sexpr| (n.key() == "symbol" || labels::arranges(n)) && n.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&uuid));
             let Some(i) = sheet.items().iter().position(own) else { continue };
             let mut n = sheet.items()[i].clone();
-            {
+            if n.key() != "symbol" {
+                if n.get("property").is_none() {
+                    continue;
+                }
+                labels::arrange(&mut n, ratios.get_or_insert_with(|| self.ratios()));
+            } else {
                 let symbols = super::back_nets::library(&sheet);
                 let name = n.get("lib_name").or(n.get("lib_id")).map(|l| l.arg(0)).unwrap_or_default();
                 let Some(def) = symbols.get(&name) else { continue };
@@ -539,7 +551,7 @@ impl Doc {
             batch.put.push(n);
         }
         if batch.put.is_empty() {
-            return Err("Select the symbols whose fields are to be arranged".into());
+            return Err("Select symbols, labels or sheets with fields to arrange".into());
         }
         Ok(batch)
     }

@@ -262,7 +262,7 @@ impl KicadBloodPane {
         let (tools, mut pick) = sheet.picking(filter);
         let ids = tools.chosen(&mut pick);
         if ids.is_empty() {
-            return Err("Select a symbol, or point at one, to arrange its fields".into());
+            return Err("Select a symbol, label or sheet, or point at one, to arrange its fields".into());
         }
         self.apply(&[Edit::Autoplace { ids }]).map(|_| ())
     }
