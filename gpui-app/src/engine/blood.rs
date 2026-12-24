@@ -129,6 +129,8 @@ struct Doc {
     strings: Vec<u8>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
+    /// The record each of the scene's shapes was drawn for.
+    owners: Vec<u32>,
     rules: routing::Rules,
 }
 impl Drop for Doc {
@@ -310,7 +312,7 @@ impl Doc {
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
-        let mut passes: [Vec<Item>; 9] = Default::default();
+        let mut passes: [Vec<(Item, u32)>; 9] = Default::default();
         let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
         let front = layer_id("F.Cu");
         let back = layer_id("B.Cu");
@@ -363,12 +365,7 @@ impl Doc {
             };
             let out = &mut passes[pass];
             let mut emit = |shape| {
-                out.push(Item {
-                    id,
-                    layer,
-                    color,
-                    shape,
-                })
+                out.push((Item { id, layer, color, shape }, p.item))
             };
             let a = xy(p.x0, p.y0);
             let b = xy(p.x1, p.y1);
@@ -446,12 +443,15 @@ impl Doc {
                 })
             }).collect();
             for pass in &mut passes[..3] {
-                pass.sort_by_key(|i| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
+                pass.sort_by_key(|(i, _)| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
             }
         }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
-        for pass in passes {
-            out.extend(pass);
+        self.owners.clear();
+        self.owners.reserve(out.capacity());
+        for (item, owner) in passes.into_iter().flatten() {
+            out.push(item);
+            self.owners.push(owner);
         }
         profile.mark("scene_convert");
         let mut scene = Scene::new(out);
@@ -648,6 +648,9 @@ impl Session for Doc {
         }
         Ok(uuid_text(t.uuid_hi, t.uuid_lo))
     }
+    fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
+        Doc::review(self, focus)
+    }
     fn child(&mut self, address: &str) -> R<Child> {
         self.find_child(address)
     }
@@ -842,6 +845,7 @@ impl Session for Doc {
         self.strings = std::mem::take(&mut doc.strings);
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
+        self.owners = std::mem::take(&mut doc.owners);
         Some((changes, unsaved))
     }
     fn take_over(&mut self) -> R<String> {

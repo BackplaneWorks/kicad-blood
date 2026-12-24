@@ -320,6 +320,7 @@ trait Session {
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;
     fn child(&mut self, address: &str) -> Result<Child, String>;
+    fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
     fn claim(
         &mut self,
@@ -400,6 +401,11 @@ impl Document {
         found
     }
     /// A pad or pin, by UUID or as `U3.5`.
+    /// What the canvas draws for a review. Ask again after an edit.
+    pub fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String> {
+        let _turn = agents::person();
+        self.engine.review(focus)
+    }
     pub fn child(&mut self, address: &str) -> Result<Child, String> {
         let _turn = self.turn()?;
         self.engine.child(address)
