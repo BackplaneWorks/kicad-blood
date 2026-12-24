@@ -618,15 +618,15 @@ for each preview in a drag. Discard a refused preview.
   The nearest stationary junction stays fixed.
 - **Shove during a via drag.** Use
   `preview_via_shove(mut snap, seed, cursor, project, rules)` for a
-  single via with optional straight leads. It tries the ordinary drag
-  first. A blocked through via without post-machining can push movable
-  tracks on other nets away from the landing. It can also displace
-  unmachined through vias with uniform diameters on each layer,
-  including their attached straight tracks. Each displaced via keeps its
-  UUID and drill size and appears in `plan.companions`. The preview includes all
-  replacement segments in the same `ViaDrag`. It rejects an overlap
-  between displaced copper and the new leads. A conflict along a lead
-  alone cannot trigger a shove.
+  single via with optional straight leads. A through via without
+  post-machining can push movable tracks and through vias on other nets
+  away from the landing or the new leads. If a direct route would use
+  fewer lead segments than walking around an obstacle, the preview tries
+  to push the obstacle while keeping stationary taps. If that fails, it
+  keeps the walk or tries clearing just the landing and routing again.
+  Displaced vias need a uniform diameter across layers and no machining.
+  Each keeps its UUID and drill size and appears in `plan.companions`.
+  The preview includes all replacement segments in the same `ViaDrag`.
 - **Drag a stack.** For a loose microvia column or a generated stack,
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
@@ -723,7 +723,8 @@ passes that stream through an anonymous seekable buffer to the native
 KiCad board loader. Supply the optional shove JSON as one more argument
 after the base path. Pass `via-shove` there to require a via drag that
 displaces at least one track on another net. Use `via-push-via` to require
-a displaced via.
+a displaced via. Use `via-push-lead` to require fewer lead segments than
+the ordinary walk on the same drag and displacement of foreign copper.
 
 ```sh
 blood build router_probe.fanout.main -o "$TMPDIR/fanout"

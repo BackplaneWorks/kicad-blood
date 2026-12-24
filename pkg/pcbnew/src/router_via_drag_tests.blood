@@ -730,3 +730,42 @@ test "displaced bores use each drill for hole spacing" {
     assert lanes_clear_drilled(mut state.board,state.index,a,z,0,300000,250000)
     assert !lanes_clear_drilled(mut state.board,state.index,a,z,0,300000,350000)
 }
+
+test "a blocked lead shoves a via away from the diagonal while retaining its tap" {
+    let src = via_fixture(r#"(segment (start 1 1) (end 7 1) (width 0.2) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 5 1) (end 5 -1) (width 0.2) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003"))
+        (via (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000004"))"#)
+    let p = pt(1000000,5000000)
+    for locked in [false,true] {
+        let text = if locked { src.replace("(via (at 3","(via (locked yes) (at 3") } else { src.clone() }
+        let b = pcbnew.board.parse(text)?
+        let snap = snapshot(move b)
+        let .Some(walked) = preview_via_drag(mut snap,0,p,"","",true) else { assert false; return }
+        assert walked.tracks.changed.len() > 2
+        let .Some(plan) = preview_via_shove(mut snap,0,p,"","") else { assert false; return }
+        assert snap.configured[0].index.moving.is_empty()
+        if locked {
+            assert plan.companions.is_empty()
+            assert plan.tracks.changed.len() == walked.tracks.changed.len()
+            continue
+        }
+        assert plan.companions.len() == 1 && plan.tracks.changed.len() == 2
+        assert plan.tracks.changed[0].a == pt(7000000,1000000)
+        assert plan.tracks.changed[0].b == pt(5000000,1000000)
+        assert plan.tracks.changed[1].a == pt(5000000,1000000) && plan.tracks.changed[1].b == p
+        let ids: Vec<str> = ["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002"]
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+        let doc = kicad_doc.open(text)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+        assert after.vias.len() == 2
+        for it in after.items {
+            if it.kind == .Via && after.nets[it.net].name == "B" {
+                assert pcbnew.geom.point_seg(it.at,pcbnew.geom.pt(5000000,1000000),plane(p)).d >= 160000000000.0
+            }
+        }
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+}
