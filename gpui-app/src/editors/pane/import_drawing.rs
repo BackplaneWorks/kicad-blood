@@ -4,6 +4,10 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, quote};
 use crate::engine::drawing_import::{Drawing, Made, Manner};
 use board_setup::TextBox;
+use std::sync::Arc;
+
+#[path = "import_preview.rs"]
+mod preview;
 
 const FILE: &str = "File (DXF or SVG)";
 const UNIT: &str = "Its unit (it names none)";
@@ -27,7 +31,9 @@ pub(in super::super) struct Brought {
     layers: Vec<String>,
     /// The file and the unit that `drawing` is of.
     of: (String, f64),
-    drawing: Option<Result<Drawing, String>>,
+    drawing: Option<Result<Arc<Drawing>, String>>,
+    preview: preview::Cache,
+    layer_table: Option<Sexpr>,
     outcome: Option<Result<String, String>>,
 }
 
@@ -120,12 +126,13 @@ impl Form {
         if of != self.brought.of {
             let path = PathBuf::from(&of.0);
             // Half a name while it is typed is no file yet.
-            self.brought.drawing = path.is_file().then(|| Drawing::open(&path, of.1));
+            self.brought.drawing = path.is_file().then(|| Drawing::open(&path, of.1).map(Arc::new));
             self.brought.of = of;
             if other {
                 self.list_file();
             }
         }
+        self.brought.preview = preview::Cache::default();
         self.brought.outcome = Some(self.import_outcome());
     }
     /// The rows that depend on the file.
@@ -156,7 +163,7 @@ impl Form {
     }
     fn drawing(&self) -> Result<&Drawing, String> {
         match &self.brought.drawing {
-            Some(d) => d.as_ref().map_err(Clone::clone),
+            Some(d) => d.as_deref().map_err(Clone::clone),
             None if self.brought.of.0.is_empty() => Err("Choose a file, or type its name".into()),
             None => Err("There is no such file".into()),
         }
@@ -242,6 +249,15 @@ impl Form {
     }
 }
 
+fn clipboard(items: Vec<Sexpr>, board: Option<(&str, Sexpr)>) -> String {
+    if let Some((version, layers)) = board {
+        let head = [list("version", [atom(version)]), list("generator", [quote("kicad-blood")]), layers];
+        list("kicad_pcb", head.into_iter().chain(items)).to_file()
+    } else {
+        [list("lib_symbols", [])].iter().chain(&items).map(Sexpr::to_file).collect()
+    }
+}
+
 impl KicadBloodPane {
     pub(super) fn open_import(&mut self) -> Result<(), String> {
         let board = match self.mode() {
@@ -268,6 +284,7 @@ impl KicadBloodPane {
         let now = sheet.tools.layer.clone();
         let mut form = Form { ground, ..Form::new(Kind::Import, sheet.doc.path().to_owned(), sheet.doc.revision()) };
         form.lay_out_import(layers, board, &now);
+        if board { form.brought.layer_table = sheet.doc.section("layers").ok(); }
         self.bulk = Some(form);
         Ok(())
     }
@@ -298,10 +315,9 @@ impl KicadBloodPane {
         let text = if board {
             let file = sheet.doc.text()?;
             let number = file.split_once("(version ").and_then(|(_, t)| t.split_once(')')).ok_or("The board has no version")?.0;
-            let head = [list("version", [atom(number.trim())]), list("generator", [quote("kicad-blood")]), sheet.doc.section("layers")?];
-            list("kicad_pcb", head.into_iter().chain(made.items)).to_file()
+            clipboard(made.items, Some((number.trim(), sheet.doc.section("layers")?)))
         } else {
-            [list("lib_symbols", [])].iter().chain(&made.items).map(Sexpr::to_file).collect()
+            clipboard(made.items, None)
         };
         let mut say = what;
         if made.closed > 0 {
