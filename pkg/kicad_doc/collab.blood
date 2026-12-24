@@ -29,39 +29,90 @@ pub fn structural(mut doc: Document, base: u64, actor: str, label: str, edits: [
     result
 }
 
-// The expected state is checked before changing either stack. Undoing a
-// dependent operation can make a previously blocked inverse safe again.
+pub fn set_coedit_undo(mut doc: Document, enabled: bool) {
+    doc.coedit_undo = enabled
+}
+
+priv fn intersects_group(g: Group, ids: Set<str>) -> bool {
+    for e in g.edits { if ids.contains(e.id) { return true } }
+    false
+}
+
+priv fn overlaps_any(groups: [Group], ids: Set<str>) -> bool {
+    for g in groups { if intersects_group(g, ids) { return true } }
+    false
+}
+
+// Scan toward the top once. A group touching A and B extends the dependency
+// chain from A to later edits of B. Unrelated groups stay in place.
 priv fn replay(mut doc: Document, actor: str, forward: bool) -> Outcome {
     let stack = if forward { doc.future.view_of() } else { doc.history.view_of() }
-    let .Some(i) = index(stack, actor) else { return outcome(doc, "EMPTY", 0) }
-    let target = stack[i].clone()
-    if blocked(doc, actor, target.edits, target.regions, target.seq) is .Some(failure) { return failure.clone() }
-    for j in 0..target.expected.len() {
-        let e = target.edits[j]
-        if (doc.versions.get(e.id) ?? 0) != target.expected[j] {
-            if doc.writes.get_view(e.id) is .Some(w) {
-                return conflict(doc, "DEPENDENCY", e.id, w, target.seq)
+    let .Some(first) = index(stack, actor) else { return outcome(doc, "EMPTY", 0) }
+    let selected: Vec<u64> = [first]
+    if doc.coedit_undo && first+1 < stack.len() {
+        let ids: Set<str> = Set.new()
+        for i in first..stack.len() {
+            if i != first {
+                if !intersects_group(stack[i], ids) { continue }
+                selected.push(i)
             }
-            return outcome(doc, "DEPENDENCY", 0)
+            for e in stack[i].edits { let _ = ids.insert(e.id.clone()) }
         }
     }
-    for e in target.edits {
-        if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
-            return outcome(doc, "BUSY", 0)
+
+    // Simulate the version chain newest first. Validate leases as the caller,
+    // and check the final symbol graph before changing either stack or log.
+    let versions: Map<str, u64> = Map.new()
+    let edits: Vec<Edit> = []
+    let n = selected.len()
+    let changed: u64 = 0
+    while n > 0 {
+        n -= 1
+        let g = stack[selected[n]]
+        if blocked(doc, actor, g.edits, g.regions, g.seq) is .Some(failure) { return failure.clone() }
+        for j in 0..g.edits.len() {
+            let e = g.edits[j]
+            if (versions.get(e.id) ?? (doc.versions.get(e.id) ?? 0)) != g.expected[j] {
+                if doc.writes.get_view(e.id) is .Some(w) {
+                    return conflict(doc, "DEPENDENCY", e.id, w, g.seq)
+                }
+                return outcome(doc, "DEPENDENCY", 0)
+            }
+            if doc.held.contains(e.id) || (doc.defer_deletes && e.value is .None) {
+                return outcome(doc, "BUSY", 0)
+            }
+            if selected.len() > 1 {
+                versions.insert(e.id.clone(), g.restore_versions[j])
+                if doc.definitions { edits.push(e.clone()) }
+            }
+            changed += 1
         }
     }
-    if orphan(doc, target.edits) is .Some(id) {
-        return conflict(doc, "DEPENDENCY", id, doc.writes.lookup(id) ?? Stamp { seq: 0, actor: "" }, target.seq)
+    let mine = stack[first]
+    let final_edits = if selected.len() == 1 { mine.edits.view_of() } else { edits.view_of() }
+    if orphan(doc, final_edits) is .Some(id) {
+        return conflict(doc, "DEPENDENCY", id, doc.writes.lookup(id) ?? Stamp { seq: 0, actor: "" }, mine.seq)
     }
-    let changed = target.edits.len()
-    let inverse = apply(mut doc, target, false, true)
-    if target.structural { doc.barrier = Stamp { seq: doc.seq, actor: actor.clone() } }
-    if forward {
-        let _ = doc.future.try_remove(i)
-        doc.history.push(move inverse)
-    } else {
-        let _ = doc.history.try_remove(i)
-        doc.future.push(move inverse)
+    let because = mine.description.clone()
+    while !selected.is_empty() {
+        let i = selected.pop() ?? first
+        let target = if forward { doc.future[i].clone() } else { doc.history[i].clone() }
+        if i != first && !target.actor.is_empty() {
+            doc.notices.push(Notice {
+                actor: target.actor.clone(), kind: "undo_took_back", seq: target.seq,
+                id: target.edits[0].id.clone(), description: target.description.clone(),
+                because: because.clone(), by: if actor.is_empty() { "person" } else { actor.clone() }
+            })
+        }
+        let inverse = apply(mut doc, target, false, true)
+        if target.structural { doc.barrier = Stamp { seq: doc.seq, actor: actor.clone() } }
+        if forward {
+            let _ = doc.future.try_remove(i)
+            doc.history.push(move inverse)
+        } else {
+            let _ = doc.history.try_remove(i)
+            doc.future.push(move inverse)
+        }
     }
     outcome(doc, "OK", changed)
 }

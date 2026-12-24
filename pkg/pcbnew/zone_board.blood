@@ -450,6 +450,11 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                 }
                 continue
             }
+            // Where a teardrop lies in a pour of its net its corners stay sharp.
+            if z.teardrop && !other.teardrop && it.net == owner.net {
+                if other.area.len > 0 && pcbnew.geom.gap(b.geo, z.area, other.area, 0).d == 0.0 { for path in outlines(other) { job.neighbor_outlines.push(path.clone()) } }
+                continue
+            }
             if z.teardrop && (!other.teardrop || it.net == owner.net || other.priority < z.priority || (other.priority == z.priority && i < id)) { continue }
             if it.net == owner.net {
                 if other.priority != z.priority && !other.teardrop && other.area.len > 0 { job.poured_twice = true }
@@ -1291,6 +1296,23 @@ priv fn pourings(b: pcbnew.board.Board, done: Vec<RefillDone>) -> Vec<pcbnew.drc
     out
 }
 
+priv fn islands_to_drop(b: pcbnew.board.Board, one: RefillDone, lone: Vec<bool>) -> Set<u64> {
+    let z = b.zones[one.task.zone_sub]
+    let dropped: Set<u64> = Set.new()
+    // A layer that is all islands is an unconnected pour, and stays.
+    if b.items[one.task.item].net != 0 && (z.island_mode == 0 || z.island_mode == 2) && lone.contains(false) {
+        for i in 0..one.pours.len() {
+            if !lone[i] { continue }
+            if z.island_mode == 2 {
+                let twice = pcbnew.polygon.area2([one.pours[i].points.clone()])
+                if std.num.max(twice, -twice) / 2 >= z.island_area_min { continue }
+            }
+            let _ = dropped.insert(i)
+        }
+    }
+    dropped
+}
+
 /// Takes out the islands of this round and tells which fills to pour again:
 /// those that lost or regained some, and the lower zones next to them.
 /// `winners` is left with the copper that stands.
@@ -1298,19 +1320,7 @@ priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, done: Vec<RefillDon
     let changed: Vec<u64> = []
     for k in 0..done.len() {
         let one = done[k]
-        let z = b.zones[one.task.zone_sub]
-        let dropped: Set<u64> = Set.new()
-        // A layer that is all islands is an unconnected pour, and stays.
-        if b.items[one.task.item].net != 0 && (z.island_mode == 0 || z.island_mode == 2) && lone[k].contains(false) {
-            for i in 0..one.pours.len() {
-                if !lone[k][i] { continue }
-                if z.island_mode == 2 {
-                    let twice = pcbnew.polygon.area2([one.pours[i].points.clone()])
-                    if std.num.max(twice, -twice) / 2 >= z.island_area_min { continue }
-                }
-                let _ = dropped.insert(i)
-            }
-        }
+        let dropped = islands_to_drop(b, one, lone[k])
         let rings = if dropped.is_empty() { one.rings.clone() } else { without(one, dropped) }
         gone[k] = move dropped
         let stands = match winners[one.task.layer_slot][one.task.zone_sub] {
@@ -1440,8 +1450,21 @@ pub fn refill_board_parallel(
     r: pcbnew.rules.Rules,
     filter: Set<str>
 ) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
+    let all = pour_all(b, r, filter)
+    finished(all.done, all.gone)
+}
+
+/// All pours of a board with the islands that go from each.
+priv struct Poured {
+    done: Vec<RefillDone>
+    gone: Vec<Set<u64>>
+    /// The board with every unused ring decided.
+    decided: Option<pcbnew.board.Board>
+}
+
+priv fn pour_all(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>) -> Poured needs { std.tasks.Tasks } {
     let plan = plan_refill(b, filter)
-    if plan.tasks.is_empty() { return [] }
+    if plan.tasks.is_empty() { return Poured { done: [], gone: [], decided: .None } }
     let board_clip = build_board_clip(b)
     let layer_indices = std.tasks.par_map_dynamic(plan.active_layers, 1, |lid: u64| -> Index {
         let one = index_with_clip(b, lid, board_clip)
@@ -1484,5 +1507,107 @@ pub fn refill_board_parallel(
         })
         for i in 0..redo.len() { done[redo[i]] = fresh[i].clone() }
     }
-    finished(done, gone)
+    Poured { done: move done, gone: move gone, decided: .Some(move decided) }
+}
+
+/// A teardrop of a refilled board with its own copper.
+pub struct DropFill {
+    pub drop: pcbnew.teardrops.Drop
+    pub pours: Vec<pcbnew.zone_io.Pour>
+}
+
+pub struct Rebuilt {
+    pub fills: Vec<ZoneFillResult>
+    pub drops: Vec<DropFill>
+}
+
+/// Refills a whole board and makes its teardrops anew, as KiCad does: none for a board without any
+/// use of them, or whose teardrops an old version made. `b` has its project settings, but no rules
+/// prepared yet. The old teardrops of the board are to be deleted when an answer comes.
+pub fn refill_rebuilt(b: pcbnew.board.Board, project: str, dru: str) -> Option<Rebuilt> needs { std.tasks.Tasks } {
+    if !pcbnew.teardrops.in_use(b) { return .None }
+    let bare = b.clone()
+    for i in 0..b.items.len() { if b.items[i].kind == .Zone && b.zones[b.items[i].sub].teardrop { pcbnew.board.retire_zone(mut bare, i) } }
+    let ready = bare.clone()
+    let first = pcbnew.rules.prepare(mut ready, project, dru)
+    let drops = pcbnew.teardrops.make(ready, first)
+    // The pours give way to teardrops of other nets, so these must be on the board first.
+    let items: Vec<u64> = []
+    for d in drops { items.push(pcbnew.board.add_drop(mut bare, d.uuid, d.net, pcbnew.board.bit(d.layer), d.outline, d.priority)) }
+    let r = pcbnew.rules.prepare(mut bare, project, dru)
+    let all = pour_all(bare, r, Set.new())
+    let kept: Set<u64> = Set.new()
+    for i in items { let _ = kept.insert(i) }
+    if all.decided is .Some(decided) {
+        // A teardrop on a pad gives way where one piece of a zone already joins pad and track.
+        let on = decided.clone()
+        let done = standing(all)
+        let search = pcbnew.drc.island_search(on, r, pourings(on, done))
+        let nets: Set<u64> = Set.new()
+        for k in 0..drops.len() {
+            if drops[k].pad == pcbnew.teardrops.NONE || !joined_by_zone(search, drops[k]) { continue }
+            let _ = nets.insert(drops[k].net)
+            let _ = kept.remove(items[k])
+        }
+        if !nets.is_empty() {
+            for i in items { if !kept.contains(i) { pcbnew.board.retire_zone(mut on, i) } }
+            // Pieces that only such teardrops tied to a pad are islands now. Nothing is poured again.
+            let again = pcbnew.drc.island_search(on, r, pourings(on, done))
+            let found = std.tasks.par_map_dynamic(again.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(again, node) })
+            let lone = pcbnew.drc.islands_of(again, found)
+            for k in 0..done.len() {
+                let more = islands_to_drop(on, done[k], lone[k])
+                // `done` has lost the earlier islands; count the pieces of the full pour.
+                let at: u64 = 0
+                for i in 0..all.done[k].pours.len() {
+                    if all.gone[k].contains(i) { continue }
+                    if nets.contains(on.items[done[k].task.item].net) && more.contains(at) { let _ = all.gone[k].insert(i) }
+                    at += 1
+                }
+            }
+        }
+    }
+    let left: Vec<pcbnew.teardrops.Drop> = []
+    for k in 0..drops.len() { if kept.contains(items[k]) { left.push(drops[k].clone()) } }
+    pcbnew.teardrops.rank(mut left)
+    let at: Map<str, u64> = Map.new()
+    for k in 0..drops.len() { at.insert(drops[k].uuid.clone(), items[k]) }
+    let layers: Vec<u64> = []
+    for d in left { if layers.is_empty() || layers[layers.len() - 1] != d.layer { layers.push(d.layer) } }
+    let clip = build_board_clip(bare)
+    let indices = std.tasks.par_map_dynamic(layers, 1, |lid: u64| -> Index { index_with_clip(bare, lid, clip) })
+    let fills = std.tasks.par_map_dynamic(left, 16, |d: pcbnew.teardrops.Drop| -> DropFill {
+        let slot: u64 = 0
+        while layers[slot] != d.layer { slot += 1 }
+        let winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+        for _ in bare.zones { winners.push(.None) }
+        let pours: Vec<pcbnew.zone_io.Pour> = []
+        if at.lookup(d.uuid) is .Some(id) {
+            if prepare_item(bare, .Some(r.clone()), indices[slot], id, mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(pcbnew.polygon.fill(job)) }
+        }
+        DropFill { drop: d.clone(), pours: move pours }
+    })
+    .Some(Rebuilt { fills: finished(all.done, all.gone), drops: move fills })
+}
+
+/// The fills without the pieces that went.
+priv fn standing(all: Poured) -> Vec<RefillDone> {
+    let out: Vec<RefillDone> = []
+    for k in 0..all.done.len() {
+        let one = all.done[k].clone()
+        let pours: Vec<pcbnew.zone_io.Pour> = []
+        for i in 0..one.pours.len() { if !all.gone[k].contains(i) { pours.push(one.pours[i].clone()) } }
+        one.pours = move pours
+        out.push(move one)
+    }
+    out
+}
+
+/// Does one piece of a zone of the net touch both the pad and the track?
+priv fn joined_by_zone(s: pcbnew.drc.IslandSearch, d: pcbnew.teardrops.Drop) -> bool {
+    let mine: Set<u64> = Set.new()
+    for f in pcbnew.drc.island_contacts(s, d.track) { if pcbnew.drc.pour_node(s, f, d.net, d.layer) { let _ = mine.insert(f) } }
+    if mine.is_empty() { return false }
+    for f in pcbnew.drc.island_contacts(s, d.pad) { if mine.contains(f) { return true } }
+    false
 }

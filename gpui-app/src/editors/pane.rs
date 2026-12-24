@@ -880,6 +880,9 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::MergeZones { .. } => "merge_zones",
+        Edit::CutZone { .. } => "cut_zone",
+        Edit::CopyZone { .. } => "copy_zone",
         Edit::CleanUp { .. } => "clean_up",
         Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
@@ -1517,7 +1520,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
@@ -1606,6 +1609,9 @@ impl KicadBloodPane {
             if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
                 self.message = Some("Zone changed. B fills it again".into());
             }
+        }
+        if done {
+            self.after_zone(&edits);
         }
     }
     fn change_corner(&mut self, add: bool) -> Result<(), String> {
@@ -1787,7 +1793,7 @@ impl KicadBloodPane {
             Mode::Tune => ToolKind::TuneLength,
             Mode::Via => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
-            Mode::Zone => ToolKind::DrawZone,
+            Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
             Mode::Text(_) => ToolKind::PlaceText,
             Mode::Label { .. } => ToolKind::Label,
@@ -1817,7 +1823,11 @@ impl KicadBloodPane {
                         nets[0], ui::format_coord(p, status.use_mils), nets[1], ui::format_coord(n, status.use_mils),
                         ui::format_coord(p - n, status.use_mils)
                     ),
-                    None => self.ui.toolbar.active_tool.status_hint().to_string(),
+                    None => match sheet.tools.mode() {
+                        Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
+                        Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
+                        _ => self.ui.toolbar.active_tool.status_hint().to_string(),
+                    },
                 },
             },
         };
@@ -2499,6 +2509,10 @@ impl KicadBloodPane {
                     library.update(cx, |l, cx| l.redo(cx));
                     Ok(())
                 },
+                ImportGraphics => return {
+                    library.update(cx, |l, cx| l.open_import(cx));
+                    Ok(())
+                },
                 _ => {}
             }
         }
@@ -2538,6 +2552,9 @@ impl KicadBloodPane {
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
             UnfillAll => self.unfill(true)?,
+            MergeZones => self.merge_zones()?,
+            CutZone | SimilarZone => self.zone_from(command == CutZone)?,
+            CopyZone => self.copy_zone()?,
             AddCorner | RemoveCorner => self.change_corner(command == AddCorner)?,
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
             PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
@@ -2622,6 +2639,7 @@ impl KicadBloodPane {
                 }
                 let edits = self.tool_command(command, window)?;
                 self.apply(&edits)?;
+                self.after_zone(&edits);
             }
         }
         Ok(())
@@ -3670,6 +3688,10 @@ fn palette(id: &str) -> Option<Entry> {
         "zone.bottom" => return Some(Entry::Zone(zones::Order::Bottom)),
         "zone.unfill" => return Some(Entry::Unfill),
         "zone.unfill_all" => Command::UnfillAll,
+        "zone.merge" => Command::MergeZones,
+        "zone.cutout" => Command::CutZone,
+        "zone.similar" => Command::SimilarZone,
+        "zone.duplicate" => Command::CopyZone,
         "edit.add_corner" => Command::AddCorner,
         "edit.remove_corner" => Command::RemoveCorner,
         "edit.move_exactly" => Command::MoveExactly,

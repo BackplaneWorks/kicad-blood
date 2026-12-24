@@ -13,6 +13,9 @@ use gpui::{
 };
 use std::rc::Rc;
 
+#[path = "import.rs"]
+mod import;
+
 const MIXED: &str = "(mixed)";
 const BODY_GRIDS: &[f64] = &[1.27, 0.635, 0.254, 2.54];
 const PAD_GRIDS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.];
@@ -29,6 +32,7 @@ enum Target {
     /// These items, or the whole symbol or footprint when empty.
     Items(BTreeSet<u64>),
     Array(usize),
+    Import(usize),
     Search,
 }
 
@@ -80,6 +84,7 @@ pub struct LibraryEditor {
     editing: Option<Editing>,
     menu: Option<Menu>,
     array: Option<Vec<Field>>,
+    import: Option<import::Import>,
     panel: Option<Panel>,
     search: String,
     message: Option<String>,
@@ -138,6 +143,7 @@ impl LibraryEditor {
             editing: None,
             menu: None,
             array: None,
+            import: None,
             panel: None,
             search: String::new(),
             message: None,
@@ -181,6 +187,7 @@ impl LibraryEditor {
         self.editing = None;
         self.menu = None;
         self.array = None;
+        self.import = None;
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -217,6 +224,7 @@ impl LibraryEditor {
         // The origin cross is in millimetres: the zoom is not known until the first layout. No width draws a hairline.
         let o = self.kind.grid();
         let mut out = vec![line(Shape::Line([-o, 0.], [o, 0.], 0.)), line(Shape::Line([0., -o], [0., o], 0.))];
+        out.extend(self.import.iter().flat_map(|i| i.ghost.iter().cloned()));
         match &self.drag {
             Some(Drag::Move { from, to }) if from != to => {
                 let d = [to[0] - from[0], to[1] - from[1]];
@@ -860,6 +868,7 @@ impl LibraryEditor {
         match target {
             Target::Items(ids) => self.fields_of(ids),
             Target::Array(_) => self.array.clone().unwrap_or_default(),
+            Target::Import(_) => self.import.as_ref().map(|i| i.rows().to_vec()).unwrap_or_default(),
             Target::Search => vec![Field { label: "Search".into(), path: vec![], index: 0, kind: FieldKind::Text, value: self.search.clone() }],
         }
     }
@@ -883,6 +892,12 @@ impl LibraryEditor {
                 (Ok(v), Some(rows)) if v.is_finite() && v.abs() <= 1000. => rows[i].value = value.trim().into(),
                 _ => self.message = Some(format!("{} must be a number up to 1000", e.field.label)),
             },
+            Target::Import(i) => {
+                if let Some(import) = &mut self.import {
+                    import.set(i, &value);
+                    self.scene.overlay = self.overlay();
+                }
+            }
             Target::Search => self.search = value,
         }
     }
@@ -891,6 +906,21 @@ impl LibraryEditor {
     fn activate(&mut self, target: Target, f: &Field, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window);
         self.commit_field(cx);
+        if let (Target::Import(row), FieldKind::Choice(options)) = (&target, &f.kind) {
+            let (row, options) = (*row, *options);
+            self.menu = Some(Menu {
+                at,
+                current: options.iter().position(|o| *o == f.value),
+                options: options.iter().map(|o| ((*o).into(), None)).collect(),
+                pick: Rc::new(move |this, i, cx| {
+                    if let Some(import) = &mut this.import {
+                        import.set(row, options[i]);
+                        this.sync(cx);
+                    }
+                }),
+            });
+            return cx.notify();
+        }
         let Target::Items(ids) = &target else {
             self.begin(target, &f.label);
             return cx.notify();
@@ -936,12 +966,24 @@ impl LibraryEditor {
             "enter" | "tab" => {
                 // Tab goes on to the next value that is typed.
                 let (target, label) = (ed.target.clone(), ed.field.label.clone());
+                let form = matches!(target, Target::Import(_));
+                if k.key == "enter" && form {
+                    return self.make_import(cx);
+                }
+                if form {
+                    // The rows can be others once the file is read.
+                    self.commit_field(cx);
+                }
                 let next = (k.key == "tab").then(|| {
                     let fields = self.fields_at(&target);
                     let from = fields.iter().position(|f| f.label == label).map_or(0, |i| i + 1);
                     let typed = |f: &&Field| matches!(f.kind, FieldKind::Text | FieldKind::Number | FieldKind::Optional);
                     let i = from + fields[from.min(fields.len())..].iter().position(|f| typed(&f))?;
-                    let target = if let Target::Array(_) = target { Target::Array(i) } else { target.clone() };
+                    let target = match target {
+                        Target::Array(_) => Target::Array(i),
+                        Target::Import(_) => Target::Import(i),
+                        _ => target.clone(),
+                    };
                     Some((target, fields[i].label.clone()))
                 });
                 if k.key == "enter" && matches!(target, Target::Array(_)) {
@@ -1018,16 +1060,18 @@ impl LibraryEditor {
             }
             (true, "v") => self.paste(cx),
             (true, "t") => self.open_array(cx),
+            (true, "f") if shift => self.open_import(cx),
             (true, "a") => {
                 self.selected = self.scene.items().iter().map(|i| i.id).filter(|i| *i != 0).collect();
                 self.sync(cx);
             }
-            (false, "escape") if self.menu.is_some() || self.array.is_some() || !self.points.is_empty() || self.drag.is_some() => {
+            (false, "escape") if self.menu.is_some() || self.array.is_some() || self.import.is_some() || !self.points.is_empty() || self.drag.is_some() => {
                 self.cancel();
                 self.sync(cx);
             }
             (false, "escape") => self.set_tool(Tool::Select, cx),
             (false, "enter" | "end") if self.array.is_some() => self.make_array(cx),
+            (false, "enter") if self.import.is_some() => self.make_import(cx),
             (false, "enter" | "end") if self.points.len() >= if self.tool == Tool::Polygon { 3 } else { 2 } => self.finish(cx),
             (false, "backspace") if !self.points.is_empty() => {
                 self.points.pop();
@@ -1562,6 +1606,7 @@ impl LibraryEditor {
             .child(button("duplicate", Icon::Duplicate, "Duplicate", "Ctrl+D", some, |e, _, cx| e.duplicate_selected(cx)))
             .child(button("array", Icon::Array, "Repeat in a grid", "Ctrl+T", some, |e, _, cx| e.open_array(cx)))
             .child(button("delete", Icon::Delete, "Delete", "Del", some, |e, _, cx| e.delete_selected(cx)))
+            .child(button("import", Icon::Import, "Import graphics (DXF or SVG)", "Ctrl+Shift+F", true, |e, _, cx| e.open_import(cx)))
             .child(gap())
             .child(button("fit", Icon::ZoomFit, "Zoom to fit", "Home", true, |e, _, cx| e.fit(cx)))
             .child(
@@ -1712,6 +1757,7 @@ impl Render for LibraryEditor {
         });
         let menu = self.menu.as_ref().map(|m| self.render_menu(m, cx).into_any_element());
         let array = self.array.as_ref().map(|a| self.render_array(a, cx).into_any_element());
+        let import = self.import.as_ref().map(|i| self.render_import(i, cx).into_any_element());
         let t = &self.theme;
         let mut rail = div()
             .id("tools")
@@ -1755,6 +1801,7 @@ impl Render for LibraryEditor {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .children(array)
+            .children(import)
             .when_some(self.message.clone(), |d, m| {
                 d.child(
                     div()

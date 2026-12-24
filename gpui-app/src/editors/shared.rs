@@ -52,6 +52,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::ChangeFootprint { ids, .. }
         | Edit::UpdateFootprints { ids }
         | Edit::Unfill { ids }
+        | Edit::MergeZones { ids }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
         Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } => (vec![*id], vec![]),
@@ -68,7 +69,8 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::Route { legs, vias, .. } => {
             (vec![], legs.iter().flat_map(|l| l.points.iter().copied()).chain(vias.iter().copied()).collect())
         }
-        Edit::Reshape { id, points } => (vec![*id], points.clone()),
+        Edit::Reshape { id, points } | Edit::CutZone { id, points } => (vec![*id], points.clone()),
+        Edit::CopyZone { id, points, .. } => (vec![*id], points.clone().unwrap_or_default()),
         Edit::ReshapePair { ids, points } => (ids.to_vec(), points.concat()),
         Edit::RoutePair { halves, .. } => {
             let all = halves.iter().flat_map(|h| h.legs.iter().flat_map(|l| l.points.iter().copied()).chain(h.vias.iter().copied()));

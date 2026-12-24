@@ -1,0 +1,518 @@
+/// Picks and spaces the letters of a line the way HarfBuzz does with nothing asked for: ligatures
+/// and other forms from the font's GSUB table, kerning from GPOS or the older kern table. Left to
+/// right scripts without joined letters only; what needs more is refused.
+namespace kicad_plot
+
+/// A letter of a line, and how far to the next in 26.6 pixels.
+@derive(Copy)
+struct Cell { g: u64, wide: i64, tall: i64 }
+
+struct Shaper {
+    cells: Vec<Cell>
+    /// The table in use, whether it is GPOS, and the flags of the lookup.
+    base: u64
+    places: bool
+    flags: u64
+    kinds: u64
+    scale: i64
+    failed: bool
+}
+
+priv const LATIN: u64 = 0x6C61746E
+priv const GREEK: u64 = 0x6772656B
+priv const CYRILLIC: u64 = 0x6379726C
+
+// The script a character belongs to: 0 for any, nothing for one that is not handled.
+fn script_of(c: u64) -> Option<u64> {
+    if c < 0x41 { return if c < 0x20 { .None } else { .Some(0) } }
+    if c <= 0x5A || c >= 0x61 && c <= 0x7A || c == 0xAA || c == 0xBA || c >= 0xC0 && c <= 0x2B8 && c != 0xD7 && c != 0xF7 || c >= 0x2E0 && c <= 0x2E4 { return .Some(LATIN) }
+    if c >= 0x7F && c < 0xA0 || c == 0xAD || c == 0x2EA || c == 0x2EB { return .None }
+    if c < 0x300 { return .Some(0) }
+    if c < 0x370 { return .None }
+    if c < 0x400 { return if c == 0x37E || c == 0x385 || c == 0x387 { .Some(0) } else { .Some(GREEK) } }
+    if c < 0x530 { return if c >= 0x483 && c <= 0x489 { .None } else { .Some(CYRILLIC) } }
+    if c >= 0x1E00 && c < 0x1F00 { return .Some(LATIN) }
+    if c >= 0x1F00 && c < 0x2000 { return .Some(GREEK) }
+    if c < 0x2000 || c >= 0x2E00 && c != 0xFFFD { return .None }
+    if c >= 0x200B && c <= 0x200F || c == 0x2011 || c >= 0x2028 && c <= 0x202E || c == 0x2044 || c >= 0x2060 && c <= 0x206F || c >= 0x20D0 && c < 0x2100 { return .None }
+    if c == 0x2071 || c == 0x207F || c >= 0x2090 && c <= 0x209C || c == 0x212A || c == 0x212B || c == 0x2132 || c == 0x214E || c >= 0x2160 && c <= 0x2188 || c >= 0x2C60 && c <= 0x2C7F { return .Some(LATIN) }
+    if c == 0x2126 { return .Some(GREEK) }
+    if c >= 0x2C00 { return .None }
+    .Some(0)
+}
+
+fn FontFile.covers(f: FontFile, at: u64, g: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, f.u16(at + 2))
+    if f.u16(at) == 1 {
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let v = f.u16(at + 4 + 2 * m)
+            if v == g { return .Some(m) }
+            if v < g { lo = m + 1 } else { hi = m }
+        }
+    } else if f.u16(at) == 2 {
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let r = at + 4 + 6 * m
+            if g > f.u16(r + 2) { lo = m + 1 } else if g < f.u16(r) { hi = m } else { return .Some(f.u16(r + 4) + g - f.u16(r)) }
+        }
+    }
+    .None
+}
+
+fn FontFile.class_of(f: FontFile, at: u64, g: u64) -> u64 {
+    if f.u16(at) == 1 {
+        let first = f.u16(at + 2)
+        return if g >= first && g < first + f.u16(at + 4) { f.u16(at + 6 + 2 * (g - first)) } else { 0 }
+    }
+    if f.u16(at) != 2 { return 0 }
+    let (lo, hi) = (0u64, f.u16(at + 2))
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = at + 4 + 6 * m
+        if g > f.u16(r + 2) { lo = m + 1 } else if g < f.u16(r) { hi = m } else { return f.u16(r + 4) }
+    }
+    0
+}
+
+// The script's own language system in GSUB or GPOS, else the one for any script.
+fn FontFile.language(f: FontFile, base: u64, script: u64) -> Option<u64> {
+    let list = base + f.u16(base + 4)
+    for want in [script, 0x44464C54, 0x64666C74, LATIN] {
+        if want == 0 { continue }
+        for i in 0..f.u16(list) {
+            let r = list + 2 + 6 * i
+            if f.u32(r) == want {
+                let at = list + f.u16(r + 4)
+                return if f.u16(at) == 0 { .None } else { .Some(at + f.u16(at)) }
+            }
+        }
+    }
+    .None
+}
+
+// The lookups of the wanted features, in the order they are used.
+fn FontFile.lookups(f: FontFile, base: u64, script: u64, names: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if base == 0 { return out }
+    let .Some(sys) = f.language(base, script) else { return out }
+    let list = base + f.u16(base + 6)
+    let picked: Vec<u64> = []
+    if f.u16(sys + 2) != 0xFFFF { picked.push(f.u16(sys + 2)) }
+    for i in 0..f.u16(sys + 4) {
+        let k = f.u16(sys + 6 + 2 * i)
+        for n in names { if f.u32(list + 2 + 6 * k) == tag_of(n) { picked.push(k) } }
+    }
+    for k in picked {
+        let at = list + f.u16(list + 6 + 6 * k)
+        for i in 0..f.u16(at + 2) {
+            let l = f.u16(at + 4 + 2 * i)
+            if !out.contains(l) { out.push(l) }
+        }
+    }
+    out.sort_by(|a, b| a.cmp(b))
+    out
+}
+
+// Whether a lookup passes over a letter. There are no marks here.
+fn Shaper.passes(s: Shaper, f: FontFile, g: u64) -> bool {
+    if s.flags & 6 == 0 || s.kinds == 0 { return false }
+    let k = f.class_of(s.kinds, g)
+    k == 1 && s.flags & 2 != 0 || k == 2 && s.flags & 4 != 0
+}
+
+fn Shaper.after(s: Shaper, f: FontFile, i: u64) -> Option<u64> {
+    for k in i + 1..s.cells.len() { if !s.passes(f, s.cells[k].g) { return .Some(k) } }
+    .None
+}
+
+fn Shaper.before(s: Shaper, f: FontFile, i: u64) -> Option<u64> {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if !s.passes(f, s.cells[k].g) { return .Some(k) }
+    }
+    .None
+}
+
+fn Shaper.set(mut s: Shaper, f: FontFile, i: u64, g: u64) {
+    s.cells[i].g = g
+    if s.kinds != 0 && f.class_of(s.kinds, g) == 3 { s.failed = true }
+}
+
+fn em_scaled(v: i64, scale: i64, upem: i64) -> i64 { (v * ((scale << 16) / upem) + 32768) >> 16 }
+
+// Adds the advances of a value record.
+fn Shaper.space(mut s: Shaper, f: FontFile, i: u64, kind: u64, at: u64) {
+    let p = at
+    for bit in 0..8 {
+        if (kind >> bit) & 1 == 0 { continue }
+        if bit == 2 { s.cells[i].wide += em_scaled(f.i16(p), s.scale, f.upem) }
+        if bit >= 4 && f.u16(p) != 0 { s.failed = true }
+        p += 2
+    }
+}
+
+// A whole number as a 32-bit float holds it, which HarfBuzz works advances out in.
+fn single_of(v: i64) -> i64 {
+    let step: i64 = 1
+    while size_of(v) / step >= 16777216 { step = step * 2 }
+    let low_part = v % step
+    let base = v - low_part
+    if low_part * 2 > step || low_part * 2 == step && (base / step) % 2 != 0 { base + step } else { base }
+}
+
+fn bits_of(v: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..16 { n += (v >> i) & 1 }
+    n
+}
+
+// How the letters round a place are told apart: 0 the letter itself, else a class table; by
+// coverage when `covered`.
+@derive(Copy)
+priv struct Way { sub: u64, classes: u64, covered: bool }
+
+fn Shaper.suits(s: Shaper, f: FontFile, w: Way, i: u64, want: u64) -> bool {
+    let g = s.cells[i].g
+    if w.covered { f.covers(w.sub + want, g) != .None } else if w.classes != 0 { f.class_of(w.classes, g) == want } else { g == want }
+}
+
+// The places of a rule's own letters when they and those round them are as it wants.
+fn Shaper.matched(s: Shaper, f: FontFile, i: u64, back: (u64, u64, Way), own: (u64, u64, Way), ahead: (u64, u64, Way)) -> Option<Vec<u64>> {
+    let out: Vec<u64> = [i]
+    let at = i
+    for k in 0..own.1 {
+        at = s.after(f, at)?
+        if !s.suits(f, own.2, at, f.u16(own.0 + 2 * k)) { return .None }
+        out.push(at)
+    }
+    for k in 0..ahead.1 {
+        at = s.after(f, at)?
+        if !s.suits(f, ahead.2, at, f.u16(ahead.0 + 2 * k)) { return .None }
+    }
+    at = i
+    for k in 0..back.1 {
+        at = s.before(f, at)?
+        if !s.suits(f, back.2, at, f.u16(back.0 + 2 * k)) { return .None }
+    }
+    .Some(out)
+}
+
+// Runs the lookups a rule names on the letters it matched, and gives the place to go on from.
+fn Shaper.follow(mut s: Shaper, f: FontFile, spots: Vec<u64>, records: u64, count: u64, depth: u64) -> u64 {
+    let at: Vec<u64> = spots.clone()
+    let end = at[at.len() - 1] + 1
+    for r in 0..count {
+        let k = f.u16(records + 4 * r)
+        if k >= at.len() || at[k] >= s.cells.len() { continue }
+        let size = s.cells.len()
+        let flags = s.flags
+        let hit = s.lookup(f, f.u16(records + 4 * r + 2), at[k], depth + 1)
+        s.flags = flags
+        if hit is .None { continue }
+        let now = s.cells.len()
+        if now == size { continue }
+        if now > size {
+            let more = now - size
+            end += more
+            let next: Vec<u64> = []
+            for j in 0..k + 1 { next.push(at[j]) }
+            for j in 0..more { next.push(at[k] + 1 + j) }
+            for j in k + 1..at.len() { next.push(at[j] + more) }
+            at = move next
+        } else {
+            let less = size - now
+            if end < less + at[k] {
+                end = at[k]
+                break
+            }
+            end -= less
+            let gone = low(less.to_i64(), (at.len() - k - 1).to_i64()).to_u64()
+            let next: Vec<u64> = []
+            for j in 0..k + 1 { next.push(at[j]) }
+            for j in k + 1 + gone..at.len() { next.push(at[j] - less) }
+            at = move next
+        }
+    }
+    end
+}
+
+// A rule set: rules from `at`, the first that fits wins.
+fn Shaper.rules(mut s: Shaper, f: FontFile, i: u64, at: u64, chain: bool, ways: [Way; 3], depth: u64) -> Option<u64> {
+    for r in 0..f.u16(at) {
+        let p = at + f.u16(at + 2 + 2 * r)
+        let back = (p, 0u64, ways[0])
+        let ahead = (p, 0u64, ways[2])
+        let own = (p + 4, f.u16(p), ways[1])
+        let records = p + 2
+        let count = f.u16(p + 2)
+        if chain {
+            back = (p + 2, f.u16(p), ways[0])
+            p += 2 + 2 * f.u16(p)
+            own = (p + 2, f.u16(p), ways[1])
+            if own.1 == 0 { continue }
+            p += 2 * f.u16(p)
+            ahead = (p + 2, f.u16(p), ways[2])
+            p += 2 + 2 * f.u16(p)
+            count = f.u16(p)
+            records = p + 2
+        } else {
+            if own.1 == 0 { continue }
+            records = p + 2 + 2 * own.1
+        }
+        own.1 -= 1
+        if s.matched(f, i, back, own, ahead) is .Some(spots) { return .Some(s.follow(f, spots, records, count, depth)) }
+    }
+    .None
+}
+
+fn Shaper.context(mut s: Shaper, f: FontFile, i: u64, at: u64, chain: bool, depth: u64) -> Option<u64> {
+    let kind = f.u16(at)
+    let g = s.cells[i].g
+    if kind == 1 {
+        let k = f.covers(at + f.u16(at + 2), g)?
+        if k >= f.u16(at + 4) || f.u16(at + 6 + 2 * k) == 0 { return .None }
+        let w = Way { sub: at, classes: 0, covered: false }
+        return s.rules(f, i, at + f.u16(at + 6 + 2 * k), chain, [w, w, w], depth)
+    }
+    if kind == 2 {
+        let _ = f.covers(at + f.u16(at + 2), g)?
+        let own = at + f.u16(at + if chain { 6 } else { 4 })
+        let list = at + if chain { 10 } else { 6 }
+        let k = f.class_of(own, g)
+        if k >= f.u16(list) || f.u16(list + 2 + 2 * k) == 0 { return .None }
+        let w = Way { sub: at, classes: own, covered: false }
+        let b = if chain { Way { sub: at, classes: at + f.u16(at + 4), covered: false } } else { w }
+        let a = if chain { Way { sub: at, classes: at + f.u16(at + 8), covered: false } } else { w }
+        return s.rules(f, i, at + f.u16(list + 2 + 2 * k), chain, [b, w, a], depth)
+    }
+    if kind != 3 { return .None }
+    let w = Way { sub: at, classes: 0, covered: true }
+    let p = at + 2
+    let back = (p, 0u64, w)
+    let ahead = (p, 0u64, w)
+    let own = (at + 6, f.u16(p), w)
+    let count = f.u16(at + 4)
+    let records = at + 6 + 2 * own.1
+    if chain {
+        back = (p + 2, f.u16(p), w)
+        p += 2 + 2 * f.u16(p)
+        own = (p + 2, f.u16(p), w)
+        p += 2 + 2 * f.u16(p)
+        ahead = (p + 2, f.u16(p), w)
+        p += 2 + 2 * f.u16(p)
+        count = f.u16(p)
+        records = p + 2
+    }
+    if own.1 == 0 { return .None }
+    let _ = f.covers(at + f.u16(own.0), g)?
+    own.0 += 2
+    own.1 -= 1
+    let spots = s.matched(f, i, back, own, ahead)?
+    .Some(s.follow(f, spots, records, count, depth))
+}
+
+fn Shaper.replace(mut s: Shaper, f: FontFile, i: u64, kind: u64, at: u64) -> Option<u64> {
+    let g = s.cells[i].g
+    let k = f.covers(at + f.u16(at + 2), g)?
+    if kind == 1 {
+        if f.u16(at) == 1 { s.set(f, i, (g + f.u16(at + 4)) % 65536) } else {
+            if k >= f.u16(at + 4) { return .None }
+            s.set(f, i, f.u16(at + 6 + 2 * k))
+        }
+        return .Some(i + 1)
+    }
+    if k >= f.u16(at + 4) { return .None }
+    let list = at + f.u16(at + 6 + 2 * k)
+    if kind == 3 {
+        if f.u16(list) == 0 { return .None }
+        s.set(f, i, f.u16(list + 2))
+        return .Some(i + 1)
+    }
+    if kind == 2 {
+        let n = f.u16(list)
+        let next: Vec<Cell> = s.cells.slice(0, i)
+        for j in 0..n { next.push(Cell { g: f.u16(list + 2 + 2 * j), wide: 0, tall: 0 }) }
+        for j in i + 1..s.cells.len() { next.push(s.cells[j]) }
+        s.cells = move next
+        for j in i..i + n { s.set(f, j, s.cells[j].g) }
+        return .Some(i + n)
+    }
+    for l in 0..f.u16(list) {
+        let p = list + f.u16(list + 2 + 2 * l)
+        let n = f.u16(p + 2)
+        if n == 0 { continue }
+        let w = Way { sub: p, classes: 0, covered: false }
+        let .Some(spots) = s.matched(f, i, (p, 0, w), (p + 4, n - 1, w), (p, 0, w)) else { continue }
+        let next: Vec<Cell> = []
+        for j in 0..s.cells.len() { if j == i || !spots.contains(j) { next.push(s.cells[j]) } }
+        s.cells = move next
+        s.set(f, i, f.u16(p))
+        return .Some(i + 1)
+    }
+    .None
+}
+
+fn Shaper.pair(mut s: Shaper, f: FontFile, i: u64, at: u64) -> Option<u64> {
+    let k = f.covers(at + f.u16(at + 2), s.cells[i].g)?
+    let j = s.after(f, i)?
+    let next = s.cells[j].g
+    let (one, two) = (f.u16(at + 4), f.u16(at + 6))
+    let (n1, n2) = (2 * bits_of(one), 2 * bits_of(two))
+    let v: u64 = 0
+    if f.u16(at) == 1 {
+        if k >= f.u16(at + 8) { return .None }
+        let set = at + f.u16(at + 10 + 2 * k)
+        for r in 0..f.u16(set) {
+            let p = set + 2 + r * (2 + n1 + n2)
+            if f.u16(p) == next {
+                v = p + 2
+                break
+            }
+        }
+        if v == 0 { return .None }
+    } else {
+        let a = f.class_of(at + f.u16(at + 8), s.cells[i].g)
+        let b = f.class_of(at + f.u16(at + 10), next)
+        if a >= f.u16(at + 12) || b >= f.u16(at + 14) { return .None }
+        v = at + 16 + (a * f.u16(at + 14) + b) * (n1 + n2)
+    }
+    s.space(f, i, one, v)
+    s.space(f, j, two, v + n1)
+    .Some(if two != 0 { j + 1 } else { j })
+}
+
+fn Shaper.lookup(mut s: Shaper, f: FontFile, which: u64, i: u64, depth: u64) -> Option<u64> {
+    let list = s.base + f.u16(s.base + 8)
+    if depth > 6 || which >= f.u16(list) { return .None }
+    let at = list + f.u16(list + 2 + 2 * which)
+    s.flags = f.u16(at + 2)
+    for n in 0..f.u16(at + 4) {
+        let sub = at + f.u16(at + 6 + 2 * n)
+        let kind = f.u16(at)
+        if kind == if s.places { 9 } else { 7 } {
+            kind = f.u16(sub + 2)
+            sub += f.u32(sub + 4)
+        }
+        let hit: Option<u64> = .None
+        if s.places {
+            if kind == 1 {
+                if f.covers(sub + f.u16(sub + 2), s.cells[i].g) is .Some(k) {
+                    let v = f.u16(sub + 4)
+                    s.space(f, i, v, if f.u16(sub) == 1 { sub + 6 } else { sub + 8 + k * 2 * bits_of(v) })
+                    hit = .Some(i + 1)
+                }
+            } else if kind == 2 { hit = s.pair(f, i, sub) } else if kind == 3 { s.failed = true } else if kind == 7 || kind == 8 { hit = s.context(f, i, sub, kind == 8, depth) }
+        } else if kind <= 4 { hit = s.replace(f, i, kind, sub) } else if kind <= 6 { hit = s.context(f, i, sub, kind == 6, depth) } else { s.failed = true }
+        if hit is .Some(_) { return hit }
+    }
+    .None
+}
+
+fn Shaper.use_all(mut s: Shaper, f: FontFile, list: [u64]) {
+    for l in list {
+        let i: u64 = 0
+        let at = s.base + f.u16(s.base + 8)
+        let flags = f.u16(at + f.u16(at + 2 + 2 * l) + 2)
+        let steps: u64 = 0
+        while i < s.cells.len() && steps < 100000 {
+            steps += 1
+            s.flags = flags
+            let next: Option<u64> = if s.passes(f, s.cells[i].g) { .None } else { s.lookup(f, l, i, 0) }
+            i = next ?? i + 1
+        }
+    }
+}
+
+// Kerning from the older table, half on each side of the gap.
+fn Shaper.kern(mut s: Shaper, f: FontFile, at: u64) {
+    if f.u16(at) != 0 {
+        s.failed = true
+        return
+    }
+    let p = at + 4
+    for _ in 0..f.u16(at + 2) {
+        let how = f.u16(p + 4)
+        let n = f.u16(p + 6)
+        if how & 1 != 0 && how & 6 == 0 {
+            if how >> 8 != 0 {
+                s.failed = true
+                return
+            }
+            for i in 0..s.cells.len() {
+                if i + 1 >= s.cells.len() { break }
+                let want = s.cells[i].g * 65536 + s.cells[i + 1].g
+                let (lo, hi) = (0u64, n)
+                while lo < hi {
+                    let m = (lo + hi) / 2
+                    let r = p + 14 + 6 * m
+                    if f.u32(r) == want {
+                        let v = em_scaled(f.i16(r + 4), s.scale, f.upem)
+                        s.cells[i].wide += v >> 1
+                        s.cells[i + 1].wide += v - (v >> 1)
+                        break
+                    }
+                    if f.u32(r) < want { lo = m + 1 } else { hi = m }
+                }
+            }
+        }
+        p += f.u16(p + 2)
+    }
+}
+
+fn chars_of(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i).to_u64()
+        let n: u64 = if c < 0x80 { 0 } else if c < 0xE0 { 1 } else if c < 0xF0 { 2 } else { 3 }
+        let v = if n == 0 { c } else { c & (0x3F >> n) }
+        for k in 1..n + 1 { if i + k < text.len() { v = v * 64 + (text.byte(i + k).to_u64() & 0x3F) } }
+        out.push(v)
+        i += n + 1
+    }
+    out
+}
+
+/// The letters of a line and their spacing.
+fn SizedFont.shape(s: SizedFont, text: str) -> Vec<Cell> fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    let script: u64 = 0
+    let cells: Vec<Cell> = []
+    for c in chars_of(text) {
+        let .Some(k) = script_of(c) else { fail bad }
+        if script == 0 { script = k }
+        let g = s.f.glyph_of(c)
+        // HarfBuzz tries other ways to write what the font does not have.
+        if g == 0 { fail bad }
+        cells.push(Cell { g, wide: 0, tall: 0 })
+    }
+    let (gsub, _) = s.f.table("GSUB")
+    let (gpos, _) = s.f.table("GPOS")
+    let (kern, _) = s.f.table("kern")
+    let (gdef, _) = s.f.table("GDEF")
+    let kinds = if gdef != 0 && s.f.u16(gdef + 4) != 0 { gdef + s.f.u16(gdef + 4) } else { 0 }
+    let scale = (s.asked * s.f.upem + 32768) >> 16
+    let r = Shaper { cells: move cells, base: gsub, places: false, flags: 0, kinds, scale, failed: false }
+    if gsub != 0 {
+        r.use_all(s.f, s.f.lookups(gsub, script, ["rvrn"]))
+        r.use_all(s.f, s.f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "abvm", "blwm"]))
+    }
+    for i in 0..r.cells.len() { r.cells[i].wide = single_of(single_of(mul_div(s.f.width_of(r.cells[i].g).0, s.asked, 64)) + 512) >> 10 }
+    if gpos != 0 {
+        r.base = gpos
+        r.places = true
+        r.use_all(s.f, s.f.lookups(gpos, script, ["kern", "dist", "curs", "calt", "clig", "liga", "rclt", "ccmp", "locl", "rlig"]))
+    }
+    if kern != 0 && s.f.lookups(gpos, script, ["kern"]).is_empty() { r.kern(s.f, kern) }
+    if r.failed { fail bad }
+    r.cells.clone()
+}
+
+/// Each letter of a line as its number and its advance, for checks from outside.
+pub fn SizedFont.line_cells(s: SizedFont, text: str) -> Vec<str> fails { Unsupported } {
+    let out: Vec<str> = []
+    for c in s.shape(text)? { out.push("${c.g}:${c.wide}") }
+    out
+}

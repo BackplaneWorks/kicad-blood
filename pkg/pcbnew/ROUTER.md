@@ -291,8 +291,10 @@ The caller chooses the lane shapes and handles skew and arc generation.
 The returned `BoardShove.path` concatenates the first lane and its mate
 in input order. Split at the original first lane length. To commit, supply
 `ids_required` fresh UUIDs in `ids` on the original query and call
-`plan_board_shove` on the same revision, then `commit_checked_route`.
-The resulting single undo restores both lanes and displaced obstacles.
+`plan_board_shove` on the same revision. Use `commit_checked_refill` when
+copper pours may change. Use `commit_checked_route` to keep the saved
+fills. A single undo restores both lanes, displaced obstacles and any
+changed fills.
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
 
@@ -309,7 +311,25 @@ one copper layer. Both are read-only. Example payload in nm:
 The outer net name is authoritative for every leg. Empty means anonymous.
 Layer masks use KiCad bit indices (F.Cu 1, B.Cu 4, In1.Cu 16). For walking,
 optional keepouts are rectangles with min_x, min_y, max_x and max_y.
-Cached copper is included unless cached_pours is false. The obstacle
+Collision and walk queries include cached pours by default. Shove
+queries default to `cached_pours: false` in both preview and planning,
+following KiCad’s PNS syncZone. Keepouts remain active in both modes.
+Set `cached_pours: true` to protect existing fills when a refill is
+unavailable. The existing `commit_checked_route` checks saved fills and
+can reject a preview if those fills need updating.
+
+Call `pcbnew.router.commit_checked_refill(mut source, delta, now, project, rules)`
+under the document writer lock with a trusted route plan and a task
+provider. It requires an exact base sequence, computes a full board refill
+after staging the route, and submits changed zone texts and the route as
+one transaction. A lease on a changed zone or its influence area blocks
+the transaction. New DRC errors also prevent publication. Inspect the
+returned `RouteReview` for status, issues and unchecked rules. Rebuild
+the router snapshot and invalidate subscriber caches after publication.
+This opt-in operation can change fills away from the route and incurs
+full refill and DRC costs.
+
+The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
 track/via keepouts. To enable rule evaluation, pass `project` as project
 JSON text or `rules` as design rule text. A positive `drill` in nm also
@@ -389,9 +409,12 @@ Both comparisons exclude file I/O and document opening. Shove previews
 and coedit plans use the same local index under the same eligibility
 rules. With QPP project settings, tracing the existing F.Cu RUN segment
 from (119, 70.4) to (119, 72.4) in shove mode took 6.24 ms median versus
-69.20 ms with full preparation (five alternating runs on CPU 14). This
-measures a clear path with no displacement. Offsets of ±0.1 through
-±0.5 mm in 0.1 mm steps were rejected by both versions. The two-lane
+69.20 ms with full preparation (five alternating runs on CPU 14 with
+cached pours enabled). This measures a clear path with no displacement.
+With cached pours, offsets of ±0.1 through ±0.5 mm in 0.1 mm steps
+were rejected by both versions. With the new shove default all ten
+offsets produced previews. Positive offsets of 0.4 and 0.5 mm each
+replaced six items. These probes check preview results only. The two-lane
 unit fixture checks actual displacement and byte-identical committed
 board text against full preparation.
 
@@ -543,6 +566,63 @@ blood run router_probe.fanout.main -- "$BASE"
 | `stack_drag` | Fifteen via selections across six boards moved and undid exactly, including six generated-stack selections. Four selections across two non-stack boards were refused. Keep the sibling `via_stacks.kicad_pcb` beside `drc_via_stack/`. The probe sets a 0.075 mm annular minimum in memory. |
 | `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
+
+For a shove, give `fanout` a second argument containing a JSON request.
+The probe loads the sibling project and design rules and allocates item
+IDs for the preview. Add `"atomic":true` to exercise `commit_checked_refill`
+and verify a single revision. Without it, the probe edits a private
+document and refills a separate copy for comparison. This QPP request
+detours from the
+existing RUN track at x = 119 mm and reconnects at the other end.
+
+```sh
+blood run router_probe.fanout.main -- "$BASE" '{
+  "net":"/Channel 2/RUN",
+  "path":[
+    {"a":{"x":119000000,"y":70400000},"b":{"x":119400000,"y":70400000},"trace":{"net":0,"width":200000,"layers":1}},
+    {"a":{"x":119400000,"y":70400000},"b":{"x":119400000,"y":72400000},"trace":{"net":0,"width":200000,"layers":1}},
+    {"a":{"x":119400000,"y":72400000},"b":{"x":119000000,"y":72400000},"trace":{"net":0,"width":200000,"layers":1}}
+  ]
+}'
+```
+
+With the QPP fixture, offsets of ±0.4 and ±0.5 mm in this connected
+example all passed with zero errors after refill and byte-exact undo.
+The two positive offsets replaced six items and created eleven each.
+The two negative offsets added the three requested legs only. These
+tests add a parallel path while leaving the original RUN segment in place.
+
+Exit 12 means the error identities changed after refill. An isolated
+test segment can introduce an open on the new item even if all displaced
+copper remains connected. The probe includes that error. It compares
+the rendered, refilled edit to the original board as loaded and checks
+that undo of the route alone restores the input bytes.
+
+### Native loader check on Linux
+
+Append `--stdout` to either fanout invocation to emit the refilled
+board bytes after the error and undo checks succeed. The Linux helper
+passes that stream through an anonymous seekable buffer to the native
+KiCad board loader. Supply the optional shove JSON as one more argument
+after the base path.
+
+```sh
+blood build router_probe.fanout.main -o "$TMPDIR/fanout"
+python3 pkg/router_probe/fanout_reopen.py --cli "$KICAD_CLI" "$TMPDIR/fanout" "$BASE"
+```
+
+The helper runs `pcb downgrade --dry-run`. No downgraded board is
+written. Compatibility messages describe potential changes on export
+to an older format. The dry run establishes that KiCad can load the
+rendered bytes. Error identity comparisons are performed by Blood
+with the project and design rules loaded.
+
+KiCad 10.99.0-bp.17.4 loaded eight refilled edits through this interface.
+They covered one via drag each on FCC, FM1 and QPP, the four connected
+RUN offsets above and a QPP F.Cu GND shove at x = 91.2 mm from y = 71.2
+to 71.6 mm. Blood preserved the original error identities on every edit
+(eight errors on FCC, none on FM1 and QPP). KiCad reported 60 footprint
+simulation exclusions that would be lost on QPP downgrade.
 
 These probes leave the fixtures on disk unchanged. The recorded gestures
 check final geometry where available. They do not establish equivalence

@@ -51,7 +51,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
         _ => return None,
     })
 }
-fn pts(v: &[XY]) -> Sexpr {
+pub(super) fn pts(v: &[XY]) -> Sexpr {
     list("pts", v.iter().map(|p| list("xy", p.map(num))))
 }
 /// The item with these points. It keeps what kind it is.

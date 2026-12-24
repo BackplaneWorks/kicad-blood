@@ -68,6 +68,11 @@ pub fn moved(src: str, dx: i64, dy: i64, legacy: bool) -> str fails { kicad_sexp
                 let .Some(t) = kicad_sexpr.child(src, nodes, j, "translate") else { fail Refused.Shape }
                 shift(src, nodes, t, dx, dy, mut patches)
             } else if h == "zone" && legacy { sweep(src, nodes, j, dx, dy, mut patches) }
+            if nodes[j].list && h != "zone" {
+                if kicad_sexpr.child(src, nodes, j, "render_cache") is .Some(c) {
+                    sweep(src, nodes, c, dx, dy, mut patches)
+                }
+            }
             j = nodes[j].after
         }
     } else { sweep(src, nodes, 0, dx, dy, mut patches) }
@@ -130,6 +135,11 @@ pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: b
                 // Positions are footprint-relative, angles are absolute.
                 if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { angle(src, nodes, a, udeg, mut patches) }
             } else if h == "zone" && legacy { whirl(src, nodes, j, f, udeg, mut patches) }
+            if nodes[j].list && h != "zone" {
+                if kicad_sexpr.child(src, nodes, j, "render_cache") is .Some(c) {
+                    rotate_cache(src, nodes, j, c, f, udeg, mut patches)
+                }
+            }
             j = nodes[j].after
         }
     } else if kind == "sheet" { fail Refused.Shape }
@@ -187,9 +197,81 @@ priv fn whirl(src: str, nodes: [kicad_sexpr.Node], root: u64, f: Frame, udeg: i6
     let j = root + 2
     while j < nodes[root].after {
         let h = head(src, nodes, j)
-        if is_coord(h) {
+        if h == "render_cache" {
+            rotate_cache(src, nodes, root, j, f, udeg, mut out)
+            j = nodes[j].after
+        } else if is_coord(h) {
             spin(src, nodes, j, f, udeg, h == "at" && turns, mut out)
             j = nodes[j].after
         } else { j += 1 }
+    }
+}
+
+// Cached glyph vertices are in board coordinates even for footprint text.
+// A keep-upright half-turn is local to the text anchor, not the edit pivot.
+priv fn cache_number(src: str, ns: [kicad_sexpr.Node], i: u64, k: u64) -> i64 {
+    if i+k >= ns[i].after || ns[i+k].list { return 0 }
+    let n = ns[i+k]
+    nano(src[n.start..n.end])
+}
+
+priv fn cache_anchor(src: str, ns: [kicad_sexpr.Node], at: u64) -> Pt {
+    let p = HERE
+    if kicad_sexpr.child(src, ns, 0, "transform") is .Some(t) {
+        let xy = kicad_sexpr.child(src, ns, t, "translate") ?? t
+        let r = kicad_sexpr.child(src, ns, t, "rotate") ?? t
+        p = frame(cache_number(src, ns, xy, 2), cache_number(src, ns, xy, 3), cache_number(src, ns, r, 2))
+        if kicad_sexpr.child(src, ns, t, "scale") is .Some(scale) {
+            let sx = cache_number(src, ns, scale, 2)
+            let sy = cache_number(src, ns, scale, 3)
+            if sx > 0 { p.sx = sx.to_f64() / 1_000_000.0 }
+            if sy > 0 { p.sy = sy.to_f64() / 1_000_000.0 }
+        }
+    } else if kicad_sexpr.child(src, ns, 0, "at") is .Some(a) {
+        p = frame(cache_number(src, ns, a, 2), cache_number(src, ns, a, 3), cache_number(src, ns, a, 4))
+    }
+    map(p, cache_number(src, ns, at, 2), cache_number(src, ns, at, 3))
+}
+
+priv fn cache_unlocked(src: str, ns: [kicad_sexpr.Node], i: u64) -> bool {
+    let j = i+2
+    while j < ns[i].after {
+        if head(src, ns, j) == "unlocked" {
+            if j+2 >= ns[j].after { return true }
+            let v = src[ns[j+2].start..ns[j+2].end]
+            return v != "no" && v != "false"
+        }
+        if !ns[j].list && src[ns[j].start..ns[j].end] == "unlocked" { return true }
+        j = ns[j].after
+    }
+    false
+}
+
+priv fn rotate_cache(src: str, ns: [kicad_sexpr.Node], owner: u64, c: u64, f: Frame, udeg: i64, mut out: Vec<Patch>) {
+    if c+3 >= ns[c].after || ns[c+3].list {
+        out.push(Patch { start: ns[c].start, end: ns[c].end, text: "" })
+        return
+    }
+    let a = degrees(cache_number(src, ns, c, 3) + udeg)
+    let extra = false
+    let center = Pt { x: 0, y: 0 }
+    if owner != 0 && kicad_sexpr.child(src, ns, owner, "at") is .Some(at) {
+        if !cache_unlocked(src, ns, owner) && !cache_unlocked(src, ns, at) {
+            if a > 90_000_000 && a <= 270_000_000 {
+                extra = true
+                center = cache_anchor(src, ns, at)
+                a -= 180_000_000
+            } else if a > 270_000_000 { a -= 360_000_000 }
+        }
+    }
+    put(mut out, ns[c+3], a)
+    for j in c+4..ns[c].after {
+        if head(src, ns, j) != "xy" || j+3 >= ns[j].after { continue }
+        let x = cache_number(src, ns, j, 2)
+        let y = cache_number(src, ns, j, 3)
+        if extra { x = 2*center.x - x; y = 2*center.y - y }
+        let q = map(f, x - f.dx, y - f.dy)
+        put(mut out, ns[j+2], q.x)
+        put(mut out, ns[j+3], q.y)
     }
 }

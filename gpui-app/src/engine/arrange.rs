@@ -145,7 +145,7 @@ impl Doc {
                         }
                     }
                 }
-                let key = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+                let key = uuid_words(&super::board_edits::identity(&n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
                 places.push((key, at, place));
                 if copy || shaped {
                     batch.put.push(n);
@@ -158,7 +158,7 @@ impl Doc {
         status("begin", unsafe { a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
         let staged = (|| {
             for n in &batch.put {
-                let (hi, lo) = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
+                let (hi, lo) = uuid_words(&super::board_edits::identity(&n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
                 let text = n.compact();
                 status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
             }

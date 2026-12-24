@@ -724,7 +724,8 @@ priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c:
     let dx = (c.ex - c.cx).to_f64()
     let dy = (c.ey - c.cy).to_f64()
     let rad = std.f64.sqrt(dx * dx + dy * dy)
-    let diam = (rad * 2.0 + 0.5).to_i64()
+    // Twice the rounded radius; a filled circle's stroke widens it.
+    let diam = round_i64(rad) * 2 + if c.fill { c.width_nm } else { 0 }
     if diam <= 0 { return }
     let b = std.bytes.Bytes.new()
     b.push_str("<UserSpecial><Circle diameter=\""); push_length(mut b, diam, prec); b.push_str("\"")
@@ -804,8 +805,14 @@ priv fn is_mandatory_non_value_prop(k: str) -> bool {
 }
 
 pub fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
-    if p.arcs.is_empty() { return p.pts.clone() }
     let out: Vec<kicad_cli.model.Pt> = []
+    if p.arcs.is_empty() {
+        for q in p.pts {
+            if out.is_empty() || out[out.len() - 1].x != q.x || out[out.len() - 1].y != q.y { out.push(q) }
+        }
+        while out.len() > 3 && out[0].x == out[out.len() - 1].x && out[0].y == out[out.len() - 1].y { out.truncate(out.len() - 1) }
+        return move out
+    }
     let n = p.pts.len()
     for i in 0..n {
         let cur = p.pts[i]
@@ -1052,7 +1059,9 @@ priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad
             if canon_layer(l.layer) != lay { continue }
             emit_gr_set_open(mut out, fp.refdes, d.include_refdes)
             out.push_str("<Location x=\"0.0\" y=\"0.0\"/>")
-            push_line_xml(mut out, l.x1, l.y1, l.x2, l.y2, l.width_nm, prec)
+            let b = std.bytes.Bytes.new()
+            push_line_xml(mut b, l.x1, l.y1, l.x2, l.y2, l.width_nm, prec)
+            out.push_str(styled(b, l.style))
             out.push_str("</Features></Set>\n")
         }
         for c in fp.curves {
@@ -1066,7 +1075,9 @@ priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad
             if canon_layer(a.layer) != lay { continue }
             emit_gr_set_open(mut out, fp.refdes, d.include_refdes)
             out.push_str("<Location x=\"0.0\" y=\"0.0\"/>")
-            push_arc_xml(mut out, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, a.width_nm, prec)
+            let b = std.bytes.Bytes.new()
+            push_arc_xml(mut b, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, a.width_nm, prec)
+            out.push_str(styled(b, a.style))
             out.push_str("</Features></Set>\n")
         }
         for r in fp.rects {
@@ -1158,48 +1169,54 @@ priv fn grown(paths: Vec<Vec<pcbnew.polygon.Point>>, by: i64) -> Vec<Vec<pcbnew.
 }
 
 pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
-    let acc: Vec<Vec<pcbnew.polygon.Point>> = []
-    // Anchor shape
+    let error = 5000i64
+    let zero = kicad_plot.P { x: 0, y: 0 }
+    let whole = kicad_plot.PolySet.new()
     if pad.sx > 0 && pad.sy > 0 {
-        if pad.circle_anchor {
-            let r = std.num.min(pad.sx, pad.sy) / 2
-            if r > 0 { acc.push(custom_circle_poly(0, 0, r, 5000)) }
-        } else {
-            let hx = pad.sx / 2; let hy = pad.sy / 2
-            acc.push(pcbnew.polygon.rectangle(-hx, -hy, hx, hy))
+        if pad.circle_anchor { whole.circle(zero, std.num.min(pad.sx, pad.sy) / 2, error, 0) }
+        else {
+            let x = -(pad.sx / 2); let y = -(pad.sy / 2)
+            whole.add([kicad_plot.P { x, y }, kicad_plot.P { x: x + pad.sx, y }, kicad_plot.P { x: x + pad.sx, y: y + pad.sy }, kicad_plot.P { x, y: y + pad.sy }])
         }
     }
-    // Custom polygons (inflate by width/2 when width > 0)
+    let drawn = kicad_plot.PolySet.new()
     for cp in pad.custom_polys {
-        if cp.pts.len() < 3 { continue }
-        let local_pts: Vec<kicad_cli.model.Pt> = []
-        for pt in cp.pts {
-            local_pts.push(xform_inv(pad.x, pad.y, pad.angle_mdeg, pt.x, pt.y))
-        }
-        let ring = to_poly_ring(local_pts)
-        let piece: Vec<Vec<pcbnew.polygon.Point>> = if cp.width_nm > 0 {
-            grown([ring], cp.width_nm / 2)
+        let ring: Vec<kicad_plot.P> = []
+        for pt in cp.pts { ring.push(pad_point(pad, pt.x, pt.y)) }
+        if ring.len() < 2 { continue }
+        if cp.fill {
+            let one = kicad_plot.PolySet.new()
+            one.add(ring)
+            if cp.width_nm > 0 { one = one.grown(cp.width_nm / 2, .Round, error) }
+            drawn.append(move one)
         } else {
-            [ring]
+            for i in 0..ring.len() { drawn.oval(ring[i], ring[(i + 1) % ring.len()], cp.width_nm, error, 0) }
         }
-        if acc.is_empty() { acc = move piece }
-        else { acc = pcbnew.polygon.boolean(acc, piece, .Union) }
     }
-    // Custom circles
-    for cc in pad.custom_circles {
-        let lc = xform_inv(pad.x, pad.y, pad.angle_mdeg, cc.cx, cc.cy)
-        let le = xform_inv(pad.x, pad.y, pad.angle_mdeg, cc.ex, cc.ey)
-        let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
-        let rad = round_i64(std.f64.sqrt(dx * dx + dy * dy))
-        if rad <= 0 { continue }
-        let ring = custom_circle_poly(lc.x, lc.y, rad, 5000)
-        if acc.is_empty() { acc = [ring] }
-        else { acc = pcbnew.polygon.boolean(acc, [ring], .Union) }
+    for c in pad.custom_circles {
+        let at = pad_point(pad, c.cx, c.cy)
+        let edge = pad_point(pad, c.ex, c.ey)
+        let radius = std.num.max(1, round_i64(std.f64.hypot((edge.x - at.x).to_f64(), (edge.y - at.y).to_f64())))
+        if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0) } else { drawn.hoop(at, radius, c.width_nm, error, true) }
     }
-    if exp != 0 && !acc.is_empty() {
-        acc = grown(acc, exp)
+    for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0) }
+    for a in pad.custom_arcs { drawn.arc(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2), a.width_nm, error, true) }
+    drawn = drawn.simplified()
+    if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for poly in whole.polys {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in poly[0] { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+        out.push(move ring)
     }
-    move acc
+    if exp != 0 && !out.is_empty() { out = grown(out, exp) }
+    move out
+}
+
+/// A board point in the pad's own axes.
+priv fn pad_point(pad: kicad_cli.model.Pad, x: i64, y: i64) -> kicad_plot.P {
+    let p = xform_inv(pad.x, pad.y, pad.angle_mdeg, x, y)
+    kicad_plot.P { x: p.x, y: p.y }
 }
 
 /// Returns (is_user, prim_id) for a pad on a given layer.
@@ -1218,14 +1235,14 @@ priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, p
         return (true, intern_hollow_circle(mut d, diam, prec))
     }
     let extra = kicad_cli.model.land_margin(pad, lay)
-    if pad.shape == "custom" && (!pad.custom_polys.is_empty() || !pad.custom_circles.is_empty()) {
+    if pad.shape == "custom" {
         let paths = custom_pad_paths(pad, extra.x)
         if !paths.is_empty() {
             let b = std.bytes.Bytes.new()
             let outer_pts: Vec<kicad_cli.model.Pt> = []
             for p in paths[0] { outer_pts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
             b.push_str("<Contour>")
-            push_polygon_xml(mut b, simplify_contour(move outer_pts, 0.0), prec, true)
+            push_polygon_xml(mut b, outer_pts, prec, true)
             b.push_str("</Contour>")
             let body = b.to_str() ?? ""
             return (true, intern_usr(mut d, "UPOLY", body, body))
@@ -1279,7 +1296,7 @@ priv fn padstack_layers_order(cu_layers: [str]) -> Vec<str> {
     move out
 }
 
-priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], prec: Dimensions) -> str {
+priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], turn: i64, prec: Dimensions) -> str {
     let body = std.bytes.Bytes.new()
     if pad.drill_nm > 0 && !is_drill_slot(pad) {
         let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
@@ -1307,7 +1324,7 @@ priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [
     // KiCad hashes the effective custom polygon in board coordinates relative
     // to the pad centre. The XML primitive itself stays in pad coordinates.
     let xml = body.to_str() ?? ""
-    let key = if pad.shape == "custom" { "${norm_deg_mdeg(pad.angle_mdeg)}:$xml" } else { xml.clone() }
+    let key = if pad.shape == "custom" { "${norm_deg_mdeg(turn)}:$xml" } else { xml.clone() }
     if d.ps_map.lookup(key) is .Some(name) { return move name }
     let name = "PADSTACK_${d.ps_entries.len() + 1}"
     d.ps_entries.push((name.clone(), move xml))
@@ -1646,10 +1663,81 @@ priv fn drawn_in_package(layer: str) -> bool {
     false
 }
 
+/// A part's drawings with front and back layers exchanged. Its place, and so its turning over, stay.
+priv fn from_above(part: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
+    let fp = part.clone()
+    for x in mut fp.lines { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.arcs { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.curves { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.rects { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.circles { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.polys { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    for x in mut fp.texts { x.layer = swap_fb_layer(canon_layer(x.layer)) }
+    move fp
+}
+
 /// A point of a part in its own axes, to 10 nm: turning a part moves points by a nanometre.
 priv fn near(fp: kicad_cli.model.Footprint, x: i64, y: i64) -> str {
-    let p = fp_local_pt(fp, x, y, false)
+    let p = fp_local_pt(fp, x, y, fp.layer == "B.Cu")
     "(${round_i64(p.x.to_f64() / 10.0)} ${round_i64(p.y.to_f64() / 10.0)})"
+}
+
+/// The corners of a shape, whichever it begins at.
+priv fn outline_key(rings: [Vec<pcbnew.polygon.Point>]) -> str {
+    let rows: Vec<str> = []
+    for r in rings { for p in r { rows.push("${round_i64(p.x.to_f64() / 10.0)},${round_i64(p.y.to_f64() / 10.0)}") } }
+    rows.sort()
+    let out = std.bytes.Bytes.new()
+    for r in rows { out.push_str(r); out.push_str(" ") }
+    out.to_str() ?? ""
+}
+
+/// A pad turned over: its land, cut corners and drawn shape mirrored in its own axes.
+priv fn turned_over(whole: kicad_cli.model.Pad) -> kicad_cli.model.Pad {
+    let pad = whole.clone()
+    pad.offset_y = -pad.offset_y
+    pad.delta_y = -pad.delta_y
+    pad.chamfers = other_corners(pad.chamfers)
+    for l in mut pad.lands {
+        l.offset_y = -l.offset_y
+        l.delta_y = -l.delta_y
+        l.chamfers = other_corners(l.chamfers)
+    }
+    move pad
+}
+
+/// A drawn pad at the origin, unturned, its shape in its own axes; mirrored there for a part on the back.
+priv fn alone(whole: kicad_cli.model.Pad, over: bool) -> kicad_cli.model.Pad {
+    let pad = whole.clone()
+    for g in mut pad.custom_polys {
+        for p in mut g.pts { p = own_point(whole, p.x, p.y, over) }
+        for a in mut g.arcs { a.1 = own_point(whole, a.1.x, a.1.y, over) }
+    }
+    for g in mut pad.custom_circles {
+        let c = own_point(whole, g.cx, g.cy, over); let e = own_point(whole, g.ex, g.ey, over)
+        g.cx = c.x; g.cy = c.y; g.ex = e.x; g.ey = e.y
+    }
+    for g in mut pad.custom_lines {
+        let a = own_point(whole, g.x1, g.y1, over); let b = own_point(whole, g.x2, g.y2, over)
+        g.x1 = a.x; g.y1 = a.y; g.x2 = b.x; g.y2 = b.y
+    }
+    for g in mut pad.custom_arcs {
+        let a = own_point(whole, g.x1, g.y1, over); let m = own_point(whole, g.mx, g.my, over); let b = own_point(whole, g.x2, g.y2, over)
+        g.x1 = a.x; g.y1 = a.y; g.mx = m.x; g.my = m.y; g.x2 = b.x; g.y2 = b.y
+    }
+    pad.x = 0; pad.y = 0; pad.angle_mdeg = 0
+    move pad
+}
+
+priv fn own_point(pad: kicad_cli.model.Pad, x: i64, y: i64, over: bool) -> kicad_cli.model.Pt {
+    let p = pad_point(pad, x, y)
+    kicad_cli.model.Pt { x: p.x, y: if over { -p.y } else { p.y } }
+}
+
+priv fn other_corners(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { out.push(if n.starts_with("top_") { n.replace("top_", "bottom_") } else { n.replace("bottom_", "top_") }) }
+    move out
 }
 
 priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bool) -> Vec<kicad_cli.model.Pt> {
@@ -1930,7 +2018,8 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
     }
     if abs_buf.is_empty() && rel_buf.is_empty() { return }
     out.push_str("          <"); out.push_str(node_name); out.push_str(">\n")
-    if is_fab && bb.valid && bb.max_x > bb.min_x {
+    // The frame around the texts moves with their justification; the package key leaves it out.
+    if is_fab && !dedup_mode && bb.valid && bb.max_x > bb.min_x {
         let lid0 = intern_line_desc(mut d, 0, prec)
         let bpts: Vec<kicad_cli.model.Pt> = [
             kicad_cli.model.Pt { x: bb.min_x, y: -bb.min_y },
@@ -2015,7 +2104,8 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
     // Primary courtyard Outline (KiCad BuildCourtyardCaches deflates by 5000 nm)
     let (cy_raw, cy_w) = extract_courtyard_loop(fp, "F.Courtyard", unflip)
     let cy_ring = deflate_courtyard(cy_raw)
-    if cy_ring.len() < 3 { cy_ring = package_hull(fp, unflip, dedup_mode); cy_w = 0 }
+    // A box made up around the drawings and texts says nothing the package key lacks.
+    if cy_ring.len() < 3 && !dedup_mode { cy_ring = package_hull(fp, unflip, false); cy_w = 0 }
     if cy_ring.len() >= 3 {
         let lid = intern_line_desc(mut d, cy_w, prec)
         out.push_str("          <Outline>")
@@ -2031,30 +2121,33 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
     let pin_seen: Map<str, bool> = Map.new()
     let pin_rows: Vec<(str, str)> = []
     for pi in 0..fp.pads.len() {
-        let pad = fp.pads[pi]
+        let placed = fp.pads[pi]
+        let pad = if unflip { turned_over(placed) } else { placed.clone() }
+        if pad.shape == "custom" { pad = alone(pad, unflip) }
         let pname = pin_names[pi]
-        let rel_ang = norm_deg_mdeg(pad.angle_mdeg - fp.angle_mdeg)
+        let rel_ang = norm_deg_mdeg(placed.angle_mdeg - fp.angle_mdeg)
         if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
         // A package definition uses the pad in the footprint's local frame.
         if !dedup_mode && (unflip || pad.shape == "custom") {
             let npad = pad.clone()
-            npad.angle_mdeg = rel_ang
             if unflip {
                 let nlays: Vec<str> = []
                 for l in pad.layers { nlays.push(swap_fb_layer(l)) }
                 npad.layers = move nlays
             }
-            let _ = intern_pad_padstack(mut d, npad, ps_layers, prec)
+            let _ = intern_pad_padstack(mut d, npad, ps_layers, rel_ang, prec)
         }
         if pin_seen.lookup(pname) is .Some(_) { continue }
         pin_seen.insert(pname.clone(), true)
-        let lp = fp_local_pt(fp, pad.x, pad.y, unflip)
+        let lp = fp_local_pt(fp, placed.x, placed.y, unflip)
         let (is_usr, pid) = if pad.kind == "np_thru_hole" {
             (false, intern_pad_std_prim(mut d, pad.shape, pad.sx, pad.sy, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }), prec))
         } else {
             let primary_lay = if pad_on_layer(pad, "F.Cu") || pad_on_layer(pad, "B.Cu") { "F.Cu" } else { "F.Mask" }
             pad_prim_for_layer(mut d, pad, primary_lay, prec)
         }
+        // Turned over, a drawn shape begins elsewhere and runs the other way.
+        if dedup_mode && pad.shape == "custom" { pid = outline_key(custom_pad_paths(pad, 0)) }
         let pb = std.bytes.Bytes.new()
         pb.push_str("          <Pin number=\""); push_xml_esc(mut pb, pname)
         pb.push_str("\" electricalType=\"")
@@ -2295,22 +2388,42 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         let row: Vec<str> = []
         for pad in fp.pads {
             if pad.shape == "custom" { row.push("") }
-            else { row.push(intern_pad_padstack(mut dicts, pad, ps_layers, prec)) }
+            else { row.push(intern_pad_padstack(mut dicts, pad, ps_layers, pad.angle_mdeg, prec)) }
         }
         let sname = fp_short_name(fp.lib_id)
         // Package identity is independent of output rounding.
-        let dkey_body = if prec.inches || prec.digits < 6 { build_package_body(mut identity, fp, pnames, ps_layers, Dimensions {}, true) }
-                        else { build_package_body(mut dicts, fp, pnames, ps_layers, prec, true) }
+        // A part on the back is the same package as one on the front.
+        let front = if fp.layer == "B.Cu" { from_above(fp) } else { fp.clone() }
+        let dkey_body = if prec.inches || prec.digits < 6 { build_package_body(mut identity, front, pnames, ps_layers, Dimensions {}, true) }
+                        else { build_package_body(mut dicts, front, pnames, ps_layers, prec, true) }
         // The same package may list its drawings in another order.
         let parts = dkey_body.split("<")
         parts.sort()
         let pkey = std.bytes.Bytes.with_capacity(dkey_body.len() + 64)
         for p in parts { pkey.push_str("\n"); pkey.push_str(p) }
-        // Artwork the body leaves out still keeps two packages apart.
-        for l in fp.lines { if !drawn_in_package(l.layer) { pkey.push_str("\nl ${l.layer} ${l.width_nm} ${near(fp, l.x1, l.y1)} ${near(fp, l.x2, l.y2)}") } }
-        for a in fp.arcs { if !drawn_in_package(a.layer) { pkey.push_str("\na ${a.layer} ${a.width_nm} ${near(fp, a.x1, a.y1)} ${near(fp, a.mx, a.my)} ${near(fp, a.x2, a.y2)}") } }
-        for c in fp.circles { if !drawn_in_package(c.layer) { pkey.push_str("\nc ${c.layer} ${c.width_nm} ${near(fp, c.cx, c.cy)} ${near(fp, c.ex, c.ey)}") } }
-        for p in fp.polys { if !drawn_in_package(p.layer) { pkey.push_str("\np ${p.layer} ${p.width_nm}"); for v in expand_poly_pts(p) { pkey.push_str(near(fp, v.x, v.y)) } } }
+        // Artwork the body leaves out still keeps two packages apart, in whatever order it stands.
+        let art: Vec<str> = []
+        for l in front.lines { if !drawn_in_package(l.layer) { art.push("l ${canon_layer(l.layer)} ${l.width_nm} ${near(front, l.x1, l.y1)} ${near(front, l.x2, l.y2)}") } }
+        for a in front.arcs { if !drawn_in_package(a.layer) { art.push("a ${canon_layer(a.layer)} ${a.width_nm} ${near(front, a.x1, a.y1)} ${near(front, a.mx, a.my)} ${near(front, a.x2, a.y2)}") } }
+        for c in front.circles { if !drawn_in_package(c.layer) { art.push("c ${canon_layer(c.layer)} ${c.width_nm} ${near(front, c.cx, c.cy)} ${near(front, c.ex, c.ey)}") } }
+        for p in front.polys {
+            // A courtyard's outline loses which corner it began at, and that it was no rectangle.
+            if drawn_in_package(p.layer) && !canon_layer(p.layer).ends_with(".Courtyard") { continue }
+            let row = std.bytes.Bytes.new()
+            row.push_str("p ${canon_layer(p.layer)} ${p.width_nm}")
+            for v in expand_poly_pts(p) { row.push_str(near(front, v.x, v.y)) }
+            art.push(row.to_str() ?? "")
+        }
+        art.sort()
+        for row in art { pkey.push_str("\n"); pkey.push_str(row) }
+        for pad in fp.pads {
+            // A pad's making is part of the package too.
+            let f = pad.front_cut
+            let k = pad.back_cut
+            if !pad.fabrication.is_empty() || f.mode != 0 || k.mode != 0 {
+                pkey.push_str("\nm ${pad.num} ${pad.fabrication} ${f.mode} ${f.diameter} ${f.depth} ${f.angle} ${k.mode} ${k.diameter} ${k.depth} ${k.angle}")
+            }
+        }
         if pkg_map.lookup(pkey.to_str() ?? "") is .Some(pname) {
             fp_pkg_refs.push(move pname)
         } else {
@@ -2361,7 +2474,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         let fp = board.footprints[fi]
         for pi in 0..fp.pads.len() {
             if fp.pads[pi].shape == "custom" {
-                fp_pad_ps[fi][pi] = intern_pad_padstack(mut dicts, fp.pads[pi], ps_layers, prec)
+                fp_pad_ps[fi][pi] = intern_pad_padstack(mut dicts, fp.pads[pi], ps_layers, fp.pads[pi].angle_mdeg, prec)
             }
         }
     }
@@ -3267,4 +3380,50 @@ test "ipc2581 gives a pad and a via their own shape on each layer" {
     assert(xml.contains("<Oval width=\"1.900000\" height=\"1.400000\"/>"))
     assert(xml.contains("<Circle diameter=\"1.200000\"/>"))
     assert(xml.contains("<Circle diameter=\"0.600000\"/>"))
+}
+
+test "ipc2581 widens filled shapes by their stroke, and lists a package once whatever order its artwork stands in" {
+    let pcb = r#"(kicad_pcb (version 20260410) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (1 "F.Mask" user) (25 "Edge.Cuts" user))
+        (gr_circle (center 5 5) (end 6 5) (stroke (width 0.2) (type solid)) (fill yes) (layer "F.SilkS"))
+        (gr_rect (start 1 1) (end 3 2) (stroke (width 0.1) (type solid)) (fill yes) (layer "F.SilkS"))
+        (footprint "Lib:N" (layer "F.Cu") (at 5 5) (property "Reference" "U1" (at 0 0) (layer "F.Fab")) (property "Value" "v" (at 0 1) (layer "F.Fab"))
+            (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type dash_dot)) (layer "F.Mask")) (fp_line (start 0 0) (end 0 1) (stroke (width 0.1) (type solid)) (layer "F.Mask")))
+        (footprint "Lib:N" (layer "F.Cu") (at 9 9 90) (property "Reference" "U2" (at 0 0) (layer "F.Fab")) (property "Value" "v" (at 0 1) (layer "F.Fab"))
+            (fp_line (start 0 0) (end 0 1) (stroke (width 0.1) (type solid)) (layer "F.Mask")) (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type dash_dot)) (layer "F.Mask")))
+    )"#
+    let xml = export_ipc2581(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Options {})
+    assert(xml.contains("<Circle diameter=\"2.200000\"/>"))
+    assert(xml.contains("<RectRound width=\"2.100000\" height=\"1.100000\" radius=\"0.050000\""))
+    assert(xml.contains("lineProperty=\"CENTER\""))
+    assert(xml.contains("<Package name=\"N_1\""))
+    assert(!xml.contains("<Package name=\"N_2\""))
+}
+
+test "ipc2581 draws every shape of a custom pad, and keeps one package for a part on either side" {
+    let pcb = r#"(kicad_pcb (version 20260410) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user) (35 "F.Fab" user) (33 "B.Fab" user) (25 "Edge.Cuts" user))
+        (footprint "Lib:N" (layer "F.Cu") (at 5 5) (property "Reference" "U1" (at 0 0) (layer "F.Fab")) (property "Value" "v" (at 0 1) (layer "F.Fab"))
+            (fp_rect (start -1 -1) (end 4 1) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))
+            (fp_line (start 0 0) (end 3 0) (stroke (width 0.1) (type solid)) (layer "F.Fab"))
+            (pad "1" smd custom (at 0 0) (size 0.4 0.4) (layers "F.Cu") (options (clearance outline) (anchor circle))
+                (primitives (gr_line (start 0 0) (end 3 0) (width 0.4)) (gr_arc (start 3 0) (mid 3.5 0.5) (end 3 1) (width 0.4)))))
+        (footprint "Lib:N" (layer "B.Cu") (at 15 5) (property "Reference" "U2" (at 0 0) (layer "B.Fab")) (property "Value" "v" (at 0 1) (layer "B.Fab"))
+            (fp_rect (start -1 1) (end 4 -1) (stroke (width 0.05) (type solid)) (fill no) (layer "B.CrtYd"))
+            (fp_line (start 0 0) (end 3 0) (stroke (width 0.1) (type solid)) (layer "B.Fab"))
+            (pad "1" smd custom (at 0 0) (size 0.4 0.4) (layers "B.Cu") (options (clearance outline) (anchor circle))
+                (primitives (gr_line (start 0 0) (end 3 0) (width 0.4)) (gr_arc (start 3 0) (mid 3.5 -0.5) (end 3 -1) (width 0.4)))))
+    )"#
+    let board = kicad_cli.model.parse_board(pcb, "t")
+    let pad = board.footprints[0].pads[0]
+    assert(pad.custom_lines.len() == 1 && pad.custom_arcs.len() == 1)
+    // One outline, reaching past the arc's far side.
+    let rings = custom_pad_paths(pad, 0)
+    assert(rings.len() == 1)
+    let right: i64 = 0
+    for v in rings[0] { right = std.num.max(right, v.x) }
+    assert(right > 3680000 && right < 3720000)
+    let xml = export_ipc2581(board, Ipc2581Options {})
+    assert(xml.contains("<Package name=\"N_1\""))
+    assert(!xml.contains("<Package name=\"N_2\""))
 }

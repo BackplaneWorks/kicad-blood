@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::sexpr::{self, Sexpr, atom, list, quote};
-use crate::engine::{Document, persist};
+use crate::engine::{Document, dimensions, persist};
 
 mod text_box;
 mod view;
@@ -20,13 +20,14 @@ pub enum Tab {
     Limits,
     Classes,
     Sizes,
+    Dimensions,
     Severity,
     Rules,
 }
 impl Tab {
-    pub const ALL: [Self; 7] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Severity, Self::Rules];
+    pub const ALL: [Self; 8] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Dimensions, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Dimensions", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 
@@ -35,6 +36,7 @@ pub enum Table {
     Layer,
     Board,
     Limit,
+    Dimension,
     Class,
     Pattern,
     Track,
@@ -122,6 +124,17 @@ const TRACK: &[Column] = &[col("", "Track width", Size)];
 const VIA: &[Column] = &[col("diameter", "Via size", Size), col("drill", "Via hole", Size)];
 const PAIR: &[Column] = &[col("width", "Width", Size), col("gap", "Gap", Size), col("via_gap", "Via gap", Length)];
 /// One row each, under `rules` unless the key starts with a slash.
+const DIMENSION: &[Column] = &[
+    col("dimension_units", "Units", Choice(&dimensions::UNITS)),
+    col("dimensions/units_format", "Show unit", Choice(&dimensions::UNIT_STYLES)),
+    col("dimension_precision", "Precision", Choice(&dimensions::PRECISIONS)),
+    col("dimensions/suppress_zeroes", "Suppress trailing zeroes", YES),
+    col("dimensions/text_position", "Text position", Choice(&dimensions::PLACES)),
+    col("dimensions/keep_text_aligned", "Align text with dimension", YES),
+    col("dimensions/arrow_length", "Arrow length", Length),
+    col("dimensions/extension_offset", "Extension line offset", Length),
+];
+
 const LIMIT: &[Column] = &[
     col("min_clearance", "Minimum clearance", Length),
     col("min_track_width", "Minimum track width", Length),
@@ -159,6 +172,7 @@ impl Table {
         match self {
             Self::Layer => LAYER,
             Self::Board => BOARD,
+            Self::Dimension => DIMENSION,
             Self::Limit => LIMIT,
             Self::Class => CLASS,
             Self::Pattern => PATTERN,
@@ -170,7 +184,7 @@ impl Table {
         }
     }
     pub fn is_list(self) -> bool {
-        matches!(self, Self::Board | Self::Limit)
+        matches!(self, Self::Board | Self::Limit | Self::Dimension)
     }
     fn path(self) -> &'static str {
         match self {
@@ -181,6 +195,7 @@ impl Table {
             Self::Pair => "/board/design_settings/diff_pair_dimensions",
             Self::Drc => "/board/design_settings/rule_severities",
             Self::Erc => "/erc/rule_severities",
+            Self::Dimension => "/board/design_settings/defaults",
             Self::Limit => "/board/design_settings/rules",
             Self::Layer | Self::Board | Self::Name => "",
         }
@@ -321,6 +336,7 @@ impl BoardSetup {
             Table::Board => if self.has_stackup() { BOARD.len() } else { 0 },
             Table::Name => self.part("layers").items().len() - 1,
             Table::Limit => LIMIT.len(),
+            Table::Dimension => DIMENSION.len(),
             Table::Drc => self.checks[0].len(),
             Table::Erc => self.checks[1].len(),
             t => self.entries(t).len().saturating_sub(t.skip()),
@@ -346,6 +362,22 @@ impl BoardSetup {
     }
     /// The stored figure or word: lengths in mm. `None` when the file says nothing.
     fn raw(&self, cell: Cell) -> Option<String> {
+        if cell.0 == Table::Dimension {
+            let defaults = self.project.pointer(cell.0.path()).unwrap_or(&Value::Null);
+            let style = dimensions::Style::read(defaults);
+            let flag = |b| if b { "yes" } else { "no" };
+            return Some(match DIMENSION[cell.1].key {
+                "dimension_units" => dimensions::UNITS[style.units as usize].into(),
+                "dimensions/units_format" => dimensions::UNIT_STYLES[style.unit_style as usize].into(),
+                "dimension_precision" => dimensions::PRECISIONS[style.precision as usize].into(),
+                "dimensions/suppress_zeroes" => flag(style.short).into(),
+                "dimensions/text_position" => dimensions::PLACES[style.place as usize].into(),
+                "dimensions/keep_text_aligned" => flag(style.turns).into(),
+                "dimensions/arrow_length" => plain(style.arrow),
+                "dimensions/extension_offset" => plain(style.gap),
+                _ => return None,
+            });
+        }
         if let Table::Name = cell.0 {
             // `(0 "F.Cu" signal "Top")`
             return self.part("layers").items().get(cell.1 + 1)?.items().get(cell.2 + 1).map(Sexpr::text);
@@ -414,6 +446,19 @@ impl BoardSetup {
                 return Ok(());
             }
             _ => {}
+        }
+        if table == Table::Dimension {
+            let field = &DIMENSION[row];
+            let new = match field.kind {
+                Choice(&["no", "yes"]) => json!(typed == "yes"),
+                Choice(labels) => json!(labels.iter().position(|&s| s == typed).ok_or("Unknown setting")?),
+                // KiCad stores these two lengths in integer nanometres.
+                Length => json!((self.number(typed, Length)? * 1e6).round() as i64),
+                _ => return Err("Unknown dimension setting".into()),
+            };
+            let slot = self.place(&format!("{}/{}", table.path(), field.key), new.clone());
+            *slot = new;
+            return Ok(());
         }
         let new = value.map(|v| match kind_of(cell) {
             Choice(&["no", "yes"]) => json!(v == "yes"),

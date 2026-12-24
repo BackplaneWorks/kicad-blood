@@ -19,6 +19,11 @@ ref=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-di
 if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-bottom "$ref/qa/data/pcbnew/issue24875_fullround/issue24875_fullround"
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom "$ref/qa/data/eeschema/spice_netlists/cmos_not/cmos_not" "$ref/demos/openair-max/One-Air-Max"
+    # Text in outline fonts, read from the fonts themselves, and the room it takes on a fitted page.
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-back pcb-pdf-top pcb-pdf-bottom pcb-svg-fit "$ref/demos/jetson-agx-thor-baseboard/jetson-agx-thor-baseboard" &
+    fonts=$!
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-pages pcb-pdf-top pcb-pdf-clear "$ref/demos/tiny_tapeout/tinytapeout-demo"
+    wait $fonts
     # Schematics: net class flags, global labels, bus patterns, several root sheets, and old files
     # with hidden power pins, half-turn arcs and overlapping symbols. Then text boxes, wire hops,
     # rule areas and net chains that set classes, label texts that differ from page to page,

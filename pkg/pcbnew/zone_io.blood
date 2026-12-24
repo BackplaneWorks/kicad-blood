@@ -457,3 +457,76 @@ pub fn via_drop(net: str, layer: str, outline: [pcbnew.polygon.Point], fill: [pc
     let side = "(layer ${kicad_sexpr.quote(layer)})"
     "(zone (net ${kicad_sexpr.quote(net)}) $side (hatch none 0.1) (priority $priority) (attr (teardrop (type padvia))) (connect_pads yes (clearance 0)) (min_thickness 0.0254) (fill yes (island_removal_mode 1)) (polygon ${drop_points(outline)}) (filled_polygon $side ${drop_points(fill)}))"
 }
+
+/// The board's text with what `zone_board.refill_rebuilt` answers for it: the pours of its zones
+/// and its teardrops, with their openings in the mask, in place of the old ones.
+pub fn rebuilt(source: str, b: pcbnew.board.Board, r: pcbnew.zone_board.Rebuilt) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(source)?
+    let of: Map<str, Vec<u64>> = Map.new()
+    for k in 0..r.fills.len() {
+        let id = r.fills[k].uuid.lower()
+        let rows = of.lookup(id) ?? []
+        rows.push(k)
+        of.insert(id, move rows)
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let cursor: u64 = 0
+    let i: u64 = 2
+    while i < ns[0].after {
+        if matches(source, ns, i, "zone") {
+            let zone = source[ns[i].start..ns[i].end].clone()
+            let id = field(source, ns, i, "uuid")
+            if is_drop(source, ns, i) {
+                out.push_str(source[cursor..ns[i].start].trim_end())
+                cursor = ns[i].end
+            } else if of.lookup(id.lower()) is .Some(rows) {
+                for k in rows { zone = patch(zone, id, r.fills[k].layer_name, r.fills[k].pours)? }
+                out.push_str(source[cursor..ns[i].start])
+                out.push_str(zone)
+                cursor = ns[i].end
+            }
+        }
+        i = ns[i].after
+    }
+    let close = ns[0].end - 1
+    out.push_str(source[cursor..close].trim_end())
+    for d in r.drops {
+        let one = d.drop
+        out.push_str("\n\t${drop_text(b.nets[one.net].name, pcbnew.board.layer_name(one.layer), one, d.pours)}")
+        if one.mask is .Some(ring) {
+            let area: Vec<pcbnew.polygon.Point> = []
+            for p in ring { area.push(pcbnew.polygon.point(p.x, p.y)) }
+            let copper = fracture(pcbnew.polygon.fill(pcbnew.polygon.Zone { outline: [area.clone()], minimum: one.mask_width, max_error: b.setup.max_error }))
+            out.push_str("\n\t${mask_text(if one.layer == 0 { "F.Mask" } else { "B.Mask" }, one, area, copper)}")
+        }
+    }
+    out.push_str("\n)\n")
+    out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
+}
+
+priv fn is_drop(s: str, ns: [kicad_sexpr.Node], zone: u64) -> bool {
+    if kicad_sexpr.child(s, ns, zone, "attr") is .Some(at) { return kicad_sexpr.child(s, ns, at, "teardrop").is_some() }
+    false
+}
+
+priv fn drop_kind(d: pcbnew.teardrops.Drop) -> str { if d.track_end { "track_end" } else { "padvia" } }
+
+/// KiCad saves no name with a teardrop.
+priv fn drop_text(net: str, layer: str, d: pcbnew.teardrops.Drop, pours: Vec<Pour>) -> str {
+    let side = "(layer ${kicad_sexpr.quote(layer)})"
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for p in d.outline { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+    let named = if net.is_empty() { "" } else { "(net ${kicad_sexpr.quote(net)}) " }
+    let s = "(zone $named$side (hatch none 0.1) (priority ${d.priority}) (attr (teardrop (type ${drop_kind(d)}))) (connect_pads yes (clearance 0)) (min_thickness 0.0254) (fill yes (island_removal_mode 1)) (polygon ${drop_points(ring)})"
+    for p in pours { s.push(" (filled_polygon $side ${drop_points(p.points)})") }
+    s.push(")")
+    move s
+}
+
+priv fn mask_text(layer: str, d: pcbnew.teardrops.Drop, ring: [pcbnew.polygon.Point], pours: Vec<Pour>) -> str {
+    let side = "(layer \"$layer\")"
+    let s = "(zone $side (hatch none 0.1) (attr (teardrop (type ${drop_kind(d)}))) (connect_pads (clearance 0.5)) (min_thickness ${mm(d.mask_width)}) (fill yes (island_removal_mode 1)) (polygon ${drop_points(ring)})"
+    for p in pours { s.push(" (filled_polygon $side (island yes) ${drop_points(p.points)})") }
+    s.push(")")
+    move s
+}

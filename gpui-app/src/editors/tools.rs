@@ -166,6 +166,21 @@ pub enum Edit {
     },
     /// Zones without their copper. Boards only.
     Unfill { ids: Vec<u64> },
+    /// Zones that touch, as one in the place of the first. Boards only.
+    MergeZones { ids: Vec<u64> },
+    /// A zone without what is inside these points. It may fall in pieces. Boards only.
+    CutZone { id: u64, points: Vec<XY> },
+    /// A second zone with this one's settings, unfilled: moved, with another outline, or on
+    /// another layer. Boards only.
+    CopyZone {
+        id: u64,
+        #[serde(default)]
+        delta: XY,
+        #[serde(default)]
+        points: Option<Vec<XY>>,
+        #[serde(default)]
+        layer: Option<String>,
+    },
     /// Deletes the first and gives the others new ends.
     CleanUp { gone: Vec<u64>, grown: Vec<(u64, [XY; 2])> },
     Dimension { layer: String, shape: Box<Dimension> },
@@ -230,6 +245,8 @@ pub enum Mode {
     Tune,
     Via,
     Zone,
+    /// The outline of a cutout in a zone, or of another zone with its settings.
+    ZoneFrom { id: u64, cut: bool },
     Graphic(GraphicKind),
     Text(String),
     Label { text: String, kind: LabelKind },
@@ -968,7 +985,7 @@ impl Tools {
                 }
                 vec![]
             }
-            Mode::Zone | Mode::Graphic(GraphicKind::Poly) => {
+            Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly) => {
                 let closes = matches!(&self.phase, Phase::Path { points } if points.len() > 2 && same(points[0], at));
                 if closes {
                     return self.finish();
@@ -1173,16 +1190,17 @@ impl Tools {
                 let points = simplify(&points);
                 if points.len() < 2 { vec![] } else { vec![Edit::Wire { points, bus: *bus }] }
             }
-            (Phase::Path { points }, Mode::Zone | Mode::Graphic(GraphicKind::Poly)) => {
+            (Phase::Path { points }, Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly)) => {
                 let points = simplify(&points);
                 if points.len() < 3 {
                     return vec![];
                 }
                 let layer = self.layer.clone();
-                vec![if self.mode == Mode::Zone {
-                    Edit::Zone { layer, points, spec: self.zone.clone() }
-                } else {
-                    Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) }
+                vec![match self.mode {
+                    Mode::Zone => Edit::Zone { layer, points, spec: self.zone.clone() },
+                    Mode::ZoneFrom { id, cut: true } => Edit::CutZone { id, points },
+                    Mode::ZoneFrom { id, .. } => Edit::CopyZone { id, delta: [0.; 2], points: Some(points), layer: None },
+                    _ => Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) },
                 }]
             }
             (Phase::Pairing { legs, mut drawn, vias, .. }, _) => {
