@@ -202,6 +202,14 @@ pub(super) fn mirror(n: &mut Sexpr, how: Mirror) -> R<()> {
     put(n, "rotate", angle, 0.);
     Ok(())
 }
+/// The footprint already moved the centre and swapped the layer. Keep KiCad's
+/// pixel order and stored angle, even for a footprint that was already turned.
+pub(super) fn flip_in_footprint(n: &mut Sexpr) -> R<()> {
+    mirror(n, Mirror::Vertical)?;
+    let angle = whole_turn(setting(n, "rotate", 0.) + 180.);
+    put(n, "rotate", angle, 0.);
+    Ok(())
+}
 /// A clipboard with a picture from a file, for a board's `layers` or for a sheet.
 pub fn clipping(bytes: &[u8], board: Option<(&Sexpr, &str)>) -> R<String> {
     let bytes = pictures::fileable(bytes).ok_or("This is not a picture that can be read")?;
@@ -241,6 +249,33 @@ mod tests {
         assert!(first.inside([10., 5. - long + 0.01])[0].abs() < first.print.mm[0] / 2.);
         assert!(first.inside([10. + long / 2., 5.])[1].abs() > first.print.mm[1] / 2.);
         assert!(first.corners().iter().all(|c| ((c[1] - 5.).abs() - long).abs() < 1e-9));
+    }
+    #[test]
+    fn footprint_picture_uses_board_coordinates() {
+        let mut png = vec![];
+        let mut pixels = image::RgbaImage::new(3, 2);
+        pixels.put_pixel(0, 0, image::Rgba([200, 0, 0, 255]));
+        pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut fp = sexpr::parse(r#"(footprint "Test" (layer "F.Cu")
+            (transform (translate 20 30) (rotate 30))
+            (image (at 25 33) (layer "F.SilkS") (rotate 15) (scale 2) (opacity 0.4)))"#).unwrap();
+        fp.get_mut("image").unwrap().set(data(&png));
+        board_edits::shift(&mut fp, [2., 1.]);
+        board_edits::flip_footprint(&mut fp, 18., 2).unwrap();
+        let pic = fp.get("image").unwrap();
+        assert_eq!(pic.xy("at"), Some([9., 34.]));
+        assert_eq!(pic.get("layer").unwrap().arg(0), "B.SilkS");
+        assert_eq!(setting(pic, "rotate", 0.), 165.);
+        let raster = |n: &Sexpr| image::load_from_memory(&file(n).unwrap()).unwrap().into_rgba8();
+        assert_eq!(raster(pic), image::imageops::flip_vertical(&pixels));
+        board_edits::flip_footprint(&mut fp, 18., 2).unwrap();
+        let pic = fp.get("image").unwrap();
+        assert_eq!(pic.xy("at"), Some([27., 34.]));
+        assert_eq!(pic.get("layer").unwrap().arg(0), "F.SilkS");
+        assert_eq!(setting(pic, "rotate", 0.), 15.);
+        assert_eq!(setting(pic, "scale", 1.), 2.);
+        assert_eq!(setting(pic, "opacity", 1.), 0.4);
+        assert_eq!(raster(pic), pixels);
     }
     #[test]
     fn pictures_turn_mirror_and_change_size() {

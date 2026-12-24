@@ -149,8 +149,8 @@ fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
                         c.set(list("translate", f(p).map(num)));
                     }
                 }
-                // KiCad writes the barcode's GetPosition(), already in board coordinates.
-                "barcode" => map_points(c, f),
+                // Both use GetPosition() in board coordinates, even inside a footprint.
+                "barcode" | "image" => map_points(c, f),
                 "property" | "fp_text" | "fp_text_box" => {
                     if let Some(rc) = c.get_mut("render_cache") {
                         map_render_cache(rc, f);
@@ -342,7 +342,7 @@ fn flip_pad(pad: &mut Sexpr) {
 
 /// `FOOTPRINT::Flip` left to right: its frame mirrors top to bottom, then it turns half round.
 pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
-    if let Some(odd) = fp.items().iter().find(|c| matches!(c.key(), "dimension" | "image")) {
+    if let Some(odd) = fp.items().iter().find(|c| c.key() == "dimension") {
         return Err(format!("Footprints with a {} cannot be flipped yet", odd.key()));
     }
     move_to(fp, &|p| [2. * x - p[0], p[1]]);
@@ -397,6 +397,9 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 }
             }
             "barcode" => plates::flip(c),
+            // FOOTPRINT::Flip mirrors drawings top-to-bottom and then turns the
+            // footprint 180 degrees. move_to already reflected the board centre.
+            "image" => pictures::flip_in_footprint(c)?,
             "table" => {
                 map_points(c, &up);
                 plates::flip_footprint_table(c);
@@ -1045,7 +1048,7 @@ impl Doc {
                 let v: f64 = value.trim().trim_end_matches('°').parse().map_err(|_| format!("{value} is not an angle"))?;
                 units(v)?;
                 if part {
-                    set_footprint_angle(n, v)
+                    set_footprint_angle(n, v)?
                 } else {
                     let was = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                     let origin = anchor(n);
@@ -1268,7 +1271,7 @@ fn anchor(n: &Sexpr) -> Option<XY> {
     n.get("transform").and_then(|t| t.xy("translate")).or_else(|| n.xy("at")).or_else(|| n.xy("center"))
 }
 /// Pads and texts store their angle on the board, so they turn with the footprint.
-fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
+fn set_footprint_angle(fp: &mut Sexpr, angle: f64) -> R<()> {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
     let by = angle - was;
     let origin = anchor(fp);
@@ -1278,6 +1281,9 @@ fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
         map_angle(fp, |_| angle);
     }
     if let Some(origin) = origin {
+        for picture in fp.items_mut().iter_mut().filter(|c| pictures::is(c)) {
+            pictures::turn(picture, origin, by)?;
+        }
         for barcode in fp.items_mut().iter_mut().filter(|c| c.key() == "barcode") {
             map_points(barcode, &rotate_ccw(origin, by));
             map_angle(barcode, |a| a + by);
@@ -1314,6 +1320,7 @@ fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
             update_render_cache_angle(rc, |a| a + by);
         }
     }
+    Ok(())
 }
 
 /// A closed contour that is quick to ask what lies at a height: its edges are listed by rows.
@@ -1527,7 +1534,7 @@ mod render_cache_tests {
     #[test]
     fn footprint_rotate_transforms_render_cache_and_drops_on_upright_flip() {
         let mut fp = sexpr::parse(FP_BADGE).unwrap();
-        set_footprint_angle(&mut fp, 45.0);
+        set_footprint_angle(&mut fp, 45.0).unwrap();
         let txt = fp.get("fp_text").unwrap();
         let pts = rc_pts(txt);
         let rc = txt.get("render_cache").unwrap();
@@ -1540,7 +1547,7 @@ mod render_cache_tests {
         assert!((pts[0][1] - (116.0 - 2.0 * s2)).abs() < 1e-5, "got {pts:?}");
 
         // Rotating past 90° without `unlocked` triggers keep-upright -> drops render_cache.
-        set_footprint_angle(&mut fp, 135.0);
+        set_footprint_angle(&mut fp, 135.0).unwrap();
         assert!(fp.get("fp_text").unwrap().get("render_cache").is_none());
     }
 
@@ -1604,7 +1611,7 @@ fn embedded_table_and_barcode_flip_in_their_own_frames() {
     flip_footprint(&mut fp, 18., 2).unwrap();
     assert_eq!(fp, original);
     shift(&mut fp, [3., 1.]);
-    set_footprint_angle(&mut fp, 120.);
+    set_footprint_angle(&mut fp, 120.).unwrap();
     assert_eq!(fp.get("barcode").unwrap().xy("at"), Some([26., 26.]));
     assert_eq!(fp.get("barcode").unwrap().get("at").unwrap().num(2), Some(150.));
     assert_eq!(fp.get("table"), original.get("table"));
@@ -1612,4 +1619,15 @@ fn embedded_table_and_barcode_flip_in_their_own_frames() {
     fp.get_mut("transform").unwrap().items_mut().retain(|n| n.key() != "rotate");
     flip_footprint(&mut fp, 23., 2).unwrap();
     assert_eq!(fp.at(&["transform", "rotate"]).unwrap().num(0), Some(180.));
+}
+
+#[test]
+fn footprint_angle_turns_picture_about_board_anchor() {
+    let mut fp = sexpr::parse(r#"(footprint "Label" (layer "F.Cu")
+        (transform (translate 20 30) (rotate 30))
+        (image (at 25 33) (layer "F.SilkS") (rotate 315)))"#).unwrap();
+    set_footprint_angle(&mut fp, 120.).unwrap();
+    let pic = fp.get("image").unwrap();
+    assert_eq!(pic.xy("at"), Some([23., 25.]));
+    assert_eq!(pic.get("rotate").unwrap().num(0), Some(45.));
 }
