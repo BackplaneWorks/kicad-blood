@@ -132,7 +132,7 @@ pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 fn strip_verbatim_str(s: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(br"UNC\")) {
             return Some(format!(r"\\{}", &rest[4..]));
         }
         let b = rest.as_bytes();
@@ -140,7 +140,7 @@ fn strip_verbatim_str(s: &str) -> Option<String> {
             return Some(rest.to_owned());
         }
     } else if let Some(rest) = s.strip_prefix("//?/") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC/") {
+        if rest.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"UNC/")) {
             return Some(format!("//{}", &rest[4..]));
         }
         let b = rest.as_bytes();
@@ -996,6 +996,14 @@ fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
     assert_eq!(
         strip_verbatim_prefix(PathBuf::from(r"C:\bp\proj\channel.kicad_sch")),
         PathBuf::from(r"C:\bp\proj\channel.kicad_sch")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(r"\\?\C:\測試\board.kicad_pcb")),
+        PathBuf::from(r"C:\測試\board.kicad_pcb")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from("//?/C:/測試/board.kicad_pcb")),
+        PathBuf::from("C:/測試/board.kicad_pcb")
     );
     assert_eq!(
         strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")),

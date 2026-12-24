@@ -130,7 +130,7 @@ fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Resu
     }
     let (target, permissions) = match fs::metadata(path) {
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => {
-            (fs::canonicalize(path)?, Some(meta.permissions()))
+            (agents::canonical_path(path)?, Some(meta.permissions()))
         }
         Ok(_) => {
             return Err(io::Error::new(
