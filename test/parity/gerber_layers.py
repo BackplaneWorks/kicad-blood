@@ -17,7 +17,9 @@ def inspect(cli, board, flags, dest):
                    stdout=subprocess.DEVNULL, env=env, check=True)
     result = {}
     for path in dest.iterdir():
-        if path.suffix == ".gbrjob":
+        if path.suffix == ".json":
+            result[path.name] = json.loads(path.read_bytes())
+        elif path.suffix == ".gbrjob":
             result[path.name] = sorted(json.loads(path.read_bytes())["FilesAttributes"],
                                        key=lambda item: item["Path"])
         else:
