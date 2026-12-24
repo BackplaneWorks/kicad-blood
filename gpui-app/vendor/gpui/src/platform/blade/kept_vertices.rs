@@ -1,8 +1,9 @@
 //! Backplane (PATCH.md): path vertices that stay on the GPU between frames.
 //!
 //! A path that is painted again (`Window::paint_path_zoomed`) shares its vertices with the one of the frame before, so a
-//! board of millions of vertices needs nothing sent but where it is now. Vertices are sent once they are drawn a second
-//! time, those of a path made anew each frame never are, and they go when their owner has dropped them.
+//! board of millions of vertices needs nothing sent but where it is now. Vertices are kept from the first frame on when
+//! someone besides the frame's scene holds them, which nobody does for a path made anew each frame, and they go when
+//! their owner has dropped them.
 
 use crate::{Path, PathVertex, Pixels, ScaledPixels};
 use blade_graphics as gpu;
@@ -21,12 +22,15 @@ const FEW: usize = 20_000;
 const SENT: u64 = 1 << 22;
 /// Vertices held at most: 512 MB. What does not fit is sent every frame.
 const HELD: u64 = 1 << 25;
+/// Buffers of a kind that wait to be used again, as each zoom replaces the whole picture: making one takes milliseconds.
+const SPARE: usize = 4;
 
 struct Kept {
     /// Never upgraded to be read, but while it lives nothing else can have the address that names it.
     owner: Weak<Vertices>,
     count: u32,
     at: Option<(usize, u32)>,
+    seen: bool,
 }
 
 struct Page {
@@ -36,12 +40,20 @@ struct Page {
     live: u32,
 }
 
+struct Old {
+    buffer: gpu::Buffer,
+    /// In vertices.
+    size: u32,
+    staging: bool,
+    done: u64,
+}
+
 #[derive(Default)]
 pub(super) struct KeptVertices {
     kept: FxHashMap<usize, Kept>,
     pages: Vec<Option<Page>>,
     /// Buffers no longer drawn from, and the frame from which on the GPU is done with them.
-    old: Vec<(gpu::Buffer, u64)>,
+    old: Vec<Old>,
     frame: u64,
     /// Where the vertices of each path of the frame are.
     places: Vec<Option<(usize, u32)>>,
@@ -65,15 +77,10 @@ impl KeptVertices {
         paths: &[Path<ScaledPixels>],
     ) {
         const { assert!(size_of::<PathVertex<Pixels>>() as u64 == VERTEX) };
+        let start = std::time::Instant::now();
         self.frame += 1;
-        let frame = self.frame;
-        self.old.retain(|(buffer, done)| {
-            if *done <= frame {
-                gpu.destroy_buffer(*buffer);
-            }
-            *done > frame
-        });
         self.forget();
+        self.trim(gpu);
         self.places.clear();
         if paths.iter().map(|path| path.vertices.len()).sum::<usize>() < FEW {
             return;
@@ -84,32 +91,33 @@ impl KeptVertices {
             let count = path.vertices.len() as u32;
             let mut at = None;
             if count > 0 {
-                match self.kept.entry(Arc::as_ptr(&path.vertices) as usize) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(Kept { owner: Arc::downgrade(&path.vertices), count, at: None });
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let kept = entry.get_mut();
-                        if kept.at.is_none() && total + count as u64 <= SENT.max(count as u64) {
-                            kept.at = room(&mut self.pages, gpu, count);
-                            if let Some((page, start)) = kept.at {
-                                sent.push((page, start, &path.vertices));
-                                total += count as u64;
-                            }
-                        }
-                        at = kept.at;
+                let kept = self.kept.entry(Arc::as_ptr(&path.vertices) as usize).or_insert_with(|| Kept {
+                    owner: Arc::downgrade(&path.vertices),
+                    count,
+                    at: None,
+                    seen: false,
+                });
+                let lasting = kept.seen || Arc::strong_count(&path.vertices) > 1;
+                kept.seen = true;
+                if lasting && kept.at.is_none() && total + count as u64 <= SENT.max(count as u64) {
+                    kept.at = room(&mut self.pages, &mut self.old, self.frame, gpu, count);
+                    if let Some((page, start)) = kept.at {
+                        sent.push((page, start, &path.vertices));
+                        total += count as u64;
                     }
                 }
+                at = kept.at;
             }
             self.places.push(at);
         }
         if sent.is_empty() {
             return;
         }
-        let staging = gpu.create_buffer(gpu::BufferDesc {
-            name: "path vertices to keep",
-            size: total * VERTEX,
-            memory: gpu::Memory::Upload,
+        let placed = start.elapsed();
+        let (staging, size) = spare(&mut self.old, true, total as u32, self.frame).unwrap_or_else(|| {
+            let size = (total as u32).next_power_of_two();
+            let desc = gpu::BufferDesc { name: "path vertices to keep", size: size as u64 * VERTEX, memory: gpu::Memory::Upload };
+            (gpu.create_buffer(desc), size)
         });
         let mut pass = encoder.transfer("keep path vertices");
         let mut copy = |page: usize, start: u32, from: u64, count: u64| {
@@ -145,9 +153,9 @@ impl KeptVertices {
             std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
         if *PROFILE {
             let live: u64 = self.pages.iter().flatten().map(|page| page.live as u64).sum();
-            eprintln!("kept vertices: {total} sent, {live} on the GPU, {} paths", paths.len());
+            eprintln!("kept vertices: {total} sent, {live} on the GPU, {} paths, places {placed:?}, all {:?}", paths.len(), start.elapsed());
         }
-        self.old.push((staging, frame + 2));
+        self.old.push(Old { buffer: staging, size, staging: true, done: self.frame + 2 });
     }
 
     /// Lets go of the vertices whose owners are gone, and of the pages with none left.
@@ -172,7 +180,7 @@ impl KeptVertices {
         for slot in pages {
             if slot.as_ref().is_some_and(|page| again || page.live == 0) {
                 // The last frame may be drawing from it still, and is done when this one has been submitted.
-                self.old.extend(slot.take().map(|page| (page.buffer, self.frame + 1)));
+                self.old.extend(slot.take().map(|page| Old { buffer: page.buffer, size: page.size, staging: false, done: self.frame + 1 }));
             }
         }
         while self.pages.last().is_some_and(Option::is_none) {
@@ -180,19 +188,39 @@ impl KeptVertices {
         }
     }
 
+    /// Destroys what nobody reads any more but for a few of the newest.
+    fn trim(&mut self, gpu: &gpu::Context) {
+        let mut spares = [0; 2];
+        for i in (0..self.old.len()).rev() {
+            let old = &self.old[i];
+            let spares = &mut spares[old.staging as usize];
+            *spares += 1;
+            if old.done <= self.frame && (*spares > SPARE || old.size as u64 > SENT) {
+                gpu.destroy_buffer(self.old.remove(i).buffer);
+            }
+        }
+    }
+
     pub(super) fn destroy(&mut self, gpu: &gpu::Context) {
         for page in self.pages.drain(..).flatten() {
             gpu.destroy_buffer(page.buffer);
         }
-        for (buffer, _) in self.old.drain(..) {
-            gpu.destroy_buffer(buffer);
+        for old in self.old.drain(..) {
+            gpu.destroy_buffer(old.buffer);
         }
         self.kept.clear();
         self.places.clear();
     }
 }
 
-fn room(pages: &mut Vec<Option<Page>>, gpu: &gpu::Context, count: u32) -> Option<(usize, u32)> {
+/// A buffer to use again, with room for `count` vertices, and its size.
+fn spare(old: &mut Vec<Old>, staging: bool, count: u32, frame: u64) -> Option<(gpu::Buffer, u32)> {
+    let i = old.iter().position(|old| old.staging == staging && old.done <= frame && old.size >= count)?;
+    let old = old.remove(i);
+    Some((old.buffer, old.size))
+}
+
+fn room(pages: &mut Vec<Option<Page>>, old: &mut Vec<Old>, frame: u64, gpu: &gpu::Context, count: u32) -> Option<(usize, u32)> {
     // The last page made has the room if any has: looking through them all costs more than the holes it would fill.
     if let Some((i, page)) = pages.iter_mut().enumerate().rev().find_map(|(i, page)| Some((i, page.as_mut()?))) {
         if page.size - page.used >= count {
@@ -206,10 +234,9 @@ fn room(pages: &mut Vec<Option<Page>>, gpu: &gpu::Context, count: u32) -> Option
     if held + size as u64 > HELD {
         return None;
     }
-    let buffer = gpu.create_buffer(gpu::BufferDesc {
-        name: "kept path vertices",
-        size: size as u64 * VERTEX,
-        memory: gpu::Memory::Device,
+    let (buffer, size) = spare(old, false, size, frame).unwrap_or_else(|| {
+        let desc = gpu::BufferDesc { name: "kept path vertices", size: size as u64 * VERTEX, memory: gpu::Memory::Device };
+        (gpu.create_buffer(desc), size)
     });
     pages.push(Some(Page { buffer, size, used: count, live: count }));
     Some((pages.len() - 1, 0))
