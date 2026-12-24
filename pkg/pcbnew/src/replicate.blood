@@ -1,0 +1,2028 @@
+namespace pcbnew.replicate
+
+// Copies the layout of one channel onto others, as KiCad's ReplicateLayout does. A channel is a
+// placement rule area, a sheet, a group or a component class. Everything is read from the board as
+// it stood; the answer holds the changed board text and what happened to each target.
+
+const NONE: u64 = 18446744073709551615
+const ALL: u64 = 18446744073709551615
+const MARGIN: i64 = 100000
+
+const AUTO: u64 = 0
+const RULE_AREA: u64 = 1
+const SHEET: u64 = 2
+const GROUP: u64 = 3
+const CLASS: u64 = 4
+
+@derive(Copy, std.Json)
+pub struct Offset { pub x_nm: i64 = 0, pub y_nm: i64 = 0 }
+
+@derive(std.Json)
+pub struct Target {
+    pub name: str = ""
+    /// 0 any, 1 rule area, 2 sheet, 3 group, 4 component class.
+    pub kind: u64 = 0
+    pub offset: Option<Offset> = .None
+    pub rotation: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub board: str = ""
+    pub source: str = ""
+    pub source_kind: u64 = 0
+    pub targets: Vec<Target> = []
+    pub copy_placement: Option<bool> = .None
+    pub copy_tracks: Option<bool> = .None
+    pub copy_zones: Option<bool> = .None
+    pub copy_drawings: Option<bool> = .None
+    pub include_locked: Option<bool> = .None
+    pub connected_routing_only: bool = false
+    pub group_items: bool = false
+    pub link_areas: bool = false
+    pub create_rule_areas: bool = false
+    pub anchor_reference: str = ""
+    pub anchor_id: str = ""
+    pub dry_run: bool = false
+    /// Any text not used before; the uuids of new items follow from it.
+    pub seed: str = ""
+}
+
+@derive(std.Json)
+pub struct Match {
+    pub source_reference: str = ""
+    pub source_id: str = ""
+    pub target_reference: str = ""
+    pub target_id: str = ""
+}
+
+@derive(std.Json)
+pub struct Result {
+    pub target: str = ""
+    pub resolved_kind: u64 = 0
+    pub ok: bool = false
+    pub error_message: str = ""
+    pub mismatch_reasons: Vec<str> = []
+    pub displacement: Option<Offset> = .None
+    pub rotation: Option<f64> = .None
+    pub matched_components: Vec<Match> = []
+    pub footprints_moved: u64 = 0
+    pub tracks_created: u64 = 0
+    pub zones_created: u64 = 0
+    pub drawings_created: u64 = 0
+    pub items_removed: u64 = 0
+    pub created_ids: Vec<str> = []
+    pub modified_ids: Vec<str> = []
+    pub removed_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub error: str = ""
+    /// The changed board, empty when nothing changed.
+    pub board: str = ""
+    pub source: str = ""
+    pub resolved_source_kind: u64 = 0
+    pub dry_run: bool = false
+    pub all_succeeded: bool = false
+    pub succeeded_count: u64 = 0
+    pub failed_count: u64 = 0
+    pub results: Vec<Result> = []
+}
+
+pub struct Refused { pub why: str }
+
+// ---- the board as text and as items ----
+
+@derive(Copy, Eq)
+priv enum Sort { Track, Zone, Drawing, Footprint, Group, Generator, Other }
+
+/// One list of the board file.
+priv struct Entry {
+    node: u64
+    sort: Sort
+    uuid: str
+    /// Index into `Board.items`, or `NONE`.
+    item: u64
+    layers: u64
+    locked: bool
+    /// Index into `Sheet.sets` of the group that holds it, or `NONE`.
+    group: u64 = NONE
+}
+
+priv struct Set_ { entry: u64, name: str, generated: bool, tuning: bool, members: Vec<u64> }
+
+priv struct Sheet {
+    src: str
+    nodes: Vec<kicad_sexpr.Node>
+    b: pcbnew.board.Board
+    entries: Vec<Entry>
+    sets: Vec<Set_>
+    /// Entry of each footprint, and the pads of each.
+    of_fp: Vec<u64>
+    pads: Vec<Vec<u64>>
+    /// Net numbers of old files, by name.
+    codes: Map<str, str>
+    font: pcbnew.stroke.Font
+    /// The texts of the dimensions as a board of their own, and which entry each belongs to.
+    said: pcbnew.board.Board
+    sayer: Map<u64, u64>
+}
+
+priv fn sort_of(head: str) -> Sort {
+    match head {
+        "segment" | "arc" | "via" => .Track
+        "zone" => .Zone
+        "footprint" | "module" => .Footprint
+        "group" => .Group
+        "generated" => .Generator
+        "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve" | "gr_ellipse" | "gr_ellipse_arc" => .Drawing
+        "gr_text" | "gr_text_box" | "dimension" | "table" | "barcode" | "image" | "target" => .Drawing
+        _ => .Other
+    }
+}
+
+/// Does the board reader make an item of it?
+priv fn has_item(head: str, kind: str) -> bool {
+    match head {
+        "segment" | "arc" | "via" | "zone" | "footprint" | "module" | "gr_text" | "gr_text_box" | "dimension" | "table" | "barcode" | "target" => true
+        "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve" => true
+        "generated" => kind == "via_stack"
+        _ => false
+    }
+}
+
+priv fn Sheet.tree(s: Sheet, e: u64) -> kicad_sexpr.Tree { kicad_sexpr.build(s.src, s.nodes, s.entries[e].node) }
+
+/// The reader leaves out what dimensions say, so their texts are read apart.
+priv fn sayings(src: str, nodes: Vec<kicad_sexpr.Node>) -> pcbnew.board.Board fails { Refused } {
+    let out: Vec<kicad_sexpr.Tree> = [.Atom("kicad_pcb")]
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let at = j
+        j = nodes[j].after
+        if !nodes[at].list || nodes[at].after == at + 1 { continue }
+        let head = src[nodes[at + 1].start..nodes[at + 1].end].clone()
+        if head == "layers" || head == "property" || head == "title_block" { out.push(kicad_sexpr.build(src, nodes, at)) }
+        if head == "dimension" { if kicad_sexpr.build(src, nodes, at).find("gr_text") is .Some(t) { out.push(t.clone()) } }
+    }
+    pcbnew.board.parse(kicad_sexpr.Tree.List(move out).pretty()) catch { pcbnew.board.Bad { why } => fail Refused { why: why.clone() } }
+}
+
+priv fn open(src: str) -> Sheet fails { Refused } {
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => fail Refused { why: "syntax error at byte $at" } }
+    let said = sayings(src, nodes)?
+    let built = pcbnew.board.build_parsed(src.clone(), move nodes) catch { pcbnew.board.Bad { why } => fail Refused { why: why.clone() } }
+    let s = Sheet {
+        src: move built.src, nodes: move built.nodes, b: move built.board, entries: [], sets: [], of_fp: [], pads: []
+        codes: Map.new(), font: pcbnew.stroke.Font.new(), said: move said, sayer: Map.new()
+    }
+    // The reader keeps the order of the file, so items and lists go in step.
+    let next: u64 = 0
+    let j: u64 = 2
+    let named: Map<str, u64> = Map.new()
+    let lists: Vec<Vec<str>> = []
+    while j < s.nodes[0].after {
+        let at = j
+        j = s.nodes[j].after
+        if !s.nodes[at].list || s.nodes[at].after == at + 1 { continue }
+        let head = s.src[s.nodes[at + 1].start..s.nodes[at + 1].end].clone()
+        let sort = sort_of(head)
+        if sort == .Other {
+            if head == "net" {
+                let t = kicad_sexpr.build(s.src, s.nodes, at)
+                if t.arg(1) != "" { s.codes.insert(t.arg(1), t.arg(0)) }
+            }
+            continue
+        }
+        let id = child_text(s, at, "uuid")
+        if id == "" { id = child_text(s, at, "tstamp") }
+        if id == "" { id = child_text(s, at, "id") }
+        let e = Entry { node: at, sort, uuid: move id, item: NONE, layers: 0, locked: child_text(s, at, "locked") == "yes" }
+        let kind = if sort == .Generator { child_text(s, at, "type") } else { "" }
+        if has_item(head, kind) {
+            while next < s.b.items.len() && s.b.items[next].fp != NONE && s.b.items[next].kind != .Footprint { next += 1 }
+            if next < s.b.items.len() {
+                e.item = next
+                e.layers = s.b.items[next].layers
+                e.locked = e.locked || s.b.items[next].locked
+                next += 1
+            }
+        } else if child_text(s, at, "layer") != "" { e.layers = pcbnew.board.bit(pcbnew.board.layer_id(child_text(s, at, "layer"))) }
+        let here = s.entries.len()
+        if head == "dimension" && kicad_sexpr.child(s.src, s.nodes, at, "gr_text") is .Some(_) { s.sayer.insert(here, s.sayer.len()) }
+        if sort == .Footprint { s.of_fp.push(here) }
+        if sort == .Group || sort == .Generator {
+            let t = kicad_sexpr.build(s.src, s.nodes, at)
+            let ids: Vec<str> = []
+            if t.find("members") is .Some(m) { for x in m.items() { if x.raw() != "members" { ids.push(x.text()) } } }
+            lists.push(move ids)
+            s.sets.push(Set_ {
+                entry: here, generated: sort == .Generator, tuning: kind == "tuning_pattern", members: []
+                name: if sort == .Group { t.arg(0) } else { t.value("name", 0) }
+            })
+        }
+        if e.uuid != "" { named.insert(e.uuid.clone(), here) }
+        s.entries.push(move e)
+    }
+    for k in 0..lists.len() {
+        for id in lists[k] {
+            if named.lookup(id) is .Some(e) {
+                s.sets[k].members.push(e)
+                s.entries[e].group = k
+            }
+        }
+    }
+    for _ in s.b.fps { s.pads.push([]) }
+    for i in 0..s.b.items.len() { if s.b.items[i].kind == .Pad && s.b.items[i].fp != NONE { s.pads[s.b.items[i].fp].push(i) } }
+    move s
+}
+
+priv fn child_text(s: Sheet, at: u64, name: str) -> str {
+    let k = kicad_sexpr.child(s.src, s.nodes, at, name) ?? return ""
+    if s.nodes[k].after < k + 3 { return "" }
+    kicad_sexpr.build(s.src, s.nodes, k + 2).text()
+}
+
+priv fn Sheet.net(s: Sheet, e: u64) -> u64 { if s.entries[e].item == NONE { 0 } else { s.b.items[s.entries[e].item].net } }
+
+priv fn Sheet.fp(s: Sheet, e: u64) -> u64 { s.b.items[s.entries[e].item].fp }
+
+priv fn Sheet.in_generator(s: Sheet, e: u64) -> bool { s.entries[e].group != NONE && s.sets[s.entries[e].group].generated }
+
+/// Copper graphics carry a net; other graphics do not.
+priv fn Sheet.wired(s: Sheet, e: u64) -> bool {
+    if s.entries[e].sort == .Track { return true }
+    if s.entries[e].sort != .Drawing || s.entries[e].layers & pcbnew.board.ALL_CU == 0 { return false }
+    s.entries[e].item != NONE && (s.b.items[s.entries[e].item].kind is .Shape | .TextBox)
+}
+
+/// The group that holds an entry, then the ones around it.
+priv fn Sheet.above(s: Sheet, e: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g = s.entries[e].group
+    while g != NONE && !out.contains(g) {
+        out.push(g)
+        g = s.entries[s.sets[g].entry].group
+    }
+    out
+}
+
+priv fn Sheet.locked(s: Sheet, e: u64) -> bool {
+    if s.entries[e].locked { return true }
+    for g in s.above(e) { if s.entries[s.sets[g].entry].locked { return true } }
+    false
+}
+
+/// What a group holds, through the groups in it. Generators count as one item.
+priv fn Sheet.held(s: Sheet, g: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Vec<u64> = [g]
+    let i: u64 = 0
+    while i < seen.len() {
+        for e in s.sets[seen[i]].members {
+            if s.entries[e].sort == .Group {
+                let inner = s.set_of(e)
+                if inner != NONE && !seen.contains(inner) { seen.push(inner) }
+            } else { out.push(e) }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn Sheet.set_of(s: Sheet, e: u64) -> u64 {
+    for k in 0..s.sets.len() { if s.sets[k].entry == e { return k } }
+    NONE
+}
+
+// ---- boxes ----
+
+priv fn span(x0: i64, y0: i64, x1: i64, y1: i64) -> pcbnew.geom.Box2 { pcbnew.geom.Box2 { x0, y0, x1, y1 } }
+
+priv fn centre(b: pcbnew.geom.Box2) -> pcbnew.geom.P { pcbnew.geom.pt(b.x0 + (b.x1 - b.x0) / 2, b.y0 + (b.y1 - b.y0) / 2) }
+
+priv fn ring_box(ring: [pcbnew.geom.P]) -> pcbnew.geom.Box2 {
+    let b = pcbnew.geom.box_empty()
+    for p in ring { b = pcbnew.geom.box_add(b, p, 0) }
+    b
+}
+
+/// The ends of an arc, its middle and the quadrant points it passes.
+priv fn arc_box(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P) -> pcbnew.geom.Box2 {
+    let b = ring_box([a, m, z])
+    let .Some(c) = pcbnew.geom.arc_center(a, m, z) else { return b }
+    let (o, r) = c
+    let sweep = pcbnew.geom.arc_sweep(a, m, z, o)
+    let from = pcbnew.geom.angle_of(o, a)
+    let to = from + sweep
+    if to < from {
+        let t = from
+        from = to
+        to = t
+    }
+    let quarter = 1.57079632679489661923
+    let q = std.f64.ceil(from / quarter).to_i64()
+    let k = pcbnew.geom.round(r)
+    while q.to_f64() * quarter <= to {
+        let side = ((q % 4) + 4) % 4
+        b = pcbnew.geom.box_add(b, match side {
+            0 => pcbnew.geom.pt(o.x + k, o.y)
+            1 => pcbnew.geom.pt(o.x, o.y + k)
+            2 => pcbnew.geom.pt(o.x - k, o.y)
+            _ => pcbnew.geom.pt(o.x, o.y - k)
+        }, 0)
+        q += 1
+    }
+    b
+}
+
+/// The box KiCad reckons for a text from its font size and widths, not from its strokes.
+priv fn Sheet.text_box(s: Sheet, i: u64) -> pcbnew.geom.Box2 {
+    let it = s.b.items[i]
+    let t = s.b.texts[it.sub]
+    if t.outline_font && t.cache.len > 0 { return it.bb }
+    let st = t.style
+    let q = level_box(s.b, s.font, i)
+    if t.knockout {
+        let m = std.num.max(t.thick / 2, st.height / 9)
+        q = pcbnew.geom.box_grow(q, m)
+    }
+    if st.deg == 0.0 { return q }
+    let out = pcbnew.geom.box_empty()
+    for p in corners(q) { out = pcbnew.geom.box_add(out, pcbnew.geom.rotate_about(p, it.at, st.deg), 0) }
+    out
+}
+
+/// The same before the text is turned.
+priv fn level_box(b: pcbnew.board.Board, font: pcbnew.stroke.Font, i: u64) -> pcbnew.geom.Box2 {
+    let it = b.items[i]
+    let t = b.texts[it.sub]
+    let st = t.style
+    let rows: Vec<str> = []
+    for r in pcbnew.board.shown(b, i).split("\n") { rows.push(r.clone()) }
+    let edge = pcbnew.geom.round(t.thick.to_f64() * 1.5) * 2
+    let w: i64 = 0
+    for r in rows {
+        let n = pcbnew.stroke.width(font, r, st)
+        if n != 0 { n = std.num.max(n - pcbnew.geom.round(st.width.to_f64() * 0.2), 0) }
+        w = std.num.max(w, n + edge)
+    }
+    let tall = st.height + edge
+    let fudge = pcbnew.geom.round(tall.to_f64() * 0.17)
+    let step = pcbnew.geom.round(st.height.to_f64() * 1.68 * 0.9583 * st.spacing)
+    let h = tall + fudge + step * (rows.len() - 1).to_i64()
+    if !rows.is_empty() && rows[0].contains("~{") { h += tall / 6 }
+    let lean = if st.italic { pcbnew.geom.round(st.height.to_f64() * 0.125) } else { 0 }
+    let x = it.at.x
+    let y = it.at.y
+    match st.h {
+        .Left => { if st.mirrored { x -= w - lean } }
+        .Center => { x -= (w - lean) / 2 }
+        .Right => { if !st.mirrored { x -= w - lean } }
+    }
+    match st.v {
+        .Top => { y -= fudge }
+        .Center => { y -= h / 2 }
+        .Bottom => { y += fudge - h }
+    }
+    span(x, y, x + w, y + h)
+}
+
+priv fn corners(q: pcbnew.geom.Box2) -> Vec<pcbnew.geom.P> {
+    [pcbnew.geom.pt(q.x0, q.y0), pcbnew.geom.pt(q.x1, q.y0), pcbnew.geom.pt(q.x1, q.y1), pcbnew.geom.pt(q.x0, q.y1)]
+}
+
+/// Corners of a text box or table cell. KiCad's surface leaves out the turn that its box has.
+priv fn cell_ring(t: kicad_sexpr.Tree, turned: bool) -> Vec<pcbnew.geom.P> {
+    if t.find("start") is .None {
+        let out: Vec<pcbnew.geom.P> = []
+        if t.find("pts") is .Some(p) { for x in p.items() { if x.head() == "xy" { out.push(pcbnew.turn.at_of(x)) } } }
+        return out
+    }
+    let q = ring_box([pcbnew.turn.point_of(t, "start"), pcbnew.turn.point_of(t, "end")])
+    let c = pcbnew.geom.mid(pcbnew.geom.pt(q.x0, q.y0), pcbnew.geom.pt(q.x1, q.y1))
+    let deg = if turned { pcbnew.turn.number(t.value("angle", 0)) } else { 0.0 }
+    let out: Vec<pcbnew.geom.P> = []
+    for p in corners(q) { out.push(pcbnew.geom.rotate_about(p, c, deg)) }
+    out
+}
+
+priv fn stroke(t: kicad_sexpr.Tree, name: str) -> i64 {
+    let .Some(x) = t.find(name) else { return 0 }
+    std.num.max(pcbnew.board.nm(x.value("width", 0)), 0)
+}
+
+priv fn Sheet.shape_box(s: Sheet, i: u64) -> pcbnew.geom.Box2 {
+    let it = s.b.items[i]
+    let half = std.num.max(it.width, 0) / 2
+    if it.sub < s.b.shapes.len() {
+        let sh = s.b.shapes[it.sub]
+        if sh.form == .Circle { return pcbnew.geom.box_grow(span(it.at.x, it.at.y, it.at.x, it.at.y), sh.radius + half) }
+        if sh.form == .Arc && !it.shapes.is_empty() && it.shapes[0].span.len == 1 { return pcbnew.geom.box_grow(arc_box(it.at, it.mid, it.end), half) }
+    }
+    it.bb
+}
+
+/// `texts` takes the footprint's texts into the box as well.
+priv fn Sheet.fp_box(s: Sheet, f: u64, texts: bool) -> pcbnew.geom.Box2 {
+    let fp = s.b.fps[f]
+    let at = s.b.items[fp.item].at
+    let q = pcbnew.geom.box_grow(span(at.x, at.y, at.x, at.y), 250000)
+    let bare = true
+    let notes: u64 = 0
+    for l in ["Cmts.User", "Dwgs.User", "Eco1.User", "Eco2.User"] { notes |= pcbnew.board.bit(pcbnew.board.layer_id(l)) }
+    for i in fp.first..fp.first + fp.count {
+        let it = s.b.items[i]
+        if it.kind is .Text | .Field {
+            if it.kind == .Text { bare = false }
+            continue
+        }
+        bare = false
+        if !texts && (it.kind is .Shape | .TextBox) && it.layers != 0 && it.layers & ~notes == 0 { continue }
+        q = pcbnew.geom.box_union(q, match it.kind {
+            .Shape => s.shape_box(i)
+            .Zone => if s.b.zones[it.sub].outline.is_empty() { it.bb } else { ring_box(s.b.zones[it.sub].outline[0]) }
+            _ => it.bb
+        })
+    }
+    if texts || bare {
+        for i in fp.first..fp.first + fp.count {
+            let it = s.b.items[i]
+            if !(it.kind is .Text | .Field) || (it.kind == .Field && !s.b.texts[it.sub].visible) { continue }
+            q = pcbnew.geom.box_union(q, s.text_box(i))
+        }
+    }
+    q
+}
+
+/// What a dimension says.
+priv fn Sheet.words(s: Sheet, e: u64) -> pcbnew.dimension.Words {
+    let at = pcbnew.geom.pt(0, 0)
+    let w = pcbnew.dimension.Words { q: pcbnew.geom.box_empty(), at, deg: 0.0, width: 0, pen: 0, empty: true }
+    if s.sayer.lookup(e) is .Some(i) {
+        let y = s.said.texts[s.said.items[i].sub]
+        w = pcbnew.dimension.Words { q: level_box(s.said, s.font, i), at: s.said.items[i].at, deg: y.style.deg, width: y.style.width, pen: y.thick, empty: y.text == "" }
+    }
+    w
+}
+
+/// KiCad's bounding box of a board item; footprints without their texts.
+priv fn Sheet.box_of(s: Sheet, e: u64) -> pcbnew.geom.Box2 {
+    let x = s.entries[e]
+    if x.sort == .Footprint { return s.fp_box(s.fp(e), false) }
+    if x.sort == .Group || x.sort == .Generator {
+        let q = pcbnew.geom.box_empty()
+        let k = s.set_of(e)
+        for m in s.sets[k].members {
+            q = pcbnew.geom.box_union(q, if s.entries[m].sort == .Footprint { s.fp_box(s.fp(m), true) } else { s.box_of(m) })
+        }
+        return if s.sets[k].members.is_empty() { q } else { pcbnew.geom.box_grow(q, 250000) }
+    }
+    if x.item == NONE {
+        let t = s.tree(e)
+        if t.head() == "gr_ellipse" || t.head() == "gr_ellipse_arc" {
+            return pcbnew.geom.box_grow(pcbnew.ellipse.read(t).box_of(), stroke(t, "stroke") / 2)
+        }
+        let p = pcbnew.turn.point_of(t, "at")
+        return span(p.x, p.y, p.x, p.y)
+    }
+    let it = s.b.items[x.item]
+    match it.kind {
+        .Track | .Arc => {
+            let r = (it.width + 1) / 2
+            let q = ring_box([it.at, it.end])
+            if it.kind == .Arc { q = pcbnew.geom.box_grow(arc_box(it.at, it.mid, it.end), pcbnew.geom.round(it.width.to_f64() / 2.0) + 1) }
+            span(q.x0 - r, q.y0 - r, q.x1 + r + 1, q.y1 + r + 1)
+        }
+        .Via => {
+            let d = s.b.vias[it.sub].drill
+            for l in it.shapes { d = std.num.max(d, l.size) }
+            let r = (d + 1) / 2
+            span(it.at.x - r, it.at.y - r, it.at.x + r + 1, it.at.y + r + 1)
+        }
+        .Zone => {
+            let q = pcbnew.geom.box_empty()
+            for r in s.b.zones[it.sub].outline { q = pcbnew.geom.box_union(q, ring_box(r)) }
+            q
+        }
+        .Shape => s.shape_box(x.item)
+        .Text => s.text_box(x.item)
+        .TextBox => {
+            let t = s.tree(e)
+            pcbnew.geom.box_grow(ring_box(cell_ring(t, true)), stroke(t, "stroke") / 2)
+        }
+        .Dimension => {
+            let t = s.tree(e)
+            let w = s.words(e)
+            pcbnew.dimension.box_of(pcbnew.dimension.art(t, w), w, t.value("type", 0) == "center")
+        }
+        _ => {
+            let t = s.tree(e)
+            if t.head() != "table" { return it.bb }
+            let q = pcbnew.geom.box_empty()
+            if t.find("cells") is .Some(cs) { for c in cs.items() { if c is .List(_) { q = pcbnew.geom.box_union(q, ring_box(cell_ring(c, true))) } } }
+            if t.find("border") is .Some(y) { if y.value("external", 0) == "yes" { q = pcbnew.geom.box_grow(q, stroke(y, "stroke") / 2) } }
+            q
+        }
+    }
+}
+
+// ---- channels ----
+
+priv struct Area {
+    kind: u64
+    /// SHEET, CLASS or GROUP: where the footprints come from.
+    from: u64
+    /// The sheet, class or group.
+    origin: str
+    /// The rule area's name, or the origin.
+    name: str
+    /// What the request called it.
+    asked: str = ""
+    /// Entry of the rule area on the board, or `NONE`.
+    zone: u64 = NONE
+    parts: std.BTreeSet<u64>
+    group: u64 = NONE
+    at: pcbnew.geom.P
+    ring: Vec<pcbnew.geom.P>
+    layers: u64 = ALL
+}
+
+priv fn Area.scratch(a: Area) -> bool { a.zone == NONE }
+
+priv fn Area.shown(a: Area) -> str { if a.zone != NONE && a.name != "" { a.name.clone() } else { a.origin.clone() } }
+
+priv fn area(kind: u64, from: u64, origin: str) -> Area {
+    Area { kind, from, origin: origin.clone(), name: origin.clone(), parts: std.BTreeSet.new(), at: pcbnew.geom.pt(0, 0), ring: [] }
+}
+
+priv fn same(a: std.BTreeSet<u64>, b: std.BTreeSet<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a.to_vec_cloned() { if !b.contains(x) { return false } }
+    true
+}
+
+priv fn apart(a: std.BTreeSet<u64>, b: std.BTreeSet<u64>) -> bool {
+    for x in a.to_vec_cloned() { if b.contains(x) { return false } }
+    true
+}
+
+priv fn trimmed(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+priv fn split(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.split("/") { out.push(x.clone()) }
+    out
+}
+
+/// Whether a sheet is `wanted` or below it, wildcards allowed in every level of `wanted`.
+priv fn under(sheet: str, wanted: str) -> bool {
+    let have = trimmed(sheet)
+    let want = trimmed(wanted)
+    if have == "" { return want == "" }
+    if want == "" { return true }
+    let a = split(have)
+    let b = split(want)
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() { if !pcbnew.rules.wild(b[i], a[i]) { return false } }
+    true
+}
+
+priv fn Sheet.group_named(s: Sheet, name: str, wild: bool) -> u64 {
+    let found = NONE
+    for k in 0..s.sets.len() {
+        if s.sets[k].generated || !(if wild { pcbnew.rules.wild(name, s.sets[k].name) } else { s.sets[k].name == name }) { continue }
+        if found != NONE { return NONE }
+        found = k
+    }
+    found
+}
+
+/// Placement rule areas on the board.
+priv fn Sheet.placed(s: Sheet) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for e in 0..s.entries.len() {
+        if s.entries[e].sort != .Zone { continue }
+        let t = s.tree(e)
+        let .Some(p) = t.find("placement") else { continue }
+        if p.value("enabled", 0) != "yes" { continue }
+        let from = SHEET
+        let origin = p.value("sheetname", 0)
+        if p.find("component_class") is .Some(c) {
+            from = CLASS
+            origin = c.arg(0)
+        }
+        if p.find("group") is .Some(g) {
+            from = GROUP
+            origin = g.arg(0)
+        }
+        let a = area(RULE_AREA, from, origin)
+        a.name = t.value("name", 0)
+        a.zone = e
+        a.layers = s.entries[e].layers
+        let z = s.b.zones[s.b.items[s.entries[e].item].sub]
+        if !z.outline.is_empty() { a.ring = z.outline[0].clone() }
+        a.at = centre(ring_box(a.ring))
+        if from == GROUP { a.group = s.group_named(origin, true) }
+        for f in 0..s.b.fps.len() {
+            let inside = false
+            // An empty name matches nothing: KiCad's rule functions refuse it.
+            if origin == "" {} else if from == SHEET { inside = under(s.b.fps[f].sheet, origin) } else if from == CLASS {
+                for c in s.b.fps[f].classes { if pcbnew.rules.wild(origin, c) { inside = true } }
+            } else { for g in s.above(s.of_fp[f]) { if pcbnew.rules.wild(origin, s.sets[g].name) { inside = true } } }
+            if inside { a.parts.insert(f) }
+        }
+        out.push(move a)
+    }
+    out
+}
+
+/// Every sheet, component class and named group that could serve as a channel.
+priv fn Sheet.possible(s: Sheet) -> Vec<Area> {
+    let sheets: Vec<str> = []
+    let classes: Vec<str> = []
+    let groups: Vec<str> = []
+    for f in 0..s.b.fps.len() {
+        let name = s.b.fps[f].sheet.clone()
+        if !sheets.contains(name) { sheets.push(name.clone()) }
+        let steps: Vec<str> = []
+        for x in split(name) { if x != "" { steps.push(x.clone()) } }
+        let up = "/"
+        for i in 0..steps.len() {
+            if i + 1 == steps.len() { break }
+            up = "$up${steps[i]}/"
+            if !sheets.contains(up) { sheets.push(up.clone()) }
+        }
+        for c in s.b.fps[f].classes { if !classes.contains(c) { classes.push(c.clone()) } }
+        for g in s.above(s.of_fp[f]) { if s.sets[g].name != "" && !groups.contains(s.sets[g].name) { groups.push(s.sets[g].name.clone()) } }
+    }
+    sheets.sort()
+    classes.sort()
+    groups.sort()
+    let out: Vec<Area> = []
+    for name in sheets {
+        let a = area(SHEET, SHEET, name)
+        let own = trimmed(name)
+        for f in 0..s.b.fps.len() {
+            let has = trimmed(s.b.fps[f].sheet)
+            if has == own || has.starts_with("$own/") { a.parts.insert(f) }
+        }
+        out.push(move a)
+    }
+    for name in classes {
+        let a = area(CLASS, CLASS, name)
+        for f in 0..s.b.fps.len() { if s.b.fps[f].classes.contains(name) { a.parts.insert(f) } }
+        out.push(move a)
+    }
+    for name in groups {
+        let a = area(GROUP, GROUP, name)
+        a.group = s.group_named(name, false)
+        for k in 0..s.sets.len() {
+            if s.sets[k].generated || !pcbnew.rules.wild(name, s.sets[k].name) { continue }
+            for e in s.held(k) { if s.entries[e].sort == .Footprint { a.parts.insert(s.fp(e)) } }
+        }
+        out.push(move a)
+    }
+    out
+}
+
+priv fn bare(path: str) -> str {
+    let p = path.trim()
+    let i: u64 = 0
+    let j = p.len()
+    while i < j && p.byte(i) == '/' { i += 1 }
+    while j > i && p.byte(j - 1) == '/' { j -= 1 }
+    p[i..j].clone()
+}
+
+priv fn leaf(path: str) -> str {
+    let p = bare(path)
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != '/' { i -= 1 }
+    p[i..p.len()].clone()
+}
+
+priv fn offered(on: Vec<Area>, may: Vec<Area>) -> str {
+    let items: Vec<str> = []
+    for a in on { items.push("rule_area:${a.name}") }
+    for a in may {
+        if a.from == SHEET && a.origin == "/" { continue }
+        let tag = if a.from == GROUP { "group" } else if a.from == CLASS { "class" } else { "sheet" }
+        items.push("$tag:${a.origin}")
+    }
+    if items.is_empty() { return "(none)" }
+    let out = ""
+    for i in 0..std.num.min(items.len(), 12) { out = if i == 0 { items[i].clone() } else { "$out, ${items[i]}" } }
+    if items.len() > 12 { out = "$out, ... (+${items.len() - 12} more)" }
+    out
+}
+
+priv fn only(from: Vec<Area>, at: Vec<u64>, what: str, name: str) -> Area fails { Refused } {
+    if at.len() != 1 {
+        let names = ""
+        for i in 0..at.len() { names = if i == 0 { from[at[i]].shown() } else { "$names, ${from[at[i]].shown()}" } }
+        fail Refused { why: "ambiguous $what '$name'; matches: $names" }
+    }
+    let a = from[at[0]].clone()
+    a.asked = name.clone()
+    a
+}
+
+priv fn Sheet.resolve(s: Sheet, name: str, kind: u64, on: Vec<Area>, may: Vec<Area>) -> Area fails { Refused } {
+    let plain = bare(name)
+    if kind == AUTO || kind == RULE_AREA {
+        let hits: Vec<Vec<u64>> = [[], [], [], []]
+        for i in 0..on.len() {
+            let a = on[i]
+            if s.entries[a.zone].uuid == name { hits[0].push(i) }
+            if a.name == name { hits[1].push(i) }
+            if a.origin == name || (plain != "" && bare(a.origin) == plain) { hits[2].push(i) }
+            if a.from == SHEET && plain != "" && leaf(a.origin) == plain { hits[3].push(i) }
+        }
+        for h in hits { if !h.is_empty() { return only(on, h, "rule area", name)? } }
+    }
+    if kind == AUTO || kind == SHEET {
+        let exact: Vec<u64> = []
+        let last: Vec<u64> = []
+        for i in 0..may.len() {
+            let a = may[i]
+            if a.from != SHEET { continue }
+            if a.origin == name || (plain != "" && bare(a.origin) == plain) { exact.push(i) } else if plain != "" && leaf(a.origin) == plain { last.push(i) }
+        }
+        if !exact.is_empty() { return only(may, exact, "sheet", name)? }
+        if !last.is_empty() { return only(may, last, "sheet", name)? }
+    }
+    if kind == AUTO || kind == GROUP { for i in 0..may.len() { if may[i].from == GROUP && may[i].origin == name { return only(may, [i], "group", name)? } } }
+    if kind == AUTO || kind == CLASS { for i in 0..may.len() { if may[i].from == CLASS && may[i].origin == name { return only(may, [i], "component class", name)? } } }
+    fail Refused { why: "channel '$name' not found (available: ${offered(on, may)})" }
+}
+
+// ---- outlines of channels without a rule area ----
+
+priv fn turn_of(o: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+
+priv fn hull(move pts: Vec<pcbnew.geom.P>) -> Vec<pcbnew.geom.P> {
+    if pts.len() < 2 { return [] }
+    pts.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+    let out: Vec<pcbnew.geom.P> = []
+    for p in pts {
+        while out.len() >= 2 && turn_of(out[out.len() - 2], out[out.len() - 1], p) <= 0 { out.truncate(out.len() - 1) }
+        out.push(p)
+    }
+    let floor = out.len() + 1
+    let i = pts.len() - 1
+    while i > 0 {
+        i -= 1
+        while out.len() >= floor && turn_of(out[out.len() - 2], out[out.len() - 1], pts[i]) <= 0 { out.truncate(out.len() - 1) }
+        out.push(pts[i])
+    }
+    if out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Whether `p` lies on the line from `a` to `b`.
+priv fn on_line(p: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    turn_of(a, b, p) == 0 && p.x >= std.num.min(a.x, b.x) && p.x <= std.num.max(a.x, b.x) && p.y >= std.num.min(a.y, b.y) && p.y <= std.num.max(a.y, b.y)
+}
+
+/// The hull with every slope made a step, corners on straight runs left out.
+priv fn squared(h: Vec<pcbnew.geom.P>) -> Vec<pcbnew.geom.P> {
+    let q: Vec<pcbnew.geom.P> = []
+    for i in 0..h.len() {
+        let a = h[i]
+        let b = h[(i + 1) % h.len()]
+        for p in [a, pcbnew.geom.pt(a.x, b.y)] { if q.is_empty() || q[q.len() - 1] != p { q.push(p) } }
+    }
+    while q.len() > 1 && q[0] == q[q.len() - 1] { q.truncate(q.len() - 1) }
+    let n = q.len()
+    if n < 3 { return q }
+    let out: Vec<pcbnew.geom.P> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(q[i])
+        let end = (i + 2) % n
+        let straight = true
+        while straight && end != i {
+            let k = (i + 1) % n
+            while k != end {
+                if !on_line(q[k], q[i], q[end]) {
+                    straight = false
+                    break
+                }
+                k = (k + 1) % n
+            }
+            if straight { end = (end + 1) % n }
+        }
+        if end == (i + 2) % n { i += 1 } else {
+            let to = (end + n - 1) % n
+            if to <= i { break }
+            i = to
+        }
+    }
+    out
+}
+
+/// Gives a sheet, group or class the outline KiCad would draw around it.
+priv fn Sheet.surround(s: Sheet, mut a: Area) {
+    if a.zone != NONE { return }
+    let picked: std.BTreeSet<u64> = std.BTreeSet.new()
+    if a.from == GROUP { for g in s.sets { if !g.generated && pcbnew.rules.wild(a.origin, g.name) { for e in g.members { picked.insert(e) } } } }
+    if picked.is_empty() {
+        let mine: Set<u64> = Set.new()
+        let others: Set<u64> = Set.new()
+        for f in 0..s.b.fps.len() {
+            let own = a.parts.contains(f)
+            for p in s.pads[f] { if own { mine.insert(s.b.items[p].net) } else { others.insert(s.b.items[p].net) } }
+            if !own { continue }
+            picked.insert(s.of_fp[f])
+            for g in s.above(s.of_fp[f]) { for e in s.held(g) { picked.insert(e) } }
+        }
+        for e in 0..s.entries.len() {
+            let x = s.entries[e]
+            if x.sort != .Track && (x.sort != .Zone || s.b.zones[s.b.items[x.item].sub].rule_area) { continue }
+            let net = s.net(e)
+            if net > 0 && mine.contains(net) && !others.contains(net) { picked.insert(e) }
+        }
+    }
+    let pts: Vec<pcbnew.geom.P> = []
+    for e in picked.to_vec_cloned() {
+        let q = s.box_of(e)
+        if q.x1 < q.x0 { continue }
+        for p in corners(pcbnew.geom.box_grow(q, MARGIN)) { pts.push(p) }
+    }
+    a.ring = squared(hull(move pts))
+    if a.ring.len() < 3 {
+        let q = pcbnew.geom.box_empty()
+        for f in a.parts.to_vec_cloned() { q = pcbnew.geom.box_union(q, s.fp_box(f, false)) }
+        if q.x1 < q.x0 { q = span(0, 0, 0, 0) }
+        a.ring = corners(pcbnew.geom.box_grow(q, MARGIN))
+    }
+    a.at = centre(ring_box(a.ring))
+}
+
+// ---- what lies in a channel ----
+
+priv fn points(ring: [pcbnew.geom.P]) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in ring { out.push(pcbnew.polygon.point(p.x, p.y)) }
+    out
+}
+
+/// The surface of an item, arcs and round ends on the outside of the true curve.
+priv fn Sheet.surface(s: Sheet, e: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let x = s.entries[e]
+    let whole = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(corners(s.box_of(e))) })
+    if x.item == NONE {
+        let t = s.tree(e)
+        if !(t.head() is "gr_ellipse" | "gr_ellipse_arc") { return whole }
+        let at = pcbnew.ellipse.read(t).points()
+        let out: Vec<Vec<pcbnew.polygon.Point>> = []
+        let r = stroke(t, "stroke") / 2
+        for i in 1..at.len() { if r > 0 { out.push(pcbnew.flex_drc.oval(at[i - 1], at[i], r)) } }
+        if t.value("fill", 0) == "yes" && t.head() == "gr_ellipse" { for q in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(at) }) { out.push(q.clone()) } }
+        return if out.len() < 2 { out } else { pcbnew.polygon.boolean(out, [], .Union) }
+    }
+    let it = s.b.items[x.item]
+    match it.kind {
+        .Track | .Via | .Shape => {
+            if it.kind == .Shape && it.sub < s.b.shapes.len() && s.b.shapes[it.sub].form == .Circle {
+                return [pcbnew.flex_drc.oval(it.at, it.at, s.b.shapes[it.sub].radius + std.num.max(it.width, 0) / 2)]
+            }
+            if it.kind == .Shape && it.sub < s.b.shapes.len() && s.b.shapes[it.sub].form == .Arc { if pcbnew.flex_drc.arc(it) is .Some(r) { return [r.clone()] } }
+            if it.shapes.is_empty() { whole } else { pcbnew.flex_drc.copper(s.b.geo, it.shapes[0].span, 0) }
+        }
+        .Arc => {
+            if pcbnew.flex_drc.arc(it) is .Some(r) { return [r.clone()] }
+            pcbnew.flex_drc.copper(s.b.geo, it.shapes[0].span, 0)
+        }
+        .Zone => {
+            let out: Vec<Vec<pcbnew.polygon.Point>> = []
+            for r in s.b.zones[it.sub].outline { for q in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(r) }) { out.push(q.clone()) } }
+            if out.len() < 2 { out } else { pcbnew.polygon.boolean(out, [], .Union) }
+        }
+        .Text => {
+            // The box around the strokes, in the direction of the text.
+            let deg = s.b.texts[it.sub].style.deg
+            let q = pcbnew.geom.box_empty()
+            for l in it.shapes { for k in l.span.first..l.span.first + l.span.len {
+                let p = s.b.geo.prims[k]
+                if p.closed && p.fill { for i in p.first..p.first + p.len { q = pcbnew.geom.box_add(q, pcbnew.geom.rotate_about(s.b.geo.pts[i], it.at, -deg), p.r) } } else {
+                    for i in p.first..std.num.max(p.first + p.len - 1, p.first + 1) {
+                        for v in pcbnew.flex_drc.oval(s.b.geo.pts[i], s.b.geo.pts[std.num.min(i + 1, p.first + p.len - 1)], p.r) { q = pcbnew.geom.box_add(q, pcbnew.geom.rotate_about(pcbnew.geom.pt(v.x, v.y), it.at, -deg), 0) }
+                    }
+                }
+            } }
+            if q.x1 < q.x0 { return whole }
+            // KiCad grows the strokes by the error it allows for arcs.
+            q = pcbnew.geom.box_grow(q, 5000)
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in corners(q) { ring.push(pcbnew.geom.rotate_about(p, it.at, deg)) }
+            pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(ring) })
+        }
+        .Dimension => {
+            // Its lines alone, not the text.
+            let art = pcbnew.dimension.art(s.tree(e), s.words(e))
+            let g = pcbnew.geom.Geo.new()
+            for l in art.lines { g.seg(l.a, l.b, art.width / 2) }
+            if art.ring is .Some(q) { g.circle(q.0, q.1, art.width / 2, true) }
+            pcbnew.flex_drc.copper(g, pcbnew.geom.Span { first: 0, len: g.prims.len() }, 0)
+        }
+        .TextBox => {
+            let t = s.tree(e)
+            sheet_of([cell_ring(t, false)], if t.value("border", 0) == "no" { 0 } else { stroke(t, "stroke") })
+        }
+        .Other => {
+            let t = s.tree(e)
+            if t.head() != "table" { return whole }
+            let gap: i64 = 0
+            if t.find("separators") is .Some(y) { if y.value("rows", 0) == "yes" || y.value("cols", 0) == "yes" { gap = stroke(y, "stroke") / 2 } }
+            if t.find("border") is .Some(y) { if y.value("external", 0) == "yes" || y.value("header", 0) == "yes" { gap = std.num.max(gap, stroke(y, "stroke") / 2) } }
+            let cells: Vec<Vec<pcbnew.geom.P>> = []
+            if t.find("cells") is .Some(cs) { for c in cs.items() { if c is .List(_) { cells.push(cell_ring(c, false)) } } }
+            // A cell has a line of its own of width -1.
+            sheet_of(cells, gap * 2 - 1)
+        }
+        _ => whole
+    }
+}
+
+/// Filled outlines with a line of `width` around each.
+priv fn sheet_of(rings: Vec<Vec<pcbnew.geom.P>>, width: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in rings {
+        for q in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(r) }) { out.push(q.clone()) }
+        if width > 1 { for i in 0..r.len() { out.push(pcbnew.flex_drc.oval(r[i], r[(i + 1) % r.len()], width / 2)) } }
+    }
+    if out.len() < 2 { out } else { pcbnew.polygon.boolean(out, [], .Union) }
+}
+
+priv fn holds(outer: pcbnew.geom.Box2, q: pcbnew.geom.Box2) -> bool { q.x0 >= outer.x0 && q.y0 >= outer.y0 && q.x1 <= outer.x1 && q.y1 <= outer.y1 }
+
+/// Whether an item lies in the channel's outline and shares a layer with it.
+priv fn Sheet.within(s: Sheet, a: Area, e: u64) -> bool {
+    if a.layers != ALL && s.entries[e].layers & a.layers == 0 { return false }
+    if s.entries[e].layers == 0 && a.zone != NONE { return false }
+    let own = ring_box(a.ring)
+    let q = s.box_of(e)
+    if a.zone == NONE { if !holds(own, q) { return false } } else if !pcbnew.geom.box_hits(own, q) { return false }
+    // Fast answers for the common case of an outline that is a plain box.
+    if a.ring.len() == 4 && on_box(a.ring) && holds(own, pcbnew.geom.box_grow(q, 10000)) { return true }
+    let shape = s.surface(e)
+    if shape.is_empty() { return false }
+    pcbnew.polygon.boolean(shape, pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(a.ring) }), .Difference).is_empty()
+}
+
+priv fn on_box(ring: [pcbnew.geom.P]) -> bool {
+    let q = ring_box(ring)
+    for p in ring { if (p.x != q.x0 && p.x != q.x1) || (p.y != q.y0 && p.y != q.y1) { return false } }
+    true
+}
+
+/// A linked rule area whose items were grouped stands for just that group.
+priv fn Sheet.linked(s: Sheet, a: Area) -> u64 {
+    if a.zone == NONE { return NONE }
+    let .Some(p) = s.tree(a.zone).find("placement") else { return NONE }
+    let .Some(l) = p.find("link") else { return NONE }
+    if l.value("group_items", 0) != "yes" { return NONE }
+    s.entries[a.zone].group
+}
+
+/// Tracks, vias and copper graphics of a channel, before nets are looked at.
+priv fn Sheet.routing(s: Sheet, a: Area) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g = s.linked(a)
+    if g != NONE {
+        for e in s.held(g) { if s.wired(e) && !s.in_generator(e) { out.push(e) } }
+        return out
+    }
+    for e in 0..s.entries.len() { if s.wired(e) && !s.in_generator(e) && s.within(a, e) { out.push(e) } }
+    out
+}
+
+priv fn Sheet.touch(s: Sheet, a: u64, b: u64) -> bool {
+    let x = s.b.items[s.entries[a].item]
+    let y = s.b.items[s.entries[b].item]
+    let common = x.layers & y.layers & pcbnew.board.ALL_CU
+    if common == 0 || !pcbnew.geom.box_hits(x.bb, y.bb) { return false }
+    if x.kind == .Track && y.kind == .Track && (x.at == y.at || x.at == y.end || x.end == y.at || x.end == y.end) { return true }
+    for p in x.shapes { for q in y.shapes {
+        if p.mask & q.mask & common == 0 { continue }
+        let h = pcbnew.geom.gap(s.b.geo, p.span, q.span, 0)
+        if h.d == 0.0 && !h.rim { return true }
+    } }
+    false
+}
+
+/// Routing on the channel's nets, with the tracks that touch it from outside.
+priv fn Sheet.run(s: Sheet, a: Area, nets: Set<u64>, strict: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for e in s.routing(a) {
+        if nets.contains(s.net(e)) {
+            out.push(e)
+            seen.insert(e)
+        }
+    }
+    if strict || s.linked(a) != NONE { return out }
+    let inside = out.clone()
+    let on: Map<u64, Vec<u64>> = Map.new()
+    for e in 0..s.entries.len() {
+        if s.entries[e].sort != .Track || s.in_generator(e) || seen.contains(e) { continue }
+        let n = s.net(e)
+        if !nets.contains(n) { continue }
+        let l = on.lookup(n) ?? []
+        l.push(e)
+        on.insert(n, move l)
+    }
+    for e in inside {
+        let .Some(near) = on.lookup(s.net(e)) else { continue }
+        for o in near { if !seen.contains(o) && s.touch(e, o) {
+            seen.insert(o)
+            out.push(o)
+        } }
+    }
+    out
+}
+
+/// Zones and unconnected graphics of a channel.
+priv fn Sheet.others(s: Sheet, a: Area) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g = s.linked(a)
+    if g == NONE && a.zone == NONE && a.from == GROUP {
+        g = a.group
+        if g == NONE {
+            // KiCad takes the group of any one of the footprints here.
+            for f in a.parts.to_vec_cloned() {
+                g = s.entries[s.of_fp[f]].group
+                break
+            }
+        }
+        if g == NONE { return out }
+    }
+    if g != NONE {
+        for e in s.held(g) { if e != a.zone && (s.entries[e].sort is .Zone | .Drawing) && !s.wired(e) { out.push(e) } }
+        return out
+    }
+    for e in 0..s.entries.len() {
+        if e == a.zone || !(s.entries[e].sort is .Zone | .Drawing) || s.wired(e) { continue }
+        if s.entries[e].sort == .Zone && a.zone == NONE && s.is_placement(e) { continue }
+        if s.within(a, e) { out.push(e) }
+    }
+    out
+}
+
+priv fn Sheet.is_placement(s: Sheet, e: u64) -> bool {
+    if !s.b.zones[s.b.items[s.entries[e].item].sub].rule_area { return false }
+    match s.tree(e).find("placement") { .Some(p) => p.value("enabled", 0) == "yes", .None => false }
+}
+
+// ---- matching ----
+
+priv fn Sheet.part(s: Sheet, f: u64) -> pcbnew.topo_match.Part {
+    let fp = s.b.fps[f]
+    let path: Vec<str> = []
+    for x in fp.path.split("/") { if x != "" { path.push(x.clone()) } }
+    let pins: Vec<pcbnew.topo_match.Pin> = []
+    for p in s.pads[f] { pins.push(pcbnew.topo_match.Pin { number: s.b.pads[s.b.items[p].sub].number.clone(), net: s.b.items[p].net }) }
+    pcbnew.topo_match.Part { id: f, reference: fp.reference.clone(), value: fp.value.clone(), lib_id: fp.lib_id.clone(), path, pins }
+}
+
+priv fn Sheet.parts(s: Sheet, a: Area) -> Vec<pcbnew.topo_match.Part> {
+    let out: Vec<pcbnew.topo_match.Part> = []
+    for f in 0..s.b.fps.len() { if a.parts.contains(f) { out.push(s.part(f)) } }
+    out
+}
+
+priv fn Sheet.listed(s: Sheet, parts: std.BTreeSet<u64>) -> str {
+    let refs: Vec<str> = []
+    for f in parts.to_vec_cloned() { refs.push(s.b.fps[f].reference.clone()) }
+    refs.sort_by { a, b => a.lower().cmp(b.lower()).then(a.cmp(b)) }
+    if refs.is_empty() { return "(none)" }
+    let out = ""
+    for i in 0..refs.len() { out = if i == 0 { refs[i].clone() } else if i % 10 == 0 { "$out\n${refs[i]}" } else { "$out, ${refs[i]}" } }
+    out
+}
+
+/// Nets with two or more pads in each of two channels that share no part.
+priv fn Sheet.rails(s: Sheet, areas: Vec<Area>) -> Set<u64> {
+    let homes: Map<u64, Vec<u64>> = Map.new()
+    let all: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..areas.len() {
+        let count: Map<u64, u64> = Map.new()
+        let nets: std.BTreeSet<u64> = std.BTreeSet.new()
+        for f in areas[i].parts.to_vec_cloned() { for p in s.pads[f] {
+            let n = s.b.items[p].net
+            if n > 0 {
+                count.insert(n, (count.lookup(n) ?? 0) + 1)
+                nets.insert(n)
+                all.insert(n)
+            }
+        } }
+        for n in nets.to_vec_cloned() {
+            if (count.lookup(n) ?? 0) < 2 { continue }
+            let l = homes.lookup(n) ?? []
+            l.push(i)
+            homes.insert(n, move l)
+        }
+    }
+    let out: Set<u64> = Set.new()
+    for n in all.to_vec_cloned() { let l = homes.lookup(n) ?? []
+    for i in 0..l.len() { for j in i + 1..l.len() { if !out.contains(n) && apart(areas[l[i]].parts, areas[l[j]].parts) { out.insert(n) } } } }
+    out
+}
+
+priv struct Paired { pairs: Vec<pcbnew.topo_match.Edge>, reasons: Vec<str> }
+
+priv fn Sheet.pair(s: Sheet, a: Area, t: Area, rails: Set<u64>, names: [str]) -> Paired {
+    let shared: std.BTreeSet<u64> = std.BTreeSet.new()
+    for f in a.parts.to_vec_cloned() { if t.parts.contains(f) { shared.insert(f) } }
+    if !shared.is_empty() {
+        return Paired { pairs: [], reasons: [
+            "Target Rule Area shares components with the reference area"
+            "This target Rule Area selects the same components as the reference area. Repeat layout cannot copy a Rule Area onto itself. Give each placement Rule Area a distinct sheet, component class or group."
+            "Shared components:\n${s.listed(shared)}"
+        ] }
+    }
+    let refs = s.parts(a)
+    let targets = s.parts(t)
+    let got = pcbnew.topo_match.pair(refs, targets, rails, names)
+    if got.ok { return Paired { pairs: got.pairs.clone(), reasons: [] } }
+    if pcbnew.topo_match.by_symbol(refs, targets) is .Some(p) { return Paired { pairs: p.clone(), reasons: [] } }
+    let out: Vec<str> = [""]
+    for r in got.reasons {
+        if r.why == "" { continue }
+        out.push(if r.reference != "" && r.candidate == "" { "${r.reference}: ${r.why}" } else { r.why.clone() })
+    }
+    if out.len() == 1 { out.push("The components in the two areas could not be paired up.") }
+    if a.parts.len() != t.parts.len() && !a.parts.is_empty() && !t.parts.is_empty() {
+        out.push("Reference area components:\n${s.listed(a.parts)}")
+        out.push("Target area components:\n${s.listed(t.parts)}")
+    }
+    out[0] = out[1].clone()
+    Paired { pairs: [], reasons: move out }
+}
+
+/// KiCad's order for references: runs of digits count as numbers.
+pub fn natural(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let c = a.byte(i)
+        let d = b.byte(j)
+        if c >= '0' && c <= '9' && d >= '0' && d <= '9' {
+            let x: u64 = 0
+            let y: u64 = 0
+            while i < a.len() && a.byte(i) >= '0' && a.byte(i) <= '9' {
+                x = (x * 10 + (a.byte(i) - '0').to_u64()) % 1000000000000000000
+                i += 1
+            }
+            while j < b.len() && b.byte(j) >= '0' && b.byte(j) <= '9' {
+                y = (y * 10 + (b.byte(j) - '0').to_u64()) % 1000000000000000000
+                j += 1
+            }
+            if x != y { return x.cmp(y) }
+            continue
+        }
+        if c != d { return c.cmp(d) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+priv fn Sheet.at_fp(s: Sheet, f: u64) -> pcbnew.board.Item { s.b.items[s.b.fps[f].item].clone() }
+
+priv fn Sheet.anchor_pair(s: Sheet, pairs: Vec<pcbnew.topo_match.Edge>, anchor: u64) -> pcbnew.topo_match.Edge {
+    for p in pairs { if p.a == anchor { return p } }
+    let best = pairs[0]
+    for p in pairs { if s.before(p.a, best.a) { best = p } }
+    best
+}
+
+priv fn Sheet.before(s: Sheet, x: u64, y: u64) -> bool {
+    let a = s.at_fp(x)
+    let b = s.at_fp(y)
+    let by = natural(s.b.fps[x].reference, s.b.fps[y].reference).then(a.at.x.cmp(b.at.x)).then(a.at.y.cmp(b.at.y)).then(a.uuid.cmp(b.uuid))
+    by == .Less
+}
+
+/// How the source moves onto a target.
+priv fn Sheet.motion(s: Sheet, a: Area, t: Area, want: Target, anchor: u64, pairs: Vec<pcbnew.topo_match.Edge>) -> pcbnew.turn.Motion {
+    if want.offset is .Some(_) || want.rotation is .Some(_) {
+        let pivot = if anchor != NONE && !pairs.is_empty() { s.at_fp(s.anchor_pair(pairs, anchor).a).at } else { a.at }
+        let deg = want.rotation ?? 0.0
+        let by = want.offset ?? Offset {}
+        return pcbnew.turn.Motion { deg, by: pcbnew.geom.add(pcbnew.geom.sub(pivot, pcbnew.geom.rotate(pivot, deg)), pcbnew.geom.pt(by.x_nm, by.y_nm)) }
+    }
+    if anchor == NONE || pairs.is_empty() { return pcbnew.turn.Motion { deg: 0.0, by: pcbnew.geom.sub(t.at, a.at) } }
+    let p = s.anchor_pair(pairs, anchor)
+    let x = s.at_fp(p.a)
+    let y = s.at_fp(p.b)
+    let deg = pcbnew.turn.half(y.deg) - pcbnew.turn.half(x.deg)
+    pcbnew.turn.Motion { deg, by: pcbnew.geom.sub(y.at, pcbnew.geom.rotate(x.at, deg)) }
+}
+
+// ---- the edit ----
+
+priv struct New { tree: kicad_sexpr.Tree, uuid: str, sort: Sort, group: u64 = NONE }
+
+/// Members of a group after the edit. `made` indexes `Work.sets`.
+priv struct Cluster { entry: u64, uuid: str, tree: Option<kicad_sexpr.Tree>, members: Vec<str>, changed: bool = false, gone: bool = false, told: bool = false }
+
+priv struct Work {
+    s: Sheet
+    r: Request
+    changed: Map<u64, kicad_sexpr.Tree>
+    gone: std.BTreeSet<u64>
+    made: Vec<New>
+    /// First the board's own groups, in the order of `Sheet.sets`, then new ones.
+    sets: Vec<Cluster>
+    home: Map<str, u64>
+    count: u64 = 0
+    salt: u64
+}
+
+priv fn mix(v: u64) -> u64 {
+    let z = v.wrapping_add(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn hex(v: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let d = ((v >> (4 * (n - 1 - i))) & 15).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn Work.uuid(mut w: Work) -> str {
+    w.count += 1
+    let a = mix(w.salt ^ mix(w.count * 2))
+    let b = mix(w.salt ^ mix(w.count * 2 + 1))
+    "${hex(a >> 32, 8)}-${hex(a >> 16, 4)}-4${hex(a, 3)}-${hex(8 | (b >> 62), 1)}${hex(b >> 48, 3)}-${hex(b, 12)}"
+}
+
+/// `t` with net `name`; none when it is empty.
+priv fn Sheet.with_net(s: Sheet, t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    if name == "" { return t.without(["net", "net_name"]) }
+    let value = match s.codes.lookup(name) { .Some(c) => kicad_sexpr.atoms("net", [c]), .None => kicad_sexpr.strings("net", [name.clone()]) }
+    let out = pcbnew.turn.set(t, move value)
+    if t.find("net_name") is .Some(_) { out.with("net_name", kicad_sexpr.strings("net_name", [name.clone()])) } else { out }
+}
+
+priv fn Work.leave(mut w: Work, id: str) {
+    if w.home.lookup(id) is .Some(k) {
+        let rest: Vec<str> = []
+        for m in w.sets[k].members { if m != id { rest.push(m.clone()) } }
+        w.sets[k].members = move rest
+        w.sets[k].changed = true
+        let _ = w.home.remove(id)
+    }
+}
+
+priv fn Work.join(mut w: Work, k: u64, id: str) {
+    if w.home.lookup(id) is .Some(h) { if h == k { return } }
+    w.leave(id)
+    w.sets[k].members.push(id.clone())
+    w.sets[k].changed = true
+    w.home.insert(id.clone(), k)
+}
+
+priv fn Work.cluster(mut w: Work, like: Option<kicad_sexpr.Tree>) -> u64 {
+    let id = w.uuid()
+    let t = like ?? kicad_sexpr.strings("group", [""])
+    t = pcbnew.turn.set(t.without(["uuid", "tstamp", "id", "members"]), kicad_sexpr.strings("uuid", [id.clone()]))
+    w.sets.push(Cluster { entry: NONE, uuid: id, tree: .Some(t), members: [], changed: true })
+    w.sets.len() - 1
+}
+
+/// What one target changed, for the reply and for grouping.
+priv struct Delta { affected: Vec<u64>, affected_ids: Vec<str>, groupable: Vec<str>, created: Vec<str>, modified: Vec<str>, removed: Vec<str> }
+
+priv fn Work.drop(mut w: Work, mut d: Delta, e: u64) {
+    if w.gone.contains(e) { return }
+    w.gone.insert(e)
+    let id = w.s.entries[e].uuid.clone()
+    d.affected_ids.push(id.clone())
+    d.removed.push(move id)
+}
+
+priv fn Work.add(mut w: Work, mut d: Delta, move t: kicad_sexpr.Tree, sort: Sort) -> str {
+    let id = w.uuid()
+    let out = pcbnew.turn.set(t.without(["tstamp", "id"]), kicad_sexpr.strings("uuid", [id.clone()]))
+    if sort == .Zone { if t.value("name", 0) != "" { out = out.with("name", kicad_sexpr.strings("name", [w.s.zone_name(t.value("name", 0))])) } }
+    w.made.push(New { tree: move out, uuid: id.clone(), sort })
+    d.groupable.push(id.clone())
+    d.created.push(id.clone())
+    id
+}
+
+/// A zone name no zone of the board has yet: "GND", then "GND_1".
+priv fn Sheet.zone_name(s: Sheet, name: str) -> str {
+    let used: Set<str> = Set.new()
+    for z in s.b.zones { used.insert(z.name.clone()) }
+    if !used.contains(name) { return name.clone() }
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) >= '0' && name.byte(i - 1) <= '9' { i -= 1 }
+    let root = if i < name.len() && i > 1 && name.byte(i - 1) == '_' { name[0..i - 1].clone() } else { name.clone() }
+    let k: u64 = 1
+    while used.contains("${root}_$k") { k += 1 }
+    "${root}_$k"
+}
+
+priv fn has(mask: u64, layers: u64) -> bool { mask == ALL || (layers != 0 && layers & mask != 0) }
+priv fn lies_in(mask: u64, layers: u64) -> bool { mask == ALL || (layers != 0 && layers & ~mask == 0) }
+
+/// The layer KiCad files an item under.
+priv fn own_layer(layers: u64) -> u64 {
+    if layers & 1 != 0 { return 1 }
+    if layers == 0 { return 0 }
+    1 << pcbnew.drc.low(layers)
+}
+
+/// A copy of an item with the target's net.
+priv fn Work.copied(w: Work, e: u64, m: pcbnew.turn.Motion, nets: Map<u64, u64>) -> kicad_sexpr.Tree {
+    let t = pcbnew.turn.turned(w.s.tree(e), m)
+    match nets.lookup(w.s.net(e)) { .Some(n) => w.s.with_net(t, w.s.b.nets[n].name), .None => t }
+}
+
+/// Which copies would short to copper of another net. `tests` are finished copies, `more` copper beside the board's.
+priv fn Work.shorts(w: Work, tests: Vec<kicad_sexpr.Tree>, more: Vec<kicad_sexpr.Tree>) -> Vec<bool> {
+    let text = std.bytes.Bytes.new()
+    text.push_str("(kicad_pcb ")
+    let j: u64 = 2
+    while j < w.s.nodes[0].after {
+        if w.s.nodes[j].list {
+            let h = w.s.src[w.s.nodes[j + 1].start..w.s.nodes[j + 1].end].clone()
+            if h == "version" || h == "general" || h == "layers" || h == "net" { text.push_str(w.s.src[w.s.nodes[j].start..w.s.nodes[j].end]) }
+        }
+        j = w.s.nodes[j].after
+    }
+    for t in tests { text.push_str(t.pretty_at(1)) }
+    for t in more { text.push_str(t.pretty_at(1)) }
+    for e in 0..w.s.entries.len() {
+        let x = w.s.entries[e]
+        if (x.sort != .Track && x.sort != .Footprint) || w.gone.contains(e) { continue }
+        if w.changed.lookup(e) is .Some(t) { text.push_str(t.pretty_at(1)) } else { text.push_str(w.s.src[w.s.nodes[x.node].start..w.s.nodes[x.node].end]) }
+    }
+    // KiCad counts new zones as copper, rule areas too: a channel's new area keeps out its neighbours' routing.
+    for n in w.made { if n.sort is .Track | .Zone || (n.sort == .Drawing && n.tree.find("net") is .Some(_)) { text.push_str(n.tree.pretty_at(1)) } }
+    text.push_str(")")
+    let out: Vec<bool> = []
+    for _ in tests { out.push(false) }
+    let b = pcbnew.board.parse(text.to_str() ?? "") catch { _ => return out }
+    let boxes: Vec<pcbnew.boxes.Entry> = []
+    for i in tests.len()..b.items.len() { if b.items[i].kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone { boxes.push(pcbnew.boxes.Entry { bb: b.items[i].bb, id: i }) } }
+    let index = pcbnew.boxes.pack(move boxes)
+    for k in 0..tests.len() {
+        let a = b.items[k]
+        for i in pcbnew.boxes.query(index, a.bb) {
+            let o = b.items[i]
+            let common = a.layers & o.layers & pcbnew.board.ALL_CU
+            if o.net == a.net || common == 0 || (o.kind == .Shape && o.fp != NONE) { continue }
+            if o.kind == .Zone && b.zones[o.sub].rule_area {
+                for p in a.shapes {
+                    if p.mask & common == 0 { continue }
+                    let h = pcbnew.geom.gap(b.geo, p.span, b.zones[o.sub].area, 0)
+                    if h.d == 0.0 && !h.rim { out[k] = true }
+                }
+                continue
+            }
+            for p in a.shapes { for q in o.shapes {
+                if out[k] || p.mask & q.mask & common == 0 { continue }
+                let h = pcbnew.geom.gap(b.geo, p.span, q.span, 0)
+                if h.d == 0.0 && !h.rim { out[k] = true }
+            } }
+        }
+    }
+    out
+}
+
+/// Whether an item lies in the outline without crossing it.
+priv fn crosses(g: pcbnew.geom.Geo, ring: pcbnew.outline.Area, at: pcbnew.geom.Span) -> bool {
+    let h = pcbnew.geom.gap(g, ring.edges, at, 0)
+    if h.d == 0.0 && !h.rim { return true }
+    for k in at.first..at.first + at.len { if !pcbnew.outline.holds(g, ring, g.pts[g.prims[k].first]) { return true } }
+    false
+}
+
+priv struct Options { placement: bool, tracks: bool, zones: bool, drawings: bool, locked: bool }
+
+/// Repeats the source on one target.
+priv fn Work.repeat_on(mut w: Work, a: Area, t: Area, pairs: Vec<pcbnew.topo_match.Edge>, m: pcbnew.turn.Motion, o: Options, ref_ring: pcbnew.outline.Area) -> Delta {
+    let d = Delta { affected: [], affected_ids: [], groupable: [], created: [], modified: [], removed: [] }
+    let nets: Map<u64, u64> = Map.new()
+    let from_nets: Set<u64> = Set.new()
+    let to_nets: Set<u64> = Set.new()
+    for p in pairs {
+        for q in w.s.pads[p.a] {
+            let n = w.s.b.items[q].net
+            from_nets.insert(n)
+            if n == 0 || nets.lookup(n) is .Some(_) { continue }
+            let number = w.s.b.pads[w.s.b.items[q].sub].number.clone()
+            for k in w.s.pads[p.b] { if w.s.b.pads[w.s.b.items[k].sub].number == number {
+                nets.insert(n, w.s.b.items[k].net)
+                break
+            } }
+        }
+        for q in w.s.pads[p.b] { to_nets.insert(w.s.b.items[q].net) }
+    }
+    // Source groups are rebuilt around the copies when every member has one.
+    let keep = t.from != GROUP && !w.r.group_items
+    let twins: Vec<(u64, str)> = []
+    let have: Set<u64> = Set.new()
+    if t.zone != NONE {
+        // An earlier target may have cleared this area away; changing it brings it back.
+        let _ = w.gone.remove(t.zone)
+        let id = w.s.entries[t.zone].uuid.clone()
+        d.affected_ids.push(id.clone())
+        d.groupable.push(id.clone())
+        d.modified.push(id.clone())
+        if keep && a.zone != NONE {
+            twins.push((a.zone, move id))
+            have.insert(a.zone)
+        }
+    }
+    if o.tracks {
+        let old = w.s.run(t, to_nets, w.r.connected_routing_only)
+        let fresh = w.s.run(a, from_nets, w.r.connected_routing_only)
+        fresh.sort()
+        let near: std.BTreeSet<u64> = std.BTreeSet.new()
+        for f in t.parts.to_vec_cloned() { for q in w.s.pads[f] { near.insert(w.s.b.items[q].net) } }
+        let own: Set<u64> = Set.new()
+        if t.group != NONE { for e in w.s.held(t.group) {
+            own.insert(e)
+            if w.s.wired(e) || w.s.entries[e].sort == .Zone { near.insert(w.s.net(e)) }
+        } }
+        if w.s.linked(t) != NONE {
+            // Shared buses stay: only nets that hardly leave the channel are cleared.
+            let outside: Map<u64, u64> = Map.new()
+            for f in 0..w.s.b.fps.len() {
+                if t.parts.contains(f) { continue }
+                let once: std.BTreeSet<u64> = std.BTreeSet.new()
+                for q in w.s.pads[f] { once.insert(w.s.b.items[q].net) }
+                for n in once.to_vec_cloned() { outside.insert(n, (outside.lookup(n) ?? 0) + 1) }
+            }
+            let few: std.BTreeSet<u64> = std.BTreeSet.new()
+            for n in near.to_vec_cloned() { if n > 0 && (outside.lookup(n) ?? 0) <= 1 { few.insert(n) } }
+            near = move few
+        }
+        for e in old {
+            if t.group != NONE && !own.contains(e) {
+                let n = w.s.net(e)
+                if w.s.entries[e].group != NONE || w.s.locked(e) || n == 0 || !near.contains(n) { continue }
+            }
+            if (w.s.locked(e) && !o.locked) || !has(t.layers, own_layer(w.s.entries[e].layers)) { continue }
+            w.drop(mut d, e)
+        }
+        let made: Vec<(u64, kicad_sexpr.Tree)> = []
+        let out: Vec<u64> = []
+        for e in fresh {
+            let l = own_layer(w.s.entries[e].layers)
+            if (w.s.locked(e) && !o.locked) || !has(a.layers, l) || !has(t.layers, l) { continue }
+            let it = w.s.b.items[w.s.entries[e].item]
+            if !it.shapes.is_empty() && crosses(w.s.b.geo, ref_ring, it.shapes[0].span) { out.push(made.len()) }
+            made.push((e, w.copied(e, m, nets)))
+        }
+        let skip: Set<u64> = Set.new()
+        if !out.is_empty() {
+            let tests: Vec<kicad_sexpr.Tree> = []
+            for k in out { tests.push(made[k].1.clone()) }
+            // KiCad lists the copper when it meets the first of these, so the copies before that count too.
+            let before: Vec<kicad_sexpr.Tree> = []
+            for k in 0..out[0] { before.push(made[k].1.clone()) }
+            let bad = w.shorts(tests, before)
+            for k in 0..out.len() { if bad[k] { skip.insert(out[k]) } }
+        }
+        for k in 0..made.len() {
+            if skip.contains(k) { continue }
+            let e = made[k].0
+            let id = w.add(mut d, made[k].1.clone(), w.s.entries[e].sort)
+            if keep {
+                if w.s.entries[e].group != NONE { twins.push((e, id.clone())) }
+                have.insert(e)
+            }
+        }
+        w.generators(mut d, a, t, m, o, nets)
+    }
+    if o.zones || o.drawings {
+        for e in w.s.others(t) {
+            let z = w.s.entries[e].sort == .Zone
+            if (w.s.locked(e) && !o.locked) || !(if z { o.zones } else { o.drawings }) { continue }
+            // What an earlier target changed stays.
+            if w.changed.contains(e) { continue }
+            if z { if !lies_in(t.layers, w.s.entries[e].layers) { continue } } else if !has(t.layers, w.s.entries[e].layers) { continue }
+            w.drop(mut d, e)
+        }
+        for e in w.s.others(a) {
+            let z = w.s.entries[e].sort == .Zone
+            if (w.s.locked(e) && !o.locked) || !(if z { o.zones } else { o.drawings }) { continue }
+            let l = w.s.entries[e].layers
+            if z { if !lies_in(a.layers, l) || !lies_in(t.layers, l) { continue } } else if !has(a.layers, l) || !has(t.layers, l) { continue }
+            let id = w.add(mut d, w.copied(e, m, nets), w.s.entries[e].sort)
+            if keep {
+                if w.s.entries[e].group != NONE { twins.push((e, id.clone())) }
+                have.insert(e)
+            }
+        }
+    }
+    if o.placement {
+        for p in pairs {
+            let e = w.s.of_fp[p.a]
+            let f = w.s.of_fp[p.b]
+            let l = w.s.entries[e].layers
+            if !has(a.layers, l) || !has(t.layers, l) { continue }
+            if w.s.linked(a) == NONE && !w.s.reaches(p.a, ref_ring) { continue }
+            if w.s.locked(f) && !o.locked { continue }
+            let was = w.changed.lookup(f) ?? w.s.tree(f)
+            w.changed.insert(f, pcbnew.turn.placed(w.s.tree(e), was, m, w.s.b.copper))
+            let id = w.s.entries[f].uuid.clone()
+            d.affected.push(f)
+            d.affected_ids.push(id.clone())
+            d.groupable.push(id.clone())
+            if keep {
+                if w.s.entries[e].group != NONE { twins.push((e, id.clone())) }
+                have.insert(e)
+            }
+        }
+    }
+    if keep {
+        let built: Map<u64, u64> = Map.new()
+        for x in twins {
+            let g = w.s.entries[x.0].group
+            if g == NONE { continue }
+            let full = true
+            for e in w.s.sets[g].members { if !have.contains(e) { full = false } }
+            if !full { continue }
+            if built.lookup(g) is .None {
+                let k = w.cluster(.Some(w.s.tree(w.s.sets[g].entry)))
+                d.created.push(w.sets[k].uuid.clone())
+                built.insert(g, k)
+            }
+            if w.home.lookup(x.1) is .Some(h) { if h != (built.lookup(g) ?? NONE) { d.modified.push(w.sets[h].uuid.clone()) } }
+            w.join(built.lookup(g) ?? 0, x.1)
+        }
+    }
+    d
+}
+
+/// Any pad or graphic of the footprint in or over the outline.
+priv fn Sheet.reaches(s: Sheet, f: u64, ring: pcbnew.outline.Area) -> bool {
+    let fp = s.b.fps[f]
+    let side: u64 = if fp.back { 4 } else { 1 }
+    for i in fp.first..fp.first + fp.count {
+        let it = s.b.items[i]
+        if it.kind != .Pad && it.kind != .Shape { continue }
+        if it.kind == .Pad && it.layers & side == 0 && it.hr == 0 { continue }
+        for l in it.shapes {
+            if it.kind == .Pad && l.mask & side == 0 && it.layers & side != 0 { continue }
+            let h = pcbnew.outline.gap(s.b.geo, ring, l.span, 0)
+            if h.d == 0.0 && !h.rim { return true }
+        }
+    }
+    false
+}
+
+/// Tuning patterns go over whole, with their tracks.
+priv fn Work.generators(mut w: Work, mut d: Delta, a: Area, t: Area, m: pcbnew.turn.Motion, o: Options, nets: Map<u64, u64>) {
+    let ga = w.s.linked(a)
+    let gt = w.s.linked(t)
+    let fresh: Vec<u64> = []
+    let old: Vec<u64> = []
+    for k in 0..w.s.sets.len() {
+        if !w.s.sets[k].generated { continue }
+        let above = w.s.above(w.s.sets[k].entry)
+        let mine = if ga != NONE { above.contains(ga) } else { w.s.sets[k].tuning && w.s.meets(k, a) }
+        if mine { fresh.push(k) }
+        if if gt != NONE { above.contains(gt) } else { w.s.sets[k].tuning && !mine && w.s.meets(k, t) } { old.push(k) }
+    }
+    for k in old {
+        let e = w.s.sets[k].entry
+        if w.s.locked(e) && !o.locked { continue }
+        for x in w.s.sets[k].members.clone() { w.drop(mut d, x) }
+        w.drop(mut d, e)
+    }
+    for k in fresh {
+        let e = w.s.sets[k].entry
+        if w.s.locked(e) && !o.locked { continue }
+        let ids: Vec<str> = []
+        for x in w.s.sets[k].members.clone() {
+            let id = w.add(mut d, w.copied(x, m, nets), w.s.entries[x].sort)
+            ids.push(move id)
+            d.groupable.truncate(d.groupable.len() - 1)
+        }
+        let made = pcbnew.turn.set(pcbnew.turn.turned(w.s.tree(e), m), kicad_sexpr.strings("members", ids))
+        let _ = w.add(mut d, move made, .Generator)
+    }
+}
+
+priv fn Sheet.meets(s: Sheet, k: u64, a: Area) -> bool {
+    let ring = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: points(a.ring) })
+    let own = ring_box(a.ring)
+    for e in s.sets[k].members {
+        if s.entries[e].item == NONE || !pcbnew.geom.box_hits(own, s.box_of(e)) { continue }
+        if !pcbnew.shapes.both(s.surface(e), ring).is_empty() { return true }
+    }
+    false
+}
+
+priv fn yes(v: bool) -> str { if v { "yes" } else { "no" } }
+
+/// A placement rule area on every layer, as KiCad makes one for a repeated channel.
+priv fn rule_area(a: Area, ring: [pcbnew.geom.P], id: str, layers: [str]) -> kicad_sexpr.Tree {
+    let word = if a.from == GROUP { "group" } else if a.from == CLASS { "component_class" } else { "sheetname" }
+    let pts: Vec<kicad_sexpr.Tree> = []
+    for p in ring { pts.push(kicad_sexpr.atoms("xy", [pcbnew.turn.mm(p.x), pcbnew.turn.mm(p.y)])) }
+    pcbnew.turn.list("zone", [
+        kicad_sexpr.strings("layers", layers), kicad_sexpr.strings("uuid", [id.clone()]), kicad_sexpr.strings("name", ["auto-placement-area-${a.origin}"])
+        kicad_sexpr.atoms("hatch", ["none", "0.5"]), pcbnew.turn.list("connect_pads", [kicad_sexpr.atoms("clearance", ["0"])])
+        kicad_sexpr.atoms("min_thickness", ["0.25"])
+        pcbnew.turn.list("keepout", [
+            kicad_sexpr.atoms("tracks", ["allowed"]), kicad_sexpr.atoms("vias", ["allowed"]), kicad_sexpr.atoms("pads", ["allowed"])
+            kicad_sexpr.atoms("copperpour", ["allowed"]), kicad_sexpr.atoms("footprints", ["allowed"])
+        ])
+        pcbnew.turn.list("placement", [kicad_sexpr.atoms("enabled", ["yes"]), kicad_sexpr.strings(word, [a.origin.clone()])])
+        pcbnew.turn.list("fill", [
+            kicad_sexpr.atoms("thermal_gap", ["0.5"]), kicad_sexpr.atoms("thermal_bridge_width", ["0.5"])
+            kicad_sexpr.atoms("island_removal_mode", ["0"])
+        ])
+        pcbnew.turn.list("polygon", [pcbnew.turn.list("pts", move pts)])
+    ])
+}
+
+priv fn with_ring(t: kicad_sexpr.Tree, ring: [pcbnew.geom.P]) -> kicad_sexpr.Tree {
+    let pts: Vec<kicad_sexpr.Tree> = []
+    for p in ring { pts.push(kicad_sexpr.atoms("xy", [pcbnew.turn.mm(p.x), pcbnew.turn.mm(p.y)])) }
+    let out = t.without(["polygon"]).items()
+    out.push(pcbnew.turn.list("polygon", [pcbnew.turn.list("pts", move pts)]))
+    .List(move out)
+}
+
+priv fn with_link(t: kicad_sexpr.Tree, link: Option<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let .Some(p) = t.find("placement") else { return t.clone() }
+    let q = p.without(["link"])
+    if link is .Some(l) { q = pcbnew.turn.set(q, l.clone()) }
+    t.with("placement", move q)
+}
+
+/// The rule area of a channel, on the board or among the new items.
+priv fn Work.relink(mut w: Work, zone: u64, made: u64, link: Option<kicad_sexpr.Tree>) {
+    if zone != NONE {
+        let was = w.changed.lookup(zone) ?? w.s.tree(zone)
+        w.changed.insert(zone, with_link(was, link))
+    } else if made != NONE { w.made[made].tree = with_link(w.made[made].tree, link) }
+}
+
+/// Whether an item lies in a locked group, or one held by such a group.
+priv fn Work.under_lock(w: Work, id: str) -> bool {
+    let at = id.clone()
+    for _ in 0..w.sets.len() {
+        let .Some(k) = w.home.lookup(at) else { return false }
+        let c = w.sets[k]
+        if k < w.s.sets.len() { if w.s.entries[w.s.sets[k].entry].locked { return true } } else if c.tree is .Some(t) { if t.value("locked", 0) == "yes" { return true } }
+        at = c.uuid.clone()
+    }
+    false
+}
+
+priv fn Work.write(mut w: Work) -> str {
+    for e in w.gone.to_vec_cloned() { w.leave(w.s.entries[e].uuid.clone()) }
+    let first = w.s.sets.len()
+    for k in 0..w.sets.len() {
+        let c = w.sets[k]
+        if !c.changed { continue }
+        let empty = c.members.is_empty()
+        if k < first {
+            let e = c.entry
+            if c.gone || empty {
+                w.gone.insert(e)
+                continue
+            }
+            if w.gone.contains(e) { continue }
+            let was = w.changed.lookup(e) ?? w.s.tree(e)
+            w.changed.insert(e, was.with("members", kicad_sexpr.strings("members", sorted(c.members))))
+        } else if !c.gone && !empty {
+            let t = c.tree ?? kicad_sexpr.strings("group", [""])
+            w.made.push(New { tree: pcbnew.turn.set(t, kicad_sexpr.strings("members", sorted(c.members))), uuid: c.uuid.clone(), sort: .Group })
+        }
+    }
+    // KiCad saves what lies in a locked group as locked.
+    for i in 0..w.made.len() {
+        if w.made[i].sort != .Group && w.under_lock(w.made[i].uuid) { w.made[i].tree = pcbnew.turn.set(w.made[i].tree, kicad_sexpr.atoms("locked", ["yes"])) }
+    }
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for e in 0..w.s.entries.len() {
+        let n = w.s.nodes[w.s.entries[e].node]
+        if w.gone.contains(e) {
+            let to = n.start
+            while to > done && (w.s.src.byte(to - 1) == ' ' || w.s.src.byte(to - 1) == '\t' || w.s.src.byte(to - 1) == '\n' || w.s.src.byte(to - 1) == '\r') { to -= 1 }
+            out.push_str(w.s.src[done..to])
+            done = n.end
+        } else if w.changed.lookup(e) is .Some(t) {
+            out.push_str(w.s.src[done..n.start])
+            out.push_str(t.pretty_at(1))
+            done = n.end
+        }
+    }
+    let end = w.s.nodes[0].end - 1
+    while end > done && (w.s.src.byte(end - 1) == ' ' || w.s.src.byte(end - 1) == '\t' || w.s.src.byte(end - 1) == '\n' || w.s.src.byte(end - 1) == '\r') { end -= 1 }
+    out.push_str(w.s.src[done..end])
+    for n in w.made {
+        out.push_str("\n\t")
+        out.push_str(n.tree.pretty_at(1))
+    }
+    out.push_str("\n)\n")
+    out.to_str() ?? ""
+}
+
+priv fn sorted(v: Vec<str>) -> Vec<str> {
+    let out = v.clone()
+    out.sort()
+    out
+}
+
+/// Does what the request asks.
+pub fn replicate(move r: Request) -> Reply fails { Refused } {
+    if r.source == "" { fail Refused { why: "ReplicateLayout needs a non-empty `source` channel" } }
+    let o = Options {
+        placement: r.copy_placement ?? true, tracks: r.copy_tracks ?? true, zones: r.copy_zones ?? true
+        drawings: r.copy_drawings ?? true, locked: r.include_locked ?? true
+    }
+    if !r.dry_run && !o.placement && !o.tracks && !o.zones && !o.drawings {
+        fail Refused { why: "at least one of copy_placement, copy_tracks, copy_zones, or copy_drawings must be true" }
+    }
+    let s = open(r.board)?
+    let on = s.placed()
+    let may = s.possible()
+    let a = s.resolve(r.source, r.source_kind, on, may)?
+    if a.parts.is_empty() { fail Refused { why: "source channel '${r.source}' contains no footprints" } }
+    let anchor = NONE
+    if r.anchor_id != "" {
+        if !is_uuid(r.anchor_id) { fail Refused { why: "invalid anchor_id '${r.anchor_id}'" } }
+        for f in a.parts.to_vec_cloned() { if s.entries[s.of_fp[f]].uuid == r.anchor_id.lower() { anchor = f } }
+        if anchor == NONE { fail Refused { why: "anchor_id '${r.anchor_id}' is not a footprint in source channel '${r.source}'" } }
+        if r.anchor_reference != "" && s.b.fps[anchor].reference != r.anchor_reference {
+            fail Refused { why: "anchor_id '${r.anchor_id}' (ref '${s.b.fps[anchor].reference}') disagrees with anchor_reference '${r.anchor_reference}'" }
+        }
+    } else if r.anchor_reference != "" {
+        for f in 0..s.b.fps.len() { if anchor == NONE && a.parts.contains(f) && s.b.fps[f].reference == r.anchor_reference { anchor = f } }
+        if anchor == NONE { fail Refused { why: "anchor_reference '${r.anchor_reference}' is not in source channel '${r.source}'" } }
+    }
+    // The source comes first, then the targets.
+    let areas: Vec<Area> = [a.clone()]
+    let wants: Vec<Target> = []
+    if !r.targets.is_empty() {
+        for t in r.targets {
+            if t.name == "" { fail Refused { why: "ReplicateTarget.name must not be empty" } }
+            let x = s.resolve(t.name, t.kind, on, may)?
+            for i in 1..areas.len() {
+                if (x.zone != NONE && x.zone == areas[i].zone) || (!x.parts.is_empty() && same(x.parts, areas[i].parts)) {
+                    fail Refused { why: "duplicate target '${t.name}'" }
+                }
+            }
+            areas.push(move x)
+            wants.push(t.clone())
+        }
+    } else {
+        let found: Vec<Area> = []
+        if a.kind == RULE_AREA {
+            for x in on { if x.zone != a.zone {
+                let y = x.clone()
+                y.asked = x.name.clone()
+                found.push(move y)
+            } }
+        } else {
+            for x in may {
+                if x.from != a.from || (x.from == SHEET && x.origin == "/") || x.parts.len() != a.parts.len() || !apart(x.parts, a.parts) { continue }
+                let y = x.clone()
+                y.asked = x.origin.clone()
+                found.push(move y)
+            }
+        }
+        found.sort_by { x, y => natural(x.asked, y.asked) }
+        for x in found {
+            areas.push(x.clone())
+            wants.push(Target {})
+        }
+    }
+    for i in 0..areas.len() {
+        let x = areas[i].clone()
+        s.surround(mut x)
+        areas[i] = move x
+    }
+    let reply = Reply { source: r.source.clone(), resolved_source_kind: a.kind, dry_run: r.dry_run }
+    if wants.is_empty() { return move reply }
+    let names: Vec<str> = []
+    for n in s.b.nets { names.push(n.name.clone()) }
+    let rails = s.rails(areas)
+    let pairs: Vec<Vec<pcbnew.topo_match.Edge>> = []
+    let moves: Vec<pcbnew.turn.Motion> = []
+    for i in 1..areas.len() {
+        let res = Result { target: areas[i].asked.clone(), resolved_kind: areas[i].kind }
+        let got = s.pair(areas[0], areas[i], rails, names)
+        if !got.reasons.is_empty() {
+            res.error_message = got.reasons[0].clone()
+            for k in 1..got.reasons.len() { res.mismatch_reasons.push(got.reasons[k].clone()) }
+            reply.failed_count += 1
+            pairs.push([])
+            moves.push(pcbnew.turn.Motion { deg: 0.0, by: pcbnew.geom.pt(0, 0) })
+        } else {
+            res.ok = true
+            reply.succeeded_count += 1
+            let p = got.pairs.clone()
+            p.sort_by { x, y => natural(s.b.fps[x.a].reference, s.b.fps[y.a].reference).then(s.b.items[s.b.fps[x.a].item].uuid.cmp(s.b.items[s.b.fps[y.a].item].uuid)) }
+            let m = s.motion(areas[0], areas[i], wants[i - 1], anchor, p)
+            res.displacement = .Some(Offset { x_nm: m.by.x, y_nm: m.by.y })
+            res.rotation = .Some(m.deg)
+            for e in p {
+                res.matched_components.push(Match {
+                    source_reference: s.b.fps[e.a].reference.clone(), source_id: s.b.items[s.b.fps[e.a].item].uuid.clone()
+                    target_reference: s.b.fps[e.b].reference.clone(), target_id: s.b.items[s.b.fps[e.b].item].uuid.clone()
+                })
+            }
+            pairs.push(move p)
+            moves.push(m)
+        }
+        reply.results.push(move res)
+    }
+    reply.all_succeeded = reply.succeeded_count > 0 && reply.failed_count == 0
+    if r.dry_run || reply.succeeded_count == 0 { return move reply }
+    let salt: u64 = 0xcbf29ce484222325
+    for i in 0..r.seed.len() { salt = (salt ^ r.seed.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    let w = Work { s: move s, r: move r, changed: Map.new(), gone: std.BTreeSet.new(), made: [], sets: [], home: Map.new(), salt }
+    for k in 0..w.s.sets.len() {
+        let ids: Vec<str> = []
+        for e in w.s.sets[k].members {
+            ids.push(w.s.entries[e].uuid.clone())
+            w.home.insert(w.s.entries[e].uuid.clone(), k)
+        }
+        w.sets.push(Cluster { entry: w.s.sets[k].entry, uuid: w.s.entries[w.s.sets[k].entry].uuid.clone(), tree: .None, members: move ids })
+    }
+    let ref_ring = pcbnew.outline.store(mut w.s.b.geo, [areas[0].ring.clone()], 0)
+    let made: Vec<u64> = []
+    for _ in areas { made.push(NONE) }
+    let layers: Vec<str> = []
+    for l in 0..64 { if pcbnew.board.has(w.s.b.enabled, l) { layers.push(pcbnew.board.layer_name(l)) } }
+    let create = w.r.create_rule_areas || w.r.link_areas
+    for i in 1..areas.len() {
+        if !reply.results[i - 1].ok { continue }
+        let m = moves[i - 1]
+        let d = w.repeat_on(areas[0], areas[i], pairs[i - 1], m, o, ref_ring)
+        let ring: Vec<pcbnew.geom.P> = []
+        for p in areas[0].ring { ring.push(pcbnew.turn.spot(m, p)) }
+        if areas[i].zone != NONE {
+            let z = areas[i].zone
+            let was = w.changed.lookup(z) ?? w.s.tree(z)
+            w.changed.insert(z, with_ring(was, ring))
+        } else if create {
+            let id = w.add(mut d, rule_area(areas[i], ring, "", layers), .Zone)
+            let _ = id
+            made[i] = w.made.len() - 1
+        }
+        if w.r.group_items { w.gather(mut d, areas[i]) }
+        w.report(d, mut reply.results[i - 1])
+    }
+    if create && areas[0].zone == NONE {
+        let id = w.uuid()
+        w.made.push(New { tree: rule_area(areas[0], areas[0].ring, id, layers), uuid: id, sort: .Zone })
+        made[0] = w.made.len() - 1
+    }
+    if w.r.link_areas { w.link(areas, made, pairs, anchor, o) }
+    reply.board = w.write()
+    move reply
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    let any = false
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else {
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+            if c != '0' { any = true }
+        }
+    }
+    any
+}
+
+/// Reports a changed group, but only for the first target that changes it.
+priv fn Work.tell(mut w: Work, mut d: Delta, g: u64) {
+    if w.sets[g].told { return }
+    w.sets[g].told = true
+    d.modified.push(w.sets[g].uuid.clone())
+}
+
+/// Puts everything a target got into one group.
+priv fn Work.gather(mut w: Work, mut d: Delta, t: Area) {
+    if d.groupable.len() < 2 { return }
+    let k = NONE
+    if t.from == GROUP && t.group != NONE {
+        k = t.group
+        w.tell(mut d, k)
+    } else {
+        for g in 0..w.sets.len() {
+            if w.sets[g].entry == NONE || w.s.sets[g].generated { continue }
+            let rest: Vec<str> = []
+            for m in w.sets[g].members { if d.affected_ids.contains(m) { let _ = w.home.remove(m) } else { rest.push(m.clone()) } }
+            if rest.len() == w.sets[g].members.len() { continue }
+            if rest.len() < 2 { d.removed.push(w.sets[g].uuid.clone()) } else { w.tell(mut d, g) }
+            if rest.len() < 2 {
+                w.sets[g].gone = true
+                for m in rest { let _ = w.home.remove(m) }
+            }
+            w.sets[g].members = move rest
+            w.sets[g].changed = true
+        }
+        k = w.cluster(.None)
+        d.created.push(w.sets[k].uuid.clone())
+    }
+    for id in d.groupable.clone() {
+        if w.home.lookup(id) is .Some(h) { if w.s.sets.len() > h && w.s.sets[h].generated { continue } }
+        w.join(k, id)
+    }
+}
+
+priv fn Work.report(w: Work, d: Delta, mut res: Result) {
+    let moved: Set<str> = Set.new()
+    for f in d.affected {
+        res.footprints_moved += 1
+        moved.insert(w.s.entries[f].uuid.clone())
+        res.modified_ids.push(w.s.entries[f].uuid.clone())
+    }
+    for id in d.modified { if !moved.contains(id) {
+        moved.insert(id.clone())
+        res.modified_ids.push(id.clone())
+    } }
+    for id in d.removed { res.removed_ids.push(id.clone()) }
+    res.items_removed = d.removed.len()
+    let kinds: Map<str, u64> = Map.new()
+    for i in 0..w.made.len() { kinds.insert(w.made[i].uuid.clone(), i) }
+    for id in d.created {
+        res.created_ids.push(id.clone())
+        let .Some(i) = kinds.lookup(id) else { continue }
+        let t = w.made[i]
+        if t.sort == .Track { res.tracks_created += 1 }
+        if t.sort == .Drawing && !(t.tree.head() is "barcode" | "dimension") { res.drawings_created += 1 }
+        if t.sort == .Zone {
+            let area = match t.tree.find("placement") { .Some(p) => p.value("enabled", 0) == "yes", .None => false }
+            if !area { res.zones_created += 1 }
+        }
+    }
+}
+
+/// Ties the source and the targets together, each with its own counterpart of the anchor.
+priv fn Work.link(mut w: Work, areas: Vec<Area>, made: Vec<u64>, pairs: Vec<Vec<pcbnew.topo_match.Edge>>, anchor: u64, o: Options) {
+    let id = w.uuid()
+    let old: Vec<str> = []
+    let joined: Set<u64> = Set.new()
+    for i in 0..areas.len() {
+        if i > 0 && pairs[i - 1].is_empty() { continue }
+        if areas[i].zone == NONE && made[i] == NONE { continue }
+        if areas[i].zone != NONE {
+            joined.insert(areas[i].zone)
+            if link_of(w.s.tree(areas[i].zone)) is .Some(x) { old.push(x) }
+        }
+        let l = kicad_sexpr.strings("link", [id.clone()])
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("placement", [yes(o.placement)]))
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("routing", [yes(o.tracks)]))
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("connected_routing", [yes(w.r.connected_routing_only)]))
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("other_items", [yes(o.zones || o.drawings)]))
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("group_items", [yes(w.r.group_items)]))
+        l = pcbnew.turn.set(l, kicad_sexpr.atoms("locked_items", [yes(o.locked)]))
+        if anchor != NONE {
+            let f = if i == 0 { anchor } else { w.s.anchor_pair(pairs[i - 1], anchor).b }
+            l = pcbnew.turn.set(l, kicad_sexpr.strings("anchor", [w.s.entries[w.s.of_fp[f]].uuid.clone()]))
+        }
+        w.relink(areas[i].zone, made[i], .Some(l.clone()))
+    }
+    // An area left alone in its old set is no longer linked.
+    for x in old {
+        let rest: Vec<u64> = []
+        for e in 0..w.s.entries.len() {
+            if w.s.entries[e].sort != .Zone || joined.contains(e) || w.gone.contains(e) { continue }
+            if link_of(w.s.tree(e)) is .Some(y) { if y == x { rest.push(e) } }
+        }
+        if rest.len() == 1 { w.relink(rest[0], NONE, .None) }
+    }
+}
+
+priv fn link_of(t: kicad_sexpr.Tree) -> Option<str> {
+    let .Some(p) = t.find("placement") else { return .None }
+    let .Some(l) = p.find("link") else { return .None }
+    .Some(l.arg(0))
+}
+
+/// `board.replicate_layout`
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op != "board.replicate_layout" { return .None }
+    let r = std.json.decode<Request>(input)?
+    let reply = try { replicate(move r)? } catch { Refused { why } => Reply { error: why.clone() } }
+    .Some(std.json.encode(reply))
+}
