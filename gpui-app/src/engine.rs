@@ -194,6 +194,8 @@ pub struct Document {
     path: PathBuf,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
+    /// The file as it was before it was read, or as it was written here.
+    stamp: Option<Stamp>,
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
@@ -353,6 +355,7 @@ trait Session {
     fn unsaved(&self) -> Result<bool, String>;
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
+    fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
     fn reader(&self) -> Reader;
     /// `None` when something else was read since `reader`.
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)>;
@@ -394,8 +397,10 @@ trait Session {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let stamp = Stamp::of(path);
         let engine = open_session(path)?;
         Ok(Self {
+            stamp,
             path: path.to_owned(),
             saved: SavePoint::at(engine.revision()),
             engine,
@@ -489,6 +494,10 @@ impl Document {
     /// Whether agents can be editing this document through the KiCad API.
     pub fn served(&self) -> bool {
         agents::attached(self.engine.handle())
+    }
+    /// Whether the file is no longer the one read or written here.
+    pub fn written_elsewhere(&self) -> bool {
+        Stamp::of(&self.path) != self.stamp
     }
     /// Whether agents are kept out because the file changed on disk.
     pub fn changed_on_disk(&self) -> bool {
@@ -624,9 +633,16 @@ impl Document {
         let stamp = write(path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
         agents::saved(self.engine.handle(), path, stamp);
+        self.stamp = stamp;
         self.path = path.to_owned();
         self.saved = SavePoint::at(self.engine.revision());
         Ok(())
+    }
+    /// Show a sheet as it is in this project and place: a sheet used more than once has other
+    /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.
+    pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_copy(project, path)
     }
     pub fn scene(&mut self) -> Result<Scene, String> {
         self.engine.scene()

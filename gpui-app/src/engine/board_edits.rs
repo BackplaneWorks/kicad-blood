@@ -620,6 +620,16 @@ impl Doc {
                 self.set_board_property(&mut n, key, value)?;
                 batch.put.push(n);
             }
+            Edit::SetProperty { id, key, value } if key == "Reference" && self.kind == KB_DOC_SCHEMATIC => {
+                let t = self.get(*id)?;
+                if t.kind != KB_ITEM_SYMBOL {
+                    return Ok(None);
+                }
+                let mut n = self.expression(t)?;
+                let (project, here) = self.copy();
+                instances::rename(&mut n, project, here, value)?;
+                batch.put.push(n);
+            }
             _ => return Ok(None),
         }
         Ok(Some(batch))
@@ -641,7 +651,8 @@ impl Doc {
             }
             keys.push(key);
         }
-        self.commit_keyed(actor, label, batch, keys, Sexpr::compact)
+        let schematic = self.kind == KB_DOC_SCHEMATIC;
+        self.commit_keyed(actor, label, batch, keys, if schematic { sections::as_filed } else { Sexpr::compact })
     }
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {

@@ -537,13 +537,20 @@ priv struct PlanDoc {
     items: Vec<PlanItem> = []
 }
 
-priv fn load_plan(bpath: str) -> PlanDoc needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(plan_path(bpath)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PlanDoc {} }
-    std.json.decode<PlanDoc>(raw) catch { std.json.Bad { .. } => PlanDoc {} }
+/// No file is an empty plan. A file that cannot be read fails, so that no
+/// caller goes on to write an empty plan over it.
+priv fn load_plan(bpath: str) -> PlanDoc needs { std.sys.Fs } fails { Failed } {
+    let path = plan_path(bpath)
+    let there = std.sys.Fs.exists(path) catch { _ => fail Failed { why: "cannot read $path; it was left alone" } }
+    if !there { return PlanDoc {} }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail Failed { why: "cannot read $path; it was left alone" } }
+    let v = std.json.Value.parse(raw) catch { _ => fail Failed { why: "$path is not a plan; it was left alone" } }
+    if v.get_view("items").is_none() { fail Failed { why: "$path is in a plan format this server cannot read yet; it was left alone" } }
+    std.json.decode<PlanDoc>(raw) catch { _ => fail Failed { why: "$path is not a plan this server can read; it was left alone" } }
 }
 
-priv fn save_plan(bpath: str, doc: PlanDoc) needs { std.sys.Fs } {
-    std.sys.Fs.write(plan_path(bpath), std.bytes.of_str(std.json.encode(doc))) ?? ()
+priv fn save_plan(bpath: str, doc: PlanDoc) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write(plan_path(bpath), std.bytes.of_str(std.json.encode(doc))) catch { _ => fail Failed { why: "cannot write ${plan_path(bpath)}" } }
 }
 
 priv fn render_plan_json(doc: PlanDoc, include_derived: bool) -> str {
@@ -580,7 +587,7 @@ priv fn is_agent_client(c: Call) -> bool {
 
 priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
-    let doc = load_plan(bpath)
+    let doc = load_plan(bpath) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
         "kiapi.backplane.plan.GetPlan" => encode_plan_reply(doc, uint(body, 2) != 0),
         "kiapi.backplane.plan.ProposePlan" => {
@@ -644,7 +651,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             }
             if !applied.is_empty() || mode == 1 {
                 doc.revision += 1
-                save_plan(bpath, doc)
+                save_plan(bpath, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
             }
             let o = std.bytes.Bytes.new()
             put_uint(mut o, 1, doc.revision)
@@ -734,7 +741,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             }
             if !applied.is_empty() {
                 doc.revision += 1
-                save_plan(bpath, doc)
+                save_plan(bpath, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
             }
             let o = std.bytes.Bytes.new()
             put_uint(mut o, 1, doc.revision)
@@ -765,7 +772,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
                 }
             }
             doc.revision += 1
-            save_plan(bpath, doc)
+            save_plan(bpath, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
             encode_plan_reply(doc, false)
         }
         "kiapi.backplane.plan.RoutePlan" => {
@@ -777,7 +784,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             }
             doc.stopped = true
             doc.revision += 1
-            save_plan(bpath, doc)
+            save_plan(bpath, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
             done()
         }
         "kiapi.backplane.plan.VerifyPlan" => {
@@ -833,7 +840,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             rep.push("}")
             if clean {
                 doc.revision += 1
-                save_plan(bpath, doc)
+                save_plan(bpath, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
             }
             put_text(mut o, 2, rep)
             good("kiapi.backplane.plan.VerifyPlanResponse", move o)

@@ -41,8 +41,13 @@ pub struct Zone {
     pub obstacles: Vec<Obstacle> = []
     pub thermals: Vec<Thermal> = []
     pub anchors: Vec<Point> = []
+    /// Same-net track/arc copper shapes that connect any island they overlap
+    /// (e.g. a track crossing a hatched zone with endpoints outside or in hatch holes).
+    pub anchor_shapes: Vec<Vec<Point>> = []
     pub remove_islands: bool = false
+    pub preserve_if_all_isolated: bool = false
     pub island_area_nm2: i64 = 0
+    pub hatch_offset: Point = Point { x: 0, y: 0 }
     pub hatch_pitch: i64 = 0
     pub hatch_width: i64 = 0
     pub hatch_gap: i64 = 0
@@ -102,7 +107,8 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     let gridsize = thickness + gap
     if gridsize <= 0 { return paths.clone() }
     let max_err = z.max_error
-    let rad = z.hatch_orientation_deg * 0.017453292519943295
+    // KiCad positive angles rotate clockwise in board coordinates.
+    let rad = -z.hatch_orientation_deg * 0.017453292519943295
     let has_rot = std.f64.abs(z.hatch_orientation_deg) > 1.0e-6
     let c_neg = std.f64.cos(-rad)
     let s_neg = std.f64.sin(-rad)
@@ -130,6 +136,7 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     let x_start = if z.hatch_gap > 0 { x0 - (x0 % gridsize) - gridsize } else { x0 + thickness }
     let y_start = if z.hatch_gap > 0 { y0 - (y0 % gridsize) - gridsize } else { y0 + thickness }
     let holes: Vec<Vec<Point>> = []
+    let offset = point(z.hatch_offset.x % gridsize, z.hatch_offset.y % gridsize)
     let xx = x_start
     while xx <= x1 {
         let yy = y_start
@@ -137,7 +144,8 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
             let h: Vec<Point> = []
             for hp in hole_base {
                 let shifted = point(hp.x + xx, hp.y + yy)
-                h.push(if has_rot { rotate_pt(shifted, c_pos, s_pos) } else { shifted })
+                let rotated = if has_rot { rotate_pt(shifted, c_pos, s_pos) } else { shifted }
+                h.push(point(rotated.x + offset.x, rotated.y + offset.y))
             }
             holes.push(move h)
             yy += gridsize
@@ -304,6 +312,25 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
                 let _ = connected.insert(i)
             }
         }
+    }
+    if !z.anchor_shapes.is_empty() {
+        for i in 0..paths.len() {
+            if areas[i] <= 0 || connected.contains(i) { continue }
+            let component: Vec<Vec<Point>> = [paths[i].clone()]
+            if !overlaps(component, z.anchor_shapes, 0) { continue }
+            for j in 0..paths.len() {
+                if areas[j] < 0 && parent[j] == i { component.push(paths[j].clone()) }
+            }
+            if !boolean(component, z.anchor_shapes, .Intersection).is_empty() {
+                let _ = connected.insert(i)
+            }
+        }
+    }
+    // KiCad ZONE_FILLER::RemoveIslands (zone_filler.cpp:907):
+    // When every outline across all layers of a zone is isolated (unconnected pour),
+    // skip island removal and preserve the pour as-is.
+    if connected.is_empty() && z.preserve_if_all_isolated {
+        return paths.clone()
     }
     let keep: Vec<Vec<Point>> = []
     for i in 0..paths.len() {

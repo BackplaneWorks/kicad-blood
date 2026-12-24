@@ -782,6 +782,11 @@ fn editor_for(path: &Path) -> Result<EditorMode, String> {
     }
 }
 
+/// Whether both paths lead to the same file.
+fn is_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 impl KicadBloodPane {
     pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let early = options.path.clone().map(|p| Preload::start(p, None));
@@ -893,6 +898,35 @@ impl KicadBloodPane {
         }
         Ok(())
     }
+    /// Every sheet of the schematic that is open, the one on screen first.
+    fn open_schematics(&mut self) -> impl Iterator<Item = &mut Sheet> {
+        self.sheets.get_mut(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values_mut())
+    }
+    /// Unsaved changes in what is on screen. A schematic is all of its sheets.
+    fn dirty(&mut self, mode: EditorMode) -> bool {
+        match mode {
+            EditorMode::Schematic => self.open_schematics().any(|s| s.doc.dirty()),
+            _ => self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()),
+        }
+    }
+    fn save(&mut self) -> Result<(), String> {
+        self.sheet()?;
+        if self.mode() != EditorMode::Schematic {
+            return self.sheet()?.doc.save();
+        }
+        // One that cannot be written does not keep the others from it.
+        let failed: Vec<String> = self
+            .open_schematics()
+            .filter_map(|s| {
+                if !s.doc.dirty() {
+                    return None;
+                }
+                let why = s.doc.save().err()?;
+                Some(format!("{}: {why}", s.doc.path().file_name().unwrap_or_default().to_string_lossy()))
+            })
+            .collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
     fn unsaved_in(&mut self, mode: EditorMode, cx: &App) -> bool {
         self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty())
             || self.libraries.get(&mode).is_some_and(|l| l.read(cx).dirty())
@@ -946,6 +980,13 @@ impl KicadBloodPane {
         let Some(key) = key else {
             return false;
         };
+        // Its file was written by someone else, and nothing here is lost by reading it again.
+        if self.parked_schematics.get_mut(&key).is_some_and(|s| s.doc.written_elsewhere() && !s.doc.dirty()) {
+            if let Some(mut old) = self.parked_schematics.remove(&key) {
+                old.doc.withdraw();
+            }
+            return false;
+        }
         if let Some(next) = self.parked_schematics.remove(&key) {
             if let Some(prev) = self.sheets.insert(EditorMode::Schematic, next) {
                 let prev_path = prev.doc.path().to_path_buf();
@@ -1227,14 +1268,14 @@ impl KicadBloodPane {
         let mode = self.mode();
         let project = self.project.read(cx).project().map(|p| p.file.clone());
         let (path, dirty) = match (self.sheets.get_mut(&mode), self.libraries.get(&mode)) {
-            (Some(sheet), _) => (Some(sheet.doc.path().to_owned()), sheet.doc.dirty()),
+            (Some(sheet), _) => (Some(sheet.doc.path().to_owned()), false),
             (_, Some(library)) => (Some(library.read(cx).doc.path.clone()), library.read(cx).dirty()),
             _ => (project, false),
         };
         if let Some(name) = path.as_deref().and_then(Path::file_name) {
             self.ui.toolbar.project_title = name.to_string_lossy().into_owned();
         }
-        self.ui.toolbar.dirty = dirty;
+        self.ui.toolbar.dirty = dirty || self.dirty(mode);
     }
 
     /// The board as it stands, unsaved edits included.
@@ -1449,6 +1490,7 @@ impl KicadBloodPane {
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let mode = self.mode();
+        let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
             return;
@@ -1463,6 +1505,14 @@ impl KicadBloodPane {
             match sheet.catch_up() {
                 Ok(changed) => self.stale_3d |= changed && mode == EditorMode::Pcb,
                 Err(e) => caught = Err(e),
+            }
+            // While another file is still being opened, this one keeps the copy it shows.
+            if let Some((_, (project, path))) = copy.filter(|(file, _)| mode == EditorMode::Schematic && is_file(file, sheet.doc.path())) {
+                match sheet.doc.show_copy(&project, &path) {
+                    Ok(true) => caught = caught.and(sheet.refresh()),
+                    Ok(false) => {}
+                    Err(e) => caught = Err(e),
+                }
             }
             match sheet.doc.behind() {
                 Ok(behind) => self.behind = behind,
@@ -1482,7 +1532,8 @@ impl KicadBloodPane {
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
             }
-            self.ui.toolbar.dirty = sheet.doc.dirty();
+            let others = mode == EditorMode::Schematic && self.parked_schematics.values_mut().any(|s| s.doc.dirty());
+            self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet.doc.steps();
         let check = &mut self.ui.erc_drc;
@@ -2209,7 +2260,7 @@ impl KicadBloodPane {
             Page(mode) => self.enter(mode, cx),
             Undo => self.history(false)?,
             Redo => self.history(true)?,
-            Save => self.sheet()?.doc.save()?,
+            Save => self.save()?,
             SaveAs => {
                 let path = self.sheet()?.doc.path().to_string_lossy().into_owned();
                 self.ask(Ask::SaveAs, path);
@@ -3629,7 +3680,7 @@ impl KicadBloodPane {
             return Ok((own.clone(), vec![own], self.annotate_dialog.numbering(None)));
         };
         let names = tree.nodes.iter().map(|n| n.file.clone()).filter(|f| {
-            *f == own || matches!((f.canonicalize(), own.canonicalize()), (Ok(a), Ok(b)) if a == b)
+            is_file(f, &own)
         });
         let root = tree.nodes.first().ok_or("The schematic has no root sheet")?;
         let here = match self.hierarchy.active_path.as_str() {
@@ -3663,6 +3714,10 @@ impl KicadBloodPane {
         let plan = self.annotate_dialog.plan.clone();
         if plan.changes.is_empty() {
             return Err("There is nothing to annotate".into());
+        }
+        // The other sheets are changed in their files.
+        if self.parked_schematics.values_mut().any(|s| s.doc.dirty()) {
+            return Err("Save the schematic first: other sheets have unsaved changes".into());
         }
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
         let others = sheet.doc.annotate(&root, &names, &how, &plan)?;
@@ -3799,8 +3854,28 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    /// The schematic's own board, read when it is not open yet.
+    fn bring_board(&mut self) -> Result<(), String> {
+        if self.sheets.contains_key(&EditorMode::Pcb) {
+            return Ok(());
+        }
+        let root = self.schematic_root_path().ok_or("Open the schematic first")?;
+        let board = root.with_extension("kicad_pcb");
+        if !board.is_file() {
+            return Err("This schematic has no board beside it".into());
+        }
+        let loaded = Sheet::load(&board, self.canvas_frame.get())?;
+        self.sheets.insert(EditorMode::Pcb, Sheet::new(loaded));
+        self.viewer = None;
+        Ok(())
+    }
     fn open_update_pcb_dialog(&mut self) {
         self.update_pcb_dialog.is_open = true;
+        if let Err(why) = self.bring_board() {
+            let dialog = &mut self.update_pcb_dialog;
+            (dialog.lines, dialog.warnings, dialog.status) = (vec![], vec![], Some(why));
+            return;
+        }
         self.refresh_update_preview();
     }
 
@@ -3810,7 +3885,7 @@ impl KicadBloodPane {
         // The board's own schematic, open or not.
         let own = board.doc.path().with_extension("kicad_sch");
         let root = if own.is_file() { own } else { self.schematic_root_path().ok_or("This board has no schematic beside it")? };
-        if self.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| s.doc.dirty()) {
+        if self.dirty(EditorMode::Schematic) {
             return Err("Save the schematic first".into());
         }
         let options = self.update_pcb_dialog.options;
