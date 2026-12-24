@@ -14,6 +14,13 @@ pub enum Op {
     Xor
 }
 
+@derive(Copy, Eq, std.Json)
+pub enum CornerStrategy {
+    Round
+    Chamfer
+    Miter
+}
+
 @derive(Copy, Eq, Hash)
 priv struct Edge {
     a: Point
@@ -22,6 +29,20 @@ priv struct Edge {
 }
 
 pub fn point(x: i64, y: i64) -> Point { Point { x, y } }
+
+/// KiCad's GetArcToSegmentCount equivalent for half-circle (pi radians).
+/// Returns the number of segments for a 180-degree arc of `radius` with max sagitta `max_error`.
+pub fn arc_steps(radius: i64, max_error: i64) -> u64 {
+    if radius <= 0 { return 2 }
+    if max_error <= 0 { return 8 }
+    let r = radius.to_f64()
+    let e = max_error.to_f64()
+    if e >= r { return 2 }
+    let half_angle = std.f64.acos(1.0 - e / r)
+    if half_angle <= 0.0001 { return 512 }
+    let steps = std.f64.round(3.141592653589793 / (2.0 * half_angle)).to_u64()
+    std.num.clamp(steps, 2, 512)
+}
 
 priv fn sub(a: Point, b: Point) -> Point { point(a.x - b.x, a.y - b.y) }
 priv fn cross(a: Point, b: Point) -> i64 { a.x * b.y - a.y * b.x }
@@ -45,11 +66,33 @@ priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
     q + (if r * 2 >= d { 1 } else { 0 })
 }
 
-priv fn split(e: Edge, f: Edge, mut cuts: Vec<Point>) {
-    if std.num.max(e.a.x, e.b.x) < std.num.min(f.a.x, f.b.x)
-        || std.num.max(f.a.x, f.b.x) < std.num.min(e.a.x, e.b.x)
-        || std.num.max(e.a.y, e.b.y) < std.num.min(f.a.y, f.b.y)
-        || std.num.max(f.a.y, f.b.y) < std.num.min(e.a.y, e.b.y) { return }
+priv fn interpolate(a: i64, b: i64, n: i64, d: i64) -> i64 {
+    if a <= b { a + scaled(b - a, n, d) } else { b + scaled(a - b, d - n, d) }
+}
+
+priv fn pt_lt(a: Point, b: Point) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+priv fn edge_lt(e: Edge, f: Edge) -> bool {
+    let ea = if pt_lt(e.a, e.b) { e.a } else { e.b }
+    let eb = if pt_lt(e.a, e.b) { e.b } else { e.a }
+    let fa = if pt_lt(f.a, f.b) { f.a } else { f.b }
+    let fb = if pt_lt(f.a, f.b) { f.b } else { f.a }
+    if ea != fa { return pt_lt(ea, fa) }
+    pt_lt(eb, fb)
+}
+
+priv fn add_cut(mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, i: u64, p: Point) {
+    let id = pts.len()
+    pts.push(p)
+    next.push(head[i])
+    head[i] = id
+}
+
+/// Symmetric pairwise intersection test: records interior cut points on both `idx` and `j`.
+/// Returns true if a new snapped interior intersection point was created.
+priv fn split_pair(e: Edge, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, idx: u64, j: u64) -> bool {
     let u = sub(e.b, e.a)
     let v = sub(f.b, f.a)
     let w = sub(f.a, e.a)
@@ -58,28 +101,45 @@ priv fn split(e: Edge, f: Edge, mut cuts: Vec<Point>) {
     if d == 0 {
         if n == 0 {
             for p in [f.a, f.b] {
-                if between(p.x, e.a.x, e.b.x) && between(p.y, e.a.y, e.b.y) {
-                    cuts.push(p)
+                if p != e.a && p != e.b && between(p.x, e.a.x, e.b.x) && between(p.y, e.a.y, e.b.y) {
+                    add_cut(mut head, mut pts, mut next, idx, p)
+                }
+            }
+            for p in [e.a, e.b] {
+                if p != f.a && p != f.b && between(p.x, f.a.x, f.b.x) && between(p.y, f.a.y, f.b.y) {
+                    add_cut(mut head, mut pts, mut next, j, p)
                 }
             }
         }
-        return
+        return false
     }
-    if !between(n, 0, d) || !between(cross(w, u), 0, d) { return }
-    if n == 0 || n == d { return }
     let m = cross(w, u)
-    if m == 0 || m == d {
-        cuts.push(if m == 0 { f.a } else { f.b })
-        return
+    if !between(n, 0, d) || !between(m, 0, d) { return false }
+    let on_e_end = n == 0 || n == d
+    let on_f_end = m == 0 || m == d
+    if on_e_end && on_f_end { return false }
+    if on_f_end {
+        let p = if m == 0 { f.a } else { f.b }
+        if p != e.a && p != e.b { add_cut(mut head, mut pts, mut next, idx, p) }
+        return false
     }
+    if on_e_end {
+        let p = if n == 0 { e.a } else { e.b }
+        if p != f.a && p != f.b { add_cut(mut head, mut pts, mut next, j, p) }
+        return false
+    }
+    // Proper interior crossing: compute one canonical snapped point so both edges share it.
     let sign: i64 = if d < 0 { -1 } else { 1 }
-    // Always round from the smaller coordinate for direction-independent ties.
-    cuts.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign),
-                    interpolate(e.a.y, e.b.y, n * sign, d * sign)))
-}
-
-priv fn interpolate(a: i64, b: i64, n: i64, d: i64) -> i64 {
-    if a <= b { a + scaled(b - a, n, d) } else { b + scaled(a - b, d - n, d) }
+    let p = if edge_lt(e, f) {
+        point(interpolate(e.a.x, e.b.x, n * sign, d * sign),
+              interpolate(e.a.y, e.b.y, n * sign, d * sign))
+    } else {
+        point(interpolate(f.a.x, f.b.x, m * sign, d * sign),
+              interpolate(f.a.y, f.b.y, m * sign, d * sign))
+    }
+    if p != e.a && p != e.b { add_cut(mut head, mut pts, mut next, idx, p) }
+    if p != f.a && p != f.b { add_cut(mut head, mut pts, mut next, j, p) }
+    true
 }
 
 priv fn collect_edges(paths: Vec<Vec<Point>>, second: bool, mut edges: Vec<Edge>) {
@@ -97,6 +157,16 @@ priv fn collect_edges(paths: Vec<Vec<Point>>, second: bool, mut edges: Vec<Edge>
 // Doubling coordinates preserves half-nm midpoints without floating point.
 priv fn positive(v: i64, eps: i64) -> bool { v > 0 || (v == 0 && eps > 0) }
 
+priv fn eval_op(a: i64, b: i64, op: Op, positive_only: bool) -> bool {
+    if positive_only { return a > 0 }
+    match op {
+        .Union => a != 0 || b != 0
+        .Intersection => a != 0 && b != 0
+        .Difference => a != 0 && b == 0
+        .Xor => (a != 0) != (b != 0)
+    }
+}
+
 priv fn inside(edges: [Edge], mid: Point, normal: Point, op: Op, positive_only: bool) -> bool {
     let a: i64 = 0
     let b: i64 = 0
@@ -109,13 +179,7 @@ priv fn inside(edges: [Edge], mid: Point, normal: Point, op: Op, positive_only: 
         let step: i64 = if above { -1 } else { 1 }
         if e.second { b += step } else { a += step }
     }
-    if positive_only { return a > 0 }
-    match op {
-        .Union => a != 0 || b != 0
-        .Intersection => a != 0 && b != 0
-        .Difference => a != 0 && b == 0
-        .Xor => (a != 0) != (b != 0)
-    }
+    eval_op(a, b, op, positive_only)
 }
 
 pub fn contains(paths: Vec<Vec<Point>>, p: Point) -> bool {
@@ -124,62 +188,151 @@ pub fn contains(paths: Vec<Vec<Point>>, p: Point) -> bool {
     inside(edges, point(2 * p.x, 2 * p.y), point(0, 0), .Union, false)
 }
 
-// Twice-nm coordinates let a horizontal ray meet a half-grid midpoint.
-// Sort ray queries by Y first to reject complete rows of unrelated edges.
-priv fn box_for(e: Edge, swap: bool) -> kicad_geom.Box {
-    let a = if swap { point(e.a.y,e.a.x) } else { e.a }
-    let b = if swap { point(e.b.y,e.b.x) } else { e.b }
-    kicad_geom.bounds(kicad_geom.Point { x: 2*a.x, y: 2*a.y }, kicad_geom.Point { x: 2*b.x, y: 2*b.y })
+priv fn bucket_of(x: i64, min_x: i64, span: i64, nb: u64) -> u64 {
+    if span <= 0 { return 0 }
+    let rel = x - min_x
+    if rel <= 0 { return 0 }
+    if rel >= span { return nb - 1 }
+    let b = ((rel.to_f64() * nb.to_f64()) / span.to_f64()).to_u64()
+    if b >= nb { nb - 1 } else { b }
 }
 
-priv fn spatial(edges: Vec<Edge>, swap: bool) -> kicad_geom.RTree {
-    let entries: Vec<kicad_geom.Entry> = []
-    if edges.len() >= 128 {
-        for i in 0..edges.len() { entries.push(kicad_geom.Entry { id: i, area: box_for(edges[i], swap) }) }
+/// Y-sweep with X-bucketed active set for symmetric edge splitting.
+/// When `has_dirty` is true, only tests pairs where at least one edge is dirty.
+/// Returns (fragments, dirty_flags, had_interior_snap).
+priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Vec<Edge>, Vec<bool>, bool) {
+    let n = edges.len()
+    if n == 0 { return ([], [], false) }
+    let x_lo: Vec<i64> = []
+    let x_hi: Vec<i64> = []
+    let y_lo: Vec<i64> = []
+    let y_hi: Vec<i64> = []
+    let order: Vec<u64> = []
+    let cut_head: Vec<u64> = []
+    let cut_pts: Vec<Point> = []
+    let cut_next: Vec<u64> = []
+    let no_cut: u64 = 18446744073709551615
+    let min_x = edges[0].a.x
+    let max_x = min_x
+    for i in 0..n {
+        let e = edges[i]
+        let xl = std.num.min(e.a.x, e.b.x)
+        let xh = std.num.max(e.a.x, e.b.x)
+        if xl < min_x { min_x = xl }
+        if xh > max_x { max_x = xh }
+        x_lo.push(xl)
+        x_hi.push(xh)
+        y_lo.push(std.num.min(e.a.y, e.b.y))
+        y_hi.push(std.num.max(e.a.y, e.b.y))
+        order.push(i)
+        cut_head.push(no_cut)
     }
-    kicad_geom.pack(move entries)
-}
-
-priv fn fragments(edges: Vec<Edge>) -> Vec<Edge> {
-    let result: Vec<Edge> = []
-    let tree = spatial(edges, false)
-    for e in edges {
-        let cuts: Vec<Point> = [e.a, e.b]
-        if edges.len() < 128 {
-            for f in edges { split(e, f, mut cuts) }
+    order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
+    let nb: u64 = if n >= 1024 { 256 } else if n >= 256 { 64 } else { 1 }
+    let span = max_x - min_x
+    let buckets: Vec<Vec<u64>> = []
+    for _ in 0..nb { buckets.push([]) }
+    let wide: Vec<u64> = []
+    let snapped = false
+    for idx in order {
+        let ylo = y_lo[idx]
+        let xlo = x_lo[idx]
+        let xhi = x_hi[idx]
+        let e = edges[idx]
+        let d_idx = !has_dirty || dirty[idx]
+        let b0 = bucket_of(xlo, min_x, span, nb)
+        let b1 = bucket_of(xhi, min_x, span, nb)
+        // Test against wide active edges (spanning > 2 buckets)
+        let k: u64 = 0
+        while k < wide.len() {
+            let j = wide[k]
+            if y_hi[j] < ylo {
+                let last = wide.len() - 1
+                wide[k] = wide[last]
+                let _ = wide.pop() catch { NotFound { .. } => { break } }
+                continue
+            }
+            if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] {
+                if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
+            }
+            k += 1
+        }
+        // Test against bucketed active edges in [b0..=b1]
+        for b in b0..=b1 {
+            let bk: u64 = 0
+            while bk < buckets[b].len() {
+                let j = buckets[b][bk]
+                if y_hi[j] < ylo {
+                    let last = buckets[b].len() - 1
+                    buckets[b][bk] = buckets[b][last]
+                    let _ = buckets[b].pop() catch { NotFound { .. } => { break } }
+                    continue
+                }
+                if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] {
+                    if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
+                }
+                bk += 1
+            }
+        }
+        if b1 - b0 > 2 {
+            wide.push(idx)
         } else {
-            for id in kicad_geom.query(tree, box_for(e,false)) { split(e, edges[id], mut cuts) }
+            for b in b0..=b1 { buckets[b].push(idx) }
+        }
+    }
+    let result: Vec<Edge> = []
+    let next_dirty: Vec<bool> = []
+    let pts: Vec<Point> = []
+    for i in 0..n {
+        let e = edges[i]
+        let cur = cut_head[i]
+        if cur == no_cut {
+            result.push(e)
+            next_dirty.push(false)
+            continue
+        }
+        pts.clear()
+        pts.push(e.a)
+        pts.push(e.b)
+        while cur != no_cut {
+            pts.push(cut_pts[cur])
+            cur = cut_next[cur]
         }
         let u = sub(e.b, e.a)
-        cuts.sort_by { a, b =>
+        pts.sort_by { a, b =>
             let delta = sub(a, b)
             let projection = delta.x * u.x + delta.y * u.y
             if projection < 0 { .Less } else if projection > 0 { .Greater } else { .Equal }
         }
-        for i in 1..cuts.len() {
-            let a = cuts[i - 1]
-            let b = cuts[i]
-            if a != b { result.push(Edge { a, b, second: e.second }) }
+        for k in 1..pts.len() {
+            let a = pts[k - 1]
+            let b = pts[k]
+            if a != b {
+                result.push(Edge { a, b, second: e.second })
+                next_dirty.push(true)
+            }
         }
     }
-    result
+    (move result, move next_dirty, snapped)
 }
 
 priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
+    let n = edges.len()
     let used: Vec<bool> = []
+    let next_out: Vec<u64> = []
     let paths: Vec<Vec<Point>> = []
-    let outgoing: Map<Point,Vec<u64>> = Map.new()
-    for i in 0..edges.len() {
+    let first_out: Map<Point, u64> = Map.new()
+    for i in 0..n {
         used.push(false)
-        let ids = outgoing.remove(edges[i].a) ?? []
-        ids.push(i)
-        outgoing.insert(edges[i].a, move ids)
+        let prev = first_out.lookup(edges[i].a) ?? n
+        next_out.push(prev)
+        first_out.insert(edges[i].a, i)
     }
-    for start in 0..edges.len() {
+    for start in 0..n {
         if used[start] { continue }
         let path: Vec<Point> = []
         let next = start
-        while next < edges.len() {
+        while next < n {
             used[next] = true
             let e = edges[next]
             path.push(e.a)
@@ -187,17 +340,24 @@ priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
                 if path.len() >= 3 { paths.push(move path) }
                 break
             }
-            next = edges.len()
+            next = n
             let best: f64 = -4.0
             let u = sub(e.b, e.a)
-            let .Some(ids) = outgoing.get_view(e.b) else { break }
-            for i in ids.view_of() {
-                if used[i] { continue }
-                let v = sub(edges[i].b, e.b)
-                let angle = std.f64.atan2(cross(u, v).to_f64(), (u.x * v.x + u.y * v.y).to_f64())
-                if angle > best {
-                    next = i
-                    best = angle
+            let cur = first_out.lookup(e.b) ?? n
+            // Fast path: degree-1 vertex (99.9% of vertices) skips atan2 completely.
+            if cur < n && next_out[cur] == n {
+                if !used[cur] { next = cur }
+            } else {
+                while cur < n {
+                    if !used[cur] {
+                        let v = sub(edges[cur].b, e.b)
+                        let angle = std.f64.atan2(cross(u, v).to_f64(), (u.x * v.x + u.y * v.y).to_f64())
+                        if angle > best {
+                            next = cur
+                            best = angle
+                        }
+                    }
+                    cur = next_out[cur]
                 }
             }
         }
@@ -217,29 +377,249 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
     let edges: Vec<Edge> = []
     collect_edges(subject, false, mut edges)
     collect_edges(clip, true, mut edges)
-    let pieces = fragments(edges)
-    // Snapping can place another vertex on a fragment. Split again until stable.
-    for pass in 0..4 {
-        let refined = fragments(pieces)
-        if refined.len() == pieces.len() { break }
-        pieces = move refined
+    if edges.is_empty() { return [] }
+    let (pieces, dirty, snapped) = fragments_sweep(edges, [], false)
+    // Snapping can place another vertex on a fragment. Only re-test dirty (newly split) edges.
+    if snapped {
+        for _ in 0..4 {
+            let prev_len = pieces.len()
+            let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true)
+            pieces = move refined
+            dirty = move next_dirty
+            if !more || pieces.len() == prev_len { break }
+        }
     }
+    let m = pieces.len()
+    let x2_lo: Vec<i64> = []
+    let x2_hi: Vec<i64> = []
+    let y2_lo: Vec<i64> = []
+    let y2_hi: Vec<i64> = []
+    let mid_x: Vec<i64> = []
+    let mid_y: Vec<i64> = []
+    let edge_order: Vec<u64> = []
+    let end_order: Vec<u64> = []
+    let query_order: Vec<u64> = []
+    let min_x2 = 2 * pieces[0].a.x
+    let max_x2 = min_x2
+    for i in 0..m {
+        let e = pieces[i]
+        let ax2 = 2 * e.a.x
+        let bx2 = 2 * e.b.x
+        let ay2 = 2 * e.a.y
+        let by2 = 2 * e.b.y
+        let xl = std.num.min(ax2, bx2)
+        let xh = std.num.max(ax2, bx2)
+        if xl < min_x2 { min_x2 = xl }
+        if xh > max_x2 { max_x2 = xh }
+        x2_lo.push(xl)
+        x2_hi.push(xh)
+        y2_lo.push(std.num.min(ay2, by2))
+        y2_hi.push(std.num.max(ay2, by2))
+        mid_x.push(e.a.x + e.b.x)
+        mid_y.push(e.a.y + e.b.y)
+        edge_order.push(i)
+        end_order.push(i)
+        query_order.push(i)
+    }
+    edge_order.sort_by { i, j => y2_lo[i].cmp(y2_lo[j]) }
+    end_order.sort_by { i, j => y2_hi[i].cmp(y2_hi[j]) }
+    query_order.sort_by { i, j => mid_y[i].cmp(mid_y[j]) }
+    let nb: u64 = if m >= 256 { 64 } else { 1 }
+    let span2 = max_x2 - min_x2
+    let b_lo: Vec<u64> = []
+    let b_hi: Vec<u64> = []
+    let is_single: Vec<bool> = []
+    let in_strict: Vec<bool> = []
+    for i in 0..m {
+        let bl = bucket_of(x2_lo[i], min_x2, span2, nb)
+        let bh = bucket_of(x2_hi[i], min_x2, span2, nb)
+        b_lo.push(bl)
+        b_hi.push(bh)
+        is_single.push(bl == bh)
+        in_strict.push(false)
+    }
+    let single_buckets: Vec<Vec<u64>> = []
+    let strict_a: Vec<i64> = []
+    let strict_b: Vec<i64> = []
+    for _ in 0..nb {
+        single_buckets.push([])
+        strict_a.push(0)
+        strict_b.push(0)
+    }
+    let wide_active: Vec<u64> = []
+    let touch_active: Vec<u64> = []
     let boundary: Vec<Edge> = []
     let seen: Set<Edge> = Set.new()
-    let rays = spatial(pieces, true)
-    let candidates: Vec<Edge> = []
-    for e in pieces {
-        let mid = point(e.a.x + e.b.x, e.a.y + e.b.y)
-        let u = sub(e.b, e.a)
-        candidates.clear()
-        if pieces.len() >= 128 {
-            let ray = kicad_geom.Box { lo: kicad_geom.Point { x: mid.y, y: mid.x },
-                hi: kicad_geom.Point { x: mid.y, y: std.i64.MAX } }
-            for id in kicad_geom.query(rays, ray) { candidates.push(pieces[id]) }
+    let next_enter: u64 = 0
+    let next_strict: u64 = 0
+    let next_exit: u64 = 0
+    let next_hi_touch: u64 = 0
+    for qi in query_order {
+        let my = mid_y[qi]
+        let mx = mid_x[qi]
+        let qb = bucket_of(mx, min_x2, span2, nb)
+        // 1. Add all edges with y2_lo <= my to single_buckets / wide_active, and if single & y2_lo == my to touch_active
+        while next_enter < m && y2_lo[edge_order[next_enter]] <= my {
+            let ei = edge_order[next_enter]
+            next_enter += 1
+            if y2_hi[ei] < my { continue }
+            if is_single[ei] {
+                single_buckets[b_lo[ei]].push(ei)
+                if y2_lo[ei] == my { touch_active.push(ei) }
+            } else {
+                wide_active.push(ei)
+            }
         }
-        let scan = if pieces.len() >= 128 { candidates.view_of() } else { pieces.view_of() }
-        let left = inside(scan, mid, point(-u.y, u.x), op, positive_only)
-        let right = inside(scan, mid, point(u.y, -u.x), op, positive_only)
+        // 2. Add single-bucket edges with y2_lo < my < y2_hi to strict_a/strict_b
+        while next_strict < m && y2_lo[edge_order[next_strict]] < my {
+            let ei = edge_order[next_strict]
+            next_strict += 1
+            if is_single[ei] && y2_hi[ei] > my {
+                let f = pieces[ei]
+                let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
+                if f.second { strict_b[b_lo[ei]] += step } else { strict_a[b_lo[ei]] += step }
+                in_strict[ei] = true
+            }
+        }
+        // 3. Remove single-bucket edges with y2_hi <= my from strict_a/strict_b (and if y2_hi == my add to touch_active)
+        while next_exit < m && y2_hi[end_order[next_exit]] <= my {
+            let ei = end_order[next_exit]
+            next_exit += 1
+            if in_strict[ei] {
+                let f = pieces[ei]
+                let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
+                if f.second { strict_b[b_lo[ei]] -= step } else { strict_a[b_lo[ei]] -= step }
+                in_strict[ei] = false
+                if y2_hi[ei] == my { touch_active.push(ei) }
+            }
+        }
+        // Also ensure any single-bucket edge with y2_lo < my and y2_hi == my that was never strict (not possible) is covered
+        while next_hi_touch < m && y2_hi[end_order[next_hi_touch]] < my {
+            next_hi_touch += 1
+        }
+        let e = pieces[qi]
+        let u = sub(e.b, e.a)
+        let lnx = -u.y
+        let lny = u.x
+        let rnx = u.y
+        let rny = -u.x
+        let la: i64 = 0
+        let lb: i64 = 0
+        let ra: i64 = 0
+        let rb: i64 = 0
+        // Fast sum of strictly-straddling single-bucket edges strictly to the right of qb
+        for b in (qb + 1)..nb {
+            let sa = strict_a[b]
+            let sb = strict_b[b]
+            la += sa
+            ra += sa
+            lb += sb
+            rb += sb
+        }
+        // Check touching single-bucket edges strictly to the right of qb (and prune stale ones)
+        let tk: u64 = 0
+        while tk < touch_active.len() {
+            let fi = touch_active[tk]
+            if y2_lo[fi] != my && y2_hi[fi] != my {
+                let last = touch_active.len() - 1
+                touch_active[tk] = touch_active[last]
+                let _ = touch_active.pop() catch { NotFound { .. } => { break } }
+                continue
+            }
+            if b_lo[fi] > qb {
+                let f = pieces[fi]
+                let fay2 = 2 * f.a.y - my
+                let fby2 = 2 * f.b.y - my
+                let fu = sub(f.b, f.a)
+                let fw = point(mx - 2 * f.a.x, -fay2)
+                let cw = cross(fu, fw)
+                let labove = positive(fay2, -lny)
+                if labove != positive(fby2, -lny) {
+                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
+                        let step: i64 = if labove { -1 } else { 1 }
+                        if f.second { lb += step } else { la += step }
+                    }
+                }
+                let rabove = positive(fay2, -rny)
+                if rabove != positive(fby2, -rny) {
+                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
+                        let step: i64 = if rabove { -1 } else { 1 }
+                        if f.second { rb += step } else { ra += step }
+                    }
+                }
+            }
+            tk += 1
+        }
+        // Check single-bucket edges in qb
+        let sk: u64 = 0
+        while sk < single_buckets[qb].len() {
+            let fi = single_buckets[qb][sk]
+            if y2_hi[fi] < my {
+                let last = single_buckets[qb].len() - 1
+                single_buckets[qb][sk] = single_buckets[qb][last]
+                let _ = single_buckets[qb].pop() catch { NotFound { .. } => { break } }
+                continue
+            }
+            if x2_hi[fi] >= mx {
+                let f = pieces[fi]
+                let fay2 = 2 * f.a.y - my
+                let fby2 = 2 * f.b.y - my
+                let fu = sub(f.b, f.a)
+                let fw = point(mx - 2 * f.a.x, -fay2)
+                let cw = cross(fu, fw)
+                let labove = positive(fay2, -lny)
+                if labove != positive(fby2, -lny) {
+                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
+                        let step: i64 = if labove { -1 } else { 1 }
+                        if f.second { lb += step } else { la += step }
+                    }
+                }
+                let rabove = positive(fay2, -rny)
+                if rabove != positive(fby2, -rny) {
+                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
+                        let step: i64 = if rabove { -1 } else { 1 }
+                        if f.second { rb += step } else { ra += step }
+                    }
+                }
+            }
+            sk += 1
+        }
+        // Check wide active edges
+        let wk: u64 = 0
+        while wk < wide_active.len() {
+            let fi = wide_active[wk]
+            if y2_hi[fi] < my {
+                let last = wide_active.len() - 1
+                wide_active[wk] = wide_active[last]
+                let _ = wide_active.pop() catch { NotFound { .. } => { break } }
+                continue
+            }
+            if x2_hi[fi] >= mx {
+                let f = pieces[fi]
+                let fay2 = 2 * f.a.y - my
+                let fby2 = 2 * f.b.y - my
+                let fu = sub(f.b, f.a)
+                let fw = point(mx - 2 * f.a.x, -fay2)
+                let cw = cross(fu, fw)
+                let labove = positive(fay2, -lny)
+                if labove != positive(fby2, -lny) {
+                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
+                        let step: i64 = if labove { -1 } else { 1 }
+                        if f.second { lb += step } else { la += step }
+                    }
+                }
+                let rabove = positive(fay2, -rny)
+                if rabove != positive(fby2, -rny) {
+                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
+                        let step: i64 = if rabove { -1 } else { 1 }
+                        if f.second { rb += step } else { ra += step }
+                    }
+                }
+            }
+            wk += 1
+        }
+        let left = eval_op(la, lb, op, positive_only)
+        let right = eval_op(ra, rb, op, positive_only)
         if left == right { continue }
         let a = if left { e.a } else { e.b }
         let b = if left { e.b } else { e.a }
@@ -256,6 +636,22 @@ pub fn area2(paths: Vec<Vec<Point>>) -> i64 {
         for i in 2..p.len() { area += cross(sub(p[i - 1], p[0]), sub(p[i], p[0])) }
     }
     area
+}
+
+/// Fast check: true if `ring` has >= 3 vertices and every turn is strictly >= 0 with positive area.
+pub fn is_convex_positive(ring: [Point]) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    let pos = false
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let c = ring[(i + 2) % n]
+        let t = cross(sub(b, a), sub(c, b))
+        if t < 0 { return false }
+        if t > 0 { pos = true }
+    }
+    pos
 }
 
 pub fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
@@ -286,42 +682,99 @@ pub fn capsule(a: Point, b: Point, radius: i64, half_steps: u64) -> Vec<Point> {
     ring
 }
 
-/// Parallel edges joined by round arcs on expanding corners. A returning
-/// corner takes a detour via its original vertex. These loops have negative
-/// winding and drop out along with collapsed features in the positive union.
-priv fn parallel(path: Vec<Point>, distance: i64, steps: u64) -> Vec<Point> {
+priv fn simplify_ring(ring: Vec<Point>) -> Vec<Point> {
+    let n = ring.len()
+    if n < 3 { return ring.clone() }
+    let out: Vec<Point> = []
+    for i in 0..n {
+        let a = ring[(i + n - 1) % n]
+        let b = ring[i]
+        let c = ring[(i + 1) % n]
+        if a == b { continue }
+        let u = sub(b, a)
+        let v = sub(c, b)
+        if cross(u, v) == 0 && (u.x * v.x + u.y * v.y) >= 0 { continue }
+        out.push(b)
+    }
+    if out.len() < 3 { return ring.clone() }
+    out
+}
+
+/// Parallel edges joined by round/chamfer/miter corners on expanding turns.
+/// On shallow returning corners (cos(sweep/2) > 0.5), emit the exact miter
+/// intersection of the two adjacent offset lines (1 vertex, 0 self-intersecting
+/// loop). Sharp returning corners fall back to the detour via `p` whose
+/// negative-winding loop drops out in the positive union.
+priv fn parallel(path: Vec<Point>, distance: i64, steps: u64, strategy: CornerStrategy) -> Vec<Point> {
+    let clean = simplify_ring(path)
     let result: Vec<Point> = []
     let pi: f64 = 3.141592653589793
-    let n = path.len()
+    let n = clean.len()
     for i in 0..n {
-        let p = path[i]
-        let u = sub(p, path[(i+n-1)%n])
-        let v = sub(path[(i+1)%n],p)
-        let from_angle = std.f64.atan2(-u.x.to_f64(),u.y.to_f64())
-        let turn = cross(u,v)
+        let p = clean[i]
+        let u = sub(p, clean[(i+n-1)%n])
+        let v = sub(clean[(i+1)%n], p)
+        let from_angle = std.f64.atan2(-u.x.to_f64(), u.y.to_f64())
+        let turn = cross(u, v)
         let dot = u.x*v.x + u.y*v.y
-        let sweep = std.f64.atan2(turn.to_f64(),dot.to_f64())
-        result.push(radial(p,distance,from_angle))
-        if turn == 0 && dot > 0 { continue }
-        if (turn > 0) == (distance > 0) {
-            let count = std.f64.ceil(std.f64.abs(sweep)*steps.to_f64()/pi).to_u64()
-            for j in 1..count {
-                result.push(radial(p,distance,from_angle+sweep*j.to_f64()/count.to_f64()))
-            }
-        } else {
-            result.push(p)
+        let sweep = std.f64.atan2(turn.to_f64(), dot.to_f64())
+        if turn == 0 && dot > 0 {
+            result.push(radial(p, distance, from_angle))
+            continue
         }
-        result.push(radial(p,distance,from_angle+sweep))
+        if (turn > 0) == (distance > 0) {
+            result.push(radial(p, distance, from_angle))
+            match strategy {
+                .Round => {
+                    let count = std.num.max(1, std.f64.round(std.f64.abs(sweep)*steps.to_f64()/pi).to_u64())
+                    for j in 1..count {
+                        result.push(radial(p, distance, from_angle + sweep * j.to_f64() / count.to_f64()))
+                    }
+                }
+                .Chamfer => {}
+                .Miter => {
+                    let half = sweep * 0.5
+                    let c = std.f64.cos(half)
+                    if c > 0.25 {
+                        let miter_r = std.f64.round(distance.to_f64() / c).to_i64()
+                        result.push(radial(p, miter_r, from_angle + half))
+                    }
+                }
+            }
+            result.push(radial(p, distance, from_angle + sweep))
+        } else {
+            let half = sweep * 0.5
+            let c = std.f64.cos(half)
+            let lu = std.f64.sqrt((u.x * u.x + u.y * u.y).to_f64())
+            let lv = std.f64.sqrt((v.x * v.x + v.y * v.y).to_f64())
+            let reach = if c > 0.5 { std.f64.abs(distance.to_f64() * std.f64.sin(half) / c) } else { 1.0e18 }
+            if c > 0.5 && reach < 0.45 * std.f64.min(lu, lv) {
+                let miter_r = std.f64.round(distance.to_f64() / c).to_i64()
+                result.push(radial(p, miter_r, from_angle + half))
+            } else {
+                result.push(radial(p, distance, from_angle))
+                result.push(p)
+                result.push(radial(p, distance, from_angle + sweep))
+            }
+        }
     }
     result
 }
 
-pub fn offset(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64) -> Vec<Vec<Point>> {
+pub fn offset_with(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64, strategy: CornerStrategy, normalized: bool) -> Vec<Vec<Point>> {
     if paths.is_empty() { return [] }
-    let base = boolean(paths, [], .Union)
+    let base = if normalized { paths } else { boolean(paths, [], .Union) }
     if distance == 0 { return base }
-    let steps = std.num.clamp(half_steps,2,512)
+    let steps = std.num.clamp(half_steps, 2, 512)
+    // Fast path: inflating a single convex positive ring never self-intersects.
+    if distance > 0 && base.len() == 1 && is_convex_positive(base[0]) {
+        return [parallel(base[0], distance, steps, strategy)]
+    }
     let shifted: Vec<Vec<Point>> = []
-    for path in base { shifted.push(parallel(path,distance,steps)) }
+    for path in base { shifted.push(parallel(path, distance, steps, strategy)) }
     clip_paths(shifted, [], .Union, true)
+}
+
+pub fn offset(paths: Vec<Vec<Point>>, distance: i64, half_steps: u64) -> Vec<Vec<Point>> {
+    offset_with(paths, distance, half_steps, .Round, false)
 }
