@@ -82,6 +82,22 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
 }
 
 #[test]
+fn a_pad_holds_a_track_that_only_passes_over_its_edge() {
+    let strip = |id, a, b| Strip { id, layer: "F.Cu".into(), ends: [a, b], mid: None, width: 0.3 };
+    let pad = |layer: &str| Land { at: [0.8, 1.], area: [50_000, 900_000, 1_550_000, 1_100_000], layers: vec![layer.into()] };
+    let mut net = NetCopper { name: "A".into(), tracks: vec![strip(1, [0., 0.], [0., 3.])], lands: vec![pad("F.Cu")] };
+    let (pieces, stops) = net.pieces("F.Cu");
+    assert_eq!(pieces.iter().map(|p| p.ends).collect::<Vec<_>>(), [[[0., 0.], [0., 1.]], [[0., 1.], [0., 3.]]]);
+    assert!(stops.contains(&key([0., 1.])));
+    // Not one on the other side of the board, nor one that another track ends on.
+    net.lands = vec![pad("B.Cu")];
+    assert_eq!(net.pieces("F.Cu").0.len(), 1);
+    net.lands = vec![pad("F.Cu")];
+    net.tracks.push(strip(2, [0.8, 1.], [3., 1.]));
+    assert_eq!(net.pieces("F.Cu").0.len(), 2);
+}
+
+#[test]
 fn all_tracks_that_meet_move_together() {
     // Three that meet, one of them a little beside the others.
     let runs = vec![lane("A", &[[0., 0.], [5., 0.]], &[1]), lane("A", &[[10., 0.], [5., 0.]], &[2]), lane("A", &[[5., 5.], [5., 0.05]], &[3])];
@@ -205,6 +221,7 @@ fn drags_on_a_real_board() {
     }
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
+    if first.is_empty() { println!("note: nothing dragged, {count:?}"); return; }
     println!("note: {count:?}; taking hold {:.0} ms at most, then per move {:.0} middle, {:.0} most", first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(out, doc.text().unwrap()).unwrap();

@@ -64,12 +64,64 @@ struct Strip {
 struct NetCopper {
     name: String,
     tracks: Vec<Strip>,
-    lands: Vec<(XY, [i64; 4])>,
+    lands: Vec<Land>,
+}
+/// A pad or via: its middle, the box around it and the layers it is on, empty for all.
+struct Land {
+    at: XY,
+    area: [i64; 4],
+    layers: Vec<String>,
+}
+impl Land {
+    fn holds(&self, (x, y): At) -> bool {
+        let l = self.area;
+        (l[0]..=l[2]).contains(&x) && (l[1]..=l[3]).contains(&y)
+    }
 }
 impl NetCopper {
+    /// The straight pieces of a net on one layer, and where a run ends because something else is there.
+    fn pieces(&self, layer: &str) -> (Vec<Piece>, HashSet<At>) {
+        let (mut tracks, mut stops, mut ends) = (vec![], HashSet::new(), vec![]);
+        for l in &self.lands {
+            stops.insert(key(l.at));
+            ends.push(l.at);
+        }
+        for t in self.tracks.iter().filter(|t| t.layer == layer) {
+            let [a, b] = t.ends;
+            ends.extend([a, b]);
+            if t.mid.is_none() && key(a) != key(b) {
+                tracks.push(Piece { id: t.id, ends: [a, b], width: t.width });
+            } else {
+                stops.extend([key(a), key(b)]);
+            }
+        }
+        // An end anywhere on a pad or via holds on to it, not only in its middle.
+        stops.extend(tracks.iter().flat_map(|t| t.ends).filter(|p| !stops.contains(&key(*p)) && self.held(*p)).map(key).collect::<Vec<_>>());
+        // A pad that no track ends on hangs on one that passes over its edge: that stays there.
+        for l in self.lands.iter().filter(|l| l.layers.is_empty() || l.layers.iter().any(|n| n == layer)) {
+            let touching = |t: &&Piece| {
+                let ([a, b], w) = (t.ends.map(key), (t.width * 5e5) as i64);
+                a.0.min(b.0) - w < l.area[2] && a.0.max(b.0) + w > l.area[0] && a.1.min(b.1) - w < l.area[3] && a.1.max(b.1) + w > l.area[1]
+            };
+            let near: Vec<&Piece> = tracks.iter().filter(touching).collect();
+            if near.iter().any(|t| t.ends.iter().any(|p| l.holds(key(*p)))) {
+                continue;
+            }
+            for t in near {
+                let p = nm(nearest(l.at, t.ends[0], t.ends[1]));
+                let (x, y) = key(p);
+                let off = [x.clamp(l.area[0], l.area[2]) - x, y.clamp(l.area[1], l.area[3]) - y].map(|v| v as f64 / 1e6);
+                if off[0].hypot(off[1]) < t.width / 2. {
+                    stops.insert(key(p));
+                    ends.push(p);
+                }
+            }
+        }
+        let out = split(tracks, ends, &mut stops);
+        (out, stops)
+    }
     fn held(&self, p: XY) -> bool {
-        let (x, y) = key(p);
-        self.lands.iter().any(|(_, l)| (l[0]..=l[2]).contains(&x) && (l[1]..=l[3]).contains(&y))
+        self.lands.iter().any(|l| l.holds(key(p)))
     }
 }
 /// Tracks one after another without a branch.
@@ -330,7 +382,15 @@ impl Doc {
         let mut out = NetCopper { name: net.into(), tracks: vec![], lands: vec![] };
         for (id, t) in self.on_net(net, &[KB_ITEM_TRACK, KB_ITEM_VIA, KB_ITEM_PAD])? {
             if t.kind != KB_ITEM_TRACK {
-                out.lands.push(([mm(t.at_x) as f64, mm(t.at_y) as f64].map(|v| (v * 1e6).round() / 1e6), [t.x0, t.y0, t.x1, t.y1]));
+                // The engine names only the first layer of a pad. One that is on the last too is on all.
+                let on = self.layers.iter().find(|l| t.kind == KB_ITEM_PAD && l.copper && l.id == t.layer);
+                let last = self.layers.iter().rfind(|l| l.copper).map(|l| [l.id]).filter(|l| l[0] != t.layer);
+                let through = on.is_some() && last.is_some_and(|ids| {
+                    let hits = read(16, |p, n, want| unsafe { api().kb_hit_test(self.h, t.at_x, t.at_y, 1, ids.as_ptr(), 1, p, n, want) });
+                    hits.is_ok_and(|hits| hits.iter().any(|i| (self.items[*i as usize].uuid_hi, self.items[*i as usize].uuid_lo) == (t.uuid_hi, t.uuid_lo)))
+                });
+                let layers = on.filter(|_| !through).map(|l| l.name.clone()).into_iter().collect();
+                out.lands.push(Land { at: [mm(t.at_x) as f64, mm(t.at_y) as f64].map(|v| (v * 1e6).round() / 1e6), area: [t.x0, t.y0, t.x1, t.y1], layers });
                 continue;
             }
             let n = self.expression(t)?;
@@ -339,27 +399,6 @@ impl Doc {
             out.tracks.push(Strip { id, layer: l.arg(0), ends: [a, b], mid: n.xy("mid").filter(|_| n.key() == "arc"), width });
         }
         Ok(out)
-    }
-    /// The straight pieces of a net on one layer, and where a run ends because something else is there.
-    fn pieces(&self, net: &NetCopper, layer: &str) -> (Vec<Piece>, HashSet<At>) {
-        let (mut tracks, mut stops, mut ends) = (vec![], HashSet::new(), vec![]);
-        for (at, _) in &net.lands {
-            stops.insert(key(*at));
-            ends.push(*at);
-        }
-        for t in net.tracks.iter().filter(|t| t.layer == layer) {
-            let [a, b] = t.ends;
-            ends.extend([a, b]);
-            if t.mid.is_none() && key(a) != key(b) {
-                tracks.push(Piece { id: t.id, ends: [a, b], width: t.width });
-            } else {
-                stops.extend([key(a), key(b)]);
-            }
-        }
-        // An end anywhere on a pad or via holds on to it, not only in its middle.
-        stops.extend(tracks.iter().flat_map(|t| t.ends).filter(|p| !stops.contains(&key(*p)) && net.held(*p)).map(key).collect::<Vec<_>>());
-        let out = split(tracks, ends, &mut stops);
-        (out, stops)
     }
     fn run_of(&self, pieces: &[Piece], stops: &HashSet<At>, from: usize, net: &str, layer: &str) -> (Run, usize) {
         let (points, all, place) = run(pieces, stops, from);
@@ -395,7 +434,7 @@ impl Doc {
         if !copper.tracks.iter().any(near) {
             return Ok(runs);
         }
-        let (pieces, stops) = self.pieces(copper, layer);
+        let (pieces, stops) = copper.pieces(layer);
         for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| lands(*e))) {
             let (mut run, _) = self.run_of(&pieces, &stops, i, net, layer);
             if lands(run.points[0]) && lands(run.points[run.points.len() - 1]) && !run.points.iter().all(|p| lands(*p)) {
@@ -421,7 +460,7 @@ impl Doc {
 
     /// The track of a differential pair's other half that runs beside this stretch. As in KiCad they
     /// are dragged together, whichever of them is taken hold of.
-    fn beside(&self, net: &str, layer: &str, [a, b]: [XY; 2], width: f64) -> R<Option<u64>> {
+    fn other_half(&self, net: &str, layer: &str, [a, b]: [XY; 2], width: f64) -> R<Option<u64>> {
         let Some((mate, _)) = crate::editors::pair::partner(net) else { return Ok(None) };
         let copper = self.copper_of(&mate)?;
         let long = away(a, b).max(1e-9);
@@ -452,7 +491,7 @@ impl Doc {
             (KB_ITEM_TRACK, "segment") => {
                 let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
                 let copper = self.copper_of(&net)?;
-                let (pieces, stops) = self.pieces(&copper, &layer);
+                let (pieces, stops) = copper.pieces(&layer);
                 let far = |p: &Piece| away(at, nearest(at, p.ends[0], p.ends[1]));
                 let own = pieces.iter().enumerate().filter(|(_, p)| p.id == id).min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
                 let Some((from, _)) = own else { return Ok(None) };
@@ -481,7 +520,7 @@ impl Doc {
                 if free && taken.is_none() {
                     return Err("Pads or vias hold both ends of this track, so it has no corner to drag".into());
                 }
-                if taken.is_none() && let Some(mate) = self.beside(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
+                if taken.is_none() && let Some(mate) = self.other_half(&copper.name, &layer, [run.points[i], run.points[i + 1]], run.width)? {
                     return self.hold_tracks(&[id, mate], at);
                 }
                 let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
@@ -557,7 +596,7 @@ impl Doc {
             }
             let place = (self.text_at(t.net_off, t.net_len)?.to_owned(), n.get("layer").map(|l| l.arg(0)).unwrap_or_default());
             if !known.contains_key(&place) {
-                known.insert(place.clone(), self.pieces(&self.copper_of(&place.0)?, &place.1));
+                known.insert(place.clone(), self.copper_of(&place.0)?.pieces(&place.1));
             }
             let pieces = &known[&place].0;
             let far = |p: &Piece| away(at, nearest(at, p.ends[0], p.ends[1]));
@@ -942,7 +981,13 @@ impl Doc {
         }
         batch.made = (0..batch.put.len()).filter(|k| board_edits::identity(&batch.put[*k]).is_some_and(|u| own.contains(&u.arg(0)))).collect();
         batch.gone.extend(gone);
-        self.commit_batch(actor, "Drag", batch)
+        // Where the one that was taken hold of lies as it did, it is still the one.
+        let same = batch.made.is_empty();
+        let made = self.commit_batch(actor, "Drag", batch)?;
+        if !same {
+            return Ok(made);
+        }
+        Ok(own.iter().filter_map(|u| uuid_words(u).and_then(|k| self.stable.get(&k)).copied()).collect())
     }
 }
 
