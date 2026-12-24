@@ -1,0 +1,326 @@
+/// The areas of a board's parts, for the menus and bookmarks of a PDF.
+namespace kicad_plot
+
+priv const NOWHERE_AT_ALL: u64 = 18446744073709551615
+
+/// The layers a project shows, and whether it shows values and references.
+fn shown_things(text: str) -> (Mask, bool, bool) {
+    let all = Mask { lo: 18446744073709551615, hi: 18446744073709551615 }
+    if text.is_empty() { return (all, true, true) }
+    let set = std.json.Value.parse(text) catch { _ => return (all, true, true) }
+    let (values, refs) = (true, true)
+    if set.get_view("board") is .Some(v) {
+        if v.get_view("visible_layers") is .Some(s) { all = hex_layers(s.as_str() ?? "") }
+        if v.get_view("visible_items") is .Some(list) {
+            if list is .List { items } {
+                if items.len() > 0 {
+                    let on: Set<str> = Set.new()
+                    for i in 0..items.len() {
+                        // Older projects number them.
+                        let n = items[i].as_f64() ?? 0.0
+                        let name = if n == 5.0 { "footprint_text" } else if n == 17.0 { "footprint_values" } else if n == 18.0 { "footprint_references" } else {
+                            items[i].as_str() ?? ""
+                        }
+                        let _ = on.insert(name)
+                    }
+                    let texts = on.contains("footprint_text")
+                    values = texts && on.contains("footprint_values")
+                    refs = texts && on.contains("footprint_references")
+                }
+            }
+        }
+    }
+    (all, values, refs)
+}
+
+// `00000000_ffffffff`, the last digit for the first four layers. Reading stops at anything else.
+fn hex_layers(s: str) -> Mask {
+    let m = no_layers()
+    let at: u64 = 0
+    let i = s.len()
+    while i > 0 && at < 128 {
+        i -= 1
+        let c = s.byte(i)
+        if c == '_' { continue }
+        let v = std.num.parse_u64_radix(s[i..i + 1].clone(), 16) catch { _ => return m }
+        if at < 64 { m.lo = m.lo | v << at } else { m.hi = m.hi | v << (at - 64) }
+        at += 4
+    }
+    m
+}
+
+fn spot_box(p: P) -> Box { Box { x: p.x, y: p.y, w: 0, h: 0 } }
+
+fn box_around(pts: [P]) -> Box {
+    let b = spot_box(pts[0])
+    for p in pts { b = b.join(spot_box(p)) }
+    b
+}
+
+/// The box of a box turned about `at`.
+fn Box.spun(b: Box, at: P, angle: f64) -> Box {
+    if angle == 0.0 { return b }
+    let pts = [P { x: b.x, y: b.y }, P { x: b.right(), y: b.y }, P { x: b.right(), y: b.bottom() }, P { x: b.x, y: b.bottom() }]
+    for i in 0..4 { pts[i] = spin_about(pts[i], at, angle) }
+    box_around(pts)
+}
+
+// Around an arc through three points, with the quarter points it passes.
+fn arc_box(a: P, m: P, e: P) -> Box {
+    let o = arc_center(real(a), real(m), real(e))
+    let z = P { x: near(o.x), y: near(o.y) }
+    let out = box_of(a, e)
+    let from = turn(bearing((a.x - z.x).to_f64(), (a.y - z.y).to_f64()))
+    let to = turn(bearing((e.x - z.x).to_f64(), (e.y - z.y).to_f64()))
+    let det = (e.x - a.x).to_f64() * (m.y - a.y).to_f64() - (e.y - a.y).to_f64() * (m.x - a.x).to_f64()
+    if det > 0.0 {
+        let t = from
+        from = to
+        to = t
+    }
+    while to <= from { to += 360.0 }
+    let r = near(distance(z, if det > 0.0 { e } else { a }))
+    let q = std.f64.ceil(from / 90.0) * 90.0
+    while q < to {
+        let k = turn(q)
+        let p = if k == 0.0 { P { x: r, y: 0 } } else if k == 90.0 { P { x: 0, y: r } } else if k == 180.0 { P { x: -r, y: 0 } } else { P { x: 0, y: -r } }
+        out = out.join(spot_box(plus(z, p)))
+        q += 90.0
+    }
+    out
+}
+
+fn BoardPlot.shape_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
+    let kind = b.d.name(i).to_owned()
+    let form = if kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
+    let stroke = b.d.kid(i, "stroke")
+    let width = if stroke == NOWHERE_AT_ALL { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
+    if b.d.kid(i, "start_shape") != NOWHERE_AT_ALL || b.d.kid(i, "end_shape") != NOWHERE_AT_ALL { fail Unsupported { what: "line ending" } }
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    let area = if form == "line" { box_of(b.placed(part, a), b.placed(part, e)) } else if form == "rect" {
+        box_around([b.placed(part, a), b.placed(part, P { x: e.x, y: a.y }), b.placed(part, e), b.placed(part, P { x: a.x, y: e.y })])
+    } else if form == "circle" {
+        let o = b.placed(part, b.d.spot(i, "center"))
+        spot_box(o).grown(high(1, near(distance(o, b.placed(part, e)))))
+    } else if form == "arc" {
+        if b.d.kid(i, "mid") == NOWHERE_AT_ALL { fail Unsupported { what: "arc of an old board" } }
+        arc_box(b.placed(part, a), b.placed(part, b.d.spot(i, "mid")), b.placed(part, e))
+    } else if form == "poly" {
+        let pts = b.d.outline(i)
+        if pts.is_empty() { fail Unsupported { what: "empty polygon in a part" } }
+        for k in 0..pts.len() { pts[k] = b.placed(part, pts[k]) }
+        box_around(pts)
+    } else { fail Unsupported { what: "menu of a part with $kind" } }
+    area.grown(high(0, width) / 2)
+}
+
+fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
+    if b.d.kid(i, "padstack") != NOWHERE_AT_ALL { fail Unsupported { what: "padstack" } }
+    let zero = P { x: 0, y: 0 }
+    let at = b.placed(part, b.d.spot(i, "at"))
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    let pos = plus(at, spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
+    let size = b.pad_size(i)
+    let form = b.d.word(i, 2)
+    let custom = form == "custom"
+    if custom { form = if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" { "rect" } else { "circle" } }
+    let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
+    let corner = b.d.kid(i, "chamfer")
+    let half = P { x: size.x / 2, y: size.y / 2 }
+    let area = spot_box(pos)
+    if form == "circle" || form == "oval" && size.x == size.y { area = area.grown(half.x) } else if form == "oval" {
+        area = slot_box(pos, size, angle)
+    } else if form == "roundrect" && corner != NOWHERE_AT_ALL && b.d.real(b.d.kid(i, "chamfer_ratio"), 0) > 0.0 {
+        let cut: [bool; 4] = [
+            b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
+        ]
+        let least = low(size.x, size.y).to_f64()
+        let length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        area = box_around(soft_box(pos, size.x, size.y, angle, near(least * ratio), cut, length, b.error))
+    } else if form == "rect" || form == "roundrect" || form == "trapezoid" {
+        let r = if form == "roundrect" { near(low(size.x, size.y).to_f64() * ratio) } else { 0 }
+        let x = half.x - r
+        let y = half.y - r
+        if r > 0 && x < 100 && y < 100 { area = area.grown(r) } else {
+            let t = if form == "trapezoid" { b.d.spot(i, "rect_delta") } else { zero }
+            let tx = half_of(t.x)
+            let ty = half_of(t.y)
+            area = box_around(turned([
+                P { x: -x - ty, y: y + tx }, P { x: x + ty, y: y - tx }, P { x: x - ty, y: -y + tx }, P { x: -x + ty, y: -y - tx }
+            ], pos, angle)).grown(r)
+        }
+    } else { fail Unsupported { what: "pad shape $form" } }
+    if custom {
+        let list = b.d.kid(i, "primitives")
+        if list != NOWHERE_AT_ALL {
+            let j = list + 2
+            while j < b.d.n[list].after {
+                let now = j
+                j = b.d.n[j].after
+                if !b.d.n[now].list { continue }
+                let kind = b.d.name(now).to_owned()
+                if kind == "gr_bbox" || kind == "gr_vector" { continue }
+                area = area.join(b.primitive_box(now, kind, pos, angle)?)
+            }
+        }
+    }
+    let (hole, slot) = b.hole(i)
+    area = area.join(if slot { slot_box(at, hole, angle) } else { spot_box(at).grown(half_of(hole.x)) })
+    if !slot { area = area.join(Box { x: at.x - hole.x / 2, y: at.y - hole.x / 2, w: hole.x, h: hole.x }) }
+    area
+}
+
+fn slot_box(at: P, size: P, angle: f64) -> Box {
+    let h = P { x: half_of(size.x), y: half_of(size.y) }
+    let r = low(h.x, h.y)
+    let reach = spin_about(P { x: h.x - r, y: h.y - r }, P { x: 0, y: 0 }, angle)
+    box_of(minus(at, reach), plus(at, reach)).grown(r)
+}
+
+fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -> Box fails { Unsupported } {
+    let width = b.d.length(i, "width")
+    let grow = if width > 0 { (width + 1) / 2 } else { 0 }
+    if kind == "gr_poly" {
+        let pts = b.d.outline(i)
+        if pts.is_empty() { return spot_box(at) }
+        return box_around(turned(pts, at, angle)).grown(grow)
+    }
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    if kind == "gr_line" { return box_around(turned([a, e], at, angle)).grown(grow) }
+    if kind == "gr_rect" && b.d.length(i, "radius") == 0 {
+        return box_around(turned([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }], at, angle)).grown(grow)
+    }
+    if kind == "gr_circle" {
+        let o = b.d.spot(i, "center")
+        let r = high(1, near(distance(o, e)))
+        return spot_box(turned([o], at, angle)[0]).grown(r + (if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }))
+    }
+    if kind == "gr_arc" && b.d.kid(i, "mid") != NOWHERE_AT_ALL {
+        let p = turned([a, b.d.spot(i, "mid"), e], at, angle)
+        return arc_box(p[0], p[1], p[2]).grown(if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 })
+    }
+    fail Unsupported { what: "$kind in a pad" }
+}
+
+fn BoardPlot.words_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
+    if b.d.arg(b.d.kid(i, "layer"), 1) != NOWHERE_AT_ALL { fail Unsupported { what: "knockout text" } }
+    if b.d.kid(b.d.kid(b.d.kid(i, "effects"), "font"), "face") != NOWHERE_AT_ALL { fail Unsupported { what: "menu of a part with an outline font" } }
+    let layer = layer_number(b.d.string(i, "layer"))
+    let shown = b.fill(b.d.word(i, 1), part, if layer < 128 { layer } else { 0 }, 0)?
+    let (at, angle) = b.text_place(i, part)
+    let (t, pen) = b.label(i, shown, at, angle)?
+    b.font.text_box(t, pen, true).spun(at, angle)
+}
+
+// FOOTPRINT::GetBoundingBox, with its texts or without.
+fn BoardPlot.part_box(mut b: BoardPlot, k: u64, words: bool) -> Box fails { Unsupported } {
+    let area = spot_box(b.parts[k].at).grown(250000)
+    let own = b.parts[k].own
+    // Everything that lies on one side: copper, mask, paste, silkscreen, adhesive, courtyard and fab.
+    let sided = Mask { lo: 0x5555555555555555 | 0xAA000AAAA, hi: 0 }
+    let zones: Vec<u64> = []
+    let j = b.parts[k].node + 2
+    while j < b.d.n[b.parts[k].node].after {
+        if b.d.n[j].list {
+            let kind = b.d.name(j)
+            if kind == "zone" { zones.push(j) }
+            if kind == "point" || kind == "fp_point" {
+                let p = b.d.spot(j, "at")
+                let q = if b.version < 20260616 { b.parts[k].world(b.parts[k].local(p)) } else { b.parts[k].world(p) }
+                let size = b.d.length(j, "size")
+                area = area.join(Box { x: q.x - size / 2, y: q.y - size / 2, w: size, h: size })
+            }
+        }
+        j = b.d.n[j].after
+    }
+    let one = false
+    for t in b.parts[k].pads { if t.on.meets(sided) { one = true } }
+    for t in b.parts[k].shapes { if t.on.meets(sided) { one = true } }
+    for t in b.parts[k].texts { if b.d.name(t.node) == "fp_text" && b.role(t.node) == "user" && t.on.meets(sided) { one = true } }
+    for z in zones { if b.d.layers(z, b.copper).meets(sided) { one = true } }
+    let remarks = only(17).with(only(19)).with(only(21)).with(only(23))
+    for t in b.parts[k].shapes {
+        if t.on.meets(own) || !words && one && t.on.meets(remarks) { continue }
+        area = area.join(b.shape_box(t.node, k)?)
+    }
+    for t in b.parts[k].pads { area = area.join(b.pad_box(t.node, k)?) }
+    for z in zones {
+        let line = b.d.outline(b.d.kid(z, "polygon"))
+        for p in line {
+            let q = if b.version < 20260616 { b.parts[k].local(p) } else { p }
+            area = area.join(spot_box(b.parts[k].world(q)))
+        }
+    }
+    let loose = false
+    for t in b.parts[k].texts { if b.role(t.node) == "user" { loose = true } }
+    let bare = b.parts[k].shapes.is_empty() && b.parts[k].pads.is_empty() && zones.is_empty() && !loose
+    if !words && !bare { return area }
+    for x in 0..b.parts[k].texts.len() {
+        let t = b.parts[k].texts[x]
+        let role = b.role(t.node)
+        if role == "Reference" || role == "Value" {
+            let on = t.on.meets(b.seen) && t.on.meets(b.enabled) && (if role == "Value" { b.values_seen } else { b.refs_seen })
+            if !bare && (!on || b.is_hidden(t.node)) { continue }
+        } else if t.on.meets(own) || role != "user" && b.is_hidden(t.node) { continue }
+        area = area.join(b.words_box(t.node, k)?)
+    }
+    area
+}
+
+// "Reference", "Value", "user" for a loose text, or the name of a field.
+fn BoardPlot.role(b: BoardPlot, i: u64) -> str {
+    let label = b.d.word(i, 0)
+    if b.d.name(i) != "fp_text" { return label }
+    if label == "reference" { "Reference" } else if label == "value" { "Value" } else { "user" }
+}
+
+/// The menu and the bookmark of a part.
+fn BoardPlot.menu(mut b: BoardPlot, mut c: Canvas, k: u64) fails { Unsupported } {
+    let name = b.d.word(b.parts[k].node, 0)
+    if name.contains(":") { name = name[(name.find(":") ?? 0) + 1..name.len()].clone() }
+    let side: (u64, u64) = (F_CU, F_CU)
+    for t in b.parts[k].texts {
+        let layer = layer_number(b.d.string(t.node, "layer"))
+        if layer >= 128 { continue }
+        if b.role(t.node) == "Reference" { side = (layer, side.1) }
+        if b.role(t.node) == "Value" { side = (side.0, layer) }
+    }
+    let items: Vec<str> = [
+        "!Reference designator = ${b.fill(b.parts[k].reference, k, side.0, 0)?}", "!Value = ${b.fill(b.parts[k].value, k, side.1, 0)?}"
+        "!Footprint = $name"
+    ]
+    // Two fields every part has come first.
+    for word in ["Datasheet", "Description"] {
+        for f in b.parts[k].fields { if f.0 == word && !f.1.is_empty() { items.push("!${f.0} = ${f.1}") } }
+    }
+    for f in b.parts[k].fields {
+        let skip = f.1.is_empty()
+        for s in [
+            "Reference", "Value", "Datasheet", "Description", "ki_keywords", "ki_locked", "ki_description", "Sheetname", "Sheet name", "Sheetfile"
+            "Sheet file", "ki_fp_filters", "Footprint"
+        ] { if f.0 == s { skip = true } }
+        if !skip { items.push("!${f.0} = ${f.1}") }
+    }
+    let area = b.part_box(k, false)?
+    c.notes.menus.push(Menu { area, items })
+    let wide = b.part_box(k, true)?
+    let x = wide.w / 2
+    let y = wide.h / 2
+    c.notes.marks.push(Bookmark {
+        area: Box { x: wide.x - x, y: wide.y - y, w: wide.w + 2 * x, h: wide.h + 2 * y }, title: b.parts[k].reference.clone(), group: "Footprints"
+    })
+}
+
+test "layers shown are read from the last digit" {
+    let m = hex_layers("00000000_00000001_80000000_00000005")
+    assert m.has(0) && !m.has(1) && m.has(2) && m.has(63) && m.has(64)
+}
+
+test "an arc's box has the quarter point it passes" {
+    let b = arc_box(P { x: 1000, y: 0 }, P { x: 707, y: 707 }, P { x: 0, y: 1000 })
+    assert b.x == 0 && b.y == 0 && b.w == 1000 && b.h == 1000
+    let c = arc_box(P { x: 707, y: -707 }, P { x: 1000, y: 0 }, P { x: 707, y: 707 })
+    assert c.right() == 1000 && c.x == 707
+}

@@ -198,6 +198,10 @@ pub struct BoardPlot {
     embedded: bool
     dash_ratio: f64
     gap_ratio: f64
+    /// The layers, and among them the values and references, the project shows.
+    seen: Mask
+    values_seen: bool
+    refs_seen: bool
     /// Whether each part drew something on the page.
     drew: Vec<bool>
 }
@@ -267,7 +271,17 @@ fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
             } else if kind == "property" {
                 if b.d.kid(now, "at") != NOWHERE { p.texts.push(item) }
             } else { loose.push(item) }
-            if kind == "property" || role != label { p.fields.push((role, text)) }
+            if kind == "property" || role != label {
+                // A field given twice keeps its first place and its last text.
+                let known = false
+                for f in 0..p.fields.len() {
+                    if p.fields[f].0 == role {
+                        p.fields[f] = (role.clone(), text.clone())
+                        known = true
+                    }
+                }
+                if !known { p.fields.push((role, text)) }
+            }
         } else { p.shapes.push(item) }
     }
     for t in second { first.push(t) }
@@ -310,6 +324,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
             }
         }
     }
+    let (seen, values_seen, refs_seen) = shown_things((try std.sys.Fs.read_text("$stem.kicad_prl")).ok() ?? "")
     let rules = (try std.sys.Fs.read_text("$stem.kicad_dru")).ok() ?? ""
     let dir = std.path.parent(path) catch { _ => "." }
     let sizes: (str, f64, f64) = if root.find("paper") is .Some(_) { paper_size(root)? } else { ("A4", 11693.0, 8268.0) }
@@ -375,7 +390,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
         embedded: d.flag(0, "embedded_fonts")
-        dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], d: move d
+        dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
     }
     k = 2
     while k < b.d.n[0].after {
@@ -513,12 +528,8 @@ fn BoardPlot.fill(b: BoardPlot, s: str, part: u64, layer: u64, depth: u64) -> st
     out.into_str_lossy()
 }
 
-// Draws the text of `i`, which reads `raw` and belongs to part `part`.
-fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
-    let shown = b.fill(raw, part, layer, 0)?
-    if shown.is_empty() { return }
-    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
-    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+// Where a text stands on the board, and its angle there.
+fn BoardPlot.text_place(b: BoardPlot, i: u64, part: u64) -> (P, f64) {
     let at = b.d.spot(i, "at")
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     if part != NOWHERE { at = if b.version < 20260616 { b.parts[part].old_text(at) } else { b.parts[part].world(at) } }
@@ -526,9 +537,17 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         while angle > 90.0 { angle -= 180.0 }
         while angle <= -90.0 { angle += 180.0 }
     } else { angle = turn(angle) + 0.0 }
-    let fx = b.d.kid(i, "effects")
-    let f = b.d.kid(fx, "font")
-    let j = b.d.kid(fx, "justify")
+    (at, angle)
+}
+
+// Draws the text of `i`, which reads `raw` and belongs to part `part`.
+fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
+    let shown = b.fill(raw, part, layer, 0)?
+    if shown.is_empty() { return }
+    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
+    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+    let (at, angle) = b.text_place(i, part)
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
         let saved = b.d.kid(i, "render_cache")
@@ -549,13 +568,22 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
         }
         return
     }
+    let (t, pen) = b.label(i, shown, at, angle)?
+    if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
+}
+
+// A stroked text and its pen.
+fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Label, i64) fails { Unsupported } {
+    let fx = b.d.kid(i, "effects")
+    let f = b.d.kid(fx, "font")
+    let j = b.d.kid(fx, "justify")
     if b.d.kid(f, "line_spacing") != NOWHERE && shown.contains("\n") { fail Unsupported { what: "line spacing" } }
     let size = b.d.kid(f, "size")
     let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
     let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
     let bold = b.d.flag(f, "bold")
     let t = Label {
-        text: shown, at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
+        text: shown.clone(), at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
         vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
         mirror: b.d.flag(j, "mirror")
     }
@@ -563,7 +591,7 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let thick = b.d.length(f, "thickness")
     if bold && thick > 1 && b.version < 20260826 { thick = high(2, near(thick.to_f64() / 1.6)) }
     let pen = text_pen(thick, w, h, bold, 0)
-    if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
+    (t, pen)
 }
 
 fn Part.world(p: Part, q: P) -> P {
@@ -1167,6 +1195,7 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
             on = on.with(only(layer))
         }
         b.drill_marks(mut c, on)
+        if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
     }
     if b.o.mono {
         for i in 0..c.ops.len() {

@@ -187,7 +187,7 @@ def pdf_shapes(path):
     for n, page in enumerate(pages, 1):
         dic = objects[page][0]
         out[f"page {n} " + re.search(r"/MediaBox \[.*?\]", dic)[0]] += 1
-        state, points = {"d": "[] 0 d", "gs": "1"}, []
+        state, points = {"d": "[] 0 d", "gs": "1", "rg": "0 0 0 rg", "RG": "0 0 0 RG"}, []
         for line in objects[int(re.search(r"/Contents (\d+)", dic)[1])][1].decode("latin1").splitlines():
             op = line.rsplit(None, 1)[-1] if line.strip() else ""
             if op == "gs":
