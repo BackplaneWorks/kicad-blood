@@ -293,15 +293,17 @@ priv fn sample_arc_kicad(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64
     }
     let cx = cx_i.to_f64(); let cy = cy_i.to_f64()
     let r = std.f64.sqrt((x1 - cx_i).to_f64() * (x1 - cx_i).to_f64() + (y1 - cy_i).to_f64() * (y1 - cy_i).to_f64())
-    let two_pi = 6.283185307179586
     let pi = 3.141592653589793
-    let a_s = std.f64.atan2((y1 - cy_i).to_f64(), (x1 - cx_i).to_f64())
-    let a_e = std.f64.atan2((y2 - cy_i).to_f64(), (x2 - cx_i).to_f64())
-    let d_e = a_e - a_s
-    while d_e < 0.0 { d_e += two_pi }
-    while d_e >= two_pi { d_e -= two_pi }
-    let sweep = if !cw { d_e } else { d_e - two_pi }
-    let sweep_deg = std.f64.abs(sweep) * (180.0 / pi)
+    // Bearings as KiCad takes them: in degrees and Y down, subtracted before
+    // anything else. The steps of a full turn are cut to a whole number, so a
+    // nominal quarter turn a hair too long moves every corner.
+    let from = kicad_plot.bearing((x1 - cx_i).to_f64(), (cy_i - y1).to_f64())
+    let turn = kicad_plot.bearing((x2 - cx_i).to_f64(), (cy_i - y2).to_f64()) - from
+    if cw && turn <= 0.0 { turn += 360.0 }
+    if !cw && turn >= 0.0 { turn -= 360.0 }
+    let a_s = -from * (pi / 180.0)
+    let sweep = -turn * (pi / 180.0)
+    let sweep_deg = std.f64.abs(turn)
     let r_i = std.num.max(1, round_i64(r))
     let err_i = std.num.max(1, max_error_nm)
     let rel_err = err_i.to_f64() / r_i.to_f64()
@@ -419,19 +421,23 @@ priv fn one_outline(move loops: Vec<Vec<kicad_cli.model.Pt>>, board: kicad_cli.m
     move out
 }
 
-/// The board's outline drawings, those inside footprints among them.
+/// The board's outline drawings, those inside footprints among them. Their
+/// numbers put them in KiCad's order: footprint by footprint, then the board's own.
 priv fn edges_only(b: kicad_cli.model.BoardModel) -> Edges {
     let out = Edges {}
-    for x in b.gr_lines { if x.layer == "Edge.Cuts" { out.gr_lines.push(x.clone()) } }
-    for x in b.gr_arcs { if x.layer == "Edge.Cuts" { out.gr_arcs.push(x.clone()) } }
-    for x in b.gr_curves { if x.layer == "Edge.Cuts" { out.gr_curves.push(x.clone()) } }
+    let past: u64 = (b.footprints.len() + 1) * 1099511627776
+    for x in b.gr_lines { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_lines.push(move e) } }
+    for x in b.gr_arcs { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_arcs.push(move e) } }
+    for x in b.gr_curves { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_curves.push(move e) } }
     for x in b.gr_rects { if x.layer == "Edge.Cuts" { out.gr_rects.push(x.clone()) } }
     for x in b.gr_circles { if x.layer == "Edge.Cuts" { out.gr_circles.push(x.clone()) } }
     for x in b.gr_polys { if x.layer == "Edge.Cuts" { out.gr_polys.push(x.clone()) } }
+    past = 0
     for fp in b.footprints {
-        for x in fp.lines { if x.layer == "Edge.Cuts" { out.gr_lines.push(x.clone()) } }
-        for x in fp.arcs { if x.layer == "Edge.Cuts" { out.gr_arcs.push(x.clone()) } }
-        for x in fp.curves { if x.layer == "Edge.Cuts" { out.gr_curves.push(x.clone()) } }
+        past += 1099511627776
+        for x in fp.lines { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_lines.push(move e) } }
+        for x in fp.arcs { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_arcs.push(move e) } }
+        for x in fp.curves { if x.layer == "Edge.Cuts" { let e = x.clone(); e.seq += past; out.gr_curves.push(move e) } }
         for x in fp.circles { if x.layer == "Edge.Cuts" { out.gr_circles.push(x.clone()) } }
         for x in fp.polys { if x.layer == "Edge.Cuts" { out.gr_polys.push(x.clone()) } }
         for x in fp.rects {
@@ -452,24 +458,56 @@ priv struct Edges {
     gr_polys: Vec<kicad_cli.model.GrPoly> = []
 }
 
+/// One side of the board's outline, Y up: a line, a curve cut into lines, or
+/// an arc by its start, middle and end.
+priv struct Edge {
+    seq: u64
+    arc: bool = false
+    pts: Vec<kicad_cli.model.Pt>
+}
+
+/// The corners of a closed run of edges. Each edge starts where the one before
+/// it ended: ends that miss each other by a hair bend an arc a little.
+priv fn joined(chain: [Edge]) -> Vec<kicad_cli.model.Pt> {
+    let ring: Vec<kicad_cli.model.Pt> = []
+    let at = chain[0].pts[0].clone()
+    for e in chain {
+        let end = e.pts[e.pts.len() - 1].clone()
+        ring.push(at.clone())
+        if e.arc {
+            let cut: Vec<Seg2> = []
+            sample_arc_kicad(mut cut, at.x, at.y, e.pts[1].x, e.pts[1].y, end.x, end.y, 5000)
+            for k in 1..std.num.max(cut.len(), 1) { ring.push(kicad_cli.model.Pt { x: cut[k].x1, y: cut[k].y1 }) }
+        } else {
+            for k in 1..e.pts.len() - 1 { ring.push(e.pts[k].clone()) }
+        }
+        at = move end
+    }
+    move ring
+}
+
 pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cli.model.Pt>> {
     let board = edges_only(whole)
     let loops: Vec<Vec<kicad_cli.model.Pt>> = []
-    let segs: Vec<Seg2> = []
+    let parts: Vec<Edge> = []
     for l in board.gr_lines {
         if l.layer == "Edge.Cuts" && !pts_near(l.x1, -l.y1, l.x2, -l.y2) {
-            segs.push(Seg2 { x1: l.x1, y1: -l.y1, x2: l.x2, y2: -l.y2 })
+            parts.push(Edge { seq: l.seq, pts: [kicad_cli.model.Pt { x: l.x1, y: -l.y1 }, kicad_cli.model.Pt { x: l.x2, y: -l.y2 }] })
         }
     }
     for a in board.gr_arcs {
         if a.layer == "Edge.Cuts" {
-            sample_arc_kicad(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 5000)
+            // One drawn as a point is nothing.
+            if pts_near(a.x1, a.y1, a.x2, a.y2) && pts_near(a.x1, a.y1, a.mx, a.my) { continue }
+            parts.push(Edge { seq: a.seq, arc: true, pts: [kicad_cli.model.Pt { x: a.x1, y: -a.y1 },
+                kicad_cli.model.Pt { x: a.mx, y: -a.my }, kicad_cli.model.Pt { x: a.x2, y: -a.y2 }] })
         }
     }
     for c in board.gr_curves {
         if c.layer != "Edge.Cuts" { continue }
-        let pts = curve_points(c.pts)
-        for i in 1..std.num.max(pts.len(), 1) { segs.push(Seg2 { x1: pts[i - 1].x, y1: -pts[i - 1].y, x2: pts[i].x, y2: -pts[i].y }) }
+        let pts: Vec<kicad_cli.model.Pt> = []
+        for p in curve_points(c.pts) { pts.push(kicad_cli.model.Pt { x: p.x, y: -p.y }) }
+        if pts.len() >= 2 { parts.push(Edge { seq: c.seq, pts: move pts }) }
     }
     for r in board.gr_rects {
         if r.layer == "Edge.Cuts" {
@@ -501,41 +539,43 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
         }
     }
 
+    parts.sort_by { a, b => a.seq.cmp(b.seq) }
     let used: Vec<bool> = []
-    for _ in 0..segs.len() { used.push(false) }
-    for start_i in 0..segs.len() {
+    for _ in 0..parts.len() { used.push(false) }
+    for start_i in 0..parts.len() {
         if used[start_i] { continue }
         used[start_i] = true
-        let chain: Vec<kicad_cli.model.Pt> = [
-            kicad_cli.model.Pt { x: segs[start_i].x1, y: segs[start_i].y1 },
-            kicad_cli.model.Pt { x: segs[start_i].x2, y: segs[start_i].y2 },
-        ]
+        // The walk leaves a line by its end, and an arc clockwise.
+        let first = parts[start_i].clone()
+        if first.arc {
+            let p = first.pts.clone()
+            let (bent, _, _, cw) = arc_center_cw(p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y)
+            if bent && !cw { first.pts.reverse() }
+        }
+        let head = first.pts[0].clone()
+        let tail = first.pts[first.pts.len() - 1].clone()
+        let chain: Vec<Edge> = [move first]
         loop {
-            let tail = chain[chain.len() - 1]
-            if chain.len() >= 3 && pts_near(tail.x, tail.y, chain[0].x, chain[0].y) {
-                let _ = chain.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
-                loops.push(move chain)
-                break
-            }
+            if (chain.len() > 1 || chain[0].pts.len() > 2) && pts_near(tail.x, tail.y, head.x, head.y) { break }
             let found = false
-            for j in 0..segs.len() {
+            for j in 0..parts.len() {
                 if used[j] { continue }
-                let s = segs[j]
-                if pts_near(tail.x, tail.y, s.x1, s.y1) {
-                    used[j] = true
-                    chain.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 })
-                    found = true
-                    break
-                } else if pts_near(tail.x, tail.y, s.x2, s.y2) {
-                    used[j] = true
-                    chain.push(kicad_cli.model.Pt { x: s.x1, y: s.y1 })
-                    found = true
-                    break
+                let e = parts[j].clone()
+                let last = e.pts[e.pts.len() - 1].clone()
+                if !pts_near(tail.x, tail.y, e.pts[0].x, e.pts[0].y) {
+                    if !pts_near(tail.x, tail.y, last.x, last.y) { continue }
+                    e.pts.reverse()
                 }
+                used[j] = true
+                tail = e.pts[e.pts.len() - 1].clone()
+                chain.push(move e)
+                found = true
+                break
             }
             // An outline with a gap is none at all.
             if !found { return [] }
         }
+        loops.push(joined(chain))
     }
 
     if loops.len() > 1 {
@@ -4307,6 +4347,36 @@ test "a via left open opens the mask, and what covers, plugs and tents it has la
         // A via without land is tented all the same.
         assert xml.contains("<LayerFeature layerRef=\"F.Cu_4\">\n          <Set><Pad")
         assert xml.contains("name=\"PTH1300000_1000000\" diameter=\"1.000000\"")
+    }
+}
+
+test "an outline is walked from its first edge, and each edge starts where the last one ended" {
+    let shape = "(stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\")"
+    let arc = "(gr_arc (start 20 10) (mid 15 5) (end 10 10) $shape)"
+    let left = "(gr_line (start 10.0002 10.0001) (end 15 20) $shape)"
+    let right = "(start 15.0001 20) (end 20.0003 10) $shape"
+    let on = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))"
+    // What KiCad keeps of ends that miss each other, whichever edge the file has first.
+    // The first arc goes clockwise; a footprint's edges come before the board's own.
+    let cases: [(str, [(i64, i64)])] = [
+        ("$arc$left(gr_line $right)", [(20000000, -10000000), (10000000, -10000000), (15000100, -20000000)]),
+        ("$left$arc(gr_line $right)", [(10000200, -10000100), (20000300, -10000000), (15000000, -20000000)]),
+        ("$arc$left(footprint \"E\" (layer \"F.Cu\") (at 0 0) (fp_line $right))", [(20000300, -10000000), (10000000, -10000000), (15000100, -20000000)]),
+    ]
+    provide { std.tasks.Tasks.Deterministic } {
+        for c in cases {
+            let src = "$on${c.0})"
+            let known = kicad_cli.model.settled(src, "")
+            let board = kicad_cli.model.checked_board(src, "t", false, known) catch { _ => fail_board() }
+            let loops = extract_edge_loops(board)
+            assert loops.len() == 1
+            assert loops[0].len() == 38
+            for want in c.1 {
+                let kept = false
+                for p in loops[0] { if p.x == want.0 && p.y == want.1 { kept = true } }
+                assert kept
+            }
+        }
     }
 }
 
