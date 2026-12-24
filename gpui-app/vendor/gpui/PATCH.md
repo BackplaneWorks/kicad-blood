@@ -85,8 +85,11 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - `src/platform/blade/kept_vertices.rs` (Linux only): vertices of a path that its painter holds on to stay on the GPU, in pages of 16 MB,
   up to 512 MB; what does not fit is sent each frame as before. Each path is one draw whose instance is its index, and the vertex shader
   places it (`PathRasterizationPath::offset`, `scale`), where the CPU moved and sent every vertex of the plot again each frame. An entry is
-  named by its `Arc` and holds a `Weak`, so vertices go once the client drops them. The Metal and DirectX renderers still send all of them.
+  named by its `Arc` and holds a `Weak`, so vertices go once the client drops them. The DirectX renderer still sends all of them.
   With `KB_PROFILE_GPU` set, each frame that sends some says how many. `Window::send_path_ahead` sends the vertices of a path that a
   later frame paints (`Scene::ahead`), and `Window::KEPT_VERTICES` is the limit, 0 on the platforms that keep none.
 - `src/scene.rs`: `Path::append`, `vertex_count` and `bounds`, so a painter can put many filled shapes of one colour into one path, and
   `outset`, so the box a path is clipped to does not cut its antialiased edge.
+- `src/platform/mac/kept_vertices.rs`, `metal_renderer.rs`, `shaders.metal`: the same for Metal, whose paths share their vertices as on Linux
+  (`src/scene.rs`). Upstream wrote 104 bytes a path vertex into the frame's instance buffer and presents nothing once that passes 256 MB, which
+  is 2.58 million vertices: less than a large board. Vertices (16 bytes) are now in buffers of their own, kept or made for the frame.
