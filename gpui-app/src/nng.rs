@@ -76,7 +76,7 @@ pub fn converse(
     while let Some((id, request)) = receive(&mut from, going)? {
         let review_cmd = kind(&request)
             .and_then(|k| k.strip_prefix("kiapi.backplane.v2."))
-            .filter(|k| *k == review::RENDER);
+            .filter(|k| *k == review::RENDER && wants_pane_png(&request));
         // Validate the original client/token through the engine before invoking
         // the pane. Leave all engine turns before waiting for the GPUI thread.
         let probe = review_cmd.map(|_| {
@@ -266,9 +266,29 @@ fn review_keeps_session_and_routes_the_requested_document() {
     let reply = sent.join().unwrap();
     assert_eq!(part(&reply, 1), Some(b"token".as_slice()));
     let any = part(&reply, 3).unwrap();
-    assert!(part(any, 1).unwrap().ends_with(b".RenderReviewViewResponse"));
+    assert!(
+        part(any, 1)
+            .unwrap()
+            .ends_with(b".RenderReviewViewResponse")
+    );
     assert_eq!(
         part(part(any, 2).unwrap(), 1),
         Some(br#"{"active":true}"#.as_slice())
     );
+}
+
+// The v2 protocol defaults to SVG, which the engine renders from the live
+// document. Explicit PNG requests include the GPUI decorations and camera.
+fn wants_pane_png(request: &[u8]) -> bool {
+    let Some(input) = part(request, 2)
+        .and_then(|any| part(any, 2))
+        .and_then(|msg| part(msg, 1))
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+    else {
+        return false;
+    };
+    input
+        .get("format")
+        .or_else(|| input["spec"].get("format"))
+        .is_some_and(|v| v == "png")
 }
