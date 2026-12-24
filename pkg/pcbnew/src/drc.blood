@@ -11,6 +11,10 @@ pub struct Violation {
     /// Initiating track for default-mode copper tree queries only.
     pub track_query: u64 = NONE
     pub description: str = ""
+    /// What KiCad adds in brackets where `words` cannot work it out from the numbers.
+    pub detail: str = ""
+    /// The line in question is the one letters are drawn with.
+    pub lettering: bool = false
     /// KiCad's key, such as `clearance`.
     pub kind: str
     pub severity: str
@@ -1490,6 +1494,10 @@ priv fn checked_report(s: State, b: pcbnew.board.Board, change: Option<Change>, 
         add(mut found, b, s, Violation { kind: "missing_tuning_profile", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Missing tuning profile (Net Class: ${pair.0}, Tuning Profile: ${pair.1})" })
     }
+    for name in s.rules.unusable {
+        add(mut found, b, s, Violation { kind: "generic_warning", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
+            description: "Net class '$name' cannot be used in rules; its clearance and width are not checked" })
+    }
     for chain in s.rules.conflicting_chains {
         add(mut found, b, s, Violation { kind: "net_chain_tuning_profiles", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Net chain $chain nets have multiple tuning profiles assigned" })
@@ -1689,7 +1697,9 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
                 add(mut log, b, s, move v)
             }
         } else {
+            let before = log.len()
             range(mut log, run, s, b, "line_width", i, f, t.thick, t.thick, at, l)
+            for k in before..log.len() { log[k].lettering = true }
         }
         let g = pcbnew.rules.find(r, b, .TextHeight, i, NONE, l)
         range(mut log, run, s, b, "text_height", i, g, t.height, t.height, at, l)
@@ -2050,7 +2060,8 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         if f.severity != .Ignore && c > 0 {
             let h = pcbnew.geom.gap(b.geo, sx, sy, c)
             let close = h.d < pcbnew.geom.FAR && hit(h, c)
-            if close { h.at = marked(b, i, sx, j, sy, c, h) }
+            // A disc well inside a rectangle counts by how far it is from the sides, as KiCad has it, and is no short then.
+            if close { h = pcbnew.parts.touching(b, i, sx, j, sy, std.num.max(0i64, c - EPS)) ?? h }
             if close && !tied(b, x.net, layer, h.at, j) {
                 let short = h.d < 1.0 && x.net != 0 && ny != 0
                 let v = both(if short { "shorting_items" } else { "clearance" }, i, j, h.at, layer)
@@ -2075,8 +2086,9 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     }
     if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.hole_gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
-        let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a, true) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a, true) }
-        let v = both("hole_clearance", i, j, at, layer)
+        let near = std.num.max(0i64, c - EPS)
+        a = (if first { pcbnew.parts.touching(b, i, sx, j, physical_bore(b,j,layer), near, true) } else { pcbnew.parts.touching(b, j, sy, i, physical_bore(b,i,layer), near, true) }) ?? a
+        let v = both("hole_clearance", i, j, a.at, layer)
         v.actual = a.d.to_i64()
         v.limit = c
         v.rule = f.rule
@@ -2125,6 +2137,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
+                    if short { v.detail = "(nets ${net_name(b, net)} and ${net_name(b, zi.net)})" }
                     add(mut log, b, s, move v)
                 }
             }
@@ -2469,7 +2482,11 @@ priv fn courtyards(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
         if it.kind != .Footprint { continue }
         let f = it.fp
         if r.bad_courtyard[f] > 0 {
-            for gap in courtyard_gaps(b,f) { add(mut log, b, s, single("malformed_courtyard", i, gap, 64)) }
+            for gap in courtyard_gaps(b,f) {
+                let v = single("malformed_courtyard", i, gap.0, 64)
+                v.detail = gap.1.clone()
+                add(mut log, b, s, move v)
+            }
         } else if pcbnew.outline.is_empty(r.front[f]) && pcbnew.outline.is_empty(r.back[f]) && !b.fps[f].allow_missing_courtyard {
             add(mut log, b, s, single("missing_courtyard", i, it.at, 64))
         }
@@ -2593,6 +2610,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         let wire = it.kind is .Track | .Arc
         let flag = pcbnew.rules.item_flag(b, i, false)
         let held = false
+        let holder = NONE
         let home = drawing_anchor(b,i)
         let marker = home
         for k in r.keepouts {
@@ -2607,7 +2625,10 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 // KiCad finds the keepouts of a track by their triangles, which an outline that crosses itself does not
                 // fill in full.
                 if it.kind == .Track && at is .Some(_) && !keepout_near(b, i, it.shapes[0].span, z.outline, reach) { continue }
-                if at is .Some(p) { add(mut log, b, s, single("items_not_allowed", i, p, low(it.layers))) }
+                if at is .Some(p) {
+                    // KiCad does not name the keepout here.
+                    add(mut log, b, s, single("items_not_allowed", i, p, low(it.layers)))
+                }
                 continue
             }
             let bars: u64 = 0
@@ -2624,11 +2645,13 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 for sh in it.shapes {
                     if sh.mask & zi.layers != 0 && pcbnew.outline.gap(b.geo, s.pour_limits[zi.sub], sh.span, 0).d == 0.0 {
                         held = true
+                        holder = k
                         break
                     }
                 }
             } else if pcbnew.rules.in_area(r, b, i, k, c, true) {
                 held = true
+                holder = k
                 if it.kind == .Via { marker = keepout_segment(z.outline, it.at, it.at, it.width) ?? it.at }
                 if it.kind == .Footprint { marker = keepout_footprint(b, it.fp, low(it.layers), z.outline) ?? home }
                 if it.kind == .Pad {
@@ -2649,7 +2672,9 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 add(mut log, b, s, move v)
             }
         } else if held {
-            add(mut log, b, s, single("items_not_allowed", i, marker, low(it.layers)))
+            let v = single("items_not_allowed", i, marker, low(it.layers))
+            v.detail = "(${keepout_title(b, holder)})"
+            add(mut log, b, s, move v)
         }
         if custom && it.hr > 0 {
             let c = pcbnew.rules.Case { kind: .Disallow, a: i, b: NONE, layer: 64, hole: true }
@@ -3418,6 +3443,7 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                         v.actual = spokes.to_i64()
                         v.limit = p.spokes.to_i64()
                         v.rule = need.rule
+                        v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "zone")} custom spoke count ${p.spokes}; actual $spokes)" }
                         add(mut log, b, s, move v)
                     }
                     continue
@@ -3436,12 +3462,13 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                         }
                     }
                 }
-                if spokes == 0 { spokes = lone; marker = it.at }
+                if spokes == 0 { spokes = lone; lone = 0; marker = it.at }
                 if spokes >= least.to_u64() { continue }
                 let v = both("starved_thermal", z, i, marker, layer)
                 v.actual = spokes.to_i64()
                 v.limit = least
                 v.rule = need.rule
+                v.detail = if lone > 0 { "(layer ${layer_title(b, layer)}; $lone spokes connected to isolated island)" } else { "(layer ${layer_title(b, layer)}; ${rule_title(s, need.rule, "zone")} min spoke count $least; actual $spokes)" }
                 add(mut log, b, s, move v)
             }
         }
