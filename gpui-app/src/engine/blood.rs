@@ -510,6 +510,7 @@ impl Doc {
                 legacy
             }
         };
+        profile.mark("scene_carry");
         let mut joints = junctions::Contacts::default();
         let vars = std::cell::OnceCell::new();
         let mut drawn = HashMap::new();
@@ -770,12 +771,13 @@ impl Doc {
             // Notes are above the holes, or a mark could not be seen in a large one.
             passes[8].extend(drills);
         }
+        profile.mark("scene_draw");
         let recycle::Merged { items: out, owners, boxes, ends } = match &carry {
             Some(c) => c.merge(passes, rank),
             None => recycle::Merged::whole(passes),
         };
         self.owners = owners;
-        profile.mark("scene_convert");
+        profile.mark("scene_merge");
         let classes = self.classes();
         let mut scene = Scene::boxed(out, boxes);
         scene.pictures = pictures.into();

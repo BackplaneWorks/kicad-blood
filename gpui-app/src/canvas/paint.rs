@@ -943,7 +943,7 @@ fn geometry<'a>(
             // Letters too small to read are left out.
             Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
             Shape::Strokes(lines, w, ..) => {
-                for line in lines {
+                for line in lines.iter() {
                     let mut last = None;
                     for q in line.iter().map(|&p| t.project(p)) {
                         batch.stroke(color, last.unwrap_or(q), q, width(*w));
