@@ -1,0 +1,71 @@
+namespace kicad_doc
+
+// Board text caches contain absolute glyph polygons. A raw transaction can
+// bypass the geometric edit helpers and copy the old polygons verbatim.
+// Compare tokens so reformatting an item cannot hide a stale cache.
+priv struct GlyphCache { start: u64, end: u64, polygons: str, inputs: str }
+
+priv fn cache_tokens(src: str, ns: [kicad_sexpr.Node], start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end {
+        let n = ns[i]
+        if n.list { out.push("("); out.push_u64(n.after-i) }
+        else { out.push(src[n.start..n.end]) }
+        out.push(" ")
+    }
+    out
+}
+
+priv fn glyph_caches(src: str) -> Vec<GlyphCache> {
+    let out: Vec<GlyphCache> = []
+    let ns = kicad_sexpr.parse(src) ?? []
+    if ns.len() < 2 { return out }
+    let kind = src[ns[1].start..ns[1].end]
+    let pose = ""
+    if kind == "footprint" || kind == "module" {
+        for key in ["at", "transform", "layer"] {
+            if kicad_sexpr.child(src, ns, 0, key) is .Some(j) {
+                pose.push(cache_tokens(src, ns, j, ns[j].after))
+            }
+        }
+    }
+    let parents: Vec<u64> = []
+    for i in 0..ns.len() {
+        if !ns[i].list || i+1 >= ns[i].after { continue }
+        while !parents.is_empty() && ns[parents[parents.len()-1]].after <= i { let _ = parents.pop() ?? 0 }
+        if !parents.is_empty() && src[ns[i+1].start..ns[i+1].end] == "render_cache" && i+4 < ns[i].after {
+            let owner = parents[parents.len()-1]
+            let inputs = pose.clone()
+            inputs.push(cache_tokens(src, ns, owner+1, i))
+            inputs.push(cache_tokens(src, ns, ns[i].after, ns[owner].after))
+            out.push(GlyphCache { start: ns[i].start, end: ns[i].end,
+                polygons: cache_tokens(src, ns, i+4, ns[i].after), inputs: move inputs })
+        }
+        parents.push(i)
+    }
+    out
+}
+
+priv fn invalidate_glyphs(mut next: Item, previous: Item) {
+    let .Some(src) = next.fields.get_view("sexpr") else { return }
+    if !src.contains("render_cache") { return }
+    let .Some(old) = previous.fields.get_view("sexpr") else { return }
+    if !old.contains("render_cache") || old == src { return }
+    let before = glyph_caches(old)
+    let clean = ""
+    let at: u64 = 0
+    for cache in glyph_caches(src) {
+        if cache.start < at { continue }
+        for prior in before {
+            if prior.polygons == cache.polygons && prior.inputs != cache.inputs {
+                clean.push(src[at..cache.start])
+                at = cache.end
+                break
+            }
+        }
+    }
+    if at > 0 {
+        clean.push(src[at..src.len()])
+        next.fields.insert("sexpr", move clean)
+    }
+}

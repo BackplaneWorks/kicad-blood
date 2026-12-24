@@ -476,7 +476,7 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
             line_attrs.push(";${text_key}=$sidx")
         }
     }
-    let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(t.thickness_nm, 10000))}")
+    let sym = sym_intern(mut syms, "r${fmt_um(t.thickness_nm)}")
     let at = kicad_scene.Pt { x: t.x, y: t.y }
     let style = kicad_scene.TextStyle {
         width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
@@ -526,6 +526,23 @@ priv fn graphic_shape(p: kicad_cli.model.GrPoly) -> kicad_plot.PolySet {
 
 priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64, pad: kicad_cli.model.Pad, exp: i64, attrs: str) {
     let center = kicad_cli.model.land_center(pad)
+    if pad.shape == "trapezoid" {
+        let poly = kicad_plot.PolySet.new()
+        poly.slab(kicad_plot.P { x: 0, y: 0 }, kicad_plot.P { x: pad.sx, y: pad.sy },
+                  0.0, pad.delta_x / 2, pad.delta_y / 2, 0, 5000)
+        if exp != 0 { poly = poly.grown(exp, .Round, 5000) }
+        for island in poly.polys {
+            let pts: Vec<kicad_cli.model.Pt> = []
+            let ring = island[0]
+            for j in 0..ring.len() {
+                let p = ring[ring.len()-1-j]
+                pts.push(xform_rot(center.x, center.y, pad.angle_mdeg, p.x, p.y))
+            }
+            push_surface_attrs(mut body, pts, true, attrs)
+            feat_count += 1
+        }
+        return
+    }
     let paths = kicad_cli.ipc2581.custom_pad_paths(pad, exp)
     for ring in paths {
         if ring.len() < 3 { continue }
@@ -692,6 +709,37 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         if canon_layer(t.layer) != lay { continue }
         emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
     }
+    // Dimension labels are text features. The extension lines, arrows and
+    // frames use the dimension pen and have no .string attribute.
+    let font = kicad_plot.Font.new()
+    for dim in board.dimensions {
+        let t = dim.1
+        if canon_layer(t.layer) != lay { continue }
+        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
+        let label = kicad_plot.Label {
+            text: t.text.clone(), at: kicad_plot.P { x: t.x, y: t.y }, angle: t.angle_mdeg.to_f64()/1000.0,
+            w: t.size_x_nm, h: t.size_y_nm,
+            hjust: if (t.flags & kicad_scene.LEFT) != 0 { -1 } else if (t.flags & kicad_scene.RIGHT) != 0 { 1 } else { 0 },
+            vjust: if (t.flags & kicad_scene.TOP) != 0 { -1 } else if (t.flags & kicad_scene.BOTTOM) != 0 { 1 } else { 0 },
+            italic: (t.flags & kicad_scene.ITALIC) != 0, bold: (t.flags & kicad_scene.BOLD) != 0,
+            mirror: (t.flags & kicad_scene.MIRROR) != 0
+        }
+        let q = font.text_box(label, t.thickness_nm, true)
+        let art = pcbnew.dimension.art(dim.0, pcbnew.dimension.Words {
+            q: pcbnew.geom.Box2 { x0: q.x, y0: q.y, x1: q.right(), y1: q.bottom() },
+            at: pcbnew.geom.pt(t.x, t.y), deg: label.angle, width: label.w, pen: t.thickness_nm
+        })
+        let sym = sym_intern(mut syms, "r${fmt_um(art.width)}")
+        for l in art.lines {
+            push_line_rec(mut body, l.a.x, l.a.y, l.b.x, l.b.y, sym, ";;")
+            feat_count += 1
+        }
+        if art.ring is .Some(r) {
+            emit_circle_graphic(mut body, mut syms, mut feat_count, kicad_cli.model.GrCircle {
+                cx: r.0.x, cy: r.0.y, ex: r.0.x + r.1, ey: r.0.y, width_nm: art.width, layer: lay.clone(), fill: false
+            })
+        }
+    }
     for fp in board.footprints {
         for l in fp.lines {
             if canon_layer(l.layer) != lay { continue }
@@ -800,7 +848,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" || !pad_on_layer(pad, lay_name) { continue }
-            if pad.shape == "custom" {
+            if pad.shape == "custom" || pad.shape == "trapezoid" {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, 0, attr)
             } else {
@@ -837,7 +885,7 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
         for pad in fp.pads {
             if !pad_on_layer(pad, lay_name) { continue }
             let extra = kicad_cli.model.land_margin(pad, lay_name)
-            if pad.shape == "custom" {
+            if pad.shape == "custom" || pad.shape == "trapezoid" {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, extra.x, attr)
             } else {
@@ -1373,7 +1421,7 @@ priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: 
         else if board.finish == "Immersion silver" { "Immersion Silver" }
         else if board.finish == "Immersion tin" { "White Tin" }
         else if board.finish == "OSP" { "OSP (Entek)" }
-        else if board.finish == "None" { "Bare Cu" }
+        else if board.finish.is_empty() || board.finish == "None" { "Bare Cu" }
         else if board.finish == "Not specified" || board.finish == "User defined" { "" }
         else { board.finish.clone() }
     let plated_edge = if board.edge_plating { "yes" } else { "no" }
@@ -1811,6 +1859,8 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
     } else if pad.shape == "roundrect" {
         let r = (small*pad.rratio_ppb+500000000)/1000000000
         poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, 5000)
+    } else if pad.shape == "trapezoid" {
+        poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, 5000)
     } else if pad.shape == "custom" {
         let paths = kicad_cli.ipc2581.custom_pad_paths(pad, 0)
         if !paths.is_empty() {
@@ -2272,6 +2322,12 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         if name.is_empty() || used.contains(name) || name.starts_with("dielectric_") || name.starts_with("drill_") || name.starts_with("filling_") || name.starts_with("capping_") { return false }
         used.push(name)
     }
+    // Reject dangling layer references before creating any output files.
+    let copper: Vec<str> = []
+    for l in board.layers { if l.name.ends_with(".Cu") { copper.push(l.name.clone()) } }
+    for seg in board.segments { if !copper.contains(seg.layer) { return false } }
+    for arc in board.arcs { if !copper.contains(arc.layer) { return false } }
+    for z in board.zones { if !copper.contains(z.layer) { return false } }
     mkdir_p(out_dir)
     for name in ["input", "symbols", "user", "wheels"] {
         std.sys.Fs.make_dir_all(std.path.join(out_dir, name)) catch { _ => return false }

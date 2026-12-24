@@ -322,6 +322,7 @@ extern int32_t kb_scene_prims(uint64_t doc, kicad_scene_Prim *out_ptr, size_t ou
 extern int32_t kb_scene_strings(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_strokes(uint64_t doc, kicad_ffi_TextStrokes *texts_ptr, size_t texts_len, kicad_scene_StrokeRun *runs_ptr, size_t runs_len, kicad_scene_Pt *points_ptr, size_t points_len, uint64_t *texts_needed, uint64_t *runs_needed, uint64_t *points_needed);
 extern int32_t kb_section_id(const uint8_t *name_ptr, size_t name_len, uint64_t *uuid_hi, uint64_t *uuid_lo);
+extern int32_t kb_set_coedit_undo(uint64_t doc, uint32_t enabled);
 extern int32_t kb_text_strokes(const uint8_t *text_ptr, size_t text_len, int64_t x, int64_t y, const kicad_ffi_TextStyle *style, kicad_scene_StrokeRun *runs_ptr, size_t runs_len, kicad_scene_Pt *points_ptr, size_t points_len, uint64_t *runs_needed, uint64_t *points_needed);
 extern int32_t kb_tx_begin(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, const uint8_t *label_ptr, size_t label_len, uint64_t *tx);
 extern int32_t kb_tx_commit(uint64_t doc, uint64_t tx, uint64_t *revision);

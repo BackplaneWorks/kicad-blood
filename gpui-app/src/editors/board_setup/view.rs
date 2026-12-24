@@ -215,7 +215,7 @@ impl Pen {
                 .items_center()
                 .gap_2()
                 .child(div().w(px(wide)).flex_shrink_0().child(c.label))
-                .child(self.cell(s, Cell(table, r, 0), Some(110.)))
+                .child(self.cell(s, Cell(table, r, 0), if table == Table::Dimension { Some(252.) } else { Some(110.) }))
                 .child(div().text_color(self.t.dim()).child(unit))
         }))
     }
@@ -456,6 +456,10 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
                 Tab::Limits => div().child(pen.hint("The least this board allows, whatever the net classes say.")).child(pen.list(s, Table::Limit, 300.)),
                 Tab::Classes => pen.classes(s),
                 Tab::Sizes => pen.sizes(s),
+                Tab::Dimensions => div()
+                    .child(pen.hint("Defaults for new dimensions. Use Edit Text & Graphics Properties to update existing dimensions."))
+                    .child(pen.list(s, Table::Dimension, 210.))
+                    .child(pen.hint("Existing dimensions keep their arrow lengths and extension offsets.")),
                 _ => pen.severity(s),
             };
             div().flex_1().min_h_0().flex().flex_col().child(div().id(("setup-page", tab as usize)).flex_1().min_h_0().overflow_y_scroll().child(inside.pb_2()))
@@ -499,7 +503,7 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
                         .child(icon(Icon::Settings).size(px(15.)).text_color(t.accent()))
                         .child("Board Setup"),
                 )
-                .child(div().flex().flex_shrink_0().px_1().border_b_1().border_color(t.line()).children(tabs))
+                .child(div().flex().flex_wrap().flex_shrink_0().px_1().border_b_1().border_color(t.line()).children(tabs))
                 .child(page.px_3().pt_2())
                 .child(
                     div()

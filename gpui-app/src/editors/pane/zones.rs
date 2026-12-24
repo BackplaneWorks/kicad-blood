@@ -94,6 +94,83 @@ impl KicadBloodPane {
         self.message = Some(format!("Priority {own}{others}. B fills the zones again"));
         Ok(())
     }
+    /// The zone in hand, when nothing else is.
+    fn one_zone(&mut self) -> Result<ZoneLine, String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("This works on a board".into());
+        }
+        let sheet = self.sheet()?;
+        let one = sheet.tools.selection.first().filter(|_| sheet.tools.selection.len() == 1).copied();
+        sheet.doc.zones()?.into_iter().find(|z| Some(z.id) == one).ok_or("Select one zone first".into())
+    }
+    /// The selected zones that touch, as one zone.
+    pub(super) fn merge_zones(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("This works on a board".into());
+        }
+        let sheet = self.sheet()?;
+        let mut ids: Vec<u64> = sheet.doc.zones()?.iter().map(|z| z.id).collect();
+        ids.retain(|id| sheet.tools.selection.contains(id));
+        if ids.len() < 2 {
+            return Err("Select two or more zones first".into());
+        }
+        let found = sheet.doc.merging(&ids)?;
+        let mut why: Vec<&str> = found.left.iter().map(|l| l.1.why()).collect();
+        why.sort();
+        why.dedup();
+        let why = why.join(", ");
+        if found.ids.len() < 2 {
+            return Err(format!("These zones cannot become one: {why}"));
+        }
+        let n = found.ids.len();
+        self.apply(&[Edit::MergeZones { ids: found.ids }])?;
+        let left = if why.is_empty() { String::new() } else { format!("; {} left out ({why})", found.left.len()) };
+        self.message = Some(format!("{n} zones are one now{left}. B fills it"));
+        Ok(())
+    }
+    /// Take up drawing a cutout in the selected zone, or another zone with its settings.
+    pub(super) fn zone_from(&mut self, cut: bool) -> Result<(), String> {
+        let zone = self.one_zone()?;
+        let tools = &mut self.sheet()?.tools;
+        if let (false, Some(first)) = (zone.layers.contains(&tools.layer), zone.layers.first()) {
+            tools.layer = first.clone();
+        }
+        tools.set_mode(Mode::ZoneFrom { id: zone.id, cut });
+        let what = if cut { "cutout" } else { "new zone" };
+        self.message = Some(format!("Click the corners of the {what}. A double click or Enter ends it, Backspace takes a corner back"));
+        Ok(())
+    }
+    /// A second one like the selected zone: in its place on the active layer, or beside it when it
+    /// is on that layer already.
+    pub(super) fn copy_zone(&mut self) -> Result<(), String> {
+        let zone = self.one_zone()?;
+        let sheet = self.sheet()?;
+        let to = sheet.tools.layer.clone();
+        let copper = sheet.layers.iter().any(|l| l.copper && l.name == to);
+        let layer = (!zone.layers.contains(&to) && (copper || zone.rule)).then_some(to);
+        let delta = if layer.is_some() { [0.; 2] } else { [1.; 2] };
+        let on = layer.as_ref().map_or("1 mm beside it. For another layer make that one active first".to_string(), |l| format!("on {l}. B fills it"));
+        self.apply(&[Edit::CopyZone { id: zone.id, delta, points: None, layer }])?;
+        self.message = Some(format!("Zone duplicated {on}"));
+        Ok(())
+    }
+    /// What to say, and whether there is still a zone to go on with.
+    pub(super) fn after_zone(&mut self, edits: &[Edit]) {
+        let said = match edits {
+            [Edit::CutZone { id, .. }] => {
+                let Ok(sheet) = self.sheet() else { return };
+                if sheet.doc.zones().is_ok_and(|all| all.iter().any(|z| z.id == *id)) {
+                    "Zone cut. Draw another cutout, or Esc. B fills it"
+                } else {
+                    sheet.tools.set_mode(Mode::Select);
+                    "The cutout took the whole zone. Undo brings it back"
+                }
+            }
+            [Edit::CopyZone { points: Some(_), .. }] => "Zone added. B fills it",
+            _ => return,
+        };
+        self.message = Some(said.into());
+    }
     /// Take the copper out of the selected zones, or of all.
     pub(super) fn unfill(&mut self, all: bool) -> Result<(), String> {
         if self.mode() != EditorMode::Pcb {

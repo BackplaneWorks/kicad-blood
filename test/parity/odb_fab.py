@@ -1,0 +1,44 @@
+"""Verify dimension art, fine text and references on boards with old layer names."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from interchange_diff import ORACLE, export, leftovers, odb
+from odb_archive import feature_ids
+
+
+def check(cli, board, legacy=False):
+    with tempfile.TemporaryDirectory(dir=os.getenv("BP_TMP")) as directory:
+        ref, tree = Path(directory, "ref"), Path(directory, "native")
+        export(ORACLE, "odb", board, ref)
+        export(cli, "odb", board, tree)
+        want, got = odb(ref), odb(tree)
+        if legacy:
+            print(board.stem, feature_ids(tree), "resolved feature references")
+            keys = ["eda layers"]
+        elif board.stem.startswith("issue24875"):
+            # The trapezoid is on the back of a front-side footprint. Compare
+            # board-space copper and expanded mask plus package-local geometry.
+            keys = sorted(k for k in want.keys() | got.keys() if k.startswith(("b.cu: ", "b.mask: ")))
+            keys.append("eda packages")
+            assert want["b.cu: surface"] and want["b.mask: surface"]
+            feature_ids(tree)
+        else:
+            keys = sorted(k for k in want.keys() | got.keys() if k.startswith("f.fab: "))
+            assert want["f.fab: line"]
+            if board.stem == "constraints":
+                keys.append("misc/metadata.xml")
+        for key in keys:
+            missing, extra, a, b = leftovers(want[key], got[key])
+            assert not (missing or extra), (board.name, key, missing, extra, a, b)
+            print(board.stem, key, len(want[key]), "matched")
+
+
+if __name__ == "__main__":
+    demos = Path(os.getenv("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
+    check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
+    check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
+    check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
+    for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb"))

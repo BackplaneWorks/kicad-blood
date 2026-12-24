@@ -206,7 +206,7 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
         for (outer, part) in &parts {
             for (inner, n) in part.items().iter().enumerate() {
                 let key = if own { id(*outer, inner) } else { 0 };
-                let filled = n.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "background");
+                let filled = n.at(&["fill", "type"]).is_some_and(|t| matches!(t.arg(0).as_str(), "background" | "color"));
                 match n.key() {
                     "" | "unit_name" => {}
                     "pin" if pass == 2 => draw_pin(pen, key, n, offset, hide_names, hide_numbers),
@@ -220,12 +220,41 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                     "pin" | "text" => {}
                     _ if pass == usize::from(!filled) => {
                         let w = stroke_width(n).filter(|w| *w > 0.).unwrap_or(DEFAULT_STROKE);
+                        let own = |k| n.get(k).and_then(crate::engine::picked);
+                        let line = own("stroke").unwrap_or(BODY);
                         let fill = n.at(&["fill", "type"]).and_then(|t| match t.arg(0).as_str() {
                             "background" => Some(FILL),
-                            "outline" => Some(BODY),
+                            "outline" => Some(line),
+                            "color" => own("fill"),
                             _ => None,
                         });
-                        pen.graphic(key, n, BODY, fill, w);
+                        let first = pen.items.len();
+                        pen.graphic(key, n, line, fill, w);
+                        if let Some(kind) = n.at(&["fill", "type"]).map(|t| t.arg(0))
+                            && matches!(kind.as_str(), "hatch" | "reverse_hatch" | "cross_hatch")
+                        {
+                            // Open polylines are a series of line segments. Close
+                            // only their fill, leaving the stroke as drawn.
+                            let polygon;
+                            let outline = match &pen.items[first..] {
+                                [item] if matches!(item.shape, Shape::Polygon(..) | Shape::Circle(..)) => &item.shape,
+                                lines if n.key() == "polyline" && lines.len() >= 2 => {
+                                    let mut pts: Vec<_> = lines.iter().filter_map(|i| match i.shape {
+                                        Shape::Line(a, ..) => Some(a),
+                                        _ => None,
+                                    }).collect();
+                                    if let Shape::Line(_, b, _) = lines.last().unwrap().shape {
+                                        pts.push(b);
+                                    }
+                                    polygon = Shape::Polygon(pts, w);
+                                    &polygon
+                                }
+                                _ => continue,
+                            };
+                            for (shape, color) in crate::engine::symbol_hatch(&kind, outline, own("fill").unwrap_or(line)) {
+                                pen.push(key, color, shape);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -505,7 +534,13 @@ impl Kind for SymbolKind {
                 }
                 out.push(f("Radius", &["radius"], 0, Number));
                 out.push(f("Line width", &["stroke", "width"], 0, Number));
-                out.push(f("Fill", &["fill", "type"], 0, Choice(&["none", "outline", "background"])));
+                let fills: &'static [&str] = match n.key() {
+                    "rectangle" | "circle" | "polyline" => &[
+                        "none", "outline", "background", "color", "hatch", "reverse_hatch", "cross_hatch",
+                    ],
+                    _ => &["none", "outline", "background", "color"],
+                };
+                out.push(f("Fill", &["fill", "type"], 0, Choice(fills)));
             }
         }
         out.into_iter().flatten().collect()
@@ -541,6 +576,20 @@ mod tests {
 
     fn doc() -> LibDoc {
         LibDoc::from_text(Path::new("t.kicad_sym"), LIB).unwrap()
+    }
+
+    #[test]
+    fn hatched_body_is_still_one_graphic() {
+        for (kind, count) in [("hatch", 3), ("reverse_hatch", 3), ("cross_hatch", 6)] {
+            let raw = LIB.replace("type background", &format!("type {kind}"));
+            let d = LibDoc::from_text(Path::new("t.kicad_sym"), &raw).unwrap();
+            let cell = d.cell(d.parts()[0].0).unwrap();
+            let items = SymbolKind.draw(&d, cell, UNIT);
+            let body = items.iter().find(|i| matches!(i.shape, Shape::Polygon(..))).unwrap();
+            assert_eq!(items.iter().filter(|i| i.id == body.id &&
+                matches!(i.shape, Shape::Line(_, _, w) if (w-0.127).abs()<1e-8)).count(), count);
+            assert_eq!(hit(&items, [0., 0.], 0.01), Some(body.id));
+        }
     }
 
     #[test]

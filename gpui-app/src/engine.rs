@@ -408,6 +408,12 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn shown_copy(&self) -> Option<(String, String)> {
+        None
+    }
+    fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        Err("Only a schematic has these".into())
+    }
     fn show_place(&mut self, place: Place) -> Result<bool, String>;
     fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
@@ -440,6 +446,7 @@ trait Session {
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
+    fn has_redo(&self) -> bool;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
@@ -466,6 +473,7 @@ trait Session {
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
+    fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -575,6 +583,9 @@ impl Document {
             self.saved.elsewhere(&changes, revision);
         } else {
             self.saved = SavePoint::at(revision);
+        }
+        if !self.engine.has_redo() {
+            self.steps.clear_redo();
         }
         self.news.extend(changes);
     }
@@ -747,6 +758,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
     }
+    /// The project and the path of the copy of the sheet that is shown.
+    pub fn shown_copy(&self) -> Option<(String, String)> {
+        self.engine.shown_copy()
+    }
+    /// The net of every wire, junction and label of the copy shown, by uuid. A bus goes by its own name.
+    pub fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.item_nets()
+    }
     /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
     pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
         let _turn = self.turn()?;
@@ -844,6 +864,10 @@ impl Document {
     ) -> Result<T, String> {
         let _turn = agents::person();
         let before = self.engine.revision();
+        // A replay can generate several change records under the same turn.
+        // Separate these from outstanding changes made via the shared IPC handle.
+        let replay = !matches!(step, Step::Edit);
+        let start = if replay && self.served() { self.engine.current()? } else { before };
         let id = actor.blood_id();
         let mut result = f(self.engine.as_mut(), id);
         if actor == Actor::Person {
@@ -858,14 +882,24 @@ impl Document {
         }
         let result = result?;
         let revision = self.engine.revision();
-        if self.served() {
-            // Agents may have been at it since it was last read; this change came after theirs.
-            let mut theirs = self.engine.since(before)?;
-            theirs.retain(|c| c.revision < revision);
-            if let Some(last) = theirs.last() {
-                self.saved.elsewhere(&theirs, last.revision);
+        if self.served() || (replay && revision > start.saturating_add(1)) {
+            let mut changes = self.engine.since(before)?;
+            changes.retain(|c| c.revision < revision);
+            let prior = if replay { changes.partition_point(|c| c.revision <= start) } else { changes.len() };
+            if let Some(last) = changes[..prior].last() {
+                self.saved.elsewhere(&changes[..prior], last.revision);
             }
-            self.news.extend(theirs);
+            for dependent in &changes[prior..] {
+                self.saved.record(&dependent.actor, step, dependent.revision);
+                if dependent.actor.is_empty() {
+                    match step {
+                        Step::Undo => self.steps.undo(),
+                        Step::Redo => self.steps.redo(),
+                        Step::Edit => unreachable!(),
+                    }
+                }
+            }
+            self.news.extend(changes);
         }
         self.saved.record(id, step, revision);
         if actor == Actor::Person && revision != before {
@@ -874,6 +908,9 @@ impl Document {
                 Step::Undo => self.steps.undo(),
                 Step::Redo => self.steps.redo(),
             }
+        }
+        if !self.engine.has_redo() {
+            self.steps.clear_redo();
         }
         agents::ring();
         Ok(result)
@@ -893,6 +930,11 @@ impl Document {
     pub fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String> {
         let _turn = self.turn()?;
         self.engine.spots(ids, parts)
+    }
+    /// Which of these zones can become one.
+    pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
+        let _turn = self.turn()?;
+        self.engine.merging(ids)
     }
     pub fn zones(&mut self) -> Result<Vec<ZoneLine>, String> {
         let _turn = self.turn()?;
@@ -997,7 +1039,9 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
+pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;

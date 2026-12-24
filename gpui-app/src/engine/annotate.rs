@@ -4,6 +4,8 @@
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
 use std::path::Component;
+#[path = "text_cache.rs"]
+mod text_cache;
 
 /// What the person chose.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -127,7 +129,11 @@ fn rewritten(old: &str, new: &str) -> Result<Vec<Sexpr>, String> {
 impl Document {
     /// Write these items over the ones with the same UUIDs, as one step of the person's.
     pub fn rewrite(&mut self, label: &str, items: &[Sexpr]) -> Result<(), String> {
-        self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_items(id, label, items.to_vec()))?;
+        self.mutate(Actor::Person, Step::Edit, |engine, id| {
+            let mut items = items.to_vec();
+            text_cache::prepare(&mut items, engine)?;
+            engine.put_items(id, label, items)
+        })?;
         Ok(())
     }
     /// What numbering the project of `root` would do, with this sheet as it is now, saved or not.

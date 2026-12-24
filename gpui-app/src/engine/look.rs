@@ -1,6 +1,8 @@
 //! How a schematic draws its items: the colour, width and line style of an item itself, and else
 //! those of its net's classes. Dashed lines of a board are here too.
 use super::*;
+#[path = "symbol_hatch.rs"]
+mod hatch;
 use sexpr::Sexpr;
 use std::collections::HashSet;
 
@@ -18,13 +20,19 @@ pub(super) struct Look {
     /// As the canvas has them, with their opacity.
     color: Option<u32>,
     fill: Option<u32>,
+    hatch: Option<hatch::Pattern>,
     words: Option<u32>,
     width: Option<f64>,
     /// `solid`, `dash`, `dot`, `dash_dot` or `dash_dot_dot`, by number as in a project.
     style: Option<u8>,
     /// Free text, which KiCad draws a little above its place.
     raised: bool,
+    /// An area in a colour of its own, which lies under the lines of its symbol.
+    pub(super) under: bool,
 }
+
+/// How the shapes and the texts in the body of a symbol look, each in the order of the library.
+type Body = std::sync::Arc<[Vec<Look>; 2]>;
 
 /// The settings of a net class that say how its wires look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -49,6 +57,10 @@ pub(super) struct Looks {
     nets: HashMap<u64, Class>,
     /// Bus entries that lead to a wire, whose colour they have then.
     entries: HashSet<u64>,
+    /// The symbols whose bodies have colours or line styles of their own.
+    bodies: HashMap<(u64, u64), Body>,
+    /// The colours of fields, by what they are on and their name.
+    fields: HashMap<(u64, u64), Vec<(String, u32)>>,
     /// The parts that are not to be fitted, which are drawn in grey.
     unfitted: HashSet<(u64, u64)>,
     /// Changes when a sheet symbol or a page does.
@@ -101,7 +113,7 @@ fn faded(rgba: u32) -> u32 {
 }
 
 /// `(color r g b a)`; all zero means that none was picked.
-fn picked(n: &Sexpr) -> Option<u32> {
+pub(crate) fn picked(n: &Sexpr) -> Option<u32> {
     let c = n.get("color")?;
     let [r, g, b, a] = [0, 1, 2, 3].map(|i| c.num(i).unwrap_or(0.));
     shade([r, g, b], a)
@@ -119,7 +131,54 @@ fn css(text: &str) -> Option<u32> {
     shade([*part.first()?, *part.get(1)?, *part.get(2)?], part.get(3).copied().unwrap_or(1.)).filter(|c| c & 0xff != 0)
 }
 
+/// The body of a library symbol as this unit and style of it show it, if anything in it has a look of its own.
+fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
+    let mut all = [vec![], vec![]];
+    for part in lib.all("symbol") {
+        let name = part.arg(0);
+        let mut ends = name.rsplitn(3, '_').map(|n| n.parse().unwrap_or(0));
+        let (s, u) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
+        if (u != 0 && u != unit) || (s != 0 && s != style) {
+            continue;
+        }
+        for n in part.items() {
+            let which = match n.key() {
+                "arc" | "bezier" | "circle" | "curve" | "line" | "polyline" | "rectangle" => 0,
+                "text" if !n.arg(0).is_empty() => 1,
+                _ => continue,
+            };
+            all[which].push(Look { width: None, raised: false, ..Look::read(n) });
+        }
+    }
+    let plain = |l: &Look| *l == Look::default() || *l == Look { style: Some(0), ..Look::default() };
+    (!all.iter().flatten().all(plain)).then(|| all.into())
+}
+
 impl Looks {
+    /// The look of the next shape or text that is drawn of a symbol's body. `drawn` counts them.
+    pub(super) fn of_body(&self, symbol: Raw, text: bool, drawn: &mut HashMap<(u64, u64), [usize; 2]>) -> Option<Look> {
+        let id = (symbol.uuid_hi, symbol.uuid_lo);
+        let body = self.bodies.get(&id)?;
+        let n = &mut drawn.entry(id).or_default()[usize::from(text)];
+        *n += 1;
+        body[usize::from(text)].get(*n - 1).copied()
+    }
+    fn read_bodies(&mut self, tree: &Sexpr) {
+        let libs: HashMap<String, &Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|n| (n.arg(0), n)).collect();
+        let mut known: HashMap<(String, u32, u32), Option<Body>> = HashMap::new();
+        self.bodies = tree.all("symbol").filter_map(|n| {
+            let name = n.get("lib_name").or_else(|| n.get("lib_id"))?.arg(0);
+            let one = |k: &str| n.get(k).and_then(|v| v.arg(0).parse().ok()).filter(|v| *v > 0);
+            let (unit, style) = (one("unit").unwrap_or(1), one("body_style").or_else(|| one("convert")).unwrap_or(1));
+            let id = uuid_words(&n.get("uuid")?.arg(0))?;
+            let lib = libs.get(&name)?;
+            Some((id, known.entry((name, unit, style)).or_insert_with(|| body(lib, unit, style)).clone()?))
+        }).collect();
+        self.fields = tree.items().iter().filter_map(|n| {
+            let colors: Vec<_> = n.all("property").filter_map(|p| Some((p.arg(0), Look::read(p).words?))).collect();
+            (!colors.is_empty()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, colors))
+        }).collect();
+    }
     /// The name a pin goes by instead of its own.
     pub(super) fn alternate(&self, pin: Raw) -> Option<&str> {
         self.alternates.get(&(pin.uuid_hi, pin.uuid_lo)).map(String::as_str)
@@ -173,11 +232,16 @@ impl Look {
     fn read(n: &Sexpr) -> Self {
         let stroke = n.get("stroke");
         let style = stroke.and_then(|s| s.get("type")).map(|t| t.arg(0));
-        let fill = n.get("fill").filter(|f| f.get("type").is_none_or(|t| t.arg(0) != "none"));
+        let kind = n.at(&["fill", "type"]).map(|t| t.arg(0)).unwrap_or_default();
+        let fill = n.get("fill").filter(|_| !matches!(kind.as_str(), "none" | "outline" | "background"));
+        // A junction has its colour outside.
+        let color = stroke.and_then(picked).or_else(|| picked(n));
         Self {
-            // A junction has its colour outside.
-            color: stroke.and_then(picked).or_else(|| picked(n)),
-            fill: fill.and_then(picked),
+            color,
+            // An area that is filled like its outline has the colour of that.
+            fill: if kind == "outline" { color } else { fill.and_then(picked) },
+            hatch: hatch::Pattern::read(&kind),
+            under: kind == "color",
             words: n.at(&["effects", "font"]).and_then(picked),
             width: stroke.and_then(|s| s.get("width")?.num(0)).filter(|&w| w > 0.),
             style: style.and_then(|s| ["solid", "dash", "dot", "dash_dot", "dash_dot_dot"].iter().position(|k| *k == s)).map(|k| k as u8),
@@ -244,7 +308,22 @@ pub(super) fn outline(shape: &Shape) -> Option<(Vec<XY>, f64)> {
     })
 }
 
+/// The library editor uses the same outline clipping and line spacing as
+/// placed symbols. A missing pattern means the normal fill path applies.
+pub(crate) fn symbol_hatch(kind: &str, shape: &Shape, color: u32) -> Vec<(Shape, u32)> {
+    hatch::Pattern::read(kind).map_or_else(Vec::new, |p| p.lines(shape, color))
+}
+
 impl Doc {
+    /// Hatch colours follow the fill, falling back to the outline.
+    pub(super) fn hatching(&self, item: Raw, body: Option<Look>, layer: u32) -> Option<impl FnOnce(Shape) -> Vec<(Shape, u32)> + use<>> {
+        let own = body.or_else(|| self.looks.own.get(&(item.uuid_hi, item.uuid_lo)).copied())?;
+        let pattern = own.hatch?;
+        let color = own.fill.or(own.color).unwrap_or(layer);
+        let color = if self.is_unfitted(item) { faded(color) } else { color };
+        Some(move |shape| pattern.lines(&shape, color))
+    }
+
     /// Reads what the sheet gives its own items, and once what its project gives the classes.
     pub(super) fn read_looks(&mut self) -> R<()> {
         if self.kind != KB_DOC_SCHEMATIC {
@@ -264,6 +343,7 @@ impl Doc {
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
         let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
         self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
+        self.looks.read_bodies(&tree);
         let mut mark = std::hash::DefaultHasher::new();
         for n in tree.items().iter().filter(|n| matches!(n.key(), "sheet" | "sheet_instances")) {
             std::hash::Hash::hash(&n.compact(), &mut mark);
@@ -366,8 +446,19 @@ impl Doc {
         Ok(true)
     }
 
+    /// The colour of its own that a field has.
+    fn field_color(&self, t: Raw) -> Option<u32> {
+        if t.kind != KB_ITEM_FIELD || self.looks.fields.is_empty() {
+            return None;
+        }
+        let on = self.items.get(t.parent as usize)?;
+        let name = self.text_at(t.name_off, t.name_len).ok()?;
+        self.looks.fields.get(&(on.uuid_hi, on.uuid_lo))?.iter().find(|(n, _)| n == name).map(|(_, c)| *c)
+    }
+
     /// How the shapes of one record are drawn, in KiCad's order: its own look, its class, its layer.
-    pub(super) fn styled(&self, p: &kicad_scene_Prim, id: u64, layer: u32, shape: Shape) -> Vec<(Shape, u32)> {
+    /// `body` is that of a shape in the body of a symbol.
+    pub(super) fn styled(&self, p: &kicad_scene_Prim, id: u64, layer: u32, shape: Shape, body: Option<Look>) -> Vec<(Shape, u32)> {
         let t = self.items[p.item as usize];
         if self.kind == KB_DOC_BOARD {
             return if p.flags & KB_FLAG_DASHED == 0 { vec![(shape, layer)] } else {
@@ -381,9 +472,15 @@ impl Doc {
         if self.is_unfitted(t) {
             // Its only lines on the layer for notes are those of the cross.
             let cross = t.kind == KB_ITEM_SYMBOL && p.layer as u32 == KB_LAYER_NOTES as u32;
-            return vec![(shape, if cross { legible(CROSS) << 8 | 0xff } else { faded(layer) })];
+            let own = body.unwrap_or_default();
+            let own = if shape.is_text() { own.words.or_else(|| self.field_color(t)) } else if p.flags & KB_FLAG_FILLED != 0 { own.fill } else { own.color };
+            let color = if cross { legible(CROSS) << 8 | 0xff } else { faded(own.unwrap_or(layer)) };
+            let filled = shape.is_text() || p.flags & KB_FLAG_FILLED != 0;
+            let style = body.and_then(|b| b.style).unwrap_or((p.flags & KB_FLAG_DASHED != 0) as u8);
+            let style = if filled { 0 } else { style };
+            return dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)).collect();
         }
-        let own = self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).copied().unwrap_or_default();
+        let own = body.or_else(|| self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).copied()).unwrap_or_default();
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
         let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_default() } else { Class::default() };
         if shape.is_text() {
@@ -396,7 +493,7 @@ impl Doc {
             };
             let bus = || self.layers.iter().find(|l| l.id == KB_LAYER_BUS as i32).map_or(layer, |l| l.color);
             let words = self.looks.words.get(&(t.uuid_hi, t.uuid_lo)).map(|c| c.unwrap_or_else(bus));
-            return vec![(shape, own.words.or(class.color).or(words).unwrap_or(layer))];
+            return vec![(shape, own.words.or_else(|| self.field_color(t)).or(class.color).or(words).unwrap_or(layer))];
         }
         match t.kind {
             // The box around a label keeps the colour of its kind.

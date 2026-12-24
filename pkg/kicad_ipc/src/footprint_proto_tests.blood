@@ -78,3 +78,56 @@ test "flip reflects pad offsets and chamfer corners and preserves non-side-speci
     assert again.contains("(justify left top)")
     assert !again.contains("mirror")
 }
+
+test "footprint move, rotate, flip and property edit keep render_cache exact or drop stale cache" {
+    let badge = r#"(footprint "OSHW"
+      (layer "B.Cu")
+      (at 140 115 0)
+      (property "Value" "V1" (at 0 0 0) (layer "B.Fab")
+        (render_cache "V1" 0 (polygon (pts (xy 140 115) (xy 141 115)))))
+      (fp_text user "ES0000??" (at -6 -2 0) (unlocked yes) (layer "B.SilkS")
+        (effects (font (face "Liberation Mono") (size 1.8 1.8)) (justify left bottom mirror))
+        (render_cache "ES0000??" 0 (polygon (pts (xy 143 117) (xy 142 116)))))
+      (fp_text user "datum" (at 2 1 0) (layer "Dwgs.User")
+        (render_cache "datum" 0 (polygon (pts (xy 142 116))))))"#
+
+    // 1. Move +3 mm in X via UpdateItems -> render_cache shifts +3 mm in X
+    let mv = std.bytes.Bytes.new()
+    put_vec2(mut mv, 2, 143_000_000, 115_000_000)
+    let .Some(moved) = fp_apply_proto(badge, mv.view_of()) else { assert(false); return }
+    assert moved.contains("(xy 146.000000 117.000000)")
+    assert moved.contains("(xy 145.000000 116.000000)")
+
+    // 2. Rotate +90 deg CCW about footprint (140, 115): (143, 117) -> rel (3, 2) -> (2, -3) -> (142, 112)
+    //    Child text/pad board-relative angles also rotate by +90 deg.
+    let rot = std.bytes.Bytes.new()
+    put_angle(mut rot, 3, 90.0)
+    let .Some(rotated) = fp_apply_proto(badge, rot.view_of()) else { assert(false); return }
+    assert rotated.contains("(at -6 -2 90)")
+    assert rotated.contains("(render_cache \"ES0000??\" 90.000000")
+    assert rotated.contains("(xy 142.000000 112.000000)")
+
+    // 3. Flip LEFT_RIGHT (direction=1) about x=140: (143, 117) -> (137, 117), NEVER (143, -117)!
+    //    Non-side-specific Dwgs.User drops its render_cache.
+    let .Some(fl_lr) = fp_flip_sexpr(badge, 1) else { assert(false); return }
+    assert fl_lr.contains("(xy 137.000000 117.000000)")
+    assert !fl_lr.contains("-117")
+    assert !fl_lr.contains("(render_cache \"datum\"")
+
+    // 4. Flip TOP_BOTTOM (direction=2) about y=115: (143, 117) -> (143, 113), NEVER -117!
+    let .Some(fl_tb) = fp_flip_sexpr(badge, 2) else { assert(false); return }
+    assert fl_tb.contains("(xy 143.000000 113.000000)")
+    assert !fl_tb.contains("-117")
+
+    // 5. Flipping twice restores exact original render_cache coordinates
+    let .Some(fl_lr2) = fp_flip_sexpr(fl_lr, 1) else { assert(false); return }
+    assert fl_lr2.contains("(xy 143.000000 117.000000)")
+
+    // 6. Changing property value drops its stale render_cache (while keeping ES0000??'s cache)
+    let pv = std.bytes.Bytes.new()
+    let vf = FpProp { name: "Value", value: "V2", uuid: "", at_x: 0, at_y: 0, layer: 0, visible: true }
+    put_field_msg(mut pv, 8, 1, vf, "")
+    let .Some(edited) = fp_apply_proto(badge, pv.view_of()) else { assert(false); return }
+    assert !edited.contains("(render_cache \"V1\"")
+    assert edited.contains("(render_cache \"ES0000??\"")
+}

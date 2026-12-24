@@ -801,6 +801,12 @@ impl Batch {
         }
     }
     fn stroke(&mut self, color: u32, a: XY, b: XY, width: f64) {
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if width <= 1.5 && len > 1e-8 && len < 2. * width {
+            // Too thin for round ends, but a dot would not be seen without any.
+            let [u, v] = [0, 1].map(|i| (b[i] - a[i]) * 0.5 * width / len);
+            return self.line(color, [a[0] - u, a[1] - v], [b[0] + u, b[1] + v], width);
+        }
         self.line(color, a, b, width);
         if width > 1.5 {
             self.disk(color, a, width * 0.5);

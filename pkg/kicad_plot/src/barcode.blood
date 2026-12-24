@@ -1,0 +1,102 @@
+/// Plotting `(barcode ...)` items via `pcbnew.barcode_linear.draw`.
+namespace kicad_plot
+
+priv const BARCODE_NONE: u64 = 18446744073709551615
+
+fn BoardPlot.barcode_geo(mut b: BoardPlot, i: u64, part: u64, layer: u64) -> (pcbnew.geom.Geo, pcbnew.geom.Span, pcbnew.geom.Span) fails { Unsupported } {
+    let geo = pcbnew.geom.Geo.new()
+    let empty = pcbnew.geom.Span {}
+    let raw = b.d.string(i, "text")
+    if raw.is_empty() { return (move geo, empty, empty) }
+    let shown = b.fill(raw, part, layer, 0)?
+    if shown.is_empty() { return (move geo, empty, empty) }
+    let size = b.d.spot(i, "size")
+    if size.x <= 0 || size.y <= 0 { return (move geo, empty, empty) }
+    let kind = b.d.string(i, "type")
+    if kind.is_empty() { kind = "qr" }
+    if kind != "qr" && kind != "microqr" && kind != "datamatrix" && kind != "code39" && kind != "code128" {
+        fail Unsupported { what: "barcode type $kind" }
+    }
+    let at_node = b.d.kid(i, "at")
+    let at = if at_node == BARCODE_NONE && part != BARCODE_NONE { b.parts[part].at } else { b.d.spot(i, "at") }
+    let deg = if at_node == BARCODE_NONE && part != BARCODE_NONE { b.parts[part].angle } else { b.d.real(at_node, 2) }
+    let level = b.d.string(i, "ecc_level")
+    let high = level == "H" && kind != "microqr"
+    let ecc: u64 = if high { 3 } else if level == "Q" || level == "H" { 2 } else if level == "M" { 1 } else { 0 }
+    let back = b.d.string(i, "layer").starts_with("B.")
+    let knockout = b.d.flag(i, "knockout")
+    let margins = b.d.spot(i, "margins")
+    let height = if b.d.flag(i, "hide") { 0 } else { b.d.length(i, "text_height") }
+    let (body, hulls) = pcbnew.barcode_linear.draw(
+        mut geo, kind, shown,
+        pcbnew.geom.pt(at.x, at.y), pcbnew.geom.pt(size.x, size.y),
+        deg, back, knockout,
+        pcbnew.geom.pt(margins.x, margins.y), height, ecc, b.error
+    )
+    (move geo, body, hulls)
+}
+
+priv fn strip_collinear(ring: [P]) -> Vec<P> {
+    let n = ring.len()
+    if n < 3 { return ring.to_vec() }
+    let out: Vec<P> = []
+    for i in 0..n {
+        let a = ring[(i + n - 1) % n]
+        let b = ring[i]
+        let c = ring[(i + 1) % n]
+        let cross = (b.x - a.x).to_f64() * (c.y - b.y).to_f64() - (b.y - a.y).to_f64() * (c.x - b.x).to_f64()
+        if cross != 0.0 { out.push(b) }
+    }
+    if out.len() >= 3 { out } else { ring.to_vec() }
+}
+
+fn BoardPlot.barcode(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
+    let (geo, span, _) = b.barcode_geo(i, part, layer)?
+    if span.len == 0 { return }
+    let whole = PolySet.new()
+    for k in span.first..span.first + span.len {
+        let p = geo.prims[k]
+        if p.len < 3 { continue }
+        let pts: Vec<P> = []
+        for idx in p.first..p.first + p.len {
+            let q = geo.pts[idx]
+            pts.push(P { x: q.x, y: q.y })
+        }
+        whole.add(strip_collinear(pts))
+    }
+    whole = (move whole).simplified().fractured()
+    c.pen.color = b.theme.of(layer)
+    if c.gerber { c.mark(b.shape_tag(i, on, part, layer)) }
+    for poly in whole.polys {
+        if !poly.is_empty() && poly[0].len() >= 3 {
+            flash(mut c, strip_collinear(poly[0]))
+        }
+    }
+}
+
+test "barcode draws QR polygons and computes bounding box" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20260623) (generator "pcbnew")
+            (layers (0 "F.Cu" signal) (5 "F.SilkS" user "F.Silkscreen") (25 "Edge.Cuts" user))
+            (property "SERIAL" "SERIAL123")
+            (gr_rect (start 0 0) (end 50 50) (stroke (width 0.1)) (layer "Edge.Cuts"))
+            (barcode (at 25 25 0) (layer "F.SilkS") (size 14 14) (text "${SERIAL}") (type qr) (ecc_level L) (hide yes) (uuid "aa9744cb-5555-44bc-92cd-ad95e72d0a54")))"#
+        let bp = board_from(src, "/barcode_test.kicad_pcb", BoardOptions {})?
+        let box = bp.area()?
+        assert box.w == 50_100_000 && box.h == 50_100_000
+        let canvas = bp.page([[F_SILK]], "F.SilkS", 1, 1)?
+        assert !canvas.ops.is_empty()
+    }
+}
+
+fn BoardPlot.barcode_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
+    let layer = layer_number(b.d.string(i, "layer"))
+    let (geo, body, hulls) = b.barcode_geo(i, part, layer)?
+    let span = if body.len > 0 { body } else { hulls }
+    if span.len == 0 {
+        let at = b.d.spot(i, "at")
+        return Box { x: at.x, y: at.y, w: 0, h: 0 }
+    }
+    let q = pcbnew.geom.span_box(geo, span)
+    Box { x: q.x0, y: q.y0, w: q.x1 - q.x0, h: q.y1 - q.y0 }
+}

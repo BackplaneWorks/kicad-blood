@@ -167,3 +167,42 @@ test "route and zone events include old and new nets and exact dirty regions" {
     assert delta[0].touched_nets == ["B"]
     assert delta[0].dirty_bbox == .Some(Region { x1: -10, y1: 0, x2: 10, y2: 5, layers: 0 })
 }
+
+test "coedit takes back transitive overlaps and replays them in order" {
+    let d = new()
+    let a = "00000000-0000-4000-8000-000000000001"
+    let b = "00000000-0000-4000-8000-000000000002"
+    let c = "00000000-0000-4000-8000-000000000003"
+    assert atomic_at(mut d, 0, "", "place", [put(a,"1","0")], [edit_area(10)], 1).status == "OK"
+    assert atomic(mut d, 1, "one", "join", [put(a,"2","0"),put(b,"2","0")]).status == "OK"
+    assert atomic(mut d, 2, "other", "apart", [put(c,"3","0")]).status == "OK"
+    assert atomic(mut d, 3, "two", "move", [put(b,"4","0")]).status == "OK"
+    assert undo_actor(mut d, "").status == "DEPENDENCY"
+    set_coedit_undo(mut d, true)
+    let lease = claim(mut d.leases, "other", false, [], [edit_area(10)], 1, 10)
+    assert lease.status == "ok"
+    assert undo_actor(mut d, "").conflict_token == lease.token
+    assert sequence(d) == 4 && inspect(d,true).is_empty() && notices(mut d,"one",false).is_empty()
+    advance_time(mut d, 12)
+    let _ = d.held.insert(b.clone())
+    assert undo_actor(mut d, "").status == "BUSY" && sequence(d) == 4
+    let _ = d.held.remove(b)
+    assert undo_actor(mut d, "").changed == 4
+    assert count(d) == 1 && d.items.contains(c) && sequence(d) == 7
+    let events = changes(d, 4)
+    assert events[0].actor == "two" && events[1].actor == "one" && events[2].actor == ""
+    let ns = notices(mut d,"two",true)
+    assert ns.len() == 1 && ns[0].kind == "undo_took_back" && ns[0].seq == 4
+    assert ns[0].by == "person" && ns[0].because == "place" && ns[0].description == "move"
+    assert redo_actor(mut d, "two").changed == 4
+    assert sequence(d) == 10 && inspect(d,true).is_empty()
+    assert d.items.get(a)?.fields.get("x")? == "2" && d.items.get(b)?.fields.get("x")? == "4"
+    assert undo_actor(mut d, "").status == "OK"
+    assert atomic(mut d, 13, "two", "disjoint", [put(c,"5","0")]).status == "OK"
+    assert inspect(d,true).len() == 3
+    assert atomic(mut d, 14, "other", "overlap", [put(b,"6","0")]).status == "OK"
+    assert inspect(d,true).is_empty() && redo_actor(mut d, "").status == "EMPTY"
+    assert undo_actor(mut d, "other").status == "OK"
+    assert atomic(mut d, 16, "", "branch", [put(a,"7","0")]).status == "OK"
+    assert inspect(d,true).is_empty()
+}

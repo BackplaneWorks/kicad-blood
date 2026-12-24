@@ -102,6 +102,7 @@ pub struct Via {
     pub layers: Vec<str>
     pub net: str
     pub kind: str
+    pub lands: Vec<LayerLand> = []
 }
 
 pub struct GrLine {
@@ -181,7 +182,23 @@ pub struct GrText {
     pub layer: str
 }
 
+/// A pad's or via's shape on one layer, where it differs from its front.
+pub struct LayerLand {
+    pub layer: str
+    pub shape: str
+    pub sx: i64
+    pub sy: i64
+    pub rratio_ppb: i64 = 0
+    pub delta_x: i64 = 0
+    pub delta_y: i64 = 0
+    pub chamfer_ppb: i64 = 0
+    pub chamfers: Vec<str> = []
+    pub offset_x: i64 = 0
+    pub offset_y: i64 = 0
+}
+
 pub struct Pad {
+    pub lands: Vec<LayerLand> = []
     pub front_cut: Machining = Machining {}
     pub back_cut: Machining = Machining {}
     pub clearance: i64 = -1
@@ -209,6 +226,8 @@ pub struct Pad {
     pub offset_y: i64 = 0
     pub custom_polys: Vec<GrPoly>
     pub custom_circles: Vec<GrCircle>
+    pub custom_lines: Vec<GrLine> = []
+    pub custom_arcs: Vec<GrArc> = []
     pub circle_anchor: bool
     pub drill_nm: i64
     pub drill_y_nm: i64
@@ -218,6 +237,8 @@ pub struct Pad {
 }
 
 pub struct Footprint {
+    // What `${REFERENCE}` reads, where an export had to rename the part.
+    pub shown_ref: str = ""
     pub uuid: str = ""
     pub tie_groups: Vec<str> = []
     pub lib_id: str
@@ -302,6 +323,7 @@ pub struct BoardModel {
     pub gr_rects: Vec<GrRect>
     pub gr_circles: Vec<GrCircle>
     pub gr_polys: Vec<GrPoly>
+    pub dimensions: Vec<(kicad_sexpr.Tree, GrText)> = []
     pub gr_texts: Vec<GrText>
     pub footprints: Vec<Footprint>
     pub zones: Vec<ZoneFill>
@@ -890,6 +912,10 @@ fn net_name(src: str, nodes: [kicad_sexpr.Node], item: u64, nets: [NetDef]) -> s
     nth_arg(src, nodes, n, 1)
 }
 
+priv fn rename_layer(mut name: str, aliases: Map<str,str>) {
+    if aliases.lookup(name) is .Some(x) { name = x }
+}
+
 priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> BoardModel {
     let board = BoardModel {
         name: name.clone(),
@@ -927,6 +953,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
     let cap_vias = false
     let tent_front = true
     let tent_back = true
+    let aliases: Map<str,str> = Map.new()
     let cu_count: i64 = 0
     let gr_seq: u64 = 0
     while cur < root_end {
@@ -982,8 +1009,15 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                         let lid = parse_i64_loose(list_head(src, nodes, lc))
                         let lname = nth_arg(src, nodes, lc, 0)
                         let lkind = nth_arg(src, nodes, lc, 1)
+                        let label = nth_arg(src, nodes, lc, 2)
+                        // Legacy boards used the display name in every layer reference.
+                        if board.version > 0 && board.version < 20200000 && lid >= 0 && lid <= 31 && !lname.ends_with(".Cu") {
+                            label = lname.clone()
+                            lname = if lid == 0 { "F.Cu" } else if lid == 31 { "B.Cu" } else { "In$lid.Cu" }
+                            aliases.insert(label.clone(), lname.clone())
+                        }
                         if lname.ends_with(".Cu") { cu_count = cu_count + 1 }
-                        board.layers.push(LayerDef { label:nth_arg(src,nodes,lc,2), id: lid, name: lname, kind: lkind })
+                        board.layers.push(LayerDef { label, id: lid, name: lname, kind: lkind })
                     }
                     lc = nodes[lc].after
                 }
@@ -1040,6 +1074,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     }
                 }
                 board.vias.push(Via {
+                    lands: layer_lands(src, nodes, cur),
                     remove_unused: child_arg(src, nodes, cur, "remove_unused_layers", 0) == "yes",
                     keep_ends: child_arg(src, nodes, cur, "keep_end_layers", 0) == "yes",
                     zone_layers: move zones,
@@ -1100,20 +1135,24 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 let fill = parse_fill_bool(src, nodes, cur)
                 let (pts, arcs) = graphic_path(src, nodes, cur, 0, 0, 0)
                 board.gr_polys.push(GrPoly { pts: pts, arcs: arcs, width_nm: w, layer: lay, fill: fill })
-            } else if h == "gr_text" {
-                if !is_text_hidden(src, nodes, cur) {
-                    let txt = nth_arg(src, nodes, cur, 0)
+            } else if h == "gr_text" || h == "dimension" {
+                let item = if h == "dimension" { find_child(src, nodes, cur, "gr_text") ?? cur } else { cur }
+                if (h != "dimension" || item != cur) && !is_text_hidden(src, nodes, item) {
+                    let txt = nth_arg(src, nodes, item, 0)
                     let lay = child_arg(src, nodes, cur, "layer", 0)
-                    let tx = mm_to_nm(child_arg(src, nodes, cur, "at", 0))
-                    let ty = mm_to_nm(child_arg(src, nodes, cur, "at", 1))
-                    let tang = deg_to_mdeg(child_arg(src, nodes, cur, "at", 2))
-                    let sz = parse_font_size(src, nodes, cur)
+                    let tx = mm_to_nm(child_arg(src, nodes, item, "at", 0))
+                    let ty = mm_to_nm(child_arg(src, nodes, item, "at", 1))
+                    let tang = deg_to_mdeg(child_arg(src, nodes, item, "at", 2))
+                    let sz = parse_font_size(src, nodes, item)
                     if !txt.is_empty() && !lay.is_empty() {
-                        board.gr_texts.push(GrText {
-                            outlines: cached_outlines(src, nodes, cur, txt, tang),
+                        let text = GrText {
+                            outlines: cached_outlines(src, nodes, item, txt, tang),
                             text: txt, x: tx, y: ty, angle_mdeg: tang,
-                            flags: text_flags(src, nodes, cur), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, cur), layer: lay,
-                        })
+                            flags: text_flags(src, nodes, item), size_x_nm: sz.x, size_y_nm: sz.y, thickness_nm: parse_font_thickness(src, nodes, item), layer: lay,
+                        }
+                        if h == "dimension" {
+                            board.dimensions.push((kicad_sexpr.build(src, nodes, cur), move text))
+                        } else { board.gr_texts.push(move text) }
                     }
                 }
             } else if h == "footprint" || h == "module" {
@@ -1144,7 +1183,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 if zlayers_node != cur {
                     let j = zlayers_node + 2
                     while j < nodes[zlayers_node].after {
-                        let l = atom_str(src, nodes, j)
+                        let raw = atom_str(src, nodes, j)
+                        let l = aliases.lookup(raw) ?? raw
                         if l == "*.Cu" || l == "F&B.Cu" {
                             for bl in board.layers {
                                 if bl.name.ends_with(".Cu") && (l == "*.Cu" || bl.name == "F.Cu" || bl.name == "B.Cu") {
@@ -1165,6 +1205,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 while zc < zend {
                     if nodes[zc].list && list_head(src, nodes, zc) == "filled_polygon" {
                         let zlay = child_arg(src, nodes, zc, "layer", 0)
+                        if zlay.is_empty() { zlay = child_arg(src, nodes, cur, "layer", 0) }
                         if find_child(src, nodes, zc, "pts") is .Some(pidx) {
                             let pts = parse_pts_list(src, nodes, pidx)
                             if !pts.is_empty() {
@@ -1179,6 +1220,36 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
             }
         }
         cur = nodes[cur].after
+    }
+    if !aliases.is_empty() {
+        for j in 0..board.segments.len() { rename_layer(mut board.segments[j].layer, aliases) }
+        for j in 0..board.arcs.len() { rename_layer(mut board.arcs[j].layer, aliases) }
+        for j in 0..board.gr_lines.len() { rename_layer(mut board.gr_lines[j].layer, aliases) }
+        for j in 0..board.gr_rects.len() { rename_layer(mut board.gr_rects[j].layer, aliases) }
+        for j in 0..board.gr_arcs.len() { rename_layer(mut board.gr_arcs[j].layer, aliases) }
+        for j in 0..board.gr_circles.len() { rename_layer(mut board.gr_circles[j].layer, aliases) }
+        for j in 0..board.gr_polys.len() { rename_layer(mut board.gr_polys[j].layer, aliases) }
+        for j in 0..board.gr_curves.len() { rename_layer(mut board.gr_curves[j].layer, aliases) }
+        for j in 0..board.gr_texts.len() { rename_layer(mut board.gr_texts[j].layer, aliases) }
+        for j in 0..board.zones.len() { rename_layer(mut board.zones[j].layer, aliases) }
+        for f in 0..board.footprints.len() {
+            rename_layer(mut board.footprints[f].layer, aliases)
+            for j in 0..board.footprints[f].lines.len() { rename_layer(mut board.footprints[f].lines[j].layer, aliases) }
+            for j in 0..board.footprints[f].arcs.len() { rename_layer(mut board.footprints[f].arcs[j].layer, aliases) }
+            for j in 0..board.footprints[f].curves.len() { rename_layer(mut board.footprints[f].curves[j].layer, aliases) }
+            for j in 0..board.footprints[f].rects.len() { rename_layer(mut board.footprints[f].rects[j].layer, aliases) }
+            for j in 0..board.footprints[f].circles.len() { rename_layer(mut board.footprints[f].circles[j].layer, aliases) }
+            for j in 0..board.footprints[f].polys.len() { rename_layer(mut board.footprints[f].polys[j].layer, aliases) }
+            for j in 0..board.footprints[f].texts.len() { rename_layer(mut board.footprints[f].texts[j].layer, aliases) }
+            for i in 0..board.footprints[f].pads.len() {
+                for j in 0..board.footprints[f].pads[i].layers.len() {
+                    rename_layer(mut board.footprints[f].pads[i].layers[j], aliases)
+                }
+            }
+        }
+        for i in 0..board.vias.len() {
+            for j in 0..board.vias[i].layers.len() { rename_layer(mut board.vias[i].layers[j], aliases) }
+        }
     }
     if cu_count > 0 { board.copper_layers = cu_count }
     board
@@ -1221,6 +1292,66 @@ pub fn land_center(p: Pad) -> Pt {
 fn paste_delta(span: i64, ratio: i64) -> i64 {
     let delta = span.to_f64() * ratio.to_f64() / 1000000000.0
     if delta < 0.0 { (delta - 0.5).to_i64() } else { (delta + 0.5).to_i64() }
+}
+
+/// Which of a pad's per-layer shapes a layer takes: masks and paste follow the copper beside them.
+priv fn land_at(lands: [LayerLand], layer: str) -> Option<u64> {
+    let want = if layer.starts_with("F.") { "F.Cu" } else if layer.starts_with("B.") { "B.Cu" } else { layer.clone() }
+    for i in 0..lands.len() {
+        if lands[i].layer == want || lands[i].layer == "Inner" && want.starts_with("In") { return .Some(i) }
+    }
+    .None
+}
+
+/// The pad as it is on one layer.
+pub fn pad_on(p: Pad, layer: str) -> Pad {
+    let .Some(i) = land_at(p.lands, layer) else { return p.clone() }
+    let x = p.lands[i]
+    let out = p.clone()
+    out.shape = x.shape.clone()
+    out.sx = x.sx; out.sy = x.sy
+    out.rratio_ppb = x.rratio_ppb
+    out.delta_x = x.delta_x; out.delta_y = x.delta_y
+    out.chamfer_ppb = x.chamfer_ppb
+    out.chamfers = x.chamfers.clone()
+    out.offset_x = x.offset_x; out.offset_y = x.offset_y
+    move out
+}
+
+pub fn via_size_on(v: Via, layer: str) -> i64 {
+    let .Some(i) = land_at(v.lands, layer) else { return v.size_nm }
+    v.lands[i].sx
+}
+
+priv fn word_list(src: str, nodes: [kicad_sexpr.Node], parent: u64, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_child(src, nodes, parent, name) is .Some(c) {
+        let k = c + 2
+        while k < nodes[c].after { out.push(atom_str(src, nodes, k)); k = nodes[k].after }
+    }
+    move out
+}
+
+priv fn layer_lands(src: str, nodes: [kicad_sexpr.Node], item: u64) -> Vec<LayerLand> {
+    let out: Vec<LayerLand> = []
+    let .Some(ps) = find_child(src, nodes, item, "padstack") else { return move out }
+    let k = ps + 2
+    while k < nodes[ps].after {
+        if nodes[k].list && list_head(src, nodes, k) == "layer" {
+            let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
+            let sy = child_arg(src, nodes, k, "size", 1)
+            out.push(LayerLand {
+                layer: nth_arg(src, nodes, k, 0), shape: child_arg(src, nodes, k, "shape", 0),
+                sx: sx, sy: if sy.is_empty() { sx } else { mm_to_nm(sy) },
+                rratio_ppb: parse_scaled_i64(child_arg(src, nodes, k, "roundrect_rratio", 0), 9),
+                delta_x: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)), delta_y: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1)),
+                chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, k, "chamfer_ratio", 0), 9), chamfers: word_list(src, nodes, k, "chamfer"),
+                offset_x: mm_to_nm(child_arg(src, nodes, k, "offset", 0)), offset_y: mm_to_nm(child_arg(src, nodes, k, "offset", 1)),
+            })
+        }
+        k = nodes[k].after
+    }
+    move out
 }
 
 pub fn land_margin(p: Pad, layer: str) -> Pt {
@@ -1414,6 +1545,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 }
                 let polys = Vec.new<GrPoly>()
                 let circles = Vec.new<GrCircle>()
+                let lines: Vec<GrLine> = []
+                let bows: Vec<GrArc> = []
                 let circle_anchor = false
                 if pshape == "custom" {
                     if find_child(src, nodes, cur, "options") is .Some(opts) {
@@ -1422,7 +1555,30 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     if find_child(src, nodes, cur, "primitives") is .Some(prims) {
                         let k = prims + 2
                         while k < nodes[prims].after {
-                            if nodes[k].list && list_head(src, nodes, k) == "gr_circle" {
+                            let what = if nodes[k].list { list_head(src, nodes, k) } else { "" }
+                            if what == "gr_line" || what == "gr_arc" || what == "gr_rect" {
+                                let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
+                                let x1 = mm_to_nm(child_arg(src, nodes, k, "start", 0)); let y1 = mm_to_nm(child_arg(src, nodes, k, "start", 1))
+                                let x2 = mm_to_nm(child_arg(src, nodes, k, "end", 0)); let y2 = mm_to_nm(child_arg(src, nodes, k, "end", 1))
+                                let a = transform_fp_pt(bp.x, bp.y, pang, x1, y1)
+                                let b = transform_fp_pt(bp.x, bp.y, pang, x2, y2)
+                                if what == "gr_line" { lines.push(GrLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) }
+                                else if what == "gr_rect" {
+                                    let c = transform_fp_pt(bp.x, bp.y, pang, x2, y1)
+                                    let d = transform_fp_pt(bp.x, bp.y, pang, x1, y2)
+                                    let solid = parse_fill_bool(src, nodes, k)
+                                    if solid { polys.push(GrPoly { pts: [a, c, b, d], layer: "", fill: true, width_nm: 0 }) }
+                                    if wide > 0 || !solid {
+                                        for e in [(a, c), (c, b), (b, d), (d, a)] {
+                                            lines.push(GrLine { x1: e.0.x, y1: e.0.y, x2: e.1.x, y2: e.1.y, width_nm: wide, layer: "" })
+                                        }
+                                    }
+                                } else {
+                                    let m = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "mid", 0)), mm_to_nm(child_arg(src, nodes, k, "mid", 1)))
+                                    bows.push(GrArc { x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
+                                }
+                            }
+                            if what == "gr_circle" {
                                 let c = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "center", 0)), mm_to_nm(child_arg(src, nodes, k, "center", 1)))
                                 let e = transform_fp_pt(bp.x, bp.y, pang, mm_to_nm(child_arg(src, nodes, k, "end", 0)), mm_to_nm(child_arg(src, nodes, k, "end", 1)))
                                 circles.push(GrCircle { cx: c.x, cy: c.y, ex: e.x, ey: e.y, layer: "",
@@ -1451,6 +1607,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
                 let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
+                    lands: layer_lands(src, nodes, cur),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
                     back_cut: machining(src,nodes,cur,"back_post_machining"),
                     clearance: if clearance.is_empty() { -1 } else { mm_to_nm(clearance) },
@@ -1473,6 +1630,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
                     custom_polys: move polys,
                     custom_circles: move circles,
+                    custom_lines: move lines,
+                    custom_arcs: move bows,
                     circle_anchor: circle_anchor,
                     drill_nm: drill_nm,
                     drill_y_nm: drill_y_nm,

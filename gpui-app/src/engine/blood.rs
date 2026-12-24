@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "zone_shapes.rs"]
+pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "groups.rs"]
@@ -60,7 +62,7 @@ pub use ratsnest::{Loose, Unrouted};
 #[path = "board_text.rs"]
 mod board_text;
 #[path = "look.rs"]
-mod look;
+pub(crate) mod look;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]
@@ -176,6 +178,7 @@ struct Doc {
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    redo_count: u64,
     kind: u32,
     project: String,
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
@@ -317,6 +320,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
+    status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
     doc.project = path
         .file_stem()
         .unwrap_or_default()
@@ -349,6 +353,7 @@ impl Doc {
         profile.mark("blood_info");
         self.kind = info.kind;
         self.rev = info.revision;
+        self.redo_count = info.redo_count;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
@@ -418,6 +423,7 @@ impl Doc {
         };
         let mut joints = junctions::Contacts::default();
         let vars = std::cell::OnceCell::new();
+        let mut drawn = HashMap::new();
         for p in prims {
             let id = *self
                 .ids
@@ -432,6 +438,9 @@ impl Doc {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
             let kind = self.items[p.item as usize].kind;
+            let body = (kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32)
+                .then(|| self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn))
+                .flatten();
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
                     // The cross over a part that is not to be fitted.
@@ -439,6 +448,7 @@ impl Doc {
                     KB_LAYER_NOTES | KB_LAYER_SHEET => 0,
                     KB_LAYER_WIRE | KB_LAYER_BUS => 1,
                     KB_LAYER_SYMBOL if p.flags & KB_FLAG_BACKGROUND != 0 => 2,
+                    KB_LAYER_SYMBOL if p.flags & KB_FLAG_FILLED != 0 && body.is_some_and(|b| b.under) => 2,
                     KB_LAYER_SYMBOL => 3,
                     KB_LAYER_PIN => 4,
                     KB_LAYER_JUNCTION | KB_LAYER_NO_CONNECT => 5,
@@ -493,7 +503,7 @@ impl Doc {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
-                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
+                    for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
                 }
@@ -522,6 +532,19 @@ impl Doc {
                     continue;
                 }
             }
+            // A polyline may have an open outline. Close it only for the fill.
+            if self.kind == KB_DOC_SCHEMATIC && w > 0.
+                && matches!(p.kind, KB_PRIM_POLYGON | KB_PRIM_POLYLINE | KB_PRIM_CIRCLE)
+                && let Some(hatch) = self.hatching(self.items[p.item as usize], body, color)
+            {
+                let boundary = if p.kind == KB_PRIM_CIRCLE {
+                    Shape::Circle(a, b[0], w)
+                } else {
+                    let vertices = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
+                    Shape::Polygon(vertices, w)
+                };
+                out.extend(hatch(boundary).into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
+            }
             let mut edges = vec![];
             let mut emit = |shape: Shape| {
                 let border = match &shape {
@@ -530,7 +553,7 @@ impl Doc {
                     _ => None,
                 };
                 edges.extend(border.filter(|_| edge > 0.));
-                let shapes = self.styled(&p, id, color, shape);
+                let shapes = self.styled(&p, id, color, shape, body);
                 out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)))
             };
             match p.kind {
@@ -613,7 +636,7 @@ impl Doc {
                 // Over the fills of the other parts of a symbol too.
                 let out = &mut passes[if pass == 2 { 3 } else { pass }];
                 for shape in edges {
-                    let shapes = self.styled(&line, id, color, shape);
+                    let shapes = self.styled(&line, id, color, shape, body);
                     out.extend(shapes.into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
                 }
             }
@@ -891,7 +914,7 @@ impl Doc {
                     .items_mut()
                     .get_mut(2)
                     .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { node.compact() };
+                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
                 unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
             }
             _ => return Err("Unsupported edit".into()),
@@ -911,6 +934,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::MergeZones { .. } => "Merge zones",
+        Edit::CutZone { .. } => "Add zone cutout",
+        Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
@@ -1012,6 +1038,12 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn shown_copy(&self) -> Option<(String, String)> {
+        self.here.clone()
+    }
+    fn item_nets(&mut self) -> R<Vec<(String, String)>> {
+        self.sheet_item_nets()
     }
     fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
@@ -1238,6 +1270,7 @@ impl Session for Doc {
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;
+        self.redo_count = doc.redo_count;
         self.kind = doc.kind;
         self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
@@ -1355,6 +1388,9 @@ impl Session for Doc {
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
     }
+    fn has_redo(&self) -> bool {
+        self.redo_count != 0
+    }
     fn revision(&self) -> u64 {
         self.rev
     }
@@ -1366,6 +1402,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
+        Doc::merging(self, ids)
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
