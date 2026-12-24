@@ -355,6 +355,8 @@ trait Session {
         base_seq: u64,
         replacements: &[Value],
     ) -> Result<(), String>;
+    /// Write these items over the ones with the same uuids, in one step.
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
@@ -725,9 +727,11 @@ impl Document {
 }
 
 pub mod agents;
+mod annotate;
 mod blood;
 pub use blood::{Child, FILL_STALE, Fill, Filled, Reader, length};
 mod checks;
+pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use checks::{Check, Report};
 

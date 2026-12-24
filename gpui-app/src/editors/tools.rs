@@ -235,6 +235,8 @@ pub trait Picker {
     fn connects(&mut self, at: XY) -> bool;
 }
 
+const BLOCKED: &str = "The track cannot get here within the rules";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteRules {
     pub width: f64,
@@ -607,6 +609,11 @@ impl Tools {
             return self.drop_carried();
         }
         if clicks > 1 && matches!(self.phase, Phase::Path { .. } | Phase::Routing { .. }) {
+            // The first click of the two was refused: the route so far stays, and so does the reason.
+            if matches!(self.phase, Phase::Routing { .. }) && self.way != Way::Free && self.lead.as_ref().is_some_and(|l| !l.clear) {
+                doc.refuse(BLOCKED);
+                return vec![];
+            }
             return self.finish();
         }
         match self.mode.clone() {
@@ -624,7 +631,7 @@ impl Tools {
                     self.guide(raw, doc);
                     let lead = self.lead.take().unwrap_or_default();
                     if !lead.clear && self.way != Way::Free {
-                        doc.refuse("The track cannot get here within the rules");
+                        doc.refuse(BLOCKED);
                         self.lead = Some(lead);
                         return vec![];
                     }
@@ -1045,6 +1052,40 @@ mod tests {
         click(&mut t, [8., 0.], 1, NONE);
         let made = click(&mut t, [8., 0.], 2, NONE);
         assert_eq!(made, [Edit::Wire { points: vec![[0., 0.], [8., 0.]], bus: true }]);
+    }
+
+    /// No track gets past x = 15.
+    struct Walled;
+    impl Picker for Walled {
+        fn route_lead(&mut self, _: &Tools, _: XY, from: XY, to: XY, straight: bool) -> Lead {
+            Lead { points: elbow45(from, to, straight), clear: to[0] < 15., ..Lead::default() }
+        }
+        fn hit(&mut self, _: XY) -> Option<u64> {
+            None
+        }
+        fn within(&mut self, _: Rect, _: bool) -> Vec<u64> {
+            vec![]
+        }
+        fn connects(&mut self, _: XY) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_double_click_keeps_the_route() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        for (at, clicks) in [([0., 0.], 1), ([10., 0.], 1), ([18., 0.], 1), ([18., 0.], 2)] {
+            t.moved(at, 0.1);
+            assert!(t.down(at, at, clicks, NONE, &mut Walled).is_empty());
+        }
+        assert!(t.busy());
+        // Where the track may go, a double click still ends it.
+        t.moved([12., 0.], 0.1);
+        assert!(t.down([12., 0.], [12., 0.], 1, NONE, &mut Walled).is_empty());
+        let made = t.down([12., 0.], [12., 0.], 2, NONE, &mut Walled);
+        let [Edit::Route { legs, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!(legs[0].points, [[0., 0.], [12., 0.]]);
     }
 
     #[test]

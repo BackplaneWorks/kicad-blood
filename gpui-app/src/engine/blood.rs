@@ -924,6 +924,9 @@ impl Session for Doc {
             }
         }
     }
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
+        self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
+    }
     fn revision(&self) -> u64 {
         self.rev
     }

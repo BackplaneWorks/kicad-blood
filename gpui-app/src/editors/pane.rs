@@ -12,7 +12,7 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Child, Document, FILL_STALE, LayerInfo, Report, agents::{self, Claim}};
+use crate::engine::{Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -3176,19 +3176,59 @@ impl KicadBloodPane {
         self.refresh_annotate_preview();
     }
 
+    /// The project's root sheet, the ways it spells the open sheet's file, and the choices made.
+    fn annotation_scope(&self) -> Result<(PathBuf, Vec<PathBuf>, Numbering), String> {
+        let sheet = self.sheets.get(&EditorMode::Schematic).ok_or("Open the schematic first")?;
+        let own = sheet.doc.path().to_owned();
+        let Some(tree) = &self.hierarchy.tree else {
+            return Ok((own.clone(), vec![own], self.annotate_dialog.numbering(None)));
+        };
+        let names = tree.nodes.iter().map(|n| n.file.clone()).filter(|f| {
+            *f == own || matches!((f.canonicalize(), own.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        });
+        let root = tree.nodes.first().ok_or("The schematic has no root sheet")?;
+        let here = match self.hierarchy.active_path.as_str() {
+            "/" => format!("/{}", root.sheet_uuid),
+            path => format!("/{}{path}", root.sheet_uuid),
+        };
+        Ok((tree.root_file.clone(), names.collect(), self.annotate_dialog.numbering(Some(here))))
+    }
+
     fn refresh_annotate_preview(&mut self) {
-        if let Some(root) = self.schematic_root_path() {
-            match schematic_dialogs::preview_annotations(
-                &root,
-                self.annotate_dialog.scope,
-                self.annotate_dialog.order,
-                self.annotate_dialog.numbering,
-                self.annotate_dialog.start_index,
-            ) {
-                Ok(rows) => self.annotate_dialog.preview = rows,
-                Err(e) => self.annotate_dialog.status_message = Some(e),
-            }
+        let made = self.annotation_scope().and_then(|(root, names, how)| -> Result<_, String> {
+            let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc;
+            let plan = doc.plan_annotation(&root, &names, &how)?;
+            let elsewhere: Vec<String> = plan
+                .elsewhere(doc.path())
+                .iter()
+                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+            Ok((plan, elsewhere))
+        });
+        let dialog = &mut self.annotate_dialog;
+        (dialog.plan, dialog.elsewhere, dialog.status_message) = match made {
+            Ok((plan, elsewhere)) => (plan, elsewhere, None),
+            Err(why) => (Default::default(), vec![], Some(why)),
+        };
+    }
+
+    /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
+    fn annotate(&mut self) -> Result<(), String> {
+        let (root, names, how) = self.annotation_scope()?;
+        let plan = self.annotate_dialog.plan.clone();
+        if plan.changes.is_empty() {
+            return Err("There is nothing to annotate".into());
         }
+        let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
+        let others = sheet.doc.annotate(&root, &names, &how, &plan)?;
+        sheet.shared.record(HUMAN_ACTOR_ID, "annotate", vec![]);
+        self.refresh(EditorMode::Schematic)?;
+        let n = plan.changes.len();
+        self.message = Some(match others {
+            0 => format!("{n} references changed. Save to keep them"),
+            _ => format!("{n} references changed. {others} other sheets are saved; save this one too"),
+        });
+        Ok(())
     }
 
     fn handle_annotate_action(
@@ -3215,9 +3255,16 @@ impl KicadBloodPane {
                 self.refresh_annotate_preview();
             }
             AnnotateAction::ApplyAnnotate => {
-                self.commit(vec![Edit::Annotate]);
-                self.annotate_dialog.is_open = false;
-                self.refocus = true;
+                match self.annotate() {
+                    Ok(()) => {
+                        self.annotate_dialog.is_open = false;
+                        self.refocus = true;
+                    }
+                    Err(why) => {
+                        self.refresh_annotate_preview();
+                        self.annotate_dialog.status_message = Some(why);
+                    }
+                }
             }
         }
         cx.notify();
