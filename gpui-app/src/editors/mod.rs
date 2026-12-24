@@ -2,6 +2,7 @@
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;
+pub mod pair;
 pub mod pane;
 pub mod project;
 pub mod schematic_dialogs;
