@@ -911,7 +911,7 @@ impl Doc {
                     .items_mut()
                     .get_mut(2)
                     .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { node.compact() };
+                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
                 unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
             }
             _ => return Err("Unsupported edit".into()),

@@ -696,7 +696,7 @@ impl Doc {
             keys.push(key);
         }
         let schematic = self.kind == KB_DOC_SCHEMATIC;
-        self.commit_keyed(actor, label, batch, keys, if schematic { sections::as_filed } else { Sexpr::compact })
+        self.commit_keyed(actor, label, batch, keys, if schematic { sections::as_filed } else { sections::board_item })
     }
     /// `keys` are the ids of what is put, in the same order.
     pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
