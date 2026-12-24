@@ -19,6 +19,7 @@ KICAD = os.path.expanduser(os.environ.get(
 DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos')
 OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
 MOST = 20_000_000
+QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge')
 OPTIONS = [
     ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
     ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],
@@ -36,6 +37,13 @@ def default_boards():
     for f in ('MVAVE_FM1/boards/fm1_main/fm1_main', 'usb-test-board/usb-test-board',
               'Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler'):
         path = f'{mine}/{f}.kicad_pcb'
+        if os.path.exists(path):
+            out.append(path)
+    # Boards of KiCad's own tests: a table, dashed lines, curves, text boxes and padstacks.
+    top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
+                          '--git-common-dir'], capture_output=True, text=True).stdout.strip()
+    for f in QA:
+        path = f'{os.path.dirname(top)}/.ref/Backplane_KiCad/qa/data/pcbnew/{f}.kicad_pcb'
         if os.path.exists(path):
             out.append(path)
     return sorted(out)
