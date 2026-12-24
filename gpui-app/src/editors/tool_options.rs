@@ -15,6 +15,9 @@ pub enum Opt {
     Text,
     Height,
     TrackWidth,
+    Target,
+    BumpSpacing,
+    BumpHeight,
     PairWidth,
     PairGap,
     ViaSize,
@@ -34,6 +37,8 @@ pub enum Opt {
     Solid,
     /// Sizes come from the net's class.
     ClassSizes,
+    /// As long as the other half of the pair.
+    Partner,
     /// Copper zone or rule area.
     RuleArea(bool),
     NoTracks,
@@ -60,6 +65,10 @@ impl Opt {
             Text => "Text",
             Height => "Height",
             TrackWidth => "Track width",
+            Target => "Length",
+            BumpSpacing => "Spacing",
+            BumpHeight => "Height",
+            Partner => "Match the other half",
             PairWidth => "Pair width",
             PairGap => "Pair gap",
             ViaSize => "Via size",
@@ -89,6 +98,9 @@ impl Opt {
             Width => &mut tools.graphic_width,
             Height => &mut tools.text_height,
             TrackWidth => &mut tools.rules.width,
+            Target => &mut tools.tune.target,
+            BumpSpacing => &mut tools.tune.spacing,
+            BumpHeight => &mut tools.tune.height,
             PairWidth => &mut tools.rules.pair_width,
             PairGap => &mut tools.rules.pair_gap,
             ViaSize => &mut tools.rules.via_size,
@@ -119,7 +131,7 @@ impl Opt {
         let value = value.trim();
         if self.size(tools).is_some() {
             let mm = length(value)?;
-            if mm < 0. || mm == 0. && *self != Clearance {
+            if mm < 0. || mm == 0. && !matches!(self, Clearance | Target) {
                 return Err(format!("{} must be more than zero", self.label()));
             }
             let (size, drill) = (tools.rules.via_size, tools.rules.via_drill);
@@ -154,6 +166,7 @@ impl Opt {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
             Around(way) => tools.way = *way,
             ClassSizes => tools.own_sizes = !tools.own_sizes,
+            Partner => flip(&mut tools.tune.partner),
             Also(layer) if *layer == tools.layer => {
                 // The zone moves to another of its layers. It always has one.
                 if !tools.zone.layers.is_empty() {
@@ -188,6 +201,7 @@ impl Opt {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
             Around(way) => tools.way == *way,
             ClassSizes => !tools.own_sizes,
+            Partner => tools.tune.partner,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             RuleArea(on) => no.is_some() == *on,
@@ -214,6 +228,8 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Graphic(_) => vec![Layer, Width],
         Mode::Text(_) => vec![Text, Layer, Height],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
+        Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
+        Mode::Tune => vec![Target, BumpSpacing, BumpHeight],
         Mode::Pair => vec![PairWidth, PairGap, ViaSize, ViaDrill],
         Mode::Via => vec![ViaSize, ViaDrill],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
@@ -316,6 +332,10 @@ pub fn render(
         bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
     }
+    if *tools.mode() == Mode::Tune {
+        let tip = "Make the shorter half of a differential pair as long as the other";
+        bar = bar.child(check(Partner, Partner.label().into(), tip.into(), None)).child(rule());
+    }
     if *tools.mode() == Mode::Zone {
         let kinds = [
             (false, Icon::Zone, "Copper zone: joins a net"),
@@ -381,7 +401,7 @@ mod tests {
     #[test]
     fn typed_settings_read_back_and_refuse_nonsense() {
         let mut tools = Tools::default();
-        for mode in [Mode::Zone, Mode::Route, Mode::Pair, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
+        for mode in [Mode::Zone, Mode::Route, Mode::Pair, Mode::Tune, Mode::Text("a".into()), Mode::Graphic(GraphicKind::Arc)] {
             tools.set_mode(mode);
             for o in typed(&tools, true) {
                 for mils in [false, true] {

@@ -25,6 +25,8 @@ mod fill;
 mod routing;
 #[path = "pair.rs"]
 mod pair;
+#[path = "tune.rs"]
+mod tune;
 #[path = "update_pcb.rs"]
 mod update_pcb;
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
@@ -142,6 +144,7 @@ struct Doc {
     owners: Vec<u32>,
     rules: routing::Rules,
     fans: pair::Fans,
+    measured: tune::Measured,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -643,6 +646,9 @@ impl Session for Doc {
     ) -> R<Lead> {
         self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
     }
+    fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
+        self.tune_lead(path, at, layer, reach, spec)
+    }
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
         self.pair_start(path, at, layer, reach)
     }
@@ -1048,6 +1054,10 @@ impl Session for Doc {
             };
             self.split_at_joints(&net, legs, vias, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
+        }
+        if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.reshape(*id, points)?;
+            return self.commit_batch(actor, "Tune length", batch);
         }
         if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;

@@ -115,22 +115,25 @@ impl Doc {
         } else {
             self.layers.iter().find(|l| l.id == on && l.copper).map_or_else(|| layer.to_owned(), |l| l.name.clone())
         };
+        let mut start = Start { net, at, layer, ..Start::default() };
+        let class = self.load_rules(path, &start.net)?;
+        let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
+        start.width = size("track_width_nm");
+        start.via_size = size("via_diameter_nm");
+        start.via_drill = size("via_drill_nm");
+        Ok(start)
+    }
+    /// Read the project's rules afresh. Gives the class of `net`, or null without a project.
+    pub(super) fn load_rules(&mut self, path: &std::path::Path, net: &str) -> R<Value> {
         let beside = |e| std::fs::read_to_string(path.with_extension(e)).unwrap_or_default();
         let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
-        let mut start = Start { net, at, layer, ..Start::default() };
+        let mut class = Value::Null;
         if !rules.project.is_empty() {
-            let class = dispatch(
-                "pcb.query_netclass",
-                &json!({ "project": path.with_extension("kicad_pro"), "net": start.net }),
-            )?;
-            let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
-            start.width = size("track_width_nm");
-            start.via_size = size("via_diameter_nm");
-            start.via_drill = size("via_drill_nm");
-            rules.clearance = size("clearance_nm").unwrap_or(rules.clearance);
+            class = dispatch("pcb.query_netclass", &json!({ "project": path.with_extension("kicad_pro"), "net": net }))?;
+            rules.clearance = class["clearance_nm"].as_i64().filter(|&v| v > 0).map_or(rules.clearance, mm);
         }
         self.rules = rules;
-        Ok(start)
+        Ok(class)
     }
 
     fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {

@@ -179,6 +179,7 @@ use crate::{
     canvas::{Scene, XY},
     editors::pair::{PairLead, PairLeg, PairSizes, PairStart, Two},
     editors::tools::{Edit, Lead, Start, Way},
+    editors::tune::{TuneSpec, Tuned},
 };
 use std::path::PathBuf;
 
@@ -318,6 +319,7 @@ trait Session {
     fn route_lead(
         &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
     ) -> Result<Lead, String>;
+    fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> Result<Option<Tuned>, String>;
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<PairStart, String>;
     #[allow(clippy::too_many_arguments)]
     fn pair_lead(

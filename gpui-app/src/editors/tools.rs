@@ -3,6 +3,7 @@
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
+use crate::editors::tune::{TuneSpec, Tuned};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -134,6 +135,8 @@ pub enum Edit {
         #[serde(default)]
         shove: bool,
     },
+    /// Another course for one straight track, from its start to its end.
+    Reshape { id: u64, points: Vec<XY> },
     /// Both traces of a differential pair, the positive one first.
     RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64 },
     Zone {
@@ -167,6 +170,8 @@ pub enum Mode {
     Route,
     /// A differential pair.
     Pair,
+    /// Making a net longer.
+    Tune,
     Via,
     Zone,
     Graphic(GraphicKind),
@@ -235,6 +240,10 @@ pub trait Picker {
     fn route_lead(&mut self, _tools: &Tools, _raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
         let joined = self.connects(to);
         Lead { points: elbow45(from, to, straight_first), clear: true, joined, pushed: vec![] }
+    }
+    /// What tuning the track here comes to.
+    fn tune_lead(&mut self, _tools: &Tools, _raw: XY) -> Option<Tuned> {
+        None
     }
     /// Take up both halves of a pair here.
     fn pair_start(&mut self, _raw: XY, _layer: &str) -> Option<PairStart> {
@@ -306,6 +315,8 @@ pub struct Tools {
     pub net: String,
     lead: Option<Lead>,
     pair_lead: Option<PairLead>,
+    tuned: Option<Tuned>,
+    pub tune: TuneSpec,
     /// Settings for the next zone.
     pub zone: ZoneSpec,
     /// Angle for the next placed part.
@@ -332,6 +343,8 @@ impl Default for Tools {
             net: String::new(),
             lead: None,
             pair_lead: None,
+            tuned: None,
+            tune: TuneSpec::default(),
             zone: ZoneSpec::default(),
             angle: 0.,
             straight_first: true,
@@ -436,6 +449,7 @@ impl Tools {
         self.phase = Phase::Idle;
         self.lead = None;
         self.pair_lead = None;
+        self.tuned = None;
         self.mode = mode;
     }
 
@@ -563,6 +577,13 @@ impl Tools {
     pub fn routing(&self) -> bool {
         matches!(self.phase, Phase::Routing { .. } | Phase::Pairing { .. })
     }
+    /// The tool looks at what is under the cursor at every move.
+    pub fn guided(&self) -> bool {
+        self.routing() || self.mode == Mode::Tune
+    }
+    pub fn tuned(&self) -> Option<&Tuned> {
+        self.tuned.as_ref().filter(|_| self.mode == Mode::Tune)
+    }
     /// The pair's nets and the length of each half so far.
     pub fn paired(&self) -> Option<(&Two<String>, Two<f64>)> {
         let Phase::Pairing { nets, drawn, .. } = &self.phase else { return None };
@@ -643,6 +664,10 @@ impl Tools {
 
     /// Work out the way from the last corner to the cursor. `raw` is the pointer off the grid.
     pub fn guide(&mut self, raw: XY, doc: &mut dyn Picker) {
+        if self.mode == Mode::Tune {
+            self.tuned = doc.tune_lead(self, raw);
+            return;
+        }
         if matches!(self.phase, Phase::Pairing { .. }) {
             return self.guide_pair(raw, false, doc);
         }
@@ -770,6 +795,15 @@ impl Tools {
                 if started && doc.connects(at) { self.finish() } else { vec![] }
             }
             Mode::Pair => self.pair_down(raw, doc),
+            Mode::Tune => {
+                self.guide(raw, doc);
+                match self.tuned.take() {
+                    None => doc.refuse("Click a track"),
+                    Some(Tuned { why: Some(why), .. }) => doc.refuse(&why),
+                    Some(t) => return vec![Edit::Reshape { id: t.track, points: t.points }],
+                }
+                vec![]
+            }
             Mode::Route => {
                 if matches!(self.phase, Phase::Routing { .. }) {
                     self.guide(raw, doc);
@@ -1005,6 +1039,10 @@ impl Tools {
         };
         let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
         match &self.phase {
+            Phase::Idle if self.mode == Mode::Tune => self.tuned.iter().flat_map(|t| {
+                // Yellow while something is still missing.
+                run(&t.points, t.width, if t.reached() { (color(&t.layer) & !0xff) | 0xd0 } else { 0xffe14dff })
+            }).collect(),
             Phase::Idle | Phase::Pressed { .. } => vec![],
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })

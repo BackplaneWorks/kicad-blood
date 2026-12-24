@@ -509,7 +509,11 @@ impl Doc {
             out.batch.gone.push(*raw);
         }
         if extra > 0 {
-            out.warnings.push(format!("{extra} parts are not in the schematic and stay"));
+            out.warnings.push(if extra == 1 {
+                "1 part is not in the schematic and stays".into()
+            } else {
+                format!("{extra} parts are not in the schematic and stay")
+            });
         }
 
         self.rename_copper(&became, &nodes, &mut out)?;

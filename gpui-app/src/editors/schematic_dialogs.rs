@@ -830,7 +830,7 @@ impl UpdatePcbDialogState {
             (UpdateKind::Remove, "removed"),
             (UpdateKind::Replace, "exchanged"),
             (UpdateKind::Change, "changed"),
-            (UpdateKind::Net, "nets renamed"),
+            (UpdateKind::Net, if count(UpdateKind::Net) == 1 { "net renamed" } else { "nets renamed" }),
         ]
         .into_iter()
         .map(|(kind, word)| (count(kind), word))
@@ -920,6 +920,7 @@ pub fn render_update_pcb_dialog(
     if state.lines.is_empty() {
         let (color, words) = match &state.status {
             Some(why) => (theme.warn(), why.clone()),
+            None if !state.warnings.is_empty() => (theme.dim(), "Nothing else differs.".into()),
             None => (theme.ok(), "The board already matches the schematic.".into()),
         };
         list = list.child(

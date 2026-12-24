@@ -12,6 +12,7 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
+use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
 use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
@@ -132,6 +133,15 @@ impl Picker for Pick<'_> {
             Err(e) => {
                 self.error = Some(e);
                 Lead { points: elbow45(from, to, straight_first), ..Lead::default() }
+            }
+        }
+    }
+    fn tune_lead(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
+        match self.doc.tune_lead(raw, &tools.layer, self.tolerance, &tools.tune) {
+            Ok(tuned) => tuned,
+            Err(e) => {
+                self.error = Some(e);
+                None
             }
         }
     }
@@ -621,6 +631,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Label { .. } => "label",
         Edit::Route { .. } => "route",
         Edit::RoutePair { .. } => "route_pair",
+        Edit::Reshape { .. } => "tune_length",
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
@@ -1266,6 +1277,7 @@ impl KicadBloodPane {
             Mode::Wire { bus: true } => ToolKind::Bus,
             Mode::Route => ToolKind::RouteTrack,
             Mode::Pair => ToolKind::RoutePair,
+            Mode::Tune => ToolKind::TuneLength,
             Mode::Via => ToolKind::PlaceVia,
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone => ToolKind::DrawZone,
@@ -1281,6 +1293,15 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None if sheet.tools.tuned().is_some() => {
+                    let t = sheet.tools.tuned().expect("just looked");
+                    let mm = |v| ui::format_coord(v, status.use_mils);
+                    match &t.why {
+                        Some(why) => format!("{}  {}  {why}", t.net, mm(t.now)),
+                        None if t.reached() => format!("{}  {} becomes {}  click to add bumps", t.net, mm(t.now), mm(t.then)),
+                        None => format!("{}  {} becomes {}, {} short  click to add these, then go on elsewhere", t.net, mm(t.now), mm(t.then), mm(t.target - t.then)),
+                    }
+                }
                 None => match sheet.tools.paired() {
                     Some((nets, [p, n])) => format!(
                         "{} {}  {} {}  skew {}  V vias, / bend, Enter stop, Esc cancel",
@@ -2029,6 +2050,11 @@ impl KicadBloodPane {
             NoConnect => tools.set_mode(Mode::NoConnect),
             Route => tools.set_mode(Mode::Route),
             RoutePair => tools.set_mode(Mode::Pair),
+            TuneLength | TuneSkew => {
+                tools.tune.partner = command == TuneSkew;
+                tools.set_mode(Mode::Tune);
+                tools.guide(cursor, &mut pick);
+            }
             Via => tools.via(cursor, &mut pick),
             Posture => {
                 tools.swap_posture();
@@ -2297,7 +2323,7 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
         sheet.tools.moved(at, threshold);
-        if sheet.tools.routing() {
+        if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);
                 tools.guide(raw, &mut pick);
@@ -2702,6 +2728,7 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Label => Command::Label,
         ToolKind::RouteTrack => Command::Route,
         ToolKind::RoutePair => Command::RoutePair,
+        ToolKind::TuneLength => Command::TuneLength,
         ToolKind::PlaceVia => Command::Via,
         ToolKind::DrawZone => Command::Zone,
         ToolKind::RuleArea => Command::RuleArea,
@@ -2754,6 +2781,8 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,
+        "tool.tune_length" => Command::TuneLength,
+        "tool.tune_skew" => Command::TuneSkew,
         "tool.via" => Command::Via,
         "tool.zone" => Command::Zone,
         "tool.rule_area" => Command::RuleArea,
