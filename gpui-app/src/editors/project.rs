@@ -332,6 +332,10 @@ impl Focusable for ProjectManager {
 }
 
 impl ProjectManager {
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             project: None,

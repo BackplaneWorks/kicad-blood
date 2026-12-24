@@ -222,6 +222,45 @@ pub fn sch_doc_uuid(d: Open) -> str {
     ""
 }
 
+/// The UUID path of `"<uuid_path>|<human_path>"`, or "" when there is none.
+priv fn use_path(sheet_id: str) -> str {
+    let p = sheet_id[0..sheet_id.find("|") ?? sheet_id.len()].clone()
+    if p.is_empty() || p.starts_with("/") { p } else { "/$p" }
+}
+
+priv struct SymbolUse { path: u64, reference: u64, unit: u64, uses: u64 }
+
+/// The nodes of a symbol's `(path ...)` entry for one use of its sheet; 0 where
+/// absent. `uses` counts the entries of all uses.
+priv fn symbol_use(src: str, nodes: [kicad_sexpr.Node], path: str) -> SymbolUse {
+    let out = SymbolUse { path: 0, reference: 0, unit: 0, uses: 0 }
+    let .Some(all) = kicad_sexpr.child(src, nodes, 0, "instances") else { return out }
+    let p = all + 2
+    while p < nodes[all].after {
+        if head(src, nodes, p) == "project" {
+            let u = p + 2
+            while u < nodes[p].after {
+                if head(src, nodes, u) == "path" && u + 2 < nodes[u].after {
+                    out.uses += 1
+                    if out.path == 0 && atom(src, nodes, u + 2) == path {
+                        out.path = u
+                        out.reference = kicad_sexpr.child(src, nodes, u, "reference") ?? 0
+                        out.unit = kicad_sexpr.child(src, nodes, u, "unit") ?? 0
+                    }
+                }
+                u = nodes[u].after
+            }
+        }
+        p = nodes[p].after
+    }
+    out
+}
+
+/// The first value of the list at `at`, or "" when `at` is 0.
+priv fn use_value(src: str, nodes: [kicad_sexpr.Node], at: u64) -> str {
+    if at == 0 || at + 2 >= nodes[at].after { "" } else { atom(src, nodes, at + 2) }
+}
+
 /// Encode any schematic item S-expression as `(type_name, protobuf_bytes)`.
 /// `sheet_id` may be a single sheet UUID, a slash-separated hierarchical UUID path
 /// (`"/<root>/<sub_uuid>"`), or `"<uuid_path>|<human_path>"`.
@@ -392,6 +431,10 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                 put_message(mut o, 2, sp)
             }
         }
+        // A reused sheet has a reference and unit for every use; the property
+        // and the unit outside the instances only repeat one of them.
+        let here = symbol_use(item_text, nodes, use_path(sheet_id))
+        let own_reference = use_value(item_text, nodes, here.reference)
         let lib_id = ""
         let (x, y, ang) = (0i64, 0i64, 0i64)
         let mx = false
@@ -435,6 +478,7 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
                     pk = nodes[pk].after
                 }
                 let vis = !prop_hidden(item_text, nodes, j)
+                if k == "Reference" && !own_reference.is_empty() { v = own_reference.clone() }
                 if k == "Reference" { put_sch_field(mut o, 7, k, v, px, py, pa.to_f64(), vis) }
                 else if k == "Value" { put_sch_field(mut o, 8, k, v, px, py, pa.to_f64(), vis) }
                 else if k == "Footprint" { put_sch_field(mut o, 9, k, v, px, py, pa.to_f64(), vis) }
@@ -458,7 +502,7 @@ pub fn sch_to_proto(item_text: str, id: str, sheet_id: str) -> Option<(str, std.
         put_bool(mut attr, 5, dnp)
         put_message(mut o, 12, attr)
         let um = std.bytes.Bytes.new()
-        put_int(mut um, 1, unit)
+        put_int(mut um, 1, std.num.parse_i64(use_value(item_text, nodes, here.unit)) ?? unit)
         put_message(mut o, 13, um)
         if !lib_id.is_empty() { put_sch_lib_id(mut o, 22, lib_id) }
         return .Some((sch_type_name(kind), move o))
@@ -517,6 +561,86 @@ priv fn upsert_sch_property(src: str, name: str, val: str) -> str {
     src.clone()
 }
 
+priv fn upsert_unit(src: str, unit: i64) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    if kicad_sexpr.child(src, nodes, 0, "unit") is .Some(j) {
+        return "${src[0..nodes[j].start]}(unit $unit)${src[nodes[j].end..src.len()]}"
+    }
+    "${src[0..src.len() - 1]} (unit $unit))"
+}
+
+priv fn property_value(src: str, nodes: [kicad_sexpr.Node], name: str) -> str {
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(src, nodes, j) == "property" && j + 3 < nodes[j].after && atom(src, nodes, j + 2) == name { return atom(src, nodes, j + 3) }
+        j = nodes[j].after
+    }
+    ""
+}
+
+/// Sets a symbol's reference and unit (0 keeps it) on one use of its sheet, and leaves the
+/// other uses alone. The property and the unit outside the instances follow
+/// when they repeated this use.
+priv fn set_symbol_use(src: str, sheet_id: str, project: str, reference: str, unit: i64) -> str {
+    let path = use_path(sheet_id)
+    let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
+    if nodes.is_empty() { return src.clone() }
+    let shared = property_value(src, nodes, "Reference")
+    let shared_unit = if kicad_sexpr.child(src, nodes, 0, "unit") is .Some(j) { std.num.parse_i64(use_value(src, nodes, j)) ?? 1 } else { 1 }
+    let here = symbol_use(src, nodes, path)
+    let old = use_value(src, nodes, here.reference)
+    let old_unit = std.num.parse_i64(use_value(src, nodes, here.unit)) ?? shared_unit
+    let next_ref = if !reference.is_empty() { reference.clone() } else if !old.is_empty() { old.clone() } else { shared.clone() }
+    let next_unit = if unit > 0 { unit } else { old_unit }
+    let out = src.clone()
+    if !path.is_empty() {
+        let entry = "(reference ${sch_quote(next_ref)}) (unit $next_unit)"
+        if here.path != 0 {
+            // Later text first, so the earlier offsets stay good. Anything
+            // else in the entry, such as variants, is kept.
+            let cuts: Vec<(u64, u64, str)> = []
+            let close = nodes[here.path].end - 1
+            if here.reference != 0 { cuts.push((nodes[here.reference].start, nodes[here.reference].end, "(reference ${sch_quote(next_ref)})")) }
+            else { cuts.push((close, close, " (reference ${sch_quote(next_ref)})")) }
+            if here.unit != 0 { cuts.push((nodes[here.unit].start, nodes[here.unit].end, "(unit $next_unit)")) }
+            else { cuts.push((close, close, " (unit $next_unit)")) }
+            cuts.sort_by { a, b => b.0.cmp(a.0) }
+            for x in cuts { out = "${out[0..x.0]}${x.2}${out[x.1..out.len()]}" }
+        } else {
+            let added = "(path ${sch_quote(path)} $entry)"
+            let at = nodes[0].end - 1
+            let text = " (instances (project ${sch_quote(project)} $added))"
+            if kicad_sexpr.child(src, nodes, 0, "instances") is .Some(all) {
+                at = nodes[all].end - 1
+                text = " (project ${sch_quote(project)} $added)"
+                let p = all + 2
+                while p < nodes[all].after {
+                    if head(src, nodes, p) == "project" && use_value(src, nodes, p) == project {
+                        at = nodes[p].end - 1
+                        text = " $added"
+                        break
+                    }
+                    p = nodes[p].after
+                }
+            }
+            out = "${out[0..at]}$text${out[at..out.len()]}"
+        }
+    }
+    let only = here.uses == 0 || (here.uses == 1 && here.path != 0)
+    let known = here.path != 0
+    if (only || (known && old == shared)) && next_ref != shared { out = upsert_sch_property(out, "Reference", next_ref) }
+    if (only || (known && old_unit == shared_unit)) && next_unit != shared_unit { out = upsert_unit(out, next_unit) }
+    out
+}
+
+/// "Q217" as KiCad shows it before annotation: "Q?".
+priv fn unannotated(reference: str) -> str {
+    let n = reference.len()
+    while n > 0 && (reference.byte(n - 1) == '?' || (reference.byte(n - 1) >= '0' && reference.byte(n - 1) <= '9')) { n -= 1 }
+    if n == 0 { "U?" } else { "${reference[0..n]}?" }
+}
+
 priv fn upsert_yes_no(src: str, tag: str, yes: bool) -> str {
     let want = if yes { "yes" } else { "no" }
     let nodes = kicad_sexpr.parse(src) catch { _ => return src.clone() }
@@ -540,7 +664,8 @@ priv fn upsert_yes_no(src: str, tag: str, yes: bool) -> str {
 priv fn field_text_value(fb: [u8]) -> str { text(part(fb, 3), 5) }
 
 /// Losslessly apply a `kiapi.schematic.types.*` protobuf message onto an existing schematic item S-expr.
-pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8]) -> Result<str, str> {
+/// `sheet_id` is the use of the sheet whose reference and unit a symbol message sets, as in `sch_to_proto`.
+pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8], sheet_id: str, project: str) -> Result<str, str> {
     let kind = sch_type_kind(url)
     if kind == 0 { return .Err("unsupported schematic item type: $url") }
     let out = existing_text.clone()
@@ -604,7 +729,9 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8]) -> Resul
         if pb.len() > 0 {
             out = replace_child_at(out, int(pb, 1), int(pb, 2), true, ang)
         }
-        if has(proto_bytes, 7) { out = upsert_sch_property(out, "Reference", field_text_value(part(proto_bytes, 7))) }
+        let unit = if has(proto_bytes, 13) { int(part(proto_bytes, 13), 1) } else { 0 }
+        let reference = field_text_value(part(proto_bytes, 7))
+        if unit > 0 || !reference.is_empty() { out = set_symbol_use(out, sheet_id, project, reference, unit) }
         if has(proto_bytes, 8) { out = upsert_sch_property(out, "Value", field_text_value(part(proto_bytes, 8))) }
         if has(proto_bytes, 9) { out = upsert_sch_property(out, "Footprint", field_text_value(part(proto_bytes, 9))) }
         if has(proto_bytes, 10) { out = upsert_sch_property(out, "Datasheet", field_text_value(part(proto_bytes, 10))) }
@@ -628,7 +755,9 @@ pub fn sch_apply_proto(existing_text: str, url: str, proto_bytes: [u8]) -> Resul
 }
 
 /// Create a new schematic item S-expression from a `kiapi.schematic.types.*` protobuf message.
-pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str) -> Result<str, str> {
+/// `uses` are the UUID paths of every use of the sheet. A new symbol takes the
+/// sent reference on `sheet_id` and an unannotated one on the others.
+pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str, sheet_id: str, project: str, uses: Vec<str>) -> Result<str, str> {
     let kind = sch_type_kind(url)
     if kind == 0 { return .Err("unsupported schematic item type: $url") }
     if kind == KOT_SCH_JUNCTION {
@@ -676,7 +805,13 @@ pub fn sch_create_proto(url: str, proto_bytes: [u8], new_id: str) -> Result<str,
         let entry = text(lb, 2)
         let lib_id = if nick.is_empty() { entry } else { "$nick:$entry" }
         let base = "(symbol (lib_id ${sch_quote(lib_id)}) (at ${sch_mm(int(pb, 1))} ${sch_mm(int(pb, 2))} $ang) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"$new_id\"))"
-        return sch_apply_proto(base, url, proto_bytes)
+        let out = sch_apply_proto(base, url, proto_bytes, sheet_id, project)?
+        let sent = field_text_value(part(proto_bytes, 7))
+        let blank = unannotated(sent)
+        if sent.is_empty() { out = set_symbol_use(out, sheet_id, project, blank, 0) }
+        let unit = if has(proto_bytes, 13) { int(part(proto_bytes, 13), 1) } else { 1 }
+        for u in uses { if u != use_path(sheet_id) { out = set_symbol_use(out, u, project, blank, unit) } }
+        return .Ok(out)
     }
     .Err("unsupported schematic create type: $url")
 }

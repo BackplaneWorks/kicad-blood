@@ -139,6 +139,12 @@ priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom
 }
 
 priv fn prepare_inner(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, uuid: str) -> Option<pcbnew.polygon.Zone> {
+    let winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+    for _ in b.zones { winners.push(.None) }
+    prepare_ranked(b, r, idx, uuid, mut winners)
+}
+
+priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, uuid: str, mut winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>) -> Option<pcbnew.polygon.Zone> {
     let .Some(id) = idx.zones.lookup(uuid) else { return .None }
     let owner = b.items[id]
     let z = b.zones[owner.sub]
@@ -208,13 +214,51 @@ priv fn prepare_inner(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx:
                 }
                 continue
             }
-            // ZONE::HigherPriority breaks ties by descending UUID.
-            if same { continue }
+            // Same-net overlapping zone on the same layer connects to this zone (e.g. hatched
+            // bridge zones in private_middle with no pads/vias directly inside their own bbox).
+            if same {
+                if pcbnew.geom.gap(b.geo, z.area, other.area, 0).d == 0.0 {
+                    let ob = pcbnew.geom.span_box(b.geo, other.area)
+                    let ix0 = std.num.max(area.x0, ob.x0)
+                    let iy0 = std.num.max(area.y0, ob.y0)
+                    let ix1 = std.num.min(area.x1, ob.x1)
+                    let iy1 = std.num.min(area.y1, ob.y1)
+                    if ix0 <= ix1 && iy0 <= iy1 {
+                        job.anchors.push(pcbnew.polygon.point((ix0 + ix1) / 2, (iy0 + iy1) / 2))
+                    }
+                    for ring in other.outline {
+                        for p in ring {
+                            if p.x >= area.x0 && p.x <= area.x1 && p.y >= area.y0 && p.y <= area.y1 {
+                                job.anchors.push(pt(p))
+                            }
+                        }
+                    }
+                }
+                continue
+            }
             if !other.teardrop && (other.priority < z.priority ||
                 (other.priority == z.priority && it.uuid <= owner.uuid)) { continue }
             // TransformShapeToPolygon(ERROR_OUTSIDE) expands the
             // clearance by the project arc error and the 0.5 um margin.
             clearance += b.setup.max_error + 500
+            // A higher-priority zone can leave room around drills and between
+            // islands. Refill it here so a stale saved polygon cannot expose
+            // a short. Strictly increasing priorities keep the dependency
+            // graph acyclic. Reuse each winner within this layer's request.
+            if !other.teardrop && other.priority > z.priority && r.is_some() && idx.zones.lookup(it.uuid) == .Some(i) &&
+                pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
+                if winners[it.sub].is_none() {
+                    if prepare_ranked(b, r, idx, it.uuid, mut winners) is .Some(higher) {
+                        winners[it.sub] = .Some(pcbnew.polygon.fill(higher))
+                    }
+                }
+                if winners[it.sub] is .Some(rings) {
+                    if !rings.is_empty() {
+                        job.obstacles.push(pcbnew.polygon.Obstacle { rings: rings.clone(), gap: clearance })
+                    }
+                    continue
+                }
+            }
             // For equal-priority zones (tie-broken by UUID), prefer the winning zone's actual
             // filled copper on this layer over its unfilled outline so regions cleared by
             // obstacles remain available to the lower-UUID zone (matching KiCad zone_filler.cpp).

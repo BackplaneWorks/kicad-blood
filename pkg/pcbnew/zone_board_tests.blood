@@ -213,6 +213,52 @@ test "pad thermal_bridge_angle override sets spoke orientation on circular pads"
     assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(10670000, 10670000))
 }
 
+test "hatched zone supports 45 degree orientation, chamfer smoothing, border and min hole area" {
+    let z = pcbnew.polygon.Zone {
+        outline: [pcbnew.polygon.rectangle(0, 0, 4000000, 4000000)],
+        minimum: 150000,
+        max_error: 5000,
+        hatch_width: 200000,
+        hatch_gap: 500000,
+        hatch_orientation_deg: 45.0,
+        hatch_smoothing_level: 1,
+        hatch_smoothing_value: 0.25,
+        hatch_min_hole_area: 0.2
+    }
+    let solid = pcbnew.polygon.Zone {
+        outline: [pcbnew.polygon.rectangle(0, 0, 4000000, 4000000)],
+        minimum: 150000,
+        max_error: 5000
+    }
+    let h_rings = pcbnew.polygon.fill(z)
+    let s_rings = pcbnew.polygon.fill(solid)
+    let h_area = pcbnew.polygon.area2(h_rings)
+    let s_area = pcbnew.polygon.area2(s_rings)
+    // 45-deg hatch must produce holes (multiple rings) and significantly less copper than solid
+    assert h_rings.len() > 5
+    assert h_area > s_area / 4 && h_area < (s_area * 4) / 5
+}
+
+test "same-net overlapping zone anchors prevent pruning cross-zone bridges" {
+    let text = r#"(kicad_pcb (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+      (via (at 2 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND") (uuid "v-1"))
+      (zone (net "GND") (layer "F.Cu") (uuid "z-main") (connect_pads yes (clearance 0.2)) (min_thickness 0.2)
+        (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3) (island_removal_mode 0))
+        (polygon (pts (xy 0 0) (xy 8 0) (xy 8 10) (xy 0 10))))
+      (zone (net "GND") (layer "F.Cu") (uuid "z-bridge") (connect_pads yes (clearance 0.2)) (min_thickness 0.2)
+        (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3) (island_removal_mode 0))
+        (polygon (pts (xy 6 2) (xy 14 2) (xy 14 8) (xy 6 8)))))"#
+    let b = pcbnew.board.parse(text)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let idx = index(b, pcbnew.board.F_CU)
+    let .Some(job) = prepare_with_rules(b, rules, idx, "z-bridge") else { assert false
+        return }
+    let copper = pcbnew.polygon.fill(job)
+    // z-bridge has no via/pad inside [6..14], only overlaps z-main -> must NOT be pruned
+    assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(10000000, 5000000))
+}
+
 test "wide thermal bridge probes centerline only so missing quadrant stays open" {
     let text = r#"(kicad_pcb (version 20261031)
       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
@@ -256,4 +302,28 @@ test "perpendicular wide thermal spokes do not falsely bridge across cut space" 
     assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(10598000, 9328000))
     // Pad 2 135 deg spoke at r=0.95 (10.598, 10.672) connects cleanly to bottom copper
     assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(10598000, 10672000))
+}
+
+test "a lower zone reclaims a removed island while respecting fresh higher priority copper" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+      (via (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B"))
+      (zone (net "B") (layer "F.Cu") (uuid "winner") (priority 5)
+        (connect_pads yes (clearance 0.2)) (min_thickness 0.2)
+        (fill yes (island_removal_mode 0))
+        (polygon (pts (xy 1 1) (xy 9 1) (xy 9 5) (xy 1 5)))
+        (filled_polygon (layer "F.Cu") (pts (xy 6 1) (xy 9 1) (xy 9 5) (xy 6 5))))
+      (zone (layer "F.Cu") (uuid "cut") (keepout (copperpour not_allowed))
+        (polygon (pts (xy 5 0) (xy 6 0) (xy 6 6) (xy 5 6))))
+      (zone (net "A") (layer "F.Cu") (uuid "plane") (priority 1)
+        (connect_pads yes (clearance 0.2)) (min_thickness 0.2)
+        (fill yes (island_removal_mode 1))
+        (polygon (pts (xy 0 0) (xy 10 0) (xy 10 6) (xy 0 6)))))"#)?
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let idx = index(b, pcbnew.board.F_CU)
+    let .Some(job) = prepare_with_rules(b, rules, idx, "plane") else { assert false
+        return }
+    let copper = pcbnew.polygon.fill(job)
+    assert !pcbnew.polygon.contains(copper, pcbnew.polygon.point(4000000, 3000000))
+    assert pcbnew.polygon.contains(copper, pcbnew.polygon.point(8000000, 3000000))
 }

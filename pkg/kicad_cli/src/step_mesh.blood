@@ -9,7 +9,11 @@ struct MeshColor { pub baseColorFactor: Vec<f64> }
 @derive(std.Json)
 struct MeshMaterial { pub pbrMetallicRoughness: MeshColor }
 @derive(std.Json)
-struct MeshDoc { pub bufferViews: Vec<MeshView>, pub materials: Vec<MeshMaterial> }
+struct MeshPrimitive { pub mode: u64 = 4 }
+@derive(std.Json)
+struct StepMesh { pub primitives: Vec<MeshPrimitive> }
+@derive(std.Json)
+struct MeshDoc { pub meshes: Vec<StepMesh>, pub bufferViews: Vec<MeshView>, pub materials: Vec<MeshMaterial> }
 
 fn word(b: [u8], i: u64) -> u32 {
     b[i].to_u32() | (b[i+1].to_u32() << 8) | (b[i+2].to_u32() << 16) | (b[i+3].to_u32() << 24)
@@ -24,26 +28,41 @@ fn step_prims(data: [u8]) -> Vec<GlbPrim> {
     let doc = std.json.decode<MeshDoc>(json) catch { _ => return [] }
     let bin = data[end+8..data.len()]
     if doc.bufferViews.len() != 2 * doc.materials.len() { return [] }
+    if doc.meshes.len() != 1 || doc.meshes[0].primitives.len() != doc.materials.len() { return [] }
     let result: Vec<GlbPrim> = []
     let offset: u64 = 0
     for m in 0..doc.materials.len() {
+        let mode = doc.meshes[0].primitives[m].mode
+        if mode != 1 && mode != 4 { return [] }
         let pv = doc.bufferViews[2*m]
         let iv = doc.bufferViews[2*m+1]
         let c = doc.materials[m].pbrMetallicRoughness.baseColorFactor
         if c.len() != 4 || pv.target != 34962 || iv.target != 34963 ||
            pv.byteOffset != offset || pv.byteLength > bin.len()-offset || pv.byteLength % 12 != 0 { return [] }
         offset += pv.byteLength
-        if iv.byteOffset != offset || iv.byteLength > bin.len()-offset || iv.byteLength % 12 != 0 || iv.byteLength == 0 { return [] }
+        if iv.byteOffset != offset || iv.byteLength > bin.len()-offset || iv.byteLength % (if mode == 1 { 8 } else { 12 }) != 0 || iv.byteLength == 0 { return [] }
         offset += iv.byteLength
         let positions: Vec<f32> = []
         let normals: Vec<f32> = []
         let indices: Vec<u32> = []
         let i = iv.byteOffset
+        // OCCT's glTF writer emits the ordered polygon nodes once as
+        // LINES. The helper emits adjacent pairs (0,1,1,2,...), with each
+        // new edge starting at the next unused vertex. Never join edges.
+        let chain: u64 = 0
         while i < offset {
             let k = positions.len()
-            for _ in 0..3 {
+            let width: u64 = if mode == 1 { 2 } else { 3 }
+            for part in 0..width {
                 let id = word(bin,i).to_u64()
                 if id >= pv.byteLength / 12 { return [] }
+                i += 4
+                if mode == 1 {
+                    let next = positions.len()/3
+                    if part == 0 && next > 0 && id+1 == next { continue }
+                    if id != next { return [] }
+                    if part == 0 { chain = next }
+                }
                 let p = pv.byteOffset + 12*id
                 for j in [0u64,8,4] {
                     let x = word(bin,p+j)
@@ -51,9 +70,14 @@ fn step_prims(data: [u8]) -> Vec<GlbPrim> {
                     let v = std.f32.from_bits(x) * 0.001
                     positions.push(if j == 4 { -v } else { v })
                 }
-                indices.push(indices.len().to_u32())
-                i += 4
+                if mode == 4 {
+                    indices.push(indices.len().to_u32())
+                } else if (id-chain)%2 == 1 {
+                    indices.push((id-1).to_u32())
+                    indices.push(id.to_u32())
+                }
             }
+            if mode == 1 { continue }
             let ux = positions[k+3]-positions[k]; let uy = positions[k+4]-positions[k+1]; let uz = positions[k+5]-positions[k+2]
             let vx = positions[k+6]-positions[k]; let vy = positions[k+7]-positions[k+1]; let vz = positions[k+8]-positions[k+2]
             let x = uy*vz-uz*vy; let y = uz*vx-ux*vz; let z = ux*vy-uy*vx
@@ -63,7 +87,7 @@ fn step_prims(data: [u8]) -> Vec<GlbPrim> {
                 else { normals.push(0.0); normals.push(1.0); normals.push(0.0) }
             }
         }
-        result.push(GlbPrim { positions: move positions, normals: move normals, indices: move indices,
+        result.push(GlbPrim { lines: mode == 1, positions: move positions, normals: move normals, indices: move indices,
             r: c[0].to_f32(), g: c[1].to_f32(), b: c[2].to_f32(), a: c[3].to_f32(), metallic: 0.0, roughness: 0.8 })
     }
     result
@@ -128,7 +152,14 @@ fn mesh_step(program: str, input: str, embedded: str) -> Vec<GlbPrim> needs { st
     cmd.args = [path.clone(), output.clone(), "--linear", "0.14", "--angular", "0.5235987755982988"]
     cmd.timeout_ns = 60000000000
     let result: Vec<GlbPrim> = []
-    if (try std.sys.Process.run_status(cmd)).ok() is .Some(done) && done.status is .Code { code: 0 } {
+    cmd.args.push("--free-edges")
+    let status = (try std.sys.Process.run_status(cmd)).ok()
+    if status is .Some(first) && first.status is .Code { code: 2 } {
+        // Older helpers reject unknown options with exit code 2.
+        let _ = cmd.args.pop() ?? ""
+        status = (try std.sys.Process.run_status(cmd)).ok()
+    }
+    if status is .Some(done) && done.status is .Code { code: 0 } {
         if (try std.sys.Fs.read(output)).ok() is .Some(bytes) { result = step_prims(bytes.view_of()) }
     }
     std.sys.Fs.remove_tree(dir) ?? ()

@@ -39,7 +39,7 @@ test "schematic items encode to wire-exact protobuf and update losslessly" {
     let attr = std.bytes.Bytes.new()
     put_bool(mut attr, 5, true) // dnp=true
     put_message(mut upd, 12, attr)
-    let res = sch_apply_proto(sym, "type.googleapis.com/kiapi.schematic.types.SchematicSymbolInstance", upd.view_of())
+    let res = sch_apply_proto(sym, "type.googleapis.com/kiapi.schematic.types.SchematicSymbolInstance", upd.view_of(), "", "")
     assert res is .Ok(_)
     if res is .Ok(next) {
         assert next.contains("(at 60 30 180)")
@@ -64,7 +64,7 @@ test "schematic wires, junctions, labels, and create round-trip" {
     put_pos(mut lb, 2, Pos { x: 25_400_000, y: 12_700_000 })
     put_sch_text(mut lb, 3, "SDA", 25_400_000, 12_700_000, 0.0)
     put_uint(mut lb, 4, 1)
-    let created = sch_create_proto("type.googleapis.com/kiapi.schematic.types.LocalLabel", lb.view_of(), "33333333-3333-4333-8333-333333333333")
+    let created = sch_create_proto("type.googleapis.com/kiapi.schematic.types.LocalLabel", lb.view_of(), "33333333-3333-4333-8333-333333333333", "", "", [])
     assert created is .Ok(_)
     if created is .Ok(ltxt) {
         assert ltxt.contains("(label \"SDA\"") && ltxt.contains("(at 25.4 12.7 0)")
@@ -72,8 +72,48 @@ test "schematic wires, junctions, labels, and create round-trip" {
         put_pos(mut lb2, 2, Pos { x: 30_000_000, y: 15_000_000 })
         put_sch_text(mut lb2, 3, "SCL", 30_000_000, 15_000_000, 90.0)
         put_uint(mut lb2, 4, 2)
-        let upd = sch_apply_proto(ltxt, "type.googleapis.com/kiapi.schematic.types.LocalLabel", lb2.view_of())
+        let upd = sch_apply_proto(ltxt, "type.googleapis.com/kiapi.schematic.types.LocalLabel", lb2.view_of(), "", "")
         assert upd is .Ok(_)
         if upd is .Ok(u) { assert u.contains("(label \"SCL\"") && u.contains("(at 30 15 90)") }
     }
+}
+
+priv fn symbol_message(reference: str, unit: i64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_sch_field(mut o, 7, "Reference", reference, 0, 0, 0.0, true)
+    let u = std.bytes.Bytes.new()
+    put_int(mut u, 1, unit)
+    put_message(mut o, 13, u)
+    move o
+}
+
+priv fn use_of(sym: str, path: str) -> (str, i64) {
+    let .Some((_, pb)) = sch_to_proto(sym, "11111111-1111-4111-8111-111111111111", path) else { return ("", 0) }
+    let b = pb.view_of()
+    (field_text_value(part(b, 7)), int(part(b, 13), 1))
+}
+
+test "a symbol on a reused sheet has a reference and unit for each use" {
+    let url = "type.googleapis.com/kiapi.schematic.types.SchematicSymbolInstance"
+    let sym = r#"(symbol (lib_id "Device:R") (at 0 0 0) (unit 1) (uuid "11111111-1111-4111-8111-111111111111") (property "Reference" "R1" (at 0 0 0)) (instances (project "p" (path "/a/b" (reference "R1") (unit 1)) (path "/a/c" (reference "R2") (unit 2) (variant (name "lite") (dnp yes))))))"#
+    assert use_of(sym, "/a/b|/One/") == ("R1", 1) && use_of(sym, "/a/c|/Two/") == ("R2", 2)
+    assert use_of(sym, "/a/zz") == ("R1", 1) // no entry: the property
+
+    // The second use: neither the first nor the property moves, the variant stays.
+    let two = (sch_apply_proto(sym, url, symbol_message("R20", 3).view_of(), "/a/c|/Two/", "p")).ok() ?? ""
+    assert use_of(two, "/a/c") == ("R20", 3) && use_of(two, "/a/b") == ("R1", 1)
+    assert two.contains(r#""Reference" "R1""#) && two.contains(r#"(variant (name "lite") (dnp yes))"#)
+
+    // The property repeats the first use, so it follows that one.
+    let one = (sch_apply_proto(two, url, symbol_message("R10", 1).view_of(), "/a/b|/One/", "p")).ok() ?? ""
+    assert use_of(one, "/a/b") == ("R10", 1) && use_of(one, "/a/c") == ("R20", 3)
+    assert one.contains(r#""Reference" "R10""#)
+
+    // A use without an entry gets one beside the others.
+    let more = (sch_apply_proto(one, url, symbol_message("R30", 1).view_of(), "/a/d", "p")).ok() ?? ""
+    assert use_of(more, "/a/d") == ("R30", 1) && use_of(more, "/a/b") == ("R10", 1) && more.split("(project ").len() == 2
+
+    // A new symbol has an entry for every use, unannotated on the others.
+    let made = (sch_create_proto(url, symbol_message("#PWR07", 2).view_of(), "11111111-1111-4111-8111-111111111111", "/a/c|/Two/", "p", ["/a/b", "/a/c"])).ok() ?? ""
+    assert use_of(made, "/a/c") == ("#PWR07", 2) && use_of(made, "/a/b") == ("#PWR?", 2)
 }

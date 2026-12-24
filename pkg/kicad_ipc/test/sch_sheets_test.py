@@ -1,11 +1,13 @@
 """Check targeted read, creation, deletion and save on a temporary QPP child sheet."""
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from kipc import Client, fields, ld
+from kipc import RUNTIME, Client, fields, ld, one, varint
 
 from sch_hierarchy_test import QPP_DIR, run_hierarchy, ufield
 
@@ -15,6 +17,118 @@ def nng_call(client, kind, body):
     if status != "AS_OK":
         print(kind, status, reason)
     return status == "AS_OK", name, payload
+
+
+CLI = RUNTIME + "/bin/kicad-cli"
+Q217 = "0251907e-e22f-4f5f-b4e4-4b739839b895"
+MADE = "aaaaaaaa-1111-4222-8333-444444444444"
+
+
+def remade(b, change):
+    """The message with some of its fields replaced: {number: new bytes}."""
+    return b"".join(varint(n << 3 | w) + (varint(len(v)) + v if w == 2 else varint(v) if w == 0 else v)
+                    for n, w, v in ((n, w, change.get(n, v)) for n, w, v in fields(b)))
+
+
+def sheet_refs(argv):
+    """What one server reads, and what its saved files say, for the same edits
+    of references and units on QPP's channel sheet, which is used four times."""
+    seen = []
+    with tempfile.TemporaryDirectory(prefix="sch-refs-", dir=os.environ.get("BP_TMP") or None) as td:
+        for pattern in ("*.kicad_sch", "*.kicad_pro", "*.kicad_sym", "sym-lib-table"):
+            for f in QPP_DIR.glob(pattern):
+                shutil.copy(f, td)
+        root = Path(td) / "quad_power_profiler.kicad_sch"
+        proc = subprocess.Popen(argv + ["--socket", td + "/s", "--parent-pid", str(os.getpid())],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            c = Client(td + "/s")
+            end = time.monotonic() + 20
+            while True:  # only the reference server needs time before it answers
+                st, why, _, b = c.send("kiapi.common.commands.OpenDocument", ufield(1, 1) + ld(2, str(root)))
+                if st != "AS_NOT_READY" or time.monotonic() > end:
+                    break
+                time.sleep(0.05)
+            assert st == "AS_OK", (argv[0], st, why)
+            project = b"".join(ld(5, v) for n, _, v in fields(one(b, 1)) if n == 5)
+            top = re.search(r'\n\t\(uuid "([^"]+)"', root.read_text())[1]
+            subs = re.findall(r'\n\t\(sheet\n.*?\n\t\t\(uuid "([^"]+)"\).*?"Sheetname" "([^"]+)"', root.read_text(), re.S)
+
+            def doc(sub):
+                return ufield(1, 1) + ld(3, b"".join(ld(1, ld(1, u)) for u in (top, sub))) + project
+
+            def symbols(sub):
+                st, why, _, b = c.send("kiapi.common.commands.GetItems", ld(1, ld(1, doc(sub))) + ufield(2, 35))
+                assert st == "AS_OK", (argv[0], st, why)
+                return {one(one(one(a, 2), 1), 1).decode(): a for n, _, a in fields(b) if n == 3}
+
+            def named(a):
+                m = one(a, 2)
+                return one(one(one(m, 7), 3), 5).decode(), one(one(m, 13), 1)
+
+            def look():
+                seen.append({(name, u): named(a) for u, name in subs for u, a in symbols(u).items() if u != MADE})
+
+            def send(command, sub, a, ref, unit=None, uid=None):
+                m = one(a, 2)
+                f = one(m, 7)
+                change = {7: remade(f, {3: remade(one(f, 3), {5: ref.encode()})})}
+                if unit:
+                    change[13] = ufield(1, unit)
+                if uid:
+                    change[1] = ld(1, uid)
+                st, why, _, b = c.send("kiapi.common.commands." + command, ld(1, ld(1, doc(sub))) + ld(2, remade(a, {2: remade(m, change)})))
+                rows = [v for n, _, v in fields(b) if n == 3]
+                assert st == "AS_OK" and len(rows) == 1 and one(one(rows[0], 1), 1) == 1, (argv[0], st, why, rows)
+                seen.append(named(one(rows[0], 2)))
+
+            by_name = {name: u for u, name in subs}
+            ch3, ch4 = by_name["Channel 3"], by_name["Channel 4"]
+            look()
+            send("UpdateItems", ch3, symbols(ch3)[Q217], "Q9417")
+            look()
+            # The header names the use; the sheet path inside the item does not.
+            send("UpdateItems", ch4, symbols(ch3)[Q217], "Q9517")
+            look()
+            single = by_name.get("MCU") or next(u for u, n in subs if "mcu" in n.lower())
+            alone = sorted(symbols(single))[0]
+            old_alone = named(symbols(single)[alone])[0]
+            send("UpdateItems", single, symbols(single)[alone], "ZZ77")
+            look()
+            many = next((u, a) for u, a in sorted(symbols(ch3).items()) if named(a)[1] == 2)
+            send("UpdateItems", ch3, many[1], "U9300", 1)
+            look()
+            send("CreateItems", ch3, symbols(ch3)[Q217], "Q9001", uid=MADE)
+            made = named(symbols(ch3)[MADE])
+            assert made == ("Q9001", 1), made
+            others = [named(symbols(u)[MADE])[0] if MADE in symbols(u) else None for u, n in subs if n.startswith("Channel") and u != ch3]
+            st, why, _, _ = c.send("kiapi.common.commands.SaveDocument", ld(1, ufield(1, 1) + project))
+            assert st == "AS_OK", (argv[0], st, why)
+            c.s.close()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        # What KiCad makes of the saved files.
+        net = Path(td) / "out.net"
+        subprocess.run([CLI, "sch", "export", "netlist", "-o", str(net), str(root)], check=True, stdout=subprocess.DEVNULL)
+        refs = set(re.findall(r'\(comp\s+\(ref "([^"]+)"', net.read_text()))
+        assert {"Q9417", "Q9517", "Q217", "Q317", "ZZ77", "Q9001"} <= refs, refs & {"Q9417", "Q9517", "Q217", "Q317", "ZZ77", "Q9001"}
+        assert not {"Q417", "Q517", old_alone} & refs, "old references are still in the saved files"
+        return seen, others
+
+
+def run_refs(ipc_bin):
+    (mine, others), (ref, _) = sheet_refs([ipc_bin]), sheet_refs([CLI, "api-server"])
+    assert len(mine) == len(ref)
+    for step, (a, b) in enumerate(zip(mine, ref)):
+        if isinstance(a, dict):
+            off = {k: (a.get(k), b.get(k)) for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
+            assert not off, (step, len(off), list(off.items())[:5])
+        else:
+            assert a == b, (step, a, b)
+    # KiCad gives the other uses no entry until the file is loaded again.
+    assert others == ["Q?"] * 3, others
+    print(f"ok: {len(mine[0])} references and units on QPP's sheets, renamed, created and saved as KiCad does")
 
 
 def main():
@@ -159,6 +273,7 @@ def main():
             proc.terminate()
             proc.wait(timeout=5)
     run_hierarchy(ipc_bin)
+    run_refs(ipc_bin)
     return 0
 
 
