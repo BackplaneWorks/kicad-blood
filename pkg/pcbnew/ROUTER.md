@@ -620,10 +620,10 @@ for each preview in a drag. Discard a refused preview.
   `preview_via_shove(mut snap, seed, cursor, project, rules)` for a
   single via with optional straight leads. It tries the ordinary drag
   first. A blocked through via without post-machining can push movable
-  tracks on other nets away from the landing. It can also displace one
-  unmachined through via with a uniform diameter and the same drill,
-  including its attached straight tracks. The displaced via keeps its
-  UUID and appears in `plan.companions`. The preview includes all
+  tracks on other nets away from the landing. It can also displace
+  unmachined through vias with uniform diameters on each layer,
+  including their attached straight tracks. Each displaced via keeps its
+  UUID and drill size and appears in `plan.companions`. The preview includes all
   replacement segments in the same `ViaDrag`. It rejects an overlap
   between displaced copper and the new leads. A conflict along a lead
   alone cannot trigger a shove.
@@ -659,7 +659,7 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Stack drags cannot shove. Moving several blocking vias remains open.
+Stack drags cannot shove.
 
 ## Replaying router fixtures
 

@@ -145,6 +145,11 @@ priv fn append_lane(mut r: Request,b: pcbnew.board.Board,name: str,path: [Segmen
 // Check both orientations of asymmetric rules. Scratch items and their
 // drilled geometry are removed even when a rule rejects the pair.
 priv fn lanes_clear(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segment,gap: i64) -> bool {
+    lanes_clear_drilled(mut b,idx,a,z,gap,idx.drill,idx.drill)
+}
+
+priv fn lanes_clear_drilled(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segment,gap: i64,
+                            first_drill: i64,second_drill: i64) -> bool {
     if a.trace.layers & z.trace.layers == 0 { return true }
     let floor = std.num.max(gap,std.num.max(a.trace.clearance,z.trace.clearance))
     if idx.compiled.is_empty() {
@@ -156,9 +161,11 @@ priv fn lanes_clear(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segm
     let first = b.geo.prims.len()
     let slot = b.items.len()
     let vias = b.vias.len()
+    let drill = first_drill
     for leg in [a,z] {
         let id = b.geo.seg(pcbnew.geom.pt(leg.a.x,leg.a.y),pcbnew.geom.pt(leg.b.x,leg.b.y),(leg.trace.width+1)/2)
-        push_candidate(mut b,leg,id,idx.drill,idx.via_kind)
+        push_candidate(mut b,leg,id,drill,idx.via_kind)
+        drill = second_drill
     }
     let clear = true
     for k in 0..2 {
@@ -188,6 +195,15 @@ priv fn lanes_clear(mut b: pcbnew.board.Board,idx: BoardIndex,a: Segment,z: Segm
     while b.geo.prims.len() > first { let _ = try b.geo.prims.pop() }
     while b.geo.pts.len() > at { let _ = try b.geo.pts.pop() }
     clear
+}
+
+priv fn shove_source(b: pcbnew.board.Board,idx: BoardIndex,s: Segment,uuid: str) -> Option<u64> {
+    let point = pcbnew.geom.Box2 { x0:s.a.x,x1:s.a.x,y0:s.a.y,y1:s.a.y }
+    for j in live_entries(idx,rect_of(point,1)) {
+        let i = idx.entries[j].item
+        if b.items[i].uuid == uuid { return .Some(i) }
+    }
+    .None
 }
 
 // Grow the local obstacle set from actual collisions. Each iteration
@@ -220,8 +236,25 @@ priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> 
         let proposed = r.path.clone()
         for s in change.added { proposed.push(s) }
         let added = false
-        for s in proposed {
-            let .Some(hits) = blockers(mut b,idx,s) else { return .None }
+        // relocate emits moved vias in removal order, just as in
+        // protected_delta. Test each at its new site using its own bore.
+        let cursor: u64 = 0
+        for n in 0..proposed.len() {
+            let s = proposed[n]
+            let result = if n >= r.path.len() && s.a == s.b {
+                while cursor < change.removed.len() {
+                    let prev = r.world[change.removed[cursor]]
+                    if prev.a == prev.b { break }
+                    cursor += 1
+                }
+                if cursor == change.removed.len() { return .None }
+                let k = change.removed[cursor]
+                cursor += 1
+                let .Some(i) = shove_source(b,idx,r.world[k],r.world_ids[k]) else { return .None }
+                if b.items[i].kind != .Via { return .None }
+                query_blockers_for(mut b,idx,s,false,i)
+            } else { blockers(mut b,idx,s) }
+            let .Some(hits) = result else { return .None }
             for hit in hits {
                 let e = idx.entries[hit.0]
                 let item = b.items[e.item]
