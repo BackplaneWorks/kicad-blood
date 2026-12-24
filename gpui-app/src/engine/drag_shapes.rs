@@ -172,6 +172,13 @@ fn led(line: &[XY], to: XY) -> Vec<XY> {
     trace(line[0], slanted(dir(line[n - 2], line[n - 1])))
 }
 
+/// `line` with corner `at` at `to`, at whatever angle.
+pub(super) fn free(line: &[XY], at: usize, to: XY) -> Vec<XY> {
+    let mut line = line.to_vec();
+    line[at] = to;
+    plain(line)
+}
+
 /// `line` with corner `at`, which may be an end, dragged to `to`.
 pub(super) fn corner(line: &[XY], at: usize, to: XY, reach: f64) -> Vec<XY> {
     // Near where two runs would meet at 45 degrees, right there.

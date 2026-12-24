@@ -348,7 +348,7 @@ impl<'a> Actor<'a> {
 
 trait Session {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<Start, String>;
-    fn hold_track(&mut self, id: u64, at: XY) -> Result<Option<Held>, String>;
+    fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> Result<Option<Held>, String>;
     fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String>;
     #[allow(clippy::too_many_arguments)]
     fn route_lead(
@@ -1043,10 +1043,10 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.zones()
     }
-    /// Take hold of a track or a via at `at`, for `drag_lead`. `None` for anything else.
-    pub fn hold_track(&mut self, id: u64, at: XY) -> Result<Option<Held>, String> {
+    /// Take hold of a track, a via or several tracks at `at`, for `drag_lead`. `None` for anything else.
+    pub fn hold_track(&mut self, ids: &[u64], at: XY, free: bool) -> Result<Option<Held>, String> {
         let _turn = self.turn()?;
-        self.engine.hold_track(id, at)
+        self.engine.hold_track(ids, at, free)
     }
     pub fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String> {
         let _turn = self.turn()?;

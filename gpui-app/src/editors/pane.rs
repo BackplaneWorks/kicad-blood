@@ -531,10 +531,16 @@ impl Sheet {
     }
     /// Has what is dragged on a board follow the cursor.
     fn drag_along(&mut self) -> Result<(), String> {
-        if let Some((id, at)) = self.tools.to_hold() {
-            let held = self.doc.hold_track(id, at);
-            self.tools.take_hold(held.as_ref().ok().cloned().flatten());
-            held?;
+        if let Some((ids, at, free)) = self.tools.to_hold() {
+            let held = self.doc.hold_track(&ids, at, free).and_then(|h| if free && h.is_none() { Err("Only one track or via at a time is dragged at a free angle".into()) } else { Ok(h) });
+            // What cannot be dragged with its tracks is not torn off them either.
+            match held {
+                Ok(held) => self.tools.take_hold(held),
+                Err(why) => {
+                    self.tools.let_go();
+                    return Err(why);
+                }
+            }
         }
         if let Some(held) = self.tools.has_hold() {
             let lead = self.doc.drag_lead(held, self.tools.at(), self.tools.way)?;
@@ -2896,7 +2902,7 @@ impl KicadBloodPane {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | Rotate | RotateBack | Flip | FlipVertical) {
+                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | Flip | FlipVertical) {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
@@ -2939,6 +2945,7 @@ impl KicadBloodPane {
             Delete => edits = tools.delete(&mut pick),
             Move => tools.pick_up(false, false, &mut pick),
             Drag => tools.pick_up(true, false, &mut pick),
+            DragFree => tools.pick_up_free(&mut pick),
             Duplicate => tools.pick_up(false, true, &mut pick),
             Rotate => edits = tools.rotate(90., center, &mut pick),
             RotateBack => edits = tools.rotate(-90., center, &mut pick),
@@ -4064,6 +4071,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.select" => Command::Cancel,
         "tool.move" => Command::Move,
         "tool.drag" => Command::Drag,
+        "tool.drag_free" => Command::DragFree,
         "tool.rotate" => Command::Rotate,
         "tool.flip" => Command::Flip,
         "tool.delete" => Command::Delete,

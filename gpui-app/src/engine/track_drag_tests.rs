@@ -38,11 +38,40 @@ fn ends_beside_the_middle_hold_on_too() {
     assert!(stops.is_empty(), "{stops:?}");
 }
 
+fn lane(net: &str, points: &[XY], from: &[u64]) -> Run {
+    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![] }
+}
+
+#[test]
+fn several_tracks_keep_their_distance() {
+    // The third one was drawn the other way round.
+    let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [10., 1.]], &[2]), lane("C", &[[10., -2.], [0., -2.]], &[3])];
+    let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0, 0]), own: vec![], gaps, free: false, stack: false };
+    let lines = held.laid([5., 2.]);
+    assert_eq!(lines[0], [[0., 0.], [2., 2.], [8., 2.], [10., 0.]]);
+    assert_eq!(lines[1], [[0., 1.], [2., 3.], [8., 3.], [10., 1.]]);
+    assert_eq!(lines[2], [[10., -2.], [8., 0.], [2., 0.], [0., -2.]]);
+    assert!(held.apart(&lines));
+    // Nearer than the classes ask for, but no nearer than before.
+    let mut tight = held.clone();
+    tight.gaps.insert("B".into(), 0.9);
+    assert!(!tight.apart(&lines) && tight.apart(&held.runs.iter().map(|r| r.points.clone()).collect::<Vec<_>>()));
+    assert!(!held.apart(&[lines[0].clone(), vec![[0., 1.], [10., 0.5]], lines[2].clone()]), "they cross");
+}
+
+#[test]
+fn runs_with_a_track_in_common_are_written_together() {
+    let p = [[0., 0.], [1., 0.]];
+    assert_eq!(shared(&[lane("A", &p, &[1, 2]), lane("A", &p, &[3]), lane("A", &p, &[4, 2]), lane("A", &p, &[5, 3])]), [vec![0, 2], vec![1, 3]]);
+}
+
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
 fn drags_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
     let way = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
+    let free = std::env::var_os("KICAD_TEST_FREE").is_some();
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
@@ -63,7 +92,7 @@ fn drags_on_a_real_board() {
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
         let d = [[0.3, 0.2], [-0.2, 0.3], [0.1, -0.4], [-0.5, -0.1]][i % 4];
         let began = std::time::Instant::now();
-        let held = match doc.hold_track(id, *at) {
+        let held = match doc.hold_track(&[id], *at, free) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
@@ -75,7 +104,7 @@ fn drags_on_a_real_board() {
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { id, from: *at, to, way };
+        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free };
         if !lead.clear {
             say("without room");
             assert!(doc.apply(&edit).is_err());
@@ -103,6 +132,72 @@ fn drags_on_a_real_board() {
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
     println!("note: {count:?}; taking hold {:.0} ms at most, then per move {:.0} middle, {:.0} most", first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        std::fs::write(out, doc.text().unwrap()).unwrap();
+    }
+}
+
+/// Tracks side by side, two to four at a time, each of another net.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library; KICAD_TEST_OUT gets the board after"]
+fn drags_several_on_a_real_board() {
+    let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
+    let mut doc = Document::open(&board).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let all: Vec<(String, String, String, [XY; 2])> = tree.all("segment").filter_map(|n| Some((n.get("uuid")?.arg(0), n.get("net")?.arg(0), n.get("layer")?.arg(0), [n.xy("start")?, n.xy("end")?]))).filter(|t| away(t.3[0], t.3[1]) > 1.).collect();
+    let way = |s: [XY; 2]| { let l = away(s[0], s[1]); [(s[1][0] - s[0][0]) / l, (s[1][1] - s[0][1]) / l] };
+    let mid = |s: [XY; 2]| [(s[0][0] + s[1][0]) / 2., (s[0][1] + s[1][1]) / 2.];
+    let mut sets = vec![];
+    for (i, t) in all.iter().enumerate() {
+        let u = way(t.3);
+        let mut set = vec![t.0.clone()];
+        let mut nets = vec![&t.1];
+        for s in &all[i + 1..] {
+            let v = way(s.3);
+            if s.2 == t.2 && !nets.contains(&&s.1) && (u[0] * v[1] - u[1] * v[0]).abs() < 1e-4 && between(s.3, t.3) < 1. && set.len() < 4 {
+                set.push(s.0.clone());
+                nets.push(&s.1);
+            }
+        }
+        if set.len() > 1 {
+            sets.push((set, mid(t.3), [-u[1], u[0]]));
+        }
+    }
+    let step = sets.len() / most + 1;
+    let (mut count, mut slow) = (BTreeMap::<String, usize>::new(), vec![]);
+    for (i, (set, at, across)) in sets.iter().step_by(step).enumerate() {
+        let Ok(ids) = set.iter().map(|u| doc.find(u)).collect::<Result<Vec<u64>, _>>() else { *count.entry("gone".into()).or_default() += 1; continue };
+        let far = [0.2, -0.3, 0.5, -0.1][i % 4];
+        let to = [at[0] + far * across[0], at[1] + far * across[1]];
+        let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
+        let clock = std::time::Instant::now();
+        let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+        slow.push(clock.elapsed().as_secs_f64() * 1e3);
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: Way::Walk, free: false };
+        *count.entry(format!("{} {}", held.runs.len(), if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        if !lead.clear {
+            assert!(doc.apply(&edit).is_err());
+            continue;
+        }
+        println!("several: {} {at:?} {to:?} {set:?}", held.runs.len());
+        let sorted = |t: String| { let mut l: Vec<String> = t.lines().map(str::to_owned).collect(); l.sort(); l };
+        let was = sorted(doc.text().unwrap());
+        doc.apply(&edit).unwrap_or_else(|e| panic!("{set:?} {to:?}: {e}"));
+        // Where an earlier drag brought them there already nothing is written, and there is no step to undo.
+        if sorted(doc.text().unwrap()) == was {
+            assert!(held.runs.iter().zip(&lead.runs).all(|(r, l)| plain(r.points.iter().copied()) == l.2), "{set:?}: something was to change");
+            *count.entry("there already".into()).or_default() += 1;
+        } else if i % 5 == 0 {
+            doc.undo().unwrap();
+            let now = sorted(doc.text().unwrap());
+            let only = |a: &[String], b: &[String]| a.iter().filter(|l| b.binary_search(l).is_err()).take(8).cloned().collect::<Vec<_>>();
+            assert!(now == was, "{set:?}: undo gives the same board; before {:#?} after {:#?}, {} and {} lines", only(&was, &now), only(&now, &was), was.len(), now.len());
+            doc.apply(&edit).unwrap();
+        }
+    }
+    slow.sort_by(f64::total_cmp);
+    println!("note: {count:?}; per move {:.0} ms middle, {:.0} most", slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(out, doc.text().unwrap()).unwrap();
     }
