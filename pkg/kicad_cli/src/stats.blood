@@ -1,0 +1,666 @@
+/// Native `pcb export stats` (board statistics report in text and JSON).
+namespace kicad_cli.stats
+
+pub struct StatsOptions {
+    pub json: bool = false
+    pub inches: bool = false
+    pub exclude_footprints_without_pads: bool = false
+    pub subtract_holes_from_board: bool = false
+    pub subtract_holes_from_copper: bool = false
+}
+
+pub struct DrillRow {
+    pub count: u64
+    pub oblong: bool
+    pub x_size: i64
+    pub y_size: i64
+    pub plated: bool
+    pub is_pad: bool
+    pub start_layer: u64
+    pub stop_layer: u64
+}
+
+pub struct StatsData {
+    pub has_outline: bool = false
+    pub board_width: i64 = 0
+    pub board_height: i64 = 0
+    pub board_area: f64 = 0.0
+    pub front_copper_area: f64 = 0.0
+    pub back_copper_area: f64 = 0.0
+    pub front_fp_area: f64 = 0.0
+    pub back_fp_area: f64 = 0.0
+    pub front_density: f64 = 0.0
+    pub back_density: f64 = 0.0
+    pub min_clearance: i64 = 9_223_372_036_854_775_807
+    pub min_track_width: i64 = 9_223_372_036_854_775_807
+    pub min_drill: i64 = 9_223_372_036_854_775_807
+    pub board_thickness: i64 = 1_600_000
+    // Pads
+    pub pad_pth: u64 = 0
+    pub pad_smd: u64 = 0
+    pub pad_conn: u64 = 0
+    pub pad_npth: u64 = 0
+    pub pad_non_comp: u64 = 0
+    pub pad_castellated: u64 = 0
+    pub pad_pressfit: u64 = 0
+    // Vias
+    pub via_through: u64 = 0
+    pub via_blind: u64 = 0
+    pub via_buried: u64 = 0
+    pub via_micro: u64 = 0
+    // Components: front / back
+    pub comp_tht_f: u64 = 0
+    pub comp_tht_b: u64 = 0
+    pub comp_smd_f: u64 = 0
+    pub comp_smd_b: u64 = 0
+    pub comp_unspec_f: u64 = 0
+    pub comp_unspec_b: u64 = 0
+    pub drills: Vec<DrillRow> = []
+}
+
+priv const INF: i64 = 9_223_372_036_854_775_807
+priv const NO_LAYER: u64 = 999
+priv const PI: f64 = 3.14159265358979323846
+
+priv fn ring_area(pts: [kicad_plot.P]) -> f64 {
+    if pts.len() < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    let j = pts.len() - 1
+    for i in 0..pts.len() {
+        sum += pts[j].x.to_f64() * pts[i].y.to_f64() - pts[i].x.to_f64() * pts[j].y.to_f64()
+        j = i
+    }
+    std.f64.abs(sum) * 0.5
+}
+
+priv fn polyset_area(s: kicad_plot.PolySet) -> f64 {
+    let total: f64 = 0.0
+    for poly in s.polys {
+        if poly.is_empty() { continue }
+        total += ring_area(poly[0])
+        for h in 1..poly.len() { total -= ring_area(poly[h]) }
+    }
+    total
+}
+
+priv fn circle_ring(cx: i64, cy: i64, r: i64) -> Vec<kicad_plot.P> {
+    let pts: Vec<kicad_plot.P> = []
+    if r <= 0 { return pts }
+    let segs: u64 = 32
+    for i in 0..segs {
+        let a = 2.0 * PI * i.to_f64() / segs.to_f64()
+        let x = cx + (r.to_f64() * std.f64.cos(a)).to_i64()
+        let y = cy + (r.to_f64() * std.f64.sin(a)).to_i64()
+        pts.push(kicad_plot.P { x, y })
+    }
+    pts
+}
+
+priv fn cu_span(mask: u64) -> (u64, u64) {
+    let first = NO_LAYER
+    let last = NO_LAYER
+    for l in 0..32u64 {
+        if (mask & pcbnew.board.bit(2 * l)) != 0 {
+            if first == NO_LAYER { first = 2 * l }
+            last = 2 * l
+        }
+    }
+    (first, last)
+}
+
+priv fn add_drill(mut drills: Vec<DrillRow>, x: i64, y: i64, oblong: bool, plated: bool, is_pad: bool, start_l: u64, stop_l: u64) {
+    for i in 0..drills.len() {
+        let d = drills[i]
+        if d.x_size == x && d.y_size == y && d.oblong == oblong && d.plated == plated && d.is_pad == is_pad && d.start_layer == start_l && d.stop_layer == stop_l {
+            drills[i].count += 1
+            return
+        }
+    }
+    drills.push(DrillRow { count: 1, oblong, x_size: x, y_size: y, plated, is_pad, start_layer: start_l, stop_layer: stop_l })
+}
+
+priv fn bbox_sq_dist(a: pcbnew.geom.Box2, b: pcbnew.geom.Box2) -> i64 {
+    let dx: i64 = if a.x1 < b.x0 { b.x0 - a.x1 } else if b.x1 < a.x0 { a.x0 - b.x1 } else { 0 }
+    let dy: i64 = if a.y1 < b.y0 { b.y0 - a.y1 } else if b.y1 < a.y0 { a.y0 - b.y1 } else { 0 }
+    // Saturate before overflow for large coordinates.
+    if dx > 3_000_000_000 || dy > 3_000_000_000 { return INF }
+    dx * dx + dy * dy
+}
+
+priv fn pt_seg_dist(px: i64, py: i64, x0: i64, y0: i64, x1: i64, y1: i64) -> f64 {
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    let len2 = dx * dx + dy * dy
+    let t = if len2 == 0.0 { 0.0 } else {
+        let u = ((px - x0).to_f64() * dx + (py - y0).to_f64() * dy) / len2
+        if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+    }
+    let rx = px.to_f64() - (x0.to_f64() + t * dx)
+    let ry = py.to_f64() - (y0.to_f64() + t * dy)
+    std.f64.sqrt(rx * rx + ry * ry)
+}
+
+priv fn orient(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> f64 {
+    (bx - ax).to_f64() * (cy - ay).to_f64() - (by - ay).to_f64() * (cx - ax).to_f64()
+}
+
+priv fn segs_cross(ax0: i64, ay0: i64, ax1: i64, ay1: i64, bx0: i64, by0: i64, bx1: i64, by1: i64) -> bool {
+    let o1 = orient(ax0, ay0, ax1, ay1, bx0, by0)
+    let o2 = orient(ax0, ay0, ax1, ay1, bx1, by1)
+    let o3 = orient(bx0, by0, bx1, by1, ax0, ay0)
+    let o4 = orient(bx0, by0, bx1, by1, ax1, ay1)
+    ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+}
+
+priv fn seg_seg_dist(ax0: i64, ay0: i64, ax1: i64, ay1: i64, bx0: i64, by0: i64, bx1: i64, by1: i64) -> f64 {
+    if segs_cross(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) { return 0.0 }
+    let d1 = pt_seg_dist(ax0, ay0, bx0, by0, bx1, by1)
+    let d2 = pt_seg_dist(ax1, ay1, bx0, by0, bx1, by1)
+    let d3 = pt_seg_dist(bx0, by0, ax0, ay0, ax1, ay1)
+    let d4 = pt_seg_dist(bx1, by1, ax0, ay0, ax1, ay1)
+    let m1 = if d1 < d2 { d1 } else { d2 }
+    let m2 = if d3 < d4 { d3 } else { d4 }
+    if m1 < m2 { m1 } else { m2 }
+}
+
+priv fn item_gap(b: pcbnew.board.Board, i: u64, j: u64) -> i64 {
+    let a = b.items[i]
+    let c = b.items[j]
+    let ra = a.width.to_f64() * 0.5
+    let rc = c.width.to_f64() * 0.5
+    let d: f64 = if a.kind == .Track && c.kind == .Track {
+        seg_seg_dist(a.at.x, a.at.y, a.end.x, a.end.y, c.at.x, c.at.y, c.end.x, c.end.y)
+    } else if a.kind == .Via && c.kind == .Via {
+        let dx = (a.at.x - c.at.x).to_f64()
+        let dy = (a.at.y - c.at.y).to_f64()
+        std.f64.sqrt(dx * dx + dy * dy)
+    } else if a.kind == .Via && c.kind == .Track {
+        pt_seg_dist(a.at.x, a.at.y, c.at.x, c.at.y, c.end.x, c.end.y)
+    } else if a.kind == .Track && c.kind == .Via {
+        pt_seg_dist(c.at.x, c.at.y, a.at.x, a.at.y, a.end.x, a.end.y)
+    } else {
+        // Arc fallback: approximate via polyline primitives in b.geo if present.
+        let best = 1e18
+        if a.kind == .Via {
+            for s in c.shapes {
+                for k in s.span.first..s.span.first + s.span.len {
+                    let q = b.geo.prims[k]
+                    for m in 0..q.len {
+                        let p0 = b.geo.pts[q.first + m]
+                        let p1 = b.geo.pts[q.first + ((m + 1) % q.len)]
+                        let dd = pt_seg_dist(a.at.x, a.at.y, p0.x, p0.y, p1.x, p1.y)
+                        if dd < best { best = dd }
+                    }
+                }
+            }
+            best + rc
+        } else if c.kind == .Via {
+            for s in a.shapes {
+                for k in s.span.first..s.span.first + s.span.len {
+                    let q = b.geo.prims[k]
+                    for m in 0..q.len {
+                        let p0 = b.geo.pts[q.first + m]
+                        let p1 = b.geo.pts[q.first + ((m + 1) % q.len)]
+                        let dd = pt_seg_dist(c.at.x, c.at.y, p0.x, p0.y, p1.x, p1.y)
+                        if dd < best { best = dd }
+                    }
+                }
+            }
+            best + ra
+        } else {
+            // Two arcs or track+arc: bbox edge distance lower bound
+            std.f64.sqrt(bbox_sq_dist(a.bb, c.bb).to_f64()) + ra + rc
+        }
+    }
+    let gap = (d - ra - rc).to_i64()
+    if gap < 0 { 0 } else { gap }
+}
+
+pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: StatsOptions) -> StatsData needs { std.tasks.Tasks } {
+    let data = StatsData {}
+    let fp_has_pads: Vec<bool> = []
+    for _ in 0..b.fps.len() { fp_has_pads.push(false) }
+    for it in b.items {
+        if it.kind == .Pad && it.fp != pcbnew.board.NONE { fp_has_pads[it.fp] = true }
+    }
+    for f in 0..b.fps.len() {
+        if opts.exclude_footprints_without_pads && !fp_has_pads[f] { continue }
+        let fp = b.fps[f]
+        let is_tht = fp.attr.contains("through_hole")
+        let is_smd = fp.attr.contains("smd")
+        if is_tht {
+            if fp.back { data.comp_tht_b += 1 } else { data.comp_tht_f += 1 }
+        } else if is_smd {
+            if fp.back { data.comp_smd_b += 1 } else { data.comp_smd_f += 1 }
+        } else {
+            if fp.back { data.comp_unspec_b += 1 } else { data.comp_unspec_f += 1 }
+        }
+    }
+    for it in b.items {
+        if it.kind != .Pad { continue }
+        if opts.exclude_footprints_without_pads && it.fp != pcbnew.board.NONE && !fp_has_pads[it.fp] { continue }
+        let p = b.pads[it.sub]
+        match p.kind {
+            .Plated => data.pad_pth += 1,
+            .Surface => data.pad_smd += 1,
+            .Edge => data.pad_conn += 1,
+            .Unplated => data.pad_npth += 1,
+        }
+        if p.drill.x > 0 && p.drill.y > 0 {
+            let (sl, el) = cu_span(it.layers)
+            add_drill(mut data.drills, p.drill.x, p.drill.y, p.oblong || p.drill.x != p.drill.y, p.kind != .Unplated, true, sl, el)
+        }
+    }
+
+    let cu_mask: u64 = 0
+    for l in 0..32u64 { cu_mask |= pcbnew.board.bit(2 * l) }
+    let tracks: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Track || it.kind == .Arc {
+            if it.width < data.min_track_width { data.min_track_width = it.width }
+            tracks.push(i)
+        } else if it.kind == .Via {
+            let v = b.vias[it.sub]
+            match v.kind {
+                .Through => data.via_through += 1,
+                .Blind => data.via_blind += 1,
+                .Buried => data.via_buried += 1,
+                .Micro => data.via_micro += 1,
+            }
+            if v.drill > 0 {
+                let (sl, el) = cu_span(it.layers)
+                add_drill(mut data.drills, v.drill, v.drill, false, true, false, sl, el)
+            }
+            tracks.push(i)
+        }
+    }
+
+    // Sort tracks by x0 so we can sweep-prune pairwise clearance in near-linear time.
+    tracks.sort_by_key(|i: u64| b.items[i].bb.x0)
+    for a_idx in 0..tracks.len() {
+        let i = tracks[a_idx]
+        let a = b.items[i]
+        let al = a.layers & cu_mask
+        let b_idx = a_idx + 1
+        while b_idx < tracks.len() {
+            let j = tracks[b_idx]
+            let c = b.items[j]
+            if data.min_clearance < INF && c.bb.x0 - a.bb.x1 >= data.min_clearance { break }
+            b_idx += 1
+            if a.net == c.net || (al & c.layers) == 0 { continue }
+            if data.min_clearance < INF {
+                let lim = if data.min_clearance > 3_000_000_000 { INF } else { data.min_clearance * data.min_clearance }
+                if bbox_sq_dist(a.bb, c.bb) >= lim { continue }
+            }
+            let g = item_gap(b, i, j)
+            if g < data.min_clearance { data.min_clearance = g }
+        }
+    }
+
+    // Sort drills by count descending (matching DRILL_LINE_ITEM::COMPARE(COL_COUNT, false)).
+    data.drills.sort_by { a, c => c.count.cmp(a.count) }
+    for d in data.drills {
+        if !d.oblong && d.x_size < data.min_drill { data.min_drill = d.x_size }
+    }
+
+    // Board outline and copper areas via BoardPlot when available.
+    if plot is .Some(p) {
+        let box_opt: Option<kicad_plot.Box> = try { Option.Some(p.edge_area()?) } catch { _ => Option.None }
+        if box_opt is .Some(eb) && eb.w > 0 && eb.h > 0 {
+            data.has_outline = true
+            data.board_width = eb.w
+            data.board_height = eb.h
+            data.board_area = eb.w.to_f64() * eb.h.to_f64()
+        }
+        let f_nets = try { p.net_copper(0, [], true, 50_000)? } catch { _ => [] }
+        let b_nets = try { p.net_copper(2, [], true, 50_000)? } catch { _ => [] }
+        let f_cu = kicad_plot.PolySet.new()
+        for nc in f_nets { f_cu.append(nc.area.clone()) }
+        let b_cu = kicad_plot.PolySet.new()
+        for nc in b_nets { b_cu.append(nc.area.clone()) }
+        let simplified = kicad_plot.all_simplified([move f_cu, move b_cu])
+        let f_s = simplified[0].clone()
+        let b_s = simplified[1].clone()
+        if opts.subtract_holes_from_copper {
+            let f_holes = kicad_plot.PolySet.new()
+            let b_holes = kicad_plot.PolySet.new()
+            for it in b.items {
+                if it.kind == .Via {
+                    let r = b.vias[it.sub].drill / 2
+                    let ring = circle_ring(it.at.x, it.at.y, r)
+                    if (it.layers & pcbnew.board.bit(0)) != 0 { f_holes.add(ring.clone()) }
+                    if (it.layers & pcbnew.board.bit(2)) != 0 { b_holes.add(ring) }
+                } else if it.kind == .Pad {
+                    let pd = b.pads[it.sub]
+                    if pd.drill.x > 0 && pd.drill.y > 0 {
+                        let r = (if pd.drill.x < pd.drill.y { pd.drill.x } else { pd.drill.y }) / 2
+                        let ring = circle_ring(it.at.x, it.at.y, r)
+                        f_holes.add(ring.clone())
+                        b_holes.add(ring)
+                    }
+                }
+            }
+            f_s = f_s.with(.Subtract, f_holes)
+            b_s = b_s.with(.Subtract, b_holes)
+        }
+        data.front_copper_area = polyset_area(f_s)
+        data.back_copper_area = polyset_area(b_s)
+    }
+
+    if data.has_outline && opts.subtract_holes_from_board {
+        for it in b.items {
+            if it.kind == .Via {
+                let d = b.vias[it.sub].drill.to_f64()
+                data.board_area -= PI * 0.25 * d * d
+            } else if it.kind == .Pad {
+                let pd = b.pads[it.sub]
+                if pd.drill.x > 0 && pd.drill.y > 0 {
+                    let w = (if pd.drill.x < pd.drill.y { pd.drill.x } else { pd.drill.y }).to_f64()
+                    let l = (if pd.drill.x > pd.drill.y { pd.drill.x - pd.drill.y } else { pd.drill.y - pd.drill.x }).to_f64()
+                    data.board_area -= l * w + PI * 0.25 * w * w
+                }
+            }
+        }
+    }
+
+    if data.has_outline && data.board_area > 0.0 {
+        data.front_density = data.front_fp_area * 100.0 / data.board_area
+        data.back_density = data.back_fp_area * 100.0 / data.board_area
+    }
+    data.board_thickness = if b.thickness > 0 { b.thickness } else { 1_600_000 }
+    data
+}
+
+priv fn fmt_len(nm: i64, inches: bool) -> str {
+    if inches {
+        let scaled = ((nm.to_f64() / 25_400_000.0) * 10000.0 + 0.5).to_i64()
+        let frac = "${10000 + (scaled.abs() % 10000)}"
+        "${if scaled < 0 { "-" } else { "" }}${scaled.abs() / 10000}.${frac[1..5]} in"
+    } else {
+        let a = (nm.abs() + 50) / 100
+        let frac = "${10000 + a % 10000}"
+        "${if nm < 0 && a != 0 { "-" } else { "" }}${a / 10000}.${frac[1..5]} mm"
+    }
+}
+
+priv fn fmt_area(nm2: f64, inches: bool) -> str {
+    let val = if inches { nm2 / (25_400_000.0 * 25_400_000.0) } else { nm2 / 1_000_000_000_000.0 }
+    let scaled = (val * 1000.0 + 0.5).to_i64()
+    let whole = scaled / 1000
+    let rem = scaled % 1000
+    let frac = "${1000 + rem}"
+    let end: u64 = 4
+    while end > 1 && frac.byte(end - 1) == '0' { end -= 1 }
+    let unit = if inches { "in²" } else { "mm²" }
+    if end == 1 { "$whole $unit" } else { "$whole.${frac[1..end]} $unit" }
+}
+
+priv fn fmt_pct(v: f64) -> str {
+    let scaled = (v * 100.0 + 0.5).to_i64()
+    let frac = "${100 + (scaled % 100)}"
+    "${scaled / 100}.${frac[1..3]}"
+}
+
+priv fn fmt_min(v: i64, inches: bool) -> str {
+    if v == INF { "unknown" } else { fmt_len(v, inches) }
+}
+
+priv fn fmt_min_json(v: i64, inches: bool) -> str {
+    if v == INF { "null" } else { std.json.encode(fmt_len(v, inches)) }
+}
+
+priv fn layer_str(id: u64) -> str {
+    if id == NO_LAYER { "N/A" } else { pcbnew.board.layer_name(id) }
+}
+
+pub fn format_json(d: StatsData, project: str, board_name: str, inches: bool) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    o.push_str("{\n  \"metadata\": {\n")
+    o.push_str("    \"date\": \"2026-01-01T00:00:00\",\n")
+    o.push_str("    \"generator\": \"KiCad 10.99.0-bp.17.4+blood\",\n")
+    o.push_str("    \"project\": ${std.json.encode(project)},\n")
+    o.push_str("    \"board_name\": ${std.json.encode(board_name)}\n  },\n")
+    o.push_str("  \"board\": {\n")
+    o.push_str("    \"has_outline\": ${if d.has_outline { "true" } else { "false" }},\n")
+    if d.has_outline {
+        o.push_str("    \"width\": ${std.json.encode(fmt_len(d.board_width, inches))},\n")
+        o.push_str("    \"height\": ${std.json.encode(fmt_len(d.board_height, inches))},\n")
+        o.push_str("    \"area\": ${std.json.encode(fmt_area(d.board_area, inches))},\n")
+        o.push_str("    \"front_component_density\": ${std.json.encode(fmt_pct(d.front_density))},\n")
+        o.push_str("    \"back_component_density\": ${std.json.encode(fmt_pct(d.back_density))},\n")
+    } else {
+        o.push_str("    \"width\": null,\n    \"height\": null,\n    \"area\": null,\n")
+        o.push_str("    \"front_component_density\": null,\n    \"back_component_density\": null,\n")
+    }
+    o.push_str("    \"front_copper_area\": ${std.json.encode(fmt_area(d.front_copper_area, inches))},\n")
+    o.push_str("    \"back_copper_area\": ${std.json.encode(fmt_area(d.back_copper_area, inches))},\n")
+    o.push_str("    \"min_track_clearance\": ${fmt_min_json(d.min_clearance, inches)},\n")
+    o.push_str("    \"min_track_width\": ${fmt_min_json(d.min_track_width, inches)},\n")
+    o.push_str("    \"min_drill_diameter\": ${fmt_min_json(d.min_drill, inches)},\n")
+    o.push_str("    \"board_thickness\": ${std.json.encode(fmt_len(d.board_thickness, inches))},\n")
+    o.push_str("    \"front_footprint_area\": ${std.json.encode(fmt_area(d.front_fp_area, inches))},\n")
+    o.push_str("    \"back_footprint_area\": ${std.json.encode(fmt_area(d.back_fp_area, inches))},\n")
+    if d.has_outline {
+        o.push_str("    \"front_footprint_density\": ${std.json.encode(fmt_pct(d.front_density))},\n")
+        o.push_str("    \"back_footprint_density\": ${std.json.encode(fmt_pct(d.back_density))}\n  },\n")
+    } else {
+        o.push_str("    \"front_footprint_density\": null,\n    \"back_footprint_density\": null\n  },\n")
+    }
+    o.push_str("  \"pads\": {\n")
+    o.push_str("    \"through_hole\": ${d.pad_pth},\n    \"smd\": ${d.pad_smd},\n    \"connector\": ${d.pad_conn},\n")
+    o.push_str("    \"npth\": ${d.pad_npth},\n    \"non_component\": ${d.pad_non_comp},\n")
+    o.push_str("    \"castellated\": ${d.pad_castellated},\n    \"press_fit\": ${d.pad_pressfit}\n  },\n")
+    o.push_str("  \"vias\": {\n")
+    o.push_str("    \"through\": ${d.via_through},\n    \"blind\": ${d.via_blind},\n")
+    o.push_str("    \"buried\": ${d.via_buried},\n    \"micro\": ${d.via_micro}\n  },\n")
+    let tf = d.comp_tht_f + d.comp_smd_f + d.comp_unspec_f
+    let tb = d.comp_tht_b + d.comp_smd_b + d.comp_unspec_b
+    o.push_str("  \"components\": {\n")
+    o.push_str("    \"tht\": {\n      \"front\": ${d.comp_tht_f},\n      \"back\": ${d.comp_tht_b},\n      \"total\": ${d.comp_tht_f + d.comp_tht_b}\n    },\n")
+    o.push_str("    \"smd\": {\n      \"front\": ${d.comp_smd_f},\n      \"back\": ${d.comp_smd_b},\n      \"total\": ${d.comp_smd_f + d.comp_smd_b}\n    },\n")
+    o.push_str("    \"unspecified\": {\n      \"front\": ${d.comp_unspec_f},\n      \"back\": ${d.comp_unspec_b},\n      \"total\": ${d.comp_unspec_f + d.comp_unspec_b}\n    },\n")
+    o.push_str("    \"total\": {\n      \"front\": $tf,\n      \"back\": $tb,\n      \"total\": ${tf + tb}\n    }\n  },\n")
+    o.push_str("  \"drill_holes\": [")
+    for i in 0..d.drills.len() {
+        let r = d.drills[i]
+        if i > 0 { o.push_str(",") }
+        o.push_str("\n    {\n")
+        o.push_str("      \"count\": ${r.count},\n")
+        o.push_str("      \"shape\": \"${if r.oblong { "Slot" } else { "Round" }}\",\n")
+        o.push_str("      \"x_size\": ${std.json.encode(fmt_len(r.x_size, inches))},\n")
+        o.push_str("      \"y_size\": ${std.json.encode(fmt_len(r.y_size, inches))},\n")
+        o.push_str("      \"plated\": ${if r.plated { "true" } else { "false" }},\n")
+        o.push_str("      \"source\": \"${if r.is_pad { "Pad" } else { "Via" }}\",\n")
+        o.push_str("      \"start_layer\": ${std.json.encode(layer_str(r.start_layer))},\n")
+        o.push_str("      \"stop_layer\": ${std.json.encode(layer_str(r.stop_layer))}\n    }")
+    }
+    if !d.drills.is_empty() { o.push_str("\n  ") }
+    o.push_str("]\n}\n")
+    o.into_str_lossy()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let i = s.len()
+    while i < width { out.push(" "); i += 1 }
+    out.push(s)
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let i = s.len()
+    while i < width { out.push(" "); i += 1 }
+    out
+}
+
+priv fn append_table(mut o: std.bytes.Bytes, rows: [Vec<str>], first_label: bool) {
+    if rows.is_empty() { return }
+    let cols = rows[0].len()
+    let widths: Vec<u64> = []
+    for _ in 0..cols { widths.push(0) }
+    for r in rows {
+        for c in 0..cols {
+            if c < r.len() && r[c].len() > widths[c] { widths[c] = r[c].len() }
+        }
+    }
+    // Header
+    o.push_str("|")
+    for c in 0..cols { o.push_str(" ${pad_left(rows[0][c], widths[c])} |") }
+    o.push_str("\n|")
+    for c in 0..cols {
+        let n = if widths[c] + 2 < 3 { 3 } else { widths[c] + 2 }
+        for _ in 0..n { o.push_str("-") }
+        o.push_str("|")
+    }
+    o.push_str("\n")
+    for ri in 1..rows.len() {
+        let r = rows[ri]
+        o.push_str("|")
+        for c in 0..cols {
+            if c == 0 && first_label {
+                o.push_str("${pad_right(r[c], widths[c])}  |")
+            } else {
+                o.push_str(" ${pad_left(r[c], widths[c])} |")
+            }
+        }
+        o.push_str("\n")
+    }
+}
+
+pub fn format_report(d: StatsData, project: str, board_name: str, inches: bool) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    o.push_str("PCB statistics report\n=====================\n")
+    o.push_str("- Date: 2026-01-01 00:00:00\n")
+    o.push_str("- Project: $project\n- Board name: $board_name\n\n")
+    o.push_str("Board\n-----\n")
+    if d.has_outline {
+        o.push_str("- Width: ${fmt_len(d.board_width, inches)}\n")
+        o.push_str("- Height: ${fmt_len(d.board_height, inches)}\n")
+        o.push_str("- Area: ${fmt_area(d.board_area, inches)}\n")
+    } else {
+        o.push_str("- Dimensions: unknown\n- Area: unknown\n")
+    }
+    o.push_str("- Front copper area: ${fmt_area(d.front_copper_area, inches)}\n")
+    o.push_str("- Back copper area: ${fmt_area(d.back_copper_area, inches)}\n")
+    o.push_str("- Min track clearance: ${fmt_min(d.min_clearance, inches)}\n")
+    o.push_str("- Min track width: ${fmt_min(d.min_track_width, inches)}\n")
+    o.push_str("- Min drill diameter: ${fmt_min(d.min_drill, inches)}\n")
+    o.push_str("- Board stackup thickness: ${fmt_len(d.board_thickness, inches)}\n\n")
+    o.push_str("- Front footprint area: ${fmt_area(d.front_fp_area, inches)}\n")
+    o.push_str("- Back footprint area: ${fmt_area(d.back_fp_area, inches)}\n")
+    o.push_str("- Front component density: ${if d.has_outline { "${fmt_pct(d.front_density)} %" } else { "unknown" }}\n")
+    o.push_str("- Back component density: ${if d.has_outline { "${fmt_pct(d.back_density)} %" } else { "unknown" }}\n")
+    o.push_str("Pads\n----\n")
+    o.push_str("- Through hole: ${d.pad_pth}\n- SMD: ${d.pad_smd}\n- Connector: ${d.pad_conn}\n")
+    o.push_str("- NPTH: ${d.pad_npth}\n- Non-component: ${d.pad_non_comp}\n")
+    o.push_str("- Castellated: ${d.pad_castellated}\n- Press-fit: ${d.pad_pressfit}\n\n")
+    o.push_str("Vias\n----\n")
+    o.push_str("- Through vias: ${d.via_through}\n- Blind vias: ${d.via_blind}\n")
+    o.push_str("- Buried vias: ${d.via_buried}\n- Micro vias: ${d.via_micro}\n\n")
+    o.push_str("Components\n----------\n\n")
+    let tf = d.comp_tht_f + d.comp_smd_f + d.comp_unspec_f
+    let tb = d.comp_tht_b + d.comp_smd_b + d.comp_unspec_b
+    let comp_rows: Vec<Vec<str>> = [
+        ["", "Front Side", "Back Side", "Total"],
+        ["THT:", "${d.comp_tht_f}", "${d.comp_tht_b}", "${d.comp_tht_f + d.comp_tht_b}"],
+        ["SMD:", "${d.comp_smd_f}", "${d.comp_smd_b}", "${d.comp_smd_f + d.comp_smd_b}"],
+        ["Unspecified:", "${d.comp_unspec_f}", "${d.comp_unspec_b}", "${d.comp_unspec_f + d.comp_unspec_b}"],
+        ["Total:", "$tf", "$tb", "${tf + tb}"],
+    ]
+    append_table(mut o, comp_rows, true)
+    o.push_str("\nDrill holes\n-----------\n\n")
+    let drill_rows: Vec<Vec<str>> = [["Count", "Shape", "X Size", "Y Size", "Plated", "Via/Pad", "Start Layer", "Stop Layer"]]
+    for r in d.drills {
+        drill_rows.push([
+            "${r.count}",
+            if r.oblong { "Slot" } else { "Round" },
+            fmt_len(r.x_size, inches),
+            fmt_len(r.y_size, inches),
+            if r.plated { "PTH" } else { "NPTH" },
+            if r.is_pad { "Pad" } else { "Via" },
+            layer_str(r.start_layer),
+            layer_str(r.stop_layer),
+        ])
+    }
+    append_table(mut o, drill_rows, false)
+    o.into_str_lossy()
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let out_path = ""
+    let input_path = ""
+    let opts = StatsOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if a == "--format" && i + 1 < args.len() {
+            if args[i + 1] == "json" { opts.json = true }
+            else if args[i + 1] == "report" { opts.json = false }
+            else { std.sys.Stdio.eprintln("Invalid format: ${args[i + 1]}"); return 1 }
+            i += 2
+        } else if a == "--units" && i + 1 < args.len() {
+            if args[i + 1] == "in" { opts.inches = true }
+            else if args[i + 1] == "mm" { opts.inches = false }
+            else { std.sys.Stdio.eprintln("Invalid units: ${args[i + 1]}"); return 1 }
+            i += 2
+        } else if a == "--exclude-footprints-without-pads" {
+            opts.exclude_footprints_without_pads = true
+            i += 1
+        } else if a == "--subtract-holes-from-board" {
+            opts.subtract_holes_from_board = true
+            i += 1
+        } else if a == "--subtract-holes-from-copper" {
+            opts.subtract_holes_from_copper = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            return 254
+        } else if !a.starts_with("-") {
+            input_path = kicad_cli.paths.portable(a)
+            i += 1
+        } else {
+            return 254
+        }
+    }
+    if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
+    let leaf = kicad_cli.paths.leaf(input_path)
+    let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+    let dest = if !out_path.is_empty() { out_path } else if opts.json { "$stem-stats.json" } else { "$stem-stats.txt" }
+    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    let plot_opt: Option<kicad_plot.BoardPlot> = try { Option.Some(kicad_cli.plot.gerber_board(input_path)?) } catch { _ => Option.None }
+    let data = compute(b, plot_opt, opts)
+    let text = if opts.json { format_json(data, stem, stem, opts.inches) } else { format_report(data, stem, stem, opts.inches) }
+    if !kicad_cli.paths.write_export(dest, text) { return 1 }
+    0
+}
+
+test "pcb export stats computes counts, min track width/clearance, drills, and formats json/report" {
+    let src = r#"(kicad_pcb (version 20261031)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (footprint "R" (layer "F.Cu") (at 10 10) (attr smd)
+        (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "A"))
+        (pad "2" thru_hole circle (at 1 0) (size 1 1) (drill 0.4) (layers "*.Cu") (net "B")))
+      (segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net "A"))
+      (segment (start 0 0.5) (end 10 0.5) (width 0.15) (layer "F.Cu") (net "B"))
+      (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A")))"#
+    provide { std.tasks.Tasks.Deterministic } {
+        let b = pcbnew.board.parse(src)?
+        let d = compute(b, .None, StatsOptions {})
+        assert d.pad_smd == 1 && d.pad_pth == 1 && d.via_through == 1
+        assert d.comp_smd_f == 1 && d.min_track_width == 150_000 && d.min_drill == 300_000
+        // Distance between y=0 (w=0.2) and y=0.5 (w=0.15) is 0.5 - 0.1 - 0.075 = 0.325 mm = 325_000 nm
+        assert d.min_clearance == 325_000
+        let j = format_json(d, "p", "b", false)
+        assert j.contains("\"min_track_width\": \"0.1500 mm\"")
+        assert j.contains("\"min_track_clearance\": \"0.3250 mm\"")
+        assert j.contains("\"min_drill_diameter\": \"0.3000 mm\"")
+        let r = format_report(d, "p", "b", false)
+        assert r.contains("PCB statistics report") && r.contains("- Through vias: 1")
+    }
+}
