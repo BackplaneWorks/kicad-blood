@@ -20,6 +20,8 @@ pub struct ReviewNet {
 pub struct ReviewCallout {
     pub number: usize,
     pub at: XY,
+    /// The part or pad it is about, which the note stays beside.
+    pub over: Option<Rect>,
     pub label: String,
 }
 #[derive(Clone, Debug, Default)]
@@ -99,8 +101,18 @@ pub(super) fn notes(batch: &mut Batch, review: &Review, t: Transform, frame: Rec
     if picture && review.legend {
         taken.push(legend(batch, review, frame));
     }
-    let pins: Vec<_> = review.callouts.iter().map(|c| (c, t.project(c.at))).filter(|(_, p)| seen(*p)).collect();
-    taken.extend(pins.iter().map(|(_, [a, b])| [a - 10., b - 10., a + 10., b + 10.]));
+    let area = |[x, y, r, b]: Rect| {
+        let ([x, y], [r, b]) = (t.project([x, y]), t.project([r, b]));
+        [x, y, r, b]
+    };
+    let pins: Vec<_> = review
+        .callouts
+        .iter()
+        .map(|c| (c, t.project(c.at), c.over.map(area)))
+        .filter(|(_, p, over)| over.map_or(seen(*p), |o| overlaps(o, frame)))
+        .collect();
+    taken.extend(pins.iter().map(|(_, [a, b], over)| over.unwrap_or([a - 10., b - 10., a + 10., b + 10.])));
+    taken.extend(review.tags.iter().map(|(part, _)| area(*part)));
     for (area, name) in &review.tags {
         let [[a, b], [r, d]] = [t.project([area[0], area[1]]), t.project([area[2], area[3]])];
         if !overlaps([a, b, r, d], frame) {
@@ -117,38 +129,58 @@ pub(super) fn notes(batch: &mut Batch, review: &Review, t: Transform, frame: Rec
     }
     const NOTE: u32 = 0xffd54aff;
     let mut plates = vec![];
-    for (callout, at) in &pins {
+    for (callout, at, over) in &pins {
         let lines = wrap(&callout.label, 34);
-        if lines.is_empty() {
+        if lines.is_empty() && over.is_none() {
             continue;
         }
         let width = lines.iter().map(|l| text_width(l) * 10.5).fold(0., f64::max);
-        let size = [width + 16., lines.len() as f64 * 16. + 8.];
+        let left = if over.is_none() { 0. } else if lines.is_empty() { 10. } else { 22. };
+        let size = [width + 16. + left, lines.len().max(1) as f64 * 16. + 8.];
         let ([a, b], [w, h]) = (*at, size);
         let mut spots = vec![];
         for far in [18., 48., 90., 140.] {
+            if let Some([x, y, r, d]) = *over {
+                let across = (y + d - h) * 0.5;
+                spots.extend([[r + far, across], [x - far - w, across], [r + far, y - h], [r + far, d], [x - far - w, y - h], [x - far - w, d]]);
+                spots.extend([[(x + r - w) * 0.5, y - far - h], [(x + r - w) * 0.5, d + far]]);
+                continue;
+            }
             spots.extend([[a + far, b - far - h * 0.5], [a + far, b + far - h * 0.5], [a - far - w, b - far - h * 0.5], [a - far - w, b + far - h * 0.5]]);
             spots.extend([[a - w * 0.5, b - far - h], [a - w * 0.5, b + far], [a + far, b - h * 0.5], [a - far - w, b - h * 0.5]]);
         }
         let rect = place(&spots, size, frame, &taken);
         taken.push(rect);
-        plates.push((rect, *at, lines));
+        // The line ends at the part's edge.
+        let at = over.map_or(*at, |[x, y, r, d]| {
+            [((rect[0] + rect[2]) * 0.5).clamp(x, r), ((rect[1] + rect[3]) * 0.5).clamp(y, d)]
+        });
+        plates.push((rect, at, left, callout.number, lines));
     }
-    for (rect, at, _) in &plates {
+    for (rect, at, left, ..) in &plates {
         let near = [at[0].clamp(rect[0], rect[2]), at[1].clamp(rect[1], rect[3])];
         batch.line(0x0b1119ff, *at, near, 4.);
         batch.line(NOTE, *at, near, 1.5);
+        if *left > 0. {
+            batch.disk(0x0b1119ff, *at, 4.5);
+            batch.disk(NOTE, *at, 3.);
+        }
     }
-    for (rect, _, lines) in &plates {
+    for (rect, _, left, number, lines) in &plates {
         let [a, b, r, d] = *rect;
         batch.rect(NOTE, [a - 1., b - 1., r + 1., d + 1.]);
         batch.rect(PLATE | 0xff, *rect);
         for (i, line) in lines.iter().enumerate() {
-            let x = a + 8. + text_width(line) * 10.5 * 0.5;
+            let x = a + 8. + left + text_width(line) * 10.5 * 0.5;
             batch.text(INK, [x, b + 12. + i as f64 * 16.], line, 10.5, 0.);
         }
+        if *left > 0. {
+            let at = [a + 13., (b + d) * 0.5];
+            batch.disk(NOTE, at, 8.5);
+            batch.text(0x0b1119ff, at, &number.to_string(), 10., 0.);
+        }
     }
-    for (callout, at) in &pins {
+    for (callout, at, _) in pins.iter().filter(|p| p.2.is_none()) {
         batch.disk(0x0b1119ff, *at, 11.);
         batch.disk(NOTE, *at, 9.5);
         batch.text(0x0b1119ff, *at, &callout.number.to_string(), 10.5, 0.);

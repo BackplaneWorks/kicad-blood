@@ -134,7 +134,7 @@ impl KicadBloodPane {
     /// Whether Esc has nothing else left to end.
     pub(super) fn review_is_last(&self) -> bool {
         self.sheets.get(&self.mode()).is_some_and(|s| {
-            s.scene.review.is_some() && !s.tools.busy() && s.tools.mode == Mode::Select && s.tools.selection.is_empty()
+            s.scene.review.is_some() && !s.tools.busy() && s.tools.mode() == &Mode::Select && s.tools.selection.is_empty()
         })
     }
 

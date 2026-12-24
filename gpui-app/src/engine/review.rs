@@ -196,16 +196,16 @@ impl Doc {
         let mut callouts = vec![];
         for note in &focus.callouts {
             let at = match (note.x, note.y, &note.part, &note.net) {
-                (Some(x), Some(y), ..) if x.is_finite() && y.is_finite() => Some([x, y]),
+                (Some(x), Some(y), ..) if x.is_finite() && y.is_finite() => Some(([x, y], None)),
                 (.., Some(part), _) => self.anchor(sheet.as_ref(), part.trim()),
                 (.., Some(net)) => {
                     let (found, _) = pick(std::slice::from_ref(net), &names.iter().map(String::as_str).collect::<Vec<_>>());
                     let name = found.first().copied();
                     match (&sheet, name) {
-                        (Some(sheet), Some(name)) => sheet.net_anchors.get(name).copied(),
+                        (Some(sheet), Some(name)) => sheet.net_anchors.get(name).map(|&at| (at, None)),
                         (None, Some(name)) => {
                             let n = names.iter().position(|x| x == name).unwrap_or_default();
-                            middle(&copper[n])
+                            middle(&copper[n]).map(|at| (at, None))
                         }
                         _ => None,
                     }
@@ -213,9 +213,9 @@ impl Doc {
                 _ => None,
             };
             match at {
-                Some(at) => {
-                    bounds = join(bounds, [at[0], at[1], at[0], at[1]]);
-                    callouts.push(ReviewCallout { number: callouts.len() + 1, at, label: note.label.clone() });
+                Some((at, over)) => {
+                    bounds = join(bounds, over.unwrap_or([at[0], at[1], at[0], at[1]]));
+                    callouts.push(ReviewCallout { number: callouts.len() + 1, at, over, label: note.label.clone() });
                 }
                 None => missing.push(format!(
                     "note \"{}\" at {}",
@@ -268,13 +268,17 @@ impl Doc {
         Ok((name, vec![id]))
     }
 
-    fn anchor(&mut self, sheet: Option<&SheetConnectivity>, address: &str) -> Option<XY> {
+    /// Where a part or pad is, and what it covers.
+    fn anchor(&mut self, sheet: Option<&SheetConnectivity>, address: &str) -> Option<(XY, Option<Rect>)> {
         let mid = |b: Rect| [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5];
         if let Ok((_, ids)) = self.part(sheet, address) {
             let t = self.get(*ids.first()?).ok()?;
-            return Some(xy(t.at_x, t.at_y));
+            let at = xy(t.at_x, t.at_y);
+            let shapes = self.scene.iter().flat_map(|s| s.items());
+            let own = shapes.filter(|i| ids.contains(&i.id) && !matches!(i.shape, Shape::Text(..)));
+            return Some((at, own.map(Item::bounds).fold(None, join)));
         }
-        self.find_child(address).ok().map(|c| mid(c.bounds))
+        self.find_child(address).ok().map(|c| (mid(c.bounds), Some(c.bounds)))
     }
 
     /// Pad numbers and nets on the wanted parts, and a mark at pin 1.
@@ -622,12 +626,14 @@ mod tests {
         doc.review(&focus).unwrap();
         eprintln!("{} with {} pads in {:?}", most.0, most.1, start.elapsed());
         assert!(open.is_empty(), "{open:?}");
-        // Take a track away from a net of two pads: it must show.
+        // Take the tracks away from a net of two pads: it must show.
         let (net, _) = nets.iter().find(|(n, pads)| *pads == 2 && doc.net_items(n).unwrap().len() >= 3).unwrap();
-        let track = doc.net_items(net).unwrap().into_iter().find(|&id| doc.kind(id).unwrap().0 == "track").unwrap();
-        doc.apply(&Edit::Delete { ids: vec![track] }).unwrap();
+        let mut ids = doc.net_items(net).unwrap();
+        ids.retain(|&id| doc.kind(id).unwrap().0 == "track");
+        doc.apply(&Edit::Delete { ids }).unwrap();
         let focus = ReviewFocus { nets: vec![net.clone(), "NO SUCH NET".into()], ..Default::default() };
         let review = doc.review(&focus).unwrap();
-        assert!(review.nets[0].unrouted > 0 && review.missing == ["NO SUCH NET"]);
+        assert!(review.nets[0].unrouted > 0, "{net}");
+        assert!(review.missing == ["NO SUCH NET"]);
     }
 }
