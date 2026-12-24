@@ -51,7 +51,7 @@ fn PolySet.drawn(mut out: PolySet, s: Drawn, more: i64, error: i64, within: bool
     let width = s.width + 2 * more
     if s.form == "line" { out.oval(s.a, s.b, width, error, 0) } else if s.form == "arc" { out.arc(s.a, s.m, s.b, width, error, within) } else if s.form == "circle" {
         let r = high(1, near(distance(s.a, s.b)))
-        if s.solid { out.circle(s.a, r + width / 2, error, 0) } else { out.hoop(s.a, r, width, error) }
+        if s.solid { out.circle(s.a, r + width / 2, error, 0) } else { out.hoop(s.a, r, width, error, within) }
     } else if s.form == "rect" {
         let l = low(s.a.x, s.b.x)
         let t = low(s.a.y, s.b.y)
@@ -102,14 +102,22 @@ fn BoardPlot.text_polys(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u6
     let (at, angle) = b.text_place(i, part)
     let one = PolySet.new()
     let pen: i64 = 0
+    let drawn = false
     if b.d.kid(f, "face") != NO_NODE {
-        for r in b.glyph_rings(i, f, shown)? {
-            if is_crossed(r, angle) { fail Unsupported { what: "slashed letter in an outline font" } }
-            one.add(thinned(r))
+        if b.glyph_rings(i, f, shown)? is .Some(rings) {
+            for r in rings {
+                if is_crossed(r, angle) {
+                    if !b.o.stored_text { fail Unsupported { what: "slashed letter in an outline font" } }
+                    b.note("a slashed letter keeps its openings, which KiCad fills when it cuts silkscreen")
+                }
+                one.add(thinned(r))
+            }
+            drawn = true
+            one = one.with(.Union, PolySet.new())
+            if cut { pen = b.pen_of(i) }
         }
-        one = one.with(.Union, PolySet.new())
-        if cut { pen = b.pen_of(i) }
-    } else {
+    }
+    if !drawn {
         let (t, real_pen) = b.label(i, shown, at, angle)?
         pen = real_pen
         // Laid out by the pen the file has, though drawn with the real one.
@@ -154,13 +162,56 @@ fn BoardPlot.knocked_out(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u
     (move out).fractured()
 }
 
+// Whether a point is within 1 of a side, by KiCad's quick test.
+fn is_on(p: P, a: P, b: P) -> bool {
+    if low(a.y, b.y) > p.y || high(a.y, b.y) < p.y || low(a.x, b.x) > p.x || high(a.x, b.x) < p.x { return false }
+    if a.x == b.x && p.y != a.y && p.y != b.y || a.y == b.y && p.x != a.x && p.x != b.x { return true }
+    let d = minus(b, a)
+    let q = minus(p, a)
+    let along = d.x * q.x + d.y * q.y
+    let long = d.x * d.x + d.y * d.y
+    if along <= 0 { return q.x == 0 && q.y == 0 }
+    if along >= long { return is_at(p, b) }
+    let cross = d.x.to_f64() * q.y.to_f64() - d.y.to_f64() * q.x.to_f64()
+    near(cross * cross / long.to_f64()) < 1
+}
+
+// A closed ring without the points its sides do not need.
+fn straightened(ring: [P]) -> Vec<P> {
+    let n = ring.len()
+    let out: Vec<P> = []
+    if n < 3 {
+        for p in ring { out.push(p) }
+        return out
+    }
+    let start: u64 = 0
+    while start < n {
+        out.push(ring[start])
+        let end = (start + 2) % n
+        while end != start {
+            let k = (start + 1) % n
+            while k != end && is_on(ring[k], ring[start], ring[end]) { k = (k + 1) % n }
+            if k != end { break }
+            end = (end + 1) % n
+        }
+        if end == (start + 2) % n { start += 1 } else {
+            let next = (end + n - 1) % n
+            if next <= start { break }
+            start = next
+        }
+    }
+    if out.len() == 1 { out.push(ring[n - 1]) }
+    out
+}
+
 // Opens the bridges to holes up again.
 fn PolySet.unfractured(s: PolySet) -> PolySet {
     let out = PolySet.new()
     for poly in s.polys {
-        let rings: Vec<Vec<P>> = without_bridges(poly[0]) ?? []
+        let ring = straightened(poly[0])
+        let rings: Vec<Vec<P>> = without_bridges(ring) ?? []
         if rings.len() < 2 {
-            out.polys.push([poly[0].clone()])
+            out.polys.push([ring])
             continue
         }
         let most: u64 = 0

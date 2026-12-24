@@ -19,6 +19,9 @@ pub struct BoardOptions {
     pub config: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
+    /// Draws text KiCad would draw from a font that is not here with the letters stored in the
+    /// board, and notes it, where it otherwise fails.
+    pub stored_text: bool = false
 }
 
 priv const NOWHERE: u64 = 18446744073709551615
@@ -198,6 +201,8 @@ pub struct BoardPlot {
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
     embedded: bool
+    /// What is drawn otherwise than KiCad draws it.
+    pub notes: Vec<str>
     dash_ratio: f64
     gap_ratio: f64
     /// The layers, and among them the values and references, the project shows.
@@ -406,7 +411,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
-        embedded: d.flag(0, "embedded_fonts")
+        embedded: d.flag(0, "embedded_fonts"), notes: []
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
     }
     k = 2
@@ -560,12 +565,26 @@ fn BoardPlot.text_place(b: BoardPlot, i: u64, part: u64) -> (P, f64) {
     (at, angle)
 }
 
-// The shapes of a text in an outline font, as the file keeps them.
-fn BoardPlot.glyph_rings(b: BoardPlot, i: u64, f: u64, shown: str) -> Vec<Vec<P>> fails { Unsupported } {
+fn BoardPlot.note(mut b: BoardPlot, what: str) {
+    for n in b.notes { if n == what { return } }
+    b.notes.push(what.clone())
+}
+
+// The shapes of a text in an outline font, as the file keeps them, or nothing when the stroke
+// font has to do.
+fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str) -> Option<Vec<Vec<P>>> fails { Unsupported } {
     let saved = b.d.kid(i, "render_cache")
     // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
     let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
-    if b.embedded || !b.faces.contains(key) { fail Unsupported { what: "text in a font that is not here" } }
+    if b.embedded || !b.faces.contains(key) {
+        if !b.o.stored_text { fail Unsupported { what: "text in a font that is not here" } }
+        let face = b.d.string(f, "face")
+        if saved == NOWHERE || b.d.word(saved, 0) != shown {
+            b.note("font '$face' is not installed and the board does not hold its letters: drawn in KiCad's stroke font")
+            return .None
+        }
+        b.note("font '$face' is not installed: drawn with the letters stored in the board, where KiCad picks another font")
+    }
     if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
     if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
     let out: Vec<Vec<P>> = []
@@ -577,7 +596,7 @@ fn BoardPlot.glyph_rings(b: BoardPlot, i: u64, f: u64, shown: str) -> Vec<Vec<P>
         }
         k = b.d.n[k].after
     }
-    out
+    .Some(out)
 }
 
 // Draws the text of `i`, which reads `raw` and belongs to part `part`.
@@ -594,10 +613,11 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
-        let rings = b.glyph_rings(i, f, shown)?
-        c.pen.color = color
-        for r in rings { c.chain(r.clone(), true, 0) }
-        return
+        if b.glyph_rings(i, f, shown)? is .Some(rings) {
+            c.pen.color = color
+            for r in rings { c.chain(r.clone(), true, 0) }
+            return
+        }
     }
     let (t, pen) = b.label(i, shown, at, angle)?
     if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
@@ -760,7 +780,16 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         }
         if part != NOWHERE { for k in 0..pts.len() { pts[k] = b.parts[part].world(pts[k]) } }
         if pts.len() < 2 { return }
-        if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
+        // A ring of the board itself that repeats its first point has a side of no length more.
+        let twice = pts.len() > 2 && is_at(pts[0], pts[pts.len() - 1])
+        if width > 0 && b.o.pdf && twice && part == NOWHERE && !b.d.curved(i) {
+            let sides: Vec<P> = []
+            for k in 0..pts.len() {
+                sides.push(pts[k])
+                sides.push(pts[(k + 1) % pts.len()])
+            }
+            c.trace(move sides, false, width)
+        } else if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
         if solid {
             let whole = PolySet.new()
             whole.add(pts)
@@ -946,7 +975,7 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
     let corner = b.d.kid(i, "chamfer")
     let none: [bool; 4] = [false, false, false, false]
-    if form == "roundrect" && corner != NOWHERE && b.d.real(b.d.kid(i, "chamfer_ratio"), 0) > 0.0 {
+    if form == "roundrect" && corner != NOWHERE {
         let cut: [bool; 4] = [
             b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
         ]
