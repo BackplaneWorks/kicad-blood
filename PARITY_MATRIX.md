@@ -225,14 +225,14 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 ### DRC against `kicad-cli pcb drc`
 
-At `a0e31bd`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For types capped at 199, only missing findings count.
+With the placement-area fix in `00c17d0`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For types capped at 199, only missing findings count.
 
 | Set | Result |
 | --- | --- |
 | FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched, including library checks and the three previously missing text strokes |
 | KiCad QA and plugin boards | 322/374 matched. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
 
-Selected QA results include the largest remaining shortfall and the newer checks.
+On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 unverified, so the two extras below come from other boards.
 
 | Rule | KiCad | Matched | Missed | Extra |
 | --- | ---: | ---: | ---: | ---: |
@@ -242,7 +242,7 @@ Selected QA results include the largest remaining shortfall and the newer checks
 | `silk_over_copper` | 1412 | 1396 | 16 | 3 |
 | `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 |
 | `line_width` | 671 | 671 | 0 | 0 |
-| `items_not_allowed` | 265 | 66 | 199 | 2 |
+| `items_not_allowed` | 265 | 265 | 0 | 2 |
 | `diff_pair_gap_out_of_range` | 143 | 143 | 0 | 0 |
 | `creepage` | 86 | 79 | 7 | 12 |
 | `malformed_courtyard` | 36 | 35 | 1 | 23 |
