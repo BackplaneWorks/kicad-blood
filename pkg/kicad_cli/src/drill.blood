@@ -2,6 +2,11 @@ namespace kicad_cli.drill;
 
 @derive(Copy)
 pub struct DrillOptions {
+    pub first: i64 = 1
+    pub last: i64 = 0  // 0 selects the entire copper stack.
+    pub gerber: bool = false
+    pub precision: u64 = 6
+    pub tenting: bool = false
     pub inches: bool = false
     pub split_pth_npth: bool = false
     pub plot_origin: bool = false
@@ -32,6 +37,9 @@ priv struct DrillHit {
     y1_nm: i64
     x2_nm: i64
     y2_nm: i64
+    front:kicad_cli.model.Machining
+    back:kicad_cli.model.Machining
+    source: u64
     is_slot: bool
 }
 
@@ -83,7 +91,7 @@ priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
         let v = board.vias[i]
         if v.drill_nm > 0 {
             hits.push(DrillHit {
-                kind: 0,
+                front:v.front_cut, back:v.back_cut, source: i, kind: 0,
                 diam_nm: v.drill_nm,
                 x1_nm: v.x,
                 y1_nm: v.y,
@@ -121,7 +129,7 @@ priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
                     let ox = (dx_local.to_f64() * pc + dy_local.to_f64() * ps).to_i64()
                     let oy = (-dx_local.to_f64() * ps + dy_local.to_f64() * pc).to_i64()
                     hits.push(DrillHit {
-                        kind: kind,
+                        front:p.front_cut, back:p.back_cut, source: fi, kind: kind,
                         diam_nm: tool_d,
                         x1_nm: p.x - ox,
                         y1_nm: p.y - oy,
@@ -131,7 +139,7 @@ priv fn collect_hits(board: kicad_cli.model.BoardModel) -> Vec<DrillHit> {
                     })
                 } else {
                     hits.push(DrillHit {
-                        kind: kind,
+                        front:p.front_cut, back:p.back_cut, source: fi, kind: kind,
                         diam_nm: p.drill_nm,
                         x1_nm: p.x,
                         y1_nm: p.y,
@@ -176,7 +184,7 @@ priv fn tool_list(hits:[DrillHit]) -> Vec<DrillTool> {
     move tools
 }
 
-pub fn report(board:kicad_cli.model.BoardModel, split:bool) -> str needs { std.sys.Clock } {
+pub fn report(board:kicad_cli.model.BoardModel, split:bool, gerber:bool) -> str needs { std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
     let local = std.time.Timestamp { ns:now.ns+offset*1000000000 }
@@ -206,7 +214,8 @@ pub fn report(board:kicad_cli.model.BoardModel, split:bool) -> str needs { std.s
             out.push_str("\n\nNot plated through holes are merged with plated holes\n")
         } else {
             let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
-            out.push_str("\n\nDrill file '${board.name}${suffix}.drl' contains\n")
+            let ext = if gerber { "-drl.gbr" } else { ".drl" }
+            out.push_str("\n\nDrill file '${board.name}${suffix}${ext}' contains\n")
         }
         out.push_str("    $prefix through holes:\n")
         out.push_str(rule)
@@ -242,6 +251,24 @@ pub fn report(board:kicad_cli.model.BoardModel, split:bool) -> str needs { std.s
     out.into_str_lossy()
 }
 
+priv fn cut_note(mut out:std.bytes.Bytes, cut:kicad_cli.model.Machining, side:str, inches:bool) {
+    if cut.mode == 0 { return }
+    out.push_str("; Post-machining $side ")
+    out.push_str(if cut.mode == 1 { "countersink" } else { "counterbore" })
+    for value in [(" dia ",cut.diameter),(" depth ",cut.depth)] {
+        if value.1 <= 0 { continue }
+        out.push_str(value.0)
+        kicad_plot.push_fixed(mut out,units(value.1,inches),if inches { 4 } else { 3 })
+        out.push_str(if inches { "in" } else { "mm" })
+    }
+    if cut.mode == 1 && cut.angle > 0 {
+        out.push_str(" angle ")
+        kicad_plot.push_fixed(mut out,cut.angle.to_f64()/10.0,if cut.angle%10 == 0 { 0 } else { 1 })
+        out.push_str("deg")
+    }
+    out.push_byte(10)
+}
+
 priv fn render_excellon(
     hits: [DrillHit],
     copper_layers: i64,
@@ -260,11 +287,16 @@ priv fn render_excellon(
         out.push_str("}\n")
         if opts.x2 {
             out.push_str("; #@! TF.GenerationSoftware,Kicad,Pcbnew,10.99.0-bp.17.4\n; #@! TF.FileFunction,")
-            out.push_str(file_func)
-            out.push_str(",1,")
-            out.push_i64(if copper_layers > 0 { copper_layers } else { 2 })
-            if file_func == "Plated" { out.push_str(",PTH") }
-            if file_func == "NonPlated" { out.push_str(",NPTH") }
+            if opts.last != 0 {
+                let kind = span_kind(opts,copper_layers)
+                out.push_str("Plated,${opts.first},${opts.last},$kind")
+            } else {
+                out.push_str(file_func)
+                out.push_str(",1,")
+                out.push_i64(if copper_layers > 0 { copper_layers } else { 2 })
+                if file_func == "Plated" { out.push_str(",PTH") }
+                if file_func == "NonPlated" { out.push_str(",NPTH") }
+            }
             out.push_byte(10)
         }
         out.push_str("FMAT,2\n")
@@ -278,7 +310,9 @@ priv fn render_excellon(
     while ti < tools.len() {
         let tool = tools[ti]
         if opts.x2 && !opts.minimal {
-            if tool.kind == 0 {
+            if opts.last != 0 {
+                out.push_str("; #@! TA.AperFunction,Plated,Buried,ViaDrill\n")
+            } else if tool.kind == 0 {
                 out.push_str("; #@! TA.AperFunction,Plated,PTH,ViaDrill\n")
             } else if tool.kind == 1 {
                 out.push_str("; #@! TA.AperFunction,Plated,PTH,ComponentDrill\n")
@@ -291,6 +325,14 @@ priv fn render_excellon(
         out.push_byte(67) // 'C'
         kicad_plot.push_fixed(mut out,units(tool.diam_nm,opts.inches),if opts.inches { 4 } else { 3 })
         out.push_byte(10)
+        if !opts.minimal {
+            for h in hits {
+                if h.kind == tool.kind && h.diam_nm == tool.diam_nm && (h.front.mode != 0 || h.back.mode != 0) {
+                    out.push_str("; Post-machining\n")
+                    break
+                }
+            }
+        }
         ti = ti + 1
     }
 
@@ -308,6 +350,8 @@ priv fn render_excellon(
                     out.push_byte(10)
                     selected = true
                 }
+                cut_note(mut out,h.front,"front",opts.inches)
+                cut_note(mut out,h.back,"back",opts.inches)
                 if slot && opts.route { out.push_str("G00") }
                 xy(mut out,h.x1_nm,h.y1_nm,opts)
                 if slot {
@@ -325,8 +369,16 @@ priv fn render_excellon(
     (text, tools.len())
 }
 
-pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> DrillOutput {
-    let all_hits = collect_hits(board)
+priv fn ordered_hits(board:kicad_cli.model.BoardModel, opts:DrillOptions) -> Vec<DrillHit> {
+    let all_hits:Vec<DrillHit> = []
+    let last = if opts.last == 0 { board.copper_layers } else { opts.last }
+    for h in collect_hits(board) {
+        if h.kind == 0 {
+            let span = kicad_cli.model.via_span(board.vias[h.source],board.copper_layers)
+            if span.0 != opts.first || span.1 != last { continue }
+        } else if opts.last != 0 { continue }
+        all_hits.push(h)
+    }
     // Sort unmirrored centres, even for slots with reversed endpoints.
     all_hits.sort_by { a,b =>
         let ax = a.x1_nm+a.x2_nm
@@ -341,6 +393,11 @@ pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) ->
             all_hits[j].y2_nm -= board.aux_y
         }
     }
+    move all_hits
+}
+
+pub fn export_excellon(board: kicad_cli.model.BoardModel, opts: DrillOptions) -> DrillOutput {
+    let all_hits = ordered_hits(board,opts)
     let pth_hits: Vec<DrillHit> = []
     let npth_hits: Vec<DrillHit> = []
     let i: u64 = 0
@@ -410,4 +467,166 @@ test "excellon drill vias pth npth and oval slot" {
     assert out.merged.contains("M30\n")
     assert out.pth.contains("TF.FileFunction,Plated,1,2,PTH")
     assert out.npth.contains("TF.FileFunction,NonPlated,1,2,NPTH")
+}
+
+// Gerber drill and protection files share the drill sequence, but use
+// separate apertures for slots and flash the annulus for tented vias.
+priv fn device(nm:i64, precision:u64) -> i64 {
+    if precision == 6 { return nm }
+    // Match the plotter's conversion via decimils, including half-grid ties.
+    let n = nm.to_f64()*(100000.0/25400000.0*25.4)
+    if n < 0.0 { (n-0.5).to_i64() } else { (n+0.5).to_i64() }
+}
+
+priv fn coord(mut out:std.bytes.Bytes, x:i64, y:i64, precision:u64, op:str) {
+    out.push_byte(88)
+    out.push_i64(device(x,precision))
+    out.push_byte(89)
+    out.push_i64(device(-y,precision))
+    out.push_str(op)
+    out.push_str("*\n")
+}
+
+priv fn gerber_layer(board:kicad_cli.model.BoardModel,hits:[DrillHit],tools:[DrillTool],
+                     layer:str,opts:DrillOptions) -> str {
+    let precision = opts.precision
+    let tent = layer == "front" || layer == "back"
+    let protect = layer == "Filling" || layer == "Capping"
+    let npth = layer == "NPTH"
+    let apertures = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let codes:Map<(i64,i64,bool),u64> = Map.new()
+    let active:u64 = 0
+    let component = ""
+    let slots = false
+    let rounds = false
+    for tool in tools {
+        if (tool.kind == 2) != npth || (tent || protect) && tool.kind != 0 { continue }
+        for h in hits {
+            if h.kind != tool.kind || h.diam_nm != tool.diam_nm { continue }
+            let diameter = tool.diam_nm
+            if tent {
+                let via = board.vias[h.source]
+                if layer == "front" && !via.tent_front || layer == "back" && !via.tent_back { continue }
+                diameter = via.size_nm
+            }
+            if protect {
+                let via = board.vias[h.source]
+                if layer == "Filling" && !via.filling || layer == "Capping" && !via.capping { continue }
+            }
+            let key = (tool.kind,diameter,h.is_slot)
+            let code = codes.lookup(key) ?? 0
+            if code == 0 {
+                code = 10+codes.len()
+                codes.insert(key,code)
+                let attr = if protect { "Other,$layer" } else if tent { "Other,Tenting" } else if tool.kind == 0 { "ViaDrill" } else { "ComponentDrill" }
+                if h.is_slot { apertures.push_str("G04 aperture for slot hole*\n") }
+                apertures.push_str("%TA.AperFunction,$attr*%\n%ADD${code}C,")
+                kicad_cli.model.push_nm_mm(mut apertures,diameter,6)
+                apertures.push_str("*%\n%TD*%\n")
+            }
+            let name = if tool.kind == 0 { "" } else { board.footprints[h.source].refdes.clone() }
+            if component != name && name.is_empty() { body.push_str("%TD*%\n") }
+            if !h.is_slot && active != code { body.push_str("D$code*\n") }
+            if component != name && !name.is_empty() {
+                body.push_str("%TO.C,${kicad_cli.gerber.field(name)}*%\n")
+            }
+            component = name
+            if h.is_slot {
+                slots = true
+                if active != code { body.push_str("D$code*\n") }
+                coord(mut body,h.x2_nm,h.y2_nm,precision,"D02")
+                coord(mut body,h.x1_nm,h.y1_nm,precision,"D01")
+            } else {
+                rounds = true
+                coord(mut body,h.x1_nm,h.y1_nm,precision,"D03")
+            }
+            active = code
+        }
+    }
+    if codes.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let rev = if board.revision.is_empty() { "rev?" } else { kicad_cli.gerber.project_field(board.revision) }
+    out.push_str("%TF.GenerationSoftware,KiCad,Pcbnew,10.99.0-bp.17.4*%\n")
+    out.push_str("%TF.ProjectId,${kicad_cli.gerber.project_field(board.name)},${kicad_cli.gerber.project_guid(board.name)},$rev*%\n")
+    out.push_str("%TF.SameCoordinates,Original*%\n")
+    if protect {
+        out.push_str("%TF,FileFunction,Other,$layer*%\n")
+    } else if tent {
+        let side = if layer == "front" { "Front" } else { "Back" }
+        out.push_str("%TF,FileFunction,Other,Tenting-$side*%\n")
+    } else {
+        let plating = if npth { "NonPlated" } else { "Plated" }
+        let mode = if slots && rounds { "Mixed" } else if slots { "Rout" } else { "Drill" }
+        let last = if opts.last == 0 { board.copper_layers } else { opts.last }
+        out.push_str("%TF.FileFunction,$plating,${opts.first},$last,$layer,$mode*%\n")
+    }
+    out.push_str("%TF.FilePolarity,Positive*%\n%FSLAX4${precision}Y4${precision}*%\n")
+    out.push_str("G04 Gerber Fmt 4.$precision, Leading zero omitted, Abs format (unit mm)*\n")
+    out.push_str("%MOMM*%\n%LPD*%\nG01*\nG04 APERTURE LIST*\n")
+    out.push_str(apertures.into_str_lossy())
+    out.push_str("G04 APERTURE END LIST*\n")
+    out.push_str(body.into_str_lossy())
+    out.push_str("M02*\n")
+    out.into_str_lossy()
+}
+
+pub fn gerbers(board:kicad_cli.model.BoardModel,opts:DrillOptions) -> Vec<(str,str)> {
+    let hits = ordered_hits(board,opts)
+    let tools = tool_list(hits)
+    let files:Vec<(str,str)> = []
+    protections(mut files,board,hits,tools,"front-back",opts)
+    for layer in ["PTH","NPTH","front","back"] {
+        let tent = layer == "front" || layer == "back"
+        if tent && !opts.tenting { continue }
+        let content = gerber_layer(board,hits,tools,layer,opts)
+        if content.is_empty() { continue }
+        let suffix = if tent { "tenting-$layer" } else { "$layer-drl" }
+        files.push(("${board.name}-$suffix.gbr",content))
+    }
+    move files
+}
+
+priv fn span_kind(opts:DrillOptions,count:i64) -> str {
+    if opts.first == 1 || opts.last == count { "Blind" } else { "Buried" }
+}
+
+priv fn layer_name(n:i64,count:i64) -> str {
+    if n == 1 { "front" } else if n == count { "back" } else { "in${n-1}" }
+}
+
+pub fn partial_files(board:kicad_cli.model.BoardModel,opts:DrillOptions) -> Vec<(str,str)> {
+    let files:Vec<(str,str)> = []
+    let seen:Set<(i64,i64)> = Set.new()
+    let count = board.copper_layers
+    for via in board.vias {
+        let span = kicad_cli.model.via_span(via,count)
+        if span.0 == 1 && span.1 == count || !seen.insert(span) { continue }
+        let scoped = opts
+        scoped.first = span.0
+        scoped.last = span.1
+        let hits = ordered_hits(board,scoped)
+        if hits.is_empty() { continue }
+        let name = "${board.name}-${layer_name(span.0,count)}-${layer_name(span.1,count)}"
+        if opts.gerber {
+            let tools = tool_list(hits)
+            protections(mut files,board,hits,tools,"${layer_name(span.0,count)}-${layer_name(span.1,count)}",scoped)
+            let content = gerber_layer(board,hits,tools,span_kind(scoped,count),scoped)
+            files.push(("$name-drl.gbr",content))
+        } else {
+            let (content,_) = render_excellon(hits,count,"Plated",scoped)
+            files.push(("$name.drl",content))
+        }
+    }
+    move files
+}
+
+priv fn protections(mut files:Vec<(str,str)>, board:kicad_cli.model.BoardModel,hits:[DrillHit],
+                    tools:[DrillTool],span:str,opts:DrillOptions) {
+    for layer in ["Filling","Capping"] {
+        let content = gerber_layer(board,hits,tools,layer,opts)
+        if content.is_empty() { continue }
+        let id = if layer == "Filling" { "filling" } else { "capping" }
+        files.push(("${board.name}-$id-$span.gbr",content))
+    }
 }
