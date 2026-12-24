@@ -64,3 +64,9 @@ hidden=(env -u BLOOD_KICAD_BRIDGE HOME="$seen" XDG_DATA_HOME="$seen" KICAD_CLI="
 grep -q "warning: font .* is not installed: drawn in" "$seen/said"
 "${hidden[@]}" python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-back pcb-svg-clear pcb-pdf-top "$board"
 echo "PASS missing font: drawn in the font KiCad takes for it"
+# A computer without font rules, as Windows is: KiCad brings a small file of its own there.
+rules=$ref/qa/resources/windows/fonts/fonts.conf
+if [ -f "$rules" ] && command -v bwrap > /dev/null; then
+    sed "s#<dir>WINDOWSFONTDIR</dir>#<dir>/usr/share/fonts</dir><dir>/usr/local/share/fonts</dir>#; s#<dir>WINDOWSUSERFONTDIR</dir>##; s#LOCAL_APPDATA_FONTCONFIG_CACHE#$seen/cache#" "$rules" > "$seen/fonts.conf"
+    FONTCONFIG_FILE="$seen/fonts.conf" bwrap --dev-bind / / --tmpfs /etc/fonts python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
+fi
