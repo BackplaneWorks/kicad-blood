@@ -23,12 +23,47 @@ pub fn embedded(human: str) -> Server needs { std.sys.Random } {
 }
 
 /// Serve `src`, the live document of the file at `path`. Later calls name it
-/// by the id returned. The reason when it cannot be served.
-pub fn attach(mut s: Server, named: str, src: kicad_doc.Source, saved: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+/// by the id returned. If the server already holds a lazy-opened copy of `path`:
+/// - when clean with no open commits, replaces it with the caller's document;
+/// - when dirty or carrying open commits, hands its live `Source` and `saved`
+///   revision over to the caller so agent and person share one document.
+pub fn attach(mut s: Server, named: str, mut src: kicad_doc.Source, mut saved: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
     let path = file_path(named)
     if !is_abs_path(path) { return .Err("the path must be absolute: $path") }
     let kind = if path.ends_with(".kicad_pcb") { DOC_PCB } else if path.ends_with(".kicad_sch") { DOC_SCH } else { return .Err("$path is no board or schematic") }
-    for d in s.docs { if d.path == path { return .Err("$path is already open here") } }
+    let norm = std.path.normalize(path)
+    let existing: Option<u64> = .None
+    for i in 0..s.docs.len() {
+        if std.path.normalize(s.docs[i].path) == norm {
+            existing = .Some(i)
+            break
+        }
+    }
+    if existing is .Some(idx) {
+        // An already host-attached document holds a vacant Source between requests.
+        if s.docs[idx].src.text.is_empty() { return .Err("$path is already open here") }
+        // Server-owned lazy copy: if it has unsaved edits or open commits, hand
+        // its live Source and saved revision over to the host.
+        if modified(s.docs[idx]) || !s.docs[idx].txs.is_empty() {
+            let live_src = std.mem.replace(mut s.docs[idx].src, kicad_doc.vacant())
+            let live_saved = s.docs[idx].saved
+            let live_seq = kicad_doc.sequence(live_src.doc)
+            src = move live_src
+            saved = live_saved
+            s.docs[idx].synced = live_seq
+            return .Ok(s.docs[idx].id.clone())
+        }
+        // Clean lazy copy with no open commits: replace it with the host's copy.
+        let mark = stamp(path)
+        let body = kicad_doc.render(src) catch { kicad_sexpr.Bad { at } => return .Err("the document is malformed at byte $at") }
+        let d = open_text(kind, path, mark, move body) catch { Failed { why } => return .Err(why) }
+        d.src = kicad_doc.vacant()
+        d.saved = saved
+        d.synced = kicad_doc.sequence(src.doc)
+        let id = d.id.clone()
+        s.docs[idx] = move d
+        return .Ok(id)
+    }
     let mark = stamp(path)
     let body = kicad_doc.render(src) catch { kicad_sexpr.Bad { at } => return .Err("the document is malformed at byte $at") }
     let d = open_text(kind, path, mark, move body) catch { Failed { why } => return .Err(why) }

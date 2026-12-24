@@ -101,3 +101,61 @@ test "a foreign route invalidates nearby copper and permits a distant zone" {
     assert kicad_doc.undo(mut src.doc, "rf")
     assert (source(src.doc, rows[2].uuid) ?? "").contains("filled_polygon")
 }
+
+test "multilayer zone replacements group by uuid and reject duplicate uuid+layer pairs" {
+    let uid = "00000000-0000-0000-0000-000000000010"
+    let s = "(kicad_pcb (version 20261031) (net 0 \"\") (net 1 \"GND\") (zone (net \"GND\") (layers \"F.Cu\" \"B.Cu\") (uuid \"$uid\") (connect_pads (clearance 0.2)) (min_thickness 0.15) (polygon (pts (xy 0 0) (xy 6 0) (xy 6 6) (xy 0 6)))))"
+    let .Ok(src) = try kicad_doc.open(s) else { assert false
+        return }
+    let orig = kicad_doc.render(src) ?? ""
+    let p_f = pcbnew.zone_io.Pour { points: [
+        pcbnew.polygon.point(1000000, 1000000),
+        pcbnew.polygon.point(5000000, 1000000),
+        pcbnew.polygon.point(5000000, 5000000),
+        pcbnew.polygon.point(1000000, 5000000)
+    ] }
+    let p_b = pcbnew.zone_io.Pour { points: [
+        pcbnew.polygon.point(2000000, 2000000),
+        pcbnew.polygon.point(4000000, 2000000),
+        pcbnew.polygon.point(4000000, 4000000),
+        pcbnew.polygon.point(2000000, 4000000)
+    ] }
+    // Duplicate (uuid, layer) must still be rejected.
+    let dup = prepare(src.doc, "agent", 0, [
+        Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_f.clone()] },
+        Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_b.clone()] }
+    ])
+    assert dup.is_none()
+
+    // Distinct layers on the same multi-layer zone UUID succeed in one atomic edit.
+    let .Some(delta) = prepare(src.doc, "agent", 0, [
+        Replacement { uuid: uid.clone(), layer: "F.Cu", pours: [p_f.clone()] },
+        Replacement { uuid: uid.clone(), layer: "B.Cu", pours: [p_b.clone()] }
+    ]) else { assert false
+        return }
+    let sc = footprint_of_change(delta)
+    assert sc.touched_uuids.len() == 1 && sc.touched_uuids[0] == uid
+    assert sc.touched_nets.len() == 1 && sc.touched_nets[0] == "GND"
+    assert sc.dirty_bbox.len() == 1
+
+    let names: Map<str, i64> = Map.new()
+    names.insert("GND", 1)
+    let .Some(op) = operation(delta, names) else { assert false
+        return }
+    assert op.touched_uuids.len() == 1
+
+    let log = journal()
+    let out = apply(mut src.doc, mut log, 1, delta)
+    assert out.status == "OK" && out.changed == 1
+    let updated = source(src.doc, uid) ?? ""
+    assert updated.contains("(layer \"F.Cu\")")
+    assert updated.contains("(layer \"B.Cu\")")
+    let f_row = pcbnew.zone_io.single(updated, "F.Cu") catch { _ => { assert false
+        return } }
+    let b_row = pcbnew.zone_io.single(updated, "B.Cu") catch { _ => { assert false
+        return } }
+    assert f_row.pours.len() == 1 && b_row.pours.len() == 1
+
+    assert kicad_doc.undo(mut src.doc, "agent")
+    assert (kicad_doc.render(src) ?? "") == orig
+}
