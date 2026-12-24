@@ -1,9 +1,9 @@
 /// Native ODB++ v8.1 directory tree exporter (`pcb export odb`).
-/// Emits KiCad-compatible ODB++ layer names (`f.cu`, `in1.cu`, `b.cu`, `f.mask`,
-/// `f.paste`, `f.silkscreen`, `f.fab`, `f.courtyard`, `drill_plated_f.cu-b.cu`,
-/// `drill_non-plated_f.cu-b.cu`, `comp_+_top`/`comp_+_bot`), fractional-um symbols,
-/// `8 <deg>` orientations, `.pad_usage`/`.smd`/`.drill`/`.geometry` attributes,
-/// Newstroke stroked text, stitched profile, and tools/matrix/components.
+/// Emits KiCad-compatible ODB++ layer names, matrix/stackup/metadata/userattr,
+/// per-layer attrlist, fractional-um symbols, `8 <deg>` orientations,
+/// `.pad_usage`/`.smd`/`.drill`/`.geometry`/`.string` attributes,
+/// Newstroke stroked text, arcs/circles/rects/surfaces, tenting, rout,
+/// stitched profile, tools, components, and cadnet netlist.
 namespace kicad_cli.odb;
 
 @derive(Copy)
@@ -19,9 +19,9 @@ priv fn push_mm(mut out: std.bytes.Bytes, nm: i64) {
     kicad_cli.model.push_nm_mm(mut out, nm, 6)
 }
 
-/// Format nanometers in micrometers with up to 3 fractional digits (no truncation to integer um!).
+/// Format nanometers in micrometers with up to 3 fractional digits.
 priv fn fmt_um(nm: i64) -> str {
-    let v = std.num.max(nm, 1)
+    let v = std.num.max(nm, 0)
     let whole = v / 1000
     let frac = v % 1000
     let b = std.bytes.Bytes.new()
@@ -37,7 +37,13 @@ priv fn fmt_um(nm: i64) -> str {
         if d2 != 0 || d3 != 0 { b.push_byte((48 + d2).to_u8()) }
         if d3 != 0 { b.push_byte((48 + d3).to_u8()) }
     }
-    b.to_str() ?? "1.0"
+    b.to_str() ?? "0.0"
+}
+
+priv fn fmt_mm_fixed(nm: i64, prec: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    kicad_cli.model.push_nm_mm(mut b, nm, prec)
+    b.to_str() ?? "0"
 }
 
 priv fn canon_layer(name: str) -> str {
@@ -66,14 +72,31 @@ priv fn odb_layer_name(kicad_name: str) -> str {
     o.to_str() ?? "layer"
 }
 
-priv fn odb_layer_type(kicad_name: str) -> str {
-    let cn = canon_layer(kicad_name)
-    if cn.ends_with(".Cu") { return "SIGNAL" }
-    if cn.ends_with(".Mask") { return "SOLDER_MASK" }
-    if cn.ends_with(".Paste") { return "SOLDER_PASTE" }
-    if cn.ends_with(".Silkscreen") { return "SILK_SCREEN" }
-    if cn.ends_with(".Adhesive") { return "SOLDER_PASTE" }
-    "DOCUMENT"
+priv fn to_lower_ascii(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { o.push_byte(c + 32) }
+        else if c == ' ' { o.push_byte('_') }
+        else { o.push_byte(c) }
+    }
+    o.to_str() ?? s.clone()
+}
+
+/// KiCad ODB++ `.string` sanitization: uppercase ASCII, keeping A-Z, 0-9, '-', '_', '.', '+';
+/// all other characters (spaces, '/', arrows, etc.) become '_'.
+priv fn sanitize_odb_str(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { o.push_byte(c - 32) }
+        else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+' {
+            o.push_byte(c)
+        } else {
+            o.push_byte('_')
+        }
+    }
+    o.to_str() ?? "_"
 }
 
 priv fn norm_mdeg(angle_mdeg: i64) -> i64 {
@@ -97,6 +120,10 @@ priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
         if lay.ends_with(".Paste") && (l == "*.Paste" || (lay == "F.Paste" && l == "F.*") || (lay == "B.Paste" && l == "B.*")) { return true }
     }
     false
+}
+
+priv fn is_smd_like(pad: kicad_cli.model.Pad) -> bool {
+    pad.kind == "smd" || pad.kind == "connect"
 }
 
 priv fn pad_symbol_name(pad: kicad_cli.model.Pad, expand_nm: i64) -> str {
@@ -123,6 +150,36 @@ priv fn xform_rot(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_
     let rx = if nx >= 0.0 { (nx + 0.5).to_i64() } else { (nx - 0.5).to_i64() }
     let ry = if ny >= 0.0 { (ny + 0.5).to_i64() } else { (ny - 0.5).to_i64() }
     kicad_cli.model.Pt { x: ox + rx, y: oy + ry }
+}
+
+/// Compute center (cx, cy) and CW flag in ODB++ Y-up coordinates for a 3-point arc (start, mid, end in KiCad Y-down).
+priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> Option<(i64, i64, bool)> {
+    // Work in ODB++ Y-up: (x1, -y1), (mx, -my), (x2, -y2)
+    let ax = x1.to_f64(); let ay = (-y1).to_f64()
+    let bx = mx.to_f64(); let by = (-my).to_f64()
+    let cx = x2.to_f64(); let cy = (-y2).to_f64()
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d > -1.0 && d < 1.0 { return .None }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let two_pi = 6.283185307179586
+    let a_s = std.f64.atan2(ay - uy, ax - ux)
+    let a_m = std.f64.atan2(by - uy, bx - ux)
+    let a_e = std.f64.atan2(cy - uy, cx - ux)
+    let d_e = a_e - a_s
+    while d_e < 0.0 { d_e += two_pi }
+    while d_e >= two_pi { d_e -= two_pi }
+    let d_m = a_m - a_s
+    while d_m < 0.0 { d_m += two_pi }
+    while d_m >= two_pi { d_m -= two_pi }
+    // If d_m <= d_e, sweep is CCW (positive angle in Y-up) -> cw = false; else CW -> cw = true
+    let cw = d_m > d_e
+    let rcx = if ux >= 0.0 { (ux + 0.5).to_i64() } else { (ux - 0.5).to_i64() }
+    let rcy = if uy >= 0.0 { (uy + 0.5).to_i64() } else { (uy - 0.5).to_i64() }
+    .Some((rcx, rcy, cw))
 }
 
 priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, steps: u64) {
@@ -292,17 +349,24 @@ priv fn mkdir_p(path: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => () }
 }
 
-priv fn push_surface(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool) {
-    if pts.len() < 3 { return }
-    body.push_str("S P 0 ;;\nOB ")
-    push_mm(mut body, pts[0].x); body.push_str(" ")
-    push_mm(mut body, if flip_y { -pts[0].y } else { pts[0].y }); body.push_str(" I\n")
-    for i in 1..pts.len() {
+/// Emit ODB++ surface `S P 0 <attrs>` with KiCad's `OB last I` + `OS last` + `OS pts[0..n-1]` convention.
+priv fn push_surface_attrs(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool, attrs: str) {
+    let n = pts.len()
+    if n < 3 { return }
+    let last = pts[n - 1]
+    let ly = if flip_y { -last.y } else { last.y }
+    body.push_str("S P 0 "); body.push_str(attrs); body.push_str("\nOB ")
+    push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str(" I\n")
+    body.push_str("OS "); push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str("\n")
+    for i in 0..n {
         body.push_str("OS "); push_mm(mut body, pts[i].x); body.push_str(" ")
         push_mm(mut body, if flip_y { -pts[i].y } else { pts[i].y }); body.push_str("\n")
     }
-    body.push_str("OS "); push_mm(mut body, pts[0].x); body.push_str(" ")
-    push_mm(mut body, if flip_y { -pts[0].y } else { pts[0].y }); body.push_str("\nOE\nSE\n")
+    body.push_str("OE\nSE\n")
+}
+
+priv fn push_surface(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool) {
+    push_surface_attrs(mut body, pts, flip_y, ";;")
 }
 
 priv fn push_line_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, sym: u64, attrs: str) {
@@ -311,31 +375,35 @@ priv fn push_line_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: 
     body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 "); body.push_str(attrs); body.push_str("\n")
 }
 
-priv fn to_upper_ascii(s: str) -> str {
-    let o = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c >= 'a' && c <= 'z' { o.push_byte(c - 32) }
-        else { o.push_byte(c) }
+priv fn push_arc_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, sym: u64, attrs: str) {
+    match arc_center_cw(x1, y1, mx, my, x2, y2) {
+        .Some((cx, cy, cw)) => {
+            body.push_str("A "); push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1)
+            body.push_str(" "); push_mm(mut body, x2); body.push_str(" "); push_mm(mut body, -y2)
+            body.push_str(" "); push_mm(mut body, cx); body.push_str(" "); push_mm(mut body, cy)
+            body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 ")
+            body.push_str(if cw { "Y " } else { "N " })
+            body.push_str(attrs); body.push_str("\n")
+        }
+        .None => push_line_rec(mut body, x1, y1, x2, y2, sym, attrs),
     }
-    o.to_str() ?? s.clone()
 }
 
 priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                         fp_ref: str, fp_val: str, t: kicad_cli.model.GrText) {
     let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
     if txt.is_empty() { return }
+    let sidx = sym_intern(mut strings, sanitize_odb_str(txt))
+    let attr = ";0=$sidx"
     if !t.outlines.is_empty() {
         for ring in t.outlines {
             if ring.len() < 3 { continue }
-            push_surface(mut body, ring, true)
+            push_surface_attrs(mut body, ring, true, attr)
             feat_count += 1
         }
         return
     }
     let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(t.thickness_nm, 10000))}")
-    let sidx = sym_intern(mut strings, to_upper_ascii(txt))
-    let attr = ";0=$sidx"
     let at = kicad_scene.Pt { x: t.x, y: t.y }
     let style = kicad_scene.TextStyle {
         width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
@@ -373,23 +441,45 @@ priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
 }
 
 priv fn emit_rect_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, r: kicad_cli.model.GrRect) {
+    let x0 = std.num.min(r.x1, r.x2); let x1 = std.num.max(r.x1, r.x2)
+    let y0 = std.num.min(r.y1, r.y2); let y1 = std.num.max(r.y1, r.y2)
     if r.fill {
-        let pts: Vec<kicad_cli.model.Pt> = [
-            kicad_cli.model.Pt { x: r.x1, y: r.y1 },
-            kicad_cli.model.Pt { x: r.x2, y: r.y1 },
-            kicad_cli.model.Pt { x: r.x2, y: r.y2 },
-            kicad_cli.model.Pt { x: r.x1, y: r.y2 },
-        ]
-        push_surface(mut body, pts, true)
+        let w = std.num.max(x1 - x0, 1000)
+        let h = std.num.max(y1 - y0, 1000)
+        let cx = (x0 + x1) / 2
+        let cy = (y0 + y1) / 2
+        let sym = sym_intern(mut syms, "rect${fmt_um(w)}x${fmt_um(h)}")
+        body.push_str("P "); push_mm(mut body, cx); body.push_str(" "); push_mm(mut body, -cy)
+        body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;;\n")
         feat_count += 1
     } else {
         let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(r.width_nm, 10000))}")
-        push_line_rec(mut body, r.x1, r.y1, r.x2, r.y1, sym, ";;")
-        push_line_rec(mut body, r.x2, r.y1, r.x2, r.y2, sym, ";;")
-        push_line_rec(mut body, r.x2, r.y2, r.x1, r.y2, sym, ";;")
-        push_line_rec(mut body, r.x1, r.y2, r.x1, r.y1, sym, ";;")
+        push_line_rec(mut body, x0, y0, x1, y0, sym, ";;")
+        push_line_rec(mut body, x1, y0, x1, y1, sym, ";;")
+        push_line_rec(mut body, x1, y1, x0, y1, sym, ";;")
+        push_line_rec(mut body, x0, y1, x0, y0, sym, ";;")
         feat_count += 4
     }
+}
+
+priv fn emit_circle_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, c: kicad_cli.model.GrCircle) {
+    let dx = (c.ex - c.cx).to_f64(); let dy = (c.ey - c.cy).to_f64()
+    let rad_nm = (std.f64.sqrt(dx * dx + dy * dy) + 0.5).to_i64()
+    if rad_nm <= 0 { return }
+    let diam = rad_nm * 2
+    let w = std.num.max(c.width_nm, 1000)
+    let sym = if c.fill {
+        sym_intern(mut syms, "r${fmt_um(diam)}")
+    } else if diam <= w {
+        sym_intern(mut syms, "r${fmt_um(diam + w)}")
+    } else {
+        let od = diam + w
+        let id = diam - w
+        sym_intern(mut syms, "donut_r${fmt_um(od)}x${fmt_um(id)}")
+    }
+    body.push_str("P "); push_mm(mut body, c.cx); body.push_str(" "); push_mm(mut body, -c.cy)
+    body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;;\n")
+    feat_count += 1
 }
 
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
@@ -400,9 +490,19 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
         feat_count += 1
     }
+    for a in board.gr_arcs {
+        if canon_layer(a.layer) != lay { continue }
+        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+        push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
+        feat_count += 1
+    }
     for r in board.gr_rects {
         if canon_layer(r.layer) != lay { continue }
         emit_rect_graphic(mut body, mut syms, mut feat_count, r)
+    }
+    for c in board.gr_circles {
+        if canon_layer(c.layer) != lay { continue }
+        emit_circle_graphic(mut body, mut syms, mut feat_count, c)
     }
     for p in board.gr_polys {
         if canon_layer(p.layer) != lay { continue }
@@ -419,9 +519,19 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
             push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
             feat_count += 1
         }
+        for a in fp.arcs {
+            if canon_layer(a.layer) != lay { continue }
+            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+            push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
+            feat_count += 1
+        }
         for r in fp.rects {
             if canon_layer(r.layer) != lay { continue }
             emit_rect_graphic(mut body, mut syms, mut feat_count, r)
+        }
+        for c in fp.circles {
+            if canon_layer(c.layer) != lay { continue }
+            emit_circle_graphic(mut body, mut syms, mut feat_count, c)
         }
         for p in fp.polys {
             if canon_layer(p.layer) != lay { continue }
@@ -457,6 +567,12 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str) 
         push_line_rec(mut body, seg.x1, seg.y1, seg.x2, seg.y2, sym, ";;")
         feat_count += 1
     }
+    for arc in board.arcs {
+        if arc.layer != lay_name { continue }
+        let sym = sym_intern(mut syms, "r${fmt_um(arc.width_nm)}")
+        push_arc_rec(mut body, arc.x1, arc.y1, arc.mx, arc.my, arc.x2, arc.y2, sym, ";;")
+        feat_count += 1
+    }
     for via in board.vias {
         let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
         let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}")
@@ -475,7 +591,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str) 
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
                 body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 ")
                 push_orient(mut body, pad.angle_mdeg)
-                if pad.kind == "smd" { body.push_str(" ;0=0,1\n") } else { body.push_str(" ;0=0\n") }
+                if is_smd_like(pad) { body.push_str(" ;0=0,1\n") } else { body.push_str(" ;0=0\n") }
                 feat_count += 1
             }
         }
@@ -506,14 +622,15 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
             if !pad_on_layer(pad, lay_name) { continue }
             let exp = if is_mask { pad.mask_margin } else { pad.paste_margin }
             if pad.shape == "custom" && !pad.custom_polys.is_empty() {
-                push_surface(mut body, pad.custom_polys[0].pts, true)
+                let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
+                push_surface_attrs(mut body, pad.custom_polys[0].pts, true, attr)
                 feat_count += 1
             } else {
                 let sym = sym_intern(mut syms, pad_symbol_name(pad, exp))
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
                 body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 ")
                 push_orient(mut body, pad.angle_mdeg)
-                if pad.kind == "smd" { body.push_str(" ;0=0,1\n") } else { body.push_str(" ;0=0\n") }
+                if is_smd_like(pad) { body.push_str(" ;0=0,1\n") } else { body.push_str(" ;0=0\n") }
                 feat_count += 1
             }
         }
@@ -538,25 +655,87 @@ priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str)
     finalize_features(syms, feat_count, ah.to_str() ?? "", body)
 }
 
+priv fn build_tenting_features(board: kicad_cli.model.BoardModel, front: bool) -> str {
+    let syms = sym_new()
+    let via_geoms = sym_new()
+    let body = std.bytes.Bytes.with_capacity(8192)
+    let feat_count: u64 = 0
+    for via in board.vias {
+        if (front && !via.tent_front) || (!front && !via.tent_back) { continue }
+        let sym = sym_intern(mut syms, "r${fmt_um(via.size_nm)}")
+        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}")
+        body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
+        body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=1,1="); body.push_u64(gidx); body.push_str("\n")
+        feat_count += 1
+    }
+    let ah = std.bytes.Bytes.new()
+    if feat_count > 0 {
+        ah.push_str("@0 .pad_usage\n@1 .geometry\n")
+        for i in 0..via_geoms.list.len() {
+            ah.push_str("&"); ah.push_u64(i); ah.push_str(" "); ah.push_str(via_geoms.list[i]); ah.push_str("\n")
+        }
+    }
+    finalize_features(syms, feat_count, ah.to_str() ?? "", body)
+}
+
+priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
+    let syms = sym_new()
+    let body = std.bytes.Bytes.with_capacity(4096)
+    let feat_count: u64 = 0
+    let zero_sym = sym_intern(mut syms, "r0.0")
+    for a in board.gr_arcs {
+        if a.layer != "Edge.Cuts" { continue }
+        push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, zero_sym, ";0=1")
+        feat_count += 1
+    }
+    for l in board.gr_lines {
+        if l.layer != "Edge.Cuts" { continue }
+        push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, zero_sym, ";0=1")
+        feat_count += 1
+    }
+    // Plated oval slots also appear on rout with .rout_plated
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.drill_nm <= 0 || !pad.drill_oval || pad.drill_y_nm <= 0 || pad.drill_y_nm == pad.drill_nm { continue }
+            let d_w = std.num.min(pad.drill_nm, pad.drill_y_nm)
+            let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
+            let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
+            let half = (d_l - d_w) / 2
+            let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
+            let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
+            let p1 = xform_rot(pad.x, pad.y, rot, half, 0)
+            let p2 = xform_rot(pad.x, pad.y, rot, -half, 0)
+            let attr = if pad.kind == "np_thru_hole" { ";0=1" } else { ";0=1,1" }
+            push_line_rec(mut body, p1.x, p1.y, p2.x, p2.y, sym, attr)
+            feat_count += 1
+        }
+    }
+    finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body)
+}
+
+priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64) -> bool {
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.kind == "np_thru_hole" { continue }
+            let rot = norm_mdeg(pad.angle_mdeg)
+            let swap = (rot >= 45000 && rot < 135000) || (rot >= 225000 && rot < 315000)
+            let hw = (if swap { pad.sy } else { pad.sx }) / 2
+            let hh = (if swap { pad.sx } else { pad.sy }) / 2
+            if abs_i64(vx - pad.x) <= hw && abs_i64(vy - pad.y) <= hh { return true }
+        }
+    }
+    false
+}
+
 priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
     let syms = sym_new()
     let via_geoms = sym_new()
-    let tool_sizes: Vec<i64> = []
-    let tool_seen: Map<i64, bool> = Map.new()
+    let tool_sizes: Vec<(i64, bool)> = [] // (diam_nm, is_via)
+    let tool_seen: Map<str, bool> = Map.new()
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
 
-    for via in board.vias {
-        let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
-        if tool_seen.lookup(via.drill_nm) is .None { tool_seen.insert(via.drill_nm, true); tool_sizes.push(via.drill_nm) }
-        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}") + 1
-        body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
-        body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
-        if via.tent_front { body.push_str(",1=0") }
-        if via.tent_back { body.push_str(",2=0") }
-        body.push_str(",3="); body.push_u64(gidx); body.push_str("\n")
-        feat_count += 1
-    }
+    // Plated pads first (matches KiCad tool numbering), then vias
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.kind == "np_thru_hole" { continue }
@@ -564,7 +743,8 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
                 let d_w = std.num.min(pad.drill_nm, pad.drill_y_nm)
                 let d_l = std.num.max(pad.drill_nm, pad.drill_y_nm)
                 let sym = sym_intern(mut syms, "r${fmt_um(d_w)}")
-                if tool_seen.lookup(d_w) is .None { tool_seen.insert(d_w, true); tool_sizes.push(d_w) }
+                let tk = "P:$d_w"
+                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false)) }
                 let half = (d_l - d_w) / 2
                 let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
                 let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
@@ -575,15 +755,35 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
             } else {
                 let d = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
                 let sym = sym_intern(mut syms, "r${fmt_um(d)}")
-                if tool_seen.lookup(d) is .None { tool_seen.insert(d, true); tool_sizes.push(d) }
+                let tk = "P:$d"
+                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d, false)) }
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
                 body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=0\n")
                 feat_count += 1
             }
         }
     }
+    let any_vip = false
+    for via in board.vias {
+        let sym = sym_intern(mut syms, "r${fmt_um(via.drill_nm)}")
+        let tk = "V:${via.drill_nm}"
+        if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true)) }
+        let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}") + 1
+        let vip = is_via_in_pad(board, via.x, via.y)
+        if vip { any_vip = true }
+        body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
+        body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
+        if via.tent_front { body.push_str(",1=0") }
+        if via.tent_back { body.push_str(",2=0") }
+        body.push_str(",3="); body.push_u64(gidx)
+        if vip { body.push_str(",4") }
+        body.push_str("\n")
+        feat_count += 1
+    }
     let ah = std.bytes.Bytes.new()
-    ah.push_str("@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n&0 1\n")
+    ah.push_str("@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n")
+    if any_vip { ah.push_str("@4 .via_in_pad\n") }
+    ah.push_str("&0 1\n")
     for i in 0..via_geoms.list.len() {
         ah.push_str("&"); ah.push_u64(i + 1); ah.push_str(" "); ah.push_str(via_geoms.list[i]); ah.push_str("\n")
     }
@@ -592,9 +792,11 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
     let tools = std.bytes.Bytes.new()
     tools.push_str("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n")
     for i in 0..tool_sizes.len() {
-        let um = fmt_um(tool_sizes[i])
+        let um = fmt_um(tool_sizes[i].0)
+        let typ = if tool_sizes[i].1 { "VIA" } else { "PLATED" }
         tools.push_str("TOOLS {\n    NUM="); tools.push_u64(i + 1)
-        tools.push_str("\n    TYPE=PLATED\n    TYPE2=STANDARD\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=")
+        tools.push_str("\n    TYPE="); tools.push_str(typ)
+        tools.push_str("\n    TYPE2=STANDARD\n    MIN_TOL=0\n    MAX_TOL=0\n    BIT=\n    FINISH_SIZE=")
         tools.push_str(um); tools.push_str("\n    DRILL_SIZE="); tools.push_str(um); tools.push_str("\n}\n")
     }
     (feats, tools.to_str() ?? "")
@@ -630,30 +832,487 @@ priv fn build_drill_nonplated(board: kicad_cli.model.BoardModel) -> (str, str) {
     (feats, tools.to_str() ?? "")
 }
 
+priv fn stack_entry(board: kicad_cli.model.BoardModel, layer_name: str) -> Option<kicad_cli.model.StackMaterial> {
+    let want = odb_layer_name(layer_name)
+    for sm in board.stack {
+        if odb_layer_name(sm.layer) == want { return .Some(sm.clone()) }
+    }
+    .None
+}
+
+priv fn fmt_decimal_min(s: str, min_dec: u64) -> str {
+    let dot: i64 = -1
+    for i in 0..s.len() { if s.byte(i) == '.' { dot = i.to_i64(); break } }
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    if dot < 0 {
+        b.push_byte('.')
+        for _ in 0..min_dec { b.push_byte('0') }
+    } else {
+        let have = s.len() - (dot.to_u64() + 1)
+        if have < min_dec {
+            for _ in have..min_dec { b.push_byte('0') }
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Format mm thickness matching KiCad ODB++ attrlist / stackup.xml (`0.10`, `0.010`, `0.0350`, `0.5350`).
+priv fn fmt_mm_odb(nm: i64) -> str {
+    let raw = fmt_mm_fixed(nm, 4)
+    // If ends in "00" (e.g. "0.1000"), trim last two zeros -> "0.10"
+    if raw.ends_with("00") && raw.len() > 4 {
+        return raw[0..(raw.len() - 2)].clone()
+    }
+    raw
+}
+
+priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, is_cu: bool, is_mask: bool, is_silk: bool, is_diel: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("UNITS=MM\n")
+    if is_cu {
+        let th: i64 = match stack_entry(board, odb_name) { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
+        b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(th))
+        b.push_str("\n.copper_weight="); b.push_str(fmt_um(th)); b.push_str("\n")
+    } else if is_mask {
+        if stack_entry(board, odb_name) is .Some(sm) {
+            if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\n") }
+            if !sm.epsilon.is_empty() { b.push_str(".dielectric_constant="); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\n") }
+            if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
+        }
+    } else if is_silk {
+        if stack_entry(board, odb_name) is .Some(sm) {
+            if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
+        }
+    } else if is_diel {
+        if stack_entry(board, odb_name) is .Some(sm) {
+            if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\n") }
+            if !sm.epsilon.is_empty() { b.push_str(".dielectric_constant="); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\n") }
+            if !sm.loss.is_empty() { b.push_str(".loss_tangent="); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\n") }
+            if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
+        }
+    }
+    b.to_str() ?? "UNITS=MM\n"
+}
+
+priv fn build_userattr() -> str {
+    "UNITS=MM\nTEXT {\nNAME=material\nENTITY=LAYER\nMIN_LEN=0\nMAX_LEN=64\nOPTIONS=\nGROUP=Product\n}\nOPTION {\nNAME=post_machining_top\nENTITY=FEATURE\nOPTIONS=countersink;counterbore\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_top_diameter\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=100000.0\nUNITS=MIL_MICRON\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_top_depth\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=100000.0\nUNITS=MIL_MICRON\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_top_angle\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=180.0\nGROUP=Fabrication\n}\nOPTION {\nNAME=post_machining_bottom\nENTITY=FEATURE\nOPTIONS=countersink;counterbore\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_bottom_diameter\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=100000.0\nUNITS=MIL_MICRON\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_bottom_depth\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=100000.0\nUNITS=MIL_MICRON\nGROUP=Fabrication\n}\nFLOAT {\nNAME=post_machining_bottom_angle\nENTITY=FEATURE\nMIN_VAL=0.0\nMAX_VAL=180.0\nGROUP=Fabrication\n}\n"
+}
+
+priv fn build_stephdr() -> str {
+    "UNITS=MM\nX_DATUM=0\nY_DATUM=0\nX_ORIGIN=0\nY_ORIGIN=0\nTOP_ACTIVE=0\nBOTTOM_ACTIVE=0\nRIGHT_ACTIVE=0\nLEFT_ACTIVE=0\nAFFECTING_BOM=\nAFFECTING_BOM_CHANGED=0\n"
+}
+
+priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: bool, has_top_silk: bool, has_bot_silk: bool) -> str {
+    let cu_count: u64 = 0
+    for l in board.layers { if l.name.ends_with(".Cu") { cu_count += 1 } }
+    let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
+    let top_mask = match stack_entry(board, "F.Mask") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "green" }, .None => "green" }
+    let bot_mask = match stack_entry(board, "B.Mask") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "green" }, .None => "green" }
+    let top_silk = match stack_entry(board, "F.Silkscreen") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "white" }, .None => "white" }
+    let bot_silk = match stack_entry(board, "B.Silkscreen") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "white" }, .None => "white" }
+    let legend_sides = if has_top_silk && has_bot_silk { "Both" } else if has_top_silk { "Top" } else if has_bot_silk { "Bottom" } else { "None" }
+    let finish = if !board.finish.is_empty() && board.finish != "None" { board.finish.clone() } else { "Bare Cu" }
+    let plated_edge = if board.edge_plating { "yes" } else { "no" }
+    let plated_slots = if has_plated_slots { "yes" } else { "no" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <Header description=\"General Information\">\n")
+    b.push_str("    <node name=\"counter_bore\" display=\"Counter Bore\" value=\"no\"/>\n")
+    b.push_str("    <node name=\"countersink\" display=\"Counter Sink\" value=\"no\"/>\n")
+    b.push_str("    <node name=\"edge_connectors\" display=\"Edge Connectors\" value=\"no\"/>\n")
+    b.push_str("    <node name=\"layer_count\" display=\"Layer Count\" value=\""); b.push_u64(cu_count); b.push_str("\"/>\n  </Header>\n")
+    b.push_str("  <Requirements description=\"Board Requirements\">\n")
+    b.push_str("    <node name=\"board_thickness\" display=\"Board Thickness\" value=\""); b.push_str(th_mm); b.push_str("\" units=\"MM\"/>\n")
+    b.push_str("    <node name=\"bottom_legend_color\" display=\"Bottom Legend Color\" value=\""); b.push_str(bot_silk); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"bottom_soldermask_color\" display=\"Bottom Soldermask Color\" value=\""); b.push_str(bot_mask); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"legend_sides\" display=\"Legend Sides\" value=\""); b.push_str(legend_sides); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"plated_edge\" display=\"Plated Edge\" value=\""); b.push_str(plated_edge); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"plated_slots\" display=\"Plated Slots\" value=\""); b.push_str(plated_slots); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"soldermask_sides\" display=\"Soldermask Sides\" value=\"Both\"/>\n")
+    b.push_str("    <node name=\"top_legend_color\" display=\"Top Legend Color\" value=\""); b.push_str(top_silk); b.push_str("\"/>\n")
+    b.push_str("    <node name=\"top_soldermask_color\" display=\"Top Soldermask Color\" value=\""); b.push_str(top_mask); b.push_str("\"/>\n  </Requirements>\n")
+    b.push_str("  <Steps description=\"Steps\">\n    <Step name=\"pcb\">\n      <Manufacturing description=\"Manufacturing Process\">\n")
+    b.push_str("        <node name=\"surface_finish_pads\" display=\"Surface Finish Pads\" value=\""); b.push_str(finish); b.push_str("\"/>\n")
+    b.push_str("      </Manufacturing>\n      <Assembly description=\"Assembly\">\n")
+    b.push_str("        <node name=\"pressfit_technology\" display=\"Pressfit Technology\" value=\"no\"/>\n")
+    b.push_str("      </Assembly>\n    </Step>\n  </Steps>\n</metadata>\n")
+    b.to_str() ?? ""
+}
+
+priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<str, u64>) {
+    let net_id: Map<str, u64> = Map.new()
+    let net_names: Vec<str> = [r#"$NONE$"#]
+    net_id.insert("", 0)
+    for n in board.nets {
+        if n.name.is_empty() { continue }
+        if net_id.lookup(n.name) is .None {
+            let id = net_names.len()
+            net_id.insert(n.name.clone(), id)
+            net_names.push(n.name.clone())
+        }
+    }
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.net.is_empty() { continue }
+            if net_id.lookup(pad.net) is .None {
+                let id = net_names.len()
+                net_id.insert(pad.net.clone(), id)
+                net_names.push(pad.net.clone())
+            }
+        }
+    }
+    for v in board.vias {
+        if v.net.is_empty() { continue }
+        if net_id.lookup(v.net) is .None {
+            let id = net_names.len()
+            net_id.insert(v.net.clone(), id)
+            net_names.push(v.net.clone())
+        }
+    }
+    for s in board.segments {
+        if s.net.is_empty() { continue }
+        if net_id.lookup(s.net) is .None {
+            let id = net_names.len()
+            net_id.insert(s.net.clone(), id)
+            net_names.push(s.net.clone())
+        }
+    }
+    for z in board.zones {
+        if z.net.is_empty() { continue }
+        if net_id.lookup(z.net) is .None {
+            let id = net_names.len()
+            net_id.insert(z.net.clone(), id)
+            net_names.push(z.net.clone())
+        }
+    }
+    (move net_names, move net_id)
+}
+
+priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    b.push_str("H optimize n staggered n\nUNITS=MM\n")
+    let (net_names, net_id) = collect_all_nets(board)
+    for i in 0..net_names.len() {
+        b.push_str("$"); b.push_u64(i); b.push_str(" "); b.push_str(net_names[i]); b.push_str("\n")
+    }
+    for via in board.vias {
+        let nid = net_id.lookup(via.net) ?? 0
+        b.push_u64(nid); b.push_str(" "); push_mm(mut b, via.drill_nm / 2); b.push_str(" ")
+        push_mm(mut b, via.x); b.push_str(" "); push_mm(mut b, -via.y)
+        b.push_str(" B m c staggered 0 0 0 v\n")
+    }
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.kind == "np_thru_hole" {
+                if pad.drill_nm > 0 {
+                    let d_nm = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+                    b.push_str("0 "); push_mm(mut b, d_nm / 2); b.push_str(" ")
+                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
+                    b.push_str(" B e e staggered 0 0 0\n")
+                }
+                continue
+            }
+            let nid = net_id.lookup(pad.net) ?? 0
+            if pad.kind == "thru_hole" {
+                let d_nm = if pad.drill_nm > 0 {
+                    if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+                } else { 2000 }
+                let shape_ch = if pad.shape == "circle" { "c" } else { "e" }
+                b.push_u64(nid); b.push_str(" "); push_mm(mut b, d_nm / 2); b.push_str(" ")
+                push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
+                b.push_str(" B e "); b.push_str(shape_ch); b.push_str(" staggered 0 0 0\n")
+            } else {
+                let w_nm = pad.sx
+                let h_nm = pad.sy
+                let on_top = pad_on_layer(pad, "F.Cu")
+                let on_bot = pad_on_layer(pad, "B.Cu")
+                if on_top {
+                    b.push_u64(nid); b.push_str(" 0.002 ")
+                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
+                    b.push_str(" T "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
+                    b.push_str(" e s\n")
+                }
+                if on_bot {
+                    let kind_ch = if pad.kind == "connect" { "p" } else if pad.shape == "circle" { "c" } else { "s" }
+                    b.push_u64(nid); b.push_str(" 0.002 ")
+                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
+                    b.push_str(" D "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
+                    b.push_str(" e "); b.push_str(kind_ch); b.push_str("\n")
+                }
+            }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn push_matrix_layer(mut matrix: std.bytes.Bytes, row: u64, ctx: str, typ: str, name: str, extra: str) {
+    matrix.push_str("LAYER {\n    ROW="); matrix.push_u64(row)
+    matrix.push_str("\n    ID="); matrix.push_u64(row + 1)
+    matrix.push_str("\n    CONTEXT="); matrix.push_str(ctx)
+    matrix.push_str("\n    TYPE="); matrix.push_str(typ)
+    matrix.push_str("\n    NAME="); matrix.push_str(name)
+    matrix.push_str("\n    OLD_NAME=\n    POLARITY=POSITIVE\n")
+    if !extra.is_empty() { matrix.push_str(extra) }
+    matrix.push_str("    COLOR=0\n}\n\n")
+}
+
+priv fn write_empty_layer(layers_dir: str, name: str, attrlist: str) -> bool needs { std.sys.Fs } {
+    let ldir = std.path.join(layers_dir, name)
+    mkdir_p(ldir)
+    if !write_file(std.path.join(ldir, "features"), "UNITS=MM\nF 0\n") { return false }
+    write_file(std.path.join(ldir, "attrlist"), attrlist)
+}
+
+priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], has_top_parts: bool, has_bot_parts: bool, has_tf: bool, has_tb: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StackupFile Version=\"8.1\" DefaultUnits=\"MM\">\n")
+    b.push_str("  <EdaData CompanyName=\"\">\n    <Specs>\n      <Spec SpecName=\"pcb\">\n")
+    // F.Mask material
+    if stack_entry(board, "F.Mask") is .Some(sm) {
+        b.push_str("        <Material MaterialName=\"f.mask\">\n")
+        b.push_str("          <Dielectric DielectricType=\"OTHER\" OtherSubType=\"SOLDER_MASK\"")
+        if !sm.material.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(sm.material); b.push_str("\"") }
+        b.push_str(">\n")
+        if !sm.epsilon.is_empty() {
+            b.push_str("            <Properties PropertyName=\"default\">\n              <Property DielectricConstant_Dk=\"")
+            b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"/>\n            </Properties>\n")
+        }
+        b.push_str("          </Dielectric>\n")
+        if sm.thickness > 0 {
+            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\" Units=\"MM\"/>\n")
+        }
+        b.push_str("        </Material>\n")
+    }
+    // Copper + dielectric materials
+    for ci in 0..cu_layers.len() {
+        let lname = odb_layer_name(cu_layers[ci])
+        let th: i64 = match stack_entry(board, lname) { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
+        let oz = fmt_mm_fixed((th * 1000000) / 35000, 1)
+        b.push_str("        <Material MaterialName=\""); b.push_str(lname); b.push_str("\">\n")
+        b.push_str("          <Conductor ConductorType=\"COPPER\" CopperWeight_oz_ft2=\""); b.push_str(oz); b.push_str("\"/>\n")
+        b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n")
+        b.push_str("        </Material>\n")
+        if ci + 1 < cu_layers.len() {
+            let dname = "dielectric_${ci + 1}"
+            if stack_entry(board, dname) is .Some(sm) {
+                let dtype = if sm.kind == "core" { "CORE" } else { "PREPREG" }
+                let dmat = if !sm.material.is_empty() { sm.material.clone() } else { "FR4" }
+                b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
+                b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\""); b.push_str(dmat); b.push_str("\">\n")
+                if !sm.epsilon.is_empty() || !sm.loss.is_empty() {
+                    b.push_str("            <Properties PropertyName=\"default\">\n              <Property FrequencyVal=\"1.0\" Units=\"GHz\"")
+                    if !sm.epsilon.is_empty() { b.push_str(" DielectricConstant_Dk=\""); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"") }
+                    if !sm.loss.is_empty() { b.push_str(" LossTangent_Df=\""); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\"") }
+                    b.push_str("/>\n            </Properties>\n")
+                }
+                b.push_str("          </Dielectric>\n")
+                if sm.thickness > 0 {
+                    b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\" Units=\"MM\"/>\n")
+                }
+                b.push_str("        </Material>\n")
+            }
+        }
+    }
+    // B.Mask material
+    if stack_entry(board, "B.Mask") is .Some(sm) {
+        b.push_str("        <Material MaterialName=\"b.mask\">\n")
+        b.push_str("          <Dielectric DielectricType=\"OTHER\" OtherSubType=\"SOLDER_MASK\"")
+        if !sm.material.is_empty() { b.push_str(" MaterialReference=\""); b.push_str(sm.material); b.push_str("\"") }
+        b.push_str(">\n")
+        if !sm.epsilon.is_empty() {
+            b.push_str("            <Properties PropertyName=\"default\">\n              <Property DielectricConstant_Dk=\"")
+            b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"/>\n            </Properties>\n")
+        }
+        b.push_str("          </Dielectric>\n")
+        if sm.thickness > 0 {
+            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\" Units=\"MM\"/>\n")
+        }
+        b.push_str("        </Material>\n")
+    }
+    if has_tf {
+        let th: i64 = match stack_entry(board, "f.cu") { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
+        let oz = fmt_mm_fixed((th * 1000000) / 35000, 1)
+        b.push_str("        <Material MaterialName=\"tenting_front\">\n          <Conductor ConductorType=\"COPPER\" CopperWeight_oz_ft2=\"")
+        b.push_str(oz); b.push_str("\"/>\n          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n        </Material>\n")
+    }
+    if has_tb {
+        let th: i64 = match stack_entry(board, "b.cu") { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
+        let oz = fmt_mm_fixed((th * 1000000) / 35000, 1)
+        b.push_str("        <Material MaterialName=\"tenting_back\">\n          <Conductor ConductorType=\"COPPER\" CopperWeight_oz_ft2=\"")
+        b.push_str(oz); b.push_str("\"/>\n          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n        </Material>\n")
+    }
+    b.push_str("      </Spec>\n    </Specs>\n    <Stackup StackupName=\"pcb\" StackupThickness=\"")
+    b.push_str(th_mm); b.push_str("\" Units=\"MM\" WhereMeasured=\"MASK\">\n      <Group GroupName=\"pcb\">\n")
+    if has_top_parts { b.push_str("        <Layer LayerName=\"comp_+_top\" LayerType=\"COMPONENT\"/>\n") }
+    b.push_str("        <Layer LayerName=\"f.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"TOP\"/>\n")
+    b.push_str("        <Layer LayerName=\"f.paste\" LayerType=\"SOLDER_PASTE\" Side=\"TOP\"/>\n")
+    b.push_str("        <Layer LayerName=\"f.mask\" LayerType=\"SOLDER_MASK\" Side=\"TOP\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"f.mask\"/>\n          </SpecRef>\n        </Layer>\n")
+    for ci in 0..cu_layers.len() {
+        let lname = odb_layer_name(cu_layers[ci])
+        let side = if ci == 0 { "TOP" } else if ci + 1 == cu_layers.len() { "BOTTOM" } else { "INNER" }
+        b.push_str("        <Layer LayerName=\""); b.push_str(lname); b.push_str("\" LayerType=\"SIGNAL\" Side=\""); b.push_str(side)
+        b.push_str("\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\""); b.push_str(lname); b.push_str("\"/>\n          </SpecRef>\n        </Layer>\n")
+        if ci + 1 < cu_layers.len() {
+            let dname = "dielectric_${ci + 1}"
+            b.push_str("        <Layer LayerName=\""); b.push_str(dname)
+            b.push_str("\" LayerType=\"DIELECTRIC\" Side=\"INNER\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"")
+            b.push_str(dname); b.push_str("\"/>\n          </SpecRef>\n        </Layer>\n")
+        }
+    }
+    b.push_str("        <Layer LayerName=\"b.mask\" LayerType=\"SOLDER_MASK\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"b.mask\"/>\n          </SpecRef>\n        </Layer>\n")
+    b.push_str("        <Layer LayerName=\"b.paste\" LayerType=\"SOLDER_PASTE\" Side=\"BOTTOM\"/>\n")
+    b.push_str("        <Layer LayerName=\"b.silkscreen\" LayerType=\"SILK_SCREEN\" Side=\"BOTTOM\"/>\n")
+    if has_bot_parts { b.push_str("        <Layer LayerName=\"comp_+_bot\" LayerType=\"COMPONENT\"/>\n") }
+    b.push_str("        <Layer LayerName=\"drill_non-plated_f.cu-b.cu\" LayerType=\"DRILL\" MechStartLayerName=\"f.cu\" MechEndLayerName=\"b.cu\"/>\n")
+    b.push_str("        <Layer LayerName=\"drill_plated_f.cu-b.cu\" LayerType=\"DRILL\" MechStartLayerName=\"f.cu\" MechEndLayerName=\"b.cu\"/>\n")
+    b.push_str("        <Layer LayerName=\"rout\" LayerType=\"ROUT\" MechStartLayerName=\"f.cu\" MechEndLayerName=\"b.cu\"/>\n")
+    if has_tf {
+        b.push_str("        <Layer LayerName=\"tenting_front\" LayerType=\"DOCUMENT\" Side=\"TOP\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"tenting_front\"/>\n          </SpecRef>\n        </Layer>\n")
+    }
+    if has_tb {
+        b.push_str("        <Layer LayerName=\"tenting_back\" LayerType=\"DOCUMENT\" Side=\"BOTTOM\">\n          <SpecRef MaterialSpecName=\"pcb\">\n            <Material MaterialName=\"tenting_back\"/>\n          </SpecRef>\n        </Layer>\n")
+    }
+    b.push_str("      </Group>\n    </Stackup>\n  </EdaData>\n</StackupFile>\n")
+    b.to_str() ?? ""
+}
+
+priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(65536)
+    b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
+    // Layer index table: copper layers + drill_plated_f.cu-b.cu
+    let lyr_names: Vec<str> = []
+    let lyr_idx: Map<str, u64> = Map.new()
+    for c in cu_layers {
+        let oname = odb_layer_name(c)
+        let id = lyr_names.len()
+        lyr_idx.insert(c.clone(), id)
+        lyr_names.push(oname)
+    }
+    let drill_idx = lyr_names.len()
+    lyr_names.push("drill_plated_f.cu-b.cu")
+    for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
+    b.push_str("\n")
+
+    let (net_names, net_id) = collect_all_nets(board)
+    let n_nets = net_names.len()
+    // Build per-net buckets as Vec<str> lines (avoid mutating a cloned Bytes value)
+    let net_lines: Vec<Vec<str>> = []
+    for _ in 0..n_nets { net_lines.push([]) }
+
+    // Pads
+    let top_cmp: u64 = 0
+    let bot_cmp: u64 = 0
+    for fp in board.footprints {
+        let is_bot = fp.layer == "B.Cu"
+        let cmp_i = if is_bot { bot_cmp } else { top_cmp }
+        if is_bot { bot_cmp += 1 } else { top_cmp += 1 }
+        let side_ch = if is_bot { "B" } else { "T" }
+        let pin_i: u64 = 0
+        for pad in fp.pads {
+            if pad.kind == "np_thru_hole" { continue }
+            let nid = net_id.lookup(pad.net) ?? 0
+            net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
+            for c in cu_layers {
+                if pad_on_layer(pad, c) {
+                    let li = lyr_idx.lookup(c) ?? 0
+                    net_lines[nid].push("FID C $li 0\n")
+                }
+            }
+            if pad.drill_nm > 0 {
+                net_lines[nid].push("FID H $drill_idx 0\n")
+            }
+            pin_i += 1
+        }
+    }
+    // Segments & arcs
+    for seg in board.segments {
+        let nid = net_id.lookup(seg.net) ?? 0
+        let li = lyr_idx.lookup(seg.layer) ?? 0
+        net_lines[nid].push("SNT TRC\nFID C $li 0\n")
+    }
+    for arc in board.arcs {
+        let nid = net_id.lookup(arc.net) ?? 0
+        let li = lyr_idx.lookup(arc.layer) ?? 0
+        net_lines[nid].push("SNT TRC\nFID C $li 0\n")
+    }
+    // Vias
+    for v in board.vias {
+        let nid = net_id.lookup(v.net) ?? 0
+        net_lines[nid].push("SNT VIA\n")
+        for c in cu_layers {
+            let li = lyr_idx.lookup(c) ?? 0
+            net_lines[nid].push("FID C $li 0\n")
+        }
+        net_lines[nid].push("FID H $drill_idx 0\n")
+    }
+    // Filled zones
+    for z in board.zones {
+        let nid = net_id.lookup(z.net) ?? 0
+        let li = lyr_idx.lookup(z.layer) ?? 0
+        for poly in z.polys {
+            if poly.len() < 3 { continue }
+            net_lines[nid].push("SNT PLN S\nFID C $li 0\n")
+        }
+    }
+    for i in 0..n_nets {
+        b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
+        for line in net_lines[i] { b.push_str(line) }
+    }
+    b.to_str() ?? ""
+}
+
 pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool needs { std.sys.Fs } {
     mkdir_p(out_dir)
     mkdir_p(std.path.join(out_dir, "matrix"))
     mkdir_p(std.path.join(out_dir, "misc"))
     let step_dir = std.path.join(std.path.join(out_dir, "steps"), "pcb")
     let layers_dir = std.path.join(step_dir, "layers")
+    let net_dir = std.path.join(std.path.join(step_dir, "netlists"), "cadnet")
     mkdir_p(layers_dir)
+    mkdir_p(net_dir)
 
-    // misc/info
-    let info = std.bytes.Bytes.new()
-    info.push_str("UNITS=MM\nJOB_NAME="); info.push_str(board.name)
-    info.push_str("\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad\n")
-    if !write_file(std.path.join(std.path.join(out_dir, "misc"), "info"), info.to_str() ?? "") { return false }
+    // misc/info, misc/userattr, steps/pcb/stephdr, steps/pcb/attrlist
+    if !write_file(std.path.join(std.path.join(out_dir, "misc"), "info"),
+        "JOB_NAME=job\nUNITS=MM\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\n") { return false }
+    if !write_file(std.path.join(std.path.join(out_dir, "misc"), "userattr"), build_userattr()) { return false }
+    if !write_file(std.path.join(step_dir, "stephdr"), build_stephdr()) { return false }
+    let board_th_um = fmt_um(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
+    if !write_file(std.path.join(step_dir, "attrlist"), "UNITS=MM\n.board_thickness=$board_th_um\n") { return false }
+
+    let has_plated_slots = false
+    let has_top_parts = false
+    let has_bot_parts = false
+    for fp in board.footprints {
+        if fp.layer == "B.Cu" { has_bot_parts = true } else { has_top_parts = true }
+        for pad in fp.pads {
+            if pad.drill_nm > 0 && pad.kind != "np_thru_hole" && pad.drill_oval && pad.drill_y_nm > 0 && pad.drill_y_nm != pad.drill_nm {
+                has_plated_slots = true
+            }
+        }
+    }
+    let has_top_silk = false
+    let has_bot_silk = false
+    for l in board.gr_lines { if canon_layer(l.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(l.layer) == "B.Silkscreen" { has_bot_silk = true } }
+    for t in board.gr_texts { if canon_layer(t.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(t.layer) == "B.Silkscreen" { has_bot_silk = true } }
+    for fp in board.footprints {
+        for l in fp.lines { if canon_layer(l.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(l.layer) == "B.Silkscreen" { has_bot_silk = true } }
+        for t in fp.texts { if canon_layer(t.layer) == "F.Silkscreen" { has_top_silk = true } else if canon_layer(t.layer) == "B.Silkscreen" { has_bot_silk = true } }
+    }
+    if !write_file(std.path.join(std.path.join(out_dir, "misc"), "metadata.xml"),
+        build_metadata_xml(board, has_plated_slots, has_top_silk, has_bot_silk)) { return false }
 
     // steps/pcb/profile
     let loops = extract_edge_loops(board)
     let prof = std.bytes.Bytes.new()
-    prof.push_str("UNITS=MM\nS P 0\n")
+    prof.push_str("UNITS=MM\nF 1\nS P 0 ;;\n")
     for li in 0..loops.len() {
         let ring = loops[li]
         if ring.len() < 3 { continue }
         let kind = if li == 0 { "I" } else { "H" }
         prof.push_str("OB "); push_mm(mut prof, ring[0].x); prof.push_str(" "); push_mm(mut prof, ring[0].y)
         prof.push_str(" "); prof.push_str(kind); prof.push_str("\n")
+        prof.push_str("OS "); push_mm(mut prof, ring[0].x); prof.push_str(" "); push_mm(mut prof, ring[0].y); prof.push_str("\n")
         for i in 1..ring.len() {
             prof.push_str("OS "); push_mm(mut prof, ring[i].x); prof.push_str(" "); push_mm(mut prof, ring[i].y); prof.push_str("\n")
         }
@@ -662,65 +1321,145 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     prof.push_str("SE\n")
     if !write_file(std.path.join(step_dir, "profile"), prof.to_str() ?? "") { return false }
 
+    // Collect copper layers
+    let cu_layers: Vec<str> = []
+    for l in board.layers { if l.name.ends_with(".Cu") { cu_layers.push(l.name.clone()) } }
+
     let matrix = std.bytes.Bytes.new()
     matrix.push_str("STEP {\n    COL=1\n    ID=1\n    NAME=pcb\n}\n\n")
     let row: u64 = 1
 
-    // Copper layers
-    for l in board.layers {
-        if !l.name.ends_with(".Cu") { continue }
-        let lname = odb_layer_name(l.name)
+    // 1. comp_+_top
+    if has_top_parts {
+        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_top", "")
+        row += 1
+        if !write_empty_layer(layers_dir, "comp_+_top", "UNITS=MM\n") { return false }
+    }
+    // 2. Front silk, paste, mask
+    for spec in [("F.Silkscreen", "SILK_SCREEN"), ("F.Paste", "SOLDER_PASTE"), ("F.Mask", "SOLDER_MASK")] {
+        let lname = odb_layer_name(spec.0)
+        push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
+        row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, l.name)) { return false }
-        matrix.push_str("LAYER {\n    ROW="); matrix.push_u64(row)
-        matrix.push_str("\n    ID="); matrix.push_u64(row + 1)
-        matrix.push_str("\n    CONTEXT=BOARD\n    TYPE=SIGNAL\n    NAME="); matrix.push_str(lname)
-        matrix.push_str("\n    OLD_NAME=\n    POLARITY=POSITIVE\n    COLOR=0\n}\n\n")
-        row += 1
+        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, spec.0 == "F.Mask") }
+        if !write_file(std.path.join(ldir, "features"), feats) { return false }
+        let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
+        if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
     }
-
-    // Mask & Paste layers
-    for lay in ["F.Mask", "B.Mask", "F.Paste", "B.Paste"] {
-        let lname = odb_layer_name(lay)
-        let is_mask = lay.ends_with(".Mask")
+    // 3. Copper + interleaved dielectrics
+    for ci in 0..cu_layers.len() {
+        let cname = cu_layers[ci]
+        let lname = odb_layer_name(cname)
+        push_matrix_layer(mut matrix, row, "BOARD", "SIGNAL", lname, "")
+        row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_mask_paste_features(board, lay, is_mask)) { return false }
-        matrix.push_str("LAYER {\n    ROW="); matrix.push_u64(row)
-        matrix.push_str("\n    ID="); matrix.push_u64(row + 1)
-        matrix.push_str("\n    CONTEXT=BOARD\n    TYPE="); matrix.push_str(odb_layer_type(lay))
-        matrix.push_str("\n    NAME="); matrix.push_str(lname)
-        matrix.push_str("\n    OLD_NAME=\n    POLARITY=POSITIVE\n    COLOR=0\n}\n\n")
-        row += 1
-    }
+        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname)) { return false }
+        if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, lname, true, false, false, false)) { return false }
 
-    // Graphic layers (Silkscreen, Fab, Courtyard, Adhesive)
-    for lay in ["F.Silkscreen", "B.Silkscreen", "F.Fab", "B.Fab", "F.Courtyard", "B.Courtyard", "F.Adhesive", "B.Adhesive"] {
-        let lname = odb_layer_name(lay)
+        if ci + 1 < cu_layers.len() {
+            let dname = "dielectric_${ci + 1}"
+            let dtype = "PREPREG"
+            let dmat = "FR4"
+            if stack_entry(board, dname) is .Some(sm) {
+                if sm.kind == "core" { dtype = "CORE" }
+                if !sm.material.is_empty() { dmat = sm.material.clone() }
+            }
+            let extra = "    DIELECTRIC_TYPE=$dtype\n    DIELECTRIC_NAME=$dmat\n"
+            if dtype == "CORE" {
+                let cu_top_id = row
+                let cu_bot_id = row + 2
+                extra = "${extra}    CU_TOP=$cu_top_id\n    CU_BOTTOM=$cu_bot_id\n"
+            }
+            push_matrix_layer(mut matrix, row, "BOARD", "DIELECTRIC", dname, extra)
+            row += 1
+            let al = build_layer_attrlist(board, dname, false, false, false, true)
+            if !write_empty_layer(layers_dir, dname, al) { return false }
+        }
+    }
+    // 4. Back mask, paste, silk
+    for spec in [("B.Mask", "SOLDER_MASK"), ("B.Paste", "SOLDER_PASTE"), ("B.Silkscreen", "SILK_SCREEN")] {
+        let lname = odb_layer_name(spec.0)
+        push_matrix_layer(mut matrix, row, "BOARD", spec.1, lname, "")
+        row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay)) { return false }
-        matrix.push_str("LAYER {\n    ROW="); matrix.push_u64(row)
-        matrix.push_str("\n    ID="); matrix.push_u64(row + 1)
-        matrix.push_str("\n    CONTEXT=BOARD\n    TYPE="); matrix.push_str(odb_layer_type(lay))
-        matrix.push_str("\n    NAME="); matrix.push_str(lname)
-        matrix.push_str("\n    OLD_NAME=\n    POLARITY=POSITIVE\n    COLOR=0\n}\n\n")
-        row += 1
+        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, spec.0 == "B.Mask") }
+        if !write_file(std.path.join(ldir, "features"), feats) { return false }
+        let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
+        if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
     }
-
-    // Plated & Non-Plated drill layers
-    let (p_feats, p_tools) = build_drill_plated(board)
-    let p_dir = std.path.join(layers_dir, "drill_plated_f.cu-b.cu")
-    mkdir_p(p_dir)
-    if !write_file(std.path.join(p_dir, "features"), p_feats) { return false }
-    if !write_file(std.path.join(p_dir, "tools"), p_tools) { return false }
-
+    if has_bot_parts {
+        push_matrix_layer(mut matrix, row, "BOARD", "COMPONENT", "comp_+_bot", "")
+        row += 1
+        if !write_empty_layer(layers_dir, "comp_+_bot", "UNITS=MM\n") { return false }
+    }
+    // 5. Drills + rout
     let (np_feats, np_tools) = build_drill_nonplated(board)
     let np_dir = std.path.join(layers_dir, "drill_non-plated_f.cu-b.cu")
     mkdir_p(np_dir)
     if !write_file(std.path.join(np_dir, "features"), np_feats) { return false }
     if !write_file(std.path.join(np_dir, "tools"), np_tools) { return false }
+    if !write_file(std.path.join(np_dir, "attrlist"), "UNITS=MM\n") { return false }
+    push_matrix_layer(mut matrix, row, "BOARD", "DRILL", "drill_non-plated_f.cu-b.cu", "    START_NAME=f.cu\n    END_NAME=b.cu\n")
+    row += 1
+
+    let (p_feats, p_tools) = build_drill_plated(board)
+    let p_dir = std.path.join(layers_dir, "drill_plated_f.cu-b.cu")
+    mkdir_p(p_dir)
+    if !write_file(std.path.join(p_dir, "features"), p_feats) { return false }
+    if !write_file(std.path.join(p_dir, "tools"), p_tools) { return false }
+    if !write_file(std.path.join(p_dir, "attrlist"), "UNITS=MM\n") { return false }
+    push_matrix_layer(mut matrix, row, "BOARD", "DRILL", "drill_plated_f.cu-b.cu", "    START_NAME=f.cu\n    END_NAME=b.cu\n")
+    row += 1
+
+    let rout_dir = std.path.join(layers_dir, "rout")
+    mkdir_p(rout_dir)
+    if !write_file(std.path.join(rout_dir, "features"), build_rout_features(board)) { return false }
+    if !write_file(std.path.join(rout_dir, "attrlist"), "UNITS=MM\n") { return false }
+    push_matrix_layer(mut matrix, row, "BOARD", "ROUT", "rout", "    START_NAME=f.cu\n    END_NAME=b.cu\n")
+    row += 1
+
+    // 6. Misc document layers in KiCad's exact order
+    for lay in [
+        "F.Adhesive", "B.Adhesive",
+        "User.Drawings", "User.Comments", "User.Eco1", "User.Eco2",
+        "Margin", "B.Courtyard", "F.Courtyard", "B.Fab", "F.Fab",
+        "User.1", "User.2", "User.3", "User.4",
+    ] {
+        let lname = odb_layer_name(lay)
+        let ldir = std.path.join(layers_dir, lname)
+        mkdir_p(ldir)
+        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay)) { return false }
+        if !write_file(std.path.join(ldir, "attrlist"), "UNITS=MM\n") { return false }
+        push_matrix_layer(mut matrix, row, "MISC", "DOCUMENT", lname, "")
+        row += 1
+    }
+
+    // 7. Tenting front & back
+    let has_tf = false
+    let has_tb = false
+    for v in board.vias {
+        if v.tent_front { has_tf = true }
+        if v.tent_back { has_tb = true }
+    }
+    if has_tf {
+        let ldir = std.path.join(layers_dir, "tenting_front")
+        mkdir_p(ldir)
+        if !write_file(std.path.join(ldir, "features"), build_tenting_features(board, true)) { return false }
+        if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, "f.cu", true, false, false, false)) { return false }
+        push_matrix_layer(mut matrix, row, "BOARD", "DOCUMENT", "tenting_front", "")
+        row += 1
+    }
+    if has_tb {
+        let ldir = std.path.join(layers_dir, "tenting_back")
+        mkdir_p(ldir)
+        if !write_file(std.path.join(ldir, "features"), build_tenting_features(board, false)) { return false }
+        if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, "b.cu", true, false, false, false)) { return false }
+        push_matrix_layer(mut matrix, row, "BOARD", "DOCUMENT", "tenting_back", "")
+        row += 1
+    }
 
     // Top & Bottom components
     for side in [("comp_+_top", "F.Cu"), ("comp_+_bot", "B.Cu")] {
@@ -744,15 +1483,676 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
         }
     }
 
+    // steps/pcb/netlists/cadnet/netlist
+    if !write_file(std.path.join(net_dir, "netlist"), build_cadnet_netlist(board)) { return false }
+
+    // steps/pcb/eda/data & steps/pcb/eda/shortf
+    let eda_dir = std.path.join(step_dir, "eda")
+    mkdir_p(eda_dir)
+    if !write_file(std.path.join(eda_dir, "data"), build_eda_data(board, cu_layers)) { return false }
+    if !write_file(std.path.join(eda_dir, "shortf"), "") { return false }
+
+    // fonts/standard
+    let fonts_dir = std.path.join(out_dir, "fonts")
+    mkdir_p(fonts_dir)
+    if !write_file(std.path.join(fonts_dir, "standard"), build_standard_font()) { return false }
+
+    // matrix/stackup.xml & matrix/matrix
+    if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "stackup.xml"),
+        build_stackup_xml(board, cu_layers, has_top_parts, has_bot_parts, has_tf, has_tb)) { return false }
     if !write_file(std.path.join(std.path.join(out_dir, "matrix"), "matrix"), matrix.to_str() ?? "") { return false }
     true
 }
 
-test "odb emits fractional-um symbols, 8-deg orientation, and KiCad layer names" {
+test "odb emits fractional-um symbols, 8-deg orientation, sanitized strings, and KiCad layer names" {
     assert(fmt_um(150000) == "150.0")
     assert(fmt_um(125500) == "125.5")
     assert(fmt_um(6250) == "6.25")
     assert(odb_layer_name("F.Cu") == "f.cu")
     assert(odb_layer_name("F.SilkS") == "f.silkscreen")
     assert(odb_layer_name("F.CrtYd") == "f.courtyard")
+    assert(sanitize_odb_str("USB-C / HOST") == "USB-C___HOST")
+    assert(sanitize_odb_str(" - To Computer") == "_-_TO_COMPUTER")
+}
+
+priv fn build_standard_font() -> str {
+    r#"
+XSIZE  0.302000
+YSIZE  0.302000
+OFFSET 0.000000
+CHAR !
+LINE 0.000000 0.000000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 -0.100000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR "
+LINE -0.050000 0.100000 -0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.100000 0.050000 0.200000 P R 0.012000
+ECHAR
+CHAR #
+LINE -0.050000 -0.100000 -0.050000 0.200000 P R 0.012000
+LINE 0.050000 -0.100000 0.050000 0.200000 P R 0.012000
+LINE -0.100000 0.000000 0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR $
+LINE 0.000000 -0.100000 0.000000 0.200000 P R 0.012000
+LINE -0.100000 -0.050000 0.050000 -0.050000 P R 0.012000
+LINE 0.050000 -0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.050000 0.050000 P R 0.012000
+LINE -0.050000 0.050000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 -0.050000 0.150000 P R 0.012000
+LINE -0.050000 0.150000 0.100000 0.150000 P R 0.012000
+ECHAR
+CHAR %
+LINE -0.100000 -0.100000 0.100000 0.200000 P R 0.012000
+LINE -0.075000 0.175000 -0.075000 0.175000 P R 0.012000
+LINE 0.075000 -0.075000 0.075000 -0.075000 P R 0.012000
+ECHAR
+CHAR &
+LINE 0.100000 -0.100000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.000000 0.150000 P R 0.012000
+LINE 0.000000 0.150000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 -0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.000000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.100000 0.000000 P R 0.012000
+ECHAR
+CHAR '
+LINE 0.000000 0.050000 0.050000 0.150000 P R 0.012000
+LINE 0.025000 0.175000 0.025000 0.175000 P R 0.012000
+ECHAR
+CHAR (
+LINE 0.050000 -0.100000 -0.050000 0.000000 P R 0.012000
+LINE -0.050000 0.000000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.050000 0.200000 P R 0.012000
+ECHAR
+CHAR )
+LINE -0.050000 -0.100000 0.050000 0.000000 P R 0.012000
+LINE 0.050000 0.000000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 -0.050000 0.200000 P R 0.012000
+ECHAR
+CHAR *
+LINE -0.100000 -0.050000 0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 0.100000 -0.050000 P R 0.012000
+LINE 0.000000 -0.100000 0.000000 0.200000 P R 0.012000
+ECHAR
+CHAR +
+LINE -0.100000 0.050000 0.100000 0.050000 P R 0.012000
+LINE 0.000000 -0.050000 0.000000 0.150000 P R 0.012000
+ECHAR
+CHAR ,
+LINE 0.000000 -0.100000 0.050000 0.000000 P R 0.012000
+LINE 0.025000 0.025000 0.025000 0.025000 P R 0.012000
+ECHAR
+CHAR -
+LINE -0.100000 0.050000 0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR .
+LINE 0.025000 -0.075000 0.025000 -0.075000 P R 0.012000
+ECHAR
+CHAR /
+LINE -0.100000 -0.050000 0.100000 0.150000 P R 0.012000
+ECHAR
+CHAR 0
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 0.100000 0.150000 P R 0.012000
+ECHAR
+CHAR 1
+LINE -0.050000 0.150000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.000000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR 2
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR 3
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE 0.100000 0.200000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 0.000000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR 4
+LINE 0.050000 -0.100000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 -0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.000000 0.100000 0.000000 P R 0.012000
+ECHAR
+CHAR 5
+LINE 0.100000 0.200000 -0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.200000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR 6
+LINE 0.100000 0.200000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR 7
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE 0.100000 0.200000 -0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR 8
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.050000 0.050000 0.050000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE -0.100000 0.150000 -0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.000000 -0.100000 -0.050000 P R 0.012000
+LINE 0.100000 0.000000 0.100000 -0.050000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE -0.050000 0.200000 -0.100000 0.150000 P R 0.012000
+LINE 0.050000 0.050000 0.100000 0.100000 P R 0.012000
+LINE -0.050000 0.050000 -0.100000 0.100000 P R 0.012000
+LINE 0.050000 0.050000 0.100000 0.000000 P R 0.012000
+LINE -0.050000 0.050000 -0.100000 0.000000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR 9
+LINE -0.100000 -0.100000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 -0.050000 0.050000 P R 0.012000
+LINE -0.050000 0.050000 0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR :
+LINE 0.000000 0.012000 0.000000 0.012000 P R 0.012000
+LINE 0.000000 -0.025000 0.000000 -0.025000 P R 0.012000
+ECHAR
+CHAR ;
+LINE 0.000000 0.025000 -0.050000 -0.100000 P R 0.012000
+LINE 0.000000 0.025000 0.000000 0.025000 P R 0.012000
+LINE 0.000000 0.175000 0.000000 0.175000 P R 0.012000
+ECHAR
+CHAR <
+LINE 0.100000 0.200000 -0.050000 0.050000 P R 0.012000
+LINE -0.050000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR =
+LINE -0.100000 0.100000 0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.000000 0.100000 0.000000 P R 0.012000
+ECHAR
+CHAR >
+LINE -0.100000 0.200000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR ?
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 0.000000 0.000000 P R 0.012000
+LINE 0.000000 -0.100000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR @
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.000000 0.000000 P R 0.012000
+LINE 0.000000 0.000000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR A
+LINE -0.100000 -0.100000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.050000 0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR B
+LINE -0.100000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.100000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.050000 0.050000 0.050000 P R 0.012000
+ECHAR
+CHAR C
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+ECHAR
+CHAR D
+LINE -0.100000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.100000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.050000 0.200000 P R 0.012000
+ECHAR
+CHAR E
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.050000 0.050000 0.050000 P R 0.012000
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR F
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.050000 0.050000 0.050000 P R 0.012000
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR G
+LINE -0.050000 0.200000 0.100000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.050000 P R 0.012000
+ECHAR
+CHAR H
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE 0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.050000 0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR I
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.000000 0.200000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR J
+LINE 0.100000 0.200000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR K
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE 0.100000 0.200000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR L
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR M
+LINE -0.100000 -0.100000 -0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.200000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 0.100000 0.200000 P R 0.012000
+LINE 0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR N
+LINE -0.100000 -0.100000 -0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 0.100000 0.200000 P R 0.012000
+ECHAR
+CHAR O
+LINE -0.100000 -0.050000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR P
+LINE -0.100000 -0.100000 -0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR Q
+LINE -0.100000 -0.050000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE 0.000000 0.000000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR R
+LINE -0.100000 -0.100000 -0.100000 0.200000 P R 0.012000
+LINE -0.100000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE 0.100000 0.150000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.100000 0.050000 P R 0.012000
+LINE -0.050000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR S
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.050000 0.050000 P R 0.012000
+LINE 0.050000 0.050000 -0.050000 0.050000 P R 0.012000
+LINE -0.050000 0.050000 -0.100000 0.100000 P R 0.012000
+LINE -0.100000 0.100000 -0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+ECHAR
+CHAR T
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR U
+LINE -0.100000 0.200000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.100000 0.200000 P R 0.012000
+ECHAR
+CHAR V
+LINE -0.100000 0.200000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.100000 0.200000 P R 0.012000
+ECHAR
+CHAR W
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 0.100000 0.200000 P R 0.012000
+ECHAR
+CHAR X
+LINE -0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 0.200000 P R 0.012000
+ECHAR
+CHAR Y
+LINE -0.100000 0.200000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 0.100000 0.200000 P R 0.012000
+LINE 0.000000 0.050000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR Z
+LINE -0.100000 0.200000 0.100000 0.200000 P R 0.012000
+LINE 0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR [
+LINE 0.050000 0.200000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR \
+LINE -0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR ]
+LINE -0.050000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR ^
+LINE -0.100000 0.100000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR _
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR `
+LINE -0.050000 0.200000 0.000000 0.050000 P R 0.012000
+ECHAR
+CHAR a
+LINE -0.050000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 0.000000 P R 0.012000
+LINE -0.050000 0.000000 0.100000 0.000000 P R 0.012000
+ECHAR
+CHAR b
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 -0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR c
+LINE 0.100000 0.100000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR d
+LINE 0.100000 0.200000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 0.100000 0.050000 P R 0.012000
+ECHAR
+CHAR e
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.000000 P R 0.012000
+LINE 0.050000 0.000000 -0.100000 0.000000 P R 0.012000
+ECHAR
+CHAR f
+LINE -0.050000 -0.100000 -0.050000 0.150000 P R 0.012000
+LINE -0.050000 0.150000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.050000 0.200000 P R 0.012000
+LINE 0.050000 0.200000 0.100000 0.150000 P R 0.012000
+LINE -0.100000 0.050000 0.000000 0.050000 P R 0.012000
+ECHAR
+CHAR g
+LINE -0.050000 -0.150000 0.050000 -0.150000 P R 0.012000
+LINE 0.050000 -0.150000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.000000 -0.050000 -0.050000 P R 0.012000
+LINE -0.050000 -0.050000 0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR h
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.050000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR i
+LINE 0.000000 0.100000 0.000000 -0.050000 P R 0.012000
+LINE 0.000000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.000000 0.200000 0.000000 0.200000 P R 0.012000
+ECHAR
+CHAR j
+LINE 0.050000 0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.000000 -0.150000 P R 0.012000
+LINE 0.000000 -0.150000 -0.050000 -0.150000 P R 0.012000
+LINE -0.050000 -0.150000 -0.100000 -0.100000 P R 0.012000
+LINE 0.050000 0.200000 0.050000 0.200000 P R 0.012000
+ECHAR
+CHAR k
+LINE -0.100000 0.200000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.000000 0.000000 0.000000 P R 0.012000
+LINE 0.000000 0.000000 0.100000 -0.100000 P R 0.012000
+LINE -0.050000 0.000000 0.050000 0.100000 P R 0.012000
+ECHAR
+CHAR l
+LINE -0.050000 0.200000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.000000 -0.050000 P R 0.012000
+LINE 0.000000 -0.050000 0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR m
+LINE -0.100000 -0.100000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.000000 0.050000 P R 0.012000
+LINE 0.000000 0.050000 0.000000 0.000000 P R 0.012000
+LINE 0.000000 0.050000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR n
+LINE -0.100000 0.100000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.000000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR o
+LINE -0.100000 -0.050000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR p
+LINE -0.100000 -0.150000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 0.000000 0.050000 -0.050000 P R 0.012000
+LINE 0.050000 -0.050000 -0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR q
+LINE 0.100000 -0.150000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.000000 -0.050000 -0.050000 P R 0.012000
+LINE -0.050000 -0.050000 0.100000 -0.050000 P R 0.012000
+ECHAR
+CHAR r
+LINE -0.100000 0.100000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 0.000000 0.000000 0.100000 P R 0.012000
+LINE 0.000000 0.100000 0.050000 0.050000 P R 0.012000
+ECHAR
+CHAR s
+LINE -0.100000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 -0.050000 0.050000 0.000000 P R 0.012000
+LINE 0.050000 0.000000 -0.050000 0.000000 P R 0.012000
+LINE -0.050000 0.000000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR t
+LINE -0.050000 0.200000 -0.050000 -0.050000 P R 0.012000
+LINE -0.050000 -0.050000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 -0.050000 P R 0.012000
+LINE -0.100000 0.100000 0.050000 0.100000 P R 0.012000
+ECHAR
+CHAR u
+LINE -0.100000 0.100000 -0.100000 -0.050000 P R 0.012000
+LINE -0.100000 -0.050000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.100000 0.000000 P R 0.012000
+LINE 0.100000 -0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR v
+LINE -0.100000 0.100000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR w
+LINE -0.100000 0.100000 -0.050000 -0.100000 P R 0.012000
+LINE -0.050000 -0.100000 0.000000 0.000000 P R 0.012000
+LINE 0.000000 0.000000 0.050000 -0.100000 P R 0.012000
+LINE 0.050000 -0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR x
+LINE -0.100000 0.100000 0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 0.100000 P R 0.012000
+ECHAR
+CHAR y
+LINE -0.100000 0.100000 -0.100000 0.000000 P R 0.012000
+LINE -0.100000 0.000000 -0.050000 -0.050000 P R 0.012000
+LINE -0.050000 -0.050000 0.100000 -0.050000 P R 0.012000
+LINE 0.100000 0.100000 0.100000 -0.100000 P R 0.012000
+LINE 0.100000 -0.100000 0.050000 -0.150000 P R 0.012000
+LINE 0.050000 -0.150000 -0.050000 -0.150000 P R 0.012000
+ECHAR
+CHAR z
+LINE -0.100000 0.100000 0.100000 0.100000 P R 0.012000
+LINE 0.100000 0.100000 -0.100000 -0.100000 P R 0.012000
+LINE -0.100000 -0.100000 0.100000 -0.100000 P R 0.012000
+ECHAR
+CHAR {
+LINE 0.050000 0.200000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 -0.050000 0.150000 P R 0.012000
+LINE -0.050000 0.150000 -0.050000 0.100000 P R 0.012000
+LINE -0.050000 0.100000 -0.100000 0.050000 P R 0.012000
+LINE -0.100000 0.050000 -0.050000 0.000000 P R 0.012000
+LINE -0.050000 0.000000 -0.050000 -0.050000 P R 0.012000
+LINE -0.050000 -0.050000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR |
+LINE 0.000000 0.200000 0.000000 -0.100000 P R 0.012000
+ECHAR
+CHAR }
+LINE -0.050000 0.200000 0.000000 0.200000 P R 0.012000
+LINE 0.000000 0.200000 0.050000 0.150000 P R 0.012000
+LINE 0.050000 0.150000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.050000 P R 0.012000
+LINE 0.100000 0.050000 0.050000 0.000000 P R 0.012000
+LINE 0.050000 0.000000 0.050000 -0.050000 P R 0.012000
+LINE 0.050000 -0.050000 0.000000 -0.100000 P R 0.012000
+LINE 0.000000 -0.100000 -0.050000 -0.100000 P R 0.012000
+ECHAR
+CHAR ~
+LINE -0.100000 0.150000 -0.050000 0.200000 P R 0.012000
+LINE -0.050000 0.200000 0.050000 0.100000 P R 0.012000
+LINE 0.050000 0.100000 0.100000 0.150000 P R 0.012000
+ECHAR
+"#
 }
