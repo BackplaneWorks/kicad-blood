@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Compare plotted SVG and PDF files with kicad-cli's, shape by shape and as pictures.
 
-    plot_diff.py BLOOD_CLI|kicad-cli [sch-svg|sch-pdf|pcb-svg|pcb-pdf ...] [-v] [--keep DIR] [BOARD ...]
+    plot_diff.py BLOOD_CLI|kicad-cli [CASE ...] [-v] [--keep DIR] [BOARD ...]
 
 SVG: every shape, with the style it is drawn in, must be in both files the same
 number of times, to the last printed digit. A text counts as one shape, with its
 hidden string and all its strokes. The order of shapes is KiCad's own R-tree order,
 so it is checked by the picture instead: overlapping shapes in another order give
 other pixels. Which of two crossing wires is on top follows from that order alone, so
-up to ORDER pixels a page may differ when every shape matches; they are still reported. PDF: the same comparison on each page's drawing operators and picture.
+up to ORDER pixels a page may differ when every shape matches; they are still reported. PDF:
+the same comparison on each page's drawing operators, with the glyphs they draw, and the
+links, menus, bookmarks and document facts.
 """
-import collections, concurrent.futures as cf, hashlib, os, re, shutil, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, hashlib, os, re, shutil, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,10 @@ LAYERS = "F.Cu,B.Cu,F.Silkscreen,F.Mask,F.Fab,Edge.Cuts"
 CASES = {
     "sch-svg": lambda b, out: ["sch", "export", "svg", "-o", f"{out}/", f"{b}.kicad_sch"],
     "sch-pdf": lambda b, out: ["sch", "export", "pdf", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
+    "sch-svg-bare": lambda b, out: ["sch", "export", "svg", "-e", "-n", "-o", f"{out}/", f"{b}.kicad_sch"],
+    "sch-pdf-bare": lambda b, out: ["sch", "export", "pdf", "-e", "-n", "--exclude-pdf-property-popups", "--exclude-pdf-hierarchical-links",
+                                    "--exclude-pdf-metadata", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
+    "sch-pdf-menus": lambda b, out: ["sch", "export", "pdf", "--exclude-pdf-hierarchical-links", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "pcb-svg": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Cu,F.Mask,F.Silkscreen,Edge.Cuts",
                                "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
@@ -67,32 +73,124 @@ def svg_shapes(text):
     return out
 
 
-def pdf_shapes(path):
-    """Drawing operators of each page, each with the graphics state it is drawn in."""
-    out = collections.Counter()
-    for n, (box, stream) in enumerate(pdf_pages(path), 1):
-        out[f"page {n} {box}"] += 1
-        state, points = {}, []
-        for line in stream.splitlines():
-            op = line.rsplit(None, 1)[-1] if line.strip() else ""
-            if op in ("w", "RG", "rg", "d", "J", "j", "gs", "cm", "Tr"):
-                state[op] = line
-            elif op:
-                points.append(line)
-            if op in ("S", "s", "f", "f*", "B", "b", "B*", "b*", "n", "ET", "Do", "Q", "h"):
-                out[f"{n} {sorted(state.items())}\n" + "\n".join(points)] += 1
-                points = []
+def pdf_objects(path):
+    """Every object of the file by number, as (dictionary text, stream bytes)."""
+    data = path.read_bytes()
+    start = int(re.search(rb"startxref\n(\d+)", data)[1])
+    count = int(re.match(rb"xref\n0 (\d+)\n", data[start:])[1])
+    table = data[data.index(b"\n", start + 5) + 1:]
+    out = {}
+    for n in range(1, count):
+        at = int(table[20 * n:20 * n + 10])
+        head = b"%d 0 obj\n" % n
+        if data[at:at + len(head)] != head:
+            raise ValueError(f"{path}: the table is wrong about object {n}")
+        at += len(head)
+        end = data.index(b"endobj", at)
+        mark = data.find(b"stream\n", at, end)
+        if mark >= 0:
+            text = data[at:mark].decode("latin1")
+            size, ref = re.search(r"/Length (\d+)( 0 R)?", text).groups()
+            size = int(data[int(table[20 * int(size):][:10]):][:40].split(b"\n", 2)[1]) if ref else int(size)
+            body = data[mark + 7:mark + 7 + size]
+            out[n] = text, zlib.decompress(body) if "FlateDecode" in text else body
+        else:
+            out[n] = data[at:end].decode("latin1"), b""
+    return out, re.search(rb"/Root (\d+)", data)[1], re.search(rb"/Info (\d+)", data)[1]
+
+
+def pdf_fonts(objects):
+    """Resource name -> what each code draws and which text it stands for."""
+    out = {}
+    for text, _ in objects.values():
+        name = re.search(r"/Subtype /Type3\n/Name /(\w+)", text)
+        if not name:
+            continue
+        procs = dict(re.findall(r"/([.\w]+) (\d+) 0 R", objects[int(re.search(r"/CharProcs (\d+)", text)[1])][0]))
+        names = re.search(r"/Differences \[ 0 (.*?) \]", text)[1].split()
+        widths = re.search(r"/Widths \[(.*?)\]", text)[1].split()
+        chars = dict(re.findall(r"<(\w\w)> <(\w+)>", objects[int(re.search(r"/ToUnicode (\d+)", text)[1])][1].decode()))
+        out[name[1]] = [(chars.get(f"{k:02X}"), widths[k], objects[int(procs[g[1:]])][1].decode())
+                        for k, g in enumerate(names)]
     return out
 
 
-def pdf_pages(path):
-    info = subprocess.run(["mutool", "show", path, "pages"], capture_output=True, text=True).stdout
-    for page in re.findall(r"= (\d+) 0 R", info):
-        dic = subprocess.run(["mutool", "show", path, page], capture_output=True, text=True).stdout
-        box = re.search(r"/MediaBox \[.*?\]", dic)
-        body = re.search(r"/Contents (\d+)", dic)
-        stream = subprocess.run(["mutool", "show", "-b", path, body[1]], capture_output=True).stdout
-        yield box and box[0], stream.decode("latin1")
+def pdf_words(line, fonts):
+    """The line with every shown byte replaced by its character and drawing."""
+    def shown(m):
+        raw = re.sub(rb"\\([0-7]{3}|.)", lambda e: bytes([int(e[1], 8)]) if len(e[1]) == 3 else e[1], m[3].encode("latin1"))
+        glyphs = [fonts[m[1]][k] for k in raw]
+        return f"{m[2]} Tf {''.join(chr(int(g[0], 16)) for g in glyphs)!r} {hashlib.sha1(repr(glyphs).encode()).hexdigest()[:12]}"
+    return re.sub(r"/(KiCadStroke\d+) (\S+) Tf \(((?:\\.|[^\\)])*)\) Tj", shown, line)
+
+
+def pdf_shapes(path):
+    """Each page's drawing operators, every one with the graphics state it is drawn in,
+    and what the file holds besides: links, menus, bookmarks and what it says about itself."""
+    objects, root, info = pdf_objects(path)
+    fonts = pdf_fonts(objects)
+    alpha = {str(n): re.search(r"/ca (\S+)", t)[1] for n, (t, _) in objects.items() if "/ExtGState /ca" in t}
+    images = {}
+    for n, (t, body) in objects.items():
+        if "/Subtype /Image" in t:
+            mask = re.search(r"/SMask (\d+)", t)
+            parts = [re.search(r"/Width \d+\n/Height \d+", t)[0], body, objects[int(mask[1])][1] if mask else b""]
+            images[f"/Im{n} Do"] = "Do " + hashlib.sha1(repr(parts).encode()).hexdigest()
+    out = collections.Counter()
+    tree = objects[int(re.search(r"/Pages (\d+)", objects[int(root)][0])[1])][0]
+    pages = [int(n) for n in re.findall(r"(\d+) 0 R", tree)]
+    order = {str(p): f"page {n}" for n, p in enumerate(pages, 1)}
+    target = lambda t: re.sub(r"(\d+) 0 R", lambda m: order[m[1]], t)
+    for n, page in enumerate(pages, 1):
+        dic = objects[page][0]
+        out[f"page {n} " + re.search(r"/MediaBox \[.*?\]", dic)[0]] += 1
+        state, points = {"d": "[] 0 d", "gs": "1"}, []
+        for line in objects[int(re.search(r"/Contents (\d+)", dic)[1])][1].decode("latin1").splitlines():
+            op = line.rsplit(None, 1)[-1] if line.strip() else ""
+            if op == "gs":
+                state[op] = alpha[line[3:-3]]
+            elif op in ("w", "RG", "rg", "d", "J", "j", "cm", "Tr"):
+                if op == "RG" and " rg " in line:
+                    state["rg"], line = line.split(" rg ")[0] + " rg", line.split(" rg ")[1]
+                state[op] = line
+            elif op:
+                points.append(images[line] if op == "Do" else pdf_words(line, fonts))
+            if op in ("S", "s", "f", "f*", "B", "b", "B*", "b*", "n", "ET", "Do", "Q", "h"):
+                out[f"{n} {sorted(state.items())}\n" + "\n".join(points)] += 1
+                points = []
+        notes = re.search(r"/Annots (\d+)", dic)
+        for k in re.findall(r"(\d+) 0 R", objects[int(notes[1])][0]) if notes else []:
+            note = objects[int(k)][0]
+            out[f"{n} note {re.sub(r'(?<=/Dest .)(.*?)(?= /)', lambda m: target(m[0]), note)}"] += 1
+    out["about " + re.sub(r"/CreationDate \(D:\d{4}(:\d\d){5}\)", "/CreationDate", objects[int(info)][0])] += 1
+    catalog = objects[int(root)][0]
+    out["catalog " + re.sub(r"\d+ 0 R", "", catalog)] += 1
+    out["script " + objects[int(re.search(r"/Names (\d+)", catalog)[1])][0]] += 1
+
+    def walk(n, above):
+        prev = None
+        while n:
+            t = objects[n][0]
+            link = {k: int(v) for k, v in re.findall(r"/(\w+) (\d+) 0 R", t)}
+            count = re.search(r"/Count (\S+)", t)
+            title = re.search(r"/Title (.*)", t)[1]
+            if link.get("Prev") != prev:
+                raise ValueError(f"{path}: bookmark {n} is chained wrongly")
+            goal = target(objects[link["A"]][0])
+            # A group of bookmarks opens whatever the bookmark before it does, so where it
+            # leads depends on the drawing order alone.
+            if count and "/FitR" in goal:
+                goal = "the bookmark drawn last"
+            out[f"bookmark {above + [title]} {count and count[1]} {goal}"] += 1
+            titles.append((len(above), title))
+            walk(link.get("First"), above + [title])
+            prev, n = n, link.get("Next")
+    titles = []
+    top = objects[int(re.search(r"/Outlines (\d+)", catalog)[1])][0]
+    out["outline " + re.search(r"/Count \d+", top)[0]] += 1
+    walk(int(re.search(r"/First (\d+)", top)[1]), [])
+    out["bookmarks in order " + hashlib.sha1(repr(titles).encode()).hexdigest()] += 1
+    return out
 
 
 def pictures(path, work):
