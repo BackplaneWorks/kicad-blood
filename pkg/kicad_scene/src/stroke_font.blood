@@ -1,0 +1,393 @@
+namespace kicad_scene
+
+/// One continuous stroked polyline in nanometre coordinates (`points[first..first+count]`).
+/// Single-point runs (`count == 1`) represent a dot (zero-length round-cap stroke).
+@repr(C) @derive(Copy)
+pub struct StrokeRun {
+    pub first: u32
+    pub count: u32
+}
+
+/// Flattened stroked text: polylines referencing a flat nanometre point buffer.
+pub struct StrokedText {
+    pub runs: Vec<StrokeRun>
+    pub points: Vec<Pt>
+}
+
+/// Text layout parameters in KiCad nanometre / microdegree units.
+/// `flags` uses kicad_scene's `LEFT`, `RIGHT`, `TOP`, `BOTTOM`, `MIRROR`, `BOLD`, `ITALIC`.
+/// `spacing` is line spacing in millionths (`1_000_000` = 1.0x; `<= 0` defaults to `1_000_000`).
+@derive(Copy)
+pub struct TextStyle {
+    pub width: i64
+    pub height: i64
+    pub thick: i64
+    pub angle: i64
+    pub spacing: i64
+    pub flags: u32
+}
+
+priv const STROKE_UNIT: f64 = 21.0
+priv const STROKE_SMALL: f64 = 0.8
+priv const STROKE_SUB_DROP: f64 = 0.15
+priv const STROKE_SUPER_DROP: f64 = -0.35
+priv const STROKE_ITALIC_TILT: f64 = 0.125
+priv const STROKE_OVERBAR_Y: f64 = 1.23
+priv const STROKE_OVERBAR_TRIM: f64 = 0.1
+priv const STROKE_PAGE: u64 = 64
+
+priv fn line_at(data: str, page_off: u64, skip: u64) -> str {
+    let i = page_off
+    let left = skip
+    let n = data.len()
+    while left > 0 && i < n {
+        if data.byte(i) == '\n' { left -= 1 }
+        i += 1
+    }
+    let start = i
+    while i < n && data.byte(i) != '\n' { i += 1 }
+    if i > start { data[start..i].clone() } else { "" }
+}
+
+/// Raw Newstroke glyph string for `cp` directly from KiCad's Newstroke table, or `None` if absent.
+priv fn raw_glyph(cp: u32) -> Option<str> {
+    if cp >= 0x20 && cp <= 0x7E {
+        let idx = (cp - 0x20).to_u64()
+        let lo = NEWSTROKE_ASCII_OFF[idx].to_u64()
+        let hi = NEWSTROKE_ASCII_OFF[idx + 1].to_u64()
+        if hi > lo + 1 { return .Some(NEWSTROKE_NON_CJK[lo..hi - 1].clone()) }
+        return .None
+    }
+    if cp >= 0x4E00 && cp <= 0x9FFF {
+        let idx = (cp - 0x4E00).to_u64()
+        let page = idx / STROKE_PAGE
+        let rem = idx % STROKE_PAGE
+        let g = line_at(NEWSTROKE_CJK, NEWSTROKE_CJK_PAGE_OFF[page].to_u64(), rem)
+        return if g.len() >= 2 { .Some(g) } else { .None }
+    }
+    for b in 1..NEWSTROKE_BLOCK_COUNT {
+        let lo = NEWSTROKE_BLOCK_LO[b]
+        if cp < lo { break }
+        if cp <= NEWSTROKE_BLOCK_HI[b] {
+            let idx = NEWSTROKE_BLOCK_BASE[b].to_u64() + (cp - lo).to_u64()
+            let page = idx / STROKE_PAGE
+            let rem = idx % STROKE_PAGE
+            let g = line_at(NEWSTROKE_NON_CJK, NEWSTROKE_PAGE_OFF[page].to_u64(), rem)
+            return if g.len() >= 2 { .Some(g) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Equivalent codepoint fallbacks for common Unicode variants not directly in Newstroke.
+priv fn fallback_cp(cp: u32) -> u32 {
+    if cp == 0x2126 { return 0x03A9 } // OHM SIGN -> GREEK CAPITAL OMEGA
+    if cp == 0x03A9 { return 0x2126 }
+    if cp == 0x00B5 { return 0x03BC } // MICRO SIGN -> GREEK SMALL MU
+    if cp == 0x03BC { return 0x00B5 }
+    if cp == 0x2010 || cp == 0x2011 || cp == 0x2012 || cp == 0x2212 { return 0x2013 } // hyphens/minus -> en-dash
+    if cp == 0x2015 { return 0x2014 } // horizontal bar -> em-dash
+    if cp == 0x2018 || cp == 0x2019 || cp == 0x2032 { return 0x0027 } // curly single quotes/prime -> '
+    if cp == 0x201C || cp == 0x201D || cp == 0x2033 { return 0x0022 } // curly double quotes -> "
+    if cp == 0x2022 || cp == 0x2219 || cp == 0x30FB { return 0x00B7 } // bullets -> middle dot
+    if cp == 0x00A0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x3000 { return 0x0020 }
+    if cp >= 0xFF01 && cp <= 0xFF5E { return cp - 0xFEE0 } // fullwidth ASCII
+    0
+}
+
+/// Look up the KiCad Newstroke glyph string for `cp`.
+/// Never falls back to `?` for non-ASCII characters: returns the exact Newstroke glyph,
+/// an equivalent Unicode variant if available, or the standard missing-glyph box `□`.
+pub fn newstroke_glyph(cp: u32) -> str {
+    if raw_glyph(cp) is .Some(g) { return g }
+    let alt = fallback_cp(cp)
+    if alt != 0 {
+        if raw_glyph(alt) is .Some(g) { return g }
+    }
+    NEWSTROKE_BOX.clone()
+}
+
+/// Returns true when `cp` resolves to a real Newstroke glyph (not the missing-glyph box).
+pub fn has_newstroke_glyph(cp: u32) -> bool {
+    if raw_glyph(cp) is .Some(_) { return true }
+    let alt = fallback_cp(cp)
+    if alt != 0 {
+        if raw_glyph(alt) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn glyph_coord(c: u8) -> f64 { c.to_f64() - 82.0 }
+
+priv fn glyph_advance(g: str) -> f64 {
+    if g.len() < 2 { return 0.0 }
+    (glyph_coord(g.byte(1)) - glyph_coord(g.byte(0))) / STROKE_UNIT
+}
+
+priv fn markup_var(name: str) -> u32 {
+    if name == "slash" { return 47 }
+    if name == "backslash" { return 92 }
+    if name == "dblquote" { return 34 }
+    if name == "quote" { return 39 }
+    if name == "lt" { return 60 }
+    if name == "gt" { return 62 }
+    if name == "colon" { return 58 }
+    if name == "comma" { return 44 }
+    if name == "space" { return 32 }
+    if name == "tab" { return 9 }
+    if name == "return" { return 10 }
+    if name == "brl" { return 123 }
+    if name == "brr" { return 125 }
+    0
+}
+
+priv struct StrokePen {
+    runs: Vec<StrokeRun>
+    points: Vec<Pt>
+    draw: bool
+    origin: Pt
+    c: f64
+    s: f64
+    mirror: bool
+    italic: bool
+    st: TextStyle
+}
+
+priv fn pen_settle(p: StrokePen, x: f64, y: f64) -> Pt {
+    let lx = x - p.origin.x.to_f64()
+    let ly = y - p.origin.y.to_f64()
+    if p.mirror { lx = -lx }
+    let rx = round(lx * p.c + ly * p.s)
+    let ry = round(ly * p.c - lx * p.s)
+    Pt { x: p.origin.x + rx, y: p.origin.y + ry }
+}
+
+priv fn pen_push_run(mut p: StrokePen, start: u64) {
+    let end = p.points.len()
+    if end > start {
+        p.runs.push(StrokeRun { first: start.to_u32(), count: (end - start).to_u32() })
+    }
+}
+
+priv fn pen_ink(mut p: StrokePen, g: str, cur: Pt, w: f64, h: f64) {
+    if g.len() < 4 { return }
+    let gx0 = glyph_coord(g.byte(0)) / STROKE_UNIT
+    let tilt = if p.italic { STROKE_ITALIC_TILT } else { 0.0 }
+    let run_start = p.points.len()
+    let i: u64 = 2
+    while i + 1 < g.len() {
+        if g.byte(i) == ' ' && g.byte(i + 1) == 'R' {
+            pen_push_run(mut p, run_start)
+            run_start = p.points.len()
+        } else {
+            let gy = (glyph_coord(g.byte(i + 1)) - 8.0) / STROKE_UNIT * h
+            let gx = (glyph_coord(g.byte(i)) / STROKE_UNIT - gx0) * w - gy * tilt
+            p.points.push(pen_settle(p, cur.x.to_f64() + gx, cur.y.to_f64() + gy))
+        }
+        i += 2
+    }
+    pen_push_run(mut p, run_start)
+}
+
+priv fn pen_overbar(mut p: StrokePen, x0: i64, x1: i64, y: i64, shift: i64) {
+    if !p.draw || x1 <= x0 { return }
+    let scale = if shift != 0 { STROKE_SMALL } else { 1.0 }
+    let w = p.st.width.to_f64() * scale
+    let h = p.st.height.to_f64() * scale
+    let trim = w * STROKE_OVERBAR_TRIM
+    let top = y.to_f64() - h * STROKE_OVERBAR_Y
+    let ax = x0.to_f64() + trim
+    let bx = x1.to_f64() - trim
+    if bx <= ax {
+        ax = x0.to_f64()
+        bx = x1.to_f64()
+    }
+    let start = p.points.len()
+    p.points.push(pen_settle(p, ax, top))
+    p.points.push(pen_settle(p, bx, top))
+    pen_push_run(mut p, start)
+}
+
+priv fn pen_run_cp(mut p: StrokePen, cp: u32, cur: Pt, at_x: i64, w: f64, h: f64, space: f64, mut count: i64) -> Pt {
+    let out = cur
+    if cp == 9 {
+        count = (count / 4 + 1) * 4 - 1
+        let to = at_x + p.st.width * count + round(p.st.width.to_f64() * space)
+        while p.st.width > 0 && to <= out.x {
+            count += 4
+            to += p.st.width * 4
+        }
+        out.x = to
+    } else if cp == 32 {
+        out.x += round(w * space)
+    } else {
+        let g = newstroke_glyph(cp)
+        if p.draw { pen_ink(mut p, g, out, w, h) }
+        out.x += round(glyph_advance(g) * w)
+    }
+    out
+}
+
+priv fn pen_run(mut p: StrokePen, text: str, at: Pt, shift: i64) -> Pt {
+    let w = p.st.width.to_f64()
+    let h = p.st.height.to_f64()
+    let cur = at
+    if shift != 0 {
+        w *= STROKE_SMALL
+        h *= STROKE_SMALL
+        cur.y += round(h * (if shift < 0 { STROKE_SUB_DROP } else { STROKE_SUPER_DROP }))
+    }
+    let space = glyph_advance(newstroke_glyph(32))
+    let count: i64 = 0
+    for c in text.chars() {
+        cur = pen_run_cp(mut p, c, cur, at.x, w, h, space, mut count)
+        count += 1
+    }
+    Pt { x: cur.x, y: at.y }
+}
+
+priv fn find_closing_brace(b: str, i: u64) -> u64 {
+    let depth: u64 = 1
+    let k = i
+    while k < b.len() {
+        if b.byte(k) == '{' { depth += 1 }
+        else if b.byte(k) == '}' {
+            depth -= 1
+            if depth == 0 { return k }
+        }
+        k += 1
+    }
+    b.len()
+}
+
+/// Lay out and optionally draw one line with `~{}`, `_{}`, `^{}`, and `{var}` markup.
+priv fn pen_marked(mut p: StrokePen, text: str, at: Pt, shift: i64) -> Pt {
+    let cur = at
+    let from: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if (c == '~' || c == '_' || c == '^') && i + 1 < n && text.byte(i + 1) == '{' {
+            let end = find_closing_brace(text, i + 2)
+            if end < n {
+                if i > from { cur = pen_run(mut p, text[from..i], cur, shift) }
+                let start = cur
+                let level = if c == '_' { -1 } else if c == '^' { 1 } else { shift }
+                cur = pen_marked(mut p, text[i + 2..end], cur, level)
+                if c == '~' { pen_overbar(mut p, start.x, cur.x, start.y, shift) }
+                i = end + 1
+                from = i
+                continue
+            }
+        } else if c == '{' {
+            let end = find_closing_brace(text, i + 1)
+            if end < n {
+                let v = markup_var(text[i + 1..end])
+                if v != 0 && v != 10 {
+                    if i > from { cur = pen_run(mut p, text[from..i], cur, shift) }
+                    let w = p.st.width.to_f64()
+                    let h = p.st.height.to_f64()
+                    let pt = cur
+                    if shift != 0 {
+                        w *= STROKE_SMALL
+                        h *= STROKE_SMALL
+                        pt.y += round(h * (if shift < 0 { STROKE_SUB_DROP } else { STROKE_SUPER_DROP }))
+                    }
+                    let space = glyph_advance(newstroke_glyph(32))
+                    let dummy_count: i64 = 0
+                    let next = pen_run_cp(mut p, v, pt, cur.x, w, h, space, mut dummy_count)
+                    cur = Pt { x: next.x, y: cur.y }
+                    i = end + 1
+                    from = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if from < n { cur = pen_run(mut p, text[from..n], cur, shift) }
+    cur
+}
+
+/// Exact single-line advance width in nanometres (accounting for Newstroke glyph widths and markup).
+pub fn text_line_width(line: str, glyph_width: i64) -> i64 {
+    let st = TextStyle { width: glyph_width, height: glyph_width, thick: 0, angle: 0, spacing: 1_000_000, flags: 0 }
+    let p = StrokePen {
+        runs: [], points: [], draw: false, origin: Pt { x: 0, y: 0 },
+        c: 1.0, s: 0.0, mirror: false, italic: false, st
+    }
+    pen_marked(mut p, line, Pt { x: 0, y: 0 }, 0).x
+}
+
+/// Stroke `text` anchored at `at` (nanometres) using KiCad's full Newstroke + Unicode/CJK font.
+pub fn stroke_text(text: str, at: Pt, style: TextStyle) -> StrokedText {
+    if text.is_empty() || style.width <= 0 || style.height <= 0 {
+        return StrokedText { runs: [], points: [] }
+    }
+    let expanded = if text.contains("{return}") { text.replace("{return}", "\n") } else { text.clone() }
+    let rows: Vec<str> = []
+    for r in expanded.split("\n") { rows.push(r.clone()) }
+    let sp = if style.spacing > 0 { style.spacing.to_f64() / 1_000_000.0 } else { 1.0 }
+    let step = round(style.height.to_f64() * 1.68 * 0.9583 * sp)
+    let tall = round(style.height.to_f64() * 1.17)
+    if rows.len() > 1 { tall += step * (rows.len() - 1).to_i64() }
+    let dx = round(style.thick.to_f64() / 1.52)
+    let dy = round(style.height.to_f64() - style.thick.to_f64() * 0.052)
+    if style.flags & TOP != 0 {
+        // top-aligned: dy already places baseline below top
+    } else if style.flags & BOTTOM != 0 {
+        dy -= tall
+    } else {
+        dy -= tall / 2
+    }
+    let (c, s) = turn(style.angle)
+    let p = StrokePen {
+        runs: [], points: [], draw: true, origin: at,
+        c, s, mirror: style.flags & MIRROR != 0, italic: style.flags & ITALIC != 0, st: style
+    }
+    for i in 0..rows.len() {
+        let x: i64 = if style.flags & LEFT != 0 {
+            dx
+        } else if style.flags & RIGHT != 0 {
+            -(text_line_width(rows[i], style.width) + dx)
+        } else {
+            -text_line_width(rows[i], style.width) / 2
+        }
+        let _ = pen_marked(mut p, rows[i], Pt { x: at.x + x, y: at.y + dy + i.to_i64() * step }, 0)
+    }
+    StrokedText { runs: move p.runs, points: move p.points }
+}
+
+/// Stroke a `TEXT` primitive from a `Scene`.
+pub fn stroke_prim(s: Scene, p: Prim) -> StrokedText {
+    if p.kind != TEXT || p.count == 0 { return StrokedText { runs: [], points: [] } }
+    let text = std.text.from_utf8_lossy(s.strings.view_of()[p.first.to_u64()..(p.first + p.count).to_u64()])
+    let st = TextStyle {
+        width: p.x1, height: p.y1, thick: p.width,
+        angle: p.x2, spacing: p.y2, flags: p.flags
+    }
+    stroke_text(text, Pt { x: p.x0, y: p.y0 }, st)
+}
+
+/// Exact tight bounding box of stroked `text` in nanometres (including half-stroke width).
+pub fn text_bounds(text: str, at: Pt, style: TextStyle) -> Option<kicad_geom.Box> {
+    let stroked = stroke_text(text, at, style)
+    if stroked.points.is_empty() { return .None }
+    let half = if style.thick > 0 { style.thick / 2 } else { 0 }
+    let min_x = stroked.points[0].x
+    let max_x = min_x
+    let min_y = stroked.points[0].y
+    let max_y = min_y
+    for i in 1..stroked.points.len() {
+        let pt = stroked.points[i]
+        if pt.x < min_x { min_x = pt.x }
+        if pt.x > max_x { max_x = pt.x }
+        if pt.y < min_y { min_y = pt.y }
+        if pt.y > max_y { max_y = pt.y }
+    }
+    .Some(kicad_geom.Box {
+        lo: kicad_geom.Point { x: min_x - half, y: min_y - half },
+        hi: kicad_geom.Point { x: max_x + half, y: max_y + half }
+    })
+}

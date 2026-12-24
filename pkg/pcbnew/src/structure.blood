@@ -1,0 +1,1110 @@
+namespace pcbnew.structure
+
+// Physical construction of flex and rigid-flex boards: regional stacks, stiffeners, coverlay,
+// films and bends. It lives in `<board>.kicad_pcb.backplane.json`, never in the board file.
+// Follows the fork's `pcbnew/board_structure.cpp`, messages included.
+
+pub struct Bad { pub why: str }
+
+pub struct Material {
+    pub id: str = ""
+    pub category: str = ""
+    pub material: str = ""
+    pub thickness: i64 = 0
+    pub thinnest: i64 = 0
+    pub thickest: i64 = 0
+    /// Zero when not given.
+    pub er: f64 = 0.0
+    pub loss: f64 = 0.0
+}
+
+/// `copper` is a KiCad copper layer number, or -1 for a dielectric.
+pub struct Layer { pub material: str = "", pub copper: i64 = -1, pub z: i64 = 0 }
+
+pub struct Stack {
+    pub id: str = ""
+    pub name: str = ""
+    pub flex: bool = false
+    pub copper: Vec<i64> = []
+    pub materials: Vec<Material> = []
+    pub layers: Vec<Layer> = []
+    pub continuity: str = ""
+}
+
+pub struct Region { pub id: str = "", pub name: str = "", pub stack: str = "", pub shape: pcbnew.shapes.Poly }
+
+pub struct Boundary { pub id: str = "", pub line: Vec<pcbnew.polygon.Point> }
+
+pub struct Seed { pub owner: str = "", pub at: pcbnew.polygon.Point }
+
+pub struct Stiffener {
+    pub id: str = ""
+    pub owner: str = ""
+    pub shape: pcbnew.shapes.Poly
+    pub material: str = ""
+    pub adhesive: str = ""
+    pub thickness: i64 = 0
+    pub thinnest: i64 = 0
+    pub thickest: i64 = 0
+    pub adhesive_thickness: i64 = 0
+    pub top: bool = true
+    pub role: str = ""
+    pub targets: Vec<str> = []
+}
+
+pub struct Coverlay {
+    pub id: str = ""
+    pub owner: str = ""
+    pub coverage: pcbnew.shapes.Poly
+    pub openings: Vec<pcbnew.shapes.Poly> = []
+    pub material: str = ""
+    pub adhesive: str = ""
+    pub thickness: i64 = 0
+    pub adhesive_thickness: i64 = 0
+    pub top: bool = true
+    pub tolerance: i64 = 0
+}
+
+pub struct Film {
+    pub id: str = ""
+    pub owner: str = ""
+    /// EMI shield, or pressure-sensitive adhesive.
+    pub shield: bool = false
+    pub shape: pcbnew.shapes.Poly
+    pub material: str = ""
+    pub thickness: i64 = 0
+    pub top: bool = true
+    pub ground: str = ""
+}
+
+pub struct Bend {
+    pub id: str = ""
+    pub owner: str = ""
+    pub start: pcbnew.polygon.Point
+    pub end: pcbnew.polygon.Point
+    pub angle: f64 = 0.0
+    pub radius: f64 = 0.0
+    /// Millimetres from the inner face, or -1 for the middle of the stack.
+    pub neutral: f64 = -1.0
+    pub left: bool = true
+    pub order: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub bend: f64 = 0.5
+    pub transition: f64 = 0.75
+    pub crossing: f64 = 80.0
+    pub stiffener: f64 = 0.5
+    pub opening: f64 = 0.05
+    pub stacked: bool = true
+    pub teardrops: bool = false
+}
+
+pub struct Structure {
+    pub stacks: Vec<Stack> = []
+    pub regions: Vec<Region> = []
+    pub boundaries: Vec<Boundary> = []
+    pub seeds: Vec<Seed> = []
+    pub stiffeners: Vec<Stiffener> = []
+    pub coverlays: Vec<Coverlay> = []
+    pub films: Vec<Film> = []
+    pub bends: Vec<Bend> = []
+    pub limits: Limits = Limits {}
+    /// Top-level fields this build does not know.
+    pub unknown: std.json.Value = .Null
+    /// The document as read. Unknown fields inside records come back from here.
+    original: std.json.Value = .Null
+}
+
+// ---- JSON in, with nlohmann's conversions and complaints ----
+
+priv fn type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number",
+        .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object",
+    }
+}
+
+priv fn mismatch(want: str, v: std.json.Value) -> Bad {
+    Bad { why: "[json.exception.type_error.302] type must be $want, but is ${type_name(v)}" }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<view std.json.Value> fails { Bad } {
+    if !v.is_object() { fail Bad { why: "[json.exception.type_error.306] cannot use value() with ${type_name(v)}" } }
+    v.get_view(key)
+}
+
+pub fn text(v: std.json.Value, key: str, or: str) -> str fails { Bad } {
+    let .Some(x) = field(v, key)? else { return or.clone() }
+    x.as_str() ?? fail mismatch("string", x)
+}
+
+/// A whole number. As in C++, fractions are cut off and booleans count as 0 and 1.
+pub fn whole(v: std.json.Value, key: str, or: i64) -> i64 fails { Bad } {
+    let .Some(x) = field(v, key)? else { return or }
+    to_whole(x)?
+}
+
+priv fn to_whole(x: std.json.Value) -> i64 fails { Bad } {
+    if x.as_i64() is .Some(n) { return n }
+    if x.as_bool() is .Some(b) { return if b { 1 } else { 0 } }
+    let .Some(f) = x.as_f64() else { fail mismatch("number", x) }
+    if std.f64.abs(f) < 9.0e18 { f.to_i64() } else { 0 }
+}
+
+pub fn real(v: std.json.Value, key: str, or: f64) -> f64 fails { Bad } {
+    let .Some(x) = field(v, key)? else { return or }
+    x.as_f64() ?? fail mismatch("number", x)
+}
+
+pub fn flag(v: std.json.Value, key: str, or: bool) -> bool fails { Bad } {
+    let .Some(x) = field(v, key)? else { return or }
+    x.as_bool() ?? fail mismatch("boolean", x)
+}
+
+priv fn point_of(v: std.json.Value) -> pcbnew.polygon.Point fails { Bad } {
+    if !v.is_array() || v.len() != 2 { fail Bad { why: "point must be [x,y]" } }
+    let xy: [i64; 2] = [0, 0]
+    for i in 0..2 {
+        let n = if v.at_view(i) is .Some(x) { whole_only(x) } else { Option<i64>.None }
+        let .Some(c) = n else { fail Bad { why: "coordinate must be an integer in the board coordinate range" } }
+        if c < -2147483648 || c > 2147483647 { fail Bad { why: "coordinate must be an integer in the board coordinate range" } }
+        xy[i] = c
+    }
+    pcbnew.polygon.point(xy[0], xy[1])
+}
+
+/// A number written without a fraction or an exponent.
+priv fn whole_only(v: std.json.Value) -> Option<i64> {
+    let .Number { value } = v else { return .None }
+    if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { return .None }
+    v.as_i64()
+}
+
+/// Entries of an array field. Anything else that can be walked yields its values, as in C++.
+priv fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Bad } {
+    let .Some(x) = field(v, key)? else { return [] }
+    entries(x)
+}
+
+priv fn entries(x: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match x {
+        .List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } }
+        .Object { values, .. } => { for i in 0..values.len() { out.push(values[i].clone()) } }
+        .Null => {}
+        _ => out.push(x.clone()),
+    }
+    out
+}
+
+priv fn object(v: std.json.Value, key: str) -> std.json.Value fails { Bad } {
+    let .Some(x) = field(v, key)? else { return std.json.object().finish() }
+    x.to_owned()
+}
+
+priv fn ring_of(items: Vec<std.json.Value>) -> Vec<pcbnew.polygon.Point> fails { Bad } {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for v in items { out.push(point_of(v)?) }
+    out
+}
+
+priv fn poly_of(v: std.json.Value) -> pcbnew.shapes.Poly fails { Bad } {
+    let p = pcbnew.shapes.Poly { outline: ring_of(list(v, "outline")?)? }
+    for h in list(v, "holes")? { p.holes.push(ring_of(entries(h))?) }
+    p
+}
+
+priv fn point_in(v: std.json.Value, key: str) -> pcbnew.polygon.Point fails { Bad } {
+    let .Some(x) = field(v, key)? else { fail Bad { why: "point must be [x,y]" } }
+    point_of(x)?
+}
+
+const LISTS: [str; 8] = ["stacks", "regions", "boundaries", "region_seeds", "stiffeners", "coverlays", "bends", "films"]
+
+pub fn parse(j: std.json.Value) -> Structure fails { Bad } {
+    if !j.is_object() || whole(j, "schema_version", 0)? != 1 { fail Bad { why: "unsupported board_structure schema_version" } }
+    if j.get_view("flex_rules") is .Some(r) { if !r.is_object() { fail Bad { why: "flex_rules must be an object" } } }
+    for key in LISTS {
+        if j.get_view(key) is .Some(x) { if !x.is_array() { fail Bad { why: "$key must be an array" } } }
+    }
+    let s = Structure { original: j.clone(), unknown: rest(j) }
+    if j.get_view("flex_rules") is .Some(r) {
+        let d = Limits {}
+        s.limits = Limits {
+            bend: real(r, "bend_keepout_mm", d.bend)?
+            transition: real(r, "transition_keepout_mm", d.transition)?
+            crossing: real(r, "min_bend_crossing_angle_deg", d.crossing)?
+            stiffener: real(r, "stiffener_bend_clearance_mm", d.stiffener)?
+            opening: real(r, "coverlay_opening_margin_mm", d.opening)?
+            stacked: flag(r, "check_stacked_copper", d.stacked)?
+            teardrops: flag(r, "require_teardrops", d.teardrops)?
+        }
+    }
+    for x in list(j, "stacks")? { s.stacks.push(stack_of(x)?) }
+    for x in list(j, "regions")? {
+        s.regions.push(Region {
+            id: text(x, "id", "")?, name: text(x, "name", "")?, stack: text(x, "stack_id", "")?
+            shape: poly_of(object(x, "shape")?)?
+        })
+    }
+    for x in list(j, "boundaries")? {
+        s.boundaries.push(Boundary { id: text(x, "id", "")?, line: ring_of(list(x, "polyline")?)? })
+    }
+    for x in list(j, "region_seeds")? {
+        s.seeds.push(Seed { owner: text(x, "region_id", "")?, at: point_in(x, "point")? })
+    }
+    for x in list(j, "stiffeners")? {
+        let targets: Vec<str> = []
+        if x.get_view("support_targets") is .Some(t) {
+            if !t.is_array() { fail mismatch("array", t) }
+            for v in entries(t) { targets.push(v.as_str() ?? fail mismatch("string", v)) }
+        }
+        s.stiffeners.push(Stiffener {
+            id: text(x, "id", "")?, owner: text(x, "region_id", "")?, shape: poly_of(object(x, "shape")?)?
+            material: text(x, "material", "")?, adhesive: text(x, "adhesive", "")?
+            thickness: whole(x, "thickness_nm", 0)?, thinnest: whole(x, "min_thickness_nm", 0)?
+            thickest: whole(x, "max_thickness_nm", 0)?, adhesive_thickness: whole(x, "adhesive_thickness_nm", 0)?
+            top: flag(x, "top", true)?, role: text(x, "role", "")?, targets: move targets
+        })
+    }
+    for x in list(j, "coverlays")? {
+        let c = Coverlay {
+            id: text(x, "id", "")?, owner: text(x, "region_id", "")?, coverage: poly_of(object(x, "coverage")?)?
+            material: text(x, "material", "")?, adhesive: text(x, "adhesive", "")?
+            thickness: whole(x, "thickness_nm", 0)?, adhesive_thickness: whole(x, "adhesive_thickness_nm", 0)?
+            top: flag(x, "top", true)?, tolerance: whole(x, "registration_tolerance_nm", 0)?
+        }
+        for o in list(x, "openings")? { c.openings.push(poly_of(o)?) }
+        s.coverlays.push(move c)
+    }
+    for x in list(j, "bends")? {
+        s.bends.push(Bend {
+            id: text(x, "id", "")?, owner: text(x, "region_id", "")?
+            start: point_in(x, "start")?, end: point_in(x, "end")?
+            angle: real(x, "angle_degrees", 0.0)?, radius: real(x, "inner_radius_mm", 0.0)?
+            neutral: real(x, "neutral_axis_offset_mm", -1.0)?, left: flag(x, "moving_side_left", true)?
+            order: whole(x, "sequence", 0)?
+        })
+    }
+    for x in list(j, "films")? {
+        let kind = text(x, "kind", "psa")?
+        if kind != "psa" && kind != "emi_shield" { fail Bad { why: "invalid film kind" } }
+        s.films.push(Film {
+            shield: kind == "emi_shield", id: text(x, "id", "")?, owner: text(x, "region_id", "")?
+            shape: poly_of(object(x, "shape")?)?, material: text(x, "material", "")?
+            thickness: whole(x, "thickness_nm", 0)?, top: flag(x, "top", true)?, ground: text(x, "ground_net", "")?
+        })
+    }
+    s
+}
+
+priv fn stack_of(x: std.json.Value) -> Stack fails { Bad } {
+    let kind = text(x, "kind", "rigid")?
+    if kind != "rigid" && kind != "flex" { fail Bad { why: "invalid stack kind" } }
+    let s = Stack {
+        id: text(x, "id", "")?, name: text(x, "name", "")?, flex: kind == "flex", continuity: text(x, "continuity_id", "")?
+    }
+    if x.get_view("copper_layers") is .Some(c) {
+        if !c.is_array() { fail mismatch("array", c) }
+        for v in entries(c) { s.copper.push(to_whole(v)?) }
+    }
+    for m in list(x, "materials")? {
+        s.materials.push(Material {
+            id: text(m, "id", "")?, category: text(m, "category", "")?, material: text(m, "material", "")?
+            thickness: whole(m, "thickness_nm", 0)?, thinnest: whole(m, "min_thickness_nm", 0)?
+            thickest: whole(m, "max_thickness_nm", 0)?
+            er: real(m, "dielectric_constant", 0.0)?, loss: real(m, "loss_tangent", 0.0)?
+        })
+    }
+    for l in list(x, "layers")? {
+        s.layers.push(Layer {
+            material: text(l, "material_id", "")?, copper: whole(l, "global_copper_layer", -1)?, z: whole(l, "z_offset_nm", 0)?
+        })
+    }
+    s
+}
+
+priv fn rest(j: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let known = keys[i] == "schema_version" || keys[i] == "flex_rules"
+            for k in LISTS { if keys[i] == k { known = true } }
+            if !known { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+// ---- JSON out ----
+
+priv fn js(v: str) -> std.json.Value { .Str { value: v.clone() } }
+priv fn ji(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+priv fn jf(v: f64) -> std.json.Value { std.json.Value.from_f64(v) }
+priv fn jb(v: bool) -> std.json.Value { .Bool { value: v } }
+priv fn jl(move v: Vec<std.json.Value>) -> std.json.Value { .List { items: move v.items } }
+priv fn jp(p: pcbnew.polygon.Point) -> std.json.Value { jl([ji(p.x), ji(p.y)]) }
+priv fn jr(ring: Vec<pcbnew.polygon.Point>) -> std.json.Value { jl(ring.map { p => jp(p) }) }
+
+priv fn jpoly(p: pcbnew.shapes.Poly) -> std.json.Value {
+    jo([("outline", jr(p.outline)), ("holes", jl(p.holes.map { h => jr(h) }))])
+}
+
+priv fn jo(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for f in fields {
+        let (k, v) = f
+        out.push(k, v)
+    }
+    out.finish()
+}
+
+/// Unknown fields survive. Records are matched by id, so deleted ones stay deleted.
+priv fn graft(old: std.json.Value, new: std.json.Value) -> std.json.Value {
+    if old is .Object { keys, values } {
+        if !new.is_object() { return new.clone() }
+        let out = std.json.object()
+        if new is .Object { keys: ours, values: mine } {
+            for i in 0..ours.len() {
+                if old.get_view(ours[i]) is .Some(was) { out.push(ours[i], graft(was, mine[i])) } else { out.push(ours[i], mine[i]) }
+            }
+        }
+        for i in 0..keys.len() { if new.get_view(keys[i]).is_none() { out.push(keys[i], values[i]) } }
+        return out.finish()
+    }
+    if !old.is_array() || !new.is_array() { return new.clone() }
+    let was = entries(old)
+    let out: Vec<std.json.Value> = []
+    for item in entries(new) {
+        let key = if item.get_view("id").is_some() { "id" } else { "material_id" }
+        let next = item.clone()
+        if item.get_view(key) is .Some(id) {
+            for w in was {
+                if !w.is_object() { continue }
+                let same = if w.get_view(key) is .Some(x) { x.encode() == id.encode() } else { id.is_null() }
+                if same { next = graft(w, item); break }
+            }
+        }
+        out.push(move next)
+    }
+    jl(move out)
+}
+
+/// Drops optional keys that `graft` brought back after they were cleared.
+priv fn drop_keys(v: std.json.Value, gone: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if !gone.contains(keys[i]) { out.push(keys[i], values[i]) } }
+    }
+    out.finish()
+}
+
+priv fn with(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { out.push(key, x) } else { out.push(keys[i], values[i]) } }
+    }
+    out.finish()
+}
+
+pub fn write(s: Structure) -> std.json.Value {
+    let out = std.json.object()
+    if s.unknown is .Object { keys, values } { for i in 0..keys.len() { out.push(keys[i], values[i]) } }
+    out.push("schema_version", ji(1))
+    out.push("stacks", jl(s.stacks.map { x => write_stack(x) }))
+    out.push("regions", jl(s.regions.map { x => jo([
+        ("id", js(x.id)), ("name", js(x.name)), ("stack_id", js(x.stack)), ("shape", jpoly(x.shape))]) }))
+    out.push("boundaries", jl(s.boundaries.map { x => jo([("id", js(x.id)), ("polyline", jr(x.line))]) }))
+    out.push("region_seeds", jl(s.seeds.map { x => jo([("region_id", js(x.owner)), ("point", jp(x.at))]) }))
+    out.push("stiffeners", jl(s.stiffeners.map { x => jo([
+        ("id", js(x.id)), ("region_id", js(x.owner)), ("shape", jpoly(x.shape)), ("material", js(x.material))
+        ("adhesive", js(x.adhesive)), ("thickness_nm", ji(x.thickness)), ("min_thickness_nm", ji(x.thinnest))
+        ("max_thickness_nm", ji(x.thickest)), ("adhesive_thickness_nm", ji(x.adhesive_thickness)), ("top", jb(x.top))
+        ("role", js(x.role)), ("support_targets", jl(x.targets.map { t => js(t) }))]) }))
+    out.push("coverlays", jl(s.coverlays.map { x => jo([
+        ("id", js(x.id)), ("region_id", js(x.owner)), ("coverage", jpoly(x.coverage)), ("material", js(x.material))
+        ("adhesive", js(x.adhesive)), ("thickness_nm", ji(x.thickness)), ("adhesive_thickness_nm", ji(x.adhesive_thickness))
+        ("top", jb(x.top)), ("registration_tolerance_nm", ji(x.tolerance)), ("openings", jl(x.openings.map { o => jpoly(o) }))]) }))
+    out.push("bends", jl(s.bends.map { x => jo([
+        ("id", js(x.id)), ("region_id", js(x.owner)), ("start", jp(x.start)), ("end", jp(x.end))
+        ("angle_degrees", jf(x.angle)), ("inner_radius_mm", jf(x.radius)), ("neutral_axis_offset_mm", jf(x.neutral))
+        ("moving_side_left", jb(x.left)), ("sequence", ji(x.order))]) }))
+    if !s.films.is_empty() || s.original.get_view("films").is_some() {
+        out.push("films", jl(s.films.map { x => write_film(x) }))
+    }
+    let plain = Limits {}
+    if s.limits != plain || s.original.get_view("flex_rules").is_some() {
+        let r = s.limits
+        out.push("flex_rules", jo([
+            ("bend_keepout_mm", jf(r.bend)), ("transition_keepout_mm", jf(r.transition))
+            ("min_bend_crossing_angle_deg", jf(r.crossing)), ("stiffener_bend_clearance_mm", jf(r.stiffener))
+            ("coverlay_opening_margin_mm", jf(r.opening)), ("check_stacked_copper", jb(r.stacked))
+            ("require_teardrops", jb(r.teardrops))]))
+    }
+    let merged = graft(s.original, out.finish())
+    if merged.get_view("stacks") is .Some(list) {
+        let stacks = entries(list)
+        for i in 0..stacks.len() {
+            if stacks[i].get_view("materials") is .Some(m) {
+                let mats = entries(m)
+                for k in 0..mats.len() {
+                    let gone: Vec<str> = []
+                    if s.stacks[i].materials[k].er <= 0.0 { gone.push("dielectric_constant") }
+                    if s.stacks[i].materials[k].loss <= 0.0 { gone.push("loss_tangent") }
+                    if !gone.is_empty() { mats[k] = drop_keys(mats[k], gone) }
+                }
+                let next = with(stacks[i], "materials", jl(move mats))
+                stacks[i] = move next
+            }
+        }
+        let next = with(merged, "stacks", jl(move stacks))
+        merged = move next
+    }
+    if merged.get_view("films") is .Some(list) {
+        let films = entries(list)
+        for i in 0..films.len() { if s.films[i].ground.is_empty() { films[i] = drop_keys(films[i], ["ground_net"]) } }
+        let next = with(merged, "films", jl(move films))
+        merged = move next
+    }
+    pcbnew.rules_merge.sorted(merged)
+}
+
+priv fn write_stack(s: Stack) -> std.json.Value {
+    jo([
+        ("id", js(s.id)), ("name", js(s.name)), ("kind", js(if s.flex { "flex" } else { "rigid" }))
+        ("copper_layers", jl(s.copper.map { c => ji(c) })), ("continuity_id", js(s.continuity))
+        ("materials", jl(s.materials.map { m => write_material(m) }))
+        ("layers", jl(s.layers.map { l => jo([
+            ("material_id", js(l.material)), ("global_copper_layer", ji(l.copper)), ("z_offset_nm", ji(l.z))]) }))])
+}
+
+priv fn write_material(m: Material) -> std.json.Value {
+    let f: Vec<(str, std.json.Value)> = [
+        ("id", js(m.id)), ("category", js(m.category)), ("material", js(m.material)), ("thickness_nm", ji(m.thickness))
+        ("min_thickness_nm", ji(m.thinnest)), ("max_thickness_nm", ji(m.thickest))]
+    if m.er > 0.0 { f.push(("dielectric_constant", jf(m.er))) }
+    if m.loss > 0.0 { f.push(("loss_tangent", jf(m.loss))) }
+    jo(f)
+}
+
+priv fn write_film(x: Film) -> std.json.Value {
+    let f: Vec<(str, std.json.Value)> = [
+        ("id", js(x.id)), ("region_id", js(x.owner)), ("kind", js(if x.shield { "emi_shield" } else { "psa" }))
+        ("shape", jpoly(x.shape)), ("material", js(x.material)), ("thickness_nm", ji(x.thickness)), ("top", jb(x.top))]
+    if !x.ground.is_empty() { f.push(("ground_net", js(x.ground))) }
+    jo(f)
+}
+
+// ---- Questions ----
+
+/// Nothing that changes routing, checks or fabrication. A disabled construction counts as empty.
+pub fn is_empty(s: Structure) -> bool {
+    s.stacks.is_empty() && s.regions.is_empty() && s.boundaries.is_empty() && s.seeds.is_empty() &&
+        s.stiffeners.is_empty() && s.coverlays.is_empty() && s.bends.is_empty() && s.films.is_empty() &&
+        (s.unknown.len() == 0 || (s.unknown.len() == 1 && s.unknown.get_view("disabled_structure").is_some()))
+}
+
+/// Position of the stack a region uses.
+pub fn stack_at(s: Structure, r: Region) -> Option<u64> { s.stacks.find_index { x => x.id == r.stack } }
+
+pub fn region_at(s: Structure, p: pcbnew.polygon.Point) -> Option<u64> { s.regions.find_index { r => pcbnew.shapes.holds(r.shape, p) } }
+
+pub fn stack_mm(s: Stack) -> f64 {
+    let t = 0.0
+    for m in s.materials { t += m.thickness.to_f64() * 0.000001 }
+    t
+}
+
+/// Thickness of the stack a bend is in, or zero.
+pub fn bend_mm(s: Structure, b: Bend) -> f64 {
+    for r in s.regions {
+        if r.id != b.owner { continue }
+        if stack_at(s, r) is .Some(k) {
+            let t = stack_mm(s.stacks[k])
+            if t > 0.0 { return t }
+        }
+    }
+    0.0
+}
+
+const PI: f64 = 3.14159265358979323846
+
+/// Flat length of the curved part.
+pub fn strip_mm(b: Bend, thickness: f64) -> f64 {
+    let r = b.radius + (if b.neutral >= 0.0 { b.neutral } else { thickness / 2.0 })
+    r * std.f64.abs(b.angle) * PI / 180.0
+}
+
+priv fn strip_width(s: Structure, b: Bend) -> f64 { strip_mm(b, bend_mm(s, b)) * 1000000.0 }
+
+priv fn place(v: f64) -> i64 {
+    let lim = pcbnew.shapes.LIMIT
+    std.num.clamp(pcbnew.geom.round(std.f64.max(-2000000000.0, std.f64.min(2000000000.0, v))), -lim, lim)
+}
+
+/// The curved part of the flat board, or nothing for a bend without length.
+pub fn strip(s: Structure, b: Bend) -> Option<pcbnew.shapes.Poly> {
+    if b.start == b.end { return .None }
+    let width = strip_width(s, b)
+    if !(width > 0.0) { return .None }
+    .Some(strip_of(b, width))
+}
+
+priv fn strip_of(b: Bend, width: f64) -> pcbnew.shapes.Poly {
+    let dx = (b.end.x - b.start.x).to_f64()
+    let dy = (b.end.y - b.start.y).to_f64()
+    let d = std.f64.hypot(dx, dy)
+    let turn = if b.left { 1.0 } else { -1.0 }
+    let nx = -dy / d * turn * width
+    let ny = dx / d * turn * width
+    pcbnew.shapes.Poly { outline: [b.start, b.end
+        pcbnew.polygon.point(place(b.end.x.to_f64() + nx), place(b.end.y.to_f64() + ny))
+        pcbnew.polygon.point(place(b.start.x.to_f64() + nx), place(b.start.y.to_f64() + ny))] }
+}
+
+/// Does the hinge of a later bend reach into the curved part of an earlier one?
+priv fn hinge_hits(later: Bend, early: Bend, width: f64) -> bool {
+    let sx = (early.end.x - early.start.x).to_f64()
+    let sy = (early.end.y - early.start.y).to_f64()
+    let len = std.f64.hypot(sx, sy)
+    let turn = if early.left { 1.0 } else { -1.0 }
+    let nx = -sy / len * turn
+    let ny = sx / len * turn
+    let ax = (later.start.x - early.start.x).to_f64()
+    let ay = (later.start.y - early.start.y).to_f64()
+    let bx = (later.end.x - early.start.x).to_f64()
+    let by = (later.end.y - early.start.y).to_f64()
+    let along = (ax * sx + ay * sy) / len
+    let up = ax * nx + ay * ny
+    let da = (bx * sx + by * sy) / len - along
+    let ds = bx * nx + by * ny - up
+    let t0 = 0.0
+    let t1 = 1.0
+    let eps = 0.0000001
+    for c in [(-da, along + eps), (da, len + eps - along), (-ds, up + eps), (ds, width + eps - up)] {
+        let (p, q) = c
+        if std.f64.abs(p) < 0.000000000000001 {
+            if q < 0.0 { return false }
+            continue
+        }
+        if p < 0.0 { t0 = std.f64.max(t0, q / p) } else { t1 = std.f64.min(t1, q / p) }
+        if t0 > t1 { return false }
+    }
+    true
+}
+
+/// Middle height of the stack at a bend, the common datum of the fold.
+pub fn datum_mm(s: Structure, b: Bend) -> f64 {
+    for r in s.regions {
+        if r.id != b.owner { continue }
+        let .Some(k) = stack_at(s, r) else { continue }
+        let lo = std.f64.MAX
+        let hi = -std.f64.MAX
+        for l in s.stacks[k].layers {
+            for m in s.stacks[k].materials {
+                if m.id != l.material { continue }
+                lo = std.f64.min(lo, l.z.to_f64() * 0.000001)
+                hi = std.f64.max(hi, (l.z + m.thickness).to_f64() * 0.000001)
+            }
+        }
+        if lo <= hi { return (lo + hi) * 0.5 }
+    }
+    0.0
+}
+
+// ---- Validation ----
+
+priv fn unique(ids: Vec<str>, kind: str, mut errors: Vec<str>) {
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if id.is_empty() { errors.push("$kind has an empty id") }
+        else if !seen.insert(id.clone()) { errors.push("duplicate $kind id: $id") }
+    }
+}
+
+priv fn far(ring: Vec<pcbnew.polygon.Point>) -> bool {
+    let lim = pcbnew.shapes.LIMIT
+    ring.any { p => p.x > lim || p.x < -lim || p.y > lim || p.y < -lim }
+}
+
+priv fn check_shape(p: pcbnew.shapes.Poly, id: str, mut errors: Vec<str>) {
+    if p.outline.len() < 3 { errors.push("outline needs at least three points: $id"); return }
+    // The clipper works on boards up to a metre. KiCad stops at two.
+    if far(p.outline) || p.holes.any({ h => far(h) }) { errors.push("shape lies more than 500 mm from the origin: $id"); return }
+    let outer = pcbnew.shapes.clean(p.outline)
+    if pcbnew.shapes.tangled(outer) || std.num.max(pcbnew.shapes.twice(outer), -pcbnew.shapes.twice(outer)) <= 2 {
+        errors.push("invalid or zero-area polygon: $id")
+    }
+    let body = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: p.outline.clone() })
+    for h in p.holes {
+        if h.len() < 3 { errors.push("hole needs at least three points: $id"); continue }
+        let ring = pcbnew.shapes.clean(h)
+        if pcbnew.shapes.tangled(ring) || std.num.max(pcbnew.shapes.twice(ring), -pcbnew.shapes.twice(ring)) <= 2 {
+            errors.push("invalid or zero-area hole: $id")
+        }
+        let spill = pcbnew.shapes.less(pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: h.clone() }), body)
+        if pcbnew.shapes.solid(spill) { errors.push("hole extends outside outline: $id") }
+    }
+}
+
+priv fn check_stack(s: Stack, mut errors: Vec<str>) {
+    let copper: Set<i64> = Set.new()
+    for c in s.copper {
+        if c < 0 || c >= 128 || c % 2 == 1 || !copper.insert(c) { errors.push("invalid or duplicate copper layer: ${s.id}") }
+    }
+    if copper.len() == 0 { errors.push("stack has no copper layers: ${s.id}") }
+    unique(s.materials.map { m => m.id.clone() }, "material", mut errors)
+    let known: Map<str, u64> = Map.new()
+    for i in 0..s.materials.len() {
+        let m = s.materials[i]
+        known.insert(m.id.clone(), i)
+        if m.thickness <= 0 { errors.push("material thickness must be positive: ${m.id}") }
+        if m.er < 0.0 || (m.er > 0.0 && m.er < 1.0) { errors.push("dielectric constant must be at least 1: ${m.id}") }
+        if m.loss < 0.0 || m.loss >= 1.0 { errors.push("loss tangent must be in [0, 1): ${m.id}") }
+        if !within(m.thickness, m.thinnest, m.thickest) { errors.push("invalid material thickness interval: ${m.id}") }
+    }
+    let mapped: Set<i64> = Set.new()
+    let spans: Vec<(i64, i64)> = []
+    for l in s.layers {
+        let .Some(k) = known.lookup(l.material) else {
+            errors.push("layer references missing material: ${s.id}")
+            continue
+        }
+        if l.copper != -1 {
+            if !copper.contains(l.copper) { errors.push("layer mapping not present in stack copper: ${s.id}") }
+            if !mapped.insert(l.copper) { errors.push("duplicate physical copper mapping: ${s.id}") }
+        }
+        if (s.materials[k].category == "copper") != (l.copper != -1) {
+            errors.push("copper material must map to a copper layer: ${s.id}")
+        }
+        spans.push((l.z, l.z + s.materials[k].thickness))
+    }
+    if !s.materials.is_empty() && s.layers.is_empty() { errors.push("physical stack has no layer instances: ${s.id}") }
+    let whole = mapped.len() == copper.len()
+    for c in mapped.items_view() { if !copper.contains(c) { whole = false } }
+    if !s.layers.is_empty() && !whole { errors.push("physical stack must map every copper layer: ${s.id}") }
+    spans.sort()
+    for i in 1..spans.len() {
+        let (lo, _) = spans[i]
+        let (_, hi) = spans[i - 1]
+        if lo < hi { errors.push("physical stack layers overlap: ${s.id}") }
+    }
+}
+
+/// Is a nominal value inside its optional tolerance range?
+priv fn within(x: i64, lo: i64, hi: i64) -> bool { !(lo < 0 || hi < 0 || (hi > 0 && (lo > x || x > hi))) }
+
+/// What is wrong with a construction, in the fork's words and order.
+pub fn validate(s: Structure) -> Vec<str> {
+    let errors: Vec<str> = []
+    unique(s.stacks.map { x => x.id.clone() }, "stack", mut errors)
+    unique(s.regions.map { x => x.id.clone() }, "region", mut errors)
+    unique(s.boundaries.map { x => x.id.clone() }, "boundary", mut errors)
+    unique(s.stiffeners.map { x => x.id.clone() }, "stiffener", mut errors)
+    unique(s.coverlays.map { x => x.id.clone() }, "coverlay", mut errors)
+    unique(s.bends.map { x => x.id.clone() }, "bend", mut errors)
+    unique(s.films.map { x => x.id.clone() }, "film", mut errors)
+    for d in [s.limits.bend, s.limits.transition, s.limits.stiffener, s.limits.opening] {
+        if !(d >= 0.0 && d <= 100.0) { errors.push("flex rule distance must be between 0 and 100 mm") }
+    }
+    if !(s.limits.crossing >= 0.0 && s.limits.crossing <= 90.0) {
+        errors.push("flex rule crossing angle must be between 0 and 90 degrees")
+    }
+    for x in s.stacks { check_stack(x, mut errors) }
+    let regions: Set<str> = Set.new()
+    for r in s.regions {
+        regions.insert(r.id.clone())
+        check_shape(r.shape, r.id, mut errors)
+        if stack_at(s, r).is_none() { errors.push("region references missing stack: ${r.id}") }
+    }
+    for b in s.boundaries {
+        if b.line.len() < 2 { errors.push("boundary needs at least two points: ${b.id}") }
+        for i in 1..b.line.len() {
+            if b.line[i] == b.line[i - 1] { errors.push("boundary has a degenerate segment: ${b.id}") }
+        }
+    }
+    let seeded: Set<str> = Set.new()
+    for x in s.seeds {
+        if !regions.contains(x.owner) { errors.push("seed references missing region: ${x.owner}") }
+        if !seeded.insert(x.owner.clone()) { errors.push("duplicate region seed: ${x.owner}") }
+    }
+    for x in s.stiffeners {
+        check_shape(x.shape, x.id, mut errors)
+        if !regions.contains(x.owner) { errors.push("stiffener references missing region: ${x.id}") }
+        if x.thickness <= 0 || x.adhesive_thickness < 0 { errors.push("invalid stiffener or adhesive thickness: ${x.id}") }
+        if !within(x.thickness, x.thinnest, x.thickest) { errors.push("invalid stiffener thickness interval: ${x.id}") }
+    }
+    for x in s.coverlays {
+        check_shape(x.coverage, x.id, mut errors)
+        for o in x.openings { check_shape(o, x.id, mut errors) }
+        if !regions.contains(x.owner) { errors.push("coverlay references missing region: ${x.id}") }
+        if x.thickness < 0 || x.adhesive_thickness < 0 || x.tolerance < 0 { errors.push("invalid coverlay thickness/tolerance: ${x.id}") }
+    }
+    for x in s.films {
+        check_shape(x.shape, x.id, mut errors)
+        if !regions.contains(x.owner) { errors.push("film references missing region: ${x.id}") }
+        if x.thickness <= 0 { errors.push("film thickness must be positive: ${x.id}") }
+    }
+    check_bends(s, regions, mut errors)
+    errors
+}
+
+priv fn check_bends(s: Structure, regions: Set<str>, mut errors: Vec<str>) {
+    for b in s.bends {
+        if !regions.contains(b.owner) { errors.push("bend references missing region: ${b.id}") }
+        for r in s.regions {
+            if r.id != b.owner { continue }
+            if stack_at(s, r) is .Some(k) { if !s.stacks[k].flex { errors.push("bend must belong to a flex region: ${b.id}") } }
+        }
+        if !(b.radius > 0.0) { errors.push("bend radius must be positive: ${b.id}") }
+        if b.start == b.end { errors.push("bend axis is degenerate: ${b.id}") }
+        if !(std.f64.abs(b.angle) <= 360.0) { errors.push("invalid bend angle: ${b.id}") }
+        if !(b.neutral >= -1.0) { errors.push("invalid neutral axis: ${b.id}") }
+    }
+    for i in 0..s.bends.len() {
+        for j in i + 1..s.bends.len() {
+            let a = s.bends[i]
+            let b = s.bends[j]
+            if a.order == b.order { errors.push("duplicate bend sequence: ${a.order}") }
+            let .Some(sa) = strip(s, a) else { continue }
+            let .Some(sb) = strip(s, b) else { continue }
+            if pcbnew.shapes.solid(pcbnew.shapes.both(pcbnew.shapes.rings(sa), pcbnew.shapes.rings(sb))) {
+                errors.push("intersecting bend strips: ${a.id} and ${b.id}")
+            }
+            let (early, later) = if a.order > b.order { (j, i) } else { (i, j) }
+            if hinge_hits(s.bends[later], s.bends[early], strip_width(s, s.bends[early])) {
+                errors.push("later bend hinge crosses an earlier bend strip: ${s.bends[later].id}")
+            }
+        }
+    }
+    // One continuous fold needs one stack thickness and one middle height.
+    let common: f64 = -1.0
+    for b in s.bends {
+        let t = bend_mm(s, b)
+        if std.f64.abs(datum_mm(s, b) - datum_mm(s, s.bends[0])) > 0.000000001 {
+            errors.push("bends require a common parent stack center: ${b.id}")
+        }
+        if t > 0.0 && b.neutral > t { errors.push("neutral axis must lie within the flex stack: ${b.id}") }
+        if b.neutral < 0.0 && b.neutral != -1.0 {
+            errors.push("neutral axis must use -1 for automatic or a nonnegative offset: ${b.id}")
+        }
+        if t <= 0.0 { continue }
+        if common < 0.0 { common = t }
+        else if std.f64.abs(common - t) > 0.000000001 { errors.push("bends require a common parent stack thickness: ${b.id}") }
+    }
+}
+
+// ---- Partition ----
+
+/// Puts `p` on the ring as a corner of its own.
+priv fn insert(ring: Vec<pcbnew.polygon.Point>, p: pcbnew.polygon.Point) -> Vec<pcbnew.polygon.Point> {
+    let out = ring.clone()
+    if out.contains(p) { return out }
+    for i in 0..ring.len() {
+        if pcbnew.shapes.on_segment(ring[i], ring[(i + 1) % ring.len()], p) {
+            let _ = try out.insert(i + 1, p)
+            return out
+        }
+    }
+    out
+}
+
+/// Cuts a polygon in two along a line that joins two points of its outline.
+priv fn cut(piece: pcbnew.shapes.Poly, line: Vec<pcbnew.polygon.Point>) -> Option<Vec<pcbnew.shapes.Poly>> {
+    let a = line[0]
+    let b = line[line.len() - 1]
+    let ring = insert(insert(piece.outline, a), b)
+    let ia = ring.find_index { p => p == a } ?? return .None
+    let ib = ring.find_index { p => p == b } ?? return .None
+    if ia == ib { return .None }
+    let whole = pcbnew.shapes.rings(piece)
+    let out: Vec<pcbnew.shapes.Poly> = []
+    for half in 0..2 {
+        let from = if half == 0 { ia } else { ib }
+        let to = if half == 0 { ib } else { ia }
+        let side: Vec<pcbnew.polygon.Point> = [ring[from]]
+        let i = from
+        while i != to { i = (i + 1) % ring.len(); side.push(ring[i]) }
+        for k in 1..line.len() { side.push(if half == 0 { line[line.len() - 1 - k] } else { line[k] }) }
+        let got = pcbnew.shapes.both(pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move side }), whole)
+        if !pcbnew.shapes.solid(got) { return .None }
+        for p in pcbnew.shapes.pieces(got) { out.push(p.clone()) }
+    }
+    .Some(move out)
+}
+
+priv fn all_rings(polys: Vec<pcbnew.shapes.Poly>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for p in polys { for r in pcbnew.shapes.rings(p) { out.push(r.clone()) } }
+    out
+}
+
+/// Strictly inside, off every edge.
+priv fn within_poly(p: pcbnew.shapes.Poly, at: pcbnew.polygon.Point) -> bool {
+    pcbnew.shapes.holds(p, at) && !pcbnew.shapes.on_edge(p, at)
+}
+
+pub fn inner_point(p: pcbnew.shapes.Poly) -> pcbnew.polygon.Point {
+    let lo = p.outline[0]
+    let hi = lo
+    let sx: i64 = 0
+    let sy: i64 = 0
+    for q in p.outline {
+        lo = pcbnew.polygon.point(std.num.min(lo.x, q.x), std.num.min(lo.y, q.y))
+        hi = pcbnew.polygon.point(std.num.max(hi.x, q.x), std.num.max(hi.y, q.y))
+        sx += q.x
+        sy += q.y
+    }
+    let n = p.outline.len().to_f64()
+    let mid = pcbnew.polygon.point(pcbnew.geom.round(sx.to_f64() / n), pcbnew.geom.round(sy.to_f64() / n))
+    if within_poly(p, mid) { return mid }
+    let y = lo.y
+    while y <= hi.y {
+        let x = lo.x
+        while x <= hi.x {
+            let at = pcbnew.polygon.point(x, y)
+            if within_poly(p, at) { return at }
+            x += std.num.max(1, (hi.x - lo.x) / 32)
+        }
+        y += std.num.max(1, (hi.y - lo.y) / 32)
+    }
+    p.outline[0]
+}
+
+priv fn check_outline(board: Vec<pcbnew.shapes.Poly>) fails { Bad } {
+    if board.is_empty() { fail Bad { why: "invalid Edge.Cuts outline" } }
+    for p in board {
+        let outer = pcbnew.shapes.clean(p.outline)
+        if far(p.outline) || pcbnew.shapes.tangled(outer) || std.num.max(pcbnew.shapes.twice(outer), -pcbnew.shapes.twice(outer)) <= 2 {
+            fail Bad { why: "invalid Edge.Cuts outline" }
+        }
+        let body = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: p.outline.clone() })
+        let cutouts: Vec<Vec<pcbnew.polygon.Point>> = []
+        for h in p.holes {
+            let ring = pcbnew.shapes.clean(h)
+            if far(h) || pcbnew.shapes.tangled(ring) || std.num.max(pcbnew.shapes.twice(ring), -pcbnew.shapes.twice(ring)) <= 2 {
+                fail Bad { why: "invalid Edge.Cuts cutout" }
+            }
+            let hole = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: h.clone() })
+            if !pcbnew.shapes.less(hole, body).is_empty() { fail Bad { why: "Edge.Cuts cutout leaves board outline" } }
+            if !pcbnew.shapes.both(hole, cutouts).is_empty() { fail Bad { why: "Edge.Cuts cutouts overlap" } }
+            cutouts.append_cloned(hole)
+        }
+    }
+}
+
+priv fn on_board(board: Vec<pcbnew.shapes.Poly>, p: pcbnew.polygon.Point) -> bool { board.any { b => pcbnew.shapes.on_edge(b, p) } }
+
+priv fn check_cuts(s: Structure, board: Vec<pcbnew.shapes.Poly>) fails { Bad } {
+    for i in 0..s.boundaries.len() {
+        let line = s.boundaries[i].line
+        if s.boundaries[i].id.is_empty() || line.len() < 2 || far(line) { fail Bad { why: "invalid boundary record" } }
+        for k in 0..line.len() {
+            for m in k + 1..line.len() { if line[k] == line[m] { fail Bad { why: "boundary self-intersects" } } }
+        }
+        let a = line[0]
+        let b = line[line.len() - 1]
+        let joined = on_board(board, a) && on_board(board, b)
+        for k in 0..s.boundaries.len() {
+            let prior = s.boundaries[k].line
+            if k == i || prior.len() < 2 { continue }
+            joined = joined || pcbnew.shapes.on_ring(prior, a) || pcbnew.shapes.on_ring(prior, b)
+        }
+        if !joined { fail Bad { why: "boundary must join the Edge.Cuts boundary" } }
+        for k in 1..line.len() - 1 {
+            if !board.any({ p => pcbnew.shapes.holds(p, line[k]) }) && !on_board(board, line[k]) {
+                fail Bad { why: "boundary vertex lies outside Edge.Cuts" }
+            }
+        }
+    }
+}
+
+priv fn split_board(s: Structure, board: Vec<pcbnew.shapes.Poly>) -> Vec<pcbnew.shapes.Poly> fails { Bad } {
+    let now = board.clone()
+    for cut_line in s.boundaries {
+        let a = cut_line.line[0]
+        let b = cut_line.line[cut_line.line.len() - 1]
+        let next: Vec<pcbnew.shapes.Poly> = []
+        let touched = false
+        for p in now {
+            let ea = pcbnew.shapes.on_edge(p, a)
+            let eb = pcbnew.shapes.on_edge(p, b)
+            if pcbnew.shapes.on_ring(p.outline, a) && pcbnew.shapes.on_ring(p.outline, b) {
+                let .Some(halves) = cut(p, cut_line.line) else { fail Bad { why: "boundary does not split the current region" } }
+                touched = true
+                for h in halves { next.push(h.clone()) }
+                continue
+            }
+            if ea != eb {
+                // A T-join reaches the piece on one side of an older cut only.
+                if within_poly(p, a) || within_poly(p, b) { fail Bad { why: "boundary is dangling on the current partition" } }
+            } else if ea { fail Bad { why: "crosscuts ending on cutouts are unsupported" } }
+            next.push(p.clone())
+        }
+        if !touched { fail Bad { why: "boundary does not touch the current partition" } }
+        let was = all_rings(now)
+        let sum = 0.0
+        for p in next { sum += pcbnew.shapes.area(pcbnew.shapes.rings(p)) }
+        if std.f64.abs(sum - pcbnew.shapes.area(was)) > 1.0 { fail Bad { why: "boundary split loses board area" } }
+        for i in 0..next.len() {
+            for j in i + 1..next.len() {
+                if pcbnew.shapes.solid(pcbnew.shapes.both(pcbnew.shapes.rings(next[i]), pcbnew.shapes.rings(next[j]))) {
+                    fail Bad { why: "boundary split overlaps regions" }
+                }
+            }
+        }
+        if pcbnew.shapes.solid(pcbnew.polygon.boolean(all_rings(next), was, .Xor)) { fail Bad { why: "boundary split changes board coverage" } }
+        now = move next
+    }
+    now
+}
+
+/// The one derived region a shape lies in, or none when it spans or leaves them.
+priv fn home(s: Structure, derived: Vec<Region>, old: str, shape: pcbnew.shapes.Poly) -> Option<str> {
+    if !s.regions.any({ r => r.id == old }) { return .None }
+    let left = pcbnew.shapes.rings(shape)
+    let hits: u64 = 0
+    let id = ""
+    for r in derived {
+        let body = pcbnew.shapes.rings(r.shape)
+        if pcbnew.shapes.solid(pcbnew.shapes.both(left, body)) { hits += 1; id = r.id.clone() }
+        left = pcbnew.shapes.less(left, body)
+    }
+    if hits == 1 && !pcbnew.shapes.solid(left) { .Some(id) } else { .None }
+}
+
+/// Rebuilds the regions by cutting the board outline along the boundaries. Regions keep
+/// their ids and stacks by seed point. The input stays as it is on failure.
+pub fn derive(s: Structure, board: Vec<pcbnew.shapes.Poly>) -> Structure fails { Bad } {
+    check_outline(board)?
+    check_cuts(s, board)?
+    let parts = split_board(s, board)?
+    let seeds = s.seeds.clone()
+    if seeds.is_empty() {
+        for r in s.regions {
+            if !r.shape.outline.is_empty() { seeds.push(Seed { owner: r.id.clone(), at: inner_point(r.shape) }) }
+        }
+    }
+    let used: Set<str> = Set.new()
+    for r in s.regions { used.insert(r.id.clone()) }
+    let made: u64 = 0
+    let derived: Vec<Region> = []
+    for p in parts {
+        let r = Region { shape: p.clone() }
+        let stack = ""
+        let assigned = false
+        for seed in seeds {
+            if !within_poly(p, seed.at) { continue }
+            for old in s.regions {
+                if old.id != seed.owner { continue }
+                if !stack.is_empty() && stack != old.stack { fail Bad { why: "partition merges regions with conflicting stacks" } }
+                stack = old.stack.clone()
+            }
+            if !assigned {
+                assigned = true
+                r.id = seed.owner.clone()
+                used.insert(r.id.clone())
+                for old in s.regions { if old.id == r.id { r.name = old.name.clone(); r.stack = old.stack.clone() } }
+            }
+        }
+        if r.id.is_empty() {
+            for old in s.regions {
+                if pcbnew.shapes.solid(pcbnew.shapes.both(pcbnew.shapes.rings(p), pcbnew.shapes.rings(old.shape))) {
+                    made += 1
+                    r = Region { id: "${old.id}-part-$made", name: old.name.clone(), stack: old.stack.clone(), shape: p.clone() }
+                    break
+                }
+            }
+        }
+        if r.id.is_empty() {
+            made += 1
+            while used.contains("partition-$made") { made += 1 }
+            r.id = "partition-$made"
+        }
+        while !assigned && used.contains(r.id) { r.id.push("-part") }
+        used.insert(r.id.clone())
+        derived.push(move r)
+    }
+    let out = s.clone()
+    for x in mut out.stiffeners {
+        if x.shape.outline.is_empty() { continue }
+        x.owner = home(s, derived, x.owner, x.shape) ?? fail Bad { why: "stiffener spans or leaves its partition region" }
+    }
+    for x in mut out.coverlays {
+        if x.coverage.outline.is_empty() { continue }
+        x.owner = home(s, derived, x.owner, x.coverage) ?? fail Bad { why: "coverlay spans or leaves its partition region" }
+    }
+    for x in mut out.bends {
+        let one = pcbnew.polygon.point(1, 0)
+        let shape = if std.f64.abs(x.angle) > 0.000000001 && x.start != x.end { strip_of(x, strip_width(s, x)) } else {
+            pcbnew.shapes.Poly { outline: [x.start, x.end, pcbnew.polygon.point(x.end.x + one.x, x.end.y), pcbnew.polygon.point(x.start.x + one.x, x.start.y)] }
+        }
+        x.owner = home(s, derived, x.owner, shape) ?? fail Bad { why: "bend leaves or spans its partition region" }
+    }
+    out.seeds = derived.map { r => Seed { owner: r.id.clone(), at: inner_point(r.shape) } }
+    out.regions = move derived
+    out
+}
+
+/// The board outline as KiCad joins it from Edge.Cuts, or nothing when it is not closed.
+pub fn board_outline(b: pcbnew.board.Board) -> Vec<pcbnew.shapes.Poly> {
+    let ids: Vec<u64> = []
+    for i in 0..b.items.len() {
+        if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, pcbnew.board.EDGE) { ids.push(i) }
+    }
+    let got = pcbnew.outline.join(b, ids, 20000)
+    if !got.open.is_empty() { return [] }
+    // Rings nest: even depth is board, odd depth is a hole in it.
+    let set: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in got.rings {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in r { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+        set = pcbnew.polygon.boolean(set, pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move ring }), .Xor)
+    }
+    pcbnew.shapes.pieces(set)
+}
+
+// ---- Text boundary ----
+
+@derive(std.Json)
+priv struct Request {
+    /// The `board_structure` object, without the companion file around it.
+    json: std.json.Value = .Null
+    /// Board outline in nm, or the text of the board file to take it from.
+    outline: Vec<pcbnew.shapes.Poly> = []
+    board: str = ""
+}
+
+@derive(std.Json)
+priv struct Reply { json: std.json.Value = .Null, valid: bool = false, errors: Vec<str> = [], error: str = "" }
+
+priv fn answer(s: Structure) -> Reply {
+    let errors = validate(s)
+    Reply { json: write(s), valid: errors.is_empty(), errors: move errors }
+}
+
+/// `structure.normalize` reads, checks and rewrites a construction. `structure.derive` also
+/// rebuilds its regions, and like the fork refuses a result that does not validate.
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op != "structure.normalize" && op != "structure.derive" { return .None }
+    let r = std.json.decode<Request>(input)?
+    let reply = try {
+        let s = parse(r.json)?
+        if op == "structure.derive" {
+            let board = if r.board.is_empty() { r.outline.clone() } else {
+                board_outline(pcbnew.board.parse(r.board)?)
+            }
+            if board.is_empty() { fail Bad { why: "A closed valid Edge.Cuts outline is required" } }
+            let next = derive(s, board)?
+            let out = answer(next)
+            if !out.valid { fail Bad { why: out.errors[0].clone() } }
+            out
+        } else { answer(s) }
+    } catch {
+        Bad { why } => Reply { error: why.clone() }
+        pcbnew.board.Bad { why } => Reply { error: why.clone() }
+    }
+    .Some(std.json.encode(reply))
+}

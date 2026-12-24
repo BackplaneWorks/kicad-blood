@@ -8,8 +8,10 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 31] = [
+priv const V1: [(str, str, bool); 38] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
+    ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
+    ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
     ("kiapi.backplane.GetCapabilities", "kiapi.backplane.GetCapabilitiesResponse", false),
     ("kiapi.backplane.Shutdown", "kiapi.backplane.ShutdownResponse", false),
     ("kiapi.backplane.coedit.GetChanges", "kiapi.backplane.coedit.GetChangesResponse", true),
@@ -18,6 +20,11 @@ priv const V1: [(str, str, bool); 31] = [
     ("kiapi.backplane.coedit.SetAgentActivity", "kiapi.backplane.coedit.SetAgentActivityResponse", true),
     ("kiapi.backplane.coedit.UndoAgentChange", "kiapi.backplane.coedit.UndoAgentChangeResponse", true),
     ("kiapi.board.commands.GetBoardEnabledLayers", "kiapi.board.commands.BoardEnabledLayersResponse", true),
+    ("kiapi.board.commands.GetBoardOrigin", "kiapi.common.types.Vector2", true),
+    ("kiapi.board.commands.GetBoardLayerName", "kiapi.board.commands.BoardLayerNameResponse", true),
+    ("kiapi.board.commands.GetBoardLayerByName", "kiapi.board.commands.BoardLayerResponse", true),
+    ("kiapi.common.commands.GetPageSettings", "kiapi.common.types.PageSettings", true),
+    ("kiapi.common.commands.GetTitleBlockInfo", "kiapi.common.types.TitleBlockInfo", true),
     ("kiapi.board.commands.GetNets", "kiapi.board.commands.NetsResponse", true),
     ("kiapi.common.commands.BeginCommit", "kiapi.common.commands.BeginCommitResponse", true),
     ("kiapi.common.commands.CloseAllDocuments", "google.protobuf.Empty", false),
@@ -52,7 +59,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             return done()
         }
         "kiapi.backplane.GetCapabilities" => return capabilities(s),
-        "kiapi.backplane.DescribeApi" => return describe_v1(s, body),
+        "kiapi.backplane.DescribeApi" | "kiapi.backplane.SearchApi" | "kiapi.backplane.DescribeTypes" => return discover(mut s, c.kind, body),
         "kiapi.backplane.Shutdown" => {
             s.stop = true
             return good("kiapi.backplane.ShutdownResponse", std.bytes.Bytes.new())
@@ -133,7 +140,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             good("kiapi.backplane.coedit.GetHoldsResponse", move o)
         }
         "kiapi.backplane.coedit.UndoAgentChange" => undo_change(mut s, i, uint(body, 2)),
-        _ => unhandled(c.kind),
+        _ => settings_reply(s.docs[i], c.kind, body),
     }
 }
 
@@ -168,16 +175,42 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 13] = [
+pub const CAPABILITIES: [str; 14] = [
     "api-server", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
-    "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
+    "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
+
+/// Same capability list as the wire response, without opening a listener.
+pub fn manifest(descriptor: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("manifestVersion", 2)
+    w.field_u64("apiVersion", 2)
+    w.field_str("version", VERSION)
+    w.field_str("kicadVersion", "10.99.0")
+    w.key("fileFormats")
+    w.begin_object()
+    w.field_u64("board", 20261031)
+    w.field_u64("schematic", 20261130)
+    w.end_object()
+    if !descriptor.is_empty() { w.field_str("apiDescriptor", descriptor) }
+    w.key("capabilities")
+    w.begin_array()
+    for name in CAPABILITIES { w.str(name) }
+    if !descriptor.is_empty() { w.str("api-descriptor"); w.str("api-introspection") }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
 
 /// Commands answered now; those of a document appear once one is open.
 priv fn served(s: Server) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for row in V1 {
         if row.1.is_empty() || (row.2 && s.docs.is_empty()) { continue }
+        if s.descriptor.is_empty() && row.0.ends_with("DescribeTypes") { continue }
+        if s.embedded && host_only(row.0) { continue }
+        if row.0.starts_with(BOARD) && find_doc(s, DOC_PCB, "").is_none() { continue }
         out.push((row.0.clone(), row.1.clone()))
     }
     out
@@ -188,37 +221,15 @@ priv fn capabilities(s: Server) -> Reply {
     put_text(mut o, 1, VERSION)
     put_uint(mut o, 4, 2)
     for c in CAPABILITIES { put_part(mut o, 5, std.bytes.of_str(c)) }
+    if !s.descriptor.is_empty() {
+        put_text(mut o, 5, "api-descriptor")
+        put_text(mut o, 5, "api-introspection")
+    }
     for c in served(s) { put_part(mut o, 6, std.bytes.of_str(c.0)) }
     for c in RPCS { put_part(mut o, 6, std.bytes.of_str("$V2${c.0}")) }
     put_uint(mut o, 7, 20261031)
     put_uint(mut o, 8, 20261130)
     good("kiapi.backplane.GetCapabilitiesResponse", move o)
-}
-
-priv fn put_command(mut o: std.bytes.Bytes, request: str, response: str, handler: str, summary: str) {
-    let m = std.bytes.Bytes.new()
-    put_text(mut m, 1, request)
-    put_text(mut m, 2, response)
-    put_text(mut m, 3, handler)
-    put_text(mut m, 5, summary)
-    put_message(mut o, 1, m)
-}
-
-priv fn describe_v1(s: Server, body: [u8]) -> Reply {
-    let filter = text(body, 1).lower()
-    let o = std.bytes.Bytes.new()
-    let n: u64 = 0
-    for c in served(s) {
-        n += 1
-        if c.0.lower().contains(filter) { put_command(mut o, c.0, c.1, "common", "") }
-    }
-    for r in RPCS {
-        n += 1
-        let name = "$V2${r.0}"
-        if name.lower().contains(filter) { put_command(mut o, name, "${name}Response", "v2", r.1) }
-    }
-    put_uint(mut o, 4, n)
-    good("kiapi.backplane.DescribeApiResponse", move o)
 }
 
 // ---- documents ----

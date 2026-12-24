@@ -1,0 +1,258 @@
+namespace pcbnew.router;
+
+// A midpoint identifies actual circular copper. The straight chord is
+// used only for endpoint storage and the monotone quadrant bounding box.
+@derive(Copy, std.Json)
+pub struct PairLeg {
+    pub span: Segment,
+    pub mid: Option<Point> = .None,
+}
+
+@derive(std.Json)
+pub struct RoundedPair {
+    pub positive: Vec<PairLeg>,
+    pub negative: Vec<PairLeg>,
+    pub skew_nm: i64,
+}
+
+priv fn tangent(s: Segment) -> Option<Point> {
+    let dx = s.b.x-s.a.x
+    let dy = s.b.y-s.a.y
+    if (dx == 0) == (dy == 0) { return .None }
+    let d = abs_nm(dx)+abs_nm(dy)
+    .Some(Point { x:dx/d,y:dy/d })
+}
+
+priv fn normal_shift(p: Point, u: Point, d: i64) -> Point {
+    shift(p,-u.y*d,u.x*d)
+}
+
+priv fn bend_path(path: Vec<Segment>, radius_nm: i64, offset: i64, net: i64) -> Option<Vec<PairLeg>> {
+    let legs: Vec<PairLeg> = []
+    let .Some(start) = tangent(path[0]) else { return .None }
+    let a = normal_shift(path[0].a,start,offset)
+    let trace = path[0].trace
+    trace.net = net
+    for i in 0..path.len() {
+        let s = path[i]
+        if s.trace != path[0].trace { return .None }
+        let .Some(u) = tangent(s) else { return .None }
+        let last = i+1 == path.len()
+        let trim = if last { 0 } else { radius_nm }
+        let b = normal_shift(shift(s.b,-trim*u.x,-trim*u.y),u,offset)
+        if (b.x-a.x)*u.x+(b.y-a.y)*u.y <= 0 || !valid_point(a) || !valid_point(b) { return .None }
+        legs.push(PairLeg { span:Segment { a,b,trace } })
+        if last { break }
+        let next = path[i+1]
+        if next.a != s.b { return .None }
+        let .Some(v) = tangent(next) else { return .None }
+        let turn = u.x*v.y-u.y*v.x
+        let r = radius_nm-turn*offset
+        if turn == 0 || r <= (trace.width+1)/2 || r > 1000000000 { return .None }
+        let c = shift(b,r*v.x,r*v.y)
+        let k = pcbnew.geom.round(r.to_f64()*0.70710678118654752)
+        let mid = shift(c,k*(u.x-v.x),k*(u.y-v.y))
+        a = shift(c,r*u.x,r*u.y)
+        if !valid_point(mid) || cross(b,mid,a) == 0.0 { return .None }
+        legs.push(PairLeg { span:Segment { a:b,b:a,trace },mid:.Some(mid) })
+    }
+    .Some(move legs)
+}
+
+priv fn plane(p: Point) -> pcbnew.geom.P { pcbnew.geom.pt(p.x,p.y) }
+
+priv fn length_nm(legs: Vec<PairLeg>) -> i64 {
+    let total = 0.0
+    for leg in legs {
+        let a = plane(leg.span.a)
+        let b = plane(leg.span.b)
+        if leg.mid is .Some(m) {
+            if pcbnew.geom.arc_center(a,plane(m),b) is .Some(c) {
+                let angle = pcbnew.geom.arc_sweep(a,plane(m),b,c.0)
+                total += c.1*(if angle < 0.0 { -angle } else { angle })
+            }
+        } else { total += pcbnew.geom.norm(a,b) }
+    }
+    pcbnew.geom.round(total)
+}
+
+// arc_points limits chord error to 500 nm, except at its 720 step cap.
+// A 1 m quadrant at that cap needs 595 nm plus centre/point rounding.
+priv fn envelope(leg: PairLeg) -> Vec<Segment> {
+    let .Some(m) = leg.mid else { return [leg.span] }
+    let points: Vec<pcbnew.geom.P> = []
+    pcbnew.geom.arc_points(mut points,plane(leg.span.a),plane(m),plane(leg.span.b))
+    let out: Vec<Segment> = []
+    let s = leg.span
+    s.trace.width += 1208
+    for p in points {
+        s.b = Point { x:p.x,y:p.y }
+        out.push(s)
+        s.a = s.b
+    }
+    move out
+}
+
+// Generate concentric quarter turns with the requested signed spacing.
+// Adjacent tangent pieces maintain the same gap by construction. Check
+// distant pieces independently so a hairpin cannot cross its partner.
+pub fn rounded_pair(path: Vec<Segment>, radius_nm: i64, side: i64, net: i64,
+                    gap: i64, world: Vec<Segment>) -> Option<RoundedPair> {
+    if path.is_empty() || !valid_segments(path) || radius_nm < 1 || radius_nm > 1000000000 ||
+        gap < 0 || gap > 1000000000 || (side != 1 && side != -1) { return .None }
+    let trace = path[0].trace
+    if trace.net <= 0 || net <= 0 || net == trace.net || (trace.layers & (trace.layers-1)) != 0 { return .None }
+    let .Some(p) = bend_path(path,radius_nm,0,trace.net) else { return .None }
+    let .Some(n) = bend_path(path,radius_nm,side*(trace.width+gap),net) else { return .None }
+    let pos: Vec<Vec<Segment>> = []
+    let neg: Vec<Vec<Segment>> = []
+    for i in 0..p.len() {
+        let a = envelope(p[i])
+        let b = envelope(n[i])
+        if !highlight(a,world).is_empty() || !highlight(b,world).is_empty() { return .None }
+        for s in mut a { s.trace.clearance = gap }
+        for s in mut b { s.trace.clearance = gap }
+        pos.push(move a)
+        neg.push(move b)
+    }
+    for i in 0..pos.len() {
+        for j in 0..neg.len() {
+            if i <= j+1 && j <= i+1 { continue }
+            if !highlight(pos[i],neg[j]).is_empty() { return .None }
+        }
+    }
+    if !simple_member(pos,trace.clearance) || !simple_member(neg,trace.clearance) { return .None }
+    let skew_nm = length_nm(p)-length_nm(n)
+    .Some(RoundedPair { positive:move p,negative:move n,skew_nm })
+}
+
+// Tune one leg while retaining all remaining anchors. Reference geometry
+// participates in collision checks even when absent from the obstacle list.
+priv fn tune_request(r: Request) -> Option<Vec<Segment>> {
+    if r.path.is_empty() || (r.target_nm > 0 && !r.reference.is_empty()) { return .None }
+    let extra = r.extra
+    let obstacles = r.world.clone()
+    let original: Vec<PairLeg> = []
+    for i in 0..r.path.len() {
+        let s = r.path[i]
+        if s.a == s.b || s.trace != r.path[0].trace || (i > 0 && r.path[i-1].b != s.a) { return .None }
+        original.push(PairLeg { span:s })
+    }
+    if !r.reference.is_empty() {
+        let reference: Vec<PairLeg> = []
+        for s in r.reference {
+            if s.trace.net == r.path[0].trace.net { return .None }
+            reference.push(PairLeg { span:s })
+            obstacles.push(s)
+        }
+        extra = length_nm(reference)+r.skew_nm-length_nm(original)
+    } else if r.target_nm > 0 {
+        extra = r.target_nm-length_nm(original)
+    }
+    if extra < 1 || extra > 5000000000 { return .None }
+    // Rectangular detours add two equal legs. Round a requested target
+    // upward by at most a nanometre. Explicit extra remains exact.
+    if (r.target_nm > 0 || !r.reference.is_empty()) && extra % 2 != 0 { extra += 1 }
+    for i in 0..r.path.len() {
+        let blocked = obstacles.clone()
+        for j in 0..r.path.len() {
+            if j+1 >= i && i+1 >= j { continue }
+            let t = r.path[j]
+            t.trace.net = 0
+            blocked.push(t)
+        }
+        let .Some(leg) = meander(r.path[i],extra,r.count,blocked) else { continue }
+        let out: Vec<Segment> = []
+        for j in 0..r.path.len() {
+            if j == i {
+                for s in leg { out.push(s) }
+            } else { out.push(r.path[j]) }
+        }
+        if highlight(out,obstacles).is_empty() { return .Some(move out) }
+    }
+    .None
+}
+
+// Match the signed positive-minus-negative length difference by adding
+// copper to the shorter side. Keep each existing circular bend intact.
+priv fn pair_request(r: Request) -> Option<RoundedPair> {
+    let .Some(pair) = rounded_pair(r.path,r.radius_nm,r.side,r.net,r.gap,r.world) else { return .None }
+    if !r.match_skew { return .Some(move pair) }
+    let delta = r.skew_nm-pair.skew_nm
+    let extra = abs_nm(delta)
+    if extra <= 1 { return .Some(move pair) }
+    if extra > 5000000000 { return .None }
+    if delta > 0 {
+        let .Some(tuned) = tune_pair_leg(pair.positive,pair.negative,r,extra) else { return .None }
+        pair.positive = move tuned
+    } else {
+        let .Some(tuned) = tune_pair_leg(pair.negative,pair.positive,r,extra) else { return .None }
+        pair.negative = move tuned
+    }
+    pair.skew_nm = length_nm(pair.positive)-length_nm(pair.negative)
+    if abs_nm(pair.skew_nm-r.skew_nm) > 1 { return .None }
+    .Some(move pair)
+}
+
+priv fn tune_pair_leg(legs: Vec<PairLeg>, mate: Vec<PairLeg>, r: Request, extra: i64) -> Option<Vec<PairLeg>> {
+    for i in 0..legs.len() {
+        if legs[i].mid.is_some() { continue }
+        let blocked = r.world.clone()
+        for j in 0..mate.len() {
+            // Adjacent mate arcs touch the clearance envelope at the
+            // tangent. Check new interior legs against them separately.
+            if j+1 == i || i+1 == j { continue }
+            for s in envelope(mate[j]) {
+                let guard = s
+                guard.trace.clearance = r.gap
+                blocked.push(guard)
+            }
+        }
+        let .Some(tuned) = meander(legs[i].span,extra+extra%2,r.count,blocked) else { continue }
+        let interior: Vec<Segment> = []
+        for j in 1..tuned.len()-1 { interior.push(tuned[j]) }
+        let safe = true
+        for j in 0..legs.len() {
+            if i == j { continue }
+            let proxy = envelope(legs[j])
+            for s in mut proxy { s.trace.net = 0 }
+            if !highlight(interior,proxy).is_empty() { safe = false }
+            if j+1 == i || i+1 == j {
+                let other = envelope(mate[j])
+                for s in mut other { s.trace.clearance = r.gap }
+                if !highlight(interior,other).is_empty() { safe = false }
+            }
+        }
+        if !safe { continue }
+        let out: Vec<PairLeg> = []
+        for j in 0..legs.len() {
+            if i == j {
+                for s in tuned { out.push(PairLeg { span:s }) }
+            } else { out.push(legs[j]) }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+
+// Ignore only consecutive pieces and the two tangents of one bend.
+// Exclude remote self-intersections even though their net codes match.
+priv fn simple_member(parts: Vec<Vec<Segment>>, clearance: i64) -> bool {
+    for i in 0..parts.len() {
+        for j in 0..i {
+            if j+1 == i || (j%2 == 0 && j+2 == i) { continue }
+            for a in parts[i] {
+                let s = a
+                s.trace.net = 0
+                s.trace.clearance = clearance
+                for b in parts[j] {
+                    let t = b
+                    t.trace.clearance = clearance
+                    if collision(s,t) { return false }
+                }
+            }
+        }
+    }
+    true
+}

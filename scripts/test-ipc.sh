@@ -39,6 +39,8 @@ diff <(grep -oP '^message \K\w+(?= )' pkg/kicad_ipc/backplane_v2.proto | grep -v
      <(sed -n '/^pub const RPCS/,/^]/p' pkg/kicad_ipc/src/v2.blood | grep -oP '^    \("\K\w+')
 echo "==> Same answers as kicad-cli api-server"
 printf '%s\0' "${BOARDS[@]}" | xargs -0 -P4 -I{} python3 pkg/kicad_ipc/test/oracle_diff.py "$BIN" {}
+echo "==> API discovery and descriptor closure"
+python3 pkg/kicad_ipc/test/describe.py "$BIN" "$COEDIT"
 echo "==> A person and agents on one board"
 python3 pkg/kicad_ipc/test/coedit_test.py "$BIN" "$COEDIT"
 echo "IPC checks passed"

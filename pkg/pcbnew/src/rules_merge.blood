@@ -1,0 +1,461 @@
+namespace pcbnew.rules_merge
+
+// Three-way merges for the two files beside a board that several writers edit at once:
+// the project (.kicad_pro) per key and per named entry, and the custom rules (.kicad_dru)
+// per rule. Follows the fork's `common/backplane_merge.cpp`, oddities included.
+
+/// Both sides changed one value, differently. Ours was kept.
+@derive(std.Json)
+pub struct Conflict {
+    /// `/net_settings/classes/[name=HS]/clearance` or `rule DDR skew`.
+    pub path: str
+    pub base: std.json.Value
+    pub ours: std.json.Value
+    pub theirs: std.json.Value
+}
+
+/// A top-level form of a rules file with the comments above it.
+@derive(std.Json)
+pub struct Part {
+    /// `rule <name>`, `version`, `trailing` or `form <text>`.
+    pub key: str
+    pub text: str
+}
+
+/// Where `edit` puts the rules it adds. A replaced rule keeps its place.
+@derive(Copy, Eq, std.Json)
+pub enum Insert { Last, First, Before }
+
+priv fn space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn gap(c: u8, cr: bool) -> bool { c == ' ' || c == '\t' || c == '\n' || (cr && c == '\r') }
+
+/// Where the text starts after blanks. The fork strips `\r` in some places only.
+priv fn front(s: str, cr: bool) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && gap(s.byte(i), cr) { i += 1 }
+    i
+}
+
+priv fn back(s: str, cr: bool) -> u64 {
+    let i = s.len()
+    while i > 0 && gap(s.byte(i - 1), cr) { i -= 1 }
+    i
+}
+
+priv fn trimmed(s: str) -> str {
+    let a = front(s, false)
+    let b = back(s, false)
+    if a >= b { "" } else { s[a..b].clone() }
+}
+
+// ---- JSON ----
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => b.as_bool() == .Some(value),
+        .Str { value } => if b.as_str_view() is .Some(t) { t == value } else { false },
+        .Number { value } => {
+            if !b.is_number() { return false }
+            if a.as_i64() is .Some(x) { if b.as_i64() is .Some(y) { return x == y } }
+            a.as_f64() == b.as_f64()
+        }
+        .List { items } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                let .Some(x) = a.at_view(i) else { return false }
+                let .Some(y) = b.at_view(i) else { return false }
+                if !same(x, y) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(y) = b.get_view(keys[i]) else { return false }
+                if !same(values[i], y) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Objects with their keys in order, as KiCad writes them.
+pub fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(sorted(items[i])) }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let out = std.json.object()
+            for i in order { out.push(keys[i], sorted(values[i])) }
+            out.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+/// The name of an entry of a named array, or none when it has no text name.
+priv fn name_of(v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .None }
+    let .Some(n) = v.get_view("name") else { return .None }
+    n.as_str()
+}
+
+/// An array whose entries all have a name, or an empty or absent one.
+priv fn listable(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    if !v.is_array() { return false }
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return false }
+        if name_of(x).is_none() { return false }
+    }
+    true
+}
+
+priv fn by_name(v: std.json.Value, name: str) -> std.json.Value {
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) {
+                if name_of(x) == .Some(name.clone()) { return x.to_owned() }
+            }
+        }
+    }
+    .Null
+}
+
+priv fn by_key(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { NotFound { .. } => .Null }
+}
+
+priv fn add_keys(v: std.json.Value, mut keys: Vec<str>, mut seen: Set<str>) {
+    if v is .Object { keys: own, .. } {
+        let fresh: Vec<str> = []
+        for i in 0..own.len() { if seen.insert(own[i].clone()) { fresh.push(own[i].clone()) } }
+        fresh.sort()
+        for k in fresh { keys.push(k.clone()) }
+    }
+}
+
+/// Merges two edits made from `base`. A side that left a value alone yields to the other;
+/// where both changed it differently ours stays and the conflict is reported.
+pub fn merge_json(base: std.json.Value, ours: std.json.Value, theirs: std.json.Value, mut conflicts: Vec<Conflict>, path: str) -> std.json.Value {
+    if same(ours, theirs) { return ours.clone() }
+    if same(ours, base) { return theirs.clone() }
+    if same(theirs, base) { return ours.clone() }
+    if ours.is_object() && theirs.is_object() && (base.is_object() || base.is_null()) {
+        let keys: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        add_keys(ours, mut keys, mut seen)
+        add_keys(theirs, mut keys, mut seen)
+        add_keys(base, mut keys, mut seen)
+        let out = std.json.object()
+        for k in keys {
+            let o = by_key(ours, k)
+            let t = by_key(theirs, k)
+            let m = merge_json(by_key(base, k), o, t, mut conflicts, "$path/$k")
+            // A null that stands for a missing key means the key was deleted.
+            let gone = m.is_null() && ((o.is_null() && ours.get_view(k).is_none()) ||
+                (t.is_null() && theirs.get_view(k).is_none()))
+            if !gone { out.push(k, m) }
+        }
+        return sorted(out.finish())
+    }
+    if listable(ours) && listable(theirs) && listable(base) && (ours.len() > 0 || theirs.len() > 0) {
+        let names: Vec<str> = []
+        for i in 0..ours.len() {
+            if ours.at_view(i) is .Some(x) { names.push(name_of(x) ?? "") }
+        }
+        for i in 0..theirs.len() {
+            if theirs.at_view(i) is .Some(x) {
+                let n = name_of(x) ?? ""
+                if !names.contains(n) { names.push(move n) }
+            }
+        }
+        let out: Vec<std.json.Value> = []
+        for n in names {
+            let m = merge_json(by_name(base, n), by_name(ours, n), by_name(theirs, n), mut conflicts, "$path/[name=$n]")
+            if !m.is_null() { out.push(move m) }
+        }
+        return .List { items: move out.items }
+    }
+    conflicts.push(Conflict { path: path.clone(), base: base.clone(), ours: ours.clone(), theirs: theirs.clone() })
+    ours.clone()
+}
+
+// ---- Rules ----
+
+/// The name in a `(rule <name> ...)` form, or an empty text.
+pub fn rule_name(form: str) -> str {
+    let n = form.len()
+    let j: u64 = 0
+    while j < n && form.byte(j) != '(' { j += 1 }
+    j += 1
+    while j < n && space(form.byte(j)) { j += 1 }
+    if j + 4 >= n || form[j..j + 4] != "rule" || !space(form.byte(j + 4)) { return "" }
+    j += 4
+    while j < n && space(form.byte(j)) { j += 1 }
+    let name = std.bytes.Bytes.new()
+    if j < n && form.byte(j) == '"' {
+        j += 1
+        while j < n && form.byte(j) != '"' {
+            if form.byte(j) == '\\' && j + 1 < n { j += 1 }
+            name.push_byte(form.byte(j))
+            j += 1
+        }
+    } else {
+        while j < n && !space(form.byte(j)) && form.byte(j) != '(' && form.byte(j) != ')' {
+            name.push_byte(form.byte(j))
+            j += 1
+        }
+    }
+    name.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Splits a rules file into its forms. Comments stay with the form below them.
+pub fn split(text: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let n = text.len()
+    let i: u64 = 0
+    // Comments and blank lines since the last form.
+    let held: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '#' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if c != '(' { i += 1; continue }
+        let start = i
+        let depth: i64 = 0
+        while i < n {
+            let d = text.byte(i)
+            if d == '"' {
+                i += 1
+                while i < n && text.byte(i) != '"' {
+                    if text.byte(i) == '\\' { i += 1 }
+                    i += 1
+                }
+            } else if d == '#' {
+                while i < n && text.byte(i) != '\n' { i += 1 }
+            } else if d == '(' {
+                depth += 1
+            } else if d == ')' {
+                depth -= 1
+                if depth == 0 { i += 1; break }
+            }
+            i += 1
+        }
+        if i > n { i = n }
+        while i < n && text.byte(i) != '\n' && space(text.byte(i)) { i += 1 }
+        if i < n && text.byte(i) == '\n' { i += 1 }
+        let form = text[start..i].clone()
+        let name = rule_name(form)
+        let key = if !name.is_empty() { "rule $name" }
+            else if form.starts_with("(version") { "version" }
+            else { "form $form" }
+        let from = held + front(text[held..start], false)
+        parts.push(Part { key: move key, text: text[from..i].clone() })
+        held = i
+    }
+    let rest = held + front(text[held..n], false)
+    if rest < n { parts.push(Part { key: "trailing", text: text[rest..n].clone() }) }
+    parts
+}
+
+/// The forms with a blank line between them, as KiCad writes them.
+priv fn join(parts: Vec<Part>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\n") }
+        out.push(parts[i].text)
+        if !parts[i].text.is_empty() && !parts[i].text.ends_with("\n") { out.push("\n") }
+    }
+    out
+}
+
+/// Later forms with the same key replace the text of earlier ones.
+priv fn texts(parts: Vec<Part>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for p in parts { out.insert(p.key.clone(), trimmed(p.text)) }
+    out
+}
+
+priv fn json_text(t: Option<str>) -> std.json.Value {
+    if t is .Some(s) { .Str { value: s.clone() } } else { .Null }
+}
+
+/// Merges two edits of a rules file made from `base`, rule by rule.
+pub fn merge(base: str, ours: str, theirs: str, mut conflicts: Vec<Conflict>) -> str {
+    let o_text = trimmed(ours)
+    let t_text = trimmed(theirs)
+    let b_text = trimmed(base)
+    if o_text == t_text { return ours.clone() }
+    if o_text == b_text { return theirs.clone() }
+    if t_text == b_text { return ours.clone() }
+    let our_parts = split(ours)
+    let their_parts = split(theirs)
+    let b = texts(split(base))
+    let o = texts(our_parts)
+    let t = texts(their_parts)
+
+    let keys: Vec<str> = []
+    for k in o.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let more: Vec<str> = []
+    for k in t.keys_view() { if !o.contains(k) { more.push(k.clone()) } }
+    more.sort()
+    for k in more { keys.push(k.clone()) }
+    let merged: Map<str, str> = Map.new()
+    for k in keys {
+        let bv = b.lookup(k)
+        let ov = o.lookup(k)
+        let tv = t.lookup(k)
+        let v = if ov == tv || tv == bv { ov.clone() } else if ov == bv { tv.clone() } else {
+            conflicts.push(Conflict { path: k.clone(), base: json_text(bv), ours: json_text(ov), theirs: json_text(tv) })
+            ov.clone()
+        }
+        if v is .Some(s) { merged.insert(k.clone(), s.clone()) }
+    }
+
+    // Our order. Each of their new forms goes after the form it followed there.
+    let order: Vec<str> = []
+    for p in our_parts { order.push(p.key.clone()) }
+    for i in 0..their_parts.len() {
+        let k = their_parts[i].key.clone()
+        if order.contains(k) { continue }
+        let at = if i == 0 { 0 } else { order.len() }
+        let j = i
+        while j > 0 {
+            j -= 1
+            let want = their_parts[j].key.clone()
+            if order.find_index({ x => x == want }) is .Some(found) { at = found + 1; break }
+        }
+        let _ = try order.insert(at, move k)
+    }
+    let parts: Vec<Part> = []
+    for k in order {
+        if merged.lookup(k) is .Some(s) { parts.push(Part { key: k.clone(), text: s.clone() }) }
+    }
+    join(parts)
+}
+
+/// Takes the comments above the last blank line of a part. They head the file, so they
+/// stay on top when rules go first.
+priv fn take_header(mut p: Part) -> str {
+    let pos: u64 = 0
+    let cut: u64 = 0
+    while pos < p.text.len() {
+        let end = pos
+        while end < p.text.len() && p.text.byte(end) != '\n' { end += 1 }
+        if end < p.text.len() { end += 1 }
+        let first = pos + front(p.text[pos..end], true)
+        if first == end { cut = end }
+        else if p.text.byte(first) != '#' { break }
+        pos = end
+    }
+    if cut == 0 { return "" }
+    let head = p.text[0..back(p.text[0..cut], true)].clone()
+    p.text = p.text[cut..p.text.len()].clone()
+    head
+}
+
+priv fn place(parts: Vec<Part>, key: str) -> Option<u64> { parts.find_index { p => p.key == key } }
+
+/// Removes rules by name, then replaces or adds the given ones. Everything else stays.
+/// `Before` without such a rule adds last.
+pub fn edit(text: str, upserts: Vec<str>, removes: Vec<str>, where_to: Insert, before: str) -> str {
+    let parts = split(text)
+    parts.retain { p => !(p.key.starts_with("rule ") && removes.contains(p.key[5..p.key.len()].clone())) }
+    if parts.is_empty() || parts[0].key != "version" {
+        let _ = try parts.insert(0, Part { key: "version", text: "(version 2)\n" })
+    }
+    let last = if parts[parts.len() - 1].key == "trailing" { parts.len() - 1 } else { parts.len() }
+    let at = match where_to {
+        .First => 1,
+        .Last => last,
+        .Before => place(parts, "rule $before") ?? last,
+    }
+    let added = false
+    for rule in upserts {
+        let key = "rule ${rule_name(rule)}"
+        if place(parts, key) is .Some(i) {
+            // Keep the comments written above the rule.
+            let old = parts[i].text.clone()
+            let form = old.find("(") catch { NotFound { .. } => 0 }
+            let next = if rule.starts_with("#") { "" } else { old[0..form].clone() }
+            next.push(rule)
+            parts[i].text = move next
+            continue
+        }
+        if where_to == .First && !added && at == 1 && parts.len() > 1 {
+            let head = take_header(mut parts[1])
+            if !head.is_empty() {
+                let v = parts[0].text[0..back(parts[0].text, true)].clone()
+                parts[0].text = "$v\n\n$head\n"
+            }
+        }
+        added = true
+        let _ = try parts.insert(at, Part { key: move key, text: rule.clone() })
+        at += 1
+    }
+    join(parts)
+}
+
+// ---- Text boundary ----
+
+@derive(std.Json)
+priv struct MergeRequest { base: str = "", ours: str = "", theirs: str = "" }
+
+@derive(std.Json)
+priv struct MergeReply { text: str, conflicts: Vec<Conflict> }
+
+@derive(std.Json)
+priv struct EditRequest {
+    text: str = ""
+    upsert: Vec<str> = []
+    remove: Vec<str> = []
+    /// `RIP_LAST`, `RIP_FIRST` or `RIP_BEFORE`, as in `EditCustomRules`.
+    insert: str = "RIP_LAST"
+    insert_before: str = ""
+}
+
+@derive(std.Json)
+priv struct EditReply { text: str = "", error: str = "" }
+
+/// `rules.split`, `rules.merge`, `rules.edit` and `project.merge`. The project texts are JSON
+/// documents; the merged one comes back as KiCad orders it.
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "rules.split" { return .Some(std.json.encode(split(std.json.decode<EditRequest>(input)?.text))) }
+    if op == "rules.merge" || op == "project.merge" {
+        let r = std.json.decode<MergeRequest>(input)?
+        let conflicts: Vec<Conflict> = []
+        let text = if op == "rules.merge" { merge(r.base, r.ours, r.theirs, mut conflicts) } else {
+            let base = std.json.Value.parse(r.base)?
+            let ours = std.json.Value.parse(r.ours)?
+            let theirs = std.json.Value.parse(r.theirs)?
+            sorted(merge_json(base, ours, theirs, mut conflicts, "")).encode()
+        }
+        return .Some(std.json.encode(MergeReply { text: move text, conflicts: move conflicts }))
+    }
+    if op == "rules.edit" {
+        let r = std.json.decode<EditRequest>(input)?
+        let where_to: Insert = if r.insert == "RIP_FIRST" { .First } else if r.insert == "RIP_BEFORE" { .Before } else { .Last }
+        if where_to == .Before {
+            let known = place(split(r.text), "rule ${r.insert_before}").is_some()
+            if !known || r.remove.contains(r.insert_before) {
+                let tail = if known { " after this request's removals" } else { "" }
+                return .Some(std.json.encode(EditReply { error: "insert_before: no rule '${r.insert_before}' in the rules file$tail" }))
+            }
+        }
+        return .Some(std.json.encode(EditReply { text: edit(r.text, r.upsert, r.remove, where_to, r.insert_before) }))
+    }
+    .None
+}

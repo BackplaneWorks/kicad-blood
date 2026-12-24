@@ -74,3 +74,93 @@ test "a partial check leaves far away results alone" {
         assert stale(run, s, b, both("unconnected_items", p, p, b.items[p].at, 64))
     }
 }
+
+test "outline font stroke loss depends on glyph geometry, not stored pen thickness" {
+    let g = pcbnew.geom.Geo.new()
+    let wide = g.rect(pcbnew.geom.pt(0, 0), 200000, 200000, 0.0, 0)
+    let thin = g.rect(pcbnew.geom.pt(0, 0), 200000, 30000, 0.0, 0)
+    assert !collapsed(g, pcbnew.geom.Span { first: wide, len: 1 }, 80000)
+    assert collapsed(g, pcbnew.geom.Span { first: thin, len: 1 }, 80000)
+    assert !collapsed(g, pcbnew.geom.Span { first: thin, len: 1 }, 0)
+}
+
+test "structured and legacy exclusions match position and ordered item IDs" {
+    let b = pcbnew.board.parse(sample("8", "5")) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    let project = r#"{"board":{"design_settings":{"drc_exclusions":[{"marker":{"error_type":"DRCET_TEXT_THICKNESS","items":[{"value":"s1"}],"position":{"x_nm":"123","y_nm":"456"}}},["clearance|7|9|t1|t2","reviewed"],"via_dangling|3|4|t1|00000000-0000-0000-0000-000000000000"]}}}"#
+    pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { assert false
+        return } }
+    let silk: u64 = NONE
+    let a: u64 = NONE
+    let c: u64 = NONE
+    for i in 0..b.items.len() {
+        if b.items[i].uuid == "s1" { silk = i }
+        if b.items[i].uuid == "t1" { a = i }
+        if b.items[i].uuid == "t2" { c = i }
+    }
+    assert excluded(b, single("line_width", silk, pcbnew.geom.pt(123, 456), 5))
+    assert !excluded(b, single("line_width", silk, pcbnew.geom.pt(124, 456), 5))
+    assert excluded(b, both("clearance", a, c, pcbnew.geom.pt(7, 9), 0))
+    assert !excluded(b, both("clearance", c, a, pcbnew.geom.pt(7, 9), 0))
+    assert excluded(b, single("via_dangling", a, pcbnew.geom.pt(3, 4), 0))
+}
+
+test "per-layer impedance rules apply before explicit constraints" {
+    let b = pcbnew.board.parse(sample("8", "5")) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    let project = r#"{"board":{"design_settings":{"rule_severities":{"tuning_profile_track_geometries":"warning"}}},"net_settings":{"classes":[{"name":"Default","tuning_profile":"signal"}]},"tuning_profiles":{"tuning_profiles_impedance_geometric":[{"profile_name":"signal","type":0,"layer_entries":[{"signal_layer":"F.Cu","width":310000}]}]}}"#
+    pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { assert false
+        return } }
+    let t: u64 = NONE
+    for i in 0..b.items.len() { if b.items[i].uuid == "t1" { t = i } }
+    let r = pcbnew.rules.prepare(mut b, project, "")
+    let f = pcbnew.rules.find(r, b, .TrackWidth, t, NONE, 0)
+    assert f.severity == .Warning
+    assert f.max == .Some(310000)
+    assert pcbnew.rules.find(r, b, .TrackWidth, t, NONE, 2).max == .None
+    pcbnew.rules.load(mut r, b, "(version 1) (rule \"override\" (constraint track_width (max 0.4mm)))")
+    assert pcbnew.rules.find(r, b, .TrackWidth, t, NONE, 0).max == .Some(400000)
+}
+
+test "loader applies pcbnew pad minima and reads generated tuning members" {
+    let src = r#"(kicad_pcb (version 20260101) (footprint "test" (layer "F.Cu") (at 0 0)
+        (pad "1" thru_hole circle (at 0 0) (size 0.6 -0.6) (layers "*.Cu" "*.Mask")))
+        (generated (type tuning_pattern) (name "Tuning Pattern") (members "track"))) trailing"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    assert b.pads[0].size == pcbnew.geom.pt(1000, 1000)
+    assert b.pads[0].drill == pcbnew.geom.pt(1, 1)
+    assert b.groups[0].tuning
+    assert b.groups[0].members[0] == "track"
+}
+
+test "legacy module pads and bare route codes share nets without aliasing numeric names" {
+    let src = r#"(kicad_pcb (version 20171114)
+        (module test (layer F.Cu) (at 1 2)
+            (fp_text reference U1 (at 0 0) (layer F.SilkS))
+            (pad 1 smd rect (at 0 0) (size 1 1) (layers F.Cu) (net 7 GND)))
+        (segment (start 1 2) (end 4 2) (layer F.Cu) (width 0.2) (net 7))
+        (segment (start 2 3) (end 5 3) (layer F.Cu) (width 0.2) (net "7"))
+        (segment (start 4 5) (end 6 5) (layer F.Cu) (width 0.2) (net 0))
+        (net 7 GND))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    assert b.fps[0].reference == "U1"
+    assert b.items[2].net == b.items[3].net
+    assert b.nets[b.items[3].net].name == "GND"
+    assert b.nets[b.items[4].net].name == "7"
+    assert b.items[5].net == 0
+}
+
+test "legacy graphic arcs rotate about start and normalize negative sweeps" {
+    let src = r#"(kicad_pcb (version 20210807)
+        (gr_arc (start 5 6) (end 7 6) (angle 90) (width 0.1) (layer F.SilkS))
+        (gr_arc (start 5 6) (end 5 8) (angle -90) (width 0.1) (layer F.SilkS)))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    assert b.items[0].at == pcbnew.geom.pt(7000000, 6000000)
+    assert b.items[0].end == pcbnew.geom.pt(5000000, 8000000)
+    assert b.items[0].at == b.items[1].at
+    assert b.items[0].end == b.items[1].end
+    assert b.items[0].mid == b.items[1].mid
+}

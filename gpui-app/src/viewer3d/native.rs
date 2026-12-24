@@ -1,0 +1,216 @@
+//! SexyRendr owns its GPU surface and input. Only commands and notifications
+//! cross the process boundary, never interactive frames.
+use super::bridge::Scene;
+use anyhow::{Context, Result, ensure};
+use gpui::{Bounds, Pixels, Window};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, Stdio},
+    sync::mpsc,
+};
+
+pub struct Studio {
+    child: Child,
+    commands: mpsc::Sender<String>,
+    pub scene: Scene,
+    #[cfg(target_os = "linux")]
+    dock: Option<x11::Dock>,
+    visible: bool,
+}
+
+pub enum Event {
+    Ready,
+    Busy,
+    Copy(Vec<u8>),
+    Save(Vec<u8>),
+    Failed,
+    Closed,
+}
+
+impl Studio {
+    pub fn start(scene: Scene) -> Result<(Self, async_channel::Receiver<Event>)> {
+        let mut cmd = scene.bridge.command()?;
+        let png = scene.dir.path().join("studio.png");
+        #[cfg(target_os = "linux")]
+        cmd.env("BACKPLANE_SEXCRANDR_EMBED", "1")
+            .env("SDL_VIDEODRIVER", "x11")
+            .env("BACKPLANE_STUDIO_COPY", &png);
+        #[cfg(not(target_os = "linux"))]
+        cmd.env("BACKPLANE_STUDIO_LIVE", "1");
+        let mut child = cmd
+            .arg("--scene")
+            .arg(&scene.manifest)
+            .args(["--width", "960", "--height", "640"])
+            .current_dir(scene.dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (commands, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in rx {
+                if input.write_all(line.as_bytes()).is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx, events) = async_channel::bounded(16);
+        let scratch = scene.dir.clone();
+        std::thread::spawn(move || {
+            let _scratch = scratch;
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let event = match line.as_str() {
+                    "window" => Event::Ready,
+                    "busy" => Event::Busy,
+                    "failed" => Event::Failed,
+                    "snapshot" | "copied" => match std::fs::read(&png) {
+                        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                            let _ = std::fs::remove_file(&png);
+                            if line == "snapshot" {
+                                Event::Save(bytes)
+                            } else {
+                                Event::Copy(bytes)
+                            }
+                        }
+                        _ => Event::Failed,
+                    },
+                    _ => continue,
+                };
+                if tx.send_blocking(event).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send_blocking(Event::Closed);
+        });
+        Ok((
+            Self {
+                child,
+                commands,
+                scene,
+                #[cfg(target_os = "linux")]
+                dock: None,
+                visible: false,
+            },
+            events,
+        ))
+    }
+    pub fn reload(&mut self, scene: Scene) -> Result<()> {
+        let path = scene.manifest.to_str().context("Invalid scene path")?;
+        ensure!(
+            !path.contains(['\r', '\n']) && path.len() < 16378,
+            "Unsupported scene path"
+        );
+        self.commands.send(format!("load {path}\n"))?;
+        self.scene = scene;
+        Ok(())
+    }
+    pub fn hide(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(dock) = &self.dock {
+            dock.hide();
+        }
+        self.visible = false;
+        let _ = self.commands.send("0".into());
+    }
+    pub fn place(&mut self, b: Bounds<Pixels>, window: &Window) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if self.dock.is_none() {
+                self.dock = Some(x11::Dock::adopt(self.child.id(), window)?);
+            }
+            let scale = window.scale_factor();
+            if self.dock.as_mut().unwrap().place(b, scale, !self.visible)? {
+                let config = serde_json::json!({"scale":scale,"drag":["rotate","pan","pan","pan","rotate","rotate"],"wheel":["zoom","zoom","zoom","zoom"]});
+                self.commands.send(format!("bindings {config}\n"))?;
+            }
+        }
+        if !self.visible {
+            self.commands.send("1".into())?;
+            self.visible = true;
+        }
+        Ok(())
+    }
+}
+impl Drop for Studio {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use super::*;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt},
+        rust_connection::RustConnection,
+    };
+    pub struct Dock {
+        conn: RustConnection,
+        id: u32,
+        last: Option<[i32; 4]>,
+        scale: f32,
+    }
+    impl Dock {
+        pub fn adopt(pid: u32, window: &gpui::Window) -> Result<Self> {
+            let parent = match HasWindowHandle::window_handle(window)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .as_raw()
+            {
+                RawWindowHandle::Xlib(w) => w.window as u32,
+                RawWindowHandle::Xcb(w) => w.window.get(),
+                _ => anyhow::bail!("SexyRendr docking requires X11"),
+            };
+            let (conn, screen) = x11rb::connect(None)?;
+            let root = conn.setup().roots[screen].root;
+            let atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+            let children = conn.query_tree(root)?.reply()?.children;
+            let id = children
+                .into_iter()
+                .rev()
+                .find(|&id| {
+                    conn.get_property(false, id, atom, AtomEnum::CARDINAL, 0, 1)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .and_then(|v| v.value32()?.next())
+                        == Some(pid)
+                })
+                .context("SexyRendr window unavailable")?;
+            conn.reparent_window(id, parent, 0, 0)?.check()?;
+            Ok(Self {
+                conn,
+                id,
+                last: None,
+                scale: 0.,
+            })
+        }
+        pub fn hide(&self) {
+            let _ = self.conn.unmap_window(self.id);
+            let _ = self.conn.flush();
+        }
+        pub fn place(&mut self, b: Bounds<Pixels>, s: f32, show: bool) -> Result<bool> {
+            let [x, y, r, d] = [b.left(), b.top(), b.right(), b.bottom()]
+                .map(|p| (f32::from(p) * s).round() as i32);
+            let rect = [x, y, r, d];
+            if self.last != Some(rect) || show {
+                self.conn.configure_window(
+                    self.id,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width((r - x).max(1) as u32)
+                        .height((d - y).max(1) as u32),
+                )?;
+                if show {
+                    self.conn.map_window(self.id)?;
+                }
+                self.conn.flush()?;
+                self.last = Some(rect);
+            }
+            Ok(std::mem::replace(&mut self.scale, s) != s)
+        }
+    }
+}

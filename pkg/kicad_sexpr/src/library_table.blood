@@ -1,0 +1,92 @@
+namespace kicad_sexpr;
+
+// `sym-lib-table`, `fp-lib-table` and `design-block-lib-table`.
+pub struct LibraryRow {
+    pub name: str, pub kind: str = "KiCad", pub uri: str, pub options: str = "", pub descr: str = "",
+    pub disabled: bool = false, pub hidden: bool = false,
+}
+
+pub fn read_table(text: str) -> Vec<LibraryRow> fails { Bad } {
+    let rows: Vec<LibraryRow> = []
+    // KiCad treats an empty file as a table without rows.
+    if text.trim().is_empty() { return rows }
+    match tree(text)? {
+        .List(items) => {
+            for x in items {
+                if x.head() != "lib" { continue }
+                rows.push(LibraryRow {
+                    name: x.value("name", 0), kind: x.value("type", 0), uri: x.value("uri", 0),
+                    options: x.value("options", 0), descr: x.value("descr", 0),
+                    disabled: x.find("disabled").is_some(), hidden: x.find("hidden").is_some(),
+                })
+            }
+        }
+        .Atom(_) => {}
+    }
+    rows
+}
+
+pub fn table_row(rows: [LibraryRow], name: str) -> Option<LibraryRow> {
+    for r in rows { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+// `name` is the table's first token: sym_lib_table, fp_lib_table or
+// design_block_lib_table. Existing rows keep their text.
+pub fn add_row(text: str, name: str, row: LibraryRow) -> str fails { Bad } {
+    let uri = quote(row.uri.replace("\\", "/"))
+    let line = "\t(lib (name ${quote(row.name)}) (type ${quote(row.kind)}) (uri $uri) (options ${quote(row.options)}) (descr ${quote(row.descr)})"
+    if row.disabled { line.push(" (disabled)") }
+    if row.hidden { line.push(" (hidden)") }
+    line.push(")\n")
+    if text.trim().is_empty() { return "($name\n\t(version 7)\n$line)\n" }
+    let nodes = parse(text)?
+    let end = nodes[0].end - 1
+    let at = end
+    while at > 0 && (text.byte(at - 1) == ' ' || text.byte(at - 1) == '\t') { at -= 1 }
+    let out = text[0..at].clone()
+    if at == 0 || text.byte(at - 1) != '\n' { out.push("\n") }
+    out.push(line)
+    out.push(text[end..text.len()])
+    out
+}
+
+// Replaces `${NAME}` and `$(NAME)`. A name without a value stays as it is.
+pub fn expand(uri: str, vars: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < uri.len() {
+        let c = uri.byte(i)
+        if c == '$' && i + 1 < uri.len() && (uri.byte(i + 1) == '{' || uri.byte(i + 1) == '(') {
+            let close = if uri.byte(i + 1) == '{' { "}" } else { ")" }
+            let end = uri.find_from(close, i + 2) catch { NotFound { .. } => uri.len() }
+            if end < uri.len() {
+                let name = uri[i + 2..end].clone()
+                if vars.lookup(name) is .Some(v) {
+                    out.push_str(v)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+test "a row is added without touching the others" {
+    let old = "(fp_lib_table\n  (version 7)\n  (lib (name \"a\") (type \"KiCad\") (uri \"$${KIPRJMOD}/a.pretty\") (options \"\") (descr \"\")(hidden))\n)\n"
+    let new = add_row(old, "fp_lib_table", LibraryRow { name: "b", uri: "x\\b.pretty", disabled: true })?
+    assert new.starts_with(old[0..old.len() - 2])
+    let rows = read_table(new)?
+    assert rows.len() == 2 && rows[0].hidden && !rows[0].disabled && rows[1].disabled && rows[1].uri == "x/b.pretty"
+    let first = add_row("", "sym_lib_table", LibraryRow { name: "q\"", uri: "u" })?
+    assert first.starts_with("(sym_lib_table\n\t(version 7)\n\t(lib (name \"q\\\"\")") && read_table(first)?[0].name == "q\""
+}
+
+test "variables expand and unknown ones stay" {
+    let vars = Map.new<str, str>()
+    vars.insert("KIPRJMOD", "/p")
+    assert expand("$${KIPRJMOD}/a/$${NOPE}/$$(KIPRJMOD)", vars) == "/p/a/$${NOPE}//p"
+}

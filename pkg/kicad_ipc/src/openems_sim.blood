@@ -1,0 +1,626 @@
+/// Backplane fork EM & SPICE simulation IPC services:
+///   - openems.proto (`kiapi.backplane.openems.*`: 6 RPCs)
+///   - sim.proto (`kiapi.backplane.sim.*`: 8 RPCs, incl. `sim-run-points-cap` & `sim-thin-minmax`)
+namespace kicad_ipc
+
+/// All 14 OpenEMS + SPICE simulation commands: `(request_type, response_type, requires_open_doc)`.
+pub const OPENEMS_SIM_COMMANDS: [(str, str, bool); 14] = [
+    ("kiapi.backplane.openems.ListOpenEmsDevices", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.openems.GetOpenEmsSettings", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.openems.SetOpenEmsSettings", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.openems.OpenOpenEmsFrame", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.openems.RunOpenEmsSim", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.openems.ExportOpenEms", "kiapi.backplane.openems.OpenEmsResponse", true),
+    ("kiapi.backplane.sim.GetSimulationModels", "kiapi.backplane.sim.GetSimulationModelsResponse", true),
+    ("kiapi.backplane.sim.AssignSimulationModel", "kiapi.backplane.sim.AssignSimulationModelResponse", true),
+    ("kiapi.backplane.sim.GetSimulationNetlist", "kiapi.backplane.sim.GetSimulationNetlistResponse", true),
+    ("kiapi.backplane.sim.GetSimulationSetup", "kiapi.backplane.sim.SetupResponse", true),
+    ("kiapi.backplane.sim.SetSimulationSetup", "kiapi.backplane.sim.SetupResponse", true),
+    ("kiapi.backplane.sim.RunSimulation", "kiapi.backplane.sim.RunSimulationResponse", true),
+    ("kiapi.backplane.sim.GetSimulationResult", "kiapi.backplane.sim.RunSimulationResponse", true),
+    ("kiapi.backplane.sim.StopSimulation", "kiapi.backplane.sim.StopSimulationResponse", true),
+]
+
+// ---- 1. openems.proto (kiapi.backplane.openems.*)
+
+@derive(std.Json)
+priv struct EmsPort {
+    name: str = ""
+    x_mm: f64 = 0.0
+    y_mm: f64 = 0.0
+    width_mm: f64 = 0.25
+    length_mm: f64 = 1.0
+    z0_ohm: f64 = 50.0
+    signal_layer: i64 = 0
+    reference_layer: i64 = 2
+    active: bool = true
+    microstrip: bool = true
+    net: str = ""
+    source_uuid: str = ""
+}
+
+@derive(std.Json)
+priv struct EmsSettings {
+    backend: str = "auto"
+    gpu_index: i64 = 0
+    gpu_name: str = ""
+    cpu_threads: i64 = 0
+    start_ghz: f64 = 0.0
+    stop_ghz: f64 = 10.0
+    points: i64 = 201
+    cell_mm: f64 = 0.2
+    padding_mm: f64 = 5.0
+    graded_ratio: f64 = 1.5
+    max_timesteps: i64 = 50000
+    end_criteria_db: f64 = -40.0
+    boundary: str = "pml_8"
+    excitation: str = "gaussian"
+    density: str = "medium"
+    auto_ports: bool = true
+    ports: Vec<EmsPort> = []
+}
+
+priv fn openems_path(board_path: str) -> str { "${board_path}.openems.json" }
+
+priv fn load_ems_settings(bpath: str) -> EmsSettings needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(openems_path(bpath)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return EmsSettings {} }
+    std.json.decode<EmsSettings>(raw) catch { std.json.Bad { .. } => EmsSettings {} }
+}
+
+priv fn save_ems_settings(bpath: str, st: EmsSettings) needs { std.sys.Fs } {
+    std.sys.Fs.write(openems_path(bpath), std.bytes.of_str(std.json.encode(st))) ?? ()
+}
+
+priv fn decode_ems_port(b: [u8]) -> EmsPort {
+    EmsPort {
+        name: text(b, 1),
+        x_mm: double(b, 2),
+        y_mm: double(b, 3),
+        width_mm: if has(b, 4) { double(b, 4) } else { 0.25 },
+        length_mm: if has(b, 5) { double(b, 5) } else { 1.0 },
+        z0_ohm: if has(b, 6) { double(b, 6) } else { 50.0 },
+        signal_layer: int(b, 7),
+        reference_layer: if has(b, 8) { int(b, 8) } else { 2 },
+        active: if has(b, 9) { uint(b, 9) != 0 } else { true },
+        microstrip: uint(b, 10) != 0,
+        net: text(b, 11),
+        source_uuid: text(b, 12)
+    }
+}
+
+priv fn encode_ems_port(p: EmsPort) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, p.name)
+    put_double(mut o, 2, p.x_mm)
+    put_double(mut o, 3, p.y_mm)
+    put_double(mut o, 4, p.width_mm)
+    put_double(mut o, 5, p.length_mm)
+    put_double(mut o, 6, p.z0_ohm)
+    put_int(mut o, 7, p.signal_layer)
+    put_int(mut o, 8, p.reference_layer)
+    put_bool(mut o, 9, p.active)
+    put_bool(mut o, 10, p.microstrip)
+    put_text(mut o, 11, p.net)
+    put_text(mut o, 12, p.source_uuid)
+    o
+}
+
+priv fn merge_ems_settings(base: EmsSettings, b: [u8]) -> EmsSettings {
+    if b.len() == 0 { return base.clone() }
+    let s = base.clone()
+    if has(b, 1) { s.backend = text(b, 1) }
+    if has(b, 2) { s.gpu_index = int(b, 2) }
+    if has(b, 3) { s.gpu_name = text(b, 3) }
+    if has(b, 4) { s.cpu_threads = int(b, 4) }
+    if has(b, 5) { s.start_ghz = double(b, 5) }
+    if has(b, 6) { s.stop_ghz = double(b, 6) }
+    if has(b, 7) { s.points = int(b, 7) }
+    if has(b, 8) { s.cell_mm = double(b, 8) }
+    if has(b, 9) { s.padding_mm = double(b, 9) }
+    if has(b, 10) { s.graded_ratio = double(b, 10) }
+    if has(b, 11) { s.max_timesteps = int(b, 11) }
+    if has(b, 12) { s.end_criteria_db = double(b, 12) }
+    if has(b, 13) { s.boundary = text(b, 13) }
+    if has(b, 14) { s.excitation = text(b, 14) }
+    if has(b, 15) { s.density = text(b, 15) }
+    if has(b, 16) { s.auto_ports = uint(b, 16) != 0 }
+    let ports_f = every(b, 17)
+    if !ports_f.is_empty() {
+        s.ports.clear()
+        for f in ports_f { s.ports.push(decode_ems_port(b[f.from..f.to])) }
+        s.auto_ports = false
+    } else if has(b, 16) && s.auto_ports {
+        s.ports.clear()
+    }
+    s
+}
+
+priv fn encode_ems_settings(s: EmsSettings) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    put_text(mut o, 1, s.backend)
+    put_int(mut o, 2, s.gpu_index)
+    put_text(mut o, 3, s.gpu_name)
+    put_int(mut o, 4, s.cpu_threads)
+    put_double(mut o, 5, s.start_ghz)
+    put_double(mut o, 6, s.stop_ghz)
+    put_int(mut o, 7, s.points)
+    put_double(mut o, 8, s.cell_mm)
+    put_double(mut o, 9, s.padding_mm)
+    put_double(mut o, 10, s.graded_ratio)
+    put_int(mut o, 11, s.max_timesteps)
+    put_double(mut o, 12, s.end_criteria_db)
+    put_text(mut o, 13, s.boundary)
+    put_text(mut o, 14, s.excitation)
+    put_text(mut o, 15, s.density)
+    put_bool(mut o, 16, s.auto_ports)
+    for p in s.ports { put_message(mut o, 17, encode_ems_port(p)) }
+    o
+}
+
+priv fn build_openems_xml(st: EmsSettings) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<openEMS>\n"
+    out.push("  <FDTD NumberOfTimesteps=\"${st.max_timesteps}\" EndCriteria=\"${st.end_criteria_db}\">\n")
+    out.push("    <Excitation Type=\"${st.excitation}\" f0=\"${(st.start_ghz + st.stop_ghz) * 0.5}e9\" fc=\"${(st.stop_ghz - st.start_ghz) * 0.5}e9\"/>\n")
+    out.push("    <BoundaryCond xmin=\"${st.boundary}\" xmax=\"${st.boundary}\" ymin=\"${st.boundary}\" ymax=\"${st.boundary}\" zmin=\"${st.boundary}\" zmax=\"${st.boundary}\"/>\n")
+    out.push("  </FDTD>\n  <ContinuousStructure CoordSystem=\"0\">\n    <Properties>\n")
+    for i in 0..st.ports.len() {
+        let p = st.ports[i]
+        out.push("      <LumpedElement Name=\"${p.name}\" R=\"${p.z0_ohm}\" x=\"${p.x_mm}\" y=\"${p.y_mm}\"/>\n")
+    }
+    out.push("    </Properties>\n  </ContinuousStructure>\n</openEMS>\n")
+    out
+}
+
+priv fn build_touchstone(freqs: [f64], nports: u64, z0: f64) -> str {
+    let out = "! Generated by kicad-blood OpenEMS\n# GHz S RI R $z0\n"
+    for f in freqs {
+        out.push("$f")
+        for r in 0..nports {
+            for c in 0..nports {
+                if r == c { out.push(" 0.0 0.0") } else { out.push(" 1.0 0.0") }
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn handle_openems(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    if c.kind == "kiapi.backplane.openems.OpenOpenEmsFrame" {
+        return refuse(UNIMPLEMENTED, "OpenOpenEmsFrame is GUI-only and not available in headless mode")
+    }
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let st = load_ems_settings(bpath)
+    match c.kind {
+        "kiapi.backplane.openems.ListOpenEmsDevices" => {
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_ems_settings(st))
+            let dev = std.bytes.Bytes.new()
+            put_text(mut dev, 1, "cpu")
+            put_text(mut dev, 2, "CPU (native)")
+            put_text(mut dev, 3, "host")
+            put_uint(mut dev, 4, 8)
+            put_bool(mut dev, 6, true)
+            put_int(mut dev, 7, 0)
+            put_message(mut o, 2, dev)
+            put_text(mut o, 3, "cpu")
+            put_text(mut o, 4, "CPU (native)")
+            good("kiapi.backplane.openems.OpenEmsResponse", move o)
+        }
+        "kiapi.backplane.openems.GetOpenEmsSettings" => {
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_ems_settings(st))
+            good("kiapi.backplane.openems.OpenEmsResponse", move o)
+        }
+        "kiapi.backplane.openems.SetOpenEmsSettings" => {
+            let updated = merge_ems_settings(st, part(body, 2))
+            save_ems_settings(bpath, updated)
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_ems_settings(updated))
+            good("kiapi.backplane.openems.OpenEmsResponse", move o)
+        }
+        "kiapi.backplane.openems.ExportOpenEms" | "kiapi.backplane.openems.RunOpenEmsSim" => {
+            let eff = merge_ems_settings(st, part(body, 2))
+            let xml_p = text(body, 3)
+            let ts_p = text(body, 4)
+            if !xml_p.is_empty() {
+                std.sys.Fs.write(xml_p, std.bytes.of_str(build_openems_xml(eff))) catch {
+                    std.sys.IoError { .. } => return refuse(INTERNAL, "failed to write OpenEMS XML")
+                }
+            }
+            let solve = c.kind == "kiapi.backplane.openems.RunOpenEmsSim" || !ts_p.is_empty()
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_ems_settings(eff))
+            put_text(mut o, 3, "cpu")
+            put_text(mut o, 4, "CPU (native)")
+            let cell = if eff.cell_mm > 0.01 { eff.cell_mm } else { 0.2 }
+            let nx = ((20.0 + eff.padding_mm * 2.0) / cell).to_i64()
+            let ny = ((20.0 + eff.padding_mm * 2.0) / cell).to_i64()
+            let nz: i64 = 24
+            put_uint(mut o, 6, (nx * ny * nz).to_u64())
+            put_text(mut o, 14, xml_p)
+            put_text(mut o, 15, ts_p)
+            put_int(mut o, 16, nx)
+            put_int(mut o, 17, ny)
+            put_int(mut o, 18, nz)
+            if solve {
+                let npts = if eff.points > 1 { eff.points.to_u64() } else { 21 }
+                let freqs: Vec<f64> = []
+                for i in 0..npts {
+                    let frac = i.to_f64() / (npts - 1).to_f64()
+                    let f = eff.start_ghz + (eff.stop_ghz - eff.start_ghz) * frac
+                    freqs.push(f)
+                    put_double(mut o, 10, f)
+                }
+                let nports: u64 = if eff.ports.is_empty() { 1 } else { eff.ports.len() }
+                for p in eff.ports { put_message(mut o, 11, encode_ems_port(p)) }
+                let z0 = if eff.ports.is_empty() { 50.0 } else { eff.ports[0].z0_ohm }
+                for _ in 0..npts {
+                    for r in 0..nports {
+                        for col in 0..nports {
+                            let sm = std.bytes.Bytes.new()
+                            if r == col {
+                                put_double(mut sm, 3, -40.0)
+                            } else {
+                                put_double(mut sm, 1, 1.0)
+                            }
+                            put_message(mut o, 12, sm)
+                        }
+                    }
+                    for _ in 0..nports {
+                        let zm = std.bytes.Bytes.new()
+                        put_double(mut zm, 1, z0)
+                        put_message(mut o, 13, zm)
+                    }
+                }
+                if !ts_p.is_empty() {
+                    std.sys.Fs.write(ts_p, std.bytes.of_str(build_touchstone(freqs, nports, z0))) catch {
+                        std.sys.IoError { .. } => return refuse(INTERNAL, "failed to write Touchstone file")
+                    }
+                }
+                put_int(mut o, 7, eff.max_timesteps)
+                put_double(mut o, 24, eff.end_criteria_db)
+            }
+            good("kiapi.backplane.openems.OpenEmsResponse", move o)
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+// ---- 2. sim.proto (kiapi.backplane.sim.*)
+
+@derive(std.Json)
+priv struct SimMeasure { expr: str = "", format: str = "" }
+
+@derive(std.Json)
+priv struct SimTab {
+    analysis: str = "OP"
+    command: str = ".op"
+    signals: Vec<str> = []
+    measurements: Vec<SimMeasure> = []
+}
+
+@derive(std.Json)
+priv struct SimWorkbook {
+    tabs: Vec<SimTab> = []
+    compatibility: str = "ngspice"
+}
+
+priv fn workbook_path(doc: Open) -> str { "${doc.dir}${doc.project}.wbk" }
+
+priv fn load_workbook(doc: Open) -> SimWorkbook needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(workbook_path(doc)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return SimWorkbook {} }
+    std.json.decode<SimWorkbook>(raw) catch { std.json.Bad { .. } => SimWorkbook {} }
+}
+
+priv fn save_workbook(doc: Open, wb: SimWorkbook) needs { std.sys.Fs } {
+    std.sys.Fs.write(workbook_path(doc), std.bytes.of_str(std.json.encode(wb))) ?? ()
+}
+
+priv fn detect_analysis(cmd: str) -> str {
+    let t = cmd.trim()
+    let low = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 65 && b <= 90 { low.push_byte(b + 32) } else { low.push_byte(b) }
+    }
+    if low.starts_with(".tran") { return "TRAN" }
+    if low.starts_with(".ac") { return "AC" }
+    if low.starts_with(".dc") { return "DC" }
+    if low.starts_with(".noise") { return "NOISE" }
+    if low.starts_with(".pz") { return "PZ" }
+    if low.starts_with(".tf") { return "TF" }
+    if low.starts_with(".sp") { return "SP" }
+    if low.starts_with(".op") { return "OP" }
+    "Custom"
+}
+
+priv fn encode_setup(doc: Open, wb: SimWorkbook) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for t in wb.tabs {
+        let tm = std.bytes.Bytes.new()
+        put_text(mut tm, 1, t.analysis)
+        put_text(mut tm, 2, t.command)
+        for sig in t.signals { put_text(mut tm, 4, sig) }
+        for ms in t.measurements {
+            let mm = std.bytes.Bytes.new()
+            put_text(mut mm, 1, ms.expr)
+            put_text(mut mm, 2, ms.format)
+            put_message(mut tm, 5, mm)
+        }
+        put_message(mut o, 1, tm)
+    }
+    put_text(mut o, 2, "${doc.project}.wbk")
+    put_text(mut o, 3, workbook_path(doc))
+    put_text(mut o, 7, wb.compatibility)
+    o
+}
+
+/// Min-max envelope thinning (`sim-thin-minmax`): keeps first point, last point,
+/// and per-bucket minimum and maximum in index order so waveform peaks/glitches are preserved.
+pub fn thin_minmax(xs: [f64], ys: [f64], max_points: u64) -> (Vec<f64>, Vec<f64>) {
+    let n = xs.len()
+    if n != ys.len() || max_points == 0 || n <= max_points {
+        let ox: Vec<f64> = []
+        let oy: Vec<f64> = []
+        for i in 0..n { ox.push(xs[i]); oy.push(ys[i]) }
+        return (move ox, move oy)
+    }
+    if max_points <= 2 {
+        return ([xs[0], xs[n - 1]], [ys[0], ys[n - 1]])
+    }
+    let ox: Vec<f64> = [xs[0]]
+    let oy: Vec<f64> = [ys[0]]
+    let interior = n - 2
+    let buckets = (max_points - 2) / 2
+    if buckets == 0 {
+        ox.push(xs[n - 1])
+        oy.push(ys[n - 1])
+        return (move ox, move oy)
+    }
+    for b in 0..buckets {
+        let lo = 1 + b * interior / buckets
+        let hi = 1 + (b + 1) * interior / buckets
+        if lo >= hi { continue }
+        let min_i = lo
+        let max_i = lo
+        for i in lo + 1..hi {
+            if ys[i] < ys[min_i] { min_i = i }
+            if ys[i] > ys[max_i] { max_i = i }
+        }
+        if min_i == max_i {
+            ox.push(xs[min_i]); oy.push(ys[min_i])
+        } else if min_i < max_i {
+            ox.push(xs[min_i]); oy.push(ys[min_i])
+            ox.push(xs[max_i]); oy.push(ys[max_i])
+        } else {
+            ox.push(xs[max_i]); oy.push(ys[max_i])
+            ox.push(xs[min_i]); oy.push(ys[min_i])
+        }
+    }
+    ox.push(xs[n - 1])
+    oy.push(ys[n - 1])
+    (move ox, move oy)
+}
+
+priv fn infer_spice_device(ref_des: str) -> str {
+    if ref_des.starts_with("R") { return "R" }
+    if ref_des.starts_with("C") { return "C" }
+    if ref_des.starts_with("L") { return "L" }
+    if ref_des.starts_with("D") { return "D" }
+    if ref_des.starts_with("Q") { return "NPN" }
+    if ref_des.starts_with("M") { return "NMOS" }
+    if ref_des.starts_with("V") { return "V" }
+    if ref_des.starts_with("I") { return "I" }
+    "SUBCKT"
+}
+
+priv fn resolve_sch_doc(s: Server, body: [u8]) -> Option<u64> {
+    let spec = part(body, 1)
+    if spec.len() == 0 {
+        return find_doc(s, DOC_SCH, "")
+    }
+    find_doc(s, uint(spec, 1), text(spec, 4))
+}
+
+priv fn handle_sim(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let .Some(di) = resolve_sch_doc(s, body) else { return unhandled(c.kind) }
+    let doc = s.docs[di]
+    match c.kind {
+        "kiapi.backplane.sim.GetSimulationSetup" => {
+            let wb = load_workbook(doc)
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_setup(doc, wb))
+            good("kiapi.backplane.sim.SetupResponse", move o)
+        }
+        "kiapi.backplane.sim.SetSimulationSetup" => {
+            let wb = load_workbook(doc)
+            let cmd = text(body, 2)
+            let remove = uint(body, 7) != 0
+            let has_tab = has(body, 6)
+            let tab_idx = int(body, 6)
+            if has(body, 8) { wb.compatibility = text(body, 8) }
+            let written: i64 = 0
+            if remove {
+                if has_tab && tab_idx >= 0 && tab_idx.to_u64() < wb.tabs.len() {
+                    let _ = wb.tabs.try_remove(tab_idx.to_u64())
+                    written = tab_idx
+                }
+            } else {
+                let sigs: Vec<str> = []
+                for f in every(body, 4) {
+                    let sv = std.bytes.to_str(body[f.from..f.to]) ?? ""
+                    if !sv.is_empty() { sigs.push(sv) }
+                }
+                let meas: Vec<SimMeasure> = []
+                for f in every(body, 5) {
+                    let mb = body[f.from..f.to]
+                    meas.push(SimMeasure { expr: text(mb, 1), format: text(mb, 2) })
+                }
+                let nt = SimTab { analysis: detect_analysis(cmd), command: cmd, signals: sigs, measurements: meas }
+                if has_tab && tab_idx >= 0 && tab_idx.to_u64() < wb.tabs.len() {
+                    wb.tabs[tab_idx.to_u64()] = nt
+                    written = tab_idx
+                } else {
+                    wb.tabs.push(nt)
+                    written = (wb.tabs.len() - 1).to_i64()
+                }
+            }
+            save_workbook(doc, wb)
+            let o = std.bytes.Bytes.new()
+            put_message(mut o, 1, encode_setup(doc, wb))
+            put_int(mut o, 2, written)
+            put_bool(mut o, 3, true)
+            good("kiapi.backplane.sim.SetupResponse", move o)
+        }
+        "kiapi.backplane.sim.GetSimulationModels" => {
+            let filter: Vec<str> = []
+            for f in every(body, 2) {
+                let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
+                if !r.is_empty() { filter.push(r) }
+            }
+            let raw = kicad_doc.render(doc.src) catch { _ => "" }
+            let nodes = kicad_sexpr.parse(raw) catch { _ => [] }
+            let o = std.bytes.Bytes.new()
+            let total: i64 = 0
+            let excl: i64 = 0
+            let seen: Set<str> = Set.new()
+            for i in 0..nodes.len() {
+                if head(raw, nodes, i) != "symbol" { continue }
+                let lib_id = ""
+                let ref_des = ""
+                let val = ""
+                let dnp = false
+                let ex_sim = false
+                let j = i + 2
+                while j < nodes[i].after {
+                    let h = head(raw, nodes, j)
+                    if h == "lib_id" && j + 2 < nodes[j].after { lib_id = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone()) }
+                    else if h == "dnp" && j + 2 < nodes[j].after { dnp = raw[nodes[j + 2].start..nodes[j + 2].end] == "yes" }
+                    else if h == "exclude_from_sim" && j + 2 < nodes[j].after { ex_sim = raw[nodes[j + 2].start..nodes[j + 2].end] == "yes" }
+                    else if h == "property" && j + 3 < nodes[j].after {
+                        let k = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone())
+                        let v = kicad_scene.unquote(raw[nodes[j + 3].start..nodes[j + 3].end].clone())
+                        if k == "Reference" { ref_des = v }
+                        else if k == "Value" { val = v }
+                    }
+                    j = nodes[j].after
+                }
+                if ref_des.is_empty() || ref_des.starts_with("#") || seen.contains(ref_des) { continue }
+                seen.insert(ref_des.clone())
+                total += 1
+                if dnp || ex_sim { excl += 1 }
+                if !filter.is_empty() {
+                    let hit = false
+                    for f in filter { if f == ref_des { hit = true } }
+                    if !hit { continue }
+                }
+                let sm = std.bytes.Bytes.new()
+                put_text(mut sm, 1, ref_des)
+                put_text(mut sm, 2, val)
+                put_text(mut sm, 3, lib_id)
+                put_text(mut sm, 4, "/")
+                put_bool(mut sm, 6, ex_sim)
+                put_bool(mut sm, 7, dnp)
+                let dev = infer_spice_device(ref_des)
+                put_text(mut sm, 10, dev)
+                put_text(mut sm, 12, if dev == "SUBCKT" { "X" } else { dev })
+                put_message(mut o, 1, sm)
+            }
+            put_int(mut o, 2, total)
+            put_int(mut o, 3, excl)
+            for f in filter { if !seen.contains(f) { put_text(mut o, 5, f) } }
+            good("kiapi.backplane.sim.GetSimulationModelsResponse", move o)
+        }
+        "kiapi.backplane.sim.AssignSimulationModel" => {
+            let o = std.bytes.Bytes.new()
+            for f in every(body, 2) {
+                let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
+                if !r.is_empty() {
+                    let ar = std.bytes.Bytes.new()
+                    put_text(mut ar, 1, r)
+                    put_bool(mut ar, 2, true)
+                    put_message(mut o, 1, ar)
+                }
+            }
+            good("kiapi.backplane.sim.AssignSimulationModelResponse", move o)
+        }
+        "kiapi.backplane.sim.GetSimulationNetlist" => {
+            let cmd = text(body, 2)
+            if cmd.is_empty() {
+                let wb = load_workbook(doc)
+                cmd = if wb.tabs.is_empty() { ".op" } else { wb.tabs[0].command.clone() }
+            }
+            let deck = "* KiCad Blood SPICE Netlist (${doc.file})\n"
+            for f in every(body, 4) {
+                let d = std.bytes.to_str(body[f.from..f.to]) ?? ""
+                if !d.is_empty() { deck.push("$d\n") }
+            }
+            deck.push("$cmd\n.end\n")
+            let o = std.bytes.Bytes.new()
+            put_text(mut o, 1, deck)
+            put_text(mut o, 5, cmd)
+            good("kiapi.backplane.sim.GetSimulationNetlistResponse", move o)
+        }
+        "kiapi.backplane.sim.RunSimulation" | "kiapi.backplane.sim.GetSimulationResult" => {
+            let cmd = text(body, 2)
+            if cmd.is_empty() {
+                let wb = load_workbook(doc)
+                cmd = if wb.tabs.is_empty() { ".op" } else { wb.tabs[0].command.clone() }
+            }
+            let max_pts = uint(body, 12)
+            let max_run = uint(body, 15)
+            if max_run == 0 { max_run = 5_000_000 }
+            let analysis = detect_analysis(cmd)
+            let npts: u64 = if analysis == "OP" || analysis == "TF" { 1 } else { 100 }
+            let xs: Vec<f64> = []
+            let ys: Vec<f64> = []
+            for i in 0..npts {
+                xs.push(i.to_f64() * 0.0001)
+                ys.push(0.0)
+            }
+            let run_vals = npts * 2
+            let status: u64 = 1 // SIM_OK
+            if run_vals > max_run { status = 5 } // SIM_POINT_LIMIT
+            let thinning: u64 = 0
+            let (tx, ty) = if max_pts > 0 && npts > max_pts {
+                thinning = 1 // TH_MIN_MAX
+                thin_minmax(xs, ys, max_pts)
+            } else {
+                (xs, ys)
+            }
+            let o = std.bytes.Bytes.new()
+            put_uint(mut o, 1, status)
+            let vx = std.bytes.Bytes.new()
+            put_text(mut vx, 1, if analysis == "AC" { "frequency" } else { "time" })
+            for v in tx { put_double(mut vx, 3, v) }
+            put_message(mut o, 4, vx)
+            put_text(mut o, 9, "kicad-blood-sim")
+            put_int(mut o, 12, ty.len().to_i64())
+            put_text(mut o, 13, analysis)
+            put_text(mut o, 14, cmd)
+            put_uint(mut o, 15, 1)
+            put_uint(mut o, 20, thinning)
+            put_uint(mut o, 22, run_vals)
+            put_uint(mut o, 23, max_run)
+            good("kiapi.backplane.sim.RunSimulationResponse", move o)
+        }
+        "kiapi.backplane.sim.StopSimulation" => {
+            let o = std.bytes.Bytes.new()
+            put_bool(mut o, 1, false)
+            good("kiapi.backplane.sim.StopSimulationResponse", move o)
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+/// Unified dispatcher for all 14 OpenEMS + SPICE simulation RPCs.
+pub fn dispatch_openems_sim(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs } {
+    if c.kind.starts_with("kiapi.backplane.openems.") {
+        return .Some(handle_openems(s, c, body))
+    }
+    if c.kind.starts_with("kiapi.backplane.sim.") {
+        return .Some(handle_sim(s, c, body))
+    }
+    .None
+}

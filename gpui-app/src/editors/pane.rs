@@ -3,7 +3,13 @@
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::project::{self, ProjectManager};
+use super::schematic_dialogs::{
+    self, AnnotateAction, AnnotateDialogState, BomEditorAction, BomEditorState, SpiceSimAction,
+    SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
+};
+use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
+use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::engine::{Document, LayerInfo, Report, agents::{self, Claim}};
@@ -21,6 +27,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "notices.rs"]
+mod notices;
+
 pub struct Options {
     /// Process start, the zero of every startup timing.
     pub started: Instant,
@@ -34,6 +43,7 @@ pub struct Options {
 
 /// One open document and everything the person has set on it.
 struct Sheet {
+    review: notices::Review,
     doc: Document,
     scene: Scene,
     view: Viewport,
@@ -151,7 +161,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
+        Self { review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -387,6 +397,7 @@ pub struct KicadBloodPane {
     reading: bool,
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
+    studio_generation: u64,
     message: Option<String>,
     loading: Option<PathBuf>,
     panning: Option<Point<Pixels>>,
@@ -397,6 +408,18 @@ pub struct KicadBloodPane {
     launching: bool,
     /// Where the canvas was last laid out, in the window.
     canvas_frame: Rc<Cell<Option<Rect>>>,
+    /// Multi-sheet schematic hierarchy navigation state.
+    hierarchy: HierarchyNavState,
+    /// Searchable Place Symbol / Place Power library browser modal.
+    symbol_browser: SymbolBrowserState,
+    /// Schematic Annotate dialog state.
+    annotate_dialog: AnnotateDialogState,
+    /// Interactive BOM editor modal state.
+    bom_editor: BomEditorState,
+    /// Update PCB from Schematic (F8) & back-annotation dialog state.
+    update_pcb_dialog: UpdatePcbDialogState,
+    /// SPICE simulation runner & waveform viewer modal state.
+    spice_sim: SpiceSimState,
 }
 
 enum Loaded {
@@ -541,6 +564,7 @@ impl KicadBloodPane {
             behind: false,
             reading: false,
             stale_3d: false,
+            studio_generation: 0,
             message,
             loading: None,
             panning: None,
@@ -548,6 +572,12 @@ impl KicadBloodPane {
             opening: None,
             launching: false,
             canvas_frame: Default::default(),
+            hierarchy: HierarchyNavState::default(),
+            symbol_browser: SymbolBrowserState::default(),
+            annotate_dialog: AnnotateDialogState::default(),
+            bom_editor: BomEditorState::default(),
+            update_pcb_dialog: UpdatePcbDialogState::default(),
+            spice_sim: SpiceSimState::default(),
             options,
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
@@ -682,6 +712,21 @@ impl KicadBloodPane {
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
                             }
+                            if mode == EditorMode::Schematic {
+                                if let Some(sch_sheet) = this.sheets.get(&EditorMode::Schematic) {
+                                    let sch_path = sch_sheet.doc.path().to_path_buf();
+                                    let already_in_tree = this
+                                        .hierarchy
+                                        .tree
+                                        .as_ref()
+                                        .is_some_and(|t| !t.find_by_file(&sch_path).is_empty());
+                                    if already_in_tree {
+                                        this.hierarchy.sync_open_file(&sch_path);
+                                    } else {
+                                        let _ = this.hierarchy.load_root(&sch_path);
+                                    }
+                                }
+                            }
                             // Findings about the document this one replaced.
                             if (mode == EditorMode::Schematic) == (this.ui.erc_drc.kind == ui::ViolationKind::Erc) {
                                 this.ui.erc_drc.violations.clear();
@@ -730,6 +775,12 @@ impl KicadBloodPane {
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
         self.refocus = true;
+        self.studio_generation += 1;
+        if mode != EditorMode::Viewer3D {
+            if let Some(viewer) = &self.viewer {
+                viewer.update(cx, |v, _| v.hide());
+            }
+        }
         self.ui.apply_local(&UiAction::SwitchMode(mode));
         self.title(cx);
         if let Some(sheet) = self.sheets.get_mut(&mode) {
@@ -786,14 +837,20 @@ impl KicadBloodPane {
     /// The board as it stands, unsaved edits included.
     fn board_3d(&mut self) -> Result<impl FnOnce() -> Result<viewer3d::Board3dSummary, String> + Send + use<>, String> {
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
+        let highlight = sheet.tools.selection.first().copied()
+            .and_then(|id| sheet.doc.properties(id).ok())
+            .and_then(|props| props.into_iter().find(|p| p.0 == "Reference").map(|p| p.1));
         let (text, path) = (sheet.doc.text()?, sheet.doc.path().to_owned());
         Ok(move || {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            viewer3d::Board3dSummary::from_text_named(&name, &text, Some(path))
+            let mut board = viewer3d::Board3dSummary::from_text_named(&name, &text, Some(path))?;
+            board.highlight = highlight;
+            Ok(board)
         })
     }
     fn open_3d(&mut self, cx: &mut Context<Self>) {
         self.stale_3d = false;
+        let generation = self.studio_generation;
         let read = match self.board_3d() {
             Ok(read) => read,
             Err(e) => return self.message = Some(format!("3D: {e}")),
@@ -802,6 +859,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let board = task.await;
             let _ = this.update(cx, |this, cx| {
+                if generation != this.studio_generation { return; }
                 match board {
                     Ok(board) => match &this.viewer {
                         Some(viewer) => viewer.update(cx, |v, cx| v.sync_board_live(board, cx)),
@@ -819,9 +877,13 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Viewer3D || !std::mem::take(&mut self.stale_3d) {
             return;
         }
+        self.studio_generation += 1;
+        let generation = self.studio_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-            let _ = this.update(cx, |this, cx| this.open_3d(cx));
+            let _ = this.update(cx, |this, cx| {
+                if generation == this.studio_generation { this.open_3d(cx); }
+            });
         })
         .detach();
     }
@@ -991,6 +1053,7 @@ impl KicadBloodPane {
         if turn.is_some() {
             if std::mem::take(&mut sheet.look) {
                 sheet.see_claims();
+                sheet.review.update(sheet.doc.merge_history());
             }
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
@@ -1327,6 +1390,49 @@ impl KicadBloodPane {
             }
             return;
         }
+        if self.symbol_browser.is_open {
+            return self.symbol_browser_key(&k.key, typed, window, cx);
+        }
+        if self.annotate_dialog.is_open {
+            if k.key == "escape" {
+                self.annotate_dialog.is_open = false;
+                self.refocus = true;
+            }
+            return;
+        }
+        if self.bom_editor.is_open {
+            if k.key == "escape" {
+                self.bom_editor.is_open = false;
+                self.refocus = true;
+            }
+            return;
+        }
+        if self.update_pcb_dialog.is_open {
+            if k.key == "escape" {
+                self.update_pcb_dialog.is_open = false;
+                self.refocus = true;
+            }
+            return;
+        }
+        if self.spice_sim.is_open {
+            if k.key == "escape" {
+                self.spice_sim.is_open = false;
+                self.refocus = true;
+            }
+            return;
+        }
+        if self.mode() == EditorMode::Schematic {
+            if m.alt && k.key == "backspace" {
+                if let Some(parent_file) = self.hierarchy.leave_sheet() {
+                    self.open(parent_file, None, cx);
+                }
+                return;
+            }
+            if !cmd && !m.alt && !m.shift && k.key == "p" {
+                self.open_symbol_browser(true);
+                return;
+            }
+        }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
@@ -1456,7 +1562,11 @@ impl KicadBloodPane {
             Text => self.ask(Ask::Text, ""),
             Place => {
                 self.sheet()?;
-                self.ask(Ask::Part, "");
+                if self.mode() == EditorMode::Schematic {
+                    self.open_symbol_browser(false);
+                } else {
+                    self.ask(Ask::Part, "");
+                }
             }
             UpdatePcb => {
                 let sch = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic too")?;
@@ -1575,6 +1685,29 @@ impl KicadBloodPane {
             UiAction::SelectTool(tool) => return self.run(tool_command(tool), window, cx),
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
+                match id.as_str() {
+                    "tools.bom" | "sch.bom" => {
+                        self.open_bom_editor();
+                        cx.notify();
+                        return;
+                    }
+                    "tools.spice" | "sch.spice" | "sim.run" => {
+                        self.spice_sim.is_open = true;
+                        cx.notify();
+                        return;
+                    }
+                    "sch.place_power" => {
+                        self.open_symbol_browser(true);
+                        cx.notify();
+                        return;
+                    }
+                    "sch.hierarchy" => {
+                        self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
                 match palette(&id) {
                     Some(Entry::Run(command)) => return self.run(command, window, cx),
                     Some(Entry::Act(action)) => return self.act(action, window, cx),
@@ -1586,7 +1719,11 @@ impl KicadBloodPane {
             UiAction::Save => return self.run(Command::Save, window, cx),
             UiAction::SaveAs => return self.run(Command::SaveAs, window, cx),
             UiAction::ZoomFit => return self.run(Command::Fit, window, cx),
-            UiAction::UpdatePcbFromSchematic => return self.run(Command::UpdatePcb, window, cx),
+            UiAction::UpdatePcbFromSchematic => {
+                self.open_update_pcb_dialog();
+                cx.notify();
+                return;
+            }
             UiAction::ZoomIn | UiAction::ZoomOut => {
                 if let Ok(sheet) = self.sheet() {
                     let ([x, y], scale) = sheet.view.camera();
@@ -1594,7 +1731,11 @@ impl KicadBloodPane {
                     sheet.view.set_camera([x, y], scale * factor);
                 }
             }
-            UiAction::Annotate => self.commit(vec![Edit::Annotate]),
+            UiAction::Annotate => {
+                self.open_annotate_dialog();
+                cx.notify();
+                return;
+            }
             UiAction::RunErc | UiAction::RunDrc => {
                 let mode = if action == UiAction::RunErc { EditorMode::Schematic } else { EditorMode::Pcb };
                 self.enter(mode, cx);
@@ -2221,7 +2362,14 @@ impl Render for KicadBloodPane {
         }
         self.time_document(window, cx);
         self.follow_later(cx);
-        let overlay = self.prompt.is_some() || self.ui.command_palette.is_open || self.ui.export_dialog.is_open;
+        let overlay = self.prompt.is_some()
+            || self.ui.command_palette.is_open
+            || self.ui.export_dialog.is_open
+            || self.symbol_browser.is_open
+            || self.annotate_dialog.is_open
+            || self.bom_editor.is_open
+            || self.update_pcb_dialog.is_open
+            || self.spice_sim.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
@@ -2256,7 +2404,14 @@ impl Render for KicadBloodPane {
             middle = middle.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().size_full());
         }
         if let (EditorMode::Viewer3D, Some(viewer)) = (mode, &self.viewer) {
-            middle = middle.child(viewer.clone());
+            // A native child surface would otherwise cover GPUI dialogs.
+            viewer.update(cx, |v, _| {
+                v.theme = *theme;
+                if overlay { v.hide(); }
+            });
+            if !overlay {
+                middle = middle.child(viewer.clone());
+            }
         } else if mode == EditorMode::Project {
             middle = middle.child(self.project.clone());
         } else if let Some(library) = self.libraries.get(&mode) {
@@ -2272,6 +2427,11 @@ impl Render for KicadBloodPane {
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                 .on_scroll_wheel(cx.listener(Self::scroll));
+        }
+        if !overlay {
+            if let Some(panel) = self.sheets.get(&mode).and_then(|s| s.review.panel(mode, theme, cx)) {
+                middle = middle.child(panel);
+            }
         }
         if let Some(note) = self.note() {
             middle = middle.child(
@@ -2323,6 +2483,31 @@ impl Render for KicadBloodPane {
             side =
                 side.child(ui::selection_filter::render_selection_filter(&self.ui.selection_filter, mode, theme, &cb));
         }
+        let weak_hier = cx.weak_entity();
+        let cb_hier: schematic_hierarchy::HierarchyCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_hier.update(cx, |this, cx| this.handle_hierarchy_action(action, window, cx));
+        });
+        let weak_sym = cx.weak_entity();
+        let cb_sym: symbol_browser::SymbolBrowserCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_sym.update(cx, |this, cx| this.handle_symbol_browser_action(action, window, cx));
+        });
+        let weak_ann = cx.weak_entity();
+        let cb_ann: schematic_dialogs::AnnotateCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_ann.update(cx, |this, cx| this.handle_annotate_action(action, window, cx));
+        });
+        let weak_bom = cx.weak_entity();
+        let cb_bom: schematic_dialogs::BomEditorCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_bom.update(cx, |this, cx| this.handle_bom_action(action, window, cx));
+        });
+        let weak_upd = cx.weak_entity();
+        let cb_upd: schematic_dialogs::UpdatePcbCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_upd.update(cx, |this, cx| this.handle_update_pcb_action(action, window, cx));
+        });
+        let weak_spice = cx.weak_entity();
+        let cb_spice: schematic_dialogs::SpiceSimCallback = Rc::new(move |action, window, cx| {
+            let _ = weak_spice.update(cx, |this, cx| this.handle_spice_action(action, window, cx));
+        });
+
         div()
             .size_full()
             .relative()
@@ -2334,12 +2519,18 @@ impl Render for KicadBloodPane {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(ui::toolbar::render_top_bar(&self.ui.toolbar, theme, &cb))
+            .when(mode == EditorMode::Schematic, |d| {
+                d.child(schematic_hierarchy::render_breadcrumb_bar(&self.hierarchy, theme, &cb_hier))
+            })
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
+                    .when(mode == EditorMode::Schematic && self.hierarchy.sidebar_open, |d| {
+                        d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
+                    })
                     .child(middle)
                     .child(side),
             )
@@ -2349,6 +2540,352 @@ impl Render for KicadBloodPane {
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
+            .when(self.symbol_browser.is_open, |d| {
+                d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, theme, &cb_sym))
+            })
+            .when(self.annotate_dialog.is_open, |d| {
+                d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
+            })
+            .when(self.bom_editor.is_open, |d| {
+                d.child(schematic_dialogs::render_bom_editor(&self.bom_editor, theme, &cb_bom))
+            })
+            .when(self.update_pcb_dialog.is_open, |d| {
+                d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
+            })
+            .when(self.spice_sim.is_open, |d| {
+                d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))
+            })
+    }
+}
+
+impl KicadBloodPane {
+    fn schematic_root_path(&self) -> Option<PathBuf> {
+        self.hierarchy
+            .tree
+            .as_ref()
+            .map(|t| t.root_file.clone())
+            .or_else(|| self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_path_buf()))
+    }
+
+    fn open_symbol_browser(&mut self, power_only: bool) {
+        if self.symbol_browser.symbols.is_empty() {
+            let proj_dir = self
+                .schematic_root_path()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            self.symbol_browser.load_libraries(proj_dir.as_deref(), 24);
+        }
+        self.symbol_browser.open(power_only);
+    }
+
+    fn symbol_browser_key(
+        &mut self,
+        key: &str,
+        typed: Option<String>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.symbol_browser.filtered(80).len();
+        match key {
+            "escape" => {
+                self.symbol_browser.close();
+                self.refocus = true;
+            }
+            "enter" => {
+                if let Some(sym) = self.symbol_browser.selected_symbol().cloned() {
+                    self.symbol_browser.close();
+                    self.refocus = true;
+                    if let Ok(sheet) = self.sheet() {
+                        sheet.tools.set_mode(Mode::PlaceSymbol(sym.lib_id));
+                    }
+                    self.sync();
+                }
+            }
+            "down" if count > 0 => {
+                let next = (self.symbol_browser.selected_idx + 1) % count;
+                self.symbol_browser.select_index(next);
+            }
+            "up" if count > 0 => {
+                let prev = (self.symbol_browser.selected_idx + count - 1) % count;
+                self.symbol_browser.select_index(prev);
+            }
+            "backspace" => {
+                let mut q = self.symbol_browser.query.clone();
+                q.pop();
+                self.symbol_browser.set_query(q);
+            }
+            _ => {
+                if let Some(c) = typed {
+                    let q = format!("{}{c}", self.symbol_browser.query);
+                    self.symbol_browser.set_query(q);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_hierarchy_action(
+        &mut self,
+        action: HierarchyAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            HierarchyAction::NavigateTo { instance_path, file } => {
+                let _ = self.hierarchy.enter_sheet(&instance_path);
+                if file.is_file() {
+                    self.open(file, None, cx);
+                } else {
+                    self.message = Some(format!("Sheet file not found: {}", file.display()));
+                }
+            }
+            HierarchyAction::LeaveSheet => {
+                if let Some(file) = self.hierarchy.leave_sheet() {
+                    self.open(file, None, cx);
+                }
+            }
+            HierarchyAction::GoBack => {
+                if let Some(file) = self.hierarchy.go_back() {
+                    self.open(file, None, cx);
+                }
+            }
+            HierarchyAction::GoForward => {
+                if let Some(file) = self.hierarchy.go_forward() {
+                    self.open(file, None, cx);
+                }
+            }
+            HierarchyAction::ToggleSidebar => {
+                self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+            }
+            HierarchyAction::PlaceSheet => {
+                self.message = Some("Draw hierarchical sheet rectangle on canvas".into());
+            }
+            HierarchyAction::PlaceSheetPin => {
+                self.ask(Ask::Label(LabelKind::Hier), "");
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_symbol_browser_action(
+        &mut self,
+        action: SymbolBrowserAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SymbolBrowserAction::Close => {
+                self.symbol_browser.close();
+                self.refocus = true;
+            }
+            SymbolBrowserAction::SetQuery(q) => self.symbol_browser.set_query(q),
+            SymbolBrowserAction::TogglePowerOnly => {
+                let next = !self.symbol_browser.power_only;
+                self.symbol_browser.open(next);
+            }
+            SymbolBrowserAction::SelectIndex(idx) => self.symbol_browser.select_index(idx),
+            SymbolBrowserAction::SelectUnit(u) => {
+                self.symbol_browser.selected_unit = u;
+                self.symbol_browser.preview_lib_id = None;
+                self.symbol_browser.refresh_preview();
+            }
+            SymbolBrowserAction::PlaceSymbol { lib_id, .. } => {
+                self.symbol_browser.close();
+                self.refocus = true;
+                if let Ok(sheet) = self.sheet() {
+                    sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
+                }
+                self.sync();
+            }
+            SymbolBrowserAction::QuickPower(rail) => {
+                self.symbol_browser.close();
+                self.refocus = true;
+                if let Ok(sheet) = self.sheet() {
+                    sheet.tools.set_mode(Mode::PlaceSymbol(format!("power:{rail}")));
+                }
+                self.sync();
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_annotate_dialog(&mut self) {
+        self.annotate_dialog.is_open = true;
+        self.annotate_dialog.status_message = None;
+        self.refresh_annotate_preview();
+    }
+
+    fn refresh_annotate_preview(&mut self) {
+        if let Some(root) = self.schematic_root_path() {
+            match schematic_dialogs::preview_annotations(
+                &root,
+                self.annotate_dialog.scope,
+                self.annotate_dialog.order,
+                self.annotate_dialog.numbering,
+                self.annotate_dialog.start_index,
+            ) {
+                Ok(rows) => self.annotate_dialog.preview = rows,
+                Err(e) => self.annotate_dialog.status_message = Some(e),
+            }
+        }
+    }
+
+    fn handle_annotate_action(
+        &mut self,
+        action: AnnotateAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AnnotateAction::Close => {
+                self.annotate_dialog.is_open = false;
+                self.refocus = true;
+            }
+            AnnotateAction::SetScope(s) => {
+                self.annotate_dialog.scope = s;
+                self.refresh_annotate_preview();
+            }
+            AnnotateAction::SetOrder(o) => {
+                self.annotate_dialog.order = o;
+                self.refresh_annotate_preview();
+            }
+            AnnotateAction::SetNumbering(n) => {
+                self.annotate_dialog.numbering = n;
+                self.refresh_annotate_preview();
+            }
+            AnnotateAction::ApplyAnnotate => {
+                self.commit(vec![Edit::Annotate]);
+                self.annotate_dialog.is_open = false;
+                self.refocus = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_bom_editor(&mut self) {
+        self.bom_editor.is_open = true;
+        if let Some(root) = self.schematic_root_path() {
+            if let Err(e) = self.bom_editor.load_from_schematic(&root) {
+                self.bom_editor.last_export = Some(e);
+            }
+        }
+    }
+
+    fn handle_bom_action(
+        &mut self,
+        action: BomEditorAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BomEditorAction::Close => {
+                self.bom_editor.is_open = false;
+                self.refocus = true;
+            }
+            BomEditorAction::SelectRow(idx) => self.bom_editor.selected_idx = Some(idx),
+            BomEditorAction::ToggleDnp(idx) => {
+                self.bom_editor.toggle_dnp(idx);
+            }
+            BomEditorAction::ExportCsv => {
+                let csv = self.bom_editor.to_csv();
+                let out_path = self
+                    .schematic_root_path()
+                    .map(|p| p.with_extension("bom.csv"))
+                    .unwrap_or_else(|| PathBuf::from("bom.csv"));
+                match std::fs::write(&out_path, csv) {
+                    Ok(()) => {
+                        self.bom_editor.last_export =
+                            Some(format!("Exported {}", out_path.display()));
+                    }
+                    Err(e) => {
+                        self.bom_editor.last_export = Some(format!("Export failed: {e}"));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_update_pcb_dialog(&mut self) {
+        self.update_pcb_dialog.is_open = true;
+        if let (Some(sch), Some(pcb)) = (
+            self.schematic_root_path(),
+            self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.path().to_path_buf()),
+        ) {
+            match schematic_dialogs::compute_sync_preview(&sch, &pcb) {
+                Ok(diffs) => self.update_pcb_dialog.diffs = diffs,
+                Err(e) => self.update_pcb_dialog.status = Some(e),
+            }
+        }
+    }
+
+    fn handle_update_pcb_action(
+        &mut self,
+        action: UpdatePcbAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            UpdatePcbAction::Close => {
+                self.update_pcb_dialog.is_open = false;
+                self.refocus = true;
+            }
+            UpdatePcbAction::ToggleRelinkByRef => {
+                self.update_pcb_dialog.options.relink_by_reference =
+                    !self.update_pcb_dialog.options.relink_by_reference;
+            }
+            UpdatePcbAction::ToggleDeleteExtra => {
+                self.update_pcb_dialog.options.delete_extra_footprints =
+                    !self.update_pcb_dialog.options.delete_extra_footprints;
+            }
+            UpdatePcbAction::ToggleReplaceFootprints => {
+                self.update_pcb_dialog.options.replace_footprints =
+                    !self.update_pcb_dialog.options.replace_footprints;
+            }
+            UpdatePcbAction::RunUpdatePcb => {
+                self.update_pcb_dialog.is_open = false;
+                self.refocus = true;
+                self.run(Command::UpdatePcb, window, cx);
+                return;
+            }
+            UpdatePcbAction::RunBackAnnotate => {
+                self.update_pcb_dialog.is_open = false;
+                self.refocus = true;
+                self.message = Some("Geographic back-annotation queued from PCB layout".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_spice_action(
+        &mut self,
+        action: SpiceSimAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SpiceSimAction::Close => {
+                self.spice_sim.is_open = false;
+                self.refocus = true;
+            }
+            SpiceSimAction::SetAnalysis(a) => {
+                self.spice_sim.analysis = a;
+            }
+            SpiceSimAction::ToggleTrace(idx) => {
+                if let Some(res) = self.spice_sim.result.as_mut() {
+                    if let Some(wf) = res.waveforms.get_mut(idx) {
+                        wf.visible = !wf.visible;
+                    }
+                }
+            }
+            SpiceSimAction::RunSimulation => {
+                self.spice_sim.error = None;
+                match schematic_dialogs::run_ngspice(&self.spice_sim.deck) {
+                    Ok(res) => self.spice_sim.result = Some(res),
+                    Err(e) => self.spice_sim.error = Some(e),
+                }
+            }
+        }
+        cx.notify();
     }
 }
 

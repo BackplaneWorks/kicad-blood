@@ -1,0 +1,50 @@
+namespace pcbnew.structure
+
+priv fn p(x: i64, y: i64) -> pcbnew.polygon.Point { pcbnew.polygon.point(x, y) }
+
+priv fn square() -> pcbnew.shapes.Poly { pcbnew.shapes.Poly { outline: [p(0, 0), p(100, 0), p(100, 100), p(0, 100)] } }
+
+priv fn sizes(s: Structure) -> Vec<f64> {
+    let out = s.regions.map { r => pcbnew.shapes.area(pcbnew.shapes.rings(r.shape)) }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+test "cuts, T-joins and bent cuts partition the board" {
+    let s = Structure {}
+    s.boundaries = [Boundary { id: "main", line: [p(50, 0), p(50, 100)] }, Boundary { id: "tee", line: [p(50, 50), p(100, 50)] }]
+    assert sizes(derive(s, [square()])?) == [2500.0, 2500.0, 5000.0]
+    s.boundaries = [Boundary { id: "l", line: [p(0, 25), p(50, 25), p(50, 100)] }]
+    assert sizes(derive(s, [square()])?) == [3750.0, 6250.0]
+}
+
+test "a cut through a cutout keeps the cutout" {
+    let board = square()
+    board.holes = [[p(40, 40), p(60, 40), p(60, 60), p(40, 60)]]
+    let s = Structure { boundaries: [Boundary { id: "split", line: [p(50, 0), p(50, 100)] }] }
+    let d = derive(s, [move board])?
+    assert sizes(d) == [4800.0, 4800.0] && region_at(d, p(50, 50)).is_none()
+}
+
+test "regions keep ids and stacks by seed, and refuse to merge different stacks" {
+    let s = Structure {
+        stacks: [Stack { id: "a" }, Stack { id: "b", flex: true }]
+        regions: [Region { id: "one", stack: "a", shape: pcbnew.shapes.Poly {} }, Region { id: "two", stack: "b", shape: pcbnew.shapes.Poly {} }]
+        seeds: [Seed { owner: "one", at: p(40, 50) }, Seed { owner: "two", at: p(60, 50) }]
+    }
+    let why = try { let _ = derive(s, [square()])?; "" } catch { Bad { why } => why.clone() }
+    assert why == "partition merges regions with conflicting stacks"
+    s.boundaries = [Boundary { id: "split", line: [p(50, 0), p(50, 100)] }]
+    let d = derive(s, [square()])?
+    assert d.regions[region_at(d, p(25, 50)) ?? 9].id == "one" && d.regions[region_at(d, p(75, 50)) ?? 9].stack == "b"
+    let again = derive(d, [square()])?
+    assert again.regions.map({ r => r.id.clone() }) == d.regions.map({ r => r.id.clone() })
+}
+
+test "unknown fields survive a rewrite and cleared ones do not come back" {
+    let j = std.json.Value.parse("{\"schema_version\":1,\"later\":7,\"stacks\":[{\"id\":\"a\",\"x\":1,\"materials\":[{\"id\":\"m\",\"loss_tangent\":0.5,\"y\":2}]}]}")?
+    let s = parse(j)?
+    s.stacks[0].materials[0].loss = 0.0
+    let out = write(s).encode()
+    assert out.contains("\"later\":7") && out.contains("\"x\":1") && out.contains("\"y\":2") && !out.contains("loss_tangent")
+}
