@@ -1092,6 +1092,7 @@ pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
 pub(crate) use blood::tidy_drawings;
 pub use blood::corner_cuts::Tally;
+pub(crate) use blood::pictures::clipping as picture_clip;
 pub(crate) use blood::plates::choices as plate_choices;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;

@@ -2,6 +2,7 @@
 //! keyboard focus and tools can share one editor state.
 mod anchors;
 mod paint;
+pub(crate) mod pictures;
 pub(crate) mod worksheet;
 mod presence;
 pub(crate) mod plan;
@@ -76,6 +77,7 @@ pub mod class {
     pub const RATSNEST: u16 = 1 << 9;
     pub const MARKERS: u16 = 1 << 10;
     pub const GRID: u16 = 1 << 11;
+    pub const IMAGES: u16 = 1 << 12;
     pub const OVER: u16 = RATSNEST | MARKERS | GRID;
 }
 
@@ -169,7 +171,9 @@ fn runs(start: usize, end: usize) -> impl Iterator<Item = Run> {
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     worksheet: Arc<[Item]>,
-    logos: Arc<[worksheet::Logo]>,
+    logos: Arc<[pictures::Picture]>,
+    /// Those placed in the document, under everything else that is drawn.
+    pub(crate) pictures: Arc<[pictures::Picture]>,
     page_source: Option<Arc<worksheet::PageSource>>,
     paper: Option<Rect>,
     items: Arc<[Item]>,
@@ -236,9 +240,14 @@ impl Scene {
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.
     /// Matching full slices guards against stale or incomplete dirty bounds.
+    /// The pictures to be seen: the title block's, and the document's own on layers that are shown.
+    fn prints(&self) -> impl Iterator<Item = &pictures::Picture> {
+        self.logos.iter().chain(self.pictures.iter().filter(|p| self.veiled & class::IMAGES == 0 && !self.hidden.contains(&p.layer)))
+    }
     pub fn refresh_from(&mut self, next: Scene) {
         self.worksheet = next.worksheet.clone();
         self.logos = next.logos.clone();
+        self.pictures = next.pictures.clone();
         self.page_source = next.page_source.clone();
         self.paper = next.paper;
         self.classes = next.classes.clone();
@@ -364,6 +373,7 @@ impl Scene {
             self.refresh_from(Scene {
                 worksheet: self.worksheet.clone(),
                 logos: self.logos.clone(),
+                pictures: self.pictures.clone(),
                 page_source: self.page_source.clone(),
                 paper: self.paper,
                 items: items.into(),

@@ -13,6 +13,8 @@ pub struct Viewport {
     /// The shapes of a review, apart, so that asking for one does not redraw the document.
     pub(super) review: Rc<std::cell::RefCell<Option<super::paint::Cache>>>,
     pub(super) stats: Rc<Cell<FrameStats>>,
+    /// The pictures handed to the graphics card for this view.
+    pub(super) prints: Rc<std::cell::RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>>,
     frame: Rc<Cell<Rect>>,
     center: XY,
     scale: f64,
@@ -35,6 +37,7 @@ impl Default for Viewport {
             cache: Default::default(),
             review: Default::default(),
             stats: Default::default(),
+            prints: Default::default(),
             frame: Rc::new(Cell::new([0.; 4])),
             center: [0.; 2],
             scale: 8.,

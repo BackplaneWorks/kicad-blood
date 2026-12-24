@@ -190,7 +190,8 @@ pub fn preview_via_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: str
 }
 
 // The caller clears index.moving on all exits, including failed shoves.
-priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,q: BoardQuery) -> Option<LineChanges> {
+priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,q: BoardQuery,
+                      mut companions: Vec<pcbnew.coedit.ItemDelta>) -> Option<LineChanges> {
     let item = state.board.items[seed]
     if state.board.vias[item.sub].kind != .Through || item.machined_hole != pcbnew.board.NONE { return .None }
     let .Some(spokes) = via_spokes(state,seed) else { return .None }
@@ -199,20 +200,52 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
     let .Some(change) = displaced(r) else { return .None }
     if change.removed.is_empty() || change.added.is_empty() { return .None }
     state.index.moving.clear()
+    let blocker = pcbnew.board.NONE
     for k in change.removed {
         let s = r.world[k]
-        if s.a == s.b || s.trace.net == next.trace.net { return .None }
+        if s.trace.net == next.trace.net { return .None }
         let point = pcbnew.geom.Box2 { x0:s.a.x,x1:s.a.x,y0:s.a.y,y1:s.a.y }
         let found = false
         for j in live_entries(state.index,rect_of(point,1)) {
             let i = state.index.entries[j].item
-            if state.board.items[i].uuid == r.world_ids[k] && state.board.items[i].kind == .Track {
+            let other = state.board.items[i]
+            if other.uuid == r.world_ids[k] {
+                if s.a == s.b {
+                    // The common shove query carries a single drill. Only
+                    // accept a via represented exactly by that query.
+                    if blocker != pcbnew.board.NONE || other.kind != .Via ||
+                        other.machined_hole != pcbnew.board.NONE { return .None }
+                    let via = state.board.vias[other.sub]
+                    if via.kind != .Through || via.drill != q.drill || s.trace.layers != next.trace.layers { return .None }
+                    for shape in other.shapes {
+                        if shape.size != s.trace.width { return .None }
+                    }
+                    blocker = i
+                } else if other.kind != .Track { return .None }
                 state.index.moving.push(i)
                 found = true
                 break
             }
         }
         if !found { return .None }
+    }
+    if blocker != pcbnew.board.NONE {
+        let other = state.board.items[blocker].clone()
+        let at = Point { x:other.at.x,y:other.at.y }
+        for s in change.added {
+            if s.a != s.b { continue }
+            if !companions.is_empty() || s.trace.net != other.net.to_i64() { return .None }
+            let prior = Segment { a:at,b:at,trace:s.trace }
+            if !via_target(mut state,blocker,prior,s) { return .None }
+            for leg in change.added {
+                if leg.trace.net != s.trace.net && !lanes_clear(mut state.board,state.index,s,leg,0) { return .None }
+            }
+            let edit = item_delta(s,other.uuid,"(at ${coord(s.a)})")
+            edit.kind = "move_via"
+            edit.bbox = edit.bbox.union(item_delta(prior,other.uuid,"").bbox)
+            companions.push(move edit)
+        }
+        if companions.is_empty() { return .None }
     }
     if !via_target(mut state,seed,old,next) { return .None }
     let plan = LineChanges {}
@@ -222,17 +255,18 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
     // The lead walker saw the stationary board. Check the replacement
     // copper separately, including bore clearance and asymmetric rules.
     for s in change.added {
-        if s.a == s.b || !lanes_clear(mut state.board,state.index,next,s,0) { return .None }
+        if !lanes_clear(mut state.board,state.index,next,s,0) { return .None }
         for leg in plan.changed {
             if !lanes_clear(mut state.board,state.index,leg,s,0) { return .None }
         }
     }
     for k in change.removed {
+        if r.world[k].a == r.world[k].b { continue }
         plan.removed.push(r.world_ids[k].clone())
         plan.original.push(r.world[k])
         plan.considered += 1
     }
-    for s in change.added { plan.changed.push(s) }
+    for s in change.added { if s.a != s.b { plan.changed.push(s) } }
     .Some(move plan)
 }
 
@@ -271,15 +305,16 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
         snap.configured[0].index.moving = moving.clone()
     }
     let result = drag_fanout(mut snap.configured[0],seed,old,next,allow_tracks)
+    let companions: Vec<pcbnew.coedit.ItemDelta> = []
     if shove && result.is_none() {
-        result = shove_landing(mut snap.configured[0],seed,old,next,q)
+        result = shove_landing(mut snap.configured[0],seed,old,next,q,mut companions)
     }
     snap.configured[0].index.moving.clear()
     let .Some(tracks) = result else { return .None }
     let edit = item_delta(next,it.uuid,"(at ${coord(cursor)})")
     edit.kind = "move_via"
     edit.bbox = edit.bbox.union(item_delta(old,it.uuid,"").bbox)
-    .Some(ViaDrag { via:move edit,tracks:move tracks })
+    .Some(ViaDrag { via:move edit,tracks:move tracks,companions:move companions })
 }
 
 // Keep the generated bridge intact. Move a straight lead's junction

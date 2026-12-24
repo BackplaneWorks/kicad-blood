@@ -646,6 +646,8 @@ enum Ask {
     /// One of the nets in the bus at `at`.
     Unfold { at: XY, nets: Vec<String> },
     Text,
+    /// The file of a picture, when there is no file chooser to ask.
+    Picture,
     Part,
     /// Another footprint for these parts, which go by `names`.
     Footprint { ids: Vec<u64>, names: String },
@@ -2320,6 +2322,10 @@ impl KicadBloodPane {
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::Picture => {
+                let result = self.hold_picture(std::path::Path::new(value.trim()));
+                return self.say(result);
+            }
             Ask::Unfold { nets, .. } if !nets.contains(&value) => return self.say(Err(format!("{value} is not in this bus"))),
             Ask::Unfold { at, .. } => {
                 if let Ok(sheet) = self.sheet() {
@@ -2731,6 +2737,7 @@ impl KicadBloodPane {
                 self.board_sizes()?;
                 self.ask(Ask::Text, "");
             }
+            Picture => self.ask_picture(cx)?,
             TextBox | Table | Barcode => {
                 match self.mode() {
                     EditorMode::Pcb => self.board_sizes()?,
@@ -3996,6 +4003,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.text_box" => Command::TextBox,
         "tool.table" => Command::Table,
         "tool.barcode" => Command::Barcode,
+        "tool.picture" => Command::Picture,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,
@@ -4208,6 +4216,7 @@ impl Render for KicadBloodPane {
                 Ask::SheetPin { .. } => "Pin of the sheet".to_string(),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
                 Ask::Text => "Text".to_string(),
+                Ask::Picture => "Picture file".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
                 Ask::Footprint { names, .. } => format!("Another footprint for {names}"),

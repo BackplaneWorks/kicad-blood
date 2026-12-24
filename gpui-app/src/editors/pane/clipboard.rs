@@ -34,6 +34,52 @@ impl KicadBloodPane {
     /// What is on the clipboard follows the cursor until a click.
     pub(super) fn paste(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).ok_or("The clipboard is empty")?;
+        self.hold_clip(text)
+    }
+    /// Asks for a picture's file. Without a file chooser its name is typed in.
+    pub(super) fn ask_picture(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let path = self.sheet()?.doc.path().to_owned();
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Place".into()) };
+        let answer = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let chosen = match answer.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => return,
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                // Another document may have come up meanwhile.
+                if this.sheet().is_ok_and(|s| s.doc.path() == path) {
+                    match chosen {
+                        Some(file) => {
+                            if let Err(e) = this.hold_picture(&file) {
+                                this.message = Some(e);
+                            }
+                        }
+                        None => this.ask(Ask::Picture, ""),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Ok(())
+    }
+    /// The picture follows the cursor until a click.
+    pub(super) fn hold_picture(&mut self, file: &std::path::Path) -> Result<(), String> {
+        const MOST: u64 = 32 << 20;
+        let size = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?.len();
+        if size > MOST {
+            return Err("Pictures can be up to 32 MB, as all of it goes into the design's file".into());
+        }
+        let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let board = self.mode() == EditorMode::Pcb;
+        let sheet = self.sheet()?;
+        let layers = if board { Some(sheet.doc.section("layers")?) } else { None };
+        let text = crate::engine::picture_clip(&bytes, layers.as_ref().map(|l| (l, sheet.tools.layer.as_str())))?;
+        self.hold_clip(text)
+    }
+    fn hold_clip(&mut self, text: String) -> Result<(), String> {
         let board = self.mode() == EditorMode::Pcb;
         let sheet = self.sheet()?;
         let clip = crate::engine::glimpse(&text, board)?;

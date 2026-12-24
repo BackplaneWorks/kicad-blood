@@ -156,12 +156,23 @@ pub struct LibPin {
     pub alts: Vec<PinAlt>
 }
 
+pub struct LibBox { pub unit: u64, pub style: u64, pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+
+pub struct RawRuleArea {
+    pub points: Vec<Point>
+    pub no_sim: bool = false
+    pub in_bom: bool = true
+    pub on_board: bool = true
+    pub dnp: bool = false
+}
+
 /// The library copy of a symbol inside a sheet file.
 pub struct LibPart {
     pub name: str
     /// 0 for an ordinary symbol, 1 for global power, 2 for local power.
     pub power: u64 = 0
     pub pins: Vec<LibPin>
+    pub boxes: Vec<LibBox> = []
     pub units: u64 = 1
     pub unit_names: Map<u64, str>
     pub jumpers: bool = false
@@ -188,6 +199,7 @@ pub struct RawSymbol {
     pub mirror_y: bool = false
     pub unit: u64 = 1
     pub style: u64 = 1
+    pub in_bom: bool = true
     pub on_board: bool = true
     pub no_sim: bool = false
     pub dnp: bool = false
@@ -200,10 +212,14 @@ pub struct RawSymbol {
 pub struct RawSheet {
     pub id: str
     pub at: Point
+    pub size: Point = Point { x: 0, y: 0 }
     pub name: str
     pub file: str
     pub ref_suffix: str = ""
     pub no_sim: bool = false
+    pub in_bom: bool = true
+    pub on_board: bool = true
+    pub dnp: bool = false
     pub fields: Vec<Field>
     pub pins: Vec<RawLabel>
     /// (parent path, page number)
@@ -238,6 +254,7 @@ pub struct Screen {
     pub marks: Vec<RawMark>
     pub texts: Vec<RawText>
     pub rule_areas: Vec<Vec<Point>>
+    pub rule_area_items: Vec<RawRuleArea> = []
     pub aliases: Vec<(str, Vec<str>)>
     /// Page numbers of old root files, by instance path.
     pub old_pages: Vec<(str, str)>
@@ -348,7 +365,71 @@ priv fn read_part(s: Src, list: u64) -> LibPart {
         if unit > part.units { part.units = unit }
         if s.child(i, "unit_name") is .Some(n) { part.unit_names.insert(unit, s.arg(n, 0)) }
         for k in s.args(i) {
-            if s.is(k, "pin") { part.pins.push(read_lib_pin(s, k, unit, style)) }
+            if s.is(k, "pin") {
+                let pin = read_lib_pin(s, k, unit, style)
+                let len = coord(s.value(k, "length"))
+                let ang: i64 = 0
+                if s.child(k, "at") is .Some(a) { ang = eeschema.schematic.parse_angle_deg(s.arg(a, 2)) }
+                let ex = pin.at.x
+                let ey = pin.at.y
+                if ang == 0 { ex += len }
+                else if ang == 90 { ey += len }
+                else if ang == 180 { ex -= len }
+                else if ang == 270 { ey -= len }
+                part.boxes.push(LibBox {
+                    unit, style,
+                    x0: if pin.at.x < ex { pin.at.x } else { ex },
+                    y0: if pin.at.y < ey { pin.at.y } else { ey },
+                    x1: if pin.at.x > ex { pin.at.x } else { ex },
+                    y1: if pin.at.y > ey { pin.at.y } else { ey },
+                })
+                part.pins.push(pin)
+            } else if s.is(k, "rectangle") {
+                if s.child(k, "start") is .Some(a) && s.child(k, "end") is .Some(b) {
+                    let p0 = s.point(a); let p1 = s.point(b)
+                    part.boxes.push(LibBox {
+                        unit, style,
+                        x0: if p0.x < p1.x { p0.x } else { p1.x },
+                        y0: if p0.y < p1.y { p0.y } else { p1.y },
+                        x1: if p0.x > p1.x { p0.x } else { p1.x },
+                        y1: if p0.y > p1.y { p0.y } else { p1.y },
+                    })
+                }
+            } else if s.is(k, "circle") {
+                if s.child(k, "center") is .Some(c) {
+                    let p0 = s.point(c)
+                    let r = coord(s.value(k, "radius")).abs()
+                    part.boxes.push(LibBox { unit, style, x0: p0.x - r, y0: p0.y - r, x1: p0.x + r, y1: p0.y + r })
+                }
+            } else if s.is(k, "arc") {
+                let has = false
+                let x0: i64 = 0; let y0: i64 = 0; let x1: i64 = 0; let y1: i64 = 0
+                for kname in ["start", "mid", "end"] {
+                    if s.child(k, kname) is .Some(pn) {
+                        let p = s.point(pn)
+                        if !has { x0 = p.x; y0 = p.y; x1 = p.x; y1 = p.y; has = true }
+                        else {
+                            if p.x < x0 { x0 = p.x }
+                            if p.y < y0 { y0 = p.y }
+                            if p.x > x1 { x1 = p.x }
+                            if p.y > y1 { y1 = p.y }
+                        }
+                    }
+                }
+                if has { part.boxes.push(LibBox { unit, style, x0, y0, x1, y1 }) }
+            } else if s.is(k, "polyline") || s.is(k, "bezier") {
+                let pts = read_points(s, k)
+                if !pts.is_empty() {
+                    let x0 = pts[0].x; let y0 = pts[0].y; let x1 = pts[0].x; let y1 = pts[0].y
+                    for p in pts {
+                        if p.x < x0 { x0 = p.x }
+                        if p.y < y0 { y0 = p.y }
+                        if p.x > x1 { x1 = p.x }
+                        if p.y > y1 { y1 = p.y }
+                    }
+                    part.boxes.push(LibBox { unit, style, x0, y0, x1, y1 })
+                }
+            }
             if s.is(k, "text") || s.is(k, "text_box") { part.texts.push(s.arg(k, 0)) }
         }
     }
@@ -390,6 +471,7 @@ priv fn read_symbol(s: Src, list: u64) -> RawSymbol {
     let style = s.value(list, "body_style")
     if style.is_empty() { style = s.value(list, "convert") }
     y.style = number_or(style, 1)
+    y.in_bom = s.flag(list, "in_bom", true)
     y.on_board = s.flag(list, "on_board", true)
     y.no_sim = s.flag(list, "exclude_from_sim", false)
     y.dnp = s.flag(list, "dnp", false)
@@ -464,8 +546,12 @@ priv fn read_sheet(s: Src, list: u64) -> RawSheet {
         if f.name == "Sheetname" || f.name == "Sheet name" { sh.name = f.text.clone() }
         if f.name == "Sheetfile" || f.name == "Sheet file" { sh.file = f.text.clone() }
     }
+    if s.child(list, "size") is .Some(z) { sh.size = s.point(z) }
     sh.ref_suffix = s.value(list, "ref_suffix")
     sh.no_sim = s.flag(list, "exclude_from_sim", false)
+    sh.in_bom = s.flag(list, "in_bom", true)
+    sh.on_board = s.flag(list, "on_board", true)
+    sh.dnp = s.flag(list, "dnp", false)
     for i in s.args(list) {
         if s.is(i, "pin") {
             let pin = read_label(s, i, .SheetPin)
@@ -567,7 +653,17 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
         } else if head == "text" || head == "text_box" {
             out.texts.push(RawText { id: s.id(i), text: s.arg(i, 0), at: s.at(i), boxed: head == "text_box", no_sim: s.flag(i, "exclude_from_sim", false) })
         } else if head == "rule_area" {
-            for k in s.args(i) { if s.is(k, "polyline") { out.rule_areas.push(read_points(s, k)) } }
+            let no_sim = s.flag(i, "exclude_from_sim", false)
+            let in_bom = s.flag(i, "in_bom", true)
+            let on_board = s.flag(i, "on_board", true)
+            let dnp = s.flag(i, "dnp", false)
+            for k in s.args(i) {
+                if s.is(k, "polyline") {
+                    let pts = read_points(s, k)
+                    out.rule_areas.push(pts.clone())
+                    out.rule_area_items.push(RawRuleArea { points: pts, no_sim, in_bom, on_board, dnp })
+                }
+            }
         } else if head == "bus_alias" {
             let members: Vec<str> = []
             if s.child(i, "members") is .Some(m) { for k in s.args(m) { members.push(s.atom(k)) } }
@@ -585,7 +681,63 @@ pub fn Screen.parse(file: str, text: str) -> Screen fails { BadSheet } {
     }
     name_missing(mut out)
     out.repair()
+    apply_screen_rule_areas(mut out)
     out
+}
+
+priv fn apply_screen_rule_areas(mut sc: Screen) {
+    if sc.rule_area_items.is_empty() { return }
+    let polys: Vec<Vec<eeschema.schematic.Pt>> = []
+    for ra in sc.rule_area_items {
+        let pts: Vec<eeschema.schematic.Pt> = []
+        for p in ra.points { pts.push(eeschema.schematic.Pt { x: p.x, y: p.y }) }
+        polys.push(move pts)
+    }
+    for si in 0..sc.symbols.len() {
+        let y = sc.symbols[si]
+        let has = false
+        let x0 = y.at.x; let y0 = y.at.y; let x1 = y.at.x; let y1 = y.at.y
+        if sc.parts.get_view(y.part) is .Some(part) {
+            for b in part.boxes {
+                if (b.unit == 0 || y.unit == 0 || b.unit == y.unit)
+                    && (b.style == 0 || y.style == 0 || b.style == y.style) {
+                    for c in [Point { x: b.x0, y: b.y0 }, Point { x: b.x1, y: b.y0 }, Point { x: b.x1, y: b.y1 }, Point { x: b.x0, y: b.y1 }] {
+                        let p = y.place(c)
+                        if !has { x0 = p.x; y0 = p.y; x1 = p.x; y1 = p.y; has = true }
+                        else {
+                            if p.x < x0 { x0 = p.x }
+                            if p.y < y0 { y0 = p.y }
+                            if p.x > x1 { x1 = p.x }
+                            if p.y > y1 { y1 = p.y }
+                        }
+                    }
+                }
+            }
+        }
+        for ri in 0..sc.rule_area_items.len() {
+            if eeschema.schematic.poly_hits_rect(polys[ri], x0, y0, x1, y1) {
+                let ra = sc.rule_area_items[ri]
+                if ra.no_sim { sc.symbols[si].no_sim = true }
+                if !ra.in_bom { sc.symbols[si].in_bom = false }
+                if !ra.on_board { sc.symbols[si].on_board = false }
+                if ra.dnp { sc.symbols[si].dnp = true }
+            }
+        }
+    }
+    for hi in 0..sc.sheets.len() {
+        let sh = sc.sheets[hi]
+        let x0 = sh.at.x; let y0 = sh.at.y
+        let x1 = sh.at.x + sh.size.x; let y1 = sh.at.y + sh.size.y
+        for ri in 0..sc.rule_area_items.len() {
+            if eeschema.schematic.poly_hits_rect(polys[ri], x0, y0, x1, y1) {
+                let ra = sc.rule_area_items[ri]
+                if ra.no_sim { sc.sheets[hi].no_sim = true }
+                if !ra.in_bom { sc.sheets[hi].in_bom = false }
+                if !ra.on_board { sc.sheets[hi].on_board = false }
+                if ra.dnp { sc.sheets[hi].dnp = true }
+            }
+        }
+    }
 }
 
 /// Gives every item an id. Old files leave some out; `~` sorts them last and marks them as made up.

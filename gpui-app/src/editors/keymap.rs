@@ -49,6 +49,7 @@ pub enum Command {
     TextBox,
     Table,
     Barcode,
+    Picture,
     Route,
     RoutePair,
     TuneLength,
