@@ -1,0 +1,311 @@
+namespace eeschema.hierarchy
+
+// Multi-instance hierarchical schematic resolution (e.g. QPP 4x `channel.kicad_sch`).
+// Exposes every sheet instance separately with its human path, UUID path, page number,
+// per-instance symbol references/properties, and resolved pin nets so IPC, FFI, GPUI,
+// and `kicad_edit` never collapse reused subsheets into a single file row.
+
+@derive(std.Json, Eq)
+pub struct PinInstanceInfo {
+    pub number: str
+    pub name: str
+    pub net_name: str
+    pub has_no_connect: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct SymbolInstanceInfo {
+    pub sheet_id: u64
+    pub sheet_file: str
+    pub sheet_uuid_path: str
+    pub sheet_human_path: str
+    pub symbol_uuid: str
+    pub full_uuid_path: str
+    pub lib_id: str
+    pub refdes: str
+    pub value: str
+    pub footprint: str
+    pub unit: i64
+    pub body_style: i64
+    pub is_power: bool = false
+    pub dnp: bool = false
+    pub in_bom: bool = true
+    pub on_board: bool = true
+    pub exclude_from_sim: bool = false
+    pub x_mm: f64 = 0.0
+    pub y_mm: f64 = 0.0
+    pub pins: Vec<PinInstanceInfo> = []
+}
+
+@derive(std.Json, Eq)
+pub struct SheetInstanceInfo {
+    pub id: u64
+    pub file_path: str
+    pub file_name: str
+    pub uuid_path: str
+    pub human_path: str
+    pub name: str
+    pub page: str
+    pub parent_id: Option<u64> = .None
+    pub subsheet_uuid: str = ""
+    pub instance_index: u64 = 1
+    pub total_file_instances: u64 = 1
+    pub symbol_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct HierarchyReport {
+    pub ok: bool = true
+    pub error: str = ""
+    pub root_path: str = ""
+    pub sheet_count: u64 = 0
+    pub symbol_instance_count: u64 = 0
+    pub net_count: u64 = 0
+    pub sheets: Vec<SheetInstanceInfo> = []
+    pub symbols: Vec<SymbolInstanceInfo> = []
+}
+
+@derive(std.Json)
+pub struct SheetInstanceDetail {
+    pub ok: bool = true
+    pub error: str = ""
+    pub sheet: Option<SheetInstanceInfo> = .None
+    pub symbols: Vec<SymbolInstanceInfo> = []
+    pub nets: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct SymbolLookupResult {
+    pub ok: bool = true
+    pub error: str = ""
+    pub reference: str = ""
+    pub units: Vec<SymbolInstanceInfo> = []
+}
+
+@derive(std.Json)
+priv struct HierarchyReq {
+    path: str
+    include_symbols: bool = true
+    include_pins: bool = false
+}
+
+@derive(std.Json)
+priv struct SheetDetailReq {
+    path: str
+    sheet_path: str
+    include_pins: bool = true
+}
+
+@derive(std.Json)
+priv struct SymbolLookupReq {
+    path: str
+    reference: str
+    include_pins: bool = true
+}
+
+priv fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            return path[i + 1..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn make_symbol_info(sym: eeschema.connectivity.SymbolInstance, sheet_file: str, include_pins: bool) -> SymbolInstanceInfo {
+    let pins: Vec<PinInstanceInfo> = []
+    if include_pins {
+        for p in sym.pins {
+            pins.push(PinInstanceInfo {
+                number: p.number.clone(),
+                name: p.name.clone(),
+                net_name: p.net_name.clone(),
+                has_no_connect: p.has_no_connect,
+            })
+        }
+    }
+    let full_uuid = if sym.sheet_uuid_path.ends_with("/") {
+        "${sym.sheet_uuid_path}${sym.symbol_uuid}"
+    } else {
+        "${sym.sheet_uuid_path}/${sym.symbol_uuid}"
+    }
+    SymbolInstanceInfo {
+        sheet_id: sym.sheet_id,
+        sheet_file: sheet_file.clone(),
+        sheet_uuid_path: sym.sheet_uuid_path.clone(),
+        sheet_human_path: sym.sheet_human_path.clone(),
+        symbol_uuid: sym.symbol_uuid.clone(),
+        full_uuid_path: move full_uuid,
+        lib_id: sym.lib_id.clone(),
+        refdes: sym.refdes.clone(),
+        value: sym.value.clone(),
+        footprint: sym.footprint.clone(),
+        unit: sym.unit,
+        body_style: sym.body_style,
+        is_power: sym.is_power,
+        dnp: sym.dnp,
+        in_bom: sym.in_bom,
+        on_board: sym.on_board,
+        exclude_from_sim: sym.exclude_from_sim,
+        x_mm: sym.at.x.to_f64() / 1000000.0,
+        y_mm: sym.at.y.to_f64() / 1000000.0,
+        pins: move pins,
+    }
+}
+
+/// Build a complete multi-instance hierarchy report from an already-solved connectivity result.
+pub fn from_connectivity(root_path: str, res: eeschema.connectivity.ConnectivityResult,
+                         include_symbols: bool, include_pins: bool) -> HierarchyReport {
+    // Count how many instances share each backing file_path
+    let file_totals: Map<str, u64> = Map.new()
+    for sh in res.sheets {
+        let cur = if (try file_totals.get(sh.file_path)) is .Ok(c) { c } else { 0u64 }
+        file_totals.insert(sh.file_path.clone(), cur + 1)
+    }
+    // Count symbols per sheet_id
+    let sym_counts: Vec<u64> = []
+    for _ in 0..res.sheets.len() { sym_counts.push(0) }
+    for sym in res.instances {
+        if sym.sheet_id < sym_counts.len() {
+            sym_counts[sym.sheet_id] += 1
+        }
+    }
+
+    let file_seen: Map<str, u64> = Map.new()
+    let sheets: Vec<SheetInstanceInfo> = []
+    for sh in res.sheets {
+        let idx = (if (try file_seen.get(sh.file_path)) is .Ok(c) { c } else { 0u64 }) + 1
+        file_seen.insert(sh.file_path.clone(), idx)
+        let tot = if (try file_totals.get(sh.file_path)) is .Ok(c) { c } else { 1u64 }
+        let sc = if sh.id < sym_counts.len() { sym_counts[sh.id] } else { 0u64 }
+        sheets.push(SheetInstanceInfo {
+            id: sh.id,
+            file_path: sh.file_path.clone(),
+            file_name: basename(sh.file_path),
+            uuid_path: sh.uuid_path.clone(),
+            human_path: sh.human_path.clone(),
+            name: sh.name.clone(),
+            page: sh.page.clone(),
+            parent_id: sh.parent_id,
+            subsheet_uuid: sh.subsheet_uuid.clone(),
+            instance_index: idx,
+            total_file_instances: tot,
+            symbol_count: sc,
+        })
+    }
+
+    let symbols: Vec<SymbolInstanceInfo> = []
+    if include_symbols {
+        for sym in res.instances {
+            let sfile = if sym.sheet_id < res.sheets.len() {
+                res.sheets[sym.sheet_id].file_path.clone()
+            } else { "" }
+            symbols.push(make_symbol_info(sym, sfile, include_pins))
+        }
+    }
+
+    HierarchyReport {
+        ok: true,
+        root_path: root_path.clone(),
+        sheet_count: sheets.len(),
+        symbol_instance_count: res.instances.len(),
+        net_count: res.nets.len(),
+        sheets: move sheets,
+        symbols: move symbols,
+    }
+}
+
+/// Load a schematic project from disk and resolve every sheet & symbol instance.
+pub fn resolve_hierarchy(root_path: str, include_symbols: bool, include_pins: bool) -> HierarchyReport needs { std.sys.Fs } {
+    let proj = eeschema.schematic.load_project_schematic(root_path) catch {
+        e => return HierarchyReport { ok: false, error: e.msg.clone(), root_path: root_path.clone() }
+    }
+    let res = eeschema.connectivity.solve(proj)
+    from_connectivity(root_path, res, include_symbols, include_pins)
+}
+
+priv fn norm_sheet_sel(s: str) -> str {
+    let t = s.trim()
+    if t == "/" { return "/" }
+    if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t.clone() }
+}
+
+/// Resolve a single sheet instance by `human_path` (e.g. `"/Channel 2/"`), `uuid_path`, `name`, or `page`.
+pub fn resolve_sheet_instance(root_path: str, selector: str, include_pins: bool) -> SheetInstanceDetail needs { std.sys.Fs } {
+    let proj = eeschema.schematic.load_project_schematic(root_path) catch {
+        e => return SheetInstanceDetail { ok: false, error: e.msg.clone() }
+    }
+    let res = eeschema.connectivity.solve(proj)
+    let report = from_connectivity(root_path, res, false, false)
+    let want = norm_sheet_sel(selector)
+    let matched: Option<SheetInstanceInfo> = .None
+    for sh in report.sheets {
+        if norm_sheet_sel(sh.human_path) == want || norm_sheet_sel(sh.uuid_path) == want || sh.name == selector || sh.page == selector {
+            matched = .Some(sh.clone())
+            break
+        }
+    }
+    let .Some(target) = matched else {
+        return SheetInstanceDetail { ok: false, error: "sheet instance not found: ${selector}" }
+    }
+    let symbols: Vec<SymbolInstanceInfo> = []
+    let net_set: Set<str> = Set.new()
+    let nets: Vec<str> = []
+    for sym in res.instances {
+        if sym.sheet_id != target.id { continue }
+        for p in sym.pins {
+            if !p.net_name.is_empty() && !net_set.contains(p.net_name) {
+                let _ = net_set.insert(p.net_name.clone())
+                nets.push(p.net_name.clone())
+            }
+        }
+        symbols.push(make_symbol_info(sym, target.file_path, include_pins))
+    }
+    nets.sort_by { a, b => a.cmp(b) }
+    SheetInstanceDetail {
+        ok: true,
+        sheet: .Some(move target),
+        symbols: move symbols,
+        nets: move nets,
+    }
+}
+
+/// Resolve all unit instances of a reference designator across the full multi-instance hierarchy.
+pub fn resolve_symbol_by_ref(root_path: str, reference: str, include_pins: bool) -> SymbolLookupResult needs { std.sys.Fs } {
+    let proj = eeschema.schematic.load_project_schematic(root_path) catch {
+        e => return SymbolLookupResult { ok: false, error: e.msg.clone(), reference: reference.clone() }
+    }
+    let res = eeschema.connectivity.solve(proj)
+    let units: Vec<SymbolInstanceInfo> = []
+    for sym in res.instances {
+        if sym.refdes != reference { continue }
+        let sfile = if sym.sheet_id < res.sheets.len() {
+            res.sheets[sym.sheet_id].file_path.clone()
+        } else { "" }
+        units.push(make_symbol_info(sym, sfile, include_pins))
+    }
+    SymbolLookupResult {
+        ok: true,
+        reference: reference.clone(),
+        units: move units,
+    }
+}
+
+/// Typed JSON dispatch entrypoint for Wing 2 (`kicad_ipc` / `kicad_ffi`), Wing 3 (`gpui-app`), and Wing 4 (`kicad_edit`).
+pub fn dispatch(op: str, payload: str) -> Option<str> needs { std.sys.Fs } {
+    if op == "sch.hierarchy_instances" {
+        let req = std.json.decode<HierarchyReq>(payload) catch { _ => return .Some("{\"ok\":false,\"error\":\"invalid request\"}") }
+        return .Some(std.json.encode(resolve_hierarchy(req.path, req.include_symbols, req.include_pins)))
+    }
+    if op == "sch.resolve_sheet_instance" {
+        let req = std.json.decode<SheetDetailReq>(payload) catch { _ => return .Some("{\"ok\":false,\"error\":\"invalid request\"}") }
+        return .Some(std.json.encode(resolve_sheet_instance(req.path, req.sheet_path, req.include_pins)))
+    }
+    if op == "sch.resolve_symbol_by_ref" {
+        let req = std.json.decode<SymbolLookupReq>(payload) catch { _ => return .Some("{\"ok\":false,\"error\":\"invalid request\"}") }
+        return .Some(std.json.encode(resolve_symbol_by_ref(req.path, req.reference, req.include_pins)))
+    }
+    .None
+}
