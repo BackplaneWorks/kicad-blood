@@ -114,7 +114,15 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
         std.hot.box_restore(move lease, move s)
         if code != OK || jobs.is_empty() { return code }
         // Polygon clipping runs on owned geometry outside the document lease.
-        return finish_refill(doc, in_s, jobs, mut out, mut needed)
+        return provide { std.tasks.PoolTasks } { finish_refill(doc, in_s, jobs, mut out, mut needed) }
+    }
+    if op_s == "RefillBoard" || op_s == "kiapi.backplane.v2.RefillBoard" {
+        let board_opt: Vec<pcbnew.board.Board> = []
+        let rules_opt: Vec<pcbnew.rules.Rules> = []
+        let code = stage_refill_board(mut s, in_s, mut board_opt, mut rules_opt, mut out, mut needed)
+        std.hot.box_restore(move lease, move s)
+        if code != OK || board_opt.is_empty() { return code }
+        return provide { std.tasks.PoolTasks } { finish_refill_board(doc, in_s, board_opt[0], rules_opt[0], mut out, mut needed) }
     }
     // Board previews read the same document revision as the transaction handlers.
     let code = provide { std.sys.Clock.Live } { if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
@@ -274,10 +282,17 @@ priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zo
 }
 
 priv fn finish_refill(doc: u64, input: str, jobs: Vec<pcbnew.polygon.Zone>,
-                      mut out: [u8], mut needed: u64) -> i32 {
+                      mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
     let req = std.json.decode<RefillRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
-    let rings: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
-    for job in jobs { rings.push(pcbnew.polygon.fill(job)) }
+    let rings: Vec<Vec<Vec<pcbnew.polygon.Point>>> = if jobs.len() > 1 {
+        std.tasks.par_map_dynamic(jobs, 1, |job: pcbnew.polygon.Zone| -> Vec<Vec<pcbnew.polygon.Point>> {
+            pcbnew.polygon.fill(job)
+        })
+    } else {
+        let r: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+        for job in jobs { r.push(pcbnew.polygon.fill(job)) }
+        move r
+    }
     let payload = std.json.encode(RefillResult { rules: !req.project.is_empty() || !req.dru.is_empty(), base_seq: req.base_seq, layer: move req.layer,
         uuids: move req.uuids, rings: move rings })
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
@@ -293,6 +308,86 @@ priv fn finish_refill(doc: u64, input: str, jobs: Vec<pcbnew.polygon.Zone>,
         if rc == E_SMALL && !s.routing.is_empty() && s.routing[0].seq == req.base_seq {
             s.routing[0].refill_payload = move payload
             s.routing[0].refill_key = input.clone()
+        }
+        rc
+    }
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+@derive(std.Json)
+priv struct RefillBoardRequest {
+    project: str = ""
+    dru: str = ""
+    base_seq: u64
+    uuids: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct RefillBoardResult {
+    rules: bool
+    base_seq: u64
+    replacements: Vec<pcbnew.zone_delta.Replacement>
+}
+
+priv fn stage_refill_board(mut s: Session, input: str,
+                           mut board_out: Vec<pcbnew.board.Board>,
+                           mut rules_out: Vec<pcbnew.rules.Rules>,
+                           mut out: [u8], mut needed: u64) -> i32 {
+    let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    if req.base_seq != kicad_doc.sequence(s.source.doc) { return E_STALE }
+    let code = ensure_board(mut s)
+    if code != OK { return code }
+    let cache_key = "board:${input}"
+    if s.routing[0].refill_key == cache_key {
+        return copy_bytes(s.routing[0].refill_payload, mut out, mut needed)
+    }
+    let rreq = RefillRequest { project: req.project.clone(), dru: req.dru.clone(), base_seq: req.base_seq, layer: "F.Cu", uuids: [] }
+    let status = configure_refill(mut s.routing[0], rreq)
+    if status != OK { return status }
+    if s.routing[0].refill_rules.is_empty() {
+        let b = pcbnew.router.board_view(s.routing[0].snapshot).to_owned()
+        let rules = pcbnew.rules.prepare(mut b, "", "")
+        board_out.push(move b)
+        rules_out.push(move rules)
+    } else {
+        board_out.push(s.routing[0].refill_rules[0].board.clone())
+        rules_out.push(s.routing[0].refill_rules[0].rules.clone())
+    }
+    OK
+}
+
+priv fn finish_refill_board(doc: u64, input: str, board: pcbnew.board.Board, rules: pcbnew.rules.Rules,
+                            mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks } {
+    let req = std.json.decode<RefillBoardRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    let filter: Set<str> = Set.new()
+    for u in req.uuids {
+        if !kicad_doc.valid_uuid(u) { return E_INVALID }
+        let _ = filter.insert(u.clone())
+    }
+    let filled = pcbnew.zone_board.refill_board_parallel(board, rules, filter)
+    let reps: Vec<pcbnew.zone_delta.Replacement> = []
+    for item in filled {
+        reps.push(pcbnew.zone_delta.Replacement { uuid: item.uuid.clone(), layer: item.layer_name.clone(), pours: item.pours.clone() })
+    }
+    let payload = std.json.encode(RefillBoardResult {
+        rules: !req.project.is_empty() || !req.dru.is_empty(),
+        base_seq: req.base_seq,
+        replacements: move reps,
+    })
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = if req.base_seq != kicad_doc.sequence(s.source.doc) {
+        E_STALE
+    } else {
+        let rc = copy_bytes(payload, mut out, mut needed)
+        if rc == E_SMALL && !s.routing.is_empty() && s.routing[0].seq == req.base_seq {
+            s.routing[0].refill_payload = move payload
+            s.routing[0].refill_key = "board:${input}"
         }
         rc
     }
