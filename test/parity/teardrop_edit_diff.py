@@ -5,8 +5,8 @@
 KiCad's own api-server and ours get the same edits of a copy of each board: tracks deleted, moved, widened
 and added, vias moved and deleted, parts moved and deleted. After each one the teardrops are compared:
 layer, net, priority, kind, outline and copper. Then the board is put back.
-Teardrops an edit does not reach have to stay as they are.
-KICAD_RUNTIME names the KiCad, PER the edits of each kind (3), SEED the choice, BP_TMP a directory for the copies."""
+Teardrops an edit does not reach have to stay as they are, and the tracks and vias have to carry the same nets.
+KICAD_RUNTIME names the KiCad, PER the edits of each kind (3), SEED the choice, BATCH how many go in one commit (1), BP_TMP a directory for the copies."""
 import os, random, re, shutil, sys, tempfile, time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +30,16 @@ def drops(text):
             word = lambda k: (re.search(r'\(%s "?([^")]*)"?\)' % k, head) or [0, ""])[1]
             out[word("layer"), word("net"), word("priority"), word("type"), float(word("min_thickness")), ring(head),
                 tuple(ring(f) for f in fills)] += 1
+    return out
+
+
+def nets(text):
+    out = Counter()
+    for a, z in blocks(text, ("segment", "arc", "via")):
+        one = text[a:z]
+        spots = [(k, round(float(x) * 1e6), round(float(y) * 1e6)) for k, x, y in re.findall(r"\((start|mid|end|at) (\S+) ([^)\s]+)\)", one)]
+        net = re.search(r'\(net "([^"]*)"\)', one)
+        out[tuple(spots), " ".join(re.search(r"\(layers? ([^)]*)\)", one)[1].split()), net[1] if net else ""] += 1
     return out
 
 
@@ -111,13 +121,29 @@ def edited(server, board, per, seed):
         before = drops(kicad.text())
         if drops(ours.text()) != before:
             return [(board, "opened", "", 0, "the teardrops differ before any edit")]
-        for kind, u, name, payload in list(edits(kicad, per, seed)):
+        todo = list(edits(kicad, per, seed))
+        batch = int(os.environ.get("BATCH", "1"))
+        if batch > 1:
+            random.Random(seed).shuffle(todo)
+        for at in range(0, len(todo), batch):
+            # Each item once in a commit.
+            group = list({e[1]: e for e in todo[at:at + batch]}.values())
+            kind, u = "+".join(e[0] for e in group), " ".join(e[1] for e in group)
             for side in (kicad, ours):
-                side.ask(name, payload)
-            want, got = drops(kicad.text()), drops(ours.text())
+                begun = side.ask("BeginCommit", side.head) if batch > 1 else b""
+                for e in group:
+                    side.ask(e[2], e[3])
+                if batch > 1:
+                    side.ask("EndCommit", ld(1, one(begun, 1)) + varint(16) + varint(1) + ld(3, "edits") + ld(4, ld(1, side.doc)))
+            theirs, mine = kicad.text(), ours.text()
+            want, got = drops(theirs), drops(mine)
             changed = sum(((want - before) + (before - want)).values())
             more, less = sum((got - want).values()), sum((want - got).values())
-            rows.append((Path(board).stem, kind, u, changed, f"{more} only ours, {less} only KiCad's" if more or less else ""))
+            why = f"teardrops: {more} only ours, {less} only KiCad's" if more or less else ""
+            astray = nets(theirs) - nets(mine)
+            if astray or nets(mine) - nets(theirs):
+                why += f" tracks, vias or their nets: {sum(astray.values())} differ, such as {next(iter(astray), None)}"
+            rows.append((Path(board).stem, kind, u, changed, why))
             for side in (kicad, ours):
                 side.ask("RevertDocument", ld(1, side.doc))
     return rows
