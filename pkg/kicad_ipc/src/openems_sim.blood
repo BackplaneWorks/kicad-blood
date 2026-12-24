@@ -293,9 +293,14 @@ priv fn handle_openems(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.
 priv struct SimMeasure { expr: str = "", format: str = "" }
 
 @derive(std.Json)
+priv struct SimTrace { signal: str }
+
+@derive(std.Json)
 priv struct SimTab {
     analysis: str = "OP"
     command: str = ".op"
+    commands: Vec<str> = []
+    traces: Vec<SimTrace> = []
     signals: Vec<str> = []
     measurements: Vec<SimMeasure> = []
 }
@@ -314,7 +319,15 @@ priv fn load_workbook(doc: Open) -> SimWorkbook needs { std.sys.Fs } {
 }
 
 priv fn save_workbook(doc: Open, wb: SimWorkbook) needs { std.sys.Fs } {
-    std.sys.Fs.write(workbook_path(doc), std.bytes.of_str(std.json.encode(wb))) ?? ()
+    // Keep the fields KiCad and the native workbook reader use alongside
+    // the legacy names used by older Blood versions.
+    let out = wb.clone()
+    for i in 0..out.tabs.len() {
+        out.tabs[i].commands = [wb.tabs[i].command.clone(), ".kicad adjustpaths", ".save all", ".probe alli"]
+        out.tabs[i].traces = []
+        for sig in wb.tabs[i].signals { out.tabs[i].traces.push(SimTrace { signal: sig.clone() }) }
+    }
+    std.sys.Fs.write(workbook_path(doc), std.bytes.of_str(std.json.encode(out))) ?? ()
 }
 
 priv fn detect_analysis(cmd: str) -> str {
@@ -403,35 +416,21 @@ pub fn thin_minmax(xs: [f64], ys: [f64], max_points: u64) -> (Vec<f64>, Vec<f64>
     (move ox, move oy)
 }
 
-priv fn infer_spice_device(ref_des: str) -> str {
-    if ref_des.starts_with("R") { return "R" }
-    if ref_des.starts_with("C") { return "C" }
-    if ref_des.starts_with("L") { return "L" }
-    if ref_des.starts_with("D") { return "D" }
-    if ref_des.starts_with("Q") { return "NPN" }
-    if ref_des.starts_with("M") { return "NMOS" }
-    if ref_des.starts_with("V") { return "V" }
-    if ref_des.starts_with("I") { return "I" }
-    "SUBCKT"
-}
-
 priv fn resolve_sch_doc(s: Server, body: [u8]) -> Option<u64> {
     let spec = part(body, 1)
     if spec.len() == 0 {
         return find_doc(s, DOC_SCH, "")
     }
-    find_doc(s, uint(spec, 1), text(spec, 4))
+    if uint(spec, 1) != DOC_SCH { return .None }
+    find_doc(s, DOC_SCH, text(spec, 4))
 }
 
-priv fn handle_sim(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+priv fn handle_sim(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
     let .Some(di) = resolve_sch_doc(s, body) else { return unhandled(c.kind) }
     let doc = s.docs[di]
     match c.kind {
-        "kiapi.backplane.sim.GetSimulationSetup" => {
-            let wb = load_workbook(doc)
-            let o = std.bytes.Bytes.new()
-            put_message(mut o, 1, encode_setup(doc, wb))
-            good("kiapi.backplane.sim.SetupResponse", move o)
+        "kiapi.backplane.sim.GetSimulationSetup" | "kiapi.backplane.sim.GetSimulationModels" | "kiapi.backplane.sim.GetSimulationNetlist" => {
+            read_simulation(s, di, cut_dots(c.kind), body) catch { _ => refuse(INTERNAL, "invalid simulation response") }
         }
         "kiapi.backplane.sim.SetSimulationSetup" => {
             let wb = load_workbook(doc)
@@ -473,149 +472,12 @@ priv fn handle_sim(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs }
             put_bool(mut o, 3, true)
             good("kiapi.backplane.sim.SetupResponse", move o)
         }
-        "kiapi.backplane.sim.GetSimulationModels" => {
-            let filter: Vec<str> = []
-            for f in every(body, 2) {
-                let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
-                if !r.is_empty() { filter.push(r) }
-            }
-            let raw = kicad_doc.render(doc.src) catch { _ => "" }
-            let nodes = kicad_sexpr.parse(raw) catch { _ => [] }
-            let o = std.bytes.Bytes.new()
-            let total: i64 = 0
-            let excl: i64 = 0
-            let seen: Set<str> = Set.new()
-            for i in 0..nodes.len() {
-                if head(raw, nodes, i) != "symbol" { continue }
-                let lib_id = ""
-                let ref_des = ""
-                let val = ""
-                let dnp = false
-                let ex_sim = false
-                let j = i + 2
-                while j < nodes[i].after {
-                    let h = head(raw, nodes, j)
-                    if h == "lib_id" && j + 2 < nodes[j].after { lib_id = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone()) }
-                    else if h == "dnp" && j + 2 < nodes[j].after { dnp = raw[nodes[j + 2].start..nodes[j + 2].end] == "yes" }
-                    else if h == "exclude_from_sim" && j + 2 < nodes[j].after { ex_sim = raw[nodes[j + 2].start..nodes[j + 2].end] == "yes" }
-                    else if h == "property" && j + 3 < nodes[j].after {
-                        let k = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone())
-                        let v = kicad_scene.unquote(raw[nodes[j + 3].start..nodes[j + 3].end].clone())
-                        if k == "Reference" { ref_des = v }
-                        else if k == "Value" { val = v }
-                    }
-                    j = nodes[j].after
-                }
-                if ref_des.is_empty() || ref_des.starts_with("#") || seen.contains(ref_des) { continue }
-                seen.insert(ref_des.clone())
-                total += 1
-                if dnp || ex_sim { excl += 1 }
-                if !filter.is_empty() {
-                    let hit = false
-                    for f in filter { if f == ref_des { hit = true } }
-                    if !hit { continue }
-                }
-                let sm = std.bytes.Bytes.new()
-                put_text(mut sm, 1, ref_des)
-                put_text(mut sm, 2, val)
-                put_text(mut sm, 3, lib_id)
-                put_text(mut sm, 4, "/")
-                put_bool(mut sm, 6, ex_sim)
-                put_bool(mut sm, 7, dnp)
-                let dev = infer_spice_device(ref_des)
-                put_text(mut sm, 10, dev)
-                put_text(mut sm, 12, if dev == "SUBCKT" { "X" } else { dev })
-                put_message(mut o, 1, sm)
-            }
-            put_int(mut o, 2, total)
-            put_int(mut o, 3, excl)
-            for f in filter { if !seen.contains(f) { put_text(mut o, 5, f) } }
-            good("kiapi.backplane.sim.GetSimulationModelsResponse", move o)
-        }
-        "kiapi.backplane.sim.AssignSimulationModel" => {
-            let o = std.bytes.Bytes.new()
-            for f in every(body, 2) {
-                let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
-                if !r.is_empty() {
-                    let ar = std.bytes.Bytes.new()
-                    put_text(mut ar, 1, r)
-                    put_bool(mut ar, 2, true)
-                    put_message(mut o, 1, ar)
-                }
-            }
-            good("kiapi.backplane.sim.AssignSimulationModelResponse", move o)
-        }
-        "kiapi.backplane.sim.GetSimulationNetlist" => {
-            let cmd = text(body, 2)
-            if cmd.is_empty() {
-                let wb = load_workbook(doc)
-                cmd = if wb.tabs.is_empty() { ".op" } else { wb.tabs[0].command.clone() }
-            }
-            let deck = "* KiCad Blood SPICE Netlist (${doc.file})\n"
-            for f in every(body, 4) {
-                let d = std.bytes.to_str(body[f.from..f.to]) ?? ""
-                if !d.is_empty() { deck.push("$d\n") }
-            }
-            deck.push("$cmd\n.end\n")
-            let o = std.bytes.Bytes.new()
-            put_text(mut o, 1, deck)
-            put_text(mut o, 5, cmd)
-            good("kiapi.backplane.sim.GetSimulationNetlistResponse", move o)
-        }
-        "kiapi.backplane.sim.RunSimulation" | "kiapi.backplane.sim.GetSimulationResult" => {
-            let cmd = text(body, 2)
-            if cmd.is_empty() {
-                let wb = load_workbook(doc)
-                cmd = if wb.tabs.is_empty() { ".op" } else { wb.tabs[0].command.clone() }
-            }
-            let max_pts = uint(body, 12)
-            let max_run = uint(body, 15)
-            if max_run == 0 { max_run = 5_000_000 }
-            let analysis = detect_analysis(cmd)
-            let npts: u64 = if analysis == "OP" || analysis == "TF" { 1 } else { 100 }
-            let xs: Vec<f64> = []
-            let ys: Vec<f64> = []
-            for i in 0..npts {
-                xs.push(i.to_f64() * 0.0001)
-                ys.push(0.0)
-            }
-            let run_vals = npts * 2
-            let status: u64 = 1 // SIM_OK
-            if run_vals > max_run { status = 5 } // SIM_POINT_LIMIT
-            let thinning: u64 = 0
-            let (tx, ty) = if max_pts > 0 && npts > max_pts {
-                thinning = 1 // TH_MIN_MAX
-                thin_minmax(xs, ys, max_pts)
-            } else {
-                (xs, ys)
-            }
-            let o = std.bytes.Bytes.new()
-            put_uint(mut o, 1, status)
-            let vx = std.bytes.Bytes.new()
-            put_text(mut vx, 1, if analysis == "AC" { "frequency" } else { "time" })
-            for v in tx { put_double(mut vx, 3, v) }
-            put_message(mut o, 4, vx)
-            put_text(mut o, 9, "kicad-blood-sim")
-            put_int(mut o, 12, ty.len().to_i64())
-            put_text(mut o, 13, analysis)
-            put_text(mut o, 14, cmd)
-            put_uint(mut o, 15, 1)
-            put_uint(mut o, 20, thinning)
-            put_uint(mut o, 22, run_vals)
-            put_uint(mut o, 23, max_run)
-            good("kiapi.backplane.sim.RunSimulationResponse", move o)
-        }
-        "kiapi.backplane.sim.StopSimulation" => {
-            let o = std.bytes.Bytes.new()
-            put_bool(mut o, 1, false)
-            good("kiapi.backplane.sim.StopSimulationResponse", move o)
-        }
-        _ => unhandled(c.kind),
+        _ => refuse(UNIMPLEMENTED, "no solver is connected for ${cut_dots(c.kind)}")
     }
 }
 
 /// Unified dispatcher for all 14 OpenEMS + SPICE simulation RPCs.
-pub fn dispatch_openems_sim(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs } {
+pub fn dispatch_openems_sim(s: Server, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
     if c.kind.starts_with("kiapi.backplane.openems.") {
         return .Some(handle_openems(s, c, body))
     }
