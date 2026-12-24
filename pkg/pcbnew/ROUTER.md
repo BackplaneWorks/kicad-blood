@@ -444,8 +444,11 @@ for each preview in a drag. Discard a refused preview.
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
   trace moves once. Generated stacks also translate their origin. For a
-  staggered stack with an explicit hop per via, the router preserves the
-  UUID of each connecting track and translates both endpoints. Select
+  staggered stack, the router checks each via against the layer sequence
+  and each connecting track against its two landings. Short hop lists
+  extend at the saved pitch along the last direction, or along positive X
+  from the origin when fewer than two points are stored. The edit preserves
+  implicit points and the UUID of each connecting track. Select
   the stack by any member via. Both functions return `Option<ViaDrag>`.
 - **Commit the via preview.** Supply one fresh UUID per segment in
   `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
