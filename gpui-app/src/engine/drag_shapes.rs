@@ -172,6 +172,12 @@ fn led(line: &[XY], to: XY) -> Vec<XY> {
     trace(line[0], slanted(dir(line[n - 2], line[n - 1])))
 }
 
+/// Whether a line runs over itself, other than from one run to the next.
+pub(super) fn crosses_itself(line: &[XY]) -> bool {
+    let runs: Vec<Seg> = line.windows(2).map(|w| [w[0], w[1]]).collect();
+    (2..runs.len()).any(|i| (0..i - 1).any(|j| meet(runs[i], runs[j], false).is_some()))
+}
+
 /// `line` with corner `at` at `to`, at whatever angle.
 pub(super) fn free(line: &[XY], at: usize, to: XY) -> Vec<XY> {
     let mut line = line.to_vec();

@@ -1,6 +1,7 @@
 //! Dragging a track or a via with everything on it: the run of tracks from one joint to the next
 //! is bent anew at 45 degrees, as KiCad's `PNS::DRAGGER` does it, and what is in the way is pushed
 //! aside or stops it, by how tracks are drawn.
+use super::arc_drag::{Bend, Bent};
 use super::board_edits::Batch;
 use super::drag_shapes::{self, nm, plain};
 use super::routing::place;
@@ -70,6 +71,8 @@ enum Grip {
     Free(usize),
     /// A segment of each run. They keep their distance to that of the first one.
     Many(Vec<usize>),
+    /// A curved track, and the straight ones that it runs on into.
+    Arc { bend: Bend, id: u64, on: [Option<u64>; 2] },
     Via { id: u64, at: XY, span: Span, through: bool },
 }
 /// What a drag has hold of.
@@ -97,6 +100,8 @@ pub struct Dragged {
     pub vias: Vec<(XY, f64)>,
     pub clear: bool,
     pub pushed: Vec<Pushed>,
+    /// It goes round something.
+    pub round: bool,
     /// Blood's router worked it out and is to write it.
     pub routed: bool,
 }
@@ -142,6 +147,11 @@ fn split(tracks: Vec<Piece>, mut ends: Vec<XY>, stops: &mut HashSet<At>) -> Vec<
         out.extend(on.windows(2).map(|w| Piece { ends: [w[0], w[1]], ..t }));
     }
     out
+}
+
+/// Whether nothing is in the way but what is dragged itself.
+fn only_own(held: &Held, found: &Value) -> R<bool> {
+    Ok(found.as_array().ok_or("Invalid Blood reply")?.iter().all(|h| h["uuid"].as_str().is_some_and(|u| held.own.iter().any(|o| o == u))))
 }
 
 /// The runs in sets that have tracks in common, which are written together.
@@ -227,6 +237,7 @@ impl Held {
         let lay = |(k, r): (usize, &Run)| match &self.grip {
             Grip::Many(at) => drag_shapes::segment(&r.points, at[k], self.target(k, to), 0.),
             Grip::Free(i) => drag_shapes::free(&r.points, *i, to),
+            Grip::Arc { bend, .. } => bend.line(bend.through(to)),
             Grip::Segment(i) => drag_shapes::segment(&r.points, *i, to, r.width / 2.),
             Grip::Corner(i) => drag_shapes::corner(&r.points, *i, to, r.width / 2.),
             // A track that ends beside the middle of the via still does so after.
@@ -317,6 +328,35 @@ impl Doc {
                     Grip::Free(c.ok_or("Both ends of this track are joined to something, so it has no corner to drag")?)
                 } else if away(at, run.points[near]) < run.width / 2. && loose(near) { Grip::Corner(near) } else { Grip::Segment(i) };
                 Held { net, runs: vec![run], grip, own: vec![], gaps: HashMap::new(), free, stack: false }
+            }
+            (KB_ITEM_TRACK, "arc") => {
+                let layer = n.get("layer").map(|l| l.arg(0)).unwrap_or_default();
+                let (Some(a), Some(m), Some(b), Some(width)) = (n.xy("start"), n.xy("mid"), n.xy("end"), n.get("width").and_then(|w| w.num(0))) else { return Ok(None) };
+                // The one straight track that goes on from an end, where nothing else is joined.
+                let mut next: [Option<(u64, XY)>; 2] = [None, None];
+                let around = self.on_net(&net, &[KB_ITEM_TRACK, KB_ITEM_VIA, KB_ITEM_PAD])?;
+                for (k, p) in [a, b].into_iter().enumerate() {
+                    let (x, y) = key(p);
+                    let mut there = vec![];
+                    for (other, t) in &around {
+                        if *other == id || !((t.x0..=t.x1).contains(&x) && (t.y0..=t.y1).contains(&y)) {
+                            continue;
+                        }
+                        let n = self.expression(*t)?;
+                        if t.kind == KB_ITEM_TRACK && n.get("layer").is_none_or(|l| l.arg(0) != layer) {
+                            continue;
+                        }
+                        let ends = n.xy("start").zip(n.xy("end")).filter(|_| n.key() == "segment" && n.get("width").and_then(|w| w.num(0)).is_some_and(|w| (w - width).abs() < 1e-6));
+                        there.push((*other, ends.and_then(|(s, e)| if key(s) == key(p) { Some(e) } else if key(e) == key(p) { Some(s) } else { None })));
+                    }
+                    if let [(other, Some(far))] = there[..] {
+                        next[k] = Some((other, far));
+                    }
+                }
+                let bend = Bend::new([a, m, b], next.map(|n| n.map(|n| n.1)))?;
+                let on = [0, 1].map(|k| next[k].filter(|_| bend.on[k].is_some()).map(|n| n.0));
+                let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![] };
+                Held { net, runs: vec![run], grip: Grip::Arc { bend, id, on }, own: vec![], gaps: HashMap::new(), free: false, stack: false }
             }
             (KB_ITEM_VIA, "via") => {
                 let (Some(here), Some(size), Some(drill)) = (n.xy("at"), n.get("size").and_then(|s| s.num(0)), n.get("drill").and_then(|s| s.num(0))) else { return Ok(None) };
@@ -453,12 +493,59 @@ impl Doc {
             }
             let found = self.ask_route("route.board_hits", net, &path, drill);
             self.rules.via = None;
-            let found = found?;
-            if !found.as_array().ok_or("Invalid Blood reply")?.iter().all(|h| h["uuid"].as_str().is_some_and(|u| held.own.iter().any(|o| o == u))) {
+            if !only_own(held, &found?)? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+    fn free_but_for(&mut self, held: &Held, net: &str, path: &[Value]) -> R<bool> {
+        only_own(held, &self.ask_route("route.board_hits", net, path, 0.)?)
+    }
+
+    /// The lines, led round what they run into: from the corner before it to the corner after it.
+    fn around(&mut self, held: &Held, lines: &[Vec<XY>], to: XY) -> R<Option<Vec<Vec<XY>>>> {
+        if let Grip::Via { .. } = held.grip {
+            // The via itself has to fit; only its tracks can go round.
+            let short: Vec<Vec<XY>> = lines.iter().map(|_| vec![]).collect();
+            if !self.has_room(held, &short, to)? {
+                return Ok(None);
+            }
+        }
+        let mut out = lines.to_vec();
+        for (run, line) in held.runs.iter().zip(&mut out) {
+            let mask = self.mask(&run.layer)?;
+            let mut hit = vec![];
+            for (i, leg) in line.windows(2).enumerate() {
+                if run.points.windows(2).any(|o| on_run(leg[0], o) && on_run(leg[1], o)) {
+                    continue;
+                }
+                let path = self.legs(leg, run.width, mask)?;
+                if !self.free_but_for(held, &run.net, &path)? {
+                    hit.push(i);
+                }
+            }
+            let (Some(&first), Some(&last)) = (hit.first(), hit.last()) else { continue };
+            let end = line.len() - 1;
+            let mut done = None;
+            for wide in 0..=2 {
+                let (s, e) = (first.saturating_sub(wide), (last + 1 + wide).min(end));
+                let straight = self.legs(&[line[s], line[e]], run.width, mask)?;
+                if let Some(way) = self.walk(&run.net, &straight, 0., None)?.filter(|w| w.last().is_some_and(|l| away(*l, line[e]) < 2e-6)) {
+                    let new = plain(line[..=s].iter().copied().chain(way).chain(line[e + 1..].iter().copied()));
+                    if !drag_shapes::crosses_itself(&new) {
+                        done = Some(new);
+                        break;
+                    }
+                }
+                if (s, e) == (0, end) {
+                    break;
+                }
+            }
+            let Some(new) = done else { return Ok(None) };
+            *line = new;
+        }
+        Ok(if self.has_room(held, &out, to)? { Some(out) } else { None })
     }
 
     /// How it would lie with the cursor at `to`.
@@ -466,15 +553,18 @@ impl Doc {
         if held.stack {
             return self.router_lead(held, nm(to), way == Way::Shove);
         }
-        let lines = held.laid(nm(to));
+        let mut lines = held.laid(nm(to));
         let via = if let Grip::Via { span, .. } = &held.grip { Some(span.size) } else { None };
         let mut out = Dragged { to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
             // Only one net pushes, and only at 45 degrees.
-            let way = if held.free || matches!(held.grip, Grip::Many(_)) { Way::Walk } else { way };
+            let way = if held.free || matches!(held.grip, Grip::Many(_) | Grip::Arc { .. }) { Way::Walk } else { way };
             if !out.clear && way == Way::Shove && via.is_some() {
-                return self.router_lead(held, out.to, true);
+                let pushing = self.router_lead(held, out.to, true)?;
+                if pushing.clear {
+                    return Ok(pushing);
+                }
             }
             if !out.clear && way == Way::Shove {
                 let (path, drill) = self.dragged_copper(held, &held.net, &lines, out.to)?;
@@ -483,8 +573,62 @@ impl Doc {
                 }
             }
         }
+        // Round what is in the way, or does not give way.
+        if !out.clear && !held.free && !matches!(held.grip, Grip::Arc { .. }) && let Some(round) = self.around(held, &lines, out.to)? {
+            (out.clear, out.round, lines) = (true, true, round);
+        }
         out.runs = held.runs.iter().zip(lines).map(|(r, l)| (r.layer.clone(), r.width, l)).collect();
         Ok(out)
+    }
+
+    /// Write a curved track with another radius, and what it runs on into.
+    fn bend_track(&mut self, bend: &Bend, id: u64, on: &[Option<u64>; 2], bent: Bent, put: &mut Vec<Sexpr>, gone: &mut Vec<Raw>) -> R<()> {
+        let raw = self.get(id)?;
+        let arc = self.expression(raw)?;
+        let ends = match bent {
+            Bent::Arc([a, _, b]) => [a, b],
+            Bent::Corner(p) => [nm(p); 2],
+        };
+        if ends.map(key) == bend.ends.map(key) {
+            return Ok(());
+        }
+        for k in [0, 1] {
+            let fixed = bend.on[k].unwrap_or(bend.ends[k]);
+            let still = key(fixed) != key(ends[k]);
+            match on[k] {
+                Some(next) => {
+                    let raw = self.get(next)?;
+                    let mut n = self.expression(raw)?;
+                    let end = if n.xy("start").is_some_and(|p| key(p) == key(bend.ends[k])) { "start" } else { "end" };
+                    n.set(place(end, ends[k]));
+                    if still { put.push(n) } else { gone.push(raw) }
+                }
+                // What was joined there stays, with a new straight track up to the arc.
+                None if still => {
+                    let mut n = arc.clone();
+                    if let Sexpr::List(items) = &mut n {
+                        items[0] = crate::editors::sexpr::atom("segment");
+                        items.retain(|i| i.key() != "mid");
+                    }
+                    n.set(place("start", fixed));
+                    n.set(place("end", ends[k]));
+                    super::placement::renew(&mut n);
+                    put.push(n);
+                }
+                None => {}
+            }
+        }
+        match bent {
+            Bent::Arc([a, m, b]) => {
+                let mut n = arc;
+                n.set(place("start", a));
+                n.set(place("mid", m));
+                n.set(place("end", b));
+                put.push(n);
+            }
+            Bent::Corner(_) => gone.push(raw),
+        }
+        Ok(())
     }
 
     pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool) -> R<Vec<u64>> {
@@ -498,7 +642,10 @@ impl Doc {
             return Ok(ids.to_vec());
         }
         let (mut put, mut gone) = (vec![], vec![]);
-        for set in shared(&held.runs) {
+        if let Grip::Arc { bend, id, on } = &held.grip {
+            self.bend_track(bend, *id, on, bend.through(lead.to), &mut put, &mut gone)?;
+        }
+        for set in if matches!(held.grip, Grip::Arc { .. }) { vec![] } else { shared(&held.runs) } {
             let mut from: Vec<u64> = set.iter().flat_map(|k| &held.runs[*k].from).copied().collect();
             from.sort_unstable();
             from.dedup();

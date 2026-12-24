@@ -80,11 +80,11 @@ fn drags_on_a_real_board() {
         let step = all.len() / most + 1;
         let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         all.into_iter().skip(first).step_by(step).filter_map(|n| {
-            let at = n.xy("at").or_else(|| n.xy("start").zip(n.xy("end")).map(|(a, b)| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))?;
+            let at = n.xy("at").or_else(|| n.xy("mid")).or_else(|| n.xy("start").zip(n.xy("end")).map(|(a, b)| [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))?;
             Some((kind.to_owned(), n.get("uuid")?.arg(0), at))
         }).collect::<Vec<_>>()
     };
-    let all = [pick("segment"), pick("via")].concat();
+    let all = [pick("segment"), pick("via"), pick("arc")].concat();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
     for (i, (kind, uuid, at)) in all.iter().enumerate() {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
@@ -110,7 +110,7 @@ fn drags_on_a_real_board() {
             assert!(doc.apply(&edit).is_err());
             continue;
         }
-        say(if lead.routed { "by the router" } else if lead.pushed.is_empty() { "free" } else { "pushing" });
+        say(if lead.round { "round" } else if lead.routed { "by the router" } else if lead.pushed.is_empty() { "free" } else { "pushing" });
         if lead.routed && lead.vias.len() > 1 {
             say("with other vias");
         }
@@ -175,7 +175,7 @@ fn drags_several_on_a_real_board() {
         let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
         let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: Way::Walk, free: false };
-        *count.entry(format!("{} {}", held.runs.len(), if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
             continue;

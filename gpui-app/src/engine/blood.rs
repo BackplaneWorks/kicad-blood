@@ -25,6 +25,8 @@ mod fill;
 mod drag_shapes;
 #[path = "routing.rs"]
 mod routing;
+#[path = "arc_drag.rs"]
+mod arc_drag;
 #[path = "router_drag.rs"]
 mod router_drag;
 #[path = "track_drag.rs"]
