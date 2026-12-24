@@ -28,89 +28,134 @@ priv fn tri_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let ny = u.z * v.x - u.x * v.z
     let nz = u.x * v.y - u.y * v.x
     let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
-    if len > 0.000001 { Vec3 { x: nx / len, y: ny / len, z: nz / len } }
+    if len > 0.0 { Vec3 { x: nx / len, y: ny / len, z: nz / len } }
     else { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
 }
 
-/// Extract board outline polygon (CCW in mm, Y-up = -y_nm/1e6) from Edge.Cuts,
-/// falling back to the Edge.Cuts bounding rectangle if segments are open.
-priv fn board_outline_mm_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm: i64) -> Vec<(f32, f32)> {
-    let bb = kicad_cli.model.bbox_empty()
-    for l in board.gr_lines {
-        if l.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, l.x1, l.y1)
-            bb = kicad_cli.model.bbox_include(bb, l.x2, l.y2)
-        }
-    }
-    for r in board.gr_rects {
-        if r.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, r.x1, r.y1)
-            bb = kicad_cli.model.bbox_include(bb, r.x2, r.y2)
-        }
-    }
-    for a in board.gr_arcs {
-        if a.layer == "Edge.Cuts" {
-            bb = kicad_cli.model.bbox_include(bb, a.x1, a.y1)
-            bb = kicad_cli.model.bbox_include(bb, a.mx, a.my)
-            bb = kicad_cli.model.bbox_include(bb, a.x2, a.y2)
-        }
-    }
-    for p in board.gr_polys {
-        if p.layer == "Edge.Cuts" {
-            for pt in p.pts { bb = kicad_cli.model.bbox_include(bb, pt.x, pt.y) }
-        }
-    }
-    if !bb.valid || bb.max_x <= bb.min_x || bb.max_y <= bb.min_y {
-        return []
-    }
-    let x0 = ((bb.min_x - ox_nm).to_f64() / 1000000.0).to_f32()
-    let x1 = ((bb.max_x - ox_nm).to_f64() / 1000000.0).to_f32()
-    let y0 = ((-(bb.max_y - oy_nm)).to_f64() / 1000000.0).to_f32()
-    let y1 = ((-(bb.min_y - oy_nm)).to_f64() / 1000000.0).to_f32()
-    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+@derive(Copy)
+priv struct Side {
+    x0: i64
+    x1: i64
+    y0: i64
+    y1: i64
 }
 
-priv fn extrude_polygon(pts: [(f32, f32)], thickness_mm: f32) -> Vec<Tri> {
-    let tris: Vec<Tri> = []
-    if pts.len() < 3 { return move tris }
-    let z0: f32 = 0.0
-    let z1: f32 = thickness_mm
+@derive(Copy)
+priv struct Span { left: i64, right: i64 }
 
-    // Fan triangulation for top (z1, +Z normal) and bottom (z0, -Z normal)
-    let p0 = pts[0]
-    for i in 1..pts.len() - 1 {
-        let p1 = pts[i]
-        let p2 = pts[i + 1]
-        let t0 = Vec3 { x: p0.0, y: p0.1, z: z1 }
-        let t1 = Vec3 { x: p1.0, y: p1.1, z: z1 }
-        let t2 = Vec3 { x: p2.0, y: p2.1, z: z1 }
-        tris.push(Tri { a: t0, b: t1, c: t2, n: Vec3 { x: 0.0, y: 0.0, z: 1.0 } })
+priv fn ordinate(e: Side, x: i64) -> i64 {
+    if x == e.x0 { return e.y0 }
+    if x == e.x1 { return e.y1 }
+    e.y0 + std.f64.round((e.y1-e.y0).to_f64() * (x-e.x0).to_f64() / (e.x1-e.x0).to_f64()).to_i64()
+}
 
-        let b0 = Vec3 { x: p0.0, y: p0.1, z: z0 }
-        let b1 = Vec3 { x: p2.0, y: p2.1, z: z0 }
-        let b2 = Vec3 { x: p1.0, y: p1.1, z: z0 }
-        tris.push(Tri { a: b0, b: b1, c: b2, n: Vec3 { x: 0.0, y: 0.0, z: -1.0 } })
+priv fn vertex(x: i64, y: i64, z: f32) -> Vec3 {
+    Vec3 { x: (x.to_f64()/1000000.0).to_f32(), y: (y.to_f64()/1000000.0).to_f32(), z }
+}
+
+priv fn floor_pt(a: Vec3) -> Vec3 { Vec3 { x:a.x, y:a.y, z:0.0 } }
+
+priv fn caps(mut tris: Vec<Tri>, a: Vec3, b: Vec3, c: Vec3) {
+    if (b.x-a.x)*(c.y-a.y) <= (c.x-a.x)*(b.y-a.y) { return }
+    tris.push(Tri { a,b,c,n:Vec3 { x:0.0,y:0.0,z:1.0 } })
+    tris.push(Tri { a:floor_pt(a), b:floor_pt(c), c:floor_pt(b), n:Vec3 { x:0.0,y:0.0,z:-1.0 } })
+}
+
+priv fn wall(mut tris: Vec<Tri>, a: Vec3, b: Vec3) {
+    if a.x == b.x && a.y == b.y { return }
+    let u = floor_pt(a)
+    let v = floor_pt(b)
+    let n = tri_normal(u,v,b)
+    tris.push(Tri { a:u,b:v,c:b,n })
+    tris.push(Tri { a:u,b,c:a,n })
+}
+
+// Split each vertical seam at the same vertices on both sides. This avoids
+// T-junctions where a drill starts or ends in the middle of a slab.
+priv fn fan(mut tris: Vec<Tri>, apex: Vec3, x: i64, lo: i64, hi: i64, cuts: [i64], right: bool) {
+    let prev = vertex(x,lo,apex.z)
+    for i in 0..=cuts.len() {
+        let y = if i == cuts.len() { hi } else { cuts[i] }
+        if i < cuts.len() && (y <= lo || y >= hi) { continue }
+        let next = vertex(x,y,apex.z)
+        if right { caps(mut tris,apex,prev,next) } else { caps(mut tris,apex,next,prev) }
+        prev = next
     }
+}
 
-    // Perimeter side walls
-    for i in 0..pts.len() {
-        let j = (i + 1) % pts.len()
-        let a0 = Vec3 { x: pts[i].0, y: pts[i].1, z: z0 }
-        let b0 = Vec3 { x: pts[j].0, y: pts[j].1, z: z0 }
-        let b1 = Vec3 { x: pts[j].0, y: pts[j].1, z: z1 }
-        let a1 = Vec3 { x: pts[i].0, y: pts[i].1, z: z1 }
-        let n = tri_normal(a0, b0, b1)
-        tris.push(Tri { a: a0, b: b0, c: b1, n })
-        tris.push(Tri { a: a0, b: b1, c: a1, n })
+priv fn substrate(board: kicad_cli.model.BoardModel, ox: i64, oy: i64) -> Vec<Tri> {
+    let loops = kicad_cli.step.profiles(board,16)
+    if loops.is_empty() { return [] }
+    let outer: Vec<Vec<pcbnew.polygon.Point>> = []
+    let holes: Vec<Vec<pcbnew.polygon.Point>> = []
+    for i in 0..loops.len() {
+        let path: Vec<pcbnew.polygon.Point> = []
+        for p in loops[i] { path.push(pcbnew.polygon.point(p.x-ox,p.y+oy)) }
+        if i == 0 { outer.push(move path) }
+        else { path.reverse(); holes.push(move path) }
+    }
+    // STEP profiles already include slots. Circular drills are analytic in
+    // STEP and need a polygon approximation here. Vias are filled by default.
+    for fp in board.footprints {
+        for p in fp.pads {
+            if p.drill_nm <= 0 || p.drill_nm != p.drill_y_nm { continue }
+            let c = pcbnew.polygon.point(p.x-ox,oy-p.y)
+            holes.push(pcbnew.polygon.capsule(c,c,p.drill_nm/2,16))
+        }
+    }
+    let paths = pcbnew.polygon.boolean(outer,holes,.Difference)
+    let thick = if board.substrate_nm > 0 { board.substrate_nm } else { board.thickness_nm }
+    let z = if thick > 0 { (thick.to_f64()/1000000.0).to_f32() } else { 1.6 }
+    let tris: Vec<Tri> = []
+    let edges: Vec<Side> = []
+    let cols: Vec<i64> = []
+    let vertices: Vec<pcbnew.polygon.Point> = []
+    for ring in paths {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i+1)%ring.len()]
+            vertices.push(a)
+            if a.x == b.x { wall(mut tris,vertex(a.x,a.y,z),vertex(b.x,b.y,z)) }
+            else { edges.push(Side { x0:a.x, x1:b.x, y0:a.y, y1:b.y }) }
+        }
+    }
+    vertices.sort_by { a,b => if a.x == b.x { a.y.cmp(b.y) } else { a.x.cmp(b.x) } }
+    let ends: Vec<Vec<i64>> = []
+    for v in vertices {
+        if cols.is_empty() || cols[cols.len()-1] != v.x { cols.push(v.x); ends.push([]) }
+        let idx = cols.len()-1
+        ends[idx].push(v.y)
+    }
+    if cols.len() < 2 { return [] }
+    // Inside each slab the boundaries cannot cross. Pair consecutive
+    // crossings to fill only solid material, regardless of concavity.
+    for i in 1..cols.len() {
+        let l = cols[i-1]
+        let r = cols[i]
+        let spans: Vec<Span> = []
+        for e in edges {
+            if std.num.min(e.x0,e.x1) > l || std.num.max(e.x0,e.x1) < r { continue }
+            spans.push(Span { left:ordinate(e,l), right:ordinate(e,r) })
+        }
+        spans.sort_by { a,b => (a.left+a.right).cmp(b.left+b.right) }
+        if spans.len()%2 != 0 { return [] }
+        for j in 0..spans.len()/2 {
+            let low = spans[2*j]
+            let high = spans[2*j+1]
+            let a = vertex(l,low.left,z)
+            let c = vertex(r,high.right,z)
+            fan(mut tris,a,r,low.right,high.right,ends[i],true)
+            fan(mut tris,c,l,low.left,high.left,ends[i-1],false)
+            wall(mut tris,a,vertex(r,low.right,z))
+            wall(mut tris,c,vertex(l,high.left,z))
+        }
     }
     move tris
 }
 
-/// Export binary STL (80-byte header + u32 count + 50 bytes/triangle) with optional origin offset.
 pub fn export_stl_binary_with_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm: i64) -> std.bytes.Bytes {
-    let outline = board_outline_mm_origin(board, ox_nm, oy_nm)
-    let thick = if board.thickness_nm > 0 { (board.thickness_nm.to_f64() / 1000000.0).to_f32() } else { 1.6 }
-    let tris = extrude_polygon(outline, thick)
+    let tris = substrate(board, ox_nm, oy_nm)
+    if tris.is_empty() { return std.bytes.Bytes.new() }
     let out = std.bytes.Bytes.with_capacity(84 + tris.len() * 50)
     let hdr = "kicad-blood binary STL"
     out.push_str(hdr)
@@ -133,9 +178,8 @@ pub fn export_stl_binary(board: kicad_cli.model.BoardModel) -> std.bytes.Bytes {
 
 /// Export binary glTF 2.0 (`.glb`) with FR4 substrate PBR material and optional origin offset.
 pub fn export_glb_with_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_nm: i64) -> std.bytes.Bytes {
-    let outline = board_outline_mm_origin(board, ox_nm, oy_nm)
-    let thick = if board.thickness_nm > 0 { (board.thickness_nm.to_f64() / 1000000.0).to_f32() } else { 1.6 }
-    let tris = extrude_polygon(outline, thick)
+    let tris = substrate(board, ox_nm, oy_nm)
+    if tris.is_empty() { return std.bytes.Bytes.new() }
     let vcount = tris.len() * 3
     if vcount == 0 { return std.bytes.Bytes.new() }
 
@@ -144,11 +188,12 @@ pub fn export_glb_with_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_
     let norm_bytes = vcount * 12
     let bin = std.bytes.Bytes.with_capacity(pos_bytes + norm_bytes)
 
-    let min_x = tris[0].a.x; let max_x = min_x
-    let min_y = tris[0].a.y; let max_y = min_y
-    let min_z = tris[0].a.z; let max_z = min_z
+    let min_x = tris[0].a.x/1000.0; let max_x = min_x
+    let min_y = tris[0].a.z/1000.0; let max_y = min_y
+    let min_z = -tris[0].a.y/1000.0; let max_z = min_z
     for t in tris {
-        for v in [t.a, t.b, t.c] {
+        for pt in [t.a, t.b, t.c] {
+            let v = Vec3 { x:pt.x/1000.0, y:pt.z/1000.0, z:-pt.y/1000.0 }
             if v.x < min_x { min_x = v.x }
             if v.x > max_x { max_x = v.x }
             if v.y < min_y { min_y = v.y }
@@ -163,8 +208,8 @@ pub fn export_glb_with_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_
     for t in tris {
         for _ in 0..3 {
             push_f32_le(mut bin, t.n.x)
-            push_f32_le(mut bin, t.n.y)
             push_f32_le(mut bin, t.n.z)
+            push_f32_le(mut bin, -t.n.y)
         }
     }
     while bin.len() % 4 != 0 { bin.push_byte(0) }
@@ -181,17 +226,17 @@ pub fn export_glb_with_origin(board: kicad_cli.model.BoardModel, ox_nm: i64, oy_
     js.push_str(r#","target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":"#)
     js.push_u64(vcount)
     js.push_str(r#","type":"VEC3","min":["#)
-    kicad_cli.model.push_nm_mm(mut js, (min_x.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(min_x.to_f64()))
     js.push_byte(',')
-    kicad_cli.model.push_nm_mm(mut js, (min_y.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(min_y.to_f64()))
     js.push_byte(',')
-    kicad_cli.model.push_nm_mm(mut js, (min_z.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(min_z.to_f64()))
     js.push_str(r#"],"max":["#)
-    kicad_cli.model.push_nm_mm(mut js, (max_x.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(max_x.to_f64()))
     js.push_byte(',')
-    kicad_cli.model.push_nm_mm(mut js, (max_y.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(max_y.to_f64()))
     js.push_byte(',')
-    kicad_cli.model.push_nm_mm(mut js, (max_z.to_f64() * 1000000.0).to_i64(), 6)
+    js.push_str(std.json.encode(max_z.to_f64()))
     js.push_str(r#"]},{"bufferView":1,"componentType":5126,"count":"#)
     js.push_u64(vcount)
     js.push_str(r#","type":"VEC3"}]}"#)
