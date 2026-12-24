@@ -446,6 +446,7 @@ trait Session {
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
+    fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
@@ -918,6 +919,10 @@ impl Document {
 
     /// Every item of a board, those of footprints left out.
     /// The copper and what touches what, for cleaning it up.
+    pub fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String> {
+        let _turn = self.turn()?;
+        self.engine.drawings()
+    }
     pub fn copper(&mut self) -> Result<cleanup::Copper, String> {
         let _turn = self.turn()?;
         self.engine.all_copper_pieces()
@@ -1061,6 +1066,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub(crate) use blood::tidy_drawings;
 pub use blood::corner_cuts::Tally;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;

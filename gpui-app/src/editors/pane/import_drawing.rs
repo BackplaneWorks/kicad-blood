@@ -328,7 +328,7 @@ impl KicadBloodPane {
         }
         match place {
             Some(to) => {
-                self.apply(&[Edit::Paste { text, from: [0.; 2], to, taken: None }])?;
+                self.apply(&[Edit::Paste { text, from: [0.; 2], to, numbers: None }])?;
                 self.message = Some(format!("Imported {say}"));
             }
             None => {

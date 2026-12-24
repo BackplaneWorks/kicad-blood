@@ -54,6 +54,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Unfill { ids }
         | Edit::MergeZones { ids }
         | Edit::Mend { ids, .. }
+        | Edit::TidyDrawings { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
         | Edit::BreakWires { ids, .. }

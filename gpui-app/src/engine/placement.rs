@@ -585,7 +585,7 @@ impl Doc {
         node.items_mut().push(instances);
         if let Some(numbers) = numbers {
             let (project, here) = self.copy();
-            clipboard::number(&mut node, project, here, def.get("power").is_some(), numbers);
+            clipboard::number(&mut [&mut node], project, here, numbers);
         }
         autoplace::arrange(&mut node, def, None);
         Ok((node, import))

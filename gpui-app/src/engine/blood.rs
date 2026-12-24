@@ -39,6 +39,8 @@ pub(crate) mod arrange;
 pub(crate) mod bulk;
 #[path = "cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "tidy_drawings.rs"]
+pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
@@ -984,6 +986,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
+        Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -1446,6 +1449,9 @@ impl Session for Doc {
     fn revision(&self) -> u64 {
         self.rev
     }
+    fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
+        Doc::drawings(self)
+    }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
@@ -1651,8 +1657,8 @@ impl Session for Doc {
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
         }
-        if let Edit::Paste { text, from, to, taken } = edit {
-            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], taken.as_deref());
+        if let Edit::Paste { text, from, to, numbers } = edit {
+            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
         }
         if let Edit::UpdateSymbols { lib_ids } = edit {
             return self.update_symbols(actor, lib_ids);
