@@ -100,6 +100,16 @@ impl Default for ZoneSpec {
     }
 }
 
+/// From where an item is: first moved, then turned counterclockwise about a point, or without one
+/// about its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    pub delta: XY,
+    pub degrees: f64,
+    pub about: Option<XY>,
+}
+
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
 /// Over IPC an edit is `{"op": "move", "ids": [7], "delta": [1, 0]}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -171,6 +181,15 @@ pub enum Edit {
     SetProperties { changes: Vec<(u64, String, String)> },
     /// What is on a layer goes to another, by name. Boards only; footprints stay.
     SwapLayers { to: std::collections::BTreeMap<String, String> },
+    /// Items put elsewhere, and copies of items, all in one step. The copies' references go on
+    /// from those of the board when `renumber`. Boards only.
+    Arrange {
+        moves: Vec<(u64, Place)>,
+        #[serde(default)]
+        copies: Vec<(u64, Place)>,
+        #[serde(default)]
+        renumber: bool,
+    },
     Annotate,
     FillZones,
     UpdateFromSchematic { path: std::path::PathBuf },

@@ -836,6 +836,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::SetProperty { .. } => "set_property",
         Edit::SetProperties { .. } => "set_properties",
         Edit::SwapLayers { .. } => "swap_layers",
+        Edit::Arrange { .. } => "arrange",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -1468,7 +1469,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. }) {
+                    if matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
@@ -2224,7 +2225,7 @@ impl KicadBloodPane {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if self.bulk.is_some() {
-            return self.bulk_key(&k.key, m.shift, typed.as_deref(), cx);
+            return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if self.prompt.is_some() {
             return self.prompt_key(&k.key, typed, window, cx);
@@ -2468,6 +2469,10 @@ impl KicadBloodPane {
                 self.copy(command == Cut, cx)?;
             }
             SelectConnection => self.select_connection()?,
+            SelectUnconnected => self.select_unconnected()?,
+            MoveExactly => self.open_bulk(bulk::Kind::Move)?,
+            PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
+            CreateArray => self.open_bulk(bulk::Kind::Array)?,
             SelectNet | DeselectNet => self.select_net(command == SelectNet)?,
             Unroute => self.unroute()?,
             DeleteFull => self.delete_full()?,
@@ -3531,6 +3536,11 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.corridor" => Command::PlanCorridor,
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
+        "select.unconnected" => Command::SelectUnconnected,
+        "edit.move_exactly" => Command::MoveExactly,
+        "edit.position_relative" => Command::PositionRelative,
+        "edit.array" => Command::CreateArray,
+        "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),

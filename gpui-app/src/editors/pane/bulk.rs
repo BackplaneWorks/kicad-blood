@@ -1,15 +1,26 @@
-//! Changes to many items at once: Edit Tracks & Vias, Global Deletions, Swap Layers. One form with
-//! ticks and lists does all three, and says what it is about to change before it does.
+//! Changes to many items at once: Edit Tracks & Vias, Global Deletions, Swap Layers, and in
+//! `arrange` those that put items in place. One form with ticks, lists and lines to type in does
+//! them all, and says what it is about to change before it does.
 use super::*;
-use crate::engine::{Class, Line, NetSizes};
+use crate::engine::{Class, Line, NetSizes, Spot};
+use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::editors::tools::Place;
 use ui::{Icon, icon};
+
+#[path = "arrange.rs"]
+mod arrange;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Kind {
     Tracks,
     Delete,
     Layers,
+    Move,
+    Relative,
+    Array,
+    /// The same form, on the circle.
+    Ring,
 }
 impl Kind {
     fn title(self) -> (&'static str, Icon, &'static str) {
@@ -17,26 +28,41 @@ impl Kind {
             Self::Tracks => ("Edit Tracks & Vias", Icon::RouteTrack, "Apply"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
+            Self::Move => ("Move Exactly", Icon::Move, "Move"),
+            Self::Relative => ("Position Relative To", Icon::Move, "Move"),
+            Self::Array | Self::Ring => ("Create Array", Icon::Array, "Create"),
         }
+    }
+    /// It works on what is selected.
+    fn places(self) -> bool {
+        matches!(self, Self::Move | Self::Relative | Self::Array | Self::Ring)
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 enum Value {
     Head,
     Tick(bool),
     /// One of a list. The first is to leave it alone.
     One(Vec<String>, usize),
+    Text(TextBox),
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Field {
     name: String,
     value: Value,
+    /// Only while the list of this name is at this place.
+    when: Option<(&'static str, usize)>,
+}
+impl Field {
+    fn new(name: impl Into<String>, value: Value) -> Self {
+        Self { name: name.into(), value, when: None }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
-    /// Tick it, or open its list.
+    /// Tick it, open its list or type in it.
     Press(usize),
     Pick(usize),
     Apply,
@@ -65,6 +91,7 @@ pub(super) struct Form {
     open: Option<Open>,
     error: String,
     scroll: ScrollHandle,
+    ground: arrange::Ground,
 }
 
 const KEEP: &str = "leave as it is";
@@ -87,17 +114,17 @@ pub(super) fn via_sizes(id: u64, old_drill: f64, size: f64, drill: f64) -> [(u64
 
 impl Form {
     fn tick(&mut self, name: impl Into<String>, on: bool) {
-        self.fields.push(Field { name: name.into(), value: Value::Tick(on) });
+        self.fields.push(Field::new(name, Value::Tick(on)));
     }
     fn head(&mut self, name: &str) {
-        self.fields.push(Field { name: name.into(), value: Value::Head });
+        self.fields.push(Field::new(name, Value::Head));
     }
     fn one(&mut self, name: impl Into<String>, first: &str, rest: impl IntoIterator<Item = String>) {
         let all = [first.to_owned()].into_iter().chain(rest).collect();
-        self.fields.push(Field { name: name.into(), value: Value::One(all, 0) });
+        self.fields.push(Field::new(name, Value::One(all, 0)));
     }
     fn is(&self, name: &str) -> bool {
-        self.fields.iter().any(|f| f.name == name && f.value == Value::Tick(true))
+        self.fields.iter().any(|f| f.name == name && matches!(f.value, Value::Tick(true)))
     }
     /// What was chosen, unless that is the first of the list.
     fn chosen(&self, name: &str) -> Option<&str> {
@@ -105,6 +132,10 @@ impl Form {
             Value::One(all, i) if *i > 0 => Some(all[*i].as_str()),
             _ => None,
         })
+    }
+
+    fn shows(&self, i: usize) -> bool {
+        self.fields[i].when.is_none_or(|(name, at)| self.fields.iter().any(|f| f.name == name && matches!(f.value, Value::One(_, now) if now == at)))
     }
 
     fn lay_out(&mut self, layers: &[(String, bool)]) {
@@ -169,8 +200,11 @@ impl Form {
                     }
                 }
             }
+            _ => self.lay_out_places(),
         }
-        self.active = self.fields.iter().position(|f| f.value != Value::Head).unwrap_or(0);
+        // The first to type in, where there is one.
+        let first = |is: fn(&Value) -> bool| (0..self.fields.len()).find(|&i| self.shows(i) && is(&self.fields[i].value));
+        self.active = first(|v| matches!(v, Value::Text(_))).or_else(|| first(|v| !matches!(v, Value::Head))).unwrap_or(0);
     }
 
     /// The tracks and vias that the filters let through.
@@ -284,6 +318,7 @@ impl Form {
                 let onto = if onto.is_empty() { String::new() } else { format!(". What is on {} stays there too", onto.join(", ")) };
                 Ok((Edit::SwapLayers { to }, format!("{} on these layers{onto}", counted(n, "item"))))
             }
+            _ => self.place(),
         }
     }
 
@@ -298,6 +333,7 @@ impl Form {
         let was = self.open.take();
         match &mut self.fields[i].value {
             Value::Tick(on) => *on = !*on,
+            Value::Text(text) => *text = TextBox::line(std::mem::take(&mut text.text)),
             Value::One(_, at) if was.is_none() => self.open = Some(Open { typed: String::new(), at: *at }),
             _ => {}
         }
@@ -307,9 +343,12 @@ impl Form {
         let n = self.fields.len();
         for _ in 0..n {
             self.active = (self.active + if back { n - 1 } else { 1 }) % n;
-            if self.fields[self.active].value != Value::Head {
+            if self.shows(self.active) && !matches!(self.fields[self.active].value, Value::Head) {
                 break;
             }
+        }
+        if let Value::Text(text) = &mut self.fields[self.active].value {
+            *text = TextBox::line(std::mem::take(&mut text.text));
         }
         self.scroll.scroll_to_item(self.active);
     }
@@ -386,12 +425,41 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
+        if matches!(kind, Kind::Move | Kind::Relative) {
+            self.leave_locked()?;
+        }
         let sheet = self.sheet()?;
         if sheet.tools.busy() {
             return Err("Finish or cancel the drawing first".into());
         }
         let path = sheet.doc.path().to_owned();
-        let lines = sheet.doc.lines()?;
+        let mut ground = arrange::Ground::default();
+        if kind.places() {
+            let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+            if ids.is_empty() {
+                return Err("Select something first".into());
+            }
+            ground.held = sheet.doc.spots(&ids, false)?;
+            arrange::by_number(&mut ground.held);
+            if ground.held.len() < ids.len() {
+                return Err("Some of these items have no position of their own".into());
+            }
+            if kind == Kind::Relative {
+                ground.parts = sheet.doc.spots(&[], true)?;
+                arrange::by_number(&mut ground.parts);
+            }
+            if let Some([x, y, r, b]) = sheet.scene.selection_bounds() {
+                ground.middle = [(x + r) / 2., (y + b) / 2.];
+            }
+            let setup = sheet.doc.section("setup")?;
+            ground.origins.push(("the page's corner".into(), [0.; 2]));
+            for (key, name) in [("aux_axis_origin", "the drill origin"), ("grid_origin", "the grid origin")] {
+                ground.origins.push((name.into(), setup.xy(key).unwrap_or_default()));
+            }
+            ground.origins.push(("the origin set with Space".into(), sheet.view.origin));
+        }
+        // Only the changes to many look at the whole board.
+        let lines = if kind.places() { vec![] } else { sheet.doc.lines()? };
         let nets: BTreeSet<String> = lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone()).collect();
         let classes = if kind == Kind::Tracks { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
         // Front to back, as the layers panel has them.
@@ -412,15 +480,25 @@ impl KicadBloodPane {
             open: None,
             error: String::new(),
             scroll: ScrollHandle::new(),
+            ground,
         };
         form.lay_out(&layers);
         self.bulk = Some(form);
         Ok(())
     }
-    pub(super) fn bulk_key(&mut self, key: &str, shift: bool, typed: Option<&str>, cx: &mut Context<Self>) {
+    pub(super) fn bulk_key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>, cx: &mut Context<Self>) {
         let Some(form) = self.bulk.as_mut() else { return };
         form.error.clear();
-        if let Some(action) = form.key(key, shift, typed) {
+        let own = matches!(key, "escape" | "enter" | "tab" | "up" | "down");
+        if let (false, Value::Text(text)) = (own, &mut form.fields[form.active].value) {
+            match text.key(key, cmd, shift, typed) {
+                Some(Clip::Copy(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Some(Clip::Paste) => if let Some(new) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    text.insert(new.trim());
+                },
+                None => {}
+            }
+        } else if let Some(action) = form.key(key, shift, typed) {
             self.bulk_action(action, cx);
         }
         cx.notify();
@@ -467,6 +545,9 @@ impl KicadBloodPane {
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
             Kind::Layers if zones => "Layers swapped. B fills the zones that moved".into(),
             Kind::Layers => "Layers swapped".into(),
+            Kind::Move => what.replacen("Moves", "Moved", 1),
+            Kind::Relative => what.replacen("goes", "went", 1),
+            Kind::Array | Kind::Ring => what.replacen("Adds", "Added", 1).replacen("Puts", "Put", 1),
         });
         Ok(())
     }
@@ -480,8 +561,11 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
     let (title, picture, verb) = form.kind.title();
     let mut rows = div().id("bulk-fields").track_scroll(&form.scroll).flex_1().min_h_0().overflow_y_scroll().px_3().py_1();
     for (i, field) in form.fields.iter().enumerate() {
+        if !form.shows(i) {
+            continue;
+        }
         let active = form.active == i;
-        let label = |d: Div| d.child(div().w(px(150.)).flex_shrink_0().text_color(t.dim()).child(field.name.clone()));
+        let label = |d: Div| d.child(div().w(px(170.)).flex_shrink_0().text_color(t.dim()).child(field.name.clone()));
         let row = match &field.value {
             Value::Head => div().pt_2().pb_1().text_size(px(11.)).text_color(t.accent()).child(field.name.clone()),
             Value::Tick(on) => div().child(
@@ -509,6 +593,25 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                     )
                     .child(field.name.clone()),
             ),
+            Value::Text(text) => {
+                let caret = active && text.selected().is_empty();
+                let shown = if caret { format!("{}│{}", &text.text[..text.caret], &text.text[text.caret..]) } else { text.text.clone() };
+                let line = div()
+                    .id(("bulk-text", i))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .bg(if active && !caret { t.active() } else { t.bg() })
+                    .border_1()
+                    .border_color(if active { t.accent() } else { t.line() })
+                    .on_mouse_down(MouseButton::Left, click(Action::Press(i)))
+                    .child(div().truncate().child(shown));
+                label(div().flex().items_center().gap_2().h(px(29.)).px_1()).child(line)
+            }
             Value::One(all, at) => {
                 let open = form.open.as_ref().filter(|_| active);
                 let shown = match open {
@@ -535,7 +638,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                 let mut col = div().flex().flex_col().child(label(div().flex().items_center().gap_2().h(px(29.)).px_1()).child(head));
                 if let Some(o) = open {
                     let found = form.found();
-                    let mut list = div().id("bulk-list").ml(px(160.)).mb_1().max_h(px(168.)).overflow_y_scroll().bg(t.raise()).border_1().border_color(t.accent());
+                    let mut list = div().id("bulk-list").ml(px(180.)).mb_1().max_h(px(168.)).overflow_y_scroll().bg(t.raise()).border_1().border_color(t.accent());
                     if found.is_empty() {
                         list = list.child(div().px_2().py_1().text_color(t.dim()).child("Nothing like that"));
                     }
@@ -628,7 +731,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
 
 #[cfg(test)]
 mod tests {
-    use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, ScrollHandle, Value, via_sizes};
+    use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, ScrollHandle, TextBox, Value, via_sizes};
 
     fn line(id: u64, class: Class, net: &str, layers: &[&str], size: f64, locked: bool) -> Line {
         Line { id, class, net: net.into(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked }
@@ -648,16 +751,23 @@ mod tests {
         let mut f = Form {
             kind, path: PathBuf::new(), revision: 0, lines, selected: [1].into(),
             classes: HashMap::from([("GND".into(), sizes("Power", 0.5)), ("SIG".into(), sizes("Default", 0.2))]),
-            widths: vec![0.2, 0.3], vias: vec![(0.5, 0.25)], fields: vec![], active: 0, open: None, error: String::new(), scroll: ScrollHandle::new(),
+            widths: vec![0.2, 0.3], vias: vec![(0.5, 0.25)], ..blank(kind)
         };
         f.lay_out(&[("F.Cu".into(), true), ("B.Cu".into(), true), ("F.SilkS".into(), false), ("Edge.Cuts".into(), false)]);
         f
     }
-    fn set(f: &mut Form, name: &str, to: &str) {
+    pub(super) fn blank(kind: Kind) -> Form {
+        Form {
+            kind, path: PathBuf::new(), revision: 0, lines: vec![], selected: Default::default(), classes: HashMap::new(), widths: vec![], vias: vec![],
+            fields: vec![], active: 0, open: None, error: String::new(), scroll: ScrollHandle::new(), ground: Default::default(),
+        }
+    }
+    pub(super) fn set(f: &mut Form, name: &str, to: &str) {
         let field = f.fields.iter_mut().find(|x| x.name == name).unwrap();
         match &mut field.value {
             Value::Tick(on) => *on = to == "yes",
             Value::One(all, at) => *at = all.iter().position(|a| a == to).unwrap(),
+            Value::Text(text) => *text = TextBox::line(to.into()),
             Value::Head => panic!(),
         }
     }

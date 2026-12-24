@@ -103,6 +103,22 @@ impl KicadBloodPane {
         }
         Ok(())
     }
+    /// `O`: also the footprints that the selected ones are still to be connected to.
+    pub(super) fn select_unconnected(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let (sheet, filter) = self.board()?;
+        let mut found = vec![];
+        for id in sheet.doc.facing(&ids)? {
+            let (kind, locked) = sheet.doc.kind(id)?;
+            if filter.allows_kind(&kind, locked) {
+                found.push(id);
+            }
+        }
+        let n = found.len();
+        sheet.tools.selection.extend(found);
+        self.message = Some(if n == 0 { "No other part is at the end of its open connections".into() } else { format!("{} more to connect to", many(n, "part")) });
+        Ok(())
+    }
     /// All tracks and vias on the nets of the selection, in or out of it.
     pub(super) fn select_net(&mut self, on: bool) -> Result<(), String> {
         let ids = self.at_hand()?;

@@ -447,6 +447,8 @@ trait Session {
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
+    fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
+    fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -843,6 +845,16 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.lines()
     }
+    /// Where these items are, and all footprints when `parts`.
+    pub fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String> {
+        let _turn = self.turn()?;
+        self.engine.spots(ids, parts)
+    }
+    /// The footprints at the other end of the ratsnest from these.
+    pub fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.facing(ids)
+    }
     /// What the net classes ask of these nets.
     pub fn net_sizes(&mut self, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String> {
         let _turn = self.turn()?;
@@ -917,6 +929,7 @@ mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
+pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
 pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
