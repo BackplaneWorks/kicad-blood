@@ -123,7 +123,14 @@ priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sy
     if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
     if format == "kicadxml" { return kicadxml_text(model, path, proj_name, timestamp()) }
     if format == "allegro" { return allegro_text(model, excluded, path, timestamp()) }
-    if format == "spice" || format == "spicemodel" { return spice_text(model, proj_name, format == "spicemodel") }
+    if format == "spice" {
+        let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
+        return deck
+    }
+    if format == "spicemodel" {
+        let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
+        return spicemodel_text(model, proj_name, deck)
+    }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("(export\n\t(version \"E\")\n\t(design\n")
     o.push_str("\t\t(source ${esc(path)})\n")
@@ -451,11 +458,58 @@ priv fn kicadxml_text(model: eeschema.erc.Model, path: str, proj_name: str, now_
     o.to_str() ?? ""
 }
 
-priv fn allegro_sanitize_pkg(s: str) -> str {
+priv fn str_num_cmp(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9' {
+            let va: u64 = 0
+            while i < a.len() && a.byte(i) >= '0' && a.byte(i) <= '9' {
+                va = va * 10 + (a.byte(i) - '0').to_u64()
+                i += 1
+            }
+            let vb: u64 = 0
+            while j < b.len() && b.byte(j) >= '0' && b.byte(j) <= '9' {
+                vb = vb * 10 + (b.byte(j) - '0').to_u64()
+                j += 1
+            }
+            if va < vb { return .Less }
+            if va > vb { return .Greater }
+        } else {
+            if ca < cb { return .Less }
+            if ca > cb { return .Greater }
+            i += 1; j += 1
+        }
+    }
+    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
+}
+
+priv fn ref_prefix(r: str) -> str {
+    for i in 0..r.len() {
+        let c = r.byte(i)
+        if c >= '0' && c <= '9' { return r[0..i].clone() }
+    }
+    r.clone()
+}
+
+priv fn to_upper_ascii(s: str) -> str {
     let o = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let c = s.byte(i)
-        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+        if c >= 'a' && c <= 'z' { o.push_byte(c - 32) } else { o.push_byte(c) }
+    }
+    o.to_str() ?? s.clone()
+}
+
+priv fn allegro_sanitize_pkg(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '_' { end -= 1 }
+    let o = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
             o.push_byte(c)
         } else if c >= 'A' && c <= 'Z' {
             o.push_byte(c + 32)
@@ -466,34 +520,122 @@ priv fn allegro_sanitize_pkg(s: str) -> str {
     o.to_str() ?? s.clone()
 }
 
+priv fn allegro_format_room(human_path: str, root_stem: str) -> str {
+    let p = if human_path == "/" || human_path.is_empty() { root_stem.clone() } else { human_path.clone() }
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let o = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            o.push_byte(c)
+        } else if c == '/' {
+            o.push_byte('-')
+        } else {
+            o.push_byte('_')
+        }
+    }
+    o.to_str() ?? ""
+}
+
+priv fn allegro_field_val(fields: [eeschema.erc.Field], want_upper: str) -> str {
+    for f in fields {
+        if to_upper_ascii(f.name) == want_upper && !f.shown.is_empty() {
+            return f.shown.clone()
+        }
+    }
+    ""
+}
+
+priv fn allegro_format_text(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let s = raw.replace("\u{00b5}", "u").replace("\u{03bc}", "u")
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let need_quote = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ch: u8 = if c == '!' || c == '\'' || c < 32 || c > 126 { '?' } else { c }
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '/') {
+            need_quote = true
+        }
+        o.push_byte(ch)
+    }
+    let clean = o.to_str() ?? s
+    if need_quote { "'$clean'" } else { clean }
+}
+
 priv fn allegro_text(model: eeschema.erc.Model, excluded: Set<str>, path: str, now_ts: str) -> str {
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("(NETLIST)\n(Source: $path)\n(Date: $now_ts)\n$$PACKAGES\n")
 
-    // Group non-power on-board components by (footprint, value)
+    let root_stem = file_stem(path)
+    // Group non-power on-board components by (ref_prefix, value, footprint)
     let pkg_groups: Map<str, Vec<str>> = Map.new()
-    let pkg_order: Vec<(str, str, str)> = []
+    let pkg_meta: Map<str, (str, str, str)> = Map.new() // key -> (dev, value, tol)
+    let pkg_keys: Vec<(str, str)> = [] // (dev, key)
+    let room_groups: Map<str, Vec<str>> = Map.new()
+    let room_keys: Vec<str> = []
     let seen_refs: Set<str> = Set.new()
     for sym in model.symbols {
-        if sym.reference.is_empty() || sym.reference.starts_with("#") || excluded.contains(sym.id) { continue }
+        if sym.reference.is_empty() || sym.reference.starts_with("#") || excluded.contains(sym.id) || sym.all_pins.is_empty() { continue }
         if !seen_refs.insert(sym.reference.clone()) { continue }
         let dev = allegro_sanitize_pkg("${sym.value}_${sym.footprint}")
-        let key = "$dev\u{0}${sym.value}"
+        let key = "${ref_prefix(sym.reference)}\u{0}${sym.value}\u{0}${sym.footprint}"
+        let tol = allegro_field_val(sym.fields, "TOLERANCE")
+        if tol.is_empty() { tol = allegro_field_val(sym.fields, "TOL") }
+        let val = allegro_field_val(sym.fields, "SPICE_MODEL")
+        if val.is_empty() { val = sym.value.clone() }
         if pkg_groups.lookup(key) is .Some(refs) {
             let next_refs = refs.clone()
             next_refs.push(sym.reference.clone())
-            pkg_groups.insert(key, move next_refs)
+            pkg_groups.insert(key.clone(), move next_refs)
+            if pkg_meta.lookup(key) is .Some(m) && m.2.is_empty() && !tol.is_empty() {
+                pkg_meta.insert(key.clone(), (m.0.clone(), m.1.clone(), tol))
+            }
         } else {
             pkg_groups.insert(key.clone(), [sym.reference.clone()])
-            pkg_order.push((key, dev, sym.value.clone()))
+            pkg_meta.insert(key.clone(), (dev.clone(), val, tol))
+            pkg_keys.push((dev, key))
+        }
+        let sh = model.sheets[sym.sheet]
+        let room = allegro_format_room(sh.human_path, root_stem)
+        if !room.is_empty() {
+            if room_groups.lookup(room) is .Some(rrefs) {
+                let nr = rrefs.clone()
+                nr.push(sym.reference.clone())
+                room_groups.insert(room, move nr)
+            } else {
+                room_groups.insert(room.clone(), [sym.reference.clone()])
+                room_keys.push(room)
+            }
         }
     }
-    pkg_order.sort_by { a, b => a.0.cmp(b.0) }
-    for row in pkg_order {
-        if pkg_groups.lookup(row.0) is .Some(refs) {
+    pkg_keys.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c is .Equal { a.1.cmp(b.1) } else { c }
+    }
+    for row in pkg_keys {
+        if pkg_groups.lookup(row.1) is .Some(refs) && pkg_meta.lookup(row.1) is .Some(m) {
             let sorted_refs = refs.clone()
-            sorted_refs.sort_by { a, b => a.cmp(b) }
-            o.push_str("! '${row.1}' ! '${row.2}' ; ")
+            sorted_refs.sort_by { a, b => str_num_cmp(a, b) }
+            o.push_str("! '${m.0}' ! '${m.1}'")
+            if !m.2.is_empty() { o.push_str(" ! '${m.2}'") }
+            o.push_str(" ; ")
+            for i in 0..sorted_refs.len() {
+                if i > 0 { o.push_str(",\n\t") }
+                o.push_str(sorted_refs[i])
+            }
+            o.push_str("\n")
+        }
+    }
+
+    o.push_str("$$A_PROPERTIES\n")
+    room_keys.sort_by { a, b => a.cmp(b) }
+    for rk in room_keys {
+        if room_groups.lookup(rk) is .Some(refs) {
+            let sorted_refs = refs.clone()
+            sorted_refs.sort_by { a, b => str_num_cmp(a, b) }
+            o.push_str("'ROOM' '$rk' ; ")
             for i in 0..sorted_refs.len() {
                 if i > 0 { o.push_str(",\n\t") }
                 o.push_str(sorted_refs[i])
@@ -504,16 +646,143 @@ priv fn allegro_text(model: eeschema.erc.Model, excluded: Set<str>, path: str, n
 
     o.push_str("$$NETS\n")
     let nets = net_rows(model)
+    nets.sort_by { a, b => a.name.cmp(b.name) }
     for nr in nets {
-        let aname = nr.name.replace("'", "?")
-        o.push_str("'$aname'; ")
-        for i in 0..nr.nodes.len() {
+        let aname = to_upper_ascii(allegro_format_text(nr.name))
+        let nodes = nr.nodes.clone()
+        nodes.sort_by { a, b =>
+            let c = str_num_cmp(a.ref_des, b.ref_des)
+            if c is .Equal { str_num_cmp(a.pin, b.pin) } else { c }
+        }
+        o.push_str("$aname; ")
+        for i in 0..nodes.len() {
             if i > 0 { o.push_str(",\n\t") }
-            o.push_str("${nr.nodes[i].ref_des}.${nr.nodes[i].pin}")
+            o.push_str("${nodes[i].ref_des}.${nodes[i].pin}")
         }
         o.push_str("\n")
     }
     o.push_str("$$END\n")
+    o.to_str() ?? ""
+}
+
+priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let seen_files: Set<str> = Set.new()
+    for sh in model.sheets {
+        if sh.file.is_empty() || !seen_files.insert(sh.file.clone()) { continue }
+        let src = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
+        if src.is_empty() { continue }
+        let nodes = kicad_sexpr.parse(src) ?? []
+        if nodes.is_empty() { continue }
+        let cur: u64 = 2
+        while cur < nodes[0].after {
+            if nodes[cur].list && cur + 1 < nodes[cur].after {
+                let h = src[nodes[cur + 1].start..nodes[cur + 1].end]
+                if h == "hierarchical_label" {
+                    let shape = ""
+                    let uid = ""
+                    let c = cur + 2
+                    while c < nodes[cur].after {
+                        if nodes[c].list && c + 1 < nodes[c].after {
+                            let ch = src[nodes[c + 1].start..nodes[c + 1].end]
+                            if ch == "shape" && c + 2 < nodes[c].after {
+                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
+                                shape = kicad_sexpr.unquote(raw)
+                            } else if ch == "uuid" && c + 2 < nodes[c].after {
+                                let raw = src[nodes[c + 2].start..nodes[c + 2].end].clone()
+                                uid = kicad_sexpr.unquote(raw)
+                            }
+                        }
+                        c = nodes[c].after
+                    }
+                    if !uid.is_empty() {
+                        let dir = if shape == "input" { "input" }
+                            else if shape == "output" { "output" }
+                            else if shape == "bidirectional" { "inout" }
+                            else if shape == "tri_state" { "tristate" }
+                            else { "passive" }
+                        out.insert(uid, dir)
+                    }
+                }
+            }
+            cur = nodes[cur].after
+        }
+    }
+    move out
+}
+
+priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) -> str needs { std.sys.Fs } {
+    let shapes = hier_label_shapes(model)
+    let ports: Map<str, (str, str)> = Map.new()
+    let keys: Vec<str> = []
+    for f in model.facts {
+        if f.kind != eeschema.erc.Kind.HierLabel { continue }
+        if f.component >= model.components.len() { continue }
+        let net_key = model.components[f.component].name.clone()
+        if net_key.is_empty() { continue }
+        if ports.lookup(net_key) is .None {
+            let dir = shapes.lookup(f.id) ?? "passive"
+            let label = f.name.replace("{slash}", "/")
+            ports.insert(net_key.clone(), (label, dir))
+            keys.push(net_key)
+        }
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    let o = std.bytes.Bytes.with_capacity(deck.len() + 256)
+    o.push_str("*\n\n.subckt $proj_name\n")
+    let port_sub: Map<str, str> = Map.new()
+    for k in keys {
+        if ports.lookup(k) is .Some(p) {
+            o.push_str("+       ${p.0} ; ${p.1}\n")
+            port_sub.insert(eeschema.sim.node_name(k), eeschema.sim.node_name(p.0))
+        }
+    }
+    o.push_str("\n\n")
+    let body = deck.clone()
+    if body.starts_with(".title KiCad schematic\n") {
+        body = body[23..body.len()].clone()
+    }
+    if body.ends_with(".end\n") {
+        body = body[0..body.len() - 5].clone()
+    }
+    if port_sub.is_empty() {
+        o.push_str(body)
+    } else {
+        let start: u64 = 0
+        for i in 0..=body.len() {
+            if i == body.len() || body.byte(i) == '\n' {
+                let ln = body[start..i]
+                let has_nl = i < body.len()
+                start = i + 1
+                if ln.is_empty() || ln.starts_with(".") || ln.starts_with("*") || ln.starts_with("+") {
+                    o.push_str(ln)
+                } else {
+                    let toks: Vec<str> = []
+                    let ts: u64 = 0
+                    for j in 0..=ln.len() {
+                        if j == ln.len() || ln.byte(j) == ' ' {
+                            toks.push(ln[ts..j].clone())
+                            ts = j + 1
+                        }
+                    }
+                    for ti in 0..toks.len() {
+                        if ti > 0 { o.push_byte(' ') }
+                        if ti > 0 && ti + 1 < toks.len() {
+                            if port_sub.lookup(toks[ti]) is .Some(rep) {
+                                o.push_str(rep)
+                            } else {
+                                o.push_str(toks[ti])
+                            }
+                        } else {
+                            o.push_str(toks[ti])
+                        }
+                    }
+                }
+                if has_nl { o.push_byte('\n') }
+            }
+        }
+    }
+    o.push_str("\n.ends\n")
     o.to_str() ?? ""
 }
 
