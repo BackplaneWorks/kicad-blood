@@ -448,6 +448,10 @@ priv fn inside_via(arc: pcbnew.board.Item, via: pcbnew.board.Item, radius: i64) 
 
 /// Nodes with a higher number that item `i` touches.
 priv fn contacts(s: State, b: pcbnew.board.Board, i: u64) -> Vec<u64> {
+    contact_list(s, b, i, true)
+}
+
+priv fn contact_list(s: State, b: pcbnew.board.Board, i: u64, higher_only: bool) -> Vec<u64> {
     let n = b.items.len()
     let out: Vec<u64> = []
     let it = b.items[i]
@@ -461,7 +465,7 @@ priv fn contacts(s: State, b: pcbnew.board.Board, i: u64) -> Vec<u64> {
         let contact = contact_span(b, i, layer)
         if contact.len == 0 { contact = it.hole }
         for j in pcbnew.boxes.query(s.copper[l], it.bb) {
-            if j <= i || !conductive(b, j) || out.contains(j) { continue }
+            if j == i || (higher_only && j < i) || !conductive(b, j) || out.contains(j) { continue }
             // KiCad lets tracks, vias and graphics touch copper of other nets.
             if b.items[j].net != net && !(loose(b, i) || loose(b, j)) { continue }
             let c = contact_span(b, j, layer)
@@ -555,55 +559,57 @@ priv fn contact_span(b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom.S
 }
 
 priv fn settle_flash(mut s: State, b: pcbnew.board.Board) {
-    for i in 0..b.items.len() {
-        let it = b.items[i]
-        let drop = false
-        let ends: u64 = 0
-        let forced: u64 = 0
-        if it.kind == .Pad {
-            let p = b.pads[it.sub]
-            if p.kind == .Unplated && bare_hole(b, i) { s.flash[i] = it.layers & ~pcbnew.board.ALL_CU }
-            drop = p.remove_unused && p.kind == .Plated
-            if p.keep_ends { ends = 5 }
-            forced = p.forced
-        } else if it.kind == .Via {
-            let v = b.vias[it.sub]
-            drop = v.remove_unused
-            forced = v.forced
-            if v.keep_ends {
-                for l in 0..b.copper {
-                    let c = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
-                    if it.layers & c == 0 { continue }
-                    if ends == 0 { ends = c }
-                }
-                let last: u64 = 0
-                for l in 0..b.copper {
-                    let c = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
-                    if it.layers & c != 0 { last = c }
-                }
-                ends |= last
-            }
-        }
-        if !drop { continue }
-        let keep = (it.layers & ~pcbnew.board.ALL_CU) | ends | forced
-        for k in s.links.near[i] {
-            if k >= b.items.len() { continue }
-            let o = b.items[k]
-            if o.net != it.net || (it.fp != NONE && it.fp == o.fp) { continue }
-            if o.kind is .Track | .Arc { keep |= o.layers & pcbnew.board.ALL_CU }
-            if !(o.kind is .Via | .Pad) { continue }
-            if it.kind == .Pad && o.kind == .Pad && b.pads[o.sub].remove_unused { continue }
+    for i in 0..b.items.len() { settle_item(mut s, b, i) }
+}
+
+priv fn settle_item(mut s: State, b: pcbnew.board.Board, i: u64) {
+    let it = b.items[i]
+    let drop = false
+    let ends: u64 = 0
+    let forced: u64 = 0
+    if it.kind == .Pad {
+        let p = b.pads[it.sub]
+        if p.kind == .Unplated && bare_hole(b, i) { s.flash[i] = it.layers & ~pcbnew.board.ALL_CU }
+        drop = p.remove_unused && p.kind == .Plated
+        if p.keep_ends { ends = 5 }
+        forced = p.forced
+    } else if it.kind == .Via {
+        let v = b.vias[it.sub]
+        drop = v.remove_unused
+        forced = v.forced
+        if v.keep_ends {
             for l in 0..b.copper {
-                let layer = pcbnew.board.stack_layer(b,l)
-                let mask = pcbnew.board.bit(layer)
-                if it.layers & o.layers & ~keep & mask == 0 { continue }
-                if hits(pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,k,layer),0),0) {
-                    keep |= mask
-                }
+                let c = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
+                if it.layers & c == 0 { continue }
+                if ends == 0 { ends = c }
+            }
+            let last: u64 = 0
+            for l in 0..b.copper {
+                let c = pcbnew.board.bit(pcbnew.board.stack_layer(b, l))
+                if it.layers & c != 0 { last = c }
+            }
+            ends |= last
+        }
+    }
+    if !drop { return }
+    let keep = (it.layers & ~pcbnew.board.ALL_CU) | ends | forced
+    for k in s.links.near[i] {
+        if k >= b.items.len() { continue }
+        let o = b.items[k]
+        if o.net != it.net || (it.fp != NONE && it.fp == o.fp) { continue }
+        if o.kind is .Track | .Arc { keep |= o.layers & pcbnew.board.ALL_CU }
+        if !(o.kind is .Via | .Pad) { continue }
+        if it.kind == .Pad && o.kind == .Pad && b.pads[o.sub].remove_unused { continue }
+        for l in 0..b.copper {
+            let layer = pcbnew.board.stack_layer(b,l)
+            let mask = pcbnew.board.bit(layer)
+            if it.layers & o.layers & ~keep & mask == 0 { continue }
+            if hits(pcbnew.geom.gap(b.geo,contact_span(b,i,layer),contact_span(b,k,layer),0),0) {
+                keep |= mask
             }
         }
-        s.flash[i] = it.layers & keep
     }
+    s.flash[i] = it.layers & keep
 }
 
 // ---- running ----
@@ -2674,4 +2680,68 @@ pub fn translate_drawing(mut s: State, mut b: pcbnew.board.Board, i: u64, delta:
     pcbnew.boxes.refit(mut s.all, all_slot, next)
     pcbnew.boxes.refit(mut s.whole, whole_slot, next)
     .Some(Change { items: [i], area: pcbnew.geom.box_union(old, next), translation_only: true, prior_nets: .Some([]) })
+}
+
+priv fn slide_route(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
+    for shape in b.items[i].shapes {
+        for k in shape.span.first..shape.span.first + shape.span.len { b.geo.slide(k, d) }
+    }
+    if b.items[i].kind == .Via {
+        if b.items[i].hr > 0 { b.geo.slide(b.items[i].hole.first, d) }
+        b.items[i].ha = pcbnew.geom.add(b.items[i].ha, d)
+        b.items[i].hb = pcbnew.geom.add(b.items[i].hb, d)
+    } else {
+        b.items[i].mid = pcbnew.geom.add(b.items[i].mid, d)
+    }
+    b.items[i].end = pcbnew.geom.add(b.items[i].end, d)
+    b.items[i].at = pcbnew.geom.add(b.items[i].at, d)
+    b.items[i].bb = pcbnew.geom.box_slide(b.items[i].bb, d)
+}
+
+/// Move a track, arc or via in a prepared DRC model. A changed contact
+/// graph requires full preparation. None leaves the model unchanged.
+pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) -> Option<Change> {
+    if i >= b.items.len() || i >= s.links.near.len() || s.spatial { return .None }
+    let it = b.items[i]
+    if !(it.kind is .Track | .Arc | .Via) || it.fp != NONE { return .None }
+    let old = it.bb
+    let net = it.net
+    let via = it.kind == .Via
+    let all_slot = pcbnew.boxes.locate(s.all, i, old) ?? return .None
+    let whole_slot = pcbnew.boxes.locate(s.whole, i, old) ?? return .None
+    let slots: Vec<(u64,u64)> = []
+    for l in 0..b.copper {
+        if !pcbnew.board.has(it.layers, pcbnew.board.stack_layer(b, l)) { continue }
+        let k = pcbnew.boxes.locate(s.copper[l], i, old) ?? return .None
+        slots.push((l,k))
+    }
+    let drill = NONE
+    if it.hr > 0 {
+        drill = pcbnew.boxes.locate(s.drills, i, b.geo.prims[it.hole.first].bb) ?? return .None
+    }
+    // Query the translated geometry against all other entries before
+    // publishing any index updates. The old entry for i is always skipped.
+    slide_route(mut b, i, d)
+    let now = contact_list(s, b, i, false)
+    let same = now.len() == s.links.near[i].len()
+    for j in now {
+        if !s.links.near[i].contains(j) { same = false
+            break }
+    }
+    if !same {
+        slide_route(mut b, i, pcbnew.geom.pt(-d.x, -d.y))
+        return .None
+    }
+    let next = b.items[i].bb
+    pcbnew.boxes.refit(mut s.all, all_slot, next)
+    pcbnew.boxes.refit(mut s.whole, whole_slot, next)
+    for pair in slots { pcbnew.boxes.refit(mut s.copper[pair.0], pair.1, next) }
+    if drill != NONE { pcbnew.boxes.refit(mut s.drills, drill, b.geo.prims[b.items[i].hole.first].bb) }
+    // Even with the same neighbours a via can touch a different set of
+    // layers on an asymmetric padstack.
+    if via {
+        settle_item(mut s, b, i)
+        for j in now { if j < b.items.len() && (b.items[j].kind is .Pad | .Via) { settle_item(mut s, b, j) } }
+    }
+    .Some(Change { items: [i], area: old, translation_only: true, prior_nets: .Some([b.nets[net].name.clone()]) })
 }
