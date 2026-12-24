@@ -183,7 +183,12 @@ priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> O
     .Some((rcx, rcy, cw))
 }
 
-priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, steps: u64) {
+priv fn round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+/// Exact KiCad SHAPE_ARC::ConvertToPolyline(aMaxError) in Y-up coordinates (or KiCad Y-down when input is Y-down).
+priv fn sample_arc_kicad(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, max_error_nm: i64) {
     let ax = x1.to_f64(); let ay = y1.to_f64()
     let bx = mx.to_f64(); let by = my.to_f64()
     let cx = x2.to_f64(); let cy = y2.to_f64()
@@ -197,11 +202,14 @@ priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: 
     let c2 = cx * cx + cy * cy
     let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
     let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    let r = std.f64.sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))
+    let cx_i = round_i64(ux)
+    let cy_i = round_i64(uy)
+    let r = std.f64.sqrt((x1 - cx_i).to_f64() * (x1 - cx_i).to_f64() + (y1 - cy_i).to_f64() * (y1 - cy_i).to_f64())
     let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
+    let pi = 3.141592653589793
+    let a_s = std.f64.atan2((y1 - cy_i).to_f64(), (x1 - cx_i).to_f64())
+    let a_m = std.f64.atan2((my - cy_i).to_f64(), (mx - cx_i).to_f64())
+    let a_e = std.f64.atan2((y2 - cy_i).to_f64(), (x2 - cx_i).to_f64())
     let d_e = a_e - a_s
     while d_e < 0.0 { d_e += two_pi }
     while d_e >= two_pi { d_e -= two_pi }
@@ -209,15 +217,65 @@ priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: 
     while d_m < 0.0 { d_m += two_pi }
     while d_m >= two_pi { d_m -= two_pi }
     let sweep = if d_m <= d_e { d_e } else { d_e - two_pi }
+    let sweep_deg = std.f64.abs(sweep) * (180.0 / pi)
+    let r_i = std.num.max(1, round_i64(r))
+    let err_i = std.num.max(1, max_error_nm)
+    let rel_err = err_i.to_f64() / r_i.to_f64()
+    let arc_inc = if rel_err >= 2.0 { 45.0 } else { (180.0 / pi) * std.f64.acos(1.0 - rel_err) * 2.0 }
+    if arc_inc > 45.0 { arc_inc = 45.0 }
+    let seg_cnt = std.num.max(2, round_i64(sweep_deg / arc_inc))
+    let seg360 = if sweep_deg > 1e-9 { (seg_cnt.to_f64() * 360.0 / sweep_deg).to_i64() } else { 8 }
+    let s360 = if seg360 <= 2 { 3 } else { seg360 }
+    let alpha = pi / s360.to_f64()
+    let eff_err = round_i64(std.f64.abs(r_i.to_f64() * (1.0 - 1.0 / std.f64.cos(alpha))))
+    let r_adj = r + eff_err.to_f64() / 2.0
+    let n2 = seg_cnt * 2
     let px = x1; let py = y1
-    for k in 1u64..steps + 1 {
-        let nx = if k == steps { x2 } else { (ux + r * std.f64.cos(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
-        let ny = if k == steps { y2 } else { (uy + r * std.f64.sin(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
-        if !pts_near(px, py, nx, ny) {
-            segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
-            px = nx; py = ny
+    let k: i64 = 1
+    while k < n2 {
+        let ang = a_s + sweep * (k.to_f64() / n2.to_f64())
+        let nx = round_i64(ux + r_adj * std.f64.cos(ang))
+        let ny = round_i64(uy + r_adj * std.f64.sin(ang))
+        segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
+        px = nx; py = ny
+        k += 2
+    }
+    segs.push(Seg2 { x1: px, y1: py, x2: x2, y2: y2 })
+}
+
+priv fn push_rounded_rect_loop(mut loops: Vec<Vec<kicad_cli.model.Pt>>, x0: i64, y0: i64, x1: i64, y1: i64, rad: i64, max_error_nm: i64) {
+    if rad <= 0 {
+        loops.push([
+            kicad_cli.model.Pt { x: x0, y: y0 }, kicad_cli.model.Pt { x: x1, y: y0 },
+            kicad_cli.model.Pt { x: x1, y: y1 }, kicad_cli.model.Pt { x: x0, y: y1 },
+        ])
+        return
+    }
+    let r = std.num.min(rad, std.num.min((x1 - x0) / 2, (y1 - y0) / 2))
+    let d45 = round_i64(r.to_f64() * 0.7071067811865476)
+    let ring: Vec<kicad_cli.model.Pt> = []
+    let corners: [(i64, i64, i64, i64, i64, i64)] = [
+        (x0, y0 + r, x0 + r - d45, y0 + r - d45, x0 + r, y0),
+        (x1 - r, y0, x1 - r + d45, y0 + r - d45, x1, y0 + r),
+        (x1, y1 - r, x1 - r + d45, y1 - r + d45, x1 - r, y1),
+        (x0 + r, y1, x0 + r - d45, y1 - r + d45, x0, y1 - r),
+    ]
+    for c in corners {
+        if ring.is_empty() || ring[ring.len() - 1].x != c.0 || ring[ring.len() - 1].y != c.1 {
+            ring.push(kicad_cli.model.Pt { x: c.0, y: c.1 })
+        }
+        let segs: Vec<Seg2> = []
+        sample_arc_kicad(mut segs, c.0, c.1, c.2, c.3, c.4, c.5, max_error_nm)
+        for s in segs {
+            if ring[ring.len() - 1].x != s.x2 || ring[ring.len() - 1].y != s.y2 {
+                ring.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 })
+            }
         }
     }
+    if ring.len() >= 3 && ring[0].x == ring[ring.len() - 1].x && ring[0].y == ring[ring.len() - 1].y {
+        let _ = ring.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
+    }
+    loops.push(move ring)
 }
 
 priv fn poly_area2(pts: [kicad_cli.model.Pt]) -> f64 {
@@ -241,16 +299,13 @@ priv fn extract_edge_loops(board: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_c
         }
     }
     for a in board.gr_arcs {
-        if a.layer == "Edge.Cuts" { sample_arc(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 16) }
+        if a.layer == "Edge.Cuts" { sample_arc_kicad(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 5000) }
     }
     for r in board.gr_rects {
         if r.layer == "Edge.Cuts" {
             let x0 = std.num.min(r.x1, r.x2); let x1 = std.num.max(r.x1, r.x2)
             let y0 = std.num.min(-r.y1, -r.y2); let y1 = std.num.max(-r.y1, -r.y2)
-            loops.push([
-                kicad_cli.model.Pt { x: x0, y: y0 }, kicad_cli.model.Pt { x: x1, y: y0 },
-                kicad_cli.model.Pt { x: x1, y: y1 }, kicad_cli.model.Pt { x: x0, y: y1 },
-            ])
+            push_rounded_rect_loop(mut loops, x0, y0, x1, y1, r.radius_nm, 1000)
         }
     }
     for c in board.gr_circles {
@@ -553,19 +608,66 @@ priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64,
     let paths = kicad_cli.ipc2581.custom_pad_paths(pad, exp)
     for ring in paths {
         if ring.len() < 3 { continue }
-        let wpts: Vec<kicad_cli.model.Pt> = []
-        for p in ring {
-            wpts.push(xform_rot(pad.x, pad.y, pad.angle_mdeg, p.x, p.y))
+        // Normalize in pad-local KiCad Y-down coords (matching KiCad's pre-rotation Clipper2 union), then rotate to board coords.
+        let lpts: Vec<kicad_cli.model.Pt> = []
+        for p in ring { lpts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+        let ordered: Vec<kicad_cli.model.Pt> = []
+        if poly_area2(lpts) < 0.0 {
+            let k = lpts.len()
+            while k > 0 { k -= 1; ordered.push(lpts[k]) }
+        } else {
+            for pt in lpts { ordered.push(pt) }
         }
-        push_surface_norm(mut body, wpts, attrs)
+        let best: u64 = 0
+        for i in 1..ordered.len() {
+            if ordered[i].y < ordered[best].y || (ordered[i].y == ordered[best].y && ordered[i].x > ordered[best].x) {
+                best = i
+            }
+        }
+        let wpts: Vec<kicad_cli.model.Pt> = []
+        for k in 1..=ordered.len() {
+            let lp = ordered[(best + k) % ordered.len()]
+            wpts.push(xform_rot(pad.x, pad.y, pad.angle_mdeg, lp.x, lp.y))
+        }
+        push_surface_attrs(mut body, wpts, true, attrs)
         feat_count += 1
     }
+}
+
+priv fn expand_poly_arcs(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
+    if p.arcs.is_empty() { return p.pts.clone() }
+    let out: Vec<kicad_cli.model.Pt> = []
+    let n = p.pts.len()
+    for i in 0..n {
+        let a = p.pts[i]
+        let ni = (i + 1) % n
+        let b = p.pts[ni]
+        if out.is_empty() || out[out.len() - 1].x != a.x || out[out.len() - 1].y != a.y {
+            out.push(a)
+        }
+        let mid: Option<kicad_cli.model.Pt> = .None
+        for ar in p.arcs {
+            if ar.0 == ni { mid = .Some(ar.1); break }
+        }
+        if mid is .Some(m) {
+            let segs: Vec<Seg2> = []
+            sample_arc_kicad(mut segs, a.x, a.y, m.x, m.y, b.x, b.y, 1000)
+            for si in 0..segs.len() {
+                if si + 1 < segs.len() {
+                    let pt = kicad_cli.model.Pt { x: segs[si].x2, y: segs[si].y2 }
+                    if out[out.len() - 1].x != pt.x || out[out.len() - 1].y != pt.y { out.push(pt) }
+                }
+            }
+        }
+    }
+    move out
 }
 
 priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly) {
     if p.pts.len() < 3 { return }
     if p.fill {
-        push_surface_norm(mut body, p.pts, ";;")
+        let pts = expand_poly_arcs(p)
+        push_surface_norm(mut body, pts, ";;")
         feat_count += 1
     }
     if !p.fill || p.width_nm > 0 {
