@@ -390,6 +390,21 @@ or rules change. Changing only the drill or via kind reuses compiled rules. The 
 query and restores the board setup afterward. Project text variables,
 barcode relettering and component assignments use full preparation. Targets and barcodes can still require a syntax pass for width.
 
+The [via-kind probe](../router_probe/src/via_kind.blood) uses the first
+through via as an occupied target and loads the sibling project and rules.
+Run `blood build router_probe.via_kind.main --release -o "$OUT"` and
+`"$OUT" "$BASE"` with the board path stripped of its extension.
+The 69 MiB corpus vme-wren board includes a 0.2 mm hole minimum
+under the FPGA and DDR. The probe alternates 0.6/0.3 mm through vias
+and 0.45/0.2 mm F.Cu to In1.Cu microvias (diameter/drill).
+
+Three release runs on CPU 14 at `f47c45c` gave median first-query costs
+of 256.59 ms through and 237.14 ms micro. After one warm-up, all 120
+alternating replies matched the corresponding fresh snapshot byte for
+byte. Median switch times were 8.72 ms through and 1.64 ms micro (60
+each). Times include JSON decoding and reply encoding. They exclude
+board loading, snapshot construction, client encoding and UI work.
+
 Five alternating QPP samples per condition compared the first query
 after shared open on CPU 14 with the previous implementation. Each rule
 required 1 mm clearance. Every pair returned byte-identical hits.
