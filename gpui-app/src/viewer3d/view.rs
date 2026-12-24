@@ -7,6 +7,7 @@ use super::{
 use gpui::{prelude::*, *};
 
 pub struct Viewer3dView {
+    pub(crate) theme: crate::theme::Theme,
     board: Board3dSummary,
     studio: Option<Studio>,
     ready: bool,
@@ -18,6 +19,7 @@ pub struct Viewer3dView {
 impl Viewer3dView {
     pub fn new(board: Board3dSummary) -> Self {
         Self {
+            theme: Default::default(),
             board,
             studio: None,
             ready: false,

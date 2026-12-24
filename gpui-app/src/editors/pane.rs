@@ -2404,7 +2404,14 @@ impl Render for KicadBloodPane {
             middle = middle.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().size_full());
         }
         if let (EditorMode::Viewer3D, Some(viewer)) = (mode, &self.viewer) {
-            middle = middle.child(viewer.clone());
+            // A native child surface would otherwise cover GPUI dialogs.
+            viewer.update(cx, |v, _| {
+                v.theme = *theme;
+                if overlay { v.hide(); }
+            });
+            if !overlay {
+                middle = middle.child(viewer.clone());
+            }
         } else if mode == EditorMode::Project {
             middle = middle.child(self.project.clone());
         } else if let Some(library) = self.libraries.get(&mode) {
