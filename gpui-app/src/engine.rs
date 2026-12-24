@@ -175,7 +175,7 @@ fn writer_preserves_existing_bytes_on_invalid_output() {
 
 use crate::{
     canvas::{Scene, XY},
-    editors::tools::Edit,
+    editors::tools::{Edit, Lead, Start, Way},
 };
 use std::path::PathBuf;
 
@@ -310,6 +310,12 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<Start, String>;
+    #[allow(clippy::too_many_arguments)]
+    fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> Result<Lead, String>;
+    fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
     fn start_fill(&mut self) -> Result<Fill, String>;
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;

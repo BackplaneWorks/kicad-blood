@@ -16,9 +16,13 @@ pub use children::Child;
 mod placement;
 #[path = "board_edits.rs"]
 mod board_edits;
+use board_edits::Batch;
 #[path = "fill.rs"]
 mod fill;
+#[path = "routing.rs"]
+mod routing;
 pub use board_edits::length;
+pub use routing::Sizes;
 pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
 pub(super) type R<T> = Result<T, String>;
@@ -125,6 +129,7 @@ struct Doc {
     strings: Vec<u8>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
+    rules: routing::Rules,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -619,6 +624,17 @@ fn uuid_words(address: &str) -> Option<(u64, u64)> {
 }
 
 impl Session for Doc {
+    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
+        self.route_start(path, at, layer, reach)
+    }
+    fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> R<Lead> {
+        self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+    }
+    fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
+        self.via_fits(net, at, sizes)
+    }
     fn start_fill(&mut self) -> R<Fill> {
         Doc::start_fill(self)
     }
@@ -988,6 +1004,16 @@ impl Session for Doc {
         Ok(out)
     }
     fn apply(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
+        if let (Edit::Route { legs, vias, width, via_size, via_drill, shove }, KB_DOC_BOARD) = (edit, self.kind) {
+            let (net, path, nodes) = self.route(legs, vias, *width, *via_size, *via_drill, !shove)?;
+            let mut batch = if *shove {
+                self.shove(&net, &path, *via_drill, nodes)?
+            } else {
+                Batch { made: (0..nodes.len()).collect(), put: nodes, ..Batch::default() }
+            };
+            self.split_at_joints(&net, legs, vias, &mut batch)?;
+            return self.commit_batch(actor, "Route", batch);
+        }
         if matches!(
             edit,
             Edit::Route { .. }

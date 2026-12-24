@@ -58,14 +58,15 @@ fn wire(points: &[XY], bus: bool) -> R<Vec<Sexpr>> {
 }
 
 impl Doc {
-    fn route(
+    pub(super) fn route(
         &mut self,
         legs: &[Leg],
         vias: &[XY],
         width: f64,
         size: f64,
         drill: f64,
-    ) -> R<Vec<Sexpr>> {
+        check: bool,
+    ) -> R<(String, Vec<Value>, Vec<Sexpr>)> {
         let start = match legs.first() {
             Some(first) => *first.points.first().ok_or("Missing route start")?,
             None if vias.len() == 1 => vias[0],
@@ -146,10 +147,14 @@ impl Doc {
         }
         // Reject direct foreign-copper intersections. A full project DRC is
         // still needed for clearance classes and manufacturing constraints.
-        let collisions = self.zone_read(
-            "route.board_hits",
-            &json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0}),
-        )?;
+        let collisions = if check {
+            self.zone_read(
+                "route.board_hits",
+                &json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0,"cached_pours":false}),
+            )?
+        } else {
+            "[]".into()
+        };
         if !serde_json::from_str::<Vec<Value>>(&collisions)
             .map_err(|e| e.to_string())?
             .is_empty()
@@ -165,7 +170,7 @@ impl Doc {
             .as_array()
             .filter(|a| a.len() == ids.len())
             .ok_or("Blood rejected route additions")?;
-        records
+        let nodes = records
             .iter()
             .zip(ids)
             .map(|(r, id)| {
@@ -178,7 +183,8 @@ impl Doc {
                 }
                 Ok(s)
             })
-            .collect()
+            .collect::<R<Vec<_>>>()?;
+        Ok((net, path, nodes))
     }
 
     pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
@@ -197,15 +203,6 @@ impl Doc {
             }
             Edit::PlaceFootprint { lib_id, at, angle } if self.kind == KB_DOC_BOARD => {
                 vec![self.footprint(lib_id, *at, *angle)?]
-            }
-            Edit::Route {
-                legs,
-                vias,
-                width,
-                via_size,
-                via_drill,
-            } if self.kind == KB_DOC_BOARD => {
-                self.route(legs, vias, *width, *via_size, *via_drill)?
             }
             Edit::Wire { points, bus } if self.kind == KB_DOC_SCHEMATIC => wire(points, *bus)?,
             Edit::Junction { at } if self.kind == KB_DOC_SCHEMATIC => vec![list(
@@ -643,6 +640,7 @@ fn insert_and_reopen() {
                 width,
                 via_size: 0.6,
                 via_drill: 0.3,
+                shove: false,
             },
         ) {
             Ok(ids) => {

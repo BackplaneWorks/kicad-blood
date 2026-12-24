@@ -10,7 +10,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Mirror, Mode, Mods, Picker, Tools};
+use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::engine::{Child, Document, FILL_STALE, LayerInfo, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
@@ -106,6 +106,41 @@ impl Picker for Pick<'_> {
         let mut ids = within(self.scene, area, touching);
         ids.retain(|&id| self.allowed(id));
         ids
+    }
+    fn route_start(&mut self, raw: XY, _: XY, layer: &str) -> Option<Start> {
+        match self.doc.route_start(raw, layer, self.tolerance) {
+            Ok(start) => Some(start),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+    fn route_lead(&mut self, tools: &Tools, raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
+        // Over copper of its own net it is pulled there; elsewhere it keeps to the grid.
+        let r = &tools.rules;
+        let sizes = [r.width, r.via_size, r.via_drill];
+        let reach = self.tolerance.min(0.25);
+        let layer = tools.leg_layer().to_owned();
+        match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, straight_first, tools.way, reach) {
+            Ok(lead) => lead,
+            Err(e) => {
+                self.error = Some(e);
+                Lead { points: elbow45(from, to, straight_first), ..Lead::default() }
+            }
+        }
+    }
+    fn via_fits(&mut self, tools: &Tools, at: XY) -> bool {
+        // A via dropped alone is checked where it lands.
+        if tools.net.is_empty() || !tools.busy() {
+            return true;
+        }
+        let r = &tools.rules;
+        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill]);
+        self.ok(fits)
+    }
+    fn refuse(&mut self, why: &str) {
+        self.error = Some(why.into());
     }
     fn connects(&mut self, at: XY) -> bool {
         let found = self.doc.connects(at);
@@ -1205,7 +1240,10 @@ impl KicadBloodPane {
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
-            None => self.ui.toolbar.active_tool.status_hint().to_string(),
+            None => match sheet.tools.routed() {
+                Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None => self.ui.toolbar.active_tool.status_hint().to_string(),
+            },
         };
         if mode == EditorMode::Pcb {
             self.ui.layers.active_layer = sheet.tools.layer.clone();
@@ -1740,8 +1778,8 @@ impl KicadBloodPane {
             }
             _ => {
                 if let Some(typed) = typed {
-                    // The first key replaces a value that is picked from a list.
-                    if !prompt.choices.is_empty() && !prompt.typed {
+                    // The first key replaces the value there was. Backspace edits it instead.
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -1927,6 +1965,7 @@ impl KicadBloodPane {
             Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1).filter(|n| !n.is_empty()),
             None => None,
         };
+        let cursor = sheet.view.cursor.unwrap_or_default();
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -1946,8 +1985,11 @@ impl KicadBloodPane {
             Junction => tools.set_mode(Mode::Junction),
             NoConnect => tools.set_mode(Mode::NoConnect),
             Route => tools.set_mode(Mode::Route),
-            Via => tools.via(),
-            Posture => tools.swap_posture(),
+            Via => tools.via(cursor, &mut pick),
+            Posture => {
+                tools.swap_posture();
+                tools.guide(cursor, &mut pick);
+            }
             Zone | RuleArea => {
                 // A zone is copper, on the net of what is selected unless told otherwise.
                 if !sheet_copper.contains(&tools.layer) {
@@ -1962,8 +2004,14 @@ impl KicadBloodPane {
             }
             Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
             Measure => tools.set_mode(Mode::Measure),
-            FrontLayer => tools.layer = FRONT.into(),
-            BackLayer => tools.layer = BACK.into(),
+            FrontLayer | BackLayer => {
+                let next = if command == FrontLayer { FRONT } else { BACK };
+                if tools.busy() && *tools.mode() == Mode::Route {
+                    tools.go_to(next.into(), cursor, &mut pick);
+                } else {
+                    tools.layer = next.into();
+                }
+            }
             SelectAll => {
                 let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
                 tools.selection = pick.within(all, true).into_iter().collect();
@@ -2200,6 +2248,15 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
         sheet.tools.moved(at, threshold);
+        if sheet.tools.busy() && *sheet.tools.mode() == Mode::Route {
+            if let Ok((sheet, filter)) = self.picked() {
+                let (tools, mut pick) = sheet.picking(filter);
+                tools.guide(raw, &mut pick);
+                if pick.error.is_some() {
+                    self.message = pick.error;
+                }
+            }
+        }
         self.sync();
         cx.notify();
     }

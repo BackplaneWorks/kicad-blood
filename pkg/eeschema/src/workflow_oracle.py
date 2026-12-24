@@ -399,7 +399,164 @@ def our_update(a):
     return dict(updated=sorted(map(row, a["updated"])), skipped=sorted(row(x) + [x["reason"]] for x in a["skipped"]))
 
 
-OPS = {"AnnotateSchematic": (annotate_request, their_annotate, our_annotate, references, make),
+# ---- ERC rules ----
+
+RULES = ["pin_not_connected", "similar_labels", "missing_unit", "wire_dangling", "pin_to_pin", "generic-warning", "unresolved_variable", "duplicate_pins"]
+
+
+def make_rules(rng, folder):
+    root = make(rng, folder)
+    some = lambda: rng.choice(["", new_id(rng), "00000000-0000-0000-0000-000000000000"])
+    path = lambda: rng.choice(["", f"/{new_id(rng)}", f"/{new_id(rng)}/{new_id(rng)}"])
+    erc, form = {}, rng.choice(["none", "old", "new", "new"])
+    if form != "none":
+        erc["rule_severities"] = {k: rng.choice(["error", "warning", "ignore"]) for k in rng.sample(RULES[:4], rng.randint(0, 4))}
+        if rng.random() < 0.6:
+            erc["pin_map"] = [[rng.choice([0, 1, 2, 3]) for _ in range(12)] for _ in range(rng.choice([12, 12, 12, 11]))]
+        lines, objects = [], []
+        for _ in range(rng.randint(0, 5)):
+            line = f"{rng.choice(RULES)}|{rng.randint(-3, 9) * 1000}|{rng.randint(0, 9) * 1000}|{some() or new_id(rng)}|{some()}"
+            if rng.random() < 0.5:
+                line += f"|{path()}|{path()}|{path()}"
+            lines.append(line if rng.random() < 0.5 else [line, rng.choice(["", "because", 'a "b" µ'])])
+            objects.append(json.loads(exclusion(rng)))
+        erc["erc_exclusions"] = lines if form == "old" else objects + ([objects[0]] if objects else [])
+        erc["meta"] = {"version": 0 if form == "old" else 1}
+    (folder / "p.kicad_pro").write_text(json.dumps({"erc": erc, "text_variables": {"A": "1.0"}, "x": 1.50}, indent=2) + "\n")
+    return root
+
+
+def exclusion(rng):
+    marker = {"error_type": rng.choice(["ERCET_PIN_NOT_CONNECTED", "ERCET_MISSING_UNIT", "ERCET_PIN_TO_PIN_ERROR"]),
+              "position": {"x_nm": str(rng.randint(1, 5) * 1000), "y_nm": "100"}, "items": [{"value": new_id(rng)} for _ in range(rng.randint(1, 2))]}
+    if rng.random() < 0.3:
+        marker["sheet_specific_path"] = {"path": [{"value": new_id(rng)}], "path_human_readable": "/x"}
+    if rng.random() < 0.3:
+        marker["description"] = "what it says"
+    out = {"marker": marker}
+    if rng.random() < 0.5:
+        out["comment"] = "note"
+    return json.dumps(out)
+
+
+def rules_request(rng, _root):
+    if rng.random() < 0.3:
+        return dict(get=True)
+    some = lambda n: rng.randint(0, n) if rng.random() < 0.7 else 0
+    return dict(severities=[dict(rule_type=rng.choice([*range(1, 53), *range(59, 65)] + ([0, 55, 70] if rng.random() < 0.1 else [])), severity=rng.choice([1, 2, 4])) for _ in range(some(5))],
+                pin_map=[dict(first=rng.randint(1, 12), second=rng.randint(1, 12), severity=rng.randint(1, 4) if rng.random() < 0.98 else 0) for _ in range(some(4))],
+                reset_pin_map=rng.random() < 0.3, clear_exclusions=rng.random() < 0.3, add_exclusions=[exclusion(rng) for _ in range(some(3))])
+
+
+def their_rules(server, doc, ask):
+    from google.protobuf import json_format
+
+    w = base.module("backplane.sch_workflow")
+    q = w.GetSchematicErcRules() if ask.get("get") else w.SetSchematicErcRules()
+    q.document.CopyFrom(doc)
+    for x in ask.get("severities", []):
+        q.severities.add(**x)
+    for x in ask.get("pin_map", []):
+        q.pin_map.add(**x)
+    if not ask.get("get"):
+        q.reset_pin_map, q.clear_exclusions = ask["reset_pin_map"], ask["clear_exclusions"]
+        for x in ask["add_exclusions"]:
+            json_format.Parse(x, q.add_exclusions.add())
+    a = server.ask(q, w.SchematicErcRulesResponse)
+    return dict(severities=[[x.rule_type, x.severity] for x in sorted(a.severities, key=lambda x: x.rule_type)], pin_map=[[x.first, x.second, x.severity] for x in a.pin_map],
+                exclusions=sorted(json.dumps(json_format.MessageToDict(x, preserving_proto_field_name=True), sort_keys=True) for x in a.exclusions))
+
+
+def our_rules(a):
+    if a["error"]:
+        return dict(error=a["error"])
+    return dict(severities=[[x["rule_type"], x["severity"]] for x in a["severities"]], pin_map=[[x["first"], x["second"], x["severity"]] for x in a["pin_map"]],
+                exclusions=sorted(json.dumps(json.loads(x), sort_keys=True) for x in a["exclusions"]))
+
+
+def rules_state(folder, _ids):
+    """What KiCad reads back from the project file, asked through a fresh file."""
+    pro = json.loads((folder / "p.kicad_pro").read_text())
+    return dict(other=[pro["x"], pro["text_variables"]])
+
+
+# ---- Sheet pins ----
+
+SHAPES = ["input", "output", "bidirectional", "tri_state", "passive"]
+
+
+def make_pins(rng, folder):
+    root = make(rng, folder)
+    names = ["A", "B", "CLK", "D{slash}Q", "~{RST}", "a", "µ", "X[0..3]", "IN 1"]
+    for f in folder.glob("*.kicad_sch"):
+        text = f.read_text()
+        labels = "\n".join(f'(hierarchical_label "{n}" (shape {rng.choice(SHAPES)}) (at {30 + 5 * i} 30 0) {FONT} (uuid "{new_id(rng)}"))'
+                           for i, n in enumerate(rng.sample(names, rng.randint(0, 9))))
+
+        def pins(m):
+            x, y, w, h = map(float, re.search(r"\(sheet \(at (\S+) (\S+)\) \(size (\S+) (\S+)\)", m[0]).groups())
+            out = []
+            for n in rng.sample(names + ["GONE"], rng.randint(0, 5)):
+                side = rng.choice([0, 180, 90, 270])
+                at = {0: (x + w, y + 2.54 * rng.randint(1, 5)), 180: (x, y + 2.54 * rng.randint(1, 5)), 90: (x + 5, y), 270: (x + 5, y + h)}[side]
+                out.append(f'(pin "{n}" {rng.choice(SHAPES)} (at {at[0]:.4f} {at[1]:.4f} {side}) {FONT} (uuid "{new_id(rng)}"))')
+            return m[0].replace("(instances", " ".join(out) + " (instances")
+
+        text = re.sub(r"\(sheet \(at .*?\(instances", pins, text, flags=re.S)
+        f.write_text(text.replace("\n)\n", "\n" + labels + "\n)\n") if text.endswith("\n)\n") else text)
+    return root
+
+
+def pins_request(rng, root):
+    sheets = re.findall(r'\(fill \(color 0 0 0 0\)\) \(uuid "([^"]+)', " ".join(f.read_text() for f in root.parent.glob("*.kicad_sch")))
+    ask = {k: rng.random() < 0.4 for k in ("remove_orphan_pins", "preserve_existing_shapes", "dry_run")}
+    ask["dry_run"] = rng.random() < 0.15
+    if rng.random() < 0.3:
+        ask["sheet_id"] = rng.choice([*sheets, new_id(rng)])
+    return ask
+
+
+PIN_LISTS = ("added_pins", "removed_pins", "updated_pins", "existing_pins")
+
+
+def their_pins(server, doc, ask):
+    w = base.module("backplane.sch_workflow")
+    q = w.SyncSheetPins()
+    q.document.CopyFrom(doc)
+    if ask.get("sheet_id"):
+        q.sheet_id.value = ask["sheet_id"]
+    for k in ("remove_orphan_pins", "preserve_existing_shapes", "dry_run"):
+        setattr(q, k, ask[k])
+    a = server.ask(q, w.SyncSheetPinsResponse)
+    return dict(sheets=sorted([x.sheet_id.value, x.sheet_name, x.sheet_file, *(list(getattr(x, k)) for k in PIN_LISTS)] for x in a.sheets),
+                totals=[a.total_added, a.total_removed, a.total_updated])
+
+
+def our_pins(a):
+    if a["error"]:
+        return dict(error=a["error"])
+    return dict(sheets=sorted([x["sheet_id"], x["sheet_name"], x["sheet_file"], *(x[k] for k in PIN_LISTS)] for x in a["sheets"]),
+                totals=[a["total_added"], a["total_removed"], a["total_updated"]])
+
+
+def pins_state(folder, _ids):
+    known = set(re.findall(r'\(uuid "?([^")]+)', (folder.parent / "ids").read_text()))
+    out = {}
+    for f in sorted(folder.glob("*.kicad_sch")):
+        rows = []
+        for x in parse(f.read_text()):
+            if isinstance(x, list) and x[0] == "sheet":
+                for y in x:
+                    if y[0] == "pin" and kid(y, "uuid")[1] not in known:
+                        kid(y, "uuid")[1] = "new"
+                rows.append(x)
+        out[f.name] = sorted(rows, key=lambda x: kid(x, "uuid")[1])
+    return out
+
+
+OPS = {"SyncSheetPins": (pins_request, their_pins, our_pins, pins_state, make_pins),
+       "SetSchematicErcRules": (rules_request, their_rules, our_rules, rules_state, make_rules),
+       "AnnotateSchematic": (annotate_request, their_annotate, our_annotate, references, make),
        "PlaceSymbolFromLibrary": (place_request, their_place, lambda a: dict(error=a["error"]) if a["error"] else {}, placed_state, make_placed),
        "UpdateSymbolsFromLibrary": (update_request, their_update, our_update, placed_state, make_placed)}
 
@@ -418,11 +575,19 @@ def apart(x, y):
     return one, two
 
 
+WROTE = []
 KEEP = os.environ.get("KEEP")
 
 
 def bad_so_far(a, b, state, ids):
     return state is placed_state and state(a, ids) != state(b, ids)
+
+
+def only(x, y):
+    """What x says and y doesn't, by key."""
+    if not (isinstance(x, dict) and isinstance(y, dict)):
+        return x
+    return {k: [i for i in v if i not in y.get(k, [])] if isinstance(v, list) and isinstance(y.get(k), list) else v for k, v in x.items() if v != y.get(k)}
 
 
 def ours(probe, op, ask):
@@ -466,7 +631,9 @@ def run(server, probe, op, rng, given, work):
         server.ask(projects.CloseDocument(document=doc), empty_pb2.Empty)
     ids = theirs.pop("ids", None)
     ask.update(theirs.pop("give", {}))
-    reply = ours(probe, op, dict(ask, path=str(b / root), texts={}))
+    theirs_error = "error" in theirs
+    reply = ours(probe, "GetSchematicErcRules" if ask.get("get") else op, dict(ask, path=str(b / root), texts={}))
+    WROTE.append((bool(reply.get("files")), theirs_error))
     for f in reply.get("files", []):
         Path(f["path"]).write_text(f["text"])
     mine = read_ours(reply)
@@ -475,18 +642,25 @@ def run(server, probe, op, rng, given, work):
     bad = []
     if mine != theirs:
         bad.append(("reply", theirs, mine))
-    if state is placed_state and "error" not in theirs:
+    if state in (placed_state, pins_state) and "error" not in theirs:
         # KiCad puts both in its own words.
         for side in (a, b):
             doc = server.ask(projects.OpenDocument(type=types.DOCTYPE_SCHEMATIC, path=str(side / root)), projects.OpenDocumentResponse).document
             server.ask(projects.SaveDocument(document=doc), empty_pb2.Empty)
             server.ask(projects.CloseDocument(document=doc), empty_pb2.Empty)
+    if state is rules_state and "error" not in theirs:
+        # What KiCad reads from the file we wrote is what it answered.
+        doc = server.ask(projects.OpenDocument(type=types.DOCTYPE_SCHEMATIC, path=str(b / root)), projects.OpenDocumentResponse).document
+        again = ask_them(server, doc, dict(get=True))
+        server.ask(projects.CloseDocument(document=doc), empty_pb2.Empty)
+        if again != theirs:
+            bad.append(("read back", theirs, again))
     if KEEP and bad_so_far(a, b, state, ids):
         shutil.copytree(work, KEEP, dirs_exist_ok=True)
     if "error" not in theirs and (theirs.get("count", 1) or not given):
         x, y = state(a, ids), state(b, {c["symbol_id"] for c in reply.get("changes", [])})
         if x != y and theirs.get("count", 1):
-            bad.append(("files", *(apart(x, y) if state is placed_state else ([r for f in x for r in x[f] if r not in y.get(f, [])], [r for f in y for r in y[f] if r not in x.get(f, [])]))))
+            bad.append(("files", *(apart(x, y) if state in (placed_state, pins_state) else ([r for f in x for r in x[f] if r not in y.get(f, [])], [r for f in y for r in y[f] if r not in x.get(f, [])]))))
     return ask, bad
 
 
@@ -527,10 +701,10 @@ def main():
                         if different <= o.show:
                             print(op, n, given or "", json.dumps(ask))
                             for what, x, y in bad:
-                                print("  ", what, "\n    kicad", json.dumps(x)[:1500], "\n    ours ", json.dumps(y)[:1500])
+                                print("  ", what, "\n    kicad", json.dumps(only(x, y))[:1500], "\n    ours ", json.dumps(only(y, x))[:1500])
     finally:
         server.close()
-    print(f"{runs} runs, {refused} not compared, {different} different")
+    print(f"{runs} runs, {refused} not compared, {different} different; {sum(w for w, _ in WROTE)} wrote files, {sum(e for _, e in WROTE)} refused by KiCad")
     return 1 if different else 0
 
 

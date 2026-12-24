@@ -1,6 +1,6 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
-use crate::editors::tools::{GraphicKind, Keepout, Mode, Tools};
+use crate::editors::tools::{GraphicKind, Keepout, Mode, Tools, Way};
 use crate::engine::{LayerInfo, length};
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, icon, icon_button, tooltip};
@@ -26,9 +26,12 @@ pub enum Opt {
     Spoke,
 
     Shape(GraphicKind),
+    Around(Way),
     /// A zone covers this layer too.
     Also(String),
     Solid,
+    /// Sizes come from the net's class.
+    ClassSizes,
     /// Copper zone or rule area.
     RuleArea(bool),
     NoTracks,
@@ -65,8 +68,10 @@ impl Opt {
             ThermalGap => "Thermal gap",
             Spoke => "Spoke width",
             Shape(_) => "Shape",
+            Around(_) => "Obstacles",
             Also(_) => "Layers",
             Solid => "Solid pads",
+            ClassSizes => "Net class sizes",
             RuleArea(_) => "Rule area",
             NoTracks => "Tracks",
             NoVias => "Vias",
@@ -118,6 +123,7 @@ impl Opt {
             if let Some(field) = self.size(tools) {
                 *field = mm;
             }
+            tools.own_sizes |= matches!(self, TrackWidth | ViaSize | ViaDrill);
             return Ok(());
         }
         match self {
@@ -140,6 +146,8 @@ impl Opt {
         }
         match self {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
+            Around(way) => tools.way = *way,
+            ClassSizes => tools.own_sizes = !tools.own_sizes,
             Also(layer) if *layer == tools.layer => {
                 // The zone moves to another of its layers. It always has one.
                 if !tools.zone.layers.is_empty() {
@@ -172,6 +180,8 @@ impl Opt {
         let no = tools.zone.keepout.as_ref();
         match self {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
+            Around(way) => tools.way == *way,
+            ClassSizes => !tools.own_sizes,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
             Solid => tools.zone.solid,
             RuleArea(on) => no.is_some() == *on,
@@ -282,6 +292,20 @@ pub fn render(
                 .on_mouse_down(MouseButton::Left, press(Shape(k)))
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
+    }
+    if matches!(tools.mode(), Mode::Route) {
+        let ways = [
+            (Way::Walk, Icon::Angle45, "Walk around what is in the way"),
+            (Way::Shove, Icon::PushShove, "Push other tracks and vias aside"),
+            (Way::Free, Icon::Warning, "Go straight through and leave violations to the rules check"),
+        ];
+        let ways = ways.map(|(way, image, tip)| {
+            icon_button(id(&Around(way)), image, tip, "", Around(way).on(tools), theme)
+                .size(px(24.))
+                .on_mouse_down(MouseButton::Left, press(Around(way)))
+        });
+        bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
+        bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
     }
     if *tools.mode() == Mode::Zone {
         let kinds = [
