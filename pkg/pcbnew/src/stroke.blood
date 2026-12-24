@@ -166,35 +166,62 @@ priv fn bar(mut p: Pen, x0: i64, x1: i64, y: i64) {
     if p.draw { p.out.push(Line { a, b }) }
 }
 
-/// Position after the closing brace of a group opened at `i`, or `NONE` when it never closes.
+/// Position of the brace that closes a group opened at `i`, or `NONE` when it never closes. As in KiCad, that is
+/// the first one that belongs neither to a group inside nor to a `{name}`.
 priv fn closing(b: str, i: u64) -> u64 {
-    let depth: u64 = 1
     let k = i
     while k < b.len() {
-        if b.byte(k) == '{' { depth += 1 }
-        if b.byte(k) == '}' {
-            depth -= 1
-            if depth == 0 { return k }
+        let c = b.byte(k)
+        if c == '}' { return k }
+        if opens(b, k) {
+            k = closing(b, k + 2)
+            // A group that never closes leaves nothing to close this one either.
+            if k == pcbnew.geom.NONE { return k }
+        } else if c == '{' {
+            let e = k + 1
+            while e < b.len() && (b.byte(e) == '_' || b.byte(e) >= 'a' && b.byte(e) <= 'z' || b.byte(e) >= 'A' && b.byte(e) <= 'Z' || e > k + 1 && b.byte(e) >= '0' && b.byte(e) <= '9') { e += 1 }
+            if e > k + 1 && e < b.len() && b.byte(e) == '}' { k = e }
         }
         k += 1
     }
     pcbnew.geom.NONE
 }
 
+/// Whether a `~{`, `_{` or `^{` starts at `i`.
+priv fn opens(b: str, i: u64) -> bool {
+    i + 1 < b.len() && b.byte(i + 1) == '{' && (b.byte(i) is '~' | '_' | '^')
+}
+
+/// End of the web address that starts at `i`, or `i` when none does. An address runs up to the next space and
+/// has no groups in it.
+priv fn address(b: str, i: u64) -> u64 {
+    if b.byte(i) != 'h' { return i }
+    let rest = b[i..b.len()]
+    let head: u64 = if rest.starts_with("http://") { 7 } else if rest.starts_with("https://") { 8 } else { 0 }
+    let e = i + head
+    if head == 0 || e >= b.len() || b.byte(e) == ' ' { return i }
+    while e < b.len() && b.byte(e) != ' ' { e += 1 }
+    e
+}
+
 /// Draws text with its `~{}`, `_{}` and `^{}` groups and returns the next position.
-priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) -> pcbnew.geom.P {
+priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64, inside: bool) -> pcbnew.geom.P {
     let cur = at
     let from: u64 = 0
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i)
-        if (c == '~' || c == '_' || c == '^') && i + 1 < text.len() && text.byte(i + 1) == '{' {
+        if !inside { i = address(text, i) }
+        if i >= text.len() { break }
+        c = text.byte(i)
+        if opens(text, i) {
             let end = closing(text, i + 2)
             if end != pcbnew.geom.NONE {
                 if i > from { cur = run(f, mut p, text[from..i], cur, shift) }
                 let start = cur
-                let level = if c == '_' { -1 } else if c == '^' { 1 } else { shift }
-                cur = marked(f, mut p, text[i + 2..end], cur, level)
+                // Lowered text stays lowered, whatever is inside it.
+                let level = if c == '_' || shift < 0 { -1 } else if c == '^' { 1 } else { shift }
+                cur = marked(f, mut p, text[i + 2..end], cur, level, true)
                 if c == '~' { bar(mut p, start.x, cur.x, start.y) }
                 i = end + 1
                 from = i
@@ -210,7 +237,7 @@ priv fn marked(f: Font, mut p: Pen, text: str, at: pcbnew.geom.P, shift: i64) ->
 /// Width of one line, as KiCad measures it for alignment.
 pub fn width(f: Font, text: str, st: Style) -> i64 {
     let p = Pen { out: [], draw: false, origin: pcbnew.geom.pt(0, 0), st }
-    marked(f, mut p, text, pcbnew.geom.pt(0, 0), 0).x
+    marked(f, mut p, text, pcbnew.geom.pt(0, 0), 0, false).x
 }
 
 /// `text` broken into lines no wider than `column`, the way KiCad fits it into a text box. Only spaces break;
@@ -232,8 +259,9 @@ pub fn wrap(f: Font, text: str, column: i64, pen: i64, st: Style) -> str {
             // A word runs up to and including the next space.
             let from = i
             while i < row.len() && row.byte(i) != ' ' {
-                let c = row.byte(i)
-                if (c == '~' || c == '_' || c == '^') && i + 1 < row.len() && row.byte(i + 1) == '{' {
+                let link = address(row, i)
+                if link > i { i = link; break }
+                if opens(row, i) {
                     let end = closing(row, i + 2)
                     if end != pcbnew.geom.NONE { i = end }
                 }
@@ -290,7 +318,7 @@ pub fn lines(f: Font, text: str, at: pcbnew.geom.P, st: Style) -> Vec<Line> {
             .Center => -width(f, rows[i], st) / 2
             .Right => -(width(f, rows[i], st) + dx)
         }
-        let _ = marked(f, mut p, rows[i], pcbnew.geom.pt(at.x + x, at.y + dy + i.to_i64() * step), 0)
+        let _ = marked(f, mut p, rows[i], pcbnew.geom.pt(at.x + x, at.y + dy + i.to_i64() * step), 0, false)
     }
     move p.out
 }

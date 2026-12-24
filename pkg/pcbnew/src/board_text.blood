@@ -9,6 +9,20 @@ const ROUNDS: u64 = 6
 const KEPT_NAME: u8 = 1
 const KEPT_SUM: u8 = 2
 
+/// Where a text stands, for the names that depend on it.
+@derive(Copy)
+priv struct Place {
+    // Its footprint, NONE on the board itself, or PROJECT.
+    fp: u64
+    layers: u64
+    // Row and column of a table cell, from 1; 0 elsewhere.
+    row: u64 = 0
+    column: u64 = 0
+}
+
+// Only the project's own variables are known: values of the title block are filled in that way first.
+const PROJECT: u64 = NONE - 1
+
 /// Escapes KiCad stores in names, such as `{slash}`.
 const ESCAPES: [(str, str); 14] = [
     ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|")
@@ -61,8 +75,40 @@ priv fn closing(s: str, from: u64) -> u64 {
 
 /// Text with escapes, `${...}` variables and `@{...}` expressions replaced; unknown variables stay as written.
 pub fn shown(b: Board, i: u64) -> str {
+    expand_at(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
+}
+
+/// The same with a backslash still before what was written with one, `\\${...}`, as DRC reads it.
+pub fn shown_kept(b: Board, i: u64) -> str {
+    inner(b, place_of(b, i), b.texts[b.items[i].sub].text, 0)
+}
+
+priv fn place_of(b: Board, i: u64) -> Place {
     let it = b.items[i]
-    expand(b, it.fp, it.layers, b.texts[it.sub].text, 0)
+    let w = Place { fp: it.fp, layers: it.layers }
+    if cell_place(b, i) is .Some(c) { w.row = c.0; w.column = c.1 }
+    w
+}
+
+/// The row and column of a table cell, from 1.
+pub fn cell_place(b: Board, i: u64) -> Option<(u64, u64)> {
+    if !(b.items[i].kind is .Text | .Field | .TextBox) { return .None }
+    let t = b.texts[b.items[i].sub]
+    if !t.cell || t.table >= b.items.len() { return .None }
+    let across = std.num.max(b.items[t.table].table_columns, 1)
+    .Some((t.cell_no / across + 1, t.cell_no % across + 1))
+}
+
+/// A cell's name, `B3`: columns run A to Z, then AA and so on.
+pub fn cell_name(at: (u64, u64)) -> str {
+    let name = ""
+    let n = at.1
+    while n > 0 {
+        let k = (n - 1) % 26
+        name = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k..k + 1]}$name"
+        n = (n - 1) / 26
+    }
+    "$name${at.0}"
 }
 
 /// Tells the board its file, for `${FILENAME}` and its like. Call after read_project.
@@ -76,31 +122,33 @@ pub fn name_file(mut b: Board, path: str) {
 
 /// What a field of footprint `fp` reads when it holds `text`, named like the field it is for.
 pub fn field_shown(b: Board, fp: u64, name: str, text: str) -> str {
-    expand(b, fp, field_layers(b, fp, name), text, 0)
+    expand_at(b, Place { fp, layers: field_layers(b, fp, name) }, text, 0)
 }
 
-priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
+priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str { expand_at(b, Place { fp, layers }, text, depth) }
+
+priv fn expand_at(b: Board, w: Place, text: str, depth: u64) -> str {
     if !text.contains("{") { return text.clone() }
-    let s = filled(b, fp, layers, text, depth)
+    let s = filled(b, w, text, depth)
     if s.contains("\u{1}") { s = std.text.replace(s, "\u{1}", r"${") }
     if s.contains("\u{2}") { s = std.text.replace(s, "\u{2}", "@{") }
     s
 }
 
 // The same for a text inside another one, which must not open what was kept closed.
-priv fn inner(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
+priv fn inner(b: Board, w: Place, text: str, depth: u64) -> str {
     if !text.contains("{") { return text.clone() }
-    let s = filled(b, fp, layers, text, depth)
+    let s = filled(b, w, text, depth)
     if s.contains("\u{1}") { s = std.text.replace(s, "\u{1}", r"\${") }
     if s.contains("\u{2}") { s = std.text.replace(s, "\u{2}", "\\@{") }
     s
 }
 
-priv fn filled(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
+priv fn filled(b: Board, w: Place, text: str, depth: u64) -> str {
     let s = unescaped(text)
     let level = depth + 1
     while level <= ROUNDS && (s.contains(r"${") || s.contains("@{")) {
-        let now = round(b, fp, layers, s, level, 0)
+        let now = round(b, w, s, level, 0)
         if now.contains("@{") {
             now = reckoned(now)
         }
@@ -113,7 +161,7 @@ priv fn filled(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
 }
 
 /// One time over a text (ExpandTextVars). `level` counts texts within texts, `nested` names within names.
-priv fn round(b: Board, fp: u64, layers: u64, s: str, level: u64, nested: u64) -> str {
+priv fn round(b: Board, w: Place, s: str, level: u64, nested: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0
     while i < s.len() {
@@ -158,7 +206,7 @@ priv fn round(b: Board, fp: u64, layers: u64, s: str, level: u64, nested: u64) -
         i = e + 1
         if key.is_empty() { continue }
         if nested < ROUNDS && (key.contains(r"${") || key.contains("@{")) {
-            key = round(b, fp, layers, key, level, nested + 1)
+            key = round(b, w, key, level, nested + 1)
             if !sum && key.contains("@{") {
                 key = reckoned(key)
             }
@@ -171,7 +219,7 @@ priv fn round(b: Board, fp: u64, layers: u64, s: str, level: u64, nested: u64) -
         }
         // Diagnostic directives are read by the raw DRC notes pass but draw no glyphs.
         if key.starts_with("DRC_ERROR") || key.starts_with("DRC_WARNING") || key.starts_with("ERC_ERROR") || key.starts_with("ERC_WARNING") { continue }
-        if variable(b, fp, layers, key, level + 1) is .Some(v) { out.push_str(v) } else {
+        if variable(b, w, key, level + 1) is .Some(v) { out.push_str(v) } else {
             out.push_str(r"${")
             out.push_str(key)
             out.push_byte('}')
@@ -244,10 +292,18 @@ priv fn layer_text(b: Board, layers: u64) -> str {
 }
 
 /// What a name stands for in a text of the board or of footprint `fp`. A value may hold names itself.
-priv fn variable(b: Board, fp: u64, layers: u64, key: str, level: u64) -> Option<str> {
-    if key == "LAYER" { return .Some(layer_text(b, layers)) }
-    if fp != NONE {
-        if own(b, fp, key, level) is .Some(v) { return .Some(v) }
+priv fn variable(b: Board, w: Place, key: str, level: u64) -> Option<str> {
+    if w.fp == PROJECT { return if title_field(key) { .None } else { b.sheet_vars.lookup(key) } }
+    if w.row > 0 {
+        if key == "ROW" { return .Some("${w.row}") }
+        if key == "COL" { return .Some("${w.column}") }
+        if key == "ADDR" { return .Some(cell_name((w.row, w.column))) }
+    }
+    if key == "LAYER" { return .Some(layer_text(b, w.layers)) }
+    if w.fp != NONE {
+        if own(b, w.fp, key, level) is .Some(v) { return .Some(v) }
+        // The footprint asks its board, one step deeper, before the text does.
+        if of_board(b, key, level + 1) is .Some(v) { return .Some(v) }
     }
     of_board(b, key, level)
 }
@@ -257,6 +313,8 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
         // Another footprint's field, by uuid or reference.
         let name = key[x.1..key.len()].clone()
         let who = key[0..x.1 - 1].clone()
+        // What stands for a backslash has a colon of its own in KiCad.
+        if key.byte(x.1 - 1) != ':' { return .Some("<Unresolved: $key>") }
         if x.0 != NONE {
             if own(b, x.0, name, level + 1) is .Some(v) { return .Some(v) }
             if of_board(b, name, level + 2) is .Some(v) { return .Some(v) }
@@ -274,7 +332,13 @@ priv fn of_board(b: Board, key: str, level: u64) -> Option<str> {
     }
     if key == "VARIANT" { return .Some(b.variant.clone()) }
     if key == "VARIANT_DESC" { return .Some(b.variant_desc.clone()) }
-    if b.vars.get_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    if b.vars.get_view(key) is .Some(v) {
+        if !title_field(key) { return .Some(v.to_owned()) }
+        let said = round(b, Place { fp: PROJECT, layers: 0 }, v.to_owned(), level, 0)
+        // One that only names itself stays open, and KiCad puts the value where the name was.
+        let name = "$${${key}}"
+        return .Some(if said == name { "$${${name}}" } else { said })
+    }
     // Title block fields that are not in the file are empty. The clock is not read here:
     // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
     if title_field(key) { return .Some("") }
@@ -295,8 +359,8 @@ priv fn field_layers(b: Board, fp: u64, name: str) -> u64 {
 /// A variable of a footprint.
 priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
     let f = b.fps[fp]
-    if key == "REFERENCE" { return .Some(inner(b, fp, field_layers(b, fp, "Reference"), f.reference, level + 1)) }
-    if key == "VALUE" { return .Some(inner(b, fp, field_layers(b, fp, "Value"), f.value, level + 1)) }
+    if key == "REFERENCE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Reference") }, f.reference, level + 1)) }
+    if key == "VALUE" { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, "Value") }, f.value, level + 1)) }
     if key == "LAYER" { return .Some(layer_text(b, bit(if f.back { 2 } else { 0 }))) }
     if key == "FOOTPRINT_LIBRARY" || key == "FOOTPRINT_NAME" {
         let colon: u64 = 0
@@ -328,7 +392,7 @@ priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
     if key == "EXCLUDE_FROM_BOARD" { return .Some("") }
     if key == "EXCLUDE_FROM_SIM" { return .Some(if f.variant_sim ?? f.no_sim { "Excluded from simulation" } else { "" }) }
     if key == "DNP" { return .Some(if f.dnp { "DNP" } else { "" }) }
-    if f.fields.get_view(key) is .Some(v) { return .Some(inner(b, fp, field_layers(b, fp, key), v.to_owned(), level + 1)) }
+    if f.fields.get_view(key) is .Some(v) { return .Some(inner(b, Place { fp, layers: field_layers(b, fp, key) }, v.to_owned(), level + 1)) }
     // Every footprint has these two, written or not.
     if key == "Datasheet" || key == "Description" { return .Some("") }
     .None
@@ -337,8 +401,9 @@ priv fn own(b: Board, fp: u64, key: str, level: u64) -> Option<str> {
 /// Splits `U1:VALUE` into a footprint number, `NONE` when there is no such part, and where the field name starts.
 priv fn refers(b: Board, key: str) -> Option<(u64, u64)> {
     let c: u64 = 0
-    while c < key.len() && key.byte(c) != ':' { c += 1 }
+    while c < key.len() && !(key.byte(c) is ':' | KEPT_NAME | KEPT_SUM) { c += 1 }
     if c == key.len() { return .None }
+    if key.byte(c) != ':' { return .Some((NONE, c + 1)) }
     let who = key[0..c].lower()
     for f in 0..b.fps.len() { if b.items[b.fps[f].item].uuid.lower() == who { return .Some((f, c + 1)) } }
     for f in 0..b.fps.len() { if b.fps[f].reference.lower() == who { return .Some((f, c + 1)) } }
