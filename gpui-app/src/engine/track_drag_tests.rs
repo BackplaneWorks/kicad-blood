@@ -61,6 +61,34 @@ fn several_tracks_keep_their_distance() {
 }
 
 #[test]
+fn a_pair_turns_one_after_the_other() {
+    // Side by side both slopes would come too near; the second runs the other way, and starts beside it.
+    for (flip, up) in [(false, 1.), (false, -1.), (true, 1.), (true, -1.)] {
+        let mut b = [[0., 0.4], [10., 0.4]];
+        if flip { b.reverse() }
+        let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &b, &[2])];
+        let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
+        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false };
+        let lines = held.laid([5., 2. * up]);
+        assert!(held.apart(&lines) && lines.iter().map(Vec::len).max() == Some(6), "{lines:?}");
+        // The one ahead turns at once.
+        assert_eq!(lines[if up > 0. { 1 } else { 0 }].len(), 4, "{lines:?}");
+    }
+    // At a chip each half first comes in by a short slope; those lean away from each other.
+    let runs = vec![
+        lane("A", &[[-0.05, 9.], [-0.05, 8.05], [0., 8.], [0., 0.], [6., -6.]], &[1]),
+        lane("B", &[[0.45, 9.], [0.45, 8.05], [0.4, 8.], [0.4, 0.1657], [6.4, -5.8343]], &[2]),
+    ];
+    let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false };
+    for x in [-0.6, -0.3, 0.3, 0.6] {
+        let lines = held.laid([x, 4.]);
+        assert!(held.apart(&lines), "{x} {lines:?}");
+        assert!(lines[0].windows(2).any(|w| w[0][0] == x && w[1][0] == x), "{x} {lines:?}");
+    }
+}
+
+#[test]
 fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     // A quarter circle that comes from the left and ends upwards.
     let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -79,6 +107,22 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     let mut tiny = held.clone();
     (tiny.runs[0].points, tiny.runs[0].from) = (vec![[1., 1.], [1.1, 1.1]], vec![7]);
     assert_eq!(tiny.laid([2., 3.]), [[[2., 3.], [2.1, 3.1]]]);
+}
+
+#[test]
+fn a_pad_holds_a_track_that_only_passes_over_its_edge() {
+    let strip = |id, a, b| Strip { id, layer: "F.Cu".into(), ends: [a, b], mid: None, width: 0.3 };
+    let pad = |layer: &str| Land { at: [0.8, 1.], area: [50_000, 900_000, 1_550_000, 1_100_000], layers: vec![layer.into()] };
+    let mut net = NetCopper { name: "A".into(), tracks: vec![strip(1, [0., 0.], [0., 3.])], lands: vec![pad("F.Cu")] };
+    let (pieces, stops) = net.pieces("F.Cu");
+    assert_eq!(pieces.iter().map(|p| p.ends).collect::<Vec<_>>(), [[[0., 0.], [0., 1.]], [[0., 1.], [0., 3.]]]);
+    assert!(stops.contains(&key([0., 1.])));
+    // Not one on the other side of the board, nor one that another track ends on.
+    net.lands = vec![pad("B.Cu")];
+    assert_eq!(net.pieces("F.Cu").0.len(), 1);
+    net.lands = vec![pad("F.Cu")];
+    net.tracks.push(strip(2, [0.8, 1.], [3., 1.]));
+    assert_eq!(net.pieces("F.Cu").0.len(), 2);
 }
 
 #[test]
@@ -109,10 +153,12 @@ fn drags_on_a_real_board() {
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let names: HashSet<String> = tree.all("segment").filter_map(|n| Some(n.get("net")?.arg(0))).collect();
     let pick = |kind: &str| {
-        // "joint" is a track taken by its start.
+        // "joint" is a track taken by its start, "pair" one of a differential pair.
         let start = kind == "joint";
-        let all: Vec<_> = tree.all(if start { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| !n.arg(0).is_empty())).collect();
+        let some = |net: String| !net.is_empty() && (kind != "pair" || crate::editors::pair::partner(&net).is_some_and(|p| names.contains(&p.0)));
+        let all: Vec<_> = tree.all(if start || kind == "pair" { "segment" } else { kind }).filter(|n| n.get("net").is_some_and(|n| some(n.arg(0)))).collect();
         let step = all.len() / most + 1;
         let first: usize = std::env::var("KICAD_TEST_FIRST").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         all.into_iter().skip(first).step_by(step).filter_map(|n| {
@@ -123,7 +169,7 @@ fn drags_on_a_real_board() {
     let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
-    for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.contains(&t.1))) {
+    for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.split(',').any(|o| t.1.starts_with(o)))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
         // One that an earlier drag wrote anew.
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
@@ -156,6 +202,10 @@ fn drags_on_a_real_board() {
         if kind == "via" && away(lead.to, nm(to)) > 1e-5 {
             say("beside the cursor");
             println!("beside: {uuid} {at:?} {to:?} {:?}", lead.to);
+        }
+        if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_)) {
+            say("with its other half");
+            println!("pair: {uuid} {at:?} {to:?} pushed {}", lead.pushed.len());
         }
         if let Grip::Joint { .. } = held.grip {
             say("with all that meet there");
@@ -199,6 +249,7 @@ fn drags_on_a_real_board() {
     }
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
+    if first.is_empty() { println!("note: nothing dragged, {count:?}"); return; }
     println!("note: {count:?}; taking hold {:.0} ms at most, then per move {:.0} middle, {:.0} most", first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
         std::fs::write(out, doc.text().unwrap()).unwrap();
@@ -211,6 +262,7 @@ fn drags_on_a_real_board() {
 fn drags_several_on_a_real_board() {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
     let most: usize = std::env::var("KICAD_TEST_DRAGS").ok().and_then(|n| n.parse().ok()).unwrap_or(30);
+    let push = if std::env::var_os("KICAD_TEST_SHOVE").is_some() { Way::Shove } else { Way::Walk };
     let mut doc = Document::open(&board).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     let all: Vec<(String, String, String, [XY; 2])> = tree.all("segment").filter_map(|n| Some((n.get("uuid")?.arg(0), n.get("net")?.arg(0), n.get("layer")?.arg(0), [n.xy("start")?, n.xy("end")?]))).filter(|t| away(t.3[0], t.3[1]) > 1.).collect();
@@ -240,12 +292,12 @@ fn drags_several_on_a_real_board() {
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
         let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
         // The first look reads the board again; the mouse then moves on.
-        doc.drag_lead(&held, to, Way::Walk).unwrap();
+        doc.drag_lead(&held, to, push).unwrap();
         let clock = std::time::Instant::now();
-        let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+        let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: Way::Walk, free: false };
-        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false };
+        *count.entry(format!("{} {}", held.runs.len(), if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
             continue;

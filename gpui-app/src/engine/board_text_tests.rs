@@ -10,7 +10,7 @@ fn a_board_has_its_letters() {
     println!("note: opened in {:?}", began.elapsed());
     let scene = doc.scene().unwrap();
     let texts: Vec<_> = scene.items().iter().filter_map(|i| if let Shape::Strokes(l, w, ..) = &i.shape { Some((l, *w)) } else { None }).collect();
-    let points: usize = texts.iter().flat_map(|t| t.0).map(Vec::len).sum();
+    let points: usize = texts.iter().flat_map(|t| t.0.iter()).map(Vec::len).sum();
     println!("note: {} texts, {points} points, {} empty", texts.len(), texts.iter().filter(|t| t.0.is_empty()).count());
     assert!(texts.iter().all(|t| t.1 > 0.));
 }

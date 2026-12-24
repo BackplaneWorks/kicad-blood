@@ -5,6 +5,22 @@ namespace pcbnew.drc
 
 /// All mask openings on a layer: each grown by half the least width, joined, and shrunk again.
 priv fn whole_mask(s: State, b: pcbnew.board.Board, l: u64) -> pcbnew.parts.Fill {
+    let whole = joined_mask(s, b, l).simplified().grown(-b.mask_min_width / 2, .Square, b.max_error)
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for poly in whole.polys {
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for ring in poly {
+            let out: Vec<pcbnew.geom.P> = []
+            for p in ring { out.push(pcbnew.geom.pt(p.x, p.y)) }
+            rings.push(move out)
+        }
+        polys.push(move rings)
+    }
+    pcbnew.parts.fill(pcbnew.triangles.cut_set(polys).meshes)
+}
+
+/// Every opening of a side grown by half the web, in KiCad's order and not yet joined.
+fn joined_mask(s: State, b: pcbnew.board.Board, l: u64) -> kicad_geom.clip.PolySet {
     let half = b.mask_min_width / 2
     let error = b.max_error
     let order: Vec<(u64, u64)> = []
@@ -39,31 +55,22 @@ priv fn whole_mask(s: State, b: pcbnew.board.Board, l: u64) -> pcbnew.parts.Fill
         let own = item_polys(b, i, sp, extra, error)
         set.append(move own)
     }
-    let whole = (move set).simplified().grown(-half, .Square, error)
-    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
-    for poly in whole.polys {
-        let rings: Vec<Vec<pcbnew.geom.P>> = []
-        for ring in poly {
-            let out: Vec<pcbnew.geom.P> = []
-            for p in ring { out.push(pcbnew.geom.pt(p.x, p.y)) }
-            rings.push(move out)
-        }
-        polys.push(move rings)
-    }
-    pcbnew.parts.fill(pcbnew.triangles.cut_set(polys).meshes)
+    set
 }
 
 /// TransformShapeToPolygon with the error outside. `flat` joins the holes to their outlines.
 priv fn item_polys(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i64, error: i64, flat: bool = false) -> kicad_geom.clip.PolySet {
     if b.items[i].kind == .Pad && b.pads[b.items[i].sub].shape == .Custom { return custom_polys(b, i, sp, extra, error) }
+    if pcbnew.knockout.is_one(b, i) { return pcbnew.knockout.of(b, i, extra, true) }
     let words = b.items[i].kind is .Text | .Field
     let own = kicad_geom.clip.PolySet.new()
-    for ob in pcbnew.zone_board.drawn_outlines(b, i, sp, if words { 0 } else { extra }, error) {
-        let one = kicad_geom.clip.PolySet.new()
-        for ring in ob.rings { one.add(clip_ring(ring)) }
+    let parts = if b.items[i].kind is .TextBox | .Dimension | .Other { pcbnew.zone_board.graphic_outlines(b, i, extra, error) } else { pcbnew.zone_board.drawn_outlines(b, i, sp, if words { 0 } else { extra }, error) }
+    for ob in parts {
+        let one = ring_set(ob.rings)
         if ob.rings.len() > 1 { one = one.with(.Union, kicad_geom.clip.PolySet.new()) }
         if ob.gap > 0 { one = one.grown(ob.gap, .Round, error) }
-        if flat && (ob.gap > 0 || ob.rings.len() > 1) { one = (move one).fractured() }
+        // TransformRingToPolygon cuts a ring open to its hole.
+        if (flat && ob.gap > 0) || ob.rings.len() > 1 { one = (move one).fractured() }
         own.append(move one)
     }
     if words { own = (move own).simplified().grown(extra + error, .Round, error) }
@@ -77,8 +84,7 @@ priv fn custom_polys(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra:
     let anchor = kicad_geom.clip.PolySet.new()
     let added = kicad_geom.clip.PolySet.new()
     for k in 0..parts.len() {
-        let one = kicad_geom.clip.PolySet.new()
-        for ring in parts[k].rings { one.add(clip_ring(ring)) }
+        let one = ring_set(parts[k].rings)
         if parts[k].rings.len() > 1 { one = one.with(.Union, kicad_geom.clip.PolySet.new()) }
         if parts[k].gap > 0 { one = one.grown(parts[k].gap, .Round, error) }
         if k == 0 { anchor.append(move one) } else { added.append(move one) }
@@ -96,13 +102,25 @@ priv fn custom_polys(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra:
     placed.grown(extra + error, .Round, error).fractured()
 }
 
+/// Rings that turn the other way are holes.
+priv fn ring_set(rings: Vec<Vec<pcbnew.polygon.Point>>) -> kicad_geom.clip.PolySet {
+    let one = kicad_geom.clip.PolySet.new()
+    for ring in rings {
+        if one.polys.is_empty() || pcbnew.polygon.area2([ring.clone()]) >= 0 { one.add(clip_ring(ring)) } else {
+            let last = one.polys.len() - 1
+            one.polys[last].push(clip_ring(ring))
+        }
+    }
+    one
+}
+
 priv fn clip_ring(ring: [pcbnew.polygon.Point]) -> Vec<kicad_geom.clip.P> {
     let out: Vec<kicad_geom.clip.P> = []
     for p in ring { out.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
     move out
 }
 
-/// Move the markers of silkscreen over the joined openings to where KiCad has them.
+/// Keep the silkscreen that meets the joined openings, with its marker where KiCad has it.
 priv fn settle_whole_mask(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
     if b.mask_min_width <= 0 { return }
     let on: Vec<u64> = []
@@ -116,10 +134,17 @@ priv fn settle_whole_mask(mut found: Vec<Violation>, s: State, b: pcbnew.board.B
     if on.is_empty() { return }
     let masks = std.tasks.par_map_dynamic(sides, 1, |l: u64| -> pcbnew.parts.Fill { whole_mask(s, b, l - 4) })
     let rows: [Violation] = found
-    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> Option<pcbnew.geom.Hit> {
         let v = rows[i]
         let own = face(s, b, v.items[0], v.layer)
-        pcbnew.parts.fill_marker(b, v.items[0], own, false, masks[sides.index_of(v.layer) ?? 0], std.num.max(0i64, v.limit)) ?? v.at
+        pcbnew.parts.fill_hit(b, v.items[0], own, masks[sides.index_of(v.layer) ?? 0], std.num.max(0i64, v.limit))
     })
-    for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
+    let k = on.len()
+    while k > 0 {
+        k -= 1
+        if spots[k] is .Some(h) {
+            found[on[k]].actual = h.d.to_i64()
+            move_marker(mut found, b, on[k], h.at)
+        } else { let _ = found.remove(on[k]) catch { _ => return } }
+    }
 }

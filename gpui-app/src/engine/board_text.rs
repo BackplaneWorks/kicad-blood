@@ -191,7 +191,7 @@ impl Doc {
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
             lines.into_iter().map(|l| (Shape::Polygon(l, 0.), cut)).collect()
         } else {
-            vec![(Shape::Strokes(lines, pen, mm(p.y1), text.to_owned()), cut)]
+            vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.to_owned()), cut)]
         };
         if p.flags & KB_FLAG_KNOCKOUT == 0 || lines.is_empty() {
             return Ok(letters(lines, false));

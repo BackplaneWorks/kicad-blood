@@ -25,9 +25,12 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     if !board && !sheet && !both { return .None }
     let v = std.json.Value.parse(input) catch { _ => return .Some(E_PARSE) }
     if !(v is .Object { .. }) { return .Some(E_PARSE) }
-    let key = "$name\n$input"
+    // The complete ratsnest only depends on this committed board. Keep
+    // one reply per revision even when callers use different file paths.
+    let wires = name == "QueryRatsnest" && v.get_view("docs").is_none()
+    let key = if wires && v.get_view("nets").is_none() { "QueryRatsnest" } else { "$name\n$input" }
     if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { return .Some(check(doc, name, key, v, mut out, mut needed)) }
-    let snap = match snapshot(doc, key) {
+    let snap = match snapshot(doc, key, wires) {
         .Ok(t) => move t,
         .Err(code) => return .Some(code),
     }
@@ -40,7 +43,8 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
     let path = jtext(v, "path")
     if !path.is_empty() { texts.insert(path.clone(), snap.text.clone()) }
     let reply = try {
-        if name == "QueryRatsnest" { ratsnest(snap.text, v)? }
+        if !snap.boards.is_empty() { board_wires(mut snap.boards[0], v)? }
+        else if name == "QueryRatsnest" { ratsnest(snap.text, v)? }
         else if name == "QueryTraceLengthSkew" { lengths(snap.text, v)? }
         else if name == "plan.get_derived" { plan_derived(snap.text, v)? }
         else if name == "plan.verify" { plan_verify(snap.text, v)? }
@@ -59,11 +63,11 @@ priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> O
 /// Why an operation has no answer. Goes back to the caller as {ok: false, error}.
 priv struct Refusal { why: str }
 
-priv struct Snap { text: str, version: i64, kind: u32, revision: u64, ready: Option<str> }
+priv struct Snap { text: str, version: i64, kind: u32, revision: u64, ready: Option<str>, boards: Vec<pcbnew.board.Board> = [] }
 
 priv struct Answer { revision: u64, key: str, text: str }
 
-priv fn snapshot(doc: u64, key: str) -> Result<Snap, i32> {
+priv fn snapshot(doc: u64, key: str, wires: bool = false) -> Result<Snap, i32> {
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
         .Claimed(p) => move p,
         .Invalid => return .Err(E_HANDLE),
@@ -73,12 +77,18 @@ priv fn snapshot(doc: u64, key: str) -> Result<Snap, i32> {
     let revision = kicad_doc.sequence(s.source.doc)
     let ready: Option<str> = .None
     for a in s.answers { if a.revision == revision && a.key == key { ready = .Some(a.text.clone()) } }
-    let text = if ready.is_some() { Option.Some("") } else { text_of(s) }
+    // DRC propagates nets into its input. Take a private copy while the
+    // revision is pinned, then release the document before running DRC.
+    let boards: Vec<pcbnew.board.Board> = []
+    if wires && ready.is_none() && !s.routing.is_empty() && s.routing[0].seq == revision {
+        boards.push(pcbnew.router.board_view(s.routing[0].snapshot).to_owned())
+    }
+    let text = if ready.is_some() || !boards.is_empty() { Option.Some("") } else { text_of(s) }
     let version = s.scene.version
     let kind = s.scene.kind
     std.hot.box_restore(move lease, move s)
     match move text {
-        .Some(t) => .Ok(Snap { text: move t, version, kind, revision, ready: move ready }),
+        .Some(t) => .Ok(Snap { text: move t, version, kind, revision, ready: move ready, boards: move boards }),
         .None => .Err(E_PARSE),
     }
 }
@@ -152,7 +162,7 @@ priv fn deliver(doc: u64, key: str, revision: u64, reply: str, mut out: [u8], mu
     if std.hot.try_box_lease<Session>(doc, KEY) is .Claimed(p) {
         let (lease, s) = move p
         s.answers.retain { a => a.key != key && a.revision == revision }
-        if code == E_SMALL { s.answers.push(Answer { revision, key: key.clone(), text: reply.clone() }) }
+        if code == E_SMALL || (code == OK && key == "QueryRatsnest" && kicad_doc.sequence(s.source.doc) == revision) { s.answers.push(Answer { revision, key: key.clone(), text: reply.clone() }) }
         std.hot.box_restore(move lease, move s)
     }
     code
@@ -290,6 +300,10 @@ priv fn lengths(text: str, v: std.json.Value) -> str fails { Refusal } {
 /// Shortest set of lines that would join the pieces of each net.
 priv fn ratsnest(text: str, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { Refusal } {
     let b = parsed(text)?
+    board_wires(mut b, v)?
+}
+
+priv fn board_wires(mut b: pcbnew.board.Board, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { Refusal } {
     let s = pcbnew.drc.prepare(mut b, "", "")
     let want: Set<u64> = Set.new()
     let some = v.get_view("nets").is_some()
@@ -344,4 +358,33 @@ test "QueryRatsnest propagates netless track endpoints and respects the net sele
         let empty = ratsnest(src, std.json.Value.parse(r#"{"nets":[]}"#)?)?
         assert jint(std.json.Value.parse(empty)?, "unrouted_count", -1) == 0
     }
+}
+
+test "routable ratsnest follows commit and undo and never caches pending tracks" {
+    let src = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end 2 0) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 5 0) (end 6 0) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002")))"#
+    let doc: u64 = 0
+    assert c_open_bytes_routable(src, mut doc) == OK
+    let op: [u8] = "QueryRatsnest"
+    let input: [u8] = "{}"
+    let actor: [u8] = "test"
+    let label: [u8] = "slide"
+    let buf = [0u8; 4096]
+    let size: u64 = 0
+    let tx: u64 = 0
+    let rev: u64 = 0
+    for i in 0..4 {
+        if i == 1 {
+            assert c_begin(doc, actor, label, mut tx) == OK
+            assert c_move(doc, tx, 0x1000000000004000, 0x8000000000000002, -3000000, 0) == OK
+        }
+        if i == 2 { assert c_commit(doc, tx, mut rev) == OK }
+        if i == 3 { assert c_undo(doc, actor) == OK }
+        assert c_doc_engine_dispatch(doc, op, input, mut buf, mut size) == OK
+        let report = std.json.Value.parse(utf8(buf[0..size]) ?? "")?
+        assert jint(report, "revision", -1) == (if i == 0 { 0 } else { i.to_i64()-1 })
+        assert jint(report, "unrouted_count", -1) == (if i == 2 { 0 } else { 1 })
+    }
+    assert c_close(doc) == OK
 }

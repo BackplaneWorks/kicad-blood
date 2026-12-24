@@ -1,7 +1,7 @@
 //! What a board's drawing keeps over an edit. Shapes of items that did not change are taken from
 //! the last scene, and only the others are made anew.
 use super::*;
-use std::collections::HashSet;
+use std::ops::Range;
 
 /// What was drawn, set aside while the next scene is made.
 pub(super) struct Before {
@@ -10,8 +10,9 @@ pub(super) struct Before {
     scene: Scene,
     layers: Vec<LayerInfo>,
     keep: Keep,
-    /// The items that changed since.
-    changed: HashSet<(u64, u64)>,
+    /// The items to draw anew, in order: those that changed since, and those with variables, which may
+    /// say something else now although the text is the same.
+    anew: Vec<(u64, u64)>,
 }
 
 /// What belongs to the scene of a board for the next one to be made from.
@@ -23,6 +24,8 @@ pub(super) struct Keep {
     ends: Vec<usize>,
     /// The net of each item, by `net_key`.
     nets: Vec<u64>,
+    /// The roots with a text that has variables.
+    spelled: Vec<(u64, u64)>,
 }
 
 /// How the items of two scenes belong together.
@@ -34,6 +37,8 @@ pub(super) struct Carry {
     was: Vec<u32>,
     /// The root each item is in.
     root: Vec<u32>,
+    /// The primitives of what is drawn anew.
+    pub fresh: Vec<Range<usize>>,
 }
 
 #[cfg(test)]
@@ -47,12 +52,6 @@ pub(super) struct Merged {
     pub owners: Vec<u32>,
     pub boxes: Vec<[f64; 4]>,
     pub ends: Vec<usize>,
-}
-
-/// The first item of each root, and the count of all.
-fn roots(items: &[Raw]) -> Vec<usize> {
-    let first = items.iter().enumerate().filter(|(_, t)| t.parent == KB_NONE).map(|(i, _)| i);
-    first.chain([items.len()]).collect()
 }
 
 impl Doc {
@@ -74,7 +73,7 @@ impl Doc {
             return None;
         }
         let drops = sections::section_id("teardrops").ok()?;
-        let mut changed = HashSet::new();
+        let mut anew = keep.spelled.clone();
         for id in rows.iter().flat_map(|c| ["created", "modified", "deleted"].map(|k| &c[k])) {
             for id in id.as_array()? {
                 let id = uuid_words(id.as_str()?)?;
@@ -87,10 +86,11 @@ impl Doc {
                 if id.0 >> 12 & 15 == 8 || id.0 == 0 {
                     return None;
                 }
-                changed.insert(id);
+                anew.push(id);
             }
         }
-        Some(Before { items: std::mem::take(&mut self.items), owners: std::mem::take(&mut self.owners), scene, layers: self.layers.clone(), keep, changed })
+        anew.sort_unstable();
+        Some(Before { items: std::mem::take(&mut self.items), owners: std::mem::take(&mut self.owners), scene, layers: self.layers.clone(), keep, anew })
     }
 
     /// Whether every item has the place it had, so that the numbers given out still hold.
@@ -101,63 +101,57 @@ impl Doc {
     }
 
     /// Match what is unchanged. `None` when the two scenes do not go together, to be drawn as a whole.
-    pub(super) fn carry(&self, before: Before, prims: &[kicad_scene_Prim]) -> Option<Carry> {
+    pub(super) fn carry(&self, before: Before, prims: usize) -> Option<Carry> {
         if before.layers != self.layers || before.scene.items().len() != before.owners.len() {
             return None;
         }
-        let mut anew = vec![false; self.items.len()];
-        let mut root = vec![0; self.items.len()];
-        let firsts = roots(&self.items);
-        for w in firsts.windows(2) {
-            root[w[0]..w[1]].fill(w[0] as u32);
-            let t = &self.items[w[0]];
-            // What the engine says of a dimension is not what is drawn.
-            anew[w[0]] = (t.uuid_hi, t.uuid_lo) == (0, 0) || t.kind == KB_ITEM_DIMENSION || before.changed.contains(&(t.uuid_hi, t.uuid_lo));
-        }
+        // What the engine says of a dimension is not what is drawn.
+        let stays = |t: &Raw| {
+            let id = (t.uuid_hi, t.uuid_lo);
+            id != (0, 0) && t.kind != KB_ITEM_DIMENSION && before.anew.binary_search(&id).is_err()
+        };
+        let end = |items: &[Raw], i: usize| items[i + 1..].iter().position(|t| t.parent == KB_NONE).map_or(items.len(), |n| i + 1 + n);
         let mut now = vec![KB_NONE; before.items.len()];
         let mut was = vec![KB_NONE; self.items.len()];
-        let olds = roots(&before.items);
-        let mut old = olds.windows(2).filter(|w| {
-            let t = &before.items[w[0]];
-            (t.uuid_hi, t.uuid_lo) != (0, 0) && t.kind != KB_ITEM_DIMENSION && !before.changed.contains(&(t.uuid_hi, t.uuid_lo))
-        });
-        // Variables may say something else now although the text is the same.
-        let mut spelled = HashSet::new();
-        for p in prims.iter().filter(|p| p.kind == KB_PRIM_TEXT) {
-            let text = slice(&self.strings, p.first, p.count).ok()?;
-            if text.windows(2).any(|w| w == b"${" || w == b"@{") {
-                spelled.insert(*root.get(p.item as usize)?);
-            }
-        }
-        for w in firsts.windows(2).filter(|w| !anew[w[0]]).collect::<Vec<_>>() {
-            let o = old.next()?;
-            let (a, b) = (&before.items[o[0]], &self.items[w[0]]);
-            if (a.uuid_hi, a.uuid_lo, a.kind, a.prim_count, o[1] - o[0]) != (b.uuid_hi, b.uuid_lo, b.kind, b.prim_count, w[1] - w[0]) {
-                return None;
-            }
-            if spelled.contains(&(w[0] as u32)) {
+        let mut root = vec![0; self.items.len()];
+        let mut fresh: Vec<Range<usize>> = vec![];
+        let (mut i, mut o) = (0, 0);
+        while i < self.items.len() {
+            let (t, next) = (&self.items[i], end(&self.items, i));
+            root[i..next].fill(i as u32);
+            if !stays(t) {
+                let to = self.items.get(next).map_or(prims, |t| t.first_prim as usize);
+                fresh.push(t.first_prim as usize..to);
+                i = next;
                 continue;
             }
-            for k in 0..w[1] - w[0] {
-                now[o[0] + k] = (w[0] + k) as u32;
-                was[w[0] + k] = (o[0] + k) as u32;
+            // The one before that stays too comes next, or the two do not go together.
+            while !stays(before.items.get(o)?) {
+                o = end(&before.items, o);
             }
+            let (old, last) = (&before.items[o], end(&before.items, o));
+            if (old.uuid_hi, old.uuid_lo, old.kind, old.prim_count, last - o) != (t.uuid_hi, t.uuid_lo, t.kind, t.prim_count, next - i) {
+                return None;
+            }
+            for k in 0..next - i {
+                now[o + k] = (i + k) as u32;
+                was[i + k] = (o + k) as u32;
+            }
+            (i, o) = (next, last);
         }
-        if old.next().is_some() {
-            return None;
+        while o < before.items.len() {
+            if stays(&before.items[o]) {
+                return None;
+            }
+            o = end(&before.items, o);
         }
-        drop(old);
         #[cfg(test)]
         CARRIED.set(true);
-        Some(Carry { before, now, was, root })
+        Some(Carry { before, now, was, root, fresh })
     }
 }
 
 impl Carry {
-    /// Whether an item's shapes are those it had.
-    pub(super) fn keeps(&self, item: u32) -> bool {
-        self.was[item as usize] != KB_NONE
-    }
     pub(super) fn net(&self, item: usize) -> Option<u64> {
         self.before.keep.nets.get(*self.was.get(item)? as usize).copied()
     }
@@ -197,6 +191,16 @@ impl Carry {
     }
 }
 
+impl Drop for Before {
+    /// Freeing the shapes of a large board takes as long as an edit, so it is left to another thread.
+    fn drop(&mut self) {
+        if self.items.len() > 20_000 {
+            let rest = (std::mem::take(&mut self.items), std::mem::take(&mut self.owners), std::mem::take(&mut self.scene), std::mem::take(&mut self.keep));
+            std::thread::spawn(move || drop(rest));
+        }
+    }
+}
+
 impl Merged {
     fn push(&mut self, item: Item, owner: u32) {
         self.boxes.push(item.bounds());
@@ -216,8 +220,8 @@ impl Merged {
 }
 
 impl Keep {
-    pub(super) fn new(rev: u64, ends: Vec<usize>, nets: Vec<u64>) -> Self {
-        Self { rev, ends, nets }
+    pub(super) fn new(rev: u64, ends: Vec<usize>, nets: Vec<u64>, spelled: Vec<(u64, u64)>) -> Self {
+        Self { rev, ends, nets, spelled }
     }
 }
 

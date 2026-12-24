@@ -80,9 +80,9 @@ def one(k):
     if o.returncode: return k, None, None, o.stderr[-300:], ids
     know = {(q[0], q[2]): q[5] is not None for q in a}
     for l in o.stdout.split('\n'):
-        q = l.split(' ')
+        q = l.split(' ')  # KiCad's report names no more than two items
         if len(q) < 7 or q[0] in ('unconnected_items', 'time') or q[1] not in ('error', 'warning', 'exclusion'): continue
-        u = tuple(sorted(x for x in q[7:] if len(x) == 36)); b[q[0], q[1], u, int(q[2]), int(q[3]), round(int(q[5]) / 100) if know.get((q[0], u), int(q[5]) >= 0 and int(q[6]) > 0) else None] += 1
+        u = tuple(sorted([x for x in q[7:] if len(x) == 36][:2])); b[q[0], q[1], u, int(q[2]), int(q[3]), round(int(q[5]) / 100) if know.get((q[0], u), int(q[5]) >= 0 and int(q[6]) > 0) else None] += 1
     return k, a, b, {t for t, c in full.items() if c >= (499 if t == 'clearance' else 199)}, ids
 if __name__ == '__main__':
     bad = same = 0; kinds = collections.Counter(); shown = collections.Counter(); sides = collections.Counter()
