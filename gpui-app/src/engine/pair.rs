@@ -4,13 +4,15 @@ use super::board_edits::Batch;
 use super::routing::Sizes;
 use super::*;
 use crate::editors::pair::*;
-use crate::editors::tools::{Half, Way, elbow45};
+use crate::editors::tools::{Half, Pushed, Way, elbow45};
 
 /// A way off two pads that clears the board: where the traces are side by side, heading `dir`.
 #[derive(Clone, Debug)]
 struct Fan {
     at: XY,
     dir: XY,
+    /// Without pushing anything.
+    clear: bool,
 }
 /// The ways off the pads last asked about, so the cursor can move freely.
 #[derive(Default)]
@@ -117,6 +119,19 @@ impl Doc {
         Ok(true)
     }
 
+    /// What gives way to both traces, and the vias they end on.
+    fn pair_push(&mut self, ask: &Ask, traces: &Two<Vec<XY>>, vias: Option<Two>) -> R<Option<Vec<Pushed>>> {
+        let mask = self.mask(ask.layer)?;
+        let mut paths = [vec![], vec![]];
+        for i in 0..2 {
+            paths[i] = self.legs(&traces[i], ask.sizes.width, mask)?;
+            if let Some(at) = vias {
+                paths[i].push(self.via(at[i], ask.sizes.via)?);
+            }
+        }
+        self.push_aside(&[(&ask.nets[0], &paths[0]), (&ask.nets[1], &paths[1])], ask.sizes.drill)
+    }
+
     /// The nearest clear way off two pads in each of the eight directions.
     fn fans(&mut self, ask: &Ask, ends: Two, way: Way) -> R<Vec<Fan>> {
         let key = format!("{} {way:?} {ends:?} {} {:?}", self.rev, ask.layer, ask.sizes);
@@ -136,16 +151,20 @@ impl Doc {
                 continue;
             }
             let least = ahead + (across.abs() - half).abs();
+            let mut blocked = None;
             for more in [0., 0.15, 0.3, 0.5, 0.8, 1.2, 1.8, 2.5] {
                 let at = plus(from, dir, least + more);
                 let n = plus([0.; 2], left(dir), half * across.signum());
                 let side = [plus(at, n, 1.), plus(at, n, -1.)];
                 let Some(runs) = fan(ends, side, ask.sizes.pitch()) else { continue };
                 if way == Way::Free || self.pair_clear(ask, &runs)? {
-                    out.push(Fan { at, dir });
+                    out.push(Fan { at, dir, clear: true });
+                    blocked = None;
                     break;
                 }
+                blocked = blocked.or(Some(Fan { at, dir, clear: false }));
             }
+            out.extend(blocked.filter(|_| way == Way::Shove));
         }
         if self.fans.0.len() > 7 {
             self.fans.0.remove(0);
@@ -184,7 +203,7 @@ impl Doc {
         // In a narrow place the grid may miss the middle.
         let near = self.beside_obstacles(&ask, to)?;
         let fresh = leg.corners.is_empty() && leg.alone.is_none();
-        if fresh && self.fans(&ask, leg.from, way)?.is_empty() {
+        if fresh && !self.fans(&ask, leg.from, way)?.iter().any(|f| f.clear) {
             return Ok(self.start_alone(&ask, leg.from, near)?.unwrap_or(lead));
         }
         if far(near, to) > 1e-6 {
@@ -571,6 +590,7 @@ impl Doc {
             clear,
             end: there,
             gathered: None,
+            pushed: vec![],
         };
         if found.is_empty() {
             return Ok(PairLead { end, ..PairLead::default() });
@@ -583,12 +603,23 @@ impl Doc {
                 return Ok(lead(found.swap_remove(i), true));
             }
         }
+        if way == Way::Shove {
+            let began = std::time::Instant::now();
+            for i in 0..found.len().min(TRIES) {
+                if began.elapsed() > PATIENCE * 4 {
+                    break;
+                }
+                if let Some(pushed) = self.pair_push(&ask, &found[i].2, found[i].3.filter(|_| vias))? {
+                    return Ok(PairLead { pushed, ..lead(found.swap_remove(i), true) });
+                }
+            }
+        }
         // Round what is in the way, as one wide track between places where that has room.
         let mask = self.mask(&leg.layer)?;
         let wide = sizes.width + pitch;
         let mut ways_out = vec![];
         if kept == 0 {
-            for f in self.fans(&ask, leg.from, way)? {
+            for f in self.fans(&ask, leg.from, way)?.into_iter().filter(|f| f.clear) {
                 ways_out.extend(self.open(&ask, &f, wide)?);
             }
         } else {
@@ -597,7 +628,7 @@ impl Doc {
         let mut ways_in = vec![];
         match end {
             Some(ends) => {
-                for f in self.fans(&ask, ends, way)? {
+                for f in self.fans(&ask, ends, way)?.into_iter().filter(|f| f.clear) {
                     ways_in.extend(self.open(&ask, &f, wide)?.map(|w| w.into_iter().rev().collect::<Vec<_>>()));
                 }
             }
@@ -662,13 +693,20 @@ impl Doc {
     }
 
     /// Both halves as one step.
-    pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes) -> R<Batch> {
-        let mut batch = Batch::default();
+    pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes, shove: bool) -> R<Batch> {
+        let (mut paths, mut put) = (vec![], vec![]);
         for half in halves {
-            let (net, _, nodes) = self.route(&half.legs, &half.vias, sizes.width, sizes.via, sizes.drill, true)?;
-            let first = batch.put.len();
-            batch.made.extend(first..first + nodes.len());
-            batch.put.extend(nodes);
+            let (net, path, nodes) = self.route(&half.legs, &half.vias, sizes.width, sizes.via, sizes.drill, !shove)?;
+            paths.push((net, path));
+            put.extend(nodes);
+        }
+        let mut batch = if shove {
+            let both: Vec<_> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
+            self.shove(&both, sizes.drill, put)?
+        } else {
+            Batch { made: (0..put.len()).collect(), put, ..Batch::default() }
+        };
+        for (half, (net, _)) in halves.iter().zip(paths) {
             self.split_at_joints(&net, &half.legs, &half.vias, &mut batch)?;
         }
         Ok(batch)
