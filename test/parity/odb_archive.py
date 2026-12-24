@@ -46,30 +46,18 @@ def check(cli, board, work):
     dest = work / "out name.zip"
     env = dict(os.environ, BLOOD_KICAD_BRIDGE="/nonexistent")
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
-    # Until strict interchange parity, only the test opt-in may emit native ODB++.
     tree = work / "expanded"
+    # Unsupported compression must leave an existing destination intact
+    # when no companion CLI is configured.
     existing = work / "existing.tgz"
     existing.write_bytes(b"keep")
-    for value in (None, "", "0", "true"):
-        denied = env.copy()
-        if value is not None:
-            denied["BLOOD_KICAD_UNVERIFIED"] = value
-        for bridge in (None, ORACLE):
-            if bridge is None:
-                denied.pop("BLOOD_KICAD_BRIDGE")
-            else:
-                denied["BLOOD_KICAD_BRIDGE"] = bridge
-            for target, options in ((dest, []), (tree, ["--compression", "none"]),
-                                    (existing, ["--compression", "tgz"])):
-                result = subprocess.run([cli, "pcb", "export", "odb", *options, "-o", target, board],
-                                        env=denied, capture_output=True)
-                assert result.returncode == 2, (value, bridge, result)
-                assert not dest.exists() and not tree.exists() and existing.read_bytes() == b"keep"
-                assert b"BLOOD_KICAD_UNVERIFIED=1" in result.stderr, result
+    native = env.copy()
+    native.pop("BLOOD_KICAD_BRIDGE", None)
+    result = subprocess.run([cli, "pcb", "export", "odb", "--compression", "tgz",
+                             "-o", existing, board], env=native, capture_output=True)
+    assert result.returncode == 2 and existing.read_bytes() == b"keep", result
     members = []
     for exe in [ORACLE, cli]:
-        if exe == cli:
-            env["BLOOD_KICAD_UNVERIFIED"] = "1"
         dest.unlink(missing_ok=True)
         subprocess.run([exe, "pcb", "export", "odb", "-o", dest, board], env=env, check=True)
         with ZipFile(dest) as z:

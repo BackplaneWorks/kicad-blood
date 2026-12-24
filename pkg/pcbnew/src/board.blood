@@ -88,6 +88,8 @@ pub struct Item {
     pub ha: pcbnew.geom.P
     pub hb: pcbnew.geom.P
     pub machined_hole: u64 = NONE
+    /// The round hole that stands for this one when holes are kept apart, where the widest drill is wider than the hole.
+    pub widest_hole: u64 = NONE
     pub hr: i64 = 0
     pub hole: pcbnew.geom.Span
     /// Index into the per-kind table: pads, vias, zones, texts or shapes.
@@ -278,6 +280,8 @@ pub struct Shape {
     pub bezier: u64 = NONE
     /// The middle of an arc as the file has it. KiCad outlines the arc through it, whichever way it sweeps.
     pub stored_mid: Option<pcbnew.geom.P> = .None
+    /// The file names no net, not even the empty one.
+    pub orphan: bool = false
 }
 
 pub struct Footprint {
@@ -782,6 +786,13 @@ priv fn place(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     pcbnew.geom.placed(p.x.to_f64() * f.sx, p.y.to_f64() * f.sy, f.deg, f.at)
 }
 
+/// Where a pad comes to lie. KiCad places it on the board, takes that back into the footprint in whole nanometres
+/// and places it again, so in a footprint off the axes a pad can end up one nanometre away.
+priv fn settled(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
+    if f.fp == NONE { return p }
+    place(f, library_point(f, place(f, p)))
+}
+
 /// How far lines and round things grow with a footprint.
 /// Growth of line widths and round things.
 pub fn Footprint.mean(f: Footprint) -> f64 { (std.f64.abs(f.sx) + std.f64.abs(f.sy)) / 2.0 }
@@ -957,6 +968,8 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
             }
         }
     }
+    // KiCad takes a slot that is longer than high for a round hole of that length.
+    if it.hr > 0 && diameter > 2*it.hr { it.widest_hole = b.geo.seg(it.at,it.at,diameter/2) }
     if mask != 0 && it.hr > 0 && diameter/2 > it.hr {
         it.machined_hole = b.geo.seg(it.at,it.at,diameter/2)
     }
@@ -1230,8 +1243,10 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
     if kind == .Circle {
         let _ = b.geo.seg(c, c, hx)
     } else if kind == .Oval {
-        let r = std.num.min(hx, hy)
-        let v = pcbnew.geom.rotate(pcbnew.geom.pt(hx - r, hy - r), deg)
+        // KiCad rounds half an odd size up here and in holes, and down for all other shapes.
+        let (lx, ly) = if size.x == size.y { (hx, hy) } else { (pcbnew.parts.halved(size.x), pcbnew.parts.halved(size.y)) }
+        let r = std.num.min(lx, ly)
+        let v = pcbnew.geom.rotate(pcbnew.geom.pt(lx - r, ly - r), deg)
         let _ = b.geo.seg(pcbnew.geom.sub(c, v), pcbnew.geom.add(c, v), r)
     } else if kind == .Rect {
         let _ = b.geo.rect(c, hx, hy, deg, 0)
@@ -1242,8 +1257,8 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
         let _ = if hx - r < 100 && hy - r < 100 && r > 0 { b.geo.seg(c, c, r) } else { b.geo.rect(c, abs(hx - r), abs(hy - r), deg, r) }
     } else if kind == .Trapezoid {
         let t = point(d, kid(d, node, "rect_delta"))
-        let dx = t.x / 2
-        let dy = t.y / 2
+        let dx = pcbnew.parts.halved(t.x)
+        let dy = pcbnew.parts.halved(t.y)
         let f = b.geo.pts.len()
         for q in [
             pcbnew.geom.pt(-hx - dy, hy + dx), pcbnew.geom.pt(hx + dy, hy - dx)
@@ -1298,22 +1313,25 @@ priv fn kid_arg(d: Doc, i: u64, name: str) -> u64 {
 
 // Distance between the two axial witnesses used by KiCad for centred
 // standard pad shapes. Each entry of a custom stack has its own dimensions.
-priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: Growth) -> i64 {
+priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: Growth, deg: f64) -> i64 {
     if !(form is .Circle | .Oval | .Rect | .RoundRect | .Chamfered) { return -1 }
     if ratio_or(d,node,"chamfer_ratio",0.20) > 0.30 { return -1 }
     let hole = kid(d,node,"drill")
     if hole != NONE && kid(d,hole,"offset") != NONE { return -1 }
     if kid(d,node,"offset") != NONE { return -1 }
     let size = if form == .Circle { g.even(pad_size(d,node)) } else { g.of(pad_size(d,node)) }
-    if size.y-drill.y < size.x-drill.x { return abs(size.y/2-drill.y/2) }
-    abs(size.x/2-drill.x/2)
+    let flat = pcbnew.parts.halved(size.y-drill.y) < pcbnew.parts.halved(size.x-drill.x)
+    // On a turned pad both ends are rounded to whole nanometres, so a ring right at the limit can fall short.
+    let wall = if flat { pcbnew.geom.pt(0,-(drill.y/2)) } else { pcbnew.geom.pt(-(drill.x/2),0) }
+    let rim = if flat { pcbnew.geom.pt(0,-(size.y/2)) } else { pcbnew.geom.pt(-(size.x/2),0) }
+    pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.rotate(wall,deg),pcbnew.geom.rotate(rim,deg)))
 }
 
 priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let it = listed(.Pad, d, i)
     let at = kid(d, i, "at")
     it.fp = f.fp
-    it.at = place(f, point(d, at))
+    it.at = settled(f, point(d, at))
     it.end = it.at
     it.mid = it.at
     it.deg = num_at(d, arg(d, at, 2))
@@ -1348,8 +1366,9 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
         drill = if flag(d, dr, "oval") { g.of(drill) } else { g.even(drill) }
     }
     if drill.x > 0 && drill.y > 0 {
-        let r = std.num.min(drill.x, drill.y) / 2
-        let v = pcbnew.geom.rotate(pcbnew.geom.pt(drill.x / 2 - r, drill.y / 2 - r), it.deg)
+        let half = pcbnew.geom.pt(pcbnew.parts.halved(drill.x), pcbnew.parts.halved(drill.y))
+        let r = std.num.min(half.x, half.y)
+        let v = pcbnew.geom.rotate(pcbnew.geom.pt(half.x - r, half.y - r), it.deg)
         it.ha = pcbnew.geom.sub(it.at, v)
         it.hb = pcbnew.geom.add(it.at, v)
         it.hr = std.num.max(r, 1)
@@ -1429,7 +1448,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
                     let lf = pad_shape(string(d, j, "shape"))
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
                     let unturned = custom_copper(mut b, d, j, lf, it.deg, g)
-                    it.shapes.push(cut_corners(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), form: lf, unturned }, d, j, g))
+                    it.shapes.push(cut_corners(LayerShape { mask: m, span, ring: axial_ring(d,j,lf,drill,g, it.deg), box: pad_box(d, j, lf, g), offset: g.of(pad_offset(d, j)), corner: corner_radius(d, j, lf), form: lf, unturned }, d, j, g))
                     rest &= ~m
                 }
             }
@@ -1439,7 +1458,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let span = pad_copper(mut b, d, i, form, it.at, it.deg, g)
     let unturned = custom_copper(mut b, d, i, form, it.deg, g)
     // Technical layers of a pad follow the front copper shape.
-    it.shapes.push(cut_corners(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), form, unturned }, d, i, g))
+    it.shapes.push(cut_corners(LayerShape { mask: rest, span, ring: axial_ring(d,i,form,drill,g, it.deg), box: pad_box(d, i, form, g), offset: g.of(pad_offset(d, i)), corner: corner_radius(d, i, form), form, unturned }, d, i, g))
     it.sub = b.pads.len()
     b.pads.push(move p)
     let _ = put(mut b, move it)
@@ -1736,7 +1755,8 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         if f.bent() {
             let p = point(d, kid(d, i, "start"))
             let q = point(d, kid(d, i, "end"))
-            let h = drawn_mid(p, point(d, kid(d, i, "mid")), q)
+            // An unevenly scaled arc always goes by way of the middle given.
+            let h = point(d, kid(d, i, "mid"))
             if pcbnew.geom.arc_center(p, h, q) is .Some(c) {
                 let round_ = pcbnew.geom.round(pcbnew.geom.norm(p, c.0)).to_f64()
                 let back = pcbnew.geom.arc_sweep(p, h, q, c.0) < 0.0
@@ -1762,6 +1782,15 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             return (Shape { form: .Arc }, a, e, q[1])
         }
         let stored = place(f, point(d, kid(d, i, "mid")))
+        if f.fp != NONE {
+            // KiCad settles which end comes first in the footprint, and once more on the board.
+            let first = point(d, kid(d, i, "start"))
+            let last = point(d, kid(d, i, "end"))
+            if pcbnew.parts.loaded_arc(first, point(d, kid(d, i, "mid")), last).0 != first {
+                a = place(f, last)
+                e = place(f, first)
+            }
+        }
         let m = drawn_mid(a, stored, e)
         let (from, half, to) = pcbnew.parts.loaded_arc(a, stored, e)
         // A middle well off the true one can give the opposite arc.
@@ -1794,7 +1823,15 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         let c = place(f, pcbnew.geom.mid(p, q))
         let deg = if f.fp == NONE { 0.0 } else { f.deg }
         if corner > 0 {
-            if level(f, corner) {
+            if level(f, corner) && fill && r == 0 {
+                // With a pen the arcs of the border cover the difference; without one KiCad's few corners are all there is.
+                let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), e, 0)
+                corner = std.num.min(grown(corner, if f.fp == NONE { 1.0 } else { std.f64.abs(f.sx) }), std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2)
+                let first = b.geo.pts.len()
+                for v in pcbnew.parts.box_outline(bb, corner, b.setup.max_error) { b.geo.pts.push(v) }
+                let id = b.geo.seal(first, 0, true, true)
+                b.geo.prims[id].smooth = chamfered(mut b, pcbnew.geom.mid(a, e), (bb.x1 - bb.x0) / 2, (bb.y1 - bb.y0) / 2, 0.0, 0, corner, [false, false, false, false])
+            } else if level(f, corner) {
                 let k = if f.fp == NONE { 1.0 } else { std.f64.abs(f.sx) }
                 corner = grown(corner, k)
                 let id = chamfered(mut b, c, grown(abs(q.x - p.x) / 2, k), grown(abs(q.y - p.y) / 2, k), deg, 0, corner, [false, false, false, false])
@@ -1809,6 +1846,7 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
                     b.geo.pts.push(place(f, pcbnew.geom.add(hub, v)))
                 }
                 let _ = b.geo.seal(first, r, true, fill)
+                a = b.geo.pts[first]
             }
         } else {
             let first = b.geo.pts.len()
@@ -2032,6 +2070,7 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.sub = b.shapes.len()
     let shape = got.0
     shape.hatched = hatched
+    shape.orphan = kid(d, i, "net") == NONE
     b.shapes.push(shape)
     let _ = put(mut b, move it)
 }
@@ -3656,6 +3695,12 @@ priv fn mm_field(v: view std.json.Value, key: str, old: i64) -> i64 {
     pcbnew.geom.round(f * 1000000.0)
 }
 
+/// A design rule. KiCad puts one outside its limits back to the default.
+priv fn rule_field(v: view std.json.Value, key: str, old: i64, plain: i64, least: i64, most: i64) -> i64 {
+    let n = mm_field(v, key, old)
+    if n < least || n > most { plain } else { n }
+}
+
 /// The same where KiCad drops the rest instead of rounding.
 priv fn cut_field(v: view std.json.Value, key: str, old: i64) -> i64 {
     let .Some(x) = v.get_view(key) else { return old }
@@ -3692,7 +3737,7 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("rules") is .Some(r) {
-        b.max_error = mm_field(r, "max_error", b.max_error)
+        b.max_error = rule_field(r, "max_error", b.max_error, 5000, 100, 1000000)
         if r.get_view("use_height_for_length_calcs") is .Some(h) { b.use_height = h.as_bool() ?? true }
         // Schema 1 -> 2 migration (board_design_settings.cpp:1150): old .kicad_pro files
         // stored mask margins in design_settings.rules; schema 2+ keep them in the board file.
@@ -3769,30 +3814,38 @@ pub fn apply_project_setup(mut setup: Setup, root: std.json.Value) {
             if kind == "td_t_junction" { read_drop_style(mut setup.junction_drops, e) }
         }
     }
+    let version: i64 = -1
+    if ds.get_view("meta") is .Some(meta) { if meta.get_view("version") is .Some(v) { version = v.as_i64() ?? -1 } }
+    let renamed = version >= 0 && version < 4
     if ds.get_view("rules") is .Some(r) {
-        setup.clearance = mm_field(r, "min_clearance", setup.clearance)
-        setup.connection = mm_field(r, "min_connection", setup.connection)
-        setup.edge = mm_field(r, "min_copper_edge_clearance", setup.edge)
-        setup.hole_clearance = mm_field(r, "min_hole_clearance", setup.hole_clearance)
-        setup.hole_to_hole = mm_field(r, "min_hole_to_hole", setup.hole_to_hole)
-        setup.uvia_diameter = mm_field(r, "min_microvia_diameter", setup.uvia_diameter)
-        setup.uvia_drill = mm_field(r, "min_microvia_drill", setup.uvia_drill)
-        setup.silk_clearance = mm_field(r, "min_silk_clearance", setup.silk_clearance)
-        setup.text_height = mm_field(r, "min_text_height", setup.text_height)
-        setup.text_thickness = mm_field(r, "min_text_thickness", setup.text_thickness)
-        setup.hole = mm_field(r, "min_through_hole_diameter", setup.hole)
-        setup.track = mm_field(r, "min_track_width", setup.track)
-        setup.ring = mm_field(r, "min_via_annular_width", setup.ring)
-        setup.via = mm_field(r, "min_via_diameter", setup.via)
-        setup.max_error = mm_field(r, "max_error", setup.max_error)
-        setup.mask_to_copper = mm_field(r, "solder_mask_to_copper_clearance", setup.mask_to_copper)
-        if r.get_view("min_resolved_spokes") is .Some(s) { setup.spokes = s.as_i64() ?? setup.spokes }
+        setup.clearance = rule_field(r, "min_clearance", setup.clearance, 0, 0, 25000000)
+        setup.connection = rule_field(r, "min_connection", setup.connection, 0, 0, 100000000)
+        setup.edge = rule_field(r, "min_copper_edge_clearance", setup.edge, 500000, -10000, 25000000)
+        setup.hole_clearance = rule_field(r, "min_hole_clearance", setup.hole_clearance, 250000, 0, 100000000)
+        setup.hole_to_hole = rule_field(r, "min_hole_to_hole", setup.hole_to_hole, 250000, 0, 10000000)
+        setup.uvia_diameter = rule_field(r, "min_microvia_diameter", setup.uvia_diameter, 200000, 0, 10000000)
+        setup.uvia_drill = rule_field(r, "min_microvia_drill", setup.uvia_drill, 100000, 0, 10000000)
+        setup.silk_clearance = rule_field(r, "min_silk_clearance", setup.silk_clearance, 0, -10000000, 100000000)
+        setup.text_height = rule_field(r, "min_text_height", setup.text_height, 800000, 0, 100000000)
+        // Schema 4 renamed this one. KiCad renames it in older files on loading, and no longer knows the old name.
+        let thin = if renamed && r.get_view("min_silk_line_width").is_none() { "min_text_thickness" } else { "min_silk_line_width" }
+        setup.text_thickness = rule_field(r, thin, setup.text_thickness, 80000, 0, 25000000)
+        setup.hole = rule_field(r, "min_through_hole_diameter", setup.hole, 300000, 0, 25000000)
+        setup.track = rule_field(r, "min_track_width", setup.track, 200000, 0, 25000000)
+        setup.ring = rule_field(r, "min_via_annular_width", setup.ring, 100000, 0, 25000000)
+        setup.via = rule_field(r, "min_via_diameter", setup.via, 500000, 0, 25000000)
+        setup.max_error = rule_field(r, "max_error", setup.max_error, 5000, 100, 1000000)
+        setup.mask_to_copper = rule_field(r, "solder_mask_to_copper_clearance", setup.mask_to_copper, 0, 0, 25000000)
+        if r.get_view("min_resolved_spokes") is .Some(s) {
+            let n = s.as_i64() ?? setup.spokes
+            setup.spokes = if n < 0 || n > 99 { 2 } else { n }
+        }
     }
     if ds.get_view("rule_severities") is .Some(s) {
         if s is .Object { keys, values } {
             for i in 0..keys.len() {
                 // The old text_thickness rule became line_width in KiCad 10.
-                if keys[i] == "text_thickness" && s.get_view("line_width").is_none() {
+                if renamed && keys[i] == "text_thickness" && s.get_view("line_width").is_none() {
                     setup.severities.insert("line_width", values[i].as_str() ?? "error")
                 } else { setup.severities.insert(keys[i].clone(), values[i].as_str() ?? "error") }
             }

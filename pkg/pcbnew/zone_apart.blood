@@ -1,0 +1,284 @@
+/// Large joins and cuts of loose rings, taken apart into groups that don't touch each other. Clipper places a corner
+/// by the edges that meet there, so a group comes out by itself as it would among the others.
+namespace pcbnew.polygon
+
+priv const STEP: u64 = 16
+/// Below this many corners taking it apart costs more than it saves.
+priv const WIDE: u64 = 40000
+/// Rings whose edges come this near each other are done together. Clipper moves a corner by less than two.
+priv const NEAR: i64 = 5
+/// Edges are taken together only while the box round them stays this narrow one way.
+priv const FAT: i64 = 500000
+
+/// Rings to be joined or cut on their own. `frame` goes round them where they lie within others.
+struct Bunch { priv a: Vec<Vec<Point>>, priv b: Vec<Vec<Point>>, priv lo: Point, priv hi: Point, priv keep_straight: bool }
+
+priv fn root(mut up: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while up[r] != r { r = up[r] }
+    let k = i
+    while up[k] != r { let next = up[k]; up[k] = r; k = next }
+    r
+}
+
+/// How often the rings that come after an edge box run round a point: crossings of a line from it to the right.
+priv struct Around { a: i64 = 0, b: i64 = 0 }
+
+/// The sides of a group by height.
+priv struct Sides { lo: i64, hi: i64, step: i64, starts: Vec<u64>, sides: Vec<(u64, u64)> }
+
+priv fn sides_of(rings: Vec<Vec<Point>>, group: Vec<u64>, lo: i64, hi: i64) -> Sides {
+    let n: u64 = 0
+    for r in group { n += rings[r].len() }
+    // Few enough that a long side isn't in thousands of them.
+    let count = n / 64 + 1
+    let step = (hi - lo) / count.to_i64() + 1
+    // First how many sides each row has, then the sides.
+    let starts: Vec<u64> = Vec.filled(count + 1, 0)
+    for r in group {
+        for i in 0..rings[r].len() {
+            let (from, to) = rows_of(rings[r][i].y - lo, rings[r][(i + 1) % rings[r].len()].y - lo, step)
+            for k in from..to + 1 { starts[k + 1] += 1 }
+        }
+    }
+    for k in 0..count { starts[k + 1] += starts[k] }
+    let next = starts.clone()
+    let sides: Vec<(u64, u64)> = Vec.filled(starts[count], (0, 0))
+    for r in group {
+        for i in 0..rings[r].len() {
+            let (from, to) = rows_of(rings[r][i].y - lo, rings[r][(i + 1) % rings[r].len()].y - lo, step)
+            for k in from..to + 1 { sides[next[k]] = (r, i); next[k] += 1 }
+        }
+    }
+    Sides { lo, hi, step, starts: move starts, sides: move sides }
+}
+
+priv fn rows_of(a: i64, b: i64, step: i64) -> (u64, u64) { ((std.num.min(a, b) / step).to_u64(), (std.num.max(a, b) / step).to_u64()) }
+
+/// How often the group runs round a point that isn't on it.
+priv fn Sides.round(s: Sides, rings: Vec<Vec<Point>>, first_b: u64, p: Point) -> Around {
+    let round = Around {}
+    if p.y < s.lo || p.y > s.hi { return round }
+    let row = ((p.y - s.lo) / s.step).to_u64()
+    for i in s.starts[row]..s.starts[row + 1] {
+        let (r, k) = s.sides[i]
+        let from = rings[r][k]
+        let to = rings[r][(k + 1) % rings[r].len()]
+        if (from.y <= p.y) == (to.y <= p.y) { continue }
+        let side = cross(sub(to, from), sub(p, from))
+        let turn: i64 = if from.y <= p.y { if side > 0 { 1 } else { 0 } } else if side < 0 { -1 } else { 0 }
+        if r < first_b { round.a += turn } else { round.b += turn }
+    }
+    round
+}
+
+fn apart(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, keep_straight: bool, least: u64) -> Vec<Bunch> needs { Loom } {
+    let rings: Vec<Vec<Point>> = []
+    for ring in a { if ring.len() > 2 { rings.push(ring.clone()) } }
+    let first_b = rings.len()
+    for ring in b { if ring.len() > 2 { rings.push(ring.clone()) } }
+    let runs: Vec<kicad_geom.Box> = []
+    let of: Vec<u64> = []
+    for r in 0..rings.len() {
+        let n = rings[r].len()
+        let from: u64 = 0
+        while from < n {
+            let lo = rings[r][from]
+            let hi = lo
+            let to = from
+            while to < n && to < from + STEP {
+                let p = rings[r][(to + 1) % n]
+                let low = point(std.num.min(lo.x, p.x), std.num.min(lo.y, p.y))
+                let high = point(std.num.max(hi.x, p.x), std.num.max(hi.y, p.y))
+                // A box round a whole outline would touch all that lies within it.
+                if to > from && std.num.min(high.x - low.x, high.y - low.y) > FAT { break }
+                lo = low
+                hi = high
+                to += 1
+            }
+            runs.push(kicad_geom.bounds(kicad_geom.Point { x: lo.x, y: lo.y }, kicad_geom.Point { x: hi.x, y: hi.y }))
+            of.push(r)
+            from = to
+        }
+    }
+    let up: Vec<u64> = []
+    for r in 0..rings.len() { up.push(r) }
+    for (i, j) in Loom.meeting(runs, of, NEAR) {
+        let x = root(mut up, i)
+        let y = root(mut up, j)
+        if x != y { up[std.num.max(x, y)] = std.num.min(x, y) }
+    }
+    let of_ring: Vec<u64> = []
+    let members: Vec<Vec<u64>> = []
+    for r in 0..rings.len() {
+        let h = root(mut up, r)
+        // The first ring of a group is its root.
+        if h == r { of_ring.push(members.len()); members.push([r]) } else {
+            let g = of_ring[h]
+            of_ring.push(g)
+            members[g].push(r)
+        }
+    }
+    // Only what a group lies within the box of can go round it.
+    let boxes: Vec<kicad_geom.Entry> = []
+    for g in 0..members.len() {
+        let lo = rings[members[g][0]][0]
+        let hi = lo
+        for r in members[g] { for p in rings[r] {
+            lo = point(std.num.min(lo.x, p.x), std.num.min(lo.y, p.y))
+            hi = point(std.num.max(hi.x, p.x), std.num.max(hi.y, p.y))
+        } }
+        boxes.push(kicad_geom.Entry { area: kicad_geom.bounds(kicad_geom.Point { x: lo.x, y: lo.y }, kicad_geom.Point { x: hi.x, y: hi.y }), id: g })
+    }
+    let spans: Vec<kicad_geom.Box> = []
+    for e in boxes { spans.push(e.area) }
+    let round_all = kicad_geom.pack(move boxes)
+    let sides: Vec<Option<Sides>> = []
+    for _ in members { sides.push(.None) }
+    // What lies round each group is the same all over it.
+    let groups: Vec<(u64, i64, i64, i64, u64)> = []
+    for h in 0..members.len() {
+        let p = rings[members[h][0]][0]
+        let spot = kicad_geom.Point { x: p.x, y: p.y }
+        let deep: u64 = 0
+        let sum = Around {}
+        for g in kicad_geom.query(round_all, kicad_geom.bounds(spot, spot)) {
+            if g == h { continue }
+            if sides[g] is .None { sides[g] = .Some(sides_of(rings, members[g], spans[g].lo.y, spans[g].hi.y)) }
+            let turns = if sides[g] is .Some(s) { s.round(rings, first_b, p) } else { Around {} }
+            if turns.a != 0 || turns.b != 0 { deep += 1; sum.a += turns.a; sum.b += turns.b }
+        }
+        // An island in a hole has as much round it as the copper round the hole, but lies deeper. Together, without the
+        // hole, they would be one.
+        groups.push((deep, sum.a, sum.b, p.x, h))
+    }
+    groups.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)).then(x.2.cmp(y.2)).then(x.3.cmp(y.3)).then(x.4.cmp(y.4)) }
+    let total: u64 = 0
+    for ring in rings { total += ring.len() }
+    let share = std.num.max(total / 48, least)
+    let out: Vec<Bunch> = []
+    let i: u64 = 0
+    while i < groups.len() {
+        let (deep, wa, wb, _, _) = groups[i]
+        let bunch = Bunch { a: [], b: [], lo: rings[members[groups[i].4][0]][0], hi: rings[members[groups[i].4][0]][0], keep_straight }
+        let size: u64 = 0
+        while i < groups.len() && groups[i].0 == deep && groups[i].1 == wa && groups[i].2 == wb && size < share {
+            for r in members[groups[i].4] {
+                for p in rings[r] {
+                    bunch.lo = point(std.num.min(bunch.lo.x, p.x), std.num.min(bunch.lo.y, p.y))
+                    bunch.hi = point(std.num.max(bunch.hi.x, p.x), std.num.max(bunch.hi.y, p.y))
+                }
+                size += rings[r].len()
+                if r < first_b { bunch.a.push(rings[r].clone()) } else { bunch.b.push(rings[r].clone()) }
+            }
+            i += 1
+        }
+        for _ in 0..wa.abs() { bunch.a.push(frame(bunch.lo, bunch.hi, 1000, wa > 0)) }
+        for _ in 0..wb.abs() { bunch.b.push(frame(bunch.lo, bunch.hi, 3000, wb > 0)) }
+        out.push(move bunch)
+    }
+    out
+}
+
+priv fn frame(lo: Point, hi: Point, by: i64, positive: bool) -> Vec<Point> {
+    let ring = rectangle(lo.x - by, lo.y - by, hi.x + by, hi.y + by)
+    if positive { ring } else { [ring[3], ring[2], ring[1], ring[0]] }
+}
+
+fn Bunch.done(s: Bunch, how: kicad_geom.clip.Joining) -> Vec<Vec<Point>> {
+    let c = kicad_geom.clip.Clip.new(s.keep_straight)
+    for ring in clip_rings(s.a) { c.add(ring, false) }
+    for ring in clip_rings(s.b) { c.add(ring, true) }
+    let out: Vec<Vec<Point>> = []
+    for path in c.paths(how, .NonZero) {
+        if path.len() < 3 { continue }
+        let ring: Vec<Point> = Vec.with_capacity(path.len())
+        let within = true
+        for p in path {
+            // Nothing but a frame stands out.
+            if p.x < s.lo.x - 500 || p.x > s.hi.x + 500 || p.y < s.lo.y - 500 || p.y > s.hi.y + 500 { within = false; break }
+            ring.push(point(p.x, p.y))
+        }
+        if within { out.push(move ring) }
+    }
+    out
+}
+
+/// `clipped` (with `keep_straight`) and `boolean` for sets that may be large.
+fn joined(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op, keep_straight: bool) -> Vec<Vec<Point>> needs { Loom } {
+    let n: u64 = 0
+    for ring in a { n += ring.len() }
+    for ring in b { n += ring.len() }
+    if n < WIDE { return if keep_straight { clipped(a, b, op) } else { boolean(a, b, op) } }
+    let out = Loom.clip(apart(a, b, keep_straight, 1500), match op { .Union => .Union, .Intersection => .Intersect, .Difference => .Subtract, .Xor => .Exclusive })
+    // Clipper finds rings from the largest y up.
+    let order: Vec<(i64, i64, u64)> = []
+    for i in 0..out.len() {
+        let low = out[i][0]
+        for p in out[i] { if p.y > low.y || (p.y == low.y && p.x < low.x) { low = p } }
+        order.push((-low.y, low.x, i))
+    }
+    order.sort()
+    let sorted: Vec<Vec<Point>> = []
+    for o in order { sorted.push(std.mem.take(mut out[o.2])) }
+    sorted
+}
+
+// From its lowest point on, so that where a ring starts doesn't count.
+priv fn settled_ring(ring: Vec<Point>) -> Vec<(i64, i64)> {
+    let first: u64 = 0
+    for i in 0..ring.len() { if ring[i].x < ring[first].x || (ring[i].x == ring[first].x && ring[i].y < ring[first].y) { first = i } }
+    let out: Vec<(i64, i64)> = []
+    for i in 0..ring.len() { let p = ring[(first + i) % ring.len()]; out.push((p.x, p.y)) }
+    out
+}
+
+priv fn settled_rings(rings: Vec<Vec<Point>>) -> Vec<Vec<(i64, i64)>> {
+    let out: Vec<Vec<(i64, i64)>> = []
+    for ring in rings { if ring.len() > 2 { out.push(settled_ring(ring)) } }
+    out.sort()
+    out
+}
+
+test "rings taken apart come out corner for corner as they do together" {
+    let seed: i64 = 12345
+    let bunches: u64 = 0
+    for round in 0i64..12 {
+        let a: Vec<Vec<Point>> = [rectangle(0, 0, 100000000, 100000000)]
+        let b: Vec<Vec<Point>> = []
+        for i in 0i64..90 {
+            let ring: Vec<Point> = []
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let x = seed / 7 % 104000000 - 2000000
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let y = seed / 7 % 104000000 - 2000000
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let r = 200000 + seed / 7 % (if i % 30 == 0 { 30000000 } else { 2500000 })
+            for k in 0..20 {
+                let turn = (if i % 3 == 0 { -1.0 } else { 1.0 }) * k.to_f64() * 0.3141592653589793
+                ring.push(point(x + std.f64.round(r.to_f64() * std.f64.cos(turn)).to_i64(), y + std.f64.round(r.to_f64() * std.f64.sin(turn)).to_i64()))
+            }
+            // Some of the copper is holes, and some lies in them again.
+            if i % 2 == 0 { b.push(ring) } else { a.push(ring) }
+        }
+        let parts = provide { Loom.InTurn } { apart(a, b, true, 1) }
+        bunches += parts.len()
+        for op in [Op.Union, Op.Difference, Op.Intersection] {
+            let how: kicad_geom.clip.Joining = match op { .Union => .Union, .Intersection => .Intersect, .Difference => .Subtract, .Xor => .Exclusive }
+            let mine: Vec<Vec<Point>> = []
+            for part in parts { for ring in part.done(how) { mine.push(ring.clone()) } }
+            assert settled_rings(mine) == settled_rings(clipped(a, b, op))
+        }
+    }
+    assert bunches > 200
+}
+
+test "an island in a hole isn't taken for part of the copper round the hole" {
+    let a: Vec<Vec<Point>> = [rectangle(0, 0, 9000000, 9000000), frame(point(2000000, 2000000), point(7000000, 7000000), 0, false), rectangle(4000000, 4000000, 5000000, 5000000)]
+    let b: Vec<Vec<Point>> = [rectangle(4400000, 4400000, 4600000, 4600000)]
+    for least in [1u64, 1000] {
+        let mine: Vec<Vec<Point>> = []
+        for part in provide { Loom.InTurn } { apart(a, b, true, least) } { for ring in part.done(.Subtract) { mine.push(ring.clone()) } }
+        assert settled_rings(mine) == settled_rings(clipped(a, b, .Difference))
+    }
+}

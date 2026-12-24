@@ -19,28 +19,31 @@ fn projected_height(prims: [GlbPrim], m: [f64], sign: f64, mm: f32 = 1000.0) -> 
     highest
 }
 
-enum MeshStatus { Unstarted, Failed, Ready }
-struct HeightJob { indices: Vec<u64> = [] }
+enum MeshStatus { Unstarted, Failed, Ready, RetryLegacy }
+struct HeightJob { indices: Vec<u64> = [], bytes: u64 }
 
 // One frame owns each running process. Start the rest of a bounded batch
 // before waiting. Heights use triangle surfaces only, so omit loose edges.
-fn mesh_batch(program: str, paths: [str], prefix: str, i: u64, mut states: [MeshStatus]) needs { std.sys.Process } {
+fn mesh_batch(program: str, paths: [str], prefix: str, i: u64, mut states: [MeshStatus], free_edges: bool = false) needs { std.sys.Process } {
     if i >= paths.len() { return }
     let input = paths[i]
     if input.is_empty() {
-        mesh_batch(program,paths,prefix,i+1,mut states)
+        mesh_batch(program,paths,prefix,i+1,mut states,free_edges)
         return
     }
     let cmd = std.sys.command(program)
     cmd.args = [input.clone(), "$prefix-$i.glb", "--linear", "0.14", "--angular", "0.5235987755982988"]
+    if free_edges { cmd.args.push("--free-edges") }
     let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
     })
-    mesh_batch(program,paths,prefix,i+1,mut states)
+    mesh_batch(program,paths,prefix,i+1,mut states,free_edges)
     match move result {
         .Ok(child) => {
             let status = std.sys.IoChild.wait_within(mut child,60000000000) ?? .None
-            states[i] = if status is .Some(.Code { code: 0 }) { MeshStatus.Ready } else { MeshStatus.Failed }
+            states[i] = if status is .Some(.Code { code: 0 }) { MeshStatus.Ready }
+                else if free_edges && status is .Some(.Code { code: 2 }) { MeshStatus.RetryLegacy }
+                else { MeshStatus.Failed }
             std.sys.IoChild.abort(move child)
         }
         .Err(_) => {}
@@ -150,10 +153,22 @@ pub fn odb_heights(src: str, dir: str) -> Map<str,i64> needs { std.sys.Process, 
         let id = index.lookup(p.resolved_path) ?? jobs.len()
         if id == jobs.len() {
             index.insert(p.resolved_path.clone(),id)
-            jobs.push(HeightJob {})
+            let bytes: u64 = 0
+            let suffix = p.resolved_path.lower()
+            if suffix.ends_with(".step") || suffix.ends_with(".stp") {
+                if p.embedded {
+                    let (start,end) = embedded.lookup(p.resolved_path) ?? (0,0)
+                    bytes = end - start
+                } else if (try std.sys.Fs.stat(p.resolved_path)).ok() is .Some(st) { bytes = st.len }
+            }
+            jobs.push(HeightJob { bytes })
         }
         jobs[id].indices.push(i)
     }
+    // Group similarly sized STEP inputs so one slow mesh does not leave
+    // the other three slots idle at the end of every batch. The per-part
+    // maximum is independent of processing order.
+    jobs.sort_by { a, b => b.bytes.cmp(a.bytes) }
     let heights: Map<str,i64> = Map.new()
     let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let seed = std.sys.Fs.temp_seed("height")
