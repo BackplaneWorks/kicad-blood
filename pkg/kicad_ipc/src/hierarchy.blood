@@ -1,0 +1,116 @@
+/// An instance has its own UUID path and page even when several parents
+/// reference the same sheet file. Cache the definitions, never the instances.
+namespace kicad_ipc
+
+priv struct Hierarchy {
+    project: str
+    definitions: Map<str, Vec<eeschema.schematic.SubSheet>>
+    active: Set<str>
+    paths: Set<str>
+}
+
+priv struct SheetRef {
+    file: str
+    name: str
+    page: str
+    path: str
+    human: str
+}
+
+priv fn pack_sheet(mut h: Hierarchy, ref: SheetRef, file: str, depth: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failed } {
+    if depth > 64 || h.paths.len() >= 65536 || !h.active.insert(file.clone()) {
+        fail Failed { why: "recursive or oversized hierarchy at $file" }
+    }
+    let _ = h.paths.insert(ref.path.clone())
+    let path = std.bytes.Bytes.new()
+    for id in ref.path.split("/") { if !id.is_empty() { put_id(mut path, 1, id) } }
+    put_text(mut path, 2, ref.human)
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, path)
+    put_text(mut o, 2, ref.name)
+    put_text(mut o, 3, ref.file)
+    put_text(mut o, 4, ref.page)
+    if !h.definitions.contains(file) {
+        let sheet = eeschema.schematic.load_schematic_file(file) catch { e => fail Failed { why: e.msg.clone() } }
+        h.definitions.insert(file.clone(), sheet.sheets.clone())
+    }
+    let children: Vec<SheetRef> = []
+    if h.definitions.lookup(file) is .Some(subs) {
+        for sub in subs {
+            let page = ""
+            for instance in sub.instances {
+                if instance.path != ref.path || instance.page.is_empty() { continue }
+                page = instance.page.clone()
+                if instance.project == h.project { break }
+            }
+            let name = if sub.name.is_empty() { stem(cut(sub.file).1) } else { sub.name.clone() }
+            children.push(SheetRef { file: sub.file.clone(), name: name.clone(), page, path: "${ref.path}/${sub.uuid}", human: "${ref.human}$name/" })
+        }
+    }
+    children.sort_by { a, b =>
+        let x = std.num.parse_u64(a.page) ?? 18446744073709551615
+        let y = std.num.parse_u64(b.page) ?? 18446744073709551615
+        if x == y { a.page.cmp(b.page) } else { x.cmp(y) }
+    }
+    let dir = cut(file).0
+    for child in children {
+        let next = std.path.normalize(std.path.join(dir, child.file))
+        put_message(mut o, 5, pack_sheet(mut h, child, next, depth + 1)?)
+    }
+    let _ = h.active.remove(file)
+    o
+}
+
+priv fn top_sheets(d: Open, uuid: str) -> Vec<SheetRef> needs { std.sys.Fs } {
+    let roots: Vec<SheetRef> = []
+    let data = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? "{}"
+    let project = std.json.Value.parse(data) ?? std.json.Value.Null
+    if project.get_view("schematic") is .Some(settings) {
+        if settings.get_view("top_level_sheets") is .Some(rows) {
+            for i in 0..rows.len() {
+                let .Some(row) = rows.at_view(i) else { continue }
+                let file = js(row, "filename")
+                if file.is_empty() { continue }
+                let id = js(row, "uuid")
+                if id.is_empty() || id == "00000000-0000-0000-0000-000000000000" {
+                    if file == d.file { id = uuid.clone() }
+                    else { continue }
+                }
+                let name = js(row, "name")
+                if name.is_empty() { name = stem(cut(file).1) }
+                roots.push(SheetRef { file, name, page: "${i + 1}", path: "/$id", human: "/" })
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(SheetRef { file: d.file.clone(), name: d.project.clone(), page: "1", path: "/$uuid", human: "/" })
+    }
+    roots
+}
+
+priv fn hierarchy_reply(d: Open, spec: [u8]) -> Reply needs { std.sys.Fs } {
+    let project = part(spec, 5)
+    let name = text(project, 1)
+    let folder = text(project, 2)
+    if name != d.project { return refuse(BAD, "the requested project $name is not open") }
+    if folder != d.dir { return refuse(BAD, "the requested project $name is not open at path $folder") }
+    let live = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render the schematic") }
+    let sheet = eeschema.schematic.parse_schematic_str(live, d.path) catch { e => return refuse(BAD, e.msg) }
+    let h = Hierarchy { project: name.clone(), definitions: Map.new(), active: Set.new(), paths: Set.new() }
+    let file = std.path.normalize(d.path)
+    h.definitions.insert(file.clone(), sheet.sheets.clone())
+    let o = std.bytes.Bytes.new()
+    put_part(mut o, 1, spec)
+    for root in top_sheets(d, sheet.uuid) {
+        let top_path = std.path.normalize(std.path.join(d.dir, root.file))
+        let tree = pack_sheet(mut h, root, top_path, 0) catch { Failed { why } => return refuse(BAD, why) }
+        put_message(mut o, 2, tree)
+    }
+    if has(spec, 3) {
+        let ids = part(spec, 3)
+        let wanted = ""
+        for f in every(ids, 1) { wanted.push("/${text(ids[f.from..f.to], 1)}") }
+        if !h.paths.contains(wanted) { return refuse(BAD, "the requested sheet path $wanted is not valid for this schematic") }
+    }
+    good("kiapi.schematic.commands.SchematicHierarchyResponse", move o)
+}
