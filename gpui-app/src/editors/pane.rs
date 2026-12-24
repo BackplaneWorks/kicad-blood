@@ -522,6 +522,19 @@ impl Sheet {
         self.scene.presence.extend(others);
         taken.into_iter().map(|t| t.displaced_actor_id).chain(also).chain(self.doc.take_displaced()).next()
     }
+    /// Has what is dragged on a board follow the cursor.
+    fn drag_along(&mut self) -> Result<(), String> {
+        if let Some((id, at)) = self.tools.to_hold() {
+            let held = self.doc.hold_track(id, at);
+            self.tools.take_hold(held.as_ref().ok().cloned().flatten());
+            held?;
+        }
+        if let Some(held) = self.tools.has_hold() {
+            let lead = self.doc.drag_lead(held, self.tools.at(), self.tools.way)?;
+            self.tools.led(lead);
+        }
+        Ok(())
+    }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
         (&mut self.tools, Pick { doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
@@ -922,6 +935,7 @@ fn op_name(edit: &Edit) -> &'static str {
     match edit {
         Edit::Move { .. } => "move",
         Edit::Drag { .. } => "drag",
+        Edit::DragTrack { .. } => "drag_track",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",
         Edit::Delete { .. } => "delete",
@@ -3336,6 +3350,10 @@ impl KicadBloodPane {
                 Ok(pulled) => sheet.tools.pull(pulled),
                 Err(why) => self.message = Some(why),
             }
+        }
+        let Ok(sheet) = self.sheet() else { return };
+        if !schematic && let Err(why) = sheet.drag_along() {
+            self.message = Some(why);
         }
         let Ok(sheet) = self.sheet() else { return };
         if sheet.tools.guided() {

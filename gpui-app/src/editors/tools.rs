@@ -2,7 +2,7 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left, Oval};
-use crate::engine::{Drawn, Pulled, dimensions::{self, Dimension, Kind}};
+use crate::engine::{Dragged, Drawn, Held, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -213,6 +213,8 @@ pub struct Part {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Edit {
     Move { ids: Vec<u64>, delta: XY },
+    /// Drag a track or a via of a board from one point to another with what is joined to it.
+    DragTrack { id: u64, from: XY, to: XY, #[serde(default)] way: Way },
     /// Move, keeping attached wires or tracks connected.
     Drag { ids: Vec<u64>, delta: XY },
     Rotate { ids: Vec<u64>, center: XY, degrees: f64 },
@@ -534,7 +536,8 @@ pub struct Mods {
 }
 
 /// What a track being drawn does about what is in its way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Way {
     #[default]
     Walk,
@@ -665,6 +668,11 @@ pub struct Tools {
     pub keeps_wires: bool,
     /// What comes along with the selection that is dragged.
     pulled: Option<Pulled>,
+    /// The track or via that is dragged, once looked up, where it was taken hold of, and where it
+    /// last had room.
+    held: Option<Option<Held>>,
+    grabbed: XY,
+    dragged: Option<Dragged>,
     pub selection: BTreeSet<u64>,
     /// The points of the selected item, when it is one that has some.
     pub figure: Option<(u64, Drawn)>,
@@ -723,6 +731,9 @@ impl Default for Tools {
             phase: Phase::Idle,
             keeps_wires: false,
             pulled: None,
+            held: None,
+            grabbed: [0.; 2],
+            dragged: None,
             selection: BTreeSet::new(),
             figure: None,
             grip: None,
@@ -939,7 +950,7 @@ impl Tools {
     /// Escape: drop the operation, then the tool, then the selection, one per press.
     pub fn cancel(&mut self) {
         self.each = None;
-        self.pulled = None;
+        (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.busy() {
             self.phase = Phase::Idle;
         } else if self.mode != Mode::Select {
@@ -972,8 +983,9 @@ impl Tools {
 
     /// `M`, `D` or Ctrl+D: the selection follows the cursor until a click.
     pub fn pick_up(&mut self, drag: bool, copy: bool, doc: &mut dyn Picker) {
+        self.grabbed = self.cursor;
         self.set_mode(Mode::Select);
-        self.pulled = None;
+        (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.ensure_selection(doc) {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
@@ -1131,6 +1143,27 @@ impl Tools {
     pub fn dragged(&self) -> Option<Vec<u64>> {
         let on = self.keeps_wires && self.pulled.is_none() && matches!(self.phase, Phase::Carry { drag: true, .. });
         on.then(|| self.ids())
+    }
+    /// A single thing that the mouse or a key drags on a board, until it is looked up.
+    pub fn to_hold(&self) -> Option<(u64, XY)> {
+        let Phase::Carry { from, drag, picked, copy: false, .. } = self.phase else { return None };
+        let one = self.held.is_none() && self.each.is_none() && (drag || !picked) && self.selection.len() == 1;
+        Some((*self.selection.iter().next().filter(|_| one)?, if picked { from } else { self.grabbed }))
+    }
+    pub fn at(&self) -> XY {
+        self.cursor
+    }
+    pub fn take_hold(&mut self, held: Option<Held>) {
+        self.held = Some(held);
+    }
+    pub fn has_hold(&self) -> Option<&Held> {
+        self.held.as_ref().filter(|_| matches!(self.phase, Phase::Carry { .. }))?.as_ref()
+    }
+    /// Where there is no room it stays as it last was.
+    pub fn led(&mut self, lead: Dragged) {
+        if lead.clear {
+            self.dragged = Some(lead);
+        }
     }
     pub fn pull(&mut self, pulled: Pulled) {
         self.pulled = Some(pulled);
@@ -1347,7 +1380,7 @@ impl Tools {
         match &mut self.phase {
             Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
                 let (from, hit, mods) = (*from, *hit, *mods);
-                self.pulled = None;
+                (self.pulled, self.held, self.dragged) = (None, None, None);
                 self.phase = match hit {
                     Some(id) => {
                         if !self.selection.contains(&id) {
@@ -1366,6 +1399,7 @@ impl Tools {
 
     /// Left button down. `raw` is the pointer for picking, `at` the same point on the grid.
     pub fn down(&mut self, raw: XY, at: XY, clicks: usize, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
+        self.grabbed = raw;
         self.point(at);
         self.in_order();
         if let Phase::Carry { picked: true, .. } = self.phase {
@@ -1727,7 +1761,13 @@ impl Tools {
         let Phase::Carry { from, drag, copy, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return vec![];
         };
+        let (held, dragged) = (self.held.take().flatten(), self.dragged.take());
         self.pulled = None;
+        if held.is_some() && !copy {
+            let id = self.selection.iter().next().copied();
+            let edit = id.zip(dragged).map(|(id, d)| Edit::DragTrack { id, from: self.grabbed, to: d.to, way: self.way });
+            return edit.into_iter().collect();
+        }
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
         self.carry_next();
         if same(delta, [0.; 2]) && !copy {
@@ -1931,6 +1971,13 @@ impl Tools {
             }
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
+            }
+            Phase::Carry { .. } if self.has_hold().is_some() => {
+                let Some(lead) = &self.dragged else { return vec![] };
+                let mut out: Vec<Item> = lead.runs.iter().flat_map(|(layer, width, points)| run(points, *width, color(layer))).collect();
+                out.extend(lead.via.map(|size| item(0xd0d0d0c0, Shape::Circle(lead.to, size / 2., 0.))));
+                out.extend(lead.pushed.iter().map(giving_way));
+                out
             }
             Phase::Carry { from, to, drag, .. } => {
                 let d = sub(*to, *from);

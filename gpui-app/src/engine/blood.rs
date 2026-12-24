@@ -21,8 +21,12 @@ mod board_edits;
 use board_edits::Batch;
 #[path = "fill.rs"]
 mod fill;
+#[path = "drag_shapes.rs"]
+mod drag_shapes;
 #[path = "routing.rs"]
 mod routing;
+#[path = "track_drag.rs"]
+pub(super) mod track_drag;
 #[path = "plates.rs"]
 pub(crate) mod plates;
 #[path = "via_spans.rs"]
@@ -1025,6 +1029,7 @@ impl Doc {
 fn op_label(edit: &Edit) -> &'static str {
     use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
+        Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
         Edit::Drag { .. } => "Drag",
@@ -1136,6 +1141,12 @@ impl Doc {
 impl Session for Doc {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
         self.route_start(path, at, layer, reach)
+    }
+    fn hold_track(&mut self, id: u64, at: XY) -> R<Option<track_drag::Held>> {
+        self.hold_track(id, at)
+    }
+    fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
+        self.drag_lead(held, to, way)
     }
     fn route_lead(
         &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
@@ -1758,6 +1769,10 @@ impl Session for Doc {
             };
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
+        }
+        if let (Edit::DragTrack { id, from, to, way }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.drag_track(*id, *from, *to, *way)?;
+            return self.commit_batch(actor, "Drag", batch);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;

@@ -28,7 +28,7 @@ impl Doc {
         Ok(all[a.min(b)..=a.max(b)].to_vec())
     }
     /// What KiCad and its rules call such a via; nothing for one that goes through.
-    fn sort(&self, span: &Span) -> R<Option<&'static str>> {
+    pub(super) fn sort(&self, span: &Span) -> R<Option<&'static str>> {
         let layers = self.spanned(span)?;
         let outer = layers.iter().any(|l| matches!(l.1, "F.Cu" | "B.Cu"));
         Ok(match (span.micro, layers.len() == self.stack().len(), outer) {
@@ -38,10 +38,13 @@ impl Doc {
             _ => Some("buried"),
         })
     }
+    pub(super) fn via_on(&self, at: XY, span: &Span) -> R<Value> {
+        let layers: u64 = self.spanned(span)?.iter().map(|l| 1u64 << l.0).sum();
+        Ok(json!({ "a": at_nm(at)?, "b": at_nm(at)?, "trace": { "net": 1, "width": units(span.size)?, "layers": layers } }))
+    }
     /// Whether this via fits here, by its own size, hole and layers.
     pub(super) fn span_fits(&mut self, net: &str, at: XY, span: &Span) -> R<bool> {
-        let layers: u64 = self.spanned(span)?.iter().map(|l| 1u64 << l.0).sum();
-        let via = json!({ "a": at_nm(at)?, "b": at_nm(at)?, "trace": { "net": 1, "width": units(span.size)?, "layers": layers } });
+        let via = self.via_on(at, span)?;
         self.rules.via = self.sort(span)?;
         let fits = self.clear(net, &[via], span.drill);
         self.rules.via = None;
