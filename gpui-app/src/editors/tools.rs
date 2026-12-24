@@ -2076,13 +2076,13 @@ impl Tools {
 }
 
 /// The part of an ellipse from towards `start` on to towards `end`.
-fn part(oval: Oval, start: XY, end: XY) -> Oval {
+pub(super) fn part(oval: Oval, start: XY, end: XY) -> Oval {
     let from = oval.angle_to(start, 0.);
     let to = oval.angle_to(end, from + 180.);
     Oval { part: Some([from, if to <= from { to + 360. } else { to }]), ..oval }
 }
 /// As far on the other side of `middle`.
-fn across(middle: XY, p: XY) -> XY {
+pub(super) fn across(middle: XY, p: XY) -> XY {
     [0, 1].map(|i| ((2. * middle[i] - p[i]) * 1e6).round() / 1e6)
 }
 /// Its text while it changes.
