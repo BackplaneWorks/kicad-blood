@@ -529,7 +529,15 @@ UUIDs restored by that undo, in any order. Deleted records reuse their
 original geometry. Surviving tracks keep any later changes. The snapshot
 retains one record per missing original track. Restore batches in reverse
 deletion order. Reopen for a partial undo, an out-of-order undo or a
-UUID reused by an appended track. Resolve item numbers again on success.
+UUID that still belongs to an appended track. Resolve item numbers again on success.
+
+For a mixed edit, keep the original UUIDs separate from the appended
+suffix. For example, to replace an original segment while keeping its
+UUID, call `delete_tracks` first and then append its replacement using
+`splice_tracks`. On undo, remove that suffix with `splice_tracks` before
+calling `restore_tracks`. An unrelated appended segment can remain in
+place. The two calls are independent. Keep previews paused until both
+succeed and reopen from the committed document if either fails.
 
 The deletion replay removed 64 original tracks per board in a private
 document and compared with a fresh parse. It then undid the document
