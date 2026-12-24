@@ -1,0 +1,479 @@
+namespace kicad_cli.gerber;
+
+// Supplement the flat copper artwork with material areas and reference drawings.
+priv struct FlexPlot {
+    tag: str
+    role: str
+    function: str
+    ids: Vec<str> = []
+    attrs: str = ""
+    tab: ApertureTable
+    body: std.bytes.Bytes
+    active: u64 = 0
+}
+
+priv fn sheet(tag: str, role: str, function: str) -> FlexPlot {
+    FlexPlot { tag: tag.clone(), role: role.clone(), function: function.clone(),
+        tab: new_aperture_table(), body: std.bytes.Bytes.new() }
+}
+
+priv fn mm(n: i64) -> str { kicad_cli.model.nm_to_mm_fixed(n,3) }
+priv fn fmt(n: f64, digits: u64) -> str { kicad_cli.model.nm_to_mm_fixed(round_nm(n*1000000.0),digits) }
+priv fn face(top: bool) -> str { if top { "Top" } else { "Bot" } }
+priv fn side(top: bool) -> str { if top { "TOP" } else { "BOT" } }
+priv fn flex_field(v: str) -> str {
+    if v.is_empty() { return "unspecified" }
+    let bytes = std.bytes.of_str(v)
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(if b < 32 || b > 126 || b == 44 || b == 37 || b == 42 { 95 } else { b })
+    }
+    out.to_str() ?? "unspecified"
+}
+
+priv fn FlexPlot.attr(mut p: FlexPlot, key: str, value: str) {
+    p.attrs = "${p.attrs}%TFBackplane.$key,${flex_field(value)}*%\n"
+}
+
+priv fn FlexPlot.area(mut p: FlexPlot, shape: pcbnew.shapes.Poly, positive: bool) {
+    for i in 0..=shape.holes.len() {
+        let pts: Vec<kicad_cli.model.Pt> = []
+        let dark = (i == 0) == positive
+        if !dark { p.body.push_str("%LPC*%\n") }
+        if i == 0 {
+            for q in shape.outline { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
+        } else {
+            for q in shape.holes[i-1] { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
+        }
+        push_region_poly(mut p.body,pts)
+        if !dark { p.body.push_str("%LPD*%\n") }
+    }
+}
+
+priv fn FlexPlot.pen(mut p: FlexPlot, w: i64) {
+    let code = intern_aperture(mut p.tab, "C", w, 0, "NonConductor")
+    emit_dcode(mut p.body,mut p.active,code)
+}
+priv fn FlexPlot.segment(mut p: FlexPlot,x: i64,y: i64,u: i64,v: i64,w: i64) {
+    p.pen(w)
+    push_coord(mut p.body,x,y,"D02")
+    push_coord(mut p.body,u,v,"D01")
+}
+priv fn FlexPlot.dash(mut p: FlexPlot,a: pcbnew.polygon.Point,b: pcbnew.polygon.Point) {
+    let dx = (b.x-a.x).to_f64(); let dy = (b.y-a.y).to_f64()
+    let length = std.f64.sqrt(dx*dx+dy*dy)
+    let t = 0.0
+    while t < length {
+        let end = std.f64.min(t+1000000.0,length)
+        p.segment(a.x+round_nm(dx*t/length),a.y+round_nm(dy*t/length),
+            a.x+round_nm(dx*end/length),a.y+round_nm(dy*end/length),100000)
+        t += 1600000.0
+    }
+}
+priv fn FlexPlot.outline(mut p: FlexPlot,path: [pcbnew.polygon.Point],w: i64) {
+    for i in 0..path.len() {
+        let a = path[i]; let b = path[(i+1)%path.len()]
+        if w == 0 { p.dash(a,b) } else { p.segment(a.x,a.y,b.x,b.y,w) }
+    }
+}
+priv fn FlexPlot.label(mut p: FlexPlot,x: i64,y: i64,h: i64,center: bool,text: str) {
+    let w = (h+4)/8
+    p.pen(w)
+    push_stroke_text(mut p.body,kicad_cli.model.GrText { x,y,angle_mdeg:0,size_x_nm:h,size_y_nm:h,
+        thickness_nm:w, flags:if center { 0 } else { kicad_scene.LEFT }, text:text.clone(),layer:"" })
+}
+
+priv fn materials(s: pcbnew.structure.Structure) -> Vec<FlexPlot> {
+    let plots: Vec<FlexPlot> = []
+    for i in 0..s.regions.len() {
+        let r = s.regions[i]
+        let .Some(k) = pcbnew.structure.stack_at(s,r) else { continue }
+        let stack = s.stacks[k]
+        let kind = if stack.flex { "Flex" } else { "Rigid" }
+        let p = sheet("Zone_${i+1}","stack-region-material-area","Other,Zone-${i+1}-$kind")
+        p.attr("Zone",if r.name.is_empty() { r.id.clone() } else { r.name.clone() })
+        p.attr("Stack",stack.name)
+        p.attr("StackKind",kind)
+        p.attr("ThicknessMM",fmt(pcbnew.structure.stack_mm(stack),3))
+        p.ids.push(r.id.clone())
+        p.area(r.shape,true)
+        plots.push(move p)
+    }
+    for top in [true,false] {
+        let p = sheet("Coverlay_${face(top)}","coverlay-material-area","Other,Coverlay-${face(top)}")
+        for c in s.coverlays {
+            if c.top != top { continue }
+            if p.ids.is_empty() {
+                p.attr("Material",c.material); p.attr("ThicknessMM",mm(c.thickness))
+                p.attr("Adhesive",c.adhesive); p.attr("AdhesiveThicknessMM",mm(c.adhesive_thickness))
+            }
+            p.ids.push(c.id.clone())
+            p.body.push_str("%TOBackplane.Coverlay,${flex_field(c.id)},${flex_field(c.material)},${mm(c.thickness)},RegistrationMM=${mm(c.tolerance)}*%\n")
+            p.area(c.coverage,true)
+            for o in c.openings { p.area(o,false) }
+            p.body.push_str("%TD*%\n")
+        }
+        if !p.ids.is_empty() { plots.push(move p) }
+    }
+    for top in [true,false] {
+        for glue in [false,true] {
+            let tag = if glue { "Stiffener_Adhesive" } else { "Stiffener" }
+            let role = if glue { "stiffener-adhesive-material-area" } else { "stiffener-material-area" }
+            let p = sheet("${tag}_${face(top)}",role,"Other,${tag.replace("_","-")}-${face(top)}")
+            for a in s.stiffeners {
+                if a.top != top || (glue && a.adhesive_thickness <= 0) { continue }
+                let mat = if glue { a.adhesive.clone() } else { a.material.clone() }
+                let size = mm(if glue { a.adhesive_thickness } else { a.thickness })
+                if p.ids.is_empty() {
+                    p.attr("Material",mat); p.attr("ThicknessMM",size)
+                    if !glue { p.attr("ThicknessMinMM",mm(a.thinnest)); p.attr("ThicknessMaxMM",mm(a.thickest)) }
+                }
+                p.ids.push(a.id.clone())
+                p.body.push_str("%TOBackplane.Stiffener,${flex_field(a.id)},${flex_field(mat)},$size,${flex_field(a.role)},${flex_field(a.owner)}*%\n")
+                p.area(a.shape,true)
+                p.body.push_str("%TD*%\n")
+            }
+            if !p.ids.is_empty() { plots.push(move p) }
+        }
+    }
+    for shield in [false,true] {
+        for top in [true,false] {
+            let tag = if shield { "EMI_Shield" } else { "PSA" }
+            let role = if shield { "emi-shield-material-area" } else { "psa-material-area" }
+            let p = sheet("${tag}_${face(top)}",role,"Other,${tag.replace("_","-")}-${face(top)}")
+            for a in s.films {
+                if a.top != top || a.shield != shield { continue }
+                if p.ids.is_empty() { p.attr("Material",a.material); p.attr("ThicknessMM",mm(a.thickness)) }
+                p.ids.push(a.id.clone())
+                let ground = if a.ground.is_empty() { "" } else { ",GND=${flex_field(a.ground)}" }
+                p.body.push_str("%TOBackplane.Film,${flex_field(a.id)},${flex_field(a.material)},${mm(a.thickness)}$ground*%\n")
+                p.area(a.shape,true)
+                p.body.push_str("%TD*%\n")
+            }
+            if !p.ids.is_empty() { plots.push(move p) }
+        }
+    }
+    move plots
+}
+
+priv struct Extent {
+    left: i64 = 9223372036854775807
+    top: i64 = 9223372036854775807
+    right: i64 = -9223372036854775807
+    bottom: i64 = -9223372036854775807
+}
+priv fn Extent.include(mut e: Extent, path: [pcbnew.polygon.Point]) {
+    for q in path {
+        e.left = std.num.min(q.x,e.left); e.right = std.num.max(q.x,e.right)
+        e.top = std.num.min(q.y,e.top); e.bottom = std.num.max(q.y,e.bottom)
+    }
+}
+priv fn average(path: [pcbnew.polygon.Point]) -> (i64,i64) {
+    let x: i64 = 0; let y: i64 = 0
+    for pt in path { x += pt.x; y += pt.y }
+    let n = std.num.max(1,path.len().to_i64()).to_f64()
+    (round_nm(x.to_f64()/n),round_nm(y.to_f64()/n))
+}
+priv fn regions(s: pcbnew.structure.Structure) -> FlexPlot {
+    let p = sheet("Regions_Bends","regions-and-bends-drawing","OtherDrawing,RigidFlex-Regions-Bends")
+    p.attr("Bends","${s.bends.len()}"); p.attr("Zones","${s.regions.len()}")
+    for r in s.regions {
+        let .Some(k) = pcbnew.structure.stack_at(s,r) else { continue }
+        let stack = s.stacks[k]
+        p.ids.push(r.id.clone())
+        p.body.push_str("%TOBackplane.Zone,${flex_field(r.name)},${flex_field(stack.name)}*%\n")
+        p.outline(r.shape.outline,200000)
+        for hole in r.shape.holes { p.outline(hole,200000) }
+        p.body.push_str("%TD*%\n")
+        let at = average(r.shape.outline)
+        if stack.flex {
+            let e = Extent {}; e.include(r.shape.outline)
+            at = ((e.left+e.right)/2,e.top-1000000)
+        }
+        p.label(at.0,at.1,1000000,true,"${r.name} [${stack.name} ${fmt(pcbnew.structure.stack_mm(stack),3)} mm]")
+    }
+    for b in s.bends {
+        p.body.push_str("%TOBackplane.Bend,${flex_field(b.id)},AngleDeg=${fmt(b.angle,2)},InnerRadiusMM=${fmt(b.radius,3)},Sequence=${b.order}*%\n")
+        p.segment(b.start.x,b.start.y,b.end.x,b.end.y,200000)
+        if pcbnew.structure.strip(s,b) is .Some(strip) {
+            let q = strip.outline
+            if q.len() >= 4 { p.dash(q[2],q[3]); p.dash(q[3],q[0]); p.dash(q[1],q[2]) }
+        }
+        p.body.push_str("%TD*%\n")
+        let dx = (b.start.x-b.end.x).to_f64(); let dy = (b.start.y-b.end.y).to_f64()
+        let scale = 1500000.0/std.f64.max(1.0,std.f64.sqrt(dx*dx+dy*dy))
+        p.label(b.start.x+round_nm(dx*scale),b.start.y+round_nm(dy*scale),800000,true,
+            "${b.id} (#${b.order}): ${fmt(b.angle,1)} deg R${fmt(b.radius,2)}")
+    }
+    move p
+}
+
+priv fn ply(row: u64, layer: str, m: pcbnew.structure.Material) -> str {
+    let dk = if m.er > 0.0 { fmt(m.er,2) } else { "-" }
+    let df = if m.loss > 0.0 { fmt(m.loss,4) } else { "-" }
+    "$row\t$layer\t${m.material}\t${m.category}\t${mm(m.thickness)}\t$dk\t$df"
+}
+
+priv fn note_rows(s: pcbnew.structure.Structure, board: kicad_cli.model.BoardModel) -> Vec<(str,bool)> {
+    let rows: Vec<(str,bool)> = [("RIGID-FLEX FABRICATION NOTES",true),("",false)]
+    for stack in s.stacks {
+        let zones = ""
+        for r in s.regions {
+            if r.stack == stack.id {
+                if !zones.is_empty() { zones = "$zones, " }
+                zones = "$zones${r.name}"
+            }
+        }
+        let kind = if stack.flex { "FLEX" } else { "RIGID" }
+        rows.push(("SUB-STACK ${stack.name} ($kind)  TOTAL ${fmt(pcbnew.structure.stack_mm(stack),3)} mm  ZONES: $zones",true))
+        rows.push(("#\tLAYER\tMATERIAL\tTYPE\tTHK mm\tDk\tDf",false))
+        let n: u64 = 1
+        let order: Vec<u64> = []
+        for i in 0..stack.layers.len() {
+            order.push(i)
+            let j = i
+            while j > 0 && stack.layers[order[j-1]].z < stack.layers[i].z {
+                order[j] = order[j-1]; j -= 1
+            }
+            order[j] = i
+        }
+        for i in order {
+            let l = stack.layers[i]
+            let name = "-"
+            for layer in board.layers {
+                if l.copper == layer.id { name = if layer.label.is_empty() { layer.name.clone() } else { layer.label.clone() } }
+            }
+            for m in stack.materials {
+                if m.id == l.material { rows.push((ply(n,name,m),false)); n += 1; break }
+            }
+        }
+        if n == 1 { for m in stack.materials { rows.push((ply(n,"-",m),false)); n += 1 } }
+        rows.push(("",false))
+    }
+    if !s.coverlays.is_empty() {
+        rows.push(("COVERLAY",true))
+        for c in s.coverlays {
+            let n = c.openings.len()
+            let holes = if n == 0 { "no openings" } else if n == 1 { "1 opening" } else { "$n openings" }
+            rows.push(("  ${c.id} ${side(c.top)}: ${c.material} ${mm(c.thickness)} mm + ${c.adhesive} ${mm(c.adhesive_thickness)} mm, $holes, registration +/-${mm(c.tolerance)} mm",false))
+        }
+        rows.push(("",false))
+    }
+    if !s.stiffeners.is_empty() {
+        rows.push(("STIFFENERS",true))
+        for a in s.stiffeners {
+            let extra = if a.role.is_empty() { "" } else { ", ${a.role}" }
+            rows.push(("  ${a.id} ${side(a.top)}: ${a.material} ${mm(a.thickness)} mm (${mm(a.thinnest)}..${mm(a.thickest)}) bonded with ${a.adhesive} ${mm(a.adhesive_thickness)} mm$extra",false))
+        }
+        rows.push(("",false))
+    }
+    if !s.films.is_empty() {
+        rows.push(("PSA / EMI SHIELD FILMS",true))
+        for a in s.films {
+            let kind = if a.shield { "EMI" } else { "PSA" }
+            let g = if a.ground.is_empty() { "" } else { ", grounded to ${a.ground}" }
+            rows.push(("  ${a.id} $kind ${side(a.top)}: ${a.material} ${mm(a.thickness)} mm$g",false))
+        }
+        rows.push(("",false))
+    }
+    if !s.bends.is_empty() {
+        rows.push(("BENDS (flat developed state, neutral-axis allowance)",true))
+        let order: Vec<u64> = []
+        for i in 0..s.bends.len() {
+            order.push(i)
+            let j = i
+            while j > 0 && s.bends[order[j-1]].order > s.bends[i].order { order[j] = order[j-1]; j -= 1 }
+            order[j] = i
+        }
+        for i in order {
+            let b = s.bends[i]
+            let thick = pcbnew.structure.bend_mm(s,b)
+            let neutral = if b.neutral >= 0.0 { b.neutral } else { thick/2.0 }
+            let ratio = if thick > 0.0 { fmt(b.radius/thick,1) } else { "-" }
+            let zone = b.owner.clone()
+            for r in s.regions { if r.id == b.owner { zone = r.name.clone() } }
+            rows.push(("  #${b.order} ${b.id} in $zone: angle ${fmt(b.angle,1)} deg, inner R ${fmt(b.radius,2)} mm, neutral axis +${fmt(neutral,3)} mm, allowance ${fmt(pcbnew.structure.strip_mm(b,thick),3)} mm, min R/t $ratio",false))
+        }
+        rows.push(("",false))
+    }
+    rows.push(("All construction layers are in the flat developed state and register to the copper Gerbers.",false))
+    rows.push(("Bend and zone drawings are reference geometry; they are not milling or copper layers.",false))
+    move rows
+}
+
+priv fn notes(s: pcbnew.structure.Structure, board: kicad_cli.model.BoardModel, outlines: [pcbnew.shapes.Poly]) -> FlexPlot {
+    let p = sheet("Fab_Notes","fabrication-notes-drawing","FabricationDrawing")
+    p.attr("Content","MultiZoneStackup")
+    let e = Extent {}
+    for o in outlines { e.include(o.outline); p.outline(o.outline,200000) }
+    for i in 0..s.regions.len() {
+        let r = s.regions[i]
+        e.include(r.shape.outline)
+        p.outline(r.shape.outline,100000)
+        let at = average(r.shape.outline)
+        p.label(at.0,at.1,1500000,true,"Z${i+1}")
+    }
+    let key = e.top-2000000
+    for a in s.stiffeners {
+        p.outline(a.shape.outline,0)
+        let b = Extent {}; b.include(a.shape.outline)
+        let x = (b.left+b.right)/2
+        p.segment(x,b.top,x,key+600000,100000)
+        p.label(x+400000,key,800000,false,"${a.id} (${a.material} ${side(a.top)})")
+        key -= 1600000
+    }
+    for c in s.coverlays {
+        for o in c.openings {
+            p.outline(o.outline,100000)
+            let b = Extent {}; b.include(o.outline)
+            let x = b.left
+            while x < b.right { p.segment(x,b.top,x,b.bottom,50000); x += 800000 }
+            x = (b.left+b.right)/2
+            p.segment(x,b.top,x,key+600000,100000)
+            p.label(x+400000,key,800000,false,"${c.id} WINDOW (${side(c.top)})")
+            key -= 1600000
+        }
+    }
+    for i in 0..s.bends.len() {
+        let b = s.bends[i]
+        p.dash(b.start,b.end)
+        let low = std.num.max(b.start.y,b.end.y)
+        let y = e.bottom+3000000+i.to_i64()*2500000
+        p.segment(b.start.x,low,b.start.x,y+500000,100000)
+        p.segment(e.left,y,b.start.x,y,100000)
+        p.label((e.left+b.start.x)/2,y-800000,900000,true,"${b.id}: ${mm(b.start.x-e.left)} mm, ${fmt(b.angle,1)} deg, R${fmt(b.radius,2)}")
+    }
+    if !s.bends.is_empty() { p.segment(e.left,e.bottom,e.left,e.bottom+3500000+2500000*s.bends.len().to_i64(),100000) }
+    let rows = note_rows(s,board)
+    let x = e.right+10000000; let y = e.top
+    let width: i64 = 0
+    for row in rows {
+        let n: i64 = 0
+        for _ in row.0.chars() { n += 1 }
+        width = std.num.max(width,n*1104000)
+    }
+    let columns: [i64;7] = [1,4,12,47,61,70,77]
+    for row in rows {
+        if row.1 && y > e.top { p.segment(x,y-1020000,x+width,y-1020000,100000) }
+        if row.0.contains("\t") {
+            let cells = row.0.split("\t")
+            for k in 0..std.num.min(cells.len(),7) { p.label(x+columns[k]*1104000,y,1200000,false,cells[k]) }
+        } else if !row.0.is_empty() { p.label(x,y,if row.1 { 1380000 } else { 1200000 },false,row.0) }
+        y += 2040000
+    }
+    y += 1020000
+    for i in 0..s.regions.len() {
+        let r = s.regions[i]
+        let .Some(k) = pcbnew.structure.stack_at(s,r) else { continue }
+        p.label(x,y,1200000,false,"Z${i+1} = ${r.name} -> ${s.stacks[k].name}")
+        y += 2040000
+    }
+    let left = x-1020000; let right = x+width+1020000; let top = e.top-2040000
+    p.segment(left,top,right,top,100000); p.segment(right,top,right,y,100000)
+    p.segment(right,y,left,y,100000); p.segment(left,y,left,top,100000)
+    move p
+}
+
+@derive(std.Json)
+priv struct Construction {
+    format: str = "backplane-board-construction"
+    version: i64 = 2
+    units: str = "mm"
+    state: str = "flat"
+    gerber_polarity: str = "dark is material; clear is removed material"
+    gerber_spec: str = "Ucamco Gerber Layer Format Specification 2026.05 (X2)"
+    origin_nm: Vec<i64>
+    board: str
+    structure: std.json.Value
+    files: Vec<std.json.Value> = []
+    fabrication_notes: Vec<str>
+}
+
+pub fn construction(board: kicad_cli.model.BoardModel,src: str,path: str,dir: str,aux: bool,job: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(s) = load_structure(path) else { return .None }
+    if pcbnew.structure.is_empty(s) { return .Some(job.clone()) }
+    if !pcbnew.structure.validate(s).is_empty() { return .None }
+    let b = pcbnew.board.parse(src) catch { _ => return .None }
+    let outlines = pcbnew.structure.board_outline(b)
+    if outlines.is_empty() && s.regions.is_empty() { return .None }
+    let plots = materials(s)
+    plots.push(regions(s)); plots.push(notes(s,board,outlines))
+    let manifest = Construction {
+        board:path.clone(), structure:pcbnew.structure.write(s),
+        origin_nm:if aux { [board.aux_x,board.aux_y] } else { [0,0] },
+        fabrication_notes:[
+            "Coverlay, stiffener, adhesive, PSA and EMI files use %TF.FileFunction,Other,<layer>-<side>*% because the Gerber specification defines no dedicated value for them.",
+            "Bend-area Gerbers are reference geometry, not material or machining layers.",
+            "The native copper artwork and all construction Gerbers use the flat developed state.",
+            "Material names, thicknesses, adhesive, bend radius and angle are in structure."
+        ]
+    }
+    let opts = default_options()
+    opts.drill_origin = aux
+    let extra = std.bytes.Bytes.new()
+    for p in plots {
+        let name = "${board.name}-Flex_${p.tag}.gbr"
+        let g = finish(p.tab,p.body,board,"F.Cu",opts,p.function)
+        if p.function.starts_with("OtherDrawing") || p.function == "FabricationDrawing" {
+            g = g.replace("%TF.FilePolarity,Positive*%\n","")
+        }
+        g = g.replace("%FSLAX","%TF.Part,Single*%\n${p.attrs}%FSLAX")
+        std.sys.write_text(std.path.join(dir,name),g) catch { _ => return .None }
+        let row = std.json.object()
+        row.push("path",.Str { value:name.clone() }); row.push("file_function",.Str { value:p.function.clone() }); row.push("role",.Str { value:p.role.clone() })
+        row.push("objects",std.json.Value.parse(std.json.encode(p.ids)) ?? .Null)
+        if p.ids.len() == 1 { row.push("object_id",.Str { value:p.ids[0].clone() }) }
+        manifest.files.push(row.finish())
+        if extra.len() > 0 { extra.push_str(",\n") }
+        extra.push_str("    {\"Path\":${std.json.encode(name)},\"FileFunction\":${std.json.encode(p.function)},\"FilePolarity\":\"Positive\"}")
+    }
+    std.sys.write_text(std.path.join(dir,"board-construction.json"),std.json.encode(manifest)) catch { _ => return .None }
+    if job.is_empty() { return .Some("Exported ${plots.len()} rigid-flex construction Gerber X2 files and manifest") }
+    let end = job.rfind("]") catch { _ => return .None }
+    let prefix = job[0..end].trim()
+    let sep = if prefix.ends_with("[") { "" } else { "," }
+    .Some("$prefix$sep\n${extra.to_str() ?? ""}\n  ]\n}\n")
+}
+
+priv fn load_structure(path: str) -> Option<pcbnew.structure.Structure> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$path.backplane.json") ?? ""
+    if raw.is_empty() { return .Some(pcbnew.structure.Structure {}) }
+    let root = std.json.Value.parse(raw) catch { _ => return .None }
+    let .Some(items) = root.get_view("items") else { return .Some(pcbnew.structure.Structure {}) }
+    let .Some(meta) = items.get_view("root") else { return .Some(pcbnew.structure.Structure {}) }
+    let .Some(info) = meta.get_view("board_structure") else { return .Some(pcbnew.structure.Structure {}) }
+    .Some(pcbnew.structure.parse(info) catch { _ => return .None })
+}
+
+pub fn structure_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = ""; let dir = ""; let export_files = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out(std.bytes.of_str("Usage: pcb structure [--help] [--output OUTPUT_DIR] [--export-fabrication] INPUT_FILE\n")) catch { _ => return 1 }
+            return 0
+        } else if (a == "-o" || a == "--output") && i < args.len() {
+            dir = args[i].clone(); i += 1
+        } else if a == "--export-fabrication" { export_files = true }
+        else if !a.starts_with("-") && path.is_empty() { path = a.clone() }
+        else { return 1 }
+    }
+    if path.is_empty() || (export_files && dir.is_empty()) { return 1 }
+    let src = std.sys.Fs.read_text(path) catch { _ => return 3 }
+    let leaf = kicad_cli.paths.leaf(path)
+    let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len()-10].clone() } else { leaf.clone() }
+    let board = kicad_cli.model.checked_board(src,stem,false) catch { _ => return 3 }
+    let .Some(s) = load_structure(path) else { return 3 }
+    let errors = pcbnew.structure.validate(s)
+    for e in errors { std.sys.Stdio.eprintln(e) }
+    if !errors.is_empty() { return 5 }
+    if export_files && !pcbnew.structure.is_empty(s) {
+        std.sys.Fs.make_dir_all(dir) catch { _ => return 4 }
+        let .Some(message) = construction(board,src,path,dir,false,"") else { return 4 }
+        std.sys.Stdio.write_out(std.bytes.of_str("$message\n")) catch { _ => return 1 }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("Board structure validation passed\n")) catch { _ => return 1 }
+    0
+}
