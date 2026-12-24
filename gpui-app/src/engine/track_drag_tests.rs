@@ -39,7 +39,7 @@ fn ends_beside_the_middle_hold_on_too() {
 }
 
 fn lane(net: &str, points: &[XY], from: &[u64]) -> Run {
-    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![] }
+    Run { net: net.into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), from: from.to_vec(), rest: vec![], curve: None }
 }
 
 #[test]
@@ -58,6 +58,23 @@ fn several_tracks_keep_their_distance() {
     tight.gaps.insert("B".into(), 0.9);
     assert!(!tight.apart(&lines) && tight.apart(&held.runs.iter().map(|r| r.points.clone()).collect::<Vec<_>>()));
     assert!(!held.apart(&[lines[0].clone(), vec![[0., 1.], [10., 0.5]], lines[2].clone()]), "they cross");
+}
+
+#[test]
+fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
+    // A quarter circle that comes from the left and ends upwards.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let up = onward([[0., 0.], [h, 1. - h], [1., 1.]]);
+    assert!(up[0].abs() < 1e-9 && (up[1] - 1.).abs() < 1e-9, "{up:?}");
+    let left = onward([[1., 1.], [h, 1. - h], [0., 0.]]);
+    assert!((left[0] + 1.).abs() < 1e-9 && left[1].abs() < 1e-9, "{left:?}");
+    let mut stub = lane("A", &[[1., 1.], [1., 1.]], &[]);
+    stub.curve = Some((7, up));
+    let span = Span { ends: ["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, micro: false };
+    let grip = Grip::Via { id: 9, at: [1., 1.], span, through: true };
+    let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    assert_eq!(held.laid([1.5, 3.]), [[[1., 1.], [1., 2.5], [1.5, 3.]]]);
+    assert_eq!(held.laid([3., 1.5]), [[[1., 1.], [1.5, 1.5], [3., 1.5]]]);
 }
 
 #[test]
@@ -112,6 +129,14 @@ fn drags_on_a_real_board() {
             continue;
         }
         say(if lead.round { "round" } else if lead.routed { "by the router" } else if lead.pushed.is_empty() { "free" } else { "pushing" });
+        if kind == "via" && away(lead.to, nm(to)) > 1e-5 {
+            say("beside the cursor");
+            println!("beside: {uuid} {at:?} {to:?} {:?}", lead.to);
+        }
+        if held.runs.iter().any(|r| r.curve.is_some()) {
+            say("with a curve on it");
+            println!("curve: {uuid} {at:?} {to:?} {:?}", lead.to);
+        }
         if lead.routed && lead.vias.len() > 1 {
             say("with other vias");
         }

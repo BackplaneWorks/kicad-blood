@@ -7,7 +7,7 @@ use super::drag_shapes::{self, nm, plain};
 use super::routing::place;
 use super::*;
 use crate::editors::sexpr::Sexpr;
-use crate::editors::tools::{Pushed, Span, Way};
+use crate::editors::tools::{Pushed, Span, Way, elbow45};
 use std::collections::{HashMap, HashSet};
 
 type At = (i64, i64);
@@ -62,6 +62,8 @@ struct Run {
     /// The tracks it is made of, and what of them is not part of it.
     from: Vec<u64>,
     rest: Vec<(u64, [XY; 2])>,
+    /// A curved track that stays, and which way its end points. New straight ones lead on from there.
+    curve: Option<(u64, XY)>,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Grip {
@@ -93,6 +95,8 @@ pub struct Held {
 /// How things lie with the cursor somewhere.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dragged {
+    /// Where the cursor is, and where that brings what is dragged.
+    pub aim: XY,
     pub to: XY,
     /// Layer, width and points of each run.
     pub runs: Vec<(String, f64, Vec<XY>)>,
@@ -147,6 +151,23 @@ fn split(tracks: Vec<Piece>, mut ends: Vec<XY>, stops: &mut HashSet<At>) -> Vec<
         out.extend(on.windows(2).map(|w| Piece { ends: [w[0], w[1]], ..t }));
     }
     out
+}
+
+/// A straight track with all that a curved one has but its middle.
+fn straight(mut arc: Sexpr) -> Sexpr {
+    if let Sexpr::List(items) = &mut arc {
+        items[0] = crate::editors::sexpr::atom("segment");
+        items.retain(|i| i.key() != "mid");
+    }
+    arc
+}
+
+/// Which way a curve through three points goes on at the last one: the chords' turn once more.
+fn onward([a, m, b]: [XY; 3]) -> XY {
+    let way = |p: XY, q: XY| (q[1] - p[1]).atan2(q[0] - p[0]);
+    // The angle at the end between chord and tangent is that at the start between the two chords.
+    let (sin, cos) = (way(a, b) + way(m, b) - way(a, m)).sin_cos();
+    [cos, sin]
 }
 
 /// Whether nothing is in the way but what is dragged itself.
@@ -243,11 +264,21 @@ impl Held {
             // A track that ends beside the middle of the via still does so after.
             Grip::Via { at, span, .. } => {
                 let along = |p: XY| nm([to[0] + p[0] - at[0], to[1] + p[1] - at[1]]);
-                if r.points.iter().all(|p| on_via(*p, *at, span.size)) {
+                if r.curve.is_none() && r.points.iter().all(|p| on_via(*p, *at, span.size)) {
                     return r.points.iter().map(|p| along(*p)).collect();
                 }
                 let last = r.points.len() - 1;
                 let end = along(r.points[last]);
+                if let Some((_, ahead)) = r.curve {
+                    let from = r.points[0];
+                    if self.free || away(from, end) < 2e-6 {
+                        return vec![from, end];
+                    }
+                    // Straight or slanted first, as goes on best from the curve.
+                    let turn = |l: &[XY]| ((l[1][0] - l[0][0]) * ahead[0] + (l[1][1] - l[0][1]) * ahead[1]) / away(l[0], l[1]).max(1e-9);
+                    let [a, b] = [true, false].map(|first| plain([from].into_iter().chain(elbow45(from, end, first))));
+                    return if turn(&a) >= turn(&b) { a } else { b };
+                }
                 if self.free { drag_shapes::free(&r.points, last, end) } else { drag_shapes::corner(&r.points, last, end, 0.) }
             }
         };
@@ -299,7 +330,7 @@ impl Doc {
         from.sort_unstable();
         from.dedup();
         let rest = pieces.iter().enumerate().filter(|(i, p)| from.contains(&p.id) && !all.contains(i)).map(|(_, p)| (p.id, p.ends)).collect();
-        (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest }, place)
+        (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None }, place)
     }
 
     /// Take hold of a track, a via or several tracks at `at`. `None` for what is not dragged this way.
@@ -355,7 +386,7 @@ impl Doc {
                 }
                 let bend = Bend::new([a, m, b], next.map(|n| n.map(|n| n.1)))?;
                 let on = [0, 1].map(|k| next[k].filter(|_| bend.on[k].is_some()).map(|n| n.0));
-                let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![] };
+                let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![], curve: None };
                 Held { net, runs: vec![run], grip: Grip::Arc { bend, id, on }, own: vec![], gaps: HashMap::new(), free: false, stack: false }
             }
             (KB_ITEM_VIA, "via") => {
@@ -370,10 +401,22 @@ impl Doc {
                 let lands = |p: XY| on_via(p, here, size);
                 for layer in layers {
                     let (pieces, stops) = self.pieces(&net, &layer)?;
-                    if self.on_net(&net, &[KB_ITEM_TRACK])?.iter().any(|(_, t)| {
-                        self.expression(*t).is_ok_and(|n| n.key() == "arc" && n.get("layer").is_some_and(|l| l.arg(0) == layer) && ["start", "end"].iter().any(|k| n.xy(k).is_some_and(lands)))
-                    }) {
-                        return Err("A curved track is attached; move it or delete it first".into());
+                    for (arc, t) in self.on_net(&net, &[KB_ITEM_TRACK])? {
+                        let n = self.expression(t)?;
+                        if n.key() != "arc" || n.get("layer").is_none_or(|l| l.arg(0) != layer) {
+                            continue;
+                        }
+                        let (Some(a), Some(m), Some(b)) = (n.xy("start"), n.xy("mid"), n.xy("end")) else { continue };
+                        let on: Vec<[XY; 3]> = [[b, m, a], [a, m, b]].into_iter().filter(|l| lands(l[2])).collect();
+                        match on[..] {
+                            [] => {}
+                            [line] => {
+                                let p = line[2];
+                                let width = n.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
+                                runs.push(Run { net: net.clone(), layer: layer.clone(), width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((arc, onward(line))) });
+                            }
+                            _ => return Err("A curved track leaves this via and comes back to it".into()),
+                        }
                     }
                     for i in (0..pieces.len()).filter(|i| pieces[*i].ends.iter().any(|e| lands(*e))) {
                         let (mut run, _) = self.run_of(&pieces, &stops, i, &net, &layer);
@@ -550,6 +593,40 @@ impl Doc {
         Ok(if moved && self.has_room(held, &out, to)? { Some(out) } else { None })
     }
 
+    /// Places near `to` where the via itself has room, the nearest first, one in each quarter turn.
+    /// KiCad pushes the via out of what it runs into; this looks around it ring by ring.
+    fn spots(&mut self, held: &Held, to: XY) -> R<Vec<XY>> {
+        let Grip::Via { at, span, .. } = &held.grip else { return Ok(vec![]) };
+        let (at, step) = (*at, span.size / 6.);
+        let none: Vec<Vec<XY>> = held.runs.iter().map(|_| vec![]).collect();
+        let mut out: Vec<(f64, usize, XY)> = vec![];
+        for ring in 1..=9 {
+            for turn in 0..16 {
+                if out.iter().any(|o| o.1 == turn / 4) {
+                    continue;
+                }
+                let (sin, cos) = (turn as f64 * std::f64::consts::TAU / 16.).sin_cos();
+                let there = |far: f64| nm([to[0] + far * cos, to[1] + far * sin]);
+                let (mut near, mut far) = (step * f64::from(ring - 1), step * f64::from(ring));
+                if !self.has_room(held, &none, there(far))? {
+                    continue;
+                }
+                // Up against what is in the way.
+                while far - near > 0.005 {
+                    let mid = (near + far) / 2.;
+                    if self.has_room(held, &none, there(mid))? { far = mid } else { near = mid }
+                }
+                out.push((far, turn / 4, there(far)));
+            }
+            if out.len() == 4 {
+                break;
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // No nearer to the cursor than where it is now is no move.
+        Ok(out.into_iter().filter(|o| o.0 < away(at, to) - 0.005).map(|o| o.2).collect())
+    }
+
     /// How it would lie with the cursor at `to`.
     pub(super) fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> R<Dragged> {
         if held.stack {
@@ -557,7 +634,7 @@ impl Doc {
         }
         let mut lines = held.laid(nm(to));
         let via = if let Grip::Via { span, .. } = &held.grip { Some(span.size) } else { None };
-        let mut out = Dragged { to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
+        let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
             // Only one net pushes, and only at 45 degrees.
@@ -576,8 +653,19 @@ impl Doc {
             }
         }
         // Round what is in the way, or does not give way.
-        if !out.clear && !held.free && !matches!(held.grip, Grip::Arc { .. }) && let Some(round) = self.around(held, &lines, out.to)? {
+        if !out.clear && !matches!(held.grip, Grip::Arc { .. }) && let Some(round) = self.around(held, &lines, out.to)? {
             (out.clear, out.round, lines) = (true, true, round);
+        }
+        // A via goes to the nearest place that has room for it and its tracks.
+        if let Some(size) = via.filter(|_| !out.clear) {
+            for spot in self.spots(held, out.to)? {
+                let there = held.laid(spot);
+                let found = if self.has_room(held, &there, spot)? { Some(there) } else { self.around(held, &there, spot)? };
+                if let Some(found) = found {
+                    (out.to, out.vias, out.clear, out.round, lines) = (spot, vec![(spot, size)], true, true, found);
+                    break;
+                }
+            }
         }
         out.runs = held.runs.iter().zip(lines).map(|(r, l)| (r.layer.clone(), r.width, l)).collect();
         Ok(out)
@@ -607,11 +695,7 @@ impl Doc {
                 }
                 // What was joined there stays, with a new straight track up to the arc.
                 None if still => {
-                    let mut n = arc.clone();
-                    if let Sexpr::List(items) = &mut n {
-                        items[0] = crate::editors::sexpr::atom("segment");
-                        items.retain(|i| i.key() != "mid");
-                    }
+                    let mut n = straight(arc.clone());
                     n.set(place("start", fixed));
                     n.set(place("end", ends[k]));
                     super::placement::renew(&mut n);
@@ -673,7 +757,11 @@ impl Doc {
                 Some(i) => { wanted.swap_remove(i); false }
                 None => true,
             });
-            let Some(like) = old.first().map(|o| o.1.clone()).or_else(|| self.expression(self.get(from[0]).ok()?).ok()) else { continue };
+            let like = match (old.first(), held.runs[set[0]].curve.map(|c| c.0).or(from.first().copied())) {
+                (Some(o), _) => o.1.clone(),
+                (None, Some(id)) => straight(self.expression(self.get(id)?)?),
+                (None, None) => continue,
+            };
             // The piece under the cursor stays the track that the person has hold of.
             old.sort_by_key(|o| !ids.contains(&o.0));
             let far = |w: &[XY; 2]| set.iter().map(|k| drag_shapes::off_run(held.target(*k, lead.to), *w)).fold(f64::MAX, f64::min);

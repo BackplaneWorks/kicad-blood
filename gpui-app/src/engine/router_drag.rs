@@ -59,7 +59,7 @@ impl Doc {
     }
     /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
     pub(super) fn router_lead(&mut self, held: &Held, to: XY, shove: bool) -> R<Dragged> {
-        let mut out = Dragged { to, routed: true, ..Dragged::default() };
+        let mut out = Dragged { aim: to, to, routed: true, ..Dragged::default() };
         let question = self.drag_question(held, to, shove)?;
         let reply = match self.zone_read("route.drag.preview", &question) {
             Ok(reply) => reply,
