@@ -284,6 +284,9 @@ pub struct Footprint {
     pub allow_missing_courtyard: bool = false
     pub allow_mask_bridges: bool = false
     pub dnp: bool = false
+    pub variant_bom: Option<bool> = .None
+    pub variant_sim: Option<bool> = .None
+    pub variant_pos: Option<bool> = .None
     pub clearance: Option<i64> = .None
     pub mask_margin: Option<i64> = .None
     pub zone_connect: i64 = -1
@@ -417,6 +420,8 @@ pub struct Board {
     pub paper_width: i64 = 297002200
     pub paper_height: i64 = 210007200
     pub has_barcodes: bool = false
+    pub variant: str = ""
+    pub variant_desc: str = ""
     pub custom_sheet: bool = false
     pub sheet_loaded: bool = false
     pub sheet_file: str = ""
@@ -2549,7 +2554,50 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
     }
     b.fps[me].first = own + 1
     b.fps[me].count = b.items.len() - own - 1
+    if !b.variant.is_empty() {
+        let v = named_variant(d,i,b.variant)
+        if v != NONE { apply_variant(mut b,d,v,me) }
+    }
     footprint_bounds(mut b,me)
+}
+
+priv fn named_variant(d: Doc, parent: u64, name: str) -> u64 {
+    if parent == NONE { return NONE }
+    let j = parent + 2
+    while j < d.n[parent].after {
+        if d.n[j].list && head(d,j) == "variant" && string(d,j,"name").lower() == name.lower() { return j }
+        j = d.n[j].after
+    }
+    NONE
+}
+
+// Apply overrides after base fields, before generating any text geometry.
+// An explicit no or empty field overrides its base just like a nonempty one.
+priv fn apply_variant(mut b: Board, d: Doc, v: u64, fp: u64) {
+    if kid(d,v,"dnp") != NONE { b.fps[fp].dnp = flag(d,v,"dnp") }
+    if kid(d,v,"exclude_from_bom") != NONE { b.fps[fp].variant_bom = .Some(flag(d,v,"exclude_from_bom")) }
+    if kid(d,v,"exclude_from_sim") != NONE { b.fps[fp].variant_sim = .Some(flag(d,v,"exclude_from_sim")) }
+    if kid(d,v,"exclude_from_pos_files") != NONE { b.fps[fp].variant_pos = .Some(flag(d,v,"exclude_from_pos_files")) }
+    let j = v + 2
+    while j < d.n[v].after {
+        if d.n[j].list && head(d,j) == "field" {
+            let name = string(d,j,"name")
+            let value = string(d,j,"value")
+            if !name.is_empty() {
+                if name == "Value" { b.fps[fp].value = value.clone() }
+                for id in b.fps[fp].first..b.fps[fp].first+b.fps[fp].count {
+                    if b.items[id].kind != .Field { continue }
+                    let k = b.items[id].sub
+                    if b.texts[k].name == name && b.texts[k].text != value {
+                        b.texts[k].text = value.clone()
+                        b.texts[k].cache = pcbnew.geom.Span {}
+                    }
+                }
+                b.fps[fp].fields.insert(move name,move value)
+            }
+        }
+        j = d.n[j].after
+    }
 }
 
 priv fn footprint_bounds(mut b: Board, me: u64) {
@@ -2562,7 +2610,10 @@ priv fn footprint_bounds(mut b: Board, me: u64) {
     b.items[own].bb = bb
 }
 
-pub fn parse(src: str) -> Board fails { Bad } {
+pub fn parse(src: str) -> Board fails { Bad } { parse_variant(src,"")? }
+
+/// An empty selection uses the original footprint values.
+pub fn parse_variant(src: str, variant: str) -> Board fails { Bad } {
     // pcbnew stops after the board expression. Accept trailing non-list
     // debris only if the preceding prefix parses as a complete document.
     // Keep the source bytes intact for all span lookups.
@@ -2572,7 +2623,7 @@ pub fn parse(src: str) -> Board fails { Bad } {
         if prefix.is_empty() || prefix[0].after != prefix.len() { fail Bad { why: "syntax error at byte $at" } }
         prefix
     } }
-    let Built { board, src: text, .. } = build_parsed(src.clone(), move nodes)?
+    let Built { board, src: text, .. } = build_variant(src.clone(), move nodes, variant)?
     let out = move board
     out.source = move text
     out
@@ -2584,6 +2635,10 @@ pub struct Built { pub board: Board, pub src: str, pub nodes: Vec<kicad_sexpr.No
 
 /// Requires the unmodified nodes produced by kicad_sexpr.parse(src).
 pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built fails { Bad } {
+    build_variant(move src,move nodes,"")?
+}
+
+priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant: str) -> Built fails { Bad } {
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
@@ -2593,6 +2648,12 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
         nets: [Net { name: "" }], net_ids: Map.new(), groups: [], sheet_vars: Map.new(), vars: Map.new(), names: [], stack: [], copper_z: []
         setup: Setup { severities: Map.new(), exclusions: [] }
+    }
+    if !variant.is_empty() {
+        let v = named_variant(d,kid(d,0,"variants"),variant)
+        if v == NONE { fail Bad { why: "The board has no variant named '$variant'." } }
+        b.variant = string(d,v,"name")
+        b.variant_desc = string(d,v,"description")
     }
     // A plain (xy x y) tuple occupies four nodes. Reserve for large
     // pours once to avoid relocating the point pool during expansion.
@@ -3006,6 +3067,8 @@ priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet
             } else if sheet {
                 if b.sheet_vars.get_view(key) is .Some(v) {
                     got = .Some(expand_text(b, NONE, 0, v.to_owned(), depth + 1, true))
+                } else if key == "VARIANT" || key == "VARIANTNAME" { got = .Some(b.variant.clone())
+                } else if key == "VARIANT_DESC" { got = .Some(b.variant_desc.clone())
                 } else if sheet_builtin(key.to_owned()) is .Some(v) {
                     got = .Some(v)
                 }
@@ -3044,9 +3107,9 @@ priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option
         }
         return .Some("<Unresolved: $key>")
     }
+    if key == "VARIANT" { return .Some(b.variant.clone()) }
+    if key == "VARIANT_DESC" { return .Some(b.variant_desc.clone()) }
     if b.vars.get_view(key) is .Some(v) { return .Some(expand(b, fp, layers, v.to_owned(), depth + 1)) }
-    // Nothing is selected while a board is checked, so the variant is the default one, without a name.
-    if key == "VARIANT" || key == "VARIANT_DESC" { return .Some("") }
     // Title block fields that are not in the file are empty. The clock is not read here:
     // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
     if title_field(key) { return .Some("") }
