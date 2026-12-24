@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) mod review;
+
 type WakerSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 fn fire_waker(slot: &WakerSlot) {
@@ -221,6 +223,9 @@ impl WireRequest {
 impl IpcCommand {
     /// Parse a command name + JSON params (supporting both KiCad legacy names and 10× dot-names).
     pub fn from_wire(cmd: &str, params: Value) -> Result<Self, String> {
+        if let Some(name) = review::command(cmd) {
+            return Ok(Self::Raw { cmd: name.into(), params });
+        }
         let norm = cmd.rsplit('.').next().unwrap_or(cmd);
         match cmd {
             "ping" | "Ping" => Ok(Self::Ping),
@@ -742,7 +747,8 @@ fn handle_unix_stream(
             tx_count.fetch_add(1, Ordering::Relaxed);
             fire_waker(&waker);
         };
-        if let Err(e) = crate::nng::converse(reader, writer, &stop, changed, peer) {
+        let client = IpcClient { tx, tx_count: tx_count.clone(), waker: waker.clone() };
+        if let Err(e) = crate::nng::converse(reader, writer, &stop, changed, peer, client) {
             eprintln!("KiCad API client dropped: {e}");
         }
         return;

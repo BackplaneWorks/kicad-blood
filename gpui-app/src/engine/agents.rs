@@ -105,6 +105,7 @@ struct Entry {
     state: State,
     claims: Vec<Claim>,
     merges: Vec<MergeNotice>,
+    pending_review: Option<Value>,
 }
 
 struct Desk {
@@ -122,7 +123,7 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
-    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![] };
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![], pending_review: None };
     lock(&DESK).docs.push(entry);
 }
 pub(super) fn withdraw(doc: u64) {
@@ -225,7 +226,7 @@ fn person_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
     Some([field(1, &h), field(2, any)].concat())
 }
 
-fn rejected(reason: &str) -> Answer {
+pub(crate) fn rejected(reason: &str) -> Answer {
     let mut status = vec![8, 3]; // ApiStatusCode.AS_BAD_REQUEST
     status.extend(field(2, reason.as_bytes()));
     Answer::Reply(field(2, &status))
@@ -282,6 +283,17 @@ pub(crate) fn answer_from(
         };
         if let Some(answer) = done {
             if !apart {
+                if matches!(kind(request), Some("kiapi.backplane.v2.SetReviewFocus" | "kiapi.backplane.v2.ClearReviewFocus"))
+                    && let Answer::Reply(bytes) = &answer
+                    && let Ok(state) = review_reply(bytes)
+                    && state["ok"] == true
+                    && let Some(path) = state["doc_id"].as_str()
+                    && let Some(d) = lock(&DESK).docs.iter_mut().find(|d| d.path == Path::new(path))
+                {
+                    // This runs inside the turn. Two concurrent callers cannot
+                    // install an older revision over a newer one.
+                    d.pending_review = Some(state);
+                }
                 list_claims(a, client);
             }
             drop(turn);
@@ -499,7 +511,7 @@ fn varint(mut n: u64, out: &mut Vec<u8>) {
     }
     out.push(n as u8);
 }
-fn field(number: u64, data: &[u8]) -> Vec<u8> {
+pub(crate) fn field(number: u64, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 12);
     varint(number << 3 | 2, &mut out);
     varint(data.len() as u64, &mut out);
@@ -511,7 +523,7 @@ fn call(client: &str, kind: &str, body: &[u8]) -> Vec<u8> {
     [field(1, &field(2, client.as_bytes())), field(2, &any)].concat()
 }
 /// The last length-delimited field with this number.
-fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
+pub(crate) fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
     fn int(b: &mut &[u8]) -> Option<u64> {
         let mut n = 0;
         for shift in (0..64).step_by(7) {
@@ -545,7 +557,7 @@ fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
     }
     found
 }
-fn kind(request: &[u8]) -> Option<&str> {
+pub(crate) fn kind(request: &[u8]) -> Option<&str> {
     let url = std::str::from_utf8(part(part(request, 2)?, 1)?).ok()?;
     Some(url.rsplit('/').next().unwrap_or(url))
 }
@@ -727,5 +739,37 @@ mod takeover_tests {
         assert!(claim(&mut trusted, &who, true).is_none());
         assert!(claim(&mut trusted, &who, false).is_none());
         assert_eq!(doc.text().unwrap(), original);
+    }
+}
+
+pub(crate) fn take_review(path: &Path) -> Option<Value> {
+    let mut desk = lock(&DESK);
+    if desk.docs.iter().all(|d| d.pending_review.is_none()) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    desk.docs.iter_mut().find(|d| d.path == canonical)?.pending_review.take()
+}
+
+fn review_reply(bytes: &[u8]) -> Result<Value, String> {
+    if let Some(json) = part(bytes, 3).and_then(|b| part(b, 2)).and_then(|b| part(b, 1)) {
+        return serde_json::from_slice(json).map_err(|e| e.to_string());
+    }
+    Err(part(bytes, 2).and_then(|status| part(status, 2))
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .unwrap_or_else(|| "The engine did not return review state".into()))
+}
+
+/// Use the same revision, actor and subscription state as KiCad API clients.
+/// As with answer(), call on a worker only.
+pub(crate) fn review_state(cmd: &str, actor: &str, params: Value) -> Result<Value, String> {
+    let request = call(actor, &format!("kiapi.backplane.v2.{cmd}"), &field(1, params.to_string().as_bytes()));
+    let start = Instant::now();
+    loop {
+        let seen = bell();
+        match answer(&request, start.elapsed())? {
+            Answer::Reply(bytes) => return review_reply(&bytes),
+            Answer::Later(limit) => wait(seen, limit),
+        }
     }
 }
