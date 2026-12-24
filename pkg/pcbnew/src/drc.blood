@@ -337,7 +337,7 @@ priv fn tables(mut s: State, b: pcbnew.board.Board, old_whole: pcbnew.boxes.Tree
     for i in 0..b.items.len() {
         let it = b.items[i]
         whole.push(entry(it.bb, i))
-        if holed(b, i) { drills.push(entry(b.geo.prims[it.hole.first].bb, i)) }
+        if holed(b, i) { drills.push(entry(b.geo.prims[drill_span(it).first].bb, i)) }
         if it.kind == .Pad && b.pads[it.sub].prop == "pad_prop_castellated" { s.teeth.push(i) }
         if it.kind == .Via && b.vias[it.sub].kind == .Micro { s.micro.push(i) }
         if (it.kind is .Track | .Arc | .Via) && it.net != 0 {
@@ -1454,11 +1454,18 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
     }
 }
 
+// KiCad requests HOLE_TO_HOLE on UNDEFINED_LAYER. Both the index
+// and the final measurement use the largest tool on each stack.
+priv fn drill_span(it: pcbnew.board.Item) -> pcbnew.geom.Span {
+    if it.machined_hole == NONE { return it.hole }
+    pcbnew.geom.Span { first:it.machined_hole,len:1 }
+}
+
 priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let worst = s.far.drill
     for seed in on {
         if !holed(b, seed) { continue }
-        let q = pcbnew.geom.box_grow(b.geo.prims[b.items[seed].hole.first].bb, worst)
+        let q = pcbnew.geom.box_grow(b.geo.prims[drill_span(b.items[seed]).first].bb, worst)
         for other in pcbnew.boxes.query(s.drills, q) {
             if !mine(run, b, seed, other) { continue }
             // An incremental query starts from the changed drill. Use
@@ -1478,7 +1485,7 @@ priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
                 add(mut log, b, s, both("holes_co_located", i, j, c, 64))
                 continue
             }
-            let d = pcbnew.geom.gap(b.geo, it.hole, o.hole, worst).d
+            let d = pcbnew.geom.gap(b.geo, drill_span(it), drill_span(o), worst).d
             if d == pcbnew.geom.FAR { continue }
             let f = pcbnew.rules.find(s.rules, b, .HoleToHole, i, j, 64)
             let m = f.min ?? 0
@@ -1670,7 +1677,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         let f = pcbnew.rules.find(r, b, .HoleClearance, q, p, layer)
         if f.severity == .Ignore { continue }
         let c = f.min ?? 0
-        let h = pcbnew.geom.gap(b.geo, if turn == 0 { sx } else { sy }, o.hole, c)
+        let h = pcbnew.geom.gap(b.geo, if turn == 0 { sx } else { sy }, physical_bore(b,q,layer), c)
         if h.d < pcbnew.geom.FAR && hit(h, c) {
             let v = both("hole_clearance", p, q, h.at, layer)
             v.actual = h.d.to_i64()
@@ -1753,9 +1760,9 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let c = f.min ?? 0
     if f.severity == .Ignore || c <= 0 { return }
     let a = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: x.at }
-    if pads && y.hr > 0 && lit_x { a = pcbnew.geom.gap(b.geo, sx, y.hole, c) }
-    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y { a = pcbnew.geom.gap(b.geo, sy, x.hole, c) }
-    if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, y.hole, c) }
+    if pads && y.hr > 0 && lit_x { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
+    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y { a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c) }
+    if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
         let v = both("hole_clearance", i, j, a.at, layer)
         v.actual = a.d.to_i64()
@@ -1813,7 +1820,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             let f = pcbnew.rules.find(s.rules, b, .HoleClearance, i, z, layer)
             let c = f.min ?? 0
             if f.severity != .Ignore && c > 0 {
-                let h = pcbnew.geom.gap(b.geo, it.hole, fill, c)
+                let h = pcbnew.geom.gap(b.geo, physical_bore(b,i,layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
                     let v = both("hole_clearance", i, z, h.at, layer)
                     v.actual = h.d.to_i64()
@@ -2985,7 +2992,7 @@ priv fn refit_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.g
     }
     let drill = NONE
     if it.hr > 0 {
-        drill = pcbnew.boxes.locate(s.drills, i, b.geo.prims[it.hole.first].bb) ?? return .None
+        drill = pcbnew.boxes.locate(s.drills, i, b.geo.prims[drill_span(it).first].bb) ?? return .None
     }
     // Query the translated geometry against all other entries before
     // publishing any index updates. The old entry for i is always skipped.
@@ -3004,7 +3011,7 @@ priv fn refit_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbnew.g
     pcbnew.boxes.refit(mut s.all, all_slot, next)
     pcbnew.boxes.refit(mut s.whole, whole_slot, next)
     for pair in slots { pcbnew.boxes.refit(mut s.copper[pair.0], pair.1, next) }
-    if drill != NONE { pcbnew.boxes.refit(mut s.drills, drill, b.geo.prims[b.items[i].hole.first].bb) }
+    if drill != NONE { pcbnew.boxes.refit(mut s.drills, drill, b.geo.prims[drill_span(b.items[i]).first].bb) }
     // Even with the same neighbours a via can touch a different set of
     // layers on an asymmetric padstack.
     if via {
