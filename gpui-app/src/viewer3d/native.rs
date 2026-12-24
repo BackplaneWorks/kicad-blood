@@ -1,5 +1,4 @@
-//! SexyRendr owns its GPU surface and input. Only commands and notifications
-//! cross the process boundary, never interactive frames.
+//! Native child windows, separate Studio windows and in-pane SexyRendr streams.
 use super::bridge::Scene;
 use anyhow::{Context, Result, ensure};
 use gpui::{Bounds, Pixels, Window};
@@ -17,10 +16,16 @@ pub struct Studio {
     dock: Option<platform::Dock>,
     visible: bool,
     standalone: bool,
+    pub stream: bool,
+    pub png: std::path::PathBuf,
+    pending: std::collections::VecDeque<std::sync::Arc<tempfile::TempDir>>,
 }
 
 pub enum Event {
     Ready,
+    Frame(std::sync::Arc<gpui::RenderImage>, bool, String, u32),
+    Loaded,
+    Png(Option<Vec<u8>>),
     State(bool, bool, String),
     Refresh,
     Escape,
@@ -35,11 +40,14 @@ impl Studio {
     pub fn start(scene: Scene) -> Result<(Self, async_channel::Receiver<Event>)> {
         let mut cmd = scene.bridge.command()?;
         let png = scene.dir.path().join("studio.png");
-        // AppKit windows belong to their process. Use the companion's live
-        // window protocol there, and allow it on hosts without child docking.
-        let standalone = !cfg!(any(target_os = "linux", windows))
-            || std::env::var_os("KICAD_BLOOD_STUDIO_WINDOW").as_deref() == Some("1".as_ref());
-        if standalone {
+        let standalone =
+            std::env::var_os("KICAD_BLOOD_STUDIO_WINDOW").as_deref() == Some("1".as_ref());
+        let stream = !standalone
+            && (!cfg!(any(target_os = "linux", windows))
+                || std::env::var_os("KICAD_BLOOD_STUDIO_STREAM").as_deref() == Some("1".as_ref()));
+        if stream {
+            cmd.arg("--serve");
+        } else if standalone {
             cmd.env("BACKPLANE_STUDIO_LIVE", "1");
         } else {
             #[cfg(target_os = "linux")]
@@ -65,15 +73,41 @@ impl Studio {
                 }
             }
         });
-        let (tx, events) = async_channel::bounded(16);
+        let (tx, events) = async_channel::bounded(if stream { 2 } else { 16 });
         if standalone {
             tx.try_send(Event::Ready).ok();
         }
         let scratch = scene.dir.clone();
+        let output_png = png.clone();
         std::thread::spawn(move || {
             let _scratch = scratch;
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let event = match line.as_str() {
+            let png = output_png;
+            let mut reader = BufReader::new(output);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                    break;
+                }
+                let line = line.trim_end();
+
+                let event = match line {
+                    x if stream && x.starts_with("frame ") => {
+                        let Some(frame) = super::view::stream::read_frame(x, &mut reader) else {
+                            break;
+                        };
+                        frame
+                    }
+                    "loaded" if stream => Event::Loaded,
+                    "png ok" | "png failed" if stream => {
+                        let data = if line == "png ok" {
+                            std::fs::read(&png).ok()
+                        } else {
+                            None
+                        };
+                        let _ = std::fs::remove_file(&png);
+                        Event::Png(data.filter(|p| p.starts_with(b"\x89PNG\r\n\x1a\n")))
+                    }
                     "window" => Event::Ready,
                     "refresh" => Event::Refresh,
                     "escape" => Event::Escape,
@@ -115,9 +149,18 @@ impl Studio {
                 dock: None,
                 visible: false,
                 standalone,
+                stream,
+                png,
+                pending: Default::default(),
             },
             events,
         ))
+    }
+    pub fn send(&self, line: String) {
+        let _ = self.commands.send(format!("{line}\n"));
+    }
+    pub fn loaded(&mut self) {
+        self.pending.pop_front();
     }
     pub fn standalone(&self) -> bool {
         self.standalone
@@ -137,11 +180,14 @@ impl Studio {
             "Unsupported scene path"
         );
         self.commands.send(format!("load {path}\n"))?;
+        if self.stream {
+            self.pending.push_back(self.scene.dir.clone());
+        }
         self.scene = scene;
         Ok(())
     }
     pub fn hide(&mut self) {
-        if self.standalone || !self.visible {
+        if self.stream || self.standalone || !self.visible {
             return;
         }
         #[cfg(any(target_os = "linux", windows))]
