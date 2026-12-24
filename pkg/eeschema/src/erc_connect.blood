@@ -591,6 +591,32 @@ priv fn pair_pins(y: RawSymbol, part: LibPart) -> Vec<(u64, str, str)> {
     out
 }
 
+/// The low half of boost's hash of a uuid, which KiCad tells unnumbered parts apart by.
+@overflow(wrap)
+priv fn uuid_hash(id: str) -> str {
+    let bytes: Vec<u64> = []
+    let half: u64 = 16
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if c == '-' { continue }
+        let v = (if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u64()
+        if half == 16 { half = v } else { bytes.push(half * 16 + v); half = 16 }
+    }
+    if bytes.len() != 16 { return id.clone() }
+    let r: u64 = 0
+    for k in 0..4 {
+        r = r + bytes[k * 4] + (bytes[k * 4 + 1] << 8) + (bytes[k * 4 + 2] << 16) + (bytes[k * 4 + 3] << 24)
+        r = r * 0xD96AAA55
+        r = r ^ (r >> 16)
+    }
+    r = r * 0x7DF954AB
+    r = r ^ (r >> 16)
+    let hex = "0123456789abcdef"
+    let out = ""
+    for k in 0..8 { let d = (r >> (28 - k * 4)) & 15; out.push(hex[d..d + 1]) }
+    out
+}
+
 /// `Net-(R1-Pad1)` and its unconnected form.
 priv fn pin_net_name(
     y: RawSymbol, who: Placed, p: LibPin, name: str, twin: bool, open: bool,
@@ -598,7 +624,7 @@ priv fn pin_net_name(
     let out = if open { "unconnected-(" } else { "Net-(" }
     let pad = first_pad(p.number)
     if who.reference.is_empty() || who.reference.ends_with("?") || !who.found {
-        if who.reference.is_empty() || !who.found { out.push(y.id) } else { out.push("${who.reference}-${y.id}") }
+        if who.reference.is_empty() || !who.found { out.push(y.id) } else { out.push("${who.reference}-${uuid_hash(y.id)}") }
         out.push("-Pad$pad)")
         return out
     }
@@ -1396,7 +1422,7 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
         let info = SymbolInfo {
             id: y.id.clone(), sheet, at: y.at, lib_id: y.lib_id.clone(), reference: who.reference.clone(),
             with_unit: who.with_unit.clone(), value: field_text(y.fields, "Value"), unit: who.unit, units: [],
-            footprint: "", footprint_filters: [], fields,
+            footprint: "", footprint_filters: [], fields, no_sim: y.no_sim,
         }
         for f in info.fields { if f.name == "Footprint" { info.footprint = f.shown.clone() } }
         if part is .Some(p) {
@@ -1417,6 +1443,7 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
             info.unreleased = p.unreleased
             let pnums: Set<str> = Set.new()
             for pin in p.pins {
+                info.all_pins.push(pin.number.clone())
                 if pnums.insert(pin.number.clone()) { info.pin_numbers.push(pin.number.clone()) }
             }
             for u in 1..(p.units + 1) {
@@ -1458,6 +1485,9 @@ priv fn World.add_details(w: World, mut m: Model, sheet: u64, old: Map<str, u64>
         m.sheet_symbols.push(SheetInfo { id: c.id.clone(), sheet, at: c.at, name: unescape(c.name), ref_suffix: c.ref_suffix.clone(), fields })
     }
     for t in s.texts {
+        m.sheet_texts.push(SheetText {
+            sheet, id: t.id.clone(), shown: w.shown(t.text, Scope { fields: [], sheet, label: false }), at: t.at, boxed: t.boxed, no_sim: t.no_sim,
+        })
         if !t.text.contains(r"${") { continue }
         m.texts.push(TextCheck {
             sheet, item: t.id.clone(), assertion_item: t.id.clone(), text: t.text.clone(),
@@ -1509,7 +1539,10 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
         if s.parent != NONE { s.parent = place[s.parent] }
         let above: Vec<Field> = []
         if s.parent != NONE {
-            for c in w.screens[sheets[sheets[i].parent].screen].sheets { if c.id == s.id { above = c.fields.clone() } }
+            for c in w.screens[sheets[sheets[i].parent].screen].sheets {
+                if c.id == s.id { above = c.fields.clone(); sheets[i].no_sim = c.no_sim || sheets[sheets[i].parent].no_sim }
+            }
+            s.no_sim = sheets[i].no_sim
         }
         w.sheet_fields.push(above)
         w.sheets.push(move s)

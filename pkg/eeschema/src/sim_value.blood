@@ -1,0 +1,275 @@
+namespace eeschema.sim
+
+// Numbers with unit letters, as simulation fields and SPICE decks write them.
+
+/// SI has `M` for mega and `m` for milli. SPICE ignores case and has `Meg`.
+@derive(Copy, Eq)
+pub enum Notation { Si, Spice }
+
+struct Reading {
+    ok: bool = false
+    empty: bool = true
+    /// The digits before the exponent, as written.
+    significand: str = ""
+    whole: Option<i64> = .None
+    fraction: Option<i64> = .None
+    exponent: i64 = 0
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+fn digits_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The end of a signed whole number, or `from` when there is none.
+fn whole_end(s: str, from: u64) -> u64 {
+    let i = from
+    let c = byte_at(s, i)
+    if c == '+' || c == '-' { i += 1 }
+    let end = digits_end(s, i)
+    if end == i { from } else { end }
+}
+
+fn si_power(c: u8) -> Option<i64> {
+    match c {
+        'a' => .Some(-18), 'f' => .Some(-15), 'p' => .Some(-12), 'n' => .Some(-9), 'u' => .Some(-6), 'm' => .Some(-3),
+        'k' => .Some(3), 'K' => .Some(3), 'M' => .Some(6), 'G' => .Some(9), 'T' => .Some(12), 'P' => .Some(15), 'E' => .Some(18),
+        _ => .None
+    }
+}
+
+fn spice_power(s: str, at: u64) -> Option<(i64, u64)> {
+    let c = byte_at(s, at) | 32
+    if at >= s.len() { return .None }
+    if c == 'm' && byte_at(s, at + 1) | 32 == 'e' && byte_at(s, at + 2) | 32 == 'g' { return .Some((6, 3)) }
+    match c {
+        'f' => .Some((-15, 1)), 'p' => .Some((-12, 1)), 'n' => .Some((-9, 1)), 'u' => .Some((-6, 1)), 'm' => .Some((-3, 1)),
+        'k' => .Some((3, 1)), 'g' => .Some((9, 1)), 't' => .Some((12, 1)),
+        _ => .None
+    }
+}
+
+fn small(s: str) -> Option<i64> { (try std.num.parse_i64(if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() })).ok() }
+
+/// The end of a number's digits at `from`, before any exponent.
+fn significand_end(s: str, from: u64) -> u64 {
+    let w = whole_end(s, from)
+    if w > from {
+        if byte_at(s, w) == '.' { return digits_end(s, w + 1) }
+        return w
+    }
+    let c = byte_at(s, from)
+    if c == '.' { return digits_end(s, from + 1) }
+    if c == '-' { return from + 1 }
+    from
+}
+
+fn read_number(s: str, notation: Notation) -> Reading {
+    let out = Reading {}
+    let i = significand_end(s, 0)
+    let good = true
+    if i > 0 {
+        out.empty = false
+        out.significand = s[0..i].clone()
+        let w = whole_end(s, 0)
+        if w > 0 {
+            out.whole = small(s[0..w].clone())
+            if out.whole.is_none() { good = false }
+        }
+        let dot = if w > 0 { w } else { 0 }
+        if byte_at(s, dot) == '.' && dot + 1 < i {
+            out.fraction = small(s[dot + 1..i].clone())
+            if out.fraction.is_none() { good = false }
+        }
+    }
+    if byte_at(s, i) | 32 == 'e' {
+        let from = i + 1
+        i = from
+        let c = byte_at(s, i)
+        if c == '+' || c == '-' { i += 1 }
+        i = digits_end(s, i)
+        match small(s[from..i].clone()) {
+            .Some(e) => { out.exponent = e; if e > 100000 || e < -100000 { good = false } }
+            .None => { good = false }
+        }
+        out.empty = false
+    }
+    if notation == Notation.Si {
+        if si_power(byte_at(s, i)) is .Some(p) { out.exponent += p; i += 1; out.empty = false }
+    } else {
+        if spice_power(s, i) is .Some(p) { out.exponent += p.0; i += p.1; out.empty = false }
+        while i < s.len() && is_alpha(s.byte(i)) { i += 1 }
+    }
+    out.ok = good && i == s.len()
+    out
+}
+
+/// The letter for a power of ten, and the power it stands for.
+fn prefix_of(e: f64, notation: Notation) -> (str, i64) {
+    let si = notation == Notation.Si
+    if si && e >= -18.0 && e <= -15.0 { return ("a", -18) }
+    if e >= -15.0 && e < -12.0 { return ("f", -15) }
+    if e >= -12.0 && e < -9.0 { return ("p", -12) }
+    if e >= -9.0 && e < -6.0 { return ("n", -9) }
+    if e >= -6.0 && e < -3.0 { return ("u", -6) }
+    if e >= -3.0 && e < 0.0 { return ("m", -3) }
+    if e >= 0.0 && e < 3.0 { return ("", 0) }
+    if e >= 3.0 && e < 6.0 { return ("k", 3) }
+    if e >= 6.0 && e < 9.0 { return (if si { "M" } else { "Meg" }, 6) }
+    if e >= 9.0 && e < 12.0 { return ("G", 9) }
+    if e >= 12.0 && e < 15.0 { return ("T", 12) }
+    if si && e >= 15.0 && e < 18.0 { return ("P", 15) }
+    if si && e >= 18.0 && e <= 21.0 { return ("E", 18) }
+    ("", 0)
+}
+
+fn plain(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) != '.' && !is_digit(s.byte(i)) { return false } }
+    true
+}
+
+fn power10(e: i64) -> f64 { (try std.num.parse_f64("1e$e")).ok() ?? (if e > 0 { 1.0 / 0.0 } else { 0.0 }) }
+
+fn significand_value(s: str) -> f64 {
+    let t = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if t == "-" || t == "." { return 0.0 }
+    if t.starts_with(".") { t = "0$t" }
+    if t.ends_with(".") { t = "${t}0" }
+    (try std.num.parse_f64(t)).ok() ?? 0.0
+}
+
+pub fn convert(s: str, from: Notation, to: Notation) -> str {
+    let r = read_number(s.replace(",", "."), from)
+    if !r.ok || r.empty || r.significand.is_empty() { return s.clone() }
+    let p = prefix_of(r.exponent.to_f64(), to)
+    "${general(significand_value(r.significand) * power10(r.exponent - p.1))}${p.0}"
+}
+
+/// A field's value as SPICE reads it. What isn't a number stays as it is.
+pub fn to_spice(s: str) -> str { if plain(s) { s.clone() } else { convert(s, .Si, .Spice) } }
+
+pub fn to_number(s: str) -> Option<f64> {
+    let r = read_number(s, .Si)
+    if !r.ok || r.empty || r.significand.is_empty() { return .None }
+    .Some(significand_value(r.significand) * power10(r.exponent))
+}
+
+pub fn normalize(v: f64) -> str {
+    let e = std.f64.log10(if v < 0.0 { -v } else { v })
+    let p = prefix_of(e, .Si)
+    "${general(v / power10(p.1))}${p.0}"
+}
+
+// Limbs of nine decimal digits, lowest first.
+fn times(mut n: Vec<u64>, by: u64) {
+    let carry: u64 = 0
+    for i in 0..n.len() {
+        let x = n[i] * by + carry
+        n[i] = x % 1_000_000_000
+        carry = x / 1_000_000_000
+    }
+    while carry > 0 { n.push(carry % 1_000_000_000); carry /= 1_000_000_000 }
+}
+
+/// The exact decimal digits of a finite number above 0, and the power of ten of the first.
+fn exact_digits(v: f64) -> (Vec<u8>, i64) {
+    let bits = v.to_bits()
+    let e = ((bits >> 52) & 2047).to_i64()
+    let m = bits & 4503599627370495
+    if e == 0 { e = 1 } else { m += 4503599627370496 }
+    e -= 1075
+    while m % 2 == 0 { m /= 2; e += 1 }
+    let n: Vec<u64> = [m % 1_000_000_000, m / 1_000_000_000]
+    let by: u64 = if e >= 0 { 2 } else { 5 }
+    let left = if e >= 0 { e } else { -e }
+    let chunk: u64 = 1
+    for _ in 0..13 { chunk *= by }
+    while left >= 13 { times(mut n, chunk); left -= 13 }
+    while left > 0 { times(mut n, by); left -= 1 }
+    let digits: Vec<u8> = []
+    let k = n.len()
+    while k > 0 {
+        k -= 1
+        let place: u64 = 100_000_000
+        while place > 0 {
+            let d = (n[k] / place % 10).to_u8()
+            if !digits.is_empty() || d != 0 { digits.push(d) }
+            place /= 10
+        }
+    }
+    let first = digits.len().to_i64() - 1 + (if e < 0 { e } else { 0 })
+    (digits, first)
+}
+
+/// C's `%.*g`, rounded from the exact value, ties to even.
+pub fn general_to(v: f64, precision: u64) -> str {
+    if v != v { return "nan" }
+    let minus = v.to_bits() >> 63 == 1
+    let a = if minus { -v } else { v }
+    let sign = if minus { "-" } else { "" }
+    if a == 0.0 { return "${sign}0" }
+    if a > 1.7976931348623157e308 { return "${sign}inf" }
+    let all = exact_digits(a)
+    let first = all.1
+    let d: Vec<u8> = []
+    for i in 0..precision { d.push(if i < all.0.len() { all.0[i] } else { 0 }) }
+    if all.0.len() > precision {
+        let up = all.0[precision] > 5
+        if all.0[precision] == 5 {
+            up = d[precision - 1] % 2 == 1
+            for i in precision + 1..all.0.len() { if all.0[i] != 0 { up = true } }
+        }
+        let i = precision
+        while up && i > 0 {
+            i -= 1
+            if d[i] == 9 { d[i] = 0 } else { d[i] += 1; up = false }
+        }
+        if up {
+            d[0] = 1
+            first += 1
+        }
+    }
+    while d.len() > 1 && d[d.len() - 1] == 0 { d.truncate(d.len() - 1) }
+    let out = std.bytes.Bytes.new()
+    out.push_str(sign)
+    if first < -4 || first >= precision.to_i64() {
+        out.push_byte('0' + d[0])
+        if d.len() > 1 { out.push_byte('.') }
+        for i in 1..d.len() { out.push_byte('0' + d[i]) }
+        out.push_str(if first < 0 { "e-" } else { "e+" })
+        let e = if first < 0 { -first } else { first }
+        if e < 10 { out.push_byte('0') }
+        out.push_str("$e")
+    } else if first < 0 {
+        out.push_str("0.")
+        for _ in 1..(-first) { out.push_byte('0') }
+        for x in d { out.push_byte('0' + x) }
+    } else {
+        for i in 0..d.len() {
+            if i.to_i64() == first + 1 { out.push_byte('.') }
+            out.push_byte('0' + d[i])
+        }
+        for _ in d.len().to_i64()..(first + 1) { out.push_byte('0') }
+    }
+    out.to_str() ?? ""
+}
+
+/// Six significant digits, as KiCad prints model values.
+pub fn general(v: f64) -> str { general_to(v, 6) }
+
+test "numbers" {
+    assert general(0.1) == "0.1" && general(1000000.0) == "1e+06" && general(999999.5) == "1e+06"
+    assert general(123456.0) == "123456" && general(0.0001) == "0.0001" && general(0.00001) == "1e-05"
+    assert general(-2.5) == "-2.5" && general(1e300) == "1e+300" && general(5e-324) == "4.94066e-324"
+    assert general(0.5000005) == "0.500001" || general(0.5000005) == "0.5"
+    assert to_spice("1M") == "1Meg" && to_spice("10") == "10" && to_spice("4.7u") == "4.7u" && to_spice("1e-9") == "1n"
+    assert to_spice("abc") == "abc" && to_spice("100k") == "100k" && to_spice("") == "" && to_spice("1,5k") == "1.5k"
+    assert to_spice("1e") == "1e" && to_spice("-") == "0" && to_spice("1e5") == "100k" && to_spice("12345678901234567890k") == "12345678901234567890k"
+    assert convert("1MEGohm", .Spice, .Si) == "1M" && convert("3mV", .Spice, .Si) == "3m"
+    assert normalize(4700.0) == "4.7k"
+}

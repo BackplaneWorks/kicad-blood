@@ -1,0 +1,1196 @@
+namespace eeschema.sim
+
+// Simulation models: what KiCad's SIM_MODEL classes hold, how they read a symbol's fields, and the
+// SPICE lines they write.
+
+pub enum Trouble { Because { text: str } }
+
+fn because(text: str) -> Trouble { Trouble.Because { text: text.clone() } }
+fn trouble_text(t: Trouble) -> str { match t { Trouble.Because { text } => text.clone() } }
+
+@derive(Copy, Eq)
+enum Kind { Ngspice, Bare, Ideal, Pot, Mutual, Behavioral, Line, Switch, Source, Subckt, Fallback, Raw, Repeat, Ibis }
+
+struct Info {
+    name: str, low: str, id: str, value: str, category: i64, item: bool, start: str, unit: str,
+    model_name: str, item_name: str, choices: Vec<str>, text: str,
+}
+
+struct Type {
+    name: str, device: str, subtype: str, item: str, model: str, function: str, level: str, default_level: bool,
+    version: str, table: str, text: str,
+}
+
+struct Pin { name: str, number: str }
+
+struct Model {
+    kind: Kind
+    /// Places in the shelf's `types` and `tables`.
+    ty: u64
+    table: u64
+    values: Vec<str> = []
+    pins: Vec<Pin> = []
+    /// The library model this one starts from, or `NO`.
+    base: u64 = NO
+    enabled: bool = true
+    stored: bool = false
+    code: str = ""
+    repeat: Option<Repeat> = .None
+}
+
+/// A wrapper that calls one subcircuit once for each unit.
+struct Repeat { base: str, name: str, calls: Vec<Vec<str>> }
+
+struct Library { path: str, names: Vec<str> = [], models: Vec<u64> = [], ibis: bool = false }
+
+/// One message, as KiCad's reporter has it.
+pub struct Note { pub error: bool, pub text: str }
+
+struct Shelf {
+    types: Vec<Type>, tables: Vec<Vec<Info>>, table_at: Map<str, u64>, models: Vec<Model>,
+    libraries: Vec<Library>, library_at: Map<str, u64>, notes: Vec<Note>,
+    /// The project folder with its closing slash left off, and path variables.
+    folder: str, vars: Map<str, str>, spice_dir: str = "",
+}
+
+/// A symbol's line in the deck.
+struct Item {
+    reference: str, numbers: Vec<str>, nets: Vec<str>, base_name: str = "", model_name: str = "",
+    model: u64 = NO, fields: Vec<(str, str)>,
+}
+
+fn Shelf.new(folder: str, vars: Map<str, str>) -> Shelf {
+    let types: Vec<Type> = []
+    for line in TYPES.lines() {
+        let w = line.split("|")
+        if w.len() < 11 { continue }
+        types.push(Type {
+            name: w[0].clone(), device: w[1].clone(), subtype: w[2].clone(), item: w[3].clone(), model: w[4].clone(),
+            function: w[5].clone(), level: w[6].clone(), default_level: w[7] == "1", version: w[8].clone(),
+            table: w[9].clone(), text: w[10].clone(),
+        })
+    }
+    Shelf {
+        types, tables: [], table_at: Map.new(), models: [], libraries: [], library_at: Map.new(), notes: [],
+        folder: folder.clone(), vars: vars.clone(),
+    }
+}
+
+fn Shelf.error(mut s: Shelf, text: str) { s.notes.push(Note { error: true, text: text.clone() }) }
+
+fn Shelf.type_at(s: Shelf, name: str) -> u64 {
+    for i in 0..s.types.len() { if s.types[i].name == name { return i } }
+    0
+}
+
+fn kind_of(t: Type) -> Kind {
+    match t.name {
+        "R" => .Ideal, "C" => .Ideal, "L" => .Ideal, "R_POT" => .Pot, "K" => .Mutual,
+        "R_BEHAVIORAL" => .Behavioral, "C_BEHAVIORAL" => .Behavioral, "L_BEHAVIORAL" => .Behavioral,
+        "V_BEHAVIORAL" => .Behavioral, "I_BEHAVIORAL" => .Behavioral,
+        "TLINE_Z0" => .Line, "TLINE_RLGC" => .Line, "SW_V" => .Switch, "SW_I" => .Switch,
+        "SUBCKT" => .Subckt, "XSPICE" => .Bare, "RAWSPICE" => .Raw,
+        _ => if t.table.starts_with("SRC_") { .Source } else if t.name.starts_with("KIBIS_") { .Ibis } else { .Ngspice }
+    }
+}
+
+/// The parameters a type has, each table read once.
+fn Shelf.table(mut s: Shelf, name: str) -> u64 {
+    if s.table_at.lookup(name) is .Some(i) { return i }
+    let out: Vec<Info> = []
+    let family = !family_pins(name).is_empty()
+    let own = true
+    for line in param_table(name).lines() {
+        if line == "--" { own = false; continue }
+        let w = line.split("|")
+        if w.len() < 11 { continue }
+        let category = (try std.num.parse_i64(w[3])).ok() ?? 0
+        // Of a device's own parameters KiCad keeps size, count and flags.
+        if own && family && category != 0 && category != 1 && category != 11 { continue }
+        let choices: Vec<str> = []
+        if !w[9].is_empty() { choices = w[9].split(",") }
+        out.push(Info {
+            name: w[0].clone(), low: eeschema.erc.lower(w[0]), id: w[1].clone(), value: w[2].clone(), category,
+            item: w[4].contains("s"), start: w[5].clone(), unit: w[6].clone(), model_name: w[7].clone(),
+            item_name: w[8].clone(), choices, text: w[10].clone(),
+        })
+    }
+    s.tables.push(out)
+    s.table_at.insert(name.clone(), s.tables.len() - 1)
+    s.tables.len() - 1
+}
+
+/// A model of a type, before any field is read.
+fn Shelf.blank(mut s: Shelf, ty: u64, kind: Kind) -> Model {
+    let table = s.table(match kind { .Fallback => "", .Subckt => "", .Raw => "RAWSPICE", _ => s.types[ty].table.clone() })
+    let out = Model { kind, ty, table }
+    for p in s.tables[table] { out.values.push(if p.choices.is_empty() { "" } else { p.start.clone() }) }
+    out
+}
+
+fn Shelf.of_type(mut s: Shelf, ty: u64) -> Model { let k = kind_of(s.types[ty]); s.blank(ty, k) }
+
+fn Shelf.pin_names(s: Shelf, m: Model) -> Vec<str> {
+    let t = s.types[m.ty]
+    let kind = if m.kind == Kind.Fallback { kind_of(t) } else { m.kind }
+    match kind {
+        .Ideal => ["+", "-"], .Behavioral => ["+", "-"], .Pot => ["r0", "wiper", "r1"], .Line => ["1+", "1-", "2+", "2-"],
+        .Switch => ["ctrl+", "ctrl-", "no+", "no-"],
+        .Source => if t.device == "E" || t.device == "G" { ["+", "-", "C+", "C-"] } else { ["+", "-"] },
+        .Ngspice => family_pins(t.table),
+        .Ibis => if t.name == "KIBIS_DEVICE" { ["GND", "IN/OUT"] } else { ["GND", "OUT"] },
+        _ => []
+    }
+}
+
+fn Shelf.value(s: Shelf, m: Model, i: u64) -> str {
+    if m.values[i].is_empty() && m.base != NO { return s.value(s.models[m.base], i) }
+    m.values[i].clone()
+}
+
+fn Shelf.find(s: Shelf, m: Model, name: str) -> Option<u64> {
+    let low = eeschema.erc.lower(name)
+    let infos = s.tables.get_view(m.table)
+    if infos is .Some(list) {
+        for i in 0..list.len() { if list[i].low == low { return .Some(i) } }
+        if m.kind == Kind.Ngspice {
+            low.push("_")
+            for i in 0..list.len() { if list[i].low == low { return .Some(i) } }
+        }
+    }
+    .None
+}
+
+/// The value of a named parameter as SPICE reads it, or `other` when it's missing or empty.
+fn Shelf.named(s: Shelf, m: Model, name: str, other: str) -> str {
+    let .Some(i) = s.find(m, name) else { return other.clone() }
+    let v = to_spice(s.value(m, i))
+    if v.is_empty() { other.clone() } else { v }
+}
+
+fn Shelf.store(s: Shelf, mut m: Model, i: u64, value: str) {
+    // A source fills in what stands before a value, since SPICE reads them by position.
+    if m.kind == Kind.Source && !value.is_empty() {
+        for k in 0..i {
+            if !s.value(m, k).is_empty() { continue }
+            let start = s.tables[m.table][i].start.clone()
+            if (try std.num.parse_f64(start)).ok().is_none() { start = "0" }
+            m.values[i] = start.clone()
+            s.store(mut m, k, start)
+        }
+    }
+    m.values[i] = value.clone()
+}
+
+fn Shelf.set(s: Shelf, mut m: Model, i: u64, value: str, notation: Notation) {
+    if value.contains(",") || (notation != Notation.Si && !plain(value)) {
+        s.store(mut m, i, convert(value, notation, .Si))
+    } else {
+        s.store(mut m, i, value)
+    }
+}
+
+fn Shelf.set_named(s: Shelf, mut m: Model, name: str, value: str) fails { Trouble } {
+    let .Some(i) = s.find(m, name) else { fail because("Unknown simulation model parameter '$name'") }
+    s.set(mut m, i, value, .Si)
+}
+
+fn ignored(t: Type, name: str) -> bool {
+    let n = eeschema.erc.lower(name)
+    if n == "mfg" || n == "type" { return true }
+    let list: Vec<str> = []
+    if t.device == "D" { list = ["perim", "isw", "ns", "rsw", "cjsw", "vjsw", "mjsw", "fcs"] }
+    if t.device == "NPN" || t.device == "PNP" {
+        list = ["icrating", "vceo"]
+        if t.subtype == "GUMMELPOON" {
+            list = ["icrating", "vceo", "bvcbo", "nbvcbo", "tbvcbo1", "tbvcbo2", "bvbe", "ibvbe", "nbvbe"]
+        }
+    }
+    if t.subtype == "VDMOS" { list = ["vds", "ron", "qg"] }
+    list.contains(n)
+}
+
+/// Sets a parameter from a `.model` line.
+fn Shelf.set_from_spice(s: Shelf, mut m: Model, name: str, value: str) fails { Trouble } {
+    let low = eeschema.erc.lower(name)
+    if low == "level" || low == "version" { return }
+    let at = NO
+    let long = "${low}_"
+    let id = ""
+    let known = false
+    let infos = s.tables.get_view(m.table)
+    if infos is .Some(list) {
+        for i in 0..list.len() {
+            let p = list[i]
+            if at == NO && !p.item && p.category != 14 && p.low == low { at = i }
+        }
+        if at == NO { for i in 0..list.len() {
+            let p = list[i]
+            if at == NO && !p.item && p.category != 14 && p.low == long { at = i }
+        } }
+        if at == NO {
+            // Another name of a parameter that is kept.
+            for i in 0..list.len() { if !known && !list[i].item && list[i].low == low { known = true; id = list[i].id.clone() } }
+            if known { for i in 0..list.len() { if at == NO && list[i].category != 14 && list[i].id == id { at = i } } }
+        }
+    }
+    if at != NO { s.set(mut m, at, value, .Spice); return }
+    if !ignored(s.types[m.ty], name) { fail because("Unknown simulation model parameter '$name'") }
+}
+
+// ---- Types ----
+
+/// The type a `.model` line's words name, `RAWSPICE` when KiCad has none.
+fn Shelf.type_of_words(s: Shelf, words: str, level: str, version: str, no_default: bool) -> u64 {
+    let upper = eeschema.erc.upper(words)
+    let vdmos = upper.starts_with("VDMOS")
+    let pchan = vdmos && upper.contains("PCHAN")
+    let whole = level.split(".")[0].clone()
+    for i in 0..s.types.len() {
+        let t = s.types[i]
+        if t.model.is_empty() { continue }
+        if t.model.starts_with("VDMOS") && vdmos {
+            if t.model.ends_with(if pchan { "PCHAN" } else { "NCHAN" }) { return i }
+        } else if upper.starts_with(t.model) {
+            if t.version != version { continue }
+            if t.level == whole { return i }
+            if no_default { continue }
+            if t.default_level && level.is_empty() { return i }
+        }
+    }
+    s.type_at("RAWSPICE")
+}
+
+fn field(fields: Vec<(str, str)>, name: str) -> str {
+    for f in fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// The type the fields name, or 0. `loud` reports a type KiCad doesn't have.
+fn Shelf.type_of_fields(mut s: Shelf, fields: Vec<(str, str)>, loud: bool) -> u64 {
+    let device = field(fields, "Sim.Device")
+    let subtype = field(fields, "Sim.Type")
+    if !device.is_empty() {
+        for i in 0..s.types.len() { if s.types[i].subtype == subtype && s.types[i].device == device { return i } }
+    }
+    if !subtype.is_empty() && loud {
+        let who = field(fields, "Reference")
+        s.error(if who.is_empty() { "No simulation model definition found." }
+            else { "No simulation model definition found for symbol '$who'." })
+    }
+    0
+}
+
+// ---- Fields ----
+
+fn Shelf.create_pins(s: Shelf, mut m: Model, numbers: Vec<str>) {
+    let names = s.pin_names(m)
+    for i in 0..names.len() {
+        if i < numbers.len() { m.pins.push(Pin { name: names[i].clone(), number: numbers[i].clone() }) }
+        else if !(names[i].starts_with("<") && names[i].ends_with(">")) { m.pins.push(Pin { name: names[i].clone(), number: "" }) }
+    }
+}
+
+/// C's strtol: the leading whole number, or 0.
+fn leading_int(s: str) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    let e = whole_end(s, i)
+    if e == i { 0 } else { small(s[i..e].clone()) ?? 0 }
+}
+
+fn assign_pin(mut m: Model, name: str, number: str) fails { Trouble } {
+    if m.kind == Kind.Raw {
+        let i = leading_int(name)
+        if i <= 0 || i > 100000 { return }
+        while m.pins.len().to_i64() < i { m.pins.push(Pin { name: "${m.pins.len() + 1}", number: "" }) }
+        m.pins[i.to_u64() - 1].number = number.clone()
+        return
+    }
+    for i in 0..m.pins.len() { if m.pins[i].name == name { m.pins[i].number = number.clone(); return } }
+    let i = leading_int(name)
+    if i < 1 || i > m.pins.len().to_i64() {
+        if m.kind == Kind.Fallback { m.pins.push(Pin { name: name.clone(), number: number.clone() }); return }
+        fail because("Unknown simulation model pin '$name'")
+    }
+    m.pins[i.to_u64() - 1].number = number.clone()
+}
+
+fn spaces_at(s: str, i: u64) -> u64 {
+    let k = i
+    while k < s.len() && is_space(s.byte(k)) { k += 1 }
+    k
+}
+
+fn word_at(s: str, i: u64) -> u64 {
+    let k = i
+    while k < s.len() && !is_space(s.byte(k)) { k += 1 }
+    k
+}
+
+/// Where in a text a reading stopped, as KiCad's messages have it.
+fn place_text(what: str, s: str, at: u64, why: str) -> str {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..at { if s.byte(i) == '\n' { line += 1; col = 1 } else { col += 1 } }
+    "$what:$line:$col: $why"
+}
+
+/// The `symbol pin=model pin` words of `Sim.Pins`.
+fn read_pins(text: str) -> Vec<(str, str)> fails { Trouble } {
+    let out: Vec<(str, str)> = []
+    let i = spaces_at(text, 0)
+    let end = i
+    while i < text.len() {
+        let e = i
+        while e < text.len() && !is_space(text.byte(e)) && text.byte(e) != '=' { e += 1 }
+        if e == i || byte_at(text, e) != '=' { break }
+        let w = word_at(text, e + 1)
+        if w == e + 1 { break }
+        out.push((text[i..e].clone(), text[e + 1..w].clone()))
+        end = w
+        i = spaces_at(text, w)
+        end = i
+    }
+    if end != text.len() { fail because(place_text("Sim.Pins field", text, end, "expected end of string")) }
+    out
+}
+
+fn identifier_end(s: str, i: u64) -> u64 {
+    if i >= s.len() || !(is_alpha(s.byte(i)) || s.byte(i) == '_') { return i }
+    let k = i + 1
+    while k < s.len() && (is_alpha(s.byte(k)) || is_digit(s.byte(k)) || s.byte(k) == '_') { k += 1 }
+    k
+}
+
+/// The `name=value` words and flags of `Sim.Params`.
+fn read_params(text: str) -> Vec<(str, str)> fails { Trouble } {
+    let what = "Sim.Params field"
+    let out: Vec<(str, str)> = []
+    let i = spaces_at(text, 0)
+    let end = i
+    while i < text.len() {
+        let e = identifier_end(text, i)
+        let flag: u64 = 0
+        for f in ["off", "thermal", "xpart"] {
+            let n = i + f.len()
+            if n <= text.len() && eeschema.erc.lower(text[i..n].clone()) == f && !(is_alpha(byte_at(text, n)) || is_digit(byte_at(text, n))) {
+                flag = n
+            }
+        }
+        if flag > 0 {
+            out.push((text[i..flag].clone(), "1"))
+            e = flag
+        } else {
+            if e == i { break }
+            let q = spaces_at(text, e)
+            if byte_at(text, q) != '=' { fail because(place_text(what, text, q, "expected '='")) }
+            let v = spaces_at(text, q + 1)
+            let done = false
+            let name = text[i..e].clone()
+            if byte_at(text, v) == '"' {
+                let value: Vec<u8> = []
+                let k = v + 1
+                while k < text.len() && text.byte(k) != '"' {
+                    if text.byte(k) == '\\' && (byte_at(text, k + 1) == '"' || byte_at(text, k + 1) == '\\') { k += 1 }
+                    value.push(text.byte(k))
+                    k += 1
+                }
+                if k < text.len() {
+                    done = true
+                    e = k + 1
+                    out.push((name.clone(), value.into_str() ?? ""))
+                }
+            }
+            if !done {
+                e = word_at(text, v)
+                if e == v { fail because(place_text(what, text, v, "expected quoted or unquoted string")) }
+                out.push((name, text[v..e].clone()))
+            }
+        }
+        end = spaces_at(text, e)
+        if end == e { break }
+        i = end
+    }
+    if end != text.len() { fail because(place_text(what, text, end, "expected end of string")) }
+    out
+}
+
+fn has_primary(s: Shelf, m: Model) -> bool {
+    m.kind == Kind.Ideal || m.kind == Kind.Pot || (m.kind == Kind.Source && (s.types[m.ty].name == "V" || s.types[m.ty].name == "I"))
+}
+
+/// Reads pins, parameters and the value into a model. What is read before a failure stays.
+fn Shelf.read_fields(s: Shelf, mut m: Model, fields: Vec<(str, str)>, numbers: Vec<str>) fails { Trouble } {
+    let on = eeschema.erc.lower(field(fields, "Sim.Enable"))
+    if on.starts_with("n") || on.starts_with("f") || on.starts_with("0") { m.enabled = false }
+    s.create_pins(mut m, numbers)
+    for p in read_pins(field(fields, "Sim.Pins"))? { assign_pin(mut m, p.1, p.0)? }
+    let primary = false
+    for p in read_params(field(fields, "Sim.Params"))? {
+        s.set_named(mut m, p.0, p.1)?
+        if s.tables[m.table][0].low == eeschema.erc.lower(p.0) { primary = true }
+    }
+    if !has_primary(s, m) || m.kind == Kind.Source || primary { return }
+    let value = field(fields, "Value")
+    let i = spaces_at(value, 0)
+    let e = i
+    let c = byte_at(value, i)
+    if c == 'R' || c == 'C' || c == 'L' || c == 'V' || c == 'I' { e = i + 1 } else {
+        e = significand_end(value, i)
+        if byte_at(value, e) | 32 == 'e' {
+            e += 1
+            if byte_at(value, e) == '+' || byte_at(value, e) == '-' { e += 1 }
+            e = digits_end(value, e)
+        }
+        if si_power(byte_at(value, e)).is_some() { e += 1 }
+        c = 0
+    }
+    let end = spaces_at(value, e)
+    if end != value.len() { fail because(place_text("Value field", value, end, "expected end of string")) }
+    if c == 0 && e > i { s.set(mut m, 0, value[i..e].clone(), .Si) }
+    m.stored = true
+}
+
+/// A model from fields alone.
+fn Shelf.from_fields(mut s: Shelf, fields: Vec<(str, str)>, numbers: Vec<str>) -> Model {
+    let ty = s.type_of_fields(fields, true)
+    let m = s.of_type(ty)
+    let read = try s.read_fields(mut m, fields, numbers)
+    if read.is_ok() { return m }
+    // KiCad can't read it, but SPICE may.
+    let data = field(fields, "Sim.Params")
+    if data.is_empty() { data = field(fields, "Value") }
+    let raw_type = s.type_at("RAWSPICE")
+    let raw = s.blank(raw_type, .Raw)
+    if s.find(raw, "model") is .Some(i) { s.set(mut raw, i, data, .Si) }
+    raw.code = data
+    let pins = try {
+        for p in read_pins(field(fields, "Sim.Pins"))? { assign_pin(mut raw, p.1, p.0)? }
+        ""
+    } catch { Trouble.Because { text } => text }
+    if !pins.is_empty() { s.error("Error reading simulation model from symbol '${field(fields, "Reference")}':\n$pins") }
+    raw
+}
+
+/// A model that starts from a library's, or stands in for one that isn't there.
+fn Shelf.from_base(mut s: Shelf, base: u64, fields: Vec<(str, str)>, numbers: Vec<str>) -> Model {
+    let m = if base == NO {
+        let ty = s.type_of_fields(fields, true)
+        s.blank(ty, .Fallback)
+    } else {
+        let ty = s.models[base].ty
+        let kind = s.models[base].kind
+        let out = s.blank(ty, kind)
+        out.base = base
+        if kind == Kind.Subckt {
+            // Its pins and parameters are the library's.
+            out.table = s.models[base].table
+            out.values = Vec.filled(s.tables[out.table].len(), "")
+            out.pins = s.models[base].pins.clone()
+        }
+        out
+    }
+    let why = try { s.read_fields(mut m, fields, numbers)?; "" } catch { Trouble.Because { text } => text }
+    if !why.is_empty() { s.error("Error reading simulation model from symbol '${field(fields, "Reference")}':\n$why") }
+    m
+}
+
+// ---- Values without simulation fields ----
+
+/// The letters before a reference's number.
+fn prefix_text(reference: str) -> str {
+    let s = reference.replace("~", " ")
+    let e = s.len()
+    while e > 0 && (is_digit(s.byte(e - 1)) || s.byte(e - 1) == '?' || s.byte(e - 1) == '*') { e -= 1 }
+    s[0..e].trim()
+}
+
+fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+fn among(set: str, c: str) -> bool { set.contains(c) }
+
+/// Splits `4k7`, `3.3 uF` or `10 Ohm` into number, scale and the digits after the scale.
+fn split_value(value: str, units: str, ohm: bool) -> Option<(str, str, str)> {
+    let c = letters(value)
+    let n = c.len()
+    let most: u64 = 0
+    while most < n && among("0123456789,. ", c[most]) { most += 1 }
+    let scales = "fFpPnNuUmMkKgGtTµμ𝛍𝜇𝝁 "
+    while most > 0 {
+        for how in 0..3 {
+            let k = most
+            let scale = ""
+            if how == 0 {
+                if k >= n || !among(scales, c[k]) { continue }
+                scale = c[k].clone()
+                k += 1
+            } else if how == 1 {
+                if k + 2 >= n || c[k] != "M" || !among("eE", c[k + 1]) || !among("gG", c[k + 2]) { continue }
+                scale = "M${c[k + 1]}${c[k + 2]}"
+                k += 3
+            }
+            for unit in unit_ends(c, k, units, ohm) {
+                let last = unit
+                while last < n && among("-123456789 ", c[last]) { last += 1 }
+                while true {
+                    for end in unit_ends(c, last, units, ohm) {
+                        if end == n { return .Some((std.text.join(c.slice(0, most), ""), scale, std.text.join(c.slice(unit, last), ""))) }
+                    }
+                    if last == unit { break }
+                    last -= 1
+                }
+            }
+        }
+        most -= 1
+    }
+    .None
+}
+
+fn unit_ends(c: Vec<str>, k: u64, units: str, ohm: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if k < c.len() && among(units, c[k]) { out.push(k + 1) }
+    if ohm && k + 2 < c.len() && c[k] == "o" && c[k + 1] == "h" && c[k + 2] == "m" { out.push(k + 3) }
+    out.push(k)
+    out
+}
+
+fn scale_text(unit: str) -> str {
+    if unit == "µ" || unit == "μ" { return "u" }
+    if eeschema.erc.lower(unit) == "meg" { return "M" }
+    unit.clone()
+}
+
+/// Works out which of `.` and `,` is the decimal point. `None` when the text contradicts itself.
+fn plain_mantissa(text: str) -> Option<str> {
+    let s = text.replace(" ", "")
+    let unsure: u8 = 0
+    let thousands: u8 = 0
+    let decimal: u8 = 0
+    let had_thousands = false
+    let had_decimal = false
+    let digits: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let c = s.byte(i)
+        if is_digit(c) { digits += 1; continue }
+        let other: u8 = if c == '.' { ',' } else { '.' }
+        if decimal != 0 || thousands != 0 {
+            if c == decimal {
+                if had_thousands || had_decimal { return .None }
+                had_decimal = true
+            } else {
+                if digits != 3 { return .None }
+                had_thousands = true
+            }
+        } else if unsure != 0 {
+            if c == unsure { thousands = unsure; decimal = other }
+            else { decimal = unsure; had_decimal = true; thousands = c }
+            had_thousands = true
+        } else if (i == 1 && s.byte(0) == '0') || digits != 3 {
+            decimal = c
+            had_decimal = true
+            thousands = other
+        } else {
+            unsure = c
+        }
+        digits = 0
+    }
+    if decimal == 0 && thousands == 0 { decimal = '.'; thousands = ',' }
+    .Some(s.replace(std.text.from_scalar(thousands.to_u32()), "").replace(std.text.from_scalar(decimal.to_u32()), "."))
+}
+
+struct Guess { device: str, subtype: str, params: str, pins: str }
+
+/// What a two-pin R, L, C, V or I means by its value alone.
+fn infer(prefix: str, pins: Vec<str>, fields: Vec<(str, str)>) -> Option<Guess> {
+    let value = field(fields, "Value")
+    let out = Guess {
+        device: field(fields, "Sim.Device"), subtype: field(fields, "Sim.Type"),
+        params: field(fields, "Sim.Params"), pins: field(fields, "Sim.Pins"),
+    }
+    if pins.len() != 2 { return .None }
+    let first = if prefix.is_empty() { "" } else { letters(prefix)[0].clone() }
+    let bare = out.device.is_empty() && out.subtype.is_empty() && !value.is_empty()
+    let part = out.device == "R" || out.device == "L" || out.device == "C"
+    if (part && out.subtype.is_empty())
+        || (bare && field(fields, "Sim.Library").is_empty() && field(fields, "Sim.Name").is_empty() && (first == "R" || first == "L" || first == "C")) {
+        if out.params.is_empty() {
+            let name = eeschema.erc.lower(first)
+            if split_value(value, "fFhHΩΩ𝛀𝛺𝝮rR", true) is .Some(v) {
+                let .Some(m) = plain_mantissa(v.0) else { return .None }
+                let scale = scale_text(v.1)
+                out.params = if m.contains(".") || v.2.is_empty() { "$name=\"$m$scale\"" } else { "$name=\"$m.${v.2}$scale\"" }
+            } else {
+                out.subtype = "="
+                out.params = "$name=\"$value\""
+            }
+        }
+        if out.device.is_empty() { out.device = first.clone() }
+        if out.pins.is_empty() { out.pins = "${pins[0]}=+ ${pins[1]}=-" }
+        return .Some(out)
+    }
+    if ((out.device == "V" || out.device == "I") && (out.subtype.is_empty() || out.subtype == "DC")) || (bare && (first == "V" || first == "I")) {
+        if !value.is_empty() {
+            let name = "dc"
+            if value.starts_with("DC ") { value = value[3..value.len()].clone() }
+            else if value.starts_with("AC ") { value = value[3..value.len()].clone(); name = "ac" }
+            if split_value(value, "vVaA", false) is .Some(v) {
+                let .Some(m) = plain_mantissa(v.0) else { return .None }
+                let scale = scale_text(v.1)
+                out.params = if m.contains(".") || v.2.is_empty() { "$name=\"$m$scale\" ${out.params}" }
+                    else { "$name=\"$m.${v.2}$scale\" ${out.params}" }
+            } else {
+                out.params = "$name=\"$value\" ${out.params}"
+            }
+        }
+        if out.device.is_empty() { out.device = first.clone() }
+        if out.subtype.is_empty() { out.subtype = "DC" }
+        if out.pins.is_empty() { out.pins = "${pins[0]}=+ ${pins[1]}=-" }
+        return .Some(out)
+    }
+    .None
+}
+
+fn put_field(mut fields: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..fields.len() { if fields[i].0 == name { fields[i].1 = value.clone(); return } }
+    fields.push((name.clone(), value.clone()))
+}
+
+// ---- Libraries ----
+
+/// Fills in `${NAME}`, `$(NAME)` and `$NAME`. What isn't known stays.
+fn Shelf.expand(s: Shelf, path: str) -> str {
+    let out = path.clone()
+    for _ in 0..8 {
+        if !out.contains("$$") { return out }
+        let next = ""
+        let i: u64 = 0
+        let from: u64 = 0
+        let changed = false
+        while i < out.len() {
+            if out.byte(i) != '$' { i += 1; continue }
+            let open = byte_at(out, i + 1)
+            let close: u8 = if open == '{' { '}' } else if open == '(' { ')' } else { 0 }
+            let a = if close != 0 { i + 2 } else { i + 1 }
+            let e = a
+            while e < out.len() && (is_alpha(out.byte(e)) || is_digit(out.byte(e)) || out.byte(e) == '_' || out.byte(e) == ':') { e += 1 }
+            let end = e
+            if close != 0 {
+                if byte_at(out, e) != close { i = a; continue }
+                end = e + 1
+            }
+            if s.vars.lookup(out[a..e].clone()) is .Some(v) {
+                next.push(out[from..i])
+                next.push(v)
+                from = end
+                changed = true
+            }
+            i = if end > i { end } else { i + 1 }
+        }
+        next.push(out[from..out.len()])
+        out = next
+        if !changed { return out }
+    }
+    out
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    st.kind != std.sys.FileKind.Dir
+}
+
+/// The file a library path means, or the path itself with an error.
+fn Shelf.resolve(mut s: Shelf, path: str) -> str needs { std.sys.Fs } {
+    let p = s.expand(path).replace("\\", "/")
+    if p.starts_with("/") && is_file(p) { return std.path.normalize(p) }
+    let here = if p.starts_with("/") { std.path.normalize(p) } else { std.path.normalize("${s.folder}/$p") }
+    if is_file(here) { return here }
+    if !s.spice_dir.is_empty() && !p.starts_with("/") {
+        let there = std.path.normalize("${s.spice_dir}/$p")
+        if is_file(there) { return there }
+        s.error("Simulation model library not found at '$here' or '$there'")
+    } else {
+        s.error("Simulation model library not found at '$here'")
+    }
+    path.clone()
+}
+
+/// The text of a library in any of the encodings KiCad tries.
+fn decode(bytes: Vec<u8>) -> str {
+    let text = ""
+    if bytes.len() > 1 && bytes[1] == 0 {
+        let i: u64 = 0
+        while i + 1 < bytes.len() {
+            let c = bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8)
+            i += 2
+            if c >= 0xD800 && c < 0xDC00 && i + 1 < bytes.len() {
+                let low = bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8)
+                c = 0x10000 + ((c - 0xD800) << 10) + ((low & 0x3FF))
+                i += 2
+            }
+            if !(c >= 0xD800 && c < 0xE000) { text.push(std.text.from_scalar(c)) }
+        }
+    } else if (try std.text.from_utf8(bytes)).ok() is .Some(t) {
+        text = t
+    } else {
+        let high: Vec<u32> = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144,
+            8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+        for b in bytes { text.push(std.text.from_scalar(if b >= 128 && b < 160 { high[(b - 128).to_u64()] } else { b.to_u32() })) }
+    }
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    text.replace("\r\r\n", "\n")
+}
+
+fn Shelf.read_units(mut s: Shelf, path: str, depth: u64, mut out: Vec<Unit>) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { s.error("File '$path' does not exist."); return } }
+    if bytes.is_empty() { s.error("Unable to read file '$path'."); return }
+    let .Some(pieces) = read_deck(decode(bytes)) else { s.error("$path: this isn't a SPICE library KiCad can read"); return }
+    for p in pieces {
+        match p {
+            .Model { unit } => { out.push(unit.clone()) }
+            .Include { path: inner } => {
+                let file = inner.clone()
+                if !file.starts_with("/") {
+                    let near = std.path.normalize("${std.path.parent(path) ?? "."}/$file")
+                    if is_file(near) { file = near }
+                }
+                file = s.resolve(file)
+                if depth < 20 { s.read_units(file, depth + 1, mut out) }
+            }
+        }
+    }
+}
+
+fn Shelf.library(mut s: Shelf, path: str) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    if s.library_at.lookup(path) is .Some(i) { return i }
+    let lib = Library { path: path.clone() }
+    if path.ends_with("ibs") {
+        lib.ibis = true
+    } else {
+        let units: Vec<Unit> = []
+        s.read_units(path, 0, mut units)
+        let cards: Vec<Card> = []
+        for u in units {
+            cards.push(read_card(u.text) ?? Card {})
+            lib.names.push(u.name.clone())
+            lib.models.push(NO)
+        }
+        // First what stands alone, then what may start from another model.
+        for later in [false, true] {
+            for i in 0..units.len() {
+                if (cards[i].kind == "ako" || cards[i].kind == "subckt") != later { continue }
+                let m = s.library_model(lib, cards[i], units[i].text)?
+                s.models.push(m)
+                lib.models[i] = s.models.len() - 1
+            }
+        }
+    }
+    s.libraries.push(lib)
+    s.library_at.insert(path.clone(), s.libraries.len() - 1)
+    s.libraries.len() - 1
+}
+
+/// The first model of a name in any case.
+fn Library.find(l: Library, name: str) -> u64 {
+    let low = eeschema.erc.lower(name)
+    for i in 0..l.names.len() { if eeschema.erc.lower(l.names[i]) == low { return l.models[i] } }
+    NO
+}
+
+fn Shelf.library_model(mut s: Shelf, lib: Library, c: Card, code: str) -> Model fails { Trouble } {
+    let ty: u64 = 0
+    let start = NO
+    if c.kind == "ako" {
+        start = lib.find(c.of)
+        if start == NO { fail because("Could not find parent model '${c.of}' for \"A Kind Of\" model '${c.name}'") }
+        ty = s.models[start].ty
+    } else if c.kind == "cpl" {
+        ty = s.type_at("RAWSPICE")
+    } else if c.kind == "subckt" {
+        ty = s.type_at("SUBCKT")
+        let m = s.blank(ty, .Subckt)
+        m.code = code.clone()
+        for p in c.pins { m.pins.push(Pin { name: p.clone(), number: "${m.pins.len() + 1}" }) }
+        let infos: Vec<Info> = []
+        for p in c.params {
+            infos.push(Info {
+                name: p.0.clone(), low: eeschema.erc.lower(p.0), id: "", value: "f", category: 0, item: true, start: p.1.clone(),
+                unit: "", model_name: "", item_name: "", choices: [], text: "",
+            })
+            m.values.push("")
+        }
+        m.table = s.tables.len()
+        s.tables.push(infos)
+        return m
+    } else if c.kind == "model" {
+        ty = s.type_of_words(c.type_text, "", "", true)
+        if s.types[ty].name == "RAWSPICE" {
+            let level = ""
+            let version = ""
+            for p in c.params {
+                if p.0 == "level" { level = p.1.clone() }
+                else if p.0 == "version" { version = p.1.clone() }
+            }
+            ty = s.type_of_words(c.type_text, level, version, false)
+        }
+    }
+    if kind_of(s.types[ty]) == Kind.Ngspice && !c.kind.is_empty() {
+        let m = s.of_type(ty)
+        let read = try {
+            if start != NO {
+                for i in 0..s.models[start].values.len() { s.set(mut m, i, s.value(s.models[start], i), .Si) }
+            }
+            for p in c.params { s.set_from_spice(mut m, p.0, p.1)? }
+        }
+        if read.is_ok() { m.code = code.clone(); return m }
+    }
+    let m = s.blank(ty, .Fallback)
+    m.code = code.clone()
+    m
+}
+
+/// The model a symbol's fields give. Answers with the base model's name and the place in `models`.
+/// `value_pins` are the placed unit's pins, `all_pins` every pin of the library symbol.
+fn Shelf.create(mut s: Shelf, prefix: str, given: Vec<(str, str)>, value_pins: Vec<str>, all_pins: Vec<str>) -> (str, u64)
+    needs { std.sys.Fs } fails { Trouble }
+{
+    let fields = given.clone()
+    let guessed = infer(prefix, value_pins, fields)
+    if guessed is .Some(g) {
+        put_field(mut fields, "Sim.Device", g.device)
+        if !g.subtype.is_empty() { put_field(mut fields, "Sim.Type", g.subtype) }
+        put_field(mut fields, "Sim.Params", g.params)
+        put_field(mut fields, "Sim.Pins", g.pins)
+    }
+    let path = field(fields, "Sim.Library")
+    let name = field(fields, "Sim.Name")
+    let m = if path.is_empty() { s.from_fields(fields, all_pins) } else {
+        let file = s.resolve(path)
+        let lib = s.library(file)?
+        if s.libraries[lib].ibis { fail because("IBIS models can't be simulated yet ('$file')") }
+        let base = NO
+        if name.is_empty() {
+            s.error("Error loading simulation model: no 'Sim.Name' field")
+            name = "unknown"
+        } else {
+            base = s.libraries[lib].find(name)
+            if base == NO { s.error("Error loading simulation model: could not find base model '$name' in library '$file'") }
+        }
+        s.from_base(base, fields, all_pins)
+    }
+    if has_primary(s, m) { m.stored = guessed.is_some() }
+    s.models.push(m)
+    (name, s.models.len() - 1)
+}
+
+// ---- SPICE lines ----
+
+fn Shelf.needs_model_line(s: Shelf, m: Model, base_name: str) -> bool {
+    if m.kind == Kind.Raw || m.kind == Kind.Subckt || m.kind == Kind.Repeat || s.types[m.ty].name == "SUBCKT" { return false }
+    if m.kind == Kind.Switch || m.kind == Kind.Ibis || m.base == NO || base_name.is_empty() { return true }
+    for i in 0..m.values.len() {
+        if m.values[i].is_empty() || s.tables[m.table][i].item { continue }
+        let base = s.models[m.base].values[i].clone()
+        if m.values[i] == base { continue }
+        if to_number(base) is .Some(v) { if m.values[i] == normalize(v) { continue } }
+        return true
+    }
+    false
+}
+
+fn Shelf.model_name(s: Shelf, m: Model, it: Item) -> str {
+    if m.repeat is .Some(r) { return r.name.clone() }
+    if it.base_name.is_empty() { return "__${it.reference}" }
+    if s.needs_model_line(m, it.base_name) { "${it.reference}.${it.base_name}" } else { it.base_name.clone() }
+}
+
+fn Shelf.model_line(s: Shelf, it: Item) -> str {
+    let m = s.models[it.model]
+    let t = s.types[m.ty]
+    match m.kind {
+        .Repeat => {
+            let .Some(r) = m.repeat else { return "" }
+            let out = ".subckt ${r.name}"
+            for p in m.pins { out.push(" ${p.name}") }
+            out.push("\n")
+            for i in 0..r.calls.len() {
+                out.push("X${i + 1}")
+                for n in r.calls[i] { out.push(" $n") }
+                out.push(" ${r.base}\n")
+            }
+            out.push(".ends\n")
+            return out
+        }
+        .Raw | .Subckt | .Ideal | .Behavioral | .Source | .Ibis => return "",
+        .Pot => {
+            let r = s.named(m, "r", "")
+            let at = s.named(m, "pos", "")
+            return if at.is_empty() { ".model ${it.model_name} potentiometer( r=$r )\n" }
+                else { ".model ${it.model_name} potentiometer( r=$r position=$at )\n" }
+        }
+        .Line => {
+            if t.name == "TLINE_Z0" {
+                let z = to_number(s.raw_named(m, "z0"))
+                let d = to_number(s.raw_named(m, "td"))
+                if z is .Some(z0) { if d is .Some(td) {
+                    return ".model ${it.model_name} LTRA( r=0 l=${general(td * z0)} g=0 c=${general(td / z0)} len=1 )\n"
+                } }
+                return ".model ${it.model_name} LTRA()\n"
+            }
+            return ".model ${it.model_name} LTRA( r=${s.named(m, "r", "")} l=${s.named(m, "l", "")} g=${s.named(m, "g", "")} c=${s.named(m, "c", "")} len=${s.named(m, "len", "")} )\n"
+        }
+        _ => {}
+    }
+    if !s.needs_model_line(m, it.base_name) { return "" }
+    let head = ".model ${it.model_name} "
+    let indent = ""
+    for _ in 1..head.len() { indent.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    out.push_str(t.model)
+    if !t.default_level && !t.level.is_empty() { out.push_str(" level=${t.level}") }
+    if !t.version.is_empty() { out.push_str(" version=${t.version}") }
+    out.push_str("\n")
+    for i in 0..m.values.len() {
+        let p = s.tables[m.table][i]
+        if p.item { continue }
+        let v = to_spice(s.value(m, i))
+        if v.is_empty() { continue }
+        let name = if !p.model_name.is_empty() { p.model_name.clone() }
+            else if p.name.ends_with("_") { p.name[0..p.name.len() - 1].clone() } else { p.name.clone() }
+        if p.category == 11 {
+            if v == "1" { out.push_str("+$name\n") }
+        } else {
+            out.push_str("+$indent$name=$v\n")
+        }
+    }
+    if out.len() == head.len() + 1 { return "" }
+    out.to_str() ?? ""
+}
+
+fn Shelf.raw_named(s: Shelf, m: Model, name: str) -> str { if s.find(m, name) is .Some(i) { s.value(m, i) } else { "" } }
+
+pub fn item_name_with(letter: str, reference: str) -> str {
+    if !reference.is_empty() && reference.starts_with(letter) { reference.clone() } else { "$letter$reference" }
+}
+
+fn Shelf.item_name(s: Shelf, it: Item) -> str {
+    let m = s.models[it.model]
+    item_name_with(if m.kind == Kind.Raw { s.value(m, 0) } else { s.types[m.ty].item.clone() }, it.reference)
+}
+
+fn Shelf.line_pins(s: Shelf, m: Model) -> Vec<Pin> {
+    if m.kind != Kind.Switch || m.pins.len() < 4 { return m.pins.clone() }
+    if s.types[m.ty].name == "SW_V" { [m.pins[2].clone(), m.pins[3].clone(), m.pins[0].clone(), m.pins[1].clone()] }
+    else { [m.pins[2].clone(), m.pins[3].clone()] }
+}
+
+fn Shelf.item_params(s: Shelf, m: Model) -> str {
+    let out = ""
+    for i in 0..m.values.len() {
+        let p = s.tables[m.table][i]
+        if !p.item { continue }
+        let raw = s.value(m, i)
+        if m.kind == Kind.Raw {
+            if p.name == "model" { out.push(" ${to_spice(raw)}") }
+            continue
+        }
+        if m.kind == Kind.Mutual { out.push(" ${to_spice(raw)}"); continue }
+        if m.kind == Kind.Switch {
+            if raw != "none" { out.push(" $raw") }
+            continue
+        }
+        let v = to_spice(raw)
+        let name = if p.item_name.is_empty() { p.name.clone() } else { p.item_name.clone() }
+        if p.category == 11 { if v == "1" { out.push(" $name") } }
+        else if !v.is_empty() { out.push(" $name=$v") }
+    }
+    out
+}
+
+fn Shelf.item_with(s: Shelf, it: Item, model_name: str) -> str {
+    let m = s.models[it.model]
+    let out = s.item_name(it)
+    let pins = s.line_pins(m)
+    if m.kind == Kind.Raw && pins.is_empty() {
+        for n in it.nets { out.push(" $n") }
+    }
+    let open: u64 = 0
+    for p in pins {
+        let at = NO
+        for i in 0..it.numbers.len() { if at == NO && it.numbers[i] == p.number { at = i } }
+        if at == NO { out.push(" NC-${it.reference}-$open"); open += 1 } else { out.push(" ${it.nets[at]}") }
+    }
+    if m.kind != Kind.Raw && m.kind != Kind.Mutual { out.push(" $model_name") }
+    out.push(s.item_params(m))
+    out.push("\n")
+    out
+}
+
+/// Turns the numbers inside `{...}` into SPICE's, and leaves names and signs.
+fn rewrite_braces(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let prev: u8 = if i > 0 { s.byte(i - 1) } else { 0 }
+        let in_word = is_alpha(prev) || is_digit(prev) || prev == '_'
+        if in_word || !(is_digit(c) || (c == '.' && is_digit(byte_at(s, i + 1)))) {
+            let e = i + 1
+            while !s.is_char_boundary(e) { e += 1 }
+            out.push(s[i..e])
+            i = e
+            continue
+        }
+        let e = digits_end(s, i)
+        if byte_at(s, e) == '.' { e = digits_end(s, e + 1) }
+        if byte_at(s, e) | 32 == 'e' {
+            let k = e + 1
+            if byte_at(s, k) == '+' || byte_at(s, k) == '-' { k += 1 }
+            let d = digits_end(s, k)
+            if d > k { e = d }
+        }
+        if e < s.len() && "afpnumkKMGTPE".contains(std.text.from_scalar(s.byte(e).to_u32())) && !is_alpha(byte_at(s, e + 1)) { e += 1 }
+        out.push(to_spice(s[i..e].clone()))
+        i = e
+    }
+    out
+}
+
+fn pwl_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while true {
+        i = spaces_at(s, i)
+        if i >= s.len() { break }
+        let e = i
+        let depth: u64 = 0
+        while e < s.len() && (depth > 0 || !is_space(s.byte(e))) {
+            if s.byte(e) == '{' { depth += 1 } else if s.byte(e) == '}' && depth > 0 { depth -= 1 }
+            e += 1
+        }
+        let word = s[i..e].clone()
+        out.push(if word.starts_with("{") { rewrite_braces(word) } else { to_spice(word) })
+        out.push(" ")
+        i = e
+    }
+    out
+}
+
+fn Shelf.source_text(s: Shelf, m: Model) -> str {
+    let t = s.types[m.ty]
+    let out = ""
+    let ac = s.named(m, "ac", "")
+    let dc = s.named(m, "dc", "")
+    let empty = true
+    if !dc.is_empty() { empty = false; out.push("DC $dc ") }
+    if !t.function.is_empty() && t.name != "V" && t.name != "I" {
+        let list: Vec<(str, str)> = []
+        let args = ""
+        match t.subtype {
+            "PWL" => { args = pwl_text(s.value(m, 0)) }
+            "WHITENOISE" => { list = [("rms", "0"), ("dt", "0"), ("", "0 0 0 0 0")] }
+            "PINKNOISE" => { list = [("", "0"), ("dt", "0"), ("slope", "0"), ("rms", "0"), ("", "0 0 0")] }
+            "BURSTNOISE" => { list = [("", "0 0 0 0"), ("ampl", "0"), ("tcapt", "0"), ("temit", "0")] }
+            "RANDUNIFORM" => { list = [("", "1"), ("ts", "0"), ("td", "0"), ("range", "1"), ("offset", "0")] }
+            "RANDGAUSSIAN" => { list = [("", "2"), ("ts", "0"), ("td", "0"), ("stddev", "1"), ("mean", "0")] }
+            "RANDEXP" => { list = [("", "3"), ("ts", "0"), ("td", "0"), ("mean", "1"), ("offset", "0")] }
+            "RANDPOISSON" => { list = [("", "4"), ("ts", "0"), ("td", "0"), ("lambda", "1"), ("offset", "0")] }
+            _ => {
+                for i in 0..m.values.len() {
+                    let low = s.tables[m.table][i].low.clone()
+                    if !ac.is_empty() && (low == "ac" || low == "ph") { continue }
+                    let a = to_spice(s.value(m, i))
+                    if !a.is_empty() { args.push("$a ") }
+                }
+                // Without a period or a count, ngspice 46 would repeat the pulse.
+                if t.subtype == "PULSE" && s.named(m, "per", "").is_empty() && s.named(m, "np", "").is_empty() { args.push("0 1 ") }
+            }
+        }
+        for p in list { args.push(if p.0.is_empty() { p.1.clone() } else { s.named(m, p.0, p.1) }); args.push(" ") }
+        empty = false
+        out.push("${t.function}( $args) ")
+    } else if t.name == "V_VCL" || t.name == "I_VCL" {
+        out.push("${s.named(m, "gain", "1.0")} ")
+        empty = false
+    } else if t.name == "V_CCL" || t.name == "I_CCL" {
+        out.push("${s.named(m, "control", "V?")} ${s.named(m, "gain", "1.0")} ")
+        empty = false
+    }
+    if !ac.is_empty() { empty = false; out.push("AC $ac ${s.named(m, "ph", "")} ") }
+    let port = s.named(m, "portnum", "")
+    if !port.is_empty() {
+        out.push("portnum $port ")
+        let z = s.named(m, "z0", "")
+        if !z.is_empty() { out.push("z0 $z ") }
+    }
+    if empty { to_spice(s.value(m, 0)) } else { out }
+}
+
+fn Shelf.item_line(s: Shelf, it: Item) -> str {
+    let m = s.models[it.model]
+    match m.kind {
+        .Ideal => {
+            let v = to_spice(s.value(m, 0))
+            if v.is_empty() { "" } else { s.item_with(it, v) }
+        }
+        .Behavioral => {
+            let v = to_spice(s.value(m, 0))
+            let t = s.types[m.ty].name.clone()
+            s.item_with(it, if t == "V_BEHAVIORAL" { "V=$v" } else if t == "I_BEHAVIORAL" { "I=$v" } else { v })
+        }
+        .Source => s.item_with(it, s.source_text(m)),
+        .Switch => {
+            if s.types[m.ty].name == "SW_V" { return s.item_with(it, it.model_name) }
+            if it.nets.len() < 2 { return "" }
+            "${it.nets[0]} ${it.nets[1]} 0\n${s.item_with(it, "V__${it.reference} ${it.model_name}")}"
+        }
+        _ => s.item_with(it, it.model_name)
+    }
+}
+
+/// The names ngspice gives the currents into a part.
+fn Shelf.current_names(s: Shelf, it: Item) -> Vec<str> {
+    let m = s.models[it.model]
+    let name = s.item_name(it)
+    if m.kind == Kind.Subckt || m.kind == Kind.Repeat {
+        if m.pins.len() == 2 { return ["I($name)"] }
+        let out: Vec<str> = []
+        for p in m.pins { out.push("I($name:${p.name})") }
+        return out
+    }
+    if m.kind != Kind.Ngspice { return ["I($name)"] }
+    let d = s.types[m.ty].device.clone()
+    if d == "NPN" || d == "PNP" { return ["I($name:c)", "I($name:b)", "I($name:e)"] }
+    if d.ends_with("JFET") || d.ends_with("MES") || d.ends_with("MOS") { return ["I($name:d)", "I($name:g)", "I($name:s)"] }
+    if d == "D" { return ["I($name)"] }
+    []
+}
+
+test "values without fields" {
+    let v = split_value("4k7", "fFhHΩΩ𝛀𝛺𝝮rR", true) ?? ("", "", "")
+    assert v.0 == "4" && v.1 == "k" && v.2 == "7"
+    let g = infer("R", ["1", "2"], [("Value", "4k7")]) ?? Guess { device: "", subtype: "", params: "", pins: "" }
+    assert g.params == "r=\"4.7k\"" && g.pins == "1=+ 2=-" && g.device == "R"
+    let c = infer("C", ["1", "2"], [("Value", "3,300uF")]) ?? Guess { device: "", subtype: "", params: "", pins: "" }
+    assert c.params == "c=\"3300u\""
+    let b = infer("R", ["1", "2"], [("Value", "V(a)*2")]) ?? Guess { device: "", subtype: "", params: "", pins: "" }
+    assert b.subtype == "=" && b.params == "r=\"V(a)*2\""
+    assert (plain_mantissa("1.000,5") ?? "") == "1000.5" && plain_mantissa("1.000,5.2").is_none()
+}
+
+test "model lines" {
+    let s = Shelf.new("/p", Map.new())
+    let m = s.from_fields([("Reference", "V1"), ("Sim.Device", "V"), ("Sim.Type", "PULSE"), ("Sim.Params", "y1=0 y2=5 td=1u tr=1n")], ["1", "2"])
+    s.models.push(m)
+    let it = Item { reference: "V1", numbers: ["1", "2"], nets: ["a", "0"], model: 0, fields: [] }
+    assert s.item_line(it) == "V1 a 0 PULSE( 0 5 1u 1n 0 1 ) \n"
+    assert rewrite_braces("{t0 + 1M*x2}") == "{t0 + 1Meg*x2}"
+    assert pwl_text("0 0  1M {a+1}") == "0 0 1Meg {a+1} "
+}

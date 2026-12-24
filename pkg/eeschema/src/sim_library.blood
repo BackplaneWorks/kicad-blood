@@ -1,0 +1,528 @@
+namespace eeschema.sim
+
+// SPICE libraries as KiCad reads them (spice_grammar.h): `.model` and `.subckt` units, includes and
+// everything else skipped. A matcher takes a place in the text and gives the place after what it
+// matched, or `NO`. Where the grammar insists on something, `bad` ends the whole reading.
+
+const NO: u64 = 18446744073709551615
+
+struct Deck { text: str, bad: bool = false, at: u64 = 0, run_from: u64 = 0, run_to: u64 = 0 }
+
+/// One `.model` or `.subckt`, with the comments right above it.
+struct Unit { name: str, text: str }
+
+enum Piece { Model { unit: Unit }, Include { path: str } }
+
+struct Card {
+    /// `ako`, `cpl`, `model` or `subckt`, or empty when the text is none of them.
+    kind: str = ""
+    name: str = ""
+    /// The model an `ako:` one starts from.
+    of: str = ""
+    type_text: str = ""
+    params: Vec<(str, str)> = []
+    pins: Vec<str> = []
+}
+
+fn Deck.new(text: str) -> Deck { Deck { text: text.clone() } }
+fn Deck.c(d: Deck, i: u64) -> u8 { if i < d.text.len() { d.text.byte(i) } else { 0 } }
+
+/// Matches a word whatever its case. `word` is in lower case.
+fn Deck.word(d: Deck, i: u64, word: str) -> u64 {
+    if i == NO || i + word.len() > d.text.len() { return NO }
+    for k in 0..word.len() {
+        let c = d.text.byte(i + k)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != word.byte(k) { return NO }
+    }
+    i + word.len()
+}
+
+/// The end of a line or of the text.
+fn Deck.eolf(d: Deck, i: u64) -> u64 {
+    if i >= d.text.len() { return i }
+    let c = d.text.byte(i)
+    if c == '\n' { return i + 1 }
+    if c == '\r' && d.c(i + 1) == '\n' { return i + 2 }
+    NO
+}
+
+fn is_garbage(c: u8) -> bool { c == ' ' || c == '\t' || c == '=' || c == '(' || c == ')' || c == ',' }
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn Deck.garbage(d: Deck, i: u64) -> u64 {
+    let k = i
+    while k < d.text.len() && is_garbage(d.text.byte(k)) { k += 1 }
+    if k == i { NO } else { k }
+}
+fn Deck.maybe_garbage(d: Deck, i: u64) -> u64 { let k = d.garbage(i); if k == NO { i } else { k } }
+fn Deck.word_ends(d: Deck, i: u64) -> bool { i >= d.text.len() || is_garbage(d.text.byte(i)) || d.eolf(i) != NO }
+
+fn Deck.leaders(d: Deck, i: u64) -> u64 {
+    let k = i
+    while d.c(k) == ' ' || d.c(k) == '\t' { k += 1 }
+    k
+}
+fn Deck.trailers(d: Deck, i: u64) -> u64 {
+    let k = i
+    while d.c(k) == ' ' || d.c(k) == '\t' || d.c(k) == 11 || d.c(k) == 12 { k += 1 }
+    k
+}
+fn Deck.spaces(d: Deck, i: u64) -> u64 {
+    let k = i
+    while k < d.text.len() && is_space(d.text.byte(k)) { k += 1 }
+    k
+}
+
+fn Deck.comment_start(d: Deck, i: u64) -> u64 {
+    let c = d.c(i)
+    if c == ';' || c == '$' { return i + 1 }
+    if c == '/' && d.c(i + 1) == '/' { return i + 2 }
+    NO
+}
+
+fn Deck.to_eolf(d: Deck, i: u64) -> u64 {
+    let k = i
+    while true {
+        let e = d.eolf(k)
+        if e != NO { return e }
+        k += 1
+    }
+    k
+}
+
+fn Deck.end_comment(d: Deck, i: u64) -> u64 {
+    let k = d.comment_start(i)
+    if k == NO { NO } else { d.to_eolf(k) }
+}
+
+/// A `*` line.
+fn Deck.comment_line(d: Deck, i: u64) -> u64 {
+    let k = d.maybe_garbage(i)
+    if d.c(k) != '*' { return NO }
+    d.to_eolf(k + 1)
+}
+
+fn Deck.comment_lines(mut d: Deck, i: u64) -> u64 {
+    if i > d.run_from && i < d.run_to && d.c(i - 1) == '\n' { return d.run_to }
+    let k = i
+    while k < d.text.len() {
+        let e = d.comment_line(k)
+        if e == NO { break }
+        k = e
+    }
+    if k > i { d.run_from = i; d.run_to = k }
+    k
+}
+
+/// The end of a line that no `+` goes on.
+fn Deck.newline(d: Deck, i: u64) -> u64 {
+    let k = d.eolf(i)
+    if k == NO { k = d.end_comment(i) }
+    if k == NO || d.c(k) == '+' { NO } else { k }
+}
+
+fn Deck.to_newline(d: Deck, i: u64) -> u64 {
+    let k = i
+    while true {
+        let e = d.newline(k)
+        if e != NO { return e }
+        if k >= d.text.len() { return NO }
+        k += 1
+    }
+    k
+}
+
+fn Deck.backslashes(d: Deck, i: u64) -> u64 {
+    if d.c(i) != '\\' || d.c(i + 1) != '\\' { return NO }
+    d.eolf(d.trailers(i + 2))
+}
+
+fn Deck.plus_line(d: Deck, i: u64) -> u64 {
+    let k = d.eolf(i)
+    if k == NO { k = d.end_comment(i) }
+    if k == NO { return NO }
+    while k < d.text.len() {
+        let e = d.comment_line(k)
+        if e == NO { break }
+        k = e
+    }
+    k = d.leaders(k)
+    if d.c(k) == '+' { k + 1 } else { NO }
+}
+
+fn Deck.continuation(d: Deck, i: u64) -> u64 {
+    let k = d.maybe_garbage(i)
+    let e = d.backslashes(k)
+    if e == NO {
+        let c = d.comment_start(k)
+        if c != NO {
+            while d.eolf(c) == NO && d.backslashes(c) == NO { c += 1 }
+            e = d.backslashes(c)
+        }
+    }
+    if e == NO { e = d.plus_line(k) }
+    if e == NO { NO } else { d.maybe_garbage(e) }
+}
+
+/// What stands between two words, over line continuations.
+fn Deck.sep(d: Deck, i: u64) -> u64 {
+    if i == NO { return NO }
+    let k = i
+    while true {
+        let e = d.continuation(k)
+        if e == NO || e == k { break }
+        k = e
+    }
+    if k > i { k } else { d.garbage(i) }
+}
+fn Deck.maybe_sep(d: Deck, i: u64) -> u64 { let k = d.sep(i); if k == NO { i } else { k } }
+
+fn Deck.name(d: Deck, i: u64) -> u64 {
+    if i == NO { return NO }
+    let k = i
+    while !d.word_ends(k) { k += 1 }
+    if k == i { NO } else { k }
+}
+
+fn Deck.type_name(d: Deck, i: u64) -> u64 {
+    if i == NO { return NO }
+    let v = d.sep(d.word(i, "vdmos"))
+    if v != NO {
+        let e = d.word(v, "nchan")
+        if e == NO { e = d.word(v, "pchan") }
+        if e != NO { return e }
+    }
+    d.name(i)
+}
+
+fn Deck.enclosed(d: Deck, i: u64, open: u8, close: u8) -> u64 {
+    if d.c(i) != open { return NO }
+    let k = i + 1
+    while k < d.text.len() && d.text.byte(k) != close { k += 1 }
+    if k < d.text.len() { k + 1 } else { NO }
+}
+
+fn Deck.token_start(d: Deck, i: u64) -> u64 {
+    let k = i
+    if d.c(k) == '+' || d.c(k) == '-' { k += 1 }
+    let n = k
+    while is_digit(d.c(n)) || d.c(n) == '.' { n += 1 }
+    if d.c(n) | 32 != 'e' { return k }
+    n += 1
+    if d.c(n) == '+' || d.c(n) == '-' { n += 1 }
+    n
+}
+fn Deck.token_char(d: Deck, i: u64) -> bool {
+    if i >= d.text.len() || d.eolf(i) != NO { return false }
+    let c = d.text.byte(i)
+    !is_garbage(c) && c != ';' && !(c == '\\' && d.backslashes(i) != NO)
+}
+fn Deck.token(d: Deck, i: u64) -> u64 {
+    let k = d.token_start(i)
+    while d.token_char(k) { k += 1 }
+    k
+}
+
+fn Deck.identifier(d: Deck, i: u64) -> u64 {
+    if !is_alpha(d.c(i)) && d.c(i) != '_' { return NO }
+    let k = i + 1
+    while is_alpha(d.c(k)) || is_digit(d.c(k)) || d.c(k) == '_' { k += 1 }
+    k
+}
+
+fn Deck.value(d: Deck, i: u64) -> u64 {
+    let e = d.enclosed(i, '{', '}')
+    if e == NO { e = d.enclosed(i, '[', ']') }
+    if e == NO { d.token(i) } else { e }
+}
+
+/// Values of a coupled line: words up to the next `name =`.
+fn Deck.values(d: Deck, i: u64) -> u64 {
+    let end = NO
+    let k = i
+    while true {
+        let e = d.enclosed(k, '{', '}')
+        if e == NO { e = d.enclosed(k, '[', ']') }
+        if e == NO {
+            let w = d.identifier(k)
+            if w != NO && d.c(d.leaders(w)) == '=' { break }
+            let t = d.token_start(k)
+            if !d.token_char(t) { break }
+            e = t
+            while d.token_char(e) { e += 1 }
+        }
+        end = e
+        k = d.leaders(e)
+    }
+    end
+}
+
+fn Deck.pairs(d: Deck, i: u64, many: bool, mut out: Vec<(str, str)>) -> u64 {
+    let end = NO
+    let k = i
+    while k != NO {
+        let w = d.identifier(k)
+        if w == NO { break }
+        let v = d.sep(w)
+        if v == NO { break }
+        let e = if many { d.values(v) } else { d.value(v) }
+        if e == NO { break }
+        out.push((d.text[k..w].clone(), d.text[v..e].clone()))
+        end = e
+        k = d.sep(e)
+    }
+    end
+}
+
+/// `name = value` pairs of a subcircuit's own parameters.
+fn Deck.sub_pairs(d: Deck, i: u64, mut out: Vec<(str, str)>) -> u64 {
+    let end = NO
+    let k = i
+    while k != NO {
+        if d.end_comment(k) != NO { break }
+        let w = d.identifier(k)
+        if w == NO { break }
+        let e = d.spaces(w)
+        let p = d.plus_line(e)
+        if p != NO { e = p }
+        if d.c(e) != '=' { break }
+        e += 1
+        p = d.plus_line(e)
+        if p != NO { e = p }
+        e = d.spaces(e)
+        let v = d.value(e)
+        out.push((d.text[k..w].clone(), d.text[e..v].clone()))
+        end = v
+        k = d.sep(v)
+    }
+    end
+}
+
+fn Deck.sub_params(d: Deck, i: u64, mut out: Vec<(str, str)>) -> u64 {
+    let k = d.word(i, "params:")
+    if k == NO { k = d.word(d.newline(i), ".param") }
+    if k == NO { k = i }
+    d.sub_pairs(d.maybe_sep(k), mut out)
+}
+
+fn Deck.must(mut d: Deck, got: u64, at: u64) -> u64 {
+    if got == NO && !d.bad { d.bad = true; d.at = at }
+    got
+}
+
+/// A `.model` or `.subckt` with the comments above it.
+fn Deck.model_unit(mut d: Deck, i: u64, mut card: Card) -> u64 {
+    let top = d.comment_lines(i)
+    let start = d.maybe_sep(top)
+    let k = d.sep(d.word(start, ".model"))
+    let name = d.name(k)
+    let next = d.sep(name)
+    let ako = d.word(next, "ako:")
+    if ako != NO {
+        card.kind = "ako"
+        card.name = d.text[k..name].clone()
+        let a = d.maybe_sep(ako)
+        let e = d.must(d.name(a), a)
+        if d.bad { return NO }
+        card.of = d.text[a..e].clone()
+        let t = d.sep(e)
+        let te = d.type_name(t)
+        if te != NO { card.type_text = d.text[t..te].clone(); e = te }
+        return d.card_end(e, false, mut card)
+    }
+    let cpl = d.word(next, "cpl")
+    if cpl != NO && d.word_ends(cpl) {
+        card.kind = "cpl"
+        card.name = d.text[k..name].clone()
+        return d.card_end(cpl, true, mut card)
+    }
+    let m = d.word(start, ".model")
+    if m != NO {
+        card.kind = "model"
+        let _ = d.must(d.sep(m), m)
+        let _ = d.must(name, if k == NO { m } else { k })
+        let _ = d.must(next, if name == NO { m } else { name })
+        let te = d.must(d.type_name(next), if next == NO { m } else { next })
+        if d.bad { return NO }
+        card.name = d.text[k..name].clone()
+        card.type_text = d.text[next..te].clone()
+        return d.card_end(te, false, mut card)
+    }
+    let s = d.word(start, ".subckt")
+    if s == NO { return NO }
+    card.kind = "subckt"
+    let n = d.must(d.sep(s), s)
+    if d.bad { return NO }
+    let e = d.must(d.name(n), n)
+    if d.bad { return NO }
+    card.name = d.text[n..e].clone()
+    let p = d.sep(e)
+    let unused: Vec<(str, str)> = []
+    while p != NO {
+        if d.sub_params(p, mut unused) != NO || d.end_comment(p) != NO { break }
+        let w = p
+        while w < d.text.len() && !is_space(d.text.byte(w)) { w += 1 }
+        if w == p { break }
+        card.pins.push(d.text[p..w].clone())
+        e = w
+        p = d.sep(w)
+    }
+    let q = d.sep(e)
+    if q != NO {
+        let got: Vec<(str, str)> = []
+        let pe = d.sub_params(q, mut got)
+        if pe != NO { e = pe; card.params = got }
+    }
+    e = d.maybe_sep(e)
+    e = d.must(d.newline(e), e)
+    while !d.bad {
+        let done = d.word(d.maybe_sep(e), ".ends")
+        if done != NO { return d.must(d.to_newline(done), done) }
+        let inner = Card {}
+        let _ = d.unit(e, mut inner, true)
+        if d.bad { return NO }
+        let after = d.at
+        if after == NO { let _ = d.must(NO, e); return NO }
+        e = after
+    }
+    NO
+}
+
+fn Deck.card_end(mut d: Deck, i: u64, many: bool, mut card: Card) -> u64 {
+    let e = i
+    let p = d.sep(e)
+    if p != NO {
+        let q = d.pairs(p, many, mut card.params)
+        if q != NO { e = q }
+    }
+    e = d.maybe_sep(e)
+    d.must(d.newline(e), e)
+}
+
+fn Deck.until_word(d: Deck, i: u64, word: str) -> u64 {
+    let k = i
+    while k < d.text.len() {
+        let e = d.word(k, word)
+        if e != NO { return e }
+        k += 1
+    }
+    NO
+}
+
+fn Deck.until_sep(d: Deck, i: u64) -> u64 {
+    let k = i
+    while true {
+        let e = d.sep(k)
+        if e != NO { return e }
+        if k >= d.text.len() { return NO }
+        k += 1
+    }
+    NO
+}
+
+fn Deck.coupling(d: Deck, i: u64) -> u64 {
+    let k = d.maybe_sep(i)
+    let letters: Vec<u8> = ['K', 'L', 'L']
+    for c in letters {
+        if k == NO || d.c(k) != c { return NO }
+        k = d.until_sep(k + 1)
+    }
+    if k == NO { NO } else { d.to_newline(k) }
+}
+
+fn Deck.include(d: Deck, i: u64) -> Option<(u64, str)> {
+    let k = d.word(d.maybe_sep(i), ".inc")
+    if k == NO { return .None }
+    while !d.word_ends(k) { k += 1 }
+    k = d.sep(k)
+    if k == NO { return .None }
+    let quotes: Vec<u8> = ['"', '\'']
+    for q in quotes {
+        let e = d.enclosed(k, q, q)
+        if e != NO {
+            let end = d.newline(d.maybe_sep(e))
+            return if end == NO { .None } else { .Some((end, d.text[k + 1..e - 1].clone())) }
+        }
+    }
+    let e = k
+    while e < d.text.len() && d.newline(e) == NO { e += 1 }
+    let end = d.newline(e)
+    if end == NO { .None } else { .Some((end, d.text[k..e].clone())) }
+}
+
+/// Any unit. `at` is left at its end, or at `NO` when nothing matches.
+fn Deck.unit(mut d: Deck, i: u64, mut card: Card, nested: bool) -> Option<str> {
+    let e = d.model_unit(i, mut card)
+    if d.bad { return .None }
+    if e != NO { d.at = e; return .None }
+    card = Card {}
+    let start = d.maybe_sep(i)
+    let control = d.word(start, ".control")
+    if control != NO {
+        let end = d.until_word(control, ".endc")
+        if end != NO { end = d.to_newline(end) }
+        if end != NO { d.at = end; return .None }
+    }
+    let title = d.sep(d.word(start, ".title"))
+    if title != NO {
+        let end = d.to_newline(title)
+        if end != NO { d.at = end; return .None }
+    }
+    if d.include(i) is .Some(inc) {
+        d.at = inc.0
+        return if nested { .None } else { .Some(inc.1) }
+    }
+    if d.c(start) == '.' {
+        let end = d.to_newline(start + 1)
+        if end != NO { d.at = end; return .None }
+    }
+    let k = d.coupling(i)
+    if k == NO && i < d.text.len() { k = d.eolf(i) }
+    if k == NO && i < d.text.len() && d.newline(i) == NO { k = d.to_newline(i + 1) }
+    d.at = k
+    .None
+}
+
+/// Every model, subcircuit and include of a library's text. `None` when the grammar refuses it.
+fn read_deck(text: str) -> Option<Vec<Piece>> {
+    let d = Deck.new(text)
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < d.text.len() {
+        let card = Card {}
+        let include = d.unit(i, mut card, false)
+        if d.bad { return .None }
+        if d.at == NO || d.at == i { break }
+        if include is .Some(path) { out.push(.Include { path }) }
+        if !card.kind.is_empty() { out.push(.Model { unit: Unit { name: card.name.clone(), text: d.text[i..d.at].clone() } }) }
+        i = d.at
+    }
+    .Some(out)
+}
+
+/// Reads one unit's text again for its parts.
+fn read_card(text: str) -> Option<Card> {
+    let d = Deck.new(text)
+    let card = Card {}
+    let _ = d.unit(0, mut card, false)
+    if d.bad || card.kind.is_empty() { .None } else { .Some(card) }
+}
+
+test "library text" {
+    let text = "* top\n* more\n.model D1 D(Is=1n ; c\n+ Rs=1 TT = {2*3})\n.inc \"other.lib\"\n.subckt amp in out params: g=2 k=3\nR1 in out 1k\n.model X NPN (bf=1)\n.ends amp\nR5 1 2 3\n.model y ako:D1 D(cjo=1p)\n"
+    let got = read_deck(text) ?? []
+    assert got.len() == 4
+    let units: Vec<Unit> = []
+    for p in got { if p is .Model { unit } { units.push(unit.clone()) } }
+    assert units.len() == 3 && units[0].name == "D1" && units[1].name == "amp" && units[2].name == "y"
+    let c = read_card(units[0].text) ?? Card {}
+    assert c.type_text == "D" && c.params.len() == 3 && c.params[2].1 == "{2*3}"
+    let s = read_card(units[1].text) ?? Card {}
+    assert s.pins.len() == 2 && s.params.len() == 2 && s.params[1].1 == "3"
+    let a = read_card(units[2].text) ?? Card {}
+    assert a.of == "D1" && a.params.len() == 1
+    assert read_deck(".subckt x a b\nR1 a b 1\n").is_none()
+    let v = read_card(".model q VDMOS Nchan (Rd=1)") ?? Card {}
+    assert v.type_text == "VDMOS Nchan" && v.params.len() == 1
+}
