@@ -64,17 +64,6 @@ priv fn span(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { norm(pcbnew.geom.sub(b
 
 priv fn away(a: pcbnew.geom.P, b: pcbnew.geom.P) -> f64 { hypot((a.x - b.x).to_f64(), (a.y - b.y).to_f64()) }
 
-priv fn resized(v: pcbnew.geom.P, len: i64) -> pcbnew.geom.P {
-    if v.x == 0 && v.y == 0 { return v }
-    let x = v.x.to_f64().abs()
-    let y = v.y.to_f64().abs()
-    let size = len.to_f64().abs()
-    let k = if x == y { 0.7071067811865476 / x } else { 1.0 / (x * x + y * y).sqrt() }
-    let sx = if (v.x < 0) != (len < 0) { -1 } else { 1 }
-    let sy = if (v.y < 0) != (len < 0) { -1 } else { 1 }
-    pcbnew.geom.pt(sx * pcbnew.geom.round(x * k * size), sy * pcbnew.geom.round(y * k * size))
-}
-
 @derive(Copy)
 priv struct V { x: f64, y: f64 }
 
@@ -128,8 +117,7 @@ priv fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geo
         if det > 0 { if q < 0 || q > det || p < 0 || p > det { return .None } }
         else { if q > 0 || q < det || p > 0 || p < det { return .None } }
     }
-    let k = q.to_f64() / det.to_f64()
-    .Some(along(c, vec(f), k))
+    .Some(pcbnew.geom.pt(c.x + pcbnew.parts.rescale(q, f.x, det), c.y + pcbnew.parts.rescale(q, f.y, det)))
 }
 
 priv fn apart(a: pcbnew.geom.P, p: pcbnew.geom.P) -> i64 { (p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y) }
@@ -193,7 +181,7 @@ priv fn on_layer(it: pcbnew.board.Item, layer: u64) -> pcbnew.geom.Span {
     all ?? pcbnew.geom.Span {}
 }
 
-/// PAD::GetSize on this layer, the lesser side, as teardrops see it.
+/// What teardrops see of a pad, via or track: its place and PAD::GetSize on this layer, the lesser side.
 priv fn anchor(b: pcbnew.board.Board, i: u64, layer: u64) -> Anchor {
     let it = b.items[i]
     if it.kind == .Track || it.kind == .Arc {
@@ -204,25 +192,13 @@ priv fn anchor(b: pcbnew.board.Board, i: u64, layer: u64) -> Anchor {
         for s in it.shapes { if pcbnew.board.has(s.mask, layer) { w = s.size; break } }
         return Anchor { id: i, at: it.at, middle: it.at, width: w, round: true, layer, pad: false, custom: false }
     }
-    let p = b.pads[it.sub]
-    if p.normal {
-        let round = p.shape == .Circle || (p.shape == .Oval && p.size.x == p.size.y)
-        let at = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
-        return Anchor { id: i, at: it.at, middle: at, width: std.num.min(p.size.x, p.size.y), round, layer, pad: true, custom: p.shape == .Custom }
+    for q in it.shapes {
+        if (q.mask & pcbnew.board.bit(layer)) == 0 { continue }
+        let at = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
+        let round = q.form == .Circle || (q.form == .Oval && q.box.x == q.box.y)
+        return Anchor { id: i, at: it.at, middle: at, width: std.num.min(q.box.x, q.box.y), round, layer, pad: true, custom: q.form == .Custom }
     }
-    // Another size and shape per layer: read it back from the copper.
-    let s = on_layer(it, layer)
-    let lo = pcbnew.geom.box_empty()
-    for k in 0..s.len {
-        let q = b.geo.prims[s.first + k]
-        for e in q.first..q.first + q.len { lo = pcbnew.geom.box_add(lo, pcbnew.geom.rotate(pcbnew.geom.sub(b.geo.pts[e], it.at), -it.deg), q.r) }
-        // The first is the anchor of a custom pad.
-        break
-    }
-    if s.len == 0 { return Anchor { id: i, at: it.at, middle: it.at, width: 0, round: true, layer, pad: true, custom: false } }
-    let first = b.geo.prims[s.first]
-    let at = if first.len == 1 { b.geo.pts[first.first] } else { pcbnew.geom.add(it.at, pcbnew.geom.rotate(pcbnew.geom.pt((lo.x0 + lo.x1) / 2, (lo.y0 + lo.y1) / 2), it.deg)) }
-    Anchor { id: i, at: it.at, middle: at, width: std.num.min(lo.x1 - lo.x0, lo.y1 - lo.y0), round: s.len == 1 && first.len == 1, layer, pad: true, custom: s.len > 1 }
+    Anchor { id: i, at: it.at, middle: it.at, width: 0, round: true, layer, pad: true, custom: false }
 }
 
 priv fn turned(ring: Vec<pcbnew.geom.P>, at: pcbnew.geom.P, deg: f64) -> Vec<pcbnew.polygon.Point> {
@@ -231,8 +207,8 @@ priv fn turned(ring: Vec<pcbnew.geom.P>, at: pcbnew.geom.P, deg: f64) -> Vec<pcb
     out
 }
 
-/// TransformOvalToPolygon with the error inside.
-priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64, error: i64) -> Vec<pcbnew.polygon.Point> {
+/// TransformOvalToPolygon, by default with the error inside. KiCad trims it to a box, so it starts where Clipper does.
+priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, half_width: i64, error: i64, outside: bool) -> Vec<pcbnew.polygon.Point> {
     let v = pcbnew.geom.sub(b, a)
     let start = a
     if v.x < 0 {
@@ -240,8 +216,9 @@ priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64, error: i64) -> Vec
         start = b
     }
     let len = norm(v)
-    let n = pcbnew.polygon.oval_within(pcbnew.polygon.point(0, 0), pcbnew.polygon.point(0, 0), radius, error, 16).len()
+    let n = pcbnew.polygon.oval_within(pcbnew.polygon.point(0, 0), pcbnew.polygon.point(0, 0), half_width, error, 16).len()
     let delta = 360.0 / n.to_f64()
+    let radius = if outside { half_width + pcbnew.geom.round(half_width.to_f64() * (1.0 / (PI / n.to_f64()).cos() - 1.0)) } else { half_width }
     let ring: Vec<pcbnew.geom.P> = [pcbnew.geom.pt(len, radius)]
     let k: f64 = 0.0
     while (k + 0.5) * delta < 180.0 {
@@ -257,7 +234,29 @@ priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64, error: i64) -> Vec
         k += 1.0
     }
     ring.push(pcbnew.geom.pt(0, radius))
-    turned(ring, start, -std.f64.atan2(v.y.to_f64(), v.x.to_f64()) * 180.0 / PI)
+    let points: Vec<pcbnew.polygon.Point> = []
+    for p in ring { points.push(px(p)) }
+    let shape = [positive(points)].to_vec()
+    if outside { shape = pcbnew.polygon.boolean(shape, [pcbnew.polygon.rectangle(-radius - 2, -half_width, len + radius + 2, half_width)], .Intersection) }
+    let trimmed: Vec<pcbnew.geom.P> = []
+    for p in as_clipped(shape)[0] { trimmed.push(gp(p)) }
+    turned(trimmed, start, -std.f64.atan2(v.y.to_f64(), v.x.to_f64()) * 180.0 / PI)
+}
+
+/// TransformCircleToPolygon with the error inside: from half a step off the right, against the clock.
+priv fn circle(c: pcbnew.geom.P, r: i64, error: i64) -> Vec<pcbnew.geom.P> {
+    let n = pcbnew.polygon.oval_within(px(c), px(c), r, error, 16).len()
+    let ring: Vec<pcbnew.geom.P> = []
+    for k in 0..n { ring.push(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(r, 0), (k.to_f64() + 0.5) * 360.0 / n.to_f64()))) }
+    ring
+}
+
+/// The edge a teardrop leaves from. KiCad puts that of a round pad around its place, wherever its copper is.
+priv fn edge_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.Point>> {
+    if !o.round { return outline_of(b, o) }
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for p in circle(o.at, o.width / 2, b.setup.max_error) { ring.push(px(p)) }
+    [ring]
 }
 
 /// The outlines and holes of a pad's copper on a layer, as polygons that never leave it.
@@ -266,13 +265,8 @@ pub fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew.
     for q in it.shapes {
         if (q.mask & pcbnew.board.bit(layer)) == 0 { continue }
         if q.span.len != 1 || q.corner >= 0 || b.geo.prims[q.span.first].len != 1 || b.pads[it.sub].shape == .Custom { break }
-        // KiCad starts a round pad half a step from the right and goes round against the clock.
         let c = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
-        let r = b.geo.prims[q.span.first].r
-        let n = pcbnew.polygon.oval_within(px(c), px(c), r, b.setup.max_error, 16).len()
-        let ring: Vec<pcbnew.geom.P> = []
-        for k in 0..n { ring.push(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(r, 0), (k.to_f64() + 0.5) * 360.0 / n.to_f64()))) }
-        return [ring]
+        return [circle(c, b.geo.prims[q.span.first].r, b.setup.max_error)]
     }
     let out: Vec<Vec<pcbnew.geom.P>> = []
     for ring in outline_of(b, anchor(b, i, layer)) {
@@ -283,8 +277,98 @@ pub fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew.
     out
 }
 
+/// A box with round or cut corners about the origin as KiCad draws it with the error outside: the arcs' chords are cut off at the sides.
+priv fn outer_box(w: i64, h: i64, radius: i64, cut: i64, corners: [bool; 4], error: i64) -> Vec<pcbnew.geom.P> {
+    let hx = half(w)
+    let hy = half(h)
+    let ways = [pcbnew.geom.pt(0, -1), pcbnew.geom.pt(1, 0), pcbnew.geom.pt(0, 1), pcbnew.geom.pt(-1, 0), pcbnew.geom.pt(0, -1)]
+    let spots = [pcbnew.geom.pt(-hx, -hy), pcbnew.geom.pt(hx, -hy), pcbnew.geom.pt(hx, hy), pcbnew.geom.pt(-hx, hy)]
+    let r = std.num.max(radius, 1).to_f64()
+    let slack = std.num.max(error, 1).to_f64()
+    let turn = if slack >= 2.0 * r { 45.0 } else { std.f64.min(45.0, 2.0 * std.f64.acos(1.0 - slack / r) * 180.0 / PI) }
+    let n = std.num.max(16, pcbnew.geom.round(360.0 / turn)).to_f64()
+    let far = radius + pcbnew.geom.round((r * (1.0 - 1.0 / (PI / n).cos())).abs())
+    let step = 360.0 / n
+    let rest: f64 = 90.0
+    while rest > step { rest -= step }
+    let out: Vec<pcbnew.geom.P> = []
+    for i in 0..4u64 {
+        let c = spots[i]
+        let into = ways[i]
+        let from = ways[i + 1]
+        let size = if corners[i] { cut } else { radius }
+        if size <= 0 {
+            out.push(c)
+            continue
+        }
+        if corners[i] {
+            out.push(pcbnew.geom.pt(c.x - into.x * cut, c.y - into.y * cut))
+            out.push(pcbnew.geom.pt(c.x + from.x * cut, c.y + from.y * cut))
+            continue
+        }
+        let hub = pcbnew.geom.pt(c.x + (from.x - into.x) * radius, c.y + (from.y - into.y) * radius)
+        let arm = pcbnew.geom.pt(-from.x * far, -from.y * far)
+        let end: f64 = 90.0
+        let pos = (step + rest) / 2.0
+        let last = c
+        let old = pcbnew.geom.add(hub, arm)
+        while pos < end {
+            let p = pcbnew.geom.add(hub, pcbnew.geom.rotate(arm, -pos))
+            pos += step
+            if (p.x - c.x) * from.x + (p.y - c.y) * from.y > 0 {
+                let q = meet(pcbnew.geom.sub(c, into), c, old, p, true) ?? c
+                out.push(q)
+                out.push(p)
+                let back = (c.x - q.x) * into.x + (c.y - q.y) * into.y
+                last = pcbnew.geom.pt(c.x + from.x * back, c.y + from.y * back)
+                break
+            }
+            end -= step
+            old = p
+        }
+        while pos < end {
+            out.push(pcbnew.geom.add(hub, pcbnew.geom.rotate(arm, -pos)))
+            pos += step
+        }
+        out.push(last)
+    }
+    out
+}
+
+/// PAD::GetBoundingRadius: how far its copper reaches on any layer, drawn with the error outside, or its hole.
+priv fn bounding_radius(b: pcbnew.board.Board, i: u64) -> i64 {
+    let it = b.items[i]
+    let error = b.setup.max_error
+    let most: i64 = if it.hr > 0 { it.hr + span(it.ha, it.hb) / 2 } else { 0 }
+    for q in it.shapes {
+        let middle = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
+        let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+        if q.corner >= 0 {
+            rings.push(turned(outer_box(q.box.x, q.box.y, q.corner, 0, q.cuts, error), middle, it.deg))
+        } else if q.form == .Chamfered {
+            rings.push(turned(outer_box(q.box.x, q.box.y, q.rest, q.cut, q.cuts, error), middle, it.deg))
+        } else if q.span.len == 1 && b.geo.prims[q.span.first].len <= 2 {
+            let one = b.geo.prims[q.span.first]
+            rings.push(oval(b.geo.pts[one.first], b.geo.pts[one.first + one.len - 1], one.r, error, true))
+        } else {
+            for l in 0..64u64 {
+                if l % 2 != 0 || !pcbnew.board.has(q.mask, l) { continue }
+                let o = anchor(b, i, l)
+                rings = drawn(b, o, true)
+                if o.custom { rings = pcbnew.polygon.inflate(rings, error, error, .Round, false) }
+                break
+            }
+        }
+        for ring in rings { for p in ring { most = std.num.max(most, span(it.at, gp(p))) } }
+    }
+    most
+}
+
 /// TransformShapeToPolygon with the error inside and no clearance.
-priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.Point>> {
+priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.Point>> { drawn(b, o, false) }
+
+/// The same with the parts of a custom pad drawn either way.
+priv fn drawn(b: pcbnew.board.Board, o: Anchor, outside: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
     let it = b.items[o.id]
     for q in it.shapes {
         if !o.pad || (q.mask & pcbnew.board.bit(o.layer)) == 0 { continue }
@@ -293,7 +377,7 @@ priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.P
         if q.unturned.len == 0 { break }
         // KiCad joins the parts of a custom pad first and turns them after.
         let out: Vec<Vec<pcbnew.polygon.Point>> = []
-        for ring in joined_parts(b, o, q.unturned) {
+        for ring in as_clipped(joined_parts(b, o, q.unturned, outside)) {
             let local: Vec<pcbnew.geom.P> = []
             for v in ring { local.push(pcbnew.geom.sub(gp(v), q.offset)) }
             out.push(turned(local, middle, it.deg))
@@ -301,14 +385,35 @@ priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.P
         return out
     }
     if o.round { return [pcbnew.polygon.oval_within(px(o.middle), px(o.middle), o.width / 2, b.setup.max_error, 16)] }
-    joined_parts(b, o, on_layer(it, o.layer))
+    let rings = joined_parts(b, o, on_layer(it, o.layer), outside)
+    if o.custom { as_clipped(rings) } else { rings }
 }
 
-priv fn joined_parts(b: pcbnew.board.Board, o: Anchor, s: pcbnew.geom.Span) -> Vec<Vec<pcbnew.polygon.Point>> {
+/// Rings in the order Clipper gives them, each from the point after its top one: there the last closes.
+priv fn as_clipped(rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    if rings.is_empty() { return [] }
+    let first = first_piece(rings)
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in 0..rings.len() {
+        let ring = rings[if k == 0 { first } else if k <= first { k - 1 } else { k }].clone()
+        let n = ring.len()
+        let top: u64 = 0
+        for i in 0..n {
+            let p = ring[i]
+            let q = ring[top]
+            // Of a level top the end that goes down again, of several the rightmost.
+            if p.y < q.y || (p.y == q.y && p.x > q.x) { top = i }
+        }
+        let turned: Vec<pcbnew.polygon.Point> = []
+        for i in 0..n { turned.push(ring[(top + 1 + i) % n]) }
+        out.push(move turned)
+    }
+    out
+}
+
+priv fn joined_parts(b: pcbnew.board.Board, o: Anchor, s: pcbnew.geom.Span, outside: bool) -> Vec<Vec<pcbnew.polygon.Point>> {
     let error = b.setup.max_error
-    let it = b.items[o.id]
-    let p = b.pads[it.sub]
-    let least: u64 = if p.shape == .Custom { 0 } else { 16 }
+    let least: u64 = if o.custom { 0 } else { 16 }
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for k in 0..s.len {
         let q = b.geo.prims[s.first + k]
@@ -317,7 +422,7 @@ priv fn joined_parts(b: pcbnew.board.Board, o: Anchor, s: pcbnew.geom.Span) -> V
             if bow.mid.is_none() && bow.span.abs() > 2.0 * PI - 0.000001 {
                 // TransformRingToPolygon, whose hole errs outside.
                 let inner = pcbnew.geom.round(bow.r) - q.r
-                parts.push(positive(pcbnew.polygon.oval_within(px(bow.c), px(bow.c), inner + 2 * q.r, error, 0)))
+                parts.push(positive(if outside { pcbnew.polygon.oval_outline(px(bow.c), px(bow.c), inner + 2 * q.r, error, 0) } else { pcbnew.polygon.oval_within(px(bow.c), px(bow.c), inner + 2 * q.r, error, 0) }))
                 if inner > 0 { parts.push(turned_round(positive(pcbnew.polygon.oval_outline(px(bow.c), px(bow.c), inner, error, 0)))) }
                 continue
             }
@@ -325,15 +430,13 @@ priv fn joined_parts(b: pcbnew.board.Board, o: Anchor, s: pcbnew.geom.Span) -> V
         let ring: Vec<pcbnew.polygon.Point> = []
         for e in q.first..q.first + q.len { ring.push(px(b.geo.pts[e])) }
         if q.len == 1 {
-            ring = pcbnew.polygon.oval_within(ring[0], ring[0], q.r, error, least)
-        } else if q.len == 2 && !(p.normal && p.shape == .RoundRect) {
-            ring = oval(gp(ring[0]), gp(ring[1]), q.r, error)
-        } else if q.r > 0 && s.len == 1 && p.normal {
-            ring = turned(pcbnew.board.soft_box(p.size.x, p.size.y, q.r, 0, [false, false, false, false], error), o.middle, it.deg)
+            ring = if outside { pcbnew.polygon.oval_outline(ring[0], ring[0], q.r, error, least) } else { pcbnew.polygon.oval_within(ring[0], ring[0], q.r, error, least) }
+        } else if q.len == 2 {
+            ring = oval(gp(ring[0]), gp(ring[1]), q.r, error, outside)
         } else if q.r > 0 && q.closed {
-            ring = pcbnew.polygon.inflate([ring], q.r, error, .Round, false)[0].clone()
+            ring = pcbnew.polygon.inflate([ring], q.r + (if outside { error } else { 0 }), error, .Round, false)[0].clone()
         } else if q.r > 0 {
-            for e in 1..ring.len() { parts.push(positive(oval(gp(ring[e - 1]), gp(ring[e]), q.r, error))) }
+            for e in 1..ring.len() { parts.push(positive(oval(gp(ring[e - 1]), gp(ring[e]), q.r, error, outside))) }
             continue
         }
         parts.push(positive(ring))
@@ -460,11 +563,16 @@ pub fn mask_name(id: str) -> str {
 
 // ---- the shape ----
 
-/// ConvertToPolyline, with its points put back on the arc.
-priv fn chain_of(t: Lane, error: i64, on: bool) -> Vec<pcbnew.geom.P> {
+/// ConvertToPolyline, with its points put back on the arc if `on`. A turned arc keeps the centre and radius it had.
+priv fn chain_of(way: Lane, error: i64, on: bool, back: bool) -> Vec<pcbnew.geom.P> {
+    let t = way
+    if back {
+        t.a = way.z
+        t.z = way.a
+    }
     let out: Vec<pcbnew.geom.P> = [t.a]
-    let .Some(c) = pcbnew.geom.arc_center(t.a, t.m, t.z) else { return [t.a, t.z] }
-    let r = pcbnew.geom.norm(t.a, c.0)
+    let .Some(c) = pcbnew.geom.arc_center(way.a, way.m, way.z) else { return [t.a, t.z] }
+    let r = pcbnew.geom.norm(way.a, c.0)
     let sweep = pcbnew.geom.arc_sweep(t.a, t.m, t.z, c.0)
     let outer = r + t.width.to_f64() / 2.0
     let slack = std.f64.max(1.0, error.to_f64() / 2.0)
@@ -480,7 +588,7 @@ priv fn chain_of(t: Lane, error: i64, on: bool) -> Vec<pcbnew.geom.P> {
             let angle = from + sweep * (i.to_f64() + 0.5) / n.to_f64()
             let p = whole(V { x: c.0.x.to_f64() + far * angle.cos(), y: c.0.y.to_f64() + far * angle.sin() })
             // Rounded first, then drawn in to a radius of whole nanometres.
-            out.push(if on { pcbnew.geom.add(c.0, resized(pcbnew.geom.sub(p, c.0), r.to_i64())) } else { p })
+            out.push(if on { pcbnew.geom.add(c.0, pcbnew.parts.resized(pcbnew.geom.sub(p, c.0), r.to_i64())) } else { p })
         }
     }
     out.push(t.z)
@@ -526,7 +634,7 @@ priv fn tip(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor
     let entry: Option<pcbnew.geom.P> = .None
     if t.arc {
         // Outline side by outline side, then along the arc from the left.
-        let run = chain_of(t, m.b.setup.max_error, false)
+        let run = chain_of(t, m.b.setup.max_error, false, false)
         let pieces: Vec<(i64, u64)> = []
         for i in 1..run.len() { pieces.push((std.num.min(run[i - 1].x, run[i].x), i)) }
         pieces.sort()
@@ -565,12 +673,7 @@ priv fn tip(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor
         }
     }
     if on.arc {
-        let run = chain_of(on, m.b.setup.max_error, true)
-        if swap {
-            let back: Vec<pcbnew.geom.P> = []
-            for i in 0..run.len() { back.push(run[run.len() - 1 - i]) }
-            run = move back
-        }
+        let run = chain_of(on, m.b.setup.max_error, true, swap)
         if run.len() > 2 {
             let i = run.len()
             while i > 0 {
@@ -588,6 +691,21 @@ priv fn tip(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor
     .Some(Reach { start, end, entry: at, len, on, two })
 }
 
+/// Which outline Clipper makes first: the one that begins lowest on the board, then leftmost.
+priv fn first_piece(area: Vec<Vec<pcbnew.polygon.Point>>) -> u64 {
+    let best: u64 = 0
+    let low: Option<pcbnew.polygon.Point> = .None
+    for k in 0..area.len() {
+        if pcbnew.polygon.area2([area[k].clone()]) <= 0 { continue }
+        for p in area[k] {
+            if low is .Some(q) { if p.y < q.y || (p.y == q.y && p.x >= q.x) { continue } }
+            low = .Some(p)
+            best = k
+        }
+    }
+    best
+}
+
 /// computeAnchorPoints: where the flanks leave the pad. Sets the third and fifth point.
 priv fn flanks(s: pcbnew.board.DropStyle, o: Anchor, rings: Vec<Vec<pcbnew.polygon.Point>>, mut pts: Vec<pcbnew.geom.P>) -> bool {
     let wanted = pcbnew.geom.round(o.width.to_f64() * s.width)
@@ -602,7 +720,7 @@ priv fn flanks(s: pcbnew.board.DropStyle, o: Anchor, rings: Vec<Vec<pcbnew.polyg
         area = pcbnew.polygon.boolean(rings, [positive(box)], .Intersection)
     }
     if area.is_empty() { return false }
-    let hull = pcbnew.polygon.convex_hull([[px(pts[0]), px(pts[1])], area[0].clone()])
+    let hull = pcbnew.polygon.convex_hull([[px(pts[0]), px(pts[1])], area[first_piece(area)].clone()])
     let n = hull.len()
     if n == 0 { return false }
     let c = pcbnew.geom.pt(0, 0)
@@ -656,7 +774,7 @@ priv fn round_curves(s: pcbnew.board.DropStyle, o: Anchor, thin: i64, way: V, mu
     for k in [2u64, 4] {
         let v = pcbnew.geom.sub(pts[k], o.at)
         let far = norm(v)
-        if far > 0 && std.num.max(far - radius, radius - far) > error { pts[k] = pcbnew.geom.add(o.at, resized(v, radius)) }
+        if far > 0 && std.num.max(far - radius, radius - far) > error { pts[k] = pcbnew.geom.add(o.at, pcbnew.parts.resized(v, radius)) }
     }
     let c = vec(pcbnew.geom.sub(pts[2], o.at))
     let e = vec(pcbnew.geom.sub(pts[4], o.at))
@@ -673,19 +791,21 @@ priv fn round_curves(s: pcbnew.board.DropStyle, o: Anchor, thin: i64, way: V, mu
 priv fn bend(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
     if !o.pad || o.custom { return .None }
     let it = b.items[o.id]
-    let pad = b.pads[it.sub]
-    let q = b.geo.prims[on_layer(it, o.layer).first]
+    let form = pcbnew.board.PadShape.Circle
+    let size = pcbnew.geom.pt(0, 0)
+    let r: i64 = 0
+    for q in it.shapes { if (q.mask & pcbnew.board.bit(o.layer)) != 0 { form = q.form; size = q.box; r = q.corner; break } }
     // KiCad turns the point with the pad instead of back, so on a slanted pad it can miss the corner. Same copper matters more.
     let hub = pcbnew.geom.rotate(pcbnew.geom.sub(p, o.at), it.deg)
     let ax = std.num.max(hub.x, -hub.x)
     let ay = std.num.max(hub.y, -hub.y)
-    let hx = pad.size.x / 2
-    let hy = pad.size.y / 2
+    let hx = size.x / 2
+    let hy = size.y / 2
     let c = pcbnew.geom.pt(0, 0)
-    if pad.shape == .RoundRect && q.r > 0 {
-        if ax <= hx - q.r || ay <= hy - q.r { return .None }
-        c = pcbnew.geom.pt(if hub.x > 0 { hx - q.r } else { q.r - hx }, if hub.y > 0 { hy - q.r } else { q.r - hy })
-    } else if pad.shape == .Oval {
+    if form == .RoundRect && r > 0 {
+        if ax <= hx - r || ay <= hy - r { return .None }
+        c = pcbnew.geom.pt(if hub.x > 0 { hx - r } else { r - hx }, if hub.y > 0 { hy - r } else { r - hy })
+    } else if form == .Oval {
         let r = std.num.min(hx, hy)
         if hx > hy {
             if ax <= hx - r { return .None }
@@ -706,7 +826,7 @@ priv fn handle(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P, entry: pcbnew
     // Of both tangents the one towards the track.
     let up = pcbnew.geom.pt(arm.y, -arm.x)
     let tangent = if -(up.x * way.x + up.y * way.y) > up.x * way.x + up.y * way.y { up } else { pcbnew.geom.pt(-arm.y, arm.x) }
-    pcbnew.geom.add(p, resized(tangent, pcbnew.geom.round(0.5 * len.to_f64())))
+    pcbnew.geom.add(p, pcbnew.parts.resized(tangent, pcbnew.geom.round(0.5 * len.to_f64())))
 }
 
 /// Flanks for other pads, touching their round corners smoothly.
@@ -716,9 +836,9 @@ priv fn square_curves(b: pcbnew.board.Board, o: Anchor, pts: Vec<pcbnew.geom.P>,
     let one = span(pts[1], pts[2])
     let two = span(pts[0], pts[4])
     let out: Vec<pcbnew.geom.P> = []
-    curve(mut out, pts[1], pcbnew.geom.add(pts[1], resized(way, one / 4)), handle(b, o, pts[2], entry, way, one), pts[2], error)
+    curve(mut out, pts[1], pcbnew.geom.add(pts[1], pcbnew.parts.resized(way, one / 4)), handle(b, o, pts[2], entry, way, one), pts[2], error)
     out.push(pts[3])
-    curve(mut out, pts[4], handle(b, o, pts[4], entry, way, two), pcbnew.geom.add(pts[0], resized(way, two / 4)), pts[0], error)
+    curve(mut out, pts[4], handle(b, o, pts[4], entry, way, two), pcbnew.geom.add(pts[0], pcbnew.parts.resized(way, two / 4)), pts[0], error)
     out
 }
 
@@ -752,8 +872,7 @@ priv fn shape(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anch
     let depth = -dot(hub, into)
     let deep = if o.custom { r } else { std.f64.max(depth, r) }
     if !o.round && o.pad {
-        let bb = m.b.items[o.id].bb
-        let around = std.f64.max(away(o.at, pcbnew.geom.pt(bb.x0, bb.y0)), std.f64.max(away(o.at, pcbnew.geom.pt(bb.x1, bb.y1)), std.f64.max(away(o.at, pcbnew.geom.pt(bb.x1, bb.y0)), away(o.at, pcbnew.geom.pt(bb.x0, bb.y1)))))
+        let around = bounding_radius(m.b, o.id).to_f64()
         let exit = 0.0
         for p in crossings(rings, q.entry, along(q.entry, into, -(deep + 2.0 * around + offset.to_f64()))) {
             let d = span(q.entry, p)
@@ -924,7 +1043,7 @@ priv fn collides(m: Maker, outline: Vec<pcbnew.geom.P>, id: u64, source: u64, la
 
 /// computeFittedTeardropPolygon: as wide as asked, or as wide as fits.
 priv fn fitted(mut m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor) -> Option<Vec<pcbnew.geom.P>> {
-    let rings = outline_of(m.b, o)
+    let rings = edge_of(m.b, o)
     let .Some(full) = shape(m, s, t, source, o, rings) else { return .None }
     let own = [o.id, source]
     if !blocked(mut m, full, source, t.layer, own) { return .Some(full) }
@@ -976,8 +1095,10 @@ priv fn keep(mut m: Maker, outline: Vec<pcbnew.geom.P>, source: u64, other: u64,
 /// Is so little of the track inside that it only grazes the pad? computeChordThroughShape
 priv fn grazes(b: pcbnew.board.Board, t: Lane, o: Anchor, inner: pcbnew.geom.P) -> bool {
     if t.arc || t.a == t.z { return false }
-    let rings = outline_of(b, o)
     let way = unit(vec(pcbnew.geom.sub(t.z, t.a)))
+    // KiCad measures along a direction cut to whole numbers, so only a level or upright track is ever turned down.
+    if way.x.abs() != 1.0 && way.y.abs() != 1.0 { return false }
+    let rings = edge_of(b, o)
     let bb = pcbnew.geom.box_empty()
     for ring in rings { for p in ring { bb = pcbnew.geom.box_add(bb, gp(p), 0) } }
     let far = pcbnew.geom.round(hypot((bb.x1 - bb.x0).to_f64(), (bb.y1 - bb.y0).to_f64()) + away(t.a, t.z)).to_f64()
@@ -1018,9 +1139,9 @@ priv fn at_pad(mut m: Maker, i: u64, j: u64, layer: u64) {
     // A track that runs over the pad gets one on each side.
     let on = it.at
     if t.arc {
-        if pcbnew.geom.arc_center(t.a, t.m, t.z) is .Some(c) { on = pcbnew.geom.add(c.0, resized(pcbnew.geom.sub(it.at, c.0), pcbnew.geom.round(c.1))) }
+        if pcbnew.geom.arc_center(t.a, t.m, t.z) is .Some(c) { on = pcbnew.geom.add(c.0, pcbnew.parts.resized(pcbnew.geom.sub(it.at, c.0), pcbnew.geom.norm(t.a, c.0).to_i64())) }
     } else {
-        on = pcbnew.geom.point_seg(it.at, t.a, t.z).at
+        on = pcbnew.parts.foot(t.a, t.z, it.at, false)
     }
     for k in 0..2u64 {
         let stub = Lane { a: if k == 0 { t.z } else { t.a }, z: on, m: on, width: t.width, arc: false, layer, id: i, stub: true }

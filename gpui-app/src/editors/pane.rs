@@ -43,6 +43,7 @@ mod change_symbol;
 mod clipboard;
 #[path = "pane/routing.rs"]
 mod routing;
+pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
@@ -214,13 +215,13 @@ impl Picker for Pick<'_> {
             }
         }
     }
-    fn via_fits(&mut self, tools: &Tools, at: XY) -> bool {
+    fn via_fits(&mut self, tools: &Tools, at: XY, span: Option<&super::tools::Span>) -> bool {
         // A via dropped alone is checked where it lands.
         if tools.net.is_empty() || !tools.busy() {
             return true;
         }
         let r = &tools.rules;
-        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill]);
+        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill], span);
         self.ok(fits)
     }
     fn reach(&self) -> f64 {
@@ -647,6 +648,8 @@ enum Ask {
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
+    /// The layer a via goes to, from where the cursor was: as pointed at, and on the grid.
+    ViaTo { sort: routing::Sort, raw: XY, at: XY },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
 }
@@ -2189,6 +2192,7 @@ impl KicadBloodPane {
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
+            Ask::ViaTo { .. } => self.other_copper(),
             Ask::PlanSplit { id } => self.plan_nets(id),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
             _ => vec![],
@@ -2269,6 +2273,10 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
             Ask::Mend(how) => {
                 let result = self.mend_answer(how, &value);
+                return self.say(result);
+            }
+            Ask::ViaTo { sort, raw, at } => {
+                let result = self.via_answer(sort, raw, at, &value);
                 return self.say(result);
             }
             Ask::Corner(corner) => {
@@ -2615,6 +2623,10 @@ impl KicadBloodPane {
             WidthNext | WidthPrevious => self.step_size(false, command == WidthNext)?,
             ViaNext | ViaPrevious => self.step_size(true, command == ViaNext)?,
             LayerNext | LayerPrevious => self.step_layer(command == LayerNext)?,
+            // Ctrl+V is the micro via while a track is drawn, as in KiCad.
+            Paste | MicroVia if self.sheet()?.tools.routing() => self.via_by(routing::Sort::Micro, None)?,
+            MicroVia | BlindVia => self.via_by(if command == BlindVia { routing::Sort::Blind } else { routing::Sort::Micro }, None)?,
+            ViaTo(sort) => self.ask_via(sort)?,
             Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
@@ -3739,6 +3751,11 @@ fn palette(id: &str) -> Option<Entry> {
         "select.grab" => Command::GrabUnconnected,
         "tool.move_each" => Command::MoveEach,
         "layer.toggle" => Command::LayerToggle,
+        "via.blind" => Command::BlindVia,
+        "via.micro" => Command::MicroVia,
+        "via.to" => Command::ViaTo(routing::Sort::Through),
+        "via.blind_to" => Command::ViaTo(routing::Sort::Blind),
+        "via.micro_to" => Command::ViaTo(routing::Sort::Micro),
         "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
@@ -4042,6 +4059,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::Corner(corner) => reshape::asks(*corner).to_string(),
+                Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
@@ -4678,12 +4696,21 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    fn via_keys_are_those_of_kicad() {
+        let on = |key, cmd, shift, alt| keymap::command(Kind::Pcb, key, cmd, shift, alt);
+        assert_eq!(on("v", false, true, true), Some(Command::BlindVia));
+        for (key, shift) in [("<", false), ("<", true), (",", true)] {
+            assert_eq!(on(key, false, shift, false), Some(Command::ViaTo(ViaSort::Through)));
+            assert_eq!(on(key, false, shift, true), Some(Command::ViaTo(ViaSort::Blind)));
+        }
+    }
+    #[test]
     fn every_palette_command_is_wired() {
         for command in ui::default_commands() {
             let entry = palette(&command.id);
             assert!(entry.is_some(), "{} does nothing", command.id);
             // A page's key must open that page.
-            if let Some(key) = command.shortcut.strip_prefix("Alt+") {
+            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.")) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
                     panic!("{} is not a page", command.id)
                 };

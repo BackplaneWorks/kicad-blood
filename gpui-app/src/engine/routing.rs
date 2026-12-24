@@ -6,20 +6,20 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, num};
 #[cfg(test)]
 use crate::editors::tools::Leg;
-use crate::editors::tools::{Lead, Pushed, Start, Way};
+use crate::editors::tools::{Lead, Pushed, Span, Start, Way};
 use serde_json::json;
 use std::path::Path as FilePath;
 
 /// The project's settings and custom rules, read when a route is started.
 #[derive(Default, Clone)]
 pub(super) struct Rules {
-    project: String,
+    pub(super) project: String,
     dru: String,
     clearance: f64,
     /// The engine could not use them, so only the net class's clearance is kept.
     refused: bool,
     /// They have been used once, so a later refusal is about the route.
-    proven: bool,
+    pub(super) proven: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +32,7 @@ pub struct Sizes {
 /// A net and the tracks and vias drawn on it.
 pub(super) type Path<'a> = (&'a str, &'a [Value]);
 
-fn at_nm(p: XY) -> R<Value> {
+pub(super) fn at_nm(p: XY) -> R<Value> {
     Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))
 }
 fn point_of(v: &Value) -> Option<XY> {
@@ -125,6 +125,8 @@ impl Doc {
         start.width = size("track_width_nm");
         start.via_size = size("via_diameter_nm");
         start.via_drill = size("via_drill_nm");
+        let one = std::iter::once(start.net.clone()).collect();
+        start.micro = self.net_sizes(path, one)?.remove(&start.net).and_then(|s| s.micro);
         Ok(start)
     }
     /// Read the project's rules afresh. Gives the class of `net`, or null without a project.
@@ -282,18 +284,23 @@ impl Doc {
 
     /// Where a route joins the middle of a track, make that two tracks that end at the join, as
     /// KiCad does. Otherwise its rules check calls the new end loose.
-    pub(super) fn split_at_joints(&mut self, net: &str, legs: &[crate::editors::tools::Leg], vias: &[XY], batch: &mut Batch) -> R<()> {
-        let mut joints: Vec<(XY, Option<&str>)> = vec![];
+    pub(super) fn split_at_joints(&mut self, net: &str, legs: &[crate::editors::tools::Leg], vias: &[XY], spans: &[Option<Span>], batch: &mut Batch) -> R<()> {
+        let mut joints: Vec<(XY, Vec<i32>)> = vec![];
+        let on = |layer: Option<&str>| -> Vec<i32> { self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect() };
         for leg in legs {
             for p in [leg.points.first(), leg.points.last()].into_iter().flatten() {
-                joints.push((*p, Some(&leg.layer)));
+                joints.push((*p, on(Some(&leg.layer))));
             }
         }
-        joints.extend(vias.iter().map(|v| (*v, None)));
+        for (i, at) in vias.iter().enumerate() {
+            let layers = match spans.get(i).and_then(Option::as_ref) {
+                Some(span) => self.spanned(span)?.iter().map(|l| l.0).collect(),
+                None => on(None),
+            };
+            joints.push((*at, layers));
+        }
         let mut cut: HashMap<(u64, u64), (Raw, Vec<XY>)> = HashMap::new();
-        for (at, layer) in joints {
-            let layers: Vec<i32> =
-                self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
+        for (at, layers) in joints {
             let hits = read(16, |p, n, want| unsafe {
                 api().kb_hit_test(self.h, units(at[0]).unwrap_or(0), units(at[1]).unwrap_or(0), 1, layers.as_ptr(), layers.len(), p, n, want)
             })?;
@@ -338,7 +345,8 @@ impl Doc {
     /// Whether a through via fits here.
     pub(super) fn via_fits(&mut self, net: &str, at: XY, sizes: Sizes) -> R<bool> {
         let via = self.via(at, sizes.via)?;
-        self.clear(net, &[via], sizes.drill)
+        let fits = self.clear(net, &[via], sizes.drill);
+        self.allowed(fits, sizes.via, sizes.drill)
     }
 
     /// The route in `path` with what it pushes aside: the new places of what moves, and what goes.
@@ -423,7 +431,7 @@ impl Doc {
         Ok(batch)
     }
 }
-fn place(key: &str, p: XY) -> Sexpr {
+pub(super) fn place(key: &str, p: XY) -> Sexpr {
     sexpr::list(key, p.map(num))
 }
 
@@ -440,8 +448,12 @@ impl Document {
         let sizes = Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] };
         self.engine.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
     }
-    pub fn via_fits(&mut self, net: &str, at: XY, sizes: [f64; 3]) -> Result<bool, String> {
+    /// A via of `sizes` that goes all the way through, or else `span`.
+    pub fn via_fits(&mut self, net: &str, at: XY, sizes: [f64; 3], span: Option<&Span>) -> Result<bool, String> {
         let _turn = agents::person();
+        if let Some(span) = span {
+            return self.engine.span_fits(net, at, span);
+        }
         self.engine.via_fits(net, at, Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] })
     }
 }

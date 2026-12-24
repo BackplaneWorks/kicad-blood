@@ -227,12 +227,13 @@ priv fn layer_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
     if severity(b, "copper_sliver") == "ignore" { return }
     let candidates: Vec<pcbnew.geom.P> = []
     let layers = pcbnew.board.copper_mask(b.copper) & mask_layers
+    let shared = RouteWindows {}
     for i in on {
         let it = b.items[i]
         if mask_layers != NONE && area is .Some(bounds) {
             if it.layers & mask_layers == 0 || !pcbnew.geom.box_hits(it.bb,bounds) { continue }
         }
-        if it.kind == .Track { route_slivers(mut log,s,b,i,layers,area) }
+        if it.kind == .Track { route_slivers(mut log,s,b,i,layers,area,mut shared) }
         if it.kind == .Dimension { stroke_slivers(mut log, s, b, i, layers, area, b.texts[it.sub].pen) }
         if it.kind is .Shape | .TextBox || pcbnew.board.is_barcode(b, i) { stroke_slivers(mut log, s, b, i, layers, area, 0) }
         if it.kind == .Pad && b.pads[it.sub].shape is .Trapezoid | .Custom { stroke_slivers(mut log, s, b, i, layers, area, 0) }
@@ -330,7 +331,12 @@ priv fn Bend.edge(c: Bend, mut path: Vec<pcbnew.polygon.Point>, r: f64, back: bo
     }
 }
 
-priv fn sliver_arc(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> { stroked_arc(it.at, it.mid, it.end, it.width / 2, 20000.0) }
+/// TransformArcToPolygon, which draws an arc that rises a nanometre at most as a straight line that much wider.
+priv fn sliver_arc(it: pcbnew.board.Item, error: i64 = 20000) -> Vec<pcbnew.polygon.Point> {
+    let rise = pcbnew.geom.norm(pcbnew.parts.foot(it.at, it.end, it.mid, false), it.mid).to_i64()
+    if rise <= 1 { return sliver_stroke(it.at, it.end, (it.width + rise) / 2, error) }
+    stroked_arc(it.at, it.mid, it.end, it.width / 2, error.to_f64())
+}
 
 /// The outline of an arc drawn with a pen of radius `pen`, inside the true shape to within `error`.
 priv fn stroked_arc(from: pcbnew.geom.P, m: pcbnew.geom.P, to: pcbnew.geom.P, pen: i64, error: f64) -> Vec<pcbnew.polygon.Point> {
@@ -366,7 +372,7 @@ priv fn stroked_arc(from: pcbnew.geom.P, m: pcbnew.geom.P, to: pcbnew.geom.P, pe
     pcbnew.shapes.clean(path)
 }
 
-priv fn sliver_track(it: pcbnew.board.Item) -> Vec<pcbnew.polygon.Point> { sliver_stroke(it.at, it.end, it.width / 2) }
+priv fn sliver_track(it: pcbnew.board.Item, error: i64 = 20000) -> Vec<pcbnew.polygon.Point> { sliver_stroke(it.at, it.end, it.width / 2, error) }
 
 priv fn sliver_disc(c: pcbnew.geom.P, r: i64, error: i64 = 20000, least: i64 = 0) -> Vec<pcbnew.polygon.Point> {
     let n = (std.num.max(pcbnew.outgrow.chords(r, error), least) + 7) / 8 * 8
@@ -707,7 +713,29 @@ priv fn narrow_crossing(a: pcbnew.board.Item, c: pcbnew.board.Item) -> bool {
     true
 }
 
-priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>) {
+// Parallel traces often share the same partial check window. Once a
+// second trace needs a union, test the window for acute corners once.
+// Keep ambiguous corners (including notches) for the normal per-item
+// classification, which can follow connected copper beyond the window.
+priv struct RouteWindows { seen: u64 = 0, tested: u64 = 0, clear: u64 = 0 }
+
+priv fn clear_window(mut windows: RouteWindows, s: State, b: pcbnew.board.Board, i: u64, l: u64, box: pcbnew.geom.Box2) -> bool {
+    let bit = pcbnew.board.bit(pcbnew.board.stack_layer(b,l))
+    if windows.tested & bit != 0 { return windows.clear & bit != 0 }
+    if windows.seen & bit == 0 {
+        windows.seen |= bit
+        return false
+    }
+    windows.tested |= bit
+    if box.x1 - box.x0 > 10000000 || box.y1 - box.y0 > 10000000 { return false }
+    for c in corners_within(s,b,i,l,pcbnew.geom.box_grow(box,100000)) {
+        if outside_faces(c.p,box) == 0 { return false }
+    }
+    windows.clear |= bit
+    true
+}
+
+priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, layers: u64, scope: Option<pcbnew.geom.Box2>, mut shared: RouteWindows) {
     let it = b.items[i]
     // A merged route tip requires an arc or a shallow crossing. The prepared
     // graph includes contacts across nets. Geometry-only callers lack it.
@@ -731,6 +759,7 @@ priv fn route_slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
                 it.at != o.at && it.at != o.end && it.end != o.at && it.end != o.end && shallow_crossing(it,o)
             }
             if !narrow || pcbnew.geom.gap(b.geo,on_layer(b,i,layer),on_layer(b,j,layer),0).d > 0.0 { continue }
+            if scope is .Some(box) && clear_window(mut shared,s,b,i,l,box) { break }
             slivers_around(mut log, s, b, i, l, it.width, scope)
             break
         }

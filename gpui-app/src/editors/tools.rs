@@ -23,6 +23,17 @@ pub struct Leg {
     pub points: Vec<XY>,
 }
 
+/// A via that does not go all the way through, with the layers at its ends and its own size.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub ends: [String; 2],
+    /// Drilled by a laser. Otherwise it is blind or buried by where it ends.
+    #[serde(default)]
+    pub micro: bool,
+    pub size: f64,
+    pub drill: f64,
+}
+
 /// One trace of a pair: its runs and the vias between them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Half {
@@ -210,6 +221,9 @@ pub enum Edit {
     Route {
         legs: Vec<Leg>,
         vias: Vec<XY>,
+        /// For each via that does not go all the way through what it is; `None` for the others.
+        #[serde(default)]
+        spans: Vec<Option<Span>>,
         width: f64,
         via_size: f64,
         via_drill: f64,
@@ -369,6 +383,8 @@ pub struct Start {
     pub width: Option<f64>,
     pub via_size: Option<f64>,
     pub via_drill: Option<f64>,
+    /// Size and hole of a micro via.
+    pub micro: Option<(f64, f64)>,
 }
 
 /// A track that gives way to the one being drawn.
@@ -413,7 +429,8 @@ pub trait Picker {
     fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
         PairLead::default()
     }
-    fn via_fits(&mut self, _tools: &Tools, _at: XY) -> bool {
+    /// `span`: one that does not go all the way through.
+    fn via_fits(&mut self, _tools: &Tools, _at: XY, _span: Option<&Span>) -> bool {
         true
     }
     /// Tell the person why nothing happened.
@@ -437,6 +454,8 @@ pub struct RouteRules {
     pub width: f64,
     pub via_size: f64,
     pub via_drill: f64,
+    /// Micro vias have the size of the net's class, whatever is chosen for the others, as in KiCad.
+    pub micro: (f64, f64),
     /// Each trace of a differential pair, and the space between them.
     pub pair_width: f64,
     pub pair_gap: f64,
@@ -445,7 +464,7 @@ pub struct RouteRules {
 }
 impl Default for RouteRules {
     fn default() -> Self {
-        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
+        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, micro: (0.3, 0.1), pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
     }
 }
 
@@ -465,7 +484,7 @@ enum Phase {
     Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool },
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
-    Routing { legs: Vec<Leg>, vias: Vec<XY> },
+    Routing { legs: Vec<Leg>, vias: Vec<XY>, spans: Vec<Option<Span>> },
     /// The last leg is being drawn; `drawn` has the traces of the ones before, `vias` what is between.
     Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
 }
@@ -848,12 +867,13 @@ impl Tools {
                     None => self.phase = Phase::Idle,
                 }
             }
-            Phase::Routing { legs, vias } => {
+            Phase::Routing { legs, vias, spans } => {
                 let leg = legs.last_mut().expect("a route has a leg");
                 leg.points.pop();
                 if leg.points.is_empty() {
                     legs.pop();
                     vias.pop();
+                    spans.pop();
                 }
                 match legs.last() {
                     Some(leg) => self.layer = leg.layer.clone(),
@@ -1031,7 +1051,14 @@ impl Tools {
     }
     /// Carry on on another layer: through a via while routing.
     pub fn go_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+        self.go_through(next, None, raw, doc);
+    }
+    /// The same through a via that only spans some layers.
+    pub fn go_through(&mut self, next: String, span: Option<Span>, raw: XY, doc: &mut dyn Picker) {
         if matches!(self.phase, Phase::Pairing { .. }) && self.leg_layer() != next {
+            if span.is_some() {
+                return doc.refuse("A pair changes layers through vias that go all the way");
+            }
             return self.pair_to(next, raw, doc);
         }
         if !matches!(self.phase, Phase::Routing { .. }) {
@@ -1048,19 +1075,24 @@ impl Tools {
         if self.way != Way::Free && !lead.clear {
             return doc.refuse("The track cannot get here");
         }
-        if self.way != Way::Free && !doc.via_fits(self, at) {
+        if self.way != Way::Free && !doc.via_fits(self, at, span.as_ref()) {
             return doc.refuse("A via does not fit here");
         }
-        if let Phase::Routing { legs, vias } = &mut self.phase {
+        if let Phase::Routing { legs, vias, spans } = &mut self.phase {
             legs.last_mut().expect("a route has a leg").points.extend(lead.points);
             legs.push(Leg { layer: next.clone(), points: vec![at] });
             vias.push(at);
+            spans.push(span);
         }
         self.layer = next;
         self.guide(raw, doc);
     }
+    /// Where the cursor is on the grid.
+    pub fn spot(&self) -> XY {
+        self.cursor
+    }
 
-    fn point(&mut self, at: XY) {
+    pub fn point(&mut self, at: XY) {
         self.cursor = at;
         if !std::mem::replace(&mut self.seen, true) {
             // Picked up by key before the mouse came: carried from where it first appears.
@@ -1182,10 +1214,11 @@ impl Tools {
                         r.via_size = start.via_size.unwrap_or(r.via_size);
                         r.via_drill = start.via_drill.unwrap_or(r.via_drill);
                     }
+                    self.rules.micro = start.micro.unwrap_or(self.rules.micro);
                     self.net = start.net;
                     self.layer = start.layer.clone();
                     let leg = Leg { layer: start.layer, points: vec![start.at] };
-                    self.phase = Phase::Routing { legs: vec![leg], vias: vec![] };
+                    self.phase = Phase::Routing { legs: vec![leg], vias: vec![], spans: vec![] };
                     self.guide(raw, doc);
                 }
                 vec![]
@@ -1258,7 +1291,7 @@ impl Tools {
                 };
                 vec![]
             }
-            Mode::Via if !doc.via_fits(self, at) && self.way != Way::Free => {
+            Mode::Via if !doc.via_fits(self, at, None) && self.way != Way::Free => {
                 doc.refuse("A via does not fit here");
                 vec![]
             }
@@ -1266,6 +1299,7 @@ impl Tools {
                 shove: false,
                 legs: vec![],
                 vias: vec![at],
+                spans: vec![],
                 width: self.rules.width,
                 via_size: self.rules.via_size,
                 via_drill: self.rules.via_drill,
@@ -1431,7 +1465,7 @@ impl Tools {
                 let r = &self.rules;
                 vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill, shove: self.way == Way::Shove }]
             }
-            (Phase::Routing { mut legs, vias }, _) => {
+            (Phase::Routing { mut legs, vias, spans }, _) => {
                 for leg in &mut legs {
                     leg.points = simplify(&leg.points);
                 }
@@ -1443,6 +1477,7 @@ impl Tools {
                     shove: self.way == Way::Shove,
                     legs,
                     vias,
+                    spans: if spans.iter().any(Option::is_some) { spans } else { vec![] },
                     width: self.rules.width,
                     via_size: self.rules.via_size,
                     via_drill: self.rules.via_drill,
@@ -1567,7 +1602,7 @@ impl Tools {
                 }
                 out
             }
-            Phase::Routing { legs, vias } => {
+            Phase::Routing { legs, vias, spans } => {
                 let last = legs.last().expect("a route has a leg");
                 let mut out = Vec::new();
                 for leg in legs {
@@ -1579,9 +1614,16 @@ impl Tools {
                 let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
                 out.extend(run(&tail, self.rules.width, shade));
                 out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
-                for &at in vias {
-                    out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
-                    out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
+                for (&at, span) in vias.iter().zip(spans) {
+                    let (size, drill) = span.as_ref().map_or((self.rules.via_size, self.rules.via_drill), |s| (s.size, s.drill));
+                    out.push(item(0xe3b72eff, Shape::Circle(at, size / 2., 0.)));
+                    // A ring in the colour of either end tells which layers it joins.
+                    if let Some(s) = span {
+                        let ring = (size - drill) / 6.;
+                        out.push(item(color(&s.ends[0]), Shape::Circle(at, size / 2. - ring / 2., ring)));
+                        out.push(item(color(&s.ends[1]), Shape::Circle(at, drill / 2. + ring / 2., ring)));
+                    }
+                    out.push(item(0x10161eff, Shape::Circle(at, drill / 2., 0.)));
                 }
                 out
             }
@@ -1921,6 +1963,24 @@ mod tests {
         assert_eq!(halves[0].legs[0].points.last().unwrap()[0], 5.);
     }
 
+    #[test]
+    fn a_route_goes_through_a_via_between_some_layers() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.moved([10., 4.], 0.1);
+        let span = Span { ends: ["F.Cu".into(), "In1.Cu".into()], micro: true, size: 0.3, drill: 0.1 };
+        t.go_through("In1.Cu".into(), Some(span.clone()), [10., 4.], &mut Fake);
+        assert_eq!(t.leg_layer(), "In1.Cu");
+        t.moved([10., 9.], 0.1);
+        t.go_to("B.Cu".into(), [10., 9.], &mut Fake);
+        // Backspace takes the last via away with what it is.
+        t.step_back();
+        t.moved([20., 4.], 0.1);
+        let made = click(&mut t, [20., 4.], 1, NONE);
+        let [Edit::Route { vias, spans, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!((vias.len(), &spans[..]), (1, &[Some(span)][..]));
+    }
     #[test]
     fn route_changes_layer_at_a_via() {
         let mut t = Tools::default();

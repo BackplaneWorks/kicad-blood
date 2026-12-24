@@ -358,6 +358,7 @@ trait Session {
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
     ) -> Result<PairLead, String>;
     fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
+    fn span_fits(&mut self, net: &str, at: XY, span: &crate::editors::tools::Span) -> Result<bool, String>;
     fn start_fill(&mut self) -> Result<Fill, String>;
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;

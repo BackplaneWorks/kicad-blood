@@ -20,7 +20,7 @@ def artwork(data):
             if not re.search(r'TF\.(GenerationSoftware|CreationDate)|G04 Created by', line)]
 
 
-def check(server, oracle, board, decline, selected):
+def check(server, oracle, board, decline, selected, blood_cli, substitute):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         path = root / board.name
@@ -59,6 +59,18 @@ def check(server, oracle, board, decline, selected):
                 print(board.name, len(cases), "requests declined without files", message)
                 return
             reply = client.ask("Export", format="gerbers", layers=layers)
+            warnings = reply["warnings"]
+            assert isinstance(warnings, list) and all(isinstance(w, str) for w in warnings)
+            if substitute:
+                assert any(f"font '{substitute}'" in w and re.search(r"drawn in [^,]+, as KiCad does", w)
+                           for w in warnings), warnings
+            if blood_cli:
+                cli = subprocess.run([blood_cli, "pcb", "export", "gerbers", "-l", ",".join(layers),
+                                      "-o", str(root / "cli") + "/", path], check=True, capture_output=True, text=True)
+                notes = [line.removeprefix("warning: ") for line in cli.stderr.splitlines()
+                         if line.startswith("warning: ")]
+                assert notes == warnings, (notes, warnings)
+                print(board.name, "CLI and IPC warnings match", warnings)
             files = {row["name"]: row["contents"] for row in reply["files"]}
             job = json.loads(files.pop(path.stem + "-job.gbrjob"))
             assert {row["Path"] for row in job["FilesAttributes"]} == set(files)
@@ -68,7 +80,10 @@ def check(server, oracle, board, decline, selected):
             expected = {p.name: p for p in dest.iterdir() if p.suffix != ".gbrjob"}
             assert files.keys() == expected.keys(), (files.keys(), expected.keys())
             for name, text in files.items():
-                assert artwork(text) == artwork(expected[name].read_text()), name
+                actual, reference = artwork(text), artwork(expected[name].read_text())
+                for i, (given, want) in enumerate(zip(actual, reference)):
+                    assert given == want, (name, i, given, want)
+                assert len(actual) == len(reference), (name, len(actual), len(reference))
             client.ask("Export", format="gerbers", layers=["F.Cu", "F.Cu"], want="AS_BAD_REQUEST")
             sidecar = Path(str(path) + ".backplane.json")
             for key in ("items", "extensions"):
@@ -93,9 +108,11 @@ if __name__ == "__main__":
     parser.add_argument("oracle")
     parser.add_argument("boards", nargs="+", type=Path)
     parser.add_argument("--layers", help="Exact comma-separated layer names for the live and reference exports")
+    parser.add_argument("--blood-cli", help="Compare IPC warnings with this Blood CLI's stderr")
+    parser.add_argument("--expect-substitute", help="Require a warning naming this missing font and its replacement")
     parser.add_argument("--decline", action="append", type=Path, default=[])
     args = parser.parse_args()
     for board in args.decline:
-        check(args.server, args.oracle, board, True, args.layers)
+        check(args.server, args.oracle, board, True, args.layers, args.blood_cli, args.expect_substitute)
     for board in args.boards:
-        check(args.server, args.oracle, board, False, args.layers)
+        check(args.server, args.oracle, board, False, args.layers, args.blood_cli, args.expect_substitute)

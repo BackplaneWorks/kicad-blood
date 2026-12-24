@@ -284,31 +284,16 @@ priv fn xform_rot(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_
 
 /// Compute center (cx, cy) and CW flag in ODB++ Y-up coordinates for a 3-point arc (start, mid, end in KiCad Y-down).
 priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> Option<(i64, i64, bool)> {
-    // Work in ODB++ Y-up: (x1, -y1), (mx, -my), (x2, -y2)
-    let ax = x1.to_f64(); let ay = (-y1).to_f64()
-    let bx = mx.to_f64(); let by = (-my).to_f64()
-    let cx = x2.to_f64(); let cy = (-y2).to_f64()
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if d > -1.0 && d < 1.0 { return .None }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
-    let d_e = a_e - a_s
-    while d_e < 0.0 { d_e += two_pi }
-    while d_e >= two_pi { d_e -= two_pi }
-    let d_m = a_m - a_s
-    while d_m < 0.0 { d_m += two_pi }
-    while d_m >= two_pi { d_m -= two_pi }
-    // If d_m <= d_e, sweep is CCW (positive angle in Y-up) -> cw = false; else CW -> cw = true
-    let cw = d_m > d_e
-    let rcx = if ux >= 0.0 { (ux + 0.5).to_i64() } else { (ux - 0.5).to_i64() }
-    let rcy = if uy >= 0.0 { (uy + 0.5).to_i64() } else { (uy - 0.5).to_i64() }
+    // Work in board coordinates until the final Y inversion. KiCad snaps
+    // the centre to an equally distant grid point for near-circular arcs.
+    let turn = (mx-x1).to_f64()*(y2-y1).to_f64() - (my-y1).to_f64()*(x2-x1).to_f64()
+    if turn == 0.0 { return .None }
+    let c = kicad_plot.whole_center(kicad_plot.P { x:x1, y:y1 },
+                                    kicad_plot.P { x:mx, y:my },
+                                    kicad_plot.P { x:x2, y:y2 })
+    let rcx = kicad_plot.near(c.x)
+    let rcy = -kicad_plot.near(c.y)
+    let cw = turn > 0.0
     .Some((rcx, rcy, cw))
 }
 
@@ -426,10 +411,69 @@ priv fn split_lines_nonempty(s: str) -> Vec<str> {
     out
 }
 
+// Form the negative of the ink in the label's own axes. Fracture holes
+// before writing islands so ODB consumers retain the counters of letters.
+priv fn knockout_text(t: kicad_cli.model.GrText, txt: str, error: i64) -> kicad_plot.PolySet {
+    let ink = kicad_plot.PolySet.new()
+    if !t.outlines.is_empty() {
+        for path in t.outlines {
+            let ring: Vec<kicad_plot.P> = []
+            for p in path { ring.push(kicad_plot.P { x:p.x, y:p.y }) }
+            ink.add(ring)
+        }
+    } else {
+        let style = kicad_scene.TextStyle {
+            width:t.size_x_nm, height:t.size_y_nm, thick:t.thickness_nm,
+            angle:t.angle_mdeg*1000, spacing:1000000, flags:t.flags,
+        }
+        let strokes = kicad_scene.stroke_text(txt, kicad_scene.Pt { x:t.x, y:t.y }, style)
+        for run in strokes.runs {
+            for j in 1..run.count.to_u64() {
+                let a = strokes.points[run.first.to_u64()+j-1]
+                let b = strokes.points[run.first.to_u64()+j]
+                ink.oval(kicad_plot.P { x:a.x, y:a.y }, kicad_plot.P { x:b.x, y:b.y }, t.thickness_nm, error, 0)
+            }
+        }
+    }
+    ink = ink.simplified()
+    let bb = kicad_cli.model.bbox_empty()
+    let at = kicad_plot.P { x:t.x, y:t.y }
+    let angle = t.angle_mdeg.to_f64()/1000.0
+    for poly in ink.polys { for path in poly { for p in path {
+        let q = kicad_plot.spin_about(p, at, -angle)
+        bb = kicad_cli.model.bbox_include(bb,q.x,q.y)
+    } } }
+    let box = kicad_plot.PolySet.new()
+    if !bb.valid { return box }
+    let gap = std.num.max((t.thickness_nm+1)/2,(t.size_y_nm+4)/9)
+    let l = bb.min_x-gap; let r = bb.max_x+gap
+    let u = bb.min_y-gap; let v = bb.max_y+gap
+    let frame: Vec<kicad_plot.P> = []
+    for p in [kicad_plot.P{x:l,y:u}, kicad_plot.P{x:r,y:u}, kicad_plot.P{x:r,y:v}, kicad_plot.P{x:l,y:v}] {
+        frame.push(kicad_plot.spin_about(p,at,angle))
+    }
+    box.add(frame)
+    box.with(.Subtract, ink).fractured()
+}
+
 priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
-                        fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, text_key: u64) {
-    let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
+                        fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, text_key: u64, revision: str, error: i64) {
+    let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val).replace(r#"${REVISION}"#, revision)
+    // KiCad omits the final newline terminator when aligning multiline
+    // ODB text. Keep internal blank rows and horizontal spacing intact.
+    if txt.ends_with("\n") { txt = txt[0..txt.len() - 1].clone() }
     if txt.is_empty() { return }
+    if t.knockout {
+        let idx = sym_intern(mut strings, sanitize_odb_str(txt))
+        for poly in knockout_text(t, txt, error).polys {
+            let path: Vec<kicad_cli.model.Pt> = []
+            for p in poly[0] { path.push(kicad_cli.model.Pt { x:p.x, y:p.y }) }
+            if path.len() < 3 { continue }
+            push_surface_attrs(mut body, path, true, ";${text_key}=$idx")
+            feat_count += 1
+        }
+        return
+    }
     let lines = split_lines_nonempty(txt)
     if lines.is_empty() { return }
     if !t.outlines.is_empty() {
@@ -613,7 +657,7 @@ priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
             feat_count += 1
         }
         if !p.fill || p.width_nm > 0 {
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(p.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(p.width_nm)}")
             for i in 0..pts.len() {
                 let a = pts[i]
                 let b = pts[(i + 1) % pts.len()]
@@ -636,8 +680,9 @@ priv fn emit_rect_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
         body.push_str("P "); push_mm(mut body, cx); body.push_str(" "); push_mm(mut body, -cy)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;;\n")
         feat_count += 1
-    } else {
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(r.width_nm, 10000))}")
+    }
+    if r.width_nm > 0 {
+        let sym = sym_intern(mut syms, "r${fmt_um(r.width_nm)}")
         push_line_rec(mut body, x0, y0, x1, y0, sym, ";;")
         push_line_rec(mut body, x1, y0, x1, y1, sym, ";;")
         push_line_rec(mut body, x1, y1, x0, y1, sym, ";;")
@@ -651,10 +696,8 @@ priv fn emit_circle_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut f
     let rad_nm = (std.f64.sqrt(dx * dx + dy * dy) + 0.5).to_i64()
     if rad_nm <= 0 { return }
     let diam = rad_nm * 2
-    let w = std.num.max(c.width_nm, 1000)
-    let sym = if c.fill {
-        sym_intern(mut syms, "r${fmt_um(diam)}")
-    } else if diam <= w {
+    let w = c.width_nm
+    let sym = if c.fill || diam <= w {
         sym_intern(mut syms, "r${fmt_um(diam + w)}")
     } else {
         let od = diam + w
@@ -694,17 +737,36 @@ priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) ->
     nets
 }
 
+priv fn emit_curve(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64,
+                   curve: kicad_cli.model.GrCurve, error: i64) {
+    let pts = curve.pts
+    if pts.len() != 4 { return }
+    let sym = sym_intern(mut syms, "r${fmt_um(curve.width_nm)}")
+    let path = pcbnew.bezier.points(pcbnew.geom.pt(pts[0].x, pts[0].y), pcbnew.geom.pt(pts[1].x, pts[1].y),
+                                   pcbnew.geom.pt(pts[2].x, pts[2].y), pcbnew.geom.pt(pts[3].x, pts[3].y), error.to_f64())
+    for index in 1..path.len() {
+        let a = path[index-1]
+        let b = path[index]
+        if a.x == b.x && a.y == b.y { continue }
+        push_line_rec(mut body, a.x, a.y, b.x, b.y, sym, ";;")
+        feat_count += 1
+    }
+}
+
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                             board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
+        let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
         push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
         feat_count += 1
     }
+    for c in board.gr_curves {
+        if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
+    }
     for a in board.gr_arcs {
         if canon_layer(a.layer) != lay { continue }
-        let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+        let sym = sym_intern(mut syms, "r${fmt_um(a.width_nm)}")
         push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
         feat_count += 1
     }
@@ -722,7 +784,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     }
     for t in board.gr_texts {
         if canon_layer(t.layer) != lay { continue }
-        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
+        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
     }
     // Dimension labels are text features. The extension lines, arrows and
     // frames use the dimension pen and have no .string attribute.
@@ -730,7 +792,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for dim in board.dimensions {
         let t = dim.1
         if canon_layer(t.layer) != lay { continue }
-        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key)
+        emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
         let label = kicad_plot.Label {
             text: t.text.clone(), at: kicad_plot.P { x: t.x, y: t.y }, angle: t.angle_mdeg.to_f64()/1000.0,
             w: t.size_x_nm, h: t.size_y_nm,
@@ -758,13 +820,16 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for fp in board.footprints {
         for l in fp.lines {
             if canon_layer(l.layer) != lay { continue }
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(l.width_nm)}")
             push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
             feat_count += 1
         }
+        for c in fp.curves {
+            if canon_layer(c.layer) == lay { emit_curve(mut body, mut syms, mut feat_count, c, error) }
+        }
         for a in fp.arcs {
             if canon_layer(a.layer) != lay { continue }
-            let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(a.width_nm, 10000))}")
+            let sym = sym_intern(mut syms, "r${fmt_um(a.width_nm)}")
             push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
             feat_count += 1
         }
@@ -786,7 +851,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         }
         for t in fp.texts {
             if canon_layer(t.layer) != lay { continue }
-            emit_text_lines(mut body, mut syms, mut strings, mut feat_count, fp.refdes, fp.value, t, text_key)
+            emit_text_lines(mut body, mut syms, mut strings, mut feat_count, fp.refdes, fp.value, t, text_key, board.revision, error)
         }
     }
 }
@@ -834,7 +899,7 @@ priv fn push_track_arc(mut body: std.bytes.Bytes, arc: kicad_cli.model.TrackArc,
     }
 }
 
-priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>) -> str {
+priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
@@ -887,7 +952,7 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     }
     // Copper graphics follow the net-bearing features. Their indices are
     // recorded after the last zone in the shortf writer below.
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 3, error)
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n@4 .tear_drop\n", strings, body)
 }
 
@@ -919,13 +984,13 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .string\n", strings, body)
 }
 
-priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str) -> str {
+priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
     let feat_count: u64 = 0
     let ties: Vec<Tie> = []
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 0)
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 0, error)
     finalize_with_strings(syms, feat_count, "@0 .string\n", strings, body)
 }
 
@@ -2330,6 +2395,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     let pkg_tbl = sym_new()
     let count: u64 = 0
     let mir = if is_bot { "M" } else { "N" }
+    let used: Map<str, u64> = Map.new()
     for fp in board.footprints {
         let pidx = sym_intern(mut pkg_tbl, package_key(fp))
         if !included_component(fp) { continue }
@@ -2347,7 +2413,16 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         push_mm(mut cbuf, fp.x); cbuf.push_str(" "); push_mm(mut cbuf, -fp.y)
         cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, rot * 1000, 3)
         cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
-        cbuf.push_str(fp.refdes); cbuf.push_str(" "); cbuf.push_str(pname)
+        // Component names must be unique even for unannotated logos.
+        let name = fp.refdes.clone()
+        if used.lookup(name) is .Some(n) {
+            let i = n
+            while used.lookup("${name}_$i") is .Some(_) { i += 1 }
+            used.insert(name.clone(), i+1)
+            name = "${name}_$i"
+        }
+        used.insert(name.clone(), 1)
+        cbuf.push_str(name); cbuf.push_str(" "); cbuf.push_str(pname)
         cbuf.push_str(" ;0="); cbuf.push_u64(mtype)
         if fp.dnp { cbuf.push_str(",1") }
         let height = heights.lookup(fp.uuid) ?? 0
@@ -2564,7 +2639,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2578,7 +2653,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname, mut ties)) { return false }
+        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname, mut ties, error)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, cname, true, false, false, false)) { return false }
 
         if ci + 1 < cu_layers.len() {
@@ -2611,7 +2686,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, lname, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -2664,7 +2739,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         let lname = layer_export_name(board, lay)
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay)) { return false }
+        if !write_file(std.path.join(ldir, "features"), build_graphic_features(board, lay, error)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), "UNITS=MM\n") { return false }
         push_matrix_layer(mut matrix, row, "MISC", "DOCUMENT", lname, "")
         row += 1
