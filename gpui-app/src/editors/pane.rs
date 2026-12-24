@@ -2525,6 +2525,10 @@ impl KicadBloodPane {
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
             PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
             CreateArray => self.open_bulk(bulk::Kind::Array)?,
+            ImportGraphics => {
+                self.open_bulk(bulk::Kind::Import)?;
+                self.ask_drawing(cx);
+            }
             SelectNet | DeselectNet => self.select_net(command == SelectNet)?,
             Unroute => self.unroute()?,
             DeleteFull => self.delete_full()?,
@@ -3632,6 +3636,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.move_exactly" => Command::MoveExactly,
         "edit.position_relative" => Command::PositionRelative,
         "edit.array" => Command::CreateArray,
+        "file.import_graphics" => Command::ImportGraphics,
         "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
