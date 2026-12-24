@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/review_ipc.rs"]
+mod review_ipc;
 #[path = "tool_options.rs"]
 mod tool_options;
 use tool_options::Opt;
@@ -47,6 +49,8 @@ pub struct Options {
 /// One open document and everything the person has set on it.
 struct Sheet {
     review: notices::Review,
+    review_focus: Option<crate::review_focus::ReviewFocus>,
+    focus_revision: u64,
     doc: Document,
     scene: Scene,
     view: Viewport,
@@ -201,7 +205,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] }
+        Self { review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -212,7 +216,7 @@ impl Sheet {
         self.tools.selection.retain(|id| live.contains(id));
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
-        Ok(())
+        self.refresh_review_focus()
     }
     /// Take in what agents did through the KiCad API. True when the canvas changed.
     fn catch_up(&mut self) -> Result<bool, String> {
@@ -226,6 +230,7 @@ impl Sheet {
             self.shared.record(&c.actor, op, c.ids);
             self.shared.mark(&c.actor, c.area);
         }
+        self.receive_focus()?;
         Ok(changed)
     }
     /// Keep Blood's claims equal to the regions held here, so that KiCad API agents respect them
@@ -2320,6 +2325,11 @@ impl KicadBloodPane {
         cx.notify();
     }
     fn handle(&mut self, request: IpcEnvelope, _: &mut Window, cx: &mut Context<Self>) {
+        if let IpcCommand::Raw { cmd, params } = &request.command
+            && let Some(cmd) = crate::ipc::review::command(cmd)
+        {
+            return self.review_request(cmd, params.clone(), request, cx);
+        }
         let result = match request.command.clone() {
             IpcCommand::Open { path } => return self.open(path, Some(request), cx),
             IpcCommand::Export { format, output_dir } => {
@@ -2413,7 +2423,7 @@ impl KicadBloodPane {
         }
         match command {
             Ping => Ok(json!("pong")),
-            Version => Ok(json!({ "editor": env!("CARGO_PKG_VERSION"), "format": 10 })),
+            Version => Ok(json!({ "editor": env!("CARGO_PKG_VERSION"), "format": 10, "capabilities": ["review-view"] })),
             Timings => {
                 let t = self.ui.status_bar.timings;
                 Ok(json!({
