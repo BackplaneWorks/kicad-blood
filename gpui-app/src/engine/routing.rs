@@ -136,7 +136,7 @@ impl Doc {
         Ok(class)
     }
 
-    fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {
+    pub(super) fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {
         self.ask_route_within(op, net, path, drill, shove, None)
     }
     /// `room` widens the search for a way round: how far aside, in mm, and how many steps.

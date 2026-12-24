@@ -3,7 +3,8 @@ use super::*;
 use super::board_edits::Batch;
 use crate::editors::pair::{apart, partner, span};
 use crate::editors::sexpr::{self, Sexpr, num, quote};
-use crate::editors::tune::{TuneSpec, Tuned, bumps};
+use crate::editors::pair::Two;
+use crate::editors::tune::{Beside, Mate, TuneSpec, Tuned, bumps};
 
 /// What was measured of a net, until the board changes.
 #[derive(Default)]
@@ -14,6 +15,13 @@ pub(super) struct Measured {
 }
 /// How long the cursor waits for a place.
 const PATIENCE: std::time::Duration = std::time::Duration::from_millis(90);
+/// Further apart than this, in mm, two tracks are no pair.
+const REACH: f64 = 3.;
+
+type Uuid = (u64, u64);
+fn uuid_of(t: &Raw) -> Uuid {
+    (t.uuid_hi, t.uuid_lo)
+}
 
 fn ends(s: &Sexpr) -> Option<[XY; 2]> {
     let end = |k: &str| s.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
@@ -166,7 +174,11 @@ impl Doc {
         let width = s.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
         let on = self.layers.iter().find(|l| l.id == track.layer).map(|l| l.name.clone()).unwrap_or_default();
         let id = self.stable.get(&(track.uuid_hi, track.uuid_lo)).copied().unwrap_or_default();
-        let now = self.measured.now;
+        let mut now = self.measured.now;
+        if let (true, Some((_, other))) = (spec.pair, &self.measured.partner) {
+            // A pair is as long as its longer half, as in KiCad.
+            now = now.max(*other);
+        }
         let mut out = Tuned { track: id, net: net.clone(), width, layer: on.clone(), now, then: now, target: spec.target, ..Tuned::default() };
         if spec.partner {
             let Some((_, length)) = &self.measured.partner else {
@@ -187,7 +199,14 @@ impl Doc {
         } else {
             None
         };
+        if spec.pair && self.measured.partner.is_none() {
+            out.why = Some(format!("{net} has no routed other half"));
+        }
         let (None, Some([a, b])) = (&out.why, ends(&s)) else { return Ok(Some(out)) };
+        if spec.pair {
+            self.tune_pair(track, [a, b], at, extra, spec, &mut out)?;
+            return Ok(Some(out));
+        }
         if spec.spacing < 2. * width {
             out.why = Some(format!("The spacing must be at least {:.3} mm, twice the track's width", 2. * width));
             return Ok(Some(out));
@@ -233,12 +252,145 @@ impl Doc {
         Ok(Some(out))
     }
 
+    /// The straight track of `net` that runs beside `run` on the same layer, nearest to `at`.
+    fn beside(&mut self, track: Raw, run: Two, net: &str, at: XY) -> R<Option<(Raw, Beside)>> {
+        let mut best: Option<(f64, Raw, Beside)> = None;
+        for i in 0..self.items.len() {
+            let t = self.items[i];
+            if t.kind != KB_ITEM_TRACK || t.layer != track.layer || t.net_len == 0 || self.text_at(t.net_off, t.net_len)? != net {
+                continue;
+            }
+            let s = self.expression(t)?;
+            let (Some(other), "segment") = (ends(&s), s.key()) else { continue };
+            let Some(pair) = Beside::new(run, other).filter(|p| p.pitch < REACH) else { continue };
+            let off = apart(&[at, at], &pair.line);
+            if best.as_ref().is_none_or(|b| off < b.0) {
+                best = Some((off, t, pair));
+            }
+        }
+        Ok(best.map(|b| (b.1, b.2)))
+    }
+
+    /// The same bumps on both halves of a pair, which keep their distance.
+    fn tune_pair(&mut self, track: Raw, run: Two, at: XY, extra: f64, spec: &TuneSpec, out: &mut Tuned) -> R<()> {
+        let Some((other, _)) = self.measured.partner.clone() else { return Ok(()) };
+        let Some((mate, pair)) = self.beside(track, run, &other, at)? else {
+            out.why = Some(format!("{other} does not run beside this track"));
+            return Ok(());
+        };
+        let width = self.expression(mate)?.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
+        // Two traces side by side need twice the room.
+        let spec = spec.for_pair(pair.pitch);
+        let raws = [track, mate];
+        let rest = self.rest_of(&raws)?;
+        let began = std::time::Instant::now();
+        let mut best: Option<(f64, Two<Vec<XY>>)> = None;
+        for plan in bumps(pair.line[0], pair.line[1], at, extra, &spec) {
+            if began.elapsed() > PATIENCE {
+                break;
+            }
+            if best.as_ref().is_some_and(|b| b.0 <= plan.short) {
+                continue;
+            }
+            let Some(both) = pair.both(&plan.points) else { continue };
+            if !self.pair_fits(&raws, &both, &rest, pair.pitch)? {
+                continue;
+            }
+            let whole = plan.short < 1e-6;
+            best = Some((plan.short, both));
+            if whole {
+                break;
+            }
+        }
+        match best {
+            Some((short, [points, others])) => {
+                out.then = out.now + extra - short;
+                out.points = points;
+                let id = self.stable.get(&uuid_of(&mate)).copied().unwrap_or_default();
+                out.mate = Some(Mate { track: id, net: other, width, points: others });
+            }
+            None => out.why = Some("There is no room for bumps on this pair".into()),
+        }
+        Ok(())
+    }
+
+    /// The other tracks of both nets on the layer of these two.
+    fn rest_of(&mut self, raws: &Two<Raw>) -> R<Vec<(Uuid, Two)>> {
+        let nets = [self.text_at(raws[0].net_off, raws[0].net_len)?.to_owned(), self.text_at(raws[1].net_off, raws[1].net_len)?.to_owned()];
+        let mut out = vec![];
+        for i in 0..self.items.len() {
+            let t = self.items[i];
+            if t.kind != KB_ITEM_TRACK || t.layer != raws[0].layer || t.net_len == 0 || raws.iter().any(|r| uuid_of(r) == uuid_of(&t)) {
+                continue;
+            }
+            let name = self.text_at(t.net_off, t.net_len)?;
+            if nets.iter().any(|n| n == name) {
+                out.extend(ends(&self.expression(t)?).map(|e| (uuid_of(&t), e)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the two may take these courses. The clearance between nets does not hold within a
+    /// pair, which is closer than that. There the bumps keep the distance the two tracks have.
+    fn pair_fits(&mut self, raws: &Two<Raw>, both: &Two<Vec<XY>>, rest: &[(Uuid, Two)], pitch: f64) -> R<bool> {
+        if apart(&both[0], &both[1]) < pitch - 5e-6 {
+            return Ok(false);
+        }
+        for points in both {
+            let Some(bent) = points.get(1..points.len() - 1) else { return Ok(false) };
+            if rest.iter().any(|(_, run)| apart(bent, run) < pitch - 5e-6) {
+                return Ok(false);
+            }
+        }
+        for (raw, points) in raws.iter().zip(both) {
+            let net = self.text_at(raw.net_off, raw.net_len)?.to_owned();
+            let layer = self.layers.iter().find(|l| l.id == raw.layer).map(|l| l.name.clone()).unwrap_or_default();
+            let width = self.expression(*raw)?.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
+            let legs = self.legs(points, width, self.mask(&layer)?)?;
+            let hits = self.ask_route("route.board_hits", &net, &legs, 0., false)?;
+            let own = |id: Uuid| raws.iter().any(|r| uuid_of(r) == id) || rest.iter().any(|r| r.0 == id);
+            let hits = hits.as_array().ok_or("Invalid clearance answer")?;
+            if !hits.iter().all(|h| h["uuid"].as_str().and_then(uuid_words).is_some_and(own)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// One straight track along `points` instead, which start and end where it does.
     pub(super) fn reshape(&mut self, id: u64, points: &[XY]) -> R<Batch> {
+        self.recourse(id, points, true)
+    }
+    /// Both halves of a pair at once.
+    pub(super) fn reshape_pair(&mut self, ids: Two<u64>, points: &Two<Vec<XY>>) -> R<Batch> {
+        let raws = [self.get(ids[0])?, self.get(ids[1])?];
+        let nets = [self.text_at(raws[0].net_off, raws[0].net_len)?, self.text_at(raws[1].net_off, raws[1].net_len)?];
+        if raws[0].layer != raws[1].layer || partner(nets[0]).is_none_or(|p| p.0 != nets[1]) {
+            return Err("These two tracks are not a pair".into());
+        }
+        let runs = [ends(&self.expression(raws[0])?), ends(&self.expression(raws[1])?)];
+        let [Some(one), Some(other)] = runs else { return Err("A track without ends".into()) };
+        let rest = self.rest_of(&raws)?;
+        if !self.pair_fits(&raws, points, &rest, apart(&one, &other))? {
+            return Err("The new course runs into something".into());
+        }
+        let mut batch = self.recourse(ids[0], &points[0], false)?;
+        batch.put.extend(self.recourse(ids[1], &points[1], false)?.put);
+        Ok(batch)
+    }
+    fn recourse(&mut self, id: u64, points: &[XY], check: bool) -> R<Batch> {
         let raw = self.get(id)?;
         let s = self.expression(raw)?;
         let (Some([a, b]), "segment") = (ends(&s), s.key()) else { return Err("Only a straight track takes a new course".into()) };
         let same = |p: XY, q: XY| span(&[p, q]) < 2e-6;
+        // The other half may see it from its other end.
+        let turned: Vec<XY>;
+        let mut points = points;
+        if points.first().is_some_and(|p| same(*p, b)) && points.last().is_some_and(|p| same(*p, a)) {
+            turned = points.iter().rev().copied().collect();
+            points = &turned;
+        }
         if points.len() < 2 || !same(points[0], a) || !same(points[points.len() - 1], b) {
             return Err("The new course must start and end where the track does".into());
         }
@@ -247,7 +399,7 @@ impl Doc {
         let width = s.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
         let mask = self.mask(&layer)?;
         let legs = self.legs(points, width, mask)?;
-        if !self.clear(&net, &legs, 0.)? {
+        if check && !self.clear(&net, &legs, 0.)? {
             return Err("The new course runs into something".into());
         }
         let mut batch = Batch::default();
