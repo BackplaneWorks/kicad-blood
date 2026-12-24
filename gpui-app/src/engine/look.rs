@@ -101,7 +101,7 @@ fn faded(rgba: u32) -> u32 {
 }
 
 /// `(color r g b a)`; all zero means that none was picked.
-fn picked(n: &Sexpr) -> Option<u32> {
+pub(crate) fn picked(n: &Sexpr) -> Option<u32> {
     let c = n.get("color")?;
     let [r, g, b, a] = [0, 1, 2, 3].map(|i| c.num(i).unwrap_or(0.));
     shade([r, g, b], a)

@@ -2499,6 +2499,10 @@ impl KicadBloodPane {
                     library.update(cx, |l, cx| l.redo(cx));
                     Ok(())
                 },
+                ImportGraphics => return {
+                    library.update(cx, |l, cx| l.open_import(cx));
+                    Ok(())
+                },
                 _ => {}
             }
         }

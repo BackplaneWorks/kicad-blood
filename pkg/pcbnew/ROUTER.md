@@ -309,7 +309,15 @@ one copper layer. Both are read-only. Example payload in nm:
 The outer net name is authoritative for every leg. Empty means anonymous.
 Layer masks use KiCad bit indices (F.Cu 1, B.Cu 4, In1.Cu 16). For walking,
 optional keepouts are rectangles with min_x, min_y, max_x and max_y.
-Cached copper is included unless cached_pours is false. The obstacle
+Collision and walk queries include cached pours by default. Shove
+queries default to `cached_pours: false` in both preview and planning,
+following KiCad’s PNS syncZone. Keepouts remain active in both modes.
+Set `cached_pours: true` to protect existing fills when a refill is
+unavailable. Refill affected zones before final DRC. The checked commit
+API runs DRC against the staged document including its existing fills
+and may reject a preview if those fills have not been updated.
+
+The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
 track/via keepouts. To enable rule evaluation, pass `project` as project
 JSON text or `rules` as design rule text. A positive `drill` in nm also
@@ -389,9 +397,12 @@ Both comparisons exclude file I/O and document opening. Shove previews
 and coedit plans use the same local index under the same eligibility
 rules. With QPP project settings, tracing the existing F.Cu RUN segment
 from (119, 70.4) to (119, 72.4) in shove mode took 6.24 ms median versus
-69.20 ms with full preparation (five alternating runs on CPU 14). This
-measures a clear path with no displacement. Offsets of ±0.1 through
-±0.5 mm in 0.1 mm steps were rejected by both versions. The two-lane
+69.20 ms with full preparation (five alternating runs on CPU 14 with
+cached pours enabled). This measures a clear path with no displacement.
+With cached pours, offsets of ±0.1 through ±0.5 mm in 0.1 mm steps
+were rejected by both versions. With the new shove default all ten
+offsets produced previews. Positive offsets of 0.4 and 0.5 mm each
+replaced six items. These probes check preview results only. The two-lane
 unit fixture checks actual displacement and byte-identical committed
 board text against full preparation.
 
