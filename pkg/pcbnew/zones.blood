@@ -279,6 +279,23 @@ priv fn in_ring(path: Vec<Point>, p: Point) -> bool {
     hit
 }
 
+/// SHAPE_LINE_CHAIN::PointInside, which also settles points on the very edge:
+/// inside on the left and at the bottom, outside on the right and at the top.
+priv fn hits_ring(path: Vec<Point>, p: Point) -> bool {
+    let a = path[path.len()-1]
+    let hit = false
+    for b in path {
+        if (a.y >= p.y) != (b.y >= p.y) {
+            let run = (b.x - a.x) * (p.y - a.y)
+            let rise = b.y - a.y
+            let d = if (run < 0) != (rise < 0) { (run - rise / 2) / rise } else { (run + rise / 2) / rise }
+            if p.x - a.x < d { hit = !hit }
+        }
+        a = b
+    }
+    hit
+}
+
 // Consecutive edges of a routed outline tend to be local. Store one
 // envelope per 32 edges, including the edge from the previous block.
 // Long straight edges use the same bounded storage as short ones.
@@ -971,6 +988,11 @@ priv fn thermal_spokes(t: Thermal, reach: i64) -> Vec<Vec<Point>> {
         let dy = std.f64.sin(angle)
         if std.f64.abs(dx) < 1.0e-9 { dx = 0.0 }
         if std.f64.abs(dy) < 1.0e-9 { dy = 0.0 }
+        if std.f64.abs(std.f64.abs(dx) - std.f64.abs(dy)) < 1.0e-9 {
+            // KiCad knows this one exactly, and a square's corner is a tie.
+            dx = if dx > 0.0 { 0.70710678118654752 } else { -0.70710678118654752 }
+            dy = if dy > 0.0 { 0.70710678118654752 } else { -0.70710678118654752 }
+        }
         let sx: f64 = 0.0
         let sy: f64 = 0.0
         let ex: f64 = 0.0
@@ -1044,12 +1066,9 @@ priv fn kept_spokes(spokes: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, radius: i6
     let rays = ray_index(local)
     for i in 0..spokes.len() {
         let end = spokes[i][3]
-        // An end on the very edge of the copper holds too.
-        let hit = !local.is_empty() && point_in_copper(local, rays, tree, areas, end)
-        if !hit {
-            let pos = kicad_geom.Point { x: end.x, y: end.y }
-            for j in kicad_geom.query(tree, kicad_geom.bounds(pos, pos)) { if on_edge(local[j], rays[j], end) { hit = true; break } }
-        }
+        let hit = false
+        let pos = kicad_geom.Point { x: end.x, y: end.y }
+        for j in kicad_geom.query(tree, kicad_geom.bounds(pos, pos)) { if hits_ring(local[j], end) { hit = !hit } }
         kept.push(hit)
         entries.push(kicad_geom.Entry { area: ring_box(spokes[i], 0), id: i })
     }
@@ -1059,7 +1078,7 @@ priv fn kept_spokes(spokes: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, radius: i6
         let end = spokes[i][3]
         let pos = kicad_geom.Point { x: end.x, y: end.y }
         for j in kicad_geom.query(spoke_tree, kicad_geom.bounds(pos, pos)) {
-            if j != i && in_ring(spokes[j], end) && in_ring(spokes[i], spokes[j][3]) {
+            if j != i && hits_ring(spokes[j], end) && hits_ring(spokes[i], spokes[j][3]) {
                 kept[i] = true
                 break
             }
@@ -1302,8 +1321,10 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     let cuts: Vec<Vec<Point>> = []
     let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0 && z.thieving == 0
     let points = z.far_points
+    // Spokes stick out past the edge, and what cuts them there counts.
+    let rim = if z.thermals.is_empty() { 0 } else { z.minimum }
     for item in z.obstacles {
-        if !overlaps_box(lo, hi, item.rings, item.gap) {
+        if !overlaps_box(point(lo.x - rim, lo.y - rim), point(hi.x + rim, hi.y + rim), item.rings, item.gap) {
             if squared && !item.late { points += count_points(if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) }
             continue
         }

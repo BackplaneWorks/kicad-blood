@@ -147,7 +147,8 @@ priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbn
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for o in tmp.obstacles {
         let drawn = if o.gap > 0 { pcbnew.polygon.inflate(o.rings, o.gap, job.max_error, .Round, false) } else { o.rings.clone() }
-        for ring in drawn { parts.push(ring.clone()) }
+        // A ring wound the other way would cancel what it covers.
+        for ring in drawn { parts.push(if drawn.len() == 1 { positive(ring) } else { ring.clone() }) }
     }
     if parts.is_empty() { return }
     let grown = pcbnew.polygon.Obstacle { rings: pcbnew.polygon.boolean(parts, [], .Union), gap: gap + job.max_error, inscribed: true }
@@ -310,9 +311,16 @@ priv fn prepare_inner(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx:
 /// of its own, and the caller takes that zone's copper out of it.
 priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, uuid: str, mut winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>, beside: Option<u64>) -> Option<pcbnew.polygon.Zone> {
     let .Some(id) = idx.zones.lookup(uuid) else { return .None }
+    if b.zones[b.items[id].sub].teardrop { return .None }
+    prepare_item(b, r, idx, id, mut winners, beside)
+}
+
+/// The job of zone `id`, a teardrop as well. A teardrop joins its own net whole,
+/// also without a net, and pays no heed to keepouts.
+priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, id: u64, mut winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>, beside: Option<u64>) -> Option<pcbnew.polygon.Zone> {
     let owner = b.items[id]
     let z = b.zones[owner.sub]
-    if z.rule_area || z.teardrop || z.area.len == 0 { return .None }
+    if z.rule_area || z.area.len == 0 { return .None }
     let gap = std.num.max(b.setup.clearance, owner.clearance ?? 0)
     let extra: i64 = if r.is_some() { 500 } else { 0 }
     let search_margin = std.num.max(gap + b.setup.max_error + 500, std.num.max(z.thermal_gap, b.setup.edge))
@@ -336,7 +344,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
     let worst = sway
     if r.is_some() { sway += b.setup.max_error + 500 + z.min_thickness }
     let job = pcbnew.polygon.Zone {
-        uuid: uuid.clone(),
+        uuid: owner.uuid.clone(),
         outline: outlines(z),
         priority: z.priority,
         net: owner.net.to_i64(),
@@ -350,7 +358,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         smooth_radius: z.smooth_radius,
         outer_fillets: b.setup.outer_fillets,
         // A zone without a net has no islands.
-        remove_islands: !idx.keep_islands && owner.net != 0 && (z.island_mode == 0 || z.island_mode == 2),
+        remove_islands: !idx.keep_islands && !z.teardrop && owner.net != 0 && (z.island_mode == 0 || z.island_mode == 2),
         island_area_nm2: if z.island_mode == 2 { z.island_area_min } else { 0 },
         hatch_width: if z.hatch_mode { z.hatch_thickness } else { 0 },
         hatch_gap: if z.hatch_mode { z.hatch_gap } else { 0 },
@@ -375,18 +383,10 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
     let far = pcbnew.polygon.Zone { outline: [], max_error: job.max_error, half_steps: job.half_steps }
     // Pads that got a relief, to give a pad its twin covers no spokes of its own.
     let relieved: Vec<(u64, i64)> = []
-    // Pruning runs over one minimum width of the zones this one touches, so
-    // what keeps clear of that strip shapes our edge as well.
-    let apron: i64 = 0
-    if owner.net != 0 {
-        for i in kicad_geom.query(idx.tree, bounds(area)) {
-            let it = b.items[i]
-            if i == id || it.kind != .Zone || it.net != owner.net || (it.layers & idx.layer) == 0 { continue }
-            let other = b.zones[it.sub]
-            if other.rule_area || other.teardrop || other.area.len == 0 { continue }
-            if pcbnew.geom.gap(b.geo, z.area, other.area, 0).d == 0.0 { apron = z.min_thickness; break }
-        }
-    }
+    // Pruning runs over one minimum width of the zones this one touches, and
+    // spokes stick out past the edge, so what keeps clear of that strip shapes
+    // our edge as well.
+    let apron = z.min_thickness
     let ids = kicad_geom.query(idx.tree, bounds(pcbnew.geom.box_grow(area, std.num.max(search_margin + apron, sway))))
     ids.sort()
     let around = pcbnew.geom.box_grow(area, worst + 500)
@@ -418,7 +418,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             continue
         }
         let on_layer = (it.layers & idx.layer) != 0
-        let same = owner.net != 0 && it.net == owner.net
+        let same = (owner.net != 0 || z.teardrop) && it.net == owner.net
         let physical: i64 = 0
         let own_physical: i64 = -1
         let clearance = std.num.max(gap, it.clearance ?? 0)
@@ -438,7 +438,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             if !on_layer { continue }
             let other = b.zones[it.sub]
             if other.rule_area {
-                if !other.no_pour { continue }
+                if !other.no_pour || z.teardrop { continue }
                 // KiCad ZONE_FILLER::buildZoneFeatureHoleList (zone_filler.cpp:4899-4900)
                 // subtracts keepout outlines directly with zero clearance inflation so
                 // copper pours meet exact keepout edges (e.g. antenna stub pad at keepout edge).
@@ -450,6 +450,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 }
                 continue
             }
+            if z.teardrop && (!other.teardrop || it.net == owner.net || other.priority < z.priority || (other.priority == z.priority && i < id)) { continue }
             if it.net == owner.net {
                 if other.priority != z.priority && !other.teardrop && other.area.len > 0 { job.poured_twice = true }
                 if other.teardrop || other.area.len == 0 || pcbnew.geom.gap(b.geo, z.area, other.area, 0).d != 0.0 { continue }
@@ -526,8 +527,14 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             }
             if !used_filled && pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
                 let rings = outlines(other)
-                // KiCad keeps off the teardrop as poured, with its points rounded.
-                if other.teardrop && other.min_thickness > 0 {
+                // KiCad keeps off the teardrop as poured, cut back from other
+                // nets and with its points rounded.
+                if other.teardrop && r.is_some() {
+                    if winners[it.sub].is_none() {
+                        if prepare_item(b, r, idx, i, mut winners, .None) is .Some(drop) { winners[it.sub] = .Some(pcbnew.polygon.fill(drop)) }
+                    }
+                    if winners[it.sub] is .Some(poured) { rings = poured.clone() }
+                } else if other.teardrop && other.min_thickness > 0 {
                     rings = pcbnew.polygon.fill(pcbnew.polygon.Zone { outline: move rings, minimum: other.min_thickness, max_error: b.setup.max_error })
                 }
                 job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings, gap: clearance, inscribed: true, late: !other.teardrop })
@@ -568,6 +575,7 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
                 let rc = pcbnew.rules.find(rules, b, .ZoneConnect, id, i, idx.layer_id)
                 if rc.rule != pcbnew.rules.NONE && pad.zone_connect < 0 { connect = rc.flags.to_i64() }
             }
+            if z.teardrop { connect = 2 }
             if connect == 3 { connect = if pad.kind == .Plated { 1 } else { 2 } }
         } else if on_layer && !same && ties_net(b, id, i, idx.layer) {
             continue
