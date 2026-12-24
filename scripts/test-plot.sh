@@ -20,12 +20,15 @@ if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-bottom "$ref/qa/data/pcbnew/issue24875_fullround/issue24875_fullround"
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom "$ref/qa/data/eeschema/spice_netlists/cmos_not/cmos_not" "$ref/demos/openair-max/One-Air-Max"
     # Schematics: net class flags, global labels, bus patterns, several root sheets, and old files
-    # with hidden power pins, half-turn arcs and overlapping symbols.
+    # with hidden power pins, half-turn arcs and overlapping symbols. Then text boxes, wire hops,
+    # rule areas and net chains that set classes, and label texts that differ from page to page.
     sch=()
     for f in pcbnew/issue23389 pcbnew/issue24286 pcbnew/issue24597 eeschema/issue23719 eeschema/issue18119 eeschema/issue23403 eeschema/issue9673 \
-        eeschema/netlists/issue16915 eeschema/netlists/legacy_power eeschema/spice_netlists/sources; do
+        eeschema/netlists/issue16915 eeschema/netlists/legacy_power eeschema/spice_netlists/sources \
+        cli/basic_test pcbnew/issue25065 eeschema/issue23962 eeschema/issue24044 eeschema/spice_netlists/potentiometers eeschema/spice_netlists/switches; do
         sch+=("$ref/qa/data/$f/$(basename "$f")")
     done
+    sch+=("$ref/qa/data/pcbnew/drc_net_chain_tuning_profiles/test_drc_net_chain_tuning_profiles" "$ref/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
 fi
 # A board whose font is not installed: the letters it stores, with a warning, same as with the font.

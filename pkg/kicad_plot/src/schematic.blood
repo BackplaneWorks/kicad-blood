@@ -52,6 +52,7 @@ struct Theme {
     hier: Color
     global: Color
     class_flag: Color
+    rule_area: Color
     sheet: Color
     sheet_name: Color
     sheet_file: Color
@@ -66,7 +67,7 @@ struct Theme {
 fn theme() -> Theme {
     Theme {
         page: rgb(245, 244, 239), bus: rgb(0, 0, 132), wire: rgb(0, 150, 0), junction: rgb(0, 150, 0)
-        no_connect: rgb(0, 0, 132), notes: rgb(0, 0, 194), label: rgb(15, 15, 15), hier: rgb(114, 86, 0), global: rgb(132, 0, 0), class_flag: rgb(72, 72, 72)
+        no_connect: rgb(0, 0, 132), notes: rgb(0, 0, 194), label: rgb(15, 15, 15), hier: rgb(114, 86, 0), global: rgb(132, 0, 0), class_flag: rgb(72, 72, 72), rule_area: rgb(255, 0, 0)
         sheet: rgb(132, 0, 0), sheet_name: rgb(0, 100, 100), sheet_file: rgb(114, 86, 0), sheet_label: rgb(0, 100, 100)
         field: rgb(132, 0, 132), reference: rgb(0, 100, 100), value: rgb(0, 100, 100), frame: rgb(132, 0, 0)
         dnp: rgba(220, 9, 13, 0.85)
@@ -119,14 +120,19 @@ struct Plotter {
     texts: Map<str, str>
     bodies: Vec<Body>
     body_at: Map<str, u64>
+    /// The wires and buses of the sheet, and the points where others join them.
+    runs: Vec<Crossing>
+    taps: Vec<P>
+    file: str
+    /// What a label said on the first page that shows it, by file and id.
+    first_said: Map<str, str>
 }
 
 // Texts whose value only a running KiCad knows.
 fn check_text(s: str) fails { Unsupported } {
-    if s.contains("@{") { fail Unsupported { what: "text expression" } }
     if !s.contains("$${") { return }
     let odd = [
-        "DNP", "UNIT", "VARIANT", "CURRENT_DATE", "CURRENT_TIME", "EXCLUDE_", "OP", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME"
+        "DNP", "UNIT", "VARIANT", "CURRENT_DATE", "CURRENT_TIME", "EXCLUDE_", "SYMBOL_", "SHORT_REFERENCE", "NET_NAME"
         "SIM.", "SHORT_NET_NAME", "NET_CLASS", "CONNECTION_TYPE", "KIPRJMOD", "KICAD", "PIN_"
     ]
     for k in odd { if s.contains("$${$k") { fail Unsupported { what: "variable $k" } } }
@@ -189,6 +195,7 @@ fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color)
     let fx = effects_of(x, p.version)?
     if fx.hide || has_word(x, "hide") { return .None }
     check_text(x.arg(shift + 1))?
+    if shown.contains("@{") { fail Unsupported { what: "text expression" } }
     let text = shown.clone()
     if has_word(x, "show_name") && !shown.is_empty() { text = "$name: $shown" }
     .Some(DrawnField { text, at: point(x, "at"), angle: number(x.value("at", 2)), fx, color: fx.color ?? color })
@@ -318,6 +325,8 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         if f is .Atom(_) { continue }
         if f.head() == "pin" && f.find("alternate").is_some() { s.alts.insert(f.arg(0), f.value("alternate", 0)) }
         if f.head() != "property" { continue }
+        // Old switches for simulation are no fields any more.
+        if f.arg(0) == "Sim.Enable" || f.arg(0) == "Spice_Netlist_Enabled" { continue }
         if n >= info.fields.len() { fail Unsupported { what: "symbol fields" } }
         let name = info.fields[n].name.clone()
         if eeschema.erc.lower(name) == "description" { described = true }
@@ -496,7 +505,7 @@ fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.M
     }
     let area = box_around(pts).grown(fx.pen(0) / 2)
     p.label_menu(x, id, area, model)?
-    p.label_fields(x, look, zero_point())?
+    p.label_fields(x, look, zero_point(), model)?
 }
 
 /// The pages that have a global label with the same text.
@@ -514,6 +523,31 @@ fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
     "${p.d.refs_open}$list${p.d.refs_close}"
 }
 
+/// The text of a label's field with its variables filled in.
+fn Plotter.field_text(p: Plotter, id: str, f: kicad_sexpr.Tree, model: eeschema.erc.Model) -> str fails { Unsupported } {
+    let raw = f.arg(1)
+    check_text(raw)?
+    if !raw.contains("$${") {
+        if raw.contains("@{") { fail Unsupported { what: "text expression" } }
+        return eeschema.erc.unescape(raw)
+    }
+    if raw.starts_with("$${OP") && raw.ends_with("}") && p.facts.lookup("${p.sheet}|$id") is .Some(i) {
+        let k = model.facts[i].component
+        // Ground has no voltage to show.
+        if k < model.components.len() {
+            let net = eeschema.erc.lower(model.components[k].name)
+            if net == "gnd" || net == "0" { return "" }
+        }
+    }
+    // The model has one name for the class field, whatever language it was saved in.
+    let key = "${p.sheet}|~f$id/"
+    let found = p.texts.lookup("$key${f.arg(0)}")
+    if found.is_none() { found = p.texts.lookup("${key}Netclass") }
+    let .Some(s) = found else { fail Unsupported { what: "variable in a label field" } }
+    if s.contains("@{") { fail Unsupported { what: "text expression" } }
+    s
+}
+
 fn zero_point() -> P { P { x: 0, y: 0 } }
 
 fn Plotter.label_menu(mut p: Plotter, x: kicad_sexpr.Tree, id: str, area: Box, model: eeschema.erc.Model) fails { Unsupported } {
@@ -524,18 +558,17 @@ fn Plotter.label_menu(mut p: Plotter, x: kicad_sexpr.Tree, id: str, area: Box, m
         if f is .Atom(_) || f.head() != "property" { continue }
         let value = f.arg(1)
         if x.head() == "global_label" && value.contains("$${INTERSHEET_REFS}") {
-            value = value.replace("$${INTERSHEET_REFS}", p.page_refs(id, model))
-        }
-        check_text(value)?
+            value = eeschema.erc.unescape(value.replace("$${INTERSHEET_REFS}", p.page_refs(id, model)))
+        } else { value = p.field_text(id, f, model)? }
         let name = f.arg(0)
         if name == "Intersheetrefs" { name = "Sheet References" } else if name == "Netclass" { name = "Net Class" } else if name.is_empty() { name = "Field" }
-        props.push("!$name = ${eeschema.erc.unescape(value)}")
+        props.push("!$name = $value")
     }
     if !props.is_empty() { p.c.notes.menus.push(Menu { area, items: props }) }
 }
 
 // The fields of a label that show, moved by `by`. A net's own color counts for those of a flag.
-fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P) fails { Unsupported } {
+fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P, model: eeschema.erc.Model) fails { Unsupported } {
     let flagged = x.head() == "netclass_flag" || x.head() == "directive_label"
     let .List(items) = x else { return }
     for f in items {
@@ -544,8 +577,9 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
         if e.hide || has_word(f, "hide") { continue }
         // Shown or not by a project setting, whatever the file says.
         if f.arg(0) == "Intersheetrefs" { continue }
-        if f.arg(1).contains("$${") { fail Unsupported { what: "visible label field" } }
-        let .Some(d) = p.read_field(f, eeschema.erc.unescape(f.arg(1)), p.t.field)? else { continue }
+        let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
+        if says.is_empty() { continue }
+        let .Some(d) = p.read_field(f, says, p.t.field)? else { continue }
         let color = if flagged { look.color ?? d.color } else { d.color }
         p.c.text(d.fx.label(d.text.clone(), plus(d.at, by), d.angle), color, field_pen(d, p.look.line))
     }
@@ -564,9 +598,10 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let raw = x.arg(0)
     check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
-    if raw.contains("$${") {
+    if raw.contains("$${") || raw.contains("@{") {
         let .Some(i) = p.facts.lookup("${p.sheet}|$id") else { fail Unsupported { what: "variable in a label" } }
         shown = model.facts[i].shown.clone()
+        if shown.contains("@{") { fail Unsupported { what: "text expression" } }
     }
     let layer = if kind == "label" { p.t.label } else if kind == "pin" { p.t.sheet_label } else if kind == "global_label" { p.t.global } else { p.t.hier }
     let color = fx.color ?? (look.color ?? (if bundle { p.t.bus } else { layer }))
@@ -590,12 +625,16 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let l = fx.label(shown.clone(), pos, if way == 0 || way == 2 { 0.0 } else { 90.0 })
     l.hjust = if fx.hjust != MID { fx.hjust } else if way == 1 || way == 2 { LOW } else { HIGH }
     l.vjust = if kind == "label" { HIGH } else { MID }
-    let area = p.label_box(fx, l, kind, shape, at, way)
-    p.c.text(l.clone(), color, pen)
+    // KiCad measures the text once, and keeps the box on the other pages of the same file.
+    let sized = l.clone()
+    let key = "${p.file}|$id"
+    if p.first_said.lookup(key) is .Some(t) { sized.text = t.clone() } else { p.first_said.insert(key, l.text.clone()) }
+    let area = p.label_box(fx, sized, kind, shape, at, way)
+    p.c.text(l, color, pen)
     if kind != "label" {
         let form = if kind != "pin" { shape.clone() } else if shape == "input" { "output" } else if shape == "output" { "input" } else { shape.clone() }
         p.c.pen.color = outline
-        p.c.poly(if kind == "global_label" { p.banner(fx, l, shape, at, way) } else { flag(form, way, fx.h / 2, at) }, false, pen)
+        p.c.poly(if kind == "global_label" { p.banner(fx, sized, shape, at, way) } else { flag(form, way, fx.h / 2, at) }, false, pen)
     }
     if kind == "hierarchical_label" {
         p.c.notes.marks.push(Bookmark { area, title: shown.clone(), group: "Hierarchical Labels" })
@@ -603,7 +642,7 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     if p.links && !up.is_empty() {
         p.c.notes.links.push(Link { area, url: "#$up" })
     } else { p.label_menu(x, id, area, model)? }
-    p.label_fields(x, look, if kind == "global_label" { minus(pos, at) } else { zero_point() })?
+    p.label_fields(x, look, if kind == "global_label" { minus(pos, at) } else { zero_point() }, model)?
 }
 
 fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
@@ -691,7 +730,32 @@ fn Plotter.wire(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: eeschema.
         p.c.pen.width = if s.width > 0 { high(s.width, THIN) } else { high(if kind == "bus" { look.bus } else { look.wire }, THIN) }
         p.c.pen.dash = s.dash ?? look.dash
     }
-    p.c.line(pts[0], pts[1])
+    // The straight pieces, each with a menu of its own.
+    let runs: Vec<Stretch> = []
+    if kind == "wire" || kind == "bus" {
+        for n in 0..p.runs.len() {
+            if !is_at(p.runs[n].a, pts[0]) || !is_at(p.runs[n].b, pts[1]) { continue }
+            let parts = hopped(p.runs, n, p.taps, p.d.hops * p.d.line.to_f64())
+            if parts.len() < 2 { break }
+            let pen = p.c.pen.clone()
+            for q in parts {
+                p.c.pen = pen.clone()
+                if !q.arc {
+                    p.c.line(q.pts[0], q.pts[1])
+                    runs.push(q.clone())
+                    continue
+                }
+                let f = Figure { kind: 'a', pts: q.pts.clone(), stroke: Stroke { width: pen.width, dash: .None, color: .Some(pen.color) }, fill: 'n' }
+                wind(mut f)
+                draw_figure(mut p.c, f, false, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, zero_point(), pen.color, p.look, false, pen.width)
+            }
+            break
+        }
+    }
+    if runs.is_empty() {
+        p.c.line(pts[0], pts[1])
+        runs.push(Stretch { pts: [pts[0], pts[1]], arc: false })
+    }
     p.c.pen.dash = SOLID
     if !p.popups || kind != "wire" && kind != "bus" { return }
     let id = eeschema.erc.lower(x.value("uuid", 0))
@@ -707,9 +771,11 @@ fn Plotter.wire(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: eeschema.
     }
     if items.is_empty() { return }
     let half = (if s.width > 0 { s.width } else if kind == "bus" { look.bus } else { look.wire }) / 2
-    let b = box_of(pts[0], pts[1])
-    let area = Box { x: b.x - half, y: b.y - half, w: b.w + 2 * half + 1, h: b.h + 2 * half + 1 }.grown(p.c.pen.width * 3)
-    p.c.notes.menus.push(Menu { area, items })
+    for q in runs {
+        let b = box_of(q.pts[0], q.pts[1])
+        let area = Box { x: b.x - half, y: b.y - half, w: b.w + 2 * half + 1, h: b.h + 2 * half + 1 }.grown(p.c.pen.width * 3)
+        p.c.notes.menus.push(Menu { area, items: items.clone() })
+    }
 }
 
 fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
@@ -717,8 +783,10 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
     let raw = x.arg(0)
     check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
+    if raw.contains("@{") && !raw.contains("$${") { fail Unsupported { what: "text expression" } }
     if raw.contains("$${") {
         let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
+        if s.contains("@{") { fail Unsupported { what: "text expression" } }
         shown = s
     }
     let at = point(x, "at")
@@ -745,6 +813,65 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
     }
 }
 
+/// SCH_TEXTBOX::Plot.
+fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupported } {
+    let from = point(x, "at")
+    let to = plus(from, point(x, "size"))
+    if x.find("start").is_some() { from = point(x, "start") }
+    if x.find("end").is_some() { to = point(x, "end") }
+    let f = Figure { kind: 'r', pts: [from, to], stroke: stroke_of(x), fill: 'n' }
+    if x.find("stroke").is_none() { f.stroke.width = 1524 }
+    fill_of(x, mut f)?
+    solid_fill(mut f)
+    draw_figure(mut p.c, f, back, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, P { x: 0, y: 0 }, p.t.notes, p.look, false, p.look.line)
+    if back { return }
+    let angle = number(x.value("at", 2))
+    if angle != 0.0 && angle != 90.0 { fail Unsupported { what: "text box angle" } }
+    let fx = effects_of(x, p.version)?
+    if fx.mirror { fail Unsupported { what: "mirrored text box" } }
+    let raw = x.arg(0)
+    check_text(raw)?
+    let shown = eeschema.erc.unescape(raw)
+    if raw.contains("@{") && !raw.contains("$${") { fail Unsupported { what: "text expression" } }
+    if raw.contains("$${") {
+        let .Some(s) = p.texts.lookup("${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}") else { fail Unsupported { what: "variable in a text" } }
+        if s.contains("@{") { fail Unsupported { what: "text expression" } }
+        shown = s
+    }
+    // Left, top, right and bottom.
+    let one = near(f.stroke.width.to_f64() / 2.0) + near(fx.h.to_f64() * 0.75)
+    let edge: [i64; 4] = [one, one, one, one]
+    if x.find("margins").is_some() { for i in 0..4 { edge[i] = iu(x.value("margins", i)) } }
+    let b = box_of(from, to)
+    let up = angle == 90.0
+    let long = if up { b.h - edge[1] - edge[3] } else { b.w - edge[0] - edge[2] }
+    let at = if up {
+        P {
+            x: if fx.vjust == LOW { b.x + edge[0] } else if fx.vjust == MID { (b.x + b.right()) / 2 } else { b.right() - edge[2] }
+            y: if fx.hjust == LOW { b.bottom() - edge[3] } else if fx.hjust == MID { (b.y + b.bottom()) / 2 } else { b.y + edge[1] }
+        }
+    } else {
+        P {
+            x: if fx.hjust == LOW { b.x + edge[0] } else if fx.hjust == MID { (b.x + b.right()) / 2 } else { b.right() - edge[2] }
+            y: if fx.vjust == LOW { b.y + edge[1] } else if fx.vjust == MID { (b.y + b.bottom()) / 2 } else { b.bottom() - edge[3] }
+        }
+    }
+    let l = fx.label(p.font.broken(shown, long, fx.w, fx.h, fx.pen(0)), at, angle)
+    spread(mut p.c, l, fx.color ?? p.t.notes, high(fx.pen(p.look.line), THIN))
+    if x.find("effects") is .Some(e) {
+        if !e.value("href", 0).is_empty() { p.c.notes.links.push(Link { area: b.grown(high(f.stroke.width, 0) / 2), url: e.value("href", 0) }) }
+    }
+}
+
+/// SCH_RULE_AREA::Plot.
+fn Plotter.rule_area(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupported } {
+    let .Some(line) = x.find("polyline") else { return }
+    let .Some(f) = read_figure(line, false, p.version)? else { return }
+    if f.pts.is_empty() { return }
+    f.pts.push(f.pts[0])
+    draw_figure(mut p.c, f, back, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, P { x: 0, y: 0 }, p.t.rule_area, p.look, false, p.look.line)
+}
+
 fn Plotter.dot(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
     let (look, _) = p.net(eeschema.erc.lower(x.value("uuid", 0)), model)?
     let d = iu(x.value("diameter", 0))
@@ -765,11 +892,11 @@ fn rank(kind: str) -> u64 {
         5
     } else if kind == "global_label" { 3 } else if kind == "netclass_flag" || kind == "directive_label" { 13 } else if kind == "shape" { 6 } else if kind == "polyline" { 7 } else if kind == "bus" { 8 } else if kind == "wire" { 9 } else if kind == "bus_entry" {
         10
-    } else if kind == "no_connect" { 11 } else if kind == "junction" { 12 } else { 99 }
+    } else if kind == "no_connect" { 11 } else if kind == "junction" { 12 } else if kind == "text_box" { 14 } else if kind == "rule_area" { 15 } else { 99 }
 }
 
 /// The place of each rank in KiCad's drawing order.
-priv const DRAWN: [u64; 14] = [0, 1, 3, 4, 5, 11, 12, 6, 7, 8, 9, 10, 13, 2]
+priv const DRAWN: [u64; 16] = [0, 1, 4, 5, 6, 13, 14, 7, 8, 9, 10, 11, 15, 2, 12, 3]
 
 /// Where every symbol pin of the sheet connects.
 fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.Model) -> Vec<P> fails { Unsupported } {
@@ -799,10 +926,28 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
     let items = root.items()
     let ends = p.pin_ends(items, model)?
     items = opened(items, ends, p.old)?
+    p.runs = []
+    p.taps = []
+    if p.d.hops > 0.0 {
+        for x in items {
+            let kind = x.head()
+            if kind == "junction" { p.taps.push(point(x, "at")) }
+            if kind == "bus_entry" {
+                p.taps.push(point(x, "at"))
+                p.taps.push(plus(point(x, "at"), point(x, "size")))
+            }
+            if kind != "wire" && kind != "bus" { continue }
+            let pts = read_points(x, false)?
+            if pts.len() < 2 { continue }
+            let (look, _) = p.net(eeschema.erc.lower(x.value("uuid", 0)), model)?
+            let own = stroke_of(x).width
+            p.runs.push(Crossing { a: pts[0], b: pts[1], bus: kind == "bus", pen: if own > 0 { own } else if kind == "bus" { look.bus } else { look.wire } })
+        }
+    }
     let order: Vec<(u64, u64)> = []
     let skip = [
         "version", "generator", "generator_version", "uuid", "paper", "title_block", "lib_symbols", "sheet_instances", "symbol_instances"
-        "embedded_fonts", "embedded_files", "bus_alias", "group"
+        "embedded_fonts", "embedded_files", "bus_alias", "group", "net_chain"
     ]
     let known: Set<str> = Set.new()
     for s in skip { known.insert(s.clone()) }
@@ -843,6 +988,8 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
                 draw_figure(mut p.c, f, back, flat, zero, layer, p.look, false, p.look.line)
                 continue
             }
+            if o.0 == 14 { p.text_box(x, back)? }
+            if o.0 == 15 { p.rule_area(x, back)? }
             if back { continue }
             if o.0 == 0 { p.sheet_symbol(x, model)? } else if o.0 == 1 {
                 p.symbol(placed[s])?
@@ -931,6 +1078,63 @@ fn flagged(model: eeschema.erc.Model) -> Vec<(str, str)> {
     out
 }
 
+// The model counts in nanometres, a schematic in steps of 100.
+fn at_of(p: eeschema.erc.Point) -> P { P { x: p.x / 100, y: p.y / 100 } }
+
+/// SHAPE_LINE_CHAIN::CollideEdge.
+fn on_border(ring: [P], p: P, most: f64) -> bool {
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        if off_line(p, ring[j], ring[i]) <= most { return true }
+        j = i
+    }
+    false
+}
+
+fn meets(ring: [P], a: P, b: P) -> bool {
+    if holds(ring, a) || holds(ring, b) || on_border(ring, a, 0.0) || on_border(ring, b, 0.0) { return true }
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        if crosses(a, b, ring[j], ring[i]) || off_line(ring[i], a, b) == 0.0 { return true }
+        j = i
+    }
+    false
+}
+
+// SCH_RULE_AREA::RefreshContainedItemsAndDirectives: the flags on the border of an area give
+// their classes to the nets of what lies in it.
+fn area_classes(sheet: u64, root: kicad_sexpr.Tree, model: eeschema.erc.Model, mut out: Vec<(str, str)>) fails { Unsupported } {
+    for x in root.items() {
+        if x is .Atom(_) || x.head() != "rule_area" { continue }
+        let .Some(line) = x.find("polyline") else { continue }
+        let ring = read_points(line, false)?
+        if ring.len() < 3 { continue }
+        let names: Vec<str> = []
+        for r in model.netclass_refs {
+            if r.sheet == sheet && on_border(ring, at_of(r.at), 5.0) && !names.contains(r.name) { names.push(r.name.clone()) }
+        }
+        if names.is_empty() { continue }
+        for f in model.facts {
+            if f.sheet != sheet || f.component >= model.components.len() || f.ports.is_empty() { continue }
+            let net = model.components[f.component].name.clone()
+            if net.is_empty() { continue }
+            let inside = if f.kind == .Wire || f.kind == .Bus {
+                f.ports.len() > 1 && meets(ring, at_of(f.ports[0].at), at_of(f.ports[1].at))
+            } else if f.kind == .Pin || f.kind == .Label || f.kind == .GlobalLabel || f.kind == .HierLabel {
+                let at = at_of(f.ports[0].at)
+                holds(ring, at) || on_border(ring, at, 0.0)
+            } else { false }
+            if !inside { continue }
+            for n in names {
+                out.push((net.clone(), n.clone()))
+                for m in model.components[f.component].members {
+                    if m < model.components.len() { out.push((model.components[m].name.clone(), n.clone())) }
+                }
+            }
+        }
+    }
+}
+
 // The project file names the root sheet, if it means this file.
 fn root_name(settings: eeschema.erc.Settings, stem: str) -> str {
     let own = base_name(stem)
@@ -946,29 +1150,52 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     if !pro.is_empty() { settings = eeschema.erc.Settings.parse(pro) catch { _ => fail Unsupported { what: "project file" } } }
     let drawing = read_drawing(pro) catch { _ => fail Unsupported { what: "project file" } }
     if options.zero_pen { drawing.line = 0 }
-    if drawing.hops { fail Unsupported { what: "wire hops" } }
     if drawing.intersheet { fail Unsupported { what: "intersheet references" } }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     let model = eeschema.erc.Model.build(move screens, settings, base_name(stem))
-    drawing.assign(flagged(model))
     let theme_now = theme()
     let look = Look {
         page: theme_now.page, device: rgb(132, 0, 0), body: rgb(255, 255, 194), pin: rgb(132, 0, 0), pin_name: rgb(0, 100, 100)
         pin_number: rgb(169, 0, 0), line: if options.zero_pen { 0 } else { high(drawing.line, THIN) }, pin_symbol: drawing.pin_symbol
         text_gap: near(24.0 * drawing.text_offset) * 254
     }
+    let given = flagged(model)
+    let root_file = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "schematic file" } }
+    let root = kicad_sexpr.tree(root_file) catch { _ => fail Unsupported { what: "schematic file" } }
+    // A chain of nets has a class for all of them.
+    let nets: Set<str> = Set.new()
+    for c in model.components { nets.insert(c.name.clone()) }
+    for x in root.items() {
+        if x is .Atom(_) || x.head() != "net_chain" || x.value("net_class", 0).is_empty() { continue }
+        let .Some(names) = x.find("nets") else { fail Unsupported { what: "net_chain" } }
+        for i in 0..names.items().len() - 1 {
+            let name = names.arg(i)
+            if !nets.contains(name) { fail Unsupported { what: "net_chain" } }
+            given.push((name, x.value("net_class", 0)))
+        }
+    }
+    if !model.netclass_refs.is_empty() {
+        for i in 0..model.sheets.len() {
+            let text = std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } }
+            if !text.contains("(rule_area") { continue }
+            let t = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
+            area_classes(i, t, model, mut given)?
+        }
+    }
+    drawing.assign(given)
     let dash_ratio = drawing.dash_ratio
     let gap_ratio = drawing.gap_ratio
     let drawing_line = drawing.line
     let p = Plotter {
         c: Canvas.new(10000.0), font: Font.new(), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), texts: Map.new()
-        bodies: [], body_at: Map.new(), links: options.links, popups: options.popups
+        bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), links: options.links, popups: options.popups
     }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }
-    for t in model.texts { p.texts.insert("${t.sheet}|${t.item}", t.shown.clone()) }
+    for t in model.texts {
+        p.texts.insert("${t.sheet}|${t.item}", t.shown.clone())
+        if t.assertion_item != t.item { p.texts.insert("${t.sheet}|${t.assertion_item}", t.shown.clone()) }
+    }
     let out: Vec<Plotted> = []
-    let root_file = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "schematic file" } }
-    let root = kicad_sexpr.tree(root_file) catch { _ => fail Unsupported { what: "schematic file" } }
     p.old = number(root.value("version", 0)).to_u64() < CURRENT_FORMAT
     let dir = std.path.parent(path) catch { _ => "." }
     let frame: Option<kicad_sexpr.Tree> = if options.frame { .Some(frame_sheet(settings.drawing_sheet, root, dir)?) } else { .None }
@@ -978,6 +1205,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
         let (paper, w, h) = paper_size(t)?
         p.version = number(t.value("version", 0)).to_u64()
         p.sheet = i
+        p.file = model.sheets[i].file.clone()
         p.bodies = []
         p.body_at = Map.new()
         if t.find("lib_symbols") is .Some(.List(libs)) {
