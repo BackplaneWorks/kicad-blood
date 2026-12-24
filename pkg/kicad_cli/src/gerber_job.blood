@@ -1,0 +1,382 @@
+/// The Gerber job file as KiCad fills it in. Every rule here was read off KiCad's own job files.
+namespace kicad_cli.gerber;
+
+/// KiCad lists the files in this order, whatever order was asked for.
+const JOB_ORDER: [str; 18] = [
+    "F.Adhes", "B.Adhes", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User"
+    "Edge.Cuts", "Margin", "F.CrtYd", "B.CrtYd", "F.Fab", "B.Fab"
+]
+
+fn job_order(layers: [str], copper: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 1..copper + 1 {
+        for l in layers { if l.ends_with(".Cu") && kicad_cli.model.physical_layer(l, copper) == n { out.push(l.clone()) } }
+    }
+    for name in JOB_ORDER { for l in layers { if l == name && !out.contains(l) { out.push(l.clone()) } } }
+    for l in layers { if !out.contains(l) { out.push(l.clone()) } }
+    out
+}
+
+/// What the user calls a layer, or its own name.
+fn job_name(board: kicad_cli.model.BoardModel, layer: str) -> str {
+    for l in board.layers { if l.name == layer && !l.label.trim().is_empty() { return l.label.trim().clone() } }
+    layer.clone()
+}
+
+struct JobExtent { box: kicad_cli.model.BBox }
+
+fn JobExtent.add(mut e: JobExtent, x: f64, y: f64, width: i64) {
+    let r = width / 2
+    let (px, py) = (round_nm(x), round_nm(y))
+    let b = e.box
+    if !b.valid { e.box = kicad_cli.model.BBox { valid: true, min_x: px - r, min_y: py - r, max_x: px + r, max_y: py + r }; return }
+    e.box = kicad_cli.model.BBox {
+        valid: true, min_x: std.num.min(b.min_x, px - r), min_y: std.num.min(b.min_y, py - r)
+        max_x: std.num.max(b.max_x, px + r), max_y: std.num.max(b.max_y, py + r)
+    }
+}
+
+fn JobExtent.arc(mut e: JobExtent, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, width: i64) {
+    e.add(x1.to_f64(), y1.to_f64(), width)
+    e.add(x2.to_f64(), y2.to_f64(), width)
+    // Relative to the start, so that the squares stay small.
+    let (bx, by) = ((mx - x1).to_f64(), (my - y1).to_f64())
+    let (cx, cy) = ((x2 - x1).to_f64(), (y2 - y1).to_f64())
+    let d = 2.0 * (bx * cy - by * cx)
+    if d == 0.0 { e.add(mx.to_f64(), my.to_f64(), width); return }
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy)
+    let ox = (cy * b2 - by * c2) / d
+    let oy = (bx * c2 - cx * b2) / d
+    let r = std.f64.sqrt(ox * ox + oy * oy)
+    let turn = bx * cy - by * cx
+    let ends: [(f64, f64); 4] = [(r, 0.0), (0.0 - r, 0.0), (0.0, r), (0.0, 0.0 - r)]
+    for q in ends {
+        let (px, py) = (ox + q.0, oy + q.1)
+        // On the arc when it lies on the same side of the chord as the middle.
+        let side = px * cy - py * cx
+        if (side > 0.0) == (turn > 0.0) && side != 0.0 { e.add(x1.to_f64() + px, y1.to_f64() + py, width) }
+    }
+}
+
+/// Lines and arcs without a width take up 0.1 mm.
+fn pen(width: i64) -> i64 { if width == 0 { 100000 } else { width } }
+
+fn JobExtent.shapes(
+    mut e: JobExtent, lines: [kicad_cli.model.GrLine], arcs: [kicad_cli.model.GrArc], curves: [kicad_cli.model.GrCurve]
+    rects: [kicad_cli.model.GrRect], circles: [kicad_cli.model.GrCircle], polys: [kicad_cli.model.GrPoly]
+) {
+    for s in lines {
+        if s.layer != "Edge.Cuts" { continue }
+        e.add(s.x1.to_f64(), s.y1.to_f64(), pen(s.width_nm))
+        e.add(s.x2.to_f64(), s.y2.to_f64(), pen(s.width_nm))
+    }
+    for s in arcs { if s.layer == "Edge.Cuts" { e.arc(s.x1, s.y1, s.mx, s.my, s.x2, s.y2, pen(s.width_nm)) } }
+    for s in rects {
+        if s.layer != "Edge.Cuts" { continue }
+        e.add(s.x1.to_f64(), s.y1.to_f64(), s.width_nm)
+        e.add(s.x2.to_f64(), s.y2.to_f64(), s.width_nm)
+    }
+    for s in circles {
+        if s.layer != "Edge.Cuts" { continue }
+        let (dx, dy) = ((s.ex - s.cx).to_f64(), (s.ey - s.cy).to_f64())
+        let r = std.f64.sqrt(dx * dx + dy * dy)
+        e.add(s.cx.to_f64() - r, s.cy.to_f64() - r, s.width_nm)
+        e.add(s.cx.to_f64() + r, s.cy.to_f64() + r, s.width_nm)
+    }
+    for s in polys {
+        if s.layer != "Edge.Cuts" { continue }
+        for p in s.pts { e.add(p.x.to_f64(), p.y.to_f64(), s.width_nm) }
+        for a in s.arcs {
+            if a.0 == 0 || a.0 >= s.pts.len() { continue }
+            let (p, q) = (s.pts[a.0 - 1], s.pts[a.0])
+            e.arc(p.x, p.y, a.1.x, a.1.y, q.x, q.y, s.width_nm)
+        }
+    }
+    for s in curves {
+        if s.layer != "Edge.Cuts" { continue }
+        if s.pts.len() != 4 {
+            for p in s.pts { e.add(p.x.to_f64(), p.y.to_f64(), s.width_nm) }
+            continue
+        }
+        for k in 0..65 {
+            let t = k.to_f64() / 64.0
+            let u = 1.0 - t
+            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+            e.add(
+                a * s.pts[0].x.to_f64() + b * s.pts[1].x.to_f64() + c * s.pts[2].x.to_f64() + d * s.pts[3].x.to_f64()
+                a * s.pts[0].y.to_f64() + b * s.pts[1].y.to_f64() + c * s.pts[2].y.to_f64() + d * s.pts[3].y.to_f64(), s.width_nm
+            )
+        }
+    }
+}
+
+/// The outline with its strokes; nothing without one. Footprints can carry a part of it.
+fn outline_extent(board: kicad_cli.model.BoardModel) -> kicad_cli.model.BBox {
+    let e = JobExtent { box: kicad_cli.model.BBox { valid: false, min_x: 0, min_y: 0, max_x: 0, max_y: 0 } }
+    e.shapes(board.gr_lines, board.gr_arcs, board.gr_curves, board.gr_rects, board.gr_circles, board.gr_polys)
+    for f in board.footprints { e.shapes(f.lines, f.arcs, f.curves, f.rects, f.circles, f.polys) }
+    e.box
+}
+
+struct Gaps {
+    classes: kicad_doc.netclass.Settings
+    base: i64
+    least: i64
+    /// What the board keeps to whatever its classes say.
+    floor: i64
+    hole: i64
+}
+
+fn job_nm(mm: f64) -> i64 { round_nm(mm * 1000000.0) }
+
+fn job_gaps(src: str, nodes: [kicad_sexpr.Node], project: str) -> Gaps {
+    let root = std.json.Value.parse(project) ?? std.json.Value.Null
+    let classes = kicad_doc.netclass.read(root)
+    let saved = false
+    if root.get_view("net_settings") is .Some(ns) { if ns.get_view("classes") is .Some(c) { saved = c.len() > 0 } }
+    // Boards before KiCad 6 hold the classes themselves.
+    let i: u64 = 2
+    while !saved && i < nodes[0].after {
+        if kicad_cli.model.list_head(src, nodes, i) == "net_class" {
+            let nets: Vec<str> = []
+            let j = i + 2
+            while j < nodes[i].after {
+                if kicad_cli.model.list_head(src, nodes, j) == "add_net" { nets.push(kicad_cli.model.nth_arg(src, nodes, j, 0)) }
+                j = nodes[j].after
+            }
+            let gap = kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, i, "clearance", 0)).to_f64() / 1000000.0
+            classes.define(kicad_cli.model.nth_arg(src, nodes, i, 0), .Some(gap), .None, nets)
+        }
+        i = nodes[i].after
+    }
+    let base = job_nm(classes.classes[classes.base].values[0] ?? 0.2)
+    let least = base
+    for c in classes.classes { if c.values[0] is .Some(v) { least = std.num.min(least, job_nm(v)) } }
+    let floor: i64 = 0
+    let hole: i64 = 250000
+    if root.get_view("board") is .Some(b) {
+        if b.get_view("design_settings") is .Some(d) {
+            if d.get_view("rules") is .Some(r) {
+                if r.get_view("min_clearance") is .Some(v) { floor = job_nm(v.as_f64() ?? 0.0) }
+                if r.get_view("min_hole_clearance") is .Some(v) { hole = job_nm(v.as_f64() ?? 0.25) }
+            }
+        }
+    }
+    Gaps { classes, base, least, floor, hole }
+}
+
+fn Gaps.of(mut g: Gaps, net: str) -> i64 {
+    let list = g.classes.of(net, [])
+    round_nm((g.classes.value(list, 0) ?? 0.2) * 1000000.0)
+}
+
+struct ZoneGap { outer: bool, inner: bool, gap: i64 }
+
+fn zone_gaps(src: str, nodes: [kicad_sexpr.Node], parent: u64, nets: [kicad_cli.model.NetDef], mut g: Gaps, mut out: Vec<ZoneGap>) {
+    let i = parent + 2
+    while i < nodes[parent].after {
+        let head = kicad_cli.model.list_head(src, nodes, i)
+        if head == "footprint" || head == "module" { zone_gaps(src, nodes, i, nets, mut g, mut out) }
+        else if head == "zone" && kicad_cli.model.find_child(src, nodes, i, "keepout") is .None
+            && kicad_cli.model.find_child(src, nodes, i, "polygon") is .Some(_) {
+            let z = ZoneGap { outer: false, inner: false, gap: g.floor }
+            for word in ["layers", "layer"] {
+                let .Some(l) = kicad_cli.model.find_child(src, nodes, i, word) else { continue }
+                let j = l + 2
+                while j < nodes[l].after {
+                    let name = kicad_cli.model.atom_str(src, nodes, j)
+                    if name == "F.Cu" || name == "B.Cu" || name == "F&B.Cu" || name == "*.Cu" { z.outer = true }
+                    if name == "*.Cu" || (name.starts_with("In") && name.ends_with(".Cu")) { z.inner = true }
+                    j = nodes[j].after
+                }
+            }
+            if kicad_cli.model.find_child(src, nodes, i, "connect_pads") is .Some(c) {
+                z.gap = std.num.max(z.gap, kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, c, "clearance", 0)))
+            }
+            // The name, or in older files the number of the net.
+            let net = kicad_cli.model.child_arg(src, nodes, i, "net_name", 0)
+            if net.is_empty() {
+                net = kicad_cli.model.child_arg(src, nodes, i, "net", 0)
+                let id = if net == "0" { 0 } else { kicad_cli.model.parse_i64_loose(net) }
+                if net == "0" { net = "" }
+                if id > 0 { for n in nets { if n.id == id { net = n.name.clone() } } }
+            }
+            z.gap = std.num.max(z.gap, g.of(net))
+            out.push(z)
+        }
+        i = nodes[i].after
+    }
+}
+
+fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], board: kicad_cli.model.BoardModel, project: str) {
+    let g = job_gaps(src, nodes, project)
+    let zones: Vec<ZoneGap> = []
+    zone_gaps(src, nodes, 0, board.nets, mut g, mut zones)
+    out.push_str("  \"DesignRules\": [")
+    for inner in [false, true] {
+        if inner && board.copper_layers <= 2 { break }
+        let width = std.i64.MAX
+        for s in board.segments { if s.layer.starts_with("In") == inner { width = std.num.min(width, s.width_nm) } }
+        for a in board.arcs { if a.layer.starts_with("In") == inner { width = std.num.min(width, a.width_nm) } }
+        let pad = g.base
+        for fp in board.footprints {
+            for p in fp.pads {
+                // Any layer but the outer copper puts a pad among the inner ones.
+                let on = false
+                let copper = false
+                for l in p.layers {
+                    let outer = l == "F.Cu" || l == "B.Cu" || l == "F&B.Cu"
+                    if if inner { !outer } else { outer || l == "*.Cu" } { on = true }
+                    if l.ends_with(".Cu") { copper = true }
+                }
+                if !on { continue }
+                let deep = if p.drill_oval { p.drill_y_nm } else { p.drill_nm }
+                let gap = if p.kind == "np_thru_hole" && p.drill_nm > 0 && p.drill_nm >= p.sx && deep >= p.sy { g.hole }
+                    else if p.clearance >= 0 { p.clearance } else if copper { g.of(p.net) } else { 0 }
+                pad = std.num.min(pad, gap)
+            }
+        }
+        pad = std.num.max(pad, 0)
+        if inner { out.push_str(",") }
+        let pmm = kicad_cli.model.nm_to_mm_fixed(pad, 4)
+        out.push_str("\n    {\"Layers\":\"${if inner { "Inner" } else { "Outer" }}\",\"PadToPad\":$pmm,\"PadToTrack\":$pmm,\"TrackToTrack\":")
+        kicad_cli.model.push_nm_mm(mut out, g.least, 4)
+        if width < std.i64.MAX {
+            out.push_str(",\"MinLineWidth\":")
+            kicad_cli.model.push_nm_mm(mut out, width, 4)
+        }
+        let zone = std.i64.MAX
+        for z in zones { if if inner { z.inner } else { z.outer } { zone = std.num.min(zone, z.gap) } }
+        if zone < std.i64.MAX {
+            let z = kicad_cli.model.nm_to_mm_fixed(zone, 4)
+            out.push_str(",\"TrackToRegion\":$z,\"RegionToRegion\":$z")
+        }
+        out.push_str("}")
+    }
+    out.push_str("\n  ],\n")
+}
+
+/// The stackup: the layers the board has, in order, with what the file says of each. Where the file leaves out
+/// one of them, or has no setup, KiCad gives no thickness.
+fn job_stack(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel, listed: bool) {
+    let rows = default_stack(board)
+    let measured = listed
+    for r in mut rows {
+        if board.stack.is_empty() { break }
+        let found = false
+        for s in board.stack { if s.layer == r.layer { found = true; r = s.clone(); break } }
+        if !found && !r.layer.starts_with("dielectric ") { measured = false }
+    }
+    let full = board.stack.is_empty() == false
+    out.push_str("  \"MaterialStackup\": [")
+    let first = true
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let kind = if row.layer.ends_with(".Cu") { "Copper" }
+            else if row.layer.ends_with(".Mask") { "SolderMask" }
+            else if row.layer.ends_with(".Paste") { "SolderPaste" }
+            else if row.layer.starts_with("dielectric ") { "Dielectric" } else { "Legend" }
+        let count = row.sheets.len() + 1
+        for k in 0..count {
+            let sheet = if k == 0 { row.clone() } else { row.sheets[k - 1].clone() }
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str("\n    {\"Type\":\"$kind\"")
+            let name = if kind == "Copper" { job_name(board, row.layer) } else { row.kind.clone() }
+            if kind == "Dielectric" && i > 0 && i + 1 < rows.len() {
+                let a = job_name(board, rows[i - 1].layer)
+                let b = job_name(board, rows[i + 1].layer)
+                let label = row.layer.replace("dielectric ", "dielectric layer ")
+                name = "$a/$b"
+                if count > 1 {
+                    name = "$name (${k + 1}/$count)"
+                    label = "$label - ${k + 1}/$count"
+                }
+                out.push_str(",\"Notes\":${std.json.encode("Type: $label (from $a to $b)")}")
+            }
+            out.push_str(",\"Name\":${std.json.encode(name)}")
+            if measured && (sheet.thickness != 0 || k > 0) {
+                out.push_str(",\"Thickness\":")
+                kicad_cli.model.push_nm_mm(mut out, sheet.thickness, 4)
+            }
+            if !sheet.color.is_empty() && sheet.color != "Not specified" { out.push_str(",\"Color\":${std.json.encode(job_color(sheet.color))}") }
+            if (!sheet.material.is_empty() || k > 0) && sheet.material != "Not specified" {
+                out.push_str(",\"Material\":${std.json.encode(sheet.material)}")
+                if full && board.impedance && kicad_cli.model.mm_to_nm(sheet.epsilon) > 1000000 { out.push_str(",\"DielectricConstant\":${std.json.encode(sheet.epsilon)}") }
+                if full && board.impedance && kicad_cli.model.mm_to_nm(sheet.loss) > 0 { out.push_str(",\"LossTangent\":${std.json.encode(sheet.loss)}") }
+            }
+            out.push_str("}")
+        }
+    }
+    out.push_str("\n  ],\n")
+}
+
+/// The job file for the plotted `layers` of the board read from `src`; `project` is the text of its project file.
+pub fn layer_job(src: str, board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return "{}" }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\n  \"Header\": {\n    \"GenerationSoftware\": {\n      \"Vendor\": \"Backplane\",\n      \"Application\": \"kicad-blood\",\n      \"Version\": \"0.1.0\"\n    }\n  },\n")
+    let revision = if board.revision.is_empty() { "rev?" } else { board.revision.clone() }
+    out.push_str("  \"GeneralSpecs\": {\n    \"ProjectId\": {\n      \"Name\": ${std.json.encode(board.name)},\n      \"GUID\": \"${project_guid(board.name)}\",\n      \"Revision\": ${std.json.encode(revision)}\n    },\n")
+    let bb = outline_extent(board)
+    let sx = kicad_cli.model.nm_to_mm_fixed(bb.max_x - bb.min_x, 4)
+    let sy = kicad_cli.model.nm_to_mm_fixed(bb.max_y - bb.min_y, 4)
+    out.push_str("    \"Size\": {\n      \"X\": $sx,\n      \"Y\": $sy\n    },\n    \"LayerNumber\": ${board.copper_layers},\n")
+    out.push_str("    \"Finish\": ${std.json.encode(if board.finish.is_empty() { "None" } else { board.finish.clone() })},\n")
+    if board.impedance { out.push_str("    \"ImpedanceControlled\": true,\n") }
+    let castellated = false
+    let pressed = false
+    for f in board.footprints {
+        for p in f.pads {
+            if p.fabrication == "pad_prop_castellated" { castellated = true }
+            if p.fabrication == "pad_prop_pressfit" { pressed = true }
+        }
+    }
+    if castellated { out.push_str("    \"Castellated\": true,\n") }
+    if pressed { out.push_str("    \"Press-fit\": true,\n") }
+    if board.edge_plating { out.push_str("    \"EdgePlating\": true,\n") }
+    if kicad_sexpr.child(src, nodes, 0, "setup") is .Some(setup) {
+        if kicad_sexpr.child(src, nodes, setup, "stackup") is .Some(stack) {
+            let edge = kicad_cli.model.child_arg(src, nodes, stack, "edge_connector", 0)
+            if edge == "yes" || edge == "bevelled" { out.push_str("    \"EdgeConnector\": true,\n") }
+            if edge == "bevelled" { out.push_str("    \"EdgeConnectorBevelled\": true,\n") }
+        }
+    }
+    out.push_str("    \"BoardThickness\": ${kicad_cli.model.nm_to_mm_fixed(board.thickness_nm, 4)}\n  },\n")
+    design_rules(mut out, src, nodes, board, project)
+    job_stack(mut out, board, kicad_sexpr.child(src, nodes, 0, "setup") is .Some(_))
+    out.push_str("  \"FilesAttributes\": [")
+    let first = true
+    for l in job_order(layers, board.copper_layers) {
+        // Not a part of what is made.
+        if l == "Margin" || l.ends_with(".CrtYd") { continue }
+        let role = if l.ends_with(".User") || l.starts_with("User.") { "Other,User" }
+            else if l.ends_with(".Adhes") { file_role(l, board.copper_layers) }
+            else { x2_file_function(l, board.copper_layers).replace("Profile,NP", "Profile").replace("Soldermask,", "SolderMask,").replace("Paste,", "SolderPaste,") }
+        out.push_str(if first { "\n" } else { ",\n" })
+        first = false
+        out.push_str("    {\n      \"Path\": ${std.json.encode(layer_file(board, l, protel))},\n      \"FileFunction\": ${std.json.encode(role)},\n      \"FilePolarity\": \"${x2_file_polarity(l)}\"\n    }")
+    }
+    out.push_str("\n  ]\n}\n")
+    out.to_str() ?? "{}"
+}
+
+test "job file: outline of a footprint, pads without copper, stackup sheets and own layer names" {
+    let src = r#"(kicad_pcb (version 20260901) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal "Top") (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (25 "Edge.Cuts" user))
+        (setup (stackup (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01)) (layer "F.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 1" (type "core") (thickness 0.1) (material "FR4") addsublayer (thickness 0))
+          (layer "In1.Cu" (type "copper") (thickness 0.035)) (layer "dielectric 2" (type "core") (thickness 0.1) (material "FR4"))
+          (layer "In2.Cu" (type "copper") (thickness 0.035)) (layer "dielectric 3" (type "core") (thickness 0.1) (material "FR4"))
+          (layer "B.Cu" (type "copper") (thickness 0.035)) (edge_connector bevelled)))
+        (net 0 "")
+        (footprint "a" (layer "F.Cu") (at 10 10) (fp_circle (center 0 0) (end 5 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+          (pad "" smd rect (at 0 0) (size 1 1) (layers "F.Paste")) (pad "" np_thru_hole circle (at 2 0) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))))"#
+    let board = kicad_cli.model.parse_board(src, "demo")
+    let job = layer_job(src, board, ["F.Mask", "B.Cu", "Edge.Cuts", "F.Cu", "Margin"], false, r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":0.1}}}}"#)
+    assert job.contains("\"X\": 10.1000,\n      \"Y\": 10.1000")
+    assert job.contains("\"EdgeConnectorBevelled\": true")
+    assert job.contains("{\"Layers\":\"Outer\",\"PadToPad\":0.1000") && job.contains("{\"Layers\":\"Inner\",\"PadToPad\":0.0000")
+    assert job.contains("\"Name\":\"Top/In1.Cu (2/2)\",\"Thickness\":0.0000,\"Material\":\"\"")
+    assert (job.find("demo-Top.gbr") ?? 9999) < (job.find("demo-B_Cu.gbr") ?? 0) && !job.contains("Margin")
+}

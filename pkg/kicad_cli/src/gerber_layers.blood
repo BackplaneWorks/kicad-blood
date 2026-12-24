@@ -32,34 +32,6 @@ fn file_role(layer: str, count: i64) -> str {
     }
 }
 
-// Plot all selected layers, but omit non-manufacturing layers from the job.
-pub fn layer_job(board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str) -> str {
-    let listed: Vec<str> = []
-    for l in layers {
-        if l != "Margin" && !l.ends_with(".CrtYd") { listed.push(l.clone()) }
-    }
-    // Rewrite each manifest row independently. A custom label may itself
-    // be another layer's default name, so global substitutions can cascade.
-    let job = job_with_project(board, listed, protel, project)
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    for line in job.split("\n") {
-        if i < listed.len() && line.trim().starts_with("\"Path\":") {
-            let name = layer_file(board,listed[i],protel)
-            out.push_str("      \"Path\": ${std.json.encode(name)},")
-        } else if i < listed.len() && line.trim().starts_with("\"FileFunction\":") {
-            let layer = listed[i]
-            if layer.ends_with(".User") || layer.starts_with("User.") || layer.ends_with(".Adhes") {
-                let role = if layer.ends_with(".Adhes") { file_role(layer,board.copper_layers) } else { "Other,User" }
-                out.push_str("      \"FileFunction\": ${std.json.encode(role)},")
-            } else { out.push_str(line) }
-            i += 1
-        } else { out.push_str(line) }
-        out.push_byte(10)
-    }
-    out.to_str() ?? job
-}
-
 /// Adds the layers KiCad gives a board that does not list them: always the outline, the margin and
 /// the courtyards, and without any list two of copper, all technical ones and four for its user.
 pub fn complete_layers(mut board: kicad_cli.model.BoardModel) {
@@ -86,6 +58,33 @@ pub fn complete_layers(mut board: kicad_cli.model.BoardModel) {
 fn is_on(v: str) -> bool { v == "yes" || v == "true" }
 
 fn is_off(v: str) -> bool { v == "no" || v == "false" }
+
+/// The layers beside copper in the order of their numbers, up to KiCad 8 and since.
+const OLD_BITS: [str; 18] = [
+    "B.Adhes", "F.Adhes", "B.Paste", "F.Paste", "B.SilkS", "F.SilkS", "B.Mask", "F.Mask", "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User"
+    "Edge.Cuts", "Margin", "B.CrtYd", "F.CrtYd", "B.Fab", "F.Fab"
+]
+const NEW_BITS: [str; 18] = [
+    "F.Mask", "B.Mask", "F.SilkS", "B.SilkS", "F.Adhes", "B.Adhes", "F.Paste", "B.Paste", "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User"
+    "Edge.Cuts", "Margin", "B.CrtYd", "F.CrtYd", "B.Fab", "F.Fab"
+]
+
+/// The bit of a layer in a saved mask. The date of the file decides, not the number the file gives the layer.
+fn saved_bit(layer: str, id: i64, version: i64) -> u64 {
+    let old = version < 20240819
+    if layer == "F.Cu" { return 0 }
+    if layer == "B.Cu" { return if old { 31 } else { 2 } }
+    if layer.starts_with("In") && layer.ends_with(".Cu") {
+        let n = kicad_cli.model.parse_i64_loose(layer[2..layer.len() - 3]).to_u64()
+        return if old { n } else { 2 * n + 2 }
+    }
+    if layer.starts_with("User.") {
+        let n = kicad_cli.model.parse_i64_loose(layer[5..layer.len()]).to_u64()
+        return if old { 49 + n } else { 37 + 2 * n }
+    }
+    for k in 0..18 { if (if old { OLD_BITS[k] } else { NEW_BITS[k] }) == layer { return if old { 32 + k } else { 1 + 2 * k } } }
+    id.to_u64()
+}
 
 pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions,Vec<str>,Vec<str>,bool,Vec<str>)> {
     let tree = kicad_sexpr.parse(src) catch { _ => return .None }
@@ -119,7 +118,7 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
     let overlays: Vec<str> = []
     for l in board.layers {
         if l.id < 0 || l.id >= 128 { return .None }
-        let id = l.id.to_u64()
+        let id = saved_bit(l.name, l.id, board.version)
         let on = if mask.is_empty() { supports_overlay(l.name) }
             else if !mask.starts_with("0x") { l.name.ends_with(".SilkS") }
             else { selected(mask[2..mask.len()],id) }
@@ -129,17 +128,17 @@ pub fn selected_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(Ger
     if common.starts_with("0x") {
         for name in ["B.Fab","B.CrtYd","B.Adhes","B.Mask","B.Paste","B.SilkS","F.Adhes","F.Mask","F.Paste","F.SilkS","F.CrtYd","F.Fab","Dwgs.User","Cmts.User","Eco1.User","Eco2.User","Edge.Cuts","Margin"] {
             for l in board.layers {
-                if l.name == name && selected(common[2..common.len()],l.id.to_u64()) { overlays.push(name.clone()) }
+                if l.name == name && selected(common[2..common.len()],saved_bit(l.name,l.id,board.version)) { overlays.push(name.clone()) }
             }
         }
         for l in board.layers {
-            if !overlays.contains(l.name) && selected(common[2..common.len()],l.id.to_u64()) { overlays.push(l.name.clone()) }
+            if !overlays.contains(l.name) && selected(common[2..common.len()],saved_bit(l.name,l.id,board.version)) { overlays.push(l.name.clone()) }
         }
         // Copper the board does not have still shows its pads and vias.
         for n in 1..31 {
-            let id = 2 * n + 2
+            let id = saved_bit("In$n.Cu", 0, board.version)
             let known = false
-            for l in board.layers { if l.id == id.to_i64() { known = true } }
+            for l in board.layers { if l.name == "In$n.Cu" { known = true } }
             if !known && selected(common[2..common.len()],id) {
                 if !pdf.is_empty() { return .None }
                 overlays.push("In$n.Cu")

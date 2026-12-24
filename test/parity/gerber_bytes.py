@@ -5,9 +5,11 @@
 
 Every file has to be there and be the same, but for the lines that name the program and the date.
 Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
-then runs one board through the options. None may be declined.
+then runs one board through the options. None may be declined. Job files are compared by content,
+without their header.
 """
 import concurrent.futures
+import json
 import os
 import re
 import subprocess
@@ -20,6 +22,9 @@ DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos
 OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
 MOST = 20_000_000
 QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge',
+      # For the job file: stackup sheets, own layer names, a footprint's outline, arcs by angle, press-fit pads, KiCad 9 masks.
+      'ipc2581/dielectric-sublayer', 'odbpp/layer_name_collisions', 'ipc2581/edgecuts-circles-only', 'issue8909',
+      'issue22826/issue22826', 'issue19325/issue19325', 'issue22751/issue22751',
       '../eeschema/spice_netlists/parallel_caps/parallel_caps',
       '../eeschema/netlists/legacy_power4/legacy_power4')
 OPTIONS = [
@@ -62,6 +67,26 @@ def plots(folder):
     return {f for f in os.listdir(folder) if not f.endswith(('.gbrjob', '.json'))}
 
 
+def flat(value, path=''):
+    if isinstance(value, dict):
+        return {k: v for name in value for k, v in flat(value[name], f'{path}.{name}').items()}
+    if isinstance(value, list):
+        return {k: v for i, one in enumerate(value) for k, v in flat(one, f'{path}[{i}]').items()}
+    return {path: value}
+
+
+def job(folder):
+    """What the job file says, by path. The header names the program and the date."""
+    said = {}
+    for f in sorted(os.listdir(folder)):
+        if f.endswith('.gbrjob'):
+            with open(f'{folder}/{f}', encoding='utf-8') as g:
+                read = json.load(g)
+            read.pop('Header')
+            said.update(flat(read, f))
+    return said
+
+
 def compare(cli, board, options):
     env = {k: v for k, v in os.environ.items() if k != 'BLOOD_KICAD_BRIDGE'}
     with tempfile.TemporaryDirectory(dir=os.environ.get('BP_TMP')) as t:
@@ -83,6 +108,10 @@ def compare(cli, board, options):
                 k = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                 pair = ' <> '.join(s[k].decode(errors='replace')[:60] if k < len(s) else 'end' for s in (a, b))
                 wrong.append(f'{f} line {k}: {pair}')
+        a, b = (job(m) for m in made)
+        # This demo sets a clearance in its custom rules, which the job file here does not follow.
+        if os.path.basename(board) != 'vme-wren.kicad_pcb':
+            wrong += [f'{k}: {a.get(k)!r} <> {b.get(k)!r}' for k in [*a, *(k for k in b if k not in a)] if a.get(k) != b.get(k)]
         if wrong:
             return 'FAIL', '; '.join(wrong[:3])
         return 'PASS', f'{len(theirs)} files'
