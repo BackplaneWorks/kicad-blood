@@ -1,0 +1,254 @@
+namespace pcbnew.drc
+
+/// Flatten enabled table includes in lookup order. The first nickname wins,
+/// including a disabled project entry shadowing a global one.
+priv fn library_rows(path: str, vars: Map<str, str>, depth: u64, mut dirs: Map<str, str>) needs { std.sys.Fs } {
+    if path.is_empty() || depth > 8 { return }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let rows = kicad_sexpr.read_table(text) catch { kicad_sexpr.Bad { .. } => { return } }
+    for row in rows {
+        let uri = kicad_sexpr.expand(row.uri, vars)
+        if row.kind == "Table" {
+            if !row.disabled { library_rows(uri, vars, depth + 1, mut dirs) }
+        } else if !dirs.contains(row.name) {
+            dirs.insert(row.name.clone(), if row.disabled || row.kind != "KiCad" { "" } else { uri })
+        }
+    }
+}
+
+priv fn local_point(b: pcbnew.board.Board, f: pcbnew.board.Footprint, p: pcbnew.geom.P) -> pcbnew.geom.P {
+    let origin = b.items[f.item]
+    let q = pcbnew.geom.rotate(pcbnew.geom.sub(p, origin.at), -origin.deg)
+    if f.back { q.y = -q.y }
+    q
+}
+
+priv fn close_pt(a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    (a.x - b.x).abs() <= 10 && (a.y - b.y).abs() <= 10
+}
+
+priv fn front_layers(mask: u64, back: bool) -> u64 {
+    // Compare outer copper and paired technical layers. *.Cu expands
+    // differently in a standalone library and on a multilayer PCB.
+    let result = mask & ~0x5555555555555550u64
+    if back {
+        for id in [0u64, 1, 5, 9, 13, 29, 33] {
+            let lo = pcbnew.board.bit(id)
+            let hi = pcbnew.board.bit(id + 2)
+            if (mask & lo != 0) != (mask & hi != 0) { result = result ^ (lo | hi) }
+        }
+    }
+    result
+}
+
+priv fn component_matches(b: pcbnew.board.Board, f: pcbnew.board.Footprint, i: u64, lib: pcbnew.board.Board, j: u64) -> bool {
+    let x = b.items[i]
+    let y = lib.items[j]
+    if x.kind != y.kind || front_layers(x.layers, f.back) != front_layers(y.layers, false) { return false }
+    let p = local_point(b, f, x.at)
+    if x.kind == .Pad {
+        let a = b.pads[x.sub]
+        let c = lib.pads[y.sub]
+        if (a.kind != .Unplated && a.number != c.number) || a.kind != c.kind || a.shape != c.shape || !close_pt(p, y.at) { return false }
+        if a.normal != c.normal || a.remove_unused != c.remove_unused || (a.remove_unused && a.keep_ends != c.keep_ends) { return false }
+        if a.size != c.size || a.drill != c.drill || a.die_length != c.die_length || a.prop != c.prop { return false }
+        if a.offset.x != c.offset.x || a.offset.y != (if f.back { -c.offset.y } else { c.offset.y }) { return false }
+        if a.shape == .RoundRect && !x.shapes.is_empty() && !y.shapes.is_empty() {
+            if b.geo.prims[x.shapes[0].span.first].r != lib.geo.prims[y.shapes[0].span.first].r { return false }
+        }
+        let centered = a.offset.x == 0 && a.offset.y == 0
+        if !centered || a.shape != .Circle || a.drill.x != a.drill.y {
+            let delta = x.deg - b.items[f.item].deg - (if f.back { -y.deg } else { y.deg })
+            let period = if centered && (a.shape is .Circle | .Rect | .Oval | .RoundRect) { 180.0 } else { 360.0 }
+            if (delta - (delta / period).round() * period).abs() > 0.00001 { return false }
+        }
+        return true
+    }
+    if x.kind == .Zone {
+        let a = b.zones[x.sub]
+        let c = lib.zones[y.sub]
+        if a.rule_area != c.rule_area || a.no_tracks != c.no_tracks || a.no_vias != c.no_vias || a.no_pads != c.no_pads || a.no_footprints != c.no_footprints || a.no_pour != c.no_pour { return false }
+        if a.connect != c.connect || x.clearance != y.clearance || a.thermal_gap != c.thermal_gap || a.thermal_width != c.thermal_width || a.min_thickness != c.min_thickness || a.island_mode != c.island_mode { return false }
+        if a.outline.len() != c.outline.len() { return false }
+        for k in 0..a.outline.len() {
+            let u = a.outline[k]
+            let v = c.outline[k]
+            if u.len() != v.len() { return false }
+            let equal = u.is_empty()
+            for first in 0..v.len() {
+                if !close_pt(local_point(b, f, u[0]), v[first]) { continue }
+                for step in [1u64, v.len() - 1] {
+                    equal = true
+                    for n in 1..u.len() {
+                        if !close_pt(local_point(b, f, u[n]), v[(first + n * step) % v.len()]) { equal = false
+                            break }
+                    }
+                    if equal { break }
+                }
+                if equal { break }
+            }
+            if !equal { return false }
+        }
+        return true
+    }
+    if x.kind == .Shape {
+        let a = b.shapes[x.sub]
+        let c = lib.shapes[y.sub]
+        if ((x.layers & 5) != 0 && x.width != y.width) || a.filled != c.filled { return false }
+        if (a.form is .Rect | .Poly) && (c.form is .Rect | .Poly) {
+            if x.shapes.is_empty() || y.shapes.is_empty() { return false }
+            let u = b.geo.prims[x.shapes[0].span.first]
+            let v = lib.geo.prims[y.shapes[0].span.first]
+            let n = u.len
+            let m = v.len
+            if n > 1 && b.geo.pts[u.first] == b.geo.pts[u.first + n - 1] { n -= 1 }
+            if m > 1 && lib.geo.pts[v.first] == lib.geo.pts[v.first + m - 1] { m -= 1 }
+            if n != m || n == 0 { return false }
+            for start in 0..m {
+                if !close_pt(local_point(b, f, b.geo.pts[u.first]), lib.geo.pts[v.first + start]) { continue }
+                for delta in [1u64, m - 1] {
+                    let same = true
+                    for k in 1..n {
+                        if !close_pt(local_point(b, f, b.geo.pts[u.first + k]), lib.geo.pts[v.first + (start + delta * k) % m]) { same = false
+                            break }
+                    }
+                    if same { return true }
+                }
+            }
+            return false
+        }
+        if a.form != c.form { return false }
+        if a.form == .Circle { return close_pt(p, y.at) && close_pt(local_point(b, f, x.end), y.end) }
+        let end = local_point(b, f, x.end)
+        if a.form == .Arc && !close_pt(local_point(b, f, x.mid), y.mid) { return false }
+        return (close_pt(p, y.at) && close_pt(end, y.end)) || (close_pt(p, y.end) && close_pt(end, y.at))
+    }
+    false
+}
+
+priv struct LibraryLine {
+    layers: u64
+    a: pcbnew.geom.P
+    z: pcbnew.geom.P
+    width: i64
+}
+
+priv fn library_parts(b: pcbnew.board.Board, f: pcbnew.board.Footprint, mut rest: Vec<u64>) -> Vec<LibraryLine> {
+    let lines: Vec<LibraryLine> = []
+    for i in f.first..f.first + f.count {
+        let x = b.items[i]
+        if x.kind == .Shape && b.shapes[x.sub].form == .Line {
+            let a = local_point(b, f, x.at)
+            let z = local_point(b, f, x.end)
+            let rev = a.x > z.x || (a.x == z.x && a.y < z.y)
+            lines.push(LibraryLine { layers: front_layers(x.layers, f.back), a: if rev { z } else { a },
+                z: if rev { a } else { z }, width: if (x.layers & 5) != 0 { x.width } else { 0 } })
+        } else if x.kind is .Shape | .Pad | .Zone { rest.push(i) }
+    }
+    // FOOTPRINT::cmp_drawings orders exact coordinates before TEST_PT
+    // applies its tolerance. Nearly vertical segments can change order.
+    lines.sort_by { x, y =>
+        x.layers.cmp(y.layers).then(x.a.x.cmp(y.a.x)).then(x.a.y.cmp(y.a.y))
+            .then(x.z.x.cmp(y.z.x)).then(x.z.y.cmp(y.z.y)).then(x.width.cmp(y.width))
+    }
+    lines
+}
+
+/// KiCad compares physical features after unplacing the instance. Text,
+/// references, net assignments and board-specific local overrides can differ.
+pub fn footprint_differs(b: pcbnew.board.Board, fp: u64, lib: pcbnew.board.Board) -> bool {
+    let f = b.fps[fp]
+    if lib.fps.len() != 1 { return true }
+    let other = lib.fps[0]
+    if f.attr != other.attr || f.allow_mask_bridges != other.allow_mask_bridges || f.net_ties != other.net_ties { return true }
+    let pending: Vec<u64> = []
+    let placed: Vec<u64> = []
+    let left = library_parts(b, f, mut placed)
+    let right = library_parts(lib, other, mut pending)
+    if left.len() != right.len() || placed.len() != pending.len() { return true }
+    for k in 0..left.len() {
+        let x = left[k]
+        let y = right[k]
+        if x.layers != y.layers || x.width != y.width || !close_pt(x.a, y.a) || !close_pt(x.z, y.z) { return true }
+    }
+    for i in placed {
+        let match_at = NONE
+        for k in 0..pending.len() {
+            if component_matches(b, f, i, lib, pending[k]) { match_at = k
+                break }
+        }
+        if match_at == NONE { return true }
+        pending[match_at] = pending[pending.len() - 1]
+        let _ = pending.pop() ?? NONE
+    }
+    !pending.is_empty()
+}
+
+priv fn library_board(path: str) -> Option<pcbnew.board.Board> needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text(path) ?? ""
+    if src.is_empty() { return .None }
+    let data = src.clone()
+    if src.trim().starts_with("(kicad_footprint_lib") {
+        let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return .None } }
+        let .Some(at) = kicad_sexpr.child(src, nodes, 0, "footprint") else { return .None }
+        data = src[nodes[at].start..nodes[at].end].clone()
+    }
+    let b = pcbnew.board.parse("(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal)) $data)") catch {
+        pcbnew.board.Bad { .. } => { return .None }
+    }
+    if b.fps.len() != 1 { return .None }
+    .Some(move b)
+}
+
+/// One file read per referenced footprint. Callers supply the global table
+/// and KiCad installation's share/kicad directory, never process-global state.
+pub fn library_check(mut report: Report, b: pcbnew.board.Board, s: State, path: str, root: str, global: str, vars: Map<str, str>) needs { std.sys.Fs } {
+    for i in 0..report.skipped.len() {
+        if report.skipped[i] == "library and schematic parity" {
+            report.skipped[i] = "library hatch settings, custom pad primitives, inner layers and schematic parity"
+        }
+    }
+    let project = std.path.parent(path) ?? "."
+    let env = vars.clone()
+    env.insert("KIPRJMOD", project.clone())
+    for v in ["KICAD10_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR", "KICAD8_FOOTPRINT_DIR"] {
+        if !env.contains(v) { env.insert(v.clone(), "$root/footprints") }
+    }
+    if !env.contains("KICAD10_TEMPLATE_DIR") { env.insert("KICAD10_TEMPLATE_DIR", "$root/template") }
+    let dirs: Map<str, str> = Map.new()
+    library_rows(std.path.join(project, "fp-lib-table"), env, 0, mut dirs)
+    library_rows(if global.is_empty() { "$root/template/fp-lib-table" } else { global.clone() }, env, 0, mut dirs)
+    let cache: Map<str, Option<pcbnew.board.Board>> = Map.new()
+    for k in 0..b.fps.len() {
+        let f = b.fps[k]
+        let sep = f.lib_id.find(":") catch { NotFound { .. } => { continue } }
+        if sep == 0 { continue }
+        let nick = f.lib_id[0..sep].clone()
+        let name = f.lib_id[sep + 1..f.lib_id.len()].clone()
+        let dir = if dirs.get_view(nick) is .Some(d) { d.to_owned() } else { "" }
+        let kind = "lib_footprint_issues"
+        if !dir.is_empty() && pcbnew.footprint_library.valid_name(name) {
+            if !cache.contains(f.lib_id) { cache.insert(f.lib_id.clone(), library_board(std.path.join(dir, "$name.kicad_mod"))) }
+            if cache.get_view(f.lib_id) is .Some(entry) {
+                if entry is .Some(lib) {
+                    if !footprint_differs(b, k, lib) { continue }
+                    kind = "lib_footprint_mismatch"
+                }
+            }
+        }
+        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.items[f.item].at, 250000)
+        for j in f.first..f.first + f.count {
+            let item = b.items[j]
+            if item.kind is .Text | .Field | .TextBox { continue }
+            // GetBoundingBox(false) omits annotations on Dwgs, Cmts and Eco.
+            if item.kind == .Shape && (item.layers & 0xaa0000) != 0 { continue }
+            box = pcbnew.geom.box_union(box, item.bb)
+        }
+        let at = pcbnew.geom.pt((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+        let v = single(kind, f.item, at, 64)
+        v.severity = grade(b, s, v)
+        if v.severity == "ignore" { continue }
+        v.excluded = excluded(b, v)
+        report.found.push(move v)
+    }
+}
