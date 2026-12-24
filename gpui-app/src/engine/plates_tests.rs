@@ -1,0 +1,47 @@
+use super::*;
+use crate::editors::sexpr;
+
+fn of(n: &Sexpr, key: &str) -> String {
+    properties(n).into_iter().find(|p| p.0 == key).map(|p| p.1).unwrap_or_default()
+}
+
+#[test]
+fn a_barcode_keeps_to_its_sort() {
+    let mut n = sexpr::parse(r#"(barcode (at 1 2 90) (layer "F.Cu") (size 10 12) (text "a") (text_height 1) (type qr) (ecc_level H) (hide no) (knockout no) (uuid "u"))"#).unwrap();
+    assert_eq!((of(&n, "Barcode type"), of(&n, "Error correction"), of(&n, "Margin X")), ("QR code".into(), "H (high)".into(), String::new()));
+    assert!(set(&mut n, "Barcode type", "Micro QR code").unwrap());
+    assert_eq!(of(&n, "Error correction"), "Q (quartile)");
+    assert!(set(&mut n, "Error correction", "H (high)").is_err());
+    set(&mut n, "Width", "8 mm").unwrap();
+    assert_eq!((of(&n, "Width"), of(&n, "Height")), ("8".into(), "8".into()));
+    set(&mut n, "Barcode type", "code128").unwrap();
+    assert!(n.get("ecc_level").is_none() && set(&mut n, "Error correction", "L").is_err());
+    set(&mut n, "Height", "3").unwrap();
+    assert_eq!((of(&n, "Width"), of(&n, "Height")), ("8".into(), "3".into()));
+    set(&mut n, "Show text", "no").unwrap();
+    set(&mut n, "Knockout", "yes").unwrap();
+    set(&mut n, "Margin Y", "0.2").unwrap();
+    assert_eq!((of(&n, "Margin X"), of(&n, "Margin Y")), ("0".into(), "1".into()));
+    set(&mut n, "Barcode type", "QR code").unwrap();
+    let order: Vec<_> = n.items()[1..].iter().map(|c| c.key().to_owned()).collect();
+    assert_eq!(order, ["at", "layer", "size", "text", "text_height", "type", "ecc_level", "hide", "knockout", "margins", "uuid"]);
+    assert!(set(&mut n, "Text", "").is_err() && set(&mut n, "Barcode type", "EAN").is_err() && !set(&mut n, "X", "3").unwrap());
+}
+
+#[test]
+fn the_cells_of_a_table_go_by_column_and_row() {
+    assert_eq!([(0, 3), (5, 3), (27, 30), (702, 703)].map(|(i, n)| address(i, n)), ["A1", "C2", "AB1", "AAA1"]);
+    let cell = |s: &str, x: i32, span: &str| format!(r#"(table_cell "{s}" (start {x} 0) (end {} 4) (span {span}) (layer "F.Cu") (effects (font (size 1 1))))"#, x + 10);
+    let mut n = sexpr::parse(&format!(
+        r#"(table (layer "F.Cu") (column_count 3) (border (external yes) (header no) (stroke (width 0.2))) (separators (rows yes) (cols no) (stroke (width 0.1))) (column_widths 10 10 12) (row_heights 4) (cells {} {} {}))"#,
+        cell("one", 0, "2 1"), cell("", 10, "0 0"), cell("two", 20, "1 1"))).unwrap();
+    assert_eq!((of(&n, "A1"), of(&n, "B1"), of(&n, "C1"), of(&n, "Outer border"), of(&n, "Row lines")), ("one".into(), String::new(), "two".into(), "yes".into(), "yes".into()));
+    assert!(properties(&n).iter().all(|p| p.0 != "B1"), "a covered cell has nothing to say");
+    assert!(set(&mut n, "C1", "2 \"x\"").unwrap() && set(&mut n, "Header line", "yes").unwrap() && !set(&mut n, "D1", "x").unwrap());
+    assert_eq!((of(&n, "C1"), of(&n, "Header line")), ("2 \"x\"".into(), "yes".into()));
+    flip(&mut n);
+    let all: Vec<_> = cells(&n).iter().map(|c| c.arg(0)).collect();
+    assert_eq!(all, ["2 \"x\"", "one", ""], "the last column first, and a wide cell before what it covers");
+    assert_eq!(n.get("column_widths").unwrap().num(0), Some(12.));
+    assert!(cells(&n)[0].compact().contains("(justify mirror)"));
+}

@@ -240,7 +240,7 @@ fn flip_layers(n: &mut Sexpr, copper: usize) {
     }
 }
 /// Text is read from the side it is on, so moving it over mirrors it.
-fn flip_text(n: &mut Sexpr) {
+pub(super) fn flip_text(n: &mut Sexpr) {
     if !n.get("layer").is_some_and(|l| two_sided(&l.arg(0))) {
         return;
     }
@@ -400,7 +400,7 @@ fn flip_hatch(zone: &mut Sexpr, axis: f64) {
 /// Any other board item, left to right about `x`.
 fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
     let kind = n.key().to_string();
-    if matches!(kind.as_str(), "table" | "barcode" | "group" | "generated" | "image") {
+    if matches!(kind.as_str(), "group" | "generated" | "image") {
         return Err(format!("A {kind} cannot be flipped yet"));
     }
     move_to(n, &|p| [2. * x - p[0], p[1]]);
@@ -413,16 +413,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 update_render_cache_angle(rc, |a| -a);
             }
         }
-        "gr_text_box" => {
-            if let Some(a) = n.get_mut("angle") {
-                let v = turned(-a.num(0).unwrap_or(0.));
-                a.items_mut()[1] = v;
-            }
-            flip_text(n);
-            if let Some(rc) = n.get_mut("render_cache") {
-                update_render_cache_angle(rc, |a| -a);
-            }
-        }
+        "gr_text_box" | "table" | "barcode" => plates::flip(n),
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
         "dimension" => {
@@ -604,10 +595,10 @@ pub fn length(value: &str) -> R<f64> {
     units(mm)?;
     Ok(mm)
 }
-fn positive(value: &str) -> R<f64> {
+pub(super) fn positive(value: &str) -> R<f64> {
     length(value).and_then(|v| if v > 0. { Ok(v) } else { Err("It must be more than zero".into()) })
 }
-fn yes(value: &str) -> R<bool> {
+pub(super) fn yes(value: &str) -> R<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" | "on" => Ok(true),
         "no" | "false" | "0" | "off" => Ok(false),
@@ -993,6 +984,12 @@ impl Doc {
                 return Ok(());
             }
         }
+        if key == "Layer" {
+            self.known_layer(value)?;
+        }
+        if plates::set(n, key, value)? {
+            return Ok(());
+        }
         match key {
             "X" | "Y" => {
                 let v = length(value)?;
@@ -1152,7 +1149,11 @@ impl Doc {
                 add(key, value);
             }
         }
+        for (key, value) in plates::properties(n) {
+            add(&key, value);
+        }
         match kind {
+            "gr_text_box" => {}
             "segment" | "arc" => add("Width", of(n, "width").unwrap_or_default()),
             "via" => {
                 add("Size", of(n, "size").unwrap_or_default());

@@ -40,6 +40,18 @@ def check(cli, board, legacy=False):
             keys.extend(sheets)
             assert len([k for k in keys if k.endswith(".cu: pad") and not k.startswith("drill_")]) == 10
             assert want["drill_plated_f.cu-b.cu: pad"]
+        elif board.stem.startswith("multichannel_mixer"):
+            # X-major plated slots and a fully rounded connector land.
+            slots = "drill_plated_f.cu-b.cu: line"
+            assert len(want[slots]) == 35 and want["eda packages"]
+            keys = [slots, "eda packages"]
+        elif board.stem == "CM5_MINIMA_3":
+            # KiBuzzard uses tiny labels. Also check external-layer-only
+            # drill points and punctuation in the dielectric names.
+            keys = ["f.silkscreen: line", "b.silkscreen: line", "netlist points",
+                    "drill_plated_f.cu-b.cu: pad"]
+            keys.extend(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
+            assert len(keys) > 4 and all(want[k] for k in keys)
         elif board.stem == "complex_hierarchy":
             keys = ["bottom_copper: surface", "top_copper: surface"]
             assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
@@ -76,6 +88,9 @@ if __name__ == "__main__":
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb"))
+    for suffix in ("", "-unrouted"):
+        check(sys.argv[1], demos / "multichannel" / ("multichannel_mixer" + suffix + ".kicad_pcb"))
+    check(sys.argv[1], demos / "cm5_minima/CM5_MINIMA_3.kicad_pcb")
     jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
     if jetson.is_file():
         check(sys.argv[1], jetson)

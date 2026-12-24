@@ -2243,7 +2243,10 @@ impl KicadBloodPane {
             "Pad connection" => {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
             }
-            _ => crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect(),
+            _ => {
+                let own = crate::engine::plate_choices(key);
+                if own.is_empty() { crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect() } else { own }
+            }
         }
     }
     /// A click on a setting of the tool in hand.

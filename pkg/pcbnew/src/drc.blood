@@ -686,7 +686,8 @@ priv fn settle_item(mut s: State, b: pcbnew.board.Board, i: u64) {
     }
     if !drop { return }
     let keep = (it.layers & ~pcbnew.board.ALL_CU) | ends | forced
-    for k in s.links.near[i] {
+    let fixed = it.kind == .Via && b.vias[it.sub].ends_only
+    for k in (if fixed { [] } else { s.links.near[i].clone() }) {
         if k >= b.items.len() { continue }
         let o = b.items[k]
         if o.net != it.net || (it.fp != NONE && it.fp == o.fp) { continue }
@@ -1434,7 +1435,10 @@ priv fn sizes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         if it.kind is .Track | .Arc {
             let layer = low(it.layers)
             let f = pcbnew.rules.find(r, b, .TrackWidth, i, NONE, layer)
-            range(mut log, run, s, b, "track_width", i, f, it.width, it.width, it.mid, layer)
+            // TRACK_WIDTH uses the arc start or VECTOR2I division,
+            // which rounds half nanometres away from zero.
+            let at = if it.kind == .Arc { it.at } else { rounded_midpoint(it.at,it.end) }
+            range(mut log, run, s, b, "track_width", i, f, it.width, it.width, at, layer)
         }
         if it.kind == .Via {
             for e in stacks(b, i) {
@@ -2076,6 +2080,39 @@ priv fn split_silk(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: 
     add(mut log,b,s,move v)
 }
 
+// SHAPE_SEGMENT reports a point on the affected centreline. SHAPE_RECT
+// breaks ties between sides by proximity to the directed edge's start.
+priv fn edge_location(geo: pcbnew.geom.Geo, part: pcbnew.geom.Span, boundary: pcbnew.geom.Span, fallback: pcbnew.geom.P) -> pcbnew.geom.P {
+    if boundary.len != 1 || part.len != 1 { return fallback }
+    let edge = geo.prims[boundary.first]
+    let shape = geo.prims[part.first]
+    if edge.len != 2 || edge.bow != NONE || shape.bow != NONE { return fallback }
+    // SEG::NearestPoint compares squared distances in signed 64 bits.
+    let extent = pcbnew.geom.box_union(edge.bb,shape.bb)
+    if extent.x1-extent.x0 > 2147483647 || extent.y1-extent.y0 > 2147483647 { return fallback }
+    let a = geo.pts[edge.first]
+    let z = geo.pts[edge.first+1]
+    if shape.len == 2 {
+        return pcbnew.parts.nearest(geo.pts[shape.first],geo.pts[shape.first+1],a,z).1
+    }
+    if shape.len != 4 || !shape.fill || shape.r != 0 { return fallback }
+    let q = shape.bb
+    for j in shape.first..shape.first+4 {
+        let p = geo.pts[j]
+        if (p.x != q.x0 && p.x != q.x1) || (p.y != q.y0 && p.y != q.y1) { return fallback }
+    }
+    for p in [a,z] {
+        if p.x >= q.x0 && p.x <= q.x1 && p.y >= q.y0 && p.y <= q.y1 { return p }
+    }
+    let corners = [pcbnew.geom.pt(q.x0,q.y0),pcbnew.geom.pt(q.x0,q.y1),pcbnew.geom.pt(q.x1,q.y1),pcbnew.geom.pt(q.x1,q.y0)]
+    let best = pcbnew.parts.nearest(corners[0],corners[1],a,z)
+    for j in 1..4 {
+        let h = pcbnew.parts.nearest(corners[j],corners[(j+1)%4],a,z)
+        if h.0 < best.0 || (h.0 == best.0 && pcbnew.geom.norm(h.1,a) < pcbnew.geom.norm(best.1,a)) { best = h }
+    }
+    best.1
+}
+
 priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     if s.edges.is_empty() { return }
     let far = std.num.max(s.far.edge, s.far.silk)
@@ -2103,6 +2140,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     if f.severity == .Ignore || c < 0 { continue }
                     let h = pcbnew.geom.gap(b.geo, part.span, g.span, c)
                     if !(h.d < pcbnew.geom.FAR && hit(h, c)) { continue }
+                    h.at = edge_location(b.geo,part.span,g.span,h.at)
                     let wire = it.kind is .Track | .Arc
                     if wire {
                         let ok = false
@@ -2225,6 +2263,28 @@ priv fn check_keepout(run: Run, b: pcbnew.board.Board, i: u64) -> bool {
     live(run,b,i)
 }
 
+priv fn rounded_midpoint(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    let x = a.x + b.x
+    let y = a.y + b.y
+    pcbnew.geom.pt(x/2 + x%2, y/2 + y%2)
+}
+
+// SHAPE_POLY_SET::SquaredDistanceToPolygon chooses the integer midpoint
+// when both ends are inside, otherwise the first nearest outline edge.
+priv fn keepout_segment(g: pcbnew.geom.Geo, area: pcbnew.outline.Area, rings: [Vec<pcbnew.geom.P>], a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    if pcbnew.outline.holds(g,area,a) && pcbnew.outline.holds(g,area,b) { return rounded_midpoint(a,b) }
+    let best = (9223372036854775807i64,a)
+    for ring in rings {
+        for j in 0..ring.len() {
+            if ring[j] == ring[(j+1)%ring.len()] { continue }
+            let hit = pcbnew.parts.nearest(ring[j],ring[(j+1)%ring.len()],a,b)
+            if hit.0 == 0 { return hit.1 }
+            if hit.0 < best.0 { best = hit }
+        }
+    }
+    best.1
+}
+
 priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     let custom = pcbnew.rules.has_rules(r, .Disallow)
@@ -2241,6 +2301,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         let wire = it.kind is .Track | .Arc
         let flag = pcbnew.rules.item_flag(b, i, false)
         let held = false
+        let marker = it.at
         for k in r.keepouts {
             let zi = b.items[k]
             let z = b.zones[zi.sub]
@@ -2248,7 +2309,10 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
             if wire {
                 if !z.no_tracks || zi.layers & it.layers == 0 { continue }
                 let h = pcbnew.outline.gap(b.geo, r.areas[zi.sub], it.shapes[0].span, 0)
-                if h.d == 0.0 { add(mut log, b, s, single("items_not_allowed", i, h.at, low(it.layers))) }
+                if h.d == 0.0 {
+                    let at = if it.kind == .Track { keepout_segment(b.geo,r.areas[zi.sub],z.outline,it.at,it.end) } else { h.at }
+                    add(mut log, b, s, single("items_not_allowed", i, at, low(it.layers)))
+                }
                 continue
             }
             let bars: u64 = 0
@@ -2267,7 +2331,10 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                         break
                     }
                 }
-            } else if pcbnew.rules.in_area(r, b, i, k, c, true) { held = true }
+            } else if pcbnew.rules.in_area(r, b, i, k, c, true) {
+                held = true
+                if it.kind == .Via { marker = keepout_segment(b.geo,r.areas[zi.sub],z.outline,it.at,it.at) }
+            }
         }
         let f = pcbnew.rules.Found {}
         if custom { f = pcbnew.rules.find(r, b, .Disallow, i, NONE, 64) }
@@ -2278,7 +2345,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 add(mut log, b, s, move v)
             }
         } else if held {
-            add(mut log, b, s, single("items_not_allowed", i, it.at, low(it.layers)))
+            add(mut log, b, s, single("items_not_allowed", i, marker, low(it.layers)))
         }
         if custom && it.hr > 0 {
             let c = pcbnew.rules.Case { kind: .Disallow, a: i, b: NONE, layer: 64, hole: true }
