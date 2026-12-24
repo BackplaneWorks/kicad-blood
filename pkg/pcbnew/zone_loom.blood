@@ -1,0 +1,82 @@
+/// The work a fill does tile by tile, one after another or side by side.
+namespace pcbnew.polygon
+
+/// What the tiles are made from. The numbers of `mine`, `after` and `near` say which pieces a tile minds.
+enum Tiling {
+    First { all: Boxed, minimum: i64, error: i64 }
+    Again { all: Boxed, beside: Boxed, minimum: i64, error: i64 }
+    Lay { whole: Boxed, area: Boxed, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, mine: Vec<Vec<u64>>, after: Vec<Vec<u64>>, stirred: Vec<bool>, minimum: i64, error: i64 }
+    Finish { squares: Vec<Tile>, pieces: Vec<kicad_geom.clip.PolySet>, large: Vec<Option<Boxed>>, gaps: Vec<i64>, near: Vec<Vec<u64>>, beside: Boxed, minimum: i64, error: i64 }
+}
+
+/// Makes every tile of a grid. The order they are made in changes nothing: no tile sees another.
+pub shareable service Loom {
+    fn weave(g: Grid, w: Tiling) -> Vec<Tile>
+}
+
+pub layer Loom.InTurn: Loom {
+    fn weave(g: Grid, w: Tiling) -> Vec<Tile> {
+        let out: Vec<Tile> = []
+        for n in g.all() { out.push(tile_of(g, w, n)) }
+        out
+    }
+}
+
+pub layer Loom.AtOnce: Loom needs { std.tasks.Tasks } {
+    fn weave(g: Grid, w: Tiling) -> Vec<Tile> { std.tasks.par_map_dynamic(g.all(), 1, |n: i64| -> Tile { tile_of(g, w, n) }) }
+}
+
+priv fn tile_of(g: Grid, w: Tiling, n: i64) -> Tile {
+    let core = g.core(n)
+    let k = n.to_u64()
+    match w {
+        .First { all, minimum, error } => {
+            let part = all.within(core.grown(3 * minimum))
+            Tile { core, rings: if part.polys.is_empty() { [] } else { cropped(opened_up(part, minimum, error), core) } }
+        }
+        .Again { all, beside, minimum, error } => {
+            let around = core.grown(3 * minimum)
+            let part = all.within(around)
+            Tile { core, rings: if part.polys.is_empty() { [] } else { cropped(pruned(part, beside.within(around), minimum, error, true), core) } }
+        }
+        .Lay { whole, area, cuts, late, mine, after, stirred, minimum, error } => {
+            let reach = 3 * minimum
+            let radius = minimum / 2 - 1000
+            let target = if stirred[k] { core.grown(reach) } else { core }
+            let copper = whole.within(target.grown(reach))
+            if copper.polys.is_empty() { return Tile { core, rings: [], settled: !stirred[k] } }
+            let near: Vec<Vec<Point>> = []
+            for i in mine[k] { near.push(cuts[i].clone()) }
+            let holes = kicad_geom.clip.PolySet.of_rings(clip_rings(near), .Union, [])
+            let deep = drop_small(copper.with(.Subtract, holes).grown(-radius, .Square, error), minimum)
+            let full = connect_nearby(deep.opened(), minimum).grown(radius, .Round, error)
+            // Outside the zone and outside the square are more to keep clear of.
+            for i in after[k] { holes.polys.push(clip_rings([late[i].clone()])) }
+            let outside = target.grown(4 * reach).set().with(.Subtract, area.within(target))
+            holes.append(move outside)
+            Tile { core, rings: rings_of(full.with(.Subtract, holes)), settled: !stirred[k] }
+        }
+        .Finish { squares, pieces, large, gaps, near, beside, minimum, error } => {
+            if squares[k].rings.is_empty() || squares[k].settled { return squares[k].clone() }
+            let around = core.grown(3 * minimum)
+            let copper = kicad_geom.clip.PolySet.of_rings(clip_rings(squares[k].rings), .Union, [])
+            let holes = kicad_geom.clip.PolySet.new()
+            let any = false
+            for i in near[k] {
+                let part = if large[i] is .Some(b) { b.within(around.grown(gaps[i] + error)) } else { pieces[i].clone() }
+                if part.polys.is_empty() { continue }
+                any = true
+                holes.append(part.grown(gaps[i], .Round, error))
+            }
+            if any {
+                copper = copper.with(.Subtract, holes)
+                let apron = beside.within(around)
+                if !apron.polys.is_empty() { apron = apron.with(.Subtract, holes) }
+                copper = pruned(copper, apron, minimum, error, false)
+            }
+            Tile { core, rings: cropped(copper, core) }
+        }
+    }
+}
+
+priv fn cropped(s: kicad_geom.clip.PolySet, core: Pane) -> Vec<Vec<Point>> { rings_of(s.with(.Intersect, core.set())) }
