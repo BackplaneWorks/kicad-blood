@@ -5,6 +5,7 @@ pub struct GerberOptions {
     pub x2: bool
     pub protel_ext: bool
     pub netlist: bool = true
+    pub drill_origin: bool = false
     pub precision: u64
 }
 
@@ -213,7 +214,8 @@ fn polygon_path(mut out: std.bytes.Bytes, poly: kicad_cli.model.GrPoly) {
             k += 1
         } else { push_coord(mut out, b.x, b.y, "D01") }
     }
-    push_coord(mut out, first.x, first.y, "D01")
+    let last = poly.pts[poly.pts.len()-1]
+    if first.x != last.x || first.y != last.y { push_coord(mut out, first.x, first.y, "D01") }
 }
 
 // Emit four exact clockwise quarter arcs, preserving cutouts as closed
@@ -461,14 +463,16 @@ fn custom_outline(p: kicad_cli.model.Pad) -> str {
 }
 
 pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
-    plot(board, layer, opts, "", "", true)
+    plot(board, layer, opts, "", "", true, [])
 }
 
-pub fn component_plot(board: kicad_cli.model.BoardModel, function: str, placements: str, edges: bool) -> str {
-    plot(board, "Edge.Cuts", default_options(), function, placements, edges)
+pub fn component_plot(board: kicad_cli.model.BoardModel, function: str, placements: str, edges: bool, included: [bool]) -> str {
+    let opts = default_options()
+    opts.drill_origin = board.plot_aux_origin
+    plot(board, "Edge.Cuts", opts, function, placements, edges, included)
 }
 
-fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, placements: str, draw_layer: bool) -> str {
+fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, placements: str, draw_layer: bool, included: [bool]) -> str {
     let tab = new_aperture_table()
     let body = std.bytes.Bytes.with_capacity(65536)
     if !placements.is_empty() {
@@ -482,11 +486,11 @@ fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, func
         }
         body.push_str(placements)
     }
-    if draw_layer { draw(mut tab, mut body, board, layer, opts) }
+    if draw_layer { draw(mut tab, mut body, board, layer, opts, included) }
     finish(tab, body, board, layer, opts, function)
 }
 
-fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) {
+fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, included: [bool]) {
     let active_d: u64 = 0
     let stroke_fn = default_stroke_func(layer)
     // 1. Copper tracks (segments)
@@ -539,6 +543,7 @@ fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.mode
     // 4. Footprint pads & footprint graphics
     i = 0
     while i < board.footprints.len() {
+        if !included.is_empty() && !included[i] { i += 1; continue }
         let j: u64 = 0
         while j < board.footprints[i].pads.len() {
             let skip_npth = is_copper_layer(layer) && board.footprints[i].pads[j].kind == "np_thru_hole"
@@ -873,6 +878,70 @@ fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.mode
 
 }
 
+// Body records use absolute X/Y in nanometres (already Y-up) and
+// relative I/J. Transform only coordinate words, leaving aperture macros,
+// geometry parameters, comments and X2 strings in their original units.
+fn write_coordinates(mut out: std.bytes.Bytes, data: [u8], ox: i64, oy: i64, precision: u64) {
+    if ox == 0 && oy == 0 && precision == 6 {
+        out.push_bytes(data)
+        return
+    }
+    let scale = if precision == 5 { 100000.0 / 25400000.0 * 25.4 } else { 1.0 }
+    let i: u64 = 0
+    let x: i64 = 0
+    let y: i64 = 0
+    while i < data.len() {
+        if data[i] == 88 {
+            let next_x = x
+            let next_y = y
+            while i < data.len() {
+                let word = data[i]
+                if word != 88 && word != 89 && word != 73 && word != 74 { break }
+                i += 1
+                let negative = i < data.len() && data[i] == 45
+                if negative { i += 1 }
+                let n: i64 = 0
+                while i < data.len() && data[i] >= 48 && data[i] <= 57 {
+                    n = n*10 + (data[i]-48).to_i64()
+                    i += 1
+                }
+                if negative { n = -n }
+                out.push_byte(word)
+                let value = 0.0
+                if word == 88 {
+                    next_x = n-ox
+                    value = next_x.to_f64()*scale
+                } else if word == 89 {
+                    next_y = n+oy
+                    value = next_y.to_f64()*scale
+                } else {
+                    // KiCad subtracts the device coordinates before rounding.
+                    let base = if word == 73 { x } else { y }
+                    value = (base+n).to_f64()*scale - base.to_f64()*scale
+                }
+                out.push_i64(round_nm(value))
+            }
+            x = next_x
+            y = next_y
+        }
+        let tail = i
+        while i < data.len() && data[i] != 10 { i += 1 }
+        if i < data.len() { i += 1 }
+        out.push_bytes(data[tail..i])
+    }
+}
+
+fn axis_key(v: i64) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.new()
+    let u = (v + 4294967296).to_u64() & 4294967295
+    for i in 0..8 {
+        let digit = (u >> (28-4*i)) & 15
+        if digit != 0 || b.len() > 0 || i == 7 { b.push_byte(hex.byte(digit)) }
+    }
+    b.to_str() catch { _ => "" }
+}
+
 fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str) -> str {
     // Assemble final Gerber document
     let out = std.bytes.Bytes.with_capacity(body.len() + 2048)
@@ -880,7 +949,12 @@ fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.Boar
         out.push_str("%TF.GenerationSoftware,Backplane,kicad-blood,0.1.0*%\n")
         let rev = if board.revision.is_empty() { "rev?" } else { project_field(board.revision) }
         out.push_str("%TF.ProjectId,${project_field(board.name)},${project_guid(board.name)},$rev*%\n")
-        out.push_str("%TF.SameCoordinates,Original*%\n")
+        // Registration is derived from saved plot settings, independently
+        // of the command-line origin used for the geometry.
+        let registration = if board.plot_aux_origin && board.aux_x != 0 && board.aux_y != 0 {
+            "PX${axis_key(board.aux_x)}PY${axis_key(board.aux_y)}"
+        } else { "Original" }
+        out.push_str("%TF.SameCoordinates,$registration*%\n")
         let ff = if function.is_empty() { x2_file_function(layer, board.copper_layers) } else { function.clone() }
         out.push_str("%TF.FileFunction,${ff}*%\n")
         if layer != "Edge.Cuts" || !function.is_empty() {
@@ -888,8 +962,9 @@ fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.Boar
             out.push_str("%TF.FilePolarity,${fp}*%\n")
         }
     }
-    out.push_str("%FSLAX46Y46*%\n")
-    out.push_str("G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*\n")
+    let digits = opts.precision
+    out.push_str("%FSLAX4${digits}Y4${digits}*%\n")
+    out.push_str("G04 Gerber Fmt 4.${digits}, Leading zero omitted, Abs format (unit mm)*\n")
     out.push_str("G04 Created by kicad-blood (Blood CLI)*\n")
     out.push_str("%MOMM*%\n")
     out.push_str("%LPD*%\n")
@@ -946,7 +1021,9 @@ fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.Boar
         a = a + 1
     }
     out.push_str("G04 APERTURE END LIST*\n")
-    out.push_bytes(body.view_of())
+    let ox = if opts.drill_origin { board.aux_x } else { 0 }
+    let oy = if opts.drill_origin { board.aux_y } else { 0 }
+    write_coordinates(mut out, body.view_of(), ox, oy, digits)
     out.push_str("M02*\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "M02*\n" }
 }
@@ -1154,4 +1231,13 @@ pub fn job_with_project(board: kicad_cli.model.BoardModel, layers: [str], protel
     out.push_str("  ]\n")
     out.push_str("}\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+
+test "translated Gerber positions preserve relative arc offsets and X2 field text" {
+    let out = std.bytes.Bytes.new()
+    let data = std.bytes.of_str("%TO.C,X100Y200*%\nX1230Y-3450D02*\nX1240Y-3460I10J-20D01*\n")
+    write_coordinates(mut out, data, 1300, 3400, 5)
+    let rendered = out.to_str() catch { _ => "" }
+    assert rendered == "%TO.C,X100Y200*%\nX-7Y-5D02*\nX-6Y-6I1J-2D01*\n"
 }

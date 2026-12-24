@@ -48,7 +48,7 @@ def aperture(kind, params, macros):
 
 def parse(path):
     text = path.read_text()
-    assert "%FSLAX46Y46*%" in text and "%MOMM*%" in text
+    assert ("%FSLAX46Y46*%" in text or "%FSLAX45Y45*%" in text) and "%MOMM*%" in text
     assert text.strip().endswith("M02*")
     macros = {}
     def collect(m):
@@ -107,7 +107,7 @@ def parse(path):
                 elif point != dest or mode != "G01*":
                     region.append(edge)
             point = dest
-        elif line not in ("", "G75*", "M02*", "%LPD*%", "%MOMM*%", "%FSLAX46Y46*%") and not line.startswith(
+        elif line not in ("", "G75*", "M02*", "%LPD*%", "%MOMM*%", "%FSLAX46Y46*%", "%FSLAX45Y45*%") and not line.startswith(
                 ("G04 ", "%TF.", "%TA.", "%TO.", "%TD")):
             raise ValueError(f"{path}: unhandled command {line[:100]}")
     assert region is None and result["attributes"]
@@ -137,10 +137,15 @@ def main():
     ap.add_argument("--oracle", default=ORACLE_CLI)
     ap.add_argument("--layers", help="default: all copper, mask, paste, silkscreen and Edge.Cuts")
     ap.add_argument("--board", type=Path, action="append")
+    ap.add_argument("--precision", choices=["5", "6"])
+    ap.add_argument("--use-drill-file-origin", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     env = os.environ.copy()
     env.pop("BLOOD_KICAD_BRIDGE", None)
+    flags = ["--precision", args.precision] if args.precision else []
+    if args.use_drill_file_origin:
+        flags.append("--use-drill-file-origin")
     ok = True
     for board in args.board or [Path(p) for _, p, _ in BOARDS]:
         inner = sorted(set(re.findall(r'\(\d+\s+"(In\d+\.Cu)"', board.read_text())))
@@ -152,7 +157,7 @@ def main():
             ref, got = Path(tmp)/"ref", Path(tmp)/"got"
             for exe, out in ((args.oracle, ref), (args.cli.resolve(), got)):
                 out.mkdir()
-                subprocess.run([exe, "pcb", "export", "gerbers", "--no-protel-ext",
+                subprocess.run([exe, "pcb", "export", "gerbers", "--no-protel-ext", *flags,
                                 "-l", layers, "-o", str(out)+"/", board],
                                env=env, check=True, stdout=subprocess.DEVNULL)
             job = board.stem + "-job.gbrjob"
@@ -173,6 +178,9 @@ def main():
             plots = sorted(p.name for p in ref.glob("*.gbr"))
             assert plots and plots == sorted(p.name for p in got.glob("*.gbr"))
             for name in plots:
+                digits = args.precision or "6"
+                for plot in [ref/name, got/name]:
+                    assert f"%FSLAX4{digits}Y4{digits}*%" in plot.read_text(), plot
                 ok &= compare(ref/name, got/name, args.verbose)
     return 0 if ok else 1
 
