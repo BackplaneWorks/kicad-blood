@@ -1,0 +1,265 @@
+namespace pcbnew.parts
+
+// KiCad tests a zone's fill by its triangles, but first asks whether they tile it (DRC_ZONE_TRIANGULATION). Where they
+// do not it cuts the fill up anew, and where that is no better it goes by the outline. Markers depend on which it is.
+
+/// What the cutting may leave out along a side, in nanometres.
+const SLACK: f64 = 100.0
+
+/// The rings of a fill, with the corners the cutting added on their sides.
+struct Rims {
+    pts: Vec<Vec<pcbnew.geom.P>> = []
+    /// How far along its ring each corner is, and how long the ring is.
+    along: Vec<Vec<f64>> = []
+    long: Vec<f64> = []
+    /// The diagonal of its box.
+    wide: Vec<f64> = []
+    /// Going forwards, is the fill on the left?
+    left: Vec<bool> = []
+    /// Corners by place: the first in `spots`, each naming the next at the same place.
+    head: Map<u64, u64> = Map.new()
+    spots: Vec<(u64, u64, u64)> = []
+    area: f64 = 0.0
+}
+
+priv fn key_of(p: pcbnew.geom.P) -> u64 { ((p.x + 2147483648).to_u64() << 32) | (p.y + 2147483648).to_u64() }
+
+fn Rims.add(mut s: Rims, move ring: Vec<pcbnew.geom.P>, hole: bool) {
+    let r = s.pts.len()
+    let far: f64 = 0.0
+    let sum: f64 = 0.0
+    let marks: Vec<f64> = []
+    let bb = pcbnew.geom.box_empty()
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        bb = pcbnew.geom.box_add(bb, a, 0)
+        let k = key_of(a)
+        s.spots.push((r, i, s.head.get(k) ?? NONE))
+        s.head.insert(k, s.spots.len() - 1)
+        marks.push(far)
+        far += pcbnew.geom.norm(a, b)
+        sum += a.x.to_f64() * b.y.to_f64() - b.x.to_f64() * a.y.to_f64()
+    }
+    s.along.push(move marks)
+    s.long.push(std.f64.max(far, 1.0))
+    s.wide.push(if ring.is_empty() { 0.0 } else { pcbnew.geom.norm(pcbnew.geom.pt(bb.x0, bb.y0), pcbnew.geom.pt(bb.x1, bb.y1)) })
+    s.left.push(if hole { sum < 0.0 } else { sum > 0.0 })
+    s.area += (if hole { -1.0 } else { 1.0 }) * sum.abs() / 2.0
+    s.pts.push(move ring)
+}
+
+fn Rims.round(s: Rims) -> f64 {
+    let sum: f64 = 0.0
+    for r in 0..s.pts.len() { if !s.pts[r].is_empty() { sum += s.long[r] } }
+    sum
+}
+
+/// The piece of a ring that a triangle's side from `a` to `b` stands for: ring, first and last corner.
+fn Rims.piece(s: Rims, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Option<(u64, u64, u64)> {
+    let best: Option<(u64, u64, u64)> = .None
+    let least = 0.0
+    let i = s.head.get(key_of(a)) ?? NONE
+    while i != NONE {
+        let (r, p, up) = s.spots[i]
+        i = up
+        let j = s.head.get(key_of(b)) ?? NONE
+        while j != NONE {
+            let (q, o, more) = s.spots[j]
+            j = more
+            if q != r || p == o { continue }
+            let (from, to) = if s.left[r] { (p, o) } else { (o, p) }
+            let span = s.along[r][to] - s.along[r][from]
+            if span < 0.0 { span += s.long[r] }
+            if best.is_some() && span >= least { continue }
+            let n = s.pts[r].len()
+            let k = (from + 1) % n
+            let near = true
+            while k != to {
+                if square(pcbnew.geom.sub(foot(a, b, s.pts[r][k], false), s.pts[r][k])).to_f64() > SLACK * SLACK {
+                    near = false
+                    break
+                }
+                k = (k + 1) % n
+            }
+            if near {
+                best = .Some((r, from, to))
+                least = span
+            }
+        }
+    }
+    best
+}
+
+/// Do these pieces make up the rings, each side as often as it is there? Sides there and back again, as between an
+/// outline and its hole, count for nothing.
+fn Rims.made_of(s: Rims, pieces: [(u64, u64, u64)]) -> bool {
+    let cover: Vec<Vec<i64>> = []
+    let sides: u64 = 0
+    for r in s.pts {
+        cover.push(Vec.filled(r.len(), 0))
+        sides += r.len()
+    }
+    let walked: u64 = 0
+    for p in pieces {
+        let n = s.pts[p.0].len()
+        let k = p.1
+        while k != p.2 {
+            cover[p.0][k] += 1
+            walked += 1
+            if walked > 4 * sides + 16 { return false }
+            k = (k + 1) % n
+        }
+    }
+    let odd: Vec<(u64, u64, i64)> = []
+    for r in 0..s.pts.len() {
+        if s.wide[r] <= SLACK { continue }
+        let n = s.pts[r].len()
+        for k in 0..n {
+            let p = key_of(s.pts[r][k])
+            let q = key_of(s.pts[r][(k + 1) % n])
+            if p == q || cover[r][k] == 1 { continue }
+            let extra = (cover[r][k] - 1) * (if s.left[r] { 1 } else { -1 }) * (if p < q { 1 } else { -1 })
+            odd.push((std.num.min(p, q), std.num.max(p, q), extra))
+        }
+    }
+    odd.sort()
+    let i: u64 = 0
+    while i < odd.len() {
+        let sum: i64 = 0
+        let k = i
+        while k < odd.len() && odd[k].0 == odd[i].0 && odd[k].1 == odd[i].1 {
+            sum += odd[k].2
+            k += 1
+        }
+        if sum != 0 { return false }
+        i = k
+    }
+    true
+}
+
+/// Rings with those of `extra` that lie on their sides made corners.
+priv fn with_corners(polys: [Vec<Vec<pcbnew.geom.P>>], extra: [pcbnew.geom.P]) -> Rims {
+    let all = pcbnew.geom.box_empty()
+    for p in extra { all = pcbnew.geom.box_add(all, p, 1) }
+    let out = Rims {}
+    for poly in polys { for h in 0..poly.len() {
+        let ring: Vec<pcbnew.geom.P> = []
+        let n = poly[h].len()
+        for k in 0..n {
+            let a = poly[h][k]
+            let b = poly[h][(k + 1) % n]
+            ring.push(a)
+            let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 1), b, 1)
+            if !pcbnew.geom.box_hits(bb, all) { continue }
+            let on: Vec<(i64, i64, i64)> = []
+            for p in extra {
+                if p.x < bb.x0 || p.x > bb.x1 || p.y < bb.y0 || p.y > bb.y1 { continue }
+                if square(pcbnew.geom.sub(foot(a, b, p, false), p)) <= 1 { on.push((square(pcbnew.geom.sub(p, a)), p.x, p.y)) }
+            }
+            on.sort()
+            for p in on { ring.push(pcbnew.geom.pt(p.1, p.2)) }
+        }
+        out.add(move ring, h > 0)
+    } }
+    move out
+}
+
+/// Do the triangles tile the outlines, each followed by its holes?
+pub fn tiled(polys: [Vec<Vec<pcbnew.geom.P>>], meshes: [pcbnew.triangles.Mesh]) -> bool {
+    let sides: Vec<(u64, u64, i64)> = []
+    let covered: f64 = 0.0
+    for m in meshes {
+        let turn: i64 = 0
+        let k: u64 = 0
+        while k + 2 < m.corners.len() {
+            let a = m.spots[m.corners[k]]
+            let b = m.spots[m.corners[k + 1]]
+            let c = m.spots[m.corners[k + 2]]
+            k += 3
+            let twice = (b.x - a.x).to_f64() * (c.y - a.y).to_f64() - (b.y - a.y).to_f64() * (c.x - a.x).to_f64()
+            if twice == 0.0 { continue }
+            let sign: i64 = if twice > 0.0 { 1 } else { -1 }
+            if turn == 0 { turn = sign } else if turn != sign { return false }
+            covered += twice.abs() / 2.0
+            for e in [(a, b), (b, c), (c, a)] {
+                let u = key_of(e.0)
+                let v = key_of(e.1)
+                sides.push(if u < v { (u, v, sign) } else { (v, u, -sign) })
+            }
+        }
+    }
+    sides.sort()
+    // What two triangles share cancels out.
+    let edge: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    let lone = true
+    let i: u64 = 0
+    while i < sides.len() {
+        let there: i64 = 0
+        let back: i64 = 0
+        let k = i
+        while k < sides.len() && sides[k].0 == sides[i].0 && sides[k].1 == sides[i].1 {
+            if sides[k].2 > 0 { there += 1 } else { back += 1 }
+            k += 1
+        }
+        if there != back {
+            let u = place_of(sides[i].0)
+            let v = place_of(sides[i].1)
+            if there == 1 && back == 0 { edge.push((u, v)) } else if there == 0 && back == 1 { edge.push((v, u)) } else { lone = false }
+        }
+        i = k
+    }
+    let rims = with_corners(polys, [])
+    let extra: Vec<pcbnew.geom.P> = []
+    for e in edge { for p in [e.0, e.1] { if !rims.head.contains(key_of(p)) { extra.push(p) } } }
+    if !extra.is_empty() {
+        extra.sort_by { u, v => if u.x != v.x { u.x.cmp(v.x) } else { u.y.cmp(v.y) } }
+        let once: Vec<pcbnew.geom.P> = []
+        for p in extra { if once.is_empty() || once[once.len() - 1] != p { once.push(p) } }
+        rims = with_corners(polys, once)
+    }
+    let slack = rims.round() * SLACK / 2.0 + 1.0e6
+    if rims.area <= slack { return true }
+    if (covered - rims.area).abs() > slack || !lone { return false }
+    let pieces: Vec<(u64, u64, u64)> = []
+    for e in edge { if rims.piece(e.0, e.1) is .Some(p) { pieces.push(p) } else { return false } }
+    rims.made_of(pieces)
+}
+
+priv fn place_of(k: u64) -> pcbnew.geom.P { pcbnew.geom.pt((k >> 32).to_i64() - 2147483648, (k & 4294967295).to_i64() - 2147483648) }
+
+/// The fill of a zone on one layer the way KiCad's DRC searches it.
+pub fn poured(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Fill { pouring(g, x).1 }
+
+/// The same with 0 for the triangles as they come, 1 for those of the second try and 2 for the outlines.
+pub fn pouring(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> (u64, Fill) {
+    let polys: Vec<Vec<Vec<pcbnew.geom.P>>> = []
+    for k in 0..x.len {
+        let q = g.prims[x.first + k]
+        polys.push([g.pts[q.first..q.first + q.len].to_vec()])
+    }
+    let cut = pcbnew.triangles.cut_set(polys.clone())
+    let meshes = move cut.meshes
+    if polys.is_empty() || tiled(polys, meshes) {
+        let out = fill(meshes)
+        // Nothing to cut up, or no way to: it is searched in one piece.
+        if !polys.is_empty() && (!cut.whole || out.boxes.is_empty()) { out.lump.push(area_body(polys)) }
+        return (0, move out)
+    }
+    let clean = pcbnew.triangles.unioned(polys)
+    let again = pcbnew.triangles.cut_set(clean.clone()).meshes
+    if tiled(clean, again) { return (1, fill(again)) }
+    // Every outline counts as one filled ring.
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    for poly in polys {
+        let bb = pcbnew.geom.box_empty()
+        for p in poly[0] { bb = pcbnew.geom.box_add(bb, p, 0) }
+        boxes.push(bb)
+    }
+    let out = Fill { points: [], boxes: [] }
+    for k in pcbnew.drc.packed(boxes) {
+        out.boxes.push(boxes[k])
+        out.rings.push(ring_body(polys[k][0].clone()))
+    }
+    (2, move out)
+}
