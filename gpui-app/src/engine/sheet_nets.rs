@@ -27,7 +27,7 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
 
 /// The nets in a bus: `D[0..3]`, `{SCL SDA}`, `USB{DP DM}` (its nets are `USB.DP` and `USB.DM`) or
 /// a group with an alias in it. Any other name has none.
-fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<String> {
+pub(crate) fn members(bus: &str, aliases: &HashMap<String, Vec<String>>) -> Vec<String> {
     let open = bus.char_indices().find(|&(i, c)| c == '{' && !bus[..i].ends_with(['~', '^', '_'])).map(|(i, _)| i);
     if let Some((prefix, inside)) = open.and_then(|i| Some((&bus[..i], bus[i + 1..].strip_suffix('}')?))) {
         let each = inside.split_whitespace().flat_map(|name| match aliases.get(name) {

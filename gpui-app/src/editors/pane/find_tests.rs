@@ -1,4 +1,5 @@
-use super::{HierarchyTree, Place, on_sheet, part, ranked, sexpr};
+use super::{HierarchyTree, Place, on_sheet, part, ranked};
+use crate::editors::sexpr;
 
 #[test]
 fn the_part_of_that_name_comes_before_longer_ones() {

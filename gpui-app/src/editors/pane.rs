@@ -35,6 +35,7 @@ mod notices;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
+mod replace;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -578,6 +579,9 @@ enum Ask {
     Part,
     SaveAs,
     Find,
+    /// All the text there is to replace in.
+    Replace(Vec<replace::Line>),
+    With { old: String, lines: Vec<replace::Line> },
     /// The item's editable properties, and which one is showing. Tab moves on.
     Property { id: u64, fields: Vec<(String, String)>, index: usize },
     /// A setting of the tool in hand.
@@ -599,14 +603,23 @@ struct Prompt {
 }
 impl Prompt {
     fn matches(&self) -> Vec<&String> {
-        if self.ask == Ask::Find && self.typed {
-            return find::ranked(&self.choices, &self.value);
+        match &self.ask {
+            Ask::Find if self.typed => return find::ranked(&self.choices, &self.value),
+            Ask::Replace(lines) => {
+                let old = self.value.trim();
+                return lines.iter().zip(&self.choices).filter(|(l, _)| l.text.contains(old)).map(|(_, c)| c).collect();
+            }
+            Ask::With { .. } => return self.choices.iter().collect(),
+            _ => {}
         }
         let want = if self.typed { self.value.trim().to_lowercase() } else { String::new() };
         self.choices.iter().filter(|c| c.to_lowercase().contains(&want)).collect()
     }
     /// The choice Enter takes. Emptied, it means none at all.
     fn choice(&self) -> Option<usize> {
+        if matches!(self.ask, Ask::Replace(_) | Ask::With { .. }) {
+            return None;
+        }
         let value = self.value.trim();
         let found = self.matches();
         self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| {
@@ -617,6 +630,13 @@ impl Prompt {
     }
     fn answer(&self) -> String {
         self.choice().map_or_else(|| self.value.trim().to_string(), |i| self.matches()[i].clone())
+    }
+    /// What would become of each text, as the new one is typed.
+    fn preview(&mut self) {
+        if let Ask::With { old, lines } = &self.ask {
+            let new = self.value.trim();
+            self.choices = lines.iter().map(|l| l.changed(old, new)).collect();
+        }
     }
     fn step(&mut self, by: isize) {
         let n = self.matches().len() as isize;
@@ -2049,7 +2069,7 @@ impl KicadBloodPane {
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
         let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
-        if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_)) {
+        if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_) | Ask::With { .. }) {
             return;
         }
         let place = if self.mode() == EditorMode::Schematic { Mode::PlaceSymbol } else { Mode::PlaceFootprint };
@@ -2058,6 +2078,14 @@ impl KicadBloodPane {
             Ask::Text => Mode::Text(value),
             Ask::Part => place(value),
             Ask::Option(option) => return self.set_option(&option, &value),
+            Ask::Replace(lines) => {
+                let result = self.ask_with(value, lines);
+                return self.say(result);
+            }
+            Ask::With { old, .. } => {
+                let result = self.replace(&old, &value);
+                return self.say(result);
+            }
             Ask::Find => {
                 let result = self.find(typed, value, cx);
                 return self.say(result);
@@ -2227,6 +2255,7 @@ impl KicadBloodPane {
             "backspace" => {
                 prompt.value.pop();
                 (prompt.typed, prompt.at) = (true, None);
+                prompt.preview();
             }
             "down" => prompt.step(1),
             "up" => prompt.step(-1),
@@ -2268,6 +2297,7 @@ impl KicadBloodPane {
                     }
                     prompt.value.push_str(&typed);
                     (prompt.typed, prompt.at) = (true, None);
+                    prompt.preview();
                 }
             }
         }
@@ -2371,6 +2401,7 @@ impl KicadBloodPane {
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
+            Replace => self.open_replace()?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -3373,6 +3404,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
+        "edit.replace" => Command::Replace,
         "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
@@ -3588,6 +3620,8 @@ impl Render for KicadBloodPane {
                 Ask::Part => "Footprint (library:name)".to_string(),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),
+                Ask::Replace(_) => "Replace (capitals count)".to_string(),
+                Ask::With { old, lines } => format!("Replace {old} in {} place{} with", lines.len(), if lines.len() == 1 { "" } else { "s" }),
                 Ask::Property { fields, index, .. } => fields[*index].0.clone(),
                 Ask::Option(option) => option.label().to_string(),
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
@@ -3609,9 +3643,12 @@ impl Render for KicadBloodPane {
                     .hover(|d| d.bg(theme.hover()))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if let Some(prompt) = &mut this.prompt {
-                            prompt.at = Some(i);
+                        let Some(prompt) = &mut this.prompt else { return };
+                        // These rows only show what would change.
+                        if matches!(prompt.ask, Ask::Replace(_) | Ask::With { .. }) {
+                            return;
                         }
+                        prompt.at = Some(i);
                         this.answer(window, cx);
                         this.sync();
                         cx.notify();

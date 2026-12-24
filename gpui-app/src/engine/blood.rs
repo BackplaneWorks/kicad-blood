@@ -32,7 +32,7 @@ mod sections;
 #[path = "instances.rs"]
 mod instances;
 #[path = "sheet_nets.rs"]
-mod sheet_nets;
+pub(crate) mod sheet_nets;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;

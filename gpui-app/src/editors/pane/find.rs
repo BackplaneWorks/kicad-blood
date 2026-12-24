@@ -4,11 +4,11 @@ use super::*;
 use crate::editors::{
     library::natural,
     schematic_hierarchy::{HierarchyTree, SheetNode},
-    sexpr::{self, Sexpr},
+    sexpr::Sexpr,
 };
 
 /// Between the name of a thing and the rest of its row.
-const GAP: &str = "   ";
+pub(super) const GAP: &str = "   ";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Place {
@@ -50,7 +50,7 @@ pub(super) fn ranked<'a>(rows: &'a [String], query: &str) -> Vec<&'a String> {
 }
 
 /// As it reads on the sheet, on one line.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     let text = text.replace("{slash}", "/").replace("\\n", " ");
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > 90 { line.chars().take(90).chain(['…']).collect() } else { line }
@@ -151,17 +151,11 @@ impl KicadBloodPane {
         if self.mode() == EditorMode::Pcb {
             out = self.sheet()?.on_board()?;
         } else {
+            let sheets = self.sheets_now()?;
             let tree = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?;
-            for file in tree.unique_files() {
-                // An open sheet as it is now, with what is not saved yet.
-                let open = self.sheets.get_mut(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values_mut());
-                let text = match open.into_iter().find(|s| is_file(&file, s.doc.path())) {
-                    Some(sheet) => sheet.doc.text()?,
-                    None => std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?,
-                };
-                let sheet = sexpr::parse(&text).map_err(|e| format!("{}: {e:?}", file.display()))?;
-                for node in tree.find_by_file(&file) {
-                    on_sheet(tree, node, &sheet, &mut out);
+            for (file, sheet) in &sheets {
+                for node in tree.find_by_file(file) {
+                    on_sheet(tree, node, sheet, &mut out);
                 }
             }
         }
