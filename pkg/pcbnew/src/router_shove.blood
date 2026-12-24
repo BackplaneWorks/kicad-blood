@@ -6,15 +6,16 @@ pub struct BoardShove {
     pub path: Vec<Segment>,
     pub displaced: Vec<Segment>,
     pub ids_required: u64,
+    pub names: Vec<Names> = [],
 }
 
 priv fn describe_shove(r: Request) -> Option<BoardShove> {
-    let .Some(change) = propagate(r.path,r.world,r.margin,r.budget) else { return .None }
+    let .Some(change) = displaced(r) else { return .None }
     let replaced: Vec<str> = []
     for i in change.removed { replaced.push(r.world_ids[i].clone()) }
     let count = r.path.len()
     for s in change.added { if s.a != s.b { count += 1 } }
-    .Some(BoardShove { replaced:move replaced,path:r.path.clone(),displaced:change.added.clone(),ids_required:count })
+    .Some(BoardShove { replaced:move replaced,path:r.path.clone(),displaced:change.added.clone(),ids_required:count,names:r.names.clone() })
 }
 
 priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool {
@@ -32,44 +33,94 @@ priv fn add_copper(mut r: Request,b: pcbnew.board.Board,i: u64,gap: i64) -> bool
 
 // A via drags incident straight endpoints. A stationary branch contributes
 // a fixed point to the local world, without replacing its original UUID.
-priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut seen: Set<u64>) -> bool {
+priv fn contacts(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,mut seen: Set<u64>,depth: u64) -> bool {
+    // Bound recursion along dense chains of short track segments.
+    if depth >= 128 { return false }
     let it = b.items[i]
     let via = it.kind == .Via
     let trunk = r.world[r.world.len()-1]
+    if it.shapes.is_empty() { return false }
+    let touching: Vec<u64> = []
+    let odd: Vec<u64> = []
     for j in live_entries(idx,rect_of(it.bb,1)) {
         let e = idx.entries[j]
         if e.item == i || e.kind != .Clearance || e.net != it.net.to_i64() || (e.layers & it.layers) == 0 { continue }
         let other = b.items[e.item]
-        if it.shapes.is_empty() { return false }
         let p = b.geo.prims[it.shapes[0].span.first]
         let q = b.geo.prims[e.prim]
         if pcbnew.geom.prim_gap(b.geo,p,q,1).d > 0.0 { continue }
+        let straight = other.kind == .Track
         if via {
-            if other.kind != .Track || (other.at != it.at && other.end != it.at) { return false }
-            if seen.insert(e.item) {
-                if !add_copper(mut r,b,e.item,idx.limits.copper) { return false }
-                // Only via contacts recurse, and only into a straight track.
-                if !contacts(mut r,b,idx,e.item,mut seen) { return false }
-            }
-        } else {
-            let anchored = false
-            if other.kind == .Track || other.kind == .Arc || other.kind == .Via {
-                for end in [other.at,other.end] {
-                    let point = Point { x:end.x,y:end.y }
-                    if !on_span(trunk,point) { continue }
-                    let trace = trunk.trace
-                    trace.movable = false
-                    trace.layers &= e.layers
-                    r.world.push(Segment { a:point,b:point,trace })
-                    r.world_ids.push("")
-                    anchored = true
-                    if other.at == other.end { break }
-                }
-            }
-            if anchored || other.at == it.at || other.at == it.end || other.end == it.at || other.end == it.end { continue }
-            if !pcbnew.drc.near_point(b,pcbnew.geom.Span { first:e.prim,len:1 },it.at,0) &&
-                !pcbnew.drc.near_point(b,pcbnew.geom.Span { first:e.prim,len:1 },it.end,0) { return false }
+            if straight && (other.at == it.at || other.end == it.at) { if !touching.contains(e.item) { touching.push(e.item) } }
+            else { odd.push(e.item) }
+            continue
         }
+        let anchored = false
+        if straight || other.kind == .Arc || other.kind == .Via {
+            for end in [other.at,other.end] {
+                let point = Point { x:end.x,y:end.y }
+                if !on_span(trunk,point) { continue }
+                let trace = trunk.trace
+                trace.movable = false
+                trace.layers &= e.layers
+                r.world.push(Segment { a:point,b:point,trace })
+                r.world_ids.push("")
+                anchored = true
+                if other.at == other.end { break }
+            }
+        }
+        if anchored { continue }
+        let span = pcbnew.geom.Span { first:e.prim,len:1 }
+        if other.at == it.at || other.at == it.end || other.end == it.at || other.end == it.end ||
+            pcbnew.drc.near_point(b,span,it.at,0) || pcbnew.drc.near_point(b,span,it.end,0) {
+            if !touching.contains(e.item) { touching.push(e.item) }
+        } else { odd.push(e.item) }
+    }
+    // Copper that only brushes past is held by the short track between.
+    for j in odd {
+        let other = b.items[j]
+        let held = false
+        for k in touching {
+            let t = b.items[k]
+            if other.kind != .Track || t.kind != .Track { continue }
+            if (t.at == it.at || t.at == it.end) && (t.end == other.at || t.end == other.end) { held = true }
+            if (t.end == it.at || t.end == it.end) && (t.at == other.at || t.at == other.end) { held = true }
+        }
+        if !held { return false }
+    }
+    if via {
+        for j in touching {
+            if seen.insert(j) {
+                if !add_copper(mut r,b,j,idx.limits.copper) { return false }
+                if !contacts(mut r,b,idx,j,mut seen,depth+1) { return false }
+            }
+        }
+        return true
+    }
+    // Where one more track of the same line is all there is, the bend may move.
+    for end in [it.at,it.end] {
+        let at = Point { x:end.x,y:end.y }
+        let close = false
+        for s in r.path { if near(at,s,3000000.0) { close = true } }
+        let there: Vec<u64> = []
+        for j in touching {
+            let o = b.items[j]
+            let covers = o.at == end || o.end == end
+            for shape in o.shapes { if !covers { covers = pcbnew.drc.near_point(b,shape.span,end,0) } }
+            if covers { there.push(j) }
+        }
+        if !close || there.len() != 1 { continue }
+        let next = b.items[there[0]]
+        if next.kind != .Track || next.width != it.width || next.layers != it.layers || (next.at != end && next.end != end) { continue }
+        if seen.insert(there[0]) {
+            let first = r.world.len()
+            if !add_copper(mut r,b,there[0],idx.limits.copper) { continue }
+            if r.world[first].trace.movable && !contacts(mut r,b,idx,there[0],mut seen,depth+1) {
+                for k in first..r.world.len() { r.world[k].trace.movable = false }
+            }
+        }
+        let joint = Joint { at,net:trunk.trace.net,layers:trunk.trace.layers }
+        if !r.joints.contains(joint) { r.joints.push(joint) }
     }
     true
 }
@@ -152,13 +203,16 @@ priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> 
     }
     for area in q.keepouts {
         let .Some(proxy) = fence(Guard { actor_id:"",area }) else { return .None }
+        // Explicit keepouts have no matching board primitive for blockers().
+        if !visible(proxy,r.path) { return .None }
         r.world.push(proxy)
         r.world_ids.push("")
     }
     let owners: Set<u64> = Set.new()
     let fixed: Set<u64> = Set.new()
+    let wide: Set<u64> = Set.new()
     for _ in 0..q.budget {
-        let .Some(change) = propagate(r.path,r.world,r.margin,r.budget) else { return .None }
+        let .Some(change) = displaced(r) else { return .None }
         let proposed = r.path.clone()
         for s in change.added { proposed.push(s) }
         let added = false
@@ -170,7 +224,11 @@ priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> 
                 if item.kind == .Track || item.kind == .Via {
                     if owners.insert(e.item) {
                         if !add_copper(mut r,b,e.item,hit.1) { return .None }
-                        if r.world[r.world.len()-1].trace.movable && !contacts(mut r,b,idx,e.item,mut owners) { return .None }
+                        let at = r.world.len()-1
+                        if r.world[at].trace.movable && !contacts(mut r,b,idx,e.item,mut owners,0) {
+                            // It cannot be dragged, so it stays where it is.
+                            for k in at..r.world.len() { r.world[k].trace.movable = false }
+                        }
                         added = true
                     } else {
                         for k in 0..r.world_ids.len() {
@@ -182,7 +240,8 @@ priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> 
                         }
                     }
                 } else {
-                    if !fixed.insert(hit.0) {
+                    let known = !fixed.insert(hit.0)
+                    if known && !wide.insert(hit.0) {
                         if !added { return .None }
                         continue
                     }
@@ -191,6 +250,18 @@ priv fn shove_world(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery) -> 
                         min_x:box.x0,min_y:box.y0,max_x:box.x1,max_y:box.y1 } }
                     let .Some(proxy) = fence(guard) else { return .None }
                     proxy.trace.clearance = hit.1
+                    // First the capsule inside its bounds, exact for round pads. If something
+                    // still runs into a corner, the one round its bounds.
+                    if !known {
+                        let half = proxy.trace.width/2
+                        if box.x1-box.x0 >= box.y1-box.y0 {
+                            proxy.a.x += half
+                            proxy.b.x = std.num.max(proxy.a.x,proxy.b.x-half)
+                        } else {
+                            proxy.a.y += half
+                            proxy.b.y = std.num.max(proxy.a.y,proxy.b.y-half)
+                        }
+                    }
                     r.world.push(proxy)
                     r.world_ids.push(item.uuid.clone())
                     added = true
@@ -226,5 +297,5 @@ pub fn plan_board_shove(mut snap: Snapshot,actor: str,base_seq: u64,input: str,
     let req = if configured(q) { configured_shove(mut snap.configured[0],q) }
               else { shove_world(mut snap.board,snap.index,q) }
     let .Some(r) = req else { return .None }
-    protected_delta(actor,base_seq,r,reg)
+    protected_delta(actor,base_seq,r,reg,true)
 }
