@@ -65,6 +65,45 @@ pub fn symbol_order(path: str, options: SchematicOptions) -> Map<str, Vec<str>> 
     out
 }
 
+/// `symbol_order` from a model that is already built of the files on disk, for some of its sheet files or, with
+/// none named, all of them.
+pub fn symbol_order_of(path: str, options: SchematicOptions, model: eeschema.erc.Model, files: Set<str>) -> Map<str, Vec<str>>
+    needs { std.sys.Fs } fails { Unsupported }
+{
+    let (stem, pro, settings, drawing) = project_of(path, options)?
+    let world = options.world.clone()
+    world.learn(pro, path)
+    let seen: Set<str> = Set.new()
+    for sh in model.sheets {
+        if !seen.insert(sh.file.clone()) { continue }
+        let text = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
+        // What has to be put right before it is read, and pages nobody has numbered, need a model of their own.
+        if sh.page.is_empty() || text.contains("$${CURRENT_DATE}") || written_by(text) < 20211123 { return symbol_order(path, options)? }
+        world.learn(text, path)
+    }
+    let how = options.clone()
+    how.order = true
+    how.frame = false
+    let font = Font.new()
+    let out: Map<str, Vec<str>> = Map.new()
+    for page in plot_model(path, stem, pro, how, settings, drawing, Map.new(), world, model, files, mut font)? {
+        if !page.symbols.is_empty() { out.insert(page.file.clone(), page.symbols.clone()) }
+    }
+    out
+}
+
+/// The format a file says it is written in, 0 when it does not.
+fn written_by(text: str) -> u64 {
+    let at = text.find("(version ") catch { _ => return 0 }
+    let n: u64 = 0
+    let i = at + 9
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        n = n * 10 + (text.byte(i) - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
 struct Theme {
     page: Color
     bus: Color
@@ -1827,8 +1866,8 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     plot_schematic_in(path, options, mut font)?
 }
 
-/// The same with outline fonts, which `font` keeps for whoever writes the pages down.
-pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
+/// The file name without its ending, the project file, and what it sets.
+fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.Settings, Drawing) needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     let settings = eeschema.erc.Settings.new()
@@ -1837,6 +1876,12 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     }
     let drawing = read_drawing(pro) catch { _ => fail Unsupported { what: "project file" } }
     if options.zero_pen { drawing.line = 0 }
+    (stem, pro, settings, drawing)
+}
+
+/// The same with outline fonts, which `font` keeps for whoever writes the pages down.
+pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
+    let (stem, pro, settings, drawing) = project_of(path, options)?
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     // A sheet whose file is missing still has a page, an empty one.
     let made: Map<str, str> = Map.new()
@@ -1864,6 +1909,15 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     // A project can name its top sheet without an id.
     if settings.top_level_sheets.len() == 1 && settings.top_level_sheets[0].uuid == NO_ID { settings.top_level_sheets[0].uuid = "" }
     let model = eeschema.erc.Model.build(move screens, settings, base_name(stem))
+    plot_model(path, stem, pro, options, settings, drawing, made, world, model, Set.new(), mut font)?
+}
+
+// The pages of a model. `made` has the text of files that are not read as they are on disk. When only the order is
+// asked for, `only` names the files it is wanted for, or none for all.
+fn plot_model(
+    path: str, stem: str, pro: str, options: SchematicOptions, move settings: eeschema.erc.Settings, move drawing: Drawing, made: Map<str, str>
+    world: World, model: eeschema.erc.Model, only: Set<str>, mut font: Font
+) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
     let theme_now = theme()
     let look = Look {
         page: theme_now.page, device: rgb(132, 0, 0), body: rgb(255, 255, 194), pin: rgb(132, 0, 0), pin_name: rgb(0, 100, 100)
@@ -1933,6 +1987,8 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     for i in order {
         let text = made.lookup(model.sheets[i].file) ?? (std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } })
         let file = model.sheets[i].file.clone()
+        // A file that names fonts counts for the ones after it.
+        if options.order && !only.is_empty() && !only.contains(file) && !text.contains("(face ") { continue }
         let kept = apart.lookup(file)
         let again = kept.is_some()
         let t = kept ?? (kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } })
@@ -1976,7 +2032,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
             number: model.sheets[i].page.clone(), count: model.sheets.len()
             name: if above.len() > 0 { above[above.len() - 1].clone() } else { top_name(model, i, settings, stem, drawing_named) }
             path: shown_path(model, i), file: model.sheets[i].file.clone(), paper
-            w, h, first: out.is_empty(), version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
+            w, h, first: i == order[0], version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
             vars: settings.text_vars.clone(), world: world.clone()
         }
         if frame is .Some(wks) { plot_sheet(mut p.c, mut p.font, wks, facts, p.t.frame, p.look.line, 254.0)? }
