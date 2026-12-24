@@ -679,10 +679,13 @@ Each chain avoids the others' old sites and previously accepted
 destinations. Each stack retains its own generator. If a later
 branch is blocked, the router tries an alternative site on an earlier
 branch, allowing eight extra branch searches across the whole shove.
-Direct blockers joined by a straight centre-to-centre track move
-together. The track keeps its UUID and each generator moves by the
-same offset. Locked tracks, unsupported taps and connections that
-require different offsets can still prevent the move. The search
+Direct blockers joined by a straight centre-to-centre track first try
+moving together. The track keeps its UUID and each generator moves
+by the same offset. If that fails for two stacks with just one shared
+track and no taps or staggered bridges, they can move independently.
+The router then walks between the new endpoints around the displaced
+copper. Supply one new UUID per replacement segment at commit.
+Locked tracks and unsupported junctions can prevent the move. The search
 can miss valid positions between samples. With custom rules the pair check
 uses the full search radius as a clearance floor.
 
@@ -708,6 +711,23 @@ blood run router_probe.fanout.main -- "$BASE"
 | `stack_drag` | Fifteen via selections across six boards moved and undid exactly, including six generated-stack selections. Four selections across two non-stack boards were refused. Keep the sibling `via_stacks.kicad_pcb` beside `drc_via_stack/`. The probe sets a 0.075 mm annular minimum in memory. |
 | `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
+
+On Linux, run the stack probe through the KiCad DRC loader with
+`KICAD_CLI` set to the executable.
+
+```sh
+blood build router_probe.stack_drag.main -o "$TMPDIR/stack_drag"
+python3 pkg/router_probe/stack_reopen.py "$TMPDIR/stack_drag" "$QA/drc_via_stack" --cli "$KICAD_CLI"
+```
+
+The probe emits committed bytes only after verifying undo. Original and
+edited boards use anonymous buffers without project sidecars. KiCad 17.4
+confirmed 33 moved via positions across 15 selections, each shifted by
+(+0.1, −0.05) mm. The comparison checks finding type, severity, layer,
+exclusion, item IDs and item positions. It normalizes the transient
+board UUID for the missing outline and ignores marker positions and
+message wording. The fixtures have existing errors. These are drag
+checks and do not exercise the multi-stack shove search.
 
 For a shove, give `fanout` a second argument containing a JSON request.
 The probe loads the sibling project and design rules and allocates item
