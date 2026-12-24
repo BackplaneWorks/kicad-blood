@@ -25,7 +25,8 @@ def run(server, board):
                 assert a[0] == "AS_OK" and a == b, (op, data, a, b)
                 return a[3]
 
-            for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings"):
+            for name in ("SketchRoute", "OptimizeTracks", "GetBoardStructure", "plan.GetPlan", "rigid_flex.GetRigidFlexState", "openems.GetOpenEmsSettings",
+                         "ListAssemblyComponents", "assembly.GetMultiBoard"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])
             assert local.ask("kiapi.backplane.ExportAssemblyStep", b"")[0] == "AS_UNIMPLEMENTED"
