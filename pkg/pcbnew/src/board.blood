@@ -541,7 +541,24 @@ pub fn copper_mask(count: u64) -> u64 {
 
 // ---- reading ----
 
-struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str> }
+struct Doc { src: str, n: Vec<kicad_sexpr.Node>, codes: Map<str, str>, layer_aliases: Map<str, u64> = Map.new() }
+
+priv fn doc_layer_id(d: Doc, name: str) -> u64 {
+    let id = layer_id(name)
+    if id != NO_LAYER { return id }
+    d.layer_aliases.lookup(name) ?? NO_LAYER
+}
+
+priv fn doc_name_mask(d: Doc, name: str, copper: u64) -> u64 {
+    if name == "*.Cu" { return copper }
+    if name == "F&B.Cu" { return 5 }
+    if name == "*In.Cu" { return copper & ~5u64 }
+    if name.starts_with("*.") {
+        let tail: view str = name[2..name.len()]
+        return bit(layer_id("F.$tail")) | bit(layer_id("B.$tail"))
+    }
+    bit(doc_layer_id(d, name))
+}
 
 priv fn head(d: Doc, i: u64) -> view str {
     let k = if d.n[i].list && i + 1 < d.n[i].after { i + 1 } else { i }
@@ -721,7 +738,7 @@ priv fn mask_of(d: Doc, i: u64, copper: u64) -> u64 {
         if k == NONE { continue }
         let j = k + 2
         while j < d.n[k].after {
-            m |= name_mask(text_at(d, j), copper)
+            m |= doc_name_mask(d, text_at(d, j), copper)
             j = d.n[j].after
         }
     }
@@ -911,8 +928,8 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
         if tag == "backdrill" || tag == "tertiary_drill" {
             let ends = kid(d, child, "layers")
             if ends == NONE || length(d, child, "size") <= 0 { continue }
-            let a = layer_id(word(d, ends, 0))
-            let z = layer_id(word(d, ends, 1))
+            let a = doc_layer_id(d, word(d, ends, 0))
+            let z = doc_layer_id(d, word(d, ends, 1))
             let copper = copper_mask(b.copper)
             if !has(copper, a) || !has(copper, z) { continue }
             diameter = std.num.max(diameter,length(d,child,"size"))
@@ -965,8 +982,8 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     if flag(d, i, "micro") { kind = .Micro }
     if default_drill { drill = if kind == .Micro { 100000 } else { 300000 } }
     let ends = kid(d, i, "layers")
-    let lo = stack_order(b, layer_id(word(d, ends, 0)))
-    let hi = stack_order(b, layer_id(word(d, ends, 1)))
+    let lo = stack_order(b, doc_layer_id(d, word(d, ends, 0)))
+    let hi = stack_order(b, doc_layer_id(d, word(d, ends, 1)))
     if hi < lo {
         let t = lo
         lo = hi
@@ -987,7 +1004,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     if z != NONE {
         let j = z + 2
         while j < d.n[z].after {
-            v.forced |= name_mask(text_at(d, j), copper_mask(b.copper))
+            v.forced |= doc_name_mask(d, text_at(d, j), copper_mask(b.copper))
             j = d.n[j].after
         }
         v.no_zone = it.layers & ALL_CU & ~v.forced
@@ -1015,7 +1032,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
         while j < d.n[stack].after {
             if d.n[j].list && head(d, j) == "layer" {
                 let name = word(d, j, 0)
-                let m = it.layers & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(layer_id(name)) })
+                let m = it.layers & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(doc_layer_id(d, name)) })
                 let size = length(d, j, "size")
                 if m != 0 {
                     let id = b.geo.seg(it.at, it.at, size / 2)
@@ -1362,7 +1379,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     if zl != NONE {
         let j = zl + 2
         while j < d.n[zl].after {
-            p.forced |= name_mask(text_at(d, j), copper_mask(b.copper))
+            p.forced |= doc_name_mask(d, text_at(d, j), copper_mask(b.copper))
             j = d.n[j].after
         }
         p.no_zone = it.layers & ALL_CU & ~p.forced
@@ -1389,7 +1406,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
         while j < d.n[stack].after {
             if d.n[j].list && head(d, j) == "layer" {
                 let name = word(d, j, 0)
-                let m = rest & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(layer_id(name)) })
+                let m = rest & (if name == "Inner" { ALL_CU & ~5u64 } else { bit(doc_layer_id(d, name)) })
                 if m != 0 {
                     let lf = pad_shape(string(d, j, "shape"))
                     let span = pad_copper(mut b, d, j, lf, it.at, it.deg, g)
@@ -2272,7 +2289,7 @@ priv fn hatch_offsets(d: Doc, i: u64) -> Vec<(u64, pcbnew.geom.P)> {
             let pos = kid(d,j,"hatch_position")
             if pos != NONE {
                 let xy = kid(d,pos,"xy")
-                let layer = layer_id(string(d,j,"layer"))
+                let layer = doc_layer_id(d, string(d,j,"layer"))
                 if xy != NONE && layer < 64 { offsets.push((layer, point(d,xy))) }
             }
         }
@@ -2719,7 +2736,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     if nodes.len() < 2 || !nodes[0].list || nodes[0].end > src.len() || nodes[0].after > nodes.len() {
         fail Bad { why: "invalid board syntax tree" }
     }
-    let d = Doc { src: move src, n: move nodes, codes: Map.new() }
+    let d = Doc { src: move src, n: move nodes, codes: Map.new(), layer_aliases: Map.new() }
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
@@ -2745,10 +2762,27 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
     }
     let ls = kid(d, 0, "layers")
     if ls != NONE {
+        // Pre-20200922 boards may give copper layers custom names (e.g. (0 Dessus signal), (1 GND power), (31 Bas signal));
+        // KiCad resolves them by their position in the copper list: first -> F.Cu (0), last -> B.Cu (2), middle i -> In<i>.Cu.
+        if b.version < 20200922 {
+            let cu_names: Vec<str> = []
+            let k = ls + 2
+            while k < d.n[ls].after {
+                if !d.n[k].list || word(d, k, 1) == "user" { break }
+                cu_names.push(word(d, k, 0))
+                k = d.n[k].after
+            }
+            for i in 0..cu_names.len() {
+                if layer_id(cu_names[i]) != NO_LAYER { continue }
+                let id = if i == 0 { 0u64 } else if i + 1 == cu_names.len() { 2u64 } else { 2 * i + 2 }
+                d.layer_aliases.insert(cu_names[i].clone(), id)
+                if id < 64 { b.names[id] = cu_names[i].clone() }
+            }
+        }
         let j = ls + 2
         // The layer table has entries like (0 "F.Cu" signal "Top"); the head is the number.
         while j < d.n[ls].after {
-            let id = layer_id(word(d, j, 0))
+            let id = doc_layer_id(d, word(d, j, 0))
             b.enabled |= bit(id)
             if is_copper(id) { b.copper += 1 }
             let user = arg(d, j, 2)
@@ -2773,8 +2807,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                     let t = string(d, j, "type")
                     let height = sheet_height(d, j)
                     if t == "copper" {
-                        let name = word(d, j, 0)
-                        b.copper_z.push(depth + (if name == "F.Cu" { 0 } else if name == "B.Cu" { height } else { height / 2 }))
+                        let cid = doc_layer_id(d, word(d, j, 0))
+                        b.copper_z.push(depth + (if cid == 0 { 0 } else if cid == 2 { height } else { height / 2 }))
                         depth += height
                     } else if word(d, j, 0).starts_with("dielectric") { depth += height }
                     if t == "copper" { b.stack.push(.Copper) } else if t == "core" { b.stack.push(.Core) } else if word(d, j, 0).starts_with("dielectric") { b.stack.push(.Prepreg) }
@@ -2866,8 +2900,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                         stack_path(mut g,d,j,origin)
                         g.stack_item = put(mut b, move it)
                     }
-                    g.start_layer = layer_id(string(d, j, "start_layer"))
-                    g.end_layer = layer_id(string(d, j, "end_layer"))
+                    g.start_layer = doc_layer_id(d, string(d, j, "start_layer"))
+                    g.end_layer = doc_layer_id(d, string(d, j, "end_layer"))
                 }
                 let m = kid(d, j, "members")
                 if m != NONE {
@@ -3021,7 +3055,7 @@ pub fn read_drawing_sheet(mut b: Board, wks: str) {
     b.sheet_texts.clear()
     let nodes = kicad_sexpr.parse(wks) catch { kicad_sexpr.Bad { .. } => return }
     if nodes.is_empty() { return }
-    let d = Doc { src: wks.clone(), n: nodes, codes: Map.new() }
+    let d = Doc { src: wks.clone(), n: nodes, codes: Map.new(), layer_aliases: Map.new() }
     let root = 0u64
     let header = head(d,root)
     if !d.n[root].list || (header != "kicad_wks" && header != "drawing_sheet" && header != "page_layout") { return }
