@@ -1,0 +1,71 @@
+namespace pcbnew.router;
+
+// A lone via may connect to pours, which must be refilled after committing.
+// Refuse attached traces and pads until their moves can be planned together.
+priv fn lone_via(state: RuleBoard,seed: u64) -> bool {
+    let item = state.board.items[seed]
+    for j in live_entries(state.index,rect_of(item.bb,1)) {
+        let e = state.index.entries[j]
+        if e.item == seed || e.kind != .Clearance || (e.layers & item.layers) == 0 ||
+           state.board.items[e.item].kind == .Zone { continue }
+        for shape in item.shapes {
+            if (shape.mask & e.layers) == 0 { continue }
+            for k in 0..shape.span.len {
+                let p = state.board.geo.prims[shape.span.first+k]
+                let other = state.board.geo.prims[e.prim]
+                if pcbnew.geom.prim_gap(state.board.geo,p,other,1).d <= 0.0 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn via_target(mut state: RuleBoard,seed: u64,old: Segment,next: Segment) -> bool {
+    if !lone_via(state,seed) { return false }
+    let .Some(hits) = blockers(mut state.board,state.index,next) else { return false }
+    for hit in hits { if state.index.entries[hit.0].item != seed { return false } }
+    // The via leaves no trace along its path. Still forbid crossing the
+    // perimeter or a slot to a clear position outside the board.
+    let first = state.board.geo.pts.len()
+    let id = state.board.geo.seg(plane(old.a),plane(next.a),0)
+    let line = state.board.geo.prims[id]
+    let ok = true
+    for j in live_entries(state.index,rect_of(line.bb,0)) {
+        let e = state.index.entries[j]
+        if e.kind != .Edge { continue }
+        if pcbnew.geom.prim_gap(state.board.geo,line,state.board.geo.prims[e.prim],0).d <= 0.0 {
+            ok = false
+            break
+        }
+    }
+    let _ = try state.board.geo.prims.pop()
+    state.board.geo.pts.truncate(first)
+    ok
+}
+
+// Only commit the returned delta on an explicit fix event. Moving a via
+// replaces its position in place, keeping the original UUID and attributes.
+pub fn drag_lone_via(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                      actor: str,seq: u64,reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
+    if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
+    let it = snap.board.items[seed]
+    if it.kind != .Via || it.locked || it.uuid.is_empty() || it.net == 0 || it.at == plane(cursor) { return .None }
+    let via = snap.board.vias[it.sub]
+    if via.kind != .Through || !via.normal || via.machined != 0 || via.drill <= 0 { return .None }
+    for g in snap.board.groups { if g.members.contains(it.uuid) { return .None } }
+    let trace = Trace { net:it.net.to_i64(),layers:it.layers & pcbnew.board.ALL_CU,width:it.width }
+    if !valid_trace(trace) { return .None }
+    let p = Point { x:it.at.x,y:it.at.y }
+    let old = Segment { a:p,b:p,trace }
+    let next = Segment { a:cursor,b:cursor,trace }
+    let q = BoardQuery { project:project.clone(),rules:rules.clone(),drill:via.drill,
+        path:[next],net:snap.board.nets[it.net].name.clone(),copper:0,edge:0,hole:0,cached_pours:false }
+    if !prepare_snapshot(mut snap,q) || !via_target(mut snap.configured[0],seed,old,next) { return .None }
+    let edit = item_delta(next,it.uuid,"(at ${coord(cursor)})")
+    edit.kind = "move_via"
+    edit.bbox = edit.bbox.union(item_delta(old,it.uuid,"").bbox)
+    let delta = pcbnew.coedit.OperationDelta.new(actor,seq,"Drag via")
+    delta.push_item(edit)
+    if !pcbnew.coedit.check_delta_conflicts(delta,reg).is_empty() { return .None }
+    .Some(move delta)
+}
