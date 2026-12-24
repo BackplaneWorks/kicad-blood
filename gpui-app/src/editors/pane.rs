@@ -2205,6 +2205,10 @@ impl KicadBloodPane {
 
     fn ask(&mut self, ask: Ask, value: impl Into<String>) {
         let choices = match &ask {
+            Ask::Property { id, fields, index } if self.mode() == EditorMode::Schematic => {
+                let (key, now) = &fields[*index];
+                self.sheet().map(|s| s.doc.sheet_choices(*id, key, now)).unwrap_or_default()
+            }
             Ask::Property { fields, index, .. } => self.choices(&fields[*index].0),
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
@@ -2239,7 +2243,10 @@ impl KicadBloodPane {
             "Pad connection" => {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
             }
-            _ => crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect(),
+            _ => {
+                let own = crate::engine::plate_choices(key);
+                if own.is_empty() { crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect() } else { own }
+            }
         }
     }
     /// A click on a setting of the tool in hand.
@@ -2719,8 +2726,12 @@ impl KicadBloodPane {
                 }
                 let id = id.ok_or("Nothing is selected")?;
                 sheet.tools.selection = [id].into();
-                let fields: Vec<_> =
+                let mut fields: Vec<_> =
                     sheet.doc.properties(id)?.into_iter().filter(|p| p.2).map(|p| (p.0, p.1)).collect();
+                if self.mode() == EditorMode::Schematic {
+                    // Where it is comes last.
+                    fields.sort_by_key(|f| matches!(f.0.as_str(), "X" | "Y" | "Angle"));
+                }
                 let value = fields.first().ok_or("This item has nothing to edit")?.1.clone();
                 self.ask(Ask::Property { id, fields, index: 0 }, value);
             }

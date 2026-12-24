@@ -1046,10 +1046,6 @@ fn whole_file(apertures: str, body: std.bytes.Bytes, board: kicad_cli.model.Boar
     try { out.to_str()? } catch { std.Malformed { .. } => "M02*\n" }
 }
 
-pub fn export_gbrjob(board: kicad_cli.model.BoardModel, layers: [str], protel_ext: bool) -> str {
-    job_with_project(board, layers, protel_ext, "")
-}
-
 // KiCad's nonstandard palette names and user-defined #rrggbb[aa]
 // values are encoded as decimal RGB in a Gerber job.
 fn job_color(color: str) -> str {
@@ -1108,188 +1104,6 @@ fn default_stack(board: kicad_cli.model.BoardModel) -> Vec<kicad_cli.model.Stack
     stack
 }
 
-fn stack_materials(mut out: std.bytes.Bytes, stack: [kicad_cli.model.StackMaterial], impedance: bool) {
-    out.push_str("  \"MaterialStackup\": [")
-    for i in 0..stack.len() {
-        let row = stack[i]
-        let kind = if row.layer.ends_with(".Cu") { "Copper" }
-            else if row.layer.ends_with(".Mask") { "SolderMask" }
-            else if row.layer.ends_with(".Paste") { "SolderPaste" }
-            else if row.layer.starts_with("dielectric ") { "Dielectric" } else { "Legend" }
-        let name = if kind == "Copper" { row.layer.clone() } else { row.kind.clone() }
-        if i > 0 { out.push_str(",") }
-        out.push_str("\n    {\"Type\":\"$kind\"")
-        if kind == "Dielectric" && i > 0 && i + 1 < stack.len() {
-            let a = stack[i-1].layer
-            let b = stack[i+1].layer
-            name = "$a/$b"
-            let label = row.layer.replace("dielectric ", "dielectric layer ")
-            let notes = "Type: $label (from $a to $b)"
-            out.push_str(",\"Notes\":")
-            out.push_str(std.json.encode(notes))
-        }
-        out.push_str(",\"Name\":")
-        out.push_str(std.json.encode(name))
-        if row.thickness > 0 {
-            out.push_str(",\"Thickness\":")
-            kicad_cli.model.push_nm_mm(mut out, row.thickness, 4)
-        }
-        if !row.color.is_empty() && row.color != "Not specified" {
-            let color = job_color(row.color)
-            out.push_str(",\"Color\":")
-            out.push_str(std.json.encode(color))
-        }
-        if !row.material.is_empty() && row.material != "Not specified" {
-            out.push_str(",\"Material\":")
-            out.push_str(std.json.encode(row.material))
-            if impedance && kicad_cli.model.mm_to_nm(row.epsilon) > 1000000 {
-                out.push_str(",\"DielectricConstant\":")
-                out.push_str(std.json.encode(row.epsilon))
-            }
-            if impedance && kicad_cli.model.mm_to_nm(row.loss) > 0 {
-                out.push_str(",\"LossTangent\":")
-                out.push_str(std.json.encode(row.loss))
-            }
-        }
-        out.push_str("}")
-    }
-    out.push_str("\n  ],\n")
-}
-
-fn project_gaps(project: str) -> (i64, i64) {
-    let base: i64 = 200000
-    let minimum = std.i64.MAX
-    let root = std.json.Value.parse(project) ?? std.json.Value.Null
-    if root.get_view("net_settings") is .Some(ns) {
-        if ns.get_view("classes") is .Some(classes) {
-            for i in 0..classes.len() {
-                let .Some(c) = classes.at_view(i) else { continue }
-                let .Some(v) = c.get_view("clearance") else { continue }
-                let .Some(mm) = v.as_f64() else { continue }
-                if mm < 0.0 { continue }
-                let nm = round_nm(mm * 1000000.0)
-                minimum = std.num.min(minimum, nm)
-                if c.get_view("name") is .Some(name) {
-                    if (name.as_str() ?? "") == "Default" { base = nm }
-                }
-            }
-        }
-    }
-    (base, std.num.min(base, minimum))
-}
-
-fn job_rules(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel, project: str) {
-    let (base, gap) = project_gaps(project)
-    out.push_str("  \"DesignRules\": [")
-    for inner in [false, true] {
-        if inner && board.copper_layers <= 2 { break }
-        let group = if inner { "Inner" } else { "Outer" }
-        let width = std.i64.MAX
-        let pad = base
-        for s in board.segments {
-            if s.layer.starts_with("In") == inner { width = std.num.min(width, s.width_nm) }
-        }
-        for a in board.arcs {
-            if a.layer.starts_with("In") == inner { width = std.num.min(width, a.width_nm) }
-        }
-        for fp in board.footprints {
-            for p in fp.pads {
-                for l in p.layers {
-                    if l.ends_with(".Cu") {
-                        if l == "*.Cu" || l.starts_with("In") == inner {
-                            if p.clearance >= 0 { pad = std.num.min(pad, p.clearance) }
-                        }
-                    } else if inner {
-                        // KiCad includes non-copper pad layers in the inner minimum.
-                        pad = 0
-                    }
-                }
-            }
-        }
-        if inner { out.push_str(",") }
-        let pmm = kicad_cli.model.nm_to_mm_fixed(pad, 4)
-        out.push_str("\n    {\"Layers\":\"$group\",\"PadToPad\":$pmm,\"PadToTrack\":$pmm,\"TrackToTrack\":")
-        kicad_cli.model.push_nm_mm(mut out, gap, 4)
-        if width < std.i64.MAX {
-            out.push_str(",\"MinLineWidth\":")
-            kicad_cli.model.push_nm_mm(mut out, width, 4)
-        }
-        let zone = if inner { board.zone_inner } else { board.zone_outer }
-        if zone >= 0 {
-            let z = kicad_cli.model.nm_to_mm_fixed(zone, 4)
-            out.push_str(",\"TrackToRegion\":$z,\"RegionToRegion\":$z")
-        }
-        out.push_str("}")
-    }
-    out.push_str("\n  ],\n")
-}
-
-pub fn job_with_project(board: kicad_cli.model.BoardModel, layers: [str], protel_ext: bool, project: str) -> str {
-    let bb: kicad_cli.model.BBox = kicad_cli.model.edge_bbox(board, true)
-    let sx = if bb.valid { kicad_cli.model.nm_to_mm_fixed(bb.max_x - bb.min_x, 4) } else { "0.000" }
-    let sy = if bb.valid { kicad_cli.model.nm_to_mm_fixed(bb.max_y - bb.min_y, 4) } else { "0.000" }
-    let th = kicad_cli.model.nm_to_mm_fixed(board.thickness_nm, 4)
-    let out = std.bytes.Bytes.with_capacity(2048)
-    out.push_str("{\n")
-    out.push_str("  \"Header\": {\n")
-    out.push_str("    \"GenerationSoftware\": {\n")
-    out.push_str("      \"Vendor\": \"Backplane\",\n")
-    out.push_str("      \"Application\": \"kicad-blood\",\n")
-    out.push_str("      \"Version\": \"0.1.0\"\n")
-    out.push_str("    }\n")
-    out.push_str("  },\n")
-    out.push_str("  \"GeneralSpecs\": {\n")
-    out.push_str("    \"ProjectId\": {\n")
-    out.push_str("      \"Name\": ${std.json.encode(board.name)},\n")
-    out.push_str("      \"GUID\": \"${project_guid(board.name)}\",\n")
-    let revision = if board.revision.is_empty() { "rev?" } else { board.revision.clone() }
-    out.push_str("      \"Revision\": ${std.json.encode(revision)}\n")
-    out.push_str("    },\n")
-    out.push_str("    \"Size\": {\n")
-    out.push_str("      \"X\": ${sx},\n")
-    out.push_str("      \"Y\": ${sy}\n")
-    out.push_str("    },\n")
-    out.push_str("    \"LayerNumber\": ")
-    out.push_i64(board.copper_layers)
-    out.push_str(",\n")
-    if board.stack.is_empty() || !board.finish.is_empty() {
-        out.push_str("    \"Finish\": ")
-        out.push_str(std.json.encode(if board.finish.is_empty() { "None" } else { board.finish.clone() }))
-        out.push_str(",\n")
-    }
-    if board.impedance { out.push_str("    \"ImpedanceControlled\": true,\n") }
-    if board.edge_plating { out.push_str("    \"EdgePlating\": true,\n") }
-    out.push_str("    \"BoardThickness\": ${th}\n")
-    out.push_str("  },\n")
-    job_rules(mut out, board, project)
-    if board.stack.is_empty() {
-        let stack = default_stack(board)
-        stack_materials(mut out, stack.view_of(), false)
-    } else {
-        stack_materials(mut out, board.stack.view_of(), board.impedance)
-    }
-    out.push_str("  \"FilesAttributes\": [\n")
-    let i: u64 = 0
-    while i < layers.len() {
-        let lay = layers[i]
-        let fname = gerber_filename(board.name, lay, board.copper_layers, protel_ext)
-        let ff = x2_file_function(lay, board.copper_layers).replace("Profile,NP", "Profile").replace("Soldermask,", "SolderMask,").replace("Paste,", "SolderPaste,")
-        let fp = x2_file_polarity(lay)
-        out.push_str("    {\n")
-        out.push_str("      \"Path\": ${std.json.encode(fname)},\n")
-        out.push_str("      \"FileFunction\": \"${ff}\",\n")
-        out.push_str("      \"FilePolarity\": \"${fp}\"\n")
-        out.push_str("    }")
-        if i + 1 < layers.len() { out.push_byte(44) }
-        out.push_byte(10)
-        i = i + 1
-    }
-    out.push_str("  ]\n")
-    out.push_str("}\n")
-    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
-}
-
-
 test "translated Gerber positions preserve relative arc offsets and X2 field text" {
     let out = std.bytes.Bytes.new()
     let data = std.bytes.of_str("%TO.C,X100Y200*%\nX1230Y-3450D02*\nX1240Y-3460I10J-20D01*\n")
@@ -1313,53 +1127,6 @@ pub fn supports_overlay(name: str) -> bool {
     }
 }
 
-/// --board-plot-params replaces the CLI selection. All enabled copper layers
-/// are included regardless of their saved bits. Never silently omit overlays.
-pub fn board_plot(src: str, board: kicad_cli.model.BoardModel) -> Option<(GerberOptions, Vec<str>, Vec<str>)> {
-    let tree = kicad_sexpr.parse(src) catch { _ => return .None }
-    let .Some(setup) = kicad_sexpr.child(src, tree, 0, "setup") else { return .None }
-    let .Some(p) = kicad_sexpr.child(src, tree, setup, "pcbplotparams") else { return .None }
-    let mask = kicad_cli.model.child_arg(src,tree,p,"layerselection",0).lower().replace("_","")
-    if !mask.starts_with("0x") || mask.len() != 34 { return .None }
-    // A board can request a different plotter even for files with .gbr names.
-    let format = kicad_cli.model.child_arg(src,tree,p,"outputformat",0)
-    if !format.is_empty() && format != "1" { return .None }
-    let common = kicad_cli.model.child_arg(src,tree,p,"plot_on_all_layers_selection",0).lower().replace("_","")
-    let overlays: Vec<str> = []
-    if !common.is_empty() {
-        if !common.starts_with("0x") || common.len() != 34 { return .None }
-        let bits = common[2..common.len()]
-        let count: u64 = 0
-        for id in 0..128 { if selected(bits,id) { count += 1 } }
-        // KiCad plots technical layers bottom first, then the profile.
-        let order: [(u64, str); 7] = [(3,"B.Mask"),(15,"B.Paste"),(7,"B.SilkS"),(1,"F.Mask"),(13,"F.Paste"),(5,"F.SilkS"),(25,"Edge.Cuts")]
-        for pair in order {
-            if selected(bits,pair.0) { overlays.push(pair.1.clone()) }
-        }
-        if overlays.len() != count { return .None }
-    }
-    for key in ["disableapertmacros", "subtractmaskfromsilk", "plotframeref", "mirror", "psnegative"] {
-        if kicad_cli.model.child_arg(src,tree,p,key,0) == "yes" { return .None }
-    }
-    let layers: Vec<str> = []
-    for layer in board.layers {
-        if layer.name.ends_with(".Cu") { layers.push(layer.name.clone()); continue }
-        if layer.id < 0 || layer.id >= 128 { return .None }
-        if !selected(mask[2..mask.len()], layer.id.to_u64()) { continue }
-        if !supports_overlay(layer.name) { return .None }
-        layers.push(layer.name.clone())
-    }
-    if layers.is_empty() { return .None }
-    let opts = GerberOptions {
-        x2: kicad_cli.model.child_arg(src,tree,p,"usegerberattributes",0) != "no",
-        netlist: kicad_cli.model.child_arg(src,tree,p,"usegerberadvancedattributes",0) != "no",
-        protel_ext: kicad_cli.model.child_arg(src,tree,p,"usegerberextensions",0) == "yes",
-        drill_origin: kicad_cli.model.child_arg(src,tree,p,"useauxorigin",0) == "yes",
-        precision: if kicad_cli.model.child_arg(src,tree,p,"gerberprecision",0) == "5" { 5 } else { 6 },
-    }
-    .Some((opts, move layers, move overlays))
-}
-
 test "plot mask bit order" {
     assert selected("5755f5ff",25)
     assert !selected("5755f5ff",9)
@@ -1368,15 +1135,16 @@ test "plot mask bit order" {
 
 test "saved Gerber selection includes enabled copper even with no copper mask bits" {
     let src = r#"(kicad_pcb (version 20260901)
-        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (13 "F.Paste" user) (25 "Edge.Cuts" user))
         (setup (pcbplotparams (layerselection 0x00000000_00000000_00000000_00000008)
                (plot_on_all_layers_selection 0x00000000_00000000_00000000_02002020)
                (useauxorigin yes) (gerberprecision 5) (usegerberextensions yes)
                (usegerberadvancedattributes no))))"#
     let board = kicad_cli.model.parse_board(src, "demo")
-    let .Some(saved) = board_plot(src,board) else { assert false; return }
+    let .Some(saved) = selected_plot(src,board) else { assert false; return }
     assert saved.2.len() == 3 && saved.2[0] == "F.Paste" && saved.2[1] == "F.SilkS" && saved.2[2] == "Edge.Cuts"
     assert saved.0.drill_origin && saved.0.protel_ext && saved.0.precision == 5 && !saved.0.netlist
     assert saved.1.len() == 3 && saved.1.contains("F.Cu") && saved.1.contains("B.Cu") && saved.1.contains("B.Mask")
-    assert board_plot(src.replace("useauxorigin", "subtractmaskfromsilk"),board) is .None
+    let .Some(cut) = selected_plot(src.replace("useauxorigin", "subtractmaskfromsilk"),board) else { assert false; return }
+    assert cut.3 && !saved.3
 }

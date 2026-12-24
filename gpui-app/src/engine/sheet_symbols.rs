@@ -24,7 +24,7 @@ fn on_edge(at: XY, size: XY, p: XY) -> (XY, f64) {
 fn pin(name: &str, shape: &str, at: XY, angle: f64, size: f64) -> Sexpr {
     let side = if matches!(angle as i64, 0 | 90) { "right" } else { "left" };
     let effects = list("effects", [font(size), list("justify", [atom(side)])]);
-    list("pin", [quote(name), atom(shape), list("at", [num(at[0]), num(at[1]), num(angle)]), fresh(), effects])
+    list("pin", [quote(&sheet_settings::filed_name(name)), atom(shape), list("at", [num(at[0]), num(at[1]), num(angle)]), fresh(), effects])
 }
 fn add_pin(sheet: &mut Sexpr, pin: Sexpr) {
     let after = sheet.items().iter().rposition(|c| c.key() == "pin").or(sheet.items().iter().rposition(|c| c.key() == "property"));
@@ -32,7 +32,7 @@ fn add_pin(sheet: &mut Sexpr, pin: Sexpr) {
     sheet.items_mut().insert(i, pin);
 }
 fn has(sheet: &Sexpr, name: &str) -> bool {
-    sheet.all("pin").any(|p| p.arg(0) == name)
+    sheet.all("pin").any(|p| p.arg(0) == sheet_settings::filed_name(name))
 }
 
 /// Pins for these labels, outputs on the right and the rest on the left, below those there are.

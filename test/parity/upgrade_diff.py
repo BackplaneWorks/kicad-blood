@@ -84,18 +84,47 @@ def check(args):
     return src, native, bad, native and not untouched
 
 
+def check_force(args):
+    """--force writes a file again that KiCad has just written: both programs from the same bytes."""
+    i, src, tmp = args
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
+    kind = src.suffix[-3:]
+    out = []
+    for side in "ob":
+        folder = tmp / f"{i}f{side}"
+        folder.mkdir()
+        out.append(folder / src.name)
+    shutil.copy(src, out[0])
+    if subprocess.run([ORACLE, kind, "upgrade", "--force", out[0]], env=env, capture_output=True).returncode: return src, True, [], False
+    shutil.copy(out[0], out[1])
+    before = out[0].read_bytes()
+    said = [subprocess.run([cli, kind, "upgrade", *flags], env=env, capture_output=True, text=True)
+            for cli, flags in ((ORACLE, ["--force", out[0]]), (BIN, ["--force", out[1]] if i % 2 else [out[1], "--force"]))]
+    after = [f.read_bytes() for f in out]
+    # KiCad changes a few of its own files every time.
+    steady = after[0] == before
+    bad = [] if (said[0].returncode, said[0].stdout) == (said[1].returncode, said[1].stdout) else [f"--force: {said[1].stderr.strip()}"]
+    if steady and after[0] != after[1]: bad.append("--force writes another file")
+    return src, True, bad, False
+
+
 def main():
     if not QA.is_dir(): sys.exit(f"missing KiCad test files: {QA}")
     with tempfile.TemporaryDirectory(prefix="upgrade-", dir=os.environ.get("BP_TMP")) as t:
         work = [(i, f, Path(t)) for i, f in enumerate(cases())]
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check, work))
+            # Teardrops of these come in an order of KiCad's own.
+            again = [w for w in work if w[1].stem not in KNOWN | {"issue24175", "issue25580", "teardrop_spike", "reverse_via"}][::4]
+            forced = list(pool.map(check_force, again))
+    for src, _, why, _ in forced:
+        if why: print(f"FAIL {src}: {', '.join(why)}")
     bad = [r for r in results if r[2]]
     for src, _, why, _ in bad: print(f"FAIL {src}: {', '.join(why)}")
     native = sum(r[1] for r in results)
     migrated = sum(r[3] for r in results)
-    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge)")
-    sys.exit(bool(bad) or migrated < 15)
+    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge), {sum(not r[2] for r in forced)}/{len(forced)} with --force")
+    sys.exit(bool(bad) or any(r[2] for r in forced) or migrated < 15)
 
 
 main()

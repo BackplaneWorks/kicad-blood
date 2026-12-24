@@ -46,7 +46,7 @@ struct Class {
 #[derive(Clone, Default)]
 pub(super) struct Looks {
     own: HashMap<(u64, u64), Look>,
-    cells: HashMap<(u64, u64), Vec<CellStyle>>,
+    tables: HashMap<(u64, u64), TableStyle>,
     /// In the order that counts: the first that says something is followed. `Default` is last.
     classes: Vec<(String, Class)>,
     /// Which class nets of such a name are in, and which net by itself.
@@ -97,6 +97,63 @@ fn light(c: u32) -> f64 {
     0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) + 0.05
 }
 
+/// The scene shares an item ID between the table's outer lines, header
+/// and separators. The header uses the border stroke even on interior lines.
+#[derive(Clone)]
+struct TableStyle {
+    cells: Vec<CellStyle>,
+    border: Look,
+    inner: Look,
+    border_lines: HashSet<[[i64; 2]; 2]>,
+}
+
+impl TableStyle {
+    fn segment(a: XY, b: XY) -> [[i64; 2]; 2] {
+        let mut ends = [a, b].map(|p| p.map(|v| (v * 1e6).round() as i64));
+        ends.sort_unstable();
+        ends
+    }
+
+    fn read(table: &Sexpr) -> Option<Self> {
+        let cells = table.get("cells")?;
+        let columns = table.get("column_count")?.arg(0).parse::<usize>().ok()?;
+        let border = table.get("border");
+        let mut border_lines = HashSet::new();
+        let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut styles = Vec::new();
+        for (index, cell) in cells.all("table_cell").enumerate() {
+            let Some(style) = CellStyle::read(cell) else { continue };
+            let [l, t] = style.min;
+            let [r, b] = style.max;
+            bounds = [bounds[0].min(l), bounds[1].min(t), bounds[2].max(r), bounds[3].max(b)];
+            if index < columns && border.is_some_and(|n| n.flag("header")) {
+                border_lines.insert(Self::segment([r, t], [r, b]));
+                border_lines.insert(Self::segment([l, b], [r, b]));
+            }
+            if style.look != Look::default() {
+                styles.push(style);
+            }
+        }
+        let [l, t, r, b] = bounds;
+        if l >= r || t >= b { return None; }
+        if border.is_some_and(|n| n.flag("external")) {
+            for side in [[l, t], [r, t], [r, b], [l, b], [l, t]].windows(2) {
+                border_lines.insert(Self::segment(side[0], side[1]));
+            }
+        }
+        Some(Self {
+            cells: styles,
+            border: border.map(Look::read).unwrap_or_default(),
+            inner: table.get("separators").map(Look::read).unwrap_or_default(),
+            border_lines,
+        })
+    }
+
+    fn line(&self, a: XY, b: XY) -> Look {
+        if self.border_lines.contains(&Self::segment(a, b)) { self.border } else { self.inner }
+    }
+}
+
 /// A table has one scene item. Match its text anchors and filled rectangles to
 /// cells spatially, since empty cells and covered spans may emit no primitives.
 #[derive(Clone)]
@@ -126,7 +183,7 @@ impl CellStyle {
             look.fill = cell.get("fill").and_then(raw_color);
             look.words = cell.at(&["effects", "font"]).and_then(raw_color);
         }
-        (x < r && y < b && look != Look::default()).then_some(Self {
+        (x < r && y < b).then_some(Self {
             min: [x, y], max: [r, b], look,
         })
     }
@@ -413,9 +470,8 @@ impl Doc {
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
         let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
         self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
-        self.looks.cells = tree.all("table").filter_map(|table| {
-            let cells: Vec<_> = table.get("cells")?.all("table_cell").filter_map(CellStyle::read).collect();
-            (!cells.is_empty()).then_some((uuid_words(&table.get("uuid")?.arg(0))?, cells))
+        self.looks.tables = tree.all("table").filter_map(|table| {
+            Some((uuid_words(&table.get("uuid")?.arg(0))?, TableStyle::read(table)?))
         }).collect();
         self.looks.read_bodies(&tree);
         let mut mark = std::hash::DefaultHasher::new();
@@ -564,14 +620,20 @@ impl Doc {
             }
             return vec![(shape, cell_ink(ink, fill))];
         }
-        if t.kind == KB_ITEM_TEXT && !self.looks.cells.is_empty() && let Some(cells) = self.looks.cells.get(&(t.uuid_hi, t.uuid_lo)) {
+        if t.kind == KB_ITEM_TEXT && !self.looks.tables.is_empty() && let Some(table) = self.looks.tables.get(&(t.uuid_hi, t.uuid_lo)) {
+            if let Shape::Line(a, b, _) = &shape {
+                let line = table.line(*a, *b);
+                let style = line.style.unwrap_or((p.flags & KB_FLAG_DASHED != 0) as u8);
+                let color = line.color.unwrap_or(layer);
+                return dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)).collect();
+            }
             let anchor = match &shape {
                 Shape::Polygon(v, _) if v.len() >= 4 && p.flags & KB_FLAG_FILLED != 0 =>
                     Some([(v[0][0] + v[2][0]) / 2., (v[0][1] + v[2][1]) / 2.]),
                 _ if shape.is_text() => Some(xy(p.x0, p.y0)),
                 _ => None,
             };
-            if let Some(cell) = anchor.and_then(|at| cells.iter().find(|c| c.contains(at))) {
+            if let Some(cell) = anchor.and_then(|at| table.cells.iter().find(|c| c.contains(at))) {
                 let ink = cell.look.words.unwrap_or(layer);
                 let color = match (shape.is_text(), cell.look.fill) {
                     (true, Some(fill)) => cell_ink(ink, fill),
@@ -671,7 +733,7 @@ fn table_cell_contrast_uses_its_own_background() {
 fn table_cell_ignores_hidden_spans_and_unstyled_cells() {
     for fields in ["(span 0 0) (fill (type color) (color 10 20 30 1))", "(fill (type none))"] {
         let cell = sexpr::parse(&format!(r#"(table_cell "" (at 0 0) (size 10 10) {fields})"#)).unwrap();
-        assert!(CellStyle::read(&cell).is_none());
+        assert!(CellStyle::read(&cell).is_none_or(|c| c.look == Look::default()));
     }
 }
 
@@ -687,4 +749,23 @@ fn sheet_background_preserves_dark_and_transparent_colours() {
     let white = read("255 255 255 1.0000").unwrap();
     let pin = cell_ink(0xaacfffff, white);
     assert!(light(white >> 8) >= 4.5 * light(pin >> 8));
+}
+
+#[test]
+fn header_and_external_lines_share_the_border_stroke() {
+    let table = sexpr::parse(r#"(table (column_count 2)
+        (border (header yes) (external yes) (stroke (type solid) (color 120 26 24 1)))
+        (separators (rows yes) (cols yes) (stroke (type dot)))
+        (cells
+            (table_cell "" (at 1 1) (size 5 2))
+            (table_cell "" (at 6 1) (size 5 2))
+            (table_cell "" (at 1 3) (size 5 2))
+            (table_cell "" (at 6 3) (size 5 2))))"#).unwrap();
+    let style = TableStyle::read(&table).unwrap();
+    assert!(style.cells.is_empty());
+    assert!(style.border.color.is_some());
+    assert_eq!(style.line([1., 5.], [11., 5.]), style.border);
+    assert_eq!(style.line([6., 3.], [6., 1.]), style.border);
+    assert_eq!(style.line([11., 3.], [6., 3.]), style.border);
+    assert_eq!(style.line([6., 3.], [6., 5.]).style, Some(2));
 }

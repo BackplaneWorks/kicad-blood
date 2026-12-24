@@ -365,6 +365,7 @@ trait Session {
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
+    fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -512,6 +513,11 @@ impl Document {
     pub fn child(&mut self, address: &str) -> Result<Child, String> {
         let _turn = self.turn()?;
         self.engine.child(address)
+    }
+    /// What a setting of a schematic's item can be, when it is one of a few.
+    pub fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
+        let _turn = agents::person();
+        self.engine.sheet_choices(id, key, now)
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
@@ -1068,6 +1074,7 @@ pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
 pub(crate) use blood::tidy_drawings;
 pub use blood::corner_cuts::Tally;
+pub(crate) use blood::plates::choices as plate_choices;
 pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
