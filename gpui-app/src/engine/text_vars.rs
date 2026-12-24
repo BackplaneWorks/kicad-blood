@@ -221,7 +221,7 @@ pub(crate) fn of_project(project: &Value) -> Vec<(String, String)> {
 }
 
 /// What `name` of a part says.
-fn of_part(n: &Sexpr, reference: Option<String>, name: &str) -> Option<String> {
+pub(crate) fn of_part(n: &Sexpr, reference: Option<String>, name: &str) -> Option<String> {
     let property = |name: &str| n.all("property").find(|p| p.arg(0).eq_ignore_ascii_case(name)).map(|p| p.arg(1));
     // Boards before KiCad 8 have these two as texts.
     let old = |name: &str| n.all("fp_text").find(|t| t.arg(0) == name).map(|t| t.arg(1));
@@ -329,8 +329,11 @@ impl Doc {
             match found {
                 Some((n, r)) => Some(of_part(&n, r.clone(), field).unwrap_or_else(|| format!("<Unresolved: {}:{field}>", r.unwrap_or_default()))),
                 None if self.kind == KB_DOC_BOARD => Some(format!("<Unresolved: {name}>")),
-                // The part may be on another sheet.
-                None => None,
+                // Only ask the hierarchy for names this scene actually uses.
+                None => {
+                    self.remote_keys.borrow_mut().insert(name.to_owned());
+                    self.remote.get(name).cloned()
+                }
             }
         });
         if !expanded.contains("@{") {
@@ -359,6 +362,12 @@ mod tests {
         doc.place.page = "4".into();
         assert_eq!(doc.spelled(label, "", None, &vars), "Out17");
         assert_eq!(doc.spelled(r"\@{1+2}", "", None, &vars), "@{1+2}");
+        let vars = std::cell::OnceCell::from(super::Vars { names: Default::default(), parts: Default::default() });
+        let expr = "@{2*${R12:VALUE}}";
+        assert_eq!(doc.spelled(expr, "", None, &vars), expr);
+        assert!(doc.remote_keys.borrow().contains("R12:VALUE"));
+        std::sync::Arc::make_mut(&mut doc.remote).insert("R12:VALUE".into(), "45".into());
+        assert_eq!(doc.spelled(expr, "", None, &vars), "90");
         doc.kind = super::KB_DOC_BOARD;
         assert_eq!(doc.spelled("${LAYER} @{2+3}", "F.Cu", None, &vars), "F.Cu 5");
     }

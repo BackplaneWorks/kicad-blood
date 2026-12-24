@@ -176,3 +176,135 @@ mod tests {
         }
     }
 }
+
+/// A sheet can refer to parts in other copies of itself, or in files never opened.
+/// Reparse only when the requested names, instances, or sources have changed.
+#[derive(PartialEq)]
+pub(super) struct FieldSources {
+    keys: std::collections::BTreeSet<String>,
+    files: Vec<(PathBuf, Vec<String>, Option<u64>, Option<crate::engine::Stamp>)>,
+}
+
+fn collect_fields(
+    root: &Sexpr, project: &str, copies: &[String], keys: &std::collections::BTreeSet<String>,
+    values: &mut HashMap<String, String>,
+) {
+    for symbol in root.all("symbol") {
+        let Some(id) = symbol.get("uuid").map(|n| n.arg(0)) else { continue };
+        for path in copies {
+            let reference = match symbol.get("instances") {
+                Some(_) => crate::engine::reference_unit(symbol, project, Some(path)).map(|r| r.0),
+                None => crate::engine::part_field(symbol, None, "REFERENCE"),
+            };
+            let Some(reference) = reference else { continue };
+            let full = format!("{path}/{id}");
+            for key in keys {
+                let Some((address, field)) = key.split_once(':') else { continue };
+                if address.eq_ignore_ascii_case(&reference)
+                    || address.trim_start_matches('/').eq_ignore_ascii_case(full.trim_start_matches('/'))
+                {
+                    values.entry(key.clone()).or_insert_with(|| {
+                        crate::engine::part_field(symbol, Some(reference.clone()), field)
+                            .unwrap_or_else(|| format!("<Unresolved: {reference}:{field}>"))
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn follow_fields(
+    tree: &HierarchyTree, project: &str, sheet: &mut Sheet, parked: &mut HashMap<PathBuf, Sheet>,
+) -> Result<(), String> {
+    let keys = sheet.doc.remote_keys();
+    if keys.is_empty() {
+        sheet.field_sources = None;
+        return Ok(());
+    }
+    let mut sources = FieldSources { keys, files: Vec::new() };
+    for file in tree.unique_files() {
+        let copies = tree.find_by_file(&file).into_iter().filter(|n| !n.looped)
+            .map(|n| tree.kicad_instance_path(n)).collect();
+        let live = std::iter::once(&mut *sheet).chain(parked.values_mut())
+            .find(|s| is_file(&file, s.doc.path()));
+        let revision = live.map(|s| s.doc.field_revision()).transpose()?;
+        let stamp = crate::engine::Stamp::of(&file);
+        sources.files.push((file, copies, revision, stamp));
+    }
+    if sheet.field_sources.as_ref() == Some(&sources) {
+        return Ok(());
+    }
+    let mut values = HashMap::new();
+    for (file, copies, _, _) in &sources.files {
+        let text = match std::iter::once(&mut *sheet).chain(parked.values_mut()).find(|s| is_file(file, s.doc.path())) {
+            Some(s) => s.doc.text()?,
+            None => match std::fs::read_to_string(file) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        if let Ok(root) = sexpr::parse(&text) {
+            collect_fields(&root, project, copies, &sources.keys, &mut values);
+        }
+    }
+    if sheet.doc.show_remote(values)? {
+        sheet.refresh()?;
+    }
+    sheet.field_sources = Some(sources);
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn cross_sheet_fields_follow_instances_and_unsaved_values() {
+    let copies = ["/root/a".into(), "/root/b".into()];
+    let keys = ["R22:VALUE", "/root/b/id:REFERENCE", "root/a/id:REFERENCE", "R1:VALUE", "R21:Missing"]
+        .map(String::from).into_iter().collect();
+    for value in ["10k", "47k"] {
+        let root = sexpr::parse(&format!(r#"(kicad_sch (symbol (uuid "id")
+            (property "Reference" "R1") (property "Value" "{value}")
+            (instances (project "demo"
+                (path "/root/a" (reference "R21"))
+                (path "/root/b" (reference "R22"))))))"#)).unwrap();
+        let mut values = HashMap::new();
+        collect_fields(&root, "demo", &copies, &keys, &mut values);
+        assert_eq!(values["R22:VALUE"], value);
+        assert_eq!(values["/root/b/id:REFERENCE"], "R22");
+        assert_eq!(values["root/a/id:REFERENCE"], "R21");
+        assert_eq!(values["R21:Missing"], "<Unresolved: R21:Missing>");
+        assert!(!values.contains_key("R1:VALUE"));
+    }
+}
+
+#[core::prelude::v1::test]
+#[ignore = "KICAD_TEST_FILE=issue24044.kicad_sch, Blood engine"]
+fn cross_sheet_live_fields() {
+    use crate::canvas::Shape;
+    let tree = HierarchyTree::from_root(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
+    let open = |file: &Path| {
+        let mut doc = Document::open(file).unwrap();
+        let scene = doc.scene().unwrap();
+        Sheet::new((doc, scene, vec![], vec![], None))
+    };
+    let mut root = open(&tree.root_file);
+    let mut parked = HashMap::new();
+    let text = "Other=${R4:VALUE}";
+    root.doc.apply(&Edit::Text { layer: String::new(), at: [55., 55.], text: text.into(), height: 1., pen: None }).unwrap();
+    root.refresh().unwrap();
+    let check = |root: &mut Sheet, parked: &mut HashMap<PathBuf, Sheet>, expected: &str| {
+        follow_fields(&tree, "issue24044", root, parked).unwrap();
+        assert!(root.doc.scene().unwrap().items().iter().any(|item| match &item.shape {
+            Shape::Strokes(_, _, _, t) | Shape::Text(_, t, ..) => t == expected,
+            _ => false,
+        }), "missing {expected}");
+        assert!(root.doc.text().unwrap().contains(text));
+    };
+    check(&mut root, &mut parked, "Other=R");
+    let path = tree.root_file.with_file_name("channels.kicad_sch");
+    let mut child = open(&path);
+    let id = child.doc.find("97ecaf85-c6c2-4f60-8f56-32ec0e6c2cc9").unwrap();
+    child.doc.apply(&Edit::SetProperty { id, key: "Value".into(), value: "47k".into() }).unwrap();
+    parked.insert(path.clone(), child);
+    check(&mut root, &mut parked, "Other=47k");
+    parked.get_mut(&path).unwrap().doc.undo().unwrap();
+    check(&mut root, &mut parked, "Other=R");
+}

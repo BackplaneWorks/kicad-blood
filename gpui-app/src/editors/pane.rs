@@ -128,6 +128,7 @@ struct Sheet {
     warned: bool,
     /// The revision on the canvas.
     shown: u64,
+    field_sources: Option<sheet_pages::FieldSources>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -322,7 +323,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1880,6 +1881,9 @@ impl KicadBloodPane {
                     Some(Ok(true)) => caught = caught.and(sheet.refresh()),
                     Some(Err(e)) => caught = Err(e),
                     _ => {}
+                }
+                if let Some(tree) = self.hierarchy.tree.as_ref() {
+                    caught = caught.and(sheet_pages::follow_fields(tree, &project, sheet, &mut self.parked_schematics));
                 }
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
