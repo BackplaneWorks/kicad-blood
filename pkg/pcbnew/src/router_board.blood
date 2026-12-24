@@ -414,6 +414,8 @@ pub struct Snapshot {
     priv configured: Vec<RuleBoard> = [],
     priv local_index: Vec<BoardIndex> = [],
     priv local_rules: str = "",
+    priv local_project: str = "",
+    priv local_setup: Vec<pcbnew.board.Setup> = [],
 }
 
 pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
@@ -422,26 +424,47 @@ pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
         limits: BoardLimits { copper: -1, edge: -1, hole: -1 } }
 }
 
+// Keep the source revision independent of the selected project. Resolve the
+// net classes and index reach under exactly the setup used by query_shape.
+priv fn local_index(mut snap: Snapshot,q: BoardQuery) -> bool {
+    if !snap.local_index.is_empty() && snap.local_rules == q.rules && snap.local_project == q.project &&
+       snap.local_index[0].limits == limits_of(q) && snap.local_index[0].drill == q.drill { return true }
+    let root = std.json.Value.parse(if q.project.is_empty() { "{}" } else { q.project }) catch { std.json.Bad { .. } => { return false } }
+    if root.get_view("text_variables") is .Some(vars) {
+        if vars is .Object { keys, values } { if keys.len() > 0 || !snap.board.symbols.is_empty() { return false } }
+    }
+    if root.get_view("component_class_settings") is .Some(classes) {
+        if classes.get_view("assignments") is .Some(rows) && rows.len() > 0 { return false }
+    }
+    let original = snap.board.setup.clone()
+    pcbnew.board.apply_project_setup(mut snap.board.setup,root)
+    let ready = false
+    if pcbnew.rules.route_local(snap.board,q.rules,root) is .Some(r) {
+        if r.notes.is_empty() {
+            snap.local_index = [compiled_index(snap.board,q,move r)]
+            snap.local_setup = [snap.board.setup.clone()]
+            snap.local_rules = q.rules.clone()
+            snap.local_project = q.project.clone()
+            ready = true
+        }
+    }
+    snap.board.setup = move original
+    ready
+}
+
 pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
     let q = std.json.decode<BoardQuery>(input)?
     if !valid_query(q) { return .None }
     if configured(q) && !snap.configured.is_empty() && matches_query(snap.configured[0],q) {
         return configured_preview(mut snap.configured[0],walk_mode,move q)
     }
-    if configured(q) && q.project.is_empty() && !q.shove {
-        // Ordinary rule queries only append temporary candidate geometry.
-        // Keep one index, without cloning the entire editable board.
-        if snap.local_rules != q.rules || snap.local_index.is_empty() ||
-           snap.local_index[0].limits != limits_of(q) || snap.local_index[0].drill != q.drill {
-            if pcbnew.rules.route_local(snap.board,q.rules) is .Some(r) {
-                if !r.notes.is_empty() { return .None }
-                snap.local_index = [compiled_index(snap.board,q,r)]
-                snap.local_rules = q.rules.clone()
-            } else { snap.local_index.clear() }
-        }
-        if !snap.local_index.is_empty() {
-            return query_shape(mut snap.board,snap.local_index[0],walk_mode,move q)
-        }
+    if configured(q) && !q.shove && local_index(mut snap,q) {
+        if q.project.is_empty() { return query_shape(mut snap.board,snap.local_index[0],walk_mode,move q) }
+        let original = snap.board.setup.clone()
+        snap.board.setup = snap.local_setup[0].clone()
+        let result = query_shape(mut snap.board,snap.local_index[0],walk_mode,move q)
+        snap.board.setup = move original
+        return result
     }
     if !prepare_snapshot(mut snap,q) { return .None }
     if configured(q) { return configured_preview(mut snap.configured[0],walk_mode,move q) }
