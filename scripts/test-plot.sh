@@ -85,3 +85,11 @@ if python3 -c 'import fontTools' 2> /dev/null && [ -f /usr/share/fonts/truetype/
     python3 "$ROOT/test/parity/font_folder.py" "$seen/some" bare
     FONTCONFIG_FILE="$seen/some.conf" python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
 fi
+# Shapes of a variable font: the only one installed, so that bold text takes its bold shape.
+vary='/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf'
+if [ -f "$vary" ]; then
+    mkdir -p "$seen/vary"
+    cp "$vary" "$seen/vary"
+    printf '<?xml version="1.0"?><fontconfig><dir>%s/vary</dir><cachedir>%s/cache3</cachedir></fontconfig>' "$seen" "$seen" > "$seen/vary.conf"
+    FONTCONFIG_FILE="$seen/vary.conf" python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
+fi
