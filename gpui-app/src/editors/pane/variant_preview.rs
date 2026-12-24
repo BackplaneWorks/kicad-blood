@@ -137,8 +137,17 @@ impl KicadBloodPane {
         let root = tree.root_file.parent().unwrap_or(Path::new("."));
         let (sheet, changes, labels) =
             project_sheet(sheet, file, root, &project, &here, variant, inherited)?;
-        let mut scene =
-            Document::preview_sheet(&sheet.to_file(), file, root, &project, &here, variant)?;
+        let place = super::super::sheet_pages::place(tree, &self.hierarchy.active_path)
+            .ok_or("Active sheet instance is unavailable")?;
+        let mut scene = Document::preview_sheet(
+            &sheet.to_file(),
+            file,
+            root,
+            &project,
+            &here,
+            variant,
+            place,
+        )?;
         scene.set_page_instance(&self.hierarchy);
         let name = if variant.is_empty() {
             "Base design"
@@ -184,16 +193,62 @@ fn alternate_preview() {
         )
         .unwrap();
         assert_eq!(rect.is_some(), !variant.is_empty());
-        let scene =
-            Document::preview_sheet(&copy.to_file(), &file, dir, "issue25869", &path, variant)
-                .unwrap();
+        let scene = Document::preview_sheet(
+            &copy.to_file(),
+            &file,
+            dir,
+            "issue25869",
+            &path,
+            variant,
+            Default::default(),
+        )
+        .unwrap();
         let tokens = copy.to_file().replace(
             &format!("\"{expected}\""),
             "\"Build ${VARIANTNAME}/${VARIANT}!${VARIANT_DESC}\"",
         );
-        let rendered =
-            Document::preview_sheet(&tokens, &file, dir, "issue25869", &path, variant).unwrap();
+        let rendered = Document::preview_sheet(
+            &tokens,
+            &file,
+            dir,
+            "issue25869",
+            &path,
+            variant,
+            Default::default(),
+        )
+        .unwrap();
         let label = format!("Build {variant}/{variant}!");
+        let location = copy.to_file().replace(
+            &format!("\"{expected}\""),
+            "\"${#}/${##} ${SHEETNAME} ${SHEETPATH}\"",
+        );
+        for (page, name) in [("2", "A"), ("B3", "B")] {
+            let place = crate::engine::Place {
+                page: page.into(),
+                count: "3".into(),
+                name: name.into(),
+                path: format!("/{name}/"),
+                inner: vec![],
+            };
+            let located =
+                Document::preview_sheet(&location, &file, dir, "issue25869", &path, variant, place)
+                    .unwrap();
+            let shown = format!("{page}/3 {name} /{name}/");
+            assert!(
+                located
+                    .items()
+                    .iter()
+                    .any(|item| matches!(&item.shape,canvas::Shape::Strokes(_,_,_,s) if s==&shown))
+            );
+            if let Some(dir) = std::env::var_os("KB_VARIANT_SHOTS") {
+                let png = canvas::capture_png(&located, ([112., 89.], 33.), 960, 500).unwrap();
+                std::fs::write(
+                    PathBuf::from(dir).join(format!("page-{name}-{variant}.png")),
+                    png,
+                )
+                .unwrap();
+            }
+        }
         if let Some(dir) = std::env::var_os("KB_VARIANT_SHOTS") {
             let png = canvas::capture_png(&rendered, ([112., 89.], 33.), 960, 500).unwrap();
             std::fs::write(
