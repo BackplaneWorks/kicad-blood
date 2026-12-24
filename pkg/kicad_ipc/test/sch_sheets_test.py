@@ -66,8 +66,33 @@ def sheet_refs(argv):
                 m = one(a, 2)
                 return one(one(one(m, 7), 3), 5).decode(), one(one(m, 13), 1)
 
+            def all_symbols(path_filter=b""):
+                spec = ufield(1, 1) + project + path_filter
+                st, why, _, response = c.send("kiapi.common.commands.GetItems", ld(1, ld(1, spec)) + ufield(2, 35))
+                assert st == "AS_OK", (argv[0], st, why)
+                result = {}
+                for n, _, item in fields(response):
+                    if n != 3:
+                        continue
+                    msg = one(item, 2)
+                    uid = one(one(msg, 1), 1).decode()
+                    path = one(msg, 2)
+                    human = one(path, 2).decode().strip("/")
+                    ids = [one(v, 1).decode() for k, _, v in fields(path) if k == 1]
+                    assert ids == [top, by_name[human]], (human, ids)
+                    key = (human, uid)
+                    assert key not in result, key
+                    result[key] = named(item)
+                return result
+
             def look():
-                seen.append({(name, u): named(a) for u, name in subs for u, a in symbols(u).items() if u != MADE})
+                # Query the hierarchy before the first targeted read, and
+                # again after every unsaved instance reference/unit change.
+                all_uses = all_symbols()
+                assert len(all_uses) == 1888 and len({u for _, u in all_uses}) == 907
+                targeted = {(name, uid): named(a) for sub, name in subs for uid, a in symbols(sub).items()}
+                assert all_uses == targeted, (argv[0], len(all_uses), len(targeted))
+                seen.append(all_uses)
 
             def send(command, sub, a, ref, unit=None, uid=None):
                 m = one(a, 2)
@@ -85,6 +110,20 @@ def sheet_refs(argv):
             by_name = {name: u for u, name in subs}
             ch3, ch4 = by_name["Channel 3"], by_name["Channel 4"]
             look()
+            assert not all_symbols(ld(3, ld(1, ld(1, top)))), "explicit root must stay scoped"
+            # Queries with no item type include the same graphics as
+            # KOT_SCH_SHAPE. A repeated sheet repeats its graphics too.
+            def query(kinds):
+                header = ld(1, ld(1, ufield(1, 1) + project))
+                st, why, _, reply = c.send("kiapi.common.commands.GetItems", header + kinds)
+                assert st == "AS_OK", (argv[0], st, why)
+                return [v for n, _, v in fields(reply) if n == 3]
+
+            everything = query(b"")
+            graphics = sorted(query(ufield(2, 24)))
+            assert len(everything) == 8744 and len(graphics) == 189, (len(everything), len(graphics))
+            assert graphics == sorted(v for v in everything if one(v, 1).endswith(b".SchematicGraphicShape"))
+            seen.append(graphics)
             send("UpdateItems", ch3, symbols(ch3)[Q217], "Q9417")
             look()
             # The header names the use; the sheet path inside the item does not.
@@ -210,8 +249,15 @@ def main():
             assert nng_call(s, "kiapi.common.commands.CloseDocument", root_doc)[0]
             assert nng_call(s, "kiapi.common.commands.OpenDocument", ufield(1, 1) + ld(2, str(root_sch)))[0]
 
-            # 7) Symbol UpdateItems regression on QPP subsheet (using returned SymbolInstance.sheet_path)
-            # KOT_SCH_SYMBOL = 35
+            # 7a) Multi-sheet BeginCommit / EndCommit(CMA_DROP) on lazily opened child sheet:
+            # BeginCommit on root -> UpdateItems on child -> EndCommit(CMA_DROP) -> SaveDocument
+            # must leave ZERO mutations in memory or on disk.
+            power_before_drop = power_sch.read_bytes()
+            st_bc, _, bc_rep = nng_call(s, "kiapi.common.commands.BeginCommit", ld(1, root_doc))
+            assert st_bc == 1, f"BeginCommit on root schematic failed: {st_bc}"
+            commit_id = next(v for fn, _, v in fields(bc_rep) if fn == 1)
+
+            # Now lazily open power.kicad_sch inside the open root commit and edit a symbol
             st_sym, _, gi_sym = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_power) + ufield(2, 35))
             assert st_sym == 1, f"GetItems(SYMBOL) on power.kicad_sch failed: {st_sym}"
             sym_anys = [v for fn, _, v in fields(gi_sym) if fn == 3]
@@ -224,19 +270,72 @@ def main():
             assert sym_sp, "returned SymbolInstance missing sheet_path"
             sp_uuids = [v for fn, _, v in fields(sym_sp) if fn == 1]
             assert len(sp_uuids) == 2, f"expected 2-segment SheetPath for subsheet, got {len(sp_uuids)}"
-            # Round-trip the exact returned sheet_path in header.document.sheet_path for UpdateItems
             doc_from_sym = ufield(1, 1) + ld(3, sym_sp)
             hdr_from_sym = ld(1, doc_from_sym)
-            # Update position (field 3) and Value field (field 8 -> Field { text=3(Text { value=5 }) })
+
+            drop_sym_pb = ld(1, sym_id) + ld(2, sym_sp) + ld(8, ld(3, ld(5, "DROPPED_SUBSHEET_VAL")))
+            st_ud, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_sym) + ld(2, ld(1, sym_url) + ld(2, drop_sym_pb)))
+            assert st_ud == 1, f"UpdateItems inside root commit failed: {st_ud}"
+            # Staged value is visible to the actor before drop
+            st_gs, _, gi_staged = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_sym) + ufield(2, 35))
+            assert st_gs == 1 and b"DROPPED_SUBSHEET_VAL" in gi_staged, "staged child edit not visible inside commit"
+
+            # EndCommit(CMA_DROP = 2) on root must discard the child edit completely
+            st_ec, _, _ = nng_call(s, "kiapi.common.commands.EndCommit", ld(1, commit_id) + ufield(2, 2) + ld(4, root_doc))
+            assert st_ec == 1, f"EndCommit(CMA_DROP) on root failed: {st_ec}"
+            st_gd, _, gi_dropped = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_sym) + ufield(2, 35))
+            assert st_gd == 1 and b"DROPPED_SUBSHEET_VAL" not in gi_dropped, "CMA_DROP leaked child edit in memory!"
+            assert nng_call(s, "kiapi.common.commands.SaveDocument", root_doc)[0] == 1
+            assert nng_call(s, "kiapi.common.commands.SaveDocument", ld(1, doc_from_sym))[0] == 1
+            assert b"DROPPED_SUBSHEET_VAL" not in power_sch.read_bytes(), "CMA_DROP wrote abandoned edit to disk!"
+            assert power_sch.read_bytes() == power_before_drop, "CMA_DROP modified power.kicad_sch on disk!"
+
+            # 7b) Multi-sheet BeginCommit / EndCommit(CMA_COMMIT = 1) across TWO child sheets
+            # (power.kicad_sch + mcu.kicad_sch), followed by single-step v2 UndoActor & RedoActor.
+            mcu_sch = power_sch.parent / "mcu.kicad_sch"
+            mcu_before = mcu_sch.read_bytes()
+            doc_mcu = ufield(1, 1) + ld(3, ld(2, "/MCU/"))
+            hdr_mcu = ld(1, doc_mcu)
+            st_ms, _, gi_mcu = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_mcu) + ufield(2, 35))
+            assert st_ms == 1, f"GetItems(SYMBOL) on mcu.kicad_sch failed: {st_ms}"
+            mcu_any = next(v for fn, _, v in fields(gi_mcu) if fn == 3)
+            mcu_url = next(v.decode() for fn, _, v in fields(mcu_any) if fn == 1)
+            mcu_pb = next(v for fn, _, v in fields(mcu_any) if fn == 2)
+            mcu_id = next(v for fn, _, v in fields(mcu_pb) if fn == 1)
+            mcu_sp = next(v for fn, _, v in fields(mcu_pb) if fn == 2)
+            hdr_from_mcu = ld(1, ufield(1, 1) + ld(3, mcu_sp))
+
+            st_bc2, _, bc_rep2 = nng_call(s, "kiapi.common.commands.BeginCommit", ld(1, root_doc))
+            assert st_bc2 == 1
+            commit_id2 = next(v for fn, _, v in fields(bc_rep2) if fn == 1)
             new_pos = ufield(1, 127000000) + ufield(2, 76200000)
             new_val = ld(3, ld(5, "UPDATED_SUBSHEET_VAL"))
             upd_sym_pb = ld(1, sym_id) + ld(2, sym_sp) + ld(3, new_pos) + ld(8, new_val)
             upd_sym_any = ld(1, sym_url) + ld(2, upd_sym_pb)
             st_u, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_sym) + ld(2, upd_sym_any))
-            assert st_u == 1, f"UpdateItems(SYMBOL) on power.kicad_sch with returned sheet_path failed: {st_u}"
-            st_sv3, _, _ = nng_call(s, "kiapi.common.commands.SaveDocument", ld(1, doc_from_sym))
-            assert st_sv3 == 1, f"SaveDocument after symbol UpdateItems failed: {st_sv3}"
-            assert b"UPDATED_SUBSHEET_VAL" in power_sch.read_bytes(), "updated symbol Value missing on disk"
+            assert st_u == 1, f"UpdateItems(SYMBOL) on power.kicad_sch failed: {st_u}"
+            upd_mcu_pb = ld(1, mcu_id) + ld(2, mcu_sp) + ld(8, ld(3, ld(5, "UPDATED_MCU_VAL")))
+            st_um, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_mcu) + ld(2, ld(1, mcu_url) + ld(2, upd_mcu_pb)))
+            assert st_um == 1, f"UpdateItems(SYMBOL) on mcu.kicad_sch failed: {st_um}"
+            st_ec2, _, _ = nng_call(s, "kiapi.common.commands.EndCommit", ld(1, commit_id2) + ufield(2, 1) + ld(3, "multi-sheet commit") + ld(4, root_doc))
+            assert st_ec2 == 1, f"EndCommit(CMA_COMMIT) on root failed: {st_ec2}"
+
+            # Single v2.UndoActor must undo BOTH power.kicad_sch and mcu.kicad_sch in one step!
+            st_un, _, un_rep = nng_call(s, "kiapi.backplane.v2.UndoActor", ld(1, '{"doc_id":"sch"}'))
+            assert st_un == 1, f"v2.UndoActor failed: {st_un}"
+            st_gp1, _, gi_p1 = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_sym) + ufield(2, 35))
+            st_gm1, _, gi_m1 = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_mcu) + ufield(2, 35))
+            assert st_gp1 == 1 and b"UPDATED_SUBSHEET_VAL" not in gi_p1, "single UndoActor did not undo power.kicad_sch!"
+            assert st_gm1 == 1 and b"UPDATED_MCU_VAL" not in gi_m1, "single UndoActor did not undo mcu.kicad_sch!"
+
+            # Single v2.RedoActor must restore BOTH power.kicad_sch and mcu.kicad_sch in one step!
+            st_re, _, re_rep = nng_call(s, "kiapi.backplane.v2.RedoActor", ld(1, '{"doc_id":"sch"}'))
+            assert st_re == 1, f"v2.RedoActor failed: {st_re}"
+            st_sv3, _, _ = nng_call(s, "kiapi.common.commands.SaveDocument", root_doc)
+            assert st_sv3 == 1, f"SaveDocument after multi-sheet commit+redo failed: {st_sv3}"
+            assert b"UPDATED_SUBSHEET_VAL" in power_sch.read_bytes(), "redone power.kicad_sch Value missing on disk"
+            assert b"UPDATED_MCU_VAL" in mcu_sch.read_bytes(), "redone mcu.kicad_sch Value missing on disk"
+            assert mcu_sch.read_bytes() != mcu_before
             assert root_sch.read_bytes() == root_before, "ROOT schematic mutated by subsheet symbol UpdateItems!"
 
             # 8) Symbol UpdateItems regression on a root schematic (FM1 root FID1 case)

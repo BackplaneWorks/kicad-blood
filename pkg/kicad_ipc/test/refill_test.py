@@ -15,11 +15,7 @@ from kipc import fields, ld, one
 from zone_test import ORACLE, session, zones
 
 
-KNOWN = {
-    "private_band_c_flex.kicad_pcb": "hatched zones are poured solid",
-    "private_middle.kicad_pcb": "hatched zones are poured solid or lost",
-    "private_pod.kicad_pcb": "one teardrop is lost",
-}
+KNOWN = {}
 
 
 def signed(v):

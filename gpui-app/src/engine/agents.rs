@@ -23,9 +23,10 @@ use std::{
 struct Turns {
     owner: Option<ThreadId>,
     depth: usize,
-    people: usize,
+    /// People's threads that wait for theirs.
+    people: Vec<ThreadId>,
 }
-static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: 0 });
+static TURNS: Mutex<Turns> = Mutex::new(Turns { owner: None, depth: 0, people: Vec::new() });
 static NEXT: Condvar = Condvar::new();
 
 /// The documents are this thread's until it is dropped. A thread may take it again.
@@ -49,11 +50,13 @@ fn take(person: bool) -> Turn {
     let me = std::thread::current().id();
     let mut t = lock(&TURNS);
     if t.owner != Some(me) {
-        t.people += usize::from(person);
-        while t.owner.is_some() || (!person && t.people > 0) {
+        if person {
+            t.people.push(me);
+        }
+        while t.owner.is_some() || (!person && !t.people.is_empty()) {
             t = NEXT.wait(t).unwrap_or_else(|e| e.into_inner());
         }
-        t.people -= usize::from(person);
+        t.people.retain(|p| *p != me);
         t.owner = Some(me);
     }
     t.depth += 1;
@@ -148,6 +151,35 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
         desk.closed.push(doc);
     }
 }
+pub(super) fn saved_stamp(doc: u64) -> Option<Stamp> {
+    lock(&DESK).docs.iter().find(|d| d.doc == doc)?.stamp
+}
+
+// A SaveDocument on a schematic root may write several open sheets. Check each
+// changed file against the exact live writer output while still holding the
+// request turn. A rejected request or a third-party rewrite must not silently
+// authorize the next human save to overwrite a different version.
+fn remember_api_saves(a: Api) {
+    let mut desk = lock(&DESK);
+    for entry in &mut desk.docs {
+        if !matches!(entry.state, State::Attached) {
+            continue;
+        }
+        let Some(stamp) = Stamp::of(&entry.path) else { continue };
+        if Some(stamp) == entry.stamp {
+            continue;
+        }
+        let Ok(bytes) = read(0, |p, n, r| unsafe {
+            a.kb_doc_serialize(entry.doc, p, n, r)
+        }) else { continue };
+        if std::fs::read(&entry.path).is_ok_and(|disk| disk == bytes)
+            && Stamp::of(&entry.path) == Some(stamp)
+        {
+            entry.stamp = Some(stamp);
+        }
+    }
+}
+
 /// Whether agents can be editing this document.
 pub(super) fn attached(doc: u64) -> bool {
     lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
@@ -283,6 +315,11 @@ pub(crate) fn answer_from(
         };
         if let Some(answer) = done {
             if !apart {
+                if kind(request) == Some("kiapi.common.commands.SaveDocument")
+                    && matches!(answer, Answer::Reply(_))
+                {
+                    remember_api_saves(a);
+                }
                 if matches!(kind(request), Some("kiapi.backplane.v2.SetReviewFocus" | "kiapi.backplane.v2.ClearReviewFocus"))
                     && let Answer::Reply(bytes) = &answer
                     && let Ok(state) = review_reply(bytes)
@@ -566,6 +603,105 @@ pub(crate) fn kind(request: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
 
+    // Exercise the actual attached desktop server, including sheets it
+    // discovers itself. No live project is used as a save destination.
+    #[test]
+    #[ignore = "isolated process with KB_TEST_QPP_DIR and real Blood library"]
+    fn schematic_commit_covers_child_sheet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = PathBuf::from(std::env::var_os("KB_TEST_QPP_DIR").unwrap());
+        for file in std::fs::read_dir(dir).unwrap() {
+            let file = file.unwrap();
+            if file.path().extension().is_some_and(|e| e == "kicad_sch") {
+                std::fs::copy(file.path(), tmp.path().join(file.file_name())).unwrap();
+            }
+        }
+        let root = tmp.path().join("quad_power_profiler.kicad_sch");
+        let power = tmp.path().join("power.kicad_sch");
+        let before = std::fs::read(&power).unwrap();
+        let _root = crate::engine::Document::open(&root).unwrap();
+        let _child = std::env::var_os("KB_ATTACH_CHILD")
+            .map(|_| crate::engine::Document::open(&power).unwrap());
+        let rpc = |name: &str, body: &[u8]| {
+            let req = call("agent:hierarchy", &format!("kiapi.common.commands.{name}"), body);
+            let Answer::Reply(reply) = answer(&req, Duration::ZERO).unwrap() else { panic!("busy") };
+            assert!(part(&reply, 2).unwrap().starts_with(&[8, 1]), "{name}: {:?}", String::from_utf8_lossy(&reply));
+            part(&reply, 3).and_then(|r| part(r, 2)).unwrap_or_default().to_vec()
+        };
+        let root_doc = field(1, &[8, 1]);
+        let header = field(1, &root_doc);
+        let child = [vec![8, 1], field(3, &field(2, b"power.kicad_sch"))].concat();
+        let child_header = field(1, &field(1, &child));
+        let marker = b"DESKTOP_COMMIT_CHILD";
+        for action in [2, 1] {
+            let tx = rpc("BeginCommit", &header);
+            assert!(_root.served());
+            if let Some(child) = &_child {
+                assert!(child.served());
+            }
+            let query = [child_header.clone(), vec![16, 35]].concat();
+            let items = rpc("GetItems", &query);
+            let any = part(&items, 3).unwrap();
+            let symbol = part(any, 2).unwrap();
+            let mut changed = field(1, part(symbol, 1).unwrap());
+            changed.extend(field(2, part(symbol, 2).unwrap()));
+            changed.extend(field(3, part(symbol, 3).unwrap()));
+            changed.extend(field(8, &field(3, &field(5, marker))));
+            let item = [field(1, part(any, 1).unwrap()), field(2, &changed)].concat();
+            rpc("UpdateItems", &[child_header.clone(), field(2, &item)].concat());
+            let end = [field(1, part(&tx, 1).unwrap()), vec![16, action], field(4, &root_doc)].concat();
+            rpc("EndCommit", &end);
+            rpc("SaveDocument", &root_doc);
+            let saved = std::fs::read(&power).unwrap();
+            if action == 2 {
+                assert!(before == saved, "CMA_DROP leaked a child edit into SaveDocument");
+            } else {
+                assert!(saved.windows(marker.len()).any(|v| v == marker), "missing child edit");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated KiCad API server, KB_TEST_BOARD with footprints or symbols and real Blood library"]
+    fn api_save_then_external_rewrite() {
+        use crate::engine::{Document, Edit};
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let path = tmp.path().join(source.file_name().unwrap());
+        let (item_kind, doc_kind) = if path.extension().unwrap() == "kicad_sch" {
+            ("symbol", 1)
+        } else {
+            ("footprint", 3)
+        };
+        fs::copy(&source, &path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let item = doc.scene().unwrap().items().iter()
+            .find(|i| doc.kind(i.id).is_ok_and(|(k, locked)| k == item_kind && !locked))
+            .unwrap().id;
+        let movement = Edit::Move { ids: vec![item], delta: [0.25, 0.] };
+        doc.apply(&movement).unwrap();
+        let req = call("agent:save", "kiapi.common.commands.SaveDocument", &field(1, &[8, doc_kind]));
+        assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
+        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
+        assert!(!doc.written_elsewhere());
+        doc.apply(&movement).unwrap();
+        doc.save().unwrap();
+        doc.apply(&movement).unwrap();
+        let replacement = tmp.path().join("replacement");
+        fs::copy(&source, &replacement).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(doc.written_elsewhere());
+        assert!(doc.save().unwrap_err().contains("Save As"));
+        assert!(doc.dirty());
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&path).unwrap());
+        let copy = tmp.path().join("recovered").with_extension(path.extension().unwrap());
+        doc.save_as(&copy).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), doc.text().unwrap().as_bytes());
+        assert!(!doc.dirty());
+    }
+
     #[test]
     fn notice_history_survives_repeated_reads_and_is_bounded() {
         let mut history = vec![];
@@ -610,7 +746,8 @@ mod tests {
         let agent = spawn("agent");
         rx.recv().unwrap();
         let other = spawn("person");
-        while lock(&TURNS).people == 0 {
+        // Other tests' people may be waiting as well.
+        while !lock(&TURNS).people.contains(&other.thread().id()) {
             std::thread::yield_now();
         }
         drop(nested);

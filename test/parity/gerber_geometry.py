@@ -139,11 +139,15 @@ def main():
     ap.add_argument("--board", type=Path, action="append")
     ap.add_argument("--precision", choices=["5", "6"])
     ap.add_argument("--use-drill-file-origin", action="store_true")
+    ap.add_argument("--common-layers")
+    ap.add_argument("--board-plot-params", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     env = os.environ.copy()
     env.pop("BLOOD_KICAD_BRIDGE", None)
     flags = ["--precision", args.precision] if args.precision else []
+    if args.common_layers:
+        flags.extend(["--common-layers", args.common_layers])
     if args.use_drill_file_origin:
         flags.append("--use-drill-file-origin")
     ok = True
@@ -157,8 +161,9 @@ def main():
             ref, got = Path(tmp)/"ref", Path(tmp)/"got"
             for exe, out in ((args.oracle, ref), (args.cli.resolve(), got)):
                 out.mkdir()
-                subprocess.run([exe, "pcb", "export", "gerbers", "--no-protel-ext", *flags,
-                                "-l", layers, "-o", str(out)+"/", board],
+                selection = ["--board-plot-params"] if args.board_plot_params else ["--no-protel-ext", "-l", layers]
+                subprocess.run([exe, "pcb", "export", "gerbers", *selection, *flags,
+                                "-o", str(out), board],
                                env=env, check=True, stdout=subprocess.DEVNULL)
             job = board.stem + "-job.gbrjob"
             # Creation time and generator identity are producer-specific.
@@ -175,10 +180,13 @@ def main():
                         print("  expected", jobs[0].get(key))
                         print("  actual  ", jobs[1].get(key))
                     ok = False
-            plots = sorted(p.name for p in ref.glob("*.gbr"))
-            assert plots and plots == sorted(p.name for p in got.glob("*.gbr"))
+            plots = sorted(p.name for p in ref.iterdir() if p.name != job)
+            actual = sorted(p.name for p in got.iterdir() if p.name != job)
+            assert plots and plots == actual, (plots, actual)
             for name in plots:
                 digits = args.precision or "6"
+                if args.board_plot_params:
+                    digits = re.search(r"%FSLAX4([56])Y4", (ref/name).read_text())[1]
                 for plot in [ref/name, got/name]:
                     assert f"%FSLAX4{digits}Y4{digits}*%" in plot.read_text(), plot
                 ok &= compare(ref/name, got/name, args.verbose)

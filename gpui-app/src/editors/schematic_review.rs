@@ -516,13 +516,14 @@ impl SheetConnectivity {
             for s in symbols.iter().filter(|s| !s.is_power) {
                 for (number, p) in &s.pin_positions {
                     let r = dsu.find(pt_id[&bucket(*p)]);
-                    let Some(local) = canonical_nets.get(&r) else { continue };
+                    let local = canonical_nets.get(&r);
                     for reference in std::iter::once(&s.reference)
                         .chain(instance_refs.get(&s.uuid).into_iter().flatten())
                     {
                         if let Some(net) = by_pin.get(&(reference.clone(), number.clone())) {
                             resolved.entry(r).or_default().insert(net.clone());
-                            for alias in local {
+                            // Without a label it is under the project's name alone.
+                            for alias in local.into_iter().flatten() {
                                 project_names.entry(alias.clone()).or_default().insert(net.clone());
                             }
                         }

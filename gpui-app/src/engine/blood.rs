@@ -29,6 +29,10 @@ mod pair;
 mod nets;
 #[path = "sections.rs"]
 mod sections;
+#[path = "instances.rs"]
+mod instances;
+#[path = "sheet_nets.rs"]
+pub(crate) mod sheet_nets;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
@@ -139,6 +143,9 @@ struct Doc {
     rev: u64,
     kind: u32,
     project: String,
+    /// The project a sheet is shown in, which its file name does not tell, and which copy of the
+    /// sheet it is: the full path from the root's UUID on.
+    here: Option<(String, String)>,
     /// Where the file was opened: the project's own libraries are beside it.
     folder: PathBuf,
     items: Vec<Raw>,
@@ -155,6 +162,7 @@ struct Doc {
     measured: tune::Measured,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
+    sheet_nets: sheet_nets::SheetNets,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -333,6 +341,8 @@ impl Doc {
             a.kb_scene_points(h, p, n, r)
         })?;
         profile.mark("scene_arrays");
+        let named = self.named()?;
+        profile.mark("references");
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -404,7 +414,13 @@ impl Doc {
                 KB_PRIM_CIRCLE => emit(Shape::Circle(a, b[0], stroke)),
                 KB_PRIM_ARC => emit(arc(a, b, xy(p.x2, p.y2), w)),
                 KB_PRIM_TEXT => {
-                    let text = self.text_at(p.first, p.count)?.to_owned();
+                    let mut text = self.text_at(p.first, p.count)?.to_owned();
+                    if let Some((old, new)) = named.get(&id)
+                        && self.is_reference(p.item)?
+                        && let Some(unit) = text.strip_prefix(old.as_str())
+                    {
+                        text = format!("{new}{unit}");
+                    }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
                     let shift = |left, right| {
@@ -588,6 +604,40 @@ fn kind_name(t: Raw) -> &'static str {
     }
 }
 impl Doc {
+    fn is_reference(&self, item: u32) -> R<bool> {
+        let t = self.items.get(item as usize).ok_or("Invalid Blood primitive owner")?;
+        Ok(t.kind == KB_ITEM_FIELD && self.text_at(t.name_off, t.name_len)? == "Reference")
+    }
+    /// The symbols whose reference in the copy shown differs from the property: that, and theirs.
+    fn named(&self) -> R<HashMap<u64, (String, String)>> {
+        let mut out = HashMap::new();
+        if self.kind != KB_DOC_SCHEMATIC || self.here.is_none() {
+            return Ok(out);
+        }
+        for (&id, &i) in &self.index {
+            let t = self.items[i];
+            if t.kind != KB_ITEM_SYMBOL || (t.uuid_hi, t.uuid_lo) == (0, 0) {
+                continue;
+            }
+            let node = self.expression(t)?;
+            let Some(old) = node.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)) else { continue };
+            if let Some(new) = self.reference(&node).filter(|new| *new != old) {
+                out.insert(id, (old, new));
+            }
+        }
+        Ok(out)
+    }
+    /// A schematic symbol's reference in the copy of the sheet shown.
+    fn reference(&self, node: &sexpr::Sexpr) -> Option<String> {
+        if self.kind != KB_DOC_SCHEMATIC {
+            return None;
+        }
+        let (project, here) = self.copy();
+        instances::reference(node, project, here)
+    }
+    fn copy(&self) -> (&str, Option<&str>) {
+        self.here.as_ref().map_or((&self.project, None), |(project, path)| (project, Some(path)))
+    }
     fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
         let raw = read(256, |p, n, r| unsafe {
             api().kb_item_sexpr(self.h, 0, t.uuid_hi, t.uuid_lo, p, n, r)
@@ -618,7 +668,7 @@ impl Doc {
                     .items_mut()
                     .get_mut(2)
                     .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = node.compact();
+                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { node.compact() };
                 unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
             }
             _ => return Err("Unsupported edit".into()),
@@ -702,6 +752,17 @@ impl Session for Doc {
         }
         Ok(uuid_text(t.uuid_hi, t.uuid_lo))
     }
+    fn show_copy(&mut self, project: &str, path: &str) -> R<bool> {
+        if self.kind != KB_DOC_SCHEMATIC || self.copy() == (project, Some(path)) {
+            return Ok(false);
+        }
+        let before = self.here.replace((project.to_owned(), path.to_owned()));
+        if let Err(e) = self.refresh() {
+            self.here = before;
+            return Err(e);
+        }
+        Ok(true)
+    }
     fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
         Doc::review(self, focus)
     }
@@ -740,7 +801,8 @@ impl Session for Doc {
                 else {
                     continue;
                 };
-                refs.entry(field.arg(1).to_ascii_uppercase())
+                let name = self.reference(&node).unwrap_or_else(|| field.arg(1));
+                refs.entry(name.to_ascii_uppercase())
                     .and_modify(|slot| *slot = None)
                     .or_insert(Some(id));
             }
@@ -880,12 +942,14 @@ impl Session for Doc {
         doc.borrowed = true;
         doc.rev = self.rev;
         doc.stable = self.stable.clone();
+        doc.project = self.project.clone();
+        doc.here = self.here.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev {
+        if doc.h != self.h || base != self.rev || doc.here != self.here {
             return None;
         }
         self.locked.clear();
@@ -1073,6 +1137,9 @@ impl Session for Doc {
         Ok((kind_name(t).into(), locked))
     }
     fn nets(&mut self) -> R<Vec<(String, usize)>> {
+        if self.kind == KB_DOC_SCHEMATIC {
+            return self.sheet_net_list();
+        }
         let mut counts = BTreeMap::new();
         for t in &self.items {
             if t.net_len > 0 {
@@ -1084,6 +1151,9 @@ impl Session for Doc {
         Ok(counts.into_iter().collect())
     }
     fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
+        if self.kind == KB_DOC_SCHEMATIC {
+            return self.sheet_net_items(name);
+        }
         let mut out = Vec::new();
         for (i, t) in self.items.iter().enumerate() {
             if t.net_len > 0 && self.text_at(t.net_off, t.net_len)? == name {
@@ -1222,6 +1292,14 @@ impl Session for Doc {
                 false,
             ),
         ];
+        let power = t.kind == KB_ITEM_SYMBOL && self.text_at(t.name_off, t.name_len)?.starts_with("power:");
+        if self.kind == KB_DOC_SCHEMATIC && (power || matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_JUNCTION | KB_ITEM_LABEL)) {
+            // Without the project's other sheets there may be no name. The rest is still worth showing.
+            let net = self.sheet_net(id).unwrap_or_default();
+            if let Some((field, net)) = fields.iter_mut().find(|f| f.0 == "Net").zip(net) {
+                field.1 = net;
+            }
+        }
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
             let node = self.expression(t)?;
             if self.kind == KB_DOC_BOARD {
@@ -1231,7 +1309,8 @@ impl Session for Doc {
             }
             for f in node.all("property") {
                 if f.items().len() > 2 && f.items()[1].items().is_empty() {
-                    fields.push((f.arg(0), f.arg(1), true))
+                    let own = if f.arg(0) == "Reference" { self.reference(&node) } else { None };
+                    fields.push((f.arg(0), own.unwrap_or_else(|| f.arg(1)), true))
                 }
             }
         }

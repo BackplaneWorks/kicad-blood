@@ -318,13 +318,21 @@ impl IpcCommand {
                     .to_string();
                 Ok(Self::TxBegin { label })
             }
-            "tx.commit" | "EndCommit" => {
-                let tx_id = params.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(Self::TxCommit { tx_id })
-            }
-            "tx.rollback" => {
-                let tx_id = params.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                Ok(Self::TxRollback { tx_id })
+            "tx.commit" | "tx.rollback" | "EndCommit" => {
+                let tx_id = params.get("tx_id").or_else(|| params.get("id"))
+                    .map(|v| v.as_u64().ok_or("Expected a numeric transaction ID"))
+                    .transpose()?.unwrap_or(0);
+                let rollback = match (cmd, params.get("action")) {
+                    ("EndCommit", Some(action)) => match action {
+                        Value::String(s) if s == "CMA_DROP" || s == "drop" => true,
+                        Value::String(s) if s == "CMA_COMMIT" || s == "commit" => false,
+                        v if v.as_u64() == Some(2) => true,
+                        v if v.as_u64() == Some(1) => false,
+                        _ => return Err("Expected CMA_DROP or CMA_COMMIT".into()),
+                    },
+                    _ => cmd == "tx.rollback",
+                };
+                Ok(if rollback { Self::TxRollback { tx_id } } else { Self::TxCommit { tx_id } })
             }
             "undo" => Ok(Self::Undo),
             "redo" => Ok(Self::Redo),
@@ -954,6 +962,12 @@ fn handle_unix_stream(
     stop: Arc<AtomicBool>,
     peer: takeover::Peer,
 ) {
+    // macOS inherits O_NONBLOCK from the listener. A pause between requests
+    // would otherwise make BufRead::lines terminate on WouldBlock.
+    if let Err(err) = stream.set_nonblocking(false) {
+        eprintln!("Cannot set blocking mode on accepted KiCad IPC stream: {err}");
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(writer_stream) = stream.try_clone() else {
@@ -1045,6 +1059,64 @@ fn handle_stream<R: std::io::Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_commit_respects_action() {
+        let end = |action: Value| IpcCommand::from_wire("EndCommit", json!({"id": 7, "action": action}));
+        for action in [json!("CMA_DROP"), json!("drop"), json!(2)] {
+            assert!(matches!(end(action), Ok(IpcCommand::TxRollback { tx_id: 7 })));
+        }
+        for action in [json!("CMA_COMMIT"), json!("commit"), json!(1)] {
+            assert!(matches!(end(action), Ok(IpcCommand::TxCommit { tx_id: 7 })));
+        }
+        assert!(end(json!("CMA_DR0P")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_nonblocking_stream_survives_delayed_second_ping() {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Reproduce Darwin's accepted socket flags even on Linux.
+        server.set_nonblocking(true).unwrap();
+        let timeout = Duration::from_secs(3);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut client = BufReader::new(client);
+        let (tx, rx) = mpsc::channel();
+        let send_ping = |client: &mut BufReader<std::os::unix::net::UnixStream>, id: u64| {
+            writeln!(client.get_mut(), "{}", json!({"id": id, "cmd": "ping"})).unwrap();
+        };
+        // Queue the first request before the worker starts, so the regression
+        // exercises the idle gap after a successful response.
+        send_ping(&mut client, 1);
+        let worker = thread::spawn(move || {
+            let peer = TRUSTED_HUB.peer(&server);
+            handle_unix_stream(
+                server,
+                tx,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                peer,
+            );
+        });
+        for id in 1..=2 {
+            if id == 2 {
+                thread::sleep(Duration::from_millis(50));
+                send_ping(&mut client, id);
+            }
+            let req = rx.recv_timeout(timeout).unwrap();
+            assert_eq!(req.command, IpcCommand::Ping);
+            req.reply_tx.send(Ok(json!("pong"))).unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"id": id, "ok": true, "result": "pong"})
+            );
+        }
+        drop(client);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn items_may_be_named_and_a_bad_one_is_refused() {

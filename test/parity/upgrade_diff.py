@@ -51,11 +51,11 @@ def check(args):
     alone = run(BIN, src, tmp / f"{i}n", base)
     bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
     untouched = alone[4] == src.read_bytes()
-    if not untouched: bad.append("file changed without KiCad")
+    if not untouched and alone[0]: bad.append("failed upgrade changed the input")
     native = alone[0] == 0
     if native and want != alone: bad.append("native result differs")
     if not native and alone[0] != 2: bad.append(f"status {alone[0]} without KiCad")
-    return src, native, bad
+    return src, native, bad, native and not untouched
 
 
 def main():
@@ -65,10 +65,11 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check, work))
     bad = [r for r in results if r[2]]
-    for src, _, why in bad: print(f"FAIL {src}: {', '.join(why)}")
+    for src, _, why, _ in bad: print(f"FAIL {src}: {', '.join(why)}")
     native = sum(r[1] for r in results)
-    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively, {len(results) - native} through the bridge)")
-    sys.exit(bool(bad) or not native)
+    migrated = sum(r[3] for r in results)
+    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge)")
+    sys.exit(bool(bad) or migrated < 15)
 
 
 main()

@@ -1744,7 +1744,7 @@ impl Render for LibraryEditor {
             .overflow_hidden()
             .bg(t.canvas_bg())
             .cursor(if self.tool == Tool::Select { CursorStyle::Arrow } else { CursorStyle::Crosshair })
-            .child(canvas::render(&self.view, &self.scene))
+            .child(canvas::render_themed(&self.view, &self.scene, t))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))

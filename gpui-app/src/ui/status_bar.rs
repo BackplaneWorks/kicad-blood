@@ -182,15 +182,36 @@ pub fn render_status_bar(
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
+    status_bar(state, theme, on_action, f32::INFINITY)
+}
+
+pub(crate) fn status_bar(
+    state: &StatusBarState,
+    theme: &Theme,
+    on_action: &UiCallback,
+    width: f32,
+) -> impl IntoElement {
+    let stacked = width > 0. && width < 850. && state.drawing;
     let [dx, dy] = state.delta_mm();
-    let coords = format!(
-        "X {}  Y {}   dx {}  dy {}",
-        format_coord(state.cursor_mm[0], state.use_mils),
-        format_coord(state.cursor_mm[1], state.use_mils),
-        format_coord(dx, state.use_mils),
-        format_coord(dy, state.use_mils),
-    );
-    let grid_text = format!("Grid: {}", format_coord(state.grid_mm, state.use_mils));
+    let [x, y] = state.cursor_mm;
+    let coords = if width < 600. {
+        // Units are visible on the adjacent switch. Retain coordinate precision.
+        if state.use_mils {
+            format!("X {:.2}  Y {:.2}", x / 0.0254, y / 0.0254)
+        } else {
+            format!("X {x:.3}  Y {y:.3}")
+        }
+    } else {
+        format!(
+            "X {}  Y {}   dx {}  dy {}",
+            format_coord(x, state.use_mils),
+            format_coord(y, state.use_mils),
+            format_coord(dx, state.use_mils),
+            format_coord(dy, state.use_mils),
+        )
+    };
+    let grid_size = format_coord(state.grid_mm, state.use_mils);
+    let grid_text = if width < 420. { grid_size } else { format!("Grid: {grid_size}") };
     let unit_text = if state.use_mils { "mil" } else { "mm" };
 
     let ipc_text = state.ipc.badge_text();
@@ -225,14 +246,12 @@ pub fn render_status_bar(
     let cb_fit = on_action.clone();
 
     div()
-        .h(px(26.0))
+        .h(px(if stacked { 46. } else { 26. }))
         .w_full()
         .flex_shrink_0()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
+        .when(stacked, |d| d.flex_col().justify_center().gap(px(3.)))
+        .when(!stacked, |d| d.flex_row().items_center().justify_between().gap_2())
         .px_2()
         .overflow_hidden()
         .bg(theme.raise())
@@ -245,7 +264,8 @@ pub fn render_status_bar(
                 .flex_row()
                 .items_center()
                 .min_w_0()
-                .overflow_hidden()
+                .id("status-activity")
+                .overflow_x_scroll()
                 .whitespace_nowrap()
                 .gap_3()
                 .when(state.drawing, |el| el.child(
@@ -270,8 +290,10 @@ pub fn render_status_bar(
                 )
                 .child(
                     div()
+                        .id("sb-tool")
                         .min_w_0()
-                        .overflow_hidden()
+                        .truncate()
+                        .tooltip(tooltip(state.active_tool.clone(), None, t))
                         .text_color(theme.accent())
                         .child(SharedString::from(state.active_tool.clone())),
                 ))
@@ -357,8 +379,12 @@ pub fn render_status_bar(
                 .items_center()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .gap_2()
-                .when(state.drawing, |el| el.child(div().text_color(theme.dim()).child(SharedString::from(coords)))
+                .gap(px(if width < 420. { 3. } else { 8. }))
+                .min_w_0()
+                .when(stacked, |row| row.w_full().justify_between())
+                .when(state.drawing, |el| el.child(div().id("sb-position").min_w_0().truncate().text_color(theme.dim())
+                    .tooltip(tooltip(coords.clone(), None, t))
+                    .child(SharedString::from(coords)))
                 .child(
                     div()
                         .id("sb-units")
@@ -435,7 +461,7 @@ pub fn render_status_bar(
                             .size(px(11.0))
                             .text_color(theme.dim()),
                         )
-                        .child(state.grid_style.label()),
+                        .when(width >= 420., |d| d.child(state.grid_style.label())),
                 ))
                 .child(
                     div()
@@ -452,7 +478,7 @@ pub fn render_status_bar(
                             cb_fit(UiAction::ZoomFit, window, cx);
                         })
                         .child(icon(Icon::ZoomFit).size(px(11.0)).text_color(theme.faint()))
-                        .child(SharedString::from(perf_text)),
+                        .child(SharedString::from(if state.drawing && width < 1150. { format!("{:.0}%", state.zoom_pct) } else { perf_text })),
                 ),
         )
 }

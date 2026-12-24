@@ -47,17 +47,31 @@ python3 pkg/kicad_ipc/test/sch_sheets_test.py "$BIN"
 python3 pkg/kicad_ipc/test/sch_place.py "$BIN"
 python3 pkg/kicad_ipc/test/board_ops_live.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/plan_live.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/plan_file_test.py "$BIN" "${BOARDS[@]}"
+RECTIFIER="${KICAD_SIM_RECTIFIER:-$ROOT/.ref/Backplane_KiCad/demos/simulation/rectifier/rectifier.kicad_sch}"
+if [[ -f "$RECTIFIER" ]] && command -v "${KICAD_NGSPICE:-ngspice}" >/dev/null; then
+    python3 pkg/kicad_ipc/test/sim_live.py "$BIN" "$RECTIFIER"
+else
+    echo "Skipping live simulation (requires ngspice and KICAD_SIM_RECTIFIER)"
+fi
 python3 pkg/kicad_ipc/test/replicate_live.py "$BIN" "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 python3 pkg/kicad_ipc/test/import_netlist.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/review.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
+echo "==> The API descriptor, without KiCad's"
+python3 pkg/kicad_ipc/test/api_descriptor_test.py "$BIN" "$COEDIT"
 echo "==> Footprint preservation and FlipItems geometry"
 python3 pkg/kicad_ipc/test/footprint_test.py "$BIN" "$COEDIT"
 echo "==> Zones read, edited and saved as KiCad does"
 python3 pkg/kicad_ipc/test/zone_test.py "$BIN" "${BOARDS[@]}"
 echo "==> Pours refilled as KiCad does"
 python3 pkg/kicad_ipc/test/refill_test.py "$BIN" "${BOARDS[@]}"
+echo "==> KiCad DRC on saved IPC fills versus KiCad's own refill"
+python3 pkg/kicad_ipc/test/refill_drc_live.py "$BIN" \
+    "$P/usb-test-board/usb-test-board.kicad_pcb" \
+    "$P/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb" \
+    "$P/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 echo "==> 3D models checked and set as KiCad does"
 python3 pkg/kicad_ipc/test/pcb_sync_live.py "$BIN"
 python3 pkg/kicad_ipc/test/flip.py "$BIN" "${BOARDS[@]}"

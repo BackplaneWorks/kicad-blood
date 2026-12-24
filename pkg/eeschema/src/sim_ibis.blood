@@ -1,0 +1,530 @@
+namespace eeschema.sim
+
+// Subcircuits from IBIS models, as KiCad's kibis writes them (kibis/kibis.cpp). A driver with
+// measured waveforms needs the share of its pull-up and pull-down over time, which ngspice finds
+// from the model's own test circuit. The subcircuits stand in the deck itself, where KiCad includes
+// a file of its cache for each part.
+
+/// A piece of a subcircuit: text, or what a test circuit's run gives.
+enum Seg { Text { text: str }, Curve { deck: str } }
+
+struct IbisPart { reference: str, segs: Vec<Seg> }
+
+/// The pull-up's and the pull-down's share at each time.
+struct Curves { t: Vec<f64> = [], up: Vec<f64> = [], down: Vec<f64> = [] }
+
+@derive(Copy, Eq) enum Drive { High, Low, HighZ, Rect, Prbs }
+@derive(Copy) struct Stimulus { drive: Drive, on: f64 = 0.0, off: f64 = 0.0, delay: f64 = 0.0, count: i64 = 0, rate: f64 = 0.0, inverted: bool = false }
+
+/// The corners a part asks for.
+@derive(Copy) struct Corners { supply: u64, r: u64, l: u64, c: u64 }
+
+/// C's `%e`.
+pub fn scientific(v: f64) -> str {
+    if v != v { return "nan" }
+    let minus = v.to_bits() >> 63 == 1
+    let a = if minus { -v } else { v }
+    let sign = if minus { "-" } else { "" }
+    if a == 0.0 { return "${sign}0.000000e+00" }
+    if a > 1.7976931348623157e308 { return "${sign}inf" }
+    let (d, first) = rounded_digits(a, 7)
+    let out = std.bytes.Bytes.new()
+    out.push_str(sign)
+    out.push_byte('0' + d[0])
+    out.push_byte('.')
+    for i in 1..7 { out.push_byte('0' + d[i]) }
+    out.push_str(if first < 0 { "e-" } else { "e+" })
+    let e = if first < 0 { -first } else { first }
+    if e < 10 { out.push_byte('0') }
+    out.push_str("$e")
+    out.to_str() ?? ""
+}
+
+fn table_text(rows: Vec<Row>, n: u64, a: str, b: str, negate: bool, name: str, corner: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("a$n %vd($a $b) %id(${if negate { b } else { a }} ${if negate { a } else { b }}) $name\n\n.model $name pwl(\n+ x_array=[")
+    for w in rows { if !is_na(w.y.at(corner)) { out.push_str(scientific(w.x)); out.push_str("\n+") } }
+    out.push_str("]\n+ y_array=[")
+    for w in rows { if !is_na(w.y.at(corner)) { out.push_str(scientific(w.y.at(corner))); out.push_str("\n+") } }
+    out.push_str("]\n+ input_domain=0.05 fraction=TRUE)\n\n")
+    out.to_str() ?? ""
+}
+
+fn IbisModel.c_comp(m: IbisModel) -> Tri {
+    if !m.comp.na() { return m.comp }
+    tri_of(0.0).plus(m.comps[2]).plus(m.comps[3]).plus(m.comps[0]).plus(m.comps[1])
+}
+
+fn IbisModel.has(m: IbisModel, table: u64) -> bool { !m.tables[table].is_empty() }
+
+/// The chip's side of a pin.
+fn IbisFile.die(f: IbisFile, m: IbisModel, supply: u64, driver: bool) -> str {
+    let out = "\nVPWR POWER GND ${scientific(m.range.at(supply))}\nCCPOMP DIE0 GND ${scientific(m.c_comp().typ)}\n"
+    out.push(clamps(m, 0, supply))
+    if driver && m.has(PULLDOWN) {
+        out.push(table_text(m.tables[PULLDOWN], 3, "DIEBUFF0", "PD_GND0", false, "PD0", supply))
+        out.push("VmeasPD GND PD_GND0 0\nBKD GND DIE0 i=( i(VmeasPD) * v(KD) )\n")
+    }
+    if driver && m.has(PULLUP) {
+        out.push(table_text(m.tables[PULLUP], 4, "PU_PWR0", "DIEBUFF0", false, "PU0", supply))
+        out.push("VmeasPU POWER PU_PWR0 0\nBKU POWER DIE0 i=( -i(VmeasPU) * v(KU) )\n")
+    }
+    if driver && (m.has(PULLUP) || m.has(PULLDOWN)) { out.push("BDIEBUFF DIEBUFF0 GND v=v(DIE0)\n") }
+    let i: u64 = 0
+    for s in m.submodels {
+        if s.1 == (if driver { 2 } else { 1 }) { continue }
+        i += 1
+        for x in f.submodels { if x.name == s.0 { out.push(clamps(x, i, supply)) } }
+    }
+    out
+}
+
+fn clamps(m: IbisModel, i: u64, supply: u64) -> str {
+    let out = ""
+    if m.has(GND_CLAMP) {
+        out.push(table_text(m.tables[GND_CLAMP], i * 4 + 1, "DIE0", "GC_GND$i", false, "GC$i", supply))
+        out.push("VmeasGC$i GND GC_GND$i 0\n")
+    }
+    if m.has(POWER_CLAMP) {
+        out.push(table_text(m.tables[POWER_CLAMP], i * 4 + 2, "PC_PWR$i", "DIE0", true, "PC$i", supply))
+        out.push("VmeasPC$i POWER PC_PWR$i 0\n")
+    }
+    out
+}
+
+fn pwl_points(rows: Vec<Row>, corner: u64) -> str {
+    let out = ""
+    for w in rows { if !is_nan(w.y.at(corner)) { out.push(",${scientific(w.x)},${scientific(w.y.at(corner))}") } }
+    out
+}
+
+/// What joins the two pins of a series model. `gate` is the condition that lets it conduct.
+fn series_die(m: IbisModel, s: Series, i: u64, corner: u64, gate: str) -> str {
+    let end = if gate.is_empty() { "DIE_B" } else { "ARM_OUT$i" }
+    let out = ""
+    if !s.r.na() { out.push("R_S$i DIE_A $end ${scientific(s.r.at(corner))}\n") }
+    if !s.l.na() { out.push("L_S$i DIE_A n_L$i ${scientific(s.l.at(corner))}\nR_Sl$i n_L$i $end ${if s.rl.na() { scientific(0.0) } else { scientific(s.rl.at(corner)) }}\n") }
+    if !s.c.na() {
+        let from = "DIE_A"
+        let n: u64 = 0
+        if !s.rc.na() { out.push("R_Sc$i $from n_Cr${i}_$n ${scientific(s.rc.at(corner))}\n"); from = "n_Cr${i}_$n"; n += 1 }
+        if !s.lc.na() { out.push("L_Sc$i $from n_Cl${i}_$n ${scientific(s.lc.at(corner))}\n"); from = "n_Cl${i}_$n" }
+        out.push("C_S$i $from $end ${scientific(s.c.at(corner))}\n")
+    }
+    if !s.current.is_empty() { out.push("B_SC$i DIE_A $end i = pwl(v(DIE_A,$end)${pwl_points(s.current, corner)})\n") }
+    let k: u64 = 0
+    for q in s.mosfets {
+        if q.rows.is_empty() || is_nan(q.vds) || q.vds <= 0.0 { continue }
+        out.push("B_M${i}_$k DIE_A $end i = (pwl(${scientific(m.range.at(corner))}-min(v(DIE_A),v(DIE_B))${pwl_points(q.rows, corner)})) * (v(DIE_A,$end) / ${scientific(q.vds)})\n")
+        k += 1
+    }
+    if !gate.is_empty() { out.push("R_G$i $end DIE_B R='0.001 / (($gate) + 1e-12)'\n") }
+    out
+}
+
+// ---- Drivers ----
+
+/// When the driver goes high (1) and low (0), a change at a time.
+fn Stimulus.bits(s: Stimulus) -> Vec<(bool, f64)> {
+    let all: Vec<(bool, f64)> = []
+    match s.drive {
+        .Rect => {
+            for i in 0..s.count {
+                let t = (s.on + s.off) * i.to_f64() + s.delay
+                all.push((!s.inverted, t))
+                all.push((s.inverted, t + s.on))
+            }
+        }
+        .Prbs => {
+            if s.rate == 0.0 { return all }
+            let period = 1.0 / s.rate
+            let t: f64 = 0.0
+            let state: u64 = 0x12
+            let i: i64 = 0
+            while true {
+                let low: u64 = state & 1
+                let high: bool = (low == 1) != s.inverted
+                all.push((high, t))
+                state = state >> 1
+                if low == 1 { state = state ^ 0x60 }
+                t += period
+                i += 1
+                if i >= s.count { break }
+            }
+        }
+        _ => {}
+    }
+    let out: Vec<(bool, f64)> = []
+    for b in all { if out.is_empty() || out[out.len() - 1].0 != b.0 { out.push(b) } }
+    out
+}
+
+fn Stimulus.duration(s: Stimulus) -> f64 {
+    match s.drive { .Rect => (s.on + s.off) * s.count.to_f64(), .Prbs => s.count.to_f64() / s.rate, _ => 1.0 }
+}
+
+fn Stimulus.moves(s: Stimulus) -> bool { s.drive == Drive.Rect || s.drive == Drive.Prbs }
+
+fn Wave.first(w: Wave, corner: u64) -> f64 { w.rows[0].y.at(corner) }
+fn Wave.swing(w: Wave, corner: u64) -> f64 { w.rows[w.rows.len() - 1].y.at(corner) - w.first(corner) }
+fn Wave.last(w: Wave) -> f64 { w.rows[w.rows.len() - 1].x }
+
+fn remark(error: bool, text: str) -> Note { Note { error, text: text.clone() } }
+
+/// KiCad's remarks on what the driver is asked for. `rise` and `fall` are how long the edges last.
+fn Stimulus.check(s: Stimulus, rise: Vec<f64>, fall: Vec<f64>, waves: bool, mut notes: Vec<Note>) {
+    if s.drive == Drive.Rect {
+        if s.count < 1 { notes.push(remark(true, "Number of cycles should be greater than 0.")) }
+        if s.on <= 0.0 { notes.push(remark(true, "ON time should be greater than 0.")) }
+        if s.off <= 0.0 { notes.push(remark(true, "OFF time should be greater than 0.")) }
+        if rise.any({ t => s.on < t }) { notes.push(remark(!waves, if waves { "Rising edge is longer than on time." } else { "Rising edge is longer than ON time." })) }
+        if fall.any({ t => s.off < t }) { notes.push(remark(!waves, if waves { "Falling edge is longer than off time." } else { "Falling edge is longer than OFF time." })) }
+    } else {
+        if s.rate <= 0.0 { notes.push(remark(true, "Bitrate should be greater than 0.")) }
+        if s.count <= 0 { notes.push(remark(true, "Number of bits should be greater than 0.")) }
+        if s.rate != 0.0 && 1.0 / s.rate < rise[0] + fall[0] {
+            notes.push(remark(!waves, if waves { "Bitrate could be too high for rising / falling edges" } else { "Bitrate is too high for rising / falling edges" }))
+        }
+    }
+}
+
+fn share_at(up: f64, t: f64) -> (f64, f64, f64) { (up, 1.0 - up, t) }
+
+/// The shares from the ramps alone.
+fn ramp_curves(m: IbisModel, s: Stimulus, supply: u64, mut notes: Vec<Note>) -> Curves {
+    let out = Curves {}
+    let points: Vec<(f64, f64, f64)> = []
+    match s.drive {
+        .HighZ => { points.push((0.0, 0.0, 0.0)) }
+        .High => { points.push(share_at(if s.inverted { 0.0 } else { 1.0 }, 0.0)) }
+        .Low => { points.push(share_at(if s.inverted { 1.0 } else { 0.0 }, 0.0)) }
+        _ => {
+            // The file gives the time from 20% to 80%.
+            let up = m.ramp[1]
+            let down = m.ramp[3]
+            s.check([up.typ / 0.6, up.min / 0.6, up.max / 0.6], [down.typ / 0.6, down.min / 0.6, down.max / 0.6], false, mut notes)
+            for b in s.bits() {
+                points.push(share_at(if b.0 { 0.0 } else { 1.0 }, b.1))
+                points.push(share_at(if b.0 { 1.0 } else { 0.0 }, b.1 + (if b.0 { up } else { down }).at(supply) / 0.6))
+            }
+        }
+    }
+    for p in points { out.up.push(p.0); out.down.push(p.1); out.t.push(p.2) }
+    out
+}
+
+fn Curves.text(c: Curves) -> str {
+    let out = std.bytes.Bytes.new()
+    for which in [("Vku KU", true), ("Vkd KD", false)] {
+        out.push_str("${which.0} GND pwl ( ")
+        for i in 0..c.t.len() {
+            out.push_str(scientific(c.t[i]))
+            out.push_byte(' ')
+            out.push_str(scientific(if which.1 { c.up[i] } else { c.down[i] }))
+            out.push_byte(' ')
+        }
+        out.push_str(") \n")
+    }
+    out.to_str() ?? ""
+}
+
+/// The rising and falling waveforms measured with the same fixture.
+fn IbisModel.wave_pairs(m: IbisModel) -> Vec<(Wave, Wave)> {
+    let out: Vec<(Wave, Wave)> = []
+    for a in m.rising { for b in m.falling { if a.fixture == b.fixture { out.push((a.clone(), b.clone())) } } }
+    out
+}
+
+/// The voltage at the pin while the waveforms were measured, for these changes.
+fn square_wave(p: (Wave, Wave), bits: Vec<(bool, f64)>, supply: u64) -> str {
+    // Not 0 when the falling waveform doesn't start where the rising one ended.
+    let delta = p.0.swing(supply) + p.1.swing(supply)
+    let out = std.bytes.Bytes.new()
+    for i in 0..bits.len() {
+        let w = if bits[i].0 { p.0 } else { p.1 }
+        let t = bits[i].1
+        out.push_str("Vstimuli$i stimuli$i GND pwl ( \n+")
+        if i != 0 { out.push_str("0 0 ${scientific(w.rows[0].x + t - (w.rows[1].x - w.rows[0].x))} 0\n+") }
+        for r in w.rows { out.push_str("${scientific(r.x + t)} ${scientific(r.y.at(supply) - w.first(supply) - delta)}\n+") }
+        out.push_str(")\n")
+    }
+    out.push_str("bin DIE0 GND v=(")
+    for i in 0..bits.len() { out.push_str(" v( stimuli$i ) +\n+") }
+    let start = if !bits.is_empty() && !bits[0].0 { p.1 } else { p.0 }
+    out.push_str("${scientific(start.first(supply))})\n")
+    out.to_str() ?? ""
+}
+
+/// The part of the test circuit with one pair of waveforms.
+fn test_driver(m: IbisModel, p: (Wave, Wave), s: Stimulus, supply: u64, i: u64, mut notes: Vec<Note>) -> str {
+    let out = ".SUBCKT DRIVER$i POWER GND PIN\nVdummy 2 PIN 0\nCCPOMP 2 GND ${scientific(m.c_comp().typ)}\n"
+    if s.moves() {
+        s.check([p.0.last()], [p.1.last()], true, mut notes)
+        out.push(square_wave(p, s.bits(), supply))
+    } else if s.drive != Drive.HighZ {
+        let high = (s.drive == Drive.High) != s.inverted
+        out.push("Vsig DIE0 GND ${scientific((if high { p.1 } else { p.0 }).rows[0].y.at(supply))}\n")
+    }
+    if m.has(GND_CLAMP) { out.push(table_text(m.tables[GND_CLAMP], 1, "DIE0", "GC_GND0", false, "GC0", supply)) }
+    if m.has(POWER_CLAMP) { out.push(table_text(m.tables[POWER_CLAMP], 2, "PC_PWR0", "DIE0", true, "PC0", supply)) }
+    if m.has(PULLDOWN) { out.push(table_text(m.tables[PULLDOWN], 3, "DIE0", "PD_GND0", false, "PD0", supply)) }
+    if m.has(PULLUP) { out.push(table_text(m.tables[PULLUP], 4, "PU_PWR0", "DIE0", false, "PU0", supply)) }
+    out.push(".ENDS\n\n")
+    out
+}
+
+fn fixture_lines(f: Fixture, i: str, pin: u64) -> str {
+    let a = pin + (if pin == 1 { 3 } else { 1 })
+    "Lfixture$i $pin $a ${scientific(f.l)}\nRfixture$i $a ${a + 1} ${scientific(f.r)}\nCfixture$i $a 0 ${scientific(f.c)}\nVfixture$i ${a + 1} 0 ${scientific(f.v)}\n"
+}
+
+/// What flows out of the chip in the test with one of the two fixtures, but for the transistors.
+fn flow(i: str) -> str { "( i(VmeasIout$i) + i(VmeasPC$i) + i(VmeasGC$i) )" }
+/// The share of the transistor `a` where `b` is the other one, from both tests.
+fn share(node: str, a: str, b: str) -> str {
+    "B$node $node 0 v=(  ( i(Vmeas${b}1) * ${flow("0")} - i(Vmeas${b}0) * ${flow("1")}  )/ ( i(Vmeas${a}1) * i(Vmeas${b}0) - i(Vmeas${a}0) * i(Vmeas${b}1)  ) )\n"
+}
+
+/// The circuit whose `v(KU)` and `v(KD)` are the shares of the pull-up and the pull-down.
+fn test_circuit(m: IbisModel, pairs: Vec<(Wave, Wave)>, s: Stimulus, supply: u64, mut notes: Vec<Note>) -> str fails { Trouble } {
+    let up = m.has(PULLUP)
+    let down = m.has(PULLDOWN)
+    if !up && !down { fail because("Driver needs at least a pullup or a pulldown") }
+    let two = pairs.len() > 1
+    let out = "IBIS driver\n"
+    out.push(test_driver(m, pairs[0], s, supply, 0, mut notes))
+    if two { out.push(test_driver(m, pairs[1], s, supply, 1, mut notes)) }
+    out.push("x1 3 0 1 DRIVER0\nVCC 3 0 ${scientific(m.range.at(supply))}\n")
+    if !two {
+        out.push(fixture_lines(pairs[0].0.fixture, "", 1))
+        out.push("VmeasIout x1.DIE0 x1.2 0\nVmeasPD 0 x1.PD_GND0 0\nVmeasPU x1.PU_PWR0 3 0\nVmeasPC x1.PC_PWR0 3 0\nVmeasGC 0 x1.GC_GND0 0\n")
+        out.push(if up && down { "Bku KU 0 v=( (i(VmeasIout)-i(VmeasPC)-i(VmeasGC)-i(VmeasPD) )/(i(VmeasPU)-i(VmeasPD)))\nBkd KD 0 v=(1-v(KU))\n" }
+            else if down { "Bku KD 0 v=( ( i(VmeasIout)+i(VmeasPC)+i(VmeasGC) )/(i(VmeasPD)))\nBkd KU 0 v=0\n" }
+            else { "Bku KU 0 v=( ( i(VmeasIout)+i(VmeasPC)+i(VmeasGC) )/(i(VmeasPU)))\nBkd KD 0 v=0\n" })
+    } else {
+        out.push(fixture_lines(pairs[0].0.fixture, "0", 1))
+        out.push("x2 3 0 7 DRIVER1\n")
+        out.push(fixture_lines(pairs[1].0.fixture, "1", 7))
+        for i in 0..2 {
+            let x = "x${i + 1}"
+            out.push("VmeasIout$i $x.2 $x.DIE0 0\nVmeasPD$i 0 $x.PD_GND0 0\nVmeasPU$i $x.PU_PWR0 3 0\nVmeasPC$i $x.PC_PWR0 3 0\nVmeasGC$i 0 $x.GC_GND0 0\n")
+        }
+        if up && down { out.push(share("KU", "PU", "PD")); out.push(share("KD", "PD", "PU")) }
+        else if down { out.push("BKD KD 0 v=( ${flow("0")}/(i(VmeasPD0)))\nBKU KU 0 v=0\n") }
+        // KiCad names meters here that its circuit doesn't have.
+        else { out.push("BKU KU 0 v=( ${flow("0")}/(i(VmeasPU0)))\nBKD KD 0 v=0\n") }
+    }
+    out.push(if s.moves() { ".tran 0.1n ${scientific(s.duration())}\n" } else { ".tran 0.5 1\n" })
+    out.push(".control\nset filetype=binary\nrun\nwrite out.raw v(KU) v(KD)\nquit\n.endc\n.end\n")
+    out
+}
+
+// ---- Subcircuits ----
+
+fn pin_value(own: f64, package: Tri, corner: u64) -> f64 { if is_nan(own) { package.at(corner) } else { own } }
+
+/// The pin's lead, between the nodes `inner` and `outer`.
+fn IbisComponent.lead(c: IbisComponent, p: IbisPin, k: Corners, mark: str, middle: str, outer: str, inner: str, ground: str) -> str {
+    "RPIN$mark $middle $outer ${scientific(pin_value(p.r, c.package[0], k.r))}\nLPIN$mark $inner $middle ${scientific(pin_value(p.l, c.package[1], k.l))}\nCPIN$mark $outer $ground ${scientific(pin_value(p.c, c.package[2], k.c))}\n"
+}
+
+fn IbisFile.device(f: IbisFile, c: IbisComponent, p: IbisPin, m: IbisModel, k: Corners, name: str) -> str fails { Trouble } {
+    if m.type == "input" || m.type.starts_with("i/o") {
+        return "*Device model generated by Kicad using Ibis data.\n.SUBCKT $name GND PIN\n\n\n${c.lead(p, k, "", "1", "PIN", "DIE0", "GND")}${f.die(m, k.supply, false)}\n.ENDS DEVICE\n\n"
+    }
+    if m.type != "series" && m.type != "series_switch" { fail because("Invalid model type for a device: '${m.name}' is of type '${m.type}'") }
+    let other: Option<IbisPin> = .None
+    for x in c.pairs {
+        if x.0 != p.number && x.1 != p.number { continue }
+        other = c.pin(if x.0 == p.number { x.1 } else { x.0 })
+        break
+    }
+    let .Some(o) = other else { fail because("Series model has no [Series Pin Mapping] partner pin.") }
+    let out = "\n*Series device model generated by KiCad using IBIS data.\n.SUBCKT $name PIN_A PIN_B\n"
+    if m.type == "series_switch" { out.push(".param SW_STATE=1\n") }
+    out.push(c.lead(p, k, "A", "n_pinA", "PIN_A", "DIE_A", "0"))
+    out.push(c.lead(o, k, "B", "n_pinB", "PIN_B", "DIE_B", "0"))
+    if m.type == "series" { out.push(series_die(m, m.series[0], 0, k.supply, "")) }
+    else {
+        out.push(series_die(m, m.series[1], 1, k.supply, "SW_STATE"))
+        out.push(series_die(m, m.series[2], 2, k.supply, "(1 - SW_STATE)"))
+    }
+    out.push("\n.ENDS DEVICE\n\n")
+    out
+}
+
+fn IbisFile.driver(f: IbisFile, c: IbisComponent, p: IbisPin, m: IbisModel, k: Corners, name: str, s: Stimulus, mut out: Vec<Seg>, mut notes: Vec<Note>) fails { Trouble } {
+    if m.type.starts_with("series") { fail because("Series and Series_switch models are passive devices, not drivers.") }
+    if m.type.starts_with("input") || m.type == "terminator" { fail because("Invalid model type for a driver: '${m.name}' is of type '${m.type}'") }
+    out.push(.Text { text: "\n*Driver model generated by Kicad using Ibis data. \n*Pin number: ${p.number}\n*Signal name: ${p.signal}\n*Model: ${m.name}\n.SUBCKT $name GND PIN \n\n${c.lead(p, k, "", "1", "PIN", "DIE0", "GND")}" })
+    if s.count > 100000 { fail because("An IBIS driver of ${s.count} cycles is too long to simulate.") }
+    let pairs: Vec<(Wave, Wave)> = []
+    for w in m.wave_pairs() {
+        if w.0.rows.len() < 2 || w.1.rows.len() < 2 { fail because("waveform has less than two points") }
+        if pairs.len() < 2 { pairs.push(w.clone()) }
+    }
+    if pairs.is_empty() { out.push(.Text { text: ramp_curves(m, s, k.supply, mut notes).text() }) }
+    else {
+        let deck = test_circuit(m, pairs, s, k.supply, mut notes)?
+        // Nothing would run, and KiCad's curve is then empty.
+        if s.moves() && !(s.duration() > 0.0 && s.duration() < 1e30) { out.push(.Text { text: Curves {}.text() }) }
+        else { out.push(.Curve { deck }) }
+    }
+    out.push(.Text { text: "${f.die(m, k.supply, true)}\n.ENDS DRIVER\n\n" })
+}
+
+fn corner_of(s: str) -> u64 { if s == "MIN" { 1 } else if s == "MAX" { 2 } else { 0 } }
+
+/// The subcircuit of a part with an IBIS model.
+fn Circuit.ibis_part(mut c: Circuit, it: Item, m: Model) -> IbisPart needs { std.sys.Fs } fails { Trouble } {
+    let library = field(it.fields, "Sim.Library")
+    let quiet = c.shelf.notes.len()
+    let path = c.shelf.resolve(library)
+    if c.shelf.notes.len() > quiet {
+        let why = c.shelf.notes[quiet].text.clone()
+        c.shelf.notes.truncate(quiet)
+        fail because(why)
+    }
+    let at = c.shelf.library(path)?
+    let .Some(f) = c.shelf.libraries[at].file.clone() else { fail because("Invalid IBIS file '$library'") }
+    let component = field(it.fields, "Sim.Name")
+    let number = field(it.fields, "Sim.Ibis.Pin")
+    let name = field(it.fields, "Sim.Ibis.Model")
+    let .Some(k) = f.component(component) else { fail because("Could not find IBIS component '$component'") }
+    let own = f.components[k].clone()
+    let .Some(p) = own.pin(number) else { fail because("Could not find IBIS pin '$number' in component '$component'") }
+    let .Some(q) = f.model(name) else { fail because("Could not find IBIS model '$name'") }
+    let model = f.models[q].clone()
+    let two = field(it.fields, "Sim.Ibis.Diff") == "1"
+    let corners = Corners { supply: corner_of(c.shelf.raw_named(m, "vcc")), r: corner_of(c.shelf.raw_named(m, "rpin")), l: corner_of(c.shelf.raw_named(m, "lpin")), c: corner_of(c.shelf.raw_named(m, "cpin")) }
+    let full = it.model_name.clone()
+    let segs: Vec<Seg> = []
+    let notes: Vec<Note> = []
+    let head = "\n*Differential ${if c.shelf.types[m.ty].name == "KIBIS_DEVICE" { "device" } else { "driver" }} model generated by Kicad using Ibis data. \n.SUBCKT $full GND PIN_P PIN_N\n\n"
+    let tail = "\nx1 GND PIN_P ${full}_P \nx2 GND PIN_N ${full}_N \n\n\n.ENDS $full\n\n"
+    if two { segs.push(.Text { text: head }) }
+    let marks: Vec<str> = if two { ["_P", "_N"] } else { [""] }
+    if c.shelf.types[m.ty].name == "KIBIS_DEVICE" {
+        if two && model.type.starts_with("series") { fail because("A series IBIS model can't be a differential one.") }
+        // KiCad loses all but the second half of a differential device.
+        for mark in marks { segs.push(.Text { text: f.device(own, p, model, corners, "$full$mark")? }) }
+    } else {
+        let s = match c.shelf.types[m.ty].name {
+            "KIBIS_DRIVER_RECT" => Stimulus { drive: .Rect, on: (to_number(c.shelf.raw_named(m, "ton")) ?? 0.0), off: (to_number(c.shelf.raw_named(m, "toff")) ?? 0.0), delay: (to_number(c.shelf.raw_named(m, "td")) ?? 0.0), count: whole_or(c.shelf.raw_named(m, "n"), 1) },
+            "KIBIS_DRIVER_PRBS" => Stimulus { drive: .Prbs, rate: (to_number(c.shelf.raw_named(m, "f0")) ?? 0.0), count: (whole_or(c.shelf.raw_named(m, "n"), 0)).abs() },
+            _ => {
+                let dc = c.shelf.raw_named(m, "dc")
+                if dc != "hi-Z" && dc != "low" && dc != "high" { fail because("'$dc' isn't a DC value of an IBIS driver (hi-Z, low or high)") }
+                Stimulus { drive: if dc == "high" { .High } else if dc == "low" { .Low } else { .HighZ } }
+            }
+        }
+        for mark in marks {
+            s.inverted = mark == "_N"
+            f.driver(own, p, model, corners, "$full$mark", s, mut segs, mut notes)?
+        }
+    }
+    if two { segs.push(.Text { text: tail }) }
+    for n in notes { c.shelf.notes.push(n.clone()) }
+    IbisPart { reference: it.reference.clone(), segs }
+}
+
+fn whole_or(s: str, other: i64) -> i64 {
+    let v = to_number(s) ?? return other
+    if v > 1e9 { 1000000000 } else if v < -1e9 { -1000000000 } else { v.to_i64() }
+}
+
+// ---- Curves from ngspice ----
+
+/// Reports the test circuits nobody will run.
+fn Circuit.leave_ibis(mut c: Circuit) {
+    for i in 0..c.ibis.len() {
+        let waits = false
+        for k in 0..c.ibis[i].segs.len() {
+            if c.ibis[i].segs[k] is .Curve { .. } { waits = true; c.ibis[i].segs[k] = .Text { text: Curves {}.text() } }
+        }
+        if waits { c.shelf.error("The IBIS driver of ${c.ibis[i].reference} has measured waveforms, which take a run of ngspice to work out.") }
+    }
+}
+
+/// Runs the test circuits of the drivers with measured waveforms and puts their curves in place.
+pub fn Circuit.solve_ibis(mut c: Circuit, asked: str, code_models: str, scratch: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let known: Map<str, str> = Map.new()
+    let program: Option<str> = .None
+    for i in 0..c.ibis.len() {
+        for k in 0..c.ibis[i].segs.len() {
+            let .Curve { deck } = c.ibis[i].segs[k].clone() else { continue }
+            if known.lookup(deck).is_none() {
+                if program.is_none() { program = find_ngspice(asked) }
+                let curves = Curves {}
+                let why = "the ngspice program was not found"
+                if program is .Some(p) {
+                    why = try { curves = run_curves(p, deck, code_models, scratch, c.shelf.folder)?; "" } catch { Trouble.Because { text } => text }
+                }
+                if !why.is_empty() { c.shelf.error("The IBIS driver of ${c.ibis[i].reference} could not be worked out: $why") }
+                known.insert(deck.clone(), curves.text())
+            }
+            c.ibis[i].segs[k] = .Text { text: known.lookup(deck) ?? "" }
+        }
+    }
+}
+
+fn run_curves(program: str, deck: str, code_models: str, scratch: str, project: str) -> Curves
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble }
+{
+    let root = if scratch.is_empty() { slashed(std.sys.temp_dir()) } else { slashed(scratch) }
+    let folder = tidy("$root/kicad-sim-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let why = try {
+        if !scratch.is_empty() { std.sys.Fs.make_dir_all(root)? }
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        std.sys.write_text("$folder/deck.cir", deck)?
+        if code_model_folder(program).is_empty() && !code_models.is_empty() {
+            let start = ""
+            for e in std.sys.Fs.list(tidy(slashed(code_models)))? { if e.name.ends_with(".cm") { start.push("codemodel ${tidy(slashed(code_models))}/${e.name}\n") } }
+            std.sys.write_text("$folder/.spiceinit", start)?
+        }
+        ""
+    } catch { std.sys.IoError { path, .. } => "cannot write '$path'" }
+    let out = Curves {}
+    if why.is_empty() {
+        let cmd = std.sys.Command {
+            program: program.clone(), args: ["-b", "deck.cir"], cwd: folder.clone(), env: .Some(child_env(folder, project)),
+            stdout: .Null, stderr: .Null, timeout_ns: 60000000000,
+        }
+        why = try { std.sys.Process.run_status(cmd)?; "" } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { "ngspice took longer than a minute" } else { "'$program' cannot be started" }
+        }
+        let data = if why.is_empty() { (try std.sys.Fs.read("$folder/out.raw")).ok() ?? [] } else { [] }
+        for p in read_plots(data) {
+            if p.vars.len() < 3 || !out.t.is_empty() { continue }
+            out = Curves { t: column(data, p, 0, false), up: column(data, p, 1, false), down: column(data, p, 2, false) }
+        }
+        if why.is_empty() && out.t.is_empty() { why = "ngspice gave no result for its waveforms" }
+    }
+    std.sys.Fs.remove_tree(folder) ?? ()
+    if !why.is_empty() { fail because(why) }
+    out
+}
+
+/// The subcircuits, in the order of KiCad's cache files.
+fn Circuit.ibis_text(c: Circuit) -> str {
+    let order: Vec<u64> = []
+    for i in 0..c.ibis.len() { order.push(i) }
+    order.sort_by { a, b => std.text.cmp("${c.ibis[a].reference}.cache", "${c.ibis[b].reference}.cache") }
+    let out = std.bytes.Bytes.new()
+    for i in order { for s in c.ibis[i].segs { match s { .Text { text } => out.push_str(text), .Curve { .. } => out.push_str(Curves {}.text()) } } }
+    out.to_str() ?? ""
+}
+
+test "numbers of IBIS subcircuits" {
+    assert scientific(0.055) == "5.500000e-02" && scientific(-5.0) == "-5.000000e+00" && scientific(0.0) == "0.000000e+00"
+    assert scientific(9.9999999e-5) == "1.000000e-04" && scientific(1.25e120) == "1.250000e+120" && scientific(not_given()) == "nan"
+}
+
+test "driver patterns" {
+    let s = Stimulus { drive: .Rect, on: 2.0, off: 1.0, count: 2 }
+    assert s.bits() == [(true, 0.0), (false, 2.0), (true, 3.0), (false, 5.0)] && s.duration() == 6.0
+    s.inverted = true
+    assert !s.bits()[0].0
+    let p = Stimulus { drive: .Prbs, rate: 1.0, count: 8 }.bits()
+    assert p[0] == (false, 0.0) && p[1] == (true, 1.0) && p[2].1 == 2.0
+}

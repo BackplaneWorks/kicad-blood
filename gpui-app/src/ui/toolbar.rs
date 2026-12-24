@@ -338,12 +338,16 @@ impl gpui::RenderOnce for TopBar {
     }
 }
 
-fn top_bar(
+pub(crate) fn top_bar(
     state: &ToolbarState,
     theme: &Theme,
     on_action: &UiCallback,
     width: f32,
 ) -> impl IntoElement + use<> {
+    // The host may embed this pane in a small part of a wide window. Give
+    // actions their own row before the title and mode tabs can crowd them out.
+    let stacked = width > 0. && width < 740.;
+    let tight = stacked && width < 420.;
     let t = *theme;
     let mut mode_tabs = div()
         .flex()
@@ -379,7 +383,7 @@ fn top_bar(
                     cb(UiAction::SwitchMode(mode), window, cx);
                 })
                 .child(icon(mode.icon()).size(px(14.0)).text_color(ic_color))
-                .when(active || width >= 1150., |tab| tab.child(mode.label())),
+                .when((active && !tight) || width >= 1200., |tab| tab.child(mode.label())),
         );
     }
 
@@ -392,7 +396,7 @@ fn top_bar(
                       accent: bool,
                       enabled: bool| {
         let cb = on_action.clone();
-        let label = label.filter(|_| width >= 860.);
+        let label = label.filter(|_| width >= 960.);
         let fg = if accent {
             theme.on_accent()
         } else if enabled {
@@ -402,7 +406,7 @@ fn top_bar(
         };
         div()
             .id(id)
-            .px(if label.is_some() { px(7.0) } else { px(5.0) })
+            .px(px(if label.is_some() { 7. } else if tight { 4. } else { 5. }))
             .py(px(3.0))
             .flex()
             .flex_row()
@@ -432,14 +436,13 @@ fn top_bar(
     };
 
     div()
-        .h(px(34.0))
+        .h(px(if stacked { 60. } else { 34. }))
         .w_full()
+        .flex_shrink_0()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px_2()
+        .when(stacked, |d| d.flex_col().justify_center().gap(px(4.)))
+        .when(!stacked, |d| d.flex_row().items_center().justify_between().gap(px(8.)))
+        .px(px(if tight { 4. } else { 8. }))
         .id("editor-top-bar")
         .overflow_x_scroll()
         .bg(theme.panel())
@@ -450,8 +453,9 @@ fn top_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .min_w(px(if width >= 1150. { 550. } else { 315. }))
-                .gap_3()
+                .min_w_0()
+                .when(stacked, |row| row.w_full().justify_between())
+                .gap(px(8.))
                 .child(
                     div()
                         .flex()
@@ -485,7 +489,8 @@ fn top_bar(
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .gap_1()
+                .when(stacked, |row| row.w_full().justify_between())
+                .gap(px(if tight { 2. } else { 4. }))
                 .child(action_btn(
                     "tb-save",
                     Icon::Save,
@@ -506,7 +511,7 @@ fn top_bar(
                     false,
                     true,
                 ))
-                .child(sep(theme))
+                .when(!tight, |row| row.child(sep(theme)))
                 .child(action_btn(
                     "tb-undo",
                     Icon::Undo,
@@ -527,7 +532,7 @@ fn top_bar(
                     false,
                     state.can_redo,
                 ))
-                .child(sep(theme))
+                .when(!tight, |row| row.child(sep(theme)))
                 .when(state.mode == EditorMode::Schematic, |el| {
                     el.child(action_btn(
                         "tb-annotate",
@@ -552,6 +557,10 @@ fn top_bar(
                         true,
                     ))
                 })
+                .when(matches!(state.mode, EditorMode::Pcb | EditorMode::Schematic), |el| {
+                    let tip = if state.mode == EditorMode::Pcb { "Go to the Selected Part in the Schematic" } else { "Go to the Selected Part on the Board" };
+                    el.child(action_btn("tb-cross-probe", Icon::CrossProbe, None, tip, None, UiAction::CrossProbe, false, true))
+                })
                 .child(action_btn(
                     "tb-update-pcb",
                     Icon::UpdatePcb,
@@ -572,7 +581,7 @@ fn top_bar(
                     false,
                     true,
                 ))
-                .child(sep(theme))
+                .when(!tight, |row| row.child(sep(theme)))
                 .child(action_btn(
                     "tb-zoom-out",
                     Icon::ZoomOut,

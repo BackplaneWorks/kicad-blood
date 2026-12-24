@@ -118,6 +118,7 @@ pub struct Via {
 }
 
 pub struct Zone {
+    pub hatch_offsets: Vec<(u64, pcbnew.geom.P)> = []
     pub stroked_fill: bool = false
     pub name: str = ""
     pub priority: i64 = 0
@@ -252,7 +253,13 @@ pub struct Setup {
 @derive(Copy, Eq)
 pub enum Slab { Copper, Core, Prepreg }
 
+pub struct SheetText {
+    pub text: str
+    pub at: pcbnew.geom.P
+}
+
 pub struct Board {
+    pub hatch_defaults: Vec<(u64, pcbnew.geom.P)> = []
     /// Copper keeps the nets it was given, also where it touches another net.
     pub own_nets: bool = false
     pub geo: pcbnew.geom.Geo
@@ -271,6 +278,8 @@ pub struct Board {
     pub paper_height: i64 = 210007200
     pub has_barcodes: bool = false
     pub custom_sheet: bool = false
+    pub sheet_file: str = ""
+    pub sheet_texts: Vec<SheetText> = []
     sheet_vars: Map<str, str>
     pub vars: Map<str, str>
     pub copper: u64 = 0
@@ -1568,6 +1577,24 @@ priv fn seal_fill(mut geo: pcbnew.geom.Geo, mut it: Item, mask: u64, from: u64) 
     }
 }
 
+priv fn hatch_offsets(d: Doc, i: u64) -> Vec<(u64, pcbnew.geom.P)> {
+    let offsets: Vec<(u64, pcbnew.geom.P)> = []
+    if i == NONE { return offsets }
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list && head(d,j) == "property" {
+            let pos = kid(d,j,"hatch_position")
+            if pos != NONE {
+                let xy = kid(d,pos,"xy")
+                let layer = layer_id(string(d,j,"layer"))
+                if xy != NONE && layer < 64 { offsets.push((layer, point(d,xy))) }
+            }
+        }
+        j = d.n[j].after
+    }
+    offsets
+}
+
 priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = blank(.Zone, uuid(d, i))
     it.fp = f.fp
@@ -1621,6 +1648,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             if mm2 > 0.0 { z.island_area_min = pcbnew.geom.round(mm2 * 1.0e12) }
         }
         if z.hatch_mode {
+            z.hatch_offsets = hatch_offsets(d, i)
             z.hatch_thickness = length(d, fl, "hatch_thickness")
             z.hatch_gap = length(d, fl, "hatch_gap")
             let ho = kid_arg(d, fl, "hatch_orientation")
@@ -1863,6 +1891,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     }
     let su = kid(d, 0, "setup")
     if su != NONE {
+        b.hatch_defaults = hatch_offsets(d, kid(d, su, "zone_defaults"))
         b.mask_expansion = length(d, su, "pad_to_mask_clearance")
         b.mask_min_width = length(d, su, "solder_mask_min_width")
         let tent = kid(d, su, "tenting")
@@ -2060,6 +2089,116 @@ pub fn sheet_field(b: Board, key: str) -> str {
     expand_text(b, NONE, 0, v.to_owned(), 0, true)
 }
 
+/// Expands `${...}` variables in a drawing-sheet text item, resolving title-block,
+/// project, and built-in drawing-sheet variables while leaving `${DRC_WARNING}` /
+/// `${DRC_ERROR}` and unknown variables intact for DRC checks.
+pub fn sheet_expand(b: Board, text: str) -> str {
+    expand_text(b, NONE, 0, text, 0, true)
+}
+
+priv fn sheet_builtin(key: str) -> Option<str> {
+    if title_field(key) { return .Some("") }
+    match key {
+        "#" | "##" => .Some("1")
+        "PAPER" | "FILENAME" | "FILEPATH" | "SHEETNAME" | "SHEETPATH" | "PROJECTNAME" |
+        "LAYER" | "KICAD_VERSION" | "CURRENT_DATE" | "CURRENT_TIME_HH_MM_SS" |
+        "CURRENT_TIME_LOCALE" | "VARIANT" | "VARIANTNAME" | "VARIANT_DESC" => .Some("")
+        _ => .None
+    }
+}
+
+/// Parses a `.kicad_wks` custom drawing sheet and populates `b.sheet_texts` with
+/// page-1 `tbtext` items at their exact KiCad page coordinates (nm).
+pub fn read_drawing_sheet(mut b: Board, wks: str) {
+    b.sheet_texts.clear()
+    let nodes = kicad_sexpr.parse(wks) catch { kicad_sexpr.Bad { .. } => return }
+    if nodes.is_empty() { return }
+    let d = Doc { src: wks.clone(), n: nodes, codes: Map.new() }
+    let root = 0u64
+    let left: i64 = 10000000
+    let right: i64 = 10000000
+    let top: i64 = 10000000
+    let bottom: i64 = 10000000
+    let k = root + 2
+    while k < d.n[root].after {
+        if d.n[k].list && head(d, k) == "setup" {
+            let s = k + 2
+            while s < d.n[k].after {
+                if d.n[s].list {
+                    match head(d, s) {
+                        "left_margin" => left = len_at(d, arg(d, s, 0))
+                        "right_margin" => right = len_at(d, arg(d, s, 0))
+                        "top_margin" => top = len_at(d, arg(d, s, 0))
+                        "bottom_margin" => bottom = len_at(d, arg(d, s, 0))
+                        _ => {}
+                    }
+                }
+                s = d.n[s].after
+            }
+        }
+        k = d.n[k].after
+    }
+    let lt_x = left
+    let lt_y = top
+    let rb_x = b.paper_width - right
+    let rb_y = b.paper_height - bottom
+    k = root + 2
+    while k < d.n[root].after {
+        if d.n[k].list && head(d, k) == "tbtext" {
+            let text = word(d, k, 0)
+            let x: i64 = 0
+            let y: i64 = 0
+            let anchor = "rbcorner"
+            let repeat: i64 = 1
+            let incrx: i64 = 0
+            let incry: i64 = 0
+            let skip_p1 = false
+            let c = k + 2
+            while c < d.n[k].after {
+                if d.n[c].list {
+                    match head(d, c) {
+                        "pos" => {
+                            x = len_at(d, arg(d, c, 0))
+                            y = len_at(d, arg(d, c, 1))
+                            let a = word(d, c, 2)
+                            if !a.is_empty() { anchor = a }
+                        }
+                        "repeat" => {
+                            let r = std.text.parse_i64(word(d, c, 0)) ?? 1
+                            if r > 0 { repeat = std.num.min(r, 1000) }
+                        }
+                        "incrx" => incrx = len_at(d, arg(d, c, 0))
+                        "incry" => incry = len_at(d, arg(d, c, 0))
+                        "option" => {
+                            if word(d, c, 0) == "notonpage1" { skip_p1 = true }
+                        }
+                        _ => {}
+                    }
+                }
+                c = d.n[c].after
+            }
+            if !skip_p1 && !text.is_empty() {
+                for ii in 0..repeat {
+                    let px = x + incrx * ii
+                    let py = y + incry * ii
+                    let ax: i64 = 0
+                    let ay: i64 = 0
+                    match anchor {
+                        "ltcorner" => { ax = lt_x + px; ay = lt_y + py }
+                        "lbcorner" => { ax = lt_x + px; ay = rb_y - py }
+                        "rtcorner" => { ax = rb_x - px; ay = lt_y + py }
+                        _ => { ax = rb_x - px; ay = rb_y - py }
+                    }
+                    if ii > 0 && (ax < lt_x || ax > rb_x || ay < lt_y || ay > rb_y) { break }
+                    b.sheet_texts.push(SheetText { text: text.clone(), at: pcbnew.geom.pt(ax, ay) })
+                }
+            }
+        }
+        k = d.n[k].after
+    }
+    b.custom_sheet = true
+}
+
 // ---- text ----
 
 /// Escapes KiCad stores in names, such as `{slash}`.
@@ -2109,6 +2248,8 @@ priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet
             } else if sheet {
                 if b.sheet_vars.get_view(key) is .Some(v) {
                     got = .Some(expand_text(b, NONE, 0, v.to_owned(), depth + 1, true))
+                } else if sheet_builtin(key.to_owned()) is .Some(v) {
+                    got = .Some(v)
                 }
             } else {
                 got = variable(b, fp, layers, key.to_owned(), depth)
@@ -2326,7 +2467,9 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let root = std.json.Value.parse(json)?
     if root.get_view("pcbnew") is .Some(pcb) {
         if pcb.get_view("page_layout_descr_file") is .Some(file) {
-            b.custom_sheet = !(file.as_str() ?? "").is_empty()
+            let path = file.as_str() ?? ""
+            b.sheet_file = path.clone()
+            b.custom_sheet = !path.is_empty()
         }
     }
     if root.get_view("text_variables") is .Some(v) {

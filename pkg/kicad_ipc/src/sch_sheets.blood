@@ -38,8 +38,17 @@ priv fn collect_sheets(
     file_path: str,
     rel_file: str,
     depth: u64,
+    skip_missing: bool,
 ) needs { std.sys.Fs } fails { Failed } {
     let norm_file = std.path.normalize(file_path)
+    // An unresolved sheet has no screen to enumerate. Explicit path
+    // resolution still reports the missing file instead of redirecting.
+    if skip_missing && !defs.contains(norm_file) {
+        let _ = std.sys.Fs.stat(norm_file) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return,
+            _ => fail Failed { why: "cannot stat $norm_file" }
+        }
+    }
     if depth > 64 || out.len() >= 65536 || !active.insert(norm_file.clone()) {
         fail Failed { why: "recursive or oversized hierarchy at $norm_file" }
     }
@@ -60,7 +69,7 @@ priv fn collect_sheets(
             let next_file = std.path.normalize(std.path.join(dir, sub.file))
             let next_uuid = "$uuid_path/${sub.uuid}"
             let next_human = "$human_path$name/"
-            collect_sheets(mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1)?
+            collect_sheets(mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1, skip_missing)?
         }
     }
     let _ = active.remove(norm_file)
@@ -68,16 +77,30 @@ priv fn collect_sheets(
 
 /// Collect all sheets in the schematic hierarchy rooted at `d` (using live in-memory root text).
 priv fn list_hierarchy_sheets(d: Open) -> Vec<SheetEntry> needs { std.sys.Fs } fails { Failed } {
+    hierarchy_entries(d, [])?
+}
+
+// Prefer live child definitions too. A reused file has one Open document
+// but contributes one path for each placement in the hierarchy.
+priv fn hierarchy_entries(d: Open, docs: [Open]) -> Vec<SheetEntry> needs { std.sys.Fs } fails { Failed } {
     let live = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render the schematic" } }
     let sheet = eeschema.schematic.parse_schematic_str(live, d.path) catch { e => fail Failed { why: e.msg.clone() } }
     let defs: Map<str, Vec<eeschema.schematic.SubSheet>> = Map.new()
     let norm_root = std.path.normalize(d.path)
     defs.insert(norm_root.clone(), sheet.sheets.clone())
+    for child in docs {
+        if child.kind != DOC_SCH { continue }
+        let path = std.path.normalize(child.path)
+        if defs.contains(path) { continue }
+        let text = kicad_doc.render(child.src) catch { _ => fail Failed { why: "cannot render $path" } }
+        let sub = eeschema.schematic.parse_schematic_str(text, path) catch { e => fail Failed { why: e.msg.clone() } }
+        defs.insert(path, sub.sheets.clone())
+    }
     let out: Vec<SheetEntry> = []
     let active: Set<str> = Set.new()
     for root in top_sheets(d, sheet.uuid) {
         let top_file = std.path.normalize(std.path.join(d.dir, root.file))
-        collect_sheets(mut out, mut defs, mut active, root.path, root.human, top_file, root.file, 0)?
+        collect_sheets(mut out, mut defs, mut active, root.path, root.human, top_file, root.file, 0, !docs.is_empty())?
     }
     move out
 }
@@ -165,6 +188,10 @@ priv fn sheet_uses(root: Open, file: str) -> Vec<str> needs { std.sys.Fs } {
 pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
     if s.docs[root_idx].kind != DOC_SCH || !has(doc_spec, 3) { return root_idx }
     let target_path = resolve_sheet_file(s.docs[root_idx], doc_spec)?
+    sheet_document(mut s, root_idx, target_path)?
+}
+
+priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
     if std.path.normalize(s.docs[root_idx].path) == target_path { return root_idx }
     for i in 0..s.docs.len() {
         if s.docs[i].kind == DOC_SCH && std.path.normalize(s.docs[i].path) == target_path {
@@ -172,8 +199,137 @@ pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 n
         }
     }
     let sub = open_doc(DOC_SCH, target_path)?
+    // Inherit any active schematic commits from the root sheet so edits on
+    // lazily opened child sheets participate in BeginCommit / EndCommit.
+    for tx in s.docs[root_idx].txs {
+        sub.txs.push(Tx {
+            actor: tx.actor.clone(),
+            id: tx.id.clone(),
+            base: kicad_doc.sequence(sub.src.doc),
+            edits: [],
+        })
+    }
     s.docs.push(move sub)
     s.docs.len() - 1
+}
+
+/// Locate the project's root `.kicad_sch` for an open schematic sheet `d`.
+/// Walks up to 4 parent directories from `d.dir` looking for `<name>.kicad_pro`
+/// paired with `<name>.kicad_sch`.
+priv fn project_root_schematic(d: Open) -> Option<str> needs { std.sys.Fs } {
+    let cur = d.dir.clone()
+    for _ in 0u64..4 {
+        let entries = std.sys.Fs.list(cur) catch { _ => break }
+        for ent in entries {
+            if ent.name.ends_with(".kicad_pro") {
+                let s = stem(ent.name)
+                let cand = std.path.normalize(std.path.join(cur, "$s.kicad_sch"))
+                if std.sys.Fs.exists(cand) ?? false { return .Some(cand) }
+            }
+        }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = move parent
+    }
+    .None
+}
+
+/// Anchor an implicit `DOC_SCH` lookup to the project's root `.kicad_sch`
+/// (lazily opening it if Desktop only attached a child sheet first).
+pub fn schematic_root_index(mut s: Server, file: str) -> Option<u64> needs { std.sys.Fs, std.sys.Random } {
+    if !file.is_empty() {
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind == DOC_SCH && s.docs[i].file == file { return .Some(i) }
+        }
+        return .None
+    }
+    let first: Option<u64> = .None
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind == DOC_SCH { first = .Some(i); break }
+    }
+    let .Some(fi) = first else { return .None }
+    if project_root_schematic(s.docs[fi]) is .Some(root_path) {
+        for i in 0..s.docs.len() {
+            if s.docs[i].kind == DOC_SCH && std.path.normalize(s.docs[i].path) == root_path {
+                return .Some(i)
+            }
+        }
+        if (try open_doc(DOC_SCH, root_path)) is .Ok(root_doc) {
+            for tx in s.docs[fi].txs {
+                root_doc.txs.push(Tx {
+                    actor: tx.actor.clone(),
+                    id: tx.id.clone(),
+                    base: kicad_doc.sequence(root_doc.src.doc),
+                    edits: [],
+                })
+            }
+            s.docs.push(move root_doc)
+            return .Some(s.docs.len() - 1)
+        }
+    }
+    .Some(fi)
+}
+
+/// Find a sheet entry in `root`'s hierarchy matching `path`.
+priv fn find_sheet_in_hierarchy(root: Open, path: str) -> Option<SheetEntry> needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    let sheets = list_hierarchy_sheets(root) catch { _ => return .None }
+    for e in sheets {
+        if e.file_path == norm { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Encode a `SheetEntry` as `kiapi.common.types.SheetPath` (field 1 = repeated KIID, field 2 = human path).
+priv fn encode_sheet_path(entry: SheetEntry) -> std.bytes.Bytes {
+    let sp = std.bytes.Bytes.new()
+    for seg in entry.uuid_path.split("/") {
+        if !seg.is_empty() { put_id(mut sp, 1, seg) }
+    }
+    if !entry.human_path.is_empty() { put_text(mut sp, 2, entry.human_path) }
+    sp
+}
+
+/// Return the `s.docs` indices of all currently open schematic sheets belonging
+/// to `root_idx`'s hierarchy (always including `root_idx`, never spilling into
+/// unrelated open schematic roots).
+pub fn hierarchy_doc_indices(s: Server, root_idx: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = [root_idx]
+    if s.docs[root_idx].kind != DOC_SCH { return out }
+    let sheets = list_hierarchy_sheets(s.docs[root_idx]) catch { _ => return out }
+    let paths: Set<str> = Set.new()
+    for e in sheets { let _ = paths.insert(e.file_path.clone()) }
+    for k in 0..s.docs.len() {
+        if k != root_idx && s.docs[k].kind == DOC_SCH && paths.contains(std.path.normalize(s.docs[k].path)) {
+            out.push(k)
+        }
+    }
+    out
+}
+
+/// Extract a trailing `"[commit:<id>]"` tag from a commit description, if present.
+priv fn commit_tag(desc: str) -> str {
+    let n = desc.len()
+    if n < 10 || desc.byte(n - 1) != ']' { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if desc.byte(i) == '[' {
+            let sub = desc[i..n].clone()
+            if sub.starts_with("[commit:") { return sub }
+            return ""
+        }
+    }
+    ""
+}
+
+/// Return the newest undo (or redo) group description for `actor` on `doc`.
+priv fn newest_actor_desc(doc: kicad_doc.Document, actor: str, redo: bool) -> Option<str> {
+    let found: Option<str> = .None
+    for g in kicad_doc.inspect(doc, redo) {
+        if g.actor == actor { found = .Some(g.description.clone()) }
+    }
+    found
 }
 
 /// Save either a specific targeted sub-sheet (when `doc_spec` names a `sheet_path`)
@@ -207,4 +363,39 @@ pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8]) -> 
         if r.code != OK { return r }
     }
     done()
+}
+
+test "hierarchy_doc_indices and begin_commit/end_commit isolate two unrelated schematic roots" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let dir_a = "/mem/sch-iso-a"
+        let dir_b = "/mem/sch-iso-b"
+        let _ = try { std.sys.Fs.make_dir_all(dir_a)? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.Fs.make_dir_all(dir_b)? } catch { std.sys.IoError { .. } => () }
+        let root_a = "$dir_a/a.kicad_sch"
+        let root_b = "$dir_b/b.kicad_sch"
+        let _ = try { std.sys.write_text(root_a, "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"))\n")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text(root_b, "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"))\n")? } catch { std.sys.IoError { .. } => () }
+        let s = server("")
+        let da = open_doc(DOC_SCH, root_a) catch { _ => { assert(false); return } }
+        let db = open_doc(DOC_SCH, root_b) catch { _ => { assert(false); return } }
+        s.docs.push(move da)
+        s.docs.push(move db)
+        assert(hierarchy_doc_indices(s, 0).len() == 1 && hierarchy_doc_indices(s, 0)[0] == 0)
+        assert(hierarchy_doc_indices(s, 1).len() == 1 && hierarchy_doc_indices(s, 1)[0] == 1)
+        let c = Call { kind: "kiapi.common.commands.BeginCommit", client: "agent-1", actor: "agent-1", now: 1, arrived: 1 }
+        let ra = begin_commit(mut s, 0, 0, c)
+        assert(ra.code == OK)
+        // Root B has NO open commit, so the same actor can start an independent commit on Root B
+        let rb = begin_commit(mut s, 1, 1, c)
+        assert(rb.code == OK)
+        let id_a = text(part(ra.body.view_of(), 1), 1)
+        // Dropping Root A's commit must leave Root B's commit intact
+        let drop_a = std.bytes.Bytes.new()
+        put_id(mut drop_a, 1, id_a)
+        put_uint(mut drop_a, 2, 2)
+        let ed = end_commit(mut s, 0, 0, c, drop_a.view_of())
+        assert(ed.code == OK)
+        assert(tx_of(s.docs[0], "agent-1").is_none())
+        assert(tx_of(s.docs[1], "agent-1").is_some())
+    }
 }

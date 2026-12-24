@@ -10,6 +10,7 @@ pub mod export_dialog;
 pub mod icons;
 pub mod layers_panel;
 pub mod net_inspector;
+pub mod plan_panel;
 pub mod properties_panel;
 pub mod review_banner;
 pub mod selection_filter;
@@ -125,6 +126,20 @@ pub enum UiAction {
     /// Begin to type the net inspector's filter.
     FilterNets,
 
+    // Routing plan
+    /// The board steps back and clicks pick plan items, or again.
+    TogglePlanView,
+    HidePlanDone,
+    /// Picks an item of the plan and shows it. With `add` it joins what is picked.
+    PickPlanItem { id: String, add: bool },
+    /// Only a click or a key of the person's makes one of these.
+    DecidePlan(crate::plan::Decision),
+    /// Begin to draw, or to write.
+    DrawPlan { plane: bool },
+    AddPlanNote,
+    /// Takes back the person's last change of the plan, or makes it again.
+    StepPlan { again: bool },
+
     // Properties Inspector
     SetProperty {
         item_id: u64,
@@ -177,6 +192,8 @@ pub enum UiAction {
     Annotate,
     UpdatePcbFromSchematic,
     OpenBoardSetup,
+    /// From the part selected to the same part on the board, or in the schematic.
+    CrossProbe,
     NextTheme,
     TogglePanel(PanelId),
 
@@ -201,6 +218,7 @@ pub enum PanelId {
     SelectionFilter,
     ErcDrc,
     NetInspector,
+    Plan,
 }
 
 /// Combined state for all UI chrome and panels, held by `KicadBloodPane`.
@@ -222,6 +240,7 @@ pub struct UiState {
     pub show_selection_filter: bool,
     pub show_erc_drc: bool,
     pub nets: net_inspector::NetInspectorState,
+    pub plan: plan_panel::PlanPanelState,
 }
 
 impl Default for UiState {
@@ -242,6 +261,7 @@ impl Default for UiState {
             show_selection_filter: true,
             show_erc_drc: false,
             nets: Default::default(),
+            plan: Default::default(),
         }
     }
 }
@@ -314,6 +334,10 @@ impl UiState {
                 self.nets.typing = true;
                 true
             }
+            UiAction::HidePlanDone => {
+                self.plan.hide_done = !self.plan.hide_done;
+                true
+            }
             UiAction::ToggleSelectionFilter(cat) => {
                 self.selection_filter.toggle(*cat);
                 true
@@ -381,6 +405,10 @@ impl UiState {
                     PanelId::NetInspector => {
                         self.nets.is_open = !self.nets.is_open;
                         self.nets.typing = false;
+                    }
+                    PanelId::Plan => {
+                        self.plan.is_open = !self.plan.is_open;
+                        self.plan.alone = false;
                     }
                 }
                 true

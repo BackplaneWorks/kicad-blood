@@ -1,0 +1,455 @@
+/// Growing and shrinking polygons, step for step as KiCad's copy of Clipper2 does it.
+namespace kicad_plot
+
+priv const PI: f64 = 3.141592653589793
+
+@derive(Copy, Eq)
+pub enum Corners { Square, Round, Miter }
+
+/// An outline with its holes, or an open line.
+priv struct Bunch {
+    paths: Vec<Vec<P>>
+    areas: Vec<i64>
+    outer: u64
+    sign: i64
+    stray: Vec<bool>
+    reversed: bool
+}
+
+/// Grows, or with a negative distance shrinks, what is added to it.
+pub struct Offset {
+    corners: Corners
+    // Open lines with cut ends rather than polygons.
+    open: bool
+    miter: f64
+    error: f64
+    // The holes lie inside their outlines, all wound the right way.
+    tidy: bool
+    bunches: Vec<Bunch>
+    by: f64
+    d: f64
+    limit: f64
+    per_rad: f64
+    sin: f64
+    cos: f64
+    crossings: bool
+    normals: Vec<PF>
+    out: Vec<P>
+    done: Vec<Vec<P>>
+}
+
+pub fn Offset.new(corners: Corners, open: bool, miter: f64, error: f64, tidy: bool) -> Offset {
+    Offset {
+        corners, open, miter, error, tidy, bunches: [], by: 0.0, d: 0.0, limit: 0.0, per_rad: 0.0, sin: 0.0, cos: 0.0
+        crossings: false, normals: [], out: [], done: []
+    }
+}
+
+/// Twice the signed area. The sum may wrap on the way, but ends right for any path on a board.
+fn twice_area(path: [P]) -> i64 {
+    let out: i64 = 0
+    if path.len() < 3 { return 0 }
+    let o = path[0]
+    let a = o
+    for b in path {
+        let t = std.i64.wrapping_sub(std.i64.wrapping_mul(a.x - o.x, b.y - o.y), std.i64.wrapping_mul(b.x - o.x, a.y - o.y))
+        out = std.i64.wrapping_add(out, t)
+        a = b
+    }
+    out
+}
+
+pub fn Offset.add(mut o: Offset, paths: Vec<Vec<P>>) {
+    let g = Bunch { paths: [], areas: [], outer: 0, sign: 0, stray: [], reversed: false }
+    for path in paths {
+        let p: Vec<P> = []
+        for at in path { if p.is_empty() || !same(p[p.len() - 1], at) { p.push(at) } }
+        if !o.open { while p.len() > 1 && same(p[p.len() - 1], p[0]) { let _ = p.pop() catch { NotFound { .. } => { break } } } }
+        if p.is_empty() { continue }
+        g.areas.push(twice_area(p))
+        g.paths.push(move p)
+    }
+    if !o.open {
+        let most: u64 = 0
+        for i in 0..g.areas.len() {
+            if magnitude(g.areas[i]) > most {
+                most = magnitude(g.areas[i])
+                g.sign = if g.areas[i] > 0 { 1 } else { -1 }
+                g.outer = i
+            }
+        }
+    }
+    o.bunches.push(move g)
+}
+
+fn unit_normal(a: P, b: P) -> PF {
+    if same(a, b) { return PF { x: 0.0, y: 0.0 } }
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let k = 1.0 / std.f64.sqrt(dx * dx + dy * dy)
+    PF { x: dy * k, y: -(dx * k) }
+}
+
+fn Offset.push(mut o: Offset, x: f64, y: f64) { o.out.push(P { x: near(x), y: near(y) }) }
+
+fn Offset.beside(o: Offset, p: P, k: u64) -> PF {
+    PF { x: p.x.to_f64() + o.normals[k].x * o.d, y: p.y.to_f64() + o.normals[k].y * o.d }
+}
+
+fn Offset.push_beside(mut o: Offset, p: P, k: u64) {
+    let q = o.beside(p, k)
+    o.push(q.x, q.y)
+}
+
+fn Offset.set_steps(mut o: Offset) {
+    let size = std.f64.abs(o.d)
+    let tol = if o.error > 1.0e-12 { std.f64.min(size, o.error) } else { size * 0.002 }
+    let steps = std.f64.min(PI / exact_acos(1.0 - tol / size), size * PI)
+    o.sin = exact_sin(2.0 * PI / steps)
+    o.cos = exact_cos(2.0 * PI / steps)
+    if o.d < 0.0 { o.sin = -o.sin }
+    o.per_rad = steps / (2.0 * PI)
+}
+
+/// The end of an open line, cut off square.
+fn Offset.cut_end(mut o: Offset, p: P, j: u64) {
+    let d = std.f64.abs(o.d)
+    let n = o.normals[j]
+    o.push(p.x.to_f64() - d * n.x, p.y.to_f64() - d * n.y)
+    o.push(p.x.to_f64() + d * n.x, p.y.to_f64() + d * n.y)
+}
+
+fn Offset.square(mut o: Offset, path: [P], j: u64, k: u64) {
+    let nj = o.normals[j]
+    let nk = o.normals[k]
+    let v = PF { x: -nk.y + nj.y, y: nk.x + -nj.x }
+    let h = std.f64.sqrt(v.x * v.x + v.y * v.y)
+    if h < 0.001 { v = PF { x: 0.0, y: 0.0 } } else {
+        let i = 1.0 / h
+        v = PF { x: v.x * i, y: v.y * i }
+    }
+    let size = std.f64.abs(o.d)
+    let q = PF { x: path[j].x.to_f64() + size * v.x, y: path[j].y.to_f64() + size * v.y }
+    let a = PF { x: q.x + o.d * v.y, y: q.y + o.d * -v.x }
+    let b = PF { x: q.x + o.d * -v.y, y: q.y + o.d * v.x }
+    let c = o.beside(path[k], k)
+    let d = o.beside(path[j], k)
+    let p = q
+    let dx1 = b.x - a.x
+    let dy1 = b.y - a.y
+    let dx2 = d.x - c.x
+    let dy2 = d.y - c.y
+    let det = dy1 * dx2 - dy2 * dx1
+    if det != 0.0 {
+        let t = ((a.x - c.x) * dy2 - (a.y - c.y) * dx2) / det
+        p = if t <= 0.0 { a } else if t >= 1.0 { b } else { PF { x: a.x + t * dx1, y: a.y + t * dy1 } }
+    }
+    o.push(p.x, p.y)
+    o.push(q.x + (q.x - p.x), q.y + (q.y - p.y))
+}
+
+fn Offset.pointed(mut o: Offset, p: P, j: u64, k: u64, cos: f64) {
+    let q = o.d / (cos + 1.0)
+    let a = o.normals[k]
+    let b = o.normals[j]
+    o.push(p.x.to_f64() + (a.x + b.x) * q, p.y.to_f64() + (a.y + b.y) * q)
+}
+
+fn Offset.rounded(mut o: Offset, p: P, j: u64, k: u64, angle: f64) {
+    let steps = std.f64.ceil(o.per_rad * std.f64.abs(angle)).to_i64()
+    let v = PF { x: o.normals[k].x * o.d, y: o.normals[k].y * o.d }
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    o.push(x + v.x, y + v.y)
+    for _ in 1..steps {
+        v = PF { x: v.x * o.cos - o.sin * v.y, y: v.x * o.sin + v.y * o.cos }
+        o.push(x + v.x, y + v.y)
+    }
+    o.push_beside(p, j)
+}
+
+fn cross_of(a: PF, b: PF) -> f64 { a.y * b.x - b.y * a.x }
+fn dot_of(a: PF, b: PF) -> f64 { a.x * b.x + a.y * b.y }
+
+fn Offset.corner(mut o: Offset, path: [P], j: u64, k: u64) {
+    let p = path[j]
+    if same(p, path[k]) { return }
+    let sin = cross_of(o.normals[j], o.normals[k])
+    let cos = dot_of(o.normals[j], o.normals[k])
+    if sin > 1.0 { sin = 1.0 } else if sin < -1.0 { sin = -1.0 }
+    if std.f64.abs(o.d) <= 1.0e-12 {
+        o.out.push(p)
+        return
+    }
+    let hollow = if cos > -0.999 { sin * o.d < 0.0 } else {
+        !o.open && bend(path[k], p, path[if j + 1 == path.len() { 0 } else { j + 1 }]).to_f64() * o.d < 0.0
+    }
+    if hollow {
+        o.push_beside(p, k)
+        o.out.push(p)
+        o.push_beside(p, j)
+    } else if cos > 0.999 && o.corners != .Round { o.pointed(p, j, k, cos) } else {
+        match o.corners {
+            .Miter => if cos > o.limit - 1.0 { o.pointed(p, j, k, cos) } else { o.square(path, j, k) }
+            .Round => o.rounded(p, j, k, atan2(sin, cos))
+            .Square => o.square(path, j, k)
+        }
+    }
+}
+
+/// How far each edge must reach past a corner for its join to become the crossing, 0 if it can't.
+fn Offset.reach(o: Offset, j: u64, k: u64) -> f64 {
+    let sin = cross_of(o.normals[j], o.normals[k])
+    let cos = dot_of(o.normals[j], o.normals[k])
+    if sin * o.d >= 0.0 || cos < 0.0 { return 0.0 }
+    if !o.crossings && std.f64.abs(o.d) * (1.0 - cos) >= 2.0 { return 0.0 }
+    std.f64.abs(o.d * sin) + 1.0
+}
+
+fn Offset.polygon(mut o: Offset, path: [P], reversed: bool, sign: i64) {
+    let n = path.len()
+    o.out.clear()
+    if (!o.crossings && !(sign != 0 && o.by < 0.0)) || n < 3 {
+        let k = n - 1
+        for j in 0..n {
+            o.corner(path, j, k)
+            k = j
+        }
+    } else {
+        let first = o.reach(0, n - 1)
+        let rk = o.reach(n - 1, n - 2)
+        let rj = first
+        let k = n - 1
+        for j in 0..n {
+            let next = if j + 1 == n { 0u64 } else { j + 1 }
+            let rn = if next == 0 { first } else { o.reach(next, j) }
+            if rj > 0.0 && rk + rj <= std.f64.sqrt(gap2(path[k], path[j])) && rj + rn <= std.f64.sqrt(gap2(path[j], path[next])) {
+                o.pointed(path[j], j, k, dot_of(o.normals[j], o.normals[k]))
+            } else { o.corner(path, j, k) }
+            rk = rj
+            rj = rn
+            k = j
+        }
+    }
+    if reversed { o.done.push(backwards(o.out)) } else { o.done.push(o.out.clone()) }
+}
+
+fn backwards(path: [P]) -> Vec<P> {
+    let out: Vec<P> = []
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        out.push(path[i])
+    }
+    out
+}
+
+fn Offset.line(mut o: Offset, path: [P]) {
+    let last = path.len() - 1
+    o.out.clear()
+    o.cut_end(path[0], 0)
+    let k: u64 = 0
+    for j in 1..last {
+        o.corner(path, j, k)
+        k = j
+    }
+    let i = last
+    while i > 0 {
+        o.normals[i] = PF { x: -o.normals[i - 1].x, y: -o.normals[i - 1].y }
+        i -= 1
+    }
+    o.normals[0] = o.normals[last]
+    o.cut_end(path[last], last)
+    k = last
+    let j = last - 1
+    while j > 0 {
+        o.corner(path, j, k)
+        k = j
+        j -= 1
+    }
+    o.done.push(o.out.clone())
+}
+
+fn is_flat(path: [P]) -> bool {
+    let i: u64 = 1
+    while i < path.len() && same(path[i], path[0]) { i += 1 }
+    if i >= path.len() { return true }
+    for p in path[i..] { if bend(path[0], path[i], p) != 0 { return false } }
+    true
+}
+
+fn Offset.bunch(mut o: Offset, g: Bunch) {
+    if o.open { o.d = std.f64.abs(o.by) } else {
+        o.d = if g.sign != 0 { o.by } else { std.f64.abs(o.by) }
+        if g.reversed { o.d = -o.d }
+    }
+    if o.corners == .Round { o.set_steps() }
+    o.crossings = o.crossings && o.per_rad * PI >= 2.0
+    for i in 0..g.paths.len() {
+        if !g.stray.is_empty() && g.stray[i] { continue }
+        let n = g.paths[i].len()
+        o.normals.clear()
+        for j in 0..n { o.normals.push(unit_normal(g.paths[i][j], g.paths[i][if j + 1 == n { 0 } else { j + 1 }])) }
+        if n == 1 {
+            if (if o.open { std.f64.abs(o.by) } else { o.by }) < 1.0 { continue }
+            o.done.push(o.dot(g.paths[i][0]))
+        } else if o.open { o.line(g.paths[i]) } else {
+            if o.by < 0.0 && is_flat(g.paths[i]) { continue }
+            o.polygon(g.paths[i], g.reversed, g.sign)
+        }
+    }
+}
+
+fn Offset.dot(o: Offset, p: P) -> Vec<P> {
+    let r = std.f64.abs(o.d)
+    if o.corners != .Round {
+        let d = std.f64.ceil(r).to_i64()
+        return [P { x: p.x - d, y: p.y - d }, P { x: p.x + d, y: p.y - d }, P { x: p.x + d, y: p.y + d }, P { x: p.x - d, y: p.y + d }]
+    }
+    let steps = std.f64.ceil(o.per_rad * 2.0 * PI).to_i64()
+    if steps <= 2 { steps = high(1, (PI * std.f64.sqrt(r)).to_i64()) }
+    let sin = exact_sin(2.0 * PI / steps.to_f64())
+    let cos = exact_cos(2.0 * PI / steps.to_f64())
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let dx = cos
+    let dy = sin
+    let out: Vec<P> = [P { x: near(x + r), y: p.y }]
+    for _ in 1..steps {
+        out.push(P { x: near(x + r * dx), y: near(y + r * dy) })
+        let t = dx * cos - dy * sin
+        dy = dy * cos + dx * sin
+        dx = t
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Shut { size: u64, bunch: u64, path: u64, n: u64 }
+
+fn Offset.is_outer(o: Offset, s: Shut) -> bool { (o.bunches[s.bunch].areas[s.path] < 0) == o.bunches[s.bunch].reversed }
+
+fn vertex_inside(path: [P], hold: [P]) -> bool {
+    let all_on = true
+    for p in path {
+        let w = placed_in(p, hold)
+        if w > 0 { return true }
+        if w < 0 { all_on = false }
+    }
+    all_on
+}
+
+/// Finds which bunches are wound the other way, and holes that no outline holds.
+fn Offset.orient(mut o: Offset) {
+    let all: Vec<Shut> = []
+    let outer_of: Vec<u64> = []
+    let up = false
+    let down = false
+    let holes = false
+    for i in 0..o.bunches.len() {
+        let sign = o.bunches[i].sign
+        o.bunches[i].reversed = sign < 0
+        o.bunches[i].stray.clear()
+        if sign > 0 { up = true }
+        if sign < 0 { down = true }
+        outer_of.push(0)
+        for j in 0..o.bunches[i].areas.len() {
+            let a = o.bunches[i].areas[j]
+            if a == 0 { continue }
+            if (a > 0) != (sign > 0) { holes = true }
+            if j == o.bunches[i].outer { outer_of[i] = all.len() }
+            all.push(Shut { size: magnitude(a), bunch: i, path: j, n: all.len() })
+        }
+    }
+    let mixed = up && down
+    if !mixed && !holes { return }
+    let boxes: Vec<Bounds> = []
+    for s in all { boxes.push(bounds_of(o.bunches[s.bunch].paths[s.path])) }
+    let order = all.clone()
+    if mixed {
+        order.sort_by { a, b =>
+            let fa: u64 = if o.bunches[a.bunch].outer == a.path { 0 } else { 1 }
+            let fb: u64 = if o.bunches[b.bunch].outer == b.path { 0 } else { 1 }
+            b.size.cmp(a.size).then(fa.cmp(fb)).then(a.n.cmp(b.n))
+        }
+    }
+    for s in order {
+        let box = boxes[s.n]
+        if s.path == o.bunches[s.bunch].outer {
+            if !mixed { continue }
+            let around: Vec<Shut> = []
+            for t in all {
+                if t.bunch == s.bunch || t.size <= s.size || !boxes[t.n].holds(box) { continue }
+                if !o.bunches[t.bunch].stray.is_empty() && o.bunches[t.bunch].stray[t.path] { continue }
+                around.push(t)
+            }
+            around.sort_by { a, b => a.size.cmp(b.size) }
+            let inner: u64 = 0
+            let hole = false
+            for t in around {
+                if inner > 0 && t.size > inner { break }
+                let inside = true
+                for p in o.bunches[s.bunch].paths[s.path] {
+                    let w = placed_in(p, o.bunches[t.bunch].paths[t.path])
+                    if w != 0 {
+                        inside = w > 0
+                        break
+                    }
+                }
+                if !inside { continue }
+                inner = t.size
+                if o.is_outer(t) && (o.bunches[t.bunch].areas[t.path] > 0) != (o.bunches[s.bunch].sign > 0) { hole = true }
+            }
+            if hole { o.bunches[s.bunch].reversed = !o.bunches[s.bunch].reversed }
+            continue
+        }
+        if o.is_outer(s) { continue }
+        let own = all[outer_of[s.bunch]]
+        let held = o.is_outer(own) && vertex_inside(o.bunches[s.bunch].paths[s.path], o.bunches[own.bunch].paths[own.path])
+        if !held {
+            for t in all {
+                if t.size < s.size || !o.is_outer(t) || !boxes[t.n].meets(box) { continue }
+                if vertex_inside(o.bunches[s.bunch].paths[s.path], o.bunches[t.bunch].paths[t.path]) {
+                    held = true
+                    break
+                }
+            }
+        }
+        if held { continue }
+        if o.bunches[s.bunch].stray.is_empty() { for _ in 0..o.bunches[s.bunch].paths.len() { o.bunches[s.bunch].stray.push(false) } }
+        o.bunches[s.bunch].stray[s.path] = true
+    }
+}
+
+fn Offset.ready(move o: Offset, by: f64) -> Clip {
+    let c = Clip.new(false)
+    if o.bunches.is_empty() { return c }
+    o.orient()
+    let bunches = std.mem.take(mut o.bunches)
+    if std.f64.abs(by) < 0.5 {
+        if !o.open {
+            for g in bunches {
+                for i in 0..g.paths.len() {
+                    if !g.stray.is_empty() && g.stray[i] { continue }
+                    if g.reversed { c.add(backwards(g.paths[i]), false) } else { c.add(g.paths[i], false) }
+                }
+            }
+        }
+        return c
+    }
+    o.crossings = o.tidy && by > 0.0 && o.corners == .Round && !o.open
+    o.limit = if o.miter <= 1.0 { 2.0 } else { 2.0 / (o.miter * o.miter) }
+    o.by = by
+    for g in bunches { o.bunch(g) }
+    for path in o.done { c.add(path, false) }
+    c
+}
+
+/// Offsets, giving the rings nested as they lie.
+pub fn Offset.nested(move o: Offset, by: f64) -> Vec<Nest> { o.ready(by).nested(.Union, .Positive) }
+
+/// Offsets, giving the rings in the order they were found.
+pub fn Offset.paths(move o: Offset, by: f64) -> Vec<Vec<P>> { o.ready(by).paths(.Union, .Positive) }
+
+/// How far an arc's chords may stray for a full circle of `steps` of them.
+pub fn arc_error(by: i64, steps: i64) -> f64 { std.i64.abs(by).to_f64() * (1.0 - exact_cos(PI / high(6, steps).to_f64())) }

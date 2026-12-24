@@ -125,6 +125,11 @@ fn rewritten(old: &str, new: &str) -> Result<Vec<Sexpr>, String> {
 }
 
 impl Document {
+    /// Write these items over the ones with the same UUIDs, as one step of the person's.
+    pub fn rewrite(&mut self, label: &str, items: &[Sexpr]) -> Result<(), String> {
+        self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_items(id, label, items.to_vec()))?;
+        Ok(())
+    }
     /// What numbering the project of `root` would do, with this sheet as it is now, saved or not.
     /// `names` are the ways the project spells this sheet's file.
     pub fn plan_annotation(&mut self, root: &Path, names: &[PathBuf], how: &Numbering) -> Result<Annotation, String> {

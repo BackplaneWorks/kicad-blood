@@ -5,10 +5,13 @@
 #include <Bnd_Box.hxx>
 #include <GProp_GProps.hxx>
 #include <STEPControl_Reader.hxx>
+#include <Interface_Static.hxx>
 #include <TopExp_Explorer.hxx>
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <iomanip>
+#include <string>
 #include <stdexcept>
 
 struct Measurements {
@@ -43,6 +46,29 @@ Measurements measure(const char *path) {
 
 int main(int argc, char **argv) try {
     if (argc != 3) return 2;
+    if (std::string(argv[1]) == "--solids") {
+        STEPControl_Reader reader;
+        // Use the same transfer precision as STEP_PCB_MODEL::readSTEP.
+        if (reader.ReadFile(argv[2]) != IFSelect_RetDone ||
+            !Interface_Static::SetIVal("read.precision.mode", 1) ||
+            !Interface_Static::SetRVal("read.precision.val", 1.e-4) ||
+            reader.TransferRoots() < 1)
+            throw std::runtime_error("cannot import STEP");
+        const auto shape = reader.OneShape();
+        std::cout << std::setprecision(15);
+        for (TopExp_Explorer it(shape, TopAbs_SOLID); it.More(); it.Next()) {
+            Bnd_Box box;
+            BRepBndLib::AddOptimal(it.Current(), box, false, false);
+            GProp_GProps props;
+            BRepGProp::VolumeProperties(it.Current(), props, 1.e-8);
+            std::array<double, 6> v;
+            box.Get(v[0], v[1], v[2], v[3], v[4], v[5]);
+            std::cout << "SOLID " << props.Mass();
+            for (auto x : v) std::cout << ' ' << x;
+            std::cout << '\n';
+        }
+        return 0;
+    }
     auto actual = measure(argv[1]);
     auto reference = measure(argv[2]);
     std::cout << "volume_delta_mm3=" << actual.volume - reference.volume << '\n';

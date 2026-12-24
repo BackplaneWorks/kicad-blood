@@ -117,3 +117,78 @@ test "resolve_target_doc lazy-opens sub-sheet and leaves root doc untouched" {
         assert(s.docs.len() == 2)
     }
 }
+
+test "embed attach hands over dirty lazy sheet, anchors implicit root, and open_document returns hierarchy sheet_path" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let dir = "/mem/sch-live-attach"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let pro_path = "$dir/top.kicad_pro"
+        let root_path = "$dir/top.kicad_sch"
+        let sub_path = "$dir/power.kicad_sch"
+        let root_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "11111111-1111-1111-1111-111111111111")
+  (sheet
+    (at 10 10)
+    (size 20 20)
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Sheetname" "Power" (at 10 9 0))
+    (property "Sheetfile" "power.kicad_sch" (at 10 31 0))
+  )
+)"#
+        let sub_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "33333333-3333-3333-3333-333333333333")
+  (wire (pts (xy 0 0) (xy 10 0)) (uuid "44444444-4444-4444-4444-444444444444"))
+)"#
+        let _ = try { std.sys.write_text(pro_path, "{}\n")? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(root_path, root_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(sub_path, sub_src)? } catch { std.sys.IoError { .. } => assert(false) }
+
+        // 1) Agent lazily opens power.kicad_sch and edits it; Desktop then attaches power.kicad_sch.
+        let s = embedded("human")
+        let rd = open_doc(DOC_SCH, root_path) catch { _ => { assert(false); return } }
+        s.docs.push(move rd)
+        let spec = make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"])
+        let sub_idx = resolve_target_doc(mut s, 0, spec.view_of()) catch { _ => 999 }
+        assert(sub_idx == 1)
+        let edited_wire = "(wire (pts (xy 0 0) (xy 25 0)) (uuid \"44444444-4444-4444-4444-444444444444\"))"
+        let base = kicad_doc.sequence(s.docs[sub_idx].src.doc)
+        let cr = commit(mut s.docs[sub_idx], "agent-1", "move wire", [edit(s.docs[sub_idx], "44444444-4444-4444-4444-444444444444", .Some(edited_wire))], base, 1)
+        assert(cr.status == "OK")
+        assert(modified(s.docs[sub_idx]))
+
+        // Desktop opens power.kicad_sch from disk and calls attach(): must succeed and receive the live agent edit!
+        let desk_src = kicad_doc.open_owned(sub_src.clone()) catch { _ => { assert(false); return } }
+        let desk_saved: u64 = 0
+        let ar = attach(mut s, sub_path, mut desk_src, mut desk_saved)
+        assert(ar.is_ok())
+        let rendered = kicad_doc.render(desk_src) catch { _ => "" }
+        assert(rendered.contains("(xy 25 0)"))
+        // Re-attaching an already host-attached sheet still fails cleanly.
+        let dup_src = kicad_doc.open_owned(sub_src.clone()) catch { _ => { assert(false); return } }
+        let dup_saved: u64 = 0
+        assert(attach(mut s, sub_path, mut dup_src, mut dup_saved).is_err())
+
+        // 2) Child attached first -> schematic_root_index lazily opens top.kicad_sch!
+        let s2 = embedded("human")
+        let child_src = kicad_doc.open_owned(sub_src.clone()) catch { _ => { assert(false); return } }
+        let child_saved: u64 = 0
+        assert(attach(mut s2, sub_path, mut child_src, mut child_saved).is_ok())
+        let root_i = schematic_root_index(mut s2, "") ?? 999
+        assert(root_i == 1)
+        assert(std.path.normalize(s2.docs[root_i].path) == std.path.normalize(root_path))
+
+        // 3) open_document for a sheet in the hierarchy returns AS_OK with its SheetPath!
+        let od_req = std.bytes.Bytes.new()
+        put_uint(mut od_req, 1, DOC_SCH)
+        put_text(mut od_req, 2, sub_path)
+        let od_rep = open_document(mut s2, od_req.view_of())
+        assert(od_rep.code == OK)
+        let ret_doc = part(od_rep.body.view_of(), 1)
+        let ret_sp = part(ret_doc, 3)
+        assert(text(ret_sp, 2) == "/Power/")
+    }
+}

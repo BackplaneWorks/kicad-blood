@@ -129,6 +129,12 @@ for n, v in re.findall(r'PARAM::INFO (\w+)\s*= makeParams\((.*?)\);', beh):
 tables['RAWSPICE'] = ([], [dict(FRESH, name=n, type='TYPE_STRING', desc=d, spice=True) for n, d in
                           [('type', 'Spice element type'), ('model', 'Model name or value'), ('lib', 'Library path to include')]])
 
+ibis = re.sub(r'_\(( "[^"]*" )\)', r'\1', read('sim_model_ibis.cpp'))
+ibis = re.sub(r'std::vector<PARAM::INFO> dc = .*?default:\s*break;\s*\}', '', ibis, count=1, flags=re.S)
+common = builder(ibis, 'makeParamInfos', [])
+for t, more in ('DEVICE', ''), ('DRIVER_DC', 'Dc'), ('DRIVER_RECT', 'Rect'), ('DRIVER_PRBS', 'Prbs'):
+    tables['KIBIS_' + t] = ([], common + (builder(ibis, 'make%sWaveformParamInfos' % more, []) if more else []))
+
 main = read('sim_model.cpp')
 types = []
 info = dict((t, (d, f, x)) for t, d, f, x in

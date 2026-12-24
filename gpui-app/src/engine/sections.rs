@@ -10,7 +10,7 @@ fn section_id(name: &str) -> R<(u64, u64)> {
 }
 
 /// Laid out as KiCad has it inside a board, so that a comparison shows only what changed.
-fn as_filed(section: &Sexpr) -> String {
+pub(super) fn as_filed(section: &Sexpr) -> String {
     let file = sexpr::list("kicad_pcb", [section.clone()]).to_file();
     file.trim_start_matches("(kicad_pcb\n\t").trim_end_matches("\n)\n").to_owned()
 }

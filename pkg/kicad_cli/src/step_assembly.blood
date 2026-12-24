@@ -1,0 +1,183 @@
+namespace kicad_cli.step
+
+@derive(Copy)
+priv struct StepPart { pd: u64, rep: u64, axis: u64 }
+
+// Copy a Part 21 DATA section into a disjoint identifier range. Hashes in
+// quoted values and comments are data, even inside a product name.
+priv fn import_step(mut w: StepWriter, src: str, world: u64) -> Vec<StepPart> {
+    let start = src.find("DATA;") ?? return []
+    let i = start + 5
+    let base = w.next_id
+    let shapes: Map<u64,u64> = Map.new()
+    let axes: Map<u64,u64> = Map.new()
+    let definitions: Map<u64,bool> = Map.new()
+    let children: Map<u64,bool> = Map.new()
+    let placements: Map<u64,bool> = Map.new()
+    let links: Vec<(u64,u64)> = []
+    let mark = i
+    let id: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    let kind = ""
+    let complete = false
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == 39 {
+            i += 1
+            while i < src.len() && src.byte(i) != 39 { i += 1 }
+            i += 1
+        } else if c == '/' && i+1 < src.len() && src.byte(i+1) == '*' {
+            i += 2
+            while i+1 < src.len() && !(src.byte(i) == '*' && src.byte(i+1) == '/') { i += 1 }
+            i += 2
+        } else if c == '#' {
+            w.out.push_str(src[mark..i])
+            i += 1
+            let n: u64 = 0
+            let begin = i
+            while i < src.len() && src.byte(i) >= 48 && src.byte(i) <= 57 {
+                if i-begin >= 12 { return [] }
+                n = n*10 + src.byte(i).to_u64()-48
+                i += 1
+            }
+            if i == begin || base > 9000000000000000000 { return [] }
+            n += base
+            if n >= w.next_id { w.next_id = n+1 }
+            w.out.push_byte(35)
+            w.out.push_u64(n)
+            mark = i
+            if id == 0 { id = n } else if a == 0 { a = n } else if b == 0 { b = n }
+        } else if c == '=' {
+            i += 1
+            while i < src.len() && src.byte(i) <= 32 { i += 1 }
+            let begin = i
+            while i < src.len() && src.byte(i) > 32 && src.byte(i) != '(' { i += 1 }
+            kind = src[begin..i]
+        } else if c == ';' {
+            if kind == "SHAPE_DEFINITION_REPRESENTATION" { links.push((a,b)) }
+            else if kind == "PRODUCT_DEFINITION_SHAPE" { shapes.insert(id,a) }
+            else if kind == "PRODUCT_DEFINITION" { definitions.insert(id,true) }
+            else if kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" { children.insert(b,true) }
+            else if kind == "AXIS2_PLACEMENT_3D" { placements.insert(id,true) }
+            else if kind.ends_with("SHAPE_REPRESENTATION") { axes.insert(id,a) }
+            id = 0; a = 0; b = 0; kind = ""
+            i += 1
+        } else if id == 0 && c == 'E' && i+7 <= src.len() && src[i..i+7] == "ENDSEC;" {
+            w.out.push_str(src[mark..i])
+            w.out.push_byte(10)
+            complete = true
+            break
+        } else { i += 1 }
+    }
+    if !complete { return [] }
+    let roots: Vec<StepPart> = []
+    for link in links {
+        let pd = shapes.lookup(link.0) ?? 0
+        if !(definitions.lookup(pd) ?? false) || (children.lookup(pd) ?? false) { continue }
+        let axis = axes.lookup(link.1) ?? 0
+        roots.push(StepPart { pd, rep: link.1, axis: if placements.lookup(axis) ?? false { axis } else { world } })
+    }
+    roots
+}
+
+priv fn step_nm(mm: f64) -> i64 { std.f64.round(mm*1000000.0).to_i64() }
+
+pub fn assembly_step(board: kicad_cli.model.BoardModel, src: str, dir: str, no_dnp: bool, subst: bool,
+                     drill_origin: bool, no_board: bool) -> (str,u8) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let asm = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
+        pcb: src.clone(), board_dir: dir.clone(), env: kicad_cli.models3d_glb.default_env(),
+        include_dnp: !no_dnp, include_hidden: false, substitute_step: subst,
+        origin_x_mm: if drill_origin { board.aux_x.to_f64()/1000000.0 } else { 0.0 },
+        origin_y_mm: if drill_origin { board.aux_y.to_f64()/1000000.0 } else { 0.0 }
+    })
+    let embedded = kicad_cli.models3d_glb.embedded_index(src)
+    let w = writer_new()
+    let h = step_header(mut w,board)
+    let instances: Vec<(StepPart,u64,str)> = []
+    if !no_board {
+        let prod = emit_raw(mut w,"PRODUCT('PCB','PCB','',(#${h.product_ctx}))")
+        let form = emit_raw(mut w,"PRODUCT_DEFINITION_FORMATION('','',#$prod)")
+        let pd = emit_raw(mut w,"PRODUCT_DEFINITION('design','',#$form,#${h.definition_ctx})")
+        let shape = emit_raw(mut w,"PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+        let rep = board_rep(mut w,board,StepOptions { drill_origin },h,shape)
+        if rep == 0 { return ("",1) }
+        let pt = emit_pt(mut w,0,0,0)
+        let z = emit_dir(mut w,0.0,0.0,1.0)
+        let x = emit_dir(mut w,1.0,0.0,0.0)
+        instances.push((StepPart { pd, rep, axis: h.axis },emit_axis2(mut w,pt,z,x),"PCB"))
+    }
+    let cache: Map<str,Vec<StepPart>> = Map.new()
+    let status: u8 = 0
+    for p in asm.placements {
+        if !p.file_exists && p.step_path.is_empty() { continue }
+        let path = if p.step_path.is_empty() { p.resolved_path.clone() } else { p.step_path.clone() }
+        if path.lower().ends_with(".wrl") || path.lower().ends_with(".vrml") {
+            // KiCad still writes the partial assembly and reports a conversion error.
+            std.sys.Stdio.eprintln("Cannot use VRML models when exporting to non-mesh formats.")
+            status = 2
+            continue
+        }
+        if !path.lower().ends_with(".step") && !path.lower().ends_with(".stp") { continue }
+        if !cache.contains(path) {
+            let raw = if embedded.lookup(path) is .Some(span) {
+                kicad_cli.models3d_glb.unpack_step(src[span.0..span.1])
+            } else { std.sys.Fs.read(path) ?? [] }
+            // Some older exporters used local code pages in product labels.
+            let data = std.text.from_utf8_lossy(raw.view_of())
+            let roots = import_step(mut w,data,h.axis)
+            if roots.is_empty() {
+                std.sys.Stdio.eprintln("Cannot import STEP model $path")
+                return ("",1)
+            }
+            cache.insert(path.clone(),move roots)
+        }
+        let m = p.matrix.view_of()
+        let pt = emit_pt(mut w,step_nm(m[3]),step_nm(m[7]),step_nm(m[11]))
+        let z = emit_dir(mut w,m[2],m[6],m[10])
+        let x = emit_dir(mut w,m[0],m[4],m[8])
+        let axis = emit_axis2(mut w,pt,z,x)
+        for part in cache.lookup(path) ?? [] { instances.push((part,axis,p.reference.clone())) }
+    }
+    if instances.is_empty() { return ("",1) }
+    let items = std.bytes.Bytes.new()
+    items.push_u64(h.axis)
+    for item in instances { items.push_str(",#"); items.push_u64(item.1) }
+    let ids = items.to_str() ?? ""
+    let parent = emit_raw(mut w,"SHAPE_REPRESENTATION('',(#$ids),#${h.ctx})")
+    let _sdr = emit_raw(mut w,"SHAPE_DEFINITION_REPRESENTATION(#${h.shape},#$parent)")
+    let seq: u64 = 0
+    for item in instances {
+        seq += 1
+        let part = item.0
+        let name = item.2.replace("'","''")
+        let tr = emit_raw(mut w,"ITEM_DEFINED_TRANSFORMATION('','',#${part.axis},#${item.1})")
+        let rel = emit_raw(mut w,"( REPRESENTATION_RELATIONSHIP('','',#${part.rep},#$parent) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$tr) SHAPE_REPRESENTATION_RELATIONSHIP() )")
+        let use_id = emit_raw(mut w,"NEXT_ASSEMBLY_USAGE_OCCURRENCE('$seq','$name','',#${h.pd},#${part.pd},$$)")
+        let shape = emit_raw(mut w,"PRODUCT_DEFINITION_SHAPE('Placement','Placement of an item',#$use_id)")
+        let _link = emit_raw(mut w,"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rel,#$shape)")
+    }
+    (finish_step(mut w), status)
+}
+
+test "STEP import offsets nested assemblies without rewriting literals or comments" {
+    let w = writer_new()
+    w.next_id = 100
+    let roots = import_step(mut w, r#"DATA;
+#1=SHAPE_DEFINITION_REPRESENTATION(#2,#4);
+#2=PRODUCT_DEFINITION_SHAPE('','',#3);
+#3=PRODUCT_DEFINITION('R''s #33; ENDSEC;','',#20,#21);
+#4=SHAPE_REPRESENTATION('',(#5),#10);
+#5=AXIS2_PLACEMENT_3D('',#11,#12,#13);
+/* #9999; ENDSEC; */
+#6=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','R1','',#3,#7,$);
+#7=PRODUCT_DEFINITION('','',#20,#21);
+#8=PRODUCT_DEFINITION_SHAPE('','',#7);
+#9=SHAPE_DEFINITION_REPRESENTATION(#8,#4);
+ENDSEC;"#, 17)
+    assert roots.len() == 1 && roots[0].pd == 103 && roots[0].axis == 105 && roots[0].rep == 104
+    assert w.next_id == 122
+    let text = w.out.to_str() ?? ""
+    assert text.contains("R''s #33; ENDSEC;") && text.contains("/* #9999; ENDSEC; */")
+    assert text.contains("#101=SHAPE_DEFINITION_REPRESENTATION(#102,#104)")
+}

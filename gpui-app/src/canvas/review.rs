@@ -45,8 +45,8 @@ pub struct Review {
 }
 
 impl Review {
-    pub(crate) fn veil(&self) -> u32 {
-        0x10161e00 | ((1. - self.dim.clamp(0., 1.)) * 255.).round() as u32
+    pub(crate) fn veil(&self, background: u32) -> u32 {
+        (background << 8) | ((1. - self.dim.clamp(0., 1.)) * 255.).round() as u32
     }
     /// The focused shapes, on the layers that are visible now.
     pub(super) fn visible(&self, scene: &Scene) -> Scene {
@@ -57,7 +57,7 @@ impl Review {
 }
 
 /// Words on lines of at most `max` characters.
-fn wrap(text: &str, max: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = vec![];
     for word in text.split_whitespace() {
         let mut word: String = word.chars().filter(|c| !c.is_control()).collect();

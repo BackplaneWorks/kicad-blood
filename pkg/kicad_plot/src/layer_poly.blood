@@ -1,0 +1,421 @@
+/// Layers KiCad turns into polygons before it draws them: silkscreen without what lies on the
+/// solder mask's openings, and solder mask with a least width.
+namespace kicad_plot
+
+priv const NO_NODE: u64 = 18446744073709551615
+
+// A graphic as it lies on the board.
+struct Drawn { form: str, width: i64, solid: bool, a: P, m: P, b: P, radius: i64, pts: Vec<P> }
+
+fn BoardPlot.read_drawn(b: BoardPlot, i: u64, on: Mask, part: u64, in_pad: bool) -> Drawn fails { Unsupported } {
+    let kind = b.d.name(i).to_owned()
+    let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
+    if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" { fail Unsupported { what: kind } }
+    if b.d.kid(i, "start_shape") != NO_NODE || b.d.kid(i, "end_shape") != NO_NODE { fail Unsupported { what: "line ending" } }
+    let stroke = b.d.kid(i, "stroke")
+    let width = if stroke == NO_NODE { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
+    let style = b.d.string(stroke, "type")
+    if !in_pad && !style.is_empty() && style != "solid" && style != "default" { fail Unsupported { what: "dashed line" } }
+    let fill = b.d.kid(i, "fill")
+    let solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && (in_pad || !on.has(EDGE_CUTS))
+    if fill != NO_NODE {
+        let v = b.d.word(fill, 0)
+        if b.d.kid(fill, "type") != NO_NODE { v = b.d.string(fill, "type") }
+        solid = v == "yes" || v == "solid"
+        if v.contains("hatch") { fail Unsupported { what: "hatched shape" } }
+    }
+    if width <= 0 && !solid && !in_pad { width = 100000 }
+    let s = Drawn { form, width: high(0, width), solid, a: b.d.spot(i, "start"), m: P { x: 0, y: 0 }, b: b.d.spot(i, "end"), radius: 0, pts: [] }
+    if s.form == "circle" { s.a = b.d.spot(i, "center") }
+    if s.form == "arc" {
+        if b.d.kid(i, "mid") == NO_NODE { fail Unsupported { what: "arc of an old board" } }
+        s.m = b.placed(part, b.d.spot(i, "mid"))
+    }
+    if s.form == "rect" {
+        s.radius = b.d.length(i, "radius")
+        let q = if part == NO_NODE { 0.0 } else { turn(b.parts[part].angle) }
+        if q != 0.0 && q != 90.0 && q != 180.0 && q != 270.0 {
+            if s.radius > 0 { fail Unsupported { what: "turned round box" } }
+            s.form = "poly"
+            s.pts = [s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }]
+        }
+    } else if s.form == "poly" { s.pts = b.d.outline(i) }
+    s.a = b.placed(part, s.a)
+    s.b = b.placed(part, s.b)
+    for k in 0..s.pts.len() { s.pts[k] = b.placed(part, s.pts[k]) }
+    move s
+}
+
+// Adds a graphic grown by `more`, as polygons that hold it or, `within`, that it holds.
+fn PolySet.drawn(mut out: PolySet, s: Drawn, more: i64, error: i64, within: bool) fails { Unsupported } {
+    let width = s.width + 2 * more
+    if s.form == "line" { out.oval(s.a, s.b, width, error, 0) } else if s.form == "arc" { out.arc(s.a, s.m, s.b, width, error, within) } else if s.form == "circle" {
+        let r = high(1, near(distance(s.a, s.b)))
+        if s.solid { out.circle(s.a, r + width / 2, error, 0) } else { out.hoop(s.a, r, width, error, within) }
+    } else if s.form == "rect" {
+        let l = low(s.a.x, s.b.x)
+        let t = low(s.a.y, s.b.y)
+        let r = high(s.a.x, s.b.x)
+        let u = high(s.a.y, s.b.y)
+        let radius = low(s.radius, low(r - l, u - t) / 2)
+        if radius > 0 && s.solid && within {
+            out.add(soft_box(P { x: l + (r - l) / 2, y: t + (u - t) / 2 }, r - l + width / 2 * 2, u - t + width / 2 * 2, 0.0, radius + width / 2, [false, false, false, false], 0, error))
+        } else if radius > 0 && s.solid {
+            out.soft(P { x: l + (r - l) / 2, y: t + (u - t) / 2 }, P { x: r - l, y: u - t }, 0.0, radius, 0.0, [false, false, false, false], width / 2, error)
+        } else if radius > 0 {
+            if 2 * radius == r - l || 2 * radius == u - t { fail Unsupported { what: "round box without sides" } }
+            let mids: [P; 4] = [
+                P { x: r - radius, y: t + radius }, P { x: r - radius, y: u - radius }, P { x: l + radius, y: u - radius }, P { x: l + radius, y: t + radius }
+            ]
+            let arms: [P; 5] = [P { x: 0, y: -radius }, P { x: radius, y: 0 }, P { x: 0, y: radius }, P { x: -radius, y: 0 }, P { x: 0, y: -radius }]
+            for i in 0..4 {
+                out.oval(plus(mids[(i + 3) % 4], arms[i]), plus(mids[i], arms[i]), width, error, 0)
+                out.arc(plus(mids[i], arms[i]), plus(mids[i], spin_about(arms[i], P { x: 0, y: 0 }, -45.0)), plus(mids[i], arms[i + 1]), width, error, within)
+            }
+        } else {
+            let c: [P; 4] = [s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }]
+            if s.solid { out.add(c) }
+            if width > 0 || !s.solid { for i in 0..4 { out.oval(c[i], c[(i + 1) % 4], width, error, 0) } }
+        }
+    } else {
+        let ring: Vec<P> = []
+        for p in s.pts { push_new(mut ring, p) }
+        if ring.len() < 2 { return }
+        if s.solid {
+            let one = PolySet.new()
+            one.add(ring)
+            if width > 0 { one = one.grown(width / 2 + (if within { 0 } else { error }), .Round, error) }
+            out.append(one)
+        } else {
+            let n = ring.len()
+            if n > 1 && same(ring[0], ring[n - 1]) { n -= 1 }
+            for i in 0..n { out.oval(ring[i], ring[(i + 1) % n], width, error, 0) }
+        }
+    }
+}
+
+fn BoardPlot.text_polys(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64, more: i64, mut out: PolySet) fails { Unsupported } {
+    let shown = b.fill(raw, part, layer, 0)?
+    if shown.is_empty() { return }
+    let cut = b.d.arg(b.d.kid(i, "layer"), 1) != NO_NODE
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    let (at, angle) = b.text_place(i, part)
+    let one = PolySet.new()
+    let pen: i64 = 0
+    let drawn = false
+    if b.d.kid(f, "face") != NO_NODE {
+        if b.glyph_rings(i, f, shown)? is .Some(rings) {
+            for r in rings {
+                if is_crossed(r, angle) {
+                    if !b.o.stored_text { fail Unsupported { what: "slashed letter in an outline font" } }
+                    b.note("a slashed letter keeps its openings, which KiCad fills when it cuts silkscreen")
+                }
+                one.add(thinned(r))
+            }
+            drawn = true
+            one = one.with(.Union, PolySet.new())
+            if cut { pen = b.pen_of(i) }
+        }
+    }
+    if !drawn {
+        let (t, real_pen) = b.label(i, shown, at, angle)?
+        pen = real_pen
+        // Laid out by the pen the file has, though drawn with the real one.
+        for s in b.font.strokes(t, b.stored_pen(f)) { one.oval(s.a, s.b, pen, b.error, 0) }
+        one = one.simplified()
+    }
+    if cut {
+        let size = b.d.kid(f, "size")
+        let tall = if size == NO_NODE { 1000000 } else { b.d.size(size, 0) }
+        out.append(one.reversed_out(at, angle, high(near(pen.to_f64() / 2.0), near(tall.to_f64() / 9.0)) + more))
+        return
+    }
+    out.append(one.grown(more + b.error, .Round, b.error))
+}
+
+// The box about a text, less the text.
+fn PolySet.reversed_out(s: PolySet, at: P, angle: f64, margin: i64) -> PolySet {
+    let far: i64 = 9223372036854775807
+    let (l, t, r, u) = (far, far, -far, -far)
+    for poly in s.polys { for ring in poly { for p in ring {
+        let q = plus(at, spin_about(minus(p, at), P { x: 0, y: 0 }, -angle))
+        l = low(l, q.x)
+        t = low(t, q.y)
+        r = high(r, q.x)
+        u = high(u, q.y)
+    } } }
+    let out = PolySet.new()
+    if l > r { return out }
+    let box: [P; 4] = [
+        P { x: l - margin, y: t - margin }, P { x: r + margin, y: t - margin }, P { x: r + margin, y: u + margin }, P { x: l - margin, y: u + margin }
+    ]
+    let ring: Vec<P> = []
+    for p in box { ring.push(plus(at, spin_about(minus(p, at), P { x: 0, y: 0 }, angle))) }
+    out.add(ring)
+    out.with(.Subtract, s)
+}
+
+/// The filled polygons of a text with its background drawn instead.
+fn BoardPlot.knocked_out(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64) -> PolySet fails { Unsupported } {
+    let out = PolySet.new()
+    b.text_polys(i, raw, part, layer, 0, mut out)?
+    (move out).fractured()
+}
+
+// Whether a point is within 1 of a side, by KiCad's quick test.
+fn is_on(p: P, a: P, b: P) -> bool {
+    if low(a.y, b.y) > p.y || high(a.y, b.y) < p.y || low(a.x, b.x) > p.x || high(a.x, b.x) < p.x { return false }
+    if a.x == b.x && p.y != a.y && p.y != b.y || a.y == b.y && p.x != a.x && p.x != b.x { return true }
+    let d = minus(b, a)
+    let q = minus(p, a)
+    let along = d.x * q.x + d.y * q.y
+    let long = d.x * d.x + d.y * d.y
+    if along <= 0 { return q.x == 0 && q.y == 0 }
+    if along >= long { return is_at(p, b) }
+    let cross = d.x.to_f64() * q.y.to_f64() - d.y.to_f64() * q.x.to_f64()
+    near(cross * cross / long.to_f64()) < 1
+}
+
+// A closed ring without the points its sides do not need.
+fn straightened(ring: [P]) -> Vec<P> {
+    let n = ring.len()
+    let out: Vec<P> = []
+    if n < 3 {
+        for p in ring { out.push(p) }
+        return out
+    }
+    let start: u64 = 0
+    while start < n {
+        out.push(ring[start])
+        let end = (start + 2) % n
+        while end != start {
+            let k = (start + 1) % n
+            while k != end && is_on(ring[k], ring[start], ring[end]) { k = (k + 1) % n }
+            if k != end { break }
+            end = (end + 1) % n
+        }
+        if end == (start + 2) % n { start += 1 } else {
+            let next = (end + n - 1) % n
+            if next <= start { break }
+            start = next
+        }
+    }
+    if out.len() == 1 { out.push(ring[n - 1]) }
+    out
+}
+
+// Opens the bridges to holes up again.
+fn PolySet.unfractured(s: PolySet) -> PolySet {
+    let out = PolySet.new()
+    for poly in s.polys {
+        let ring = straightened(poly[0])
+        let rings: Vec<Vec<P>> = without_bridges(ring) ?? []
+        if rings.len() < 2 {
+            out.polys.push([ring])
+            continue
+        }
+        let most: u64 = 0
+        for k in 0..rings.len() { if magnitude(twice_area(rings[k])) > magnitude(twice_area(rings[most])) { most = k } }
+        let one: Vec<Vec<P>> = [rings[most].clone()]
+        for k in 0..rings.len() { if k != most { one.push(rings[k].clone()) } }
+        out.polys.push(one)
+    }
+    (move out).simplified()
+}
+
+/// A pad KiCad draws by way of a custom one: `shape` grown by `more`, then joined with the
+/// anchor if that has a size.
+fn BoardPlot.dummy_pad(b: BoardPlot, i: u64, shape: PolySet, more: i64, size: P) -> PolySet {
+    let one = shape.unfractured().grown(more, .Round, b.error).fractured()
+    let out = PolySet.new()
+    if size.x > 0 {
+        if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" {
+            let x = -(size.x / 2)
+            let y = -(size.y / 2)
+            out.add([P { x, y }, P { x: x + size.x, y }, P { x: x + size.x, y: y + size.y }, P { x, y: y + size.y }])
+        } else { out.circle(P { x: 0, y: 0 }, size.x / 2, b.error, 0) }
+    }
+    one = one.simplified()
+    if one.polys.is_empty() { return out }
+    out.with(.Union, one).fractured()
+}
+
+// The copper of a custom pad, before it is turned: its anchor joined with its drawings.
+fn BoardPlot.custom_polys(b: BoardPlot, i: u64, size: P, within: bool) -> PolySet fails { Unsupported } {
+    let out = PolySet.new()
+    if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" {
+        let x = -(size.x / 2)
+        let y = -(size.y / 2)
+        out.add([P { x, y }, P { x: x + size.x, y }, P { x: x + size.x, y: y + size.y }, P { x, y: y + size.y }])
+    } else { out.circle(P { x: 0, y: 0 }, size.x / 2, b.error, 0) }
+    let more = PolySet.new()
+    let list = b.d.kid(i, "primitives")
+    let j = if list == NO_NODE { 0 } else { list + 2 }
+    while list != NO_NODE && j < b.d.n[list].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list || b.d.name(now) == "gr_bbox" || b.d.name(now) == "gr_vector" { continue }
+        more.drawn(b.read_drawn(now, no_layers(), NO_NODE, true)?, 0, b.error, within)?
+    }
+    more = more.simplified()
+    if more.polys.is_empty() { return out }
+    out.with(.Union, more).fractured()
+}
+
+fn BoardPlot.pad_polys(b: BoardPlot, k: u64, x: u64, layer: u64, more: i64, mut out: PolySet) fails { Unsupported } {
+    let pad = b.parts[k].pads[x]
+    let i = pad.node
+    if b.d.kid(i, "padstack") != NO_NODE { fail Unsupported { what: "padstack" } }
+    let size = b.pad_size(i)
+    let by = more
+    if (layer == F_MASK || layer == B_MASK) && pad.on.copper() {
+        if b.margin_rules { fail Unsupported { what: "margin rule" } }
+        let m = b.d.given(i, "solder_mask_margin") ?? b.d.given(b.parts[k].node, "solder_mask_margin") ?? b.mask_margin
+        by += high(m, -(low(size.x, size.y) / 2))
+    }
+    let form = b.d.word(i, 2)
+    if by < 0 && form != "custom" {
+        size = P { x: size.x + 2 * by, y: size.y + 2 * by }
+        by = 0
+        if size.x <= 0 || size.y <= 0 { return }
+    }
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    let at = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), P { x: 0, y: 0 }, angle))
+    let hx = size.x / 2
+    let hy = size.y / 2
+    if form == "circle" || form == "oval" && hx == hy { out.circle(at, hx + by, b.error, 16) } else if form == "oval" {
+        let half = low(hx, hy)
+        let arm = spin_about(P { x: hx - half, y: hy - half }, P { x: 0, y: 0 }, angle)
+        out.oval(minus(at, arm), plus(at, arm), (half + by) * 2, b.error, 16)
+    } else if form == "rect" { out.slab(at, size, angle, 0, 0, by, b.error) } else if form == "trapezoid" {
+        let t = b.d.spot(i, "rect_delta")
+        // The file has them the other way round.
+        out.slab(at, size, angle, t.x / 2, t.y / 2, by, b.error)
+    } else if form == "roundrect" {
+        let radius = near(low(size.x, size.y).to_f64() * b.d.real(b.d.kid(i, "roundrect_rratio"), 0))
+        let ratio = b.d.real(b.d.kid(i, "chamfer_ratio"), 0)
+        let corner = b.d.kid(i, "chamfer")
+        let cut: [bool; 4] = [false, false, false, false]
+        if corner != NO_NODE && ratio > 0.0 {
+            cut = [b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")]
+        }
+        out.soft(at, size, angle, radius, ratio, cut, by, b.error)
+    } else if form == "custom" {
+        let one = b.custom_polys(i, size, false)?
+        one.place(angle, at)
+        out.append(one.grown(by + b.error, .Round, b.error).fractured())
+    } else { fail Unsupported { what: "pad shape $form" } }
+}
+
+// Adds a layer's items, each grown by `more`. `mark` notes the parts with pads here.
+fn BoardPlot.collect(mut b: BoardPlot, layer: u64, more: i64, mark: bool, mut out: PolySet) fails { Unsupported } {
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            if !b.parts[k].pads[x].on.has(layer) { continue }
+            let count = out.polys.len()
+            b.pad_polys(k, x, layer, more, mut out)?
+            if mark && out.polys.len() > count { b.drew[k] = true }
+        }
+        let items: Vec<(u64, bool)> = []
+        for x in 0..b.parts[k].texts.len() {
+            let t = b.parts[k].texts[x]
+            if !t.on.has(layer) { continue }
+            let role = b.d.word(t.node, 0)
+            if b.d.name(t.node) != "property" && role != "reference" && role != "value" {
+                items.push((t.node, true))
+                continue
+            }
+            if role.lower() == "reference" && !b.o.refs || role.lower() == "value" && !b.o.values || b.is_hidden(t.node) { continue }
+            b.drew[k] = true
+            b.item_text(t.node, k, layer, more, mut out)?
+        }
+        for x in 0..b.parts[k].shapes.len() { if b.parts[k].shapes[x].on.has(layer) { items.push((b.parts[k].shapes[x].node, false)) } }
+        items.sort_by(|p, q| p.0.cmp(q.0))
+        for t in items {
+            b.drew[k] = true
+            if t.1 { b.item_text(t.0, k, layer, more, mut out)? } else { out.drawn(b.read_drawn(t.0, only(layer), k, false)?, more, b.error, false)? }
+        }
+    }
+    let ways: Vec<Thing> = []
+    for t in b.tracks { if t.on.has(layer) { ways.push(t) } }
+    for t in b.vias { if t.on.has(layer) { ways.push(t) } }
+    ways.sort_by(|p, q| p.node.cmp(q.node))
+    for t in ways {
+        if b.margin_rules { fail Unsupported { what: "margin rule" } }
+        let a = b.d.spot(t.node, "start")
+        let e = b.d.spot(t.node, "end")
+        if b.d.name(t.node) == "via" {
+            if b.d.kid(t.node, "padstack") != NO_NODE { fail Unsupported { what: "padstack" } }
+            let half = b.via_width(t.node) / 2
+            out.circle(b.d.spot(t.node, "at"), half + high(b.mask_margin, -half) + more, b.error, 0)
+            continue
+        }
+        let width = b.d.length(t.node, "width")
+        width += 2 * (high(b.d.given(t.node, "solder_mask_margin") ?? b.mask_margin, -(width / 2)) + more)
+        if b.d.name(t.node) == "arc" { out.arc(a, b.d.spot(t.node, "mid"), e, width, b.error, false) } else { out.oval(a, e, width, b.error, 0) }
+    }
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        if !t.on.has(layer) { continue }
+        let kind = b.d.name(t.node).to_owned()
+        if kind == "gr_text" { b.text_polys(t.node, b.d.word(t.node, 0), NO_NODE, layer, more, mut out)? } else if kind == "dimension" {
+            // The words of a dimension are left out here, as KiCad does.
+            let (art, _) = b.dimension_art(t.node)?
+            let width = if art.width > 0 { art.width } else { 200000 }
+            for l in art.lines { out.oval(spot_of(l.a), spot_of(l.b), width + 2 * more, b.error, 0) }
+            if art.ring is .Some(r) { out.circle(spot_of(r.0), high(1, r.1) + width / 2 + more, b.error, 0) }
+        } else { out.drawn(b.read_drawn(t.node, t.on, NO_NODE, false)?, more, b.error, false)? }
+    }
+    for t in b.zones {
+        if !t.on.has(layer) || b.d.kid(t.node, "keepout") != NO_NODE { continue }
+        let one = PolySet.new()
+        let j = t.node + 2
+        while j < b.d.n[t.node].after {
+            let now = j
+            j = b.d.n[j].after
+            if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
+            let own = b.d.string(now, "layer")
+            if !own.is_empty() && layer_number(own) != layer { continue }
+            if b.version < 20250210 && b.d.string(t.node, "filled_areas_thickness") != "no" { fail Unsupported { what: "zone fill of an old board" } }
+            one.add(b.d.outline(now))
+        }
+        out.append(one.grown(more, .Square, b.error))
+    }
+}
+
+fn BoardPlot.item_text(mut b: BoardPlot, i: u64, part: u64, layer: u64, more: i64, mut out: PolySet) fails { Unsupported } {
+    let raw = b.d.word(i, 1)
+    if !b.o.refs && raw == "$${REFERENCE}" || !b.o.values && raw == "$${VALUE}" { return }
+    b.text_polys(i, raw, part, layer, more, mut out)?
+}
+
+// GenerateLayerPoly.
+fn BoardPlot.layer_polys(mut b: BoardPlot, layer: u64, mark: bool) -> PolySet fails { Unsupported } {
+    // Mask openings closer than the least width run together: all grow, join and shrink again.
+    let more = if layer == F_MASK || layer == B_MASK { b.least_mask / 2 - 1 } else { 0 }
+    let out = PolySet.new()
+    b.collect(layer, more, mark, mut out)?
+    let joined = out.simplified()
+    if more == 0 { return joined }
+    let exact = PolySet.new()
+    b.collect(layer, 0, false, mut exact)?
+    joined.grown(-more, .Square, b.error).with(.Union, exact)
+}
+
+fn BoardPlot.draw_polys(mut b: BoardPlot, mut c: Canvas, move s: PolySet, layer: u64) {
+    c.pen.color = b.theme.of(layer)
+    for poly in s.fractured().polys { c.chain(poly[0].clone(), true, 0) }
+}
+
+/// Silkscreen without what lies in the openings of the solder mask on its side.
+fn BoardPlot.clipped_silk(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
+    let silk = b.layer_polys(layer, true)?
+    let mask = b.layer_polys(if layer == F_SILK { F_MASK } else { B_MASK }, false)?
+    b.draw_polys(mut c, silk.with(.Subtract, mask), layer)
+}
+
+/// Solder mask with a least width.
+fn BoardPlot.wide_mask(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
+    let mask = b.layer_polys(layer, false)?
+    b.draw_polys(mut c, mask, layer)
+}

@@ -12,14 +12,21 @@ priv fn rotate(x: u64,n: u64) -> u64 { (x << n) | (x >> (64-n)) }
 
 // KiCad EMBEDDED_FILES uses MurmurHash3 x64 128 over the original bytes.
 // Print each 64-bit half as uppercase hex, high nibble first.
-priv fn checksum(data: [u8]) -> str {
+priv fn checksum(data: [u8], legacy: bool) -> str {
     let h: u64 = 0xABBA2345
     let g = h
     let c: u64 = 0x87c37b91114253d5
     let d: u64 = 0x4cf5ad432745937f
     let i: u64 = 0
+    let total = data.len()
     while i < data.len() {
         let n = std.num.min(data.len()-i,16)
+        // Older KiCad releases padded the partial tail to the next word
+        // and skipped it if the padding completed a block.
+        if legacy && n < 16 {
+            total += 4 - n % 4
+            if n >= 12 { break }
+        }
         let a: u64 = 0
         let b: u64 = 0
         for j in 0..std.num.min(n,8) { a |= data[i+j].to_u64() << (8*j) }
@@ -30,8 +37,8 @@ priv fn checksum(data: [u8]) -> str {
         if n == 16 { g = rotate(g,31).wrapping_add(h).wrapping_mul(5).wrapping_add(0x38495ab5) }
         i += n
     }
-    h = (h ^ data.len()).wrapping_add(g ^ data.len())
-    g = mix((g ^ data.len()).wrapping_add(h))
+    h = (h ^ total).wrapping_add(g ^ total)
+    g = mix((g ^ total).wrapping_add(h))
     h = mix(h).wrapping_add(g)
     let out = std.bytes.Bytes.with_capacity(32)
     for word in [h,g.wrapping_add(h)] {
@@ -86,5 +93,53 @@ priv fn base64(data: [u8]) -> str {
 
 pub fn encode(data: [u8]) -> Encoded {
     let bytes = frame(data)
-    Encoded { checksum:checksum(data),base64:base64(bytes.view_of()) }
+    Encoded { checksum:checksum(data, false),base64:base64(bytes.view_of()) }
+}
+
+priv fn verified(data: [u8], expected: str) -> bool {
+    if expected.len() != 64 {
+        return checksum(data, false) == expected || checksum(data, true) == expected
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(data)
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for b in sha.finish() {
+        hex.push_byte("0123456789abcdef".byte((b >> 4).to_u64()))
+        hex.push_byte("0123456789abcdef".byte((b & 15).to_u64()))
+    }
+    (hex.to_str() ?? "") == expected
+}
+
+/// Read a named board-level attachment without materializing other
+/// attachments or writing files to a shared cache.
+pub fn read_text(source: str, name: str) -> Option<str> {
+    let nodes = kicad_sexpr.parse(source) catch { _ => return .None }
+    if nodes.is_empty() || name.is_empty() { return .None }
+    let root = kicad_sexpr.child(source, nodes, 0, "embedded_files") ?? return .None
+    let next = root + 2
+    while next < nodes[root].after {
+        let i = next
+        next = nodes[i].after
+        if !nodes[i].list || i + 1 >= next { continue }
+        let head = nodes[i+1]
+        if source[head.start..head.end] != "file" { continue }
+        let key = kicad_sexpr.child(source, nodes, i, "name") ?? continue
+        if kicad_sexpr.build(source, nodes, key).arg(0) != name { continue }
+        let sum = kicad_sexpr.child(source, nodes, i, "checksum") ?? return .None
+        let expected = kicad_sexpr.build(source, nodes, sum).arg(0)
+        let data = kicad_sexpr.child(source, nodes, i, "data") ?? return .None
+        let raw = std.bytes.Bytes.new()
+        for k in data+2..nodes[data].after {
+            if nodes[k].list { return .None }
+            for j in nodes[k].start..nodes[k].end {
+                let c = source.byte(j)
+                if c > ' ' && c != '|' { raw.push_byte(c) }
+            }
+        }
+        let packed = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => return .None }
+        let plain = std.compress.zstd.decompress(packed, 268435456) catch { _ => return .None }
+        if !verified(plain, expected) { return .None }
+        return .Some(std.bytes.Bytes.from_vec(plain).into_str_lossy())
+    }
+    .None
 }

@@ -73,31 +73,61 @@ priv fn width_hit(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, laye
     add(mut log, b, s, Violation { kind: "connection_width", severity: "", items: move ids, at: point, layer, limit: minimum, actual, rule: f.rule })
 }
 
+// A cell is two search radii wide. Even across the coordinate
+// origin, truncation toward zero puts the two ends of a search
+// interval in the same cell or in adjacent cells.
+priv fn neck_slot(x: i64, y: i64, mask: u64) -> u64 {
+    let a = (x & 0xffffffff).to_u64()
+    let b = (y & 0xffffffff).to_u64()
+    let hash = a.wrapping_mul(0x9e3779b97f4a7c15) ^ b.wrapping_mul(0xc2b2ae3d27d4eb4f)
+    (hash ^ (hash >> 32)) & mask
+}
+
 // Search for the nearest non-adjacent vertex across the copper at
 // each concave corner. Ignore cuts that only separate a tiny protrusion.
 priv fn necks(limit: i64, pts: [pcbnew.geom.P], prev: [u64], next: [u64]) -> Vec<(pcbnew.geom.P, i64)> {
     let hits: Vec<(pcbnew.geom.P, i64)> = []
     let n = pts.len()
-    if n < 4 { return hits }
-    let entries: Vec<pcbnew.boxes.Entry> = []
-    let used: Vec<bool> = []
+    if n < 4 || limit <= 0 { return hits }
+    let cell = limit * 2
+    let count: u64 = 1
+    while count < n * 2 { count *= 2 }
+    let mask = count - 1
+    let heads: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count { heads.push(n) }
+    let links: Vec<u64> = Vec.with_capacity(n)
+    let used: Vec<bool> = Vec.with_capacity(n)
     for i in 0..n {
-        entries.push(entry(pcbnew.geom.box_add(pcbnew.geom.box_empty(), pts[i], 0), i))
+        let slot = neck_slot(pts[i].x / cell, pts[i].y / cell, mask)
+        links.push(heads[slot])
+        heads[slot] = i
         used.push(false)
     }
-    let tree = pcbnew.boxes.pack(move entries)
     for i in 0..n {
         if used[i] || inward(pts[prev[prev[i]]], pts[prev[i]], pts[i], pts[next[i]]) { continue }
         let best = limit.to_f64()
         let match_at = NONE
-        for j in pcbnew.boxes.query(tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), pts[i], limit)) {
-            if i == j || next[i] == j || next[j] == i { continue }
-            let dist = pcbnew.geom.norm(pts[i], pts[j])
-            if dist <= 0.0 || dist >= best { continue }
-            if !inward(pts[prev[j]], pts[j], pts[next[j]], pts[i]) { continue }
-            if !substantial(pts, prev, next, i, j, limit) || !substantial(pts, prev, next, j, i, limit) { continue }
-            match_at = j
-            best = dist
+        let x0 = (pts[i].x - limit) / cell
+        let x1 = (pts[i].x + limit) / cell
+        let y0 = (pts[i].y - limit) / cell
+        let y1 = (pts[i].y + limit) / cell
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                let cursor = heads[neck_slot(x, y, mask)]
+                while cursor != n {
+                    let j = cursor
+                    cursor = links[j]
+                    if i == j || next[i] == j || next[j] == i { continue }
+                    // Exact distance rejects hash collisions. Match the
+                    // ascending item order of boxes.query on ties.
+                    let dist = pcbnew.geom.norm(pts[i], pts[j])
+                    if dist <= 0.0 || dist > best || (dist == best && (match_at == NONE || j >= match_at)) { continue }
+                    if !inward(pts[prev[j]], pts[j], pts[next[j]], pts[i]) { continue }
+                    if !substantial(pts, prev, next, i, j, limit) || !substantial(pts, prev, next, j, i, limit) { continue }
+                    match_at = j
+                    best = dist
+                }
+            }
         }
         if match_at == NONE || used[match_at] { continue }
         for k in [i, match_at] {
@@ -326,6 +356,41 @@ priv fn index_widths(s: State, b: pcbnew.board.Board) -> Vec<WidthLayer> needs {
     std.tasks.par_map_dynamic(layers, 1, |layer: u64| -> WidthLayer { width_layer(b, s.flash, widths, layer) })
 }
 
+// Filled polygons connect holes to their outer contour with horizontal
+// segments traversed in both directions. These cuts are internal copper.
+// The centre is already inside. Reject any true boundary within the
+// circumscribed via disc, cancelling only exact opposite pairs.
+priv fn disc_clear(g: pcbnew.geom.Geo, edge: pcbnew.geom.Prim, center: pcbnew.geom.P, radius: i64) -> bool {
+    if !edge.closed || edge.r != 0 { return false }
+    let pending: Vec<(i64,i64,i64)> = []
+    let sq = radius.to_f64() * radius.to_f64()
+    let a = g.pts[edge.first + edge.len - 1]
+    for i in edge.first..edge.first + edge.len {
+        let p = a
+        let q = g.pts[i]
+        a = q
+        if p == q { continue }
+        if std.num.min(p.x,q.x) > center.x + radius || std.num.max(p.x,q.x) < center.x - radius ||
+           std.num.min(p.y,q.y) > center.y + radius || std.num.max(p.y,q.y) < center.y - radius { continue }
+        if pcbnew.geom.point_seg(center,p,q).d > sq { continue }
+        if p.y != q.y { return false }
+        let found = false
+        for k in 0..pending.len() {
+            if pending[k] == (q.x,p.x,p.y) {
+                pending[k] = pending[pending.len()-1]
+                let _ = pending.pop() catch { NotFound { .. } => { return false } }
+                found = true
+                break
+            }
+        }
+        if !found {
+            if pending.len() >= 16 { return false }
+            pending.push((p.x,q.x,p.y))
+        }
+    }
+    pending.is_empty()
+}
+
 // A track, arc or via swept entirely inside a fixed same-net pour
 // leaves its union unchanged. Test the circumference including hole
 // boundaries and allow for circumscribed caps and integer rounding.
@@ -351,8 +416,17 @@ priv fn covered_route(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], 
         for j in fill.first..fill.first + fill.len {
             let edge = b.geo.prims[j]
             if !pcbnew.geom.inside(b.geo, edge, b.geo.pts[trace.first]) { continue }
+            let filled = edge
             edge.fill = false
             if pcbnew.geom.prim_gap(b.geo, trace, edge, margin).d > margin.to_f64() { return true }
+            if trace.len == 1 && b.items[item].kind == .Via {
+                let center = b.geo.pts[trace.first]
+                let radius = pcbnew.polygon.outer_radius(trace.r, steps) + 2
+                if !disc_clear(b.geo, filled, center, radius) { continue }
+                if delta.x == 0 && delta.y == 0 { return true }
+                let old = pcbnew.geom.sub(center, delta)
+                if pcbnew.geom.inside(b.geo, filled, old) && disc_clear(b.geo, filled, old, radius) { return true }
+            }
         }
     }
     false

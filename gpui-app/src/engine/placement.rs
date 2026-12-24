@@ -522,14 +522,18 @@ impl Doc {
             if let Some(template) = tree.all("symbol").find_map(|s| s.get("instances")) {
                 template.clone()
             } else {
-                let root = tree.get("uuid").ok_or("Missing root sheet UUID")?.arg(0);
+                let (project, here) = self.copy();
+                let path = match here {
+                    Some(here) => here.to_owned(),
+                    None => format!("/{}", tree.get("uuid").ok_or("Missing root sheet UUID")?.arg(0)),
+                };
                 list(
                     "instances",
                     [list(
                         "project",
                         [
-                            quote(&self.project),
-                            list("path", [quote(&format!("/{root}"))]),
+                            quote(project),
+                            list("path", [quote(&path)]),
                         ],
                     )],
                 )

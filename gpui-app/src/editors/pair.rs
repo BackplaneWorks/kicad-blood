@@ -96,19 +96,37 @@ pub fn span(run: &[XY]) -> f64 {
     run.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
 }
 
+/// `p` moved by `off`, in whole nanometres as the board keeps it, rounded away from `p`. Rounded to
+/// the nearest, both sides of a slanting pair can come out a nanometre too close.
+fn aside(p: XY, off: XY) -> XY {
+    [0, 1].map(|i| {
+        let nm = (p[i] + off[i]) * 1e6;
+        let whole = if off[i] > 1e-9 {
+            (nm - 1e-2).ceil()
+        } else if off[i] < -1e-9 {
+            (nm + 1e-2).floor()
+        } else {
+            nm.round()
+        };
+        whole / 1e6
+    })
+}
+
 /// `run` moved `by` to its left, corners kept sharp. `None` when a corner is too tight for that.
-fn beside(run: &[XY], by: f64) -> Option<Vec<XY>> {
+/// With `whole`, corners are where the board can keep them.
+fn beside(run: &[XY], by: f64, whole: bool) -> Option<Vec<XY>> {
+    let shift = |p, d: XY, by: f64| if whole { aside(p, [d[0] * by, d[1] * by]) } else { plus(p, d, by) };
     let ways: Vec<XY> = run.windows(2).map(|w| toward(w[0], w[1])).collect::<Option<_>>()?;
-    let mut out = vec![plus(*run.first()?, left(*ways.first()?), by)];
+    let mut out = vec![shift(*run.first()?, left(*ways.first()?), by)];
     for (i, w) in ways.windows(2).enumerate() {
         let facing = dot(w[0], w[1]);
         if facing < -1e-6 {
             return None;
         }
         let (a, b) = (left(w[0]), left(w[1]));
-        out.push(plus(run[i + 1], [a[0] + b[0], a[1] + b[1]], by / (1. + facing)));
+        out.push(shift(run[i + 1], [a[0] + b[0], a[1] + b[1]], by / (1. + facing)));
     }
-    out.push(plus(*run.last()?, left(*ways.last()?), by));
+    out.push(shift(*run.last()?, left(*ways.last()?), by));
     let kept = out.windows(2).zip(&ways).all(|(w, d)| dot([w[1][0] - w[0][0], w[1][1] - w[0][1]], *d) > -1e-6);
     kept.then_some(out)
 }
@@ -159,6 +177,13 @@ pub fn fan(pads: Two, out: Two, pitch: f64) -> Option<Two<Vec<XY>>> {
 
 /// Both traces along `corners`, from the pads `from` and, once it arrives, to `to`.
 pub fn traces(from: Two, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<Two<Vec<XY>>> {
+    sides(from, corners, to, pitch, true)
+}
+/// Like `traces`, not yet rounded to what a board keeps, so that lengths are exact.
+pub fn exact_traces(from: Two, corners: &[XY], pitch: f64) -> Option<Two<Vec<XY>>> {
+    sides(from, corners, None, pitch, false)
+}
+fn sides(from: Two, corners: &[XY], to: Option<Two>, pitch: f64, whole: bool) -> Option<Two<Vec<XY>>> {
     let line = simplify(corners);
     let first = toward(*line.first()?, *line.get(1)?)?;
     // The positive one stays on the side its pad is on.
@@ -167,7 +192,7 @@ pub fn traces(from: Two, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<
         return None;
     }
     let by = pitch / 2. * side.signum();
-    let runs = [beside(&line, by)?, beside(&line, -by)?];
+    let runs = [beside(&line, by, whole)?, beside(&line, -by, whole)?];
     let mut out = fan(from, [runs[0][0], runs[1][0]], pitch)?;
     let end = match to {
         Some(to) => Some(fan(to, [*runs[0].last()?, *runs[1].last()?], pitch)?),
@@ -234,12 +259,33 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_saved_in_nanometres_keeps_its_gap() {
+        let nm = |v: f64| (v * 1e6).round();
+        // The middle of the second two pads is between two nanometres.
+        for from in [[[94.8, 80.2], [95.2, 80.2]], [[94.8, 80.2], [95.200001, 80.2]]] {
+            let x = middle(from)[0];
+            for pitch in [0.4, 0.3, 0.254, 0.327] {
+                for end in [[-4., 4.], [4., 4.], [-3.1234567, 3.1234567], [0., 5.]] {
+                    let knee = [x, 82.0000004];
+                    let got = traces(from, &[[x, 81.], knee, plus(knee, end, 1.)], None, pitch).unwrap();
+                    let saved = got.each_ref().map(|r| r.iter().map(|p| [nm(p[0]), nm(p[1])]).collect::<Vec<_>>());
+                    let tails = saved.each_ref().map(|r| &r[r.len() - 2..]);
+                    let gap = apart(tails[0], tails[1]);
+                    assert!(gap >= pitch * 1e6 - 1e-2 && gap < pitch * 1e6 + 3., "{pitch} {end:?}: {gap}");
+                    let least = got.iter().flat_map(|r| r.windows(2)).map(span).fold(f64::MAX, f64::min);
+                    assert!(least > 1e-5, "no slivers: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pair_keeps_its_gap_round_corners() {
         let from = [[0., 0.5], [0., -0.5]];
         let to = [[10.5, 8.], [9.5, 8.]];
         // Turning left, so the positive one is outside at one end and inside at the other.
         let got = traces(from, &[[0.6, 0.], [7., 0.], [10., 3.], [10., 7.4]], None, 0.3).unwrap();
-        assert!((apart(&got[0], &got[1]) - 0.3).abs() < 1e-9);
+        assert!((0. ..3e-6).contains(&(apart(&got[0], &got[1]) - 0.3 + 1e-9)));
         assert_eq!((got[0][0], got[1][0]), (from[0], from[1]));
         // Pads the wrong way round cannot be joined on one layer.
         let line = [[0.6, 0.], [7., 0.], [10., 3.], [10., 7.4]];

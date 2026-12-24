@@ -46,6 +46,10 @@ CASES = {
     "pcb-pdf-pages": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--no-property-popups", "--ibt", "-l", MORE,
                                      "--cl", "Edge.Cuts", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-svg-fit": lambda b, out: ["pcb", "export", "svg", "--mode-single", "--page-size-mode", "2", "--exclude-drawing-sheet", "-l", "F.Cu,B.Cu,F.Mask,F.SilkS,Edge.Cuts", "-o", f"{out}/{b.name if hasattr(b, 'name') else 'fit'}.svg", f"{b}.kicad_pcb"],
+    "pcb-svg-clear": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "--subtract-soldermask", "--exclude-drawing-sheet", "-l", "F.SilkS,B.SilkS",
+                                     "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-pdf-clear": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--layers", "F.Cu,F.Mask,F.SilkS,B.Cu,B.Mask,B.SilkS", "--black-and-white",
+                                     "--subtract-soldermask", "--drill-shape-opt", "2", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
@@ -320,7 +324,7 @@ def compare(name, ref, got, work):
         x, y = pdf_shapes(ref), pdf_shapes(got)
     for title, only in (("missing", x - y), ("extra", y - x)):
         for item, n in list(only.items())[:LIMIT]:
-            notes.append(f"{name}: {title} x{n}: {item[:400]}")
+            notes.append(f"{name}: {title} x{n}: {item[:20000 if LIMIT > 2 else 400]}")
     notes += [f"[{n}, by drawing order]" for n in small] if x == y else small
     return sum((x & y).values()), sum(x.values()), sum((y - x).values()), pixels, notes
 
@@ -338,6 +342,8 @@ def run(cli, case, board, work):
     if a.returncode:
         return board, case, 0, 0, 0, 0, [f"kicad-cli failed: {a.stderr or a.stdout}"], False
     notes = [f"exit {b.returncode}: {b.stderr[-400:]}"] if b.returncode else []
+    # Drawn otherwise than KiCad on purpose, and said so: no match, whatever the shapes say.
+    notes += [f"not drawn natively: {n[9:]}" for n in b.stderr.splitlines() if n.startswith("warning: ")]
     files = sorted(p.name for p in ref.iterdir())
     for extra in sorted({p.name for p in got.iterdir()} - set(files)):
         notes.append(f"unexpected file {extra}")
