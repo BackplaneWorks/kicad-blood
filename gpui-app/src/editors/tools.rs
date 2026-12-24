@@ -15,6 +15,8 @@ pub enum LabelKind {
     Local,
     Global,
     Hier,
+    /// Puts its net into a class.
+    Flag,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -233,6 +235,19 @@ pub enum Edit {
     },
     /// The fields of these symbols where there is room for them.
     Autoplace { ids: Vec<u64> },
+    /// The box of another sheet. Its page is one that is not among `pages`.
+    Sheet {
+        at: XY,
+        size: XY,
+        name: String,
+        file: String,
+        #[serde(default)]
+        pages: Vec<String>,
+    },
+    /// A pin on the nearest edge of the sheet at `at`.
+    SheetPin { at: XY, name: String, shape: String },
+    /// Pins for these labels and shapes, lined up on a sheet's sides.
+    SheetPins { id: u64, labels: Vec<(String, String)> },
     /// Another library symbol for placed parts. Number, value and own fields stay.
     ChangeSymbol { ids: Vec<u64>, lib_id: String },
     /// These library symbols as their library has them now, wherever they are on the sheet.
@@ -380,6 +395,9 @@ pub enum Mode {
     Graphic(GraphicKind),
     Text(String),
     Label { text: String, kind: LabelKind },
+    Sheet { name: String, file: String },
+    /// The pins still to be placed on a sheet, with their shapes.
+    SheetPin { left: Vec<(String, String)> },
     Junction,
     NoConnect,
     PlaceSymbol(String),
@@ -1281,6 +1299,20 @@ impl Tools {
                     }
                 }
             }
+            Mode::Sheet { name, file } => {
+                let Phase::Path { points } = &self.phase else {
+                    self.phase = Phase::Path { points: vec![at] };
+                    return vec![];
+                };
+                let from = points[0];
+                if same(from, at) {
+                    return vec![];
+                }
+                self.phase = Phase::Idle;
+                let corner = [from[0].min(at[0]), from[1].min(at[1])];
+                vec![Edit::Sheet { at: corner, size: [(from[0] - at[0]).abs(), (from[1] - at[1]).abs()], name, file, pages: vec![] }]
+            }
+            Mode::SheetPin { left } => left.into_iter().take(1).map(|(name, shape)| Edit::SheetPin { at, name, shape }).collect(),
             Mode::Graphic(kind) => {
                 let Phase::Path { points } = &self.phase else {
                     self.phase = Phase::Path { points: vec![at] };
@@ -1666,6 +1698,7 @@ impl Tools {
                         let (layer, width) = if *bus { ("Buses", 0.3) } else { ("Wires", 0.1524) };
                         run(&path, width, color(layer))
                     }
+                    Mode::Sheet { .. } => boxed(normal(last, self.cursor), color("Sheets")),
                     Mode::Graphic(GraphicKind::Rect) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Circle) => {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));

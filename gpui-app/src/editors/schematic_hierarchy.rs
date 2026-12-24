@@ -517,6 +517,8 @@ pub struct HierarchyNavState {
     pub forward_stack: Vec<String>,
     pub sidebar_open: bool,
     pub filter: String,
+    /// Files of sheets drawn here, which are made when the schematic is saved.
+    pub new_files: Vec<PathBuf>,
 }
 
 impl Default for HierarchyNavState {
@@ -528,6 +530,7 @@ impl Default for HierarchyNavState {
             forward_stack: Vec::new(),
             sidebar_open: true,
             filter: String::new(),
+            new_files: Vec::new(),
         }
     }
 }
@@ -911,14 +914,18 @@ pub fn render_hierarchy_sidebar(
             let file = node.file.clone();
             let cb = on_action.clone();
 
-            let badge = if node.missing {
+            let new = node.missing && state.new_files.contains(&node.file);
+            let lost = node.missing && !new;
+            let badge = if new {
+                "new".to_string()
+            } else if node.missing {
                 "missing".to_string()
             } else if node.looped {
                 "loop".to_string()
             } else {
                 format!("{}sym", node.symbol_count)
             };
-            let page = (!node.missing && !node.looped).then(|| {
+            let page = (!lost && !node.looped).then(|| {
                 let cb = on_action.clone();
                 let instance_path = node.instance_path.clone();
                 div()
@@ -983,7 +990,7 @@ pub fn render_hierarchy_sidebar(
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(if node.missing || node.looped {
+                                    .text_color(if lost || node.looped {
                                         theme.danger()
                                     } else if active {
                                         theme.text()
@@ -996,7 +1003,7 @@ pub fn render_hierarchy_sidebar(
                     .child(div().flex().flex_none().items_center().children(page).child(
                         div()
                             .text_size(px(9.0))
-                            .text_color(if node.missing || node.looped {
+                            .text_color(if lost || node.looped {
                                 theme.danger()
                             } else {
                                 theme.faint()

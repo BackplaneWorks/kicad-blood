@@ -233,11 +233,13 @@ impl Doc {
             Edit::NoConnect { at } if self.kind == KB_DOC_SCHEMATIC => {
                 vec![list("no_connect", [point("at", *at)?, fresh()])]
             }
+            Edit::Label { at, text, kind: LabelKind::Flag } if self.kind == KB_DOC_SCHEMATIC => vec![self.class_flag(*at, text)],
             Edit::Label { at, text, kind } if self.kind == KB_DOC_SCHEMATIC => {
                 let name = match kind {
                     LabelKind::Local => "label",
                     LabelKind::Global => "global_label",
                     LabelKind::Hier => "hierarchical_label",
+                    LabelKind::Flag => "netclass_flag",
                 };
                 let mut label = list(
                     name,
