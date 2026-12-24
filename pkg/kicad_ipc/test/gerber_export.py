@@ -1,16 +1,17 @@
 """Compare IPC Gerber artwork to KiCad and require atomic rejection of unsupported plots.
 
-Usage: gerber_export.py SERVER KICAD_CLI UNSUPPORTED_BOARD BOARD [BOARD ...]
+Usage: gerber_export.py SERVER KICAD_CLI BOARD [BOARD ...] [--decline UNSUPPORTED_BOARD]
 """
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
+from kipc import ld
 from review import Actor
 
 
@@ -31,10 +32,17 @@ def check(server, oracle, board, decline):
         proc = subprocess.Popen([server, "--socket", sock, "--parent-pid", str(os.getpid()), str(path)])
         client = Actor(sock, "agent:gerber")
         try:
-            layers = ["Edge.Cuts", "F.Cu", "B.Cu", "F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Fab"]
+            # Only request declared layers. Some fixtures omit Edge.Cuts.
+            # Include inner copper, where padstack shapes can change.
+            declared = re.findall(r'^\s*\(\d+\s+"([^"]+)"\s+', path.read_text(), re.M)
+            layers = [name for name in declared
+                      if name.endswith((".Cu", ".Mask", ".Paste")) or name in ("Edge.Cuts", "F.Fab")]
+            assert "F.Cu" in layers, board
             if decline:
-                client.ask("Export", format="gerbers", layers=layers, want="AS_BAD_REQUEST")
-                print(board.name, "declined")
+                request = ld(1, json.dumps({"format": "gerbers", "layers": layers}))
+                status, message, _, _ = client.send("kiapi.backplane.v2.Export", request)
+                assert status == "AS_BAD_REQUEST" and message.startswith("cannot export Gerbers:"), message
+                print(board.name, "declined", message)
                 return
             reply = client.ask("Export", format="gerbers", layers=layers)
             files = {row["name"]: row["contents"] for row in reply["files"]}
@@ -66,7 +74,13 @@ def check(server, oracle, board, decline):
 
 
 if __name__ == "__main__":
-    server, oracle, reject, *boards = sys.argv[1:]
-    check(server, oracle, Path(reject), True)
-    for filename in boards:
-        check(server, oracle, Path(filename), False)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server")
+    parser.add_argument("oracle")
+    parser.add_argument("boards", nargs="+", type=Path)
+    parser.add_argument("--decline", action="append", type=Path, default=[])
+    args = parser.parse_args()
+    for board in args.decline:
+        check(args.server, args.oracle, board, True)
+    for board in args.boards:
+        check(args.server, args.oracle, board, False)
