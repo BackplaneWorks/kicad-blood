@@ -454,6 +454,7 @@ trait Session {
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -937,6 +938,11 @@ impl Document {
     pub fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String> {
         let _turn = self.turn()?;
         self.engine.mending(ids, how)
+    }
+    /// The ends of these wires, buses or drawn lines of a sheet.
+    pub fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String> {
+        let _turn = self.turn()?;
+        self.engine.wires(ids)
     }
     /// Which of these zones can become one.
     pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
