@@ -613,6 +613,13 @@ pub(super) fn join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
     if left.len() < 2 {
         return vec![];
     }
+    if left.len() > 32 || left.iter().map(Vec::len).sum::<usize>() > 512 {
+        return indexed_join(left);
+    }
+    scan_join(left)
+}
+
+fn scan_join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
     let mut lines = vec![];
     let nearest = |from: &[XY], to: &[XY], best: &mut (f64, [XY; 2])| {
         for a in from {
@@ -637,12 +644,127 @@ pub(super) fn join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
     lines
 }
 
+/// Prim's algorithm with one candidate per connected endpoint. Removing an
+/// island can only increase the distance to the nearest remaining endpoint.
+/// Refresh stale candidates only when they reach the front of the queue.
+fn indexed_join(mut groups: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // Median-split k-d tree. Each node counts points still available below
+    // it, including itself, to skip completely connected subtrees.
+    struct Node {
+        point: XY,
+        group: usize,
+        index: usize,
+        live: usize,
+        parent: Option<usize>,
+    }
+    fn build(tree: &mut [Node], start: usize, parent: Option<usize>, axis: usize, ids: &mut [Vec<usize>]) {
+        if tree.is_empty() { return }
+        let n = tree.len();
+        let (lo, node, hi) = tree.select_nth_unstable_by(n / 2, |a, b| a.point[axis].total_cmp(&b.point[axis]));
+        let id = start + n / 2;
+        node.parent = parent;
+        node.live = n;
+        ids[node.group].push(id);
+        build(lo, start, Some(id), 1 - axis, ids);
+        build(hi, id + 1, Some(id), 1 - axis, ids);
+    }
+
+    // Squared distances are nonnegative, so their bits sort in distance order.
+    // Ties prefer the first destination group and, within it, the earliest
+    // source group added, then the original source and destination point order.
+    type Edge = (u64, usize, usize, usize, usize);
+    fn visit(tree: &[Node], axis: usize, used: &[bool], p: XY, best: &mut Edge) {
+        if tree.is_empty() { return }
+        let (lo, rest) = tree.split_at(tree.len() / 2);
+        let node = &rest[0];
+        if node.live == 0 { return }
+        if !used[node.group] {
+            let d = (p[0] - node.point[0]).powi(2) + (p[1] - node.point[1]).powi(2);
+            *best = (*best).min((d.to_bits(), node.group, best.2, best.3, node.index));
+        }
+        let gap = p[axis] - node.point[axis];
+        let hi = &rest[1..];
+        let (near, far) = if gap < 0. { (lo, hi) } else { (hi, lo) };
+        visit(near, 1 - axis, used, p, best);
+        if gap * gap <= f64::from_bits(best.0) {
+            visit(far, 1 - axis, used, p, best);
+        }
+    }
+
+    let mut tree = Vec::new();
+    for (group, points) in groups.iter_mut().enumerate() {
+        // A single via often contributes identical points on many layers.
+        let mut seen = HashSet::new();
+        points.retain(|p| seen.insert(p.map(f64::to_bits)));
+        tree.extend(points.iter().enumerate().map(|(index, &point)| Node {
+            point, group, index, live: 0, parent: None,
+        }));
+    }
+    let mut ids = vec![Vec::new(); groups.len()];
+    build(&mut tree, 0, None, 0, &mut ids);
+    let mut used = vec![false; groups.len()];
+    let mut queue = BinaryHeap::new();
+    let mut order = vec![0usize];
+    let mut lines = Vec::with_capacity(groups.len() - 1);
+    while order.len() < groups.len() {
+        let rank = order.len() - 1;
+        let group = order[rank];
+        used[group] = true;
+        for &id in &ids[group] {
+            let mut next = Some(id);
+            while let Some(i) = next {
+                tree[i].live -= 1;
+                next = tree[i].parent;
+            }
+        }
+        let nearest = |rank: usize, index: usize| {
+            let p = groups[order[rank]][index];
+            let mut edge = (f64::INFINITY.to_bits(), usize::MAX, rank, index, 0);
+            visit(&tree, 0, &used, p, &mut edge);
+            Reverse(edge)
+        };
+        for i in 0..groups[group].len() {
+            queue.push(nearest(rank, i));
+        }
+        loop {
+            let Reverse(edge @ (_, target, rank, a, b)) = queue.pop().unwrap();
+            if used[target] {
+                queue.push(nearest(rank, a));
+                continue;
+            }
+            lines.push([groups[order[rank]][a], groups[target][b]]);
+            order.push(target);
+            // The popped endpoint is still a source. Queue its old distance
+            // as a lower bound until the new target has been removed.
+            queue.push(Reverse(edge));
+            break;
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn piece(owner: u32, kind: u32, layer: i32, shape: Shape) -> Copper {
         Copper::new(&Item { id: 0, layer, color: 0, shape }, owner, kind)
+    }
+
+    #[test]
+    fn indexed_airwires_match_exhaustive_search_including_ties() {
+        for (count, size) in [(2, 513), (3, 1), (33, 2), (100, 24), (401, 4), (700, 1)] {
+            let groups: Vec<Vec<XY>> = (0..count).map(|i| {
+                (0..1 + (i * 19 + 7) % size).map(|j| {
+                    let k = i * 13 + j / 2;
+                    [(k % 29) as f64, ((k * 5) % 31) as f64]
+                }).collect()
+            }).collect();
+            assert_eq!(indexed_join(groups.clone()), scan_join(groups));
+        }
     }
 
     #[test]
