@@ -60,6 +60,8 @@ priv fn canon_layer(name: str) -> str {
 // Old or minimal layer tables can omit all technical layers. With an
 // explicit mask/silk/paste selection, honor the enabled sides only.
 priv fn enabled_layer(board: kicad_cli.model.BoardModel, name: str) -> bool {
+    // BOARD_DESIGN_SETTINGS::SetEnabledLayers adds these even if omitted.
+    if name == "Margin" || name == "F.Courtyard" || name == "B.Courtyard" { return true }
     let explicit = false
     for l in board.layers {
         let n = canon_layer(l.name)
@@ -1129,7 +1131,9 @@ priv fn mask_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut count: 
     }
 }
 
-priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
+// Silkscreen can carry explicit pad flashes too, especially on legacy
+// through-hole boards. Only mask and paste apply land expansion.
+priv fn build_technical_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(8192)
@@ -2914,13 +2918,32 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
 }
 
 priv fn odb_part_name(lib_id: str) -> str {
-    let o = std.bytes.Bytes.with_capacity(lib_id.len())
+    // KiCad always joins the library and item with an underscore,
+    // even for legacy footprints that have no library nickname.
+    let o = std.bytes.Bytes.with_capacity(lib_id.len() + 1)
+    if !lib_id.contains(":") { o.push_byte('_') }
     for i in 0..lib_id.len() {
         let c = lib_id.byte(i)
         if c == ':' || c == ' ' || c == '/' { o.push_byte('_') }
         else { o.push_byte(c) }
     }
     o.to_str() ?? lib_id.clone()
+}
+
+test "ODB explicit silkscreen pads use the land size without mask expansion" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb
+        (footprint "Connector" (layer "F.Cu") (at 10 10)
+            (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1)
+                (layers "*.Cu" "*.Mask" "F.SilkS") (solder_mask_margin 0.2))))"#, "Legacy")
+    let silk = build_technical_features(board, "F.Silkscreen", 5000)
+    assert silk.contains(" r2000.0") && silk.contains(";0=0")
+    assert build_technical_features(board, "B.Silkscreen", 5000).contains("\nF 0\n")
+}
+
+test "ODB component part names retain the separator for an empty library" {
+    assert odb_part_name("Connector:bornier2") == "Connector_bornier2"
+    assert odb_part_name("bornier2") == "_bornier2"
+    assert odb_part_name("") == "_"
 }
 
 priv fn odb_prop_key(k: str) -> str {
@@ -2974,7 +2997,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
             }
             continue
         }
-        let pname = if !fp.lib_id.is_empty() { odb_part_name(fp.lib_id) } else { fp.value.clone() }
+        let pname = odb_part_name(fp.lib_id)
         let rot = norm_mdeg(-fp.angle_mdeg)
         let mtype: u64 = if fp.smd { 1 } else if fp.through_hole { 2 } else { 0 }
         cbuf.push_str("CMP "); cbuf.push_u64(pidx); cbuf.push_str(" ")
@@ -3257,7 +3280,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "F.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = build_technical_features(board, spec.0, error)
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, spec.0, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -3305,7 +3328,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        let feats = if spec.0 == "B.Silkscreen" { build_graphic_features(board, spec.0, error) } else { build_mask_paste_features(board, spec.0, error) }
+        let feats = build_technical_features(board, spec.0, error)
         if !write_file(std.path.join(ldir, "features"), feats) { return false }
         let al = build_layer_attrlist(board, spec.0, false, spec.0 == "B.Mask", spec.0 == "B.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
@@ -4168,6 +4191,9 @@ test "ODB custom mask, paste and silk names agree in matrix, files and stackup" 
         assert export_odb_dir(board, "/out")
         let matrix = std.sys.Fs.read_text("/out/matrix/matrix")?
         let xml = std.sys.Fs.read_text("/out/matrix/stackup.xml")?
+        for name in ["margin","f.courtyard","b.courtyard"] {
+            assert matrix.contains(name)
+        }
         for name in ["top_solder","top_paste","bottom_overlay"] {
             assert matrix.contains(name) && xml.contains(name)
             assert std.sys.Fs.read_text("/out/steps/pcb/layers/$name/features")?.contains("UNITS=MM")
@@ -4218,11 +4244,11 @@ test "odb shared shape mask pens and closed-shape contraction" {
             (fp_circle (center 0 0) (end 1 0) (stroke (width 0.2)) (fill yes) (layers "B.Cu" "B.Mask") (solder_mask_margin -0.15))
             (fp_rect (start 0 0) (end 2 3) (stroke (width 0.2)) (fill yes) (layers "B.Cu" "B.Mask") (solder_mask_margin -0.15)))
     )"#, "Mask")
-    let front = build_mask_paste_features(board, "F.Mask", 5000)
-    let back = build_mask_paste_features(board, "B.Mask", 5000)
+    let front = build_technical_features(board, "F.Mask", 5000)
+    let back = build_technical_features(board, "B.Mask", 5000)
     assert front.contains(" r300.0\n") && front.contains(" r160.0\n") && front.contains(" r360.0\n")
     assert back.contains(" r1800.0\n") && back.contains(" rect1800.0x2800.0\n")
-    assert build_mask_paste_features(board, "F.Paste", 5000).contains("\nF 0\n")
+    assert build_technical_features(board, "F.Paste", 5000).contains("\nF 0\n")
 }
 
 test "odb via treatment layers follow the individual surfaces and drill span" {
@@ -4239,8 +4265,8 @@ test "odb via treatment layers follow the individual surfaces and drill span" {
     assert (protection_features(board, "plugging", true) ?? "").contains(" r300.0")
     assert protection_features(board, "covering", false) is .None
     assert protection_features(board, "plugging", false) is .None
-    assert build_mask_paste_features(board, "F.Mask", 5000).contains(" r600.0")
-    assert build_mask_paste_features(board, "B.Mask", 5000).contains("\nF 0\n")
+    assert build_technical_features(board, "F.Mask", 5000).contains(" r600.0")
+    assert build_technical_features(board, "B.Mask", 5000).contains("\nF 0\n")
 }
 
 
