@@ -308,7 +308,7 @@ fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: 
 /// reject recursive sheet cycles, preserve an unused sheet UUID in its original parent (so cut+paste
 /// back into the same parent keeps child symbol instance paths and PCB links intact), deduplicate
 /// `Sheetname` on collision, keep `Sheetfile`, and rewrite `(instances ...)` to `paths`.
-fn fit_pasted_sheets(
+pub(super) fn fit_pasted_sheets(
     items: &mut [Sexpr],
     target: &Sexpr,
     paths: &Sexpr,
@@ -703,7 +703,7 @@ impl Doc {
         Ok(())
     }
     /// The copies of this sheet, as its symbols list them.
-    fn copies(&self, sheet: &Sexpr) -> R<Sexpr> {
+    pub(super) fn copies(&self, sheet: &Sexpr) -> R<Sexpr> {
         if let Some(own) = sheet.all("symbol").find_map(|s| s.get("instances")) {
             return Ok(own.clone());
         }

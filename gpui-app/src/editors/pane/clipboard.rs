@@ -53,7 +53,7 @@ impl KicadBloodPane {
     }
     /// Pasted and new symbols on a sheet with the references that the whole project has.
     pub(super) fn numbered<'a>(&mut self, edits: &'a [Edit]) -> Result<Cow<'a, [Edit]>, String> {
-        let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. });
+        let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. } | Edit::Sheet { .. });
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
             return Ok(edits.into());
         }
@@ -64,6 +64,7 @@ impl KicadBloodPane {
                 Edit::Paste { numbers: numbers @ None, .. }
                 | Edit::Duplicate { numbers: numbers @ None, .. }
                 | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers(all.clone()),
+                Edit::Sheet { pages, .. } if pages.is_empty() => *pages = self.pages(),
                 _ => {}
             }
         }

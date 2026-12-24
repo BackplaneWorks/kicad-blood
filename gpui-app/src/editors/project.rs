@@ -260,6 +260,14 @@ fn header(kind: &str, version: f64) -> Vec<Sexpr> {
     std::iter::once(atom(kind)).chain(tail).collect()
 }
 
+/// A new empty sheet in a file that is not there yet.
+pub(super) fn make_schematic(file: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let made = std::fs::File::options().write(true).create_new(true).open(file);
+    let text = blank_schematic().to_file();
+    made.and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 fn blank_schematic() -> Sexpr {
     let mut v = header("kicad_sch", 20260306.);
     let page = list("sheet_instances", [list("path", [quote("/"), list("page", [quote("1")])])]);

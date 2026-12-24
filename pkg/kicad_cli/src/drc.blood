@@ -35,8 +35,8 @@ priv fn sexpr_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
     src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
 }
 
-priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
-    let b = pcbnew.board.parse(raw) catch { _ => return raw.clone() }
+priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let b = pcbnew.board.parse_variant(raw, variant) catch { _ => return raw.clone() }
     let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
@@ -98,12 +98,13 @@ priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs, std.t
 
 /// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
 /// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`).
-/// Returns 254 when a bridge-only flag (`--variant`) is requested.
+/// Returns 254 when `--schematic-parity` is combined with `--variant`.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let path = ""
     let dest = ""
     let fmt = "report"
     let unit = "mm"
+    let variant = ""
     let inc_err = false
     let inc_warn = false
     let inc_excl = false
@@ -124,17 +125,18 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--schematic-parity" { sch_parity = true }
         else if a == "--refill-zones" { refill_zones = true }
         else if a == "--save-board" { save_board = true }
-        else if a == "--variant" {
-            return 254
+        else if a.starts_with("--variant=") {
+            variant = a[10..a.len()].clone()
         } else if a == "-h" || a == "--help" {
-            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--schematic-parity] [--refill-zones] [--save-board] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
+            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--variant NAME] [--all-track-errors] [--schematic-parity] [--refill-zones] [--save-board] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
             return 0
-        } else if a == "-o" || a == "--output" || a == "--format" || a == "--units" || a == "-D" || a == "--define-var" {
+        } else if a == "-o" || a == "--output" || a == "--format" || a == "--units" || a == "--variant" || a == "-D" || a == "--define-var" {
             if i >= args.len() { return error("Missing value for $a") }
             let v = args[i]
             i += 1
             if a == "--format" { fmt = v.clone() }
             else if a == "--units" { unit = v.clone() }
+            else if a == "--variant" { variant = v.clone() }
             else if a == "-o" || a == "--output" { dest = kicad_cli.paths.portable(v) }
         } else if a.starts_with("-") || !path.is_empty() { return error("Unexpected argument $a") }
         else { path = kicad_cli.paths.portable(a) }
@@ -142,6 +144,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if path.is_empty() { return error("Missing input file") }
     if fmt != "json" && fmt != "report" { return error("Invalid report format") }
     if unit != "mm" && unit != "mils" && unit != "in" { return error("Invalid units specified") }
+    if sch_parity && !variant.is_empty() { return 254 }
     if !inc_err && !inc_warn && !inc_excl { inc_err = true; inc_warn = true }
 
     let source = kicad_cli.paths.leaf(path)
@@ -151,17 +154,21 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let board_text_override: Option<str> = .None
     if refill_zones {
         let raw_pcb = std.sys.Fs.read_text(path) catch { _ => return error("Failed to read $path") }
-        let filled = refill_board_zones(path, raw_pcb)
+        let filled = refill_board_zones(path, raw_pcb, variant)
         if save_board {
             std.sys.write_text(path, filled) catch { _ => return error("Failed to save refilled board $path") }
         }
         board_text_override = .Some(move filled)
     }
 
-    let req = match board_text_override {
-        .Some(txt) => "{\"path\":${std.json.encode(path)},\"text\":${std.json.encode(txt)}}"
-        .None => "{\"path\":${std.json.encode(path)}}"
+    let req = "{\"path\":${std.json.encode(path)}"
+    if board_text_override is .Some(txt) {
+        req.push(",\"text\":${std.json.encode(txt)}")
     }
+    if !variant.is_empty() {
+        req.push(",\"variant\":${std.json.encode(variant)}")
+    }
+    req.push("}")
     let raw_opt: Option<str> = .None
     provide { std.tasks.Tasks.Deterministic } {
         raw_opt = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => .None }
@@ -316,4 +323,27 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let total = viol_rows.len() + unconn_rows.len() + parity_rows.len()
     std.sys.Stdio.write_out("Found ${viol_rows.len()} violations\nFound ${unconn_rows.len()} unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
     if exit_code && total != 0 { 5 } else { 0 }
+}
+
+test "pcb drc --variant evaluates board variant rules natively" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let pcb = r#"(kicad_pcb (version 20261031) (generator "pcbnew")
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (variants (variant (name "Production") (description "Release")))
+          (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1)) (layer "Edge.Cuts"))
+          (footprint "R" (layer "F.Cu") (at 10 10) (uuid "00000000-0000-4000-8000-000000000001")
+            (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+            (property "Value" "10k" (at 0 0) (layer "F.Fab"))
+            (variant (name "Production") (dnp no) (field (name "Value") (value "20k")))))"#
+        let dru = "(version 1)\n(rule prod_check (condition \"A.getField('Value') == '20k'\") (constraint disallow footprint))\n"
+        std.sys.write_text("/board.kicad_pcb", pcb)?
+        std.sys.write_text("/board.kicad_dru", dru)?
+        assert run(["--format", "json", "-o", "/def.json", "/board.kicad_pcb"]) == 0
+        assert run(["--format", "json", "--variant", "Production", "-o", "/prod.json", "/board.kicad_pcb"]) == 0
+        assert run(["--format", "json", "--variant", "Missing", "-o", "/miss.json", "/board.kicad_pcb"]) == 1
+        let def_j = std.sys.Fs.read_text("/def.json")?
+        let prod_j = std.sys.Fs.read_text("/prod.json")?
+        assert !def_j.contains("prod_check")
+        assert prod_j.contains("prod_check")
+    }
 }

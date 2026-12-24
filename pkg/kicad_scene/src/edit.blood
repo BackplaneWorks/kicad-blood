@@ -105,7 +105,7 @@ priv fn sweep(src: str, nodes: [kicad_sexpr.Node], root: u64, dx: i64, dy: i64, 
 }
 
 /// Turn one item by `udeg` microdegrees counterclockwise about (cx, cy).
-/// Rectangles, text boxes, images and schematic items take quarter turns.
+/// Rectangles, images and schematic items take quarter turns.
 pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: bool) -> str fails { kicad_sexpr.Bad, Refused } {
     let nodes = kicad_sexpr.parse(src)?
     let kind = head(src, nodes, 0)
@@ -115,7 +115,7 @@ pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: b
         if schematic { fail Refused.Angle }
         for i in 0..nodes.len() {
             let h = head(src, nodes, i)
-            if i == 0 && (h == "gr_rect" || h == "gr_text_box" || h == "image" || h == "dimension" || h == "table") { fail Refused.Angle }
+            if i == 0 && (h == "gr_rect" || h == "image" || h == "dimension") { fail Refused.Angle }
         }
     }
     let f = frame(cx, cy, udeg)
@@ -153,6 +153,14 @@ pub fn rotated(src: str, udeg: i64, cx: i64, cy: i64, legacy: bool, schematic: b
                 // Field angles follow the symbol, so only their anchor moves.
                 if kicad_sexpr.child(src, nodes, j, "at") is .Some(a) { spin(src, nodes, a, f, 0, false, mut patches) }
             }
+            j = nodes[j].after
+        }
+    } else if kind == "gr_text_box" { whirl_box(src, nodes, 0, f, udeg, mut patches) }
+    else if kind == "table" && !schematic {
+        let .Some(cells) = kicad_sexpr.child(src, nodes, 0, "cells") else { fail Refused.Shape }
+        let j = cells + 2
+        while j < nodes[cells].after {
+            if head(src, nodes, j) == "table_cell" { whirl_box(src, nodes, j, f, udeg, mut patches) }
             j = nodes[j].after
         }
     } else { whirl(src, nodes, 0, f, udeg, mut patches) }
@@ -193,7 +201,7 @@ priv fn spin(src: str, nodes: [kicad_sexpr.Node], j: u64, f: Frame, udeg: i64, t
 
 priv fn whirl(src: str, nodes: [kicad_sexpr.Node], root: u64, f: Frame, udeg: i64, mut out: Vec<Patch>) {
     let top = head(src, nodes, root)
-    let turns = top == "gr_text" || top == "text" || top == "label" || top == "global_label" || top == "hierarchical_label"
+    let turns = top == "gr_text" || top == "text" || top == "barcode" || top == "label" || top == "global_label" || top == "hierarchical_label"
     let j = root + 2
     while j < nodes[root].after {
         let h = head(src, nodes, j)
@@ -205,6 +213,39 @@ priv fn whirl(src: str, nodes: [kicad_sexpr.Node], root: u64, f: Frame, udeg: i6
             j = nodes[j].after
         } else { j += 1 }
     }
+}
+
+/// A text box or a table cell of a board stays upright in the file. Its middle moves and its angle
+/// turns, as in KiCad's PCB_TEXTBOX::Rotate. One of four points turns with them.
+priv fn whirl_box(src: str, nodes: [kicad_sexpr.Node], root: u64, f: Frame, udeg: i64, mut out: Vec<Patch>) {
+    if kicad_sexpr.child(src, nodes, root, "render_cache") is .Some(c) { rotate_cache(src, nodes, root, c, f, udeg, mut out) }
+    let last: u64 = 0
+    if kicad_sexpr.child(src, nodes, root, "start") is .Some(a) {
+        let .Some(z) = kicad_sexpr.child(src, nodes, root, "end") else { return }
+        let x = (cache_number(src, nodes, a, 2) + cache_number(src, nodes, z, 2)).to_f64() / 2.0
+        let y = (cache_number(src, nodes, a, 3) + cache_number(src, nodes, z, 3)).to_f64() / 2.0
+        let px = x - f.dx.to_f64()
+        let py = y - f.dy.to_f64()
+        let dx = round(px * f.c + py * f.s + f.dx.to_f64() - x)
+        let dy = round(py * f.c - px * f.s + f.dy.to_f64() - y)
+        shift(src, nodes, a, dx, dy, mut out)
+        shift(src, nodes, z, dx, dy, mut out)
+        last = z
+    } else if kicad_sexpr.child(src, nodes, root, "pts") is .Some(q) {
+        for k in q + 1..nodes[q].after { if head(src, nodes, k) == "xy" { spin(src, nodes, k, f, 0, false, mut out) } }
+        last = q
+    } else { return }
+    if kicad_sexpr.child(src, nodes, root, "angle") is .Some(k) {
+        let n = nodes[k + 2]
+        put(mut out, n, degrees(nano(src[n.start..n.end]) + udeg))
+        return
+    }
+    let end = nodes[last].end
+    // On a line of its own, set in as the one before.
+    let from = nodes[last].start
+    while from > 0 && (src.byte(from - 1) == ' ' || src.byte(from - 1) == '\n' || src.byte(from - 1) == '\t' || src.byte(from - 1) == '\r') { from -= 1 }
+    let gap = src[from..nodes[last].start]
+    out.push(Patch { start: end, end, text: "$gap(angle ${millimetres(degrees(udeg))})" })
 }
 
 // Cached glyph vertices are in board coordinates even for footprint text.

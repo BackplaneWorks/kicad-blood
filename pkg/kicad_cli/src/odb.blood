@@ -803,6 +803,16 @@ priv fn emit_curve(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count
     }
 }
 
+priv fn dimension_art(mut font: kicad_plot.Font, dim: (kicad_sexpr.Tree, kicad_cli.model.GrText)) -> pcbnew.dimension.Art {
+    let t = dim.1
+    let label = plot_label(t, t.text)
+    let q = font.text_box(label, t.thickness_nm, true)
+    pcbnew.dimension.art(dim.0, pcbnew.dimension.Words {
+        q: pcbnew.geom.Box2 { x0: q.x, y0: q.y, x1: q.right(), y1: q.bottom() },
+        at: pcbnew.geom.pt(t.x, t.y), deg: label.angle, width: label.w, pen: t.thickness_nm
+    })
+}
+
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                             board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>, text_key: u64, error: i64 = 5000) {
     for l in board.gr_lines {
@@ -843,12 +853,7 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         let t = dim.1
         if canon_layer(t.layer) != lay { continue }
         emit_text_lines(mut body, mut syms, mut strings, mut feat_count, "", "", t, text_key, board.revision, error)
-        let label = plot_label(t, t.text)
-        let q = font.text_box(label, t.thickness_nm, true)
-        let art = pcbnew.dimension.art(dim.0, pcbnew.dimension.Words {
-            q: pcbnew.geom.Box2 { x0: q.x, y0: q.y, x1: q.right(), y1: q.bottom() },
-            at: pcbnew.geom.pt(t.x, t.y), deg: label.angle, width: label.w, pen: t.thickness_nm
-        })
+        let art = dimension_art(mut font, dim)
         let sym = sym_intern(mut syms, "r${fmt_um(art.width)}")
         for l in art.lines {
             push_line_rec(mut body, l.a.x, l.a.y, l.b.x, l.b.y, sym, ";;")
@@ -1965,15 +1970,31 @@ priv fn included_component(fp: kicad_cli.model.Footprint) -> bool {
 }
 
 // Both sides share the same package dictionary in steps/pcb/eda/data.
+// Back-side packages are turned over for plotting. When the text crosses
+// the upright boundary the same anchor belongs to the opposite corner.
+priv fn package_flags(fp: kicad_cli.model.Footprint, t: kicad_cli.model.GrText) -> u32 {
+    let flags = t.flags
+    let a = norm_mdeg(t.stored_angle_mdeg)
+    if !t.unlocked && fp.layer == "B.Cu" && a >= 90000 && a < 270000 {
+        let h = kicad_scene.LEFT | kicad_scene.RIGHT
+        let v = kicad_scene.TOP | kicad_scene.BOTTOM
+        if (flags & h) != 0 { flags = flags ^ h }
+        if (flags & v) != 0 { flags = flags ^ v }
+    }
+    flags
+}
+
 priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
     let pname = fp_lib_item_name(fp.lib_id)
     let kbuf = std.bytes.Bytes.new()
-    kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
+    kbuf.push_u64(fp.pads.len())
     for pad in fp.pads {
         let lp = fp_local_pt(fp, pad.x, pad.y)
         kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
         kbuf.push_i64(lp.x); kbuf.push_str(","); kbuf.push_i64(lp.y)
-        kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
+        // Different library names can share a physical package. Include
+        // the land and drill geometry so unrelated pin shapes stay apart.
+        kbuf.push_str(",${pad.kind},${pad.shape},${pad.sx},${pad.sy},${pad.drill_nm},${pad.drill_y_nm},${pad.offset_x},${pad.offset_y},${pad.rratio_ppb}")
     }
     // Graphic order in the source is independent of package identity.
     let art: Vec<str> = []
@@ -1999,14 +2020,51 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
     for t in fp.texts {
         if t.is_field { continue }
         let at = fp_local_pt(fp, t.x, t.y)
-        art.push("T ${t.text.len()} ${t.text} ${at.x} ${at.y} ${t.size_x_nm} ${t.size_y_nm} ${t.flags}")
+        art.push("T ${t.text.len()} ${t.text} ${at.x} ${at.y} ${t.size_x_nm} ${t.size_y_nm} ${package_flags(fp,t)}")
     }
     art.sort()
     for item in art { kbuf.push_str("|"); kbuf.push_str(item) }
     kbuf.to_str() ?? pname.clone()
 }
 
-priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P]) {
+// A circular cutout in a rectangular courtyard grows as the surrounding
+// material is inset. Use the same half-step chords as BoardPlot.
+priv fn courtyard_holes(fp: kicad_cli.model.Footprint) -> Vec<Vec<kicad_plot.P>> {
+    let holes: Vec<Vec<kicad_plot.P>> = []
+    for c in fp.circles {
+        let layer = canon_layer(c.layer)
+        if layer != "B.Courtyard" && layer != "F.Courtyard" { continue }
+        let center = fp_local_pt(fp,c.cx,c.cy)
+        let dx = (c.ex-c.cx).to_f64()
+        let dy = (c.ey-c.cy).to_f64()
+        let r = std.f64.sqrt(dx*dx+dy*dy)
+        if r < 1.0 { continue }
+        for rect in fp.rects {
+            if canon_layer(rect.layer) != layer || rect.radius_nm > 0 { continue }
+            let a = fp_local_pt(fp,rect.x1,rect.y1)
+            let z = fp_local_pt(fp,rect.x2,rect.y2)
+            let gap = kicad_plot.near(r)+10000
+            if center.x-gap <= std.num.min(a.x,z.x) || center.x+gap >= std.num.max(a.x,z.x)
+                || center.y-gap <= std.num.min(a.y,z.y) || center.y+gap >= std.num.max(a.y,z.y) { continue }
+            let pi = 3.141592653589793
+            let n = std.num.max(8, kicad_plot.near(pi/std.f64.acos(std.f64.max(-1.0,1.0-5000.0/r))))
+            let half = pi/n.to_f64()
+            let radius = r + kicad_plot.near(r*(1.0/std.f64.cos(half)-1.0)).to_f64()/2.0
+            let ring: Vec<kicad_plot.P> = [kicad_plot.P { x:center.x+kicad_plot.near(r), y:center.y }]
+            for j in 0..n {
+                let angle = half * (2*j+1).to_f64()
+                ring.push(kicad_plot.P { x:center.x+kicad_plot.near(radius*std.f64.cos(angle)), y:center.y+kicad_plot.near(radius*std.f64.sin(angle)) })
+            }
+            let poly = kicad_plot.PolySet.new()
+            poly.add(ring)
+            for shape in poly.grown(5000,.Miter,5000).polys { holes.push(shape[0].clone()) }
+            break
+        }
+    }
+    move holes
+}
+
+priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P], holes: Vec<Vec<kicad_plot.P>> = []) {
     if pts.len() < 3 { return }
     b.push_str("CT\nOB ")
     // ODB++ islands wind clockwise after the Y flip. Preserve the
@@ -2026,6 +2084,19 @@ priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P]) {
         b.push_str(fmt_mm_odb(pt.x)); b.push_str(" "); b.push_str(fmt_mm_odb(-pt.y))
         if i == 0 { b.push_str(" I") }
         b.push_str("\n")
+    }
+    for hole in holes {
+        if hole.len() < 3 { continue }
+        let first: u64 = 0
+        for i in 1..hole.len() { if hole[i].y < hole[first].y { first = i } }
+        b.push_str("OE\nOB ")
+        for i in 0..hole.len()+2 {
+            let p = hole[if i == 0 { first } else { (first+hole.len()+1-i)%hole.len() }]
+            if i > 0 { b.push_str("OS ") }
+            b.push_str(fmt_mm_odb(p.x)); b.push_str(" "); b.push_str(fmt_mm_odb(-p.y))
+            if i == 0 { b.push_str(" H") }
+            b.push_str("\n")
+        }
     }
     b.push_str("OE\nCE\n")
 }
@@ -2103,12 +2174,15 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
 
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
-    for fp in board.footprints {
-        let pname = fp_lib_item_name(fp.lib_id)
-        let key = package_key(fp)
+    let font = kicad_plot.Font.new()
+    for part in board.footprints {
+        let pname = fp_lib_item_name(part.lib_id)
+        let key = package_key(part)
         if seen.lookup(key) is .Some(_) { continue }
         seen.insert(move key, true)
 
+        let fp = part
+        let extra: Vec<kicad_cli.model.Pt> = []
         // Compute pitch (min Euclidean distance between any 2 pads; 1 mm if < 2 pads)
         let pitch: i64 = if fp.pads.len() < 2 { 1000000 } else { 9223372036854775807 }
         for i in 0..fp.pads.len() {
@@ -2128,10 +2202,49 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         let max_x: i64 = -9223372036854775807
         let min_y: i64 = 9223372036854775807
         let max_y: i64 = -9223372036854775807
+        // Dimension points are stored in board coordinates. Settle the
+        // label again after removing the parent transform. Only the line
+        // work contributes to the hull, the box also includes the label.
+        for i in fp.dimension_ids {
+            let dim = board.dimensions[i]
+            let deg = -fp.angle_mdeg.to_f64()/1000.0
+            let motion = pcbnew.turn.Motion { deg, by:pcbnew.geom.rotate(pcbnew.geom.pt(-fp.x,-fp.y), deg) }
+            let tree = pcbnew.turn.turned(dim.0, motion)
+            let t = dim.1.clone()
+            let at = pcbnew.turn.spot(motion, pcbnew.geom.pt(t.x,t.y))
+            let (spot, angle) = pcbnew.dimension.settled(tree, t.size_y_nm, t.thickness_nm, at, t.angle_mdeg.to_f64()/1000.0+deg)
+            t.x = spot.x; t.y = spot.y; t.angle_mdeg = kicad_plot.near(angle*1000.0)
+            let q = font.text_box(plot_label(t,t.text), t.thickness_nm, true)
+            min_x = std.num.min(min_x,q.x); max_x = std.num.max(max_x,q.right())
+            min_y = std.num.min(min_y,q.y); max_y = std.num.max(max_y,q.bottom())
+            let art = dimension_art(mut font, (tree,t))
+            for line in art.lines {
+                // The hull uses the circumscribed end caps in the line's
+                // own axes, with a 20 µm chord tolerance.
+                let radius = art.width.to_f64()/2.0
+                let pi = 3.141592653589793
+                let count = if radius <= 20000.0 { 8i64 } else {
+                    (std.num.max(8,kicad_plot.near(pi/std.f64.acos(1.0-20000.0/radius)))+7)/8*8
+                }
+                let half = pi/count.to_f64()
+                let far = radius/std.f64.cos(half)
+                let heading = std.f64.atan2((line.b.y-line.a.y).to_f64(), (line.b.x-line.a.x).to_f64())
+                for end in [line.a,line.b] {
+                    for k in 0..count {
+                        let theta = heading + (2*k+1).to_f64()*half
+                        extra.push(kicad_cli.model.Pt { x:end.x+kicad_plot.near(far*std.f64.cos(theta)),
+                                                       y:end.y+kicad_plot.near(far*std.f64.sin(theta)) })
+                    }
+                    min_x = std.num.min(min_x,end.x); max_x = std.num.max(max_x,end.x)
+                    min_y = std.num.min(min_y,end.y); max_y = std.num.max(max_y,end.y)
+                }
+            }
+        }
         for pad in fp.pads {
             let lp = fp_local_pt(fp, pad.x, pad.y)
-            let hx = pad.sx / 2
-            let hy = pad.sy / 2
+            let quarter = norm_mdeg(pad.angle_mdeg - fp.angle_mdeg) % 180000 == 90000
+            let hx = if quarter { pad.sy/2 } else { pad.sx/2 }
+            let hy = if quarter { pad.sx/2 } else { pad.sy/2 }
             if lp.x - hx < min_x { min_x = lp.x - hx }
             if lp.x + hx > max_x { max_x = lp.x + hx }
             if lp.y - hy < min_y { min_y = lp.y - hy }
@@ -2146,6 +2259,32 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
                 if pt.x + hw > max_x { max_x = pt.x + hw }
                 if pt.y - hw < min_y { min_y = pt.y - hw }
                 if pt.y + hw > max_y { max_y = pt.y + hw }
+            }
+        }
+        for arc in fp.arcs {
+            let a = fp_local_pt(fp, arc.x1, arc.y1)
+            let m = fp_local_pt(fp, arc.mx, arc.my)
+            let z = fp_local_pt(fp, arc.x2, arc.y2)
+            let (c, radius, start, sweep) = kicad_plot.arc_through(
+                kicad_plot.PF { x:a.x.to_f64(), y:a.y.to_f64() },
+                kicad_plot.PF { x:m.x.to_f64(), y:m.y.to_f64() },
+                kicad_plot.PF { x:z.x.to_f64(), y:z.y.to_f64() })
+            let points: Vec<kicad_cli.model.Pt> = [a.clone(), m.clone(), z.clone()]
+            if radius < 4294967296.0 {
+                for i in 0..4 {
+                    let delta = i.to_f64()*90.0 - start
+                    if sweep < 0.0 { delta = -delta }
+                    while delta < 0.0 { delta += 360.0 }
+                    if delta > std.f64.abs(sweep) { continue }
+                    let dx = if i == 0 { radius } else if i == 2 { -radius } else { 0.0 }
+                    let dy = if i == 1 { radius } else if i == 3 { -radius } else { 0.0 }
+                    points.push(kicad_cli.model.Pt { x:kicad_plot.near(c.x+dx), y:kicad_plot.near(c.y+dy) })
+                }
+            }
+            let hw = arc.width_nm/2
+            for pt in points {
+                min_x = std.num.min(min_x, pt.x-hw); max_x = std.num.max(max_x, pt.x+hw)
+                min_y = std.num.min(min_y, pt.y-hw); max_y = std.num.max(max_y, pt.y+hw)
             }
         }
         for r in fp.rects {
@@ -2180,7 +2319,12 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             if t.is_field && hidden.contains(t.layer) { continue }
             let txt = t.text.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value)
             let lp = fp_local_pt(fp, t.x, t.y)
-            bb = kicad_cli.ipc2581.package_text_bounds(bb, t, txt, lp, t.angle_mdeg-fp.angle_mdeg)
+            // KiCad keeps package lettering upright after resetting the parent rotation.
+            let angle = norm_mdeg(t.angle_mdeg - fp.angle_mdeg)
+            if !t.unlocked { while angle > 90000 { angle -= 180000 } }
+            let local = t.clone()
+            local.flags = package_flags(fp, t)
+            bb = kicad_cli.ipc2581.package_text_bounds(bb, local, txt, lp, angle)
         }
         if bb.valid {
             min_x = std.num.min(min_x, bb.min_x); max_x = std.num.max(max_x, bb.max_x)
@@ -2197,11 +2341,15 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         b.push_str(" "); b.push_str(fmt_mm_odb(max_x))
         b.push_str(" "); b.push_str(fmt_mm_odb(ymax_up))
         b.push_str(" ;;\n")
-        let cy = kicad_cli.ipc2581.package_courtyard(fp)
+        let cy = if fp.layer == "B.Cu" && !fp.texts.is_empty() {
+            let turned = fp.clone()
+            for ti in 0..fp.texts.len() { turned.texts[ti].flags = package_flags(fp, fp.texts[ti]) }
+            kicad_cli.ipc2581.package_courtyard(turned, extra)
+        } else { kicad_cli.ipc2581.package_courtyard(fp, extra) }
         if cy.len() >= 3 {
             let ring: Vec<kicad_plot.P> = []
             for pt in cy { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-            contour(mut b, ring)
+            contour(mut b, ring, courtyard_holes(fp))
         } else if min_x < max_x && min_y < max_y {
             push_ct_rect(mut b, min_x, ymin_up, max_x, ymax_up)
         }
@@ -2212,7 +2360,7 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             let copper = false
             for lay in pad.layers { if lay.ends_with(".Cu") { copper = true } }
             let etype = if pad.kind == "np_thru_hole" { "M" } else if copper { "E" } else { "U" }
-            let mtype = if pad.kind == "np_thru_hole" { "H" }
+            let mtype = if pad.kind == "np_thru_hole" { if bare_npth(pad) { "H" } else { "T" } }
                 else if pad.kind == "thru_hole" { "T" }
                 else if pad.kind == "smd" { "S" }
                 else { "U" }

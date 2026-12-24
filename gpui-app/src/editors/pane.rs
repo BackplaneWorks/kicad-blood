@@ -52,6 +52,8 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/sheet_tools.rs"]
+mod sheet_tools;
 #[path = "pane/history.rs"]
 mod history;
 #[path = "pane/reshape.rs"]
@@ -626,6 +628,10 @@ const CHILD: u32 = 0xffe066ff;
 #[derive(Clone, Debug, PartialEq)]
 enum Ask {
     Label(LabelKind),
+    SheetName,
+    SheetFile { name: String },
+    /// The labels inside the sheet that have no pin yet, with their shapes.
+    SheetPin { inside: Vec<(String, String)> },
     Text,
     Part,
     /// Another footprint for these parts, which go by `names`.
@@ -883,6 +889,9 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Junction { .. } => "junction",
         Edit::NoConnect { .. } => "no_connect",
         Edit::Label { .. } => "label",
+        Edit::Sheet { .. } => "sheet",
+        Edit::SheetPin { .. } => "sheet_pin",
+        Edit::SheetPins { .. } => "sheet_pins",
         Edit::Route { .. } => "route",
         Edit::RoutePair { .. } => "route_pair",
         Edit::Reshape { .. } => "tune_length",
@@ -1059,6 +1068,7 @@ impl KicadBloodPane {
         sheets.chain(libraries).collect()
     }
     pub fn save_all(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.make_sheets()?;
         self.sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
@@ -1086,6 +1096,7 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Schematic {
             return self.sheet()?.doc.save();
         }
+        self.make_sheets()?;
         // One that cannot be written does not keep the others from it.
         let failed: Vec<String> = self
             .open_schematics()
@@ -1559,6 +1570,7 @@ impl KicadBloodPane {
                     if mode == EditorMode::Schematic && super::tools::repeated(edit).is_some() {
                         self.last_made = Some(edit.clone());
                     }
+                    Self::drew(sheet, edit, &made, &mut self.hierarchy.new_files);
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
                     changed.extend(made);
@@ -1835,6 +1847,7 @@ impl KicadBloodPane {
             Mode::Graphic(_) => ToolKind::DrawGraphic,
             Mode::Text(_) => ToolKind::PlaceText,
             Mode::Label { .. } => ToolKind::Label,
+            Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
             Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
@@ -2197,6 +2210,9 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
             Ask::ViaTo { .. } => self.other_copper(),
+            Ask::Label(LabelKind::Flag) => self.class_names(),
+            Ask::SheetFile { .. } => self.sheet_files(),
+            Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
             Ask::PlanSplit { id } => self.plan_nets(id),
             Ask::Part | Ask::Footprint { .. } => self.footprints(),
             _ => vec![],
@@ -2256,6 +2272,15 @@ impl KicadBloodPane {
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::SheetName => return self.ask_sheet_file(value),
+            Ask::SheetFile { name } => {
+                let result = self.draw_sheet(name, &value);
+                return self.say(result);
+            }
+            Ask::SheetPin { inside } => {
+                let result = self.place_sheet_pins(value, inside);
+                return self.say(result);
+            }
             Ask::Part => place(value),
             Ask::Footprint { ids, .. } => {
                 let result = self.change_footprints(ids, value);
@@ -2506,7 +2531,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. } | Ask::SheetFile { .. } | Ask::SheetPin { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2639,6 +2664,10 @@ impl KicadBloodPane {
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
             HierLabel => self.ask(Ask::Label(LabelKind::Hier), ""),
+            ClassFlag => self.ask(Ask::Label(LabelKind::Flag), ""),
+            Sheet => self.ask_sheet()?,
+            SheetPin => self.ask_sheet_pin()?,
+            AllSheetPins => self.all_sheet_pins()?,
             Text => self.ask(Ask::Text, ""),
             Place => {
                 self.sheet()?;
@@ -3699,6 +3728,7 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Wire => Command::Wire,
         ToolKind::Bus => Command::Bus,
         ToolKind::Label => Command::Label,
+        ToolKind::Sheet => Command::Sheet,
         ToolKind::RouteTrack => Command::Route,
         ToolKind::RoutePair => Command::RoutePair,
         ToolKind::TuneLength => Command::TuneLength,
@@ -3846,6 +3876,13 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.delete" => Command::Delete,
         "tool.place" => Command::Place,
         "tool.wire" => Command::Wire,
+        "tool.label" => Command::Label,
+        "tool.global_label" => Command::GlobalLabel,
+        "tool.hier_label" => Command::HierLabel,
+        "tool.class_flag" => Command::ClassFlag,
+        "tool.sheet" => Command::Sheet,
+        "tool.sheet_pin" => Command::SheetPin,
+        "tool.sheet_pins" => Command::AllSheetPins,
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,
@@ -4064,6 +4101,10 @@ impl Render for KicadBloodPane {
                 Ask::Label(LabelKind::Local) => "Label".to_string(),
                 Ask::Label(LabelKind::Global) => "Global label".to_string(),
                 Ask::Label(LabelKind::Hier) => "Hierarchical label".to_string(),
+                Ask::Label(LabelKind::Flag) => "Net class for the net it stands on".to_string(),
+                Ask::SheetName => "Name of the sheet".to_string(),
+                Ask::SheetFile { name } => format!("File of {name}"),
+                Ask::SheetPin { .. } => "Pin of the sheet".to_string(),
                 Ask::Text => "Text".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
@@ -4355,6 +4396,8 @@ impl KicadBloodPane {
         }
         match action {
             HierarchyAction::NavigateTo { instance_path, file } => {
+                let made = self.make_sheet(&file);
+                self.say(made);
                 let _ = self.hierarchy.enter_sheet(&instance_path);
                 if file.is_file() {
                     self.open(file, None, cx);
@@ -4385,10 +4428,12 @@ impl KicadBloodPane {
                 self.toggle_tree();
             }
             HierarchyAction::PlaceSheet => {
-                self.message = Some("Draw hierarchical sheet rectangle on canvas".into());
+                let asked = self.ask_sheet();
+                self.say(asked);
             }
             HierarchyAction::PlaceSheetPin => {
-                self.ask(Ask::Label(LabelKind::Hier), "");
+                let asked = self.ask_sheet_pin();
+                self.say(asked);
             }
         }
         cx.notify();
