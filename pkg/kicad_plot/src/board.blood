@@ -3,6 +3,8 @@ namespace kicad_plot
 
 pub struct BoardOptions {
     pub frame: bool = true
+    /// Whether the frame says the number of the sheet.
+    pub numbered: bool = true
     /// Drill marks: 0 none, 1 small, 2 as large as the hole.
     pub drill: u64 = 2
     pub refs: bool = true
@@ -223,6 +225,8 @@ pub struct BoardPlot {
     embedded: bool
     /// The courtyards, once a part is crossed out.
     yards: Vec<PolySet>
+    /// The boxes of drawings are those of their shapes, which KiCad rounds up.
+    tight: bool
     /// What is drawn otherwise than KiCad draws it.
     pub notes: Vec<str>
     dash_ratio: f64
@@ -457,7 +461,7 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces
-        embedded: d.flag(0, "embedded_fonts"), yards: [], notes: []
+        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: []
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
         nets: Map.new(), wires: Map.new(), posts: Map.new()
     }
@@ -468,6 +472,8 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         if !b.d.n[now].list { continue }
         let kind = b.d.name(now)
         if kind == "net" { b.nets.insert(b.d.word(now, 0), b.d.word(now, 1)) }
+        // KiCad marks a drill chart's holes on every layer it plots.
+        if kind == "drill_chart" { fail Unsupported { what: "drill_chart" } }
         if silent(kind) { continue }
         if kind == "footprint" || kind == "module" {
             b.read_part(now)?
@@ -920,8 +926,7 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
                 c.curved(box_edges(l, t, r, u, radius), solid, width)
                 return
             }
-            if 2 * radius == r - l || 2 * radius == u - t { fail Unsupported { what: "round box without sides" } }
-            let pts = round_box(l, t, r, u, radius, b.o.pdf)
+            let pts = if 2 * radius == r - l || 2 * radius == u - t { oval_box(l, t, r, u, radius, b.o.pdf) } else { round_box(l, t, r, u, radius, b.o.pdf) }
             if b.o.pdf { c.trace(move pts, solid, width) } else { c.chain(move pts, solid, width) }
         }
     } else {
@@ -1342,7 +1347,7 @@ fn BoardPlot.pad_number(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: 
     let text = b.d.word(i, 0)
     if text.is_empty() || b.d.word(i, 1) == "np_thru_hole" { return }
     if text.contains("{") { fail Unsupported { what: "pad number with escapes" } }
-    let area = b.pad_box(i, k)?
+    let area = b.pad_box(i, k, 0.0)?
     let at = P { x: area.x + area.w / 2, y: area.y + area.h / 2 }
     let (w, h) = (area.w, area.h)
     let f = b.face(i, layer)
@@ -1393,7 +1398,23 @@ fn BoardPlot.cross_out(mut b: BoardPlot, mut c: Canvas, k: u64) fails { Unsuppor
         let one = box_around(pts).grown(if x == 0 { b.yard_pen(k) } else { 0 })
         area = .Some(if area is .Some(q) { q.join(one) } else { one })
     }
-    let .Some(r) = area else { fail Unsupported { what: "part without a courtyard to cross out" } }
+    // Without a courtyard its pads and drawings count, as they lie with the part not turned.
+    if area is .None {
+        b.parts[k].angle = 0.0
+        b.tight = true
+        for t in b.parts[k].shapes {
+            if b.d.name(t.node) == "dimension" || is_text_box(b.d.name(t.node)) { continue }
+            let one = b.shape_box(t.node, k)?
+            area = .Some(if area is .Some(q) { q.join(one) } else { one })
+        }
+        for t in b.parts[k].pads {
+            let one = b.pad_box(t.node, k, angle)?
+            area = .Some(if area is .Some(q) { q.join(one) } else { one })
+        }
+        b.parts[k].angle = angle
+        b.tight = false
+    }
+    let .Some(r) = area else { fail Unsupported { what: "empty part to cross out" } }
     let q = [P { x: r.x, y: r.y }, P { x: r.right(), y: r.y }, P { x: r.right(), y: r.bottom() }, P { x: r.x, y: r.bottom() }]
     for x in 0..4 { q[x] = spin_about(q[x], at, angle) }
     c.pen.color = b.theme.dnp
@@ -1685,8 +1706,8 @@ fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
     let w = near(b.w * 25400.0).to_f64()
     let h = near(b.h * 25400.0).to_f64()
     if v.scale == 0.0 {
-        if area.w <= 0 || area.h <= 0 { fail Unsupported { what: "fitting an empty board" } }
-        v.scale = std.f64.min(w * 0.8 / area.w.to_f64(), h * 0.8 / area.h.to_f64())
+        // An empty board is centred as large as it is.
+        v.scale = if area.w <= 0 || area.h <= 0 { 1.0 } else { std.f64.min(w * 0.8 / area.w.to_f64(), h * 0.8 / area.h.to_f64()) }
     }
     v.off = P {
         x: near((area.x + area.w / 2).to_f64() - w / 2.0 / v.scale), y: near((area.y + area.h / 2).to_f64() - h / 2.0 / v.scale)
@@ -1703,7 +1724,7 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
     c.gap_ratio = b.gap_ratio
     if b.o.frame {
         let facts = PageFacts {
-            number: "$number", count, name: name.clone(), path: "", file: b.file.clone(), paper: b.paper.clone(), w: b.w, h: b.h, first: number == 1
+            number: if b.o.numbered { "$number" } else { "" }, count, name: name.clone(), path: "", file: b.file.clone(), paper: b.paper.clone(), w: b.w, h: b.h, first: number == 1
             layer: name.clone(), version: b.o.version.clone(), title: b.title.clone(), vars: b.vars.clone()
         }
         plot_sheet(mut c, mut b.font, b.frame, facts, b.theme.frame, 21200, 25400.0)?
