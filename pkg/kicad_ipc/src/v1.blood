@@ -8,11 +8,13 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 41] = [
+priv const V1: [(str, str, bool); 43] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
     ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
     ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
     ("kiapi.backplane.GetCapabilities", "kiapi.backplane.GetCapabilitiesResponse", false),
+    ("kiapi.backplane.SketchRoute", "kiapi.backplane.SketchRouteResponse", true),
+    ("kiapi.backplane.OptimizeTracks", "kiapi.backplane.OptimizeTracksResponse", true),
     ("kiapi.backplane.Shutdown", "kiapi.backplane.ShutdownResponse", false),
     ("kiapi.backplane.coedit.GetChanges", "kiapi.backplane.coedit.GetChangesResponse", true),
     ("kiapi.backplane.coedit.GetHolds", "kiapi.backplane.coedit.GetHoldsResponse", true),
@@ -52,7 +54,27 @@ priv const V1: [(str, str, bool); 41] = [
     ("kiapi.board.commands.GetVisibleLayers", "", true),
 ]
 
-priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+/// Only expose working headless operations. Acknowledging a job without its
+/// output (for example a STEP file) would let clients proceed on stale data.
+priv fn meta_ready(name: str) -> bool {
+    match cut_dots(name) {
+        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure"
+        | "GetViewerConstructionState" | "SetViewerConstructionState"
+        | "GetConstructionLayerState" | "SetConstructionLayerState"
+        | "GetPlan" | "ProposePlan" | "UpdatePlan" | "ApprovePlan"
+        | "GetAssembly" | "SaveAssembly" => true,
+        _ => name.starts_with("kiapi.backplane.rigid_flex."),
+    }
+}
+
+priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    for row in BACKPLANE_META_COMMANDS {
+        if row.0 != c.kind { continue }
+        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
+        if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
+        if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
+        return unhandled(c.kind)
+    }
     match c.kind {
         "kiapi.common.commands.Ping" => return done(),
         "kiapi.common.commands.GetVersion" => return version(),
@@ -127,6 +149,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
         "kiapi.backplane.coedit.EditCustomRules" => custom_rules(mut s.docs[i], c, body),
+        "kiapi.backplane.SketchRoute" => sketch_route(mut s.docs[i], c, body),
+        "kiapi.backplane.OptimizeTracks" => optimize_tracks(mut s.docs[i], c, body),
         "kiapi.board.commands.GetNets" => nets(s.docs[i], body),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
@@ -180,8 +204,9 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 14] = [
+pub const CAPABILITIES: [str; 20] = [
     "api-server", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
+    "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
 
@@ -211,7 +236,12 @@ pub fn manifest(descriptor: str) -> str {
 /// Commands answered now; those of a document appear once one is open.
 priv fn served(s: Server) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
+    let pcb = find_doc(s, DOC_PCB, "").is_some()
+    for row in BACKPLANE_META_COMMANDS {
+        if meta_ready(row.0) && (!row.2 || pcb) { out.push((row.0.clone(), row.1.clone())) }
+    }
     for row in V1 {
+        if !pcb && (row.0.ends_with("SketchRoute") || row.0.ends_with("OptimizeTracks") || row.0.ends_with("EditCustomRules")) { continue }
         if row.1.is_empty() || (row.2 && s.docs.is_empty()) { continue }
         if s.descriptor.is_empty() && row.0.ends_with("DescribeTypes") { continue }
         if s.embedded && host_only(row.0) { continue }
