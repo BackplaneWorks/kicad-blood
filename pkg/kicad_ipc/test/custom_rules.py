@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from oracle_diff import B, C, CO, RUNTIME, Side, encode, fields, ld
+from oracle_diff import B, C, CO, RUNTIME, Side, encode, fields, ld, one
 
 GET = B + "GetCustomDesignRules"
 SET = B + "SetCustomDesignRules"
@@ -29,7 +29,9 @@ def run(server, board):
                          "ListAssemblyComponents", "assembly.GetMultiBoard"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])
-            assert local.ask("kiapi.backplane.plan.RoutePlan", doc)[0] == "AS_UNIMPLEMENTED"
+            status, msg, kind, result = local.ask("kiapi.backplane.plan.RoutePlan", doc)
+            assert status == "AS_OK" and kind == "kiapi.backplane.plan.RoutePlanResponse", msg
+            assert one(result, 1) == 1 and not one(result, 7)  # Empty plan is complete.
             assert local.ask("kiapi.backplane.openems.RunOpenEmsSim", doc)[0] == "AS_UNIMPLEMENTED"
             for name in ("SaveFootprintToLibrary", "ReplicateLayout"):
                 assert local.ask("kiapi.backplane." + name, doc)[0] != "AS_UNHANDLED"
