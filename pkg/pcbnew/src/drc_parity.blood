@@ -187,7 +187,7 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     else if pname == "exclude_from_sim" { sc.exclude_from_sim = true }
                                     else if pname == "exclude_from_board" { sc.exclude_from_board = true }
                                     else if pname == "ki_fp_filters" { sc.fp_filters = split_filters(pval) }
-                                    else if !pname.is_empty() && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" {
+                                    else if !pname.is_empty() && pname != "exclude_from_pos_files" && pname != "Sheetname" && pname != "Sheetfile" && pname != "ki_keywords" {
                                         set_comp_field(mut sc, pname, pval)
                                     }
                                 } else if kh == "fields" {
@@ -251,9 +251,11 @@ priv fn parse_netlist(src: str) -> Vec<SchComp> {
                                     if !nref.is_empty() && !npin.is_empty() {
                                         if (try comp_idx.get(nref)) is .Ok(ci) {
                                             if !comps[ci].pins.contains(npin) {
+                                                // A second symbol with the same reference cannot
+                                                // replace the first connection for this pin.
                                                 comps[ci].pin_order.push(npin.clone())
+                                                comps[ci].pins.insert(move npin, net_name.clone())
                                             }
-                                            comps[ci].pins.insert(move npin, net_name.clone())
                                         }
                                     }
                                 }
@@ -293,7 +295,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
             while k < nodes[j].after {
                 if nodes[k].list {
                     let kh = node_head(src, nodes, k)
-                    if kh == "uuid" && k + 2 < nodes[k].after {
+                    if (kh == "uuid" || kh == "tstamp") && k + 2 < nodes[k].after {
                         fp.uuid = node_atom(src, nodes, k + 2)
                     } else if kh == "at" && k + 3 < nodes[k].after {
                         fp.x_mm = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 0.0
@@ -348,7 +350,7 @@ priv fn parse_pcb_footprints(src: str) -> Vec<PcbFp> {
                         while p < nodes[k].after {
                             if nodes[p].list {
                                 let ph = node_head(src, nodes, p)
-                                if ph == "uuid" && p + 2 < nodes[p].after {
+                                if (ph == "uuid" || ph == "tstamp") && p + 2 < nodes[p].after {
                                     puuid = node_atom(src, nodes, p + 2)
                                 } else if ph == "net" {
                                     // KiCad 10: (net "name"); KiCad 7-9: (net N "name")
@@ -529,10 +531,20 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
         // 3. Custom field parity
         if field_sev != "ignore" {
             for pair in comp.fields {
-                let fname = pair.0
+                let fname = pair.0.clone()
                 let fval = pair.1
                 if fname == "Reference" || fname == "Value" || fname == "Footprint" || fname == "Component Class" {
                     continue
+                }
+                // KiCad disambiguates user fields shadowing a mandatory field
+                // case-insensitively when loading the schematic.
+                for reserved in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+                    if fname != reserved && fname.lower() == reserved.lower() {
+                        let claimed = reserved == "Reference" || reserved == "Value" || reserved == "Footprint"
+                        for other in comp.fields { if other.0 == reserved { claimed = true } }
+                        if claimed { fname.push("_1") }
+                        break
+                    }
                 }
                 if (try fp.fields.get(fname)) is .Ok(fp_val) {
                     if fname == "Datasheet" && is_blank_datasheet(fp_val) && is_blank_datasheet(fval) {
@@ -549,6 +561,7 @@ pub fn check(pcb_text: str, netlist_text: str, severities: Map<str, str>) -> Vec
                         break
                     }
                 } else {
+                    if fname == "Datasheet" && is_blank_datasheet(fval) { continue }
                     findings.push(Finding {
                         code: "footprint_symbol_field_mismatch",
                         severity: field_sev.clone(),
@@ -647,4 +660,18 @@ pub fn dispatch(op: str, payload: str) -> Option<str> {
         return .Some(std.json.encode(DispatchResp { schematic_parity: move findings }))
     }
     .None
+}
+
+test "parity preserves tstamp participants and the first net of a repeated reference" {
+    let pcb = r#"(kicad_pcb (version 20221018)
+      (footprint "R" (tstamp "part") (property "Reference" "R1") (property "Value" "1k")
+        (pad "1" smd rect (net 1 "A") (tstamp "pad"))))"#
+    let net = r#"(export (components
+      (comp (ref "R1") (value "1k") (footprint "R") (property (name "exclude_from_pos_files")))
+      (comp (ref "R1") (value "1k") (footprint "R")))
+      (nets (net (name "A") (node (ref "R1") (pin "1")))
+            (net (name "A_1") (node (ref "R1") (pin "1")))))"#
+    let found = check(pcb, net, Map.new())
+    assert found.len() == 1
+    assert found[0].code == "net_conflict" && found[0].items[0] == "pad"
 }
