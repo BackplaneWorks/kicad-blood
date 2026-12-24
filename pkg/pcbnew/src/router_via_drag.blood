@@ -679,10 +679,8 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
         copper:column_copper(snap.board,left,plan.tracks.changed),
         reserved:move hidden,remaining:8-blockers.len(),
     }
-    for (id,group,incident) in blockers {
-        if !place_blocker(mut snap,id,project,rules,first,group,incident,mut branches,mut plan) { return .None }
-    }
-    .Some(move plan)
+    let budget = blockers.len()+8
+    place_blocker(mut snap,project,rules,first,blockers,0,branches,plan,mut budget)
 }
 
 // Reserve every direct blocker before attempting downstream chains.
@@ -693,11 +691,15 @@ priv struct BranchSites {
     remaining: u64,
 }
 
-// Each branch avoids the other original sites and all previously
-// accepted destinations. Abandon the whole preview if any branch fails.
-priv fn place_blocker(mut snap: Snapshot,id: u64,project: str,rules: str,first: StackMembers,
-                      second: StackMembers,incident: Vec<u64>,mut branches: BranchSites,
-                      mut plan: ViaDrag) -> bool {
+// Keep the accepted prefix immutable so an unsuccessful suffix can
+// retry another site. Depth is bounded by the eight direct blockers.
+// The shared visit budget allows eight extra branch searches in total.
+priv fn place_blocker(mut snap: Snapshot,project: str,rules: str,first: StackMembers,
+                      blockers: Vec<(u64,StackMembers,Vec<u64>)>,step: u64,
+                      branches: BranchSites,plan: ViaDrag,mut budget: u64) -> Option<ViaDrag> {
+    if budget == 0 { return .None }
+    budget -= 1
+    let (id,second,incident) = blockers[step]
     // The ordering of hidden items decides who owns a shared landing.
     let reverse = second.moving.clone()
     for i in first.moving { reverse.push(i) }
@@ -729,31 +731,39 @@ priv fn place_blocker(mut snap: Snapshot,id: u64,project: str,rules: str,first: 
                 continue
             }
             for i in incident {
-                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return false }
+                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
             }
             let leads = column_copper(snap.board,[],other.tracks.changed)
             if !columns_clear(mut snap.configured[0],branches.copper,leads) { continue }
             // A lead joining two blockers needs both ends rerouted
             // together. Never replace it twice.
             for uuid in other.tracks.removed {
-                if plan.tracks.removed.contains(uuid) { return false }
+                if plan.tracks.removed.contains(uuid) { return .None }
             }
-            for span in moved { branches.copper.push(span) }
-            for span in leads { branches.copper.push(span) }
-            merge_column(mut plan,other)
-            return true
+            let candidate = plan.clone()
+            merge_column(mut candidate,other)
+            if step+1 == blockers.len() { return .Some(move candidate) }
+            let next = branches.clone()
+            for span in moved { next.copper.push(span) }
+            for span in leads { next.copper.push(span) }
+            let result = place_blocker(mut snap,project,rules,first,blockers,step+1,next,candidate,mut budget)
+            if result.is_some() || budget == 0 { return move result }
         }
         if retries >= 32 { break }
     }
     // Prefer a free site before moving additional stacks. Every stack
     // downstream travels by the same offset, preserving the row pitch.
     for delta in chained {
-        if column_chain(mut snap,id,delta,project,rules,first.moving,second,mut branches,incident,plan.tracks.removed) is .Some(extra) {
-            merge_column(mut plan,extra)
-            return true
+        let next = branches.clone()
+        if column_chain(mut snap,id,delta,project,rules,first.moving,second,mut next,incident,plan.tracks.removed) is .Some(extra) {
+            let candidate = plan.clone()
+            merge_column(mut candidate,extra)
+            if step+1 == blockers.len() { return .Some(move candidate) }
+            let result = place_blocker(mut snap,project,rules,first,blockers,step+1,next,candidate,mut budget)
+            if result.is_some() || budget == 0 { return move result }
         }
     }
-    false
+    .None
 }
 
 priv fn merge_column(mut plan: ViaDrag,other: ViaDrag) {
