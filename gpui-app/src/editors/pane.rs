@@ -47,6 +47,8 @@ mod bulk;
 mod symbol_fields;
 #[path = "pane/zones.rs"]
 mod zones;
+#[path = "pane/origins.rs"]
+mod origins;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -283,6 +285,7 @@ impl Sheet {
         }
         let mut sheet = Self { unrouted, carried: None, figured: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
+        sheet.show_origins();
         sheet
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
@@ -291,6 +294,7 @@ impl Sheet {
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
         self.layers = self.doc.layers()?;
+        self.show_origins();
         self.show_unrouted(Default::default());
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
@@ -772,6 +776,8 @@ pub struct KicadBloodPane {
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
     page_settings: Option<page_settings::Page>,
+    /// The next click puts this origin.
+    placing: Option<origins::Origin>,
     bulk: Option<bulk::Form>,
     board_setup: BoardSetup,
 }
@@ -973,6 +979,7 @@ impl KicadBloodPane {
             fields: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
+            placing: None,
             bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
@@ -1808,7 +1815,7 @@ impl KicadBloodPane {
             self.ui.layers.active_layer = sheet.tools.layer.clone();
             status.active_layer = sheet.tools.layer.clone();
         }
-        status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.snap(c));
+        status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.magnet.unwrap_or(sheet.view.snap(c)));
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
 
@@ -2352,6 +2359,9 @@ impl KicadBloodPane {
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         let command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
         // Esc first ends what the person is doing, then the review.
+        if command == Some(Command::Cancel) && drawing && self.drop_origin() {
+            return cx.notify();
+        }
         if command == Some(Command::Cancel) && drawing && self.review_is_last() {
             return self.dismiss_review(cx);
         }
@@ -2741,6 +2751,13 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::Origin(origin, back)) => {
+                        let done = if back { self.put_origin(origin, [0.; 2]) } else { self.take_origin(origin) };
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
                     Some(entry @ (Entry::Zone(_) | Entry::Unfill)) => {
                         let done = if let Entry::Zone(to) = entry { self.order_zone(to) } else { self.unfill(false) };
                         self.say(done);
@@ -2955,6 +2972,9 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
+        if self.aim_origin(raw, mods, true) {
+            return self.sync();
+        }
         if self.click_plan(raw, at, mods.shift, e.click_count) {
             return self.sync();
         }
@@ -2981,6 +3001,10 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
+        if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false) {
+            self.sync();
+            return cx.notify();
+        }
         if self.drag_plan(raw, at, threshold, e.pressed_button == Some(MouseButton::Left)) {
             self.sync();
             return cx.notify();
@@ -3557,6 +3581,8 @@ enum Entry {
     Fields,
     Bulk(bulk::Kind),
     Zone(zones::Order),
+    /// Put an origin with the next click, or back in the corner.
+    Origin(origins::Origin, bool),
     Unfill,
     Align(AlignOp),
     Run(Command),
@@ -3591,6 +3617,10 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
+        "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
+        "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
+        "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
         "zone.raise" => return Some(Entry::Zone(zones::Order::Raise)),
         "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
         "zone.top" => return Some(Entry::Zone(zones::Order::Top)),

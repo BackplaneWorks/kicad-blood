@@ -102,7 +102,8 @@ impl Batch {
     }
     fn grid(&mut self, view: &Viewport, [x, y, w, h]: Rect, light: bool) {
         let Some(step) = view.grid_step() else { return };
-        let [ox, oy] = view.transform().offset;
+        // The lattice goes through the grid origin.
+        let [ox, oy] = view.transform().project(view.grid_at);
         let first = |a: f64, o: f64| a + (o - a).rem_euclid(step);
         let mut i = first(x, ox);
         let j0 = first(y, oy);
@@ -600,8 +601,21 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     }
 
     overlays(&mut batch, scene, t, frame, false, light);
+    // KiCad marks the origins with a cross in a circle, one of them slanted. None at the page's corner.
+    let grid = view.grid_at != [0.; 2] && scene.veiled & super::class::GRID == 0;
+    let ink = if light { 0x50646eff } else { 0xb4c3cdff };
+    for (at, color, slant) in [(view.grid_at, ink, true)].into_iter().filter(|_| grid).chain([(view.drill_at, 0xd23c3cff, false)].into_iter().filter(|m| m.0 != [0.; 2])) {
+        let [a, b] = t.project(at);
+        if a < x - 20. || a > x + width + 20. || b < y - 20. || b > y + height + 20. {
+            continue;
+        }
+        batch.arc(color, [a, b], 9., 0., 360., 1.25);
+        let (u, v) = if slant { (9., 9.) } else { (13., 0.) };
+        batch.line(color, [a - u, b - v], [a + u, b + v], 1.25);
+        batch.line(color, [a - v, b + u], [a + v, b - u], 1.25);
+    }
     if let Some(cursor) = view.cursor {
-        let [a, b] = t.project(view.snap(cursor)).map(f64::floor);
+        let [a, b] = t.project(view.magnet.unwrap_or(view.snap(cursor))).map(f64::floor);
         batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [x, b, x + width, b + 1.]);
         batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [a, y, a + 1., y + height]);
     }
