@@ -1,7 +1,7 @@
 namespace pcbnew.router;
 
 // A midpoint identifies actual circular copper. The straight chord is
-// used only for endpoint storage and the monotone quadrant bounding box.
+// used for endpoint storage. Curved bounds must include interior extrema.
 @derive(Copy, std.Json)
 pub struct PairLeg {
     pub span: Segment,
@@ -15,22 +15,27 @@ pub struct RoundedPair {
     pub skew_nm: i64,
 }
 
-priv fn tangent(s: Segment) -> Option<Point> {
-    let dx = s.b.x-s.a.x
-    let dy = s.b.y-s.a.y
-    if (dx == 0) == (dy == 0) { return .None }
-    let d = abs_nm(dx)+abs_nm(dy)
-    .Some(Point { x:dx/d,y:dy/d })
+@derive(Copy)
+priv struct Direction { x: f64, y: f64 }
+
+priv fn tangent(s: Segment) -> Option<Direction> {
+    let dx = (s.b.x-s.a.x).to_f64()
+    let dy = (s.b.y-s.a.y).to_f64()
+    let length = (dx*dx+dy*dy).sqrt()
+    if length == 0.0 { return .None }
+    .Some(Direction { x:dx/length,y:dy/length })
 }
 
-priv fn normal_shift(p: Point, u: Point, d: i64) -> Point {
-    shift(p,-u.y*d,u.x*d)
+// Evaluate in the original vertex frame, quantizing only final output.
+// The two members share tangent stations and the same circle centre.
+priv fn station(p: Point,u: Direction,along: f64,normal: f64) -> Point {
+    shift(p,pcbnew.geom.round(u.x*along-u.y*normal),pcbnew.geom.round(u.y*along+u.x*normal))
 }
 
 priv fn bend_path(path: Vec<Segment>, radius_nm: i64, offset: i64, net: i64) -> Option<Vec<PairLeg>> {
     let legs: Vec<PairLeg> = []
     let .Some(start) = tangent(path[0]) else { return .None }
-    let a = normal_shift(path[0].a,start,offset)
+    let a = station(path[0].a,start,0.0,offset.to_f64())
     let trace = path[0].trace
     trace.net = net
     for i in 0..path.len() {
@@ -38,22 +43,40 @@ priv fn bend_path(path: Vec<Segment>, radius_nm: i64, offset: i64, net: i64) -> 
         if s.trace != path[0].trace { return .None }
         let .Some(u) = tangent(s) else { return .None }
         let last = i+1 == path.len()
-        let trim = if last { 0 } else { radius_nm }
-        let b = normal_shift(shift(s.b,-trim*u.x,-trim*u.y),u,offset)
-        if (b.x-a.x)*u.x+(b.y-a.y)*u.y <= 0 || !valid_point(a) || !valid_point(b) { return .None }
+        let trim = 0.0
+        let v = u
+        let turn: i64 = 1
+        if !last {
+            let next = path[i+1]
+            if next.a != s.b { return .None }
+            let .Some(direction) = tangent(next) else { return .None }
+            v = direction
+            let det = u.x*v.y-u.y*v.x
+            let denom = 1.0+u.x*v.x+u.y*v.y
+            if denom <= 1e-12 || (det > -1e-12 && det < 1e-12) { return .None }
+            if det < 0.0 { turn = -1 }
+            trim = radius_nm.to_f64()*turn.to_f64()*det/denom
+            if trim >= pcbnew.geom.norm(plane(s.a),plane(s.b)) ||
+               trim >= pcbnew.geom.norm(plane(next.a),plane(next.b)) { return .None }
+        }
+        let b = station(s.b,u,-trim,offset.to_f64())
+        if (b.x-a.x).to_f64()*u.x+(b.y-a.y).to_f64()*u.y <= 0.0 ||
+           !valid_point(a) || !valid_point(b) { return .None }
         legs.push(PairLeg { span:Segment { a,b,trace } })
         if last { break }
-        let next = path[i+1]
-        if next.a != s.b { return .None }
-        let .Some(v) = tangent(next) else { return .None }
-        let turn = u.x*v.y-u.y*v.x
         let r = radius_nm-turn*offset
-        if turn == 0 || r <= (trace.width+1)/2 || r > 1000000000 { return .None }
-        let c = shift(b,r*v.x,r*v.y)
-        let k = pcbnew.geom.round(r.to_f64()*0.70710678118654752)
-        let mid = shift(c,k*(u.x-v.x),k*(u.y-v.y))
-        a = shift(c,r*u.x,r*u.y)
-        if !valid_point(mid) || cross(b,mid,a) == 0.0 { return .None }
+        if r <= (trace.width+1)/2 || r > 1000000000 { return .None }
+        let dx = u.x+v.x
+        let dy = u.y+v.y
+        let scale = (turn*r).to_f64()/(dx*dx+dy*dy).sqrt()
+        let k = (turn*radius_nm).to_f64()
+        let mid = shift(s.b,pcbnew.geom.round(-trim*u.x-k*u.y+dy*scale),
+                            pcbnew.geom.round(-trim*u.y+k*u.x-dx*scale))
+        a = station(s.b,v,trim,offset.to_f64())
+        if !valid_point(mid) || !valid_point(a) || cross(b,mid,a)*turn.to_f64() <= 0.0 { return .None }
+        let .Some(circle) = pcbnew.geom.arc_center(plane(b),plane(mid),plane(a)) else { return .None }
+        let sweep = pcbnew.geom.arc_sweep(plane(b),plane(mid),plane(a),circle.0)*turn.to_f64()
+        if sweep <= 0.0 || sweep > 3.141592653589793 { return .None }
         legs.push(PairLeg { span:Segment { a:b,b:a,trace },mid:.Some(mid) })
     }
     .Some(move legs)
@@ -76,15 +99,19 @@ priv fn length_nm(legs: Vec<PairLeg>) -> i64 {
     pcbnew.geom.round(total)
 }
 
-// arc_points limits chord error to 500 nm, except at its 720 step cap.
-// A 1 m quadrant at that cap needs 595 nm plus centre/point rounding.
+// Bound chord error using the actual rounded arc and tessellation count.
 priv fn envelope(leg: PairLeg) -> Vec<Segment> {
     let .Some(m) = leg.mid else { return [leg.span] }
     let points: Vec<pcbnew.geom.P> = []
     pcbnew.geom.arc_points(mut points,plane(leg.span.a),plane(m),plane(leg.span.b))
     let out: Vec<Segment> = []
     let s = leg.span
-    s.trace.width += 1208
+    if pcbnew.geom.arc_center(plane(s.a),plane(m),plane(s.b)) is .Some(c) {
+        let angle = pcbnew.geom.arc_sweep(plane(s.a),plane(m),plane(s.b),c.0)
+        let half = angle/(2.0*points.len().to_f64())
+        let pad = pcbnew.geom.round(c.1*(1.0-half.cos()))+4
+        s.trace.width += 2*pad
+    }
     for p in points {
         s.b = Point { x:p.x,y:p.y }
         out.push(s)
@@ -93,7 +120,7 @@ priv fn envelope(leg: PairLeg) -> Vec<Segment> {
     move out
 }
 
-// Generate concentric quarter turns with the requested signed spacing.
+// Generate concentric tangent arcs with the requested signed spacing.
 // Adjacent tangent pieces maintain the same gap by construction. Check
 // distant pieces independently so a hairpin cannot cross its partner.
 pub fn rounded_pair(path: Vec<Segment>, radius_nm: i64, side: i64, net: i64,
@@ -102,8 +129,26 @@ pub fn rounded_pair(path: Vec<Segment>, radius_nm: i64, side: i64, net: i64,
         gap < 0 || gap > 1000000000 || (side != 1 && side != -1) { return .None }
     let trace = path[0].trace
     if trace.net <= 0 || net <= 0 || net == trace.net || (trace.layers & (trace.layers-1)) != 0 { return .None }
-    let .Some(p) = bend_path(path,radius_nm,0,trace.net) else { return .None }
-    let .Some(n) = bend_path(path,radius_nm,side*(trace.width+gap),net) else { return .None }
+    // A split on a straight lane is not a turn. Coalesce only forward
+    // collinear segments, so a reversal still fails the tangent test.
+    let guide: Vec<Segment> = []
+    for s in path {
+        if s.a == s.b || s.trace != trace { return .None }
+        if !guide.is_empty() {
+            let last = guide.len()-1
+            let prev = guide[last]
+            if prev.b != s.a { return .None }
+            if kicad_geom.orient(geom(prev.a),geom(s.a),geom(s.b)) == 0 &&
+               ((prev.b.x > prev.a.x && s.b.x > s.a.x) || (prev.b.x < prev.a.x && s.b.x < s.a.x) ||
+                (prev.b.y > prev.a.y && s.b.y > s.a.y) || (prev.b.y < prev.a.y && s.b.y < s.a.y)) {
+                guide[last].b = s.b
+                continue
+            }
+        }
+        guide.push(s)
+    }
+    let .Some(p) = bend_path(guide,radius_nm,0,trace.net) else { return .None }
+    let .Some(n) = bend_path(guide,radius_nm,side*(trace.width+gap),net) else { return .None }
     let pos: Vec<Vec<Segment>> = []
     let neg: Vec<Vec<Segment>> = []
     for i in 0..p.len() {
