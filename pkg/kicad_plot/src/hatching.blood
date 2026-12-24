@@ -2,7 +2,6 @@
 /// the same all over the board, however the graphic is placed or turned.
 namespace kicad_plot
 
-priv const ROOT: f64 = 1.41421356237309504880
 /// A hatch repeats every ten widths of its pen.
 priv const EVERY: i64 = 10
 
@@ -19,13 +18,36 @@ pub fn hatch_of(word: str) -> Option<Hatch> {
     }
 }
 
-/// What a hatch with a pen of `width` covers of `area`. Lines may stick out of it by half the pen.
-pub fn hatched(area: PolySet, kind: Hatch, width: i64, error: i64) -> PolySet {
+/// What a hatch with a pen of `width` covers of `area`, less `cuts`. Lines may stick out of it by half the pen.
+pub fn hatched(area: PolySet, kind: Hatch, width: i64, cuts: PolySet) -> PolySet {
     let out = PolySet.new()
+    let .Some(b) = reach(area) else { return out }
     if width <= 0 { return out }
-    if kind == .Crossed { return area.with(.Subtract, gaps(area, width)).fractured() }
-    for poly in area.polys { for s in lines(poly, kind == .Rising, width * EVERY) { out.oval(s.a, s.b, width, error, 0) } }
-    out.simplified()
+    // On a large shape the lines stand further apart.
+    let step = width * EVERY
+    let long = high(b.w, b.h)
+    if long / step > 100 { step = long / 100 }
+    let open = if cuts.polys.is_empty() { area.clone() } else { area.with(.Subtract, cuts).fractured() }
+    if kind != .Crossed {
+        for poly in open.polys { for s in lines(poly, kind == .Rising, step) { out.oval(s.a, s.b, width, width, 0) } }
+        return out.fractured()
+    }
+    open.place(-45.0, P { x: 0, y: 0 })
+    let grid = open.with(.Subtract, gaps(open, step, step - width)).fractured()
+    grid.place(45.0, P { x: 0, y: 0 })
+    if cuts.polys.is_empty() { return grid }
+    grid.with(.Subtract, cuts).fractured()
+}
+
+fn reach(area: PolySet) -> Option<Box> {
+    let out: Option<Box> = .None
+    for poly in area.polys {
+        for p in poly[0] {
+            let one = Box { x: p.x, y: p.y, w: 0, h: 0 }
+            out = if out is .Some(b) { .Some(b.join(one)) } else { .Some(one) }
+        }
+    }
+    out
 }
 
 fn hatch_line(rising: bool, p: P) -> i64 { if rising { p.x + p.y } else { p.x - p.y } }
@@ -61,44 +83,19 @@ fn lines(rings: [Vec<P>], rising: bool, step: i64) -> Vec<Seg> {
     out
 }
 
-// The squares a grid of bands leaves open, as far as `area` reaches.
-fn gaps(area: PolySet, width: i64) -> PolySet {
+// The squares a grid of bands leaves open, as far as the first polygon of `area` reaches.
+fn gaps(area: PolySet, step: i64, open: i64) -> PolySet {
     let out = PolySet.new()
-    let step = (width * EVERY).to_f64()
-    let open = step - width.to_f64()
-    let first = true
-    let l: f64 = 0.0
-    let r: f64 = 0.0
-    let t: f64 = 0.0
-    let d: f64 = 0.0
-    for poly in area.polys {
-        for p in poly[0] {
-            let u = (p.x + p.y).to_f64() / ROOT
-            let v = (p.x - p.y).to_f64() / ROOT
-            if first {
-                l = u
-                r = u
-                t = v
-                d = v
-            }
-            first = false
-            l = std.f64.min(l, u)
-            r = std.f64.max(r, u)
-            t = std.f64.min(t, v)
-            d = std.f64.max(d, v)
+    if area.polys.is_empty() { return out }
+    let b = reach(PolySet { polys: [area.polys[0].clone()] }) ?? Box { x: 0, y: 0, w: 0, h: 0 }
+    let x = b.x - b.x % step - step
+    while x <= b.right() {
+        let y = b.y - b.y % step - step
+        while y <= b.bottom() {
+            out.add([P { x, y }, P { x: x + open, y }, P { x: x + open, y: y + open }, P { x, y: y + open }])
+            y += step
         }
-    }
-    if first { return out }
-    let u = std.f64.floor(l / step) * step
-    while u < r {
-        let v = std.f64.floor(t / step) * step
-        while v < d {
-            let square: Vec<P> = []
-            for (x, y) in [(u, v), (u + open, v), (u + open, v + open), (u, v + open)] { square.push(P { x: near((x + y) / ROOT), y: near((x - y) / ROOT) }) }
-            out.add(square)
-            v += step
-        }
-        u += step
+        x += step
     }
     out
 }
@@ -114,10 +111,9 @@ test "hatch lines lie on the board's own grid and end at the outline" {
     for k in 0..down.len() { assert down[k].a.x - down[k].a.y == -2000000 + k.to_i64() * 1000000 }
 }
 
-test "a crossed hatch leaves squares open that start on the grid" {
+test "a large shape has its hatch spread to a hundredth of its longer side" {
     let area = PolySet.new()
-    area.add([P { x: 100000000, y: 100000000 }, P { x: 104000000, y: 100000000 }, P { x: 104000000, y: 103000000 }, P { x: 100000000, y: 103000000 }])
-    let found = false
-    for poly in gaps(area, 100000).polys { for p in poly[0] { if size_of(p.x - 101045560) < 10 && size_of(p.y - 101045560) < 10 { found = true } } }
-    assert found
+    area.add([P { x: 0, y: 0 }, P { x: 200000000, y: 0 }, P { x: 200000000, y: 1000000 }, P { x: 0, y: 1000000 }])
+    let out = hatched(area, .Falling, 100000, PolySet.new())
+    assert out.polys.len() <= 101 && out.polys.len() >= 99
 }
