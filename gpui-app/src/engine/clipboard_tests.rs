@@ -74,7 +74,7 @@ fn hierarchical_sheet_clipboard_renews_uuids_shifts_and_deduplicates() {
       (instances (project "demo" (path "/root-1" (page "2")))))"#
     );
     let mut clip = Clip::parse(&text).unwrap();
-    assert!(!clip.board && clip.left_out == 0 && clip.items.len() == 1);
+    assert!(!clip.board && clip.items.len() == 1);
     let orig = HashMap::from([(0usize, clip.items[0].clone())]);
 
     // Copy+paste while original sheet is still present: UUID renews, Sheetname deduplicates.
@@ -153,7 +153,7 @@ fn hierarchical_sheet_cut_copy_paste_and_undo() {
         .expect("root schematic has at least one hierarchical sheet");
     let text = doc.copy_out(&[sheet_id], [0., 0.]).unwrap();
     let seen = glimpse(&text, false).unwrap();
-    assert!(!seen.board && seen.left_out == 0 && !seen.shapes.is_empty());
+    assert!(!seen.board && !seen.shapes.is_empty());
 
     // Paste a second copy beside the first: gets unique Sheetname and fresh UUIDs.
     let made = doc.apply(&Edit::Paste { text: text.clone(), from: [0., 0.], to: [40., 0.], numbers: None }).unwrap();

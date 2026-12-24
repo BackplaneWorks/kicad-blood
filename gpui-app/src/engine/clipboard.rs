@@ -15,15 +15,12 @@ pub(super) struct Clip {
     layers: Option<Sexpr>,
     definitions: Vec<Sexpr>,
     items: Vec<Sexpr>,
-    /// Sheets, which would need pages and files of their own.
-    pub left_out: usize,
 }
 
 /// What a clipboard holds, as it looks.
 pub struct Glimpse {
     pub board: bool,
     pub shapes: Vec<Item>,
-    pub left_out: usize,
 }
 
 impl Clip {
@@ -59,7 +56,7 @@ impl Clip {
         clip.items = items;
         clip.board = all.items().iter().any(|n| matches!(n.key(), "kicad_pcb" | "footprint"));
         if clip.items.is_empty() {
-            return Err(if clip.left_out > 0 { "Sheets cannot be pasted yet".into() } else { NOTHING.into() });
+            return Err(NOTHING.into());
         }
         if clip.board {
             clip.items.iter_mut().for_each(|n| name_nets(n, &nets));
@@ -782,7 +779,7 @@ pub fn glimpse(text: &str, board: bool) -> R<Glimpse> {
         return Err(wrong_kind(clip.board));
     }
     let shapes = Doc::drawn_from(clip.document().as_bytes())?.scene.take().ok_or("The clipboard cannot be drawn")?.items().to_vec();
-    Ok(Glimpse { board, shapes, left_out: clip.left_out })
+    Ok(Glimpse { board, shapes })
 }
 
 #[cfg(test)]
