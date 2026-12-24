@@ -103,6 +103,17 @@ def run(board):
     actual = {k for k, bit in zip(keys, result) if bit == '1'}
     print(board.parent.name + '/' + board.name, len(items), 'tracks', len(keys), 'pairs', len(expected), 'CLI',
           len(actual), 'Blood', len(expected - actual), 'missed', len(actual - expected), 'extra')
+    # Keep this comparison separate. It checks primitive geometry using
+    # the same clearance inputs, independently of the CLI's report cap.
+    if oracle := os.environ.get('KIMATH_ORACLE'):
+        payload = ''.join(' '.join(map(str, row)) + '\n' for row in rows)
+        reference = subprocess.check_output([oracle], input=payload, text=True).strip()
+        if len(reference) != len(rows) or set(reference) - set('01'):
+            raise ValueError('invalid KiMath response')
+        mismatches = sum(a != b for a, b in zip(reference, result))
+        print('KiMath', len(rows), 'pairs', reference.count('1'), 'hits', mismatches, 'differences')
+        if mismatches:
+            return False
     return actual == expected
 
 

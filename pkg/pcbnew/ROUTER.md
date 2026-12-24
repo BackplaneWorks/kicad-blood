@@ -100,6 +100,31 @@ all 52 reported pairs on stickhub-extra-via and all 324 on issue832, plus
 The capped reports cannot establish the status of the additional pairs.
 These checks cover straight-track collisions only.
 
+### Independent geometry check
+
+For a second comparison on Linux, compile the test helper against the
+fork's KiMath sources. From the workspace root with wxWidgets installed,
+set `KICAD_CLI` as above and pass one or more board paths as arguments.
+
+```sh
+ref=.ref/Backplane_KiCad
+out=$(mktemp -d)
+touch "$out/config.h"
+g++ -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    $(wx-config --cxxflags) -I"$out" -I"$ref/libs/kimath/include" -I"$ref/include" \
+    pkg/router_probe/segment_oracle.cpp "$ref/libs/kimath/src/geometry/seg.cpp" \
+    "$ref/libs/kimath/src/math/util.cpp" $(wx-config --libs base) -o "$out/seg-oracle"
+KIMATH_ORACLE="$out/seg-oracle" python3 pkg/pcbnew/router_oracle.py "$@"
+```
+
+The `libs/kimath` Git tree at reference commit `b4f63751` matches the
+17.4 runtime's recorded source commit `aa7c2c72` (tree `d23c2190`).
+Using the same clearance inputs, KiMath and Blood agreed on all 17,193
+candidates across the 19 boards above, including all 1,320 hits. This
+confirms the geometry of the 711 additional hits independently of report
+limits. The helper does not evaluate design rules. The two strict CLI
+comparisons still return failure even when every geometry check agrees.
+
 ## Atomic IPC previews
 
 `route.batch` accepts SketchRoute arguments and returns all new segments
