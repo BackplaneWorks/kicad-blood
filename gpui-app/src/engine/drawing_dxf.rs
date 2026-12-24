@@ -352,6 +352,50 @@ impl Making<'_, '_> {
                 };
                 put(self.out, Shape::Text(words), None);
             }
+            "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
+                // The saved picture already includes the style, measured value,
+                // rotation and definition points. Only group 12 translates it.
+                let block = self.file.blocks.get(word(d, 2));
+                let before = self.out.pieces.len();
+                if let Some(block) = block.filter(|_| deep < DEEPEST) {
+                    let [x, y] = place(d, 12);
+                    let transform = flat.after(Map([1., 0., 0., 1., x, y]));
+                    for child in &block.entities {
+                        if child.kind == "POINT" && word(&child.data, 8).eq_ignore_ascii_case("defpoints") {
+                            continue;
+                        }
+                        self.all(std::slice::from_ref(child), transform, layer, deep + 1);
+                        if self.many {
+                            return;
+                        }
+                    }
+                }
+                if self.out.pieces.len() == before {
+                    *self.out.left_out.entry("dimensions without graphics".into()).or_default() += 1;
+                }
+            }
+            "SOLID" | "TRACE" => {
+                // Filled arrowheads typically repeat point 12 as point 13.
+                // DXF stores the second edge in the same direction as the first.
+                let a = flat.at(place(d, 10));
+                let b = flat.at(place(d, 11));
+                let c = flat.at(place(d, 12));
+                let last = if number(d, 13).is_some() { flat.at(place(d, 13)) } else { c };
+                let ring = [a, b, last, c, a].windows(2)
+                    .filter(|pair| pair[0] != pair[1])
+                    .map(|pair| Bit::Line(pair[0], pair[1]))
+                    .collect::<Vec<_>>();
+                if ring.len() >= 3 {
+                    self.out.pieces.push(Piece {
+                        shape: Shape::Area(vec![ring], false),
+                        width: Some(0.),
+                        filled: true,
+                        layer: layer.to_owned(),
+                        line_colour: None,
+                        fill_colour: None,
+                    });
+                }
+            }
             "INSERT" => {
                 let Some(block) = self.file.blocks.get(word(d, 2)) else { return };
                 if deep == DEEPEST {
