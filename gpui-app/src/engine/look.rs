@@ -7,9 +7,11 @@ use std::collections::HashSet;
 /// Behind everything on the canvas.
 const PAPER: u32 = 0x0b0f14;
 /// The line of a class or item that names none.
-const LINE: f64 = 0.1524;
+pub(super) const LINE: f64 = 0.1524;
 /// How far KiCad draws free text of a schematic above its place, whatever its size.
 const RAISED: f64 = 0.25;
+/// The cross over a part that is not to be fitted, as KiCad has it.
+const CROSS: u32 = 0xdc090d;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Look {
@@ -47,6 +49,8 @@ pub(super) struct Looks {
     nets: HashMap<u64, Class>,
     /// Bus entries that lead to a wire, whose colour they have then.
     entries: HashSet<u64>,
+    /// The parts that are not to be fitted, which are drawn in grey.
+    unfitted: HashSet<(u64, u64)>,
     /// The words of sheet pins, and of labels on a bus, that have a colour of their own.
     words: HashMap<(u64, u64), Option<u32>>,
     /// The revision and the copy of the sheet that `nets` was read for.
@@ -82,6 +86,14 @@ fn legible(rgb: u32) -> u32 {
         all | ((v + (255. - v) * t).round() as u32) << s
     });
     (0..=20).map(|n| mix(f64::from(n) / 20.)).find(|&c| light(c) >= 6. * light(PAPER)).unwrap_or(0xffffff)
+}
+
+/// Grey halfway to the paper, as KiCad has what is not to be fitted.
+fn faded(rgba: u32) -> u32 {
+    let part = |c: u32, shift: u32| c >> shift & 0xff;
+    let rgb = [24, 16, 8].map(|s| part(rgba, s));
+    let light = (rgb.iter().max().unwrap_or(&0) + rgb.iter().min().unwrap_or(&0)) / 2;
+    [16, 8, 0].iter().fold(0, |all, &s| all | ((light + part(PAPER, s)) / 2) << s) << 8 | rgba & 0xff
 }
 
 /// `(color r g b a)`; all zero means that none was picked.
@@ -207,7 +219,7 @@ fn cut(line: &[XY], marks: &[f64]) -> Vec<[XY; 2]> {
 }
 
 /// The outline of a shape as one line, for cutting.
-fn outline(shape: &Shape) -> Option<(Vec<XY>, f64)> {
+pub(super) fn outline(shape: &Shape) -> Option<(Vec<XY>, f64)> {
     let round = |c: &XY, r: f64, from: f64, sweep: f64| {
         let n = (sweep.abs() / 3.).ceil().max(8.) as usize;
         (0..=n).map(|i| {
@@ -241,7 +253,22 @@ impl Doc {
             let look = Look::read(n);
             (look != Look::default()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, look))
         }).collect();
+        let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
+        self.looks.unfitted = unfitted.filter_map(|n| uuid_words(&n.get("uuid")?.arg(0))).collect();
         Ok(())
+    }
+
+    /// Whether an item is, or belongs to, a part that is not to be fitted.
+    fn is_unfitted(&self, mut t: kicad_scene_Item) -> bool {
+        !self.looks.unfitted.is_empty() && loop {
+            if self.looks.unfitted.contains(&(t.uuid_hi, t.uuid_lo)) {
+                break true;
+            }
+            match self.items.get(t.parent as usize) {
+                Some(&up) if t.parent != KB_NONE => t = up,
+                _ => break false,
+            }
+        }
     }
 
     /// The project file of the schematic that this sheet belongs to.
@@ -335,6 +362,11 @@ impl Doc {
         }
         if self.kind != KB_DOC_SCHEMATIC {
             return vec![(shape, layer)];
+        }
+        if self.is_unfitted(t) {
+            // Its only lines on the layer for notes are those of the cross.
+            let cross = t.kind == KB_ITEM_SYMBOL && p.layer as u32 == KB_LAYER_NOTES as u32;
+            return vec![(shape, if cross { legible(CROSS) << 8 | 0xff } else { faded(layer) })];
         }
         let own = self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).copied().unwrap_or_default();
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
