@@ -993,6 +993,118 @@ fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
     }
 }
 
+/// A closed contour that is quick to ask what lies at a height: its edges are listed by rows.
+struct Contour {
+    points: Vec<[i64; 2]>,
+    /// The point after each one, and where each stands along the contour.
+    next: Vec<u32>,
+    order: Vec<u64>,
+    /// The edges that reach into each row, by the point they start at.
+    rows: Vec<Vec<u32>>,
+    low: i64,
+    tall: i64,
+}
+impl Contour {
+    fn new(ring: &[[i64; 2]]) -> Self {
+        let (low, high) = ring.iter().fold((i64::MAX, i64::MIN), |(l, h), p| (l.min(p[1]), h.max(p[1])));
+        let count = (ring.len() / 2).clamp(1, 4096);
+        let tall = (high - low) / count as i64 + 1;
+        let n = ring.len() as u32;
+        let mut out =
+            Self { points: ring.to_vec(), next: (0..n).map(|i| (i + 1) % n).collect(), order: vec![], rows: vec![vec![]; count], low, tall };
+        out.number();
+        (0..n).for_each(|i| out.list(i));
+        out
+    }
+    fn number(&mut self) {
+        self.order.resize(self.points.len(), 0);
+        let (step, mut at) = (u64::MAX / (self.points.len() as u64 + 1), 0);
+        for i in 0..self.points.len() as u64 {
+            self.order[at] = i * step;
+            at = self.next[at] as usize;
+        }
+    }
+    fn row(&self, y: i64) -> usize {
+        ((y - self.low) / self.tall) as usize
+    }
+    fn list(&mut self, i: u32) {
+        let (a, b) = self.edge(i);
+        for r in self.row(a[1].min(b[1]))..=self.row(a[1].max(b[1])) {
+            self.rows[r].push(i);
+        }
+    }
+    fn edge(&self, i: u32) -> ([i64; 2], [i64; 2]) {
+        (self.points[i as usize], self.points[self.next[i as usize] as usize])
+    }
+    /// The edges that may reach height `y`.
+    fn level(&self, y: i64) -> impl Iterator<Item = (u32, [i64; 2], [i64; 2])> + '_ {
+        let row = if y < self.low { None } else { self.rows.get(self.row(y)) };
+        row.into_iter().flatten().map(|&i| {
+            let (a, b) = self.edge(i);
+            (i, a, b)
+        })
+    }
+    fn holds(&self, hole: &[[i64; 2]]) -> bool {
+        // A hole may touch its outline, so let most of its corners decide.
+        let inside = |p: [i64; 2]| {
+            let mut odd = false;
+            for (_, a, b) in self.level(p[1]) {
+                if (a[1] > p[1]) != (b[1] > p[1]) {
+                    odd ^= (p[0] as f64) < a[0] as f64 + (p[1] - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64;
+                }
+            }
+            odd
+        };
+        hole.iter().filter(|p| inside(**p)).count() * 2 > hole.len()
+    }
+    /// The nearest edge to the left of a point, the first one along the contour of equals.
+    fn left_of(&self, [x, y]: [i64; 2]) -> Option<(f64, u32)> {
+        let mut best: Option<(f64, u32)> = None;
+        for (i, a, b) in self.level(y) {
+            if (a[1] > y) == (b[1] > y) && a[1] != y {
+                continue;
+            }
+            let at = if a[1] == b[1] {
+                a[0].max(b[0]) as f64
+            } else {
+                a[0] as f64 + (y - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64
+            };
+            let first = |j: u32| self.order[i as usize] < self.order[j as usize];
+            if at <= x as f64 && best.is_none_or(|b| at > b.0 || at == b.0 && first(b.1)) {
+                best = Some((at, i));
+            }
+        }
+        best
+    }
+    /// Go round by `path` after point `k`.
+    fn insert(&mut self, k: u32, path: &[[i64; 2]]) {
+        let (first, after) = (self.points.len() as u32, self.next[k as usize]);
+        let from = self.order[k as usize];
+        let to = if after == 0 { u64::MAX } else { self.order[after as usize] };
+        let step = (to - from) / (path.len() as u64 + 1);
+        self.points.extend(path);
+        self.next.extend(first + 1..first + path.len() as u32);
+        self.next.push(after);
+        self.next[k as usize] = first;
+        self.order.extend((1..=path.len() as u64).map(|i| from + i * step));
+        if step == 0 {
+            self.number();
+        }
+        // What is left of the split edge is listed already.
+        (first..self.points.len() as u32).for_each(|i| self.list(i));
+    }
+    fn ring(&self) -> Vec<[i64; 2]> {
+        let mut at = 0;
+        (0..self.points.len())
+            .map(|_| {
+                let p = self.points[at];
+                at = self.next[at] as usize;
+                p
+            })
+            .collect()
+    }
+}
+
 /// Join each hole to the outline around it, so that one closed contour holds the whole area.
 /// KiCad stores a pour this way. Rings are in nm; outlines turn one way and holes the other.
 pub(super) fn fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
@@ -1011,10 +1123,13 @@ pub(super) fn fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
     // Smallest first, so that a hole goes to the innermost outline around it.
     outer.sort_by_key(|r| r.0.abs());
     let mut out: Vec<Vec<[i64; 2]>> = outer.into_iter().map(|r| r.1).collect();
-    let shells = out.clone();
+    if holes.is_empty() {
+        return out;
+    }
+    let mut shells: Vec<Contour> = out.iter().map(|r| Contour::new(r)).collect();
     let mut grouped: BTreeMap<usize, Vec<Vec<[i64; 2]>>> = BTreeMap::new();
     for (_, hole) in holes {
-        if let Some(i) = shells.iter().position(|s| holds(s, &hole)) {
+        if let Some(i) = shells.iter().position(|s| s.holds(&hole)) {
             grouped.entry(i).or_default().push(hole);
         }
     }
@@ -1025,51 +1140,18 @@ pub(super) fn fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
         }
         // Left to right: whatever lies left of a hole is then already part of the contour.
         holes.sort_by_key(|h| h[0]);
-        let ring = &mut out[i];
         for h in holes {
-            let [x, y] = h[0];
-            let mut best: Option<(f64, usize)> = None;
-            for k in 0..ring.len() {
-                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
-                if (a[1] > y) == (b[1] > y) && a[1] != y {
-                    continue;
-                }
-                let at = if a[1] == b[1] {
-                    a[0].max(b[0]) as f64
-                } else if (a[1] - y).signum() * (b[1] - y).signum() > 0 {
-                    continue;
-                } else {
-                    a[0] as f64 + (y - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64
-                };
-                if at <= x as f64 && best.is_none_or(|b| at > b.0) {
-                    best = Some((at, k));
-                }
-            }
-            let Some((at, k)) = best else { continue };
-            let join = [at.round() as i64, y];
+            let Some((at, k)) = shells[i].left_of(h[0]) else { continue };
+            let join = [at.round() as i64, h[0][1]];
             let mut path = vec![join];
             path.extend(&h);
             path.extend([h[0], join]);
-            ring.splice(k + 1..k + 1, path);
+            shells[i].insert(k, &path);
         }
-        ring.dedup();
+        out[i] = shells[i].ring();
+        out[i].dedup();
     }
     out
-}
-fn holds(shell: &[[i64; 2]], hole: &[[i64; 2]]) -> bool {
-    // A hole may touch its outline, so let most of its corners decide.
-    let inside = |p: [i64; 2]| {
-        let mut odd = false;
-        for i in 0..shell.len() {
-            let (a, b) = (shell[i], shell[(i + 1) % shell.len()]);
-            if (a[1] > p[1]) != (b[1] > p[1]) {
-                let x = a[0] as f64 + (p[1] - a[1]) as f64 * (b[0] - a[0]) as f64 / (b[1] - a[1]) as f64;
-                odd ^= (p[0] as f64) < x;
-            }
-        }
-        odd
-    };
-    hole.iter().filter(|p| inside(**p)).count() * 2 > hole.len()
 }
 
 #[cfg(test)]

@@ -33,3 +33,64 @@ priv fn board_command(mut s: Session, walk: bool, input: str, mut out: [u8], mut
     let .Some(payload) = result else { return E_INVALID }
     copy_bytes(payload, mut out, mut needed)
 }
+
+/// How far a straight track or a via moved, when that is all that changed.
+priv fn slid(before: str, after: str) -> Option<pcbnew.geom.P> {
+    let track = before.starts_with("(segment")
+    if !track && !before.starts_with("(via") { return .None }
+    let a = kicad_sexpr.parse(before) catch { _ => return .None }
+    let b = kicad_sexpr.parse(after) catch { _ => return .None }
+    if a.len() != b.len() { return .None }
+    let by: Vec<pcbnew.geom.P> = []
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].list != b[i].list || a[i].after != b[i].after { return .None }
+        if !a[i].list {
+            if before[a[i].start..a[i].end] != after[b[i].start..b[i].end] { return .None }
+        } else if i + 3 < a[i].after {
+            let word = before[a[i + 1].start..a[i + 1].end].clone()
+            if track && (word == "start" || word == "end") || !track && word == "at" {
+                if after[b[i + 1].start..b[i + 1].end] != word || a[i].after != i + 4 { return .None }
+                let .Some(p) = place_at(before, a, i + 2) else { return .None }
+                let .Some(q) = place_at(after, b, i + 2) else { return .None }
+                by.push(pcbnew.geom.pt(q.x - p.x, q.y - p.y))
+                i = a[i].after
+                continue
+            }
+        }
+        i += 1
+    }
+    if by.len() != (if track { 2 } else { 1 }) { return .None }
+    for d in by { if d.x != by[0].x || d.y != by[0].y { return .None } }
+    .Some(by[0])
+}
+
+priv fn place_at(text: str, nodes: [kicad_sexpr.Node], i: u64) -> Option<pcbnew.geom.P> {
+    let x = std.num.parse_f64(text[nodes[i].start..nodes[i].end]) ?? return .None
+    let y = std.num.parse_f64(text[nodes[i + 1].start..nodes[i + 1].end]) ?? return .None
+    .Some(pcbnew.geom.pt(pcbnew.geom.round(x * 1000000.0), pcbnew.geom.round(y * 1000000.0)))
+}
+
+/// Carry the retained board over a commit that only moved item `id`, so the
+/// next preview need not read the whole board again. `before` is its text at
+/// revision `was`. Anything else leaves ensure_board to read it.
+priv fn keep_up(mut s: Session, was: u64, id: str, before: str) {
+    let seq = kicad_doc.sequence(s.source.doc)
+    if s.routing.is_empty() || s.routing[0].seq != was || seq != was + 1 { return }
+    let .Some(now) = kicad_doc.item(s.source.doc, id) else { return }
+    let .Some(d) = slid(before, now.fields.lookup("sexpr") ?? "") else { return }
+    let at: Option<u64> = .None
+    {
+        let b = pcbnew.router.board_view(s.routing[0].snapshot)
+        for i in 0..b.items.len() { if b.items[i].uuid == id { at = .Some(i); break } }
+    }
+    let .Some(i) = at else { return }
+    if !pcbnew.router.translate_snapshot(mut s.routing[0].snapshot, i, id, d) { s.routing.clear(); return }
+    s.routing[0].seq = seq
+    // The zone indexes hold the copper where it was.
+    s.routing[0].zone_layer = pcbnew.board.NO_LAYER
+    s.routing[0].zone_indices.clear()
+    s.routing[0].refill_rules.clear()
+    s.routing[0].refill_key = ""
+    s.routing[0].refill_payload = ""
+}

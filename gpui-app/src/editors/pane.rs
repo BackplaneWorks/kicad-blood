@@ -1153,6 +1153,19 @@ impl KicadBloodPane {
         for net in &mut self.ui.layers.nets {
             net.unrouted = open.get(net.name.as_str()).copied().unwrap_or_default();
         }
+        self.inspect_nets();
+    }
+
+    /// The net inspector's figures, while it is open.
+    fn inspect_nets(&mut self) {
+        if !self.ui.nets.is_open || self.mode() != EditorMode::Pcb {
+            return;
+        }
+        let rows = self.sheets.get_mut(&EditorMode::Pcb).map_or(Ok(vec![]), |s| s.doc.net_rows());
+        match rows {
+            Ok(rows) => self.ui.nets.set_rows(rows),
+            Err(e) => self.message = Some(e),
+        }
     }
 
     /// The name and unsaved mark of what is on screen.
@@ -1917,6 +1930,9 @@ impl KicadBloodPane {
         if self.symbol_browser.is_open {
             return self.symbol_browser_key(&k.key, typed, window, cx);
         }
+        if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb && self.ui.nets.key(&k.key, typed.as_deref()) {
+            return;
+        }
         if self.annotate_dialog.is_open {
             if k.key == "escape" {
                 self.annotate_dialog.is_open = false;
@@ -2387,6 +2403,9 @@ impl KicadBloodPane {
             _ => {
                 self.ui.apply_local(&action);
                 self.list_nets();
+                if matches!(action, UiAction::TogglePanel(ui::PanelId::NetInspector)) {
+                    self.inspect_nets();
+                }
                 if matches!(action, UiAction::ToggleObjectVisibility(_)) {
                     let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
                     if let Ok(sheet) = self.sheet() {
@@ -2985,6 +3004,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.redo" => Command::Redo,
         "view.fit" => Command::Fit,
         "view.3d" => Command::Page(EditorMode::Viewer3D),
+        "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
         "mode.project" => return mode(EditorMode::Project),
@@ -3311,6 +3331,10 @@ impl Render for KicadBloodPane {
             )
             .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
+            })
+            .when(mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
+                let lit = self.ui.layers.highlighted_net.as_deref();
+                d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
             })
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))

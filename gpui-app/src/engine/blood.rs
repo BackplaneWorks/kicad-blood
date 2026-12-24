@@ -25,6 +25,9 @@ mod fill;
 mod routing;
 #[path = "pair.rs"]
 mod pair;
+#[path = "nets.rs"]
+mod nets;
+pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
 #[path = "ratsnest.rs"]
@@ -148,6 +151,7 @@ struct Doc {
     rules: routing::Rules,
     fans: pair::Fans,
     measured: tune::Measured,
+    classes_known: nets::Classes,
     airwires: ratsnest::Known,
 }
 impl Drop for Doc {
@@ -1002,6 +1006,9 @@ impl Session for Doc {
     }
     fn unrouted(&mut self) -> R<Vec<Unrouted>> {
         Doc::unrouted(self)
+    }
+    fn net_rows(&mut self, path: &Path) -> R<Vec<NetRow>> {
+        Doc::net_rows(self, path)
     }
     fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
         Doc::loose(self, ids)

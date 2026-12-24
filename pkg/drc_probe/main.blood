@@ -41,7 +41,9 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
-        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit") { return drc_probe.dirty.refit(args[0], args[1], args[2] == "route-refit") }
+        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile") {
+            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile")
+        }
         if args.len() == 3 && args[2] == "profile" { return drc_probe.dirty.compare(args[0], args[1], true) }
         if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
         if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1], false) }
@@ -269,9 +271,14 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
         let area = a.items[k].bb
         let sb = pcbnew.drc.prepare(mut b, project, dru)
         let reduced = pcbnew.drc.check(sb, b, .None).found
-        if !same(b, sb, reduced, original, k, area, false, a.nets[a.items[k].net].name) { errors += 1
+        let cut = pcbnew.board.parse(edited) catch { pcbnew.board.Bad { .. } => { return 4 } }
+        let restored = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+        if !drc_probe.check.settings(mut cut, project, base) || !drc_probe.check.settings(mut restored, project, base) { return 5 }
+        let deleted = pcbnew.drc.prepare_reusing(mut cut, project, dru, sa, a)
+        let added = pcbnew.drc.prepare_reusing(mut restored, project, dru, deleted, cut)
+        if !same(cut, deleted, reduced, original, k, area, false, a.nets[a.items[k].net].name) { errors += 1
             out.push_str("delete ${a.items[k].uuid}\n") }
-        if !same(a, sa, original, reduced, k, area, true, "") { errors += 1
+        if !same(restored, added, original, reduced, k, area, true, "") { errors += 1
             out.push_str("add ${a.items[k].uuid}\n") }
     }
     out.push_str("#delete $n add $n differences $errors\n")
@@ -312,7 +319,7 @@ pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
 
 /// Refit successive graphic or route moves and merge partial findings. The final
 /// complete check uses independently rebuilt indexes and connectivity.
-pub fn refit(path: str, count: str, route: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn refit(path: str, count: str, route: bool, profile: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 10
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -328,6 +335,7 @@ pub fn refit(path: str, count: str, route: bool) -> u8 needs { std.sys.Host, std
     let sum = slow
     let moves: u64 = 0
     let rejected: u64 = 0
+    let detail = std.bytes.Bytes.new()
     for i in 0..b.items.len() {
         if moves >= samples { break }
         if route {
@@ -344,6 +352,22 @@ pub fn refit(path: str, count: str, route: bool) -> u8 needs { std.sys.Host, std
         if elapsed > update { update = elapsed }
         let partial = pcbnew.drc.check(s, b, change).found
         let total = std.sys.Clock.now() - start
+        if profile {
+            // Replay serially outside the measured update and parallel check.
+            let begin = std.sys.Clock.now()
+            let plan = pcbnew.drc.schedule(s, b, change)
+            let scheduling = std.sys.Clock.now() - begin
+            let worst = zero - zero
+            let part: u64 = 0
+            for j in plan.jobs {
+                let t = std.sys.Clock.now()
+                let _ = pcbnew.drc.execute(plan, s, b, j)
+                let cost = std.sys.Clock.now() - t
+                if cost > worst { worst = cost
+                    part = j.part }
+            }
+            detail.push_str("#route $moves item $i ${b.items[i].uuid} ${b.items[i].kind} total_ns $total refit_ns $elapsed schedule_ns $scheduling slowest_part $part job_ns $worst\n")
+        }
         if total > slow { slow = total }
         sum += total
         moves += 1
@@ -359,6 +383,7 @@ pub fn refit(path: str, count: str, route: bool) -> u8 needs { std.sys.Host, std
     got.sort()
     want.sort()
     let ok = got == want
+    if profile { std.sys.Stdio.write_out(detail.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } } }
     std.sys.Stdio.write_out("#refit $moves update_max_ns $update partial_max_ns $slow total_ns $sum rejected $rejected match $ok\n") catch { std.sys.IoError { .. } => { return 3 } }
     if ok { 0 } else { 1 }
 }
