@@ -620,9 +620,12 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let stem = basename_stem(input_path)
     let inches = units_arg == "in" || units_arg == "inch" || units_arg == "inches"
+    let pro_text = ""
+    let normalized_pcb = false
     if domain == "pcb" && input_path.ends_with(".kicad_pcb") {
-        let project = std.sys.Fs.read_text("${input_path[0..input_path.len() - 10]}.kicad_pro") ?? ""
-        src = kicad_plot.with_via_drills(kicad_plot.with_project_margins(kicad_plot.with_known_layers(src), project), project)
+        pro_text = std.sys.Fs.read_text("${input_path[0..input_path.len() - 10]}.kicad_pro") ?? ""
+        src = kicad_plot.with_via_drills(kicad_plot.with_project_margins(kicad_plot.with_known_layers(src), pro_text), pro_text)
+        normalized_pcb = true
     }
     // IPC-2581 says what the texts and fields read, not how they are written.
     if domain == "pcb" && fmt == "ipc2581" {
@@ -631,10 +634,10 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     if domain == "pcb" {
         let settled = if fmt == "odb" || fmt == "ipc2581" || fmt == "ipcd356" {
-            let project = std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
+            let project = if normalized_pcb { pro_text.clone() } else { std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "" }
             kicad_cli.model.settled(src, project)
         } else { kicad_cli.model.Settled {} }
-        let board = kicad_cli.model.checked_board(src, stem, ipc_anonymous, settled) catch {
+        let (board, board_nodes) = kicad_cli.model.checked_board_with_nodes(src, stem, ipc_anonymous, settled, fmt == "gerbers") catch {
             kicad_sexpr.Bad { at } => {
                 std.sys.Stdio.eprintln("error: invalid board at byte $at in $input_path")
                 return 1
@@ -684,14 +687,15 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 .Err(why) => { std.sys.Stdio.eprintln("error: $why"); return 2 }
             }
             let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: mkdir ${dir}") }
+            let project = if normalized_pcb { pro_text.clone() } else { std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "" }
             // Every file is drawn before any is written, so a board we cannot draw leaves none.
             let drawn: Vec<str> = []
             if pdf.is_empty() {
                 let trouble = ""
                 try {
-                    let plot = kicad_cli.plot.gerber_board(input_path)?
+                    let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project)? } else { kicad_cli.plot.gerber_board(input_path)? }
                     if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]) }
-                    if opts.netlist { plot.settle_nets(std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "") }
+                    if opts.netlist { plot.settle_nets(project) }
                     board.revision = plot.revision()?
                     for lay in layers { drawn.push(kicad_cli.gerber.plotted_layer(mut plot, board, lay, opts, common, subtract)?) }
                     for n in plot.notes { std.sys.Stdio.eprintln("warning: $n") }
@@ -715,7 +719,6 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 }
                 li = li + 1
             }
-            let project = std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
             let job = kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project)
             let .Some(complete) = kicad_cli.gerber.construction(board,src,input_path,dir,pos_origin,job) else {
                 std.sys.Stdio.eprintln("error: could not export board construction layers")
