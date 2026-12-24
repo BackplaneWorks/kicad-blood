@@ -216,7 +216,12 @@ pub fn net_key(name: &str) -> u64 {
 }
 impl Scene {
     pub fn new(items: Vec<Item>) -> Self {
-        let boxes: Arc<[Rect]> = items.iter().map(Item::bounds).collect();
+        let boxes = items.iter().map(Item::bounds).collect();
+        Self::boxed(items, boxes)
+    }
+    /// `new` for items whose bounds are known.
+    pub(crate) fn boxed(items: Vec<Item>, boxes: Vec<Rect>) -> Self {
+        let boxes: Arc<[Rect]> = boxes.into();
         let bounds = boxes.iter().copied().reduce(union);
         Self {
             revisions: runs(0, items.len()).collect(),
@@ -389,6 +394,10 @@ impl Scene {
             self.selected.remove(&id);
             self.highlighted.remove(&id);
         }
+    }
+    /// The bounds of each item.
+    pub(crate) fn boxes(&self) -> &[Rect] {
+        &self.boxes
     }
     pub fn items(&self) -> &[Item] {
         &self.items
