@@ -52,6 +52,7 @@ pub struct Item {
     pub deg: f64 = 0.0
     pub width: i64 = 0
     pub bb: pcbnew.geom.Box2
+    pub visual: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub shapes: Vec<LayerShape>
     pub locked: bool = false
     /// Drilled hole as a stadium: axis `ha`-`hb`, radius `hr`. No hole when `hr` is 0.
@@ -223,6 +224,7 @@ pub struct Board {
     /// Text variables: title block, board properties and project.
     pub paper_width: i64 = 297002200
     pub paper_height: i64 = 210007200
+    pub has_barcodes: bool = false
     pub custom_sheet: bool = false
     sheet_vars: Map<str, str>
     pub vars: Map<str, str>
@@ -519,6 +521,7 @@ priv fn put(mut b: Board, move it: Item) -> u64 {
         it.hole = pcbnew.geom.Span { first: h, len: 1 }
         bb = pcbnew.geom.box_union(bb, b.geo.prims[h].bb)
     }
+    if it.visual.len > 0 { bb = pcbnew.geom.span_box(b.geo, it.visual) }
     if bb.x1 < bb.x0 { bb = pcbnew.geom.box_add(bb, it.at, 0) }
     it.bb = bb
     b.items.push(move it)
@@ -1473,6 +1476,17 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                 it.at = point(d, kid(d, j, "at"))
                 it.layers = mask_of(d, j, copper_mask(b.copper))
                 it.end = it.at
+                // Keep the oriented symbol envelope out of the copper index.
+                // This approximates the ink at gaps between barcode modules.
+                if h == "barcode" && string(d,j,"text") != "" {
+                    let size = point(d,kid(d,j,"size"))
+                    it.deg = num_at(d,arg(d,kid(d,j,"at"),2))
+                    if size.x > 0 && size.y > 0 {
+                        it.visual = one(b.geo.prims.len())
+                        let _ = b.geo.rect(it.at,size.x/2,size.y/2,it.deg,0)
+                        b.has_barcodes = true
+                    }
+                }
                 let _ = put(mut b, move it)
             } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack")) {
                 let generated = h == "generated"
@@ -1528,7 +1542,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     let pj: u64 = 2
     while pj < d.n[0].after {
         // The project's own variables are read later and win over these.
-        if d.n[pj].list && head(d, pj) == "property" { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
+        if d.n[pj].list && head(d, pj) == "property" && !title_field(word(d, pj, 0)) { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
         pj = d.n[pj].after
     }
     letter(mut b, false)
@@ -1641,6 +1655,13 @@ priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet
     out.to_str() ?? ""
 }
 
+// BOARD::ResolveTextVar queries the title block before project and cached
+// variables, even when the board has no title_block section.
+priv fn title_field(key: str) -> bool {
+    key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" ||
+        (key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9')
+}
+
 priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option<str> {
     if key == "LAYER" {
         for l in 0..64 { if has(layers, l) { return .Some(if b.names[l].is_empty() { layer_name(l) } else { b.names[l].clone() }) } }
@@ -1661,10 +1682,9 @@ priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option
     if key == "VARIANT" || key == "VARIANT_DESC" { return .Some("") }
     // Title block fields that are not in the file are empty. The clock is not read here:
     // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
-    if key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" { return .Some("") }
+    if title_field(key) { return .Some("") }
     if key == "CURRENT_DATE" { return .Some("2000-01-01") }
     if key == "CURRENT_TIME_HH_MM_SS" || key == "CURRENT_TIME_LOCALE" { return .Some("00:00:00") }
-    if key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9' { return .Some("") }
     .None
 }
 
@@ -1778,7 +1798,7 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
             for i in 0..keys.len() {
                 let value = values[i].as_str() ?? ""
                 b.sheet_vars.insert(keys[i].clone(), value.clone())
-                b.vars.insert(keys[i].clone(), move value)
+                if !title_field(keys[i]) { b.vars.insert(keys[i].clone(), move value) }
             }
             letter(mut b, true)
         }
@@ -1935,7 +1955,7 @@ pub fn read_legacy_variables(mut b: Board, ini: str) {
         let pair = row.split(":")
         if pair.len() == 2 {
             b.sheet_vars.insert(pair[0].clone(), pair[1].clone())
-            b.vars.insert(pair[0].clone(), pair[1].clone())
+            if !title_field(pair[0]) { b.vars.insert(pair[0].clone(), pair[1].clone()) }
         }
         i += 1
     }
