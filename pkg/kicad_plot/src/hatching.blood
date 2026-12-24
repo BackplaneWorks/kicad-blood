@@ -29,7 +29,7 @@ pub fn hatched(area: PolySet, kind: Hatch, width: i64, cuts: PolySet) -> PolySet
     if long / step > 100 { step = long / 100 }
     let open = if cuts.polys.is_empty() { area.clone() } else { area.with(.Subtract, cuts).fractured() }
     if kind != .Crossed {
-        for poly in open.polys { for s in lines(poly, kind == .Rising, step) { out.oval(s.a, s.b, width, width, 0) } }
+        for s in hatch_lines(open, kind == .Rising, step) { out.oval(s.a, s.b, width, width, 0) }
         return out.fractured()
     }
     open.place(-45.0, P { x: 0, y: 0 })
@@ -50,44 +50,57 @@ fn reach(area: PolySet) -> Option<Box> {
     out
 }
 
-fn hatch_line(rising: bool, p: P) -> i64 { if rising { p.x + p.y } else { p.x - p.y } }
-
-// The middles of the lines within a polygon and its holes.
-fn lines(rings: [Vec<P>], rising: bool, step: i64) -> Vec<Seg> {
+// SHAPE_POLY_SET::GenerateHatchLines: the parts of the lines y = a - x, or y = a + x, inside.
+fn hatch_lines(area: PolySet, rising: bool, step: i64) -> Vec<Seg> {
     let out: Vec<Seg> = []
-    let (lo, hi) = (hatch_line(rising, rings[0][0]), hatch_line(rising, rings[0][0]))
-    for p in rings[0] {
-        lo = low(lo, hatch_line(rising, p))
-        hi = high(hi, hatch_line(rising, p))
-    }
-    let c = std.f64.floor(lo.to_f64() / step.to_f64()).to_i64() * step
-    while c <= hi {
+    let all: Vec<P> = []
+    for poly in area.polys { for ring in poly { for p in ring { all.push(p) } } }
+    if all.is_empty() { return out }
+    let r = box_around(all)
+    let slope = if rising { -1.0 } else { 1.0 }
+    let (least, most) = if rising { (r.y + r.x, r.bottom() + r.right()) } else { (r.y - r.right(), r.bottom() - r.x) }
+    let c = least / step * step
+    while c < most {
         let cuts: Vec<P> = []
-        for ring in rings {
+        for poly in area.polys { for ring in poly {
             for k in 0..ring.len() {
-                let (p, q) = (ring[k], ring[(k + 1) % ring.len()])
-                let (u, v) = (hatch_line(rising, p) - c, hatch_line(rising, q) - c)
-                if (u < 0) == (v < 0) { continue }
-                let t = u.to_f64() / (u - v).to_f64()
-                cuts.push(P { x: near(p.x.to_f64() + (q.x - p.x).to_f64() * t), y: near(p.y.to_f64() + (q.y - p.y).to_f64() * t) })
+                let .Some(p) = crossing(ring[k], ring[(k + 1) % ring.len()], slope, c.to_f64()) else { continue }
+                if p.x < r.x || p.x > r.right() || p.y < r.y || p.y > r.bottom() { continue }
+                cuts.push(p)
             }
-        }
-        cuts.sort_by { p, q => p.x.cmp(q.x) }
-        let k: u64 = 0
-        while k + 1 < cuts.len() {
-            if cuts[k].x != cuts[k + 1].x { out.push(Seg { a: cuts[k], b: cuts[k + 1] }) }
-            k += 2
+        } }
+        if cuts.len() > 2 { cuts.sort_by { p, q => q.x.cmp(p.x) } }
+        for k in 1..cuts.len() {
+            let (p, q) = (cuts[k - 1], cuts[k])
+            if !same(p, q) && area.inside(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) { out.push(Seg { a: p, b: q }) }
         }
         c += step
     }
     out
 }
 
-// The squares a grid of bands leaves open, as far as the first polygon of `area` reaches.
+// SEG::IntersectsLine.
+fn crossing(p: P, q: P, slope: f64, c: f64) -> Option<P> {
+    let d = minus(q, p)
+    if d.x == 0 {
+        let y = slope * p.x.to_f64() + c
+        if y < low(p.y, q.y).to_f64() || y > high(p.y, q.y).to_f64() { return .None }
+        return .Some(P { x: p.x, y: near(y) })
+    }
+    let down = d.y.to_f64() - slope * d.x.to_f64()
+    if down == 0.0 {
+        if std.f64.abs(p.y.to_f64() - (slope * p.x.to_f64() + c)) < 0.5 { return .Some(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) }
+        return .None
+    }
+    let t = (slope * p.x.to_f64() + c - p.y.to_f64()) / down
+    if t < 0.0 || t > 1.0 { return .None }
+    .Some(P { x: near(p.x.to_f64() + t * d.x.to_f64()), y: near(p.y.to_f64() + t * d.y.to_f64()) })
+}
+
+// The squares a grid of bands leaves open, as far as `area` reaches.
 fn gaps(area: PolySet, step: i64, open: i64) -> PolySet {
     let out = PolySet.new()
-    if area.polys.is_empty() { return out }
-    let b = reach(PolySet { polys: [area.polys[0].clone()] }) ?? Box { x: 0, y: 0, w: 0, h: 0 }
+    let .Some(b) = reach(area) else { return out }
     let x = b.x - b.x % step - step
     while x <= b.right() {
         let y = b.y - b.y % step - step
@@ -101,14 +114,25 @@ fn gaps(area: PolySet, step: i64, open: i64) -> PolySet {
 }
 
 test "hatch lines lie on the board's own grid and end at the outline" {
-    let box: Vec<Vec<P>> = [[P { x: 100330000, y: 100210000 }, P { x: 104400000, y: 100210000 }, P { x: 104400000, y: 103000000 }, P { x: 100330000, y: 103000000 }]]
-    let up = lines(box, true, 1000000)
+    let box = PolySet.new()
+    box.add([P { x: 100330000, y: 100210000 }, P { x: 104400000, y: 100210000 }, P { x: 104400000, y: 103000000 }, P { x: 100330000, y: 103000000 }])
+    let up = hatch_lines(box, true, 1000000)
     // KiCad 17.4 draws seven, on x + y = 201 to 207 mm.
     assert up.len() == 7
     for k in 0..up.len() { assert up[k].a.x + up[k].a.y == 201000000 + k.to_i64() * 1000000 }
-    let down = lines(box, false, 1000000)
+    let down = hatch_lines(box, false, 1000000)
     assert down.len() == 7
-    for k in 0..down.len() { assert down[k].a.x - down[k].a.y == -2000000 + k.to_i64() * 1000000 }
+    // These go from the lowest y - x up.
+    for k in 0..down.len() { assert down[k].a.x - down[k].a.y == 4000000 - k.to_i64() * 1000000 }
+}
+
+test "a hatch line breaks where a cut lies on it" {
+    let area = PolySet.new()
+    area.add([P { x: 100330000, y: 100210000 }, P { x: 104400000, y: 100210000 }, P { x: 104400000, y: 103000000 }, P { x: 100330000, y: 103000000 }])
+    let hole = PolySet.new()
+    hole.add([P { x: 102000000, y: 101000000 }, P { x: 103000000, y: 101000000 }, P { x: 103000000, y: 102000000 }, P { x: 102000000, y: 102000000 }])
+    // Only the line on 204 mm runs through the hole, from corner to corner.
+    assert hatched(area, .Rising, 100000, hole).polys.len() == 8
 }
 
 test "a large shape has its hatch spread to a hundredth of its longer side" {

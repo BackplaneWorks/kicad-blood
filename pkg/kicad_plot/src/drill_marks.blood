@@ -1,0 +1,377 @@
+/// The holes of a board in groups, the mark each group has, and the drill maps that show them.
+/// EnumerateDrillOperations, DRILL_CHART_MODEL and AssignDrillSymbols.
+namespace kicad_plot
+
+priv const NO_ITEM: u64 = 18446744073709551615
+priv const BACK: u64 = 2
+/// KiCad's marks that are told apart at the size of a chart, by their number: X O + square lozenge and pairs.
+priv const CURATED: [u64; 12] = [3, 64, 12, 32, 16, 67, 15, 19, 76, 96, 44, 99]
+
+struct Hole {
+    at: P
+    size: P
+    slot: bool
+    bare: bool
+    via: bool
+    edge: bool
+    /// What made it, as KiCad numbers that.
+    role: i64
+    top: u64
+    bottom: u64
+    angle: f64
+}
+
+/// How a group is drawn: a shape, letters, or its size written out.
+struct Mark { mode: str, shape: i64, letters: str, about: str }
+
+struct HoleGroup { key: str, first: Hole, wide: i64, count: i64, sites: Set<(i64, i64)>, spots: Vec<P>, mark: Mark }
+
+struct MarkRules {
+    by: Set<str>
+    policy: str
+    size: i64
+    width: i64
+    frozen: bool
+    known: Map<str, Mark>
+    /// The groups marked since the board was read.
+    fresh: Vec<str>
+}
+
+struct HoleFilter { plated: bool, bare: bool, vias: bool, slots: bool, edges: bool }
+
+fn all_holes() -> HoleFilter { HoleFilter { plated: true, bare: true, vias: true, slots: true, edges: true } }
+
+fn Hole.wide(h: Hole) -> i64 { low(h.size.x, h.size.y) }
+
+// A copper layer's place, as if the board had every layer there can be.
+fn ordinal(layer: u64) -> u64 { if layer == F_CU { 0 } else if layer == BACK { 31 } else { (layer - 2) / 2 } }
+
+fn BoardPlot.mark_rules(b: BoardPlot) -> MarkRules fails { Unsupported } {
+    let r = MarkRules { by: Set.new(), policy: "shapes_then_letters", size: 1500000, width: 150000, frozen: true, known: Map.new(), fresh: [] }
+    let i = b.d.kid(b.d.kid(0, "setup"), "drill_symbol_profile")
+    if i == NO_ITEM {
+        for k in ["size", "slot", "plating", "span", "operation", "post_machining"] { let _ = r.by.insert(k.clone()) }
+        return r
+    }
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list { continue }
+        let kind = b.d.name(now).to_owned()
+        if kind == "group_by" {
+            let k = now + 2
+            while k < b.d.n[now].after {
+                let _ = r.by.insert(b.d.raw(k).to_owned())
+                k = b.d.n[k].after
+            }
+        } else if kind == "default_marks" { r.policy = b.d.word(now, 0) } else if kind == "size" { r.size = b.d.size(now, 0) } else if kind == "width" { r.width = b.d.size(now, 0) } else if kind == "freeze_assignments" {
+            r.frozen = b.d.word(now, 0) != "no"
+        } else if kind == "assignment" {
+            let m = b.d.kid(now, "mark")
+            let mode = b.d.word(m, 0)
+            r.known.insert(b.d.string(now, "key"), Mark {
+                shape: if mode == "shape" { near(b.d.real(m, 1)) } else { 0 }, letters: if mode == "letter" { b.d.word(m, 1) } else { "" }
+                about: b.d.string(now, "description"), mode
+            })
+        }
+    }
+    if r.by.contains("protection") { fail Unsupported { what: "drill marks by how vias are protected" } }
+    r
+}
+
+/// Every hole of the board: those that go through first, then by the layers they join.
+fn BoardPlot.holes(b: BoardPlot) -> Vec<Hole> fails { Unsupported } {
+    let through: Vec<Hole> = []
+    let inner: Vec<Hole> = []
+    for t in b.vias {
+        for odd in ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"] {
+            if b.d.kid(t.node, odd) != NO_ITEM { fail Unsupported { what: "drill chart of holes drilled twice" } }
+        }
+        let wide = b.d.length(t.node, "drill")
+        if wide == 0 { continue }
+        let (top, bottom) = b.via_span(t.node)
+        let whole = top == F_CU && bottom == BACK
+        let h = Hole {
+            at: b.d.spot(t.node, "at"), size: P { x: wide, y: wide }, slot: false, bare: false, via: true, edge: false, role: if whole { 1 } else { 2 }, top, bottom, angle: 0.0
+        }
+        if whole { through.push(h) } else { inner.push(h) }
+    }
+    let bare: Vec<Hole> = []
+    for part in b.parts {
+        for t in part.pads {
+            for odd in ["backdrill", "tertiary_drill", "front_post_machining", "back_post_machining"] {
+                if b.d.kid(t.node, odd) != NO_ITEM { fail Unsupported { what: "drill chart of holes drilled twice" } }
+            }
+            let (size, slot) = b.hole(t.node)
+            if size.x == 0 { continue }
+            let none = b.d.word(t.node, 1) == "np_thru_hole"
+            let trait = b.d.string(t.node, "property")
+            let edge = !none && trait == "pad_prop_castellated"
+            let h = Hole {
+                at: part.world(b.d.spot(t.node, "at")), size, slot, bare: none, via: false, edge
+                role: if none { 7 } else if edge { 5 } else if trait == "pad_prop_pressfit" { 6 } else { 4 }, top: F_CU, bottom: BACK, angle: b.d.real(b.d.kid(t.node, "at"), 2)
+            }
+            if none { bare.push(h) } else { through.push(h) }
+        }
+    }
+    through.append_move(move bare)
+    inner.sort_by { p, q => if p.top != q.top { p.top.cmp(q.top) } else { p.bottom.cmp(q.bottom) } }
+    through.append_move(move inner)
+    through
+}
+
+// The outer layers a via joins.
+fn BoardPlot.via_span(b: BoardPlot, i: u64) -> (u64, u64) {
+    let on = b.via_layers(i)
+    let top = F_CU
+    let bottom = BACK
+    let order: Vec<u64> = [F_CU]
+    for k in 1..b.stack { order.push(if k + 1 == b.stack { BACK } else { 2 * k + 2 }) }
+    let first = true
+    for l in order {
+        if !on.has(l) { continue }
+        if first { top = l }
+        first = false
+        bottom = l
+    }
+    (top, bottom)
+}
+
+fn MarkRules.key(r: MarkRules, h: Hole) -> str {
+    let out = "v1"
+    if r.by.contains("size") { out = "$out|d${h.wide()}" }
+    if r.by.contains("slot") { out = if h.slot { "$out|s${h.size.x}x${h.size.y}" } else { "$out|s-" } }
+    if r.by.contains("plating") { out = if h.bare { "$out|p0" } else { "$out|p1" } }
+    if r.by.contains("span") { out = "$out|L${ordinal(h.top)}-${ordinal(h.bottom)}" }
+    if r.by.contains("operation") { out = "$out|k0" }
+    if r.by.contains("hole_function") { out = "$out|a${h.role}" }
+    if r.by.contains("post_machining") { out = "$out|m0:0:0:0/0:0:0:0" }
+    out
+}
+
+fn MarkRules.groups(r: MarkRules, holes: [Hole], f: HoleFilter) -> Vec<HoleGroup> {
+    let out: Vec<HoleGroup> = []
+    let where_is: Map<str, u64> = Map.new()
+    for h in holes {
+        if h.bare && !f.bare || !h.bare && !f.plated || h.slot && !f.slots || h.edge && !f.edges || h.via && !f.vias { continue }
+        let key = r.key(h)
+        let k = where_is.lookup(key) ?? out.len()
+        if k == out.len() {
+            where_is.insert(key.clone(), k)
+            out.push(HoleGroup { key, first: h.clone(), wide: h.wide(), count: 0, sites: Set.new(), spots: [], mark: Mark { mode: "shape", shape: 0, letters: "", about: "" } })
+        }
+        out[k].count += 1
+        let _ = out[k].sites.insert((h.at.x, h.at.y))
+        out[k].spots.push(h.at)
+    }
+    out.sort_by { p, q => if p.first.bare != q.first.bare { p.first.bare.cmp(q.first.bare) } else if p.wide != q.wide { p.wide.cmp(q.wide) } else { p.key.cmp(q.key) } }
+    out
+}
+
+fn next_letters(used: Set<str>) -> str {
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..702 {
+        let last = i % 26
+        let one: str = abc[last..last + 1].clone()
+        if i >= 26 {
+            let lead = i / 26 - 1
+            one = "${abc[lead..lead + 1]}$one"
+        }
+        if !used.contains(one) { return one }
+    }
+    "?"
+}
+
+/// Gives every group a mark. Marks once given stay, and new groups take the first that is free.
+fn MarkRules.assign(mut r: MarkRules, mut groups: Vec<HoleGroup>) {
+    let shapes: Set<i64> = Set.new()
+    let letters: Set<str> = Set.new()
+    let kept: Set<str> = Set.new()
+    if r.frozen {
+        for k in 0..groups.len() {
+            let .Some(m) = r.known.lookup(groups[k].key) else { continue }
+            groups[k].mark = m.clone()
+            if m.mode == "shape" { let _ = shapes.insert(m.shape) } else if m.mode == "letter" { let _ = letters.insert(m.letters.clone()) }
+            let _ = kept.insert(groups[k].key.clone())
+        }
+    }
+    for k in 0..groups.len() {
+        if kept.contains(groups[k].key) { continue }
+        let m = Mark { mode: "shape", shape: 0, letters: "", about: "" }
+        let free: i64 = 0
+        while shapes.contains(free) { free += 1 }
+        if r.policy == "size_text" { m.mode = "size_text" } else if r.policy == "letters" || free >= CURATED.len().to_i64() && r.policy != "shapes" {
+            m.mode = "letter"
+            m.letters = next_letters(letters)
+            let _ = letters.insert(m.letters.clone())
+        } else if free < CURATED.len().to_i64() {
+            m.shape = free
+            let _ = shapes.insert(free)
+        }
+        r.known.insert(groups[k].key.clone(), m.clone())
+        r.fresh.push(groups[k].key.clone())
+        groups[k].mark = m
+    }
+}
+
+/// PLOTTER::Marker, drawn with the pen's width.
+fn Canvas.marker(mut c: Canvas, at: P, across: i64, shape: i64, width: i64) {
+    let r = across / 2
+    let parts = if shape < 0 || shape >= CURATED.len().to_i64() { CURATED[0] } else { CURATED[shape.to_u64()] }
+    c.pen.width = width
+    let (l, t, e, u) = (at.x - r, at.y - r, at.x + r, at.y + r)
+    if parts & 1 != 0 { c.line(P { x: l, y: t }, P { x: e, y: u }) }
+    if parts & 2 != 0 { c.line(P { x: e, y: t }, P { x: l, y: u }) }
+    if parts & 4 != 0 { c.line(P { x: at.x, y: t }, P { x: at.x, y: u }) }
+    if parts & 8 != 0 { c.line(P { x: l, y: at.y }, P { x: e, y: at.y }) }
+    if parts & 16 != 0 { c.poly([P { x: at.x, y: u }, P { x: e, y: at.y }, P { x: at.x, y: t }, P { x: l, y: at.y }, P { x: at.x, y: u }], false, width) }
+    if parts & 32 != 0 {
+        let s = near(r.to_f64() / 1.4142)
+        c.poly([P { x: at.x + s, y: at.y + s }, P { x: at.x + s, y: at.y - s }, P { x: at.x - s, y: at.y - s }, P { x: at.x - s, y: at.y + s }, P { x: at.x + s, y: at.y + s }], false, width)
+    }
+    if parts & 64 != 0 { c.circle(at, 2 * r, false, width) }
+}
+
+/// The marks in the symbol column of a drill chart.
+fn BoardPlot.chart_marks(mut b: BoardPlot, mut c: Canvas, i: u64) fails { Unsupported } {
+    let list = b.d.kid(i, "row_shapes")
+    let column = b.d.kid(list, "column")
+    if column == NO_ITEM || b.d.real(column, 0) < 0.0 { return }
+    c.unmark()
+    let rules = b.mark_rules()?
+    let cells = b.table_cells(i)
+    let across = near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64()
+    c.pen.color = b.theme.of(layer_number(b.d.word(b.d.kid(i, "layer"), 0)))
+    let j = list + 2
+    while j < b.d.n[list].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list || b.d.name(now) != "shape" { continue }
+        let k = near(b.d.real(now, 0)).to_u64() * across + near(b.d.real(column, 0)).to_u64()
+        if k >= cells.len() { continue }
+        let r = box_around(b.frame_of(cells[k], NO_ITEM)?.corners)
+        let size = low(rules.size, low(r.w, r.h) * 2 / 3)
+        if size > 0 { c.marker(r.center(), size, near(b.d.real(now, 1)), rules.width) }
+    }
+    c.back_to_default(rules.width)
+}
+
+// KiCad picks its default pen after the marks, so an SVG begins a new group even where the next
+// thing has the pen of the marks.
+fn Canvas.back_to_default(mut c: Canvas, width: i64) {
+    c.pick(100000)
+    if !c.gerber && width != 100000 { c.turns.push(c.ops.len()) }
+}
+
+/// The drill maps on a layer: the board's outline and a mark on every hole.
+fn BoardPlot.drill_maps(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
+    let rules = b.mark_rules()?
+    let holes = b.holes()?
+    let groups = rules.groups(holes, all_holes())
+    rules.assign(mut groups)
+    c.unmark()
+    c.pen.color = b.theme.of(layer)
+    c.pick(rules.width)
+    for x in 0..b.maps.len() {
+        let t = b.maps[x]
+        if !t.on.has(layer) { continue }
+        let off = b.d.at(b.d.kid(t.node, "offset"))
+        let given = b.d.kid(t.node, "size")
+        let size = if given == NO_ITEM { 1500000 } else { high(1, b.d.size(given, 0)) }
+        for ring in b.edge_rings()? {
+            let moved: Vec<P> = []
+            for p in ring { moved.push(plus(p, off)) }
+            c.chain(move moved, false, rules.width)
+        }
+        let span = b.d.kid(t.node, "span")
+        let every = span == NO_ITEM || b.d.word(span, 0) == "all"
+        if !every && (b.d.arg(span, 2) != NO_ITEM) { fail Unsupported { what: "drill map of other holes than plated ones" } }
+        let from = layer_number(b.d.word(span, 0))
+        let to = layer_number(b.d.word(span, 1))
+        for h in holes {
+            if !every && !(h.top == from && h.bottom == to) { continue }
+            let .Some(mark) = rules.known.lookup(rules.key(h)) else { continue }
+            let at = plus(h.at, off)
+            if mark.mode == "shape" { c.marker(at, size, mark.shape, rules.width) } else {
+                let words = if mark.mode == "letter" { mark.letters.clone() } else { fixed_text(h.wide().to_f64() / 1000000.0, 2) }
+                c.text(Label { text: words, at, angle: 0.0, w: size, h: size, hjust: MID, vjust: MID, italic: false, bold: false, mirror: false }, b.theme.of(layer), rules.width)
+            }
+            if b.d.flag(t.node, "guide_cross") {
+                c.segment(P { x: at.x - size, y: at.y }, P { x: at.x + size, y: at.y }, rules.width)
+                c.segment(P { x: at.x, y: at.y - size }, P { x: at.x, y: at.y + size }, rules.width)
+            }
+            let slots = b.d.kid(t.node, "outline_slots") == NO_ITEM || b.d.flag(t.node, "outline_slots")
+            if slots && h.slot { c.ring_slot(at, h.size, h.angle, rules.width) }
+        }
+    }
+    c.back_to_default(rules.width)
+}
+
+// PLOTTER::ThickOval.
+fn Canvas.ring_slot(mut c: Canvas, at: P, size: P, angle: f64, width: i64) {
+    let (w, h, a) = if size.x > size.y { (size.y, size.x, angle + 90.0) } else { (size.x, size.y, angle) }
+    let r = w / 2
+    let half = (h - w) / 2
+    let p: Vec<P> = []
+    for q in [P { x: -r, y: -half }, P { x: -r, y: half }, P { x: 0, y: half }, P { x: r, y: half }, P { x: r, y: -half }, P { x: 0, y: -half }] {
+        p.push(plus(at, spin_about(q, P { x: 0, y: 0 }, a)))
+    }
+    c.pen.width = width
+    c.line(p[0], p[1])
+    c.arc(real(p[2]), r.to_f64(), -a, 180.0, false, width)
+    c.line(p[3], p[4])
+    c.arc(real(p[5]), r.to_f64(), -a, -180.0, false, width)
+}
+
+// The board's outline as KiCad joins it, nothing where it is open.
+fn BoardPlot.edge_rings(b: BoardPlot) -> Vec<Vec<P>> fails { Unsupported } {
+    let board = pcbnew.board.parse(b.d.text) catch { _ => fail Unsupported { what: "outline of this board" } }
+    let ids: Vec<u64> = []
+    for i in 0..board.items.len() {
+        if board.items[i].kind == .Shape && pcbnew.board.has(board.items[i].layers, pcbnew.board.EDGE) { ids.push(i) }
+    }
+    let out: Vec<Vec<P>> = []
+    let .Some(rings) = pcbnew.outline.sound(board, ids) else { return out }
+    // Each outline and then the holes in it.
+    let all: Vec<PolySet> = []
+    for ring in rings {
+        let pts: Vec<P> = []
+        for p in ring { pts.push(spot_of(p)) }
+        let one = PolySet.new()
+        one.add(pts)
+        all.push(one)
+    }
+    let above: Vec<Vec<u64>> = []
+    for i in 0..all.len() {
+        let over: Vec<u64> = []
+        for j in 0..all.len() { if j != i && all[j].inside(all[i].polys[0][0][0]) { over.push(j) } }
+        above.push(over)
+    }
+    let whole = PolySet.new()
+    for i in 0..all.len() {
+        if above[i].len() % 2 == 1 { continue }
+        let one: Vec<Vec<P>> = [all[i].polys[0][0].clone()]
+        for j in 0..all.len() { if above[j].len() == above[i].len() + 1 && above[j].any({ k => k == i }) { one.push(all[j].polys[0][0].clone()) } }
+        whole.polys.push(move one)
+    }
+    // KiCad takes the holes of footprints away, which puts the rings in Clipper's order even
+    // where there are none.
+    for poly in whole.with(.Subtract, PolySet.new()).polys { for ring in poly { out.push(ring.clone()) } }
+    out
+}
+
+test "holes are named by their size, plating and layers" {
+    let r = MarkRules { by: Set.new(), policy: "shapes_then_letters", size: 1, width: 1, frozen: true, known: Map.new(), fresh: [] }
+    for k in ["size", "slot", "plating", "span", "operation", "post_machining"] { let _ = r.by.insert(k.clone()) }
+    let h = Hole { at: P { x: 0, y: 0 }, size: P { x: 300000, y: 300000 }, slot: false, bare: false, via: true, edge: false, role: 1, top: F_CU, bottom: BACK, angle: 0.0 }
+    // As KiCad 17.4 writes it.
+    assert r.key(h) == "v1|d300000|s-|p1|L0-31|k0|m0:0:0:0/0:0:0:0"
+    let wide = Hole { at: P { x: 5, y: 0 }, size: P { x: 900000, y: 500000 }, slot: true, bare: true, via: false, edge: false, role: 7, top: F_CU, bottom: BACK, angle: 0.0 }
+    let groups = r.groups([wide, h.clone(), h], all_holes())
+    assert groups.len() == 2 && groups[0].count == 2 && groups[0].sites.len() == 1 && groups[1].wide == 500000
+    r.known.insert(groups[1].key.clone(), Mark { mode: "shape", shape: 0, letters: "", about: "" })
+    r.assign(mut groups)
+    // The one that had a mark keeps it.
+    assert groups[1].mark.shape == 0 && groups[0].mark.shape == 1
+}

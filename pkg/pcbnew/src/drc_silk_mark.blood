@@ -93,8 +93,13 @@ priv fn curve_order(leaves: [pcbnew.parts.Leaf], i: u64, tree: SilkTree) -> Vec<
     move out
 }
 
+/// Where a silkscreen finding goes. `off` says that its pieces only meet where there is no board, so there is none.
+priv struct SilkSpot { hit: Option<pcbnew.geom.Hit> = .None, off: bool = false }
+
 /// Where and at what distance KiCad reports silkscreen item `i` on layer `first` against item `j` on layer `l`.
-priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk: SilkTree, other: SilkTree) -> Option<pcbnew.geom.Hit> {
+/// It leaves out every piece of the item searched for that lies off the board or within a cutout.
+priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk: SilkTree, other: SilkTree) -> SilkSpot {
+    let off = false
     let left = item_leaves(s, b, i, first)
     let right = item_leaves(s, b, j, l)
     let o = b.items[j]
@@ -107,23 +112,36 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
         for p in x { for q in y {
             if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(left[p.1].bb, near), right[q.1].bb) { continue }
             let hit = if drilled { pcbnew.parts.leaf_touch(left[p.1], bore[0], reach) } else { pcbnew.parts.leaf_touch(left[p.1], right[q.1], reach) }
-            if hit is .Some(at) { return .Some(at) }
+            if hit is .Some(at) {
+                if drilled || pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
+                off = true
+            }
         } }
-        return .None
+        return SilkSpot { off }
     }
     // Two silkscreen items look for each other, and the one with the lower identifier leads in the comparison.
     let m: u64 = 0
     let n: u64 = 0
     while m < x.len() || n < y.len() {
         if n == y.len() || (m < x.len() && x[m].0 <= y[n].0) {
-            for q in y { if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) { return .Some(at) } }
+            for q in y {
+                if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) {
+                    if pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
+                    off = true
+                }
+            }
             m += 1
         } else {
-            for p in x { if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) { return .Some(at) } }
+            for p in x {
+                if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) {
+                    if pcbnew.parts.leaf_on(b.geo, s.outline, left[p.1]) { return SilkSpot { hit: .Some(at) } }
+                    off = true
+                }
+            }
             n += 1
         }
     }
-    .None
+    SilkSpot { off }
 }
 
 /// Give silkscreen findings the place and the distance of the two pieces KiCad comes upon first.
@@ -139,14 +157,21 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
     if on.is_empty() { return }
     let trees = std.tasks.par_map_dynamic(layers, 1, |l: u64| -> SilkTree { silk_tree(s, b, l) })
     let rows: [Violation] = found
-    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.Hit {
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> SilkSpot {
         let v = rows[i]
         let first = silk_side(b, v)
-        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), trees[layers.index_of(first) ?? 0], trees[layers.index_of(v.layer) ?? 0]) ?? pcbnew.geom.Hit { d: v.actual.to_f64(), at: v.at }
+        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), trees[layers.index_of(first) ?? 0], trees[layers.index_of(v.layer) ?? 0])
     })
     for k in 0..on.len() {
-        found[on[k]].actual = spots[k].d.to_i64()
-        move_marker(mut found, b, on[k], spots[k].at)
+        if spots[k].hit is .Some(h) {
+            found[on[k]].actual = h.d.to_i64()
+            move_marker(mut found, b, on[k], h.at)
+        }
+    }
+    let k = on.len()
+    while k > 0 {
+        k -= 1
+        if spots[k].off { let _ = found.remove(on[k]) catch { _ => break } }
     }
 }
 

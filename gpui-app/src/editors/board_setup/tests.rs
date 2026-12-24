@@ -222,6 +222,56 @@ fn a_finished_board_takes_new_settings() {
 }
 
 #[test]
+fn the_silkscreen_line_limit_has_the_name_that_its_file_goes_by() {
+    let row = LIMIT.iter().position(|c| c.key == "min_silk_line_width").unwrap();
+    let silk = Cell(Table::Limit, row, 0);
+    // The version, what the file has, what counts, and what is in the file after a change.
+    let (old, new) = (json!({ "min_text_thickness": 0.08 }), json!({ "min_silk_line_width": 0.1 }));
+    let both = json!({ "min_text_thickness": 0.08, "min_silk_line_width": 0.1 });
+    for (version, rules, shown, after) in [
+        (json!(2), &old, "0.08", json!({ "min_text_thickness": 0.2 })),
+        (json!(3), &both, "0.1", json!({ "min_text_thickness": 0.08, "min_silk_line_width": 0.2 })),
+        (json!(4), &new, "0.1", json!({ "min_silk_line_width": 0.2 })),
+        (json!(4), &old, "", json!({ "min_text_thickness": 0.08, "min_silk_line_width": 0.2 })),
+        (Value::Null, &old, "", json!({ "min_text_thickness": 0.08, "min_silk_line_width": 0.2 })),
+    ] {
+        let severities: serde_json::Map<String, Value> =
+            rules.as_object().unwrap().keys().map(|k| (if k == "min_text_thickness" { "text_thickness" } else { "line_width" }.to_owned(), json!("warning"))).collect();
+        let settings = json!({ "meta": { "version": version }, "rules": rules, "rule_severities": severities });
+        let (dir, _, mut s) = board(json!({ "board": { "design_settings": settings } }));
+        assert_eq!(s.text(silk), shown, "{version} {rules}");
+        s.set(silk, "0.2").unwrap();
+        assert_eq!(s.project["board"]["design_settings"]["rules"], after, "{version} {rules}");
+        // Its severity was renamed with it. One the program does not read is not shown.
+        assert_eq!(s.checks[0], if shown.is_empty() { vec![] } else { vec!["line_width".to_owned()] }, "{version} {rules}");
+        if !shown.is_empty() {
+            let check = Cell(Table::Drc, 0, 0);
+            assert_eq!(s.text(check), "warning");
+            s.set(check, "error").unwrap();
+            let name = if after.get("min_silk_line_width").is_some() { "line_width" } else { "text_thickness" };
+            assert_eq!(s.project["board"]["design_settings"]["rule_severities"][name], "error");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_limit_stays_within_what_kicad_takes() {
+    let (dir, _, mut s) = board(project());
+    let at = |key: &str| Cell(Table::Limit, LIMIT.iter().position(|c| c.key == key).unwrap(), 0);
+    for (key, good, bad) in [
+        ("min_silk_line_width", "0", "25.1"), ("min_silk_line_width", "25", "-0.1"), ("min_silk_clearance", "-10", "-10.1"),
+        ("min_copper_edge_clearance", "-0.01", "-0.02"), ("max_error", "0.1", "0.0005"), ("min_hole_to_hole", "10", "10.5"),
+    ] {
+        s.set(at(key), good).unwrap();
+        assert_eq!(s.text(at(key)), good, "{key}");
+        assert!(s.set(at(key), bad).unwrap_err().starts_with("This is from "), "{key} {bad}");
+        assert_eq!(s.text(at(key)), good, "{key}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dimension_defaults_round_trip_as_indices_flags_and_nanometres() {
     let (dir, mut doc, mut setup) = board(project());
     let cell = |row| Cell(Table::Dimension, row, 0);
