@@ -582,19 +582,57 @@ priv fn spread_nets(s: State, mut b: pcbnew.board.Board, mut authored: Map<u64, 
 /// Gives loose copper the net it touches, before a refill of `b`: KiCad has done so by the time it draws teardrops
 /// and pours. `b` has its project settings, but no rules prepared yet: they follow the new nets. Did anything change?
 pub fn settle_nets(mut b: pcbnew.board.Board, project: str, dru: str) -> bool needs { std.tasks.Tasks } {
+    settle_edited_nets(mut b, project, dru, [], [])
+}
+
+/// CONNECTIVITY_DATA::Update removes changed items and appends them in commit order.
+/// A padless component therefore takes its net from unchanged copper first.
+pub fn settle_edited_nets(mut b: pcbnew.board.Board, project: str, dru: str, before: [pcbnew.board.Item], touched: [str]) -> bool needs { std.tasks.Tasks } {
     if b.own_nets { return false }
     let look = b.clone()
     let s = geometry_state(mut look, project, dru)
     link(mut s, look)
     settle_flash(mut s, look)
-    s.air_net = air_nets(mut s, look)
+    s.air_net = ordered_air_nets(mut s, look, before, touched)
     let authored: Map<u64, u64> = Map.new()
-    !spread_nets(s, mut b, mut authored).is_empty()
+    let changed = !spread_nets(s, mut b, mut authored).is_empty()
+    if !touched.is_empty() {
+        let ids: Set<str> = Set.new()
+        for id in touched { let _ = ids.insert(id.lower()) }
+        for i in 0..b.items.len() {
+            if b.items[i].kind != .Via || !loose(b, i) || !ids.contains(b.items[i].uuid.lower()) { continue }
+            let net = isolated_via_net(s, b, i)
+            if net != b.items[i].net {
+                b.items[i].net = net
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+// searchConnections defers zone assignment until it knows no track or pad touches
+// the moved via. Keep its own net when possible, regardless of contact order.
+priv fn isolated_via_net(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
+    let own = b.items[i].net
+    let best = NONE
+    for j in s.links.near[i] {
+        if j < b.items.len() { return own }
+        let z = b.items[s.fills[j - b.items.len()].item]
+        if b.zones[z.sub].thieving { continue }
+        if z.net == own { return own }
+        best = std.num.min(best, z.net)
+    }
+    if best == NONE { own } else { best }
 }
 
 // Build the connectivity view used by the ratsnest. Zone contacts do not
 // propagate net assignments.
 priv fn air_nets(mut s: State, b: pcbnew.board.Board) -> Vec<u64> {
+    ordered_air_nets(mut s, b, [], [])
+}
+
+priv fn ordered_air_nets(mut s: State, b: pcbnew.board.Board, before: [pcbnew.board.Item], touched: [str]) -> Vec<u64> {
     let n = b.items.len()
     let mixed = false
     for i in 0..n {
@@ -629,16 +667,36 @@ priv fn air_nets(mut s: State, b: pcbnew.board.Board) -> Vec<u64> {
         else if origin[g] != nets[i] { origin[g] = NONE }
     }
     // Without a pad the first item with a net decides, in the order KiCad lists them: tracks, pads, drawings.
-    let first = origin.clone()
-    for round in 0..3 {
-        for i in 0..n {
-            let g = parent[i]
-            if first[g] != 0 || nets[i] == 0 || !conductive(b, i) { continue }
-            let when = match b.items[i].kind { .Pad => 1, .Shape => 2, _ => 0 }
-            if when == round { first[g] = nets[i] }
+    // Serializing the edited board can reorder tracks by their new net. Recover
+    // the insertion order from the previous board for unchanged tracks and vias.
+    let old: Map<str, u64> = Map.new()
+    for i in 0..before.len() {
+        if before[i].kind is .Track | .Arc | .Via && !before[i].uuid.is_empty() {
+            old.insert(before[i].uuid.clone(), i)
         }
     }
-    origin = move first
+    let updates: Map<str, u64> = Map.new()
+    for k in 0..touched.len() { updates.insert(touched[k].lower(), before.len() + 3 + k) }
+    let ranks: Vec<u64> = []
+    for g in origin { ranks.push(if g == 0 { NONE } else { 0 }) }
+    for i in 0..n {
+        let g = parent[i]
+        if ranks[g] == 0 || nets[i] == 0 || !conductive(b, i) { continue }
+        let rank = match b.items[i].kind {
+            .Pad => before.len() + 1,
+            .Shape => before.len() + 2,
+            _ => if before.is_empty() { 0 } else { old.lookup(b.items[i].uuid) ?? before.len() },
+        }
+        if !updates.is_empty() {
+            let fp = b.items[i].fp
+            let owner = if fp == NONE { i } else { b.fps[fp].item }
+            rank = updates.lookup(b.items[owner].uuid.lower()) ?? rank
+        }
+        if rank < ranks[g] {
+            ranks[g] = rank
+            origin[g] = nets[i]
+        }
+    }
     let changed = false
     for i in 0..n {
         let net = origin[parent[i]]
