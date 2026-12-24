@@ -157,6 +157,7 @@ impl Doc {
                 KB_ITEM_VIA => VIAS,
                 KB_ITEM_PAD => PADS,
                 KB_ITEM_ZONE => ZONES,
+                KB_ITEM_IMAGE => IMAGES,
                 KB_ITEM_FOOTPRINT if Some(t.layer) == back => BACK,
                 KB_ITEM_FOOTPRINT => FRONT,
                 KB_ITEM_FIELD => match self.text_at(t.name_off, t.name_len) {

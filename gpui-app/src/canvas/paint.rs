@@ -560,7 +560,8 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     batch.flush();
     batch.paint(w, [0.; 2]);
     batch.paths.clear();
-    for logo in scene.logos.iter() { logo.paint(w,t,frame); }
+    for picture in scene.prints() { picture.paint(w, t, frame); }
+    super::pictures::forget(w, &view.prints, &[&scene.logos, &scene.pictures]);
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
     let slot = view.cache.borrow();
     let cache = slot.as_ref().unwrap();
@@ -920,6 +921,8 @@ fn geometry<'a>(
             // Pours lie over each other, and what is on them has to stay readable.
             let alpha = scene.colors.get(&item.layer).copied().unwrap_or(item.color) & 0xff;
             0x48fff300 | if matches!(item.shape, Shape::Polygon(..)) && alpha < 0xff { alpha / 8 } else { alpha }
+        } else if item.color == super::pictures::FRAME {
+            continue;
         } else {
             scene.colors.get(&item.layer).copied().unwrap_or(item.color)
         };
@@ -1115,7 +1118,7 @@ pub fn capture_png(
     base.lit_nets.clear();
     geometry(&mut batch, &base, t, frame, false, scene.worksheet.iter().map(|i| (i, i.bounds())));
     if let Some(surface) = &mut batch.capture {
-        for logo in scene.logos.iter() { logo.raster(surface,t); }
+        for picture in scene.prints() { picture.raster(surface, t); }
     }
     geometry(
         &mut batch,

@@ -433,7 +433,7 @@ fn flip_hatch(zone: &mut Sexpr, axis: f64) {
 /// Any other board item, left to right about `x`.
 fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
     let kind = n.key().to_string();
-    if matches!(kind.as_str(), "group" | "generated" | "image") {
+    if matches!(kind.as_str(), "group" | "generated") {
         return Err(format!("A {kind} cannot be flipped yet"));
     }
     move_to(n, &|p| [2. * x - p[0], p[1]]);
@@ -447,6 +447,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             }
         }
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
+        "image" => pictures::mirror(n, Mirror::Horizontal)?,
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
         "dimension" => {
@@ -507,6 +508,10 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
             if !autoplace::labels::mirror(n, at, how) {
                 return Err("Missing position".into());
             }
+        }
+        "image" => {
+            move_to(n, &flip(at));
+            pictures::mirror(n, how)?;
         }
         k => return Err(format!("A {k} cannot be mirrored yet")),
     }
@@ -1027,7 +1032,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1189,7 +1194,7 @@ impl Doc {
                 add(key, value);
             }
         }
-        for (key, value) in plates::properties(n) {
+        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)) {
             add(&key, value);
         }
         match kind {

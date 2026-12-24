@@ -45,6 +45,8 @@ pub(crate) mod cleanup;
 pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
+#[path = "pictures.rs"]
+pub(crate) mod pictures;
 #[path = "figures.rs"]
 pub(crate) mod figures;
 #[path = "convert.rs"]
@@ -235,6 +237,7 @@ struct Doc {
     owners: Vec<u32>,
     /// The dimensions on a board, for drawing them and telling what the mouse is on.
     dimensions: HashMap<u64, dimensions::Dimension>,
+    pictures: pictures::Pictures,
     rules: routing::Rules,
     fans: pair::Fans,
     measured: tune::Measured,
@@ -437,10 +440,12 @@ impl Doc {
         profile.mark("references");
         self.read_looks()?;
         self.dimensions = self.read_dimensions();
+        let (pictures, frames) = self.read_pictures();
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
         let mut passes: [Vec<(Item, u32)>; 9] = Default::default();
+        passes[8].extend(frames);
         let layer_id = |name: &str| self.layers.iter().find(|l| l.name == name).map(|l| l.id);
         let front = layer_id("F.Cu");
         let back = layer_id("B.Cu");
@@ -706,6 +711,7 @@ impl Doc {
         profile.mark("scene_convert");
         let classes = self.classes();
         let mut scene = Scene::new(out);
+        scene.pictures = pictures.into();
         if !classes.is_empty() {
             scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
         }
@@ -810,6 +816,8 @@ impl Doc {
             on.sort_unstable();
             found.splice(0..0, on);
         }
+        // What lies on a picture is easier to miss than the picture.
+        found.extend(self.pictures_at([mm(x), mm(y)], mm(t)));
         Ok(found)
     }
 }
@@ -882,6 +890,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_SHEET => "sheet",
         KB_ITEM_NO_CONNECT => "no_connect",
         KB_ITEM_DIMENSION => "dimension",
+        KB_ITEM_IMAGE => "picture",
         _ => "graphic",
     }
 }
@@ -920,11 +929,14 @@ impl Doc {
     fn copy(&self) -> (&str, Option<&str>) {
         self.here.as_ref().map_or((&self.project, None), |(project, path)| (project, Some(path)))
     }
-    fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
+    fn source(&self, t: Raw) -> R<String> {
         let raw = read(256, |p, n, r| unsafe {
             api().kb_item_sexpr(self.h, 0, t.uuid_hi, t.uuid_lo, p, n, r)
         })?;
-        sexpr::parse(&decode_snapshot(raw)?).map_err(|e| format!("Item parse: {e:?}"))
+        decode_snapshot(raw)
+    }
+    fn expression(&self, t: Raw) -> R<sexpr::Sexpr> {
+        sexpr::parse(&self.source(t)?).map_err(|e| format!("Item parse: {e:?}"))
     }
     fn stage(&self, tx: u64, t: Raw, edit: &Edit) -> R<()> {
         let (h, hi, lo) = (self.h, t.uuid_hi, t.uuid_lo);
@@ -937,6 +949,12 @@ impl Doc {
                 let text = sections::as_filed(&n);
                 return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
             }
+        }
+        if let Edit::Rotate { center, degrees, .. } = edit && t.kind == KB_ITEM_IMAGE {
+            let mut n = self.expression(t)?;
+            pictures::turn(&mut n, *center, *degrees)?;
+            let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
+            return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
         }
         let code = match edit {
             Edit::Move { delta: [x, y], .. } => unsafe {
@@ -1350,6 +1368,7 @@ impl Session for Doc {
         doc.place = self.place.clone();
         doc.fonts = self.fonts.clone();
         doc.looks = self.looks.clone();
+        doc.pictures = self.pictures.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
@@ -1374,6 +1393,7 @@ impl Session for Doc {
         self.scene = doc.scene.take();
         self.owners = std::mem::take(&mut doc.owners);
         self.dimensions = std::mem::take(&mut doc.dimensions);
+        self.pictures = std::mem::take(&mut doc.pictures);
         self.fonts = std::mem::take(&mut doc.fonts);
         self.looks = std::mem::take(&mut doc.looks);
         self.sheet_nets = std::mem::take(&mut doc.sheet_nets);
@@ -1858,6 +1878,9 @@ impl Session for Doc {
                     f.1 = "rule area".into();
                 }
                 let own = self.sheet_settings(&node);
+                if pictures::is(&node) {
+                    fields.retain(|f| f.0 != "Angle");
+                }
                 // A part's fields are what people come for.
                 if matches!(node.key(), "symbol" | "sheet") { last = own } else { fields.extend(own) }
             } else {
