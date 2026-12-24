@@ -1043,6 +1043,8 @@ pub fn both(kind: str, i: u64, j: u64, at: pcbnew.geom.P, layer: u64) -> Violati
 pub struct Schedule {
     pub run: Run
     pub jobs: Vec<Job>
+    air_order: Vec<u64>
+    priority_job: u64
     widths: Vec<i64>
     on: Vec<u64>
     around: Vec<u64>
@@ -1074,10 +1076,35 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
         pads.sort()
     }
     let jobs: Vec<Job> = []
+    let air_order: Vec<u64> = []
+    let priority_job: u64 = 0
     let widths: Vec<i64> = if run.drawing_only { [] } else { width_limits(s, b) }
     for p in 0..PARTS {
         // Art on a technical layer cannot change copper or board topology.
         if run.drawing_only && p >= ONCE { continue }
+        if p == CLUSTERS && !run.whole {
+            priority_job = jobs.len()
+            if !run.all_air && run.air.len() > 1 {
+                let nets = run.air.keys()
+                nets.sort()
+                let largest: u64 = 0
+                for k in 1..nets.len() {
+                    if s.members[nets[k]].len() > s.members[nets[largest]].len() { largest = k }
+                }
+                if s.members[nets[largest]].len() >= 512 {
+                    // Split at net boundaries, retaining the serial net order.
+                    // Only the first range includes isolated zone markers.
+                    if largest > 0 { jobs.push(Job { part: p, from: 0, end: largest }) }
+                    priority_job = jobs.len()
+                    jobs.push(Job { part: p, from: largest, end: largest + 1 })
+                    if largest + 1 < nets.len() { jobs.push(Job { part: p, from: largest + 1, end: nets.len() }) }
+                } else {
+                    jobs.push(Job { part: p, from: 0, end: nets.len() })
+                }
+                air_order = move nets
+                continue
+            }
+        }
         if p == WIDTHS {
             if !widths.is_empty() {
                 for l in 0..b.copper { jobs.push(Job { part: p, from: l, end: l + 1 }) }
@@ -1106,10 +1133,17 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
             from = end
         }
     }
-    Schedule { widths: move widths, run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
+    Schedule { air_order: move air_order, priority_job, widths: move widths, run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
 }
 
 pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
+    if j.part == CLUSTERS {
+        let log: Vec<Violation> = []
+        if j.from == 0 { isolated_fills(mut log, s, b) }
+        if plan.air_order.is_empty() { ratsnest(mut log, plan.run, s, b) }
+        else { air_range(mut log, s, b, plan.air_order[j.from..j.end]) }
+        return log
+    }
     if j.part == WIDTHS {
         let log: Vec<Violation> = []
         connection_width(mut log, plan.run, s, b, plan.widths, j.from)
@@ -1140,15 +1174,9 @@ priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) ->
 /// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
 pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
     let plan = schedule(s, b, change)
-    let run = plan.run
-    // Run the indivisible connectivity job alongside the local geometry
-    // jobs. Restore report order before merging the batches.
-    let clusters_at: u64 = 0
-    if !run.whole && !run.drawing_only {
-        for i in 0..plan.jobs.len() {
-            if plan.jobs[i].part == CLUSTERS { clusters_at = i; break }
-        }
-    }
+    // Overlap the largest airwire tree with independent checks.
+    // Restore the original job order before assembling the report.
+    let clusters_at = plan.priority_job
     if clusters_at != 0 { plan.jobs.swap(0, clusters_at) }
     let parts = std.tasks.par_map_dynamic(plan.jobs, 1, |j: Job| -> Vec<Violation> {
         filtered_job(plan, s, b, j)
@@ -1221,7 +1249,6 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         11 => masks(mut log, run, s, b, on)
         THERMALS => thermals(mut log, run, s, b, on)
         13 => pcbnew.parts.items(mut log, run, s, b, on)
-        CLUSTERS => clusters(mut log, run, s, b)
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
         18 => layer_slivers(mut log, s, b, on, run.sliver_layers, if run.whole { .None } else { .Some(run.sliver_area ?? run.area) })
@@ -2303,8 +2330,8 @@ priv fn loose_ends(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
     }
 }
 
-/// Nets in several pieces, and copper that belongs to no pad.
-priv fn clusters(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
+/// Copper fills that belong to no pad.
+priv fn isolated_fills(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
     let n = b.items.len()
     let root = s.links.root
     for f in 0..s.fills.len() {
@@ -2313,7 +2340,6 @@ priv fn clusters(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         if k.teardrop || k.thieving || b.items[z.item].layers & pcbnew.board.ALL_CU == 0 { continue }
         if !s.rooted[root[n + f]] { add(mut log, b, s, single("isolated_copper", z.item, b.geo.pts[b.geo.prims[z.span.first].first], fill_layer(b, z))) }
     }
-    ratsnest(mut log, run, s, b)
 }
 
 priv fn fill_layer(b: pcbnew.board.Board, z: Slot) -> u64 {
