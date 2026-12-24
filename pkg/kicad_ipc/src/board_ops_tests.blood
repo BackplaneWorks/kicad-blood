@@ -1,0 +1,57 @@
+namespace kicad_ipc
+
+priv fn ops_call(kind: str) -> Call {
+    Call { kind: kind.clone(), client: "human", actor: "", arrived: 0, now: 1 }
+}
+
+test "GetBoardStackup decodes explicit stackup and RefillZones fills a zone atomically" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) (layer "dielectric 1" (type "core") (thickness 1.51) (material "FR4") (epsilon_r 4.5) (loss_tangent 0.02)) (layer "B.Cu" (type "copper") (thickness 0.035)) (copper_finish "ENIG") (dielectric_constraints yes))) (net 0 "") (net 1 "GND") (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")) (footprint "Pad" (layer "F.Cu") (at 10 10) (uuid "00000000-0000-4000-8000-000000000003") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "GND"))) (zone (net 1) (net_name "GND") (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts (xy 2 2) (xy 18 2) (xy 18 18) (xy 2 18)))))"#
+        std.sys.Fs.write("/ops.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, "/ops.kicad_pcb").is_none()
+
+        // GetBoardStackup returns ENIG finish, impedance=true, and 3 stackup layers
+        let rstack = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.GetBoardStackup"), [])
+        assert rstack is .Some(_)
+        if rstack is .Some(rep) {
+            assert rep.code == OK
+            let st = part(rep.body.view_of(), 1)
+            assert text(part(st, 1), 1) == "ENIG"
+            assert uint(part(st, 2), 1) == 1
+            assert every(st, 4).len() == 3
+        }
+
+        // RefillZones writes real filled_polygon into the open board document
+        let rfill = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.RefillZones"), [])
+        if rfill is .Some(rep) { assert rep.code == OK }
+        let after = kicad_doc.render(s.docs[0].src) ?? ""
+        assert after.contains("(filled_polygon")
+    }
+}
+
+test "PlaceFootprintFromLibrary resolves fp-lib-table and places footprint on board" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#
+        let tbl = r#"(fp_lib_table (version 7) (lib (name "Local") (type "KiCad") (uri "${KIPRJMOD}/local.pretty") (options "") (descr "")))"#
+        let fp = r#"(footprint "R_0603" (layer "F.Cu") (property "Reference" "REF**" (at 0 0 0) (layer "F.SilkS")) (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask")))"#
+        std.sys.Fs.make_dir_all("/proj/local.pretty") ?? ()
+        std.sys.Fs.write("/proj/board.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str(tbl)) ?? ()
+        std.sys.Fs.write("/proj/local.pretty/R_0603.kicad_mod", std.bytes.of_str(fp)) ?? ()
+        let s = server("")
+        assert preload(mut s, "/proj/board.kicad_pcb").is_none()
+
+        let req = std.bytes.Bytes.new()
+        let lb = std.bytes.Bytes.new()
+        put_text(mut lb, 1, "Local")
+        put_text(mut lb, 2, "R_0603")
+        put_message(mut req, 2, lb)
+        put_pos(mut req, 3, Pos { x: 15_000_000, y: 25_000_000 })
+        let rpl = dispatch_board_ops(mut s.docs[0], ops_call("kiapi.board.commands.PlaceFootprintFromLibrary"), req.view_of())
+        assert rpl is .Some(_)
+        if rpl is .Some(rep) { assert rep.code == OK && uint(rep.body.view_of(), 1) == 1 }
+        let after = kicad_doc.render(s.docs[0].src) ?? ""
+        assert after.contains("(footprint \"R_0603\"") && after.contains("(at 15 25 0)")
+    }
+}
