@@ -8,6 +8,8 @@ use crate::editors::{
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "bom_variables.rs"]
+mod variables;
 #[path = "symbol_formats.rs"]
 mod formats;
 #[path = "variant_preview.rs"]
@@ -137,6 +139,7 @@ pub(super) struct Table {
     sort: (usize, bool),
     filter: String,
     views: presets::Views,
+    variables: variables::Variables,
     formats: formats::Formats,
     manager: manager::Editor,
     variants: Vec<String>,
@@ -337,6 +340,7 @@ impl Table {
             variants: Vec::new(),
             variant: String::new(),
             preview: None,
+            variables: variables::Variables::default(),
             formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
@@ -414,7 +418,7 @@ impl Table {
                 && reference_filter.is_none_or(|re| re.is_match(name))
         };
         let mut groups: Vec<Vec<usize>> = vec![];
-        let mut known: HashMap<Vec<&str>, usize> = HashMap::new();
+        let mut known: HashMap<Vec<std::borrow::Cow<'_, str>>, usize> = HashMap::new();
         let mut visible = Vec::with_capacity(self.parts.len());
         for (p, part) in self.parts.iter_mut().enumerate() {
             if !part.unit_refs.is_empty() {
@@ -438,7 +442,7 @@ impl Table {
                 groups.push(vec![p]);
                 continue;
             }
-            let key = by.iter().map(|&c| self.of_part(p, c)).collect();
+            let key = by.iter().map(|&c| self.resolved(p, c)).collect();
             let at = *known.entry(key).or_insert(groups.len());
             match groups.get_mut(at) {
                 Some(group) => group.push(p),
@@ -455,7 +459,7 @@ impl Table {
                 }
             }
             QUANTITY => groups.sort_by(|a, b| turned(a.len().cmp(&b.len()))),
-            _ => groups.sort_by(|a, b| turned(order(self.of_part(a[0], c), self.of_part(b[0], c)))),
+            _ => groups.sort_by(|a, b| turned(order(&self.resolved(a[0], c), &self.resolved(b[0], c)))),
         }
         let mut rows = vec![];
         for parts in groups {
@@ -632,6 +636,12 @@ impl Table {
         }
         Ok(out)
     }
+    // Keep row positions stable while typing. Before export, regroup and
+    // refilter because pending edits may change another field's expression.
+    fn export_csv(&mut self) -> String {
+        self.arrange();
+        self.csv()
+    }
     /// The part list as KiCad writes it, of the columns and rows on show.
     fn csv(&self) -> String {
         let format = self.formats.current();
@@ -649,7 +659,7 @@ impl Table {
                 REFERENCE => format.references(&self.texts(&parts, c)),
                 QUANTITY => parts.len().to_string(),
                 NUMBER => number.to_string(),
-                _ => self.texts(&parts, c).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","),
+                _ => self.export_values(&parts, c),
             }));
         }
         out
@@ -763,6 +773,8 @@ impl KicadBloodPane {
         table.manager = manager::Editor::load(&settings["schematic"], variant);
         table.variants = variants;
         table.variant = variant.into();
+        table.variables = variables::Variables::load(&sheets, &settings);
+        table.arrange();
         table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
         Ok(table)
@@ -961,7 +973,7 @@ impl KicadBloodPane {
             }
             Action::Export => {
                 let to = table.export_path();
-                match std::fs::write(&to, table.csv()) {
+                match std::fs::write(&to, table.export_csv()) {
                     Ok(()) => table.note = format!("Wrote {}", to.display()),
                     Err(e) => table.error = format!("{}: {e}", to.display()),
                 }

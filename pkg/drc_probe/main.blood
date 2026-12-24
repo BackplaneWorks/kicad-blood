@@ -43,8 +43,8 @@ pub fn main() -> u8 {
         if args.len() < 1 { return 2 }
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
-        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile") {
-            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile")
+        if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify") {
+            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile", args[2] == "route-verify")
         }
         if args.len() == 4 && args[2] == "repeat-job" {
             return drc_probe.dirty.repeat_job(args[0], args[1], args[3])
@@ -125,6 +125,8 @@ priv fn nudge(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
         for o in spans { if o.first == s.span.first { known = true } }
         if !known { spans.push(s.span) }
     }
+    let tool = b.items[i].machined_hole
+    if tool != pcbnew.rules.NONE { b.geo.slide(tool, d) }
     let hole = b.items[i].hole
     if b.items[i].hr > 0 {
         let known = false
@@ -277,9 +279,10 @@ pub fn compare(path: str, count: str, profile: bool) -> u8 needs { std.sys.Host,
         }
         old = full
     }
+    let mismatch = !profile && out.len() > 0
     if !profile { out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n") }
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
-    0
+    if mismatch { 1 } else { 0 }
 }
 
 /// Compare a single insertion or deletion against a fresh full check.
@@ -306,6 +309,10 @@ priv fn same(mut out: std.bytes.Bytes, b: pcbnew.board.Board, s: pcbnew.drc.Stat
         if !removed && !pcbnew.drc.stale(run, s, b, next) { got.push(line(b, next)) }
     }
     for v in pcbnew.drc.check(s, b, .Some(pcbnew.drc.Change { items, area, prior_nets: .Some(move old_nets) })).found { got.push(line(b, v)) }
+    same_lines(mut out, move want, move got)
+}
+
+priv fn same_lines(mut out: std.bytes.Bytes, move want: Vec<str>, move got: Vec<str>) -> bool {
     got.sort()
     want.sort()
     for j in 0..std.num.max(want.len(), got.len()) {
@@ -477,7 +484,9 @@ pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
 
 /// Refit successive graphic or route moves and merge partial findings. The final
 /// complete check uses independently rebuilt indexes and connectivity.
-pub fn refit(path: str, count: str, route: bool, profile: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+/// With route-verify, replay each accepted move on a separately parsed board
+/// and compare the cumulative report before the next move can hide an error.
+pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 10
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -493,6 +502,12 @@ pub fn refit(path: str, count: str, route: bool, profile: bool) -> u8 needs { st
     let sum = slow
     let moves: u64 = 0
     let rejected: u64 = 0
+    let reference: Vec<pcbnew.board.Board> = []
+    if verify {
+        let copy = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
+        if !drc_probe.check.settings(mut copy, project, base, text) { return 5 }
+        reference.push(move copy)
+    }
     let detail = std.bytes.Bytes.new()
     for i in 0..b.items.len() {
         if moves >= samples { break }
@@ -532,16 +547,36 @@ pub fn refit(path: str, count: str, route: bool, profile: bool) -> u8 needs { st
         let run = pcbnew.drc.affected(s, b, change)
         for v in old { if !pcbnew.drc.stale(run, s, b, v) { partial.push(v.clone()) } }
         old = move partial
+        if verify {
+            nudge(mut reference[0], i, d)
+            let fresh = pcbnew.drc.prepare(mut reference[0], project, dru)
+            let want: Vec<str> = []
+            let got: Vec<str> = []
+            for v in pcbnew.drc.check(fresh, reference[0], .None).found { want.push(line(reference[0], v)) }
+            for v in old { got.push(line(b, v)) }
+            if !same_lines(mut detail, move want, move got) {
+                let diff = detail.to_str() ?? ""
+                std.sys.Stdio.write_out("#mismatch move $moves item $i ${b.items[i].uuid} ${b.items[i].kind}\n$diff") catch { std.sys.IoError { .. } => { return 3 } }
+                return 1
+            }
+        }
     }
     let got: Vec<str> = []
     for v in old { got.push(line(b, v)) }
     let fresh = pcbnew.drc.prepare(mut b, project, dru)
     let want: Vec<str> = []
     for v in pcbnew.drc.check(fresh, b, .None).found { want.push(line(b, v)) }
-    got.sort()
-    want.sort()
-    let ok = got == want
-    if profile { std.sys.Stdio.write_out(detail.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } } }
+    let ok = same_lines(mut detail, move want, move got)
+    if profile || !ok { std.sys.Stdio.write_out(detail.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } } }
     std.sys.Stdio.write_out("#refit $moves update_max_ns $update partial_max_ns $slow total_ns $sum rejected $rejected match $ok\n") catch { std.sys.IoError { .. } => { return 3 } }
     if ok { 0 } else { 1 }
+}
+
+
+test "retained comparisons preserve duplicate markers and ignore ordering" {
+    let out = std.bytes.Bytes.new()
+    assert same_lines(mut out, ["a","b"], ["b","a"])
+    assert out.len() == 0
+    assert !same_lines(mut out, ["a","a"], ["a"])
+    assert (out.to_str() ?? "") == "full a\n"
 }

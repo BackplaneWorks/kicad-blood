@@ -31,6 +31,9 @@ pub struct Thermal {
     /// The pad's own copper, given when it lies just outside the zone. It then
     /// gets a relief only if the apron over the neighbours reaches it.
     pub beside: Vec<Vec<Point>> = []
+    /// The pad's own spokes, in place of the four of `width`: bars like those of
+    /// `thermal_spokes`.
+    pub own_spokes: Vec<Vec<Point>> = []
     /// Optional drilled hole knockout (re-subtracted after adding spokes).
     pub hole: Vec<Vec<Point>> = []
 }
@@ -838,7 +841,13 @@ pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, 
     for t in thermals {
         let connected: Vec<bool> = []
         let count: u64 = 0
-        if t.width > 0 {
+        if !t.own_spokes.is_empty() {
+            for s in t.own_spokes {
+                let ok = point_in_copper(copper, rays, tree, areas, s[3])
+                connected.push(ok)
+                if ok { count += 1 }
+            }
+        } else if t.width > 0 {
             let clearance = thermal_clearance_rings(t, half_steps, max_error)
             let reach = t.radius + t.gap
             for k in 0..4 {
@@ -868,10 +877,86 @@ pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, 
     reports
 }
 
+/// The spokes a custom pad draws for itself (its `gr_vector` lines on the
+/// board), each cut where it leaves the relief. `pad` and `relief` are the pad's
+/// copper bare and grown by the gap.
+pub fn drawn_spokes(lines: Vec<(Point, Point)>, pad: Vec<Obstacle>, relief: Vec<Obstacle>, width: i64, minimum: i64, half_steps: u64, max_error: i64) -> Vec<Vec<Point>> {
+    let inner = main_outline(pad, half_steps, max_error)
+    let outer = main_outline(relief, half_steps, max_error)
+    let half = (width / 2).to_f64()
+    let out: Vec<Vec<Point>> = []
+    if inner.len() < 3 || outer.len() < 3 { return out }
+    for l in lines {
+        let a = l.0
+        let b = l.1
+        if !in_ring(inner, a) {
+            if !in_ring(inner, b) { continue }
+            a = l.1
+            b = l.0
+        }
+        let .Some(end) = leaves(a, b, inner, outer) else { continue }
+        let d = resized(a, end, half)
+        let o = point(-d.y, d.x)
+        let .Some(left) = leaves(point(a.x - d.x - o.x, a.y - d.y - o.y), point(end.x + d.x - o.x, end.y + d.y - o.y), inner, outer) else { continue }
+        let .Some(right) = leaves(point(a.x - d.x + o.x, a.y - d.y + o.y), point(end.x + d.x + o.x, end.y + d.y + o.y), inner, outer) else { continue }
+        let m = resized(point(0, 0), d, minimum.to_f64())
+        out.push([point(a.x + o.x, a.y + o.y), point(a.x - o.x, a.y - o.y), point(left.x + m.x, left.y + m.y),
+            point(end.x + m.x, end.y + m.y), point(right.x + m.x, right.y + m.y)])
+    }
+    out
+}
+
+priv fn main_outline(o: Vec<Obstacle>, half_steps: u64, max_error: i64) -> Vec<Point> {
+    let t = Thermal { center: point(0, 0), radius: 0, gap: 0, width: 0, knockout: o.clone() }
+    let best: Vec<Point> = []
+    let most: i64 = 0
+    for ring in boolean(thermal_clearance_rings(t, half_steps, max_error), [], .Union) {
+        let area = area2([ring.clone()])
+        if area > most { most = area; best = ring.clone() }
+    }
+    best
+}
+
+priv fn resized(a: Point, b: Point, length: f64) -> Point {
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let n = (dx * dx + dy * dy).sqrt()
+    if n == 0.0 { return point(0, 0) }
+    point(std.f64.round(dx * length / n).to_i64(), std.f64.round(dy * length / n).to_i64())
+}
+
+/// Where the line from `a` first meets `outer`, if it meets `inner` as well.
+priv fn leaves(a: Point, b: Point, inner: Vec<Point>, outer: Vec<Point>) -> Option<Point> {
+    if first_crossing(a, b, inner).is_none() { return .None }
+    first_crossing(a, b, outer)
+}
+
+priv fn first_crossing(a: Point, b: Point, ring: Vec<Point>) -> Option<Point> {
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let best: f64 = 2.0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        let ex = (q.x - p.x).to_f64()
+        let ey = (q.y - p.y).to_f64()
+        let den = dx * ey - dy * ex
+        if den == 0.0 { continue }
+        let px = (p.x - a.x).to_f64()
+        let py = (p.y - a.y).to_f64()
+        let t = (px * ey - py * ex) / den
+        let u = (px * dy - py * dx) / den
+        if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 && t < best { best = t }
+    }
+    if best > 1.0 { return .None }
+    .Some(point(a.x + std.f64.round(dx * best).to_i64(), a.y + std.f64.round(dy * best).to_i64()))
+}
+
 /// The four thermal spokes of KiCad's ZONE_FILLER::buildThermalSpokes. Each
 /// is a flat-ended bar from the pad's centre to just beyond the relief; the
 /// point at index 3 is the one tested against the zone's copper.
 priv fn thermal_spokes(t: Thermal, reach: i64) -> Vec<Vec<Point>> {
+    if !t.own_spokes.is_empty() { return t.own_spokes.clone() }
     let round_pad = t.half.x <= 0 || t.half.y <= 0
     let hx = ((if round_pad { t.radius } else { t.half.x }) + reach).to_f64()
     let hy = ((if round_pad { t.radius } else { t.half.y }) + reach).to_f64()

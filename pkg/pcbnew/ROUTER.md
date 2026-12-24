@@ -440,10 +440,13 @@ for each preview in a drag. Discard a refused preview.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.
-  The nearest stationary junction stays fixed. For a loose microvia column,
+  The nearest stationary junction stays fixed. For a loose microvia column or a generated stack,
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
-  trace moves once. Both functions return `Option<ViaDrag>`.
+  trace moves once. Generated stacks also translate their origin. For a
+  staggered stack with an explicit hop per via, the router preserves the
+  UUID of each connecting track and translates both endpoints. Select
+  the stack by any member via. Both functions return `Option<ViaDrag>`.
 - **Commit the via preview.** Supply one fresh UUID per segment in
   `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
   Existing via UUIDs and attributes survive the position edits.
@@ -457,7 +460,9 @@ at drag start. Position rules see the proposed geometry. For backdrilled
 vias, hole-to-hole spacing uses the largest tool on each stack whenever
 the two holes share a layer. Copper clearance uses the enlarged bore only
 on layers reached by machining. A removed annulus cannot carry a trace.
-Generated stacks, attached arcs, ambiguous off-centre taps and
+Straight tracks ending at staggered via centres reroute in the same edit.
+A tap in the interior of a connecting track still prevents the move.
+Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
 Shoving other nets during this gesture remains open.
 
@@ -480,7 +485,7 @@ blood run router_probe.fanout.main -- "$BASE"
 | `gesture` | `backspace1` recorded 334 events, 10 fixes and 9 unfixes. Both final segments matched. |
 | `drag` | The 18-event ultrasound recording matched three removed UUIDs and three added segments by endpoints, layer, width and net. |
 | `via_drag` | Issue 23449 completed 103 events. Four previews were movable. The recording has no committed result or expected cursor positions. |
-| `stack_drag` | Nine moves across four loose stacks preserved relative positions and undid exactly. Four selections across two non-stack boards were refused. The probe uses a 0.075 mm annular minimum for the 0.3 mm vias with 0.15 mm drills. |
+| `stack_drag` | Fifteen via selections across six boards moved and undid exactly, including six generated-stack selections. Four selections across two non-stack boards were refused. Keep the sibling `via_stacks.kicad_pcb` beside `drc_via_stack/`. The probe sets a 0.075 mm annular minimum in memory. |
 | `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
 

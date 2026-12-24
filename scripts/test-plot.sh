@@ -19,6 +19,14 @@ ref=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-di
 if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-bottom "$ref/qa/data/pcbnew/issue24875_fullround/issue24875_fullround"
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom "$ref/qa/data/eeschema/spice_netlists/cmos_not/cmos_not" "$ref/demos/openair-max/One-Air-Max"
+    # Schematics: net class flags, global labels, bus patterns, several root sheets, and old files
+    # with hidden power pins, half-turn arcs and overlapping symbols.
+    sch=()
+    for f in pcbnew/issue23389 pcbnew/issue24286 pcbnew/issue24597 eeschema/issue23719 eeschema/issue18119 eeschema/issue23403 eeschema/issue9673 \
+        eeschema/netlists/issue16915 eeschema/netlists/legacy_power eeschema/spice_netlists/sources; do
+        sch+=("$ref/qa/data/$f/$(basename "$f")")
+    done
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
 fi
 # A board whose font is not installed: the letters it stores, with a warning, same as with the font.
 # Only the font is hidden; the colours still come from the person's KiCad settings.
