@@ -3544,6 +3544,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.array" => Command::CreateArray,
         "edit.array_circle" => return Some(Bulk(bulk::Kind::Ring)),
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
+        "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
