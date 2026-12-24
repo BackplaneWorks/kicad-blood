@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "zone_shapes.rs"]
+pub(crate) mod zone_shapes;
 #[path = "connection.rs"]
 pub(crate) mod connection;
 #[path = "groups.rs"]
@@ -929,6 +931,9 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::MergeZones { .. } => "Merge zones",
+        Edit::CutZone { .. } => "Add zone cutout",
+        Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
@@ -1384,6 +1389,9 @@ impl Session for Doc {
     }
     fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
         Doc::spots(self, ids, parts)
+    }
+    fn merging(&mut self, ids: &[u64]) -> R<zone_shapes::Merging> {
+        Doc::merging(self, ids)
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)

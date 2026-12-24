@@ -17,6 +17,11 @@ pub(super) struct Batch {
     pub made: Vec<usize>,
 }
 
+/// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
+pub(super) fn identity(n: &Sexpr) -> Option<&Sexpr> {
+    n.get("uuid").or_else(|| n.get("tstamp")).or_else(|| n.get("id").filter(|_| n.key() == "group"))
+}
+
 fn same(a: XY, b: XY) -> bool {
     (a[0] - b[0]).hypot(a[1] - b[1]) < 2e-6
 }
@@ -616,6 +621,9 @@ impl Doc {
                 batch.put.push(shape.node(layer, fresh()));
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
+            Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
+            Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
+            Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
             Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height } if board => {
@@ -680,7 +688,7 @@ impl Doc {
     pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
         let mut keys = vec![];
         for n in &batch.put {
-            let identity = n.get("uuid").or_else(|| (n.key() == "group").then(|| n.get("id")).flatten());
+            let identity = identity(n);
             let key = uuid_words(&identity.ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
             if keys.contains(&key) {
                 return Err("Duplicate item UUID".into());
@@ -821,7 +829,7 @@ impl Doc {
         Ok(batch)
     }
 
-    fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+    pub(super) fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         if let Some(field) = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == key) {
             *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
             return Ok(());
