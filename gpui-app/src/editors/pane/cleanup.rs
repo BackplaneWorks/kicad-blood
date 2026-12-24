@@ -1,7 +1,7 @@
 //! Cleanup Tracks & Vias: what to look for, and in which copper. The form works it out after each
 //! choice and says how much of what would go, before anything does.
 use super::*;
-use crate::engine::{cleanup::{Copper, Options, Why}, net_shown};
+use crate::engine::cleanup::{Copper, Options, Why};
 
 const SHORTS: &str = "Tracks and vias that join two nets";
 const TWICE: &str = "Vias and tracks that are there twice, vias in pads";
@@ -28,7 +28,7 @@ impl Form {
         if !self.selected.is_empty() {
             self.tick("Selected now", false);
         }
-        let nets: BTreeSet<String> = self.lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| net_shown(&l.net)).filter(|n| !n.is_empty()).collect();
+        let nets: BTreeSet<String> = self.lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone()).filter(|n| !n.is_empty()).collect();
         let classes: BTreeSet<String> = self.classes.values().map(|c| c.class.clone()).filter(|c| !c.is_empty()).collect();
         self.one("On net", "any", nets);
         self.one("In net class", "any", classes);
@@ -86,7 +86,7 @@ impl Form {
     }
     fn lets_through(&self, l: &Line) -> bool {
         (!self.is("Selected now") || self.selected.contains(&l.id))
-            && self.chosen("On net").is_none_or(|n| net_shown(&l.net) == n)
+            && self.chosen("On net").is_none_or(|n| l.net == n)
             && self.chosen("In net class").is_none_or(|c| self.classes.get(&l.net).is_some_and(|k| k.class == c))
             // A via counts by the layer it starts on, as in KiCad.
             && self.chosen("On layer").is_none_or(|y| l.layers.first().is_some_and(|f| f == y))

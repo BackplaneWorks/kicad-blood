@@ -92,6 +92,10 @@ impl Field {
     fn new(name: impl Into<String>, value: Value) -> Self {
         Self { name: name.into(), value, when: None }
     }
+    /// A choice as it is shown. Nets are as they are read, `/` for the `{slash}` of the file.
+    fn said(&self, choice: &str) -> String {
+        if matches!(self.name.as_str(), "Net" | "On net") { crate::engine::net_shown(choice) } else { choice.to_owned() }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -412,9 +416,10 @@ impl Form {
 
     /// What of the open list goes with what was typed.
     fn found(&self) -> Vec<usize> {
-        let (Some(open), Some(Value::One(all, _))) = (&self.open, self.fields.get(self.active).map(|f| &f.value)) else { return vec![] };
-        let words = open.typed.to_lowercase();
-        (0..all.len()).filter(|&i| all[i].to_lowercase().contains(words.trim())).collect()
+        let Some((open, field)) = self.open.as_ref().zip(self.fields.get(self.active)) else { return vec![] };
+        let Value::One(all, _) = &field.value else { return vec![] };
+        let words = field.said(&open.typed).to_lowercase();
+        (0..all.len()).filter(|&i| field.said(&all[i]).to_lowercase().contains(words.trim())).collect()
     }
     fn press(&mut self, i: usize) {
         self.active = i;
@@ -755,7 +760,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                 let open = form.open.as_ref().filter(|_| active);
                 let shown = match open {
                     Some(o) => format!("{}│", o.typed),
-                    None => all[*at].clone(),
+                    None => field.said(&all[*at]),
                 };
                 let head = div()
                     .id(("bulk-one", i))
@@ -795,7 +800,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                                 .when(n == o.at, |d| d.bg(t.active()))
                                 .hover(|s| s.bg(t.hover()))
                                 .on_mouse_down(MouseButton::Left, click(Action::Pick(to)))
-                                .child(div().truncate().child(all[to].clone())),
+                                .child(div().truncate().child(field.said(&all[to]))),
                         );
                     }
                     col = col.child(list);
@@ -988,6 +993,17 @@ mod tests {
         assert_eq!(f.chosen("On net"), Some("SIG"));
         f.key("left", false, None);
         assert_eq!(f.chosen("On net"), Some("GND"));
+        // A net is found as it is read, and stays what it is in the file.
+        let i = f.active;
+        f.fields[i].value = Value::One(["any", "/VPP{slash}MCLR", "GND"].map(String::from).to_vec(), 2);
+        for typed in ["vpp/m", "P{slash}M"] {
+            f.press(i);
+            assert!(f.key(typed, false, Some(typed)).is_none());
+            f.key("enter", false, None);
+            assert_eq!(f.chosen("On net"), Some("/VPP{slash}MCLR"), "{typed}");
+            f.turn(false);
+        }
+        assert_eq!(f.fields[i].said("/VPP{slash}MCLR"), "/VPP/MCLR");
         let mut f = form(Kind::Layers);
         set(&mut f, "F.Cu", "B.Cu");
         assert_eq!(f.edit().unwrap().1, "2 items on these layers. What is on B.Cu stays there too");

@@ -738,6 +738,17 @@ struct Prompt {
     at: Option<usize>,
 }
 impl Prompt {
+    /// Whether the choices are nets of the board, which are shown as they are read.
+    fn of_nets(&self) -> bool {
+        !self.choices.is_empty() && match &self.ask {
+            Ask::Option(Opt::Net) | Ask::PlanNet { .. } | Ask::PlanNets { .. } | Ask::PlanSplit { .. } => true,
+            Ask::Property { fields, index, .. } => fields[*index].0 == "Net",
+            _ => false,
+        }
+    }
+    fn said(&self, text: &str) -> String {
+        if self.of_nets() { crate::engine::net_shown(text) } else { text.to_owned() }
+    }
     fn matches(&self) -> Vec<&String> {
         match &self.ask {
             Ask::Find if self.typed => return find::ranked(&self.choices, &self.value),
@@ -749,8 +760,8 @@ impl Prompt {
             Ask::With { .. } | Ask::ClassNets { .. } => return self.choices.iter().collect(),
             _ => {}
         }
-        let want = if self.typed { self.value.trim().to_lowercase() } else { String::new() };
-        self.choices.iter().filter(|c| c.to_lowercase().contains(&want)).collect()
+        let want = if self.typed { self.said(self.value.trim()).to_lowercase() } else { String::new() };
+        self.choices.iter().filter(|c| self.said(c).to_lowercase().contains(&want)).collect()
     }
     /// The choice Enter takes. Emptied, it means none at all.
     fn choice(&self) -> Option<usize> {
@@ -759,7 +770,7 @@ impl Prompt {
         }
         let value = self.value.trim();
         let found = self.matches();
-        self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| {
+        self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| found.iter().position(|c| self.said(c) == self.said(value))).or_else(|| {
             // A figure is meant as it is typed, whatever it is the beginning of.
             let figure = matches!(&self.ask, Ask::Option(o) if o.is_size());
             (self.typed && !figure && !value.is_empty() && !found.is_empty()).then_some(0)
@@ -2639,6 +2650,7 @@ impl KicadBloodPane {
                 self.sync();
             }
             "backspace" => {
+                prompt.value = prompt.said(&prompt.value);
                 prompt.value.pop();
                 (prompt.typed, prompt.at) = (true, None);
                 prompt.preview();
@@ -4343,7 +4355,7 @@ impl Render for KicadBloodPane {
             const ROWS: usize = 12;
             let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(found.len().saturating_sub(ROWS));
             let list = found.iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
-                let name = (*name).clone();
+                let name = prompt.said(name);
                 div()
                     .id(("choice", i))
                     .px_2()
@@ -4381,7 +4393,7 @@ impl Render for KicadBloodPane {
                         .flex()
                         .gap_2()
                         .child(div().text_color(theme.dim()).child(title))
-                        .child(format!("{}|", prompt.value)),
+                        .child(format!("{}|", prompt.said(&prompt.value))),
                 )
                 .when(!prompt.choices.is_empty(), |d| d.child(list)),
             );
@@ -5034,6 +5046,14 @@ mod tests {
         assert_eq!(p.answer(), "GND");
         p.value = String::new();
         assert_eq!(p.answer(), "");
+        // A slash of the net's own name is typed as it is read. The answer is the net as the file has it.
+        let choices = ["/VPP{slash}MCLR", "/VPP{slash}MCLR2", "GND"].map(String::from).to_vec();
+        let mut p = Prompt { ask: Ask::Option(Opt::Net), value: "/VPP{slash}MCLR".into(), choices, typed: false, at: None };
+        assert_eq!((p.said(&p.value), p.answer()), ("/VPP/MCLR".into(), "/VPP{slash}MCLR".into()));
+        for typed in ["vpp/mclr", "/VPP/MCLR", "/VPP{slash}MCLR"] {
+            (p.value, p.typed, p.at) = (typed.into(), true, None);
+            assert_eq!((p.matches().len(), p.answer().as_str()), (2, "/VPP{slash}MCLR"), "{typed}");
+        }
         // 0.1 is not the beginning of 0.15.
         let choices = ["0.15 mm", "0.2 mm"].map(String::from).to_vec();
         let mut p = Prompt { ask: Ask::Option(Opt::TrackWidth), value: "0.1".into(), choices, typed: true, at: None };

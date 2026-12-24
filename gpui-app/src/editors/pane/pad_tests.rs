@@ -51,23 +51,6 @@ fn a_pad_is_changed_only_when_something_is() {
 }
 
 #[test]
-fn a_net_is_shown_as_it_is_read_and_kept_as_it_is() {
-    let mut f = form();
-    f.pads.nets = vec!["/VPP{slash}MCLR".into(), "A".into()];
-    f.lay_out(&[]);
-    f.settle();
-    // "B" of this pad is no net of the board, and still there to choose.
-    assert_eq!(f.chosen(NET), Some("B"));
-    assert_eq!(f.edit().unwrap_err(), "Nothing is changed yet");
-    set(&mut f, NET, "/VPP/MCLR");
-    assert_eq!(made(&f).1.net, "/VPP{slash}MCLR");
-    turn(&mut f, SHAPE, "circle");
-    assert_eq!((f.chosen(NET), made(&f).1.net.as_str()), (Some("/VPP/MCLR"), "/VPP{slash}MCLR"));
-    set(&mut f, NET, "A");
-    assert_eq!(made(&f).1.net, "A");
-}
-
-#[test]
 fn the_rows_follow_the_type_and_shape() {
     let mut f = form();
     set(&mut f, LOCAL[0], "0.3");

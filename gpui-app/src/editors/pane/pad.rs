@@ -1,6 +1,6 @@
 //! Pad Properties: everything of one pad of a part on the board, and the pads like it when asked.
 use super::*;
-use crate::engine::{length, net_shown, pads::{self, Finish, Look, Machining, Push}, teardrops::share};
+use crate::engine::{length, pads::{self, Finish, Look, Machining, Push}, teardrops::share};
 
 #[derive(Default)]
 pub(super) struct Pads {
@@ -114,7 +114,7 @@ impl Form {
         let f = v.face(layer);
         let names: Vec<String> = self.pads.looks.iter().enumerate().map(|(i, l)| {
             let name = if l.number.is_empty() { format!("{} without a number", i + 1) } else { l.number.clone() };
-            if l.net.is_empty() { name } else { format!("{name} · {}", net_shown(&l.net)) }
+            if l.net.is_empty() { name } else { format!("{name} · {}", crate::engine::net_shown(&l.net)) }
         }).collect();
         let (hole, joined) = (pads::KINDS[v.kind].2, pads::KINDS[v.kind].3);
         if names.len() > 1 {
@@ -125,11 +125,11 @@ impl Form {
         }
         if joined {
             let mut nets = vec!["no net".to_owned()];
-            if !v.net.is_empty() && !self.pads.nets.contains(&v.net) {
-                self.pads.nets.push(v.net.clone());
+            nets.extend(self.pads.nets.iter().cloned());
+            if !v.net.is_empty() && !nets.contains(&v.net) {
+                nets.push(v.net.clone());
             }
-            nets.extend(self.pads.nets.iter().map(|n| net_shown(n)));
-            let now = self.pads.nets.iter().position(|n| *n == v.net).map_or(0, |i| i + 1);
+            let now = if v.net.is_empty() { 0 } else { nets.iter().skip(1).position(|n| *n == v.net).map_or(0, |i| i + 1) };
             self.pick_of(NET, nets, now);
         }
         self.pick_of(TYPE, pads::KINDS.iter().map(|k| k.1.to_owned()).collect(), v.kind);
@@ -264,7 +264,7 @@ impl Form {
             v.number = self.typed(NUMBER)?.to_owned();
         }
         if let Some(i) = self.index_of(NET) {
-            v.net = if i == 0 { String::new() } else { self.pads.nets.get(i - 1).cloned().unwrap_or_default() };
+            v.net = if i == 0 { String::new() } else { self.chosen(NET).unwrap_or_default().to_owned() };
         }
         for i in 0..2 {
             read(AT[i], &mut v.at[i], length)?;
