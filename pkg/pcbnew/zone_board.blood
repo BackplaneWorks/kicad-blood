@@ -570,6 +570,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
     // Pads that got a relief, to give a pad its twin covers no spokes of its own.
     let relieved: Vec<(u64, i64)> = []
     let drawn: Set<((i64, i64, i64, i64), (i64, i64, i64, i64))> = Set.new()
+    let cut: Map<((i64, i64), (i64, i64), u64), Vec<(u64, u64, u64, u64)>> = Map.new()
     // Pruning runs over one minimum width of the zones this one touches, and
     // spokes stick out past the edge, so what keeps clear of that strip shapes
     // our edge as well.
@@ -580,7 +581,10 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
     for i in ids {
         if i == id { continue }
         let it = b.items[i]
-        let counts = worst > 0 && it.bb.x0 <= around.x1 && it.bb.x1 >= around.x0 && it.bb.y0 <= around.y1 && it.bb.y1 >= around.y0
+        // KiCad doesn't look at anything whose box is further off than the widest clearance. For pads that is without the margin.
+        let off = if it.kind == .Pad { 500i64 } else { 0i64 }
+        let counts = worst > 0 && it.bb.x0 <= around.x1 - off && it.bb.x1 >= around.x0 + off && it.bb.y0 <= around.y1 - off && it.bb.y1 >= around.y0 + off
+        if worst > 0 && !counts && it.kind != .Zone { continue }
         // Board edge & margin clearance knockouts
         if is_drawn(it.kind) && !on_copper(it, idx.layer) && (pcbnew.board.has(it.layers, pcbnew.board.EDGE) || pcbnew.board.has(it.layers, pcbnew.board.MARGIN)) {
             let is_edge_cut = pcbnew.board.has(it.layers, pcbnew.board.EDGE)
@@ -889,6 +893,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
         }
         // KiCad cuts what lies twice in one place only once (KNOCKOUT_DEDUP).
         if (it.kind is .Track | .Via) && !drawn.insert(((it.at.x, it.at.y, it.end.x, it.end.y), (it.width, it.hr, clearance, it.net.to_i64()))) { continue }
+        let mark = (job.obstacles.len(), far.obstacles.len())
         // A pad of our own net that stays out of a solid zone keeps the zone's own
         // clearance, whatever the net classes say. A hatch treats it like any other pad.
         let kept_out = on_layer && same && it.kind == .Pad && !z.hatch_mode
@@ -930,6 +935,7 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
             exclude_graphic(mut job, b, i, clearance + slack, false)
             continue
         }
+        let first = job.obstacles.len()
         for shape in it.shapes {
             if (shape.mask & idx.layer) == 0 { continue }
             if pcbnew.geom.gap(b.geo,z.area, shape.span, clearance + apron).d <= (clearance + apron).to_f64() {
@@ -939,9 +945,39 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
                     exclude_drawn(mut job, b, it, shape.span, clearance + slack, 0)
                     if it.kind == .Track && it.at == it.end { job.obstacles[job.obstacles.len() - 1].uncounted = 0 }
                 }
-            } else if counts {
+            } else if counts && !kept_out {
                 if it.kind == .Pad { exclude_pad(mut far, b, it, shape.span, clearance + slack) } else { exclude_drawn(mut far, b, it, shape.span, clearance + slack, 0) }
             }
+        }
+        if it.kind is .Pad | .Track | .Arc | .Via && !kept_out {
+            // The same goes for a pad with a twin of the same net, and for a track that runs back over itself.
+            let end = if it.kind is .Track | .Arc { it.end } else { it.at }
+            let key = (std.num.min((it.at.x, it.at.y), (end.x, end.y)), std.num.max((it.at.x, it.at.y), (end.x, end.y)), it.net)
+            let last = (job.obstacles.len(), far.obstacles.len())
+            let twin = false
+            for q in cut.lookup(key) ?? [] {
+                if q.1 - q.0 != last.0 - mark.0 || q.3 - q.2 != last.1 - mark.1 { continue }
+                let alike = true
+                for k in 0..q.1 - q.0 { if job.obstacles[q.0 + k] != job.obstacles[mark.0 + k] { alike = false } }
+                for k in 0..q.3 - q.2 { if far.obstacles[q.2 + k] != far.obstacles[mark.1 + k] { alike = false } }
+                if alike { twin = true }
+            }
+            if twin {
+                job.obstacles.truncate(mark.0)
+                far.obstacles.truncate(mark.1)
+            } else {
+                let runs = cut.lookup(key) ?? []
+                runs.push((mark.0, last.0, mark.1, last.1))
+                cut.insert(key, move runs)
+            }
+        }
+        if kept_out && job.obstacles.len() > first {
+            // KiCad takes this out with the reliefs, before the spokes go in, so a spoke may run over it.
+            let own: Vec<pcbnew.polygon.Obstacle> = []
+            for k in first..job.obstacles.len() { own.push(job.obstacles[k].clone()) }
+            job.obstacles.truncate(first)
+            job.thermals.push(pcbnew.polygon.Thermal { center: pt(pcbnew.geom.pt((it.bb.x0 + it.bb.x1) / 2, (it.bb.y0 + it.bb.y1) / 2)),
+                radius: std.num.max(it.bb.x1 - it.bb.x0, it.bb.y1 - it.bb.y0) / 2 + 1000, gap: clearance, width: 0, knockout: move own })
         }
     }
     if r is .Some(rules) {
