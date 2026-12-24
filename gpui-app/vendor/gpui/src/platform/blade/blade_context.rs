@@ -44,6 +44,13 @@ pub struct BladeContext {
 }
 
 impl BladeContext {
+    /// A client that narrowed Vulkan discovery may need to change the
+    /// environment on failure. Keep that path ahead of any X11 workers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn may_retry_driver_discovery() -> bool {
+        AUTO_NARROWED_VK_DRIVER_FILES.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let device_id_forced = match std::env::var("ZED_DEVICE_ID") {
             Ok(val) => parse_pci_id(&val)
