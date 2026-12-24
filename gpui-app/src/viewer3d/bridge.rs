@@ -74,24 +74,67 @@ impl SexcrandrBridge {
     }
 }
 
-// Prefer the host's Blood CLI or the companion beside the renderer. A
-// configured Blood exporter must never delegate to a classic KiCad install.
-fn blood_exporter(renderer: &Path) -> Result<Option<PathBuf>> {
-    let name = format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX);
+// Match the host's packaged runtime layouts. Do not let the Python helper
+// discover a classic kicad-cli from a project directory or the user's PATH.
+fn blood_exporter(renderer: &Path) -> Result<PathBuf> {
     if let Some(path) = env::var_os("KICAD_BLOOD_CLI") {
         let path = std::path::absolute(path)?;
         ensure!(path.is_file(), "Missing Blood exporter {}", path.display());
-        return Ok(Some(path));
+        return Ok(path);
     }
-    Ok(env::current_exe()
-        .ok()
-        .map(|p| p.with_file_name(&name))
-        .into_iter()
-        .chain([renderer.with_file_name(name)])
-        .find(|p| p.is_file()))
+    let root = env::var_os("BACKPLANE_KICAD_BLOOD").map(PathBuf::from);
+    let lib = env::var_os("KICAD_BLOOD_LIB").and_then(|p| std::path::absolute(p).ok());
+    let mut dirs = runtime_dirs(
+        root.as_deref(),
+        lib.as_deref(),
+        &env::current_exe()?,
+        renderer,
+    );
+    if let Some(path) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
+    }
+    find_exporter(dirs).context(
+        "Install blood-kicad-cli beside the editor or set KICAD_BLOOD_CLI to its absolute path.",
+    )
 }
 
-fn configure_exporter(cmd: &mut Command, cli: &Path) {
+fn runtime_dirs(
+    root: Option<&Path>,
+    lib: Option<&Path>,
+    exe: &Path,
+    renderer: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = root.filter(|r| r.is_absolute()) {
+        dirs.extend(["build", "bin", "lib", ""].map(|d| root.join(d)));
+    }
+    if let Some(dir) = lib.and_then(Path::parent) {
+        dirs.push(dir.to_owned());
+    }
+    for dir in [exe, renderer].into_iter().filter_map(Path::parent) {
+        dirs.extend([dir.join("kicad-blood"), dir.to_owned()]);
+    }
+    dirs
+}
+
+fn find_exporter(dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    let name = format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX);
+    dirs.into_iter()
+        .map(|d| d.join(&name))
+        .find(|p| p.is_file())
+}
+
+fn configure_exporter(cmd: &mut Command, cli: &Path, renderer: &Path) {
+    // Desktop can ship the mesher beside Studio, outside the Blood subdirectory.
+    if env::var_os("BACKPLANE_STEP2GLB").is_none() {
+        let name = format!("backplane-step2glb{}", env::consts::EXE_SUFFIX);
+        if let Some(path) = [cli.with_file_name(&name), renderer.with_file_name(&name)]
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            cmd.env("BACKPLANE_STEP2GLB", path);
+        }
+    }
     cmd.env_remove("BLOOD_KICAD_BRIDGE")
         .env("BACKPLANE_KICAD_CLI", cli)
         .env("KICAD_CLI", cli)
@@ -166,7 +209,7 @@ pub(super) struct Scene {
 struct CachedScene {
     source: PathBuf,
     helper: PathBuf,
-    exporter: Option<PathBuf>,
+    exporter: PathBuf,
     text: Arc<str>,
     info: Value,
 }
@@ -314,11 +357,7 @@ impl Scene {
                 .arg("prepare")
                 .arg("--pcb")
                 .arg(&pcb);
-            if let Some(cli) = exporter.as_deref() {
-                configure_exporter(&mut cmd, cli);
-            } else if let Some(cli) = env::var_os("KICAD_CLI") {
-                cmd.arg("--kicad-cli").arg(cli);
-            }
+            configure_exporter(&mut cmd, &exporter, Path::new(&bin));
             use std::{
                 io::{BufRead, BufReader},
                 process::Stdio,
@@ -616,12 +655,33 @@ mod tests {
     }
 
     #[test]
+    fn packaged_runtime_prefers_configured_blood_and_ignores_classic_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exe = root.join("app");
+        let dirs = || runtime_dirs(Some(root), None, &exe, &exe);
+        fs::write(
+            root.join(format!("kicad-cli{}", env::consts::EXE_SUFFIX)),
+            [],
+        )
+        .unwrap();
+        assert!(find_exporter(dirs()).is_none());
+        for sub in ["kicad-blood", "bin", "build"] {
+            let dir = root.join(sub);
+            fs::create_dir(&dir).unwrap();
+            let cli = dir.join(format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX));
+            fs::write(&cli, []).unwrap();
+            assert_eq!(find_exporter(dirs()), Some(cli));
+        }
+    }
+
+    #[test]
     fn blood_exporter_overrides_helper_discovery_without_classic_bridge() {
         let path = Path::new("tools with spaces/blood-kicad-cli");
         let mut cmd = Command::new("python");
         cmd.env("BACKPLANE_KICAD_CLI", "classic")
             .env("BLOOD_KICAD_BRIDGE", "classic");
-        configure_exporter(&mut cmd, path);
+        configure_exporter(&mut cmd, path, Path::new("studio"));
         for name in ["BACKPLANE_KICAD_CLI", "KICAD_CLI"] {
             assert!(
                 cmd.get_envs()
@@ -658,7 +718,7 @@ mod tests {
                 Arc::new(CachedScene {
                     source: name.into(),
                     helper: "cli.py".into(),
-                    exporter: None,
+                    exporter: "blood-kicad-cli".into(),
                     text: "".into(),
                     info: Value::Null,
                 }),
@@ -700,7 +760,7 @@ mod tests {
         let cached = CachedScene {
             source: PathBuf::new(),
             helper: PathBuf::new(),
-            exporter: None,
+            exporter: "blood-kicad-cli".into(),
             text: "board".into(),
             info: serde_json::json!({"scene_json":file,"inputs":{(model.to_str().unwrap()):null},"assets":["top.png"]}),
         };

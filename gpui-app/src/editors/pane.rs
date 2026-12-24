@@ -611,12 +611,20 @@ impl Prompt {
     }
 }
 
-/// An agent's open transaction. It can be rolled back whole, whatever others did meanwhile,
-/// because undo is kept per actor.
+/// A staged schematic edit belongs to a file and an instance, regardless of
+/// which sheet is visible when EndCommit arrives.
+struct PendingEdit {
+    path: PathBuf,
+    instance: Option<(String, String)>,
+    revision: u64,
+    edit: Edit,
+}
+
 struct Transaction {
     actor: String,
     mode: EditorMode,
     edits: usize,
+    pending: Vec<PendingEdit>,
 }
 
 pub struct KicadBloodPane {
@@ -1401,8 +1409,23 @@ impl KicadBloodPane {
             });
         }
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        let _turn = sheet.doc.turn()?;
         let (ids, area) = sheet.reach(edit);
         sheet.shared.allows(actor, &ids, area)?;
+        if mode == EditorMode::Schematic && let Some(id) = tx {
+            if matches!(edit, Edit::Annotate | Edit::UpdateFromSchematic { .. }) {
+                return Err("Run project-wide operations outside the sheet transaction".into());
+            }
+            let transaction = self.transactions.get_mut(&id).ok_or("No such transaction")?;
+            transaction.pending.push(PendingEdit {
+                path: sheet.doc.path().to_owned(),
+                instance: self.hierarchy.active_instance(),
+                revision: sheet.doc.revision(),
+                edit: edit.clone(),
+            });
+            transaction.edits += 1;
+            return Ok(ids);
+        }
         let made = sheet.doc.apply_actor(actor, edit)?;
         sheet.shared.record(actor, op_name(edit), made.clone());
         if let Some(tx) = tx.and_then(|id| self.transactions.get_mut(&id)) {
@@ -2772,6 +2795,63 @@ impl KicadBloodPane {
             Err(e) => request.reply_err(e),
         }
     }
+    /// Hold the same reentrant turn as the native IPC bridge across all sheets.
+    /// A person may have edited a sheet or taken a lease since staging.
+    fn commit_sheets(&mut self, tx: &Transaction) -> Result<(), String> {
+        if tx.pending.is_empty() {
+            return Ok(());
+        }
+        let _turn = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Schematic closed")?.doc.turn()?;
+        let mut sheets: HashMap<_, _> = self.open_schematics()
+            .map(|s| (s.doc.path().to_owned(), s)).collect();
+        for p in &tx.pending {
+            let sheet = sheets.get_mut(&p.path).ok_or("A transaction sheet was closed")?;
+            let _guard = sheet.doc.turn()?;
+            if sheet.doc.revision() != p.revision || sheet.doc.written_elsewhere() {
+                return Err(format!("{} changed during the transaction", p.path.display()));
+            }
+            let (ids, area) = sheet.reach(&p.edit);
+            sheet.shared.allows(&tx.actor, &ids, area)?;
+        }
+        let mut applied = Vec::new();
+        let result = (|| -> Result<(), String> {
+            for p in &tx.pending {
+                let sheet = sheets.get_mut(&p.path).unwrap();
+                if let Some((project, instance)) = &p.instance {
+                    sheet.doc.show_copy(project, instance)?;
+                }
+                let before = sheet.doc.revision();
+                let made = sheet.doc.apply_actor(&tx.actor, &p.edit)?;
+                // A no-op created no history entry. Undoing it would pop an earlier edit.
+                if sheet.doc.revision() != before {
+                    applied.push((p, made));
+                }
+            }
+            Ok(())
+        })();
+        let mut failures = Vec::new();
+        if let Err(reason) = result {
+            failures.push(reason);
+            for (p, _) in applied.iter().rev() {
+                if let Err(e) = sheets.get_mut(&p.path).unwrap().doc.undo_actor(&tx.actor) {
+                    failures.push(format!("Rollback failed on {}: {e}", p.path.display()));
+                }
+            }
+        } else {
+            for (p, made) in applied {
+                let sheet = sheets.get_mut(&p.path).unwrap();
+                let area = sheet.reach(&p.edit).1;
+                sheet.shared.record(&tx.actor, op_name(&p.edit), made);
+                sheet.shared.mark(&tx.actor, area);
+            }
+        }
+        for path in tx.pending.iter().map(|p| &p.path).collect::<HashSet<_>>() {
+            if let Err(e) = sheets.get_mut(path).unwrap().refresh() {
+                failures.push(format!("Refresh failed on {}: {e}", path.display()));
+            }
+        }
+        if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+    }
     fn close(&mut self, id: u64, actor: &str) -> Result<Transaction, String> {
         match self.transactions.get(&id) {
             Some(tx) if tx.actor == actor => Ok(self.transactions.remove(&id).expect("just found")),
@@ -2819,6 +2899,31 @@ impl KicadBloodPane {
             CameraGet | CameraSet { .. } | CameraFit | SelectionGet | SelectionSet { .. } | HighlightSet { .. }
                 | HighlightClear | MarkersSet { .. } | MarkersClear | SubscribeEvents { .. }
         );
+        // Resolve only known hierarchy nodes, never a caller-supplied file on disk.
+        let mut document = document;
+        if let EditApply { params, .. } = &command
+            && let Some(path) = params.get("sheet_path")
+        {
+            let path = path.as_str().ok_or("Expected a schematic sheet path")?;
+            let tree = self.hierarchy.tree.as_ref().ok_or("No schematic hierarchy is open")?;
+            let mut matches = tree.nodes.iter().filter(|n| n.instance_path == path
+                || tree.kicad_instance_path(n) == path || n.name == path || n.file == Path::new(path)
+                || n.file.file_name().is_some_and(|f| f == path));
+            let node = matches.next().ok_or("Unknown schematic sheet")?;
+            if matches.next().is_some() {
+                return Err("Ambiguous sheet name, specify the instance path".into());
+            }
+            if let Some(name) = document.as_deref()
+                && !matches!(name, "sch" | "schematic")
+                && ![&tree.root_file, &node.file].iter().any(|p| p.as_path() == Path::new(name)
+                    || p.file_name().is_some_and(|f| f == name))
+            {
+                return Err("The sheet does not match the requested document".into());
+            }
+            let (file, instance) = (node.file.clone(), node.instance_path.clone());
+            self.activate_schematic_sync(&file, Some(&instance))?;
+            document = Some(file.to_string_lossy().into_owned());
+        }
         // If IPC names a parked schematic sheet, swap it into the active Schematic slot transparently.
         if let Some(doc_name) = document.as_deref() {
             let parked_match = self
@@ -2952,17 +3057,21 @@ impl KicadBloodPane {
                     return Err(format!("{actor} already has a transaction open"));
                 }
                 self.transaction_count += 1;
-                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0 });
+                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0, pending: Vec::new() });
                 Ok(json!({ "tx_id": self.transaction_count }))
             }
             TxCommit { tx_id } => {
-                let tx = self.close(tx_id, &actor)?;
+                let tx = self.close(if tx_id == 0 { tx.unwrap_or(0) } else { tx_id }, &actor)?;
+                self.commit_sheets(&tx)?;
                 Ok(json!({ "edits": tx.edits }))
             }
             TxRollback { tx_id } => {
-                let tx = self.close(tx_id, &actor)?;
-                for _ in 0..tx.edits {
-                    self.history_agent(tx.mode, &actor, false)?;
+                let tx = self.close(if tx_id == 0 { tx.unwrap_or(0) } else { tx_id }, &actor)?;
+                // Schematic edits are still pending. Only board edits have live history.
+                if tx.mode != EditorMode::Schematic {
+                    for _ in 0..tx.edits {
+                        self.history_agent(tx.mode, &actor, false)?;
+                    }
                 }
                 Ok(json!({ "undone": tx.edits }))
             }
@@ -3011,6 +3120,9 @@ impl KicadBloodPane {
                 fields.insert("op".into(), op.into());
                 let mode = target?;
                 let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+                if mode == EditorMode::Schematic && let Some((project, path)) = self.hierarchy.active_instance() {
+                    sheet.doc.show_copy(&project, &path)?;
+                }
                 let bad = |e: serde_json::Error| e.to_string();
                 if let Some(ids) = fields.get_mut("ids") {
                     *ids = json!(sheet.resolve(serde_json::from_value(ids.take()).map_err(bad)?)?);
@@ -3021,7 +3133,11 @@ impl KicadBloodPane {
                 let edit: Edit = serde_json::from_value(params).map_err(bad)?;
                 let ids = self.apply_agent(mode, &actor, tx, &edit)?;
                 let uuids = self.sheets.get(&mode).map(|s| s.uuids(&ids));
-                Ok(json!({ "ids": ids, "uuids": uuids }))
+                let mut reply = json!({ "ids": ids, "uuids": uuids });
+                if tx.is_some() && mode == EditorMode::Schematic {
+                    reply["staged"] = json!(true);
+                }
+                Ok(reply)
             }
             // What and where the named items are.
             Raw { cmd, params } if cmd == "items.get" => {
