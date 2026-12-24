@@ -7,6 +7,7 @@
 pub mod command_palette;
 pub mod erc_drc_panel;
 pub mod export_dialog;
+pub mod icons;
 pub mod layers_panel;
 pub mod properties_panel;
 pub mod selection_filter;
