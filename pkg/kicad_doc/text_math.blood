@@ -1,0 +1,984 @@
+/// Expressions in texts, `@{...}`: numbers with units and prefixes, strings, comparisons and functions.
+/// One that cannot be worked out stays as it is written.
+namespace kicad_doc.text_math
+
+/// What an expression can ask that is not in its text.
+pub struct World {
+    /// Seconds since 1970, or 0 when nobody looked at a clock.
+    pub now: i64 = 0
+    /// Local time is this many seconds ahead of UTC, from each moment on. Empty when nobody asked.
+    pub zone: Vec<(i64, i64)> = []
+    /// What the functions of version control answered, by name and arguments.
+    pub answers: Map<str, str> = Map.new()
+}
+
+/// A question for the version control the file is in.
+pub struct Asked { pub name: str, pub args: Vec<str> }
+
+pub fn Asked.key(a: Asked) -> str { "${a.name}\u{1f}${std.text.join(a.args, "\u{1f}")}" }
+
+enum Worth { Number(f64), Words(str) }
+
+@derive(Copy, Eq)
+priv enum Sign { End, Number, Words, Name, Open, Shut, Comma, Plus, Minus, Times, Over, Rest, Power, Less, More, AtMost, AtLeast, Same, Other }
+
+priv struct Reckoner {
+    s: Vec<u32>
+    i: u64 = 0
+    // The sign in hand, with its number or words.
+    sign: Sign = .End
+    number: f64 = 0.0
+    words: str = ""
+    broken: bool = false
+    asked: Vec<Asked> = []
+}
+
+priv const UNITS: [(str, f64); 15] = [
+    ("thou", 0.0254), ("deg", 1.0), ("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("mil", 0.0254), ("mils", 0.0254), ("um", 0.001),
+    ("ps", 1.0), ("fs", 1.0), ("\"", 25.4), ("°", 1.0), ("ps/mm", 1.0), ("ps/cm", 1.0), ("ps/in", 1.0),
+]
+// Prefixes by their letter; the micro sign and the Greek mu are both in use.
+priv const PREFIXES: [(u32, f64); 17] = [
+    (97, 1e-18), (102, 1e-15), (112, 1e-12), (110, 1e-9), (117, 1e-6), (181, 1e-6), (956, 1e-6), (109, 1e-3), (82, 1.0), (70, 1.0),
+    (107, 1e3), (75, 1e3), (77, 1e6), (71, 1e9), (84, 1e12), (80, 1e15), (69, 1e18),
+]
+
+fn endless() -> f64 { 1e308 * 10.0 }
+
+fn is_space(c: u32) -> bool {
+    c == 32 || c >= 9 && c <= 13 || c == 0xa0 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+fn is_figure(c: u32) -> bool { c >= 48 && c <= 57 }
+fn is_written(c: u32) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 128 && c != 0xfffd && !is_space(c) }
+
+fn spelled(cs: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in cs { push_letter(mut out, c) }
+    out.into_str_lossy()
+}
+
+fn push_letter(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    if c < 0x800 { out.push_byte((0xc0 | c >> 6).to_u8()) } else {
+        if c < 0x10000 { out.push_byte((0xe0 | c >> 12).to_u8()) } else {
+            out.push_byte((0xf0 | c >> 18).to_u8())
+            out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        }
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+    }
+    out.push_byte((0x80 | (c & 63)).to_u8())
+}
+
+fn length_unit(s: str) -> Option<f64> {
+    for u in UNITS { if u.0 == s { return .Some(u.1) } }
+    .None
+}
+
+// A number the way a whole text is read as one: no blanks and no leading plus.
+fn whole_number(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let low = s.lower()
+    if low == "inf" || low == "infinity" { return .Some(endless()) }
+    if low == "-inf" || low == "-infinity" { return .Some(-endless()) }
+    if s.byte(0) == '+' { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None }
+    }
+    let t = s.clone()
+    // `5.` and `.5` are numbers too.
+    if t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+    if t.starts_with(".") { t = "0$t" }
+    if t.starts_with("-.") { t = "-0${t[1..t.len()]}" }
+    let v = std.num.parse_f64(t.replace(".e", "e").replace(".E", "E")) catch { _ => return .None }
+    if v == endless() || v == -endless() { return .None }
+    .Some(v)
+}
+
+fn Reckoner.at(r: Reckoner, k: u64) -> u32 { if r.i + k < r.s.len() { r.s[r.i + k] } else { 0 } }
+
+fn Reckoner.power_of_ten(r: Reckoner) -> bool {
+    if r.at(0) != 101 && r.at(0) != 69 { return false }
+    is_figure(r.at(if r.at(1) == 43 || r.at(1) == 45 { 2 } else { 1 }))
+}
+
+// The letters and quotes from here on.
+fn Reckoner.run(r: Reckoner) -> str {
+    let k = r.i
+    while k < r.s.len() && (is_written(r.s[k]) || r.s[k] == 34 || r.s[k] == 39) { k += 1 }
+    spelled(r.s[r.i..k])
+}
+
+// A prefix, unless the letters from here on are a unit. R and F mark a decimal point and nothing else.
+fn Reckoner.prefix(r: Reckoner) -> Option<f64> {
+    let c = r.at(0)
+    if !is_written(c) || length_unit(r.run()).is_some() { return .None }
+    if (c == 82 || c == 70) && (is_written(r.at(1)) || r.at(1) == 95) { return .None }
+    for p in PREFIXES { if p.0 == c { return .Some(p.1) } }
+    .None
+}
+
+fn Reckoner.figures(mut r: Reckoner, mut out: Vec<u32>) {
+    while is_figure(r.at(0)) {
+        out.push(r.s[r.i])
+        r.i += 1
+    }
+}
+
+fn Reckoner.read_number(mut r: Reckoner) {
+    let t: Vec<u32> = []
+    let times: Option<f64> = .None
+    r.figures(mut t)
+    if r.at(0) == 46 {
+        t.push(46)
+        r.i += 1
+    } else if !r.power_of_ten() {
+        times = r.prefix()
+        if times is .Some(_) {
+            r.i += 1
+            // 3k3 has its point where the k is.
+            if is_figure(r.at(0)) { t.push(46) }
+        }
+    }
+    r.figures(mut t)
+    if r.power_of_ten() {
+        t.push(101)
+        r.i += 1
+        if !is_figure(r.at(0)) {
+            t.push(r.s[r.i])
+            r.i += 1
+        }
+        r.figures(mut t)
+    }
+    if times is .None {
+        times = r.prefix()
+        if times is .Some(_) { r.i += 1 }
+    }
+    let v: f64 = 0.0
+    if !t.is_empty() && !(t.len() == 1 && t[0] == 46) {
+        let .Some(n) = whole_number(spelled(t)) else { r.broken = true; return }
+        v = n * (times ?? 1.0)
+    }
+    let back = r.i
+    while is_space(r.at(0)) { r.i += 1 }
+    let run = r.run()
+    if length_unit(run) is .Some(u) {
+        v *= u
+        while is_written(r.at(0)) || r.at(0) == 34 || r.at(0) == 39 { r.i += 1 }
+    } else { r.i = back }
+    r.number = v
+    r.sign = .Number
+}
+
+fn hex_figure(c: u32) -> Option<u32> {
+    if is_figure(c) { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+fn Reckoner.read_words(mut r: Reckoner) {
+    let quote = r.at(0)
+    r.i += 1
+    let t: Vec<u32> = []
+    while r.i < r.s.len() && r.s[r.i] != quote {
+        let c = r.s[r.i]
+        if c == 10 { break }
+        r.i += 1
+        if c != 92 || r.i >= r.s.len() { t.push(c); continue }
+        let e = r.s[r.i]
+        r.i += 1
+        if e == 110 { t.push(10) } else if e == 116 { t.push(9) } else if e == 114 { t.push(13) } else if e == 48 { t.push(0) } else if e == 92 || e == 34 || e == 39 {
+            t.push(e)
+        } else if e == 120 {
+            let v: Option<u32> = .None
+            for _ in 0..2 {
+                let .Some(h) = hex_figure(r.at(0)) else { break }
+                v = .Some((v ?? 0) * 16 + h)
+                r.i += 1
+            }
+            if v is .Some(x) { t.push(x) } else { t.push(92); t.push(120) }
+        } else { t.push(92); t.push(e) }
+    }
+    if r.at(0) != quote { r.broken = true; return }
+    r.i += 1
+    r.words = held(t)
+    r.sign = .Words
+}
+
+// Words end at a zero, and after 255 bytes.
+fn held(cs: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(spelled(cs)) {
+        if b == 0 || out.len() == 255 { break }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+fn Reckoner.next(mut r: Reckoner) {
+    while is_space(r.at(0)) { r.i += 1 }
+    if r.i >= r.s.len() { r.sign = .End; return }
+    let c = r.at(0)
+    if is_figure(c) || c == 46 && is_figure(r.at(1)) { r.read_number(); return }
+    if c == 34 || c == 39 { r.read_words(); return }
+    if is_written(c) || c == 95 {
+        let from = r.i
+        while is_written(r.at(0)) || is_figure(r.at(0)) || r.at(0) == 95 { r.i += 1 }
+        r.words = held(r.s[from..r.i])
+        r.sign = .Name
+        return
+    }
+    if r.at(1) == 61 {
+        let two: Option<Sign> = if c == 60 { .Some(.AtMost) } else if c == 62 { .Some(.AtLeast) } else if c == 61 { .Some(.Same) } else if c == 33 { .Some(.Other) } else { .None }
+        if two is .Some(s) { r.i += 2; r.sign = s; return }
+    }
+    r.i += 1
+    r.sign = match c {
+        40 => .Open
+        41 => .Shut
+        44 => .Comma
+        43 => .Plus
+        45 => .Minus
+        42 => .Times
+        47 => .Over
+        37 => .Rest
+        94 => .Power
+        60 => .Less
+        62 => .More
+        _ => { r.broken = true; .End }
+    }
+}
+
+fn number_in(w: Worth) -> Option<f64> { match w { .Number(v) => .Some(v), .Words(s) => whole_number(s) } }
+
+/// A worth as it is shown.
+fn shown_worth(w: Worth) -> str {
+    match w {
+        .Words(s) => s.clone()
+        .Number(v) => {
+            let near_by = away(v)
+            if std.f64.abs(v - near_by) < 1e-10 && std.f64.abs(near_by) < 1e15 { fixed_text(near_by, 0) } else { shortest(v) }
+        }
+    }
+}
+
+// To the nearest whole number, halves away from zero.
+fn away(v: f64) -> f64 {
+    let t = std.f64.trunc(v)
+    if std.f64.abs(v - t) >= 0.5 { t + if v < 0.0 { -1.0 } else { 1.0 } } else if t == 0.0 && v.to_bits() >> 63 == 1 { -0.0 } else { t }
+}
+
+/// `v` with exactly `digits` decimals, rounded like C's printf: the exact binary
+/// value to nearest, ties to even.
+fn push_fixed(mut out: std.bytes.Bytes, v: f64, digits: u64) {
+    let a = v
+    if v.to_bits() >> 63 == 1 {
+        out.push_byte('-')
+        a = -v
+    }
+    let whole = std.f64.floor(a)
+    let frac = a - whole
+    let scale: f64 = 1.0
+    let one: u64 = 1
+    for _ in 0..digits {
+        scale *= 10.0
+        one *= 10
+    }
+    let n = std.f64.floor(frac * scale)
+    // The product may have rounded across an integer; the fused form tells.
+    if std.f64.fma(frac, scale, -n) < 0.0 { n -= 1.0 }
+    let rest = std.f64.fma(frac, scale, -(n + 0.5))
+    let k = n.to_u64()
+    if rest > 0.0 || rest == 0.0 && (if digits == 0 { whole.to_u64() } else { k }) % 2 == 1 { k += 1 }
+    let w = whole.to_u64()
+    if k >= one {
+        w += 1
+        k -= one
+    }
+    out.push_u64(w)
+    if digits == 0 { return }
+    out.push_byte('.')
+    let place = one / 10
+    while place > 0 {
+        out.push_byte('0' + (k / place % 10).to_u8())
+        place /= 10
+    }
+}
+
+fn fixed_text(v: f64, digits: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_fixed(mut b, v, digits)
+    b.into_str_lossy()
+}
+
+/// The fewest digits that are read back as the same number, with an exponent from 1e16 and below 0.0001.
+fn shortest(v: f64) -> str {
+    if v != v { return "-nan" }
+    if v == endless() { return "inf" }
+    if v == -endless() { return "-inf" }
+    let s = "$v"
+    let minus = s.starts_with("-")
+    if minus { s = s[1..s.len()].clone() }
+    // The digits without a point, and the power of ten of the first.
+    let digits: Vec<u8> = []
+    let power: i64 = 0
+    let point: Option<i64> = .None
+    let e = s.len()
+    for i in 0..s.len() { if s.byte(i) == 'e' || s.byte(i) == 'E' { e = i } }
+    for i in 0..e { if s.byte(i) == '.' { point = .Some(digits.len().to_i64()) } else { digits.push(s.byte(i)) } }
+    if e < s.len() { power = std.num.parse_i64(s[(if s.byte(e + 1) == '+' { e + 2 } else { e + 1 })..s.len()]) catch { _ => 0 } }
+    power += (point ?? digits.len().to_i64()) - 1
+    let first: u64 = 0
+    while first + 1 < digits.len() && digits[first] == '0' { first += 1; power -= 1 }
+    let last = digits.len()
+    while last > first + 1 && digits[last - 1] == '0' { last -= 1 }
+    if digits[first] == '0' { return if minus { "-0" } else { "0" } }
+    let out = std.bytes.Bytes.new()
+    if minus { out.push_byte('-') }
+    let n = (last - first).to_i64()
+    if power < -4 || power >= 16 {
+        for i in first..last {
+            if i == first + 1 { out.push_byte('.') }
+            out.push_byte(digits[i])
+        }
+        out.push_str(if power < 0 { "e-" } else { "e+" })
+        let p = if power < 0 { -power } else { power }
+        if p < 10 { out.push_byte('0') }
+        out.push_i64(p)
+        return out.into_str_lossy()
+    }
+    if power < 0 {
+        out.push_str("0.")
+        for _ in 1..(-power).to_u64() { out.push_byte('0') }
+    }
+    for i in 0..n {
+        if power >= 0 && i == power + 1 { out.push_byte('.') }
+        out.push_byte(digits[first + i.to_u64()])
+    }
+    for _ in n..std.num.max(n, power + 1) { out.push_byte('0') }
+    out.into_str_lossy()
+}
+
+/// `digits` decimals of a number of any size.
+fn decimals(v: f64, digits: u64) -> str {
+    if v != v || v == endless() || v == -endless() { return shortest(v) }
+    if digits <= 15 && std.f64.abs(v) < 1e15 { return fixed_text(v, digits) }
+    // The number is m * 2^e. Its digits, lowest first, after `scale` decimals.
+    let bits = v.to_bits()
+    let power = ((bits >> 52) & 2047).to_i64()
+    let m = bits & 0xfffffffffffff
+    if power > 0 { m |= 1 << 52 } else { power = 1 }
+    power -= 1075
+    let scale: u64 = if power < 0 { (-power).to_u64() } else { 0 }
+    let d: Vec<u64> = []
+    while m > 0 { d.push(m % 10); m /= 10 }
+    // Halving is a fifth part of a ten: each step down adds one decimal and times five.
+    for _ in 0..(if power < 0 { scale } else { power.to_u64() }) {
+        let carry: u64 = 0
+        for i in 0..d.len() {
+            let x = d[i] * (if power < 0 { 5 } else { 2 }) + carry
+            d[i] = x % 10
+            carry = x / 10
+        }
+        if carry > 0 { d.push(carry) }
+    }
+    while d.len() <= scale { d.push(0) }
+    if digits < scale {
+        let cut = scale - digits
+        let up = d[cut - 1] > 5
+        if d[cut - 1] == 5 {
+            up = d[cut] % 2 == 1
+            for i in 0..cut - 1 { if d[i] != 0 { up = true } }
+        }
+        d = d.slice(cut, d.len())
+        let i: u64 = 0
+        while up {
+            if i == d.len() { d.push(1); break }
+            up = d[i] == 9
+            d[i] = if up { 0 } else { d[i] + 1 }
+            i += 1
+        }
+        scale = digits
+    }
+    let out = std.bytes.Bytes.new()
+    if bits >> 63 == 1 { out.push_byte('-') }
+    for k in 0..d.len() {
+        let i = d.len() - 1 - k
+        out.push_byte('0' + d[i].to_u8())
+        if i == scale && digits > 0 { out.push_byte('.') }
+    }
+    for _ in scale..digits { out.push_byte('0') }
+    out.into_str_lossy()
+}
+
+// What is left of a over b, exact and with the sign of a.
+fn left_over(a: f64, b: f64) -> f64 {
+    let m = std.f64.abs(b)
+    let r = std.f64.abs(a)
+    if r == endless() || r != r || m != m { return endless() - endless() }
+    while r >= m {
+        let t = m
+        while t * 2.0 <= r { t *= 2.0 }
+        r -= t
+    }
+    if a < 0.0 { -r } else { r }
+}
+
+fn Reckoner.sum(mut r: Reckoner, w: World) -> Worth {
+    let a = r.product(w)
+    while !r.broken && (r.sign == .Plus || r.sign == .Minus) {
+        let how = r.sign
+        r.next()
+        let b = r.product(w)
+        a = r.joined(a, how, b)
+    }
+    a
+}
+
+// Comparisons bind least and go from left to right.
+fn Reckoner.whole(mut r: Reckoner, w: World) -> Worth {
+    let a = r.sum(w)
+    while !r.broken && (r.sign == .Less || r.sign == .More || r.sign == .AtMost || r.sign == .AtLeast || r.sign == .Same || r.sign == .Other) {
+        let how = r.sign
+        r.next()
+        let b = r.sum(w)
+        a = r.joined(a, how, b)
+    }
+    a
+}
+
+fn Reckoner.product(mut r: Reckoner, w: World) -> Worth {
+    let a = r.signed(w)
+    while !r.broken && (r.sign == .Times || r.sign == .Over || r.sign == .Rest) {
+        let how = r.sign
+        r.next()
+        let b = r.signed(w)
+        a = r.joined(a, how, b)
+    }
+    a
+}
+
+// -2^2 is -4, and 2^3^2 is 2^9.
+fn Reckoner.signed(mut r: Reckoner, w: World) -> Worth {
+    if r.broken { return .Number(0.0) }
+    if r.sign == .Plus { r.next(); return r.signed(w) }
+    if r.sign == .Minus { r.next(); let v = r.signed(w); return r.joined(.Number(0.0), .Minus, v) }
+    let a = r.one(w)
+    if r.broken || r.sign != .Power { return a }
+    r.next()
+    let b = r.signed(w)
+    r.joined(a, .Power, b)
+}
+
+fn Reckoner.one(mut r: Reckoner, w: World) -> Worth {
+    match r.sign {
+        .Number => { let v = r.number; r.next(); return .Number(v) }
+        .Words => { let s = r.words.clone(); r.next(); return .Words(s) }
+        .Open => {
+            r.next()
+            let v = r.whole(w)
+            if r.sign != .Shut { r.broken = true; return v }
+            r.next()
+            return v
+        }
+        .Name => {
+            let name = r.words.clone()
+            r.next()
+            if r.sign != .Open { r.broken = true; return .Number(0.0) }
+            r.next()
+            let args: Vec<Worth> = []
+            if r.sign != .Shut {
+                while true {
+                    args.push(r.whole(w))
+                    if r.broken { return .Number(0.0) }
+                    if r.sign == .Shut { break }
+                    if r.sign != .Comma { r.broken = true; return .Number(0.0) }
+                    r.next()
+                }
+            }
+            r.next()
+            if r.broken { return .Number(0.0) }
+            let out = r.call(name, args, w)
+            if out is .Some(v) { return v }
+        }
+        _ => {}
+    }
+    r.broken = true
+    .Number(0.0)
+}
+
+fn Reckoner.joined(mut r: Reckoner, a: Worth, how: Sign, b: Worth) -> Worth {
+    if r.broken { return .Number(0.0) }
+    let (left_words, right_words) = (a is .Words(_), b is .Words(_))
+    if how == .Plus && (left_words || right_words) { return .Words("${shown_worth(a)}${shown_worth(b)}") }
+    if (how == .Same || how == .Other) && left_words && right_words {
+        return .Number(if (shown_worth(a) == shown_worth(b)) == (how == .Same) { 1.0 } else { 0.0 })
+    }
+    let .Some(x) = number_in(a) else { r.broken = true; return .Number(0.0) }
+    let .Some(y) = number_in(b) else { r.broken = true; return .Number(0.0) }
+    if (how == .Over || how == .Rest) && y == 0.0 { r.broken = true; return .Number(0.0) }
+    .Number(match how {
+        .Plus => x + y
+        .Minus => x - y
+        .Times => x * y
+        .Over => x / y
+        .Rest => left_over(x, y)
+        .Power => std.f64.pow(x, y)
+        .Less => if x < y { 1.0 } else { 0.0 }
+        .More => if x > y { 1.0 } else { 0.0 }
+        .AtMost => if x <= y { 1.0 } else { 0.0 }
+        .AtLeast => if x >= y { 1.0 } else { 0.0 }
+        .Same => if x == y { 1.0 } else { 0.0 }
+        _ => if x != y { 1.0 } else { 0.0 }
+    })
+}
+
+/// Preferred values between 100 and 1000: the older series up to E24 are not rounded like those after.
+priv const E24: [u64; 24] = [100, 110, 120, 130, 150, 160, 180, 200, 220, 240, 270, 300, 330, 360, 390, 430, 470, 510, 560, 620, 680, 750, 820, 910]
+
+fn preferred(series: str) -> Option<Vec<f64>> {
+    let up = series.upper()
+    if series.len() < 2 || up.byte(0) != 'E' { return .None }
+    let n = std.num.parse_u64(series[1..series.len()]) catch { _ => return .None }
+    if "E$n" != up || !(n == 3 || n == 6 || n == 12 || n == 24 || n == 48 || n == 96 || n == 192) { return .None }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        // 920 is the one that rounding would have as 919.
+        let v = if n <= 24 { E24[i * (24 / n)].to_f64() } else { away(100.0 * std.f64.pow(10.0, i.to_f64() / n.to_f64())) }
+        out.push(if v == 919.0 { 920.0 } else { v })
+    }
+    .Some(out)
+}
+
+// 0: the nearest, 1: the next above, 2: the next below.
+fn standard_value(v: f64, series: str, way: u64) -> Option<f64> {
+    let .Some(all) = preferred(series) else { return .None }
+    if !(v > 0.0) { return .None }
+    if v == endless() { return .Some(0.0) }
+    let decade = std.f64.floor(std.f64.log10(v))
+    let x = v / std.f64.pow(10.0, decade) * 100.0
+    let scale = std.f64.pow(10.0, decade)
+    if way == 0 {
+        let best = all[0]
+        for a in all { if std.f64.abs(x - a) < std.f64.abs(x - best) { best = a } }
+        return .Some(best / 100.0 * scale)
+    }
+    if way == 1 {
+        for a in all { if a > x { return .Some(a / 100.0 * scale) } }
+        return .Some(all[0] / 100.0 * std.f64.pow(10.0, decade + 1.0))
+    }
+    for k in 0..all.len() { if all[all.len() - 1 - k] < x { return .Some(all[all.len() - 1 - k] / 100.0 * scale) } }
+    .Some(all[all.len() - 1] / 100.0 * std.f64.pow(10.0, decade - 1.0))
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+
+// The Gregorian date of a day after 1970, counted in years that begin in March.
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let day = z - era * 146097
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let rest = day - (365 * year + year / 4 - year / 100)
+    let m = (5 * rest + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    (year + era * 400 + if month <= 2 { 1 } else { 0 }, month, rest - (153 * m + 2) / 5 + 1)
+}
+
+fn day_of(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn padded(n: i64, wide: u64) -> str {
+    let s = "${if n < 0 { -n } else { n }}"
+    while s.len() < (if n < 0 { wide - 1 } else { wide }) { s = "0$s" }
+    if n < 0 { "-$s" } else { s }
+}
+
+/// A day after 1970 in one of KiCad's forms.
+fn show_date(days: i64, form: str) -> str {
+    let (y, m, d) = date_of(days)
+    let (yy, mm, dd) = (padded(y, 4), padded(m, 2), padded(d, 2))
+    if form == "US" || form == "us" { return "$mm/$dd/$yy" }
+    if form == "EU" || form == "european" { return "$dd/$mm/$yy" }
+    let name: str = MONTHS[(m - 1).to_u64()].clone()
+    if form == "long" { return "$name $d, $y" }
+    if form == "short" { return "${name[0..3]} $d, $y" }
+    for f in ["Chinese", "chinese", "CN", "cn", "中文", "Japanese", "japanese", "JP", "jp", "日本語"] { if f == form { return "$y年$mm月$dd日" } }
+    for f in ["Korean", "korean", "KR", "kr", "한국어"] { if f == form { return "$y년 $mm월 $dd일" } }
+    "$yy-$mm-$dd"
+}
+
+// What does not fit in 32 bits counts as the lowest number.
+fn whole_days(v: f64) -> i64 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i64() } else { -2147483648 } }
+
+fn show_time(at: f64, form: str, w: World) -> str {
+    // What does not fit counts as the lowest number.
+    let t = if std.f64.abs(at) < 9.2e18 { at.to_i64() } else { -9223372036854775807 - 1 }
+    let ahead: i64 = if w.zone.is_empty() { 0 } else { w.zone[0].1 }
+    for z in w.zone { if t >= z.0 { ahead = z.1 } }
+    let s = (t % 86400 + ahead + 172800) % 86400
+    let (h, m, sec) = (s / 3600, padded(s / 60 % 60, 2), padded(s % 60, 2))
+    if form == "12h" { return "${if h % 12 == 0 { 12 } else { h % 12 }}:$m:$sec ${if h >= 12 { "PM" } else { "AM" }}" }
+    if form == "HH_MM_SS" || form == "filename" { return "${padded(h, 2)}h${m}m${sec}s" }
+    if form == "short" { return "${padded(h, 2)}:$m" }
+    "${padded(h, 2)}:$m:$sec"
+}
+
+// The whole number a text starts with.
+fn leading_number(s: str) -> Option<i64> {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) >= 9 && s.byte(i) <= 13) { i += 1 }
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus || i < s.len() && s.byte(i) == '+' { i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        v = v * 10 + (s.byte(i) - '0').to_i64()
+        if v > 2147483647 { return .None }
+        i += 1
+    }
+    if i == from { return .None }
+    .Some(if minus { -v } else { v })
+}
+
+fn split_at_first(s: str, a: str, b: str) -> Option<(str, str)> {
+    let k = std.text.find_from(s, a, 0) catch { _ => std.text.find_from(s, b, 0) catch { _ => return .None } }
+    .Some((s[0..k].clone(), s[k + 3..s.len()].clone()))
+}
+
+/// The day a date names.
+fn read_date(s: str) -> Option<i64> {
+    let parts: Vec<i64> = []
+    let order: (u64, u64, u64) = (0, 1, 2)
+    if split_at_first(s, "年", "년") is .Some(a) {
+        if split_at_first(a.1, "月", "월") is .Some(b) {
+            if split_at_first(b.1, "日", "일") is .Some(c) {
+                for x in [a.0.clone(), b.0.clone(), c.0.clone()] { if leading_number(x) is .Some(v) { parts.push(v) } else { return .None } }
+            }
+        }
+    }
+    if parts.is_empty() {
+        let cut: Option<str> = .None
+        for x in ["-", "/", "."] { if cut is .None && s.contains(x) { cut = .Some(x.clone()) } }
+        if cut is .Some(x) {
+            let all = s.split(x)
+            // Nothing after the last mark is no part.
+            let n = if all[all.len() - 1].is_empty() { all.len() - 1 } else { all.len() }
+            for i in 0..n { if leading_number(all[i]) is .Some(v) { parts.push(v) } else { return .None } }
+            if parts.len() == 3 && x == "/" {
+                if parts[0] <= 12 && parts[1] <= 31 { order = (2, 0, 1) } else if parts[1] <= 12 { order = (2, 1, 0) }
+            }
+        } else {
+            if s.len() != 8 { return .None }
+            for i in 0..8 { if s.byte(i) < '0' || s.byte(i) > '9' { return .None } }
+            let n = leading_number(s) ?? 0
+            parts = [n / 10000, n / 100 % 100, n % 100]
+        }
+    }
+    if parts.is_empty() || parts.len() > 3 { return .None }
+    while parts.len() < 3 { parts.push(1) }
+    let (y, m, d) = (parts[order.0], parts[order.1], parts[order.2])
+    if m < 1 || m > 12 || d < 1 { return .None }
+    let last = if m == 12 { 31 } else { day_of(y, m + 1, 1) - day_of(y, m, 1) }
+    if d > last { return .None }
+    .Some(day_of(y, m, d))
+}
+
+// Whether version control has a function of that name with so many arguments.
+fn vcs_takes(name: str, n: u64) -> bool {
+    if !name.starts_with("vcs") { return false }
+    let f: view str = name[3..name.len()]
+    if f == "branch" || f == "author" || f == "authoremail" || f == "committer" || f == "committeremail" { return n == 0 }
+    if f == "identifier" || f == "dirty" || f == "commitdate" { return n <= 1 }
+    if f == "fileauthor" || f == "fileauthoremail" || f == "filecommitter" || f == "filecommitteremail" { return n == 1 }
+    if f == "fileidentifier" || f == "filecommitdate" { return n == 1 || n == 2 }
+    n <= 2 && (f == "nearestlabel" || f == "labeldistance" || f == "dirtysuffix")
+}
+
+fn Reckoner.call(mut r: Reckoner, name: str, args: [Worth], w: World) -> Option<Worth> {
+    let n = args.len()
+    // Without a clock these wait like the questions for version control.
+    if w.now == 0 && n == 0 && (name == "today" || name == "now" || name == "random") || w.zone.is_empty() && name == "timeformat" && (n == 1 || n == 2) {
+        r.asked.push(Asked { name: name.clone(), args: [] })
+        return .None
+    }
+    if n == 0 {
+        if name == "today" { return .Some(.Number((w.now / 86400).to_f64())) }
+        if name == "now" { return .Some(.Number(w.now.to_f64())) }
+        if name == "random" {
+            // Any number will do. This one is the same each time a text is looked at in one run.
+            let x = (w.now.to_u64() ^ r.i * 0x9e3779b9) | 1
+            for _ in 0..4 { x ^= x << 13; x ^= x >> 7; x ^= x << 17 }
+            return .Some(.Number((x >> 11).to_f64() / 9007199254740992.0))
+        }
+    }
+    let said: Vec<str> = []
+    for a in args { said.push(shown_worth(a)) }
+    let first: Option<f64> = if n > 0 { number_in(args[0]) } else { .None }
+    if n >= 1 {
+        if name == "format" || name == "fixed" {
+            let digits: i64 = 2
+            if n > 1 { if number_in(args[1]) is .Some(d) { digits = whole_days(d) } }
+            let .Some(v) = first else { return .None }
+            // More decimals than anyone needs, but KiCad takes them.
+            if digits < 0 || digits > 1000 { return .None }
+            return .Some(.Words(decimals(v, digits.to_u64())))
+        }
+        if name == "currency" {
+            let .Some(v) = first else { return .None }
+            return .Some(.Words("${if n > 1 { said[1].clone() } else { "$$" }}${decimals(v, 2)}"))
+        }
+        if name == "dateformat" {
+            let .Some(v) = first else { return .None }
+            return .Some(.Words(show_date(whole_days(v), if n > 1 { said[1] } else { "ISO" })))
+        }
+        if name == "timeformat" {
+            let .Some(v) = first else { return .None }
+            return .Some(.Words(show_time(v, if n > 1 { said[1] } else { "ISO" }, w)))
+        }
+    }
+    if n == 1 {
+        if name == "datestring" {
+            let .Some(d) = read_date(said[0]) else { return .None }
+            return .Some(.Number(d.to_f64()))
+        }
+        if name == "weekdayname" {
+            let .Some(v) = first else { return .None }
+            let d = whole_days(v) + 3
+            return .Some(.Words(WEEKDAYS[(d - floor_div(d, 7) * 7).to_u64()].clone()))
+        }
+        if name == "upper" { return .Some(.Words(said[0].upper())) }
+        if name == "lower" { return .Some(.Words(said[0].lower())) }
+    }
+    if vcs_takes(name, n) {
+        let q = Asked { name: name.clone(), args: said }
+        if w.answers.lookup(q.key()) is .Some(v) { return .Some(.Words(v)) }
+        r.asked.push(q)
+        return .None
+    }
+    if name == "concat" && n >= 2 { return .Some(.Words(std.text.join(said, ""))) }
+    if n == 2 && (name == "beforefirst" || name == "beforelast" || name == "afterfirst" || name == "afterlast") {
+        // The mark is one byte. That of an accented letter is not looked for: it could only cut another in two.
+        if !said[1].is_empty() && said[1].byte(0) >= 128 { return .Some(.Words(if name == "beforefirst" || name == "afterlast" { said[0].clone() } else { "" })) }
+        let mark = if said[1].is_empty() { " " } else { said[1][0..1].clone() }
+        let bits = said[0].split(mark)
+        let s = said[0].len()
+        let head = bits[0].len()
+        let tail = bits[bits.len() - 1].len()
+        let found = bits.len() > 1
+        return .Some(.Words(if name == "beforefirst" { bits[0].clone() } else if name == "afterlast" { bits[bits.len() - 1].clone() } else if !found { "" } else if name == "beforelast" {
+            said[0][0..s - tail - 1].clone()
+        } else { said[0][head + 1..s].clone() }))
+    }
+    if name == "replace" && n == 3 { return .Some(.Words(if said[1].is_empty() { said[0].clone() } else { said[0].replace(said[1], said[2]) })) }
+    if name == "if" && n == 3 {
+        let .Some(v) = first else { return .None }
+        return .Some(if v != 0.0 { args[1].clone() } else { args[2].clone() })
+    }
+    if (n == 1 || n == 2) && (name == "enearest" || name == "eup" || name == "edown") {
+        let .Some(v) = first else { return .None }
+        let way: u64 = if name == "enearest" { 0 } else if name == "eup" { 1 } else { 2 }
+        let .Some(e) = standard_value(v, if n == 2 { said[1] } else { "E24" }, way) else { return .None }
+        return .Some(.Number(e))
+    }
+    let v: Vec<f64> = []
+    for a in args { if number_in(a) is .Some(x) { v.push(x) } else { return .None } }
+    if n == 0 { return .None }
+    let total: f64 = 0.0
+    let least = v[0]
+    let most = v[0]
+    for x in v {
+        total += x
+        if x < least { least = x }
+        if x > most { most = x }
+    }
+    if name == "sum" { return .Some(.Number(total)) }
+    if name == "avg" { return .Some(.Number(total / n.to_f64())) }
+    if name == "min" { return .Some(.Number(least)) }
+    if name == "max" { return .Some(.Number(most)) }
+    let x = v[0]
+    if name == "round" {
+        let m = std.f64.pow(10.0, if n > 1 { std.f64.trunc(v[1]) } else { 0.0 })
+        return .Some(.Number(away(x * m) / m))
+    }
+    if n == 2 {
+        if name == "pow" { return .Some(.Number(std.f64.pow(x, v[1]))) }
+        if name == "shunt" { return .Some(.Number(if x + v[1] > 0.0 { x * v[1] / (x + v[1]) } else { 0.0 })) }
+    }
+    if n != 1 { return .None }
+    if name == "abs" { return .Some(.Number(std.f64.abs(x))) }
+    if name == "sqrt" { return if x < 0.0 { .None } else { .Some(.Number(std.f64.sqrt(x))) } }
+    if name == "floor" { return .Some(.Number(std.f64.floor(x))) }
+    if name == "ceil" { return .Some(.Number(std.f64.ceil(x))) }
+    if name == "db" { return if x <= 0.0 { .None } else { .Some(.Number(10.0 * std.f64.log10(x))) } }
+    if name == "dbv" { return if x <= 0.0 { .None } else { .Some(.Number(20.0 * std.f64.log10(x))) } }
+    if name == "fromdb" { return .Some(.Number(std.f64.pow(10.0, x / 10.0))) }
+    if name == "fromdbv" { return .Some(.Number(std.f64.pow(10.0, x / 20.0))) }
+    .None
+}
+
+/// Works out the expressions of a text whose variables are filled in. What version control has to
+/// answer first is added to `asked`, and its expression stays.
+pub fn worked_out(s: str, w: World, mut asked: Vec<Asked>) -> str {
+    if !s.contains("@{") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '@' || i + 1 >= s.len() || s.byte(i + 1) != '{' {
+            out.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        // Up to the bracket that closes it, whatever the quotes.
+        let k = i + 2
+        let deep: u64 = 1
+        while k < s.len() && deep > 0 {
+            if s.byte(k) == '{' { deep += 1 }
+            if s.byte(k) == '}' { deep -= 1 }
+            k += 1
+        }
+        if deep > 0 {
+            out.push_str("@{")
+            i += 2
+            continue
+        }
+        // Nothing between the brackets gives nothing.
+        if k == i + 3 {
+            i = k
+            continue
+        }
+        let letters: Vec<u32> = []
+        for c in s[(i + 2)..(k - 1)].chars() {
+            let u: u32 = c
+            letters.push(u)
+        }
+        let r = Reckoner { s: letters }
+        r.next()
+        let v = r.whole(w)
+        if r.broken || r.sign != .End { out.push_str(s[i..k]) } else { out.push_str(shown_worth(v)) }
+        for q in r.asked { asked.push(Asked { name: q.name.clone(), args: q.args.clone() }) }
+        i = k
+    }
+    out.into_str_lossy()
+}
+
+test "expressions give what KiCad gives" {
+    // Asked of KiCad 10.99.0-bp.17.4, in UTC.
+    let said: Vec<(str, str)> = [
+        ("@{1+2}", "3"),
+        ("@{1/3}", "0.3333333333333333"),
+        ("@{1e20}", "1e+20"),
+        ("@{1e15}", "1000000000000000"),
+        ("@{123456789012345678}", "1.2345678901234568e+17"),
+        ("@{0.00001}", "1e-05"),
+        ("@{0.000012345}", "1.2345e-05"),
+        ("@{1e-7}", "1e-07"),
+        ("@{2^3^2}", "512"),
+        ("@{-2^2}", "-4"),
+        ("@{2--3}", "5"),
+        ("@{7%4*2}", "6"),
+        ("@{-7%4}", "-3"),
+        ("@{1<2}", "1"),
+        ("@{1<2<0}", "0"),
+        ("@{'a'+'b'}", "ab"),
+        ("@{\"a\"+1}", "a1"),
+        ("@{'5'+3}", "53"),
+        ("@{'5'*3}", "15"),
+        ("@{format(3.14159,3)}", "3.142"),
+        ("@{upper('héllo')}", "HÉLLO"),
+        ("@{3k3}", "3300"),
+        ("@{4R7}", "4.7"),
+        ("@{1mm}", "1"),
+        ("@{1in}", "25.4"),
+        ("@{1 in}", "25.4"),
+        ("@{10mil}", "0.254"),
+        ("@{5um}", "0.005"),
+        ("@{1.5k}", "1500"),
+        ("@{1,5}", "@{1,5}"),
+        ("@{3M}", "3000000"),
+        ("@{.5}", "0.5"),
+        ("@{5.}", "5"),
+        ("@{1.2.3}", "@{1.2.3}"),
+        ("@{sum(1,2,3)}", "6"),
+        ("@{avg(1,2)}", "1.5"),
+        ("@{enearest(4900,'E96')}", "4870"),
+        ("@{eup(100)}", "110"),
+        ("@{edown(100)}", "91"),
+        ("@{round(2.5)}", "3"),
+        ("@{round(-2.5)}", "-3"),
+        ("@{dateformat(20000,'long')}", "October 4, 2024"),
+        ("@{dateformat(-1)}", "1969-12-31"),
+        ("@{datestring('2024-02-29')}", "19782"),
+        ("@{weekdayname(0)}", "Thursday"),
+        ("@{timeformat(0,'12h')}", "12:00:00 AM"),
+        ("@{foo}", "@{foo}"),
+        ("@{foo(1)}", "@{foo(1)}"),
+        ("@{}", ""),
+        ("@{ }", "@{ }"),
+        ("@{1+}", "@{1+}"),
+        ("@{(1}", "@{(1}"),
+        ("a @{1} b @{x} c @{2}", "a 1 b @{x} c 2"),
+        ("@{'it''s'}", "@{'it''s'}"),
+        ("@{'\\x41'}", "A"),
+        ("@{if(1,'y','n')}", "y"),
+        ("@{if('','y','n')}", "@{if('','y','n')}"),
+        ("@{replace('abcabc','b','X')}", "aXcaXc"),
+        ("@{beforefirst('a-b-c','-')}", "a"),
+        ("@{afterlast('a-b-c','-')}", "c"),
+        ("@{currency(5)}", "$$5.00"),
+        ("@{currency(1234.5,'€')}", "€1234.50"),
+        ("@{sqrt(-1)}", "@{sqrt(-1)}"),
+        ("@{db(100)}", "20"),
+        ("@{shunt(10,10)}", "5"),
+        ("@{1/0}", "@{1/0}"),
+        ("@{10^400}", "inf"),
+        ("@{concat('a',1.5)}", "a1.5"),
+        ("@{'}'}", "@{'}'}"),
+        ("@{@{1+1}+1}", "@{@{1+1}+1}"),
+        ("@{1 2}", "@{1 2}"),
+        ("@{1;2}", "@{1;2}"),
+        ("@{+5}", "5"),
+        ("@{!1}", "@{!1}"),
+        ("@{weekdayname(1e10)}", "Tuesday"),
+        ("@{weekdayname(3e9)}", "Tuesday"),
+        ("@{weekdayname(-1.5)}", "Wednesday"),
+        ("@{weekdayname(2147483648)}", "Tuesday"),
+        ("@{dateformat(1e10)}", "-5877641-06-23"),
+        ("@{dateformat(-1.5)}", "1969-12-31"),
+        ("@{dateformat(3000000)}", "10183-09-21"),
+        ("@{dateformat(30000000)}", "84107-03-19"),
+        ("@{dateformat(300000000)}", "823342-02-07"),
+        ("@{dateformat(2147483000)}", "5881578-10-03"),
+        ("@{dateformat(-1000000)}", "-768-02-04"),
+        ("@{dateformat(-2147483000)}", "-5877639-04-01"),
+        ("@{timeformat(1e15)}", "01:46:40"),
+        ("@{timeformat(1e12)}", "01:46:40"),
+        ("@{timeformat(-1)}", "23:59:59"),
+        ("@{timeformat(1e17)}", "09:46:40"),
+        ("@{timeformat(7e16)}", "04:26:40"),
+        ("@{timeformat(1.9)}", "00:00:01"),
+        ("@{timeformat(-1.9)}", "23:59:59"),
+        ("@{timeformat(1e10)}", "17:46:40"),
+        ("@{format(1,1e10)}", "@{format(1,1e10)}"),
+        ("@{format(1,-1)}", "@{format(1,-1)}"),
+        ("@{format(1,2.9)}", "1.00"),
+        ("@{format(1,'x')}", "1.00"),
+        ("@{round(1,400)}", "-nan"),
+        ("@{round(1.234,'2')}", "1.23"),
+        ("@{round(5,1e10)}", "-nan"),
+    ]
+    let w = World { now: 1798120000, zone: [(0, 0)] }
+    let asked: Vec<Asked> = []
+    for (given, wanted) in said { assert worked_out(given, w, mut asked) == wanted }
+    assert asked.is_empty()
+}
+
