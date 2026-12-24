@@ -22,7 +22,10 @@ def check(cli, board, legacy=False):
             # protruding custom copper need the drill's via-in-pad flag.
             keys = sorted(k for k in want.keys() | got.keys()
                           if ".cu: " in k or k.startswith("drill_"))
-            keys.append("eda nets")
+            keys.extend(["eda nets", "matrix", "matrix/stackup.xml", "files"])
+            sheets = sorted(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
+            assert "steps/pcb/layers/dielectric_3_2/attrlist" in sheets
+            keys.extend(sheets)
             assert len([k for k in keys if k.endswith(".cu: pad") and not k.startswith("drill_")]) == 10
             assert want["drill_plated_f.cu-b.cu: pad"]
         elif board.stem == "complex_hierarchy":
