@@ -1,20 +1,51 @@
 //! Text in KiCad's own letters: their width, pen, mirroring and cut-out plates, and
 //! upright on a part however it is turned.
 use super::*;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// The texts known to be in KiCad's own font, so that reading them again is not needed.
+const MAX_STROKE_CACHE: usize = 32_768;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StrokeKey {
+    text: String,
+    width: i64,
+    height: i64,
+    thick: i64,
+    angle: i64,
+    spacing: i64,
+    flags: u32,
+}
+
+/// The texts known to be in KiCad's own font, plus a pure origin-relative stroke cache
+/// and reusable scratch buffers so repeated labels and post-edit refreshes avoid FFI churn.
 #[derive(Clone, Default)]
 pub(super) struct Fonts {
-    plain: std::cell::RefCell<HashSet<u64>>,
+    plain: RefCell<HashSet<u64>>,
+    strokes: RefCell<HashMap<StrokeKey, Vec<Vec<[i64; 2]>>>>,
+    scratch: RefCell<(Vec<kicad_scene_StrokeRun>, Vec<kicad_scene_Pt>)>,
     /// The file just opened has no text in another font.
     pub(super) none: bool,
 }
 
+fn contains_bytes(mut haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    while let Some(pos) = haystack.iter().position(|&b| b == first) {
+        haystack = &haystack[pos..];
+        if haystack.starts_with(needle) {
+            return true;
+        }
+        haystack = &haystack[1..];
+    }
+    false
+}
+
 /// Whether a board's file keeps outlines for any text. If it cannot be told, it may.
 pub(super) fn has_outlines(path: &Path) -> bool {
-    fs::read(path).map_or(true, |b| String::from_utf8_lossy(&b).contains("(render_cache"))
+    fs::read(path).map_or(true, |b| contains_bytes(&b, b"(render_cache"))
 }
 
 impl Doc {
@@ -50,23 +81,62 @@ impl Doc {
     }
 
     /// The lines that a round pen draws for a text in KiCad's own font.
+    /// `kb_text_strokes` is purely translation-invariant in `(x0, y0)`, so origin-relative
+    /// nanometre polylines are cached by `(text, style)` and translated with exact integer math.
     fn strokes(&self, p: &kicad_scene_Prim, text: &str, angle: f64) -> R<Vec<Vec<XY>>> {
         if p.x1 <= 0 || p.y1 <= 0 || text.is_empty() {
             return Ok(vec![]);
         }
-        let style = kicad_ffi_TextStyle {
-            width: p.x1, height: p.y1, thick: units(self.pen(p))?, angle: units(angle)?, spacing: p.y2, flags: p.flags, reserved: 0,
+        let thick = units(self.pen(p))?;
+        let angle_u = units(angle)?;
+        let key = StrokeKey {
+            text: text.to_owned(),
+            width: p.x1,
+            height: p.y1,
+            thick,
+            angle: angle_u,
+            spacing: p.y2,
+            flags: p.flags,
         };
-        let (mut runs, mut points) = (vec![], vec![]);
+        if let Some(cached) = self.fonts.strokes.borrow().get(&key) {
+            return Ok(cached
+                .iter()
+                .map(|run| run.iter().map(|&[x, y]| xy(x + p.x0, y + p.y0)).collect())
+                .collect());
+        }
+        let style = kicad_ffi_TextStyle {
+            width: p.x1,
+            height: p.y1,
+            thick,
+            angle: angle_u,
+            spacing: p.y2,
+            flags: p.flags,
+            reserved: 0,
+        };
+        let mut scratch = self.fonts.scratch.borrow_mut();
+        let (runs, points) = &mut *scratch;
         // Few texts need more than one try.
         let (mut run_count, mut point_count) = (text.len() as u64 * 6 + 8, text.len() as u64 * 40 + 8);
         for _ in 0..2 {
-            runs.resize(run_count as usize, kicad_scene_StrokeRun::default());
-            points.resize(point_count as usize, kicad_scene_Pt::default());
+            if runs.len() < run_count as usize {
+                runs.resize(run_count as usize, kicad_scene_StrokeRun::default());
+            }
+            if points.len() < point_count as usize {
+                points.resize(point_count as usize, kicad_scene_Pt::default());
+            }
             let code = unsafe {
                 api().kb_text_strokes(
-                    text.as_ptr(), text.len(), p.x0, p.y0, &style, runs.as_mut_ptr(), runs.len(), points.as_mut_ptr(), points.len(),
-                    &mut run_count, &mut point_count,
+                    text.as_ptr(),
+                    text.len(),
+                    0,
+                    0,
+                    &style,
+                    runs.as_mut_ptr(),
+                    runs.len(),
+                    points.as_mut_ptr(),
+                    points.len(),
+                    &mut run_count,
+                    &mut point_count,
                 )
             };
             if code != KB_E_SMALL {
@@ -74,9 +144,25 @@ impl Doc {
                 break;
             }
         }
-        runs.truncate(run_count as usize);
-        points.truncate(point_count as usize);
-        runs.iter().map(|r| Ok(slice(&points, r.first, r.count)?.iter().map(|q| xy(q.x, q.y)).collect())).collect::<R<Vec<Vec<XY>>>>()
+        let local = runs[..run_count as usize]
+            .iter()
+            .map(|r| {
+                Ok(slice(&points[..point_count as usize], r.first, r.count)?
+                    .iter()
+                    .map(|q| [q.x, q.y])
+                    .collect::<Vec<[i64; 2]>>())
+            })
+            .collect::<R<Vec<Vec<[i64; 2]>>>>()?;
+        let out = local
+            .iter()
+            .map(|run| run.iter().map(|&[x, y]| xy(x + p.x0, y + p.y0)).collect())
+            .collect();
+        let mut cache = self.fonts.strokes.borrow_mut();
+        if cache.len() >= MAX_STROKE_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, local);
+        Ok(out)
     }
 
     /// The shapes of one text. The second of each says that it is cut out of the one before.
