@@ -1,0 +1,605 @@
+/// Native `pcb export specctra` (Specctra `.dsn` exporter).
+namespace kicad_cli.specctra
+
+priv const PI: f64 = 3.14159265358979323846
+
+@derive(std.Json)
+priv struct ProClass {
+    name: str = ""
+    clearance: f64 = -1.0
+    track_width: f64 = -1.0
+    via_diameter: f64 = -1.0
+    via_drill: f64 = -1.0
+}
+
+@derive(std.Json)
+priv struct ProNetSettings {
+    classes: Vec<ProClass> = []
+}
+
+@derive(std.Json)
+priv struct ProFile {
+    net_settings: ProNetSettings = ProNetSettings {}
+}
+
+pub struct DesignRules {
+    pub track_width_nm: i64 = 250_000
+    pub clearance_nm: i64 = 200_000
+    pub via_size_nm: i64 = 800_000
+    pub via_drill_nm: i64 = 400_000
+}
+
+priv fn read_rules(pcb_path: str) -> DesignRules needs { std.sys.Fs } {
+    let r = DesignRules {}
+    let pro_path = if pcb_path.ends_with(".kicad_pcb") {
+        "${pcb_path[0..pcb_path.len() - 10]}.kicad_pro"
+    } else {
+        "$pcb_path.kicad_pro"
+    }
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return r }
+    let pf = std.json.decode<ProFile>(raw) catch { _ => return r }
+    for idx in 0..pf.net_settings.classes.len() {
+        let cls = pf.net_settings.classes[idx]
+        if idx == 0 || cls.name == "Default" {
+            if cls.track_width > 0.0 { r.track_width_nm = (cls.track_width * 1_000_000.0 + 0.5).to_i64() }
+            if cls.clearance > 0.0 { r.clearance_nm = (cls.clearance * 1_000_000.0 + 0.5).to_i64() }
+            if cls.via_diameter > 0.0 { r.via_size_nm = (cls.via_diameter * 1_000_000.0 + 0.5).to_i64() }
+            if cls.via_drill > 0.0 { r.via_drill_nm = (cls.via_drill * 1_000_000.0 + 0.5).to_i64() }
+            if cls.name == "Default" { return r }
+        }
+    }
+    r
+}
+
+priv fn fmt_um(nm: i64) -> str {
+    let neg = nm < 0
+    let a = nm.abs()
+    let whole = a / 1000
+    let rem = a % 1000
+    if rem == 0 {
+        return "${if neg && whole != 0 { "-" } else { "" }}$whole"
+    }
+    let frac = "${1000 + rem}"
+    let end: u64 = 4
+    while end > 1 && frac.byte(end - 1) == '0' { end -= 1 }
+    "${if neg { "-" } else { "" }}$whole.${frac[1..end]}"
+}
+
+priv fn fmt_um_fixed6(nm: i64) -> str {
+    let neg = nm < 0
+    let a = nm.abs()
+    let whole = a / 1000
+    let rem = a % 1000
+    let frac = "${1000 + rem}"
+    "${if neg && a != 0 { "-" } else { "" }}$whole.${frac[1..4]}000"
+}
+
+priv fn fmt_deg(deg: f64) -> str {
+    let d = deg
+    while d > 180.0 { d -= 360.0 }
+    while d <= -180.0 { d += 360.0 }
+    let neg = d < 0.0
+    let a = (std.f64.abs(d) * 1000.0 + 0.5).to_i64()
+    if a == 0 { return "0" }
+    let whole = a / 1000
+    let rem = a % 1000
+    if rem == 0 {
+        return "${if neg { "-" } else { "" }}$whole"
+    }
+    let frac = "${1000 + rem}"
+    let end: u64 = 4
+    while end > 1 && frac.byte(end - 1) == '0' { end -= 1 }
+    "${if neg { "-" } else { "" }}$whole.${frac[1..end]}"
+}
+
+priv fn needs_quote(s: str) -> bool {
+    if s.is_empty() { return true }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == '"' || c == '(' || c == ')' || c == '[' || c == ']' || c == '-' || c == '+' || c == ',' || c == ';' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn quote_dsn(s: str) -> str {
+    let clean = s.replace("\"", "'").replace("\n", " ").replace("\r", " ")
+    if needs_quote(clean) { "\"$clean\"" } else { clean }
+}
+
+priv fn copper_layers(b: pcbnew.board.Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if (b.copper & pcbnew.board.bit(0)) != 0 { out.push(0) }
+    for l in 2..32u64 {
+        let id = 2 * l
+        if (b.copper & pcbnew.board.bit(id)) != 0 { out.push(id) }
+    }
+    if (b.copper & pcbnew.board.bit(2)) != 0 { out.push(2) }
+    if out.is_empty() { out.push(0); out.push(2) }
+    out
+}
+
+priv fn layer_str(b: pcbnew.board.Board, id: u64) -> str {
+    if id < b.names.len() && !b.names[id].is_empty() { return b.names[id].clone() }
+    pcbnew.board.layer_name(id)
+}
+
+priv fn layer_index(cu: [u64], id: u64) -> u64 {
+    for i in 0..cu.len() { if cu[i] == id { return i } }
+    0
+}
+
+priv fn via_span_indices(cu: [u64], mask: u64) -> (u64, u64) {
+    let first: u64 = 0
+    let last: u64 = if cu.len() > 0 { cu.len() - 1 } else { 0 }
+    let found = false
+    for i in 0..cu.len() {
+        if (mask & pcbnew.board.bit(cu[i])) != 0 {
+            if !found { first = i; found = true }
+            last = i
+        }
+    }
+    (first, last)
+}
+
+priv fn via_name(s_idx: u64, e_idx: u64, size_nm: i64, drill_nm: i64) -> str {
+    "Via[$s_idx-$e_idx]_${fmt_um(size_nm)}:${fmt_um(drill_nm)}_um"
+}
+
+priv fn pad_layers_tag(cu: [u64], mask: u64) -> str {
+    let has_f = (mask & pcbnew.board.bit(0)) != 0
+    let has_b = (mask & pcbnew.board.bit(2)) != 0
+    if has_f && has_b { return "[A]" }
+    if has_f { return "[T]" }
+    if has_b { return "[B]" }
+    "[A]"
+}
+
+priv fn padstack_name(cu: [u64], it: pcbnew.board.Item, p: pcbnew.board.Pad, rel_deg: f64) -> str {
+    let tag = pad_layers_tag(cu, it.layers)
+    let sx = fmt_um_fixed6(p.size.x)
+    let sy = fmt_um_fixed6(p.size.y)
+    let rot_tag = if std.f64.abs(rel_deg) > 0.001 { "_${fmt_deg(rel_deg)}" } else { "" }
+    match p.shape {
+        .Circle => "Round${tag}Pad_${sx}_um",
+        .Rect => "Rect${tag}Pad_${sx}x${sy}_um$rot_tag",
+        .Oval => "Oval${tag}Pad_${sx}x${sy}_um$rot_tag",
+        .RoundRect => "RoundRect${tag}Pad_${sx}x${sy}_${fmt_um_fixed6(p.corner)}_um$rot_tag",
+        .Chamfered => "Chamfered${tag}Pad_${sx}x${sy}_um$rot_tag",
+        .Trapezoid => "Trap${tag}Pad_${sx}x${sy}_um$rot_tag",
+        .Custom => "Custom${tag}Pad_${sx}x${sy}_${it.sub}_um$rot_tag",
+    }
+}
+
+priv fn push_pad_shape(mut o: std.bytes.Bytes, layer_name: str, p: pcbnew.board.Pad, rel_deg: f64) {
+    let hx = p.size.x / 2
+    let hy = p.size.y / 2
+    match p.shape {
+        .Circle => {
+            o.push_str("      (shape (circle ${quote_dsn(layer_name)} ${fmt_um(p.size.x)}))\n")
+        },
+        .Rect => {
+            if std.f64.abs(rel_deg) <= 0.001 {
+                o.push_str("      (shape (rect ${quote_dsn(layer_name)} ${fmt_um(-hx)} ${fmt_um(-hy)} ${fmt_um(hx)} ${fmt_um(hy)}))\n")
+            } else {
+                let rad = rel_deg * PI / 180.0
+                let ca = std.f64.cos(rad)
+                let sa = std.f64.sin(rad)
+                let cs: [(f64, f64); 4] = [
+                    ((-hx).to_f64(), (-hy).to_f64()),
+                    (hx.to_f64(), (-hy).to_f64()),
+                    (hx.to_f64(), hy.to_f64()),
+                    ((-hx).to_f64(), hy.to_f64()),
+                ]
+                o.push_str("      (shape (polygon ${quote_dsn(layer_name)} 0")
+                for k in 0..4 {
+                    let (cx, cy) = cs[k]
+                    let rx = (cx * ca - cy * sa).to_i64()
+                    let ry = (cx * sa + cy * ca).to_i64()
+                    o.push_str("  ${fmt_um(rx)} ${fmt_um(ry)}")
+                }
+                let (cx0, cy0) = cs[0]
+                o.push_str("  ${fmt_um((cx0 * ca - cy0 * sa).to_i64())} ${fmt_um((cx0 * sa + cy0 * ca).to_i64())}))\n")
+            }
+        },
+        .Oval => {
+            let minor = if p.size.x < p.size.y { p.size.x } else { p.size.y }
+            let major = if p.size.x > p.size.y { p.size.x } else { p.size.y }
+            let hl = (major - minor).to_f64() * 0.5
+            let ang = if p.size.y > p.size.x { rel_deg + 90.0 } else { rel_deg }
+            let rad = ang * PI / 180.0
+            let dx = (hl * std.f64.cos(rad)).to_i64()
+            let dy = (hl * std.f64.sin(rad)).to_i64()
+            o.push_str("      (shape (path ${quote_dsn(layer_name)} ${fmt_um(minor)}  ${fmt_um(-dx)} ${fmt_um(-dy)}  ${fmt_um(dx)} ${fmt_um(dy)}))\n")
+        },
+        _ => {
+            // RoundRect / Chamfered / Trapezoid / Custom: approximate with rounded-corner polygon in local coords.
+            let r = if p.corner > 0 { p.corner } else { 0 }
+            let rx = if r > hx { hx } else { r }
+            let ry = if r > hy { hy } else { r }
+            let rad = rel_deg * PI / 180.0
+            let ca = std.f64.cos(rad)
+            let sa = std.f64.sin(rad)
+            let pts: Vec<(i64, i64)> = []
+            if rx > 0 && ry > 0 {
+                let segs: u64 = 4
+                let corners: [(f64, f64, f64); 4] = [
+                    ((hx - rx).to_f64(), (hy - ry).to_f64(), 0.0),
+                    ((-(hx - rx)).to_f64(), (hy - ry).to_f64(), PI * 0.5),
+                    ((-(hx - rx)).to_f64(), (-(hy - ry)).to_f64(), PI),
+                    ((hx - rx).to_f64(), (-(hy - ry)).to_f64(), PI * 1.5),
+                ]
+                for c in 0..4 {
+                    let (ccx, ccy, a0) = corners[c]
+                    for s in 0..=segs {
+                        let a = a0 + (PI * 0.5) * s.to_f64() / segs.to_f64()
+                        let lx = ccx + rx.to_f64() * std.f64.cos(a)
+                        let ly = ccy + ry.to_f64() * std.f64.sin(a)
+                        pts.push(((lx * ca - ly * sa).to_i64(), (lx * sa + ly * ca).to_i64()))
+                    }
+                }
+            } else {
+                pts.push((-hx, -hy)); pts.push((hx, -hy)); pts.push((hx, hy)); pts.push((-hx, hy))
+            }
+            o.push_str("      (shape (polygon ${quote_dsn(layer_name)} 0")
+            for pt in pts { o.push_str("  ${fmt_um(pt.0)} ${fmt_um(pt.1)}") }
+            if !pts.is_empty() { o.push_str("  ${fmt_um(pts[0].0)} ${fmt_um(pts[0].1)}") }
+            o.push_str("))\n")
+        },
+    }
+}
+
+priv fn push_poly_points(mut o: std.bytes.Bytes, pts: [pcbnew.polygon.Point]) {
+    for i in 0..pts.len() {
+        if i > 0 && i % 4 == 0 { o.push_str("\n           ") }
+        o.push_str("  ${fmt_um(pts[i].x)} ${fmt_um(-pts[i].y)}")
+    }
+    if !pts.is_empty() {
+        o.push_str("  ${fmt_um(pts[0].x)} ${fmt_um(-pts[0].y)}")
+    }
+}
+
+pub fn export_dsn(b: pcbnew.board.Board, dsn_path: str, rules: DesignRules) -> str {
+    let cu = copper_layers(b)
+    let o = std.bytes.Bytes.with_capacity(16384)
+    o.push_str("(pcb \"$dsn_path\"\n")
+    o.push_str("  (parser\n")
+    o.push_str("    (string_quote \")\n")
+    o.push_str("    (space_in_quoted_tokens on)\n")
+    o.push_str("    (host_cad \"KiCad's Pcbnew\")\n")
+    o.push_str("    (host_version \"10.99.0-bp.17.4\")\n")
+    o.push_str("  )\n")
+    o.push_str("  (resolution um 10)\n")
+    o.push_str("  (unit um)\n")
+
+    // Collect unique vias (default via first).
+    let via_names: Vec<str> = []
+    let via_specs: Vec<(u64, u64, i64, i64)> = []
+    let via_seen: Set<str> = Set.new()
+    let def_vname = via_name(0, if cu.len() > 0 { cu.len() - 1 } else { 0 }, rules.via_size_nm, rules.via_drill_nm)
+    via_seen.insert(def_vname.clone())
+    via_names.push(def_vname.clone())
+    via_specs.push((0, if cu.len() > 0 { cu.len() - 1 } else { 0 }, rules.via_size_nm, rules.via_drill_nm))
+    for it in b.items {
+        if it.kind != .Via { continue }
+        let v = b.vias[it.sub]
+        let (si, ei) = via_span_indices(cu, it.layers)
+        let vn = via_name(si, ei, it.width, v.drill)
+        if via_seen.insert(vn.clone()) {
+            via_names.push(vn)
+            via_specs.push((si, ei, it.width, v.drill))
+        }
+    }
+
+    // (structure ...)
+    o.push_str("  (structure\n")
+    for idx in 0..cu.len() {
+        let lname = layer_str(b, cu[idx])
+        o.push_str("    (layer ${quote_dsn(lname)}\n")
+        o.push_str("      (type signal)\n")
+        o.push_str("      (property\n        (index $idx)\n      )\n")
+        o.push_str("    )\n")
+    }
+    let outline_polys = pcbnew.structure.board_outline(b)
+    if !outline_polys.is_empty() {
+        for poly in outline_polys {
+            if poly.outline.len() >= 3 {
+                o.push_str("    (boundary\n      (path pcb 0")
+                push_poly_points(mut o, poly.outline)
+                o.push_str(")\n    )\n")
+            }
+            for h in poly.holes {
+                if h.len() >= 3 {
+                    o.push_str("    (keepout \"\"\n      (polygon pcb 0")
+                    push_poly_points(mut o, h)
+                    o.push_str(")\n    )\n")
+                }
+            }
+        }
+    }
+    for vn in via_names {
+        o.push_str("    (via \"$vn\")\n")
+    }
+    o.push_str("    (rule\n")
+    o.push_str("      (width ${fmt_um(rules.track_width_nm)})\n")
+    o.push_str("      (clearance ${fmt_um(rules.clearance_nm)})\n")
+    o.push_str("      (clearance 50 (type smd_smd))\n")
+    o.push_str("    )\n")
+    o.push_str("  )\n")
+
+    // Collect pads per footprint and build unique padstacks & images.
+    let fp_pads: Vec<Vec<u64>> = []
+    for _ in 0..b.fps.len() { fp_pads.push([]) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Pad && it.fp != pcbnew.board.NONE { fp_pads[it.fp].push(i) }
+    }
+
+    let padstack_defs: Vec<(str, u64, f64)> = []
+    let padstack_seen: Set<str> = Set.new()
+    let img_order: Vec<str> = []
+    let img_fps: Map<str, Vec<u64>> = Map.new()
+    let img_rep: Map<str, u64> = Map.new()
+    let lib_counts: Map<str, u64> = Map.new()
+    let geom_to_img: Map<str, str> = Map.new()
+
+    for fi in 0..b.fps.len() {
+        let fp = b.fps[fi]
+        let f_it = b.items[fp.item]
+        let base = if fp.lib_id.is_empty() { "FP_$fi" } else { fp.lib_id.clone() }
+        // Build geometry key from local pad placements & padstack names.
+        let rad = f_it.deg * PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        let gkey = std.bytes.Bytes.with_capacity(256)
+        gkey.push_str(base)
+        for pi in fp_pads[fi] {
+            let pit = b.items[pi]
+            let p = b.pads[pit.sub]
+            let rel_deg = pit.deg - f_it.deg
+            let psn = padstack_name(cu, pit, p, rel_deg)
+            if padstack_seen.insert(psn.clone()) {
+                padstack_defs.push((psn.clone(), pi, rel_deg))
+            }
+            let dx = (pit.at.x - f_it.at.x).to_f64()
+            let dy = (pit.at.y - f_it.at.y).to_f64()
+            let lx = (dx * ca - dy * sa).to_i64()
+            let ly = -(dx * sa + dy * ca).to_i64()
+            gkey.push_str("|${p.number}:$psn:${fmt_um(lx)}:${fmt_um(ly)}")
+        }
+        let gk = gkey.into_str_lossy()
+        let iname = if geom_to_img.lookup(gk) is .Some(existing) {
+            existing.clone()
+        } else {
+            let cnt = lib_counts.lookup(base) ?? 0
+            lib_counts.insert(base.clone(), cnt + 1)
+            let name = if cnt == 0 { base.clone() } else { "$base::$cnt" }
+            geom_to_img.insert(gk, name.clone())
+            img_order.push(name.clone())
+            img_rep.insert(name.clone(), fi)
+            name
+        }
+        let list = if img_fps.get_view(iname) is .Some(v) { v.to_owned() } else { [] }
+        list.push(fi)
+        img_fps.insert(iname, move list)
+    }
+
+    // (placement ...)
+    o.push_str("  (placement\n")
+    for iname in img_order {
+        o.push_str("    (component ${quote_dsn(iname)}\n")
+        if img_fps.get_view(iname) is .Some(fps) {
+            for fi in fps.to_owned() {
+                let fp = b.fps[fi]
+                let f_it = b.items[fp.item]
+                let refdes = if fp.reference.is_empty() { "REF_$fi" } else { fp.reference.clone() }
+                let side = if fp.back { "back" } else { "front" }
+                o.push_str("      (place ${quote_dsn(refdes)} ${fmt_um(f_it.at.x)} ${fmt_um(-f_it.at.y)} $side ${fmt_deg(f_it.deg)}")
+                if !fp.value.is_empty() { o.push_str(" (PN ${quote_dsn(fp.value)})") }
+                o.push_str(")\n")
+            }
+        }
+        o.push_str("    )\n")
+    }
+    o.push_str("  )\n")
+
+    // (library ...)
+    let f_crtyd_bit = pcbnew.board.bit(pcbnew.board.F_CRTYD)
+    let b_crtyd_bit = pcbnew.board.bit(pcbnew.board.B_CRTYD)
+    let fp_crtyd: Vec<Vec<u64>> = []
+    for _ in 0..b.fps.len() { fp_crtyd.push([]) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Shape && it.fp != pcbnew.board.NONE {
+            let want = if b.fps[it.fp].back { b_crtyd_bit } else { f_crtyd_bit }
+            if (it.layers & want) != 0 { fp_crtyd[it.fp].push(i) }
+        }
+    }
+
+    o.push_str("  (library\n")
+    for iname in img_order {
+        let fi = img_rep.lookup(iname) ?? 0
+        let fp = b.fps[fi]
+        let f_it = b.items[fp.item]
+        let rad = f_it.deg * PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        o.push_str("    (image ${quote_dsn(iname)}\n")
+        if !fp_crtyd[fi].is_empty() {
+            let r = pcbnew.outline.courtyard(b, fp_crtyd[fi])
+            for ring in r.rings {
+                if ring.len() < 3 { continue }
+                o.push_str("      (outline (polygon signal 0")
+                for pt in ring {
+                    let dx = (pt.x - f_it.at.x).to_f64()
+                    let dy = (pt.y - f_it.at.y).to_f64()
+                    let lx = (dx * ca - dy * sa).to_i64()
+                    let ly = -(dx * sa + dy * ca).to_i64()
+                    o.push_str("  ${fmt_um(lx)} ${fmt_um(ly)}")
+                }
+                o.push_str("))\n")
+            }
+        }
+        for pi in fp_pads[fi] {
+            let pit = b.items[pi]
+            let p = b.pads[pit.sub]
+            if p.number.is_empty() { continue }
+            let rel_deg = pit.deg - f_it.deg
+            let psn = padstack_name(cu, pit, p, rel_deg)
+            let dx = (pit.at.x - f_it.at.x).to_f64()
+            let dy = (pit.at.y - f_it.at.y).to_f64()
+            let lx = (dx * ca - dy * sa).to_i64()
+            let ly = -(dx * sa + dy * ca).to_i64()
+            o.push_str("      (pin ${quote_dsn(psn)} ${quote_dsn(p.number)} ${fmt_um(lx)} ${fmt_um(ly)})\n")
+        }
+        o.push_str("    )\n")
+    }
+    for def in padstack_defs {
+        let (psn, pi, rel_deg) = def
+        let pit = b.items[pi]
+        let p = b.pads[pit.sub]
+        o.push_str("    (padstack ${quote_dsn(psn)}\n")
+        for lid in cu {
+            if (pit.layers & pcbnew.board.bit(lid)) != 0 {
+                push_pad_shape(mut o, layer_str(b, lid), p, rel_deg)
+            }
+        }
+        o.push_str("      (attach off)\n    )\n")
+    }
+    for idx in 0..via_names.len() {
+        let vn = via_names[idx]
+        let (si, ei, sz, _) = via_specs[idx]
+        o.push_str("    (padstack \"$vn\"\n")
+        let l = si
+        while l <= ei && l < cu.len() {
+            o.push_str("      (shape (circle ${quote_dsn(layer_str(b, cu[l]))} ${fmt_um(sz)}))\n")
+            l += 1
+        }
+        o.push_str("      (attach off)\n    )\n")
+    }
+    o.push_str("  )\n")
+
+    // (network ...)
+    let net_pins: Vec<Vec<str>> = []
+    for _ in 0..b.nets.len() { net_pins.push([]) }
+    for it in b.items {
+        if it.kind != .Pad || it.fp == pcbnew.board.NONE { continue }
+        if it.net == 0 || it.net >= b.nets.len() { continue }
+        let fp = b.fps[it.fp]
+        let p = b.pads[it.sub]
+        if fp.reference.is_empty() || p.number.is_empty() { continue }
+        net_pins[it.net].push("${quote_dsn(fp.reference)}-${quote_dsn(p.number)}")
+    }
+    o.push_str("  (network\n")
+    let class_nets: Vec<str> = []
+    for ni in 1..b.nets.len() {
+        let nname = b.nets[ni].name
+        if nname.is_empty() { continue }
+        let qn = quote_dsn(nname)
+        class_nets.push(qn.clone())
+        o.push_str("    (net $qn\n")
+        if !net_pins[ni].is_empty() {
+            o.push_str("      (pins")
+            for pin in net_pins[ni] { o.push_str(" $pin") }
+            o.push_str(")\n")
+        }
+        o.push_str("    )\n")
+    }
+    o.push_str("    (class kicad_default")
+    for qn in class_nets { o.push_str(" $qn") }
+    o.push_str("\n      (circuit\n        (use_via \"$def_vname\")\n      )\n")
+    o.push_str("      (rule\n        (width ${fmt_um(rules.track_width_nm)})\n        (clearance ${fmt_um(rules.clearance_nm)})\n      )\n")
+    o.push_str("    )\n  )\n")
+
+    // (wiring ...)
+    o.push_str("  (wiring\n")
+    for it in b.items {
+        if it.kind == .Track {
+            let nname = if it.net > 0 && it.net < b.nets.len() { b.nets[it.net].name } else { "" }
+            for lid in cu {
+                if (it.layers & pcbnew.board.bit(lid)) != 0 {
+                    o.push_str("    (wire (path ${quote_dsn(layer_str(b, lid))} ${fmt_um(it.width)}  ${fmt_um(it.at.x)} ${fmt_um(-it.at.y)}  ${fmt_um(it.end.x)} ${fmt_um(-it.end.y)})")
+                    if !nname.is_empty() { o.push_str("(net ${quote_dsn(nname)})") }
+                    o.push_str("(type protect))\n")
+                }
+            }
+        } else if it.kind == .Arc {
+            let nname = if it.net > 0 && it.net < b.nets.len() { b.nets[it.net].name } else { "" }
+            for lid in cu {
+                if (it.layers & pcbnew.board.bit(lid)) != 0 {
+                    o.push_str("    (wire (path ${quote_dsn(layer_str(b, lid))} ${fmt_um(it.width)}  ${fmt_um(it.at.x)} ${fmt_um(-it.at.y)}  ${fmt_um(it.mid.x)} ${fmt_um(-it.mid.y)}  ${fmt_um(it.end.x)} ${fmt_um(-it.end.y)})")
+                    if !nname.is_empty() { o.push_str("(net ${quote_dsn(nname)})") }
+                    o.push_str("(type protect))\n")
+                }
+            }
+        }
+    }
+    for it in b.items {
+        if it.kind != .Via { continue }
+        let v = b.vias[it.sub]
+        let (si, ei) = via_span_indices(cu, it.layers)
+        let vn = via_name(si, ei, it.width, v.drill)
+        let nname = if it.net > 0 && it.net < b.nets.len() { b.nets[it.net].name } else { "" }
+        o.push_str("    (via \"$vn\"  ${fmt_um(it.at.x)} ${fmt_um(-it.at.y)}")
+        if !nname.is_empty() { o.push_str(" (net ${quote_dsn(nname)})") }
+        o.push_str("(type protect))\n")
+    }
+    o.push_str("  )\n)\n")
+    o.into_str_lossy()
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out_path = ""
+    let input_path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            i += 2
+        } else if a == "-h" || a == "--help" {
+            return 254
+        } else if !a.starts_with("-") {
+            input_path = kicad_cli.paths.portable(a)
+            i += 1
+        } else {
+            return 254
+        }
+    }
+    if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
+    let leaf = kicad_cli.paths.leaf(input_path)
+    let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+    let dest = if !out_path.is_empty() { out_path } else { "$stem.dsn" }
+    let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    let rules = read_rules(input_path)
+    let text = export_dsn(b, dest, rules)
+    if !kicad_cli.paths.write_export(dest, text) { return 1 }
+    0
+}
+
+test "pcb export specctra writes valid DSN structure, placement, library, network, and wiring" {
+    let src = r#"(kicad_pcb (version 20261031)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (net 0 "") (net 1 "GND") (net 2 "/VCC")
+      (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+      (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 5 90) (attr smd)
+        (property "Reference" "R1") (property "Value" "10k")
+        (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu") (net 1 "GND"))
+        (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu") (net 2 "/VCC")))
+      (segment (start 10 4.2) (end 15 4.2) (width 0.25) (layer "F.Cu") (net 1 "GND"))
+      (via (at 15 4.2) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1 "GND")))"#
+    let b = pcbnew.board.parse(src)?
+    let dsn = export_dsn(b, "demo.dsn", DesignRules {})
+    assert dsn.contains("(pcb \"demo.dsn\"")
+    assert dsn.contains("(layer F.Cu") && dsn.contains("(layer B.Cu")
+    assert dsn.contains("(boundary\n      (path pcb 0")
+    assert dsn.contains("(place R1 10000 -5000 front 90 (PN 10k))")
+    assert dsn.contains("(net GND\n      (pins R1-1)")
+    assert dsn.contains("(wire (path F.Cu 250  10000 -4200  15000 -4200)(net GND)(type protect))")
+    assert dsn.contains("(via \"Via[0-1]_800:400_um\"  15000 -4200 (net GND)(type protect))")
+}
