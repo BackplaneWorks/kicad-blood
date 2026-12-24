@@ -523,11 +523,15 @@ priv fn board_for(d: Open, actor: str) -> str fails { kicad_sexpr.Bad } {
     let text = kicad_doc.render(d.src)?
     let .Some(t) = tx_of(d, actor) else { return text }
     if d.txs[t].edits.is_empty() { return text }
+    overlay_board(text, actor, d.txs[t].edits)?
+}
+
+priv fn overlay_board(text: str, actor: str, pending: [kicad_doc.Edit]) -> str fails { kicad_sexpr.Bad } {
     // Only the last edit of each item counts.
     let last: Map<str, u64> = Map.new()
-    for i in 0..d.txs[t].edits.len() { last.insert(d.txs[t].edits[i].id.clone(), i) }
+    for i in 0..pending.len() { last.insert(pending[i].id.clone(), i) }
     let edits: Vec<kicad_doc.Edit> = []
-    for i in 0..d.txs[t].edits.len() { if last.lookup(d.txs[t].edits[i].id) == .Some(i) { edits.push(d.txs[t].edits[i].clone()) } }
+    for i in 0..pending.len() { if last.lookup(pending[i].id) == .Some(i) { edits.push(pending[i].clone()) } }
     let own = kicad_doc.open(text)?
     let base = kicad_doc.sequence(own.doc)
     if kicad_doc.atomic(mut own.doc, base, actor, "view", edits).status != "OK" { fail kicad_sexpr.Bad { at: 0 } }
@@ -634,11 +638,14 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let rings: Vec<pcbnew.zone_board.KeptRings> = []
     let drops: Option<Vec<str>> = .None
     let made: Option<pcbnew.zone_board.Rebuilt> = .None
-    if filter.is_empty() { made = pcbnew.zone_board.refill_rebuilt(b, project, dru) }
+    // A named refill inside a commit must see the changed copper too.
+    let redraw = filter.is_empty()
+    if !redraw && tx_of(d, c.actor) is .Some(t) { redraw = pending_copper(d, d.txs[t].edits) }
+    if redraw { made = pcbnew.zone_board.refill_rebuilt(b, project, dru) }
     if made is .Some(all) {
         drops = .Some(pcbnew.zone_io.drop_texts(b, all.drops) catch { _ => return refuse(INTERNAL, "cannot write teardrops") })
         filled = all.fills.clone()
-        rings = all.rings.clone()
+        if filter.is_empty() { rings = all.rings.clone() }
     } else {
         // Loose tracks take the net they touch first, as in KiCad when it opens a board.
         let _ = pcbnew.drc.settle_nets(mut b, project, dru)
@@ -652,6 +659,7 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     let by_zone: Map<str, Vec<u64>> = Map.new()
     for fi in 0..filled.len() {
         let uid = filled[fi].uuid.lower()
+        if !filter.is_empty() && !filter.contains(uid) { continue }
         if by_zone.lookup(uid) is .Some(list) {
             list.push(fi)
             by_zone.insert(uid, move list)
@@ -693,7 +701,7 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
     }
 
     if !edits.is_empty() {
-        if apply_edits(mut d, c, "RefillZones", move edits) is .Some(err) { return err }
+        if apply_edits(mut d, c, "RefillZones", move edits, true) is .Some(err) { return err }
         for id in added_ids {
             if !d.known.contains(id) {
                 d.known.insert(id.clone())
@@ -892,4 +900,41 @@ pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8]) -> Option<Reply> nee
         "kiapi.board.commands.PlaceFootprintFromLibrary" => .Some(place_footprint_from_library(mut d, c, body)),
         _ => .None,
     }
+}
+
+// A full refill in this transaction already redrew the drops through that edit.
+priv fn pending_copper(d: Open, edits: [kicad_doc.Edit]) -> bool {
+    let section = kicad_doc.section_id("teardrops")
+    let first: u64 = 0
+    for i in 0..edits.len() { if edits[i].id == section { first = i+1 } }
+    kicad_doc.changes_drop_inputs(d.src.doc, edits[first..edits.len()])
+}
+
+/// Stage generated copper in the same transaction as its owners. Do not
+/// publish ordinary pours here: a commit is not a request to refill zones.
+priv fn redraw_commit(mut d: Open, c: Call, mut edits: Vec<kicad_doc.Edit>) -> Option<Reply> needs { std.sys.Fs } {
+    if d.kind != DOC_PCB { return .None }
+    if !pending_copper(d, edits) { return .None }
+    let deleted: Set<str> = Set.new()
+    for e in edits {
+        if e.value is .Some(v) {
+            if v.fields.get_view("sexpr") is .Some(t) && t.contains("teardrop") { d.may_have_drops = true }
+        } else { let _ = deleted.insert(e.id.clone()) }
+    }
+    let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
+    if !d.may_have_drops && !project.contains("td_enabled") { return .None }
+    let before = kicad_doc.render(d.src) catch { _ => return .Some(refuse(INTERNAL, "cannot render board before commit")) }
+    let raw = overlay_board(before, c.actor, edits) catch { _ => return .Some(refuse(BAD, "cannot stage copper edits")) }
+    let b = pcbnew.board.parse(raw) catch { _ => return .Some(refuse(BAD, "cannot parse board after copper edits")) }
+    if !project.is_empty() { let _ = try pcbnew.board.read_project(mut b, project) }
+    if !pcbnew.teardrops.in_use(b) { return .None }
+    let dru = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_dru") ?? ""
+    let made = provide { std.tasks.Tasks.Deterministic } { pcbnew.zone_board.refill_rebuilt(b, project, dru) }
+    let .Some(all) = made else { return .Some(refuse(INTERNAL, "cannot redraw teardrops")) }
+    let texts = pcbnew.zone_io.drop_texts(b, all.drops) catch { _ => return .Some(refuse(INTERNAL, "cannot write teardrops")) }
+    let more = drop_edits(d, c, before, texts) catch { _ => return .Some(refuse(INTERNAL, "cannot replace teardrops")) }
+    for e in more {
+        if !deleted.contains(e.id) { edits.push(e.clone()) }
+    }
+    .None
 }
