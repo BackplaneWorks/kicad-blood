@@ -1,0 +1,184 @@
+namespace kicad_cli.drc
+
+priv fn timestamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let t = std.time.Timestamp { ns: now.ns + offset * 1000000000 }
+    std.time.format_rfc3339(t)[0..19].clone()
+}
+
+priv fn scale_coord(nm: i64, unit: str) -> f64 {
+    if unit == "in" { return nm.to_f64() / 25_400_000.0 }
+    if unit == "mils" { return nm.to_f64() / 25_400.0 }
+    nm.to_f64() / 1_000_000.0
+}
+
+priv fn fmt_coord(nm: i64, unit: str) -> str {
+    let scaled: i64 = if unit == "mm" {
+        nm
+    } else if unit == "in" {
+        (nm * 5 + (if nm < 0 { -63 } else { 63 })) / 127
+    } else {
+        (nm * 5000 + (if nm < 0 { -63 } else { 63 })) / 127
+    }
+    let digits: u64 = if unit == "mils" { 1 } else if unit == "in" { 4 } else { 4 }
+    kicad_cli.model.nm_to_mm_fixed(scaled, digits)
+}
+
+priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    1
+}
+
+/// Runs native PCB DRC via `pcbnew.drc`. Returns 254 when a bridge-only flag
+/// (`--schematic-parity`, `--refill-zones`, `--save-board`, `--variant`) is requested.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let path = ""
+    let dest = ""
+    let fmt = "report"
+    let unit = "mm"
+    let inc_err = false
+    let inc_warn = false
+    let inc_excl = false
+    let exit_code = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--severity-all" { inc_err = true; inc_warn = true; inc_excl = true }
+        else if a == "--severity-error" { inc_err = true }
+        else if a == "--severity-warning" { inc_warn = true }
+        else if a == "--severity-exclusions" { inc_excl = true }
+        else if a == "--all-track-errors" {}
+        else if a == "--exit-code-violations" { exit_code = true }
+        else if a == "--schematic-parity" || a == "--refill-zones" || a == "--save-board" || a == "--variant" {
+            return 254
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
+            return 0
+        } else if a == "-o" || a == "--output" || a == "--format" || a == "--units" || a == "-D" || a == "--define-var" {
+            if i >= args.len() { return error("Missing value for $a") }
+            let v = args[i]
+            i += 1
+            if a == "--format" { fmt = v.clone() }
+            else if a == "--units" { unit = v.clone() }
+            else if a == "-o" || a == "--output" { dest = v.clone() }
+        } else if a.starts_with("-") || !path.is_empty() { return error("Unexpected argument $a") }
+        else { path = a.clone() }
+    }
+    if path.is_empty() { return error("Missing input file") }
+    if fmt != "json" && fmt != "report" { return error("Invalid report format") }
+    if unit != "mm" && unit != "mils" && unit != "in" { return error("Invalid units specified") }
+    if !inc_err && !inc_warn && !inc_excl { inc_err = true; inc_warn = true }
+
+    let parts = path.split("/")
+    let source = parts[parts.len() - 1].clone()
+    let stem = if source.ends_with(".kicad_pcb") { source[0..source.len() - 10].clone() } else { source.clone() }
+    if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
+
+    let req = "{\"path\":${std.json.encode(path)}}"
+    let raw_opt: Option<str> = .None
+    provide { std.tasks.Tasks.Deterministic } {
+        raw_opt = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => .None }
+    }
+    let .Some(raw_json) = raw_opt else { return error("Failed to run DRC on $path") }
+    let root = std.json.Value.parse(raw_json) catch { _ => return error("Internal DRC JSON parse error") }
+    if root.get_view("error") is .Some(ev) {
+        return error("DRC error: ${ev.as_str() ?? "failed to load board"}")
+    }
+
+    let viol_rows: Vec<str> = []
+    let unconn_rows: Vec<str> = []
+    let rpt_viol = ""
+    let rpt_unconn = ""
+    if root.get_view("violations") is .Some(varr) {
+        if varr.is_array() {
+            for vi in 0..varr.len() {
+                let .Some(el) = varr.at_view(vi) else { continue }
+                let excluded = if el.get_view("excluded") is .Some(x) { x.as_bool() ?? false } else { false }
+                let sev = if el.get_view("severity") is .Some(x) { x.as_str() ?? "error" } else { "error" }
+                let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
+                if !keep { continue }
+                let code = if el.get_view("code") is .Some(x) { x.as_str() ?? "" } else { "" }
+                let msg = if el.get_view("message") is .Some(x) { x.as_str() ?? code.clone() } else { code.clone() }
+                let layer_s = if el.get_view("layer") is .Some(x) { x.as_str() ?? "" } else { "" }
+                let ax: i64 = 0
+                let ay: i64 = 0
+                if el.get_view("at_nm") is .Some(pt) {
+                    if pt.get_view("x") is .Some(vx) { ax = vx.as_i64() ?? 0 }
+                    if pt.get_view("y") is .Some(vy) { ay = vy.as_i64() ?? 0 }
+                }
+                let items_json = "["
+                let rpt_items = ""
+                if el.get_view("uuids") is .Some(uarr) {
+                    if uarr.is_array() {
+                        for ui in 0..uarr.len() {
+                            let .Some(uv) = uarr.at_view(ui) else { continue }
+                            let uid = uv.as_str() ?? ""
+                            if ui > 0 { items_json.push(",") }
+                            items_json.push("{\"description\":\"\",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}},\"uuid\":${std.json.encode(uid)}}")
+                            rpt_items.push("    @(${fmt_coord(ax, unit)} $unit, ${fmt_coord(ay, unit)} $unit): uuid $uid\n")
+                        }
+                    }
+                }
+                items_json.push("]")
+                let row = "{\"description\":${std.json.encode(msg)},\"items\":$items_json"
+                if !layer_s.is_empty() { row.push(",\"layer\":${std.json.encode(layer_s)}") }
+                row.push(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}},\"severity\":${std.json.encode(sev)},\"type\":${std.json.encode(code)}")
+                if excluded { row.push(",\"excluded\":true") }
+                row.push("}")
+                let rpt_entry = "[$code]: $msg\n    Severity: $sev\n$rpt_items"
+                if code == "unconnected_items" {
+                    unconn_rows.push(row)
+                    rpt_unconn.push(rpt_entry)
+                } else {
+                    viol_rows.push(row)
+                    rpt_viol.push(rpt_entry)
+                }
+            }
+        }
+    }
+
+    let sevs: Vec<str> = []
+    if inc_err { sevs.push("error") }
+    if inc_warn { sevs.push("warning") }
+    if inc_excl { sevs.push("exclusion") }
+    let date = timestamp()
+    let text = ""
+    if fmt == "json" {
+        text.push("{\n  \"$$schema\": \"https://schemas.kicad.org/drc.v1.json\",\n")
+        text.push("  \"coordinate_units\": ${std.json.encode(unit)},\n")
+        text.push("  \"date\": ${std.json.encode(date)},\n")
+        text.push("  \"included_severities\": ${std.json.encode(sevs)},\n")
+        text.push("  \"kicad_version\": \"10.99.0\",\n")
+        text.push("  \"schematic_parity\": [],\n")
+        text.push("  \"source\": ${std.json.encode(source)},\n")
+        text.push("  \"unconnected_items\": [")
+        for k in 0..unconn_rows.len() {
+            if k > 0 { text.push(",") }
+            text.push("\n    ${unconn_rows[k]}")
+        }
+        text.push("\n  ],\n  \"violations\": [")
+        for k in 0..viol_rows.len() {
+            if k > 0 { text.push(",") }
+            text.push("\n    ${viol_rows[k]}")
+        }
+        text.push("\n  ]\n}\n")
+    } else {
+        text.push("** Drc report for $source **\n")
+        text.push("** Created on $date **\n\n")
+        text.push("** Found ${viol_rows.len()} DRC violations **\n")
+        text.push(rpt_viol)
+        text.push("\n** Found ${unconn_rows.len()} unconnected pads **\n")
+        text.push(rpt_unconn)
+        text.push("\n** End of Report **\n")
+    }
+
+    if (try std.path.parent(dest)).ok() is .Some(dir) {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
+    }
+    std.sys.write_text(dest, text) catch { _ => return error("Failed to write $dest") }
+    let total = viol_rows.len() + unconn_rows.len()
+    std.sys.Stdio.write_out("Found ${viol_rows.len()} violations\nFound ${unconn_rows.len()} unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
+    if exit_code && total != 0 { 5 } else { 0 }
+}
