@@ -110,15 +110,14 @@ priv fn visible_after(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.
 
 priv fn clear_tracks(s: State, b: pcbnew.board.Board, layer: u64, a: pcbnew.geom.P, z: pcbnew.geom.P, first: u64, last: u64) -> bool {
     let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
-    for i in pcbnew.boxes.query(s.copper[pcbnew.board.stack_order(b, layer)], box) {
+    !pcbnew.boxes.any_hit(s.copper[pcbnew.board.stack_order(b, layer)], box, |i: u64| -> bool {
         let t = b.items[i]
-        if t.kind != .Track { continue }
-        if pcbnew.geom.seg_cross(a, z, t.at, t.end).is_some() { return false }
-        if i == first || i == last { continue }
+        if t.kind != .Track { return false }
+        if pcbnew.geom.seg_cross(a, z, t.at, t.end).is_some() { return true }
+        if i == first || i == last { return false }
         let r = std.num.max(0, t.width / 2 - 100).to_f64()
-        if pcbnew.geom.point_seg(a, t.at, t.end).d < r*r || pcbnew.geom.point_seg(z, t.at, t.end).d < r*r { return false }
-    }
-    true
+        pcbnew.geom.point_seg(a, t.at, t.end).d < r*r || pcbnew.geom.point_seg(z, t.at, t.end).d < r*r
+    })
 }
 
 priv fn rim_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P) -> pcbnew.geom.Hit {
@@ -174,15 +173,27 @@ priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], 
         // KiCad adds individual zone edges to the graph. A nearer edge
         // covered by a track must not hide the next exposed projection.
         if b.items[i].kind != .Zone { continue }
+        // The same ray can recur on adjacent edges and fracture cuts.
+        // Only failed rays can be skipped: a shorter projection may round
+        // to the same visible endpoint and must still improve the distance.
+        let blocked = h.at
+        let reach = best.dist.to_i64() + 1
         for k in span.first..span.first + span.len {
             let q = b.geo.prims[k]
-            if !q.closed || q.r != 0 { continue }
-            for t in 0..q.len {
-                let edge = pcbnew.geom.point_seg(p,b.geo.pts[q.first+t],b.geo.pts[q.first+(t+1)%q.len])
-                if edge.d >= best.dist * best.dist { continue }
+            if !q.closed || q.r != 0 || q.len == 0 { continue }
+            if p.x + reach < q.bb.x0 || p.x - reach > q.bb.x1 || p.y + reach < q.bb.y0 || p.y - reach > q.bb.y1 { continue }
+            let a = b.geo.pts[q.first]
+            for t in 1..q.len + 1 {
+                let u = a
+                a = b.geo.pts[if t == q.len { q.first } else { q.first+t }]
+                if (u.x < p.x-reach && a.x < p.x-reach) || (u.x > p.x+reach && a.x > p.x+reach) ||
+                   (u.y < p.y-reach && a.y < p.y-reach) || (u.y > p.y+reach && a.y > p.y+reach) { continue }
+                let edge = pcbnew.geom.point_seg(p,u,a)
+                if edge.d >= best.dist * best.dist || edge.at == h.at || edge.at == blocked { continue }
                 if visible_after(s,b,face,p,edge.at,mut hint) && clear_tracks(s,b,layer,p,edge.at,i,NONE) {
                     best = RouteEnd { item: i, at: edge.at, dist: edge.d.sqrt() }
-                }
+                    reach = best.dist.to_i64() + 1
+                } else { blocked = edge.at }
             }
         }
     }
