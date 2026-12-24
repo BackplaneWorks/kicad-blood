@@ -2210,18 +2210,55 @@ priv fn touched_items(b: pcbnew.board.Board, touched: Set<str>) -> Vec<u64> {
 @derive(Copy)
 priv struct Moved { layers: u64, net: u64, bb: pcbnew.geom.Box2 }
 
+priv struct Settled { board: pcbnew.board.Board, changed: bool }
+
+/// The tracks, pads and vias of `c` that an edit touched, and the copper it changed. `a` is the old
+/// board, and `c` is it or the `new` one.
+priv fn gather(c: pcbnew.board.Board, a: pcbnew.board.Board, after: pcbnew.board.Board, new: bool, codes: Map<str, u64>, ids: Set<str>, mut tracks: Set<str>, mut places: Set<str>, mut moved: Vec<Moved>) {
+    let copper: u64 = 0
+    for l in 0..32u64 { copper |= pcbnew.board.bit(2 * l) }
+    for i in touched_items(c, ids) {
+        let it = c.items[i]
+        if it.kind == .Pad || it.kind == .Via { let _ = places.insert(it.uuid.clone()) }
+        if it.kind == .Track || it.kind == .Arc {
+            let _ = tracks.insert(it.uuid.clone())
+            if !new {
+                for l in 0..32u64 {
+                    if (it.layers & pcbnew.board.bit(2 * l)) == 0 { continue }
+                    for j in pcbnew.teardrops.contacts(a, i, 2 * l) {
+                        if a.items[j].kind == .Pad || a.items[j].kind == .Via { let _ = places.insert(a.items[j].uuid.clone()) }
+                    }
+                }
+            }
+        }
+        if it.kind == .Zone || it.kind == .Footprint || (it.layers & copper) == 0 { continue }
+        // The net as edited: KiCad looks before it passes nets on. One the old board does not have is no other's.
+        let net = if new { codes.lookup(after.nets[after.items[i].net].name) ?? pcbnew.board.NONE } else { it.net }
+        moved.push(Moved { layers: it.layers & copper, net, bb: it.bb })
+    }
+}
+
 /// KiCad's update of teardrops when an edit is committed: those go whose pad, via or track changed, and those
 /// that changed copper of another net comes near; then what the same tracks, pads and vias ask for is made again,
 /// clear of the rest. Both boards have the teardrops from before the edit and their project settings, but no rules
 /// prepared. `touched` names the items that were edited, added or deleted. None when neither drops nor routed nets change.
-pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, project: str, dru: str, touched: [str]) -> Option<EditedDrops> needs { std.tasks.Tasks } {
+pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, project: str, dru: str, touched: [str]) -> Option<EditedDrops> needs { std.tasks.Tasks } fails { pcbnew.board.Bad } {
     if !after.legacy_drops && !pcbnew.teardrops.in_use(before) && !pcbnew.teardrops.in_use(after) { return .None }
     let ids: Set<str> = Set.new()
     for id in touched { let _ = ids.insert(id.lower()) }
-    let a = before.clone()
-    let b = after.clone()
+    // Neither side needs the other to settle. Legacy teardrops want only the new one.
+    let sides: Vec<u64> = if after.legacy_drops { [1] } else { [0, 1] }
+    let done = std.tasks.par_map_dynamic(sides, 1, |k: u64| -> Settled {
+        let one = if k == 0 { before.clone() } else { after.clone() }
+        let changed = if k == 0 { pcbnew.drc.settle_nets(mut one, project, dru) }
+            else { pcbnew.drc.settle_edited_nets(mut one, project, dru, before.items, touched) }
+        Settled { board: move one, changed }
+    })
+    if done.len() != sides.len() { fail pcbnew.board.Bad { why: "incomplete teardrop settlement" } }
+    let new_side = done.pop() catch { _ => fail pcbnew.board.Bad { why: "missing settled board after edit" } }
+    let Settled { board: b, changed } = move new_side
     let nets: Vec<NetEdit> = []
-    if pcbnew.drc.settle_edited_nets(mut b, project, dru, a.items, touched) {
+    if changed {
         // Compare the staged board with its settled copy. Propagation can reach
         // untouched neighbours, and net indices are local to each parse.
         for i in 0..b.items.len() {
@@ -2239,7 +2276,8 @@ pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, p
         for _ in drop_items(b) { kept.push(true) }
         return .Some(EditedDrops { nets: move nets, kept: move kept, made: [] })
     }
-    let _ = pcbnew.drc.settle_nets(mut a, project, dru)
+    let old_side = done.pop() catch { _ => fail pcbnew.board.Bad { why: "missing settled board before edit" } }
+    let Settled { board: a, .. } = move old_side
     // Names of the tracks, and of the pads and vias, whose teardrops are out of date.
     let tracks: Set<str> = Set.new()
     let places: Set<str> = Set.new()
@@ -2248,28 +2286,8 @@ pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, p
     let moved: Vec<Moved> = []
     let copper: u64 = 0
     for l in 0..32u64 { copper |= pcbnew.board.bit(2 * l) }
-    for new in [false, true] {
-        let c = if new { b } else { a }
-        for i in touched_items(c, ids) {
-            let it = c.items[i]
-            if it.kind == .Pad || it.kind == .Via { let _ = places.insert(it.uuid.clone()) }
-            if it.kind == .Track || it.kind == .Arc {
-                let _ = tracks.insert(it.uuid.clone())
-                if !new {
-                    for l in 0..32u64 {
-                        if (it.layers & pcbnew.board.bit(2 * l)) == 0 { continue }
-                        for j in pcbnew.teardrops.contacts(a, i, 2 * l) {
-                            if a.items[j].kind == .Pad || a.items[j].kind == .Via { let _ = places.insert(a.items[j].uuid.clone()) }
-                        }
-                    }
-                }
-            }
-            if it.kind == .Zone || it.kind == .Footprint || (it.layers & copper) == 0 { continue }
-            // The net as edited: KiCad looks before it passes nets on. One the old board does not have is no other's.
-            let net = if new { codes.lookup(after.nets[after.items[i].net].name) ?? pcbnew.board.NONE } else { it.net }
-            moved.push(Moved { layers: it.layers & copper, net, bb: it.bb })
-        }
-    }
+    gather(a, a, after, false, codes, ids, mut tracks, mut places, mut moved)
+    gather(b, a, after, true, codes, ids, mut tracks, mut places, mut moved)
     if tracks.is_empty() && places.is_empty() && moved.is_empty() { return .None }
     let old = drop_items(a)
     let ready = b.clone()

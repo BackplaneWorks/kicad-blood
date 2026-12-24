@@ -195,15 +195,15 @@ priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Opti
     query_blockers(mut b,idx,s,false)
 }
 
-priv fn query_blockers(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool) -> Option<Vec<(u64,i64)>> {
-    query_blockers_for(mut b,idx,s,walking,if s.a == s.b { pcbnew.board.NONE } else { idx.drag_track })
+priv fn query_blockers(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool,slack: i64 = 0) -> Option<Vec<(u64,i64)>> {
+    query_blockers_for(mut b,idx,s,walking,if s.a == s.b { pcbnew.board.NONE } else { idx.drag_track },slack)
 }
 
 // Keep the original slot for rule predicates indexed by board item
 // (stack membership and pad paths), but evaluate the proposed geometry.
 // The displaced record stays in the temporary slot until cleanup.
 priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool,
-                           source: u64) -> Option<Vec<(u64,i64)>> {
+                           source: u64,slack: i64 = 0) -> Option<Vec<(u64,i64)>> {
     let via = s.a == s.b
     let at = b.geo.pts.len()
     let id = b.geo.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
@@ -247,13 +247,15 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
         let gap = if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap_with_bore(b,idx.compiled[0],slot,e,s.trace.clearance,max_radius) }
         if gap < 0 { continue }
+        // Never relax a zero gap or erase an entire clearance.
+        let limit = if slack > 0 && slack < gap { gap-slack } else { gap }
         if !via && e.kind == .Clearance && b.items[e.item].kind == .Track {
             let other = b.items[e.item]
             let track = Segment {
                 a:Point { x:other.at.x,y:other.at.y },b:Point { x:other.end.x,y:other.end.y },
                 trace:Trace { net:e.net,width:other.width,layers:e.layers }
             }
-            if !segment_hit(s,track,gap) { continue }
+            if !segment_hit(s,track,limit) { continue }
             if walking {
                 // PNS WALKAROUND::nearestObstacle allows 5 nm for a
                 // normal segment hull, 1 nm for the short hull. Keep
@@ -265,8 +267,8 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
             found.push((i,gap))
             continue
         }
-        let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], gap)
-        if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push((i,gap)) }
+        let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], limit)
+        if hit.d <= 0.0 || hit.d < limit.to_f64() { found.push((i,gap)) }
     }
     if !idx.compiled.is_empty() {
         if source != pcbnew.board.NONE { b.items.swap(source,b.items.len()-1) }
@@ -282,14 +284,14 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
 }
 
 pub fn board_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>) -> Vec<u64> {
-    checked_hits(mut b,idx,path) ?? []
+    checked_hits(mut b,idx,path,0) ?? []
 }
 
-priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>) -> Option<Vec<u64>> {
+priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>, slack: i64) -> Option<Vec<u64>> {
     let seen: Set<u64> = Set.new()
     let hits: Vec<u64> = []
     for s in path {
-        let .Some(found) = blockers(mut b,idx,s) else { return .None }
+        let .Some(found) = query_blockers(mut b,idx,s,false,slack) else { return .None }
         for hit in found {
             let owner = idx.entries[hit.0].item
             if seen.insert(owner) { hits.push(owner) }
@@ -400,6 +402,9 @@ priv struct BoardQuery {
     priv margin: i64 = 2000000,
     priv budget: u64 = 64,
     priv keepouts: Vec<Area> = [],
+    /// How far short of its clearance route.board_hits lets a path be, in nm.
+    /// KiCad's router allows its DRC epsilon, 500.
+    priv slack: i64 = 0,
 }
 
 @derive(std.Json)
@@ -546,7 +551,7 @@ priv fn valid_query(q: BoardQuery) -> bool {
     if !q.mate_path.is_empty() {
         if !q.shove || q.net == q.mate_net || !valid_segments(q.mate_path) { return false }
     } else if q.mate_gap != 0 { return false }
-    for n in [q.copper, q.edge, q.hole, q.margin, q.drill, q.mate_gap] {
+    for n in [q.copper, q.edge, q.hole, q.margin, q.drill, q.mate_gap, q.slack] {
         if n < 0 || n > 1000000000 { return false }
     }
     if q.budget > 512 { return false }
@@ -580,7 +585,7 @@ priv fn query_shape(mut b: pcbnew.board.Board, idx: BoardIndex, walk_mode: bool,
         return .Some(std.json.encode(walk_posture(mut b,idx,c,guards,q.margin,q.budget,q.start_diagonal)))
     }
     let result: Vec<BoardHit> = []
-    let .Some(hits) = checked_hits(mut b,idx,q.path) else { return .None }
+    let .Some(hits) = checked_hits(mut b,idx,q.path,q.slack) else { return .None }
     for i in hits {
         result.push(BoardHit { item: i, uuid: b.items[i].uuid.clone() })
     }

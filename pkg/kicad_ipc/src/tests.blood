@@ -195,7 +195,7 @@ priv fn v1_call(mut s: Server, kind: str, body: std.bytes.Bytes) -> V1Got needs 
 
 priv fn doc_header(d: Open) -> std.bytes.Bytes {
     let doc = std.bytes.Bytes.new()
-    put_uint(mut doc, 1, DOC_PCB)
+    put_uint(mut doc, 1, d.kind)
     put_text(mut doc, 2, d.file)
     let proj = std.bytes.Bytes.new()
     put_text(mut proj, 2, d.dir)
@@ -377,6 +377,53 @@ test "copper preserves unused via rings and outer track mask overrides" {
             assert uint(sm, 2) == 1 && has(sm, 1) == !margin.is_empty()
             let back = from_proto(c.kind, pb.view_of()) catch { _ => { assert false; return } }
             assert to_text(back) == to_text(c)
+        }
+    }
+}
+
+test "CRLF schematic and board items match opening tags and GetItems" {
+    assert opening("(symbol\r\n\t(lib_id \"Device:R\"))") == "(symbol"
+    assert opening("(zone\r\n\t(net 0))") == "(zone"
+    let sch = "(kicad_sch\r\n\t(version 20261130)\r\n\t(generator \"eeschema\")\r\n\t(uuid \"00000000-0000-4000-8000-000000000001\")\r\n\t(paper \"A4\")\r\n\t(lib_symbols\r\n\t\t(symbol \"Device:R\"\r\n\t\t\t(property \"Reference\" \"R\" (at 0 0 0))\r\n\t\t\t(property \"Value\" \"R\" (at 0 0 0))\r\n\t\t)\r\n\t)\r\n\t(symbol\r\n\t\t(lib_id \"Device:R\")\r\n\t\t(at 10 20 0)\r\n\t\t(unit 1)\r\n\t\t(uuid \"33333333-3333-4333-8333-333333333333\")\r\n\t\t(property \"Reference\" \"R1\" (at 10 20 0))\r\n\t\t(property \"Value\" \"10k\" (at 10 22 0))\r\n\t)\r\n)\r\n"
+    let pcb = "(kicad_pcb\r\n\t(version 20261031)\r\n\t(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\r\n\t(gr_text\r\n\t\t\"HI\" (at 1 2) (layer \"F.Cu\") (uuid \"44444444-4444-4444-8444-444444444444\") (effects (font (size 1 1) (thickness 0.15))))\r\n)\r\n"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/s.kicad_sch", std.bytes.of_str(sch))?
+        std.sys.Fs.write("/p.kicad_pcb", std.bytes.of_str(pcb))?
+        let s = server("")
+        assert preload(mut s, "/s.kicad_sch").is_none()
+        let req_sch = std.bytes.Bytes.new()
+        put_message(mut req_sch, 1, doc_header(s.docs[0]))
+        put_uint(mut req_sch, 2, KOT_SCH_SYMBOL)
+        let r_sch = v1_call(mut s, "kiapi.common.commands.GetItems", req_sch)
+        assert r_sch.code == 1 && every(r_sch.body, 3).len() == 1
+
+        let sp = server("")
+        assert preload(mut sp, "/p.kicad_pcb").is_none()
+        let req_pcb = std.bytes.Bytes.new()
+        put_message(mut req_pcb, 1, doc_header(sp.docs[0]))
+        put_uint(mut req_pcb, 2, KOT_BOARD_TEXT)
+        let r_pcb = v1_call(mut sp, "kiapi.common.commands.GetItems", req_pcb)
+        assert r_pcb.code == 1 && every(r_pcb.body, 3).len() == 1
+    }
+}
+
+test "GetItems returns anonymous teardrop zones with CRLF or tab separators" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let first = ""
+        for sep in ["\n", "\r\n", "\t"] {
+            let board = "(kicad_pcb (version 20261031) (general (legacy_teardrops no)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (zone${sep}(net \"N\") (layer \"F.Cu\") (hatch none 0.1) (attr (teardrop${sep}(type padvia))) (min_thickness 0.0254) (fill yes) (polygon (pts (xy 50 50) (xy 51 50) (xy 51 51)))))"
+            std.sys.Fs.write("/drops.kicad_pcb", std.bytes.of_str(board))?
+            let s = server("")
+            assert preload(mut s, "/drops.kicad_pcb").is_none()
+            let req = std.bytes.Bytes.new()
+            put_message(mut req, 1, doc_header(s.docs[0]))
+            put_uint(mut req, 2, KOT_ZONE)
+            let reply = v1_call(mut s, "kiapi.common.commands.GetItems", req)
+            assert reply.code == 1 && every(reply.body, 3).len() == 1
+            let zones = nameless_zones(s.docs[0])?
+            assert zones.len() == 1
+            if first.is_empty() { first = zones[0].0.clone() }
+            assert !first.is_empty() && first == zones[0].0
         }
     }
 }

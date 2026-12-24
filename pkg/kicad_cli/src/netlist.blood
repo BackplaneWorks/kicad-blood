@@ -96,9 +96,11 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
 }
 
 /// A schematic with its project.
-priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, pro: str, pro_path: str, name: str, excluded: Set<str> }
+/// `varied` says that the model differs from the files only by a variant.
+priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings, pro: str, pro_path: str, name: str, excluded: Set<str>, varied: bool = false }
 
-priv fn load(path: str, texts: Map<str, str>) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+/// `variant` is the name and description of the variant that texts may name.
+priv fn load(path: str, texts: Map<str, str>, variant: (str, str)) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
     let pro_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
@@ -117,17 +119,22 @@ priv fn load(path: str, texts: Map<str, str>) -> Loaded needs { std.sys.Fs } fai
     }
     let excluded: Set<str> = Set.new()
     for screen in screens { for sym in screen.symbols { if !sym.on_board { let _ = excluded.insert(sym.id.clone()) } } }
-    let model = eeschema.erc.Model.build(move screens, settings, name)
-    Loaded { model, settings, pro, pro_path, name, excluded }
+    let known = settings.clone()
+    for v in ["VARIANT", "VARIANTNAME", "VARIANT_DESC"] { known.text_vars.insert(v.clone(), if v == "VARIANT_DESC" { variant.1.clone() } else { variant.0.clone() }) }
+    let model = eeschema.erc.Model.build(move screens, known, name)
+    Loaded { model, settings, pro, pro_path, name, excluded, varied: !variant.0.is_empty() }
 }
 
 /// A schematic's netlist for Allegro. `source` is the path it gives for the schematic.
 pub fn export_allegro(path: str, source: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> AllegroFiles needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    let l = load(path, texts)?
+    allegro_of(load(path, texts, ("", ""))?, path, source, texts, home)?
+}
+
+priv fn allegro_of(l: Loaded, path: str, source: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> AllegroFiles needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let model = l.model.clone()
     migrate_symbols(mut model, home, path)
     for k in 0..model.symbols.len() { kicad_cli.bom_table.settle_fields(mut model.symbols[k].fields) }
-    let more = read_extras(model, l.settings, home, path, l.pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path, at: 0 } }
+    let more = read_extras(model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
     allegro_files(model, more, source, timestamp())
 }
 
@@ -135,30 +142,39 @@ pub fn export_allegro(path: str, source: str, texts: Map<str, str>, home: Option
 /// `texts` holds sheet files that are not on disk as given, by path.
 pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     if format == "allegro" { return export_allegro(path, path, texts, home)?.text }
-    let Loaded { model, settings, pro, pro_path: proj_path, name: proj_name, excluded } = load(path, texts)?
+    netlist_of(load(path, texts, ("", ""))?, path, format, texts, home)?
+}
 
-    if format == "kicadsexpr" || format == "kicadxml" {
-        let sexpr = format == "kicadsexpr"
-        migrate_symbols(mut model, home, path)
-        for k in 0..model.symbols.len() { kicad_cli.bom_table.settle_fields(mut model.symbols[k].fields) }
-        let more = read_extras(model, settings, home, path, pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: proj_path, at: 0 } }
-        // The root sheet goes by its name in the project file.
-        let root = proj_name.clone()
-        if settings.top_level_sheets.len() == 1 && (settings.top_level_sheets[0].filename.is_empty() || settings.top_level_sheets[0].filename == base_name(path)) {
-            root = if settings.top_level_sheets[0].name.is_empty() { "Root" } else { settings.top_level_sheets[0].name.clone() }
-        }
-        if bare_project(pro) { root = "Root" }
-        let d = export_doc(model, more, path, root, timestamp(), sexpr)
-        if sexpr { return doc_tree(d).pretty() }
-        let o = std.bytes.Bytes.with_capacity(65536)
-        o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-        doc_xml(d, 0, mut o)
-        return o.to_str() ?? ""
+/// KiCad's own netlist as an s-expression or as XML. `gone` has the symbols that are off the board where that is not
+/// what the model says.
+priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, sexpr: bool, gone: Option<Set<u64>>, wired: Option<eeschema.erc.Model>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    let model = l.model.clone()
+    migrate_symbols(mut model, home, path)
+    for k in 0..model.symbols.len() { kicad_cli.bom_table.settle_fields(mut model.symbols[k].fields) }
+    let more = read_extras(model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
+    more.gone = gone.clone()
+    more.wired = wired.clone()
+    // The root sheet goes by its name in the project file.
+    let root = l.name.clone()
+    let tops = l.settings.top_level_sheets.clone()
+    if tops.len() == 1 && (tops[0].filename.is_empty() || tops[0].filename == base_name(path)) {
+        root = if tops[0].name.is_empty() { "Root" } else { tops[0].name.clone() }
     }
-    if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
+    if bare_project(l.pro) { root = "Root" }
+    let d = export_doc(model, more, path, root, timestamp(), sexpr)
+    if sexpr { return doc_tree(d).pretty() }
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    doc_xml(d, 0, mut o)
+    o.to_str() ?? ""
+}
+
+priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    if format == "kicadsexpr" || format == "kicadxml" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None)? }
+    if format == "pads" || format == "cadstar" { return legacy_text(l.model, l.excluded, timestamp(),format == "pads") }
     if format == "orcadpcb2" {
-        let more = read_extras(model, settings, home, path, pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: proj_path, at: 0 } }
-        return orcad_text(model, more, excluded, timestamp())
+        let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
+        return orcad_text(l.model, more, l.excluded, timestamp())
     }
     if format == "spice" {
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
@@ -166,7 +182,7 @@ pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option
     }
     if format == "spicemodel" {
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
-        return spicemodel_text(model, proj_name, deck)
+        return spicemodel_text(l.model, l.name, deck)
     }
     ""
 }
@@ -271,6 +287,8 @@ priv fn collect_rows(model: eeschema.erc.Model, gone: Set<str>, bare: bool) -> V
             let c = a.ref_des.cmp(b.ref_des)
             if c is .Equal { a.pin.cmp(b.pin) } else { c }
         }
+        // Nothing on it may name it, as with pins of parts that are off the board.
+        if bare && comp.priority == 0 { continue }
         if published.is_empty() || comp.priority == 0 {
             if !fallback_nc.is_empty() {
                 published = fallback_nc
@@ -382,6 +400,8 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
     let keys: Vec<str> = []
     for f in model.facts {
         if f.kind != eeschema.erc.Kind.HierLabel { continue }
+        // Sheets left out of simulation have no ports.
+        if model.sheets[f.sheet].no_sim { continue }
         if f.component >= model.components.len() { continue }
         let net_key = model.components[f.component].name.clone()
         if net_key.is_empty() { continue }
@@ -451,12 +471,25 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
     o.to_str() ?? ""
 }
 
-priv fn write_allegro(input: str, output: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn write_allegro(input: str, output: str, variant: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     // KiCad names the file as it was asked for, also when it is a link.
     let source = input.clone()
     if !kicad_cli.paths.absolute(input) { source = kicad_cli.paths.join(kicad_cli.paths.portable(std.path.resolve(".") ?? ""), input) }
     source = kicad_cli.paths.normalize(source)
-    let files = export_allegro(input, source, Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return 1 }
+    let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
+    let texts: Map<str, str> = Map.new()
+    let named = ("", "")
+    if !variant.is_empty() {
+        let plain = load(input, texts, named) catch { _ => return 1 }
+        let all = variants_of(plain.model, plain.pro, input, home)
+        if all.about(variant) is .Some(about) {
+            let .Some(t) = varied_texts(mut all, plain.model, variant) else { return 254 }
+            texts = t
+            named = (variant.clone(), about)
+        }
+    }
+    let l = load(input, texts, named) catch { _ => return 1 }
+    let files = allegro_of(l, input, source, texts, home) catch { _ => return 1 }
     for w in files.warnings { said.push(w.clone()) }
     let folder = kicad_cli.paths.join(kicad_cli.paths.parent(output), "devices")
     std.sys.Fs.make_dir_all(folder) catch { _ => { said.push("Failed to create directory 'devices' ."); return 1 } }
@@ -480,6 +513,7 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
     let input = ""
     let output = ""
     let format = "kicadsexpr"
+    let variants: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -491,8 +525,12 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
         } else if a == "--format" && i + 1 < args.len() {
             format = args[i + 1].clone()
             i += 2
-        } else if a == "--variant" {
-            return 254
+        } else if a == "--variant" && i + 1 < args.len() {
+            variants.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--variant=") {
+            variants.push(a[10..a.len()].clone())
+            i += 1
         } else if a.starts_with("-") {
             return 254
         } else {
@@ -502,6 +540,12 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
     }
     if format != "kicadsexpr" && format != "kicadxml" && format != "allegro" && format != "orcadpcb2" && format != "pads" && format != "cadstar" && format != "spice" && format != "spicemodel" { return 254 }
     if input.is_empty() { return 1 }
+    if variants.len() > 1 && !output.is_empty() && !output.contains(r"${VARIANT}") {
+        said.push(r"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant.")
+        return 1
+    }
+    // One netlist is written, for the first one.
+    let variant = if variants.is_empty() || variants[0] == "all" { "" } else { variants[0].clone() }
     let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else if format == "kicadxml" { "xml" } else if format == "allegro" { "txt" } else if format == "spice" || format == "spicemodel" { "cir" } else { "net" }
     let name = "${file_stem(input)}.$ext"
     if output.is_empty() { output = name }
@@ -509,8 +553,11 @@ priv fn export_as_asked(args: [str], mut said: Vec<str>) -> u8 needs { std.sys.F
     else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
         output = std.path.join(output,name)
     }
-    if format == "allegro" { return write_allegro(input, output, mut said) }
-    let text = export_netlist(input, format, Map.new(), .Some(kicad_cli.erc.packaged_home())) catch { _ => return 1 }
+    if format == "allegro" { return write_allegro(input, output, variant, mut said) }
+    let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
+    let text = ""
+    if variant.is_empty() { text = export_netlist(input, format, Map.new(), home) catch { _ => return 1 } }
+    else { text = (export_variant(input, format, variant, home) catch { _ => return 1 }) ?? "" }
     if text.is_empty() { return 254 }
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }

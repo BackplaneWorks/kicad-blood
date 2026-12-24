@@ -436,6 +436,7 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
                         b.geo.arc(q.0, q.1, q.2, r)
                     } else { b.geo.seg(side.0, side.2, r) }
                     add_edge(mut s, mut es, b, i, id)
+                    if side.1 is .Some(m) { es[es.len() - 1].bb = pcbnew.parts.arc_frame(side.0, m, side.2, 2 * r) }
                 }
             } else if p.closed && !p.fill && form.form == .Rect && p.len == 4 && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, 0)) {
                 // Two sides leave the start and two run to the end, in this order. Ties between places go by it.
@@ -458,12 +459,25 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
                 for q in 0..p.len { b.geo.pts.push(b.geo.pts[p.first + q]) }
                 let id = b.geo.seal(first, r, p.closed, p.fill)
                 b.geo.prims[id].bow = p.bow
+                if b.geo.trims.contains(sp.first + k) {
+                    let trim = b.geo.trims.get(sp.first + k) ?? pcbnew.geom.Trim {}
+                    b.geo.trims.insert(id, trim)
+                }
                 // The chords of a circle fall short of its box, by which KiCad sorts the edges.
                 if form.form == .Circle && p.bow != NONE {
                     let q = b.geo.bows[p.bow]
                     b.geo.prims[id].bb = pcbnew.geom.box_add(pcbnew.geom.box_empty(), q.c, pcbnew.geom.round(q.r) + r)
                 }
+                if in_pieces(p) {
+                    for bb in pieces_of(b, i, p, r) {
+                        es.push(entry(bb, s.edges.len()))
+                        s.edges.push(Slot { item: i, span: pcbnew.geom.Span { first: id, len: 1 } })
+                    }
+                    continue
+                }
                 add_edge(mut s, mut es, b, i, id)
+                // The chords of an arc fall short of it too.
+                if form.form == .Arc && form.oval == NONE { es[es.len() - 1].bb = pcbnew.parts.arc_frame(it.at, form.stored_mid ?? it.mid, it.end, if cut { 0 } else { it.width }) }
             }
         }
     }
@@ -489,6 +503,34 @@ fn area_box(geo: pcbnew.geom.Geo, sp: pcbnew.geom.Span) -> pcbnew.geom.Box2 {
     let bb = pcbnew.geom.box_empty()
     for k in sp.first..sp.first + sp.len { bb = pcbnew.geom.box_union(bb, geo.prims[k].bb) }
     bb
+}
+
+/// Filled outlines and curves other than arcs are several shapes to KiCad.
+priv fn in_pieces(p: pcbnew.geom.Prim) -> bool { p.len > 2 && p.bow == NONE && (p.fill || !p.closed) }
+
+/// A filled outline stands in KiCad's tree with its area and with each side of its line, a curve with its chords.
+priv fn pieces_of(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.Prim, r: i64) -> Vec<pcbnew.geom.Box2> {
+    if !p.closed {
+        let chords: Vec<pcbnew.geom.Box2> = []
+        for e in 1..p.len { chords.push(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.geo.pts[p.first + e - 1], r), b.geo.pts[p.first + e], r)) }
+        return chords
+    }
+    let area = pcbnew.geom.box_empty()
+    for e in 0..p.len { area = pcbnew.geom.box_add(area, b.geo.pts[p.first + e], 0) }
+    let out: Vec<pcbnew.geom.Box2> = [area]
+    if r <= 0 { return out }
+    let it = b.items[i]
+    let form = b.shapes[it.sub]
+    if form.form == .Rect && form.radius > 0 && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, form.radius)) {
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
+        for side in pcbnew.parts.box_sides(bb, std.num.min(form.radius, std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2)) {
+            out.push(if side.1 is .Some(m) { pcbnew.parts.arc_frame(side.0, m, side.2, 2 * r) }
+                else { pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), side.0, r), side.2, r) })
+        }
+        return out
+    }
+    for e in 0..p.len { out.push(pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), b.geo.pts[p.first + e], r), b.geo.pts[p.first + (e + 1) % p.len], r)) }
+    out
 }
 
 priv fn add_edge(mut s: State, mut es: Vec<pcbnew.boxes.Entry>, b: pcbnew.board.Board, item: u64, prim: u64) {
@@ -2266,6 +2308,10 @@ priv fn silk_middle(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
         }
         if own.x0 <= own.x1 { q = own }
     }
+    if it.kind == .TextBox && b.texts[it.sub].frame.len > 0 {
+        let ring = b.geo.prims[b.texts[it.sub].frame.first]
+        return pcbnew.geom.mid(b.geo.pts[ring.first], b.geo.pts[ring.first + 2])
+    }
     if it.kind == .TextBox && it.at != it.end { return pcbnew.geom.mid(it.at, it.end) }
     silk_box_center(q)
 }
@@ -2357,7 +2403,11 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     let c = f.min ?? 0
                     if f.severity == .Ignore || c < 0 { continue }
                     // KiCad looks no further for silk than the largest clearance of copper.
-                    if pass == 1 && c - EPS > s.far.edge && !hits(pcbnew.geom.gap(b.geo, part.span, g.span, std.num.max(0i64, s.far.edge)), std.num.max(0i64, s.far.edge)) { continue }
+                    if pass == 1 && c - EPS > s.far.edge {
+                        let reach = std.num.max(0i64, s.far.edge)
+                        if !hits(pcbnew.geom.gap(b.geo, part.span, g.span, reach + NIGH), reach + NIGH) { continue }
+                        if it.kind != .Zone && !pcbnew.knockout.is_one(b, i) && pcbnew.parts.touching(b, i, part.span, g.item, g.span, reach) is .None { continue }
+                    }
                     let h = if vast(b, part.span) || vast(b, g.span) { settled_hit(b, i, part.span, g.item, g.span, c, pcbnew.geom.Hit { d: 0.0, at: it.at }) }
                         else if it.kind == .Zone || pcbnew.knockout.is_one(b, i) { pcbnew.geom.gap(b.geo, part.span, g.span, std.num.max(0i64, c - EPS)) }
                         else { settled_hit(b, i, part.span, g.item, g.span, c, pcbnew.geom.gap(b.geo, part.span, g.span, c + NIGH)) }
@@ -2921,6 +2971,9 @@ priv fn hidden_text(b: pcbnew.board.Board, i: u64) -> bool {
     (b.items[i].kind is .Text | .Field | .TextBox | .Dimension) && !b.texts[b.items[i].sub].visible
 }
 
+/// Are these two compared by KiCad's own steps in the end? Tables, dimensions and the like go by their distance.
+priv fn exact_silk(b: pcbnew.board.Board, i: u64, j: u64) -> bool { !b.items[i].plotted_annotation && !b.items[j].plotted_annotation }
+
 priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let single_masks = b.mask_min_width <= 0
     let far = s.far.silk + s.swell + std.num.max(0, b.mask_min_width)
@@ -2959,12 +3012,15 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     if is_mask && single_masks && f.severity != .Ignore { c = std.num.max(c, 0) }
                     if c < 0 { continue }
                     let extra = if is_mask { extra_of(s, b, j) } else { 0 }
+                    // `settle_silk` has the last word on what comes this near.
+                    let want = c
+                    if exact_silk(b, i, j) { c += NIGH }
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
                     // A table counts together with its cells.
                     if it.plotted_annotation || o.plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
                     // Two items on silk are tried by KiCad's own steps once they are near enough.
                     if l == first && (hits(h, c) || vast(b, sh) || vast(b, face(s, b, i, first))) && !pcbnew.board.is_table(b, i) && !pcbnew.board.is_table(b, j) {
-                        h = pcbnew.parts.touching(b, i, face(s, b, i, first), j, sh, c) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
+                        h = pcbnew.parts.touching(b, i, face(s, b, i, first), j, sh, want) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
                     }
                     // KiCad indexes the physical drill as a second shape on
                     // each pad layer. A small or offset land need not cover it.
@@ -2980,7 +3036,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                         }
                         let v = both(if is_mask { "silk_over_copper" } else { "silk_overlap" }, i, j, h.at, l)
                         v.actual = h.d.to_i64()
-                        v.limit = c
+                        v.limit = want
                         v.rule = f.rule
                         // Which layer counts is settled with the markers.
                         add(mut log, b, s, move v)
@@ -3204,12 +3260,12 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
     for x in bare {
         if x.net == ref_net { continue }
         let inside = it.fp != NONE && b.items[x.item].fp == it.fp
-        if inside && tie_pair(b, bare[lead].item, x.item) { continue }
+        if inside && tie_pair(b, it.fp, bare[lead].item, x.item) { continue }
         let reported_track = false
         for y in bare {
             let track = b.items[y.item].kind is .Track | .Arc
             if run.first_track_error && track && reported_track { continue }
-            if y.net == x.net || (inside && tie_pair(b, y.item, x.item)) { continue }
+            if y.net == x.net || (inside && tie_pair(b, it.fp, y.item, x.item)) { continue }
             let key = if x.item < y.item { (x.item, y.item) } else { (y.item, x.item) }
             if done.contains(key) { continue }
             done.push(key)
@@ -3222,15 +3278,25 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
     }
 }
 
-/// Items of one footprint that may share an opening.
-priv fn tie_pair(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
+/// Items that may share an opening of footprint `fp`. KiCad lists the numbers of all its pads as tied, so every pad
+/// may share one with a drawing.
+priv fn tie_pair(b: pcbnew.board.Board, fp: u64, i: u64, j: u64) -> bool {
     let x = b.items[i]
     let y = b.items[j]
     if x.kind == .Pad && y.kind == .Pad {
         return same_pad(b, i, j) || (x.fp == y.fp && group_of(b, i) != NONE && group_of(b, i) == group_of(b, j))
     }
-    if x.kind == .Pad && y.kind == .Shape { return group_of(b, i) != NONE }
-    if y.kind == .Pad && x.kind == .Shape { return group_of(b, j) != NONE }
+    if x.kind == .Pad && y.kind == .Shape { return numbered(b, fp, b.pads[x.sub].number) }
+    if y.kind == .Pad && x.kind == .Shape { return numbered(b, fp, b.pads[y.sub].number) }
+    false
+}
+
+/// Whether footprint `fp` has a pad called `num`.
+priv fn numbered(b: pcbnew.board.Board, fp: u64, num: str) -> bool {
+    let f = b.fps[fp]
+    for k in f.first..f.first + f.count {
+        if b.items[k].kind == .Pad && b.pads[b.items[k].sub].number == num { return true }
+    }
     false
 }
 

@@ -445,7 +445,14 @@ pub fn pack_glb(meshes: [Vec<GlbPrim>], nodes: [(str, u64, Vec<f64>)]) -> std.by
     out
 }
 
-priv fn export_glb_assembly_inner(
+// Report each placement before mesh deduplication. Keep the spelling
+// from the board so the user can identify unresolved project variables.
+priv fn missing_model_warning(p: pcbnew.models3d.Model3DPlacement) -> str {
+    if p.raw_path.is_empty() { return "" }
+    "Could not add 3D model for ${p.reference}.\nFile not found: ${p.raw_path}\n"
+}
+
+pub fn export_glb_assembly_inner(
     board_prim: Option<GlbPrim>,
     pcb_text: str,
     board_dir: str,
@@ -454,6 +461,8 @@ priv fn export_glb_assembly_inner(
     no_dnp: bool,
     subst_models: bool,
     drill_origin: bool,
+    selection: Selection = Selection {},
+    format: str = "glb",
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox_mm = if drill_origin { aux_x_nm.to_f64() / 1_000_000.0 } else { 0.0 }
     let oy_mm = if drill_origin { aux_y_nm.to_f64() / 1_000_000.0 } else { 0.0 }
@@ -483,7 +492,13 @@ priv fn export_glb_assembly_inner(
     for i in 0..asm.placements.len() {
         let p = asm.placements[i]
         // Match KiCad: skip models whose external/embedded file does not exist on disk
-        if !p.file_exists { continue }
+        if !selected(selection,p) { continue }
+        if !p.file_exists {
+            if format == "glb" {
+                std.sys.Stdio.write_out(std.bytes.of_str(missing_model_warning(p))) ?? ()
+            }
+            continue
+        }
         let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
         let mesh_id: u64 = 0
         if mesh_cache.lookup(cache_key) is .Some(existing) {
@@ -551,6 +566,10 @@ priv fn export_glb_assembly_inner(
                     }
                 }
             }
+            if prims.is_empty() && format != "glb" {
+                if ready { std.sys.Fs.remove_tree(dir) ?? () }
+                return std.bytes.Bytes.new()
+            }
             if prims.is_empty() {
                 std.sys.Stdio.eprintln("warning: using a box for ${p.resolved_path}. Check model data and BACKPLANE_STEP2GLB.")
                 let (w, d, h) = estimate_fp_size_mm(p.fpid)
@@ -562,6 +581,7 @@ priv fn export_glb_assembly_inner(
     }
     if ready { std.sys.Fs.remove_tree(dir) ?? () }
 
+    if format != "glb" { return triangles(meshes.view_of(), nodes.view_of(), format == "ply") }
     // Ensure at least one degenerate/empty mesh if board has 0 components so GLB is always valid
     if meshes.is_empty() {
         meshes.push([make_proxy_box_prim(0.01, 0.01, 0.01, "EMPTY")])
@@ -579,8 +599,9 @@ pub fn export_components_glb(
     no_dnp: bool,
     subst_models: bool,
     drill_origin: bool,
+    selection: Selection = Selection {},
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    export_glb_assembly_inner(.None, pcb_text, board_dir, aux_x_nm, aux_y_nm, no_dnp, subst_models, drill_origin)
+    export_glb_assembly_inner(.None, pcb_text, board_dir, aux_x_nm, aux_y_nm, no_dnp, subst_models, drill_origin, selection)
 }
 
 /// Export native combined board body + components GLB (default `pcb export glb`, zero bridge).
@@ -591,6 +612,7 @@ pub fn export_assembly_glb(
     no_dnp: bool,
     subst_models: bool,
     drill_origin: bool,
+    selection: Selection = Selection {},
 ) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let ox = if drill_origin { board.aux_x } else { 0 }
     let oy = if drill_origin { board.aux_y } else { 0 }
@@ -598,7 +620,7 @@ pub fn export_assembly_glb(
     if bp is .None {
         std.sys.Stdio.eprintln("Warning: Board outline is malformed. Run DRC for a full analysis.")
     }
-    export_glb_assembly_inner(bp, pcb_text, board_dir, board.aux_x, board.aux_y, no_dnp, subst_models, drill_origin)
+    export_glb_assembly_inner(bp, pcb_text, board_dir, board.aux_x, board.aux_y, no_dnp, subst_models, drill_origin, selection)
 }
 
 test "3D model discovery uses the library home selected for DRC and ERC" {

@@ -1,0 +1,200 @@
+/// What a design variant makes of the parts of a schematic.
+namespace kicad_cli.netlist
+
+/// A part in a variant.
+pub struct Varied {
+    /// Not fitted, and left out of the BOM, the board, simulation and position files. The first four also hold when a
+    /// sheet above says so.
+    pub flags: [bool; 5]
+    /// The board flag as KiCad's table of fields has it: the symbol's own, whatever the variant says.
+    pub off_board: bool
+    /// Fields with another text than the symbol's own.
+    pub fields: Vec<(str, str)>
+}
+
+pub struct Variants {
+    facts: Map<str, FileFacts>
+    /// Library symbols that variants show instead, by library id.
+    others: Map<str, LibCopy>
+    /// Name and description.
+    listed: Map<str, str>
+    folder: str
+    home: Option<eeschema.erc.LibraryHome>
+    /// Whether a sheet file has a rule area that sets flags.
+    areas: bool = false
+}
+
+pub fn no_variants() -> Variants { Variants { facts: Map.new(), others: Map.new(), listed: Map.new(), folder: "", home: .None } }
+
+/// Reads what the sheet files of a schematic say about variants.
+pub fn variants_of(model: eeschema.erc.Model, project: str, path: str, home: Option<eeschema.erc.LibraryHome>) -> Variants needs { std.sys.Fs } {
+    let folder = kicad_cli.paths.parent(path)
+    let v = Variants { facts: Map.new(), others: Map.new(), listed: Map.new(), folder: if folder.is_empty() { "." } else { folder }, home: home.clone() }
+    for sh in model.sheets {
+        if v.facts.contains(sh.file) { continue }
+        let src = std.sys.Fs.read_text(sh.file) ?? ""
+        if src.contains("(rule_area") { v.areas = true }
+        let facts = read_facts(src)
+        for p in facts.placed.values() { for c in p.changes { v.listed.insert(c.variant.clone(), "") } }
+        for s in facts.sheets.values() { for c in s.flags.changes { v.listed.insert(c.variant.clone(), "") } }
+        v.facts.insert(sh.file.clone(), move facts)
+    }
+    let _ = try {
+        let root = std.json.Cursor.new(project)
+        if root.opt_field("schematic")? is .Some(sch) {
+            if sch.opt_field("variants")? is .Some(all) {
+                while all.next_elem()? is .Some(e) { v.listed.insert(e.str_or("name", "")?, e.str_or("description", "")?) }
+            }
+        }
+    } catch { _ => {} }
+    move v
+}
+
+/// A variant's description; nothing when the schematic has no such variant.
+pub fn Variants.about(v: Variants, name: str) -> Option<str> { if name.is_empty() { .None } else { v.listed.lookup(name) } }
+
+/// The change that a variant makes to one use of a symbol or sheet. The last one of a name counts.
+priv fn change_of(changes: [Change], name: str, path: str) -> Option<Change> {
+    let out: Option<Change> = .None
+    if name.is_empty() { return out }
+    for c in changes { if c.variant == name && c.sheet_path == path { out = .Some(c.clone()) } }
+    out
+}
+
+/// A symbol's own flags and those a variant gives it.
+priv fn both_flags(p: Placed, c: Option<Change>) -> ([bool; 5], [bool; 5]) {
+    let own: [bool; 5] = [p.dnp, !p.in_bom, !p.on_board, p.no_sim, !p.in_pos]
+    let new = own
+    if c is .Some(ch) {
+        for f in ch.flags {
+            match f.0 {
+                "dnp" => new[0] = f.1,
+                "exclude_from_bom" => new[1] = f.1,
+                "exclude_from_sim" => new[3] = f.1,
+                "exclude_from_pos_files" => new[4] = f.1,
+                _ => {}
+            }
+        }
+        if ch.off_board is .Some(b) { new[2] = b }
+    }
+    (own, new)
+}
+
+/// The library symbol a variant shows instead: the sheet file's copy, or else the library's.
+priv fn other_symbol(mut v: Variants, facts: FileFacts, id: str) -> Option<LibCopy> needs { std.sys.Fs } {
+    if facts.copies.lookup(id) is .Some(c) { return .Some(c) }
+    if v.others.lookup(id) is .Some(c) { return .Some(c) }
+    let h = v.home.clone() ?? eeschema.erc.LibraryHome.new("", "")
+    let found = eeschema.library.symbol(id, v.folder, kicad_cli.erc.global_table(h, "sym-lib-table"), h.vars) catch { _ => .None }
+    let .Some(t) = found else { return .None }
+    let out: Option<LibCopy> = .None
+    for c in read_facts("(kicad_sch (version 20260306) (lib_symbols ${t.pretty()}))").copies.values() {
+        v.others.insert(id.clone(), c.clone())
+        out = .Some(c.clone())
+    }
+    out
+}
+
+/// A symbol of the model in a variant, or in none when the name is empty. Nothing when the files don't tell: a rule area
+/// may set a flag that the symbol sets too, and only the variant takes it back.
+pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name: str) -> Option<Varied> needs { std.sys.Fs } {
+    let y = model.symbols[k]
+    let sh = model.sheets[y.sheet]
+    let facts = v.facts.lookup(sh.file) ?? FileFacts {}
+    let p = facts.placed.lookup(y.id) ?? return .None
+    let change = change_of(p.changes, name, sh.uuid_path)
+    let (own, flags) = both_flags(p, change)
+    let off_board = own[2]
+    let here = y.sheet
+    while model.sheets[here].parent != eeschema.erc.NONE {
+        let up = model.sheets[here].parent
+        if (v.facts.lookup(model.sheets[up].file) ?? FileFacts {}).sheets.lookup(model.sheets[here].id) is .Some(s) {
+            let (was, is_now) = both_flags(s.flags, change_of(s.flags.changes, name, model.sheets[up].uuid_path))
+            for i in 0..4 { own[i] = own[i] || was[i]; flags[i] = flags[i] || is_now[i] }
+            off_board = off_board || is_now[2]
+        }
+        here = up
+    }
+    let whole: [bool; 4] = [y.dnp, !y.in_bom, !y.on_board, y.no_sim]
+    for i in 0..4 {
+        if flags[i] || !whole[i] { continue }
+        if own[i] && v.areas { return .None }
+        // Neither the symbol nor a sheet says it, so a rule area does.
+        if !own[i] { flags[i] = true; if i == 2 { off_board = true } }
+    }
+    let fields: Vec<(str, str)> = []
+    if change is .Some(c) {
+        fields = c.fields.clone()
+        if !c.other.is_empty() && c.other != y.lib_id {
+            if other_symbol(mut v, facts, c.other) is .Some(o) {
+                for f in other_fields(o) {
+                    let given = false
+                    for g in c.fields { if g.0 == f.0 { given = true } }
+                    if !given { fields.push(f.clone()) }
+                }
+            }
+        }
+    }
+    .Some(Varied { flags, off_board, fields })
+}
+
+/// The sheet files as they would be if the variant were the design itself. Nothing when a file is used more than once
+/// and the variant changes one use otherwise than another, or when it renames a power symbol's net.
+priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for y in model.symbols {
+        if !y.power && !y.reference.starts_with("#") { continue }
+        let sh = model.sheets[y.sheet]
+        if (v.facts.lookup(sh.file) ?? FileFacts {}).placed.lookup(y.id) is .Some(p) {
+            if change_of(p.changes, name, sh.uuid_path) is .Some(c) { if !c.fields.is_empty() || !c.other.is_empty() { return .None } }
+        }
+    }
+    for sh in model.sheets {
+        let facts = v.facts.lookup(sh.file) ?? FileFacts {}
+        let src = std.sys.Fs.read_text(sh.file) ?? ""
+        let text = edited_sheet(mut v, src, facts, name, sh.uuid_path)
+        if out.get_view(sh.file) is .Some(had) {
+            if had != text { return .None }
+            continue
+        }
+        out.insert(sh.file.clone(), text)
+    }
+    .Some(move out)
+}
+
+/// A schematic's netlist in a variant. Nothing for what the files alone don't tell.
+priv fn export_variant(path: str, format: str, name: str, home: Option<eeschema.erc.LibraryHome>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+    let plain = load(path, Map.new(), ("", ""))?
+    let all = variants_of(plain.model, plain.pro, path, home)
+    let .Some(about) = all.about(name) else { return .Some(export_netlist(path, format, Map.new(), home)?) }
+    if format == "kicadsexpr" {
+        // The board editor takes the variants from the netlist, so only parts that the variant leaves off the board go.
+        let gone: Set<u64> = Set.new()
+        for k in 0..plain.model.symbols.len() {
+            if all.symbol(plain.model, k, name) is .Some(s) { if s.flags[2] { let _ = gone.insert(k) } } else if plain.model.symbols[k].embedded { return .None }
+        }
+        let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
+        let wired = load(path, texts, (name.clone(), about))?.model
+        return .Some(kicad_netlist(plain, path, Map.new(), home, true, .Some(gone), .Some(wired))?)
+    }
+    let .Some(texts) = varied_texts(mut all, plain.model, name) else { return .None }
+    if format == "spice" || format == "spicemodel" {
+        let (deck, _) = eeschema.sim.netlist(path, texts, Map.new(), eeschema.sim.Options {})?
+        if format == "spice" { return .Some(deck) }
+        return .Some(spicemodel_text(load(path, texts, (name.clone(), about))?.model, plain.name, deck))
+    }
+    let l = load(path, texts, (name.clone(), about))?
+    .Some(netlist_of(l, path, format, texts, home)?)
+}
+
+test "a variant sets flags and fields for its own use of a part" {
+    let src = r#"(kicad_sch (version 20260306) (symbol (lib_id "D:R") (dnp yes) (uuid "u1") (property "Value" "1k")
+        (instances (project "p" (path "/a" (reference "R1") (variant (name "B") (dnp no) (on_board no) (field (name "Value") (value "2k"))))))))"#
+    let p = read_facts(src).placed.lookup("u1") ?? Placed { copy: "" }
+    let b = change_of(p.changes, "B", "/a")
+    let (own, new) = both_flags(p, b)
+    assert own[0] && !own[2] && !new[0] && new[2]
+    if b is .Some(c) { assert c.fields[0].1 == "2k" } else { assert false }
+    assert change_of(p.changes, "B", "/b").is_none()
+    assert change_of(p.changes, "A", "/a").is_none()
+}

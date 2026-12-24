@@ -175,6 +175,14 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     // `-h` is left alone: `pcb render` takes a height by it.
     if args.len() >= 2 && std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .Some(_) { for a in args { if a == "--help" { return bridge(args) } } }
+    // Keep unverified fabrication data out of normal exports, including
+    // calls with flags that would otherwise delegate to a companion CLI.
+    if args.len() >= 3 && args[0] == "pcb" && args[1] == "export" && args[2] == "odb" {
+        if (std.sys.Env.var("BLOOD_KICAD_UNVERIFIED") ?? "") != "1" {
+            std.sys.Stdio.eprintln("ODB++ export is unverified. Set BLOOD_KICAD_UNVERIFIED=1 for testing only.")
+            return 2
+        }
+    }
     if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "drc" {
         let rc = kicad_cli.drc.run(args[2..args.len()])
@@ -316,7 +324,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let domain = args[0]
     let fmt = args[2]
     let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg"
-    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
+    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "ply" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb" || fmt == "gencad" || fmt == "hyperlynx" || fmt == "stats" || fmt == "idf")
     let sch = domain == "sch" && (shared || fmt == "python-bom" || fmt == "dxf" || fmt == "netlist")
     if !pcb && !sch { return bridge(args) }
     if sch && fmt == "netlist" {
@@ -331,10 +339,20 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let rc = kicad_cli.bom_table.run(args)
         return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
     }
+    if pcb && fmt == "stats" {
+        let rc = kicad_cli.stats.run(args[3..args.len()])
+        return if rc == 254 { bridge(args) } else { rc }
+    }
+    if pcb && fmt == "idf" {
+        let rc = kicad_cli.idf.run(args[3..args.len()])
+        return if rc == 254 { bridge(args) } else { rc }
+    }
     if pcb && fmt == "copper-json" {
         let rc = kicad_cli.copper_json.run(args)
         return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
     }
+    if pcb && fmt == "gencad" { return kicad_cli.gencad.run(args) }
+    if pcb && fmt == "hyperlynx" { return kicad_cli.hyperlynx.run(args) }
     if pcb && (fmt == "svg" || fmt == "pdf" || fmt == "dxf") {
         let rc = if fmt == "svg" { kicad_cli.plot.board_svg(args) } else if fmt == "pdf" { kicad_cli.plot.board_pdf(args) } else { kicad_cli.plot.board_dxf(args) }
         return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
@@ -348,6 +366,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let format_arg = "ascii"
     let pos_edge = false
     let pos_variants: Vec<str> = []
+    // Gerber: variables set for this plot, and the variant.
+    let defined: Map<str, str> = Map.new()
+    let varied = kicad_cli.board_variant.Varied { text: "" }
     let negate_bottom = false
     let pos_origin = false
     let exclude_th = false
@@ -355,6 +376,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let units_arg = if fmt == "pos" { "in" } else { "mm" }
     let side_arg = "both"
     let board_params = false
+    let check_zones = false
     let subtract = false
     let common_arg = ""
     let gerber_precision: u64 = 6
@@ -363,6 +385,13 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let no_netlist = false
     // Pads and their numbers on the fabrication layers, and parts not placed hidden, sketched or crossed out.
     let fab: Vec<bool> = [false, false, false, false, false]
+    // Gerber: texts of references and values, macros, negative, all copper layers, job file.
+    let gerber_refs = true
+    let gerber_values = true
+    let gerber_macros = true
+    let gerber_negative = false
+    let all_copper = false
+    let gerber_job = true
     let split_pth = false
     let exclude_dnp = false
     let smd_only = false
@@ -379,6 +408,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let bare = false
     let no_board_body = false
     let no_dnp_3d = false
+    let only_specified = false
+    let selection = kicad_cli.models3d_glb.Selection {}
+    let mesh_format = fmt == "glb" || fmt == "stl" || fmt == "ply" || fmt == "step"
     let subst_models_3d = false
     let ipc_refs = true
     let ipc_anonymous = false
@@ -439,7 +471,16 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if (a == "--units" || a == "-u" || (fmt == "drill" && a == "--excellon-units")) && i + 1 < args.len() {
             units_arg = args[i + 1].clone()
             i = i + 2
-        } else if fmt == "pos" && a == "--variant" && i+1 < args.len() {
+        } else if fmt == "gerbers" && a == "--drawing-sheet" && i + 1 < args.len() {
+            // Drawn with the frame alone, which is not native.
+            i += 2
+        } else if fmt == "gerbers" && (a == "--define-var" || a == "-D") && i + 1 < args.len() {
+            let parts = args[i + 1].split("=")
+            if parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = try parts.pop() }
+            if parts.len() != 2 { return 1 }
+            defined.insert(parts[0].clone(), parts[1].clone())
+            i += 2
+        } else if (fmt == "pos" || fmt == "gerbers") && a == "--variant" && i+1 < args.len() {
             pos_variants.push(args[i+1].clone())
             i += 2
         } else if fmt == "pos" && a == "--gerber-board-edge" {
@@ -451,6 +492,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if fmt == "gerbers" && (a == "--common-layers" || a == "--cl") && i+1 < args.len() {
             common_arg = args[i+1].clone()
             i += 2
+        } else if (fmt == "gerbers" || fmt == "ipc2581") && a == "--check-zones" {
+            check_zones = true
+            i += 1
         } else if fmt == "gerbers" && a == "--board-plot-params" {
             board_params = true
             i += 1
@@ -478,6 +522,19 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i = i + 1
         } else if a == "--subtract-soldermask" && fmt == "gerbers" {
             subtract = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--erd" || a == "--exclude-refdes") {
+            gerber_refs = false
+            i += 1
+        } else if fmt == "gerbers" && (a == "--ev" || a == "--exclude-value") {
+            gerber_values = false
+            i += 1
+        } else if fmt == "gerbers" && a == "--disable-aperture-macros" {
+            gerber_macros = false
+            i += 1
+        } else if fmt == "gerbers" && (a == "--negative" || a == "--all-copper-layers" || a == "--no-job-file") {
+            // Only jobsets say these.
+            if a == "--negative" { gerber_negative = true } else if a == "--all-copper-layers" { all_copper = true } else { gerber_job = false }
             i += 1
         } else if fmt == "gerbers" && (a == "--sp" || a == "--sketch-pads-on-fab-layers") {
             fab[0] = true
@@ -558,10 +615,16 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if fmt == "bom" && a == "--labels" && i + 1 < args.len() {
             bom_labels = args[i + 1].clone()
             i = i + 2
-        } else if (fmt == "glb" || fmt == "stl" || fmt == "step") && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
+        } else if mesh_format && a == "--component-filter" && i+1 < args.len() {
+            for pat in args[i+1].split(",") {
+                if !pat.trim().is_empty() { selection.patterns.push(pat.trim().clone()) }
+            }
+            i += 2
+        } else if mesh_format && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
             if a == "--drill-origin" { use_drill_origin = true }
             if a == "--board-only" || a == "--no-components" { bare = true }
             if a == "--no-board-body" { no_board_body = true }
+            if a == "--no-unspecified" { only_specified = true }
             if a == "--no-dnp" { no_dnp_3d = true }
             if a == "--subst-models" { subst_models_3d = true }
             i = i + 1
@@ -583,8 +646,6 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
 
-    // STL currently supports only the board body.
-    if fmt == "stl" && !bare { return bridge_reason(args, "component export") }
 
     if input_path.is_empty() {
         std.sys.Stdio.eprintln("error: missing input file")
@@ -608,10 +669,28 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let inches = units_arg == "in" || units_arg == "inch" || units_arg == "inches"
     let pro_text = ""
     let normalized_pcb = false
+    if check_zones {
+        src = match kicad_cli.board_zones.refilled(input_path, src, if pos_variants.is_empty() { "" } else { pos_variants[0] }) {
+            .Ok(s) => move s
+            .Err(why) => return bridge_reason(args, why)
+        }
+    }
     if domain == "pcb" && input_path.ends_with(".kicad_pcb") {
         pro_text = std.sys.Fs.read_text("${input_path[0..input_path.len() - 10]}.kicad_pro") ?? ""
         src = kicad_plot.with_via_drills(kicad_plot.with_project_margins(kicad_plot.with_known_layers(src), pro_text), pro_text)
         normalized_pcb = true
+    }
+    if fmt == "gerbers" {
+        if pos_variants.len() > 1 && !out_path.is_empty() && !out_path.contains(r#"${VARIANT}"#) {
+            std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
+            return 1
+        }
+        if !pos_variants.is_empty() {
+            let .Some(v) = kicad_cli.board_variant.applied(src, pos_variants[0]) else { return bridge_reason(args, "this variant") }
+            src = v.text.clone()
+            varied = move v
+        }
+        for k in defined.keys() { out_path = out_path.replace("$${$k}", defined.lookup(k.clone()) ?? "") }
     }
     // IPC-2581 says what the texts and fields read, not how they are written.
     if domain == "pcb" && fmt == "ipc2581" {
@@ -650,7 +729,10 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 netlist: !no_netlist,
                 precision: gerber_precision,
                 drill_origin: pos_origin,
+                macros: gerber_macros,
+                negative: gerber_negative,
             }
+            if all_copper { for l in board.layers { if l.name.ends_with(".Cu") && !layers.contains(l.name) { layers.push(l.name.clone()) } } }
             let common: Vec<str> = []
             let pdf: Vec<str> = []
             if board_params {
@@ -679,8 +761,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             if pdf.is_empty() {
                 let trouble = ""
                 try {
-                    let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project)? } else { kicad_cli.plot.gerber_board(input_path)? }
-                    if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]) }
+                    let plot = if normalized_pcb { kicad_cli.plot.gerber_board_nodes(src.clone(), move board_nodes, input_path, project, defined, varied.name, varied.about)? } else { kicad_cli.plot.gerber_board(input_path)? }
+                    if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]); plot.show_texts(gerber_refs, gerber_values) }
                     if opts.netlist { plot.settle_nets(project) }
                     board.revision = plot.revision()?
                     for lay in layers { drawn.push(kicad_cli.gerber.plotted_layer(mut plot, board, lay, opts, common, subtract)?) }
@@ -698,6 +780,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                     let selection = lay.clone()
                     for name in common { if name != lay { selection = "$selection,$name" } }
                     let request = pdf.clone()
+                    if check_zones { request.push("--check-zones") }
                     for item in ["-l",selection,"-o",full,input_path.clone()] { request.push(item.clone()) }
                     let rc = kicad_cli.plot.board_pdf_for_gerber(request)
                     if rc == kicad_cli.plot.BRIDGE { return bridge_reason(args, "saved PDF plot options") }
@@ -711,7 +794,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 return 1
             }
             let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
-            if !kicad_cli.paths.write_export(job_path, complete) { return 1 }
+            if gerber_job && !kicad_cli.paths.write_export(job_path, complete) { return 1 }
             return 0
         }
 
@@ -833,15 +916,21 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return 0
         }
 
+        if mesh_format && only_specified {
+            for fp in board.footprints {
+                if !fp.smd && !fp.through_hole { selection.excluded.insert(if fp.uuid.is_empty() { fp.refdes.clone() } else { fp.uuid.clone() }) }
+            }
+        }
         if fmt == "step" {
             let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
             let (step_txt, step_status) = if bare {
                 (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: use_drill_origin }), 0u8)
             } else {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
-                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body)
+                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body, selection)
             }
             if step_txt.is_empty() {
+                if step_status == 2 { return 2 }
                 std.sys.Stdio.eprintln("error: STEP requires an importable model or a closed, supported Edge.Cuts outline")
                 return 1
             }
@@ -849,16 +938,29 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return step_status
         }
 
-        if fmt == "stl" {
-            let dest = if out_path.is_empty() { "${stem}.stl" } else { out_path.clone() }
+        if fmt == "stl" || fmt == "ply" {
+            if !no_board_body {
+                let .Some(layout) = kicad_cli.gerber.load_structure(input_path) else { return bridge_reason(args, "board structure") }
+                if !pcbnew.structure.is_empty(layout) { return bridge_reason(args, "rigid-flex mesh") }
+                for curve in board.gr_curves {
+                    if curve.layer == "Edge.Cuts" { return bridge_reason(args, "curved mesh outline") }
+                }
+                for fp in board.footprints {
+                    for curve in fp.curves {
+                        if curve.layer == "Edge.Cuts" { return bridge_reason(args, "curved mesh outline") }
+                    }
+                }
+                kicad_cli.models3d_glb.prepare_body(mut board)
+            }
+            let dest = if out_path.is_empty() { "${stem}.$fmt" } else { out_path.clone() }
             let ox = if use_drill_origin { board.aux_x } else { 0 }
             let oy = if use_drill_origin { board.aux_y } else { 0 }
-            let stl_bytes = kicad_cli.mesh3d.export_stl_binary_with_origin(board, ox, oy)
-            if stl_bytes.len() < 84 {
-                std.sys.Stdio.eprintln("error: STL requires a valid Edge.Cuts outline")
-                return 1
-            }
-            if !write_bytes_or_err(dest, move stl_bytes) { return 1 }
+            let body: Option<kicad_cli.models3d_glb.GlbPrim> = if no_board_body { .None } else { kicad_cli.mesh3d.board_body_prim(board, ox, oy) }
+            if !no_board_body && body.is_none() { return bridge_reason(args, "board outline") }
+            let bdir = std.path.parent(input_path) catch { _ => "." }
+            let data = kicad_cli.models3d_glb.export_glb_assembly_inner(body, if bare { "" } else { src.clone() }, bdir, ox, oy, no_dnp_3d, subst_models_3d, use_drill_origin, selection, fmt)
+            if data.len() == 0 { return bridge_reason(args, "empty mesh") }
+            if !write_bytes_or_err(dest, move data) { return 1 }
             return 0
         }
 
@@ -869,14 +971,14 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 // Component transforms use stackup, footprints and embedded files only.
                 let (short, skipped) = kicad_plot.without_top_zones_from(src, board_nodes)
                 if !skipped.is_empty() { src = move short }
-                kicad_cli.models3d_glb.export_components_glb(src, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin)
+                kicad_cli.models3d_glb.export_components_glb(src, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin, selection)
             } else if bare {
                 let ox = if use_drill_origin { board.aux_x } else { 0 }
                 let oy = if use_drill_origin { board.aux_y } else { 0 }
                 kicad_cli.mesh3d.export_glb_with_opts(board, ox, oy, glb_opts)
             } else {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
-                kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin)
+                kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, selection)
             }
             if glb_bytes.len() < 20 {
                 std.sys.Stdio.eprintln("error: GLB export produced empty mesh")
