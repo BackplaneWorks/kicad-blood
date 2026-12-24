@@ -10,16 +10,22 @@ trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/blood-kicad-cli"
 (cd "$ROOT" && "$BLOOD" build kicad_cli.main.main -o "$BIN")
 
-BOARD_ROOT="${BOARD_ROOT:-$(dirname "$(dirname "$(find "$HOME/Documents" -maxdepth 4 -name 'quad_power_profiler.kicad_pcb' 2>/dev/null | head -n1)")" 2>/dev/null || true)}"
-BOARD_ROOT="$(dirname "${BOARD_ROOT:-$HOME/Documents}")"
+if [ -z "${BOARD_ROOT:-}" ]; then
+  QPP="$(find "$HOME/Documents" -maxdepth 5 -name 'quad_power_profiler.kicad_pcb' 2>/dev/null | head -n1 || true)"
+  if [ -n "$QPP" ]; then
+    BOARD_ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$QPP")")")")"
+  fi
+fi
 BOARDS=(
-  "$BOARD_ROOT/usb-test-board/usb-test-board.kicad_pcb"
-  "$BOARD_ROOT/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
-  "$BOARD_ROOT/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
+  "${BOARD_ROOT:-}/usb-test-board/usb-test-board.kicad_pcb"
+  "${BOARD_ROOT:-}/MVAVE_FM1/boards/fm1_main/fm1_main.kicad_pcb"
+  "${BOARD_ROOT:-}/Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler.kicad_pcb"
 )
+TESTED=0
 
 for B in "${BOARDS[@]}"; do
   [ -f "$B" ] || continue
+  TESTED=$((TESTED + 1))
   NAME="$(basename "$B" .kicad_pcb)"
   # Native JSON + report + exit-code-violations
   set +e
@@ -48,4 +54,5 @@ assert "** End of Report **" in open(rpt).read()
 print(f"PASS {name}: blood_nonlib={len(bv)} kicad_nonlib={len(kv)} unconnected={len(b['unconnected_items'])} rc={brc}")
 PY
 done
-echo "ALL_CLI_DRC_CHECKS_PASSED"
+[ "$TESTED" -ge 1 ] || { echo "FAIL: no corpus boards found under BOARD_ROOT=${BOARD_ROOT:-}" >&2; exit 1; }
+echo "ALL_CLI_DRC_CHECKS_PASSED ($TESTED boards)"
