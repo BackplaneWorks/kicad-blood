@@ -60,7 +60,7 @@ pub use ratsnest::{Loose, Unrouted};
 #[path = "board_text.rs"]
 mod board_text;
 #[path = "look.rs"]
-mod look;
+pub(crate) mod look;
 #[path = "junctions.rs"]
 mod junctions;
 #[path = "text_vars.rs"]

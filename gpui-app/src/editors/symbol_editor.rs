@@ -206,7 +206,7 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
         for (outer, part) in &parts {
             for (inner, n) in part.items().iter().enumerate() {
                 let key = if own { id(*outer, inner) } else { 0 };
-                let filled = n.at(&["fill", "type"]).is_some_and(|t| t.arg(0) == "background");
+                let filled = n.at(&["fill", "type"]).is_some_and(|t| matches!(t.arg(0).as_str(), "background" | "color"));
                 match n.key() {
                     "" | "unit_name" => {}
                     "pin" if pass == 2 => draw_pin(pen, key, n, offset, hide_names, hide_numbers),
@@ -220,12 +220,15 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                     "pin" | "text" => {}
                     _ if pass == usize::from(!filled) => {
                         let w = stroke_width(n).filter(|w| *w > 0.).unwrap_or(DEFAULT_STROKE);
+                        let own = |k| n.get(k).and_then(crate::engine::picked);
+                        let line = own("stroke").unwrap_or(BODY);
                         let fill = n.at(&["fill", "type"]).and_then(|t| match t.arg(0).as_str() {
                             "background" => Some(FILL),
-                            "outline" => Some(BODY),
+                            "outline" => Some(line),
+                            "color" => own("fill"),
                             _ => None,
                         });
-                        pen.graphic(key, n, BODY, fill, w);
+                        pen.graphic(key, n, line, fill, w);
                     }
                     _ => {}
                 }
@@ -505,7 +508,7 @@ impl Kind for SymbolKind {
                 }
                 out.push(f("Radius", &["radius"], 0, Number));
                 out.push(f("Line width", &["stroke", "width"], 0, Number));
-                out.push(f("Fill", &["fill", "type"], 0, Choice(&["none", "outline", "background"])));
+                out.push(f("Fill", &["fill", "type"], 0, Choice(&["none", "outline", "background", "color"])));
             }
         }
         out.into_iter().flatten().collect()
