@@ -1,0 +1,1984 @@
+/// Polygon clipping, step for step as KiCad's copy of Clipper2 does it: outlines come out with the
+/// same points in the same order. Only closed paths, and no arcs, are handled.
+///
+/// Clipper2 is by Angus Johnson, under the Boost licence.
+namespace kicad_geom.clip
+
+/// No edge, point or ring.
+priv const NIL: u64 = 18446744073709551615
+priv const STEEP: f64 = 1.7976931348623157e308
+
+@derive(Copy, Eq)
+pub enum Joining { Union, Subtract, Intersect, Exclusive }
+
+@derive(Copy, Eq)
+pub enum Fill { NonZero, Positive }
+
+/// A ring of the result, with the rings directly inside it.
+pub struct Nest {
+    pub path: Vec<P>
+    pub kids: Vec<u64>
+    parent: u64
+    level: u64
+}
+
+/// A corner of the input.
+@derive(Copy)
+priv struct Vert { at: P, next: u64, prev: u64, high: bool, low: bool }
+
+/// Where a falling and a rising side of a path meet.
+@derive(Copy)
+priv struct Low { vert: u64, clip: bool, n: u64 }
+
+/// A point of the result.
+@derive(Copy)
+priv struct Spot { at: P, next: u64, prev: u64, ring: u64, horz: bool }
+
+@derive(Copy)
+struct Bounds { left: i64, top: i64, right: i64, bottom: i64 }
+
+priv struct Ring {
+    owner: u64
+    front: u64
+    back: u64
+    spot: u64
+    nest: u64
+    splits: Vec<u64>
+    split: bool
+    seen: u64
+    bounds: Bounds
+    path: Vec<P>
+    twist: bool
+    pending: bool
+    swept: bool
+    swept_outer: bool
+    nests: bool
+    joined: bool
+    dropped: bool
+}
+
+/// An input side in the sweep.
+@derive(Copy)
+priv struct Side {
+    next: u64
+    prev: u64
+    x: i64
+    dx: f64
+    bot: P
+    top: P
+    next_top: u64
+    dir: i64
+    wind: i64
+    other: i64
+    left: bool
+    // 0 not joined, 1 to the side on its left, 2 to the one on its right
+    join: i64
+    next_flat: u64
+    ring: u64
+    vert: u64
+    low: u64
+}
+
+@derive(Copy)
+priv struct Cross { at: P, a: u64, b: u64, n: u64 }
+
+@derive(Copy)
+priv struct Flat { left: u64, right: u64, forward: bool, n: u64 }
+
+@derive(Copy)
+priv struct Window { lo: u64, hi: u64, max_x: i64, first: u64 }
+
+/// One clipping operation.
+pub struct Clip {
+    keep_straight: bool
+    verts: Vec<Vert>
+    lows: Vec<Low>
+    at_low: u64
+    sides: Vec<Side>
+    free: u64
+    spots: Vec<Spot>
+    rings: Vec<Ring>
+    how: Joining
+    fill: Fill
+    tree: bool
+    floor: i64
+    settled: bool
+    first: u64
+    flat: u64
+    lines: std.BinaryHeap<i64>
+    crosses: Vec<Cross>
+    order: Vec<u64>
+    windows: Vec<Window>
+    tops: u64
+    flats: Vec<Flat>
+    joins: Vec<(u64, u64)>
+    good: bool
+    nests: Vec<Nest>
+}
+
+fn same(a: P, b: P) -> bool { a.x == b.x && a.y == b.y }
+
+fn magnitude(a: i64) -> u64 { if a < 0 { (-a).to_u64() } else { a.to_u64() } }
+
+/// The sign of a * b - c * d, exactly.
+fn compare_products(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let most = magnitude(a) | magnitude(b) | magnitude(c) | magnitude(d)
+    if most < 2147483648 {
+        let u = a * b
+        let v = c * d
+        return if u > v { 1 } else if u < v { -1 } else { 0 }
+    }
+    let u = std.u64.mul_wide(magnitude(a), magnitude(b))
+    let v = std.u64.mul_wide(magnitude(c), magnitude(d))
+    let su: i64 = if a == 0 || b == 0 { 0 } else if (a < 0) == (b < 0) { 1 } else { -1 }
+    let sv: i64 = if c == 0 || d == 0 { 0 } else if (c < 0) == (d < 0) { 1 } else { -1 }
+    if su != sv { return if su > sv { 1 } else { -1 } }
+    if u.hi == v.hi && u.lo == v.lo { return 0 }
+    if u.hi > v.hi || (u.hi == v.hi && u.lo > v.lo) { su } else { -su }
+}
+
+/// Which way the path a-b-c turns.
+fn bend(a: P, b: P, c: P) -> i64 { compare_products(b.x - a.x, c.y - b.y, b.y - a.y, c.x - b.x) }
+
+fn in_line(a: P, b: P, c: P) -> bool { bend(a, b, c) == 0 }
+
+fn dot_at(a: P, b: P, c: P) -> f64 {
+    (b.x - a.x).to_f64() * (c.x - b.x).to_f64() + (b.y - a.y).to_f64() * (c.y - b.y).to_f64()
+}
+
+fn even(x: f64) -> i64 { std.f64.round_ties_even(x).to_i64() }
+
+fn gap2(a: P, b: P) -> f64 {
+    let x = (a.x - b.x).to_f64()
+    let y = (a.y - b.y).to_f64()
+    x * x + y * y
+}
+
+/// The square of a point's distance from the line through two others.
+fn off_line2(p: P, l: P, m: P) -> f64 {
+    let a = (p.x - l.x).to_f64()
+    let b = (p.y - l.y).to_f64()
+    let c = (m.x - l.x).to_f64()
+    let d = (m.y - l.y).to_f64()
+    if c == 0.0 && d == 0.0 { return 0.0 }
+    let k = a * d - c * b
+    k * k / (c * c + d * d)
+}
+
+fn close_on(p: P, a: P, b: P) -> P {
+    if same(a, b) { return a }
+    let dx = (b.x - a.x).to_f64()
+    let dy = (b.y - a.y).to_f64()
+    let q = ((p.x - a.x).to_f64() * dx + (p.y - a.y).to_f64() * dy) / (dx * dx + dy * dy)
+    if q < 0.0 { q = 0.0 } else if q > 1.0 { q = 1.0 }
+    P { x: a.x + even(q * dx), y: a.y + even(q * dy) }
+}
+
+/// Where the lines through two segments cross, kept within the first; none when they're parallel.
+fn meet(a0: P, b0: P, c0: P, d0: P) -> Option<P> {
+    let flip_a = b0.y > a0.y || (b0.y == a0.y && b0.x < a0.x)
+    let flip_b = d0.y > c0.y || (d0.y == c0.y && d0.x < c0.x)
+    let a = if flip_a { b0 } else { a0 }
+    let b = if flip_a { a0 } else { b0 }
+    let c = if flip_b { d0 } else { c0 }
+    let d = if flip_b { c0 } else { d0 }
+    let dx1 = (b.x - a.x).to_f64()
+    let dy1 = (b.y - a.y).to_f64()
+    let dx2 = (d.x - c.x).to_f64()
+    let dy2 = (d.y - c.y).to_f64()
+    let det = dy1 * dx2 - dy2 * dx1
+    if det == 0.0 { return .None }
+    let t = ((a.x - c.x).to_f64() * dy2 - (a.y - c.y).to_f64() * dx2) / det
+    if t <= 0.0 { return .Some(a) }
+    if t >= 1.0 { return .Some(b) }
+    let p = P { x: even(a.x.to_f64() + t * dx1), y: even(a.y.to_f64() + t * dy1) }
+    let len1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
+    let len2 = std.f64.sqrt(dx2 * dx2 + dy2 * dy2)
+    if len1 < 8.0 || len2 < 8.0 { return .Some(p) }
+    let best: i64 = 3
+    let out = p
+    for i in 0u64..4 {
+        let e = if i == 0 { a } else if i == 1 { b } else if i == 2 { c } else { d }
+        let ex = std.i64.abs(e.x - p.x)
+        let ey = std.i64.abs(e.y - p.y)
+        if ex > 1 || ey > 1 || ex + ey >= best { continue }
+        let on = if i < 2 {
+            std.f64.abs(dx2 * (e.y - c.y).to_f64() - dy2 * (e.x - c.x).to_f64()) <= 0.5 * len2
+        } else {
+            std.f64.abs(dx1 * (e.y - a.y).to_f64() - dy1 * (e.x - a.x).to_f64()) <= 0.5 * len1
+        }
+        if on {
+            out = e
+            best = ex + ey
+        }
+    }
+    .Some(out)
+}
+
+/// Whether two segments cross, touching at an end not counted.
+fn segments_cross(a: P, b: P, c: P, d: P) -> bool {
+    let dy1 = (b.y - a.y).to_f64()
+    let dx1 = (b.x - a.x).to_f64()
+    let dy2 = (d.y - c.y).to_f64()
+    let dx2 = (d.x - c.x).to_f64()
+    let k = dy1 * dx2 - dy2 * dx1
+    if k == 0.0 { return false }
+    let x = (a.x - c.x).to_f64()
+    let y = (a.y - c.y).to_f64()
+    let t = x * dy2 - y * dx2
+    if t == 0.0 { return false }
+    if t > 0.0 {
+        if k < 0.0 || t >= k { return false }
+    } else if k > 0.0 || t <= k { return false }
+    t = x * dy1 - y * dx1
+    if t == 0.0 { return false }
+    if t > 0.0 { k > 0.0 && t < k } else { k < 0.0 && t > k }
+}
+
+/// Where a point lies: 0 on the path, 1 inside it, -1 outside.
+fn placed_in(p: P, path: [P]) -> i64 {
+    let n = path.len()
+    if n < 3 { return -1 }
+    let first: u64 = 0
+    while first < n && path[first].y == p.y { first += 1 }
+    if first == n { return -1 }
+    let above = path[first].y < p.y
+    let start_above = above
+    let inside = false
+    let i = first + 1
+    let left = n - 1
+    while left > 0 {
+        let k = if i >= n { i - n } else { i }
+        let c = path[k]
+        if (above && c.y < p.y) || (!above && c.y > p.y) {
+            i += 1
+            left -= 1
+            continue
+        }
+        let q = path[if k == 0 { n - 1 } else { k - 1 }]
+        if c.y == p.y {
+            if c.x == p.x || (c.y == q.y && (p.x < q.x) != (p.x < c.x)) { return 0 }
+            i += 1
+            left -= 1
+            continue
+        }
+        if p.x < c.x && p.x < q.x {
+        } else if p.x > q.x && p.x > c.x {
+            inside = !inside
+        } else {
+            let d = bend(q, c, p)
+            if d == 0 { return 0 }
+            if (d < 0) == above { inside = !inside }
+        }
+        above = !above
+        i += 1
+        left -= 1
+    }
+    if above != start_above {
+        let d = bend(path[if first == 0 { n - 1 } else { first - 1 }], path[first], p)
+        if d == 0 { return 0 }
+        if (d < 0) == above { inside = !inside }
+    }
+    if inside { 1 } else { -1 }
+}
+
+fn bounds_of(path: [P]) -> Bounds {
+    let b = Bounds { left: std.i64.MAX, top: std.i64.MAX, right: std.i64.MIN, bottom: std.i64.MIN }
+    for p in path {
+        if p.x < b.left { b.left = p.x }
+        if p.x > b.right { b.right = p.x }
+        if p.y < b.top { b.top = p.y }
+        if p.y > b.bottom { b.bottom = p.y }
+    }
+    b
+}
+
+fn Bounds.empty(b: Bounds) -> bool { b.bottom <= b.top || b.right <= b.left }
+fn Bounds.holds(b: Bounds, o: Bounds) -> bool {
+    o.left >= b.left && o.right <= b.right && o.top >= b.top && o.bottom <= b.bottom
+}
+fn Bounds.meets(b: Bounds, o: Bounds) -> bool {
+    high(b.left, o.left) <= low(b.right, o.right) && high(b.top, o.top) <= low(b.bottom, o.bottom)
+}
+
+/// Whether a path lies in another, by its corners and then its middle.
+fn path_within(a: [P], b: [P]) -> bool {
+    let last: i64 = 0
+    for p in a {
+        let w = placed_in(p, b)
+        if w == 0 { continue }
+        if w == last { return w > 0 }
+        last = w
+    }
+    if last != 1 { return false }
+    let r = bounds_of(a)
+    placed_in(P { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }, b) == 1
+}
+
+fn slope(a: P, b: P) -> f64 {
+    let dy = (b.y - a.y).to_f64()
+    if dy != 0.0 { (b.x - a.x).to_f64() / dy } else if b.x > a.x { -STEEP } else { STEEP }
+}
+
+fn Side.at(s: Side, y: i64) -> i64 {
+    if y == s.top.y || s.top.x == s.bot.x { s.top.x } else if y == s.bot.y { s.bot.x } else {
+        s.bot.x + even(s.dx * (y - s.bot.y).to_f64())
+    }
+}
+
+fn Side.flat(s: Side) -> bool { s.top.y == s.bot.y }
+
+pub fn Clip.new(keep_straight: bool) -> Clip {
+    Clip {
+        keep_straight, verts: [], lows: [], at_low: 0, sides: [], free: NIL, spots: [], rings: [], how: .Union
+        fill: .NonZero, tree: true, floor: 0, settled: false, first: NIL, flat: NIL, lines: std.BinaryHeap.new()
+        crosses: [], order: [], windows: [], tops: NIL, flats: [], joins: [], good: true, nests: []
+    }
+}
+
+fn Clip.add_low(mut c: Clip, v: u64, clip: bool) {
+    if c.verts[v].low { return }
+    c.verts[v].low = true
+    c.lows.push(Low { vert: v, clip, n: c.lows.len() })
+}
+
+/// Adds a closed path to what is clipped, or to what clips it.
+pub fn Clip.add(mut c: Clip, path: [P], clip: bool) {
+    let base = c.verts.len()
+    for p in path {
+        let n = c.verts.len()
+        if n > base && same(c.verts[n - 1].at, p) { continue }
+        c.verts.push(Vert { at: p, next: n + 1, prev: if n > base { n - 1 } else { NIL }, high: false, low: false })
+    }
+    let count = c.verts.len() - base
+    if count < 3 { return }
+    let last = c.verts.len() - 1
+    if same(c.verts[last].at, path[0]) { last -= 1 }
+    c.verts[last].next = base
+    c.verts[base].prev = last
+    let v0 = c.verts[base].at
+    let q = last
+    while q != base && c.verts[q].at.y == v0.y { q = c.verts[q].prev }
+    if q == base { return }
+    let rising = c.verts[q].at.y > v0.y
+    let rising0 = rising
+    q = base
+    let v = c.verts[base].next
+    while v != base {
+        let y = c.verts[v].at.y
+        let y0 = c.verts[q].at.y
+        if y > y0 && rising {
+            c.verts[q].high = true
+            rising = false
+        } else if y < y0 && !rising {
+            rising = true
+            c.add_low(q, clip)
+        }
+        q = v
+        v = c.verts[v].next
+    }
+    if rising != rising0 {
+        if rising0 { c.add_low(q, clip) } else { c.verts[q].high = true }
+    }
+}
+
+fn Clip.next_vert(c: Clip, e: u64) -> u64 {
+    let v = c.verts[c.sides[e].vert]
+    if c.sides[e].dir > 0 { v.next } else { v.prev }
+}
+
+fn Clip.before_that(c: Clip, e: u64) -> P {
+    let v = c.sides[e].vert
+    if c.sides[e].dir > 0 { c.verts[c.verts[c.verts[v].prev].prev].at } else { c.verts[c.verts[c.verts[v].next].next].at }
+}
+
+fn Clip.is_high(c: Clip, e: u64) -> bool { c.verts[c.sides[e].vert].high }
+fn Clip.is_clip(c: Clip, e: u64) -> bool { c.lows[c.sides[e].low].clip }
+fn Clip.hot(c: Clip, e: u64) -> bool { c.sides[e].ring != NIL }
+fn Clip.is_front(c: Clip, e: u64) -> bool { c.rings[c.sides[e].ring].front == e }
+
+fn Clip.hot_before(c: Clip, e: u64) -> u64 {
+    let p = c.sides[e].prev
+    while p != NIL && !c.hot(p) { p = c.sides[p].prev }
+    p
+}
+
+fn Clip.top_vert(c: Clip, e: u64) -> u64 {
+    let v = c.sides[e].vert
+    let y = c.verts[v].at.y
+    if c.sides[e].dir > 0 {
+        while c.verts[c.verts[v].next].at.y == y { v = c.verts[v].next }
+    } else {
+        while c.verts[c.verts[v].prev].at.y == y { v = c.verts[v].prev }
+    }
+    if c.verts[v].high { v } else { NIL }
+}
+
+fn Clip.set_sides(mut c: Clip, r: u64, front: u64, back: u64) {
+    c.rings[r].front = front
+    c.rings[r].back = back
+}
+
+fn Clip.swap_rings(mut c: Clip, a: u64, b: u64) {
+    let ra = c.sides[a].ring
+    let rb = c.sides[b].ring
+    if ra == rb {
+        let f = c.rings[ra].front
+        c.rings[ra].front = c.rings[ra].back
+        c.rings[ra].back = f
+        return
+    }
+    if ra != NIL { if c.rings[ra].front == a { c.rings[ra].front = b } else { c.rings[ra].back = b } }
+    if rb != NIL { if c.rings[rb].front == b { c.rings[rb].front = a } else { c.rings[rb].back = a } }
+    c.sides[a].ring = rb
+    c.sides[b].ring = ra
+}
+
+fn Clip.ring_area(c: Clip, s: u64) -> f64 {
+    let out: f64 = 0.0
+    let i = s
+    loop {
+        let a = c.spots[c.spots[i].prev].at
+        let b = c.spots[i].at
+        out += (a.y + b.y).to_f64() * (a.x - b.x).to_f64()
+        i = c.spots[i].next
+        if i == s { break }
+    }
+    out * 0.5
+}
+
+fn corner_area(a: P, b: P, c: P) -> f64 {
+    (c.y + a.y).to_f64() * (c.x - a.x).to_f64() + (a.y + b.y).to_f64() * (a.x - b.x).to_f64() + (b.y + c.y).to_f64() * (b.x - c.x).to_f64()
+}
+
+fn Clip.real_ring(c: Clip, r: u64) -> u64 {
+    let q = r
+    while q != NIL && c.rings[q].spot == NIL { q = c.rings[q].owner }
+    q
+}
+
+fn Clip.may_own(c: Clip, r: u64, owner: u64) -> bool {
+    let q = owner
+    while q != NIL && q != r { q = c.rings[q].owner }
+    q == NIL
+}
+
+fn Clip.uncouple(mut c: Clip, e: u64) {
+    let r = c.sides[e].ring
+    if r == NIL { return }
+    c.sides[c.rings[r].front].ring = NIL
+    c.sides[c.rings[r].back].ring = NIL
+    c.set_sides(r, NIL, NIL)
+}
+
+fn touching(a: P, b: P) -> bool { std.i64.abs(a.x - b.x) < 2 && std.i64.abs(a.y - b.y) < 2 }
+
+fn Clip.tiny(c: Clip, s: u64) -> bool {
+    let o = c.spots[s]
+    if c.spots[o.next].next != o.prev { return false }
+    let n = c.spots[o.next].at
+    let p = c.spots[o.prev].at
+    touching(p, n) || touching(o.at, n) || touching(o.at, p)
+}
+
+fn Clip.set_owner(mut c: Clip, r: u64, owner: u64) {
+    let o = c.real_ring(c.rings[owner].owner)
+    if o != c.rings[owner].owner {
+        c.rings[owner].owner = o
+        c.rings[owner].swept = false
+    }
+    let t = owner
+    while t != NIL && t != r { t = c.rings[t].owner }
+    if t != NIL {
+        c.rings[owner].owner = c.rings[r].owner
+        c.rings[owner].swept = false
+    }
+    c.rings[r].owner = owner
+}
+
+/// placed_in for a ring of the result.
+fn Clip.placed(c: Clip, p: P, ring: u64) -> i64 {
+    let op = ring
+    if op == c.spots[op].next || c.spots[op].prev == c.spots[op].next { return -1 }
+    let q = op
+    loop {
+        if c.spots[op].at.y != p.y { break }
+        op = c.spots[op].next
+        if op == q { break }
+    }
+    if c.spots[op].at.y == p.y { return -1 }
+    let above = c.spots[op].at.y < p.y
+    let start_above = above
+    let inside = false
+    q = c.spots[op].next
+    while q != op {
+        if above {
+            while q != op && c.spots[q].at.y < p.y { q = c.spots[q].next }
+        } else {
+            while q != op && c.spots[q].at.y > p.y { q = c.spots[q].next }
+        }
+        if q == op { break }
+        let s = c.spots[q]
+        let b = c.spots[s.prev].at
+        if s.at.y == p.y {
+            if s.at.x == p.x || (s.at.y == b.y && (p.x < b.x) != (p.x < s.at.x)) { return 0 }
+            q = s.next
+            if q == op { break }
+            continue
+        }
+        if p.x < s.at.x && p.x < b.x {
+        } else if p.x > b.x && p.x > s.at.x {
+            inside = !inside
+        } else {
+            let i = bend(b, s.at, p)
+            if i == 0 { return 0 }
+            if (i < 0) == above { inside = !inside }
+        }
+        above = !above
+        q = s.next
+    }
+    if above != start_above {
+        let i = bend(c.spots[c.spots[q].prev].at, c.spots[q].at, p)
+        if i == 0 { return 0 }
+        if (i < 0) == above { inside = !inside }
+    }
+    if inside { 1 } else { -1 }
+}
+
+fn Clip.clean_path(c: Clip, op: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    let q = op
+    loop {
+        let s = c.spots[q]
+        let n = c.spots[s.next].at
+        let b = c.spots[s.prev].at
+        if s.next == op || !((s.at.x == n.x && s.at.x == b.x) || (s.at.y == n.y && s.at.y == b.y)) { break }
+        q = s.next
+    }
+    let last = c.spots[q].at
+    out.push(last)
+    q = c.spots[q].next
+    while q != op {
+        let s = c.spots[q]
+        let n = c.spots[s.next].at
+        if (s.at.x != n.x || s.at.x != last.x) && (s.at.y != n.y || s.at.y != last.y) {
+            out.push(s.at)
+            last = s.at
+        }
+        q = s.next
+    }
+    out
+}
+
+/// Whether ring b has ring a inside.
+fn Clip.ring_within(c: Clip, a: u64, b: u64) -> bool {
+    let last: i64 = 0
+    let op = a
+    loop {
+        let w = c.placed(c.spots[op].at, b)
+        if w != 0 {
+            if w == last { return w > 0 }
+            last = w
+        }
+        op = c.spots[op].next
+        if op == a { break }
+    }
+    path_within(c.clean_path(a), c.clean_path(b))
+}
+
+fn Clip.line(mut c: Clip, y: i64) { c.lines.push(y) }
+
+/// The next height the sweep stops at.
+fn Clip.next_line(mut c: Clip) -> Option<i64> {
+    let top = c.lines.peek_cloned()
+    let y = top ?? std.i64.MIN
+    if c.at_low < c.lows.len() {
+        y = high(y, c.verts[c.lows[c.at_low].vert].at.y)
+    } else if top.is_none() { return .None }
+    while (c.lines.peek_cloned() ?? std.i64.MIN) == y && !c.lines.is_empty() { let _ = c.lines.pop() }
+    .Some(y)
+}
+
+fn Clip.contributes(c: Clip, e: u64) -> bool {
+    let s = c.sides[e]
+    let filled = match c.fill {
+        .NonZero => {
+            if s.wind != 1 && s.wind != -1 { return false }
+            s.other != 0
+        }
+        .Positive => {
+            if s.wind != 1 { return false }
+            s.other > 0
+        }
+    }
+    match c.how {
+        .Intersect => filled
+        .Union => !filled
+        .Subtract => if c.is_clip(e) { filled } else { !filled }
+        .Exclusive => true
+    }
+}
+
+fn Clip.set_winds(mut c: Clip, e: u64) {
+    let clip = c.is_clip(e)
+    let dir = c.sides[e].dir
+    let q = c.sides[e].prev
+    while q != NIL && c.is_clip(q) != clip { q = c.sides[q].prev }
+    if q == NIL {
+        c.sides[e].wind = dir
+        q = c.first
+    } else {
+        let o = c.sides[q]
+        c.sides[e].wind = if o.wind * o.dir < 0 {
+            if o.wind > 1 || o.wind < -1 {
+                if o.dir * dir < 0 { o.wind } else { o.wind + dir }
+            } else { dir }
+        } else if o.dir * dir < 0 { o.wind } else { o.wind + dir }
+        c.sides[e].other = o.other
+        q = o.next
+    }
+    while q != e {
+        if c.is_clip(q) != clip { c.sides[e].other += c.sides[q].dir }
+        q = c.sides[q].next
+    }
+}
+
+/// Whether a side that has just started belongs right of one already in the sweep.
+fn Clip.in_order(c: Clip, there: u64, fresh: u64) -> bool {
+    let r = c.sides[there]
+    let n = c.sides[fresh]
+    if n.x != r.x { return n.x > r.x }
+    let i = bend(r.top, n.bot, n.top)
+    if i != 0 { return i < 0 }
+    if !c.is_high(there) && r.top.y > n.top.y {
+        return bend(n.bot, r.top, c.verts[c.next_vert(there)].at) <= 0
+    }
+    if !c.is_high(fresh) && n.top.y > r.top.y {
+        return bend(n.bot, n.top, c.verts[c.next_vert(fresh)].at) >= 0
+    }
+    let y = n.bot.y
+    if r.bot.y != y || c.verts[c.lows[r.low].vert].at.y != y { return n.left }
+    if r.left != n.left { return n.left }
+    let p = c.before_that(there)
+    if in_line(p, r.bot, r.top) { return true }
+    (bend(p, n.bot, c.before_that(fresh)) > 0) == n.left
+}
+
+fn Clip.insert_left(mut c: Clip, e: u64, finger: u64) {
+    if c.first == NIL {
+        c.sides[e].prev = NIL
+        c.sides[e].next = NIL
+        c.first = e
+        return
+    }
+    if !c.in_order(c.first, e) {
+        c.sides[e].prev = NIL
+        c.sides[e].next = c.first
+        c.sides[c.first].prev = e
+        c.first = e
+        return
+    }
+    let q = c.first
+    if finger != NIL && c.sides[finger].x < c.sides[e].x {
+        let b = c.sides[finger].prev
+        if b == NIL || c.sides[b].x < c.sides[e].x { q = finger }
+    }
+    while c.sides[q].next != NIL && c.in_order(c.sides[q].next, e) { q = c.sides[q].next }
+    if c.sides[q].join == 2 { q = c.sides[q].next }
+    if q == NIL { return }
+    let n = c.sides[q].next
+    c.sides[e].next = n
+    if n != NIL { c.sides[n].prev = e }
+    c.sides[e].prev = q
+    c.sides[q].next = e
+}
+
+fn Clip.insert_right(mut c: Clip, e: u64, r: u64) {
+    let n = c.sides[e].next
+    c.sides[r].next = n
+    if n != NIL { c.sides[n].prev = r }
+    c.sides[r].prev = e
+    c.sides[e].next = r
+}
+
+fn Clip.new_side(mut c: Clip, l: u64, dir: i64) -> u64 {
+    let v = c.verts[c.lows[l].vert]
+    let vert = if dir < 0 { v.prev } else { v.next }
+    let top = c.verts[vert].at
+    let s = Side {
+        next: NIL, prev: NIL, x: v.at.x, dx: slope(v.at, top), bot: v.at, top, next_top: NIL, dir, wind: 0, other: 0
+        left: false, join: 0, next_flat: NIL, ring: NIL, vert, low: l
+    }
+    if c.free != NIL {
+        let e = c.free
+        c.free = c.sides[e].next_flat
+        c.sides[e] = s
+        return e
+    }
+    c.sides.push(s)
+    c.sides.len() - 1
+}
+
+fn Clip.start_sides(mut c: Clip, y: i64) {
+    let finger: u64 = NIL
+    while c.at_low < c.lows.len() && c.verts[c.lows[c.at_low].vert].at.y == y {
+        let l = c.at_low
+        c.at_low += 1
+        let a = c.new_side(l, -1)
+        let b = c.new_side(l, 1)
+        let sa = c.sides[a]
+        let sb = c.sides[b]
+        let swap = if sa.flat() { sa.dx == -STEEP } else if sb.flat() { sb.dx == STEEP } else { sa.dx < sb.dx }
+        if swap {
+            let t = a
+            a = b
+            b = t
+        }
+        c.sides[a].left = true
+        c.insert_left(a, finger)
+        finger = a
+        c.set_winds(a)
+        let adds = c.contributes(a)
+        c.sides[b].left = false
+        c.sides[b].wind = c.sides[a].wind
+        c.sides[b].other = c.sides[a].other
+        c.insert_right(a, b)
+        if adds {
+            let _ = c.low_ring(a, b, c.sides[a].bot, true)
+            if !c.sides[a].flat() { c.join_left(a, c.sides[a].bot, false) }
+        }
+        while c.sides[b].next != NIL && c.in_order(c.sides[b].next, b) {
+            let n = c.sides[b].next
+            c.cross_sides(b, n, c.sides[b].bot)
+            c.swap_places(b, n)
+        }
+        if c.sides[b].flat() { c.push_flat(b) } else {
+            c.join_right(b, c.sides[b].bot, false)
+            c.line(c.sides[b].top.y)
+        }
+        if c.sides[a].flat() { c.push_flat(a) } else { c.line(c.sides[a].top.y) }
+    }
+}
+
+fn Clip.push_flat(mut c: Clip, e: u64) {
+    c.sides[e].next_flat = c.flat
+    c.flat = e
+}
+
+fn Clip.pop_flat(mut c: Clip) -> u64 {
+    let e = c.flat
+    if e != NIL { c.flat = c.sides[e].next_flat }
+    e
+}
+
+fn Clip.new_ring(mut c: Clip) -> u64 {
+    c.rings.push(Ring {
+        owner: NIL, front: NIL, back: NIL, spot: NIL, nest: NIL, splits: [], split: false, seen: NIL
+        bounds: Bounds { left: 0, top: 0, right: 0, bottom: 0 }, path: [], twist: false, pending: false, swept: false
+        swept_outer: false, nests: false, joined: false, dropped: false
+    })
+    c.rings.len() - 1
+}
+
+fn Clip.new_spot(mut c: Clip, at: P, ring: u64) -> u64 {
+    let n = c.spots.len()
+    c.spots.push(Spot { at, next: n, prev: n, ring, horz: false })
+    n
+}
+
+fn Clip.link(mut c: Clip, a: u64, b: u64) {
+    c.spots[a].next = b
+    c.spots[b].prev = a
+}
+
+fn Clip.low_ring(mut c: Clip, a: u64, b: u64, at: P, fresh: bool) -> u64 {
+    let r = c.new_ring()
+    c.sides[a].ring = r
+    c.sides[b].ring = r
+    let h = c.hot_before(a)
+    let a_first = if h != NIL {
+        if c.tree { c.set_owner(r, c.sides[h].ring) }
+        c.is_front(h) != fresh
+    } else { fresh }
+    if a_first { c.set_sides(r, a, b) } else { c.set_sides(r, b, a) }
+    let s = c.new_spot(at, r)
+    c.rings[r].spot = s
+    s
+}
+
+fn Clip.high_ring(mut c: Clip, a: u64, b: u64, at: P) {
+    if c.sides[a].join != 0 { c.split(a, at) }
+    if c.sides[b].join != 0 { c.split(b, at) }
+    if c.is_front(a) == c.is_front(b) {
+        c.good = false
+        return
+    }
+    let s = c.add_spot(a, at)
+    let r = c.sides[a].ring
+    let q = c.sides[b].ring
+    if r == q {
+        c.rings[r].spot = s
+        if c.tree {
+            let e = c.hot_before(a)
+            c.rings[r].swept = true
+            c.rings[r].swept_outer = c.is_front(a)
+            if e == NIL { c.rings[r].owner = NIL } else { c.set_owner(r, c.sides[e].ring) }
+        }
+        c.uncouple(a)
+        let o = c.rings[r].owner
+        if o != NIL && c.rings[o].front == NIL { c.rings[r].owner = c.real_ring(o) }
+    } else if r < q { c.join_paths(a, b) } else { c.join_paths(b, a) }
+}
+
+fn Clip.join_paths(mut c: Clip, a: u64, b: u64) {
+    let r = c.sides[a].ring
+    let q = c.sides[b].ring
+    let a0 = c.rings[r].spot
+    let b0 = c.rings[q].spot
+    let a1 = c.spots[a0].next
+    let b1 = c.spots[b0].next
+    c.link(a0, b1)
+    c.link(b0, a1)
+    if c.is_front(a) {
+        c.rings[r].spot = b0
+        let f = c.rings[q].front
+        c.rings[r].front = f
+        if f != NIL { c.sides[f].ring = r }
+    } else {
+        let f = c.rings[q].back
+        c.rings[r].back = f
+        if f != NIL { c.sides[f].ring = r }
+    }
+    c.set_sides(q, NIL, NIL)
+    c.rings[q].spot = NIL
+    c.set_owner(q, r)
+    c.rings[q].joined = true
+    c.sides[a].ring = NIL
+    c.sides[b].ring = NIL
+}
+
+fn Clip.copy_spot(mut c: Clip, s: u64, after: bool) -> u64 {
+    let o = c.spots[s]
+    let n = c.new_spot(o.at, o.ring)
+    if after {
+        c.link(n, o.next)
+        c.link(s, n)
+    } else {
+        c.link(o.prev, n)
+        c.link(n, s)
+    }
+    n
+}
+
+fn Clip.add_spot(mut c: Clip, e: u64, at: P) -> u64 {
+    let r = c.sides[e].ring
+    let to_front = c.is_front(e)
+    let f = c.rings[r].spot
+    let b = c.spots[f].next
+    if to_front {
+        if same(at, c.spots[f].at) { return f }
+    } else if same(at, c.spots[b].at) { return b }
+    let n = c.new_spot(at, r)
+    c.link(f, n)
+    c.link(n, b)
+    if to_front { c.rings[r].spot = n }
+    n
+}
+
+fn Clip.drop_ring(mut c: Clip, r: u64) {
+    c.rings[r].spot = NIL
+    c.rings[r].dropped = true
+}
+
+/// Takes spikes, and points on a straight line where they aren't wanted, out of a ring.
+fn Clip.clean(mut c: Clip, r0: u64) {
+    let r = c.real_ring(r0)
+    if r == NIL { return }
+    let judged = c.rings[r].pending
+    let s = c.rings[r].spot
+    if c.spots[s].next == s || c.spots[s].next == c.spots[s].prev || (judged && !c.is_region(r).0) {
+        c.drop_ring(r)
+        return
+    }
+    c.rings[r].pending = false
+    let start = s
+    loop {
+        let o = c.spots[s]
+        let p = c.spots[o.prev].at
+        let n = c.spots[o.next].at
+        if in_line(p, o.at, n) && (same(o.at, p) || same(o.at, n) || !c.keep_straight || dot_at(p, o.at, n) < 0.0) {
+            if s == c.rings[r].spot { c.rings[r].spot = o.prev }
+            c.link(o.prev, o.next)
+            s = o.next
+            if c.spots[s].next == s || c.spots[s].next == c.spots[s].prev {
+                c.drop_ring(r)
+                return
+            }
+            start = s
+            continue
+        }
+        s = o.next
+        if s == start { break }
+    }
+    c.fix_crossings(r)
+    if judged || c.rings[r].spot == NIL || !c.tiny(c.rings[r].spot) { return }
+    let (yes, twist) = c.is_region(r)
+    if yes { return }
+    if twist == NIL {
+        c.drop_ring(r)
+        return
+    }
+    let q = c.new_ring()
+    c.rings[q].owner = twist
+    c.rings[q].pending = true
+    c.rings[q].spot = c.rings[r].spot
+    c.drop_ring(r)
+    c.claim(q)
+}
+
+/// The loop a twisted neck leaves, and a point inside it in half units.
+@derive(Copy)
+priv struct Loop { a: P, b: P, c: P, q: P, way: i64 }
+
+/// The winding an edge adds around a point in half units; none when the point is on it.
+fn winding(a: P, b: P, q: P) -> Option<i64> {
+    let u = P { x: 2 * a.x, y: 2 * a.y }
+    let v = P { x: 2 * b.x, y: 2 * b.y }
+    if (u.y <= q.y) == (v.y <= q.y) {
+        return if u.y == q.y && (u.x == q.x || (v.y == q.y && (u.x < q.x) != (v.x < q.x))) { .None } else { .Some(0) }
+    }
+    let side = bend(u, v, q)
+    if side == 0 { return .None }
+    .Some(if (v.y > u.y) == (side > 0) { side } else { 0 })
+}
+
+fn Loop.corner(l: Loop, i: u64) -> P { if i == 0 || i == 3 { l.a } else if i == 1 { l.b } else { l.c } }
+
+fn Loop.entered(l: Loop, a: P, b: P) -> bool {
+    if same(a, b) { return false }
+    let along = false
+    let below = false
+    let above = false
+    for i in 0u64..3 {
+        let u = l.corner(i)
+        let v = l.corner(i + 1)
+        let sa = bend(u, v, a)
+        let sb = bend(u, v, b)
+        if sa == 0 && sb == 0 { along = true } else if sa != l.way && sb != l.way { return false }
+        let side = bend(a, b, u)
+        if side < 0 { below = true }
+        if side > 0 { above = true }
+    }
+    along || (below && above)
+}
+
+fn Loop.inside(l: Loop, p: P) -> bool {
+    bend(l.a, l.b, p) == l.way && bend(l.b, l.c, p) == l.way && bend(l.c, l.a, p) == l.way
+}
+
+fn Loop.near(l: Loop, p: P, s: P, t: P) -> bool {
+    let px = (p.x - l.a.x).to_f64()
+    let py = (p.y - l.a.y).to_f64()
+    let ax = (s.x - l.a.x).to_f64()
+    let ay = (s.y - l.a.y).to_f64()
+    let x = ax
+    let y = ay
+    if !same(s, t) {
+        let dx = (t.x - l.a.x).to_f64() - ax
+        let dy = (t.y - l.a.y).to_f64() - ay
+        let q = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+        if q < 0.0 { q = 0.0 } else if q > 1.0 { q = 1.0 }
+        x = ax + q * dx
+        y = ay + q * dy
+    }
+    (px - x) * (px - x) + (py - y) * (py - y) < 0.7 * 0.7
+}
+
+fn Loop.cut_near(l: Loop, u: P, v: P, s: P, t: P) -> bool {
+    let side = bend(P { x: 2 * u.x, y: 2 * u.y }, P { x: 2 * v.x, y: 2 * v.y }, l.q)
+    if l.inside(u) || l.inside(v) || !l.near(u, s, t) || !l.near(v, s, t) { return false }
+    for i in 0u64..3 {
+        let k = l.corner(i)
+        if !(bend(u, v, k) * side > 0 || l.near(k, s, t)) { return false }
+    }
+    true
+}
+
+fn Loop.deep(l: Loop, r: Bounds, p: P) -> bool {
+    p.x > r.left && p.x < r.right && p.y > r.top && p.y < r.bottom && l.inside(p) && off_line2(p, l.a, l.b) >= 0.7 * 0.7 && off_line2(p, l.b, l.c) >= 0.7 * 0.7 && off_line2(p, l.c, l.a) >= 0.7 * 0.7
+}
+
+/// Whether a small loop is really there in the input, and the twist that has to be judged before it.
+fn Clip.is_region(c: Clip, r: u64) -> (bool, u64) {
+    let whole = if c.rings[r].twist { c.rings[r].owner } else { NIL }
+    let s = c.rings[r].spot
+    let a = c.spots[s].at
+    let s1 = c.spots[s].next
+    let b = c.spots[s1].at
+    let d = c.spots[c.spots[s1].next].at
+    let no = (false, NIL)
+    let l = Loop { a, b, c: d, q: a, way: bend(a, b, d) }
+    if c.tiny(s) {
+        let k: u64 = if touching(a, b) { 0 } else if touching(b, d) { 1 } else { 2 }
+        let u = l.corner(k)
+        let v = l.corner((k + 1) % 3)
+        let w = l.corner((k + 2) % 3)
+        let twice = (v.x - u.x) * (w.y - u.y) - (v.y - u.y) * (w.x - u.x)
+        let round = std.f64.sqrt(gap2(u, v)) + std.f64.sqrt(gap2(v, w)) + std.f64.sqrt(gap2(w, u))
+        if std.i64.abs(twice).to_f64() < 0.7 * round { return no }
+    }
+    l.q = P {
+        x: 2 * a.x + std.f64.round(2.0 * (b.x - a.x + d.x - a.x).to_f64() / 3.0).to_i64()
+        y: 2 * a.y + std.f64.round(2.0 * (b.y - a.y + d.y - a.y).to_f64() / 3.0).to_i64()
+    }
+    let loop_wind: i64 = 0
+    for i in 0u64..3 {
+        let .Some(w) = winding(l.corner(i), l.corner(i + 1), l.q) else { return no }
+        loop_wind += w
+    }
+    let t = bounds_of([a, b, d])
+    let wide = Bounds { left: t.left - 1, top: t.top - 1, right: t.right + 1, bottom: t.bottom + 1 }
+    let near: Vec<(P, P)> = []
+    let wind_a: i64 = 0
+    let wind_b: i64 = 0
+    for dip in c.lows {
+        let v = dip.vert
+        loop {
+            let n = c.verts[v].next
+            let p0 = c.verts[v].at
+            let p1 = c.verts[n].at
+            if !(l.deep(wide, p0) && l.deep(wide, p1)) {
+                let .Some(w) = winding(p0, p1, l.q) else { return no }
+                if dip.clip { wind_b += w } else { wind_a += w }
+                if high(p0.x, p1.x) >= wide.left && low(p0.x, p1.x) <= wide.right && high(p0.y, p1.y) >= wide.top && low(p0.y, p1.y) <= wide.bottom {
+                    if l.entered(p0, p1) && !l.cut_near(p0, p1, p0, p1) { return no }
+                    near.push((p0, p1))
+                }
+            }
+            v = n
+            if c.verts[v].low { break }
+        }
+    }
+    let rest: i64 = 0
+    let others: i64 = 0
+    let waits: u64 = NIL
+    for k in 0..c.rings.len() {
+        if k == r { continue }
+        let o = c.rings[k].spot
+        if o == NIL || c.spots[o].next == o || c.spots[o].next == c.spots[o].prev || c.tiny(o) { continue }
+        let twist_wind: i64 = 0
+        let pending = c.rings[k].pending
+        let i = o
+        loop {
+            let u = c.spots[i].at
+            i = c.spots[i].next
+            let v = c.spots[i].at
+            if !(k != whole && !c.tree && l.deep(wide, u) && l.deep(wide, v)) {
+                let .Some(w) = winding(u, v, l.q) else { return no }
+                if k == whole { rest += w } else if pending { twist_wind += w } else { others += w }
+                if l.entered(u, v) {
+                    if k != whole { return no }
+                    let found = false
+                    for (m, n) in near {
+                        if l.cut_near(u, v, m, n) {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return no }
+                }
+            }
+            if i == o { break }
+        }
+        if twist_wind != 0 {
+            // A twist itself doesn't wait.
+            if c.rings[r].pending { return no }
+            waits = k
+        }
+    }
+    if waits != NIL { return (false, waits) }
+    if whole == NIL {
+        if loop_wind == 0 || others != (if loop_wind > 0 { 0i64 } else { 1 }) { return no }
+        rest = -loop_wind
+    } else {
+        if loop_wind == 0 || rest != -loop_wind || others != (if rest > 0 { 0i64 } else { 1 }) { return no }
+        if c.tree {
+            let n = c.rings[whole].nest
+            if n == NIL { return no }
+            let level = c.nests[n].level
+            let hole = level > 0 && level % 2 == 0
+            if hole != (rest < 0) { return no }
+        }
+    }
+    let one = if c.fill == .Positive { wind_a > 0 } else { wind_a != 0 }
+    let two = if c.fill == .Positive { wind_b > 0 } else { wind_b != 0 }
+    let filled = match c.how {
+        .Intersect => one && two
+        .Union => one || two
+        .Subtract => one && !two
+        .Exclusive => one != two
+    }
+    (filled == (rest < 0), NIL)
+}
+
+fn Clip.split_at(mut c: Clip, r: u64, s: u64) {
+    let p = c.spots[s].prev
+    let n = c.spots[s].next
+    let nn = c.spots[n].next
+    c.rings[r].spot = p
+    let ip = meet(c.spots[p].at, c.spots[s].at, c.spots[n].at, c.spots[nn].at) ?? P { x: 0, y: 0 }
+    let area1 = c.ring_area(p)
+    if std.f64.abs(area1) < 2.0 {
+        c.drop_ring(r)
+        return
+    }
+    let area2 = corner_area(ip, c.spots[s].at, c.spots[n].at)
+    let size2 = std.f64.abs(area2)
+    c.rings[r].swept = false
+    if same(ip, c.spots[p].at) || same(ip, c.spots[nn].at) { c.link(p, nn) } else {
+        let m = c.new_spot(ip, c.spots[p].ring)
+        c.link(p, m)
+        c.link(m, nn)
+    }
+    let twist = size2 <= std.f64.abs(area1) && (area2 > 0.0) != (area1 > 0.0)
+    if size2 < 1.0 { return }
+    let q = c.new_ring()
+    c.rings[q].owner = if twist { r } else { c.rings[r].owner }
+    c.rings[q].twist = twist
+    c.rings[q].pending = twist
+    c.spots[s].ring = q
+    c.spots[n].ring = q
+    let m = c.new_spot(ip, q)
+    c.link(n, m)
+    c.link(m, s)
+    c.rings[q].spot = m
+    if c.tree && !twist {
+        if c.ring_within(p, m) { c.add_split(q, r) } else { c.add_split(r, q) }
+    }
+}
+
+fn Clip.add_split(mut c: Clip, r: u64, piece: u64) {
+    c.rings[r].split = true
+    c.rings[r].splits.push(piece)
+}
+
+fn Clip.fix_crossings(mut c: Clip, r: u64) {
+    let s = c.rings[r].spot
+    if c.spots[s].prev == c.spots[c.spots[s].next].next { return }
+    loop {
+        let o = c.spots[s]
+        let n = c.spots[o.next]
+        if segments_cross(c.spots[o.prev].at, o.at, n.at, c.spots[n.next].at) {
+            let first = c.rings[r].spot
+            if s == first || o.next == first { c.rings[r].spot = c.spots[first].prev }
+            c.split_at(r, s)
+            if c.rings[r].spot == NIL { break }
+            s = c.rings[r].spot
+            if c.spots[s].prev == c.spots[c.spots[s].next].next { break }
+            continue
+        }
+        s = o.next
+        if s == c.rings[r].spot { break }
+    }
+}
+
+fn Clip.trim_flat(mut c: Clip, e: u64) {
+    let trimmed = false
+    let v = c.next_vert(e)
+    while c.verts[v].at.y == c.sides[e].top.y {
+        let s = c.sides[e]
+        let p = c.verts[v].at
+        if c.keep_straight && (p.x < s.top.x) != (s.bot.x < s.top.x) { break }
+        c.sides[e].vert = v
+        c.sides[e].top = p
+        trimmed = true
+        if c.is_high(e) { break }
+        v = c.next_vert(e)
+    }
+    if trimmed { c.sides[e].dx = slope(c.sides[e].bot, c.sides[e].top) }
+}
+
+/// Moves a side on to the next edge of its path.
+fn Clip.move_on(mut c: Clip, e: u64) {
+    let bot = c.sides[e].top
+    let v = c.next_vert(e)
+    let top = c.verts[v].at
+    c.sides[e].bot = bot
+    c.sides[e].vert = v
+    c.sides[e].top = top
+    c.sides[e].x = bot.x
+    c.sides[e].dx = slope(bot, top)
+    if c.sides[e].join != 0 { c.split(e, bot) }
+    if top.y == bot.y {
+        c.trim_flat(e)
+        return
+    }
+    c.line(top.y)
+    let p = c.sides[e].prev
+    while p != NIL && same(c.sides[p].bot, bot) && !c.sides[p].flat() && bend(c.sides[p].top, bot, top) > 0 {
+        c.cross_sides(p, e, bot)
+        c.swap_places(p, e)
+        p = c.sides[e].prev
+    }
+    let n = c.sides[e].next
+    while n != NIL && same(c.sides[n].bot, bot) && !c.sides[n].flat() && bend(c.sides[n].top, bot, top) < 0 {
+        c.cross_sides(e, n, bot)
+        c.swap_places(e, n)
+        n = c.sides[e].next
+    }
+    c.join_left(e, bot, false)
+    c.join_right(e, bot, true)
+}
+
+fn Clip.cross_sides(mut c: Clip, a: u64, b: u64, at: P) {
+    if c.sides[a].join != 0 { c.split(a, at) }
+    if c.sides[b].join != 0 { c.split(b, at) }
+    let da = c.sides[a].dir
+    let db = c.sides[b].dir
+    let alike = c.is_clip(a) == c.is_clip(b)
+    if alike {
+        let w = c.sides[a].wind
+        c.sides[a].wind = if w + db == 0 { -w } else { w + db }
+        w = c.sides[b].wind
+        c.sides[b].wind = if w - da == 0 { -w } else { w - da }
+    } else {
+        c.sides[a].other += db
+        c.sides[b].other -= da
+    }
+    let wa = c.sides[a].wind
+    let wb = c.sides[b].wind
+    if c.fill == .NonZero {
+        wa = std.i64.abs(wa)
+        wb = std.i64.abs(wb)
+    }
+    let a_near = wa == 0 || wa == 1
+    let b_near = wb == 0 || wb == 1
+    let ha = c.hot(a)
+    let hb = c.hot(b)
+    if (!ha && !a_near) || (!hb && !b_near) { return }
+    if ha && hb {
+        if !a_near || !b_near || (!alike && c.how != .Exclusive) { c.high_ring(a, b, at) } else if c.is_front(a) || c.sides[a].ring == c.sides[b].ring {
+            c.high_ring(a, b, at)
+            let _ = c.low_ring(a, b, at, false)
+        } else {
+            let _ = c.add_spot(a, at)
+            let _ = c.add_spot(b, at)
+            c.swap_rings(a, b)
+        }
+    } else if ha {
+        let _ = c.add_spot(a, at)
+        c.swap_rings(a, b)
+    } else if hb {
+        let _ = c.add_spot(b, at)
+        c.swap_rings(a, b)
+    } else {
+        let oa = c.sides[a].other
+        let ob = c.sides[b].other
+        if c.fill == .NonZero {
+            oa = std.i64.abs(oa)
+            ob = std.i64.abs(ob)
+        }
+        if !alike { let _ = c.low_ring(a, b, at, false) } else if wa == 1 && wb == 1 {
+            let adds = match c.how {
+                .Union => oa <= 0 && ob <= 0
+                .Subtract => if c.is_clip(a) { oa > 0 && ob > 0 } else { oa <= 0 && ob <= 0 }
+                .Exclusive => true
+                .Intersect => oa > 0 && ob > 0
+            }
+            if adds { let _ = c.low_ring(a, b, at, false) }
+        }
+    }
+}
+
+fn Clip.remove_side(mut c: Clip, e: u64) {
+    let p = c.sides[e].prev
+    let n = c.sides[e].next
+    if p == NIL && n == NIL && e != c.first { return }
+    if p != NIL { c.sides[p].next = n } else { c.first = n }
+    if n != NIL { c.sides[n].prev = p }
+    c.sides[e].prev = NIL
+    c.sides[e].next = NIL
+    c.sides[e].next_flat = c.free
+    c.free = e
+}
+
+fn Clip.add_window(mut c: Clip, e: u64, i: u64, max_x: i64) {
+    let x = c.sides[e].x
+    let lo = i
+    let first = e
+    loop {
+        let n = c.windows.len()
+        let base = if n == 0 { 0u64 } else { c.windows[n - 1].hi }
+        while lo > base {
+            let p = c.sides[first].prev
+            if c.sides[p].x <= x { break }
+            first = p
+            lo -= 1
+        }
+        if lo > base || n == 0 || c.windows[n - 1].max_x <= x { break }
+        lo = c.windows[n - 1].lo
+        first = c.windows[n - 1].first
+        let _ = c.windows.pop() catch { NotFound { .. } => { break } }
+    }
+    c.windows.push(Window { lo, hi: i + 1, max_x, first })
+}
+
+/// Moves the sides to the top of the strip; true when none crosses another on the way.
+fn Clip.rise(mut c: Clip, y: i64) -> bool {
+    c.windows.clear()
+    c.tops = NIL
+    let tail: u64 = NIL
+    let max_x = std.i64.MIN
+    let i: u64 = 0
+    let e = c.first
+    while e != NIL {
+        let s = c.sides[e]
+        let x = s.top.x
+        if y == s.top.y {
+            if tail == NIL { c.tops = e } else { c.sides[tail].next_top = e }
+            tail = e
+            c.sides[e].next_top = NIL
+        } else { x = s.bot.x + even(s.dx * (y - s.bot.y).to_f64()) }
+        c.sides[e].x = x
+        if x < max_x { c.add_window(e, i, max_x) } else { max_x = x }
+        e = s.next
+        i += 1
+    }
+    c.windows.is_empty()
+}
+
+fn Clip.sweep(mut c: Clip) -> bool {
+    let lows = std.mem.take(mut c.lows)
+    lows.sort_by { a, b =>
+        let p = c.verts[a.vert].at
+        let q = c.verts[b.vert].at
+        q.y.cmp(p.y).then(p.x.cmp(q.x)).then(a.n.cmp(b.n))
+    }
+    c.lows = move lows
+    c.at_low = 0
+    let .Some(y) = c.next_line() else { return true }
+    while c.good {
+        c.start_sides(y)
+        c.do_flats()
+        if !c.flats.is_empty() {
+            c.pair_flats()
+            c.flats.clear()
+        }
+        c.floor = y
+        let .Some(top) = c.next_line() else { break }
+        y = top
+        c.settled = false
+        if c.find_crosses(y) {
+            c.do_crosses()
+            c.crosses.clear()
+        }
+        c.do_tops(y)
+        c.do_flats()
+    }
+    if c.good { c.do_joins() }
+    c.good
+}
+
+fn Clip.do_flats(mut c: Clip) {
+    loop {
+        let e = c.pop_flat()
+        if e == NIL { break }
+        c.do_flat(e)
+    }
+}
+
+fn Clip.claim(mut c: Clip, r: u64) {
+    let s = c.rings[r].spot
+    let i = s
+    loop {
+        c.spots[i].ring = r
+        i = c.spots[i].next
+        if i == s { break }
+    }
+}
+
+fn Clip.stretch_flat(mut c: Clip, k: u64) -> bool {
+    let op = c.flats[k].left
+    let r = c.real_ring(c.spots[op].ring)
+    let y = c.spots[op].at.y
+    let p = op
+    let n = op
+    if c.rings[r].front != NIL {
+        let a = c.rings[r].spot
+        let z = c.spots[a].next
+        while p != z && c.spots[c.spots[p].prev].at.y == y { p = c.spots[p].prev }
+        while n != a && c.spots[c.spots[n].next].at.y == y { n = c.spots[n].next }
+    } else {
+        while c.spots[p].prev != n && c.spots[c.spots[p].prev].at.y == y { p = c.spots[p].prev }
+        while c.spots[n].next != p && c.spots[c.spots[n].next].at.y == y { n = c.spots[n].next }
+    }
+    let px = c.spots[p].at.x
+    let nx = c.spots[n].at.x
+    if px != nx {
+        c.flats[k].forward = px < nx
+        c.flats[k].left = if px < nx { p } else { n }
+        c.flats[k].right = if px < nx { n } else { p }
+        let l = c.flats[k].left
+        if !c.spots[l].horz {
+            c.spots[l].horz = true
+            return true
+        }
+    }
+    c.flats[k].right = NIL
+    false
+}
+
+fn Clip.pair_flats(mut c: Clip) {
+    let count: u64 = 0
+    for k in 0..c.flats.len() {
+        c.flats[k].n = k
+        if c.stretch_flat(k) { count += 1 }
+    }
+    if count < 2 { return }
+    let flats = std.mem.take(mut c.flats)
+    flats.sort_by { a, b =>
+        if (a.right == NIL) != (b.right == NIL) { return if a.right == NIL { .Greater } else { .Less } }
+        if a.right == NIL { return a.n.cmp(b.n) }
+        c.spots[a.left].at.x.cmp(c.spots[b.left].at.x).then(a.n.cmp(b.n))
+    }
+    c.flats = move flats
+    for i in 0..count - 1 {
+        for j in i + 1..count {
+            let u = c.flats[i]
+            let v = c.flats[j]
+            if c.spots[v.left].at.x >= c.spots[u.right].at.x || u.forward == v.forward || c.spots[v.right].at.x <= c.spots[u.left].at.x { continue }
+            let y = c.spots[u.left].at.y
+            let l = u.left
+            let m = v.left
+            if u.forward {
+                loop {
+                    let n = c.spots[c.spots[l].next].at
+                    if n.y != y || n.x > c.spots[m].at.x { break }
+                    l = c.spots[l].next
+                }
+                loop {
+                    let n = c.spots[c.spots[m].prev].at
+                    if n.y != y || n.x > c.spots[l].at.x { break }
+                    m = c.spots[m].prev
+                }
+                let first = c.copy_spot(l, true)
+                let second = c.copy_spot(m, false)
+                c.joins.push((first, second))
+            } else {
+                loop {
+                    let n = c.spots[c.spots[l].prev].at
+                    if n.y != y || n.x > c.spots[m].at.x { break }
+                    l = c.spots[l].prev
+                }
+                loop {
+                    let n = c.spots[c.spots[m].next].at
+                    if n.y != y || n.x > c.spots[l].at.x { break }
+                    m = c.spots[m].next
+                }
+                let first = c.copy_spot(m, true)
+                let second = c.copy_spot(l, false)
+                c.joins.push((first, second))
+            }
+            c.flats[i].left = l
+            c.flats[j].left = m
+        }
+    }
+}
+
+fn Clip.do_joins(mut c: Clip) {
+    for k in 0..c.joins.len() {
+        let (a, b) = c.joins[k]
+        let r = c.real_ring(c.spots[a].ring)
+        let q = c.real_ring(c.spots[b].ring)
+        let a1 = c.spots[a].next
+        let b1 = c.spots[b].prev
+        c.link(a, b)
+        c.link(b1, a1)
+        if r == q {
+            c.rings[r].swept = false
+            q = c.new_ring()
+            c.rings[q].spot = a1
+            c.claim(q)
+            if c.spots[c.rings[r].spot].ring == q {
+                c.rings[r].spot = a
+                c.spots[a].ring = r
+            }
+            if !c.tree {
+                c.rings[q].owner = r
+                continue
+            }
+            if c.ring_within(c.rings[r].spot, c.rings[q].spot) {
+                let t = c.rings[r].spot
+                c.rings[r].spot = c.rings[q].spot
+                c.rings[q].spot = t
+                c.claim(r)
+                c.claim(q)
+                c.rings[q].owner = r
+            } else if c.ring_within(c.rings[q].spot, c.rings[r].spot) { c.rings[q].owner = r } else {
+                c.rings[q].owner = c.rings[r].owner
+            }
+            c.add_split(r, q)
+            continue
+        }
+        if !c.rings[q].swept || c.rings[r].swept_outer != c.rings[q].swept_outer { c.rings[r].swept = false }
+        c.rings[q].swept = false
+        c.rings[q].spot = NIL
+        if !c.tree {
+            c.rings[q].owner = r
+            continue
+        }
+        c.set_owner(q, r)
+        if c.rings[q].split {
+            c.rings[r].split = true
+            for p in std.mem.take(mut c.rings[q].splits) { if p != r { c.rings[r].splits.push(p) } }
+        }
+    }
+}
+
+fn Clip.add_cross(mut c: Clip, a: u64, b: u64, top: i64) {
+    let s = c.sides[a]
+    let t = c.sides[b]
+    let p = meet(s.bot, s.top, t.bot, t.top) ?? P { x: s.x, y: top }
+    if p.y > c.floor || p.y < top {
+        let da = std.f64.abs(s.dx)
+        let db = std.f64.abs(t.dx)
+        if da > 100.0 || db > 100.0 {
+            let e = if da > db { s } else { t }
+            p = close_on(p, P { x: e.at(c.floor), y: c.floor }, P { x: e.at(top), y: top })
+            p.y = high(top, low(c.floor, p.y))
+        } else {
+            p.y = if p.y < top { top } else { c.floor }
+            p.x = if da < db { s.at(p.y) } else { t.at(p.y) }
+        }
+    }
+    c.crosses.push(Cross { at: p, a, b, n: c.crosses.len() })
+}
+
+fn Clip.merge_sides(mut c: Clip, lo0: u64, mid0: u64, hi: u64, top: i64) {
+    let lo = lo0
+    let mid = mid0
+    if c.sides[c.order[mid - 1]].x <= c.sides[c.order[mid]].x { return }
+    while lo < mid && mid < hi {
+        let r = c.order[mid]
+        if c.sides[r].x < c.sides[c.order[lo]].x {
+            let i = mid
+            while i > lo {
+                let l = c.order[i - 1]
+                c.add_cross(l, r, top)
+                c.order[i] = l
+                i -= 1
+            }
+            c.order[lo] = r
+            mid += 1
+        }
+        lo += 1
+    }
+}
+
+fn Clip.find_crosses(mut c: Clip, top: i64) -> bool {
+    if c.first == NIL || c.sides[c.first].next == NIL { return false }
+    if c.rise(top) {
+        c.settled = true
+        return false
+    }
+    let most = c.windows[c.windows.len() - 1].hi
+    while c.order.len() < most { c.order.push(NIL) }
+    for k in 0..c.windows.len() {
+        let w = c.windows[k]
+        let e = w.first
+        for i in w.lo..w.hi {
+            c.order[i] = e
+            e = c.sides[e].next
+        }
+    }
+    let half: u64 = 1
+    let live = c.windows.len()
+    while live > 0 {
+        let block = half * 2
+        let kept: u64 = 0
+        for k in 0..live {
+            let w = c.windows[k]
+            let mid = w.lo / block * block + half
+            if mid <= w.lo { mid += block }
+            while mid < w.hi {
+                c.merge_sides(std.num.max(w.lo, mid - half), mid, std.num.min(w.hi, mid + half), top)
+                mid += block
+            }
+            if w.lo / block != (w.hi - 1) / block {
+                c.windows[kept] = w
+                kept += 1
+            }
+        }
+        live = kept
+        half = block
+    }
+    !c.crosses.is_empty()
+}
+
+fn Clip.beside(c: Clip, k: u64) -> bool {
+    let n = c.crosses[k]
+    c.sides[n.a].next == n.b || c.sides[n.a].prev == n.b
+}
+
+fn Clip.do_crosses(mut c: Clip) {
+    c.crosses.sort_by { a, b => b.at.y.cmp(a.at.y).then(a.at.x.cmp(b.at.x)).then(a.n.cmp(b.n)) }
+    for k in 0..c.crosses.len() {
+        if !c.beside(k) {
+            let j = k + 1
+            while !c.beside(j) { j += 1 }
+            let t = c.crosses[k]
+            c.crosses[k] = c.crosses[j]
+            c.crosses[j] = t
+        }
+        let n = c.crosses[k]
+        c.cross_sides(n.a, n.b, n.at)
+        c.swap_places(n.a, n.b)
+        c.sides[n.a].x = n.at.x
+        c.sides[n.b].x = n.at.x
+        c.join_left(n.b, n.at, true)
+        c.join_right(n.a, n.at, true)
+    }
+}
+
+fn Clip.swap_places(mut c: Clip, a: u64, b: u64) {
+    let n = c.sides[b].next
+    if n != NIL { c.sides[n].prev = a }
+    let p = c.sides[a].prev
+    if p != NIL { c.sides[p].next = b }
+    c.sides[b].prev = p
+    c.sides[b].next = a
+    c.sides[a].prev = b
+    c.sides[a].next = n
+    if p == NIL { c.first = b }
+}
+
+fn Clip.try_flat(mut c: Clip, s: u64) { c.flats.push(Flat { left: s, right: NIL, forward: true, n: 0 }) }
+
+fn Clip.flat_way(c: Clip, e: u64, top: u64) -> (bool, i64, i64) {
+    let s = c.sides[e]
+    if s.bot.x == s.top.x {
+        let n = s.next
+        while n != NIL && c.sides[n].vert != top { n = c.sides[n].next }
+        return (n != NIL, s.x, s.x)
+    }
+    if s.x < s.top.x { (true, s.x, s.top.x) } else { (false, s.top.x, s.x) }
+}
+
+fn Clip.do_flat(mut c: Clip, h: u64) {
+    let y = c.sides[h].bot.y
+    let top = c.top_vert(h)
+    let (right, lo, hi) = c.flat_way(h, top)
+    if c.hot(h) {
+        let s = c.add_spot(h, P { x: c.sides[h].x, y })
+        c.try_flat(s)
+    }
+    loop {
+        let e = if right { c.sides[h].next } else { c.sides[h].prev }
+        while e != NIL {
+            if c.sides[e].vert == top {
+                if c.hot(h) && c.sides[e].join != 0 { c.split(e, c.sides[e].top) }
+                if c.hot(h) {
+                    while c.sides[h].vert != top {
+                        let _ = c.add_spot(h, c.sides[h].top)
+                        c.move_on(h)
+                    }
+                    if right { c.high_ring(h, e, c.sides[h].top) } else { c.high_ring(e, h, c.sides[h].top) }
+                }
+                c.remove_side(e)
+                c.remove_side(h)
+                return
+            }
+            let s = c.sides[e]
+            if top != c.sides[h].vert {
+                if (right && s.x > hi) || (!right && s.x < lo) { break }
+                if s.x == c.sides[h].top.x && !s.flat() {
+                    let p = c.verts[c.next_vert(h)].at
+                    let x = s.at(p.y)
+                    if (right && x >= p.x) || (!right && x <= p.x) { break }
+                }
+            }
+            let p = P { x: s.x, y }
+            if right {
+                c.cross_sides(h, e, p)
+                c.swap_places(h, e)
+                c.join_left(e, p, false)
+                c.sides[h].x = c.sides[e].x
+                e = c.sides[h].next
+            } else {
+                c.cross_sides(e, h, p)
+                c.swap_places(e, h)
+                c.join_right(e, p, false)
+                c.sides[h].x = c.sides[e].x
+                e = c.sides[h].prev
+            }
+            let r = c.sides[h].ring
+            if r != NIL {
+                let last = c.rings[r].spot
+                if !c.is_front(h) { last = c.spots[last].next }
+                c.try_flat(last)
+            }
+        }
+        if c.verts[c.next_vert(h)].at.y != c.sides[h].top.y { break }
+        if c.hot(h) { let _ = c.add_spot(h, c.sides[h].top) }
+        c.move_on(h)
+        let (r2, l2, h2) = c.flat_way(h, top)
+        right = r2
+        lo = l2
+        hi = h2
+    }
+    if c.hot(h) {
+        let s = c.add_spot(h, c.sides[h].top)
+        c.try_flat(s)
+    }
+    c.move_on(h)
+}
+
+fn Clip.do_middle(mut c: Clip, e: u64) {
+    if c.hot(e) { let _ = c.add_spot(e, c.sides[e].top) }
+    c.move_on(e)
+    if c.sides[e].flat() { c.push_flat(e) }
+}
+
+fn Clip.do_tops(mut c: Clip, y: i64) {
+    if c.settled {
+        let e = c.tops
+        while e != NIL {
+            let s = c.sides[e]
+            if s.prev != NIL || s.next != NIL || e == c.first {
+                if c.is_high(e) { let _ = c.do_high(e) } else { c.do_middle(e) }
+            }
+            e = s.next_top
+        }
+        return
+    }
+    let e = c.first
+    while e != NIL {
+        let s = c.sides[e]
+        if s.top.y == y {
+            c.sides[e].x = s.top.x
+            if c.is_high(e) {
+                e = c.do_high(e)
+                continue
+            }
+            c.do_middle(e)
+        } else { c.sides[e].x = s.at(y) }
+        e = c.sides[e].next
+    }
+}
+
+fn Clip.do_high(mut c: Clip, e: u64) -> u64 {
+    let p = c.sides[e].prev
+    let n = c.sides[e].next
+    let v = c.sides[e].vert
+    let at = c.sides[e].top
+    let pair = n
+    while pair != NIL && c.sides[pair].vert != v { pair = c.sides[pair].next }
+    if pair == NIL { return n }
+    if c.sides[e].join != 0 { c.split(e, at) }
+    if c.sides[pair].join != 0 { c.split(pair, c.sides[pair].top) }
+    while n != pair {
+        c.cross_sides(e, n, at)
+        c.swap_places(e, n)
+        n = c.sides[e].next
+    }
+    if c.hot(e) { c.high_ring(e, pair, at) }
+    c.remove_side(e)
+    c.remove_side(pair)
+    if p != NIL { c.sides[p].next } else { c.first }
+}
+
+fn Clip.split(mut c: Clip, e: u64, at: P) {
+    let right = c.sides[e].join == 2
+    c.sides[e].join = 0
+    if right {
+        let n = c.sides[e].next
+        c.sides[n].join = 0
+        let _ = c.low_ring(e, n, at, true)
+    } else {
+        let p = c.sides[e].prev
+        c.sides[p].join = 0
+        let _ = c.low_ring(p, e, at, true)
+    }
+}
+
+/// Joins two neighbouring sides that run along one line.
+fn Clip.join_pair(mut c: Clip, a: u64, b: u64, e: u64, at: P, by_line: bool, most: f64) {
+    if a == NIL || b == NIL || !c.hot(a) || !c.hot(b) { return }
+    let s = c.sides[a]
+    let t = c.sides[b]
+    if s.flat() || t.flat() { return }
+    if (at.y < s.top.y + 2 || at.y < t.top.y + 2) && (s.bot.y > at.y || t.bot.y > at.y) { return }
+    let o = if e == a { t } else { s }
+    if by_line {
+        if off_line2(at, o.bot, o.top) > most { return }
+    } else if s.x != t.x { return }
+    if !in_line(c.sides[e].top, at, o.top) { return }
+    if s.ring != t.ring && c.is_front(a) { let _ = c.add_spot(e, at) }
+    if s.ring == t.ring { c.high_ring(a, b, at) } else if s.ring < t.ring { c.join_paths(a, b) } else { c.join_paths(b, a) }
+    c.sides[a].join = 2
+    c.sides[b].join = 1
+}
+
+fn Clip.join_left(mut c: Clip, e: u64, at: P, by_line: bool) { c.join_pair(c.sides[e].prev, e, e, at, by_line, 0.25) }
+fn Clip.join_right(mut c: Clip, e: u64, at: P, by_line: bool) { c.join_pair(e, c.sides[e].next, e, at, by_line, 0.35) }
+
+fn Clip.ring_path(c: Clip, s: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    if s == NIL || c.spots[s].next == s || c.spots[s].next == c.spots[s].prev { return out }
+    let first = c.spots[s].next
+    let last = c.spots[first].at
+    out.push(last)
+    let i = c.spots[first].next
+    while i != first {
+        let p = c.spots[i].at
+        if !same(p, last) {
+            last = p
+            out.push(p)
+        }
+        i = c.spots[i].next
+    }
+    out
+}
+
+fn Clip.bound(mut c: Clip, r: u64) -> bool {
+    if c.rings[r].spot == NIL { return false }
+    if !c.rings[r].bounds.empty() { return true }
+    c.clean(r)
+    let path = c.ring_path(c.rings[r].spot)
+    if path.is_empty() { return false }
+    c.rings[r].bounds = bounds_of(path)
+    c.rings[r].path = move path
+    true
+}
+
+fn Clip.owned_by_split(mut c: Clip, r: u64, from: u64, skip: u64) -> bool {
+    let i: u64 = 0
+    while i < c.rings[from].splits.len() {
+        let s = c.rings[from].splits[i]
+        i += 1
+        if c.rings[s].spot == NIL && c.rings[s].split {
+            if c.rings[s].seen == r { continue }
+            c.rings[s].seen = r
+            if c.owned_by_split(r, s, skip) { return true }
+        }
+        let dropped = c.rings[s].dropped
+        s = c.real_ring(s)
+        if s == NIL || s == r || (dropped && s == skip) || c.rings[s].seen == r { continue }
+        c.rings[s].seen = r
+        if c.rings[s].split && c.owned_by_split(r, s, skip) { return true }
+        if !c.bound(s) || !c.rings[s].bounds.holds(c.rings[r].bounds) || !c.ring_within(c.rings[r].spot, c.rings[s].spot) { continue }
+        if !c.may_own(r, s) {
+            c.rings[s].owner = c.rings[r].owner
+            c.rings[s].swept = false
+        }
+        c.rings[r].owner = s
+        return true
+    }
+    false
+}
+
+fn Clip.clearly(c: Clip, a: u64, b: u64, side: i64) -> bool {
+    let i = a
+    loop {
+        let p = c.spots[i].at
+        if c.placed(p, b) == side && c.placed(P { x: p.x - 2, y: p.y - 2 }, b) == side && c.placed(P { x: p.x + 2, y: p.y - 2 }, b) == side && c.placed(P { x: p.x - 2, y: p.y + 2 }, b) == side && c.placed(P { x: p.x + 2, y: p.y + 2 }, b) == side { return true }
+        i = c.spots[i].next
+        if i == a { break }
+    }
+    false
+}
+
+fn Clip.swept_beside(c: Clip, o: u64, r: u64) -> bool {
+    let q = c.rings[o].swept && c.rings[o].swept_outer == c.rings[r].swept_outer && (c.rings[o].nest == NIL || c.rings[o].nests)
+    q || c.rings[o].joined
+}
+
+fn Clip.check_swept(mut c: Clip, r: u64, o: u64) {
+    if !c.rings[o].swept { return }
+    let at_root = c.rings[o].nest == NIL && c.rings[o].owner == NIL && c.bound(o)
+    if !at_root && (c.rings[o].nest == NIL || !c.rings[o].nests) { return }
+    let inside = c.rings[o].swept_outer != c.rings[r].swept_outer
+    let expected = if inside { o } else { c.rings[o].owner }
+    if c.rings[r].owner != expected {
+        if !inside && c.rings[r].owner != o { return }
+        if c.clearly(c.rings[r].spot, c.rings[o].spot, if inside { -1 } else { 1 }) { return }
+        c.rings[r].owner = expected
+        if expected != NIL && c.rings[expected].nest == NIL { c.nest(expected) }
+    }
+    c.rings[r].nests = true
+}
+
+/// Finds the ring that holds a ring, and puts it there in the result.
+fn Clip.nest(mut c: Clip, r: u64) {
+    if c.rings[r].nest != NIL || c.rings[r].bounds.empty() { return }
+    let swept = if c.rings[r].swept { c.rings[r].owner } else { NIL }
+    while swept != NIL && c.rings[swept].joined { swept = c.rings[swept].owner }
+    let chain = c.rings[r].swept
+    let end: u64 = NIL
+    let skip = true
+    while c.rings[r].owner != NIL && !c.rings[r].twist {
+        let o = c.rings[r].owner
+        if c.rings[o].split {
+            let past = if skip { c.real_ring(c.rings[o].owner) } else { NIL }
+            if c.owned_by_split(r, o, past) { break }
+            o = c.rings[r].owner
+        }
+        if c.rings[o].spot != NIL && c.bound(o) && c.rings[o].bounds.holds(c.rings[r].bounds) {
+            if c.ring_within(c.rings[r].spot, c.rings[o].spot) {
+                end = o
+                break
+            }
+            skip = false
+        }
+        chain = chain && c.swept_beside(o, r)
+        c.rings[r].owner = c.rings[o].owner
+    }
+    let o = c.rings[r].owner
+    if o != NIL && c.rings[o].nest == NIL { c.nest(o) }
+    o = c.rings[r].owner
+    c.rings[r].nests = chain && (o == NIL || (o == end && c.rings[end].swept && c.rings[end].swept_outer != c.rings[r].swept_outer && c.rings[end].nests))
+    if chain && end != NIL && c.rings[end].swept && c.rings[end].swept_outer == c.rings[r].swept_outer { swept = end }
+    if swept != NIL { c.check_swept(r, swept) }
+    o = c.rings[r].owner
+    let parent: u64 = if o != NIL && c.rings[o].nest != NIL { c.rings[o].nest } else { 0 }
+    let n = c.nests.len()
+    let level = c.nests[parent].level + 1
+    c.nests.push(Nest { path: c.rings[r].path.clone(), kids: [], parent, level })
+    c.nests[parent].kids.push(n)
+    c.rings[r].nest = n
+}
+
+/// Clips, giving the rings nested as they lie: the first holds the outermost ones.
+pub fn Clip.nested(move c: Clip, how: Joining, fill: Fill) -> Vec<Nest> {
+    c.how = how
+    c.fill = fill
+    c.tree = true
+    c.nests.push(Nest { path: [], kids: [], parent: NIL, level: 0 })
+    if c.sweep() {
+        let r: u64 = 0
+        while r < c.rings.len() {
+            if c.rings[r].spot != NIL && c.bound(r) { c.nest(r) }
+            r += 1
+        }
+    }
+    std.mem.take(mut c.nests)
+}
+
+/// Clips, giving the rings in the order they were found.
+pub fn Clip.paths(move c: Clip, how: Joining, fill: Fill) -> Vec<Vec<P>> {
+    c.how = how
+    c.fill = fill
+    c.tree = false
+    let out: Vec<Vec<P>> = []
+    if !c.sweep() { return out }
+    let r: u64 = 0
+    while r < c.rings.len() {
+        if c.rings[r].spot != NIL {
+            c.clean(r)
+            let path = c.ring_path(c.rings[r].spot)
+            if !path.is_empty() { out.push(move path) }
+        }
+        r += 1
+    }
+    out
+}

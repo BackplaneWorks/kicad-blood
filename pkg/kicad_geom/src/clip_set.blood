@@ -1,0 +1,434 @@
+/// Sets of polygons with holes, joined, cut, grown and opened up point for point as KiCad's
+/// SHAPE_POLY_SET does it.
+namespace kicad_geom.clip
+
+/// Each polygon is its outline and then its holes.
+pub struct PolySet { pub polys: Vec<Vec<Vec<P>>> }
+
+pub fn PolySet.new() -> PolySet { PolySet { polys: [] } }
+
+/// a * b / c to the nearest whole number, halves away from zero, however large a * b is.
+pub fn rescale(a: i64, b: i64, c: i64) -> i64 {
+    let below = ((a < 0) != (b < 0)) != (c < 0)
+    let w = std.u64.mul_wide(magnitude(a), magnitude(b))
+    let d = magnitude(c)
+    let (sum, carry) = std.u64.add_carry(w.lo, d / 2, 0)
+    let none: (u64, u64) = (0, 0)
+    let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi: w.hi + carry, lo: sum }, d) catch { _ => none }
+    if below { -q.to_i64() } else { q.to_i64() }
+}
+
+/// A vector drawn out, or in, to a length.
+fn stretched(v: P, to: i64) -> P {
+    if v.x == 0 && v.y == 0 { return v }
+    let x = 0.0
+    let y = 0.0
+    if size_of(v.x) == size_of(v.y) {
+        x = size_of(to).to_f64() * 0.70710678118654752440
+        y = x
+    } else {
+        let xx = v.x * v.x
+        let yy = v.y * v.y
+        x = std.f64.sqrt(rescale(to * to, xx, xx + yy).to_f64())
+        y = std.f64.sqrt(rescale(to * to, yy, xx + yy).to_f64())
+    }
+    let s: i64 = if to < 0 { -1 } else if to == 0 { 0 } else { 1 }
+    P { x: s * (if v.x < 0 { -near(x) } else { near(x) }), y: s * (if v.y < 0 { -near(y) } else { near(y) }) }
+}
+
+fn reversed(path: [P]) -> Vec<P> {
+    let out: Vec<P> = []
+    for i in 0..path.len() { out.push(path[path.len() - 1 - i]) }
+    out
+}
+
+/// The path wound the positive way, or the negative one.
+fn wound(path: [P], positive: bool) -> Vec<P> {
+    if (twice_area(path) >= 0) != positive { return reversed(path) }
+    let out: Vec<P> = []
+    for p in path { out.push(p) }
+    out
+}
+
+/// Adds a polygon without holes, leaving out points that repeat the one before.
+pub fn PolySet.add(mut s: PolySet, path: [P]) {
+    let out: Vec<P> = []
+    for p in path { if out.is_empty() || !same(out[out.len() - 1], p) { out.push(p) } }
+    s.polys.push([move out])
+}
+
+pub fn PolySet.append(mut s: PolySet, move o: PolySet) { s.polys.append_move(std.mem.take(mut o.polys)) }
+
+// The rings left of a long outline once the bridges to its holes, sides run there and back, are gone.
+fn without_bridges(pts: [P]) -> Option<Vec<Vec<P>>> {
+    let n = pts.len()
+    let open: Map<(i64, i64, i64, i64), Vec<u64>> = Map.new()
+    let mate: Vec<u64> = []
+    for _ in 0..n { mate.push(n) }
+    let any = false
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        if same(a, b) { continue }
+        let key = (b.x, b.y, a.x, a.y)
+        let left = open.lookup(key) ?? []
+        if !left.is_empty() {
+            let j = left[left.len() - 1]
+            left.truncate(left.len() - 1)
+            open.insert(key, left)
+            mate[i] = j
+            mate[j] = i
+            any = true
+        } else {
+            let own = open.lookup((a.x, a.y, b.x, b.y)) ?? []
+            own.push(i)
+            open.insert((a.x, a.y, b.x, b.y), own)
+        }
+    }
+    if !any { return .None }
+    let out: Vec<Vec<P>> = []
+    let seen: Vec<bool> = []
+    for _ in 0..n { seen.push(false) }
+    for start in 0..n {
+        if seen[start] || mate[start] < n { continue }
+        let ring: Vec<P> = []
+        let e = start
+        while true {
+            if seen[e] { return .None }
+            seen[e] = true
+            ring.push(pts[e])
+            e = (e + 1) % n
+            let turns: u64 = 0
+            while mate[e] < n {
+                if turns > n { return .None }
+                turns += 1
+                e = (mate[e] + 1) % n
+            }
+            if e == start { break }
+        }
+        if ring.len() >= 3 { out.push(ring) }
+    }
+    .Some(out)
+}
+
+fn feed(mut c: Clip, s: PolySet, clip: bool) {
+    for poly in s.polys {
+        if poly.len() == 1 && poly[0].len() >= 1024 {
+            if without_bridges(poly[0]) is .Some(rings) {
+                let flip = twice_area(poly[0]) < 0
+                for r in rings { c.add(if flip { reversed(r) } else { r.clone() }, clip) }
+                continue
+            }
+        }
+        for i in 0..poly.len() { c.add(wound(poly[i], i == 0), clip) }
+    }
+}
+
+fn gather(nests: [Nest], i: u64, mut out: PolySet) {
+    let poly: Vec<Vec<P>> = [nests[i].path.clone()]
+    for hole in nests[i].kids {
+        poly.push(nests[hole].path.clone())
+        for inner in nests[hole].kids { gather(nests, inner, mut out) }
+    }
+    out.polys.push(poly)
+}
+
+fn from_nests(nests: [Nest]) -> PolySet {
+    let out = PolySet.new()
+    if !nests.is_empty() { for i in nests[0].kids { gather(nests, i, mut out) } }
+    out
+}
+
+pub fn PolySet.with(s: PolySet, how: Joining, other: PolySet) -> PolySet {
+    let c = Clip.new(true)
+    feed(mut c, s, false)
+    feed(mut c, other, true)
+    from_nests(c.nested(how, .NonZero))
+}
+
+/// Grows the polygons, or shrinks them when `by` is negative.
+pub fn PolySet.grown(s: PolySet, by: i64, corners: Corners, error: i64) -> PolySet {
+    let o = Offset.new(corners, false, 2.0, arc_error(by, circle_steps(size_of(by), error)), true)
+    for poly in s.polys {
+        let paths: Vec<Vec<P>> = []
+        for i in 0..poly.len() { paths.push(wound(poly[i], i == 0)) }
+        o.add(paths)
+    }
+    from_nests(o.nested(by.to_f64()))
+}
+
+// Whether a point lies inside any outline, by where a ray to its right crosses the sides.
+fn PolySet.inside(s: PolySet, p: P) -> bool {
+    for poly in s.polys {
+        let n = poly[0].len()
+        if n < 3 { continue }
+        let into = false
+        for i in 0..n {
+            let a = poly[0][i]
+            let b = poly[0][if i + 1 == n { 0 } else { i + 1 }]
+            if (a.y >= p.y) == (b.y >= p.y) { continue }
+            if p.x - a.x < rescale(b.x - a.x, p.y - a.y, b.y - a.y) { into = !into }
+        }
+        if into { return true }
+    }
+    false
+}
+
+// Whether two sides run along one line, a ten-nanometre strip of it.
+fn along(a: P, b: P, c: P, d: P) -> bool {
+    let (s, e, u, v) = (a, b, c, d)
+    if gap2(a, b) < gap2(c, d) {
+        s = c
+        e = d
+        u = a
+        v = b
+    }
+    let x = e.x - s.x
+    let y = e.y - s.y
+    if x == 0 && y == 0 { return false }
+    let long = (x * x + y * y).to_f64()
+    let off = (x * (u.y - s.y) - y * (u.x - s.x)).to_f64()
+    if off * off / long >= 100.5 { return false }
+    let away = (x * (v.y - s.y) - y * (v.x - s.x)).to_f64()
+    away * away / long < 100.5
+}
+
+fn comes_before(a: P, b: P, by_x: bool) -> bool {
+    if by_x { a.x < b.x || a.x == b.x && a.y < b.y } else { a.y < b.y || a.y == b.y && a.x < b.x }
+}
+
+// Whether two sides along one line, taken together, have nothing on either side: a waist of no width.
+fn PolySet.is_waist(s: PolySet, a: P, b: P, c: P, d: P) -> bool {
+    let by_x = size_of(b.x - a.x) >= size_of(b.y - a.y)
+    let four: [P; 4] = [a, b, c, d]
+    for i in 1..4 {
+        let k = i
+        while k > 0 && comes_before(four[k], four[k - 1], by_x) {
+            let t = four[k]
+            four[k] = four[k - 1]
+            four[k - 1] = t
+            k -= 1
+        }
+    }
+    let way = minus(four[2], four[1])
+    let long = near(std.f64.sqrt((way.x * way.x + way.y * way.y).to_f64()))
+    if long <= 25 { return false }
+    let mid = P { x: half_of(four[1].x + four[2].x), y: half_of(four[1].y + four[2].y) }
+    let side = stretched(P { x: -way.y, y: way.x }, 10)
+    !s.inside(plus(mid, side)) && !s.inside(minus(mid, side))
+}
+
+fn spread_bits(v: u64) -> u64 {
+    let x = v & 0xFFFFFFFF
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFF
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F
+    x = (x | (x << 2)) & 0x3333333333333333
+    (x | (x << 1)) & 0x5555555555555555
+}
+
+// How far along a Hilbert curve a place in a square of 2^32 lies.
+fn hilbert(x: u64, y: u64) -> u64 {
+    let ones: u64 = 0xFFFFFFFF
+    let a = x ^ y
+    let b = ones ^ a
+    let c = ones ^ (x | y)
+    let d = x & (y ^ ones)
+    let ka = a | (b >> 1)
+    let kb = (a >> 1) ^ a
+    let kc = ((c >> 1) ^ (b & (d >> 1))) ^ c
+    let kd = ((a & (c >> 1)) ^ (d >> 1)) ^ d
+    let shift: u64 = 2
+    while shift <= 16 {
+        a = ka
+        b = kb
+        c = kc
+        d = kd
+        ka = (a & (a >> shift)) ^ (b & (b >> shift))
+        kb = (a & (b >> shift)) ^ (b & ((a ^ b) >> shift))
+        kc = kc ^ (a & (c >> shift)) ^ (b & (d >> shift))
+        kd = kd ^ (b & (c >> shift)) ^ ((a ^ b) & (d >> shift))
+        shift *= 2
+    }
+    a = kc ^ (kc >> 1)
+    b = kd ^ (kd >> 1)
+    let i0 = x ^ y
+    let i1 = b | (ones ^ (i0 | a))
+    (spread_bits(i1) << 1) | spread_bits(i0)
+}
+
+// Where each side of a ring comes in the tree KiCad looks sides up in.
+fn tree_order(ring: [P]) -> Vec<u64> {
+    let n = ring.len()
+    let mids: Vec<P> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        mids.push(P { x: low(a.x, b.x) / 2 + high(a.x, b.x) / 2, y: low(a.y, b.y) / 2 + high(a.y, b.y) / 2 })
+    }
+    let r = bounds_of(mids)
+    let w = (r.right - r.left).to_f64()
+    let h = (r.bottom - r.top).to_f64()
+    let out: Vec<u64> = []
+    for m in mids {
+        let x: u64 = if w > 0.0 { ((m.x - r.left).to_f64() / w * 4294967295.0).to_u64() } else { 0 }
+        let y: u64 = if h > 0.0 { ((m.y - r.top).to_f64() / h * 4294967295.0).to_u64() } else { 0 }
+        out.push(hilbert(x, y))
+    }
+    out
+}
+
+// The first two sides of an outline that pinch it, if any.
+fn PolySet.pinch(s: PolySet, which: u64) -> Option<(u64, u64)> {
+    let ring = s.polys[which][0]
+    let n = ring.len()
+    if n < 4 { return .None }
+    // Sides are looked up by the level strips they pass through.
+    let area = bounds_of(ring)
+    let strips = high(1, std.f64.sqrt(n.to_f64()).to_i64())
+    let pitch = (area.bottom - area.top) / strips + 1
+    let held: Vec<Vec<u64>> = []
+    for _ in 0..strips { held.push([]) }
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        for k in ((low(a.y, b.y) - area.top) / pitch)..=((high(a.y, b.y) - area.top) / pitch) { held[k.to_u64()].push(i) }
+    }
+    let order: Vec<u64> = []
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let (l, r, t, u) = (low(a.x, b.x), high(a.x, b.x), low(a.y, b.y), high(a.y, b.y))
+        let found: Vec<u64> = []
+        let from = (t - area.top) / pitch
+        for k in from..=((u - area.top) / pitch) {
+            for j in held[k.to_u64()] {
+                if j == i || j == (i + 1) % n || j == (i + n - 1) % n { continue }
+                let c = ring[j]
+                let d = ring[(j + 1) % n]
+                if high(c.x, d.x) < l || low(c.x, d.x) > r || high(c.y, d.y) < t || low(c.y, d.y) > u { continue }
+                // A side in several strips counts in the first one shared.
+                if k > from && (low(c.y, d.y) - area.top) / pitch < k { continue }
+                if same(a, c) && same(b, d) || same(a, d) && same(b, c) { continue }
+                if along(a, b, c, d) { found.push(j) }
+            }
+        }
+        if found.is_empty() { continue }
+        if found.len() > 1 {
+            if order.is_empty() { order = tree_order(ring) }
+            found.sort_by(|x, y| if order[x] == order[y] { x.cmp(y) } else { order[x].cmp(order[y]) })
+        }
+        for j in found { if s.is_waist(a, b, ring[j], ring[(j + 1) % n]) { return .Some((i, j)) } }
+    }
+    .None
+}
+
+fn from_to(ring: [P], a: u64, b: u64) -> Vec<P> {
+    let out: Vec<P> = [ring[a]]
+    let i = a
+    while i != b {
+        i = (i + 1) % ring.len()
+        if !same(out[out.len() - 1], ring[i]) { out.push(ring[i]) }
+    }
+    out
+}
+
+/// Joins the polygons where they overlap, after parting outlines at waists of no width.
+pub fn PolySet.simplified(move s: PolySet) -> PolySet {
+    let i: u64 = 0
+    while i < s.polys.len() {
+        while s.pinch(i) is .Some(at) {
+            let n = s.polys[i][0].len()
+            let one = from_to(s.polys[i][0], (at.0 + 1) % n, at.1)
+            let two = from_to(s.polys[i][0], (at.1 + 1) % n, at.0)
+            s.polys[i][0] = one
+            s.polys.push([two])
+        }
+        i += 1
+    }
+    s.with(.Union, PolySet.new())
+}
+
+@derive(Copy)
+priv struct Cut { a: P, b: P, next: u64 }
+
+// One outline that runs to each hole and back, from the hole's leftmost point straight left.
+fn bridged(poly: [Vec<P>]) -> Option<Vec<P>> {
+    let holes: Vec<(i64, i64, u64, u64)> = []
+    for i in 1..poly.len() {
+        let first: u64 = 0
+        let top = poly[i][0].y
+        for k in 0..poly[i].len() {
+            if poly[i][k].x < poly[i][first].x { first = k }
+            top = low(top, poly[i][k].y)
+        }
+        holes.push((poly[i][first].x, top, i, first))
+    }
+    holes.sort_by(|p, q| if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) })
+    let cuts: Vec<Cut> = []
+    let n = poly[0].len()
+    for k in 0..n { cuts.push(Cut { a: poly[0][k], b: poly[0][(k + 1) % n], next: (k + 1) % n }) }
+    for h in holes {
+        let first = cuts.len()
+        let ring = poly[h.2]
+        let edge = first + h.3
+        let p = ring[h.3]
+        let best: u64 = first
+        let gap: i64 = 2147483647
+        let at: i64 = 0
+        for k in 0..first {
+            let c = cuts[k]
+            if p.y < low(c.a.y, c.b.y) || p.y > high(c.a.y, c.b.y) { continue }
+            let x = if c.a.y == c.b.y { high(c.a.x, c.b.x) } else { c.a.x + rescale(c.b.x - c.a.x, p.y - c.a.y, c.b.y - c.a.y) }
+            if p.x - x >= 0 && p.x - x < gap {
+                gap = p.x - x
+                at = x
+                best = k
+            }
+        }
+        if best == first { return .None }
+        for k in 0..ring.len() { cuts.push(Cut { a: ring[k], b: ring[(k + 1) % ring.len()], next: first + (k + 1) % ring.len() }) }
+        let q = P { x: at, y: p.y }
+        let bridge = cuts.len()
+        cuts.push(Cut { a: q, b: p, next: edge })
+        cuts.push(Cut { a: p, b: q, next: bridge + 2 })
+        cuts.push(Cut { a: q, b: cuts[best].b, next: cuts[best].next })
+        cuts[best].b = q
+        cuts[best].next = bridge
+        cuts[first + (h.3 + ring.len() - 1) % ring.len()].next = bridge + 1
+    }
+    let out: Vec<P> = []
+    let e: u64 = 0
+    while true {
+        if out.is_empty() || !same(out[out.len() - 1], cuts[e].a) { out.push(cuts[e].a) }
+        e = cuts[e].next
+        if e == 0 { break }
+    }
+    .Some(out)
+}
+
+/// Simplifies, then joins every hole to its outline.
+pub fn PolySet.fractured(move s: PolySet) -> PolySet {
+    let out = s.simplified()
+    for i in 0..out.polys.len() {
+        if out.polys[i].len() < 2 { continue }
+        if bridged(out.polys[i]) is .Some(ring) { out.polys[i] = [ring] }
+    }
+    out
+}
+
+test "rescale rounds halves away from zero" {
+    assert rescale(5, 1, 2) == 3 && rescale(-5, 1, 2) == -3 && rescale(5, -1, -2) == 3 && rescale(4, 1, -3) == -1
+    assert rescale(3000000000000, 4000000000000, 6000000000000) == 2000000000000
+}
+
+test "a hole is joined to its outline" {
+    let s = PolySet.new()
+    s.add([P { x: 0, y: 0 }, P { x: 100, y: 0 }, P { x: 100, y: 100 }, P { x: 0, y: 100 }])
+    let h = PolySet.new()
+    h.add([P { x: 40, y: 40 }, P { x: 60, y: 40 }, P { x: 60, y: 60 }, P { x: 40, y: 60 }])
+    let cut = s.with(.Subtract, h)
+    assert cut.polys.len() == 1 && cut.polys[0].len() == 2
+    let one = cut.fractured()
+    assert one.polys[0].len() == 1 && twice_area(one.polys[0][0]) == 2 * (10000 - 400)
+}
