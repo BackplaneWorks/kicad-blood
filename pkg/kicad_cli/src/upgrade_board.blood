@@ -586,7 +586,7 @@ priv fn footprint(t: kicad_sexpr.Tree, nets: Nets, on_board: bool) -> kicad_sexp
     let fields: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fields")]
     for p in properties(t) { fields.push(p.clone()) }
     out.push(.List(move fields))
-    let rows = arranged(out, ["locked", "placed", "layer", "uuid", "transform", "descr", "tags", "fields", "path", "sheetname", "sheetfile", "units", "autoplace_cost90", "autoplace_cost180",
+    let rows = arranged(out, ["locked", "placed", "layer", "uuid", "transform", "descr", "tags", "height", "fields", "path", "sheetname", "sheetfile", "units", "autoplace_cost90", "autoplace_cost180",
         "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance", "zone_connect", "thermal_width", "thermal_gap", "attr", "private_layers", "net_tie_pad_groups", "duplicate_pad_numbers_are_jumpers"],
         ["embedded_fonts", "embedded_files", "model", "custom_property"])
     let whole: Vec<kicad_sexpr.Tree> = []
@@ -656,6 +656,7 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     if kind == "text" {
         let across: u64 = 1
         let up: u64 = 1
+        let flipped: u64 = 0
         let turn = place(t.value("at", 2))
         let stroke = place("0")
         let size = "${place("0")}${place("0")}"
@@ -663,12 +664,12 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         if t.find("effects") is .Some(e) {
             if e.find("justify") is .Some(j) {
                 for w in j.items() {
-                    match w.raw() { "left" => { across = 0 }, "right" => { across = 2 }, "top" => { up = 0 }, "bottom" => { up = 2 }, _ => {} }
+                    match w.raw() { "left" => { across = 0 }, "right" => { across = 2 }, "top" => { up = 0 }, "bottom" => { up = 2 }, "mirror" => { flipped = 1 }, _ => {} }
                 }
             }
             if e.find("font") is .Some(font) { stroke = place(font.value("thickness", 0)); if font.value("italic", 0) == "yes" { slant = "1" }; size = "${place(font.value("size", 1))}${place(font.value("size", 0))}" }
         }
-        return if in_footprint { "1$layer$across$up${point(t, "at")}" } else { "1$layer$size$stroke$slant$turn$across$up${point(t, "at")}" }
+        return if in_footprint { "1$layer$across$up${point(t, "at")}" } else { "1$layer$size$stroke$turn$slant$across$up$flipped${point(t, "at")}" }
     }
     let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, _ => 6 }
     if rank == 6 { return "2$layer" }
@@ -748,7 +749,7 @@ priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
     if t is .Atom(_) { return 0 }
     let head = t.head()
     if is_drawing(head) { return 2 }
-    match head { "footprint" => 1, "dimension" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
+    match head { "footprint" => 1, "dimension" | "grid_item" | "drill_chart" | "drill_map" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
 }
 
 /// Net chains keep their nets; KiCad finds their end pads again itself.
@@ -768,9 +769,43 @@ priv fn in_order(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
         let keys: Vec<str> = []
         while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i])} ${wide(i, 9)}"); i += 1 }
         keys.sort()
+        if kind == 3 { settle(mut keys) }
         for k in keys { out.push(items[whole_number(k[k.len() - 9..k.len()])].clone()) }
     }
     out
+}
+
+/// KiCad takes coordinates of the board's own shapes for equal when they are at most 2 nm apart.
+/// `keys` are in exact order, so only close neighbours can still change places.
+priv fn settle(mut keys: Vec<str>) {
+    for i in 1..keys.len() {
+        let j = i
+        while j > 0 && nearly_before(keys[j], keys[j - 1]) {
+            let k = keys[j].clone()
+            keys[j] = keys[j - 1].clone()
+            keys[j - 1] = move k
+            j -= 1
+        }
+    }
+}
+
+/// Whether shape `a` goes before `b`: layer, start and end, kind, number of corners, corners. See `drawing_place`.
+priv fn nearly_before(a: str, b: str) -> bool {
+    if !a.starts_with("0") || !b.starts_with("0") || a.starts_with("0~") || b.starts_with("0~") || a.len() < 70 || b.len() < 70 || a[0..4] != b[0..4] { return a < b }
+    for f in 0..4 {
+        let (x, y) = (whole_number(a[4 + 14 * f..18 + 14 * f]), whole_number(b[4 + 14 * f..18 + 14 * f]))
+        if (if x > y { x - y } else { y - x }) > 2 { return x < y }
+    }
+    if a[60..70] != b[60..70] { return a[60..70] < b[60..70] }
+    let end = 70 + 28 * whole_number(a[61..70])
+    if a.len() < end || b.len() < end { return a < b }
+    let at: u64 = 70
+    while at < end {
+        let (x, y) = (whole_number(a[at..at + 14]), whole_number(b[at..at + 14]))
+        if (if x > y { x - y } else { y - x }) > 2 { return x < y }
+        at += 14
+    }
+    a[end..a.len()] < b[end..b.len()]
 }
 
 priv fn run_kind(t: kicad_sexpr.Tree) -> i64 {
@@ -953,10 +988,10 @@ pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = read.value("version", 0)
-    if version.len() != 8 || version < OLDEST || version >= BOARD_FORMAT { fail NoUpgrade { what: "board format $version" } }
+    if version.len() != 8 || version < OLDEST || version > BOARD_FORMAT { fail NoUpgrade { what: "board format $version" } }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { read }, version < STROKE_KEPT)
     if version < KICAD_9 && src.contains("(padstack") { fail NoUpgrade { what: "pads with a shape per layer from before KiCad 9" } }
-    if turned_table(whole) { fail NoUpgrade { what: "a turned table" } }
+    if version < BOARD_FORMAT && turned_table(whole) { fail NoUpgrade { what: "a turned table" } }
     let nets = Nets { names: Map.new() }
     for x in whole.items() { if is_list(x, "net") { nets.names.insert(x.arg(0), x.arg(1)) } }
     let copper: Vec<str> = []
@@ -982,7 +1017,7 @@ pub fn upgrade_board(src: str) -> str fails { NoUpgrade } {
             }
             "footprint" => out.push(zones_on_layers(footprint(x, nets, version < ZONES_LOCAL)?, copper)),
             "image" => {
-                if resized_picture(x) { fail NoUpgrade { what: "a picture whose resolution KiCad now reads differently" } }
+                if version < BOARD_FORMAT && resized_picture(x) { fail NoUpgrade { what: "a picture whose resolution KiCad now reads differently" } }
                 out.push(x.clone())
             }
             "segment" | "arc" => out.push(nets.on_track(x)?),
@@ -1154,4 +1189,14 @@ test "zones lose copper the board does not have" {
     let t = upgraded("(zone (net 0) (net_name \"\") (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\") (uuid \"00000000-0000-0000-0000-000000000001\") (hatch edge 0.5) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))")
     let z = t.find("zone") ?? .List([])
     assert z.value("layer", 0) == "F.Cu" && z.find("layers") is .None
+}
+
+test "shapes 2 nm apart go by the next coordinate" {
+    for gap in [2u64, 3] {
+        let src = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (setup)
+          (gr_line (start 10.00000$gap 5) (end 50 50) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"00000001-0000-0000-0000-000000000000\"))
+          (gr_line (start 10 9) (end 50 50) (stroke (width 0.1) (type solid)) (layer \"Edge.Cuts\") (uuid \"00000002-0000-0000-0000-000000000000\")))"
+        let out = upgrade_board(src) catch { NoUpgrade { what } => what }
+        assert out.contains("00000001-") && ((out.find("00000001-") ?? 0) < (out.find("00000002-") ?? 0)) == (gap == 2)
+    }
 }
