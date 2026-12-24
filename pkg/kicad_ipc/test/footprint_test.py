@@ -6,7 +6,7 @@ from kipc import Client, RUNTIME, fields, ld, one, varint
 
 
 def extract_fp_pads_world(pcb_text, fp_uuid):
-    """Extract (layer, tx, ty, rot_deg, {pad_num: (wx, wy)}) for fp_uuid from KiCad 10 .kicad_pcb."""
+    """Read pose, pad centers and field, text and pad attributes for the test footprints."""
     idx = pcb_text.find(f'(uuid "{fp_uuid}")')
     assert idx != -1, f"footprint {fp_uuid} not found"
     start = pcb_text.rfind("(footprint ", 0, idx)
@@ -40,7 +40,19 @@ def extract_fp_pads_world(pcb_text, fp_uuid):
         wx = tx + lx * c + ly * s
         wy = ty - lx * s + ly * c
         pads[pnum] = (wx, wy)
-    return layer, tx, ty, rot, pads
+    children = {}
+    for child in re.split(r'(?m)^\s*(?=\((?:pad |property |fp_text |fp_\w+ |model |attr ))', block):
+        key = re.match(r'\((pad|property|fp_text) ("[^"]+"|\S+)', child)
+        at = re.search(r'\(at\s+([^()]+)\)', child)
+        if not key or not at:
+            continue
+        xy = list(map(float, at[1].split()))
+        angle = xy[2] % 360 if len(xy) > 2 else 0
+        layers = re.search(r'\(layers? ([^()]+)\)', child)
+        justify = re.search(r'\(justify ([^()]+)\)', child)
+        children[key.groups()] = (xy[:2], angle, sorted(layers[1].split()) if layers else [],
+                                  sorted(justify[1].split()) if justify else [])
+    return layer, tx, ty, rot, pads, children
 
 
 def flip_on_server(argv, board, fp_id, direction):
@@ -61,6 +73,8 @@ def flip_on_server(argv, board, fp_id, direction):
             assert st == "AS_OK", f"FlipItems({direction}) on {argv[0]} failed: {st} {words}"
             st2, words2, _, saved = c.send("kiapi.common.commands.SaveDocumentToString", ld(1, doc))
             assert st2 == "AS_OK", f"SaveDocumentToString failed: {st2} {words2}"
+            c.send("kiapi.common.commands.RevertDocument", ld(1, doc))
+            c.send("kiapi.common.commands.CloseDocument", ld(1, doc))
             return one(saved, 2).decode()
         finally:
             try:
@@ -80,21 +94,28 @@ def main(server, board):
     assert "footprint-partial-update" in desc.get("capabilities", []), f"missing footprint-partial-update in {desc}"
 
     # 1. Differential FlipItems test against live kicad-cli api-server on asymmetric SOT-23-5
-    asym_fp = "013e58a0-1f12-455f-b9c3-632eafc52e4e"
-    if asym_fp in open(board).read():
+    board_text = open(board).read()
+    # Rotated SOT-23-5 and unrotated fuse with implicit zero pad angles.
+    for asym_fp, pad_count, child_count in [
+        ("013e58a0-1f12-455f-b9c3-632eafc52e4e", 5, 13),
+        ("05cc9628-8fb7-4a58-9871-2c08c9506149", 2, 10),
+    ]:
+        if asym_fp not in board_text:
+            continue
         for direction, dname in [(2, "BFD_TOP_BOTTOM"), (1, "BFD_LEFT_RIGHT")]:
             b_txt = flip_on_server([server], board, asym_fp, direction)
             k_txt = flip_on_server([RUNTIME + "/bin/kicad-cli", "api-server"], board, asym_fp, direction)
-            bl, btx, bty, brot, bpads = extract_fp_pads_world(b_txt, asym_fp)
-            kl, ktx, kty, krot, kpads = extract_fp_pads_world(k_txt, asym_fp)
+            bl, btx, bty, brot, bpads, bchildren = extract_fp_pads_world(b_txt, asym_fp)
+            kl, ktx, kty, krot, kpads, kchildren = extract_fp_pads_world(k_txt, asym_fp)
+            assert len(kchildren) == child_count and bchildren == kchildren, (bchildren, kchildren)
             assert bl == kl == "B.Cu", f"{dname}: layer blood={bl} != kicad={kl}"
             assert abs((brot - krot + 180) % 360 - 180) < 1e-3, f"{dname}: rot blood={brot} != kicad={krot}"
-            assert set(bpads.keys()) == set(kpads.keys()) and len(bpads) == 5, f"{dname}: pad keys mismatch"
+            assert set(bpads.keys()) == set(kpads.keys()) and len(bpads) == pad_count, f"{dname}: pad keys mismatch"
             for pnum in bpads:
                 dx = abs(bpads[pnum][0] - kpads[pnum][0])
                 dy = abs(bpads[pnum][1] - kpads[pnum][1])
                 assert max(dx, dy) < 0.001, f"{dname} pad {pnum}: blood={bpads[pnum]} vs kicad={kpads[pnum]}"
-            print(f"PASS FlipItems({dname}) vs kicad-cli: SOT-23-5 layer={bl} rot={brot} all 5 asymmetric pads <1um")
+            print(f"PASS FlipItems({dname}) vs kicad-cli: {child_count} children, layer={bl} rot={brot}, {pad_count} pads <1um")
 
     with tempfile.TemporaryDirectory(prefix="fp-ipc-", dir=os.environ.get("BP_TMP") or None) as root:
         folder, fname = os.path.split(board)
