@@ -30,8 +30,145 @@ priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`).
-/// Returns 254 when a bridge-only flag (`--refill-zones`, `--save-board`, `--variant`) is requested.
+priv fn sexpr_head(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if !nodes[idx].list || idx + 1 >= nodes[idx].after || nodes[idx + 1].list { return "" }
+    src[nodes[idx + 1].start..nodes[idx + 1].end].clone()
+}
+
+priv fn format_filled_polys(layer: str, rings: [Vec<pcbnew.polygon.Point>]) -> str {
+    let out = ""
+    for ring in rings {
+        if ring.len() < 3 { continue }
+        out.push("\n\t\t(filled_polygon\n\t\t\t(layer \"$layer\")\n\t\t\t(pts")
+        for pt in ring {
+            out.push(" (xy ${kicad_scene.millimetres(pt.x)} ${kicad_scene.millimetres(pt.y)})")
+        }
+        out.push(")\n\t\t)")
+    }
+    out
+}
+
+priv fn strip_filled_polygons(zone_text: str) -> str {
+    let nodes = kicad_sexpr.parse(zone_text) catch { _ => return zone_text.clone() }
+    if nodes.is_empty() { return zone_text.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if sexpr_head(zone_text, nodes, j) == "filled_polygon" {
+            out.push(zone_text[cursor..nodes[j].start])
+            cursor = nodes[j].end
+        }
+        j = nodes[j].after
+    }
+    out.push(zone_text[cursor..zone_text.len()])
+    out
+}
+
+priv fn refill_board_zones(path: str, raw: str) -> str needs { std.sys.Fs } {
+    let b = pcbnew.board.parse(raw) catch { _ => return raw.clone() }
+    let base = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
+    let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
+    if !project.is_empty() {
+        let _ = try pcbnew.board.read_project(mut b, project)
+    }
+    let rules = pcbnew.rules.prepare(mut b, project, dru)
+
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return raw.clone() }
+    if nodes.is_empty() { return raw.clone() }
+
+    // Collect board copper layer names
+    let board_cu: Vec<str> = []
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if sexpr_head(raw, nodes, j) == "layers" {
+            let k = j + 2
+            while k < nodes[j].after {
+                if nodes[k].list && k + 2 < nodes[k].after && !nodes[k + 2].list {
+                    let ln = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                    if ln.ends_with(".Cu") { board_cu.push(ln) }
+                }
+                k = nodes[k].after
+            }
+            break
+        }
+        j = nodes[j].after
+    }
+    if board_cu.is_empty() { board_cu.push("F.Cu"); board_cu.push("B.Cu") }
+
+    // Cache zone_board.index per copper layer ID
+    let idx_cache: Map<u64, pcbnew.zone_board.Index> = Map.new()
+    let out = ""
+    let cursor: u64 = 0
+    j = 2
+    while j < nodes[0].after {
+        if sexpr_head(raw, nodes, j) == "zone" {
+            let zstart = nodes[j].start
+            let zend = nodes[j].end
+            let ztext = raw[zstart..zend].clone()
+            let zid = ""
+            let is_keepout = false
+            let zlayers: Vec<str> = []
+            let k = j + 2
+            while k < nodes[j].after {
+                let h = sexpr_head(raw, nodes, k)
+                if h == "uuid" && k + 2 < nodes[k].after {
+                    zid = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                } else if h == "keepout" {
+                    is_keepout = true
+                } else if h == "layer" && k + 2 < nodes[k].after {
+                    let ln = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                    if ln.ends_with(".Cu") { zlayers.push(ln) }
+                } else if h == "layers" {
+                    let m = k + 2
+                    while m < nodes[k].after {
+                        let ln = kicad_scene.unquote(raw[nodes[m].start..nodes[m].end].clone())
+                        if ln == "*.Cu" {
+                            for cl in board_cu { zlayers.push(cl.clone()) }
+                        } else if ln.ends_with(".Cu") {
+                            zlayers.push(ln)
+                        }
+                        m = nodes[m].after
+                    }
+                }
+                k = nodes[k].after
+            }
+            if !is_keepout && !zid.is_empty() && !zlayers.is_empty() {
+                let filled_str = ""
+                for lname in zlayers {
+                    let lid = pcbnew.board.layer_id(lname)
+                    if lid >= 64 || lid % 2 != 0 { continue }
+                    let lkey = lid
+                    if !idx_cache.contains(lkey) {
+                        idx_cache.insert(lkey, pcbnew.zone_board.index(b, lid))
+                    }
+                    if idx_cache.get_view(lkey) is .Some(lidx) {
+                        if pcbnew.zone_board.prepare_with_rules(b, rules, lidx, zid) is .Some(job) {
+                            let rings = pcbnew.polygon.fill(job)
+                            filled_str.push(format_filled_polys(lname, rings))
+                        }
+                    }
+                }
+                let stripped = strip_filled_polygons(ztext)
+                if stripped.ends_with(")") {
+                    out.push(raw[cursor..zstart])
+                    out.push(stripped[0..stripped.len() - 1])
+                    out.push(filled_str)
+                    out.push("\n\t)")
+                    cursor = zend
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    out.push(raw[cursor..raw.len()])
+    out
+}
+
+/// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`,
+/// `pcbnew.zone_board` + `pcbnew.polygon` for `--refill-zones` / `--save-board`).
+/// Returns 254 when a bridge-only flag (`--variant`) is requested.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let path = ""
     let dest = ""
@@ -42,6 +179,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let inc_excl = false
     let exit_code = false
     let sch_parity = false
+    let refill_zones = false
+    let save_board = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -53,10 +192,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--all-track-errors" {}
         else if a == "--exit-code-violations" { exit_code = true }
         else if a == "--schematic-parity" { sch_parity = true }
-        else if a == "--refill-zones" || a == "--save-board" || a == "--variant" {
+        else if a == "--refill-zones" { refill_zones = true }
+        else if a == "--save-board" { save_board = true }
+        else if a == "--variant" {
             return 254
         } else if a == "-h" || a == "--help" {
-            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--schematic-parity] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
+            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--schematic-parity] [--refill-zones] [--save-board] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
             return 0
         } else if a == "-o" || a == "--output" || a == "--format" || a == "--units" || a == "-D" || a == "--define-var" {
             if i >= args.len() { return error("Missing value for $a") }
@@ -77,7 +218,20 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = if source.ends_with(".kicad_pcb") { source[0..source.len() - 10].clone() } else { source.clone() }
     if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
 
-    let req = "{\"path\":${std.json.encode(path)}}"
+    let board_text_override: Option<str> = .None
+    if refill_zones {
+        let raw_pcb = std.sys.Fs.read_text(path) catch { _ => return error("Failed to read $path") }
+        let filled = refill_board_zones(path, raw_pcb)
+        if save_board {
+            std.sys.write_text(path, filled) catch { _ => return error("Failed to save refilled board $path") }
+        }
+        board_text_override = .Some(move filled)
+    }
+
+    let req = match board_text_override {
+        .Some(txt) => "{\"path\":${std.json.encode(path)},\"text\":${std.json.encode(txt)}}"
+        .None => "{\"path\":${std.json.encode(path)}}"
+    }
     let raw_opt: Option<str> = .None
     provide { std.tasks.Tasks.Deterministic } {
         raw_opt = pcbnew.drc.dispatch("PcbRunDrc", req) catch { _ => .None }
@@ -148,7 +302,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else { "$path.kicad_sch" }
         let sch_exists = std.sys.Fs.exists(sch_path) catch { _ => false }
         if sch_exists {
-            let pcb_text = std.sys.Fs.read_text(path) catch { _ => "" }
+            let pcb_text = match board_text_override {
+                .Some(txt) => txt.clone()
+                .None => std.sys.Fs.read_text(path) catch { _ => "" }
+            }
             let proj_opt: Option<eeschema.schematic.SchematicProject> = try {
                 .Some(eeschema.schematic.load_project_schematic(sch_path)?)
             } catch {
