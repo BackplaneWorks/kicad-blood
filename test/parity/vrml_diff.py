@@ -97,6 +97,16 @@ def parse_vrml_world_bbox(text: str):
         if pos >= n:
             return
         t = tokens[pos]
+        if t == "DEF":
+            pos += 2  # skip DEF + name
+            if pos < n:
+                pos += 1  # skip Type
+                if pos < n and tokens[pos] == "{":
+                    skip_value()
+            return
+        if t == "USE":
+            pos += 2
+            return
         if t == "{":
             depth = 1
             pos += 1
@@ -104,15 +114,21 @@ def parse_vrml_world_bbox(text: str):
                 if tokens[pos] == "{": depth += 1
                 elif tokens[pos] == "}": depth -= 1
                 pos += 1
-        elif t == "[":
+            return
+        if t == "[":
             depth = 1
             pos += 1
             while pos < n and depth > 0:
                 if tokens[pos] == "[": depth += 1
                 elif tokens[pos] == "]": depth -= 1
                 pos += 1
-        else:
+            return
+        # Check for node value: Type { ... }
+        if pos + 1 < n and tokens[pos + 1] == "{":
             pos += 1
+            skip_value()
+            return
+        pos += 1
 
     def parse_node(cur_mat):
         nonlocal pos, total_faces, total_shapes
@@ -162,6 +178,10 @@ def parse_vrml_world_bbox(text: str):
                 elif field == "scale" and pos + 2 < n:
                     scl = (float(tokens[pos]), float(tokens[pos + 1]), float(tokens[pos + 2]))
                     pos += 3
+                elif field in ("center", "bboxCenter", "bboxSize") and pos + 2 < n:
+                    pos += 3
+                elif field == "scaleOrientation" and pos + 3 < n:
+                    pos += 4
                 elif field == "children":
                     start = pos
                     skip_value()

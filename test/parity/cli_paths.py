@@ -34,7 +34,7 @@ def main():
             return p.as_posix().replace("/", "\\")
 
         nested = root / "part list Ω" / "組立"
-        run("pcb", "export", "pos", "--format", "csv", board)
+        run("pcb", "export", "pos", "--format", "csv", board.as_posix())
         run("pcb", "export", "pos", "--format", "csv", alternate(board),
             "-o", alternate(nested / "pick.csv"))
         assert (root / board.with_suffix(".csv").name).read_bytes() == (nested / "pick.csv").read_bytes()
@@ -42,7 +42,7 @@ def main():
         run("pcb", "export", "drill", alternate(board), "-o", alternate(nested / "drill"))
         assert any((nested / "drill").glob(board.stem + "*.drl"))
 
-        run("sch", "export", "bom", sch, "-o", "reference.csv")
+        run("sch", "export", "bom", sch.as_posix(), "-o", "reference.csv")
         run("sch", "export", "bom", alternate(sch), "-o", alternate(nested / "bom.csv"))
         assert (root / "reference.csv").read_bytes() == (nested / "bom.csv").read_bytes()
 
