@@ -15,6 +15,27 @@ priv fn air_eligible(nodes: [AirNode], edge: AirEdge) -> bool {
     let q = nodes[edge.z].pos
     let dx = (q.x-p.x).to_f64()
     let dy = (q.y-p.y).to_f64()
+    // The circle with pq as its diameter is an immediate witness if
+    // empty. Anchors are x-sorted, so only scan its enclosing strip.
+    if nodes.len() >= 1024 {
+        let x0 = p.x + q.x - edge.length - 1
+        let x1 = p.x + q.x + edge.length + 1
+        let k: u64 = 0
+        let end = nodes.len()
+        while k < end {
+            let mid = (k+end)/2
+            if 2*nodes[mid].pos.x < x0 { k = mid+1 } else { end = mid }
+        }
+        let empty = true
+        while k < nodes.len() && 2*nodes[k].pos.x <= x1 {
+            let x = (nodes[k].pos.x-p.x).to_f64()
+            let y = (nodes[k].pos.y-p.y).to_f64()
+            if x*(x-dx) + y*(y-dy) < 0.0 { empty = false
+                break }
+            k += 1
+        }
+        if empty { return true }
+    }
     let lo = -pcbnew.geom.FAR
     let hi = pcbnew.geom.FAR
     for node in nodes {
@@ -140,11 +161,51 @@ priv fn grid_edges(nodes: [AirNode], mut grid: AirGrid, mut best: Vec<AirEdge>, 
     }
 }
 
+// Sort compact keys for common board extents. High bits of y only
+// partition equal x positions; finish each tie with exact coordinates,
+// connectivity rank and item order. Bound insertion work on dense stacks.
+priv fn sort_anchors(mut nodes: Vec<AirNode>) {
+    if nodes.len() >= 1024 && nodes.len() <= 65536 {
+        let box = pcbnew.geom.box_empty()
+        for a in nodes { box = pcbnew.geom.box_add(box,a.pos,0) }
+        if box.x1-box.x0 <= 4294967295 && box.y1-box.y0 <= 4294967295 {
+            let order: Vec<u64> = Vec.with_capacity(nodes.len())
+            for i in 0..nodes.len() {
+                let x = (nodes[i].pos.x-box.x0).to_u64()
+                let y = (nodes[i].pos.y-box.y0).to_u64()
+                order.push((x << 32) | (y & 4294901760) | i)
+            }
+            order.sort()
+            let out: Vec<AirNode> = Vec.with_capacity(nodes.len())
+            let begin: u64 = 0
+            let budget = 4 * nodes.len()
+            for k in 0..order.len() {
+                if k == 0 || order[k] >> 16 != order[k-1] >> 16 { begin = k }
+                if budget == 0 { break }
+                let a = nodes[order[k] & 65535]
+                out.push(a)
+                let j = k
+                while j > begin && budget > 0 {
+                    budget -= 1
+                    let b = out[j-1]
+                    if a.pos.y > b.pos.y || (a.pos.y == b.pos.y && (a.rank > b.rank || (a.rank == b.rank && a.item >= b.item))) { break }
+                    out[j] = b
+                    j -= 1
+                }
+                out[j] = a
+            }
+            if budget > 0 && out.len() == nodes.len() { nodes = move out
+                return }
+        }
+    }
+    nodes.sort_by { a, b => a.pos.x.cmp(b.pos.x).then(a.pos.y.cmp(b.pos.y)).then(a.rank.cmp(b.rank)).then(a.item.cmp(b.item)) }
+}
+
 // Boruvka over the connected components of a single net. Sort anchors once
 // so equal-length edges use the same lexicographic tie break as KiCad.
 // Each sweep jumps over runs already in the same component.
 priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
-    nodes.sort_by { a, b => a.pos.x.cmp(b.pos.x).then(a.pos.y.cmp(b.pos.y)).then(a.rank.cmp(b.rank)).then(a.item.cmp(b.item)) }
+    sort_anchors(mut nodes)
     let tree: Vec<AirEdge> = []
     let parent: Vec<u64> = []
     let next: Vec<u64> = []
@@ -269,8 +330,12 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
             break }
     }
     if !open { return }
+    // Airwire markers have no custom rule. Resolve their common board
+    // severity once before building the tree and keep directed exclusions.
+    let level = severity(b,"unconnected_items")
+    if level == "ignore" { return }
     let ids: Map<u64, u64> = Map.new()
-    let nodes: Vec<AirNode> = []
+    let nodes: Vec<AirNode> = Vec.with_capacity(2*s.members[net].len())
     let size: u64 = 0
     for i in s.members[net] {
         let it = b.items[i]
@@ -294,7 +359,10 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
         if !air_contact(s, b, a) { z = zone_target(s, b, a, z) }
         else if !air_contact(s, b, z) { a = zone_target(s, b, z, a) }
         else { zone_pair(s, b, mut a, mut z) }
-        add(mut log, b, s, air_marker(b, a, z))
+        let v = air_marker(b,a,z)
+        v.severity = level.clone()
+        v.excluded = level == "exclusion"
+        log.push(move v)
     }
 }
 
