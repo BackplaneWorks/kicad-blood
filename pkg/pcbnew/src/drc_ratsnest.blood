@@ -42,6 +42,103 @@ priv fn earlier_edge(nodes: [AirNode], x: AirEdge, y: AirEdge) -> bool {
     before
 }
 
+// Keep the first sorted anchor at each position after coincident groups
+// have been joined. Its index wins every tie against a colocated anchor.
+priv const AIR_COLUMN_SIZE: u64 = 128
+priv struct AirColumn { first: u64, end: u64, xmin: i64, xmax: i64 }
+priv struct AirGrid {
+    ids: Vec<u64> = []
+    columns: Vec<AirColumn> = []
+    next: Vec<u64> = []
+    prev: Vec<u64> = []
+}
+
+priv fn air_grid(nodes: [AirNode]) -> AirGrid {
+    let grid = AirGrid {}
+    let column: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if i == 0 || nodes[i].pos != nodes[i-1].pos { column.push(i) }
+        if column.len() < AIR_COLUMN_SIZE && i+1 < nodes.len() { continue }
+        if column.is_empty() { break }
+        let first = grid.ids.len()
+        grid.columns.push(AirColumn { first, end: first + column.len(), xmin: nodes[column[0]].pos.x, xmax: nodes[column[column.len()-1]].pos.x })
+        column.sort_by { a,b => nodes[a].pos.y.cmp(nodes[b].pos.y).then(a.cmp(b)) }
+        for id in column {
+            grid.ids.push(id)
+            grid.next.push(0)
+            grid.prev.push(0)
+        }
+        column.clear()
+    }
+    grid
+}
+
+// Search columns outwards from the anchor and use y order inside each
+// column. Include points exactly on the integer radius for rounded ties.
+priv fn grid_edges(nodes: [AirNode], mut grid: AirGrid, mut best: Vec<AirEdge>) {
+    // Rebuild run boundaries after each union pass. A run may cross
+    // columns, so searches stop as soon as a jump leaves the column.
+    for k in 0..grid.ids.len() {
+        let g = nodes[grid.ids[k]].group
+        grid.prev[k] = if k > 0 && nodes[grid.ids[k-1]].group == g { grid.prev[k-1] } else { k }
+        grid.next[k] = k + 1
+    }
+    let back = grid.ids.len()
+    while back > 1 {
+        back -= 1
+        if nodes[grid.ids[back-1]].group == nodes[grid.ids[back]].group { grid.next[back-1] = grid.next[back] }
+    }
+    for idx in 0..grid.ids.len() {
+        let i = grid.ids[idx]
+        let p = nodes[i].pos
+        let g = nodes[i].group
+        let edge = best[g]
+        for right in [true,false] {
+            let k = idx / AIR_COLUMN_SIZE
+            while true {
+                if !right {
+                    if k == 0 { break }
+                    k -= 1
+                } else if k == grid.columns.len() { break }
+                let col = grid.columns[k]
+                if col.xmin - p.x > edge.length || p.x - col.xmax > edge.length { break }
+                let local = k == idx / AIR_COLUMN_SIZE
+                let lo = if local { idx } else { col.first }
+                let hi = if local { idx } else { col.end }
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if nodes[grid.ids[mid]].pos.y < p.y { lo = mid + 1 } else { hi = mid }
+                }
+                for up in [true,false] {
+                    let cursor = if local { if up { grid.next[idx] } else { grid.prev[idx] } } else { lo }
+                    while true {
+                        if up {
+                            if cursor >= col.end { break }
+                        } else {
+                            if cursor <= col.first { break }
+                            cursor -= 1
+                        }
+                        let j = grid.ids[cursor]
+                        let q = nodes[j].pos
+                        if (p.y-q.y).abs() > edge.length { break }
+                        if nodes[j].group == g {
+                            cursor = if up { grid.next[cursor] } else { grid.prev[cursor] }
+                            continue
+                        }
+                        if (p.x-q.x).abs() <= edge.length {
+                            let e = AirEdge { a: std.num.min(i,j), z: std.num.max(i,j), length: pcbnew.geom.round(pcbnew.geom.norm(p,q)) }
+                            if earlier_edge(nodes,e,edge) { edge = e }
+                        }
+                        if up { cursor += 1 }
+                    }
+                }
+                if right { k += 1 }
+            }
+        }
+        best[g] = edge
+    }
+}
+
 // Boruvka over the connected components of a single net. Sort anchors once
 // so equal-length edges use the same lexicographic tie break as KiCad.
 // Each sweep jumps over runs already in the same component.
@@ -52,10 +149,6 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
     let next: Vec<u64> = []
     let prev: Vec<u64> = []
     for g in 0..groups { parent.push(g) }
-    for i in 0..nodes.len() {
-        next.push(i + 1)
-        prev.push(i)
-    }
     // KiCad chains coincident anchors by cluster, preserving the first
     // appearance of each cluster. Connect its last anchor to the first
     // of the next cluster, even when those anchors have disjoint layers.
@@ -82,37 +175,48 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
         }
         start = end
     }
+    let grid = if nodes.len() >= 1024 { air_grid(nodes) } else { AirGrid {} }
+    if grid.ids.is_empty() {
+        for i in 0..nodes.len() {
+            next.push(i + 1)
+            prev.push(i)
+        }
+    }
     while tree.len() + 1 < groups {
         let best: Vec<AirEdge> = []
         for g in 0..groups { best.push(AirEdge { a: NONE, z: NONE, length: 9223372036854775807 }) }
         for i in 0..nodes.len() {
             let g = seek(mut parent, nodes[i].group)
             nodes[i].group = g
-            prev[i] = if i > 0 && nodes[i-1].group == g { prev[i-1] } else { i }
+            if grid.ids.is_empty() { prev[i] = if i > 0 && nodes[i-1].group == g { prev[i-1] } else { i } }
         }
-        let k = nodes.len()
-        while k > 0 {
-            k -= 1
-            next[k] = if k+1 < nodes.len() && nodes[k+1].group == nodes[k].group { next[k+1] } else { k+1 }
-        }
-        for i in 0..nodes.len() {
-            let p = nodes[i].pos
-            let g = nodes[i].group
-            for right in [true, false] {
-                let cursor = if right { next[i] } else { prev[i] }
-                while (right && cursor < nodes.len()) || (!right && cursor > 0) {
-                    let j = if right { cursor } else { cursor-1 }
-                    let q = nodes[j].pos
-                    if (p.x - q.x).abs() > best[g].length { break }
-                    if nodes[j].group == g {
-                        cursor = if right { next[j] } else { prev[j] }
-                        continue
+        if !grid.ids.is_empty() {
+            grid_edges(nodes,mut grid,mut best)
+        } else {
+            let k = nodes.len()
+            while k > 0 {
+                k -= 1
+                next[k] = if k+1 < nodes.len() && nodes[k+1].group == nodes[k].group { next[k+1] } else { k+1 }
+            }
+            for i in 0..nodes.len() {
+                let p = nodes[i].pos
+                let g = nodes[i].group
+                for right in [true, false] {
+                    let cursor = if right { next[i] } else { prev[i] }
+                    while (right && cursor < nodes.len()) || (!right && cursor > 0) {
+                        let j = if right { cursor } else { cursor-1 }
+                        let q = nodes[j].pos
+                        if (p.x - q.x).abs() > best[g].length { break }
+                        if nodes[j].group == g {
+                            cursor = if right { next[j] } else { prev[j] }
+                            continue
+                        }
+                        if (p.y - q.y).abs() <= best[g].length {
+                            let edge = AirEdge { a: std.num.min(i, j), z: std.num.max(i, j), length: pcbnew.geom.round(pcbnew.geom.norm(p, q)) }
+                            if earlier_edge(nodes, edge, best[g]) { best[g] = edge }
+                        }
+                        if right { cursor += 1 } else { cursor -= 1 }
                     }
-                    if (p.y - q.y).abs() <= best[g].length {
-                        let edge = AirEdge { a: std.num.min(i, j), z: std.num.max(i, j), length: pcbnew.geom.round(pcbnew.geom.norm(p, q)) }
-                        if earlier_edge(nodes, edge, best[g]) { best[g] = edge }
-                    }
-                    if right { cursor += 1 } else { cursor -= 1 }
                 }
             }
         }
