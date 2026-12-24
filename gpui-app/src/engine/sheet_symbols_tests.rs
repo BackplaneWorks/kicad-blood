@@ -49,8 +49,8 @@ fn a_sheet_with_everything_drawn() {
     doc.apply(&Edit::SheetPin { at: [88.9, 91.44], name: "VOUT".into(), shape: "output".into() }).unwrap();
     doc.apply(&Edit::Wire { points: vec![[88.9, 53.34], [101.6, 53.34], [101.6, 91.44], [88.9, 91.44]], bus: false }).unwrap();
     doc.apply(&Edit::Wire { points: vec![[50.8, 53.34], [38.1, 53.34], [38.1, 91.44], [50.8, 91.44]], bus: false }).unwrap();
-    doc.apply(&Edit::Label { at: [38.1, 60.96], text: "IN".into(), kind: LabelKind::Local, turn: 0. }).unwrap();
-    doc.apply(&Edit::Label { at: [101.6, 60.96], text: "HV".into(), kind: LabelKind::Flag, turn: 0. }).unwrap();
+    doc.apply(&Edit::Label { at: [38.1, 60.96], text: "IN".into(), kind: LabelKind::Local, turn: 0., shape: String::new() }).unwrap();
+    doc.apply(&Edit::Label { at: [101.6, 60.96], text: "HV".into(), kind: LabelKind::Flag, turn: 0., shape: String::new() }).unwrap();
     for (i, g) in [
         Graphic::Line([120., 50.], [150., 60.]),
         Graphic::Rect([120., 70.], [150., 80.]),

@@ -28,6 +28,7 @@ pub(super) fn name(n: &Sexpr) -> Option<&'static str> {
         "table" => "table",
         "barcode" => "barcode",
         "target" => "target",
+        "point" => "point",
         _ => return None,
     })
 }
@@ -123,6 +124,7 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
                 add("Margin Y", n.get("margins").map_or("0".into(), |m| m.arg(1)));
             }
         }
+        "point" => add("Size", of(n, "size")),
         "target" => {
             add("Target shape", if n.arg(0) == "x" { "x" } else { "plus" }.into());
             add("Size", of(n, "size"));
@@ -435,7 +437,7 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
             let shape = pick(&[("plus", "plus"), ("x", "x")], value)?.to_owned();
             *n.items_mut().get_mut(1).filter(|c| c.items().is_empty()).ok_or("This target has no shape")? = atom(&shape);
         }
-        ("target", "Size") => n.set(list("size", [num(positive(value)?)])),
+        ("target" | "point", "Size") => n.set(list("size", [num(positive(value)?)])),
         ("target", "Width") => n.set(list("width", [num(positive(value)?)])),
         _ => return Ok(false),
     }
@@ -477,6 +479,10 @@ pub(super) fn make(layer: &str, what: Plate, ends: [XY; 2], text: &str, height: 
     if !(height > 0. && height.is_finite() && pen > 0. && pen.is_finite() && width >= 0. && width.is_finite()) {
         return Err("Invalid text or line size".into());
     }
+    if what == Plate::Point {
+        let size = list("size", [num(crate::editors::tools::POINT)]);
+        return Ok(list("point", [list("at", a.map(num)), size, list("layer", [quote(layer)]), fresh()]));
+    }
     let size = [(b[0] - a[0]).abs(), (b[1] - a[1]).abs()];
     if size.iter().any(|s| *s < 1e-6) {
         return Err("It has no size".into());
@@ -491,6 +497,7 @@ pub(super) fn make(layer: &str, what: Plate, ends: [XY; 2], text: &str, height: 
     Ok(match what {
         Plate::Barcode if text.is_empty() => return Err("A barcode needs a text".into()),
         Plate::TextBox if text.is_empty() => return Err("The text is empty".into()),
+        Plate::Point => return Err("A point has no size here".into()),
         Plate::Barcode => list(
             "barcode",
             [
@@ -565,7 +572,7 @@ pub(super) fn make(layer: &str, what: Plate, ends: [XY; 2], text: &str, height: 
 
 /// Schematic boxes and cells use a position and a size, with margins in sheet units.
 pub(super) fn sheet_plate(what: Plate, ends: [XY; 2], text: &str, height: f64, width: f64, cells: [usize; 2]) -> R<Sexpr> {
-    if what == Plate::Barcode {
+    if matches!(what, Plate::Barcode | Plate::Point) {
         return Err("Barcodes require a board".into());
     }
     let [a, b] = ends;

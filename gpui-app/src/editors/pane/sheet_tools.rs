@@ -155,6 +155,8 @@ impl KicadBloodPane {
                 sheet.tools.set_mode(Mode::Select);
                 sheet.tools.selection = made.iter().copied().collect();
             }
+            // Points go on, one for each click.
+            Edit::Plate { what: Plate::Point, .. } => {}
             Edit::Plate { .. } => {
                 // Its cells and the rest are filled in under Properties.
                 sheet.tools.set_mode(Mode::Select);
@@ -164,6 +166,12 @@ impl KicadBloodPane {
                 if let Mode::SheetPin { left } = sheet.tools.mode() {
                     let left: Vec<_> = left.iter().filter(|l| l.0 != *name).cloned().collect();
                     sheet.tools.set_mode(if left.is_empty() { Mode::Select } else { Mode::SheetPin { left } });
+                }
+            }
+            Edit::Label { text, .. } => {
+                if let Mode::Inside { left } = sheet.tools.mode() {
+                    let left: Vec<_> = left.iter().filter(|l| l.0 != *text).cloned().collect();
+                    sheet.tools.set_mode(if left.is_empty() { Mode::Select } else { Mode::Inside { left } });
                 }
             }
             _ => {}

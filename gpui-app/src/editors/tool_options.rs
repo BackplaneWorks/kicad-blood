@@ -62,11 +62,12 @@ const SHAPES: [(GraphicKind, Icon, &str); 5] = [
     (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
 ];
 
-const WRITTEN: [(Option<Plate>, Icon, &str); 4] = [
+const WRITTEN: [(Option<Plate>, Icon, &str); 5] = [
     (None, Icon::Text, "Text: click where it goes"),
     (Some(Plate::TextBox), Icon::TextBox, "Text box: two corners"),
     (Some(Plate::Table), Icon::Table, "Table: two corners, the further apart the more cells"),
     (Some(Plate::Barcode), Icon::Barcode, "Barcode: click its middle. Its type and size are in Properties"),
+    (Some(Plate::Point), Icon::Point, "Point: click where it goes. A mark to snap to, not made on the board"),
 ];
 /// The text of the tool in hand.
 fn words(tools: &Tools) -> String {
@@ -223,7 +224,7 @@ impl Opt {
             Written(what) => {
                 let text = words(tools);
                 // All but a table have to be given a text first.
-                if text.is_empty() && *what != Some(Plate::Table) {
+                if text.is_empty() && !matches!(what, Some(Plate::Table | Plate::Point)) {
                     return false;
                 }
                 tools.set_mode(writing(*what, text));
@@ -303,6 +304,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Text(_) | Mode::Plate(Plate::Barcode, _) => vec![Text, Layer, Height],
         Mode::Plate(Plate::TextBox, _) => vec![Text, Layer, Height, Width],
         Mode::Plate(Plate::Table, _) => vec![Layer, Height, Width],
+        Mode::Plate(Plate::Point, _) => vec![Layer],
         Mode::Dimension(_) => vec![Layer],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
         Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
@@ -400,7 +402,7 @@ pub fn render(
         _ => None,
     };
     if let Some(now) = written {
-        let kinds = WRITTEN.iter().filter(|(kind, _, _)| board || *kind != Some(Plate::Barcode)).map(|&(k, image, tip)| {
+        let kinds = WRITTEN.iter().filter(|(kind, _, _)| board || !matches!(kind, Some(Plate::Barcode | Plate::Point))).map(|&(k, image, tip)| {
             icon_button(id(&Written(k)), image, tip, "", k == now, theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Written(k)))

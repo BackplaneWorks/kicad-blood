@@ -48,6 +48,8 @@ pub use routing::Sort as ViaSort;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/sync_pins.rs"]
+mod sync_pins;
 #[path = "pane/text_variables.rs"]
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
@@ -825,6 +827,7 @@ pub struct KicadBloodPane {
     fields: Option<symbol_fields::Table>,
     assign: Option<symbol_fields::assign::Assign>,
     variables: Option<text_variables::Variables>,
+    sync_pins: Option<sync_pins::Sync>,
     /// The open schematic file and its sheets when the tree was last compared with them.
     seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
@@ -1062,6 +1065,7 @@ impl KicadBloodPane {
             fields: None,
             assign: None,
             variables: None,
+            sync_pins: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             back_annotation: None,
@@ -1884,7 +1888,7 @@ impl KicadBloodPane {
             Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
             Mode::Text(_) | Mode::Plate(..) => ToolKind::PlaceText,
-            Mode::Label { .. } => ToolKind::Label,
+            Mode::Label { .. } | Mode::Inside { .. } => ToolKind::Label,
             Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
             Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
@@ -1919,8 +1923,10 @@ impl KicadBloodPane {
                     None => match sheet.tools.mode() {
                         Mode::BusEntry => "Bus entry · Click where the bus is, R turns".into(),
                         Mode::Unfold { net, .. } => format!("{} · Click where its label goes, R turns it, then draw on", net.replace("{slash}", "/")),
+                        Mode::Inside { left } if !left.is_empty() => format!("{} · Click where this label goes, R turns it ({} to place)", left[0].0.replace("{slash}", "/"), left.len()),
                         Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
                         Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
+                        Mode::Plate(Plate::Point, _) => "Point · Click where it goes".into(),
                         Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
@@ -2454,6 +2460,9 @@ impl KicadBloodPane {
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.sync_pins.is_some() {
+            return self.sync_key(&k.key, cmd, m.shift, cx);
+        }
         if self.variables.is_some() {
             return self.variables_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
@@ -2741,6 +2750,7 @@ impl KicadBloodPane {
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
             CleanSheetPins => self.clean_sheet_pins()?,
+            SyncSheetPins => self.open_sync()?,
             NetClass => self.ask_class()?,
             NextUnit => self.place_next_unit()?,
             BusEntry => {
@@ -2755,14 +2765,15 @@ impl KicadBloodPane {
                 self.ask(Ask::Text, "");
             }
             Picture => self.ask_picture(cx)?,
-            TextBox | Table | Barcode => {
+            TextBox | Table | Barcode | Point => {
                 match self.mode() {
                     EditorMode::Pcb => self.board_sizes()?,
-                    EditorMode::Schematic if !matches!(command, Barcode) => { self.sheet()?; }
+                    EditorMode::Schematic if !matches!(command, Barcode | Point) => { self.sheet()?; }
                     _ => return Err("Open a board first".into()),
                 }
                 match command {
                     Table => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Table, String::new())),
+                    Point => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Point, String::new())),
                     TextBox => self.ask(Ask::Option(Opt::Written(Some(Plate::TextBox))), ""),
                     _ => self.ask(Ask::Option(Opt::Written(Some(Plate::Barcode))), ""),
                 }
@@ -3996,6 +4007,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.sheet_pin" => Command::SheetPin,
         "tool.sheet_pins" => Command::AllSheetPins,
         "edit.clean_sheet_pins" => Command::CleanSheetPins,
+        "edit.sync_sheet_pins" => Command::SyncSheetPins,
         "edit.net_class" => Command::NetClass,
         "tool.next_unit" => Command::NextUnit,
         "tool.bus_entry" => Command::BusEntry,
@@ -4022,6 +4034,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.text_box" => Command::TextBox,
         "tool.table" => Command::Table,
         "tool.barcode" => Command::Barcode,
+        "tool.point" => Command::Point,
         "tool.picture" => Command::Picture,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
@@ -4117,6 +4130,7 @@ impl Render for KicadBloodPane {
             || self.page_settings.is_some()
             || self.bulk.is_some()
             || self.variables.is_some()
+            || self.sync_pins.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -4432,6 +4446,7 @@ impl Render for KicadBloodPane {
             .when_some(self.back_annotation.as_ref(), |d, b| d.child(back_annotate::render(b, theme, cx)))
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
+            .when_some(self.sync_pins.as_ref(), |d, v| d.child(sync_pins::render(v, theme, cx)))
             .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
