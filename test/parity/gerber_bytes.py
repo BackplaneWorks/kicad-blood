@@ -5,7 +5,8 @@
 
 Every file has to be there and be the same, but for the lines that name the program and the date.
 Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
-then runs one board through the options. None may be declined. Job files are compared by content,
+then runs one board through the options. The collision fixture must reject ambiguous names
+without writing anything and match KiCad for a selection with distinct filenames. Job files are compared by content,
 without their header.
 """
 import concurrent.futures
@@ -103,6 +104,20 @@ def job(folder):
 def compare(cli, board, options):
     env = {k: v for k, v in os.environ.items() if k != 'BLOOD_KICAD_BRIDGE'}
     with tempfile.TemporaryDirectory(dir=os.environ.get('BP_TMP')) as t:
+        if not options and board.replace('\\', '/').endswith('/odbpp/layer_name_collisions.kicad_pcb'):
+            # KiCad can create files differing only by case on Linux. They overwrite
+            # one another on other hosts. Test both common and Protel extensions.
+            for flags, labels in [
+                ([], (b'User.1 (notes)', b'User.2 (Notes)')),
+                (['--no-protel-ext', '-l', 'F.Cu,B.Cu'], (b'F.Cu (Signal)', b'B.Cu (SIGNAL)')),
+            ]:
+                dest = f'{t}/collision'
+                r = subprocess.run([cli, 'pcb', 'export', 'gerbers', *flags, '-o', dest, board],
+                                   capture_output=True, env=env)
+                if (r.returncode != 2 or os.path.exists(dest) or b'duplicate Gerber filename' not in r.stderr
+                        or not all(label in r.stderr for label in labels)):
+                    return 'FAIL', f'collision {flags}: status {r.returncode}, output {os.path.exists(dest)}, {r.stderr!r}'
+            options = ['-l', 'F.Cu,B.Cu,User.1,User.3']
         made = []
         for name, program in (('kicad', KICAD), ('ours', cli)):
             made.append(f'{t}/{name}')
