@@ -534,7 +534,7 @@ impl Tools {
                 self.pair_lead = None;
                 let leg = legs.last_mut().expect("a pair has a leg");
                 match leg.clicks.pop() {
-                    Some(n) => leg.corners.truncate(n),
+                    Some(before) => leg.corners = before,
                     None if leg.alone.is_some() => {
                         let alone = leg.alone.take().expect("just looked");
                         leg.from = [alone[0][0], alone[1][0]];
@@ -653,8 +653,7 @@ impl Tools {
                 self.guide_pair(raw, false, doc);
                 return vec![];
             }
-            leg.clicks.push(leg.corners.len());
-            leg.corners.extend(lead.corners);
+            leg.clicks.push(std::mem::replace(&mut leg.corners, lead.corners));
         }
         self.guide_pair(raw, false, doc);
         vec![]
@@ -1353,7 +1352,7 @@ mod tests {
             let end = (vias || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
             let line: Vec<XY> = leg.corners.iter().chain(&corners).copied().collect();
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
-            PairLead { corners, traces, clear: to[0] < 30., end, gathered: None }
+            PairLead { corners: line, traces, clear: to[0] < 30., end, gathered: None }
         }
     }
 

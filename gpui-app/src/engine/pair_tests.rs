@@ -133,7 +133,7 @@ fn draw(name: &str, hidden: f64, backwards: bool) {
                 if let Some(at) = lead.gathered {
                     (leg.from, leg.alone) = (at, Some(lead.traces));
                 } else if lead.clear && lead.end.is_none() {
-                    leg.corners.extend(lead.corners);
+                    leg.corners = lead.corners;
                 } else {
                     refused += 1;
                 }
@@ -218,7 +218,7 @@ fn one_pair_is_drawn_through_these_places() {
         }
         match lead.gathered {
             Some(at) => (leg.from, leg.alone) = (at, Some(lead.traces)),
-            None => leg.corners.extend(lead.corners),
+            None => leg.corners = lead.corners,
         }
         k += 1;
     }

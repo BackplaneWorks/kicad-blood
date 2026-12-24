@@ -194,8 +194,16 @@ impl Doc {
             }
         }
         if fresh {
-            if let Some(alone) = self.start_alone(&ask, leg.from, near)? {
-                return Ok(alone);
+            return Ok(self.start_alone(&ask, leg.from, near)?.unwrap_or(lead));
+        }
+        let began = std::time::Instant::now();
+        for moved in self.given_way(&ask, leg)? {
+            if began.elapsed() > PATIENCE * 3 {
+                break;
+            }
+            let other = self.pair_lead_to(nets, &moved, sizes, near, raw, straight, way, reach, vias)?;
+            if other.clear {
+                return Ok(other);
             }
         }
         Ok(lead)
@@ -277,7 +285,8 @@ impl Doc {
         Ok(best.map(|b| b.1))
     }
 
-    /// From pads with no way out side by side: each trace alone to `to`, where the pair begins.
+    /// From pads with no way out side by side: each trace alone to `to`, or close by, where the
+    /// pair begins.
     fn start_alone(&mut self, ask: &Ask, pads: Two, to: XY) -> R<Option<PairLead>> {
         let from = middle(pads);
         if far(from, to) < ask.sizes.pitch() {
@@ -287,6 +296,20 @@ impl Doc {
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
+        let mut lead = self.start_from(ask, pads, to, PATIENCE * 4)?;
+        let began = std::time::Instant::now();
+        for near in ring(to, 0.25).chain(ring(to, 0.5)) {
+            if lead.is_some() || began.elapsed() > PATIENCE * 8 {
+                break;
+            }
+            lead = self.start_from(ask, pads, near, PATIENCE * 2)?;
+        }
+        self.fans.1 = Some((key, lead.clone().unwrap_or_default()));
+        Ok(lead)
+    }
+
+    fn start_from(&mut self, ask: &Ask, pads: Two, to: XY, patience: std::time::Duration) -> R<Option<PairLead>> {
+        let from = middle(pads);
         let ahead = toward(from, to).unwrap_or([1., 0.]);
         let mut ways: Vec<XY> = (0..8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4).map(|a| [a.cos(), a.sin()]).collect();
         ways.retain(|d| dot(*d, ahead) > 0.3);
@@ -299,7 +322,7 @@ impl Doc {
             }
             let n = plus([0.; 2], left(d), ask.sizes.pitch() / 2.);
             for side in [1., -1.] {
-                if began.elapsed() > PATIENCE * 4 {
+                if began.elapsed() > patience {
                     break;
                 }
                 let at = [plus(to, n, side), plus(to, n, -side)];
@@ -311,18 +334,59 @@ impl Doc {
                 }
             }
         }
-        let lead = best.map(|b| b.1);
-        self.fans.1 = Some((key, lead.clone().unwrap_or_default()));
-        Ok(lead)
+        Ok(best.map(|b| b.1))
     }
 
-    /// Onto pads the pair cannot reach side by side: together as far as there is room, then each
-    /// trace alone.
+    /// `leg` with its last corner moved a little or left out, where the board has room for that.
+    fn given_way(&mut self, ask: &Ask, leg: &PairLeg) -> R<Vec<PairLeg>> {
+        let Some((last, before)) = leg.corners.split_last() else { return Ok(vec![]) };
+        let mut lines: Vec<Vec<XY>> = vec![];
+        for near in ring(*last, 0.25).chain(ring(*last, 0.5)) {
+            // The first corner is the way off the pads, and stays.
+            if let Some(b) = before.last() {
+                lines.extend([true, false].map(|turn| [before, &elbow45(*b, near, turn)].concat()));
+            }
+        }
+        if before.len() > 1 {
+            lines.push(before.to_vec());
+        }
+        let mut out = vec![];
+        for corners in lines {
+            let moved = PairLeg { corners, ..leg.clone() };
+            let Some(runs) = moved.traces(&moved.corners, None, ask.sizes.pitch()) else { continue };
+            if self.pair_clear(ask, &runs)? {
+                out.push(moved);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Onto pads the pair cannot reach side by side. When there is no way on from the last corner,
+    /// the corner gives way a little: a click on the grid seldom hits the middle of a narrow place.
     fn finish_alone(&mut self, ask: &Ask, leg: &PairLeg, pads: Two) -> R<Option<PairLead>> {
         let key = format!("{} end {leg:?} {pads:?} {:?}", self.rev, ask.sizes);
         if let Some((_, lead)) = self.fans.1.as_ref().filter(|k| k.0 == key) {
             return Ok(Some(lead.clone()).filter(|l| l.clear));
         }
+        let mut lead = self.finish_from(ask, leg, pads, PATIENCE * 6)?;
+        if lead.is_none() {
+            let began = std::time::Instant::now();
+            for moved in self.given_way(ask, leg)? {
+                if began.elapsed() > PATIENCE * 15 {
+                    break;
+                }
+                lead = self.finish_from(ask, &moved, pads, PATIENCE * 3)?;
+                if lead.is_some() {
+                    break;
+                }
+            }
+        }
+        self.fans.1 = Some((key, lead.clone().unwrap_or_default()));
+        Ok(lead)
+    }
+
+    /// Together as far as there is room, then each trace alone.
+    fn finish_from(&mut self, ask: &Ask, leg: &PairLeg, pads: Two, patience: std::time::Duration) -> R<Option<PairLead>> {
         let pitch = ask.sizes.pitch();
         let (mask, wide) = (self.mask(ask.layer)?, ask.sizes.width + pitch);
         let goal = middle(pads);
@@ -355,8 +419,9 @@ impl Doc {
         }
         rings.push(vec![last]);
         for ring in rings {
+            let mut walked = false;
             for at in ring {
-                if began.elapsed() > PATIENCE * 5 {
+                if began.elapsed() > patience {
                     break;
                 }
                 let mut lines: Vec<Vec<XY>> = vec![];
@@ -371,6 +436,21 @@ impl Doc {
                         for turn in [true, false] {
                             lines.push([&base[..], &elbow45(base[base.len() - 1], at, turn)].concat());
                         }
+                    }
+                }
+                // When no simple bend gets there, round what is in the way.
+                let mut open = false;
+                for line in &lines {
+                    if let Some(runs) = leg.traces(line, None, pitch) {
+                        open |= self.pair_clear(ask, &runs)?;
+                    }
+                }
+                if !open && !walked && far(at, last) > pitch {
+                    walked = true;
+                    let whole = self.legs(&[last, at], wide, mask)?;
+                    let way = self.walk(&ask.nets[0], &whole, ask.sizes.drill, Some((4., 256)))?;
+                    if let Some(way) = way.filter(|w| w.last().is_some_and(|l| far(*l, at) < 2e-6)) {
+                        lines = vec![[&bases[0][..], &way].concat()];
                     }
                 }
                 for line in lines {
@@ -393,10 +473,9 @@ impl Doc {
                 break;
             }
         }
-        let lead = best.map(|b| b.1);
-        self.fans.1 = Some((key, lead.clone().unwrap_or_default()));
-        Ok(lead)
+        Ok(best.map(|b| b.1))
     }
+
     #[allow(clippy::too_many_arguments)]
     fn pair_lead_to(
         &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
@@ -487,7 +566,7 @@ impl Doc {
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         let kept = leg.corners.len();
         let lead = |(_, line, traces, there): (f64, Vec<XY>, Two<Vec<XY>>, Option<Two>), clear| PairLead {
-            corners: line[kept..].to_vec(),
+            corners: line,
             traces,
             clear,
             end: there,
@@ -529,9 +608,9 @@ impl Doc {
         both.retain(|p| reachable(p) > pitch);
         both.sort_by(|p, q| reachable(p).total_cmp(&reachable(q)));
         let began = std::time::Instant::now();
-        for (a, b) in both.into_iter().take(WALKS) {
-            // The cursor is waiting.
-            if began.elapsed() > PATIENCE {
+        for (a, b) in both.into_iter().take(if end.is_some() { WALKS * 3 } else { WALKS }) {
+            // The cursor is waiting. Over pads it is worth more.
+            if began.elapsed() > PATIENCE * if end.is_some() { 4 } else { 1 } {
                 break;
             }
             let whole = self.legs(&[a[a.len() - 1], b[0]], wide, mask)?;
@@ -597,11 +676,12 @@ impl Doc {
 }
 /// Places near `at`, the nearest first.
 fn around(at: XY) -> impl Iterator<Item = XY> {
-    [0.05, 0.1, 0.2, 0.3, 0.45].into_iter().flat_map(move |ring| {
-        (0..8).map(move |i| {
-            let angle = f64::from(i) * std::f64::consts::FRAC_PI_4;
-            snapped([at[0] + ring * angle.cos(), at[1] + ring * angle.sin()])
-        })
+    [0.05, 0.1, 0.2, 0.3, 0.45].into_iter().flat_map(move |r| ring(at, r))
+}
+fn ring(at: XY, r: f64) -> impl Iterator<Item = XY> {
+    (0..8).map(move |i| {
+        let angle = f64::from(i) * std::f64::consts::FRAC_PI_4;
+        snapped([at[0] + r * angle.cos(), at[1] + r * angle.sin()])
     })
 }
 /// On the nanometre, where vias sit.

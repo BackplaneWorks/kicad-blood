@@ -42,8 +42,8 @@ pub struct PairLeg {
     pub alone: Option<Two<Vec<XY>>>,
     /// Fixed corners of the line between the traces.
     pub corners: Vec<XY>,
-    /// How many corners there were before each click.
-    pub clicks: Vec<usize>,
+    /// The corners there were before each click.
+    pub clicks: Vec<Vec<XY>>,
 }
 impl PairLeg {
     pub fn new(layer: String, from: Two) -> Self {
@@ -62,7 +62,7 @@ impl PairLeg {
 /// The way from a pair's last corner towards the cursor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PairLead {
-    /// What a click adds to the corners.
+    /// The leg's corners after a click. The last one may have given way a little.
     pub corners: Vec<XY>,
     /// Both traces of this layer, whole.
     pub traces: Two<Vec<XY>>,
