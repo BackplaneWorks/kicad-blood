@@ -210,8 +210,11 @@ priv struct SurfaceCache {
 priv fn sight_line(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, i: u64, j: u64) -> bool {
     let n = face.points.len()
     if n > 1024 { return visible(s, b, face, face.points[i], face.points[j]) }
-    if cache.sight.is_empty() { for _ in 0..n*n { cache.sight.push(0) } }
+    // Only outline edges and unplated holes affect visibility between
+    // rim vertices. Track occlusion and copper endpoints stay per search.
     let k = i*n + j
+    if k < s.surface_sight.len() && s.surface_sight[k] != 0 { return s.surface_sight[k] == 1 }
+    if cache.sight.is_empty() { for _ in 0..n*n { cache.sight.push(0) } }
     if cache.sight[k] == 0 {
         cache.sight[k] = if visible(s, b, face, face.points[i], face.points[j]) { 1 } else { 2 }
     }
@@ -351,6 +354,11 @@ priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
 }
 
 priv fn creepage_layers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, first: u64, end: u64, part: u64, count: u64) {
+    let cache = SurfaceCache {}
+    search_surface(mut cache,mut log,s,b,first,end,part,count)
+}
+
+priv fn search_surface(mut cache: SurfaceCache, mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, first: u64, end: u64, part: u64, count: u64) {
     let limit = pcbnew.rules.worst(s.rules, b, .Creepage)
     if limit <= 0 || severity(b,"creepage") == "ignore" { return }
     // Number pairs in the same order as the serial nested loops.
@@ -362,7 +370,6 @@ priv fn creepage_layers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board
     let stop = pairs * (part + 1) / count
     let net_only = pcbnew.rules.net_conditions_only(s.rules)
     let face = surface(s, b)
-    let cache = SurfaceCache {}
     let seen: Map<u64, bool> = Map.new()
     for l in first..end {
         let layer = pcbnew.board.stack_layer(b, l)
@@ -432,7 +439,16 @@ priv fn refresh_surface(mut s: State, b: pcbnew.board.Board, mask: u64) needs { 
     let results = surface_results(s,b,jobs,count)
     while s.surface_rows.len() < b.copper { s.surface_rows.push([]) }
     let index: u64 = 0
-    for rows in move results {
+    for result in move results {
+        let rows = move result.rows
+        if !result.sight.is_empty() {
+            if s.surface_sight.is_empty() { s.surface_sight = move result.sight }
+            else {
+                for k in 0..result.sight.len() {
+                    if result.sight[k] != 0 { s.surface_sight[k] = result.sight[k] }
+                }
+            }
+        }
         let l = jobs[index]/count
         if index % count == 0 { s.surface_rows[l] = move rows }
         else { s.surface_rows[l].append_move(move rows) }
@@ -440,11 +456,14 @@ priv fn refresh_surface(mut s: State, b: pcbnew.board.Board, mask: u64) needs { 
     }
 }
 
-priv fn surface_results(s: State, b: pcbnew.board.Board, jobs: [u64], count: u64) -> Vec<Vec<Violation>> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(jobs,1,|job: u64| -> Vec<Violation> {
+priv struct SurfaceResult { rows: Vec<Violation>, sight: Vec<u8> }
+
+priv fn surface_results(s: State, b: pcbnew.board.Board, jobs: [u64], count: u64) -> Vec<SurfaceResult> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(jobs,1,|job: u64| -> SurfaceResult {
         let rows: Vec<Violation> = []
         let l = job/count
-        creepage_layers(mut rows,s,b,l,l+1,job%count,count)
-        rows
+        let cache = SurfaceCache {}
+        search_surface(mut cache,mut rows,s,b,l,l+1,job%count,count)
+        SurfaceResult { rows: move rows, sight: move cache.sight }
     })
 }
