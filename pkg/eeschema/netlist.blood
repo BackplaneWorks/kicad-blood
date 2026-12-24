@@ -29,10 +29,13 @@ pub struct NetlistComponent {
     pub part: str = ""
     pub sheet_name: str = "/"
     pub sheet_file: str = ""
+    pub sheet_tstamps: str = "/"
     pub tstamps: str = ""
+    pub unit_tstamps: Vec<str> = []
     pub dnp: bool = false
     pub in_bom: bool = true
     pub on_board: bool = true
+    pub in_pos_files: bool = true
     pub exclude_from_sim: bool = false
     pub properties: Vec<NetlistProp>
 }
@@ -169,17 +172,64 @@ pub fn export_kicad_netlist(nl: Netlist) -> str {
         if !c.description.is_empty() {
             b.push_str("\t\t\t(description \"${escape_sexpr_str(c.description)}\")\n")
         }
-        if c.dnp {
-            b.push_str("\t\t\t(fields\n\t\t\t\t(field (name \"DNP\") \"DNP\")\n\t\t\t)\n")
-        }
+        // Emit (fields ...) matching KiCad 10.99: custom user fields + Footprint/Datasheet/Description.
+        b.push_str("\t\t\t(fields\n")
         for p in c.properties {
-            b.push_str("\t\t\t(property (name \"${escape_sexpr_str(p.name)}\") (value \"${escape_sexpr_str(p.value)}\"))\n")
+            if p.name.starts_with("ki_") { continue }
+            if p.value.is_empty() {
+                b.push_str("\t\t\t\t(field (name \"${escape_sexpr_str(p.name)}\"))\n")
+            } else {
+                b.push_str("\t\t\t\t(field (name \"${escape_sexpr_str(p.name)}\") \"${escape_sexpr_str(p.value)}\")\n")
+            }
         }
+        if c.footprint.is_empty() {
+            b.push_str("\t\t\t\t(field (name \"Footprint\"))\n")
+        } else {
+            b.push_str("\t\t\t\t(field (name \"Footprint\") \"${escape_sexpr_str(c.footprint)}\")\n")
+        }
+        if c.datasheet.is_empty() {
+            b.push_str("\t\t\t\t(field (name \"Datasheet\"))\n")
+        } else {
+            b.push_str("\t\t\t\t(field (name \"Datasheet\") \"${escape_sexpr_str(c.datasheet)}\")\n")
+        }
+        if c.description.is_empty() {
+            b.push_str("\t\t\t\t(field (name \"Description\"))\n")
+        } else {
+            b.push_str("\t\t\t\t(field (name \"Description\") \"${escape_sexpr_str(c.description)}\")\n")
+        }
+        b.push_str("\t\t\t)\n")
         b.push_str("\t\t\t(libsource (lib \"${escape_sexpr_str(c.lib)}\") (part \"${escape_sexpr_str(c.part)}\"))\n")
         b.push_str("\t\t\t(property (name \"Sheetname\") (value \"${escape_sexpr_str(c.sheet_name)}\"))\n")
         b.push_str("\t\t\t(property (name \"Sheetfile\") (value \"${escape_sexpr_str(c.sheet_file)}\"))\n")
-        b.push_str("\t\t\t(sheetpath (names \"${escape_sexpr_str(c.sheet_name)}\") (tstamps \"${escape_sexpr_str(c.tstamps)}\"))\n")
-        b.push_str("\t\t\t(tstamps \"${escape_sexpr_str(c.tstamps)}\")\n")
+        if !c.in_bom {
+            b.push_str("\t\t\t(property (name \"exclude_from_bom\"))\n")
+        }
+        if c.exclude_from_sim {
+            b.push_str("\t\t\t(property (name \"exclude_from_sim\"))\n")
+        }
+        if !c.in_pos_files {
+            b.push_str("\t\t\t(property (name \"exclude_from_pos_files\"))\n")
+        }
+        if !c.on_board {
+            b.push_str("\t\t\t(property (name \"exclude_from_board\"))\n")
+        }
+        if c.dnp {
+            b.push_str("\t\t\t(property (name \"dnp\"))\n")
+        }
+        for p in c.properties {
+            if !p.name.starts_with("ki_") { continue }
+            b.push_str("\t\t\t(property (name \"${escape_sexpr_str(p.name)}\") (value \"${escape_sexpr_str(p.value)}\"))\n")
+        }
+        b.push_str("\t\t\t(sheetpath (names \"${escape_sexpr_str(c.sheet_name)}\") (tstamps \"${escape_sexpr_str(c.sheet_tstamps)}\"))\n")
+        if !c.unit_tstamps.is_empty() {
+            b.push_str("\t\t\t(tstamps")
+            for u in c.unit_tstamps {
+                b.push_str(" \"${escape_sexpr_str(u)}\"")
+            }
+            b.push_str(")\n")
+        } else {
+            b.push_str("\t\t\t(tstamps \"${escape_sexpr_str(c.tstamps)}\")\n")
+        }
         b.push_str("\t\t)\n")
     }
     b.push_str("\t)\n")
@@ -380,7 +430,7 @@ pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Net
             nodes.push(NetlistNode {
                 ref_des: p.refdes.clone(),
                 pin: p.pin_number.clone(),
-                pinfunction: if p.pin_name == "~" { "" } else { p.pin_name.clone() },
+                pinfunction: if p.pin_name == "~" || p.pin_name.is_empty() { "" } else { "${p.pin_name}_${p.pin_number}" },
                 pintype: pin_type_to_str(p.pin_type),
             })
         }
@@ -402,10 +452,10 @@ pub fn extract_project_netlist(proj: eeschema.schematic.SchematicProject) -> Net
 pub fn extract_project_components(proj: eeschema.schematic.SchematicProject) -> Netlist {
     let sheets: Vec<NetlistSheet> = []
     let comps: Vec<NetlistComponent> = []
-    let seen_refs: Set<str> = Set.new()
+    let ref_idx: Map<str, u64> = Map.new()
     let sheet_num: u64 = 1
     let root_inst_path = "/${proj.root_uuid}"
-    collect_project_rec(proj, proj.root_path, "/", "/", root_inst_path, mut sheet_num, mut sheets, mut comps, mut seen_refs)
+    collect_project_rec(proj, proj.root_path, "/", "/", root_inst_path, mut sheet_num, mut sheets, mut comps, mut ref_idx)
     Netlist {
         source: proj.root_path.clone(),
         sheets,
@@ -423,7 +473,7 @@ priv fn collect_project_rec(
     mut sheet_num: u64,
     mut sheets: Vec<NetlistSheet>,
     mut comps: Vec<NetlistComponent>,
-    mut seen_refs: Set<str>,
+    mut ref_idx: Map<str, u64>,
 ) {
     let .Some(sh) = proj.sheets_by_file.lookup(file_path) else { return }
     let my_num = sheet_num
@@ -442,8 +492,32 @@ priv fn collect_project_rec(
     for sym in sh.symbols {
         let r = eeschema.schematic.resolve_symbol_ref(sym, inst_path)
         if r.is_empty() || r.starts_with("#") { continue }
-        if seen_refs.contains(r) { continue }
-        seen_refs.insert(r.clone())
+        if ref_idx.lookup(r) is .Some(existing) {
+            // Multi-unit symbol: accumulate all unit UUIDs in `unit_tstamps` and merge missing metadata.
+            let has_uuid = false
+            for u in comps[existing].unit_tstamps {
+                if u == sym.uuid { has_uuid = true; break }
+            }
+            if !has_uuid && !sym.uuid.is_empty() {
+                comps[existing].unit_tstamps.push(sym.uuid.clone())
+            }
+            if comps[existing].footprint.is_empty() {
+                comps[existing].footprint = eeschema.schematic.get_property(sym.properties, "Footprint")
+            }
+            if comps[existing].datasheet.is_empty() {
+                comps[existing].datasheet = eeschema.schematic.get_property(sym.properties, "Datasheet")
+            }
+            if comps[existing].description.is_empty() {
+                comps[existing].description = eeschema.schematic.get_property(sym.properties, "Description")
+            }
+            if sym.dnp { comps[existing].dnp = true }
+            if !sym.in_bom { comps[existing].in_bom = false }
+            if !sym.on_board { comps[existing].on_board = false }
+            if !sym.in_pos_files { comps[existing].in_pos_files = false }
+            if sym.exclude_from_sim { comps[existing].exclude_from_sim = true }
+            continue
+        }
+        ref_idx.insert(r.clone(), comps.len())
         let parts = eeschema.symlib.split_lib_id(sym.lib_id)
         let extra_props: Vec<NetlistProp> = []
         for p in sym.properties {
@@ -451,6 +525,8 @@ priv fn collect_project_rec(
                 extra_props.push(NetlistProp { name: p.name.clone(), value: p.value.clone() })
             }
         }
+        let ulist: Vec<str> = []
+        if !sym.uuid.is_empty() { ulist.push(sym.uuid.clone()) }
         comps.push(NetlistComponent {
             ref_des: r,
             value: eeschema.schematic.get_property(sym.properties, "Value"),
@@ -461,10 +537,13 @@ priv fn collect_project_rec(
             part: parts.1,
             sheet_name: sheet_name.clone(),
             sheet_file: file_path.clone(),
+            sheet_tstamps: sheet_tstamps.clone(),
             tstamps: "${sheet_tstamps}${sym.uuid}",
+            unit_tstamps: move ulist,
             dnp: sym.dnp,
             in_bom: sym.in_bom,
             on_board: sym.on_board,
+            in_pos_files: sym.in_pos_files,
             exclude_from_sim: sym.exclude_from_sim,
             properties: extra_props,
         })
@@ -476,7 +555,7 @@ priv fn collect_project_rec(
         let child_name = "${sheet_name}${sub.name}/"
         let child_ts = "${sheet_tstamps}${sub.uuid}/"
         let child_inst = "${inst_path}/${sub.uuid}"
-        collect_project_rec(proj, child_file, child_name, child_ts, child_inst, mut sheet_num, mut sheets, mut comps, mut seen_refs)
+        collect_project_rec(proj, child_file, child_name, child_ts, child_inst, mut sheet_num, mut sheets, mut comps, mut ref_idx)
     }
 }
 
