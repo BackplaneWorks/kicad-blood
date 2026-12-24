@@ -348,6 +348,8 @@ impl<'a> Actor<'a> {
 
 trait Session {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<Start, String>;
+    fn hold_track(&mut self, id: u64, at: XY) -> Result<Option<Held>, String>;
+    fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String>;
     #[allow(clippy::too_many_arguments)]
     fn route_lead(
         &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
@@ -1041,6 +1043,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.zones()
     }
+    /// Take hold of a track or a via at `at`, for `drag_lead`. `None` for anything else.
+    pub fn hold_track(&mut self, id: u64, at: XY) -> Result<Option<Held>, String> {
+        let _turn = self.turn()?;
+        self.engine.hold_track(id, at)
+    }
+    pub fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String> {
+        let _turn = self.turn()?;
+        self.engine.drag_lead(held, to, way)
+    }
     /// What comes along when these are dragged on a sheet.
     pub fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String> {
         let _turn = self.turn()?;
@@ -1183,6 +1194,7 @@ pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
 pub use blood::pivots::Pivot;
 pub use blood::sheet_drag::Pulled;
+pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;

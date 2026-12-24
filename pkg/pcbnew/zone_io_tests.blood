@@ -114,3 +114,68 @@ test "new teardrops in a file before 20250210 are marked whole" {
         assert poured.x0 >= edge.x0 && poured.x1 <= edge.x1 && poured.y0 >= edge.y0 && poured.y1 <= edge.y1
     }
 }
+
+/// Two vias far apart, each with a track of its own net, and a loose one. `drops` go at the end.
+priv fn two_vias(width: str, second: bool, loose: str, drops: [str]) -> str {
+    let via = r#"(size 1) (drill 0.5) (layers "F.Cu" "B.Cu") (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))"#
+    let s = r#"(kicad_pcb (version 20260513) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (setup)
+        (via (at 10 10) VIA (net "A") (uuid "11111111-1111-4111-8111-111111111111"))
+        (via (at 30 10) VIA (net "B") (uuid "11111111-1111-4111-8111-111111111112"))
+        (segment (start 10 10) (end 16 10) (width WIDE) (layer "F.Cu") (net "A") (uuid "11111111-1111-4111-8111-111111111113"))
+        (segment (start 0 LOOSE) (end 20 LOOSE) (width 0.2) (layer "F.Cu") (net "C") (uuid "11111111-1111-4111-8111-111111111115"))"#
+    s = s.replace("VIA", via).replace("WIDE", width).replace("LOOSE", loose)
+    if second { s.push(r#" (segment (start 30 10) (end 36 10) (width 0.25) (layer "F.Cu") (net "B") (uuid "11111111-1111-4111-8111-111111111114"))"#) }
+    for d in drops {
+        s.push("\n")
+        s.push(d)
+    }
+    s.push(")")
+    move s
+}
+
+test "an edit remakes the teardrops it touches and leaves the others as written" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let one = "11111111-1111-4111-8111-111111111113"
+        let two = "11111111-1111-4111-8111-111111111114"
+        let far = "11111111-1111-4111-8111-111111111115"
+        let bare = two_vias("0.25", true, "20", [])
+        let .Some(first) = drops_after_edit(bare, bare, "", "", [one.clone(), two.clone()])? else { assert false; return }
+        assert first.section.len() == 2 && first.gone.is_empty()
+        let made = first.section
+        assert made[0].contains("(priority 30000)") && made[1].contains("(priority 30001)")
+        let before = two_vias("0.25", true, "20", made)
+        // Wider: its own is new and takes the free number, the other one stays word for word.
+        let .Some(wide) = drops_after_edit(before, two_vias("0.4", true, "20", made), "", "", [one.clone()])? else { assert false; return }
+        assert wide.section.len() == 2
+        let kept = if made[0].contains("\"B\"") { made[0].clone() } else { made[1].clone() }
+        assert wide.section[0] == kept && wide.section[1].contains("(net \"A\")") && wide.section[1] != made[0] && wide.section[1] != made[1]
+        // A deleted track takes its teardrop along.
+        let .Some(less) = drops_after_edit(before, two_vias("0.25", false, "20", made), "", "", [two.clone()])? else { assert false; return }
+        assert less.section.len() == 1 && less.section[0].contains("(net \"A\")")
+        // Copper far off changes nothing; within a millimetre the teardrop is fitted again, here to the same shape.
+        assert drops_after_edit(before, two_vias("0.25", true, "21", made), "", "", [far.clone()])?.is_none()
+        let .Some(near) = drops_after_edit(before, two_vias("0.25", true, "11.2", made), "", "", [far.clone()])? else { assert false; return }
+        assert near.section.len() == 2 && near.section[0] == kept
+        // Where it leaves less room, the teardrop gets narrower.
+        let rule = "(version 1) (rule \"r\" (constraint clearance (min 0.2mm)))"
+        let .Some(tight) = drops_after_edit(before, two_vias("0.25", true, "10.72", made), "", rule, [far.clone()])? else { assert false; return }
+        assert tight.section.len() == 2 && tight.section[0] == kept
+        assert tight.section[1] != made[0] && tight.section[1] != made[1]
+    }
+}
+
+test "teardrops with an id are named when they go and left alone when they stay" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let one = "11111111-1111-4111-8111-111111111113"
+        let two = "11111111-1111-4111-8111-111111111114"
+        let bare = two_vias("0.25", true, "20", [])
+        let .Some(first) = drops_after_edit(bare, bare, "", "", [one.clone(), two.clone()])? else { assert false; return }
+        let named: Vec<str> = []
+        for z in first.section { named.push(z.replace("(zone ", if z.contains("\"A\"") { "(zone (uuid \"aaaaaaaa-1111-4111-8111-111111111111\") " } else { "(zone (uuid \"bbbbbbbb-1111-4111-8111-111111111111\") " })) }
+        let before = two_vias("0.25", true, "20", named)
+        let .Some(less) = drops_after_edit(before, two_vias("0.25", false, "20", named), "", "", [two.clone()])? else { assert false; return }
+        assert less.gone == ["bbbbbbbb-1111-4111-8111-111111111111"] && less.section.is_empty()
+        let .Some(wide) = drops_after_edit(before, two_vias("0.4", true, "20", named), "", "", [one.clone()])? else { assert false; return }
+        assert wide.gone == ["aaaaaaaa-1111-4111-8111-111111111111"] && wide.section.len() == 1
+    }
+}

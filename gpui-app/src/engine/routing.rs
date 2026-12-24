@@ -54,6 +54,13 @@ fn onto(p: XY, a: XY, b: XY) -> XY {
     [a[0] + t * dx, a[1] + t * dy]
 }
 
+impl Rules {
+    /// The project's settings and custom rules, or nothing when the engine could not use them.
+    pub(super) fn texts(&self) -> (&str, &str) {
+        if self.refused { ("", "") } else { (&self.project, &self.dru) }
+    }
+}
+
 impl Doc {
     pub(super) fn mask(&self, layer: &str) -> R<u64> {
         let l = self.layers.iter().find(|l| l.copper && l.name == layer).ok_or("Tracks run on copper layers")?;

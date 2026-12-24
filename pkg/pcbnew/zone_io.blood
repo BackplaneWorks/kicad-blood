@@ -521,6 +521,55 @@ pub fn drop_texts(b: pcbnew.board.Board, drops: [pcbnew.zone_board.DropFill]) ->
     out
 }
 
+/// What a committed edit does to a board's teardrops.
+pub struct DropEdit {
+    /// Ids of teardrops that go. Those with an id that stay are to be left alone.
+    pub gone: Vec<str>
+    /// Every teardrop without an id that the board is to have in place of all it has: first those that stay, as
+    /// they were written, then the new ones.
+    pub section: Vec<str>
+}
+
+/// `zone_board.drops_after_edit` for texts. None: the teardrops stay as they are.
+pub fn drops_after_edit(before: str, after: str, project: str, dru: str, touched: [str]) -> Option<DropEdit> needs { std.tasks.Tasks } fails { kicad_sexpr.Bad, pcbnew.board.Bad } {
+    let a = pcbnew.board.parse(before)?
+    let b = pcbnew.board.parse(after)?
+    if !project.is_empty() {
+        let _ = try pcbnew.board.read_project(mut a, project)
+        let _ = try pcbnew.board.read_project(mut b, project)
+    }
+    let .Some(e) = pcbnew.zone_board.drops_after_edit(a, b, project, dru, touched) else { return .None }
+    let out = DropEdit { gone: [], section: [] }
+    let ns = kicad_sexpr.parse(after)?
+    let i: u64 = 2
+    let k: u64 = 0
+    while i < ns[0].after {
+        if ns[i].list && atom(after, ns[i + 1]) == "zone" && is_drop(after, ns, i) {
+            let id = field(after, ns, i, "uuid")
+            if id.is_empty() { id = field(after, ns, i, "tstamp") }
+            if k >= e.kept.len() { fail kicad_sexpr.Bad { at: ns[i].start } }
+            if id.is_empty() { if e.kept[k] { out.section.push(after[ns[i].start..ns[i].end].clone()) } }
+            else if !e.kept[k] { out.gone.push(id) }
+            k += 1
+        }
+        i = ns[i].after
+    }
+    if k != e.kept.len() { fail kicad_sexpr.Bad { at: 0 } }
+    for d in e.made {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in d.outline { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+        let copper = drop_text(b.nets[d.net].name, pcbnew.board.layer_name(d.layer), d, [Pour { points: move ring }])
+        out.section.push(if b.version < 20250210 { whole_pours(copper)? } else { copper })
+        if d.mask is .Some(hole) {
+            let area: Vec<pcbnew.polygon.Point> = []
+            for p in hole { area.push(pcbnew.polygon.point(p.x, p.y)) }
+            let opening = mask_text(if d.layer == 0 { "F.Mask" } else { "B.Mask" }, d, area, [Pour { points: area.clone() }])
+            out.section.push(if b.version < 20250210 { whole_pours(opening)? } else { opening })
+        }
+    }
+    .Some(move out)
+}
+
 /// The board's text with the pours of a refill in its zones, in place of the old ones.
 pub fn with_fills(source: str, fills: [pcbnew.zone_board.ZoneFillResult]) -> str fails { kicad_sexpr.Bad } {
     poured(source, fills, false)?

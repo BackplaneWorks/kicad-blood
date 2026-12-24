@@ -21,8 +21,14 @@ mod board_edits;
 use board_edits::Batch;
 #[path = "fill.rs"]
 mod fill;
+#[path = "drag_shapes.rs"]
+mod drag_shapes;
 #[path = "routing.rs"]
 mod routing;
+#[path = "router_drag.rs"]
+mod router_drag;
+#[path = "track_drag.rs"]
+pub(super) mod track_drag;
 #[path = "plates.rs"]
 pub(crate) mod plates;
 #[path = "via_spans.rs"]
@@ -155,6 +161,8 @@ pub(super) fn api() -> Api {
     THREAD.with(|t| t.0)
 }
 
+/// What Blood calls a request that cannot be met.
+pub(super) const NO_WAY: &str = "invalid operation";
 pub(super) fn status(op: &str, code: i32) -> R<()> {
     if code == KB_OK as i32 {
         return Ok(());
@@ -175,7 +183,7 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
         KB_E_NOT_FOUND => "item or history entry not found".into(),
         KB_E_PARSE => "parse failed".into(),
         KB_E_REFUSED => "edit refused".into(),
-        KB_E_INVALID => "invalid operation".into(),
+        KB_E_INVALID => NO_WAY.into(),
         KB_E_IO => "file I/O error".into(),
         _ => format!("status {code}"),
     };
@@ -1029,6 +1037,7 @@ impl Doc {
 fn op_label(edit: &Edit) -> &'static str {
     use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
+        Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
         Edit::Drag { .. } => "Drag",
@@ -1141,6 +1150,12 @@ impl Doc {
 impl Session for Doc {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
         self.route_start(path, at, layer, reach)
+    }
+    fn hold_track(&mut self, id: u64, at: XY) -> R<Option<track_drag::Held>> {
+        self.hold_track(id, at)
+    }
+    fn drag_lead(&mut self, held: &track_drag::Held, to: XY, way: Way) -> R<track_drag::Dragged> {
+        self.drag_lead(held, to, way)
     }
     fn route_lead(
         &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
@@ -1772,6 +1787,9 @@ impl Session for Doc {
             };
             self.split_at_joints(&net, legs, vias, spans, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
+        }
+        if let (Edit::DragTrack { id, from, to, way }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.drag_track(actor, *id, *from, *to, *way);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;
