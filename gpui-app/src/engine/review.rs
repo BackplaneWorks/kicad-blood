@@ -289,7 +289,8 @@ impl Doc {
         let id = Session::find(self, name)?;
         let name = if uuid_words(name).is_none() { name.to_ascii_uppercase() } else {
             let node = self.expression(self.get(id)?)?;
-            node.all("property").find(|p| p.arg(0) == "Reference").map_or(name.to_owned(), |p| p.arg(1))
+            let own = self.reference(&node);
+            own.or_else(|| node.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))).unwrap_or(name.to_owned())
         };
         Ok((name, vec![id]))
     }
