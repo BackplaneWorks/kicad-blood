@@ -83,7 +83,8 @@ impl Sheet {
         let selected: BTreeSet<String> = shown.into_iter().flat_map(|v| &v.selected).filter(|id| plan.has(id)).cloned().collect();
         let corner = shown.and_then(|v| v.corner.clone()).filter(|c| selected.contains(&c.0) && c.1 < plan.corners(&c.0).len());
         let board = self.planned.as_ref().map(|p| p.board.clone()).unwrap_or_default();
-        Ok(Some(Arc::new(View { plan, board, problems, layer: self.tools.layer.clone(), selected, corner, draft: None, alone, backdrop })))
+        let lengths = plan.lengths(&board.pads);
+        Ok(Some(Arc::new(View { plan, board, lengths, problems, layer: self.tools.layer.clone(), selected, corner, draft: None, alone, backdrop })))
     }
 }
 
