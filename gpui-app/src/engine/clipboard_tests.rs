@@ -1,0 +1,230 @@
+use super::*;
+use crate::editors::schematic_hierarchy::HierarchyTree;
+use crate::engine::{Document, Edit};
+use std::path::PathBuf;
+
+const BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew") (layers (0 "F.Cu" signal))
+  (net 0 "") (net 3 "GND")
+  (footprint "L:P" (version 1) (layer "F.Cu") (uuid "a") (pad "1" smd rect (at 0 0) (net 3 "GND") (uuid "b")) (pad "2" smd rect (at 1 0) (net 0 "") (uuid "c")))
+  (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 3) (uuid "d"))
+  (group "" (uuid "e") (members "a" "d" "gone")))"#;
+
+#[test]
+fn numbered_nets_become_names() {
+    let clip = Clip::parse(BOARD).unwrap();
+    assert!(clip.board && clip.items.len() == 3);
+    let nets: Vec<_> = clip.items[0].all("pad").map(|p| p.get("net").map(|n| n.compact())).collect();
+    assert_eq!(nets, [Some(r#"(net "GND")"#.into()), None]);
+    assert_eq!(clip.items[1].get("net").unwrap().compact(), r#"(net "GND")"#);
+}
+
+#[test]
+fn a_group_keeps_the_members_that_came_with_it() {
+    let mut items = Clip::parse(BOARD).unwrap().items;
+    renew(&mut items);
+    let id = |i: usize| items[i].get("uuid").unwrap().arg(0);
+    let members = items[2].get("members").unwrap();
+    assert_eq!((members.items().len(), members.arg(0), members.arg(1)), (3, id(0), id(1)));
+    assert!(id(0) != "a" && id(0).len() == 36);
+}
+
+#[test]
+fn a_taken_number_gives_the_first_free_one() {
+    let used = ["R1", "R2", "R4", "#PWR001"].map(String::from).into();
+    let now = |name: &str| numbered(name, &used);
+    assert_eq!([now("R1"), now("R9"), now("R?"), now("#PWR001"), now("TP")], ["R3", "R9", "R?", "#PWR002", "TP"]);
+}
+
+#[test]
+fn a_footprint_goes_between_old_and_new_boards() {
+    for (old, new) in [("(at 1.5 -2 90)", "(translate 1.5 -2) (rotate 90)"), ("(at 1 2)", "(translate 1 2) (rotate 0)")] {
+        let [old, new] = [old.to_owned(), format!("(transform {new} (scale 1 1))")].map(|p| sexpr::parse(&format!("(footprint \"L:P\" {p} (attr smd))")).unwrap());
+        for (from, to, newer) in [(&old, &new, true), (&new, &old, false), (&new, &new, true), (&old, &old, false)] {
+            let mut n = from.clone();
+            placed_as(&mut n, newer).unwrap();
+            assert_eq!(n.compact(), to.compact());
+        }
+    }
+    let mut scaled = sexpr::parse("(footprint \"L:P\" (transform (translate 1 2) (scale 2 1)))").unwrap();
+    assert!(placed_as(&mut scaled, false).is_err());
+}
+
+#[test]
+fn a_definition_takes_its_drawings_along_to_another_name() {
+    let def = sexpr::parse(r#"(symbol "Device:C_Small" (symbol "C_Small_0_1") (symbol "C_Small_1_1"))"#).unwrap();
+    assert_eq!(renamed(&def, "C_Small_1").compact(), r#"(symbol "C_Small_1" (symbol "C_Small_1_0_1") (symbol "C_Small_1_1_1"))"#);
+}
+
+#[test]
+fn other_text_is_refused() {
+    for text in ["", "hello", "(hello", "(a) (b)", "(kicad_pcb (version 1))"] {
+        assert!(Clip::parse(text).unwrap_err().starts_with("There is nothing"), "{text}");
+    }
+    assert_eq!(Clip::parse(r#"(lib_symbols) (sheet (uuid "a"))"#).unwrap_err(), "Sheets cannot be pasted yet");
+}
+
+fn top(doc: &mut Document) -> Vec<u64> {
+    let mut ids: Vec<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+/// A part of the board is cut and put back in its place, for a comparison with KiCad's own check
+/// of the board as it was. Then it is pasted once more beside the board.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+fn cut_and_pasted_copper_is_as_before() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let mut ids = top(&mut doc);
+    ids.retain(|&id| doc.kind(id).is_ok_and(|k| ["footprint", "track", "via", "text"].contains(&k.0.as_str())));
+    let ids: Vec<u64> = ids.into_iter().step_by(3).collect();
+    let text = doc.copy_out(&ids, [10., 20.]).unwrap();
+    let now = std::time::Instant::now();
+    let seen = glimpse(&text, true).unwrap();
+    eprintln!("result: {} of {} bytes, {} shapes drawn in {:?}", ids.len(), text.len(), seen.shapes.len(), now.elapsed());
+    doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
+    let put = |to| Edit::Paste { text: text.clone(), from: [0., 0.], to, taken: None };
+    let made = doc.apply(&put([10., 20.])).unwrap();
+    assert_eq!(made.len(), ids.len());
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("pasted.kicad_pcb"), doc.text().unwrap()).unwrap();
+    let linked = |doc: &mut Document| doc.text().unwrap().matches("(sheetfile ").count();
+    let links = linked(&mut doc);
+    assert_eq!(links, before.matches("(sheetfile ").count());
+    assert_eq!(doc.apply(&put([510., 20.])).unwrap().len(), ids.len());
+    assert_eq!(linked(&mut doc), links, "a second copy is no part of the schematic");
+    (0..3).for_each(|_| doc.undo().unwrap());
+    assert!(doc.text().unwrap() == before, "undo leaves the board as it was");
+}
+
+/// On every sheet of the schematic KICAD_TEST_ROOT, which is written: all is cut and put back, so
+/// that KiCad's netlist stays, or with KICAD_TEST_TWICE pasted a second time beside it.
+#[test]
+#[ignore = "requires KICAD_TEST_ROOT and the real Blood library"]
+fn cut_and_pasted_sheets_are_as_before() {
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_ROOT").unwrap());
+    let twice = std::env::var_os("KICAD_TEST_TWICE").is_some();
+    let project = root.file_stem().unwrap().to_string_lossy().into_owned();
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    for file in tree.unique_files() {
+        let nodes = tree.find_by_file(&file);
+        if nodes.len() > 1 && !twice {
+            continue;
+        }
+        let read = |f: &PathBuf| sexpr::parse(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let mut taken: Vec<String> = tree.unique_files().iter().filter(|f| **f != file).flat_map(|f| references(&read(f))).collect();
+        taken.sort();
+        let mut doc = Document::open(&file).unwrap();
+        doc.show_copy(&project, &tree.kicad_instance_path(nodes[0])).unwrap();
+        let before = doc.text().unwrap();
+        let mut ids = top(&mut doc);
+        ids.retain(|&id| doc.uuid(id).is_ok() && doc.kind(id).is_ok_and(|k| k.0 != "sheet"));
+        let text = doc.copy_out(&ids, [0.; 2]).unwrap();
+        let seen = glimpse(&text, false).unwrap();
+        if !twice {
+            doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
+        }
+        let to = if twice { [1270., 0.] } else { [0.; 2] };
+        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to, taken: Some(taken) }).unwrap();
+        eprintln!("result: {}: {} items, {} shapes, {} copies", file.display(), made.len(), seen.shapes.len(), nodes.len());
+        assert_eq!(made.len(), ids.len());
+        let after = doc.text().unwrap();
+        (0..if twice { 1 } else { 2 }).for_each(|_| doc.undo().unwrap());
+        assert!(doc.text().unwrap() == before, "undo leaves the sheet as it was");
+        (0..if twice { 1 } else { 2 }).for_each(|_| doc.redo().unwrap());
+        assert!(doc.text().unwrap() == after);
+        doc.save().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "KICAD_TEST_GROUP_BOARD with at least one PCB group and a real Blood library"]
+fn whole_group_cut_paste_and_undo() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_GROUP_BOARD").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.text().unwrap();
+    let board = sexpr::parse(&before).unwrap();
+    let group = board.all("group").next().unwrap();
+    let uuid = group.get("uuid").unwrap().arg(0);
+    let m = group.get("members").unwrap();
+    let leaves: Vec<_> = (1..m.items().len()).map(|i| doc.find(&m.arg(i-1)).unwrap()).collect();
+    if leaves.len() > 1 {
+        let part = doc.copy_out(&leaves[..1], [0., 0.]).unwrap();
+        assert!(doc.cut_ids(&part, &leaves[..1]).is_err());
+    }
+    let copied = doc.copy_out(&leaves, [0., 0.]).unwrap();
+    let ids = doc.cut_ids(&copied, &leaves).unwrap();
+    let id = doc.find(&uuid).unwrap();
+    let text = doc.copy_out(&[id], [0., 0.]).unwrap();
+    let clip = Clip::parse(&text).unwrap();
+    assert_eq!(ids.len(), clip.items.len());
+    assert_eq!(ids.len(), leaves.len() + 1);
+    assert_eq!(Clip::parse(&copied).unwrap().items.len(), ids.len());
+    doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
+    let made = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [2., 3.], taken: None }).unwrap();
+    assert!(made.len() >= leaves.len());
+    let new: HashSet<_> = made.iter().map(|&i| doc.uuid(i).unwrap()).collect();
+    let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let assignments = |root: &Sexpr, keys: &HashSet<String>| {
+        let mut nets = Vec::new();
+        for item in root.items().iter().filter(|n| n.get("uuid").is_some_and(|u| keys.contains(&u.arg(0)))) {
+            for pin in item.all("pad").chain(std::iter::once(item)) {
+                if let Some(net) = pin.get("net") {
+                    nets.push((if pin.key() == "pad" { pin.arg(0) } else { pin.key().to_owned() }, net.compact()));
+                }
+            }
+        }
+        nets.sort();
+        nets
+    };
+    let old = (1..m.items().len()).map(|i| m.arg(i-1)).collect();
+    assert_eq!(assignments(&board, &old), assignments(&after, &new));
+    let pasted = after.all("group").find(|g| new.contains(&g.get("members").unwrap().arg(0))).unwrap();
+    let members = pasted.get("members").unwrap();
+    assert_eq!(members.items().len(), group.get("members").unwrap().items().len());
+    assert!((0..members.items().len()-1).all(|i| new.contains(&members.arg(i))));
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+fn nested_groups_follow_a_complete_selection_only() {
+    let board = sexpr::parse(r#"(kicad_pcb
+        (segment (uuid "a")) (via (uuid "b")) (via (uuid "c"))
+        (group "parent" (uuid "p") (members "g" "c"))
+        (group "child" (uuid "g") (members "a" "b")))"#).unwrap();
+    let ids = |indexes: &[usize]| {
+        let mut items: Vec<_> = indexes.iter().map(|&i| board.items()[i].clone()).collect();
+        include_groups(&board, &mut items).unwrap();
+        let mut names: Vec<_> = items.iter().map(|i| i.get("uuid").unwrap().arg(0)).collect();
+        names.sort();
+        names.join("")
+    };
+    assert_eq!(ids(&[1, 3]), "ac");
+    assert_eq!(ids(&[1, 2]), "abg");
+    assert_eq!(ids(&[1, 2, 3]), "abcgp");
+    assert_eq!(ids(&[4, 2]), "abcgp");
+}
+
+#[test]
+fn net_codes_belong_to_the_destination() {
+    let mut items = Clip::parse(BOARD).unwrap().items;
+    assert!(number_nets(&mut items[1], &HashMap::new()).is_err());
+    let codes = HashMap::from([("GND".into(), 17)]);
+    for item in &mut items { number_nets(item, &codes).unwrap(); }
+    assert_eq!(items[0].at(&["pad","net"]).unwrap().compact(), r#"(net 17 "GND")"#);
+    assert_eq!(items[1].get("net").unwrap().compact(), "(net 17)");
+}
+
+#[test]
+fn footprint_internal_groups_reference_the_new_shapes() {
+    let mut items = vec![sexpr::parse(r#"(footprint "F" (uuid "a")
+        (fp_line (uuid "b")) (group "" (uuid "c") (members "b")))"#).unwrap()];
+    renew(&mut items);
+    let shape = items[0].at(&["fp_line", "uuid"]).unwrap().arg(0);
+    assert_ne!(shape, "b");
+    assert_eq!(items[0].at(&["group", "members"]).unwrap().arg(0), shape);
+}

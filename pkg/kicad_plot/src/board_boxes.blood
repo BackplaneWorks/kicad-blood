@@ -205,13 +205,42 @@ fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -
 }
 
 fn BoardPlot.words_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupported } {
-    if b.d.arg(b.d.kid(i, "layer"), 1) != NOWHERE_AT_ALL { fail Unsupported { what: "knockout text" } }
-    if b.d.kid(b.d.kid(b.d.kid(i, "effects"), "font"), "face") != NOWHERE_AT_ALL { fail Unsupported { what: "the area of an outline font" } }
+    if b.is_outlined(i) { fail Unsupported { what: "the area of an outline font" } }
     let layer = layer_number(b.d.string(i, "layer"))
     let shown = b.fill(b.d.word(i, if part == NOWHERE_AT_ALL { 0 } else { 1 }), part, if layer < 128 { layer } else { 0 }, 0)?
     let (at, angle) = b.text_place(i, part)
     let (t, pen) = b.label(i, shown, at, angle)?
-    b.font.text_box(t, pen, true).spun(at, angle)
+    let area = b.font.text_box(t, pen, true)
+    if b.d.arg(b.d.kid(i, "layer"), 1) != NOWHERE_AT_ALL { area = area.grown(high(near(pen.to_f64() / 2.0), near(t.h.to_f64() / 9.0))) }
+    area.spun(at, angle)
+}
+
+fn BoardPlot.is_outlined(b: BoardPlot, i: u64) -> bool { b.d.kid(b.d.kid(b.d.kid(i, "effects"), "font"), "face") != NOWHERE_AT_ALL }
+
+// `area` with texts in outline fonts. KiCad measures those with the font. What the letters
+// cover tells as much where the text, with room to spare, lies within the rest.
+fn BoardPlot.with_letters(mut b: BoardPlot, area: Box, texts: [u64]) -> Box fails { Unsupported } {
+    let out = area
+    for i in texts {
+        let saved = b.d.kid(i, "render_cache")
+        let pts: Vec<P> = []
+        let k = if saved == NOWHERE_AT_ALL { 0 } else { saved + 2 }
+        while saved != NOWHERE_AT_ALL && k < b.d.n[saved].after {
+            if b.d.n[k].list && b.d.name(k) == "polygon" { for p in b.d.outline(k) { pts.push(p) } }
+            k = b.d.n[k].after
+        }
+        if pts.is_empty() { fail Unsupported { what: "the area of an outline font" } }
+        let ink = box_around(pts)
+        let size = b.d.kid(b.d.kid(b.d.kid(i, "effects"), "font"), "size")
+        let tall = if size == NOWHERE_AT_ALL { 1000000 } else { high(b.d.size(size, 0), b.d.size(size, 1)) }
+        let shown = b.d.word(saved, 0)
+        let blanks = (shown.len() - shown.trim().len()).to_i64()
+        let wide = area.join(ink.grown(tall * (2 + 2 * blanks)))
+        if wide.x == area.x && wide.y == area.y && wide.w == area.w && wide.h == area.h { continue }
+        b.note("the area of text in an outline font is taken from its letters, which can move a fitted page a little")
+        out = out.join(ink)
+    }
+    out
 }
 
 // FOOTPRINT::GetBoundingBox, with its texts or without.
@@ -257,6 +286,7 @@ fn BoardPlot.part_box(mut b: BoardPlot, k: u64, words: bool) -> Box fails { Unsu
     for t in b.parts[k].texts { if b.role(t.node) == "user" { loose = true } }
     let bare = b.parts[k].shapes.is_empty() && b.parts[k].pads.is_empty() && zones.is_empty() && !loose
     if !words && !bare { return area }
+    let letters: Vec<u64> = []
     for x in 0..b.parts[k].texts.len() {
         let t = b.parts[k].texts[x]
         let role = b.role(t.node)
@@ -264,9 +294,9 @@ fn BoardPlot.part_box(mut b: BoardPlot, k: u64, words: bool) -> Box fails { Unsu
             let on = t.on.meets(b.seen) && t.on.meets(b.enabled) && (if role == "Value" { b.values_seen } else { b.refs_seen })
             if !bare && (!on || b.is_hidden(t.node)) { continue }
         } else if t.on.meets(own) || role != "user" && b.is_hidden(t.node) { continue }
-        area = area.join(b.words_box(t.node, k)?)
+        if b.is_outlined(t.node) { letters.push(t.node) } else { area = area.join(b.words_box(t.node, k)?) }
     }
-    area
+    b.with_letters(area, letters)?
 }
 
 // "Reference", "Value", "user" for a loose text, or the name of a field.
@@ -300,13 +330,16 @@ fn BoardPlot.menu(mut b: BoardPlot, mut c: Canvas, k: u64) fails { Unsupported }
         for s in ["Reference", "Value", "Datasheet", "Description"] { if f.0 == s { skip = true } }
         if !skip { items.push("!${f.0} = ${f.1}") }
     }
+    // KiCad moves the areas by the page's offset here, and once more when it writes them.
+    let off = c.view.off
     let area = b.part_box(k, false)?
+    area = Box { x: area.x - off.x, y: area.y - off.y, w: area.w, h: area.h }
     c.notes.menus.push(Menu { area, items })
     let wide = b.part_box(k, true)?
     let x = wide.w / 2
     let y = wide.h / 2
     c.notes.marks.push(Bookmark {
-        area: Box { x: wide.x - x, y: wide.y - y, w: wide.w + 2 * x, h: wide.h + 2 * y }, title: b.parts[k].reference.clone(), group: "Footprints"
+        area: Box { x: wide.x - off.x - x, y: wide.y - off.y - y, w: wide.w + 2 * x, h: wide.h + 2 * y }, title: b.parts[k].reference.clone(), group: "Footprints"
     })
 }
 
@@ -383,9 +416,14 @@ fn BoardPlot.dimension_box(mut b: BoardPlot, i: u64) -> Box fails { Unsupported 
 /// BOARD::ComputeBoundingBox: everything on a layer the project shows, the page of a plot fitted to its board.
 pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
     let all: Vec<Box> = []
+    let letters: Vec<u64> = []
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
         if !t.on.meets(b.seen) { continue }
+        if b.d.name(t.node) == "gr_text" && b.is_outlined(t.node) {
+            letters.push(t.node)
+            continue
+        }
         all.push(if b.d.name(t.node) == "gr_text" { b.words_box(t.node, NOWHERE_AT_ALL)? } else if b.d.name(t.node) == "dimension" { b.dimension_box(t.node)? } else { b.shape_box(t.node, NOWHERE_AT_ALL)? })
     }
     for k in 0..b.parts.len() { if b.seen.has(if b.parts[k].back { B_CU } else { F_CU }) { all.push(b.part_box(k, true)?) } }
@@ -422,10 +460,13 @@ pub fn BoardPlot.area(mut b: BoardPlot) -> Box fails { Unsupported } {
         }
         i = b.d.n[i].after
     }
-    if all.is_empty() { return Box { x: 0, y: 0, w: 0, h: 0 } }
+    if all.is_empty() {
+        if !letters.is_empty() { fail Unsupported { what: "the area of an outline font" } }
+        return Box { x: 0, y: 0, w: 0, h: 0 }
+    }
     let out = all[0]
     for r in all { out = out.join(r) }
-    out
+    b.with_letters(out, letters)?
 }
 
 test "layers shown are read from the last digit" {

@@ -413,6 +413,7 @@ trait Session {
         replacements: &[Value],
     ) -> Result<(), String>;
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
+    fn plan_footprints(&mut self, ids: &[u64]) -> Result<FootprintPlan, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
@@ -433,6 +434,8 @@ trait Session {
     fn net_items(&mut self, name: &str) -> Result<Vec<u64>, String>;
     fn pads_of(&mut self, parts: &BTreeSet<String>) -> Result<HashMap<(String, String), Vec<XY>>, String>;
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
+    /// The items as text for the clipboard, held by `from`.
+    fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
@@ -809,6 +812,11 @@ impl Document {
         Ok(result)
     }
 
+    /// The items as text for the clipboard. On a board `from` is the place they are held by.
+    pub fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.copy_out(ids, from)
+    }
     pub fn apply(&mut self, edit: &Edit) -> Result<Vec<u64>, String> {
         let _turn = self.turn_for(edit)?;
         self.mutate(Actor::Person, Step::Edit, |engine, id| {
@@ -862,11 +870,12 @@ impl Document {
 pub mod agents;
 mod annotate;
 mod blood;
-pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
-pub(crate) use blood::{change_symbol::{outdated, used}, placement::library_symbols, sheet_nets::members};
+pub use blood::clipboard::{Glimpse, glimpse};
+pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

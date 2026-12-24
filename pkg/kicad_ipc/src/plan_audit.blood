@@ -1,0 +1,374 @@
+/// What KiCad derives from a plan and never stores: the audit's warnings, bus
+/// lengths, progress by item, layer and part, and each copper layer's stackup text.
+namespace kicad_ipc
+
+/// Of a corridor's needed width, how much may be missing before it is congested.
+priv const SPARE: f64 = 1.02
+
+/// The words of the board file up to the end of its setup. Quoted ones begin with a quote.
+priv fn header_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (i, deep, setup) = (0u64, 0i64, false)
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '(' {
+            deep += 1
+            out.push("(")
+            i += 1
+        } else if c == ')' {
+            deep -= 1
+            out.push(")")
+            i += 1
+            if deep <= 0 || (setup && deep == 1) { break }
+        } else if c == '"' {
+            let word = std.bytes.Bytes.new()
+            word.push_byte('"')
+            i += 1
+            while i < text.len() && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < text.len() { i += 1 }
+                word.push_byte(text.byte(i))
+                i += 1
+            }
+            i += 1
+            out.push(std.bytes.to_str(word.view_of()) ?? "\"")
+        } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+        } else {
+            let from = i
+            while i < text.len() && !(text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\t' || text.byte(i) == '\r' || text.byte(i) == '(' || text.byte(i) == ')') { i += 1 }
+            let word = text[from..i]
+            if deep == 2 && out.len() > 0 && out[out.len() - 1] == "(" {
+                if word == "setup" { setup = true }
+                // Past the header.
+                if one_of(word, ["net", "footprint", "segment", "gr_line"]) { break }
+            }
+            out.push(word.clone())
+        }
+    }
+    out
+}
+
+/// Copper layers that are planes, and the dielectric under each copper layer but the last.
+priv struct Buildup { planes: Set<u64>, gaps: Vec<(i64, str)> }
+
+priv fn buildup(text: str, b: pcbnew.board.Board, layers: Vec<u64>) -> Buildup {
+    let w = header_words(text)
+    let out = Buildup { planes: Set.new(), gaps: [] }
+    let (deep, top, second) = (0i64, "", "")
+    let (copper, name, kind, thick, stacked) = (0u64, "", "", 0i64, false)
+    for i in 0..w.len() {
+        if w[i] == ")" {
+            // One layer of the stackup is complete.
+            if deep == 4 && second == "stackup" && !name.is_empty() {
+                stacked = true
+                if kind == "copper" {
+                    copper += 1
+                    out.gaps.push((0, "prepreg"))
+                } else if copper > 0 && name.starts_with("dielectric") {
+                    let (t, k) = out.gaps[copper - 1].clone()
+                    out.gaps[copper - 1] = (t + thick, if kind == "core" { "core" } else { k })
+                }
+                name = ""
+            }
+            deep -= 1
+            continue
+        }
+        if w[i] == "(" {
+            deep += 1
+            let head = if i + 1 < w.len() { w[i + 1] } else { "" }
+            if deep == 2 { top = head.clone(); second = "" }
+            if deep == 3 && top == "setup" { second = head.clone() }
+            if deep == 3 && top == "layers" && i + 3 < w.len() && w[i + 3] == "power" {
+                let named = w[i + 2]
+                let id = pcbnew.board.layer_id(if named.starts_with("\"") { named[1..named.len()].clone() } else { named.clone() })
+                let _ = out.planes.insert(id)
+            }
+            if deep == 4 && second == "stackup" && head == "layer" && i + 2 < w.len() {
+                let named = w[i + 2]
+                name = if named.starts_with("\"") { named[1..named.len()].clone() } else { named.clone() }
+                kind = ""
+                thick = 0
+            }
+            if deep == 5 && second == "stackup" && i + 2 < w.len() {
+                let v = w[i + 2]
+                if head == "type" { kind = if v.starts_with("\"") { v[1..v.len()].clone() } else { v.clone() } }
+                if head == "thickness" { thick += pcbnew.geom.round((std.num.parse_f64(v) ?? 0.0) * 1000000.0) }
+            }
+        }
+    }
+    let _ = try out.gaps.pop()
+    if !stacked && layers.len() > 1 {
+        // KiCad's own stackup: 35 um copper, 10 um mask, the rest shared out, cores first.
+        let masks = 0i64
+        for m in ["F.Mask", "B.Mask"] { if (b.enabled >> pcbnew.board.layer_id(m)) & 1 == 1 { masks += 1 } }
+        let n = layers.len().to_i64()
+        let each = (b.thickness - n * 35000 - masks * 10000) / (n - 1)
+        for i in 0..layers.len() - 1 { out.gaps.push((each, if i % 2 == 0 { "core" } else { "prepreg" })) }
+    }
+    while out.gaps.len() + 1 < layers.len() { out.gaps.push((0, "prepreg")) }
+    out
+}
+
+/// Top to bottom: B.Cu has the number 2 and the inner layers those after it.
+priv fn copper_layers(b: pcbnew.board.Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 0u64..64 { if id != 2 && pcbnew.board.is_copper(id) && (b.enabled >> id) & 1 == 1 { out.push(id) } }
+    if (b.enabled >> 2) & 1 == 1 { out.push(2) }
+    out
+}
+
+priv fn gap_words(s: Buildup, i: u64) -> str { "${pcbnew.geom.round(s.gaps[i].0.to_f64() / 1000.0)} µm" }
+
+priv fn stackup_words(text: str, b: pcbnew.board.Board) -> std.json.Value {
+    let layers = copper_layers(b)
+    let s = buildup(text, b, layers)
+    let plane: Vec<bool> = []
+    for id in layers { plane.push(s.planes.contains(id)) }
+    let o = std.json.object()
+    for i in 0..layers.len() {
+        let id = layers[i]
+        let last = i + 1 == layers.len()
+        let words = ""
+        if layers.len() < 2 { words = "Signal" }
+        else if plane[i] {
+            let down = i == 0 || (!last && s.gaps[i].0 < s.gaps[i - 1].0)
+            words = "Power plane, faces ${b.names[layers[if down { i + 1 } else { i - 1 }]]} across ${gap_words(s, if down { i } else { i - 1 })}"
+        } else if i == 0 || last {
+            let k = if i == 0 { 1 } else { i - 1 }
+            words = "Microstrip ${if plane[k] { "over" } else { "next to" }} ${b.names[layers[k]]} across ${gap_words(s, if i == 0 { 0 } else { i - 1 })}"
+        } else if plane[i - 1] && plane[i + 1] {
+            words = "Stripline between ${b.names[layers[i - 1]]} (${gap_words(s, i - 1)} ${s.gaps[i - 1].1}) and ${b.names[layers[i + 1]]} (${gap_words(s, i)} ${s.gaps[i].1})"
+        } else {
+            let down = plane[i + 1]
+            words = "Signal ${if down || plane[i - 1] { "over" } else { "next to" }} ${b.names[layers[if down { i + 1 } else { i - 1 }]]} across ${gap_words(s, if down { i } else { i - 1 })}"
+        }
+        let r = std.json.object()
+        r.push("chip", string_value("L${i + 1} · ${b.names[id]}"))
+        r.push("text", string_value(words))
+        o.push(pcbnew.board.layer_name(id), r.finish())
+    }
+    o.finish()
+}
+
+/// Twice the area of a, b, c, in whole numbers: a point on a slanted line is on it.
+priv fn twice_area(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> i64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn within(p: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    p.x >= std.num.min(a.x, b.x) && p.x <= std.num.max(a.x, b.x) && p.y >= std.num.min(a.y, b.y) && p.y <= std.num.max(a.y, b.y)
+}
+
+/// `by` * part / whole, halves away from zero, exact for `by` up to 2^30 and part <= whole < 2^62.
+priv fn share(by: i64, part: u64, whole: u64) -> i64 {
+    let n = by.abs().to_u64()
+    let (q, r) = (0u64, 0u64)
+    for i in 0u64..31 {
+        r = 2 * r + (if (n >> (30 - i)) & 1 == 1 { part } else { 0 })
+        q = 2 * q + r / whole
+        r = r % whole
+    }
+    if 2 * r >= whole { q += 1 }
+    if by < 0 { -q.to_i64() } else { q.to_i64() }
+}
+
+/// Where two segments meet; the middle of what they share when they lie on one line.
+priv fn meeting(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    // A repeated point of the first path has no direction; for KiCad it is on
+    // every line whose box it is in.
+    if a == b { return if within(a, c, d) { Option.Some(a) } else { Option.None } }
+    let span = 0i64
+    for p in [b, c, d] { span = std.num.max(span, std.num.max((p.x - a.x).abs(), (p.y - a.y).abs())) }
+    if span > 500000000 {
+        // Over half a metre the products would not fit.
+        let half = meeting(pcbnew.geom.pt(a.x / 2, a.y / 2), pcbnew.geom.pt(b.x / 2, b.y / 2), pcbnew.geom.pt(c.x / 2, c.y / 2), pcbnew.geom.pt(d.x / 2, d.y / 2))
+        return if half is .Some(p) { Option.Some(pcbnew.geom.pt(p.x * 2, p.y * 2)) } else { Option.None }
+    }
+    let (s1, s2, s3, s4) = (twice_area(a, b, c), twice_area(a, b, d), twice_area(c, d, a), twice_area(c, d, b))
+    let shared: Vec<pcbnew.geom.P> = []
+    for (p, side, s, e) in [(a, s3, c, d), (b, s4, c, d), (c, s1, a, b), (d, s2, a, b)] {
+        if side == 0 && within(p, s, e) && !shared.contains(p) { shared.push(p) }
+    }
+    if shared.len() == 2 {
+        // Halved along the longer axis; the other comes from the first line at that place.
+        let (p, q) = (shared[0], shared[1])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        if dx.abs() >= dy.abs() {
+            let x = (p.x + q.x) / 2
+            return .Some(pcbnew.geom.pt(x, a.y + share(dy, (x - a.x).abs().to_u64(), dx.abs().to_u64())))
+        }
+        let y = (p.y + q.y) / 2
+        return .Some(pcbnew.geom.pt(a.x + share(dx, (y - a.y).abs().to_u64(), dy.abs().to_u64()), y))
+    }
+    if shared.len() == 1 { return .Some(shared[0]) }
+    if !((s1 > 0 && s2 < 0 || s1 < 0 && s2 > 0) && (s3 > 0 && s4 < 0 || s3 < 0 && s4 > 0)) { return .None }
+    let (part, whole) = (s1.abs().to_u64(), (s1 - s2).abs().to_u64())
+    .Some(pcbnew.geom.pt(c.x + share(d.x - c.x, part, whole), c.y + share(d.y - c.y, part, whole)))
+}
+
+priv fn first_crossing(a: Vec<Pos>, b: Vec<Pos>) -> Option<pcbnew.geom.P> {
+    for i in 1..a.len() {
+        for j in 1..b.len() {
+            let hit = meeting(pcbnew.geom.pt(a[i - 1].x, a[i - 1].y), pcbnew.geom.pt(a[i].x, a[i].y), pcbnew.geom.pt(b[j - 1].x, b[j - 1].y), pcbnew.geom.pt(b[j].x, b[j].y))
+            if hit is .Some(p) { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn mm_value(nm: i64) -> std.json.Value { std.json.Value.from_f64(nm.to_f64() / 1000000.0) }
+
+priv fn plan_warning(kind: str, items: Vec<str>, layer: str, x: i64, y: i64, words: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("at", json_list([mm_value(x), mm_value(y)]))
+    let names: Vec<std.json.Value> = []
+    for i in items { names.push(string_value(i)) }
+    o.push("items", json_list(names))
+    o.push("kind", string_value(kind))
+    o.push("layer", string_value(layer))
+    o.push("text", string_value(words))
+    o.finish()
+}
+
+/// {buses, warnings}. `pitch` is the default net class's track and clearance.
+priv fn plan_audit(p: Plan, on_board: Map<str, u64>, pitch: i64) -> std.json.Value {
+    let warnings: Vec<std.json.Value> = []
+    let groups = plan_rows(p, "groups")
+    let rows = plan_rows(p, "corridors")
+    let paths: Vec<Vec<Pos>> = []
+    for x in rows { paths.push(plan_nm(json_at(x, "path"))) }
+    let live: Vec<bool> = []
+    for x in rows { live.push(js(x, "status") != "rejected") }
+    for i in 0..rows.len() {
+        for j in i + 1..rows.len() {
+            if !live[i] || !live[j] || js(rows[i], "layer") != js(rows[j], "layer") { continue }
+            let .Some(at) = first_crossing(paths[i], paths[j]) else { continue }
+            let (a, b, l) = (js(rows[i], "id"), js(rows[j], "id"), js(rows[i], "layer"))
+            warnings.push(plan_warning("crossing", [a.clone(), b.clone()], l, at.x, at.y, "$a crosses $b on $l"))
+        }
+    }
+    for i in 0..rows.len() {
+        if !live[i] || paths[i].is_empty() { continue }
+        for g in groups {
+            if js(g, "id") != js(rows[i], "group") { continue }
+            let nets = jl(g, "nets").len()
+            let need = (pitch * nets.to_i64()).to_f64() / 1000000.0
+            let width = json_at(rows[i], "width").as_f64() ?? 0.0
+            if width * SPARE < need {
+                let at = paths[i][paths[i].len() / 2]
+                let id = js(rows[i], "id")
+                warnings.push(plan_warning("congestion", [id.clone()], js(rows[i], "layer"), at.x, at.y,
+                    "$id: $nets nets need about ${kicad_plot.fixed_text(need, 1)} mm, the corridor is ${kicad_plot.fixed_text(width, 1)} mm"))
+            }
+            break
+        }
+    }
+    for s in plan_rows(p, "splits") {
+        let cut_at = plan_nm(json_at(s, "path"))
+        for i in 0..rows.len() {
+            if !live[i] { continue }
+            let .Some(at) = first_crossing(paths[i], cut_at) else { continue }
+            let (a, b) = (js(rows[i], "id"), js(s, "id"))
+            warnings.push(plan_warning("split", [a.clone(), b.clone()], js(rows[i], "layer"), at.x, at.y, "$a crosses the plane split $b on ${js(s, "layer")}"))
+        }
+    }
+    let buses: Vec<std.json.Value> = []
+    for g in groups {
+        let gone: Vec<str> = []
+        for n in jl(g, "nets") { if !on_board.contains(n) { gone.push(n.clone()) } }
+        if gone.len() > 0 {
+            warnings.push(plan_warning("missing_net", [js(g, "id")], "", 0, 0,
+                "${if g.get_view("name").is_some() { js(g, "name") } else { js(g, "id") }}: ${gone.len()} net(s) not on the board (${gone[0]}${if gone.len() > 1 { ", ..." } else { "" }})"))
+        }
+        let (least, most) = (-1i64, 0i64)
+        for i in 0..rows.len() {
+            if js(rows[i], "group") != js(g, "id") { continue }
+            let nm = 0i64
+            for k in 1..paths[i].len() { nm += pcbnew.geom.round(pcbnew.geom.norm(pcbnew.geom.pt(paths[i][k - 1].x, paths[i][k - 1].y), pcbnew.geom.pt(paths[i][k].x, paths[i][k].y))) }
+            if least < 0 || nm < least { least = nm }
+            if nm > most { most = nm }
+        }
+        if least >= 0 && !jl(g, "nets").is_empty() {
+            let o = std.json.object()
+            o.push("group", string_value(js(g, "id")))
+            o.push("max_length", mm_value(most))
+            o.push("min_length", mm_value(least))
+            o.push("nets", std.json.Value.from_u64(jl(g, "nets").len()))
+            o.push("skew", mm_value(most - least))
+            buses.push(o.finish())
+        }
+    }
+    let o = std.json.object()
+    o.push("buses", json_list(buses))
+    o.push("warnings", json_list(warnings))
+    o.finish()
+}
+
+/// The numbers of the warnings that name this row or its group.
+priv fn plan_problems(audit: std.json.Value, row: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let list = json_at(audit, "warnings")
+    let group = js(row, "group")
+    for i in 0..list.len() {
+        let .Some(w) = list.at_view(i) else { continue }
+        let names = jl(w, "items")
+        if names.contains(js(row, "id")) || (!group.is_empty() && names.contains(group)) { out.push(std.json.Value.from_u64(i)) }
+    }
+    out
+}
+
+/// Default net class of the project beside the board: track and clearance, in nm.
+priv fn plan_pitch(project: str) -> i64 {
+    let r = (pcbnew.stackup.parse_kicad_pro_net_settings(project) catch { _ => pcbnew.stackup.NetSettings.new() }).resolve("")
+    r.track_width_nm + r.clearance_nm
+}
+
+/// Everything of a plan that depends on the board. `source` is the board's text.
+priv fn plan_derived(p: Plan, source: str, project: str) -> std.json.Value fails { Failed } {
+    let b = pcbnew.board.parse(source) catch { pcbnew.board.Bad { why } => fail Failed { why: "cannot parse board: $why" } }
+    let l = loose_ends(source)?
+    let audit = plan_audit(p, b.net_ids, plan_pitch(project))
+    let counts: Map<str, (i64, i64)> = Map.new()
+    // A pad alone on its net has nothing to be routed to.
+    let sharing: Vec<u64> = Vec.filled(b.nets.len(), 0)
+    for it in b.items { if it.kind == .Pad && it.net < sharing.len() { sharing[it.net] += 1 } }
+    for f in b.fps { if !f.reference.is_empty() { counts.insert(f.reference.clone(), counts.lookup(f.reference) ?? (0, 0)) } }
+    for it in b.items {
+        if it.kind != .Pad || it.net == 0 || it.net >= b.nets.len() || it.fp >= b.fps.len() || sharing[it.net] < 2 { continue }
+        let ref = b.fps[it.fp].reference
+        let (pins, routed) = counts.lookup(ref) ?? (0, 0)
+        counts.insert(ref.clone(), (pins + 1, routed + (if l.pads.contains(it.uuid) { 0 } else { 1 })))
+    }
+    let parts = std.json.object()
+    let refs = counts.keys()
+    refs.sort()
+    for ref in refs {
+        let (pins, routed) = counts.lookup(ref) ?? (0, 0)
+        let r = std.json.object()
+        r.push("pins", std.json.Value.from_i64(pins))
+        r.push("routed", std.json.Value.from_i64(routed))
+        parts.push(ref, r.finish())
+    }
+    let by_layer: Map<str, (i64, i64)> = Map.new()
+    for x in plan_rows(p, "corridors") {
+        let (done, all) = by_layer.lookup(js(x, "layer")) ?? (0, 0)
+        by_layer.insert(js(x, "layer"), (done + (if one_of(js(x, "status"), ["routed", "verified"]) { 1 } else { 0 }), all + 1))
+    }
+    let layers = std.json.object()
+    let names = by_layer.keys()
+    names.sort()
+    for n in names {
+        let (done, all) = by_layer.lookup(n) ?? (0, 0)
+        let r = std.json.object()
+        r.push("done", std.json.Value.from_i64(done))
+        r.push("groups", std.json.Value.from_i64(all))
+        layers.push(n, r.finish())
+    }
+    let progress = std.json.object()
+    progress.push("items", plan_progress(p, l, audit))
+    progress.push("layers", layers.finish())
+    progress.push("parts", parts.finish())
+    let o = std.json.object()
+    o.push("audit", audit)
+    o.push("progress", progress.finish())
+    o.push("stackup", stackup_words(source, b))
+    o.finish()
+}

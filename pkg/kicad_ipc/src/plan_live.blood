@@ -5,27 +5,23 @@ priv fn is_agent_client(c: Call) -> bool { c.client.starts_with("agent:") || c.a
 /// Whose name the plan's history gets: "" is the person.
 priv fn plan_actor(c: Call) -> str { if c.actor.is_empty() { "" } else { c.client.clone() } }
 
-priv fn plan_reply(p: Plan, bpath: str, derived: bool, load_error: str) -> Reply {
+/// What the plan means on the board: the open one, else the file. Null when it cannot be read.
+priv fn derived_of(s: Server, p: Plan, bpath: str) -> std.json.Value needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(bpath) ?? ""
+    let project = std.sys.Fs.read_text("${stem(bpath)}.kicad_pro") ?? ""
+    for d in s.docs {
+        if d.path != bpath { continue }
+        source = kicad_doc.render(d.src) ?? source
+        project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? project
+    }
+    plan_derived(p, source, project) catch { Failed { .. } => std.json.Value.Null }
+}
+
+priv fn plan_reply(p: Plan, bpath: str, derived: std.json.Value, load_error: str) -> Reply {
     let o = std.bytes.Bytes.new()
     let v = plan_object(p, cut(bpath).1)
     if !load_error.is_empty() { v = asm_with(v, "load_error", string_value(load_error)) }
-    if derived {
-        let (approved, routed, total_nets, routed_nets) = (0i64, 0i64, 0i64, 0i64)
-        for array in ["corridors", "planes"] {
-            for x in plan_rows(p, array) {
-                let st = js(x, "status")
-                if st == "approved" || st == "verified" { approved += 1 }
-                if st == "routed" || st == "verified" { routed += 1 }
-                if x.get_view("progress") is .Some(g) { total_nets += ji(g, "total"); routed_nets += ji(g, "routed") }
-            }
-        }
-        let d = std.json.object()
-        d.push("item_count", std.json.Value.from_u64(plan_rows(p, "corridors").len() + plan_rows(p, "planes").len()))
-        for (k, n) in [("approved", approved), ("routed", routed), ("routed_nets", routed_nets), ("total_nets", total_nets)] {
-            d.push(k, std.json.Value.from_i64(n))
-        }
-        v = asm_with(v, "derived", d.finish())
-    }
+    if !derived.is_null() { v = asm_with(v, "derived", derived.clone()) }
     let out = ""
     write_json(mut out, v, -1, false)
     put_text(mut o, 1, out)
@@ -204,13 +200,14 @@ priv fn judge_plan(before: Plan, layer: str, ids: Vec<str>, status: str) -> (Pla
 priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
     let reading = c.kind == "kiapi.backplane.plan.GetPlan"
+    let wants = reading && uint(body, 2) != 0
     let before = load_plan(bpath) catch {
-        Failed { why } => return if reading { plan_reply(empty_plan(), bpath, uint(body, 2) != 0, why) } else { refuse(BAD, why) }
+        Failed { why } => return if reading { plan_reply(empty_plan(), bpath, if wants { derived_of(s, empty_plan(), bpath) } else { std.json.Value.Null }, why) } else { refuse(BAD, why) }
     }
     let agent = is_agent_client(c)
     let actor = plan_actor(c)
     match c.kind {
-        "kiapi.backplane.plan.GetPlan" => plan_reply(before, bpath, uint(body, 2) != 0, ""),
+        "kiapi.backplane.plan.GetPlan" => plan_reply(before, bpath, if wants { derived_of(s, before, bpath) } else { std.json.Value.Null }, ""),
         "kiapi.backplane.plan.ProposePlan" => {
             let sent = parse_plan(text(body, 2)) catch { Failed { why } => return refuse(BAD, "invalid plan: $why") }
             let (p, applied, reasons) = propose_plan(before, sent, uint(body, 3) == 1, c.client)
@@ -247,7 +244,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs,
             let yes = uint(body, 4) != 0
             let (p, named) = judge_plan(before, text(body, 2), ids, if yes { "approved" } else { "rejected" })
             commit_plan(bpath, before, mut p, "", if yes { "approve" } else { "reject" }, named) catch { Failed { why } => return refuse(INTERNAL, why) }
-            plan_reply(p, bpath, false, "")
+            plan_reply(p, bpath, std.json.Value.Null, "")
         }
         "kiapi.backplane.plan.RoutePlan" => {
             refuse(UNIMPLEMENTED, "RoutePlan needs the open board; use kiapi.backplane.SketchRoute")
@@ -258,7 +255,7 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs,
             for x in mut rows { if one_of(js(x, "status"), ["routing", "approved"]) { x = with_status(x, "proposed") } }
             p.rows.insert("corridors", move rows)
             commit_plan(bpath, before, mut p, actor, "replan", []) catch { Failed { why } => return refuse(INTERNAL, why) }
-            plan_reply(p, bpath, false, "")
+            plan_reply(p, bpath, std.json.Value.Null, "")
         }
         "kiapi.backplane.plan.VerifyPlan" => {
             for d in s.docs { if d.path == bpath { return verify_live_plan(d, c) } }

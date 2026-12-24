@@ -49,6 +49,8 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
         | Edit::ChangeSymbol { ids, .. }
+        | Edit::ChangeFootprint { ids, .. }
+        | Edit::UpdateFootprints { ids }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::SetProperty { id, .. } => (vec![*id], vec![]),
         Edit::PlaceSymbol { at, .. }
@@ -57,6 +59,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::NoConnect { at }
         | Edit::Label { at, .. }
         | Edit::Text { at, .. } => (vec![], vec![*at]),
+        Edit::Paste { to, .. } => (vec![], vec![*to]),
         Edit::Wire { points, .. } | Edit::Zone { points, .. } => (vec![], points.clone()),
         Edit::Route { legs, vias, .. } => {
             (vec![], legs.iter().flat_map(|l| l.points.iter().copied()).chain(vias.iter().copied()).collect())

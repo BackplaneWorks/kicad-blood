@@ -484,21 +484,29 @@ mod tests {
     #[test]
     #[ignore = "KB_TEST_BOARD path to a board or schematic and a page-aware Blood engine"]
     fn page_settings_real_document() {
-        let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let source = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join(source.file_name().unwrap());
+        Document::open(&source).unwrap().save_as(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(before == std::fs::read(&source).unwrap());
         let mut doc = Document::open(&path).unwrap();
-        let before = doc.text().unwrap();
-        let mut page = Page::new(path, Header::read(&mut doc).unwrap());
+        let mut page = Page::new(path.clone(), Header::read(&mut doc).unwrap());
         page.fields[4].text = "Page Ω".into();
         page.fields[16].text = "Revision check".into();
         page.fields[0].text = "A5".into();
         assert!(page.apply(&mut doc).unwrap());
-        let header = Header::read(&mut doc).unwrap();
+        doc.save().unwrap();
+        let header = Header::read(&mut Document::open(&path).unwrap()).unwrap();
+        assert_eq!(header, Header::read(&mut doc).unwrap());
         for i in [0, 4, 16] {
             assert_eq!(header.value(i), page.fields[i].text);
         }
         assert!(page.apply(&mut doc).is_err());
         doc.undo().unwrap();
-        assert_eq!(doc.text().unwrap(), before);
+        doc.save().unwrap();
+        assert!(std::fs::read(&path).unwrap() == before);
+        assert!(std::fs::read(&source).unwrap() == before);
     }
 
     use super::*;

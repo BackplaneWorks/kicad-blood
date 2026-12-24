@@ -119,11 +119,24 @@ pub enum Edit {
     },
     Delete { ids: Vec<u64> },
     Duplicate { ids: Vec<u64>, delta: XY },
+    /// What KiCad or this editor copied, moved from `from` to `to`.
+    Paste {
+        text: String,
+        from: XY,
+        to: XY,
+        /// The references that the project's sheets have. Without them pasted symbols lose their numbers.
+        #[serde(default)]
+        taken: Option<Vec<String>>,
+    },
     PlaceSymbol { lib_id: String, at: XY, angle: f64 },
     /// Another library symbol for placed parts. Number, value and own fields stay.
     ChangeSymbol { ids: Vec<u64>, lib_id: String },
     /// These library symbols as their library has them now, wherever they are on the sheet.
     UpdateSymbols { lib_ids: Vec<String> },
+    /// Another footprint for these parts, on the nets their pads have.
+    ChangeFootprint { ids: Vec<u64>, lib_id: String },
+    /// Pads, drawing and models of these parts, or of all, as in their libraries now.
+    UpdateFootprints { ids: Vec<u64> },
     PlaceFootprint { lib_id: String, at: XY, angle: f64 },
     Wire { points: Vec<XY>, bus: bool },
     Junction { at: XY },
@@ -299,6 +312,8 @@ enum Phase {
     Marquee { from: XY, to: XY, mods: Mods },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
+    /// What is on the clipboard follows the cursor, held by `from`.
+    Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY> },
@@ -498,19 +513,32 @@ impl Tools {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
     }
+    /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
+    pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
+        self.set_mode(Mode::Select);
+        self.phase = Phase::Paste { text: text.into(), shapes: shapes.into(), from };
+    }
+    fn holding(&self) -> bool {
+        matches!(self.phase, Phase::Paste { .. })
+    }
+    /// The selection, or what is under the cursor.
+    pub fn chosen(&mut self, doc: &mut dyn Picker) -> Vec<u64> {
+        self.ensure_selection(doc);
+        self.ids()
+    }
     /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
     pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
         if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceFootprint(_)) {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
         }
-        if !self.ensure_selection(doc) {
+        if self.holding() || !self.ensure_selection(doc) {
             return vec![];
         }
         vec![Edit::Rotate { ids: self.ids(), center: center.unwrap_or(self.cursor), degrees }]
     }
     pub fn flip(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> Vec<Edit> {
-        if !self.ensure_selection(doc) {
+        if self.holding() || !self.ensure_selection(doc) {
             return vec![];
         }
         vec![Edit::Flip { ids: self.ids(), center: center.unwrap_or(self.cursor), mirror }]
@@ -802,6 +830,11 @@ impl Tools {
         self.point(at);
         if let Phase::Carry { picked: true, .. } = self.phase {
             return self.drop_carried();
+        }
+        if let Phase::Paste { text, from, .. } = &self.phase {
+            let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, taken: None };
+            self.phase = Phase::Idle;
+            return vec![edit];
         }
         if clicks > 1 && matches!(self.phase, Phase::Pairing { .. }) {
             if self.pair_lead.as_ref().is_some_and(|l| !l.clear) {
@@ -1099,6 +1132,10 @@ impl Tools {
                     .filter(|i| self.selection.contains(&i.id))
                     .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i })
                     .collect()
+            }
+            Phase::Paste { shapes, from, .. } => {
+                let d = sub(self.cursor, *from);
+                shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
             }
             Phase::Pairing { legs, drawn, vias, .. } => {
                 let last = legs.last().expect("a pair has a leg");

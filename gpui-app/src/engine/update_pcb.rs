@@ -74,7 +74,7 @@ fn is_field(name: &str) -> bool {
         && !name.starts_with("exclude_from_")
 }
 
-fn word(n: &Sexpr, key: &str) -> String {
+pub(super) fn word(n: &Sexpr, key: &str) -> String {
     n.get(key).map(|c| c.arg(0)).unwrap_or_default()
 }
 
@@ -184,16 +184,16 @@ fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, Str
     Ok((parts, nodes))
 }
 
-fn property<'a>(fp: &'a Sexpr, name: &str) -> Option<&'a Sexpr> {
+pub(super) fn property<'a>(fp: &'a Sexpr, name: &str) -> Option<&'a Sexpr> {
     fp.all("property").find(|p| p.arg(0) == name)
 }
-fn said(fp: &Sexpr, name: &str) -> String {
+pub(super) fn said(fp: &Sexpr, name: &str) -> String {
     property(fp, name).map(|p| p.arg(1)).unwrap_or_default()
 }
-fn has(fp: &Sexpr, attribute: &str) -> bool {
+pub(super) fn has(fp: &Sexpr, attribute: &str) -> bool {
     fp.get("attr").is_some_and(|a| a.items().iter().any(|w| w.text() == attribute))
 }
-fn on_back(fp: &Sexpr) -> bool {
+pub(super) fn on_back(fp: &Sexpr) -> bool {
     word(fp, "layer") == "B.Cu"
 }
 
@@ -253,7 +253,7 @@ fn name(fp: &mut Sexpr, key: &str, value: &str) -> bool {
     true
 }
 
-fn set_flag(fp: &mut Sexpr, flag: &str, on: bool) -> bool {
+pub(super) fn set_flag(fp: &mut Sexpr, flag: &str, on: bool) -> bool {
     if has(fp, flag) == on {
         return false;
     }
@@ -363,7 +363,7 @@ fn extent(fp: &Sexpr) -> Rect {
 
 impl Doc {
     /// The part's new footprint where the old one is, on its side, under its uuid.
-    fn exchanged(&self, old: &Sexpr, id: &str) -> R<Sexpr> {
+    pub(super) fn exchanged(&self, old: &Sexpr, id: &str) -> R<Sexpr> {
         let at = old.at(&["transform", "translate"]).or_else(|| old.get("at")).ok_or("The part has no place")?;
         let at = [at.num(0).unwrap_or(0.), at.num(1).unwrap_or(0.)];
         let angle = old.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| old.get("at")?.num(2)).unwrap_or(0.);

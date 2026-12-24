@@ -1104,6 +1104,85 @@ priv fn validate_multiboard_src(src: str) -> str {
     out
 }
 
+priv fn parse_f64_or(s: str, def: f64) -> f64 {
+    std.num.parse_f64(s) ?? def
+}
+
+priv fn parse_mb_doc(src: str) -> pcbnew.multiboard.MultiBoardDoc {
+    let doc = pcbnew.multiboard.MultiBoardDoc {}
+    let nodes = kicad_sexpr.parse(src) catch { _ => return doc }
+    for i in 0..nodes.len() {
+        if !nodes[i].list { continue }
+        let h = head(src, nodes, i)
+        if h == "module" && i + 2 < nodes[i].after {
+            let id = kicad_scene.unquote(src[nodes[i + 2].start..nodes[i + 2].end].clone())
+            if !id.is_empty() {
+                doc.modules.push(pcbnew.multiboard.Module { id: id.clone(), name: id })
+            }
+        } else if h == "instance" && i + 2 < nodes[i].after {
+            let id = kicad_scene.unquote(src[nodes[i + 2].start..nodes[i + 2].end].clone())
+            if id.is_empty() { continue }
+            let pose = pcbnew.assembly.Pose {}
+            let j = i + 3
+            while j < nodes[i].after {
+                if nodes[j].list {
+                    let sh = head(src, nodes, j)
+                    if sh == "at" {
+                        let k = j + 2
+                        if k < nodes[j].after { pose.pos.x = parse_f64_or(src[nodes[k].start..nodes[k].end], 0.0) }
+                        if k + 1 < nodes[j].after { pose.pos.y = parse_f64_or(src[nodes[k + 1].start..nodes[k + 1].end], 0.0) }
+                        if k + 2 < nodes[j].after { pose.pos.z = parse_f64_or(src[nodes[k + 2].start..nodes[k + 2].end], 0.0) }
+                    } else if sh == "rot" || sh == "rotate" {
+                        let k = j + 2
+                        if k < nodes[j].after { pose.rot.x = parse_f64_or(src[nodes[k].start..nodes[k].end], 0.0) }
+                        if k + 1 < nodes[j].after { pose.rot.y = parse_f64_or(src[nodes[k + 1].start..nodes[k + 1].end], 0.0) }
+                        if k + 2 < nodes[j].after { pose.rot.z = parse_f64_or(src[nodes[k + 2].start..nodes[k + 2].end], 0.0) }
+                    }
+                }
+                j = nodes[j].after
+            }
+            doc.manifest.instances.push(pcbnew.assembly.Instance { id: move id, pose })
+        }
+    }
+    doc
+}
+
+priv fn apply_eco_to_source(cur_src: str, des_src: str, applied_ids: [str]) -> str {
+    let out = cur_src.clone()
+    for aid in applied_ids {
+        if aid.starts_with("add_mod:") {
+            let id = aid[8..aid.len()].clone()
+            let rec = match find_mb_record_span(des_src, "module", id) {
+                .Some((s0, s1)) => des_src[s0..s1].clone(),
+                .None => "(module \"$id\")",
+            }
+            if out.ends_with(")") {
+                out = "${out[0..out.len() - 1]}\n  $rec\n)"
+            } else if out.is_empty() {
+                out = "(kicad_mbasm (version 20261031)\n  $rec\n)"
+            }
+        } else if aid.starts_with("rem_mod:") {
+            let id = aid[8..aid.len()].clone()
+            if find_mb_record_span(out, "module", id) is .Some((s0, s1)) {
+                let next = out[0..s0].clone()
+                next.push(out[s1..out.len()])
+                out = next
+            }
+        } else if aid.starts_with("pose:") {
+            let id = aid[5..aid.len()].clone()
+            if find_mb_record_span(out, "instance", id) is .Some((s0, s1)) {
+                if find_mb_record_span(des_src, "instance", id) is .Some((d0, d1)) {
+                    let next = out[0..s0].clone()
+                    next.push(des_src[d0..d1])
+                    next.push(out[s1..out.len()])
+                    out = next
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn handle_multiboard(c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     match c.kind {
         "kiapi.backplane.assembly.OpenMultiBoardEditor" => {
@@ -1163,12 +1242,41 @@ priv fn handle_multiboard(c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
         }
         "kiapi.backplane.assembly.ValidateMultiBoard" => {
             let p = text(body, 2)
+            let cur = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
             let src = text(body, 3)
-            if src.is_empty() && !p.is_empty() { src = std.sys.Fs.read_text(p) ?? "" }
-            encode_multiboard_reply(src, validate_multiboard_src(src), "[]", "[]", "{}", "[]", "{}")
+            if src.is_empty() { src = cur.clone() }
+            let imp = if !cur.is_empty() && cur != src {
+                std.json.encode(pcbnew.multiboard.diff_eco(parse_mb_doc(cur), parse_mb_doc(src)))
+            } else {
+                "[]"
+            }
+            encode_multiboard_reply(src, validate_multiboard_src(src), imp, "[]", "{}", "[]", "{}")
         }
         "kiapi.backplane.assembly.ApplyMultiBoardEco" => {
-            refuse(UNIMPLEMENTED, "ApplyMultiBoardEco is not implemented yet")
+            let p = text(body, 2)
+            let cur_src = if p.is_empty() { "" } else { std.sys.Fs.read_text(p) ?? "" }
+            let des_src = text(body, 3)
+            if des_src.is_empty() { des_src = cur_src.clone() }
+            let push_to_board = uint(body, 4) != 0
+            let expected_diff = text(body, 5)
+            let action_ids: Vec<str> = []
+            for f in every(body, 6) {
+                let s_id = std.text.from_utf8_slice(body[f.from..f.to]) catch { _ => "" }
+                if !s_id.is_empty() { action_ids.push(s_id.clone()) }
+            }
+            let cur_doc = parse_mb_doc(cur_src)
+            let des_doc = parse_mb_doc(des_src)
+            let res = pcbnew.multiboard.apply_eco(cur_doc, des_doc, push_to_board, expected_diff, action_ids)
+            if !res.error.is_empty() {
+                return refuse(MISMATCH, res.error)
+            }
+            if push_to_board {
+                let push_json = std.json.encode(res.push_patches)
+                return encode_multiboard_reply(cur_src, validate_multiboard_src(cur_src), "[]", push_json, "{}", "[]", "{}")
+            }
+            let staged = apply_eco_to_source(cur_src, des_src, res.applied_ids)
+            let applied_json = std.json.encode(res.applied_ids)
+            encode_multiboard_reply(staged, validate_multiboard_src(staged), applied_json, "[]", "{}", "[]", "{}")
         }
         _ => unhandled(c.kind),
     }

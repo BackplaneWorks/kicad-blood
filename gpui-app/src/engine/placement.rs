@@ -331,25 +331,22 @@ pub(super) fn unnumber(symbol: &mut Sexpr) {
 }
 
 impl Doc {
-    /// The file of a part in one of the project's own libraries.
+    /// The file of a part in one of the project's own libraries, or in one the person set up in KiCad.
     fn own_footprint(&self, group: &str, part: &str) -> Option<PathBuf> {
-        crate::editors::project::table(&self.folder, "fp-lib-table")
-            .into_iter()
-            .find(|l| l.0 == group)
-            .map(|l| l.1.join(format!("{part}.kicad_mod")))
-            .filter(|p| p.is_file())
+        let listed = |dir: &Path| {
+            let library = crate::editors::project::table(dir, "fp-lib-table").into_iter().find(|l| l.0 == group)?;
+            Some(library.1.join(format!("{part}.kicad_mod"))).filter(|p| p.is_file())
+        };
+        listed(&self.folder).or_else(|| listed(&crate::engine::checks::home()?.0))
+    }
+    /// The file of `Library:Footprint`, from the project's own libraries or KiCad's.
+    pub(super) fn library_footprint(&self, lib: &str) -> Option<PathBuf> {
+        let (group, part) = library_id(lib)?;
+        let shared = || library_file("FOOTPRINT", PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")));
+        self.own_footprint(group, part).or_else(shared)
     }
     pub(super) fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
-        let file = if lib.ends_with(".kicad_mod") {
-            Some(PathBuf::from(lib))
-        } else {
-            library_id(lib).and_then(|(group, part)| {
-                self.own_footprint(group, part).or_else(|| library_file(
-                    "FOOTPRINT",
-                    PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")),
-                ))
-            })
-        };
+        let file = if lib.ends_with(".kicad_mod") { Some(PathBuf::from(lib)) } else { self.library_footprint(lib) };
         let mut node = if let Some(path) = file {
             let path = path.as_path();
             let mut n = sexpr::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
@@ -357,6 +354,9 @@ impl Doc {
             // The Backplane KiCad fork wraps the footprint in a library list.
             if n.key() == "kicad_footprint_lib" {
                 n = n.get("footprint").ok_or("The file holds no footprint")?.clone();
+            }
+            if n.key() == "module" {
+                n = old_footprint::modern(&n);
             }
             if n.key() != "footprint" || n.items().len() < 2 {
                 return Err("Expected KiCad footprint".into());
@@ -567,14 +567,32 @@ fn library_id(id: &str) -> Option<(&str, &str)> {
         .then_some((lib, name))
 }
 
+/// KiCad's own libraries, shared with `symbol_browser::discover_libraries`.
+fn library_folders(kind: &str) -> Vec<PathBuf> {
+    crate::editors::symbol_browser::library_folders(kind)
+}
+/// `Library:Footprint` for all there are: the project's and the person's own libraries, then KiCad's.
+pub(crate) fn library_footprints(folder: &Path) -> Vec<String> {
+    let table = |dir: &Path| crate::editors::project::table(dir, "fp-lib-table");
+    let mut libraries = table(folder);
+    libraries.extend(crate::engine::checks::home().into_iter().flat_map(|h| table(&h.0)));
+    // One folder of them all, the first that is there, as looking up a footprint does.
+    let stock = library_folders("FOOTPRINT").into_iter().find(|dir| dir.is_dir());
+    let mut stock: Vec<PathBuf> = stock.and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    stock.sort();
+    libraries.extend(stock.into_iter().filter_map(|dir| Some((dir.file_name()?.to_str()?.strip_suffix(".pretty")?.to_owned(), dir))));
+    let mut seen = std::collections::HashSet::new();
+    libraries.retain(|l| seen.insert(l.0.clone()));
+    let parts = |(name, dir): (String, PathBuf)| {
+        let files = fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut parts: Vec<String> = files.filter_map(|e| Some(format!("{name}:{}", e.file_name().to_str()?.strip_suffix(".kicad_mod")?))).collect();
+        parts.sort();
+        parts
+    };
+    libraries.into_iter().flat_map(parts).collect()
+}
 fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
-    [format!("KICAD10_{kind}_DIR"), format!("KICAD_{kind}_DIR")]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .chain([PathBuf::from("/usr/share/kicad").join(format!("{}s", kind.to_ascii_lowercase()))])
-        .map(|base| base.join(&relative))
-        .find(|path| path.is_file())
+    library_folders(kind).into_iter().map(|base| base.join(&relative)).find(|path| path.is_file())
 }
 
 /// These symbols as their libraries have them now. Each file is read once, however many it has.
