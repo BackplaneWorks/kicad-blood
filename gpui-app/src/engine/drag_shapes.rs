@@ -198,6 +198,63 @@ fn led(line: &[XY], to: XY) -> Vec<XY> {
     trace(line[0], slanted(dir(line[n - 2], line[n - 1])))
 }
 
+/// The same, but coming in like `last`, where that can be done.
+fn led_like(line: &[XY], to: XY, last: Dir) -> Vec<XY> {
+    let comes_in = |path: &[XY]| path.len() > 1 && dir(path[path.len() - 2], path[path.len() - 1]) == last;
+    let plainly = led(line, to);
+    if comes_in(&plainly) {
+        return plainly;
+    }
+    for i in (0..line.len().saturating_sub(1)).rev() {
+        let way = dir(line[i], line[i + 1]);
+        for straight_first in [true, false] {
+            let path: Vec<XY> = std::iter::once(line[i]).chain(elbow45(line[i], to, straight_first)).collect();
+            let sets_off = path.get(1).and_then(|p| dir(path[0], *p));
+            if comes_in(&path) && (sets_off == way || i > 0 && obtuse(sets_off, dir(line[i - 1], line[i]))) {
+                return line[..i].iter().copied().chain(path).collect();
+            }
+        }
+    }
+    plainly
+}
+/// Lines dragged together by their last points: the first one to `to`, the others beside it as far
+/// aside as they were, up to a line across it. As in KiCad, a last bit of the first one shorter than
+/// `short` does not tell the direction.
+pub(super) fn ends(lines: &[&[XY]], to: XY, reach: f64, short: f64) -> Vec<Vec<XY>> {
+    let tail = |l: &[XY]| [l[l.len() - 2], l[l.len() - 1]];
+    let unit = |[a, b]: Seg| { let l = away(a, b).max(1e-9); [(b[0] - a[0]) / l, (b[1] - a[1]) / l] };
+    let first = corner(lines[0], lines[0].len() - 1, to, reach);
+    let was = tail(lines[0]);
+    if first.len() < 2 {
+        return lines.iter().map(|l| l.to_vec()).collect();
+    }
+    let mut now = tail(&first);
+    if dir(now[0], now[1]) != dir(was[0], was[1]) && away(now[0], now[1]) < short {
+        now = was;
+    }
+    let (u, v, end) = (unit(was), unit(now), first[first.len() - 1]);
+    let beside = |line: &&[XY]| {
+        let p = line[line.len() - 1];
+        let far = (p[1] - was[1][1]) * u[0] - (p[0] - was[1][0]) * u[1];
+        let path = led_like(line, nm([end[0] - far * v[1], end[1] + far * v[0]]), dir(now[0], now[1]));
+        let own = tail(line);
+        let w = unit(own);
+        let (along, long) = (w[0] * v[0] + w[1] * v[1], away(own[0], own[1]));
+        let on = ((end[0] - p[0]) * v[0] + (end[1] - p[1]) * v[1]) / along;
+        // No room to turn yet: it ends on its own line, level with the first one.
+        if short == 0. && along > 0.1 && on > -long && dir(path[path.len() - 2], path[path.len() - 1]) != dir(now[0], now[1]) {
+            return plain(line[..line.len() - 1].iter().copied().chain([nm([p[0] + on * w[0], p[1] + on * w[1]])]));
+        }
+        plain(path)
+    };
+    let others: Vec<_> = lines[1..].iter().map(beside).collect();
+    std::iter::once(first).chain(others).collect()
+}
+/// Whether lines that end like `a` and `b` can be dragged together by their ends.
+pub(super) fn end_alike(a: Seg, b: Seg) -> bool {
+    dir(a[0], a[1]).zip(dir(b[0], b[1])).is_some_and(|(a, b)| between(a, b) < 3)
+}
+
 /// Whether a line runs over itself, other than from one run to the next.
 pub(super) fn crosses_itself(line: &[XY]) -> bool {
     let runs: Vec<Seg> = line.windows(2).map(|w| [w[0], w[1]]).collect();
