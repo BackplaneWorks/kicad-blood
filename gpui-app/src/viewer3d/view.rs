@@ -153,17 +153,25 @@ impl Viewer3dView {
                                     suggested.file_name().and_then(|n| n.to_str()),
                                 );
                                 cx.spawn(async move |this, cx| {
-                                    if let Ok(Ok(Some(path))) = prompt.await {
-                                        let result = cx
-                                            .background_executor()
-                                            .spawn(async move { std::fs::write(path, bytes) })
-                                            .await;
-                                        if let Err(e) = result {
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.status = e.to_string();
-                                                cx.notify();
-                                            });
+                                    let result = match prompt.await {
+                                        Ok(Ok(None)) => return,
+                                        Ok(Ok(Some(path))) => {
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    std::fs::write(&path, bytes).map_err(|e| {
+                                                        format!("{}: {e}", path.display())
+                                                    })
+                                                })
+                                                .await
                                         }
+                                        Ok(Err(e)) => Err(e.to_string()),
+                                        Err(e) => Err(e.to_string()),
+                                    };
+                                    if let Err(e) = result {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.status = format!("Cannot save PNG: {e}");
+                                            cx.notify();
+                                        });
                                     }
                                 })
                                 .detach();

@@ -121,7 +121,6 @@ impl Scene {
         let source = std::path::absolute(source)?;
         // Saved boards can reuse the companion's model-aware, content-addressed cache.
         let saved = board.source_path.is_some()
-            && board.highlight.is_none()
             && fs::read(&source).is_ok_and(|b| b == board.text.as_bytes());
         let pcb = if saved {
             source.clone()
@@ -180,6 +179,18 @@ impl Scene {
                 ),
                 "Unexpected cache path"
             );
+            if let Some(reference) = &board.highlight {
+                // Copy only the texture being marked. Keep the shared cache immutable,
+                // including when two panes cross-probe different parts of the same PCB.
+                let data: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+                let manifest =
+                    probe_scene(data, manifest.parent().unwrap(), dir.path(), reference)?;
+                return Ok(Self {
+                    manifest,
+                    bridge,
+                    dir,
+                });
+            }
             return Ok(Self {
                 manifest,
                 bridge,
@@ -203,6 +214,43 @@ impl Scene {
             dir,
         })
     }
+}
+
+fn probe_scene(mut data: Value, cache: &Path, dir: &Path, reference: &str) -> Result<PathBuf> {
+    let Some(part) = data["components"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["ref"] == reference))
+    else {
+        return Ok(cache.join("scene.json"));
+    };
+    let face = if part["layer"] == "B.Cu" {
+        "bot_basecolor"
+    } else {
+        "top_basecolor"
+    };
+    for (key, name) in data["assets"]
+        .as_object_mut()
+        .context("Missing scene assets")?
+    {
+        let file = name.as_str().context("Invalid asset name")?;
+        ensure!(
+            Path::new(file).file_name().and_then(|p| p.to_str()) == Some(file),
+            "Invalid scene asset path"
+        );
+        let src = cache.join(file).canonicalize()?;
+        ensure!(src.starts_with(cache), "Scene asset outside cache");
+        if key == face {
+            let dest = dir.join(format!("{face}.png"));
+            fs::copy(src, &dest)?;
+            *name = Value::String(dest.to_string_lossy().into_owned());
+        } else {
+            *name = Value::String(src.to_string_lossy().into_owned());
+        }
+    }
+    highlight(&data, dir, reference)?;
+    let manifest = dir.join("scene.json");
+    fs::write(&manifest, serde_json::to_vec(&data)?)?;
+    Ok(manifest)
 }
 
 // Draw a locator on the private board texture, so it follows the real board through
@@ -365,6 +413,28 @@ mod tests {
                 .contains("BACKPLANE_SEXCRANDR")
         );
         assert!(!out.exists());
+    }
+    #[test]
+    fn probe_leaves_cached_texture_unchanged() {
+        let cache = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let file = cache.path().join("top_basecolor.png");
+        image::RgbaImage::new(100, 100).save(&file).unwrap();
+        let original = fs::read(&file).unwrap();
+        let scene = serde_json::json!({"assets":{"top_basecolor":"top_basecolor.png"},"components":[{"ref":"U1","bbox_mm":[12,23,14,24]}],"board_bbox_mm":[10,20,20,30],"textures":{"mm_per_px":0.1}});
+        let manifest = probe_scene(
+            scene,
+            &cache.path().canonicalize().unwrap(),
+            output.path(),
+            "U1",
+        )
+        .unwrap();
+        let data: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        assert_ne!(
+            fs::read(data["assets"]["top_basecolor"].as_str().unwrap()).unwrap(),
+            original
+        );
+        assert_eq!(fs::read(file).unwrap(), original);
     }
     #[test]
     fn locator_uses_mm_and_board_origin() {
