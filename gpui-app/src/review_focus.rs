@@ -9,6 +9,8 @@ pub struct ReviewFocus {
     pub nets: Vec<String>,
     #[serde(alias = "footprints", alias = "symbols")]
     pub refs: Vec<String>,
+    /// Full names of nets that stay in the list but are not lit for now.
+    pub hidden: Vec<String>,
     pub callouts: Vec<Callout>,
     /// How much of everything else stays visible, from 0 to 1.
     pub dim_others: f32,
@@ -26,6 +28,7 @@ impl Default for ReviewFocus {
             title: None,
             nets: vec![],
             refs: vec![],
+            hidden: vec![],
             callouts: vec![],
             dim_others: 0.18,
             zoom: true,

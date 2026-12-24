@@ -13,6 +13,8 @@ pub struct ReviewNet {
     pub color: u32,
     /// Connections still to be routed.
     pub unrouted: usize,
+    /// Listed, but dimmed like the rest.
+    pub hidden: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewCallout {

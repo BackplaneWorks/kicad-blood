@@ -12,6 +12,9 @@ use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 /// Standard background dimming presets cycled by the banner control.
 pub const REVIEW_DIM_STEPS: &[f32] = &[0.18, 0.35, 0.65];
 
+/// Nets shown by name, so that the banner leaves the drawing visible.
+const MOST_NETS: usize = 16;
+
 /// A single focused net shown as a color-coded pill in the legend banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewBannerNet {
@@ -19,6 +22,8 @@ pub struct ReviewBannerNet {
     /// `0xRRGGBB` color matching the canvas net highlight.
     pub color_rgb: u32,
     pub visible: bool,
+    /// Connections still to be routed.
+    pub unrouted: usize,
 }
 
 /// A single LLM callout note listed in the expandable callout drawer.
@@ -82,6 +87,7 @@ impl ReviewBannerState {
                 name,
                 color_rgb: color_rgb & 0x00ff_ffff,
                 visible: true,
+                unrouted: 0,
             })
             .collect();
         self.refs = refs;
@@ -154,7 +160,7 @@ pub fn render_review_banner(
         .min_w_0()
         .gap_1();
 
-    for (idx, net) in state.nets.iter().enumerate() {
+    for (idx, net) in state.nets.iter().enumerate().take(MOST_NETS) {
         let name = net.name.clone();
         let cb = on_action.clone();
         let tip = if net.visible {
@@ -207,8 +213,15 @@ pub fn render_review_banner(
                             theme.faint()
                         }),
                 )
-                .child(SharedString::from(net.name.clone())),
+                .child(SharedString::from(net.name.clone()))
+                .when(net.unrouted > 0, |d| {
+                    d.child(div().text_color(theme.warn()).child(SharedString::from(format!("{} unrouted", net.unrouted))))
+                }),
         );
+    }
+    if state.nets.len() > MOST_NETS {
+        let more = format!("+{} nets", state.nets.len() - MOST_NETS);
+        chips = chips.child(div().px_1().text_size(px(10.0)).text_color(theme.faint()).child(SharedString::from(more)));
     }
 
     for r in state.refs.iter().take(12) {

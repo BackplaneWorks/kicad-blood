@@ -99,6 +99,81 @@ impl Sheet {
 }
 
 impl KicadBloodPane {
+    /// The banner says what the canvas shows, whoever changed it.
+    pub(super) fn show_review(&mut self) {
+        let review = self.sheets.get(&self.mode()).and_then(|s| s.scene.review.clone());
+        if self.reviewed.as_ref().map(Arc::as_ptr) == review.as_ref().map(Arc::as_ptr) {
+            return;
+        }
+        let banner = &mut self.ui.review_banner;
+        if let Some(r) = &review {
+            let notes = r.callouts.iter().map(|c| ui::ReviewBannerCallout {
+                id: c.number as u64,
+                label: c.label.clone(),
+                anchor: None,
+                x_mm: c.at[0],
+                y_mm: c.at[1],
+                color_rgb: 0xf2c14e,
+            });
+            let old = (banner.callouts_expanded, banner.selected_callout);
+            let same = self.reviewed.as_ref().is_some_and(|o| o.callouts == r.callouts);
+            let nets = r.nets.iter().map(|n| (n.name.clone(), n.color >> 8)).collect();
+            banner.set_from_resolved(r.title.clone(), nets, r.parts.clone(), notes.collect(), r.missing.clone(), r.dim);
+            for (pill, net) in banner.nets.iter_mut().zip(&r.nets) {
+                (pill.visible, pill.unrouted) = (!net.hidden, net.unrouted);
+            }
+            if same {
+                (banner.callouts_expanded, banner.selected_callout) = old;
+            }
+        } else {
+            banner.clear();
+        }
+        self.reviewed = review;
+    }
+
+    /// Whether Esc has nothing else left to end.
+    pub(super) fn review_is_last(&self) -> bool {
+        self.sheets.get(&self.mode()).is_some_and(|s| {
+            s.scene.review.is_some() && !s.tools.busy() && s.tools.mode == Mode::Select && s.tools.selection.is_empty()
+        })
+    }
+
+    pub(super) fn review_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        if action == UiAction::ClearReviewFocus {
+            return self.dismiss_review(cx);
+        }
+        self.show_review();
+        self.ui.apply_local(&action);
+        let dim = self.ui.review_banner.dim_others;
+        let Some(sheet) = self.sheets.get_mut(&self.ui.toolbar.mode) else { return };
+        let (Some(focus), Some(shown)) = (&mut sheet.review_focus, &mut sheet.scene.review) else { return };
+        match action {
+            UiAction::ZoomToReviewFocus => {
+                if let Some(bounds) = shown.bounds {
+                    sheet.view.fit(bounds);
+                }
+            }
+            UiAction::CycleReviewDim => {
+                focus.dim_others = dim;
+                Arc::make_mut(shown).dim = dim;
+            }
+            UiAction::FocusReviewCallout { x_mm, y_mm, .. } => {
+                let scale = sheet.view.px_per_mm().max(20.);
+                sheet.view.set_camera([x_mm, y_mm], scale);
+            }
+            UiAction::ToggleReviewNet(name) => {
+                match focus.hidden.iter().position(|n| *n == name) {
+                    Some(at) => drop(focus.hidden.remove(at)),
+                    None => focus.hidden.push(name),
+                }
+                if let Err(e) = sheet.refresh_review_focus() {
+                    self.message = Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Esc dismisses the local view immediately. A racing agent's newer
     /// focus must survive the round trip to the engine.
     pub(super) fn dismiss_review(&mut self, cx: &mut Context<Self>) {

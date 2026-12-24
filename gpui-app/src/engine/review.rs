@@ -106,6 +106,7 @@ impl Doc {
             names = found.into_iter().map(str::to_owned).collect();
         }
 
+        let hidden: Vec<bool> = names.iter().map(|n| focus.hidden.contains(n)).collect();
         let mut parts: Vec<(String, Vec<u64>)> = vec![];
         for name in &focus.refs {
             let name = name.trim();
@@ -146,6 +147,15 @@ impl Doc {
                 continue;
             };
             let mut item = item.clone();
+            if hidden[net as usize] {
+                if part {
+                    items.push(item.clone());
+                }
+                if board && bright.contains_key(&item.layer) {
+                    copper[net as usize].push(Copper::new(&item, owner, t.kind));
+                }
+                continue;
+            }
             let color = PALETTE[net as usize % PALETTE.len()];
             if item.layer == KB_LAYER_HOLE as i32 || matches!(item.shape, Shape::Text(..)) && t.kind == KB_ITEM_PAD {
                 items.push(item);
@@ -180,6 +190,7 @@ impl Doc {
             }
         }
         if board {
+            let nets: Vec<_> = nets.iter().map(|n| n.filter(|&n| !hidden[n as usize])).collect();
             self.pad_labels(&shown, &nets, &plain, &mut items)?;
         }
         let mut callouts = vec![];
@@ -216,14 +227,14 @@ impl Doc {
         let nets = names.into_iter().enumerate().map(|(n, name)| {
             let color = PALETTE[n % PALETTE.len()] << 8 | 0xff;
             let lines = if focus.ratsnest { unrouted(&copper[n]) } else { vec![] };
-            for &[a, b] in &lines {
+            for &[a, b] in lines.iter().filter(|_| !hidden[n]) {
                 items.push(Item { id: 0, layer: REVIEW_LAYER, color: 0x0b1119ff, shape: Shape::Line(a, b, 0.22) });
                 items.push(Item { id: 0, layer: REVIEW_LAYER, color: color, shape: Shape::Line(a, b, 0.1) });
                 for p in [a, b] {
                     items.push(Item { id: 0, layer: REVIEW_LAYER, color: 0xffffffff, shape: Shape::Circle(p, 0.3, 0.1) });
                 }
             }
-            ReviewNet { name, color, unrouted: lines.len() }
+            ReviewNet { name, color, unrouted: lines.len(), hidden: hidden[n] }
         }).collect();
         let m = focus.margin_mm.max(0.);
         Ok(Review {
@@ -352,7 +363,7 @@ impl Copper {
         }
     }
     /// Whether something that ends at `p`, `slack` wide to each side, touches this. KiCad allows a
-    /// track half its width too.
+    /// track half its width and a via its radius too.
     fn holds(&self, p: XY, slack: f64, rows: Option<&Rows>) -> bool {
         let near = slack + 0.002;
         let [x, y, r, b] = self.area;
@@ -362,10 +373,7 @@ impl Copper {
         let far = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]);
         match &self.shape {
             Shape::Line(a, b, w) => {
-                let d = [b[0] - a[0], b[1] - a[1]];
-                let t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-12);
-                let t = t.clamp(0., 1.);
-                far(p, [a[0] + d[0] * t, a[1] + d[1] * t]) <= w * 0.5 + near
+                apart(p, *a, *b) <= w * 0.5 + near
             }
             Shape::Circle(c, r, w) => far(p, *c) <= r + w * 0.5 + near,
             Shape::Arc(c, r, _, _, w) => (far(p, *c) - r).abs() <= w * 0.5 + near,
@@ -376,11 +384,20 @@ impl Copper {
             }
             Shape::Polygon(v, _) => match rows {
                 Some(rows) => rows.inside(v, p),
-                None => crossings(v, 0..v.len(), p),
+                None if crossings(v, 0..v.len(), p) => true,
+                // Such as a pad with round corners. A pour must hold the end itself.
+                None => self.kind != KB_ITEM_ZONE && (0..v.len()).any(|i| apart(p, v[i], v[(i + 1) % v.len()]) <= near),
             },
             Shape::Text(..) => false,
         }
     }
+}
+/// How far `p` is from the line from `a` to `b`.
+fn apart(p: XY, a: XY, b: XY) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-12);
+    let t = t.clamp(0., 1.);
+    (p[0] - a[0] - d[0] * t).hypot(p[1] - a[1] - d[1] * t)
 }
 fn cross(a: XY, b: XY, c: XY, d: XY) -> bool {
     let side = |a: XY, b: XY, p: XY| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.;
@@ -476,6 +493,8 @@ fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
     for (i, c) in copper.iter().enumerate() {
         let slack = match c.shape {
             Shape::Line(.., w) | Shape::Arc(.., w) => w * 0.5,
+            // A via's ring joins a track that passes beside its middle.
+            Shape::Circle(_, r, w) => r + w * 0.5,
             _ => 0.,
         };
         for p in c.ends() {

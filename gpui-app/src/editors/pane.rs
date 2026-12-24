@@ -499,6 +499,8 @@ pub struct KicadBloodPane {
     expiring: bool,
     /// The canvas is behind the document.
     behind: bool,
+    /// What the review banner was last filled from.
+    reviewed: Option<Arc<canvas::Review>>,
     /// Another thread is reading it.
     reading: bool,
     /// The board changed since the 3D page last drew it.
@@ -682,6 +684,7 @@ impl KicadBloodPane {
             filling: false,
             expiring: false,
             behind: false,
+            reviewed: None,
             reading: false,
             stale_3d: false,
             studio_generation: 0,
@@ -1735,7 +1738,12 @@ impl KicadBloodPane {
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
-        match keymap::command(kind, &k.key, cmd, m.shift, m.alt) {
+        let command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        // Esc first ends what the person is doing, then the review.
+        if command == Some(Command::Cancel) && drawing && self.review_is_last() {
+            return self.dismiss_review(cx);
+        }
+        match command {
             Some(command) if drawing || matches!(command, Command::Palette | Command::Page(_)) => self.run(command, window, cx),
             _ => cx.propagate(),
         }
@@ -2143,6 +2151,11 @@ impl KicadBloodPane {
                     sheet.view.set_camera([x_mm, y_mm], scale);
                 }
             }
+            UiAction::ClearReviewFocus
+            | UiAction::ZoomToReviewFocus
+            | UiAction::CycleReviewDim
+            | UiAction::ToggleReviewNet(_)
+            | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -2725,6 +2738,10 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.update_pcb" => Command::UpdatePcb,
         "inspect.erc" => return Some(Act(UiAction::RunErc)),
         "inspect.drc" => return Some(Act(UiAction::RunDrc)),
+        "review.clear_focus" => return Some(Act(UiAction::ClearReviewFocus)),
+        "review.zoom_focus" => return Some(Act(UiAction::ZoomToReviewFocus)),
+        "review.cycle_dim" => return Some(Act(UiAction::CycleReviewDim)),
+        "review.toggle_callouts" => return Some(Act(UiAction::ToggleReviewCallouts)),
         _ => return None,
     }))
 }
@@ -2773,6 +2790,7 @@ impl Render for KicadBloodPane {
             }
             self.ui.status_bar.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
         }
+        self.show_review();
         let overlay = self.prompt.is_some()
             || self.ui.command_palette.is_open
             || self.ui.export_dialog.is_open
@@ -2884,6 +2902,9 @@ impl Render for KicadBloodPane {
             tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
         });
         let mut top = div().absolute().top_0().left_0().right_0().children(options);
+        if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
+            top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));
+        }
         if let Some(prompt) = &self.prompt {
             let title = match &prompt.ask {
                 Ask::Label(LabelKind::Local) => "Label".to_string(),

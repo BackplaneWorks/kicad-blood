@@ -130,6 +130,10 @@ pub fn default_commands() -> Vec<CommandEntry> {
         ),
         CommandEntry::new("inspect.erc", "Run Electrical Rules Check (ERC)", "Inspect", ""),
         CommandEntry::new("inspect.drc", "Run Design Rules Check (DRC)", "Inspect", ""),
+        CommandEntry::new("review.clear_focus", "Clear Review Focus", "Review", ""),
+        CommandEntry::new("review.zoom_focus", "Zoom to Review Focus", "Review", ""),
+        CommandEntry::new("review.cycle_dim", "Change Review Dimming", "Review", ""),
+        CommandEntry::new("review.toggle_callouts", "Show or Hide Review Notes", "Review", ""),
     ]
 }
 
