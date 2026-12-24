@@ -390,7 +390,7 @@ impl Doc {
         for (i, t) in self.items.iter().enumerate() {
             if t.parent == KB_NONE && matches!(t.kind, KB_ITEM_GRAPHIC | KB_ITEM_TEXT) && (t.prim_count == 0 || t.kind == KB_ITEM_TEXT) {
                 let source = self.source(*t)?;
-                if source.starts_with("(drill_map") || source.starts_with("(drill_chart") {
+                if source.starts_with("(drill_map") || source.starts_with("(drill_chart") || source.starts_with("(stackup_table") {
                     found.push((i as u32, sexpr::parse(&source).map_err(|e| format!("Item parse: {e:?}"))?));
                 }
             }
@@ -410,9 +410,9 @@ impl Doc {
         let mut kept = vec![];
         let color = |t: &Raw| self.layers.iter().find(|l| l.id == t.layer).map_or(0x9ca3afff, |l| l.color);
         // Charts first, as they give out the marks that the maps show.
-        if found.iter().any(|f| f.1.key() == "drill_chart") {
-            let around = Around::read(setup.as_ref(), self.section("layers").ok().as_ref());
-            for (i, n) in found.iter_mut().filter(|f| f.1.key() == "drill_chart") {
+        if found.iter().any(|f| !is_map(&f.1)) {
+            let around = Around::read(self);
+            for (i, n) in found.iter_mut().filter(|f| !is_map(&f.1)) {
                 let t = &self.items[*i as usize];
                 // One that cannot be made anew is shown as it was saved.
                 if !was.keep
@@ -435,7 +435,7 @@ impl Doc {
             }
         }
         let marks = profile.assign(all.iter().copied());
-        for (i, n) in found.iter().filter(|f| f.1.key() == "drill_map") {
+        for (i, n) in found.iter().filter(|f| is_map(&f.1)) {
             let t = &self.items[*i as usize];
             let mut shapes = map_marks(n, &all, &marks, &profile);
             let by = n.xy("offset").unwrap_or_default();
@@ -583,32 +583,28 @@ fn paper(layers: &Sexpr, layer: &str, taken: &[String]) -> R<String> {
     free.find(|p| p == layer).or(first).ok_or("The board has no free layer for notes. Turn one on in Board Setup".into())
 }
 impl Doc {
-    /// A clipboard with a new chart of this board's holes, and the layer it is for.
-    pub(super) fn new_chart(&self, layer: &str) -> R<(String, String)> {
-        let setup = self.section("setup").ok();
-        let layers = self.section("layers")?;
-        let layer = &paper(&layers, layer, &[])?;
-        let mut known = HashMap::new();
-        let order = self.board_holes(setup.as_ref(), &self.drills.known, &mut known)?;
-        let found: Vec<&Hole> = order.iter().flat_map(|k| &known[k]).collect();
-        let mut profile = Profile::read(setup.as_ref());
-        profile.known.extend(self.drills.given.clone());
-        let around = Around::read(setup.as_ref(), Some(&layers));
-        let chart = drill_charts::rebuilt(&drill_charts::blank(layer), &found, &mut profile, &around)?;
-        Ok((clip(&layers, chart), layer.into()))
-    }
-    /// The same with a new map. Two on one layer would cover each other.
-    pub(super) fn new_map(&self, layer: &str) -> R<(String, String)> {
+    /// A clipboard with a new drill map, chart or stackup table, and the layer it is for.
+    pub(super) fn new_drawing(&self, kind: &str, layer: &str) -> R<(String, String)> {
         let layers = self.section("layers")?;
         let mut taken = vec![];
-        for (i, _) in &self.drills.marks {
-            let n = self.expression(self.items[*i as usize])?;
-            if is_map(&n) {
-                taken.extend(n.get("layer").map(|l| l.arg(0)));
+        if kind == "drill_map" {
+            // Two on one layer would cover each other.
+            for (i, _) in &self.drills.marks {
+                let n = self.expression(self.items[*i as usize])?;
+                taken.extend(n.get("layer").filter(|_| is_map(&n)).map(|l| l.arg(0)));
             }
+            let layer = paper(&layers, layer, &taken)?;
+            return Ok((clip(&layers, new_map(&layer)), layer));
         }
-        let layer = paper(&layers, layer, &taken)?;
-        Ok((clip(&layers, new_map(&layer)), layer))
+        let layer = paper(&layers, layer, &[])?;
+        let around = Around::read(self);
+        let mut known = HashMap::new();
+        let order = self.board_holes(around.setup.as_ref(), &self.drills.known, &mut known)?;
+        let found: Vec<&Hole> = order.iter().flat_map(|k| &known[k]).collect();
+        let mut profile = Profile::read(around.setup.as_ref());
+        profile.known.extend(self.drills.given.clone());
+        let table = drill_charts::rebuilt(&drill_charts::blank(kind, &layer), &found, &mut profile, &around)?;
+        Ok((clip(&layers, table), layer))
     }
 }
 /// A map with KiCad's own settings.

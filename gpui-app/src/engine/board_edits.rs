@@ -454,7 +454,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             }
         }
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
-        "drill_chart" | "stackup_table" => return Err("Drill charts and stackup tables cannot be flipped yet".into()),
+        "drill_chart" | "stackup_table" => drill_charts::flip(n),
         "image" => pictures::mirror(n, Mirror::Horizontal)?,
         "gr_ellipse" | "gr_ellipse_arc" => ellipses::mirror(n, Mirror::Horizontal),
         "gr_arc" => swap_ends(n),

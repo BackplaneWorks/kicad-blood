@@ -36,15 +36,15 @@ impl KicadBloodPane {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).ok_or("The clipboard is empty")?;
         self.hold_clip(text)
     }
-    /// A new chart of the board's holes hangs on the pointer until it is put down.
-    pub(super) fn hold_drill_chart(&mut self) -> Result<(), String> {
+    /// A new table made from the board, of the kind `kind`, hangs on the pointer until it is put down.
+    pub(super) fn hold_table(&mut self, kind: &str, name: &str) -> Result<(), String> {
         if self.mode() != EditorMode::Pcb {
             return Err("Open a board first".into());
         }
         let sheet = self.sheet()?;
-        let (text, layer) = sheet.doc.new_drills(&sheet.tools.layer, false)?;
+        let (text, layer) = sheet.doc.new_drawing(kind, &sheet.tools.layer)?;
         self.hold_clip(text)?;
-        self.message = Some(format!("Click where the drill chart goes on {layer}"));
+        self.message = Some(format!("Click where the {name} goes on {layer}"));
         Ok(())
     }
     /// A map belongs to the whole board, so there is no place to click.
@@ -53,7 +53,7 @@ impl KicadBloodPane {
             return Err("Open a board first".into());
         }
         let sheet = self.sheet()?;
-        let (text, layer) = sheet.doc.new_drills(&sheet.tools.layer, true)?;
+        let (text, layer) = sheet.doc.new_drawing("drill_map", &sheet.tools.layer)?;
         self.apply(&[Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None }])?;
         self.message = Some(format!("The drill map is on {layer}. Move it aside or change it under Properties"));
         Ok(())
