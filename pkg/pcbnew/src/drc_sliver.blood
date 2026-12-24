@@ -165,6 +165,44 @@ priv fn index_tips(s: State, b: pcbnew.board.Board, prev: [Slot], cache: [Vec<pc
     })
 }
 
+// A second polygon can close the mouth of a notch without covering
+// the tip. KiCad checks only outer contours after merging layer copper.
+priv fn exterior_tips(s: State, b: pcbnew.board.Board, q: pcbnew.geom.Prim, l: u64, mut candidates: Vec<pcbnew.geom.P>) {
+    let layer = pcbnew.board.stack_layer(b,l)
+    let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+    let ids: Vec<u64> = []
+    for h in pcbnew.boxes.query(s.pours[l], q.bb) {
+        ids.push(s.fills[h].span.first)
+    }
+    for j in pcbnew.boxes.query(s.copper[l], q.bb) {
+        if b.items[j].kind != .Shape { continue }
+        let span = on_layer(b,j,layer)
+        for t in span.first..span.first + span.len { ids.push(t) }
+    }
+    for id in ids {
+        let a = b.geo.prims[id]
+        if !a.fill || !a.closed || a.r > 0 || a.len < 3 { continue }
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for k in a.first..a.first + a.len {
+            let v = b.geo.pts[k]
+            ring.push(pcbnew.polygon.point(v.x,v.y))
+        }
+        if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+        paths.push(move ring)
+    }
+    if paths.len() < 2 { return }
+    let outer: Vec<pcbnew.geom.P> = []
+    for ring in pcbnew.polygon.boolean(paths,[],.Union) {
+        if pcbnew.shapes.twice(ring) <= 0 { continue }
+        let contour: Vec<pcbnew.geom.P> = []
+        for v in ring { contour.push(pcbnew.geom.pt(v.x,v.y)) }
+        tips(contour,mut outer)
+    }
+    let kept: Vec<pcbnew.geom.P> = []
+    for p in candidates { if outer.contains(p) { kept.push(p) } }
+    candidates = move kept
+}
+
 priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u64]) {
     if severity(b, "copper_sliver") == "ignore" { return }
     let candidates: Vec<pcbnew.geom.P> = []
@@ -185,10 +223,19 @@ priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u
                 } else {
                     find_tips(b, i, q, mut candidates)
                 }
-                for p in candidates {
-                    for l in 0..b.copper {
-                        let layer = pcbnew.board.stack_layer(b, l)
-                        if !pcbnew.board.has(mask, layer) || hidden_tip(s, b, i, layer, p) { continue }
+                if candidates.is_empty() { continue }
+                for l in 0..b.copper {
+                    let layer = pcbnew.board.stack_layer(b, l)
+                    if !pcbnew.board.has(mask, layer) { continue }
+                    let visible: Vec<pcbnew.geom.P> = []
+                    for p in candidates {
+                        if !hidden_tip(s, b, i, layer, p) { visible.push(p) }
+                    }
+                    if visible.is_empty() { continue }
+                    if it.kind == .Shape || (it.kind == .Zone && !b.zones[it.sub].stroked_fill) {
+                        exterior_tips(s,b,q,l,mut visible)
+                    }
+                    for p in visible {
                         let name = if b.names[layer].is_empty() { pcbnew.board.layer_name(layer) } else { b.names[layer].clone() }
                         add(mut log, b, s, Violation { kind: "copper_sliver", severity: "", at: p, items: [], layer
                             description: "Copper sliver ($name)" })
