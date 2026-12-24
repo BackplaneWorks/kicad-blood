@@ -19,7 +19,7 @@ from oracle_diff import Side, C, RUNTIME, ld, fields, one
 pair = runpy.run_path(str(pkg / "kicad_ffi/router_abi_test.py"))["pair"]
 
 
-def oracle(board, ids):
+def oracle(board, ids, strict=False):
     with tempfile.TemporaryDirectory() as d:
         server = Side("oracle", [RUNTIME + "/bin/kicad-cli", "api-server"], d, str(board))
         try:
@@ -31,6 +31,8 @@ def oracle(board, ids):
             if status != "AS_OK":
                 raise RuntimeError(msg)
             body = ld(1, b"\x08\x03" + ld(4, server.file)) + b"".join(ld(2, ld(1, uid)) for uid in ids)
+            if strict:
+                body += b"\x18\x01"  # require_obtuse_angles
             status, msg, _, data = server.ask("kiapi.backplane.OptimizeTracks", body)
             if status != "AS_OK":
                 raise RuntimeError(msg)
@@ -56,9 +58,10 @@ def oracle(board, ids):
             server.p.wait(10)
 
 
-def compare(binary, board, ids, verbose):
-    ref = oracle(board, ids)
-    actual = json.loads(subprocess.check_output([binary, board.with_suffix(""), *ids]))
+def compare(binary, board, ids, verbose, strict=False):
+    ref = oracle(board, ids, strict)
+    flags = ["--strict"] if strict else []
+    actual = json.loads(subprocess.check_output([binary, board.with_suffix(""), *flags, *ids]))
     got = [actual[key] for key in ("considered", "optimized", "skipped_diff_pair", "skipped_arcs", "skipped_locked")]
     got.extend([len(actual["changed"]), sorted(actual["removed"])])
     got.append(sorted(sorted((s[k]["x"],s[k]["y"]) for k in ("a","b")) for s in actual["changed"]))
@@ -81,6 +84,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--sample", type=int, default=0, help="sample track UUIDs instead of the collinear pair")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--strict", action="store_true", help="require obtuse angles on both engines")
     args = parser.parse_args()
     if args.sample < 0:
         parser.error("--sample must be nonnegative")
@@ -94,5 +98,5 @@ if __name__ == "__main__":
                 parser.error(f"{board} contains no selectable tracks")
         else:
             ids = pair(text)[:2]
-        results.append(compare(args.binary, board, ids, args.verbose))
+        results.append(compare(args.binary, board, ids, args.verbose, args.strict))
     sys.exit(int(not all(results)))
