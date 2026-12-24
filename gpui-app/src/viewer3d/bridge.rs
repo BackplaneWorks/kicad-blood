@@ -88,7 +88,30 @@ struct CachedScene {
     info: Value,
 }
 
-static LAST_SCENE: std::sync::Mutex<Option<Arc<CachedScene>>> = std::sync::Mutex::new(None);
+static SCENES: std::sync::Mutex<Vec<Arc<CachedScene>>> = std::sync::Mutex::new(Vec::new());
+
+fn remember(scenes: &mut Vec<Arc<CachedScene>>, entry: Arc<CachedScene>) {
+    scenes.retain(|old| old.source != entry.source);
+    scenes.push(entry);
+    while scenes.len() > 4
+        || (scenes.len() > 1
+            && scenes.iter().map(|e| e.text.len()).sum::<usize>() > 96 * 1024 * 1024)
+    {
+        scenes.remove(0);
+    }
+}
+
+fn stage(line: &str) -> Option<&'static str> {
+    let (step, message) = line.strip_prefix("SEXCRANDR_STAGE:")?.split_once(':')?;
+    Some(match step {
+        "1/5" => "1 of 5 · Building board geometry…",
+        "2/5" => "2 of 5 · Preparing components…",
+        "3/5" => "3 of 5 · Mapping copper, solder mask and silkscreen…",
+        "4/5" if message.contains("cached") => "Loading cached scene…",
+        "4/5" => "4 of 5 · Finishing solder joints…",
+        _ => return None,
+    })
+}
 
 impl CachedScene {
     fn valid(&self) -> bool {
@@ -136,6 +159,14 @@ impl CachedScene {
 
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
+        Self::prepare_with_progress(board, bridge, |_| {})
+    }
+
+    pub fn prepare_with_progress(
+        board: &Board3dSummary,
+        bridge: SexcrandrBridge,
+        progress: impl Fn(&'static str) + Send,
+    ) -> Result<Self> {
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-studio-").tempdir()?);
         let bin = bridge.command()?.get_program().to_owned();
         let helper = env::var_os("BACKPLANE_SEXCRANDR_PREP")
@@ -173,7 +204,10 @@ impl Scene {
         if !saved {
             fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
         }
-        let cached = LAST_SCENE.lock().ok().and_then(|slot| slot.clone());
+        let cached = SCENES
+            .lock()
+            .ok()
+            .and_then(|slot| slot.iter().find(|e| e.source == source).cloned());
         let hit = cached.filter(|entry| {
             saved
                 && entry.source == source
@@ -222,16 +256,37 @@ impl Scene {
             if let Some(cli) = env::var_os("KICAD_CLI") {
                 cmd.arg("--kicad-cli").arg(cli);
             }
-            let out = cmd
-                .output()
+            use std::{
+                io::{BufRead, BufReader},
+                process::Stdio,
+            };
+            let mut child = cmd
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .context("Starting SexyRendr scene preparation")?;
+            let stderr = child.stderr.take().unwrap();
+            // Read both pipes concurrently. Ignore unrelated diagnostics on success.
+            let (out, detail) = std::thread::scope(|scope| {
+                let reader = scope.spawn(move || {
+                    let mut detail = None;
+                    for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                        let line = String::from_utf8_lossy(&line);
+                        if let Some(message) = stage(&line) {
+                            progress(message);
+                        } else if !line.trim().is_empty() {
+                            detail = Some(line.into_owned());
+                        }
+                    }
+                    detail
+                });
+                (child.wait_with_output(), reader.join().unwrap_or_default())
+            });
+            let out = out?;
             ensure!(
                 out.status.success(),
                 "{}",
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("Scene preparation failed")
+                detail.as_deref().unwrap_or("Scene preparation failed")
             );
             serde_json::from_slice::<Value>(&out.stdout)?
         };
@@ -256,13 +311,16 @@ impl Scene {
                 ),
                 "Unexpected cache path"
             );
-            if let Ok(mut slot) = LAST_SCENE.lock() {
-                *slot = Some(Arc::new(CachedScene {
-                    source,
-                    helper,
-                    text: board.text.clone(),
-                    info,
-                }));
+            if let Ok(mut slot) = SCENES.lock() {
+                remember(
+                    &mut slot,
+                    Arc::new(CachedScene {
+                        source,
+                        helper,
+                        text: board.text.clone(),
+                        info,
+                    }),
+                );
             }
             if let Some(reference) = &board.highlight {
                 // Copy only the texture being marked. Keep the shared cache immutable,
@@ -479,6 +537,38 @@ pub fn capture_3d_png(
 mod tests {
     use super::*;
     #[test]
+    fn progress_distinguishes_cache_hits_and_diagnostics() {
+        assert_eq!(
+            stage("SEXCRANDR_STAGE:4/5:Loaded cached PCB scene..."),
+            Some("Loading cached scene…")
+        );
+        assert!(
+            stage("SEXCRANDR_STAGE:2/5:Export")
+                .unwrap()
+                .contains("components")
+        );
+        assert_eq!(stage("Error: export failed"), None);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_and_replaces_reopened_board() {
+        let mut scenes = vec![];
+        for name in ["a", "b", "c", "d", "a", "e"] {
+            remember(
+                &mut scenes,
+                Arc::new(CachedScene {
+                    source: name.into(),
+                    helper: "cli.py".into(),
+                    text: "".into(),
+                    info: Value::Null,
+                }),
+            );
+        }
+        assert_eq!(scenes.len(), 4);
+        assert_eq!(scenes[0].source, Path::new("c"));
+        assert_eq!(scenes[2].source, Path::new("a"));
+    }
+    #[test]
     fn unavailable_never_generates_a_placeholder() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("still.png");
@@ -581,7 +671,13 @@ fn native_png_capture() {
     let second = Scene::prepare(&board, bridge).unwrap();
     eprintln!("Scene reopen: {:?}", start.elapsed());
     assert_eq!(first.manifest, second.manifest);
-    assert!(LAST_SCENE.lock().unwrap().as_ref().unwrap().valid());
+    assert!(
+        SCENES
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.source == path && s.valid())
+    );
     let report = capture_3d_png(&board, &SexcrandrBridge::discover(), &request, &out).unwrap();
     assert_eq!((report.width, report.height), (960, 640));
     let img = image::open(out).unwrap().to_rgb8();

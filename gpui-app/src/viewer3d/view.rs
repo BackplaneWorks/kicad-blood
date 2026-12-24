@@ -83,10 +83,21 @@ impl Viewer3dView {
         self.preparing = true;
         self.status = "Preparing board…".into();
         let board = self.board.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { Scene::prepare(&board, SexcrandrBridge::discover()) });
+        let (tx, rx) = async_channel::bounded(8);
+        let task = cx.background_executor().spawn(async move {
+            Scene::prepare_with_progress(&board, SexcrandrBridge::discover(), move |message| {
+                let _ = tx.try_send(message);
+            })
+        });
         cx.spawn(async move |this, cx| {
+            while let Ok(message) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if !this.dirty {
+                        this.status = message.into();
+                        cx.notify();
+                    }
+                });
+            }
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.preparing = false;
@@ -108,7 +119,7 @@ impl Viewer3dView {
         let (studio, events) = Studio::start(scene)?;
         self.layers = [true, true, true, false];
         self.studio = Some(studio);
-        self.status = "Starting SexyRendr…".into();
+        self.status = "5 of 5 · Starting the 3D viewer…".into();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this
