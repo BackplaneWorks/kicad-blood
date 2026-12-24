@@ -1237,6 +1237,7 @@ pub fn shifted(shape: &Shape, [dx, dy]: XY) -> Shape {
         Shape::Circle(p, r, w) => Shape::Circle(m(p), *r, *w),
         Shape::Polygon(v, w) => Shape::Polygon(v.iter().map(m).collect(), *w),
         Shape::Text(p, s, h, a) => Shape::Text(m(p), s.clone(), *h, *a),
+        Shape::Strokes(lines, w) => Shape::Strokes(lines.iter().map(|l| l.iter().map(m).collect()).collect(), *w),
         Shape::Rect(p, s, a, r) => Shape::Rect(m(p), *s, *a, *r),
         Shape::Arc(p, r, a, s, w) => Shape::Arc(m(p), *r, *a, *s, *w),
     }
