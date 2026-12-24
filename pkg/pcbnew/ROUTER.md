@@ -509,7 +509,26 @@ Use an empty removal list for additions, and an empty addition list to
 undo them. The operation checks IDs, geometry and nets before mutation.
 It scans the existing item IDs on addition, reuses the packed base tree,
 and invalidates spatial, connectivity and cached property bindings.
-It cannot remove items that were present when the snapshot was opened.
+Boards with table cells require reopening after append because the
+reader places cells at the end of the item list.
+
+For deletions of original tracks, call `pcbnew.router.delete_tracks(mut snap, ids)`
+with the committed removals only. This accepts unlocked, ungrouped
+straight tracks when each named net already occurs on an earlier
+surviving item. Use `splice_tracks` for deletion of an appended suffix.
+The two operations use separate batches. Deleting original tracks
+compacts the item list and remaps footprint ranges, tables, targets,
+generated groups and live obstacles. Resolve item numbers again after
+success. The plain packed tree retains retired entries and unused
+primitives until the snapshot closes. The next configured query rebuilds
+its rule state. Undo of an original deletion still requires reopening.
+
+The deletion replay removed 64 original tracks per board in a private
+document and compared with a fresh parse. All remaining item UUIDs and
+net numbers agreed in order, as did 384 collision responses. Removing
+the tracks from the snapshot took 0.141 ms on FCC, 0.217 ms on FM1 and
+4.809 ms on QPP in one run, excluding document updates and subsequent
+rule preparation.
 
 The [reshape probe](../router_probe/src/reshape.blood) appended 64 tracks
 per board, removed them and reshaped 64 existing tracks. It compared
