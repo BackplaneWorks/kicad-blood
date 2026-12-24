@@ -1,0 +1,43 @@
+namespace kicad_cli.paths
+
+// Generated artifacts can be exported again after power loss. Publish each
+// by rename without syncing the disk twice per layer. As with Fs.write,
+// new files are private and replacements keep the old file's access bits.
+priv fn publish(path: str, content: str) -> bool needs { std.sys.Fs } {
+    if !ensure_parent(path) { return false }
+    let mode: u32 = 384
+    if (try std.sys.Fs.stat(path)).ok() is .Some(old) {
+        if old.kind == .File && old.mode != 0 { mode = old.mode.to_u32() & 511 }
+    }
+    let seed = std.sys.Fs.temp_seed(path)
+    for i in 0..16 {
+        let tmp = join(parent(path), ".export-${seed.0}-${seed.1}-$i")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) catch {
+            std.sys.IoError { kind, .. } => { if kind == .Exists { continue }; return false }
+        }
+        let written = (try std.sys.Fs.write_all(fd, std.bytes.of_str(content))).is_ok()
+        let closed = (try std.sys.Fs.close(move fd)).is_ok()
+        if written && closed && (try std.sys.Fs.rename(tmp, path)).is_ok() { return true }
+        std.sys.Fs.remove(tmp) ?? ()
+        return false
+    }
+    false
+}
+
+/// Atomic output for generated text files only. Keep durable writes for user documents.
+pub fn write_export(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if publish(path, content) { return true }
+    std.sys.Stdio.eprintln("error: failed to write $path")
+    false
+}
+
+test "generated files replace previous output and failed renames leave no temporary files" {
+    provide { std.sys.MemFs() } {
+        assert publish("/out/layer.gbr", "old text")
+        assert publish("/out/layer.gbr", "new")
+        assert std.sys.Fs.read_text("/out/layer.gbr")? == "new"
+        std.sys.Fs.make_dir_all("/out/dir")?
+        assert !publish("/out/dir", "invalid")
+        assert std.sys.Fs.list("/out")?.len() == 2
+    }
+}
