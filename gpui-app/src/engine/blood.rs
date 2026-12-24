@@ -1465,6 +1465,9 @@ impl Session for Doc {
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)
     }
+    fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::nearest_open(self, ids)
+    }
     fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::facing(self, ids)
     }

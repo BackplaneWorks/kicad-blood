@@ -100,6 +100,10 @@ impl Net {
     }
     /// `from` and the tracks and vias reached from it. Its own pads do not stop it.
     fn grow(&self, from: &[u32], reach: Reach) -> HashSet<u32> {
+        self.walk(from, reach).0
+    }
+    /// The same, and all that was met on the way, pads too.
+    fn walk(&self, from: &[u32], reach: Reach) -> (HashSet<u32>, HashSet<u32>) {
         let from: Vec<usize> = from.iter().filter_map(|o| self.by_owner.get(o).copied()).collect();
         let is = |i: usize, kind: u32| self.pieces[i].kind == kind;
         let mut out: HashSet<usize> = from.iter().copied().filter(|&i| !is(i, KB_ITEM_PAD)).collect();
@@ -153,11 +157,31 @@ impl Net {
                 open.append(&mut next);
             }
         }
-        out.into_iter().map(|i| self.pieces[i].owner).collect()
+        seen.extend(from);
+        let owners = |all: HashSet<usize>| all.into_iter().map(|i| self.pieces[i].owner).collect();
+        (owners(out), owners(seen))
     }
 }
 
 impl Doc {
+    /// For each of these pads, tracks and vias, by their place in the list of items, what it is
+    /// joined to by copper other than zones, itself included.
+    pub(super) fn joined_to(&mut self, items: &[u32]) -> R<Vec<HashSet<u32>>> {
+        let name = |doc: &Self, i: u32| -> R<String> {
+            let t = doc.items.get(i as usize).ok_or("Invalid item")?;
+            Ok(doc.text_at(t.net_off, t.net_len)?.to_owned())
+        };
+        let mut nets: HashMap<String, Net> = HashMap::new();
+        for &i in items {
+            nets.entry(name(self, i)?).or_insert_with(|| Net::new(NEAR));
+        }
+        self.each_copper(|net, item, owner, t| {
+            if let (Some(net), KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_PAD) = (nets.get_mut(net), t.kind) {
+                net.add(owner, t.kind, Copper::new(item, owner, t.kind));
+            }
+        })?;
+        items.iter().map(|&i| Ok(nets[&name(self, i)?].walk(&[i], Reach::Everything).1)).collect()
+    }
     /// The tracks and vias reached from these items: exactly `reach` far, or with `None` as far as
     /// the first step that adds something.
     pub(super) fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {

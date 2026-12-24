@@ -192,6 +192,44 @@ impl Doc {
     }
 
     /// The footprints that these still have to be joined to, by the lines of the ratsnest.
+    pub(super) fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        let from: HashSet<u64> = ids.iter().copied().collect();
+        let copper = |t: &Raw| matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA) && t.net_len > 0;
+        let sources: Vec<u32> = (0..self.items.len()).filter(|&i| from.contains(&self.ids[i]) && copper(&self.items[i])).map(|i| i as u32).collect();
+        let mut nets = HashSet::new();
+        for &i in &sources {
+            let t = self.items[i as usize];
+            nets.insert(self.text_at(t.net_off, t.net_len)?.to_owned());
+        }
+        // What is at both ends of each open connection on these nets, and how long it is.
+        let mut lines: Vec<([Vec<u32>; 2], f64)> = vec![];
+        for open in self.unrouted()?.into_iter().filter(|o| nets.contains(&o.net)) {
+            for [a, b] in open.lines {
+                let mut ends = [vec![], vec![]];
+                for (end, p) in ends.iter_mut().zip([a, b]) {
+                    for i in self.hits(p, 0.0005)? {
+                        let t = self.items.get(i as usize).ok_or("Invalid hit")?;
+                        if copper(t) && self.text_at(t.net_off, t.net_len)? == open.net {
+                            end.push(i);
+                        }
+                    }
+                }
+                lines.push((ends, (a[0] - b[0]).hypot(a[1] - b[1])));
+            }
+        }
+        lines.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut out = vec![];
+        for own in self.joined_to(&sources)? {
+            let part = lines.iter().find_map(|(ends, _)| {
+                let [a, b] = [0, 1].map(|k| ends[k].iter().any(|i| own.contains(i)));
+                let there = &ends[if a == b { return None } else { usize::from(a) }];
+                let pad = there.iter().find(|i| self.items[**i as usize].kind == KB_ITEM_PAD)?;
+                Some(self.ids[*pad as usize]).filter(|id| !from.contains(id))
+            });
+            out.extend(part.filter(|id| !out.contains(id)));
+        }
+        Ok(out)
+    }
     pub(super) fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         let from: HashSet<u64> = ids.iter().copied().collect();
         let mut out = BTreeSet::new();
@@ -258,6 +296,30 @@ mod tests {
         assert_eq!(next_free("LOGO", &mut taken), "LOGO1");
     }
 
+    /// On KICAD_TEST_BOARD, best without its tracks: a part's nearest open neighbours are the
+    /// other ends of the shortest line at each of its pads.
+    #[test]
+    #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+    fn the_nearest_open_parts_on_a_real_board() {
+        let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+        let bare = !doc.lines().unwrap().iter().any(|l| matches!(l.class, Class::Track | Class::Through));
+        let parts = doc.spots(&[], true).unwrap();
+        let (mut all, mut some) = (0, 0);
+        for part in &parts {
+            let near = doc.nearest_open(&[part.id]).unwrap();
+            let facing = doc.facing(&[part.id]).unwrap();
+            assert!(!near.contains(&part.id));
+            if bare {
+                assert!(near.iter().all(|id| facing.contains(id)), "{:?}", part.reference);
+                assert_eq!(near.is_empty(), facing.is_empty(), "{:?}", part.reference);
+            }
+            all += near.len();
+            some += usize::from(!near.is_empty());
+            let name = |id: &u64| parts.iter().find(|p| p.id == *id).and_then(|p| p.reference.clone()).unwrap_or_default();
+            eprintln!("{} {:.3} {:.3}: {}", name(&part.id), part.at[0], part.at[1], near.iter().map(name).collect::<Vec<_>>().join(" "));
+        }
+        eprintln!("result: {some} of {} parts have {all} open neighbours, bare {bare}", parts.len());
+    }
     /// On KICAD_TEST_BOARD: a ring of copies of everything of a kind, then moves with a turn, and
     /// undo to the byte. The board in KICAD_TEST_OUT is for KiCad to read.
     #[test]

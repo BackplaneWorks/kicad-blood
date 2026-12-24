@@ -449,6 +449,7 @@ trait Session {
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
+    fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
@@ -957,6 +958,11 @@ impl Document {
     pub fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String> {
         let _turn = self.turn()?;
         self.engine.figure(id)
+    }
+    /// For each pad, track and via of these, the footprint that its shortest open connection leads to.
+    pub fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.nearest_open(ids)
     }
     /// The footprints at the other end of the ratsnest from these.
     pub fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {

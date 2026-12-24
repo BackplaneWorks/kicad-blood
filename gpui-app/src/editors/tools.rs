@@ -502,6 +502,17 @@ pub struct Tools {
     cursor: XY,
     /// The mouse has been here, so `cursor` is real.
     seen: bool,
+    /// What is still to be carried, one after another, and where each is now.
+    each: Option<Each>,
+    /// The selection in the order in which it was chosen, as of the last press.
+    chosen_in: Vec<u64>,
+}
+
+/// Things that are carried one after another, each with its position and its name.
+struct Each {
+    items: Vec<(u64, XY, String)>,
+    /// The one after the one that is carried now.
+    next: usize,
 }
 
 impl Default for Tools {
@@ -529,6 +540,8 @@ impl Default for Tools {
             straight_first: true,
             cursor: [0.; 2],
             seen: false,
+            each: None,
+            chosen_in: vec![],
         }
     }
 }
@@ -672,6 +685,7 @@ impl Tools {
         self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. })
     }
     pub fn set_mode(&mut self, mode: Mode) {
+        self.each = None;
         self.phase = Phase::Idle;
         self.lead = None;
         self.pair_lead = None;
@@ -681,6 +695,7 @@ impl Tools {
 
     /// Escape: drop the operation, then the tool, then the selection, one per press.
     pub fn cancel(&mut self) {
+        self.each = None;
         if self.busy() {
             self.phase = Phase::Idle;
         } else if self.mode != Mode::Select {
@@ -717,6 +732,44 @@ impl Tools {
         if self.ensure_selection(doc) {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
+    }
+    /// Ctrl+M: these follow the cursor one after another, each by its own position.
+    pub fn carry_each(&mut self, items: Vec<(u64, XY, String)>) {
+        self.set_mode(Mode::Select);
+        self.each = Some(Each { items, next: 0 });
+        self.carry_next();
+    }
+    fn carry_next(&mut self) {
+        let Some(each) = &mut self.each else { return };
+        let Some(&(id, from, _)) = each.items.get(each.next) else { return self.each = None };
+        each.next += 1;
+        {
+            self.selection = [id].into_iter().collect();
+            // It comes to the cursor, wherever that is first seen.
+            self.seen = true;
+            self.phase = Phase::Carry { from, to: self.cursor, drag: false, picked: true, copy: false };
+        }
+    }
+    /// Tab: this one stays where it was, and the next is carried. False when nothing waits in line.
+    pub fn skip(&mut self) -> bool {
+        let waits = self.each.is_some();
+        if waits {
+            self.phase = Phase::Idle;
+            self.carry_next();
+        }
+        waits
+    }
+    /// What is carried now when things are carried one after another: its name, which it is, of how many.
+    pub fn in_line(&self) -> Option<(&str, usize, usize)> {
+        self.each.as_ref().and_then(|e| Some((e.items.get(e.next.checked_sub(1)?)?.2.as_str(), e.next, e.items.len())))
+    }
+    /// The selection, first chosen first. What one marquee took in is in no special order.
+    pub fn in_order(&mut self) -> Vec<u64> {
+        let Self { chosen_in, selection, .. } = self;
+        chosen_in.retain(|id| selection.contains(id));
+        let new: Vec<_> = selection.iter().filter(|id| !chosen_in.contains(id)).copied().collect();
+        chosen_in.extend(new);
+        chosen_in.clone()
     }
     /// Ctrl+V: `shapes`, drawn from `text`, follow the cursor until a click.
     pub fn hold(&mut self, text: String, shapes: Vec<Item>, from: XY) {
@@ -1040,7 +1093,13 @@ impl Tools {
     /// Left button down. `raw` is the pointer for picking, `at` the same point on the grid.
     pub fn down(&mut self, raw: XY, at: XY, clicks: usize, mods: Mods, doc: &mut dyn Picker) -> Vec<Edit> {
         self.point(at);
+        self.in_order();
         if let Phase::Carry { picked: true, .. } = self.phase {
+            // The first click of the two put the one before down and took this one up.
+            if clicks > 1 && self.each.as_ref().is_some_and(|e| e.next > 1) {
+                self.cancel();
+                return vec![];
+            }
             return self.drop_carried();
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
@@ -1304,6 +1363,7 @@ impl Tools {
             return vec![];
         };
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
+        self.carry_next();
         if same(delta, [0.; 2]) && !copy {
             return vec![];
         }
@@ -1331,6 +1391,10 @@ impl Tools {
 
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
+        if self.each.is_some() {
+            self.cancel();
+            return vec![];
+        }
         match (std::mem::replace(&mut self.phase, Phase::Idle), &self.mode) {
             (Phase::Path { points }, Mode::Wire { bus }) => {
                 let points = simplify(&points);
@@ -1666,6 +1730,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn items_are_carried_one_after_another() {
+        let (mut t, mut doc, none) = (Tools::default(), Fake, Mods::default());
+        t.point([3., 3.]);
+        let two = || vec![(1, [0., 0.], "R1".to_string()), (2, [10., 0.], "R2".to_string())];
+        t.carry_each(two());
+        assert_eq!((t.ids(), t.carried(), t.in_line()), (vec![1], Some([3., 3.]), Some(("R1", 1, 2))));
+        assert_eq!(t.down([4., 0.], [4., 0.], 1, none, &mut doc), [Edit::Move { ids: vec![1], delta: [4., 0.] }]);
+        // Where it is already it stays, and the next one is not left out.
+        assert_eq!((t.ids(), t.carried()), (vec![2], Some([-6., 0.])));
+        assert!(t.down([10., 0.], [10., 0.], 1, none, &mut doc).is_empty());
+        assert!(!t.busy());
+        // Esc leaves this one and the rest.
+        t.carry_each(two());
+        t.cancel();
+        assert!(!t.busy() && t.down([4., 9.], [4., 9.], 1, none, &mut doc).is_empty() && t.carried().is_none());
+        // A double click puts one down and stops there, whatever was taken up in between.
+        t.carry_each(two());
+        assert_eq!(t.down([4., 0.], [4., 0.], 1, none, &mut doc).len(), 1);
+        assert!(t.down([4., 0.], [4., 0.], 2, none, &mut doc).is_empty() && !t.busy() && t.in_line().is_none());
+        // Tab leaves the first where it was; after the last there is nothing to skip.
+        t.carry_each(two());
+        assert!(t.skip() && t.in_line() == Some(("R2", 2, 2)));
+        assert!(t.skip() && !t.busy() && !t.skip());
+        t.carry_each(two());
+        assert!(t.finish().is_empty() && !t.busy() && t.in_line().is_none());
+    }
+    #[test]
+    fn the_order_of_choosing_is_kept() {
+        let mut t = Tools::default();
+        for id in [7, 3, 5] {
+            t.selection.insert(id);
+            t.in_order();
+        }
+        assert_eq!(t.in_order(), [7, 3, 5]);
+        t.selection.remove(&3);
+        t.in_order();
+        t.selection.extend([9, 3]);
+        assert_eq!(t.in_order(), [7, 5, 3, 9]);
+    }
     #[test]
     fn dragging_moves_and_a_click_does_not() {
         let mut t = Tools::default();

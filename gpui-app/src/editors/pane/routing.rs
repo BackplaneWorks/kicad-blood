@@ -146,6 +146,46 @@ impl KicadBloodPane {
         self.message = Some(if n == 0 { "No other part is at the end of its open connections".into() } else { format!("{} more to connect to", many(n, "part")) });
         Ok(())
     }
+    /// Shift+O: for each pad of the selection the nearest part that it is still to be connected to.
+    /// They are carried one after another.
+    pub(super) fn grab_unconnected(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let (sheet, filter) = self.board()?;
+        let (mut found, mut held) = (vec![], 0);
+        for id in sheet.doc.nearest_open(&ids)? {
+            let (kind, locked) = sheet.doc.kind(id)?;
+            if filter.allows_kind(&kind, locked) { found.push(id) } else { held += 1 }
+        }
+        if found.is_empty() {
+            return Err(if held > 0 { "The parts at its open connections are locked, or the selection filter keeps them out" } else { "No other part is at the end of its open connections" }.into());
+        }
+        self.carry(found)
+    }
+    /// Ctrl+M: the selected items one after another.
+    pub(super) fn move_each(&mut self) -> Result<(), String> {
+        self.at_hand()?;
+        self.leave_locked()?;
+        let ids = self.sheet()?.tools.in_order();
+        self.carry(ids)
+    }
+    fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let mut spots = sheet.doc.spots(&ids, false)?;
+        spots.sort_by_key(|s| ids.iter().position(|id| *id == s.id));
+        if spots.is_empty() {
+            return Err("Nothing here can be moved by itself".into());
+        }
+        let mut line = vec![];
+        for s in spots {
+            let name = match s.reference.filter(|r| !r.is_empty()) {
+                Some(name) => name,
+                None => format!("the {}", sheet.doc.kind(s.id)?.0),
+            };
+            line.push((s.id, s.at, name));
+        }
+        sheet.tools.carry_each(line);
+        Ok(())
+    }
     /// All tracks and vias on the nets of the selection, in or out of it.
     pub(super) fn select_net(&mut self, on: bool) -> Result<(), String> {
         let ids = self.at_hand()?;
