@@ -95,6 +95,81 @@ impl Views {
     }
 }
 
+/// Only reference-scope filters search unit-qualified names. The package row
+/// always uses the base designator, including when just one unit was placed.
+pub(super) struct UnitNames(super::HashMap<String, super::HashMap<u32, String>>);
+
+impl UnitNames {
+    pub(super) fn from_sheet(sheet: &super::Sexpr) -> Self {
+        let mut library = super::HashMap::new();
+        for def in sheet
+            .get("lib_symbols")
+            .into_iter()
+            .flat_map(|lib| lib.all("symbol"))
+        {
+            let mut names = super::HashMap::new();
+            let mut multi = false;
+            for body in def.all("symbol") {
+                let Some(unit) = body
+                    .arg(0)
+                    .rsplit('_')
+                    .nth(1)
+                    .and_then(|v| v.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                multi |= unit > 1;
+                if let Some(name) = body.get("unit_name") {
+                    names.insert(unit, name.arg(0));
+                }
+            }
+            if multi {
+                library.insert(def.arg(0), names);
+            }
+        }
+        Self(library)
+    }
+
+    pub(super) fn full(
+        &self,
+        id: &str,
+        reference: &str,
+        unit: u32,
+        settings: &Value,
+    ) -> Option<String> {
+        let names = self.0.get(id)?;
+        if unit == 0 {
+            return None;
+        }
+        let code = |key: &str| {
+            settings[key]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(char::from_u32)
+        };
+        let mut name = reference.to_owned();
+        if let Some(sep) = code("subpart_id_separator").filter(|c| *c != '\0') {
+            name.push(sep);
+        }
+        let first = code("subpart_first_id").unwrap_or('A');
+        if let Some(custom) = names.get(&unit) {
+            name.push_str(custom);
+        } else if first.is_ascii_digit() {
+            name.push_str(&unit.to_string());
+        } else {
+            let pos = name.len();
+            let base = if first == 'a' { b'a' } else { b'A' };
+            let mut n = unit;
+            while n > 0 {
+                n -= 1;
+                name.insert(pos, (base + (n % 26) as u8) as char);
+                n /= 26;
+            }
+        }
+        Some(name)
+    }
+}
+
 pub(super) fn filter(text: &str) -> Option<regex::Regex> {
     if text.is_empty() {
         return None;
@@ -112,7 +187,14 @@ impl Table {
     pub(super) fn matches_view(&self, p: usize, shown: &[usize], pattern: &regex::Regex) -> bool {
         let matches = |c| pattern.is_match(self.of_part(p, c));
         match self.views.scope {
-            Scope::Reference => pattern.is_match(&self.parts[p].reference),
+            Scope::Reference => {
+                let part = &self.parts[p];
+                if part.unit_refs.is_empty() {
+                    pattern.is_match(&part.reference)
+                } else {
+                    part.unit_refs.iter().any(|name| pattern.is_match(name))
+                }
+            }
             Scope::Visible => shown.iter().copied().any(matches),
             Scope::All => (0..self.columns.len()).any(matches),
         }
@@ -389,5 +471,68 @@ mod tests {
         assert!(crate::engine::replace_unchanged(&path, &t.views.original, b"{}").is_err());
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["schematic"]["bom_presets"][1]["name"], "Procurement");
+    }
+}
+
+#[cfg(test)]
+mod units {
+    use super::super::{collect_project, sexpr};
+    use super::{Scope, Table, UnitNames, json};
+    #[test]
+    fn one_placed_unit_uses_its_own_instance_and_style() {
+        let schematic=sexpr::parse(r#"(kicad_sch
+          (lib_symbols (symbol "x:Logic" (symbol "Logic_1_1") (symbol "Logic_2_1" (unit_name "OUT"))))
+          (symbol (lib_id "x:Logic") (unit 1) (uuid "g") (property "Reference" "U1")
+           (instances (project "p" (path "/a" (reference "U1") (unit 1)) (path "/b" (reference "U2") (unit 2))))))"#).unwrap();
+        let names = UnitNames::from_sheet(&schematic);
+        let settings = json!({"subpart_first_id":49,"subpart_id_separator":46});
+        assert_eq!(
+            names.full("x:Logic", "U1", 1, &settings).as_deref(),
+            Some("U1.1")
+        );
+        assert_eq!(
+            names.full("x:Logic", "U1", 27, &json!({})).as_deref(),
+            Some("U1AA")
+        );
+        let (symbols, parts) = collect_project(
+            &[("s".into(), schematic)],
+            |_| vec!["/a".into(), "/b".into()],
+            "p",
+            &settings,
+        );
+        let mut table = Table::new(
+            "s".into(),
+            symbols,
+            parts,
+            &json!({"filter_string":"u2.out"}),
+        );
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.parts[table.rows[0].parts[0]].reference, "U2");
+        table.views.scope = Scope::Visible;
+        table.arrange();
+        assert!(table.rows.is_empty());
+    }
+    #[test]
+    #[ignore = "KB_TEST_POWER points to Quad Power Profiler power.kicad_sch"]
+    fn five_comparator_units_one_package() {
+        let file = std::path::PathBuf::from(std::env::var_os("KB_TEST_POWER").unwrap());
+        let sheet = sexpr::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let (symbols, parts) = collect_project(
+            &[(file.clone(), sheet)],
+            |_| vec!["".into()],
+            "quad_power_profiler",
+            &json!({}),
+        );
+        let mut table = Table::new(file, symbols, parts, &json!({}));
+        for (key, n) in [("U1208B", 1), ("U1208E", 1), ("U1208F", 0), ("R1201A", 0)] {
+            table.filter = key.into();
+            table.arrange();
+            assert_eq!(table.rows.len(), n, "{key}");
+            if n == 1 {
+                let part = &table.parts[table.rows[0].parts[0]];
+                assert_eq!(part.reference, "U1208");
+                assert_eq!(part.symbols.len(), 5);
+            }
+        }
     }
 }
