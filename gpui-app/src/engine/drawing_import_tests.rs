@@ -149,3 +149,33 @@ fn svg_text_follows_viewbox_and_nested_transforms() {
         assert!(made(&b, board, 0.).items.len() >= 3);
     }
 }
+
+#[test]
+fn dimensions_use_the_saved_picture_not_the_definition_point() {
+    let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 arrow 0 SOLID 10 0 20 0 11 1 21 1 12 1 22 -1 13 1 23 -1 0 ENDBLK \
+        0 BLOCK 2 *D1 0 POINT 8 Defpoints 10 99 20 99 0 LINE 10 2 20 4 11 14 21 4 \
+        0 INSERT 2 arrow 10 2 20 4 0 MTEXT 1 12mm 10 8 20 5 40 1 0 ENDBLK 0 ENDSEC \
+        0 SECTION 2 ENTITIES 0 DIMENSION 8 dims 2 *D1 10 12 20 7 12 1 22 2 50 90 0 ENDSEC 0 EOF"
+        .split_whitespace().collect::<Vec<_>>().join("\n");
+    let d = dxf::read(text.as_bytes(), 1.).unwrap();
+    assert!(d.left_out.is_empty());
+    assert_eq!(d.pieces.len(), 3);
+    assert!(d.pieces.iter().all(|p| p.layer == "dims"));
+    assert_eq!(d.pieces[0].shape, Shape::Bit(Bit::Line([3., -6.], [15., -6.])));
+    let Shape::Area(rings, _) = &d.pieces[1].shape else { panic!() };
+    assert_eq!(rings[0].len(), 3);
+    assert_eq!(rings[0][0], Bit::Line([3., -6.], [4., -7.]));
+    let Shape::Text(t) = &d.pieces[2].shape else { panic!() };
+    assert_eq!(t.text, "12mm");
+    near(t.at, [9., -7.]);
+    for board in [true, false] {
+        assert_eq!(made(&d, board, 0.).items.len(), 3);
+    }
+}
+
+#[test]
+fn missing_dimension_picture_is_reported() {
+    let d = dxf_of("0 DIMENSION 2 *D2 10 12 20 7");
+    assert_eq!(d.left_out["dimensions without graphics"], 1);
+    assert!(d.pieces.is_empty());
+}
