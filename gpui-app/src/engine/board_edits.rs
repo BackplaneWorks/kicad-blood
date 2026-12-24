@@ -40,11 +40,58 @@ fn map_points(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
                 v[1] = num(p[0]);
                 v[2] = num(p[1]);
             }
-        } else if !matches!(c.key(), "hatch_position" | "effects" | "stroke") {
+        } else if !matches!(c.key(), "hatch_position" | "effects" | "stroke" | "render_cache") {
             map_points(c, f);
         }
     }
 }
+
+/// Transform every `(xy x y)` point inside a `(render_cache ...)` block in board coordinates.
+fn map_render_cache(rc: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
+    let Sexpr::List(items) = rc else { return };
+    for c in items.iter_mut() {
+        if c.key() == "xy" {
+            if let (Some(x), Some(y)) = (c.num(0), c.num(1)) {
+                let p = f([x, y]);
+                let v = c.items_mut();
+                v[1] = num(p[0]);
+                v[2] = num(p[1]);
+            }
+        } else {
+            map_render_cache(c, f);
+        }
+    }
+}
+
+/// Update the cached draw rotation angle stored at `(render_cache "<text>" <angle> ...)`.
+fn update_render_cache_angle(rc: &mut Sexpr, f: impl Fn(f64) -> f64) {
+    if rc.items().len() > 2 && rc.num(1).is_some() {
+        let a = turned(f(rc.num(1).unwrap_or(0.)));
+        rc.items_mut()[2] = a;
+    }
+}
+
+/// Whether KiCad would auto-flip a footprint text by 180° to keep it upright at `angle`.
+fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
+    if n.flag("unlocked") {
+        return false;
+    }
+    let mut a = angle.rem_euclid(360.);
+    if a > 180. {
+        a -= 360.;
+    }
+    !(a > -90. && a <= 90.)
+}
+
+/// Rotate a board-space point CCW by `deg` degrees around `origin` (KiCad Y-down coordinates).
+fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
+    let (s, c) = deg.to_radians().sin_cos();
+    move |p: XY| {
+        let [dx, dy] = [p[0] - origin[0], p[1] - origin[1]];
+        [origin[0] + dx * c + dy * s, origin[1] - dx * s + dy * c]
+    }
+}
+
 fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
     if n.key() == "footprint" {
         for c in n.items_mut() {
@@ -61,12 +108,24 @@ fn move_to(n: &mut Sexpr, f: &dyn Fn(XY) -> XY) {
                         c.set(list("translate", f(p).map(num)));
                     }
                 }
+                "property" | "fp_text" | "fp_text_box" => {
+                    if let Some(rc) = c.get_mut("render_cache") {
+                        map_render_cache(rc, f);
+                    }
+                }
                 _ => {}
             }
         }
         return;
     }
-    n.items_mut().retain(|c| c.key() != "render_cache");
+    if let Some(rc) = n.get_mut("render_cache") {
+        map_render_cache(rc, f);
+    }
+    if let Some(t) = n.get_mut("gr_text") {
+        if let Some(rc) = t.get_mut("render_cache") {
+            map_render_cache(rc, f);
+        }
+    }
     map_points(n, f);
 }
 pub(super) fn shift(n: &mut Sexpr, [dx, dy]: XY) {
@@ -270,19 +329,30 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 flip_pad(c);
             }
             "property" | "fp_text" => {
-                c.items_mut().retain(|c| c.key() != "render_cache");
                 map_points(c, &up);
                 map_angle(c, |a| -a);
                 flip_text(c);
+                let new_angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+                if keeps_upright_flip(c, new_angle) {
+                    c.items_mut().retain(|c| c.key() != "render_cache");
+                } else if let Some(rc) = c.get_mut("render_cache") {
+                    update_render_cache_angle(rc, |a| -a);
+                }
             }
             "fp_text_box" => {
-                c.items_mut().retain(|c| c.key() != "render_cache");
                 map_points(c, &up);
+                let mut new_angle = 0.;
                 if let Some(a) = c.get_mut("angle") {
-                    let v = turned(-a.num(0).unwrap_or(0.));
+                    new_angle = -a.num(0).unwrap_or(0.);
+                    let v = turned(new_angle);
                     a.items_mut()[1] = v;
                 }
                 flip_text(c);
+                if keeps_upright_flip(c, new_angle) {
+                    c.items_mut().retain(|c| c.key() != "render_cache");
+                } else if let Some(rc) = c.get_mut("render_cache") {
+                    update_render_cache_angle(rc, |a| -a);
+                }
             }
             "zone" => {
                 map_points(c, &up);
@@ -324,6 +394,9 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
         "gr_text" => {
             map_angle(n, |a| -a);
             flip_text(n);
+            if let Some(rc) = n.get_mut("render_cache") {
+                update_render_cache_angle(rc, |a| -a);
+            }
         }
         "gr_text_box" => {
             if let Some(a) = n.get_mut("angle") {
@@ -331,6 +404,9 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
                 a.items_mut()[1] = v;
             }
             flip_text(n);
+            if let Some(rc) = n.get_mut("render_cache") {
+                update_render_cache_angle(rc, |a| -a);
+            }
         }
         "gr_arc" => swap_ends(n),
         "zone" => flip_hatch(n, 90.),
@@ -832,6 +908,7 @@ impl Doc {
     pub(super) fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         if let Some(field) = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == key) {
             *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
+            field.items_mut().retain(|c| c.key() != "render_cache");
             return Ok(());
         }
         let kind = n.key().to_string();
@@ -860,7 +937,18 @@ impl Doc {
                 if part {
                     set_footprint_angle(n, v)
                 } else {
-                    map_angle(n, |_| v)
+                    let was = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+                    let origin = anchor(n);
+                    map_angle(n, |_| v);
+                    if let Some(origin) = origin {
+                        let rot = rotate_ccw(origin, v - was);
+                        if let Some(rc) = n.get_mut("render_cache") {
+                            map_render_cache(rc, &rot);
+                            update_render_cache_angle(rc, |_| v);
+                        }
+                    } else {
+                        n.items_mut().retain(|c| c.key() != "render_cache");
+                    }
                 }
             }
             "Layer" if part => return Err("Flip the footprint to change its side".into()),
@@ -902,7 +990,10 @@ impl Doc {
                 }
                 n.set(list(if key == "Size" { "size" } else { "drill" }, [num(v)]));
             }
-            "Text" => n.items_mut()[1] = quote(value),
+            "Text" => {
+                n.items_mut()[1] = quote(value);
+                n.items_mut().retain(|c| c.key() != "render_cache");
+            }
             "Text height" => {
                 let v = positive(value)?;
                 n.get_mut("effects").and_then(|e| e.get_mut("font")).ok_or("This text has no font")?.set(list("size", [num(v), num(v)]));
@@ -1064,14 +1155,42 @@ fn anchor(n: &Sexpr) -> Option<XY> {
 fn set_footprint_angle(fp: &mut Sexpr, angle: f64) {
     let was = fp.at(&["transform", "rotate"]).and_then(|r| r.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
     let by = angle - was;
+    let origin = anchor(fp);
     if let Some(t) = fp.get_mut("transform") {
         t.set(list("rotate", [half_turned(angle)]));
     } else {
         map_angle(fp, |_| angle);
     }
-    for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text")) {
+    for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "fp_text" | "fp_text_box")) {
+        if c.key() == "fp_text_box" {
+            let new_angle = if let Some(a) = c.get_mut("angle") {
+                let next = a.num(0).unwrap_or(0.) + by;
+                a.items_mut()[1] = turned(next);
+                next
+            } else {
+                by
+            };
+            if keeps_upright_flip(c, new_angle) || origin.is_none() {
+                c.items_mut().retain(|c| c.key() != "render_cache");
+            } else if let (Some(origin), Some(rc)) = (origin, c.get_mut("render_cache")) {
+                let rot = rotate_ccw(origin, by);
+                map_render_cache(rc, &rot);
+                update_render_cache_angle(rc, |a| a + by);
+            }
+            continue;
+        }
         map_angle(c, |a| a + by);
-        c.items_mut().retain(|c| c.key() != "render_cache");
+        if c.key() == "pad" {
+            continue;
+        }
+        let new_angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+        if keeps_upright_flip(c, new_angle) || origin.is_none() {
+            c.items_mut().retain(|c| c.key() != "render_cache");
+        } else if let (Some(origin), Some(rc)) = (origin, c.get_mut("render_cache")) {
+            let rot = rotate_ccw(origin, by);
+            map_render_cache(rc, &rot);
+            update_render_cache_angle(rc, |a| a + by);
+        }
     }
 }
 
@@ -1239,3 +1358,97 @@ pub(super) fn fracture(rings: Vec<Vec<[i64; 2]>>) -> Vec<Vec<[i64; 2]>> {
 #[cfg(test)]
 #[path = "board_edits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod render_cache_tests {
+    use super::*;
+
+    const FP_BADGE: &str = r#"(footprint "OSHW:Badge" (layer "B.Cu") (at 140 116 0)
+        (fp_text user "ES0000??" (at 2 0 0) (layer "B.SilkS")
+            (effects (font (face "Liberation Mono") (size 1.8 1.8) (thickness 0.15)) (justify left bottom mirror))
+            (render_cache "ES0000??" 0 (polygon (pts (xy 143 117) (xy 142 115))))))"#;
+
+    fn rc_pts(n: &Sexpr) -> Vec<XY> {
+        let rc = n.get("render_cache").expect("render_cache present");
+        rc.get("polygon")
+            .unwrap()
+            .get("pts")
+            .unwrap()
+            .items()
+            .iter()
+            .skip(1)
+            .map(|p| [p.num(0).unwrap(), p.num(1).unwrap()])
+            .collect()
+    }
+
+    #[test]
+    fn footprint_move_transforms_child_render_cache_in_board_coords() {
+        let mut fp = sexpr::parse(FP_BADGE).unwrap();
+        shift(&mut fp, [3.0, -2.5]);
+        let txt = fp.get("fp_text").unwrap();
+        let pts = rc_pts(txt);
+        assert!((pts[0][0] - 146.0).abs() < 1e-6 && (pts[0][1] - 114.5).abs() < 1e-6);
+        assert!((pts[1][0] - 145.0).abs() < 1e-6 && (pts[1][1] - 112.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn footprint_flip_mirrors_render_cache_about_flip_x_not_y_zero() {
+        let mut fp = sexpr::parse(FP_BADGE).unwrap();
+        flip_footprint(&mut fp, 140.0, 2).unwrap();
+        let txt = fp.get("fp_text").unwrap();
+        let pts = rc_pts(txt);
+        // Mirroring x about 140: 143 -> 137, 142 -> 138; Y stays 117 and 115 (NOT -117/-115!).
+        assert!((pts[0][0] - 137.0).abs() < 1e-6 && (pts[0][1] - 117.0).abs() < 1e-6, "got {pts:?}");
+        assert!((pts[1][0] - 138.0).abs() < 1e-6 && (pts[1][1] - 115.0).abs() < 1e-6, "got {pts:?}");
+    }
+
+    #[test]
+    fn footprint_rotate_transforms_render_cache_and_drops_on_upright_flip() {
+        let mut fp = sexpr::parse(FP_BADGE).unwrap();
+        set_footprint_angle(&mut fp, 45.0);
+        let txt = fp.get("fp_text").unwrap();
+        let pts = rc_pts(txt);
+        let rc = txt.get("render_cache").unwrap();
+        assert_eq!(rc.num(1), Some(45.0));
+        // Point (143, 117) relative to (140, 116) is (+3, +1); CCW 45° in Y-down:
+        // x' = 140 + 3*cos45 + 1*sin45 = 140 + 4/sqrt(2)
+        // y' = 116 - 3*sin45 + 1*cos45 = 116 - 2/sqrt(2)
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((pts[0][0] - (140.0 + 4.0 * s2)).abs() < 1e-5, "got {pts:?}");
+        assert!((pts[0][1] - (116.0 - 2.0 * s2)).abs() < 1e-5, "got {pts:?}");
+
+        // Rotating past 90° without `unlocked` triggers keep-upright -> drops render_cache.
+        set_footprint_angle(&mut fp, 135.0);
+        assert!(fp.get("fp_text").unwrap().get("render_cache").is_none());
+    }
+
+    #[test]
+    fn gr_text_move_flip_angle_and_text_edit_handle_render_cache() {
+        let mut t = sexpr::parse(
+            r#"(gr_text "Hi" (at 10 20 0) (layer "F.SilkS") (uuid "u1")
+                (effects (font (face "X") (size 1 1) (thickness 0.1)))
+                (render_cache "Hi" 0 (polygon (pts (xy 11 20) (xy 11 21)))))"#,
+        )
+        .unwrap();
+        shift(&mut t, [5.0, -3.0]);
+        assert_eq!(rc_pts(&t), vec![[16.0, 17.0], [16.0, 18.0]]);
+        flip_item(&mut t, 20.0, 2).unwrap();
+        assert_eq!(rc_pts(&t), vec![[24.0, 17.0], [24.0, 18.0]]);
+        let doc = Doc::default();
+        doc.set_board_property(&mut t, "Angle", "90").unwrap();
+        assert!(t.get("render_cache").is_some());
+        assert_eq!(t.get("render_cache").unwrap().num(1), Some(90.0));
+        doc.set_board_property(&mut t, "Text", "Bye").unwrap();
+        assert!(t.get("render_cache").is_none());
+
+        // Editing a footprint property value drops its render_cache.
+        let mut fp = sexpr::parse(
+            r#"(footprint "R:0603" (at 10 20 0)
+                (property "Reference" "R1" (at 0 0 0) (render_cache "R1" 0 (polygon (pts (xy 10 20) (xy 11 20))))))"#,
+        )
+        .unwrap();
+        doc.set_board_property(&mut fp, "Reference", "R2").unwrap();
+        assert!(fp.get("property").unwrap().get("render_cache").is_none());
+        std::mem::forget(doc);
+    }
+}
