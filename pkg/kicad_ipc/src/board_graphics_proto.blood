@@ -1,0 +1,675 @@
+/// `kiapi.board.types.BoardText` (`KOT_PCB_TEXT = 7`) and
+/// `kiapi.board.types.BoardGraphicShape` (`KOT_PCB_SHAPE = 3`) protobuf
+/// encoders & S-expression builders for `GetItems` / `GetItemsById` /
+/// `CreateItems` / `UpdateItems` in `v1.blood`.
+namespace kicad_ipc
+
+pub const BOARD_TEXT_TYPE: str = "kiapi.board.types.BoardText"
+pub const BOARD_SHAPE_TYPE: str = "kiapi.board.types.BoardGraphicShape"
+pub const KOT_BOARD_SHAPE: u64 = 3
+pub const KOT_BOARD_TEXT: u64 = 7
+
+pub fn is_board_shape_head(h: str) -> bool {
+    h == "(gr_line" || h == "(gr_arc" || h == "(gr_circle" || h == "(gr_rect" || h == "(gr_poly" || h == "(gr_curve"
+}
+
+priv fn bg_head(raw: str, nodes: [kicad_sexpr.Node], list: u64) -> str {
+    if list >= nodes.len() || !nodes[list].list || list + 1 >= nodes[list].after { return "" }
+    let h = nodes[list + 1]
+    raw[h.start..h.end].clone()
+}
+
+priv fn bg_atom(raw: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
+    if idx >= nodes.len() || nodes[idx].list { return "" }
+    let n = nodes[idx]
+    kicad_scene.unquote(raw[n.start..n.end].clone())
+}
+
+priv fn bg_word(raw: str, nodes: [kicad_sexpr.Node], list: u64, k: u64) -> str {
+    let j = list + 2 + k
+    if j >= nodes[list].after || nodes[j].list { return "" }
+    bg_atom(raw, nodes, j)
+}
+
+priv fn bg_mm(raw: str, nodes: [kicad_sexpr.Node], list: u64, k: u64) -> i64 {
+    let s = bg_word(raw, nodes, list, k)
+    if s.is_empty() { 0 } else { kicad_scene.nano(s) }
+}
+
+priv fn bg_f64(raw: str, nodes: [kicad_sexpr.Node], list: u64, k: u64) -> f64 {
+    let s = bg_word(raw, nodes, list, k)
+    if s.is_empty() { 0.0 } else { std.num.parse_f64(s) catch { _ => 0.0 } }
+}
+
+priv fn bg_nm_str(nm: i64) -> str {
+    let neg = nm < 0
+    let v = if neg { -nm } else { nm }
+    let whole = v / 1_000_000
+    let frac = v % 1_000_000
+    let sign = if neg && v != 0 { "-" } else { "" }
+    if frac == 0 { return "$sign$whole" }
+    let f = "$frac"
+    while f.len() < 6 { f = "0$f" }
+    while f.ends_with("0") { f = f[0..f.len() - 1].clone() }
+    "$sign$whole.$f"
+}
+
+priv fn bg_deg_str(deg: f64) -> str {
+    let scaled = std.f64.round(deg * 1000.0).to_i64()
+    if scaled == 0 { return "0" }
+    let neg = scaled < 0
+    let v = if neg { -scaled } else { scaled }
+    let whole = v / 1000
+    let frac = v % 1000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "$sign$whole" }
+    let f = "$frac"
+    while f.len() < 3 { f = "0$f" }
+    while f.ends_with("0") { f = f[0..f.len() - 1].clone() }
+    "$sign$whole.$f"
+}
+
+priv fn bg_layer_num(name: str) -> u64 {
+    let n = layer_number(name)
+    if n != 0 { return n }
+    match name {
+        "F.Silkscreen" => 40,
+        "B.Silkscreen" => 39,
+        "F.Adhesive" => 36,
+        "B.Adhesive" => 35,
+        "F.Courtyard" => 50,
+        "B.Courtyard" => 49,
+        "User.Drawings" => 43,
+        "User.Comments" => 44,
+        "User.Eco1" => 45,
+        "User.Eco2" => 46,
+        _ => 0,
+    }
+}
+
+priv fn bg_put_vec2(mut o: std.bytes.Bytes, num: u64, x: i64, y: i64) {
+    let m = std.bytes.Bytes.new()
+    put_int(mut m, 1, x)
+    put_int(mut m, 2, y)
+    put_message(mut o, num, m)
+}
+
+priv fn bg_put_dist(mut o: std.bytes.Bytes, num: u64, v: i64) {
+    let m = std.bytes.Bytes.new()
+    put_int(mut m, 1, v)
+    put_message(mut o, num, m)
+}
+
+priv fn bg_put_angle(mut o: std.bytes.Bytes, num: u64, deg: f64) {
+    let m = std.bytes.Bytes.new()
+    put_double(mut m, 1, deg)
+    put_message(mut o, num, m)
+}
+
+priv fn bg_read_vec2(b: [u8]) -> (i64, i64) {
+    if b.len() == 0 { return (0, 0) }
+    (int(b, 1), int(b, 2))
+}
+
+priv fn bg_stroke_style_to_proto(style: str) -> u64 {
+    match style {
+        "default" => 1,
+        "solid" => 2,
+        "dash" => 3,
+        "dot" => 4,
+        "dash_dot" => 5,
+        "dash_dot_dot" => 6,
+        _ => 1,
+    }
+}
+
+priv fn bg_stroke_style_from_proto(code: u64) -> str {
+    match code {
+        2 => "solid",
+        3 => "dash",
+        4 => "dot",
+        5 => "dash_dot",
+        6 => "dash_dot_dot",
+        _ => "default",
+    }
+}
+
+priv fn bg_flag_yes(raw: str, nodes: [kicad_sexpr.Node], list: u64) -> bool {
+    let w = bg_word(raw, nodes, list, 0)
+    w.is_empty() || w == "yes" || w == "true"
+}
+
+// ---------------------------------------------------------------------------
+// BoardText (`kiapi.board.types.BoardText`, KOT_PCB_TEXT = 7)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedBoardText {
+    text: str = ""
+    at_x: i64 = 0
+    at_y: i64 = 0
+    angle: f64 = 0.0
+    layer: str = "F.SilkS"
+    knockout: bool = false
+    locked: bool = false
+    font_name: str = ""
+    size_x: i64 = 1_000_000
+    size_y: i64 = 1_000_000
+    thickness: i64 = 150_000
+    bold: bool = false
+    italic: bool = false
+    h_align: u64 = 2  // HA_CENTER
+    v_align: u64 = 2  // VA_CENTER
+    mirrored: bool = false
+    visible: bool = true
+    keep_upright: bool = false
+}
+
+priv fn parse_board_text(sexpr: str) -> Option<ParsedBoardText> {
+    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list || bg_head(sexpr, nodes, 0) != "gr_text" { return .None }
+    let t = ParsedBoardText {}
+    t.text = bg_word(sexpr, nodes, 0, 0)
+    let k: u64 = 3
+    while k < nodes[0].after {
+        if nodes[k].list {
+            let h = bg_head(sexpr, nodes, k)
+            if h == "at" {
+                t.at_x = bg_mm(sexpr, nodes, k, 0)
+                t.at_y = bg_mm(sexpr, nodes, k, 1)
+                t.angle = bg_f64(sexpr, nodes, k, 2)
+            } else if h == "layer" {
+                t.layer = bg_word(sexpr, nodes, k, 0)
+                if bg_word(sexpr, nodes, k, 1) == "knockout" { t.knockout = true }
+            } else if h == "knockout" {
+                t.knockout = bg_flag_yes(sexpr, nodes, k)
+            } else if h == "locked" {
+                t.locked = bg_flag_yes(sexpr, nodes, k)
+            } else if h == "effects" {
+                let ek = k + 2
+                while ek < nodes[k].after {
+                    if nodes[ek].list {
+                        let eh = bg_head(sexpr, nodes, ek)
+                        if eh == "font" {
+                            let fk = ek + 2
+                            while fk < nodes[ek].after {
+                                if nodes[fk].list {
+                                    let fh = bg_head(sexpr, nodes, fk)
+                                    if fh == "face" { t.font_name = bg_word(sexpr, nodes, fk, 0) }
+                                    else if fh == "size" {
+                                        t.size_x = bg_mm(sexpr, nodes, fk, 0)
+                                        t.size_y = bg_mm(sexpr, nodes, fk, 1)
+                                    } else if fh == "thickness" {
+                                        t.thickness = bg_mm(sexpr, nodes, fk, 0)
+                                    } else if fh == "bold" {
+                                        t.bold = bg_flag_yes(sexpr, nodes, fk)
+                                    } else if fh == "italic" {
+                                        t.italic = bg_flag_yes(sexpr, nodes, fk)
+                                    }
+                                } else {
+                                    let fw = bg_atom(sexpr, nodes, fk)
+                                    if fw == "bold" { t.bold = true }
+                                    else if fw == "italic" { t.italic = true }
+                                }
+                                fk = nodes[fk].after
+                            }
+                        } else if eh == "justify" {
+                            let jk = ek + 2
+                            while jk < nodes[ek].after {
+                                if !nodes[jk].list {
+                                    let jw = bg_atom(sexpr, nodes, jk)
+                                    if jw == "left" { t.h_align = 1 }
+                                    else if jw == "right" { t.h_align = 3 }
+                                    else if jw == "top" { t.v_align = 1 }
+                                    else if jw == "bottom" { t.v_align = 3 }
+                                    else if jw == "mirror" { t.mirrored = true }
+                                }
+                                jk = nodes[jk].after
+                            }
+                        } else if eh == "hide" {
+                            if bg_flag_yes(sexpr, nodes, ek) { t.visible = false }
+                        }
+                    } else if bg_atom(sexpr, nodes, ek) == "hide" {
+                        t.visible = false
+                    }
+                    ek = nodes[ek].after
+                }
+            }
+        } else {
+            let w = bg_atom(sexpr, nodes, k)
+            if w == "locked" { t.locked = true }
+            else if w == "knockout" { t.knockout = true }
+        }
+        k = nodes[k].after
+    }
+    .Some(t)
+}
+
+pub fn board_text_to_proto(sexpr: str, id: str, parent_board_id: str) -> Option<std.bytes.Bytes> {
+    let .Some(t) = parse_board_text(sexpr) else { return .None }
+    let o = std.bytes.Bytes.with_capacity(256)
+    if !id.is_empty() { put_id(mut o, 1, id) }
+    let txt = std.bytes.Bytes.with_capacity(192)
+    bg_put_vec2(mut txt, 2, t.at_x, t.at_y)
+    let attr = std.bytes.Bytes.with_capacity(128)
+    if !t.font_name.is_empty() { put_text(mut attr, 1, t.font_name) }
+    put_uint(mut attr, 2, t.h_align)
+    put_uint(mut attr, 3, t.v_align)
+    bg_put_angle(mut attr, 4, t.angle)
+    bg_put_dist(mut attr, 6, t.thickness)
+    put_bool(mut attr, 7, t.italic)
+    put_bool(mut attr, 8, t.bold)
+    put_bool(mut attr, 10, t.visible)
+    put_bool(mut attr, 11, t.mirrored)
+    put_bool(mut attr, 12, t.text.contains("\n"))
+    put_bool(mut attr, 13, t.keep_upright)
+    bg_put_vec2(mut attr, 14, t.size_x, t.size_y)
+    put_message(mut txt, 3, attr)
+    put_text(mut txt, 5, t.text)
+    put_message(mut o, 2, txt)
+    let lay = bg_layer_num(t.layer)
+    if lay != 0 { put_uint(mut o, 3, lay) }
+    put_bool(mut o, 4, t.knockout)
+    put_uint(mut o, 5, if t.locked { 2 } else { 1 })
+    if !parent_board_id.is_empty() { put_id(mut o, 6, parent_board_id) }
+    .Some(o)
+}
+
+priv fn format_board_text(t: ParsedBoardText, id: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    o.push_str("(gr_text ")
+    o.push_str(quoted(t.text))
+    o.push_str(" (at ")
+    o.push_str(bg_nm_str(t.at_x))
+    o.push_byte(' ')
+    o.push_str(bg_nm_str(t.at_y))
+    if t.angle != 0.0 {
+        o.push_byte(' ')
+        o.push_str(bg_deg_str(t.angle))
+    }
+    o.push_str(") (layer ")
+    o.push_str(quoted(t.layer))
+    if t.knockout { o.push_str(" knockout") }
+    o.push_str(")")
+    if t.locked { o.push_str(" (locked yes)") }
+    o.push_str(" (uuid ")
+    o.push_str(quoted(id))
+    o.push_str(") (effects (font")
+    if !t.font_name.is_empty() {
+        o.push_str(" (face ")
+        o.push_str(quoted(t.font_name))
+        o.push_str(")")
+    }
+    o.push_str(" (size ")
+    o.push_str(bg_nm_str(t.size_x))
+    o.push_byte(' ')
+    o.push_str(bg_nm_str(t.size_y))
+    o.push_str(") (thickness ")
+    o.push_str(bg_nm_str(t.thickness))
+    o.push_str(")")
+    if t.bold { o.push_str(" (bold yes)") }
+    if t.italic { o.push_str(" (italic yes)") }
+    o.push_str(")")
+    let just = std.bytes.Bytes.new()
+    if t.h_align == 1 { just.push_str(" left") }
+    else if t.h_align == 3 { just.push_str(" right") }
+    if t.v_align == 1 { just.push_str(" top") }
+    else if t.v_align == 3 { just.push_str(" bottom") }
+    if t.mirrored { just.push_str(" mirror") }
+    if just.len() > 0 {
+        o.push_str(" (justify")
+        o.push_str(just.to_str() ?? "")
+        o.push_str(")")
+    }
+    if !t.visible { o.push_str(" (hide yes)") }
+    o.push_str("))")
+    o.to_str() ?? ""
+}
+
+/// Build or update a `(gr_text ...)` S-expression from a `BoardText` protobuf.
+/// Drops any stale `(render_cache ...)` so plots never reuse out-of-date glyphs.
+pub fn write_board_text(old: Option<str>, sent: [u8], id: str, parent_board_id: str) -> Result<(str, Vec<u8>), str> {
+    let t = if old is .Some(prev) {
+        parse_board_text(prev) ?? ParsedBoardText {}
+    } else {
+        ParsedBoardText {}
+    }
+    let txt = part(sent, 2)
+    if txt.len() > 0 {
+        if has(txt, 2) {
+            let (x, y) = bg_read_vec2(part(txt, 2))
+            t.at_x = x
+            t.at_y = y
+        }
+        if has(txt, 5) || old.is_none() { t.text = text(txt, 5) }
+        let attr = part(txt, 3)
+        if attr.len() > 0 {
+            if has(attr, 1) { t.font_name = text(attr, 1) }
+            else if old.is_some() { t.font_name = "" }
+            let ha = uint(attr, 2)
+            if ha >= 1 && ha <= 3 { t.h_align = ha }
+            let va = uint(attr, 3)
+            if va >= 1 && va <= 3 { t.v_align = va }
+            if has(attr, 4) { t.angle = double(part(attr, 4), 1) }
+            else if old.is_some() { t.angle = 0.0 }
+            if has(attr, 6) {
+                let sw = int(part(attr, 6), 1)
+                if sw > 0 { t.thickness = sw }
+            }
+            if has(attr, 7) || old.is_some() { t.italic = uint(attr, 7) != 0 }
+            if has(attr, 8) || old.is_some() { t.bold = uint(attr, 8) != 0 }
+            if has(attr, 11) || old.is_some() { t.mirrored = uint(attr, 11) != 0 }
+            if has(attr, 14) {
+                let (sx, sy) = bg_read_vec2(part(attr, 14))
+                if sx > 0 { t.size_x = sx }
+                if sy > 0 { t.size_y = sy }
+            }
+        }
+    }
+    if has(sent, 3) {
+        let lay_name = layer_text(uint(sent, 3))
+        if lay_name.is_empty() { return .Err("unknown layer ${uint(sent, 3)}") }
+        t.layer = lay_name
+    }
+    if has(sent, 4) || old.is_some() { t.knockout = uint(sent, 4) != 0 }
+    let lck = uint(sent, 5)
+    if lck == 2 { t.locked = true } else if lck == 1 { t.locked = false }
+    let sexpr = format_board_text(t, id)
+    let .Some(pb) = board_text_to_proto(sexpr, id, parent_board_id) else {
+        return .Err("failed to encode BoardText")
+    }
+    .Ok((move sexpr, pb.into_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// BoardGraphicShape (`kiapi.board.types.BoardGraphicShape`, KOT_PCB_SHAPE = 3)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedBoardShape {
+    kind: str = "gr_line"  // gr_line, gr_rect, gr_arc, gr_circle, gr_poly, gr_curve
+    layer: str = "F.SilkS"
+    locked: bool = false
+    width: i64 = 120_000
+    style: str = "solid"
+    filled: bool = false
+    pts: Vec<(i64, i64)> = []
+    corner_radius: i64 = 0
+}
+
+priv fn parse_board_shape(sexpr: str) -> Option<ParsedBoardShape> {
+    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
+    let h0 = bg_head(sexpr, nodes, 0)
+    if h0 != "gr_line" && h0 != "gr_rect" && h0 != "gr_arc" && h0 != "gr_circle" && h0 != "gr_poly" && h0 != "gr_curve" {
+        return .None
+    }
+    let s = ParsedBoardShape { kind: h0 }
+    let start_pt = (0i64, 0i64)
+    let mid_pt = (0i64, 0i64)
+    let end_pt = (0i64, 0i64)
+    let has_start = false
+    let has_mid = false
+    let has_end = false
+    let k: u64 = 2
+    while k < nodes[0].after {
+        if nodes[k].list {
+            let h = bg_head(sexpr, nodes, k)
+            if h == "start" || h == "center" {
+                start_pt = (bg_mm(sexpr, nodes, k, 0), bg_mm(sexpr, nodes, k, 1))
+                has_start = true
+            } else if h == "mid" {
+                mid_pt = (bg_mm(sexpr, nodes, k, 0), bg_mm(sexpr, nodes, k, 1))
+                has_mid = true
+            } else if h == "end" {
+                end_pt = (bg_mm(sexpr, nodes, k, 0), bg_mm(sexpr, nodes, k, 1))
+                has_end = true
+            } else if h == "pts" {
+                let pk = k + 2
+                while pk < nodes[k].after {
+                    if nodes[pk].list && bg_head(sexpr, nodes, pk) == "xy" {
+                        s.pts.push((bg_mm(sexpr, nodes, pk, 0), bg_mm(sexpr, nodes, pk, 1)))
+                    }
+                    pk = nodes[pk].after
+                }
+            } else if h == "stroke" {
+                let sk = k + 2
+                while sk < nodes[k].after {
+                    if nodes[sk].list {
+                        let sh = bg_head(sexpr, nodes, sk)
+                        if sh == "width" { s.width = bg_mm(sexpr, nodes, sk, 0) }
+                        else if sh == "type" { s.style = bg_word(sexpr, nodes, sk, 0) }
+                    }
+                    sk = nodes[sk].after
+                }
+            } else if h == "width" {
+                s.width = bg_mm(sexpr, nodes, k, 0)
+            } else if h == "fill" {
+                let fv = bg_word(sexpr, nodes, k, 0)
+                s.filled = fv == "yes" || fv == "solid" || fv == "true"
+            } else if h == "layer" {
+                s.layer = bg_word(sexpr, nodes, k, 0)
+            } else if h == "locked" {
+                s.locked = bg_flag_yes(sexpr, nodes, k)
+            }
+        } else if bg_atom(sexpr, nodes, k) == "locked" {
+            s.locked = true
+        }
+        k = nodes[k].after
+    }
+    if s.kind == "gr_line" || s.kind == "gr_rect" || s.kind == "gr_circle" {
+        if has_start || has_end {
+            s.pts = [start_pt, end_pt]
+        }
+    } else if s.kind == "gr_arc" {
+        if has_start || has_mid || has_end {
+            s.pts = [start_pt, mid_pt, end_pt]
+        }
+    }
+    .Some(s)
+}
+
+pub fn board_shape_to_proto(sexpr: str, id: str, parent_board_id: str) -> Option<std.bytes.Bytes> {
+    let .Some(s) = parse_board_shape(sexpr) else { return .None }
+    let shape = std.bytes.Bytes.with_capacity(256)
+    let attrs = std.bytes.Bytes.new()
+    let stroke = std.bytes.Bytes.new()
+    bg_put_dist(mut stroke, 1, s.width)
+    put_uint(mut stroke, 2, bg_stroke_style_to_proto(s.style))
+    put_message(mut attrs, 1, stroke)
+    let fill = std.bytes.Bytes.new()
+    put_uint(mut fill, 1, if s.filled { 2 } else { 1 })
+    put_message(mut attrs, 2, fill)
+    put_message(mut shape, 3, attrs)
+
+    if s.kind == "gr_line" && s.pts.len() >= 2 {
+        let g = std.bytes.Bytes.new()
+        bg_put_vec2(mut g, 1, s.pts[0].0, s.pts[0].1)
+        bg_put_vec2(mut g, 2, s.pts[1].0, s.pts[1].1)
+        put_message(mut shape, 4, g)
+    } else if s.kind == "gr_rect" && s.pts.len() >= 2 {
+        let g = std.bytes.Bytes.new()
+        bg_put_vec2(mut g, 1, s.pts[0].0, s.pts[0].1)
+        bg_put_vec2(mut g, 2, s.pts[1].0, s.pts[1].1)
+        if s.corner_radius > 0 { bg_put_dist(mut g, 3, s.corner_radius) }
+        put_message(mut shape, 5, g)
+    } else if s.kind == "gr_arc" && s.pts.len() >= 3 {
+        let g = std.bytes.Bytes.new()
+        bg_put_vec2(mut g, 1, s.pts[0].0, s.pts[0].1)
+        bg_put_vec2(mut g, 2, s.pts[1].0, s.pts[1].1)
+        bg_put_vec2(mut g, 3, s.pts[2].0, s.pts[2].1)
+        put_message(mut shape, 6, g)
+    } else if s.kind == "gr_circle" && s.pts.len() >= 2 {
+        let g = std.bytes.Bytes.new()
+        bg_put_vec2(mut g, 1, s.pts[0].0, s.pts[0].1)
+        bg_put_vec2(mut g, 2, s.pts[1].0, s.pts[1].1)
+        put_message(mut shape, 7, g)
+    } else if s.kind == "gr_poly" {
+        let ps = std.bytes.Bytes.new()
+        let pwh = std.bytes.Bytes.new()
+        let pl = std.bytes.Bytes.new()
+        for pt in s.pts {
+            let nd = std.bytes.Bytes.new()
+            bg_put_vec2(mut nd, 1, pt.0, pt.1)
+            put_message(mut pl, 1, nd)
+        }
+        put_bool(mut pl, 2, true)
+        put_message(mut pwh, 1, pl)
+        put_message(mut ps, 1, pwh)
+        put_message(mut shape, 8, ps)
+    } else if s.kind == "gr_curve" && s.pts.len() >= 4 {
+        let g = std.bytes.Bytes.new()
+        bg_put_vec2(mut g, 1, s.pts[0].0, s.pts[0].1)
+        bg_put_vec2(mut g, 2, s.pts[1].0, s.pts[1].1)
+        bg_put_vec2(mut g, 3, s.pts[2].0, s.pts[2].1)
+        bg_put_vec2(mut g, 4, s.pts[3].0, s.pts[3].1)
+        put_message(mut shape, 9, g)
+    } else {
+        return .None
+    }
+
+    let o = std.bytes.Bytes.with_capacity(320)
+    put_message(mut o, 1, shape)
+    let lay = bg_layer_num(s.layer)
+    if lay != 0 { put_uint(mut o, 2, lay) }
+    if !id.is_empty() { put_id(mut o, 4, id) }
+    put_uint(mut o, 5, if s.locked { 2 } else { 1 })
+    if !parent_board_id.is_empty() { put_id(mut o, 6, parent_board_id) }
+    .Some(o)
+}
+
+priv fn format_board_shape(s: ParsedBoardShape, id: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    o.push_byte('(')
+    o.push_str(s.kind)
+    if s.kind == "gr_line" && s.pts.len() >= 2 {
+        o.push_str(" (start ")
+        o.push_str(bg_nm_str(s.pts[0].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[0].1))
+        o.push_str(") (end ")
+        o.push_str(bg_nm_str(s.pts[1].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[1].1))
+        o.push_str(")")
+    } else if s.kind == "gr_rect" && s.pts.len() >= 2 {
+        o.push_str(" (start ")
+        o.push_str(bg_nm_str(s.pts[0].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[0].1))
+        o.push_str(") (end ")
+        o.push_str(bg_nm_str(s.pts[1].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[1].1))
+        o.push_str(")")
+    } else if s.kind == "gr_arc" && s.pts.len() >= 3 {
+        o.push_str(" (start ")
+        o.push_str(bg_nm_str(s.pts[0].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[0].1))
+        o.push_str(") (mid ")
+        o.push_str(bg_nm_str(s.pts[1].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[1].1))
+        o.push_str(") (end ")
+        o.push_str(bg_nm_str(s.pts[2].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[2].1))
+        o.push_str(")")
+    } else if s.kind == "gr_circle" && s.pts.len() >= 2 {
+        o.push_str(" (center ")
+        o.push_str(bg_nm_str(s.pts[0].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[0].1))
+        o.push_str(") (end ")
+        o.push_str(bg_nm_str(s.pts[1].0)); o.push_byte(' '); o.push_str(bg_nm_str(s.pts[1].1))
+        o.push_str(")")
+    } else if s.kind == "gr_poly" || s.kind == "gr_curve" {
+        o.push_str(" (pts")
+        for pt in s.pts {
+            o.push_str(" (xy ")
+            o.push_str(bg_nm_str(pt.0)); o.push_byte(' '); o.push_str(bg_nm_str(pt.1))
+            o.push_str(")")
+        }
+        o.push_str(")")
+    }
+    o.push_str(" (stroke (width ")
+    o.push_str(bg_nm_str(s.width))
+    o.push_str(") (type ")
+    o.push_str(s.style)
+    o.push_str("))")
+    if s.kind == "gr_rect" || s.kind == "gr_circle" || s.kind == "gr_poly" {
+        o.push_str(if s.filled { " (fill yes)" } else { " (fill no)" })
+    }
+    o.push_str(" (layer ")
+    o.push_str(quoted(s.layer))
+    o.push_str(")")
+    if s.locked { o.push_str(" (locked yes)") }
+    o.push_str(" (uuid ")
+    o.push_str(quoted(id))
+    o.push_str("))")
+    o.to_str() ?? ""
+}
+
+pub fn write_board_shape(old: Option<str>, sent: [u8], id: str, parent_board_id: str) -> Result<(str, Vec<u8>), str> {
+    let s = if old is .Some(prev) {
+        parse_board_shape(prev) ?? ParsedBoardShape {}
+    } else {
+        ParsedBoardShape {}
+    }
+    let shape = part(sent, 1)
+    if shape.len() > 0 {
+        let attrs = part(shape, 3)
+        if attrs.len() > 0 {
+            let stroke = part(attrs, 1)
+            if stroke.len() > 0 {
+                if has(stroke, 1) { s.width = int(part(stroke, 1), 1) }
+                let st = uint(stroke, 2)
+                if st != 0 { s.style = bg_stroke_style_from_proto(st) }
+            }
+            let fill = part(attrs, 2)
+            if fill.len() > 0 {
+                let ft = uint(fill, 1)
+                if ft == 2 || ft == 3 || ft == 4 { s.filled = true }
+                else if ft == 1 { s.filled = false }
+            }
+        }
+        if has(shape, 4) {
+            let g = part(shape, 4)
+            s.kind = "gr_line"
+            s.pts = [bg_read_vec2(part(g, 1)), bg_read_vec2(part(g, 2))]
+        } else if has(shape, 5) {
+            let g = part(shape, 5)
+            s.kind = "gr_rect"
+            s.pts = [bg_read_vec2(part(g, 1)), bg_read_vec2(part(g, 2))]
+            if has(g, 3) { s.corner_radius = int(part(g, 3), 1) }
+        } else if has(shape, 6) {
+            let g = part(shape, 6)
+            s.kind = "gr_arc"
+            s.pts = [bg_read_vec2(part(g, 1)), bg_read_vec2(part(g, 2)), bg_read_vec2(part(g, 3))]
+        } else if has(shape, 7) {
+            let g = part(shape, 7)
+            s.kind = "gr_circle"
+            s.pts = [bg_read_vec2(part(g, 1)), bg_read_vec2(part(g, 2))]
+        } else if has(shape, 8) {
+            let ps = part(shape, 8)
+            s.kind = "gr_poly"
+            let pts: Vec<(i64, i64)> = []
+            let pwh = part(ps, 1)
+            let pl = part(pwh, 1)
+            for f in every(pl, 1) {
+                let nd = pl[f.from..f.to]
+                if has(nd, 1) { pts.push(bg_read_vec2(part(nd, 1))) }
+            }
+            if pts.len() < 3 { return .Err("BoardGraphicShape polygon needs at least 3 points") }
+            s.pts = move pts
+        } else if has(shape, 9) {
+            let g = part(shape, 9)
+            s.kind = "gr_curve"
+            s.pts = [
+                bg_read_vec2(part(g, 1)),
+                bg_read_vec2(part(g, 2)),
+                bg_read_vec2(part(g, 3)),
+                bg_read_vec2(part(g, 4)),
+            ]
+        } else if old.is_none() {
+            return .Err("BoardGraphicShape has no supported geometry")
+        }
+    } else if old.is_none() {
+        return .Err("BoardGraphicShape missing shape field")
+    }
+    if has(sent, 2) {
+        let lay_name = layer_text(uint(sent, 2))
+        if lay_name.is_empty() { return .Err("unknown layer ${uint(sent, 2)}") }
+        s.layer = lay_name
+    }
+    let lck = uint(sent, 5)
+    if lck == 2 { s.locked = true } else if lck == 1 { s.locked = false }
+    let sexpr = format_board_shape(s, id)
+    let .Some(pb) = board_shape_to_proto(sexpr, id, parent_board_id) else {
+        return .Err("failed to encode BoardGraphicShape")
+    }
+    .Ok((move sexpr, pb.into_vec()))
+}
