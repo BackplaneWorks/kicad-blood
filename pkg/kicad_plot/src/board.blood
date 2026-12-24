@@ -378,7 +378,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
 pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
-    text = with_via_drills(with_project_margins(text, pro), pro)
+    text = with_via_drills(with_project_margins(with_known_layers(text), pro), pro)
     let nodes = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
     let d = Source { text: move text, n: move nodes }
     if d.name(0) != "kicad_pcb" { fail Unsupported { what: "board file" } }
@@ -444,13 +444,12 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         if d.n[k].list {
             let name = kicad_sexpr.unquote(d.raw(k + 2).to_owned())
             let id = layer_number(name)
-            if id >= 128 { fail Unsupported { what: "copper layer with a name of its own" } }
             if id < 128 {
                 enabled = enabled.with(only(id))
                 if is_copper(id) { count += 1 }
                 let user = d.word(k, 2)
                 // An old board has one name for a layer, which counts as its user's.
-                if old_names { titles[id] = name } else if !user.is_empty() && user != "hide" { titles[id] = user }
+                if !user.is_empty() && user != "hide" { titles[id] = user } else if old_names { titles[id] = name }
             }
         }
         k = d.n[k].after
@@ -1681,6 +1680,34 @@ fn half_turn(a: f64) -> f64 {
     if v > 180.0 { v - 360.0 } else { v }
 }
 
+/// The fill of a zone from before KiCad 6, which was drawn with a pen around it or as many lines.
+/// Such a zone is on one layer.
+fn BoardPlot.old_fill(b: BoardPlot, i: u64) -> Option<PolySet> {
+    if b.version >= 20250210 || b.d.string(i, "filled_areas_thickness") == "no" { return .None }
+    let pen = b.d.size(b.d.kid(i, "min_thickness"), 0)
+    let out = PolySet.new()
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if b.d.n[now].list && b.d.name(now) == "filled_polygon" { out.add(b.d.outline(now)) }
+    }
+    if !out.polys.is_empty() {
+        if pen <= 0 { return .Some(out) }
+        return .Some(out.unfractured().grown(pen / 2, .Round, 2500).fractured())
+    }
+    let lines = b.d.kid(i, "fill_segments")
+    if lines == NOWHERE { return .None }
+    j = lines + 2
+    while j < b.d.n[lines].after {
+        let one = PolySet.new()
+        one.oval(b.d.at(b.d.arg(j, 0)), b.d.at(b.d.arg(j, 1)), pen, 5000, 0, true)
+        out = out.with(.Union, one)
+        j = b.d.n[j].after
+    }
+    .Some(out)
+}
+
 fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { Unsupported } {
     if b.d.kid(i, "keepout") != NOWHERE { return }
     c.pen.color = b.theme.of(layer)
@@ -1691,6 +1718,11 @@ fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { U
     let own_tag = if net.is_empty() || !is_copper(layer) { loose.clone() } else { Tag { role: "Conductor", net: net_note(net, true) } }
     c.rest()
     c.mark(own_tag)
+    if b.old_fill(i) is .Some(set) {
+        for p in set.polys { c.chain(p[0].clone(), true, 0) }
+        c.rest()
+        return
+    }
     let islands: Vec<u64> = []
     let j = i + 2
     while j < b.d.n[i].after {
@@ -1699,7 +1731,6 @@ fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { U
         if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
         let own = b.d.string(now, "layer")
         if !own.is_empty() && layer_number(own) != layer { continue }
-        if b.version < 20250210 && b.d.string(i, "filled_areas_thickness") != "no" { fail Unsupported { what: "zone fill of an old board" } }
         if b.d.flag(now, "island") { islands.push(now) } else { c.chain(b.d.outline(now), true, 0) }
     }
     c.rest()

@@ -180,11 +180,64 @@ priv fn drag_fanout(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,al
 
 pub fn preview_via_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
                         allow_tracks: bool) -> Option<ViaDrag> {
-    preview_member(mut snap,seed,cursor,project,rules,allow_tracks,[])
+    preview_member(mut snap,seed,cursor,project,rules,allow_tracks,[],false)
+}
+
+// Prefer a normal drag. If the new landing is blocked, try to clear
+// it by moving foreign tracks in the same transaction as the fanout.
+pub fn preview_via_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
+    preview_member(mut snap,seed,cursor,project,rules,true,[],true)
+}
+
+// The caller clears index.moving on all exits, including failed shoves.
+priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,q: BoardQuery) -> Option<LineChanges> {
+    let item = state.board.items[seed]
+    if state.board.vias[item.sub].kind != .Through || item.machined_hole != pcbnew.board.NONE { return .None }
+    let .Some(spokes) = via_spokes(state,seed) else { return .None }
+    state.index.moving.push(seed)
+    let .Some(r) = shove_world(mut state.board,state.index,q) else { return .None }
+    let .Some(change) = displaced(r) else { return .None }
+    if change.removed.is_empty() || change.added.is_empty() { return .None }
+    state.index.moving.clear()
+    for k in change.removed {
+        let s = r.world[k]
+        if s.a == s.b || s.trace.net == next.trace.net { return .None }
+        let point = pcbnew.geom.Box2 { x0:s.a.x,x1:s.a.x,y0:s.a.y,y1:s.a.y }
+        let found = false
+        for j in live_entries(state.index,rect_of(point,1)) {
+            let i = state.index.entries[j].item
+            if state.board.items[i].uuid == r.world_ids[k] && state.board.items[i].kind == .Track {
+                state.index.moving.push(i)
+                found = true
+                break
+            }
+        }
+        if !found { return .None }
+    }
+    if !via_target(mut state,seed,old,next) { return .None }
+    let plan = LineChanges {}
+    for i in spokes {
+        if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan) { return .None }
+    }
+    // The lead walker saw the stationary board. Check the replacement
+    // copper separately, including bore clearance and asymmetric rules.
+    for s in change.added {
+        if s.a == s.b || !lanes_clear(mut state.board,state.index,next,s,0) { return .None }
+        for leg in plan.changed {
+            if !lanes_clear(mut state.board,state.index,leg,s,0) { return .None }
+        }
+    }
+    for k in change.removed {
+        plan.removed.push(r.world_ids[k].clone())
+        plan.original.push(r.world[k])
+        plan.considered += 1
+    }
+    for s in change.added { plan.changed.push(s) }
+    .Some(move plan)
 }
 
 priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
-                      allow_tracks: bool,moving: Vec<u64>) -> Option<ViaDrag> {
+                      allow_tracks: bool,moving: Vec<u64>,shove: bool) -> Option<ViaDrag> {
     if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
     let it = snap.board.items[seed]
     if it.kind != .Via || it.locked || it.uuid.is_empty() || it.at == plane(cursor) { return .None }
@@ -218,6 +271,9 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
         snap.configured[0].index.moving = moving.clone()
     }
     let result = drag_fanout(mut snap.configured[0],seed,old,next,allow_tracks)
+    if shove && result.is_none() {
+        result = shove_landing(mut snap.configured[0],seed,old,next,q)
+    }
     snap.configured[0].index.moving.clear()
     let .Some(tracks) = result else { return .None }
     let edit = item_delta(next,it.uuid,"(at ${coord(cursor)})")
@@ -375,7 +431,7 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
     }
     // The vias precede the bridges in moving. Resolve all external
     // leads before checking which bridge contacts can move with them.
-    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving) else { return .None }
+    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving,false) else { return .None }
     for i in moving {
         if i == seed { continue }
         if bridges.contains(i) {
@@ -390,7 +446,7 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         if snap.board.items[i].net != net { return .None }
         let at = snap.board.items[i].at
         let target = shift(cursor,at.x-start.x,at.y-start.y)
-        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,moving) else { return .None }
+        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,moving,false) else { return .None }
         plan.companions.push(member.via.clone())
         for id in member.tracks.removed {
             // Refuse ambiguous ownership of a shared-layer trace.

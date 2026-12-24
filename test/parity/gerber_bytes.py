@@ -27,6 +27,8 @@ QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_
       'issue22826/issue22826', 'issue19325/issue19325', 'issue22751/issue22751',
       # Repeated points of a fill, barcodes, texts and tables on the board edge.
       'backplane_drc/gap0.5000-ring', 'issue24525/issue24525', '../downgrade/regressions/project_barcode/project_barcode',
+      # Zones filled with lines.
+      'stacked_pad_clearance/bb-ch340t', '../cli/artwork_generation_regressions/ZoneFill-4.0.7',
       # Copper that takes the net it touches, and track arcs without a bend.
       'plugins/allegro/boards/VCU118_REV2-0/8851_HW-U1-VCU118_REV2-0_071417',
       '../eeschema/spice_netlists/parallel_caps/parallel_caps',
