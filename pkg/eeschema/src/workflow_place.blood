@@ -1,0 +1,630 @@
+namespace eeschema.workflow
+
+// Symbols from libraries: placing one by its library id, and updating those on the sheets.
+
+@derive(std.Json)
+pub struct PlaceRequest {
+    pub path: str, pub texts: Map<str, str>, pub global_table: str = "", pub env: Map<str, str>,
+    /// `LIBRARY:NAME`, and where to put it in nm.
+    pub lib_id: str, pub x: i64 = 0, pub y: i64 = 0,
+    /// 0, 90, 180 or 270 degrees.
+    pub angle: i64 = 0, pub unit: i64 = 1,
+    /// Empty for the symbol's own prefix, with the next free number if `annotate` is set.
+    pub reference: str = "", pub annotate: bool = false,
+    /// The sheet's path of uuids; the first page when empty.
+    pub sheet: str = "",
+    /// The new symbol's uuid; made up when empty.
+    pub id: str = "",
+}
+
+@derive(std.Json)
+pub struct PlaceReply { pub id: str = "", pub reference: str = "", pub files: Vec<FileText> = [], pub error: str = "" }
+
+@derive(std.Json)
+pub struct UpdateRequest {
+    pub path: str, pub texts: Map<str, str>, pub global_table: str = "", pub env: Map<str, str>,
+    /// Symbols any of these name; all when they are all empty.
+    pub symbol_ids: Vec<str> = [], pub references: Vec<str> = [], pub lib_ids: Vec<str> = [],
+    pub update_fields: bool = false, pub field_names: Vec<str> = [], pub reset_attributes: bool = false,
+    pub reset_field_positions: bool = false, pub reset_field_visibilities: bool = false,
+}
+
+@derive(std.Json)
+pub struct Updated { pub symbol_id: str, pub sheet_path: str, pub reference: str, pub lib_id: str, pub reason: str = "" }
+
+@derive(std.Json)
+pub struct UpdateReply {
+    pub updated: Vec<Updated> = [], pub skipped: Vec<Updated> = [], pub files: Vec<FileText> = [], pub error: str = "",
+}
+
+// ---- Fields ----
+
+/// Whether a property is hidden: `(hide yes)` in it or in its effects, or a bare `hide` there.
+fn hidden(p: kicad_sexpr.Tree) -> bool {
+    if p.find("hide") is .Some(h) { return h.arg(0) != "no" }
+    let .Some(e) = p.find("effects") else { return false }
+    for x in e.items() {
+        if x.raw() == "hide" { return true }
+        if x.head() == "hide" { return x.arg(0) != "no" }
+    }
+    false
+}
+
+fn with_hidden(p: kicad_sexpr.Tree, hide: bool) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in p.items() {
+        if x.head() == "hide" { continue }
+        if x.head() == "effects" {
+            let own: Vec<kicad_sexpr.Tree> = []
+            for y in x.items() { if y.raw() != "hide" && y.head() != "hide" { own.push(y.clone()) } }
+            out.push(.List(move own))
+            continue
+        }
+        out.push(x.clone())
+        if x.head() == "at" && hide { out.push(kicad_sexpr.atoms("hide", ["yes"])) }
+    }
+    .List(move out)
+}
+
+/// How a symbol lies on its sheet.
+struct Pose { x: i64, y: i64, angle: i64, mirror_x: bool = false, mirror_y: bool = false }
+
+fn pose_of(t: kicad_sexpr.Tree) -> Pose {
+    let turn = nm(t.value("at", 2)) / 1000000
+    Pose {
+        x: nm(t.value("at", 0)), y: nm(t.value("at", 1)), angle: turn,
+        mirror_x: t.value("mirror", 0) == "x" || t.value("mirror", 1) == "x", mirror_y: t.value("mirror", 0) == "y" || t.value("mirror", 1) == "y",
+    }
+}
+
+/// Where a point of the library symbol, whose y goes up, comes to lie.
+fn Pose.point(p: Pose, x: i64, y: i64) -> (i64, i64) {
+    let v = match p.angle { 90 => (-y, -x), 180 => (-x, y), 270 => (y, x), _ => (x, -y) }
+    (p.x + (if p.mirror_y { -v.0 } else { v.0 }), p.y + (if p.mirror_x { -v.1 } else { v.1 }))
+}
+
+fn mm(v: i64) -> str { kicad_sexpr.unfixed(v, 6) }
+
+/// The library field's place on the sheet; the text keeps `angle`.
+fn field_at(p: kicad_sexpr.Tree, pose: Pose, angle: str) -> kicad_sexpr.Tree {
+    let to = pose.point(nm(p.value("at", 0)), nm(p.value("at", 1)))
+    kicad_sexpr.atoms("at", [mm(to.0), mm(to.1), if angle.is_empty() { "0" } else { angle.clone() }])
+}
+
+/// A library field as the symbol on the sheet gets it.
+fn field_on(p: kicad_sexpr.Tree, pose: Pose) -> kicad_sexpr.Tree {
+    let name = eeschema.symbol_format.property_name(p)
+    let text = eeschema.symbol_format.property_text(p)
+    if eeschema.symbol_format.mandatory(name) == "Value" { text = eeschema.erc.unescape(text) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property")]
+    let items = p.items()
+    if items.len() > 3 && items[1].raw() == "private" { out.push(kicad_sexpr.atom("private")) }
+    out.push(kicad_sexpr.quoted(name))
+    out.push(kicad_sexpr.quoted(text))
+    out.push(field_at(p, pose, p.value("at", 2)))
+    for flag in ["show_name", "do_not_autoplace"] {
+        let on = if p.find(flag) is .Some(f) { f.arg(0) != "no" } else { false }
+        out.push(kicad_sexpr.atoms(flag, [if on { "yes" } else { "no" }]))
+    }
+    if p.find("effects") is .Some(e) { out.push(e) }
+    with_hidden(.List(move out), hidden(p))
+}
+
+/// The fields a placed symbol shows, those KiCad always has first.
+fn fields_of(part: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let first: Vec<kicad_sexpr.Tree> = []
+    let rest: Vec<kicad_sexpr.Tree> = []
+    for m in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+        let found = false
+        for x in part.items() {
+            if x.head() == "property" && eeschema.symbol_format.mandatory(eeschema.symbol_format.property_name(x)) == m { first.push(x.clone()); found = true; break }
+        }
+        if !found {
+            first.push(with_hidden(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted(m), kicad_sexpr.quoted(""),
+                kicad_sexpr.atoms("at", ["0", "0", "0"]),
+                .List([kicad_sexpr.atom("effects"), .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])])])]), m != "Reference" && m != "Value"))
+        }
+    }
+    for x in part.items() {
+        if x.head() != "property" { continue }
+        let name = eeschema.symbol_format.property_name(x)
+        if !eeschema.symbol_format.mandatory(name).is_empty() || name.starts_with("ki_") { continue }
+        rest.push(x.clone())
+    }
+    for x in rest { first.push(x.clone()) }
+    first
+}
+
+/// `R` of `R12?`.
+fn prefix_of(s: str) -> str {
+    let i = s.len()
+    while i > 0 && (s.byte(i - 1) == '?' || (s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9')) { i -= 1 }
+    s[0..i].clone()
+}
+
+// ---- Pins ----
+
+struct PartPin { number: str, unit: i64, style: i64, alts: Map<str, str> }
+
+/// Every pin of the symbol that `style` draws (0 for all), by unit, style and number.
+fn part_pins(part: kicad_sexpr.Tree, style: i64) -> Vec<PartPin> {
+    let out: Vec<PartPin> = []
+    for u in part.items() {
+        if u.head() != "symbol" { continue }
+        let words = u.arg(0).split("_")
+        if words.len() < 3 { continue }
+        let unit = whole(words[words.len() - 2]) ?? 0
+        let own = whole(words[words.len() - 1]) ?? 0
+        if style != 0 && own != 0 && own != style { continue }
+        for p in u.items() {
+            if p.head() != "pin" { continue }
+            let alts: Map<str, str> = Map.new()
+            for a in p.items() { if a.head() == "alternate" { alts.insert(a.arg(0), "${a.arg(1)} ${a.arg(2)}") } }
+            out.push(PartPin { number: p.value("number", 0), unit, style: own, alts })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.unit != b.unit { a.unit.cmp(b.unit) } else if a.style != b.style { a.style.cmp(b.style) }
+        else { eeschema.erc.natural_cmp(a.number, b.number) }
+    }
+    out
+}
+
+fn new_pin(number: str, symbol: str, turn: u64) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom("pin"), kicad_sexpr.quoted(number),
+        kicad_sexpr.strings("uuid", [eeschema.erc.id_from_name("$symbol/pin/$turn/$number")])])
+}
+
+/// The symbol's pins after its library symbol changed. Each keeps its uuid and alternate
+/// by number; what is left over lends its uuid to a new number.
+fn pins_after(have: Vec<kicad_sexpr.Tree>, old: Option<kicad_sexpr.Tree>, part: kicad_sexpr.Tree, style: i64, symbol: str) -> Vec<kicad_sexpr.Tree> {
+    let was: Map<str, Map<str, str>> = Map.new()
+    if old is .Some(o) { for p in part_pins(o, style) { was.insert(p.number.clone(), p.alts.clone()) } }
+    let chosen: Map<str, str> = Map.new()
+    for p in have { if !p.value("alternate", 0).is_empty() { chosen.insert(p.arg(0), p.value("alternate", 0)) } }
+    let out = have.clone()
+    let used: Set<u64> = Set.new()
+    let missing: Vec<PartPin> = []
+    for p in part_pins(part, style) {
+        let at = have.len()
+        for i in 0..have.len() { if at == have.len() && have[i].arg(0) == p.number && !used.contains(i) { at = i } }
+        if at == have.len() { missing.push(p.clone()); continue }
+        used.insert(at)
+        out[at] = renumbered(have[at], p, chosen, was)
+    }
+    let next: u64 = 0
+    let added: u64 = 0
+    for p in missing {
+        while next < have.len() && used.contains(next) { next += 1 }
+        if next < have.len() {
+            used.insert(next)
+            out[next] = renumbered(have[next], p, chosen, was)
+        } else {
+            out.push(renumbered(new_pin(p.number, symbol, have.len() + added), p, chosen, was))
+            added += 1
+        }
+    }
+    let kept: Vec<kicad_sexpr.Tree> = []
+    for i in 0..out.len() { if i >= have.len() || used.contains(i) { kept.push(out[i].clone()) } }
+    kept
+}
+
+/// The pin under the library pin's number, with the alternate that number had. One the
+/// library renamed is found again by its type and shape.
+fn renumbered(t: kicad_sexpr.Tree, p: PartPin, chosen: Map<str, str>, was: Map<str, Map<str, str>>) -> kicad_sexpr.Tree {
+    let items = t.items()
+    items[1] = kicad_sexpr.quoted(p.number)
+    let out: kicad_sexpr.Tree = .List(move items)
+    let .Some(name) = chosen.lookup(p.number) else { return out }
+    if !p.alts.contains(name) {
+        let before = was.lookup(p.number) ?? Map.new<str, str>()
+        if before.lookup(name) is .Some(look) {
+            let names: Vec<str> = []
+            for k in p.alts.keys() { if p.alts.lookup(k) == .Some(look.clone()) { names.push(k.clone()) } }
+            names.sort_by { a, b => a.cmp(b) }
+            if !names.is_empty() { name = names[0].clone() }
+        }
+    }
+    let more = out.without(["alternate"]).items()
+    more.push(kicad_sexpr.strings("alternate", [name]))
+    .List(move more)
+}
+
+// ---- A sheet's copies of library symbols ----
+
+/// Whether KiCad takes two library symbols for the same, their names aside.
+fn same_part(a: kicad_sexpr.Tree, a_version: i64, b: kicad_sexpr.Tree) -> bool {
+    let .Some(x) = body_of(a, a_version) else { return false }
+    let .Some(y) = body_of(b, NEWEST) else { return false }
+    let all = eeschema.erc.SymbolParity {
+        missing_fields: true, extra_fields: true, field_texts: true, field_visibilities: true, field_styles: true,
+        field_positions: true, pin_visibilities: true, pin_alternates: true, on_board: true, in_bom: true, in_pos_files: true,
+    }
+    yes(a, "exclude_from_sim", false) == yes(b, "exclude_from_sim", false) && x.matches(y, all)
+}
+
+const NEWEST: i64 = 99999999
+
+fn body_of(t: kicad_sexpr.Tree, version: i64) -> Option<eeschema.erc.SymbolBody> {
+    let text = t.pretty_at(0)
+    let nodes = (try kicad_sexpr.parse(text)).ok()?
+    .Some(eeschema.erc.read_body(eeschema.erc.Src { text, nodes, ids: Map.new(), version: version.to_u64() }, 0))
+}
+
+fn yes(t: kicad_sexpr.Tree, name: str, fallback: bool) -> bool {
+    match t.find(name) { .Some(x) => x.arg(0) != "no", .None => fallback }
+}
+
+/// The library symbols of one file while symbols on it change.
+struct Shelf { file: u64, now: Map<str, kicad_sexpr.Tree>, fresh: Set<str>, freed: Set<str> }
+
+fn Book.shelf(b: Book, file: u64) -> Shelf {
+    let out = Shelf { file, now: Map.new(), fresh: Set.new(), freed: Set.new() }
+    for k in b.files[file].parts.keys() {
+        if b.files[file].parts.lookup(k) is .Some(p) { out.now.insert(k.clone(), b.files[file].tree(p.node)) }
+    }
+    out
+}
+
+fn plain(name: str) -> str { name.replace("{slash}", "/") }
+
+/// Finds a place for `part` as `lib_id`, and answers what the symbol's `lib_name` must be:
+/// empty when it goes by its library id. `free` when no other symbol needs what is there now.
+fn Shelf.keep(mut s: Shelf, version: i64, lib_id: str, part: kicad_sexpr.Tree, free: bool) -> str {
+    let name = item_name(lib_id)
+    if s.now.lookup(plain(lib_id)) is .Some(there) {
+        if same_part(there, if s.fresh.contains(plain(lib_id)) { NEWEST } else { version }, part) { return "" }
+        if !free {
+            let copies: Vec<str> = []
+            for k in s.now.keys() { if k.starts_with("${plain(name)}_") && whole(k[plain(name).len() + 1..k.len()]).is_some() { copies.push(k.clone()) } }
+            copies.sort_by { a, b => a.cmp(b) }
+            for k in copies {
+                let .Some(t) = s.now.lookup(k) else { continue }
+                if same_part(t, if s.fresh.contains(k) { NEWEST } else { version }, part) { return k.clone() }
+            }
+            let n: u64 = 1
+            while s.now.contains("${plain(name)}_$n") { n += 1 }
+            s.now.insert("${plain(name)}_$n", eeschema.symbol_format.named(part, "${name}_$n", "${name}_$n"))
+            s.fresh.insert("${plain(name)}_$n")
+            return "${name}_$n"
+        }
+    }
+    s.now.insert(plain(lib_id), eeschema.symbol_format.named(part, lib_id, name))
+    s.fresh.insert(plain(lib_id))
+    ""
+}
+
+fn item_name(lib_id: str) -> str {
+    let at = lib_id.find(":") catch { NotFound { .. } => { return lib_id.clone() } }
+    lib_id[at + 1..lib_id.len()].clone()
+}
+
+/// Writes the shelf back. Copies that lost their last symbol go.
+fn Book.put_shelf(mut b: Book, s: Shelf, needed: Set<str>) {
+    let f = b.files[s.file].clone()
+    let new: Vec<str> = []
+    for k in s.fresh.items() { if s.now.contains(k) { new.push(k.clone()) } }
+    new.sort_by { x, y => x.cmp(y) }
+    let list = f.child(0, "lib_symbols")
+    if list is .None {
+        if new.is_empty() { return }
+        let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+        for k in new { if s.now.lookup(k) is .Some(t) { items.push(t) } }
+        let at = f.nodes[1].end
+        let head: Vec<str> = ["version", "generator", "generator_version", "uuid", "paper", "title_block"]
+        for k in f.kids(0) { if head.contains(f.head(k)) { at = f.nodes[k].end } }
+        b.files[s.file].insert(at, .List(move items), 1)
+        return
+    }
+    let all = list ?? 0
+    let kids: Vec<(str, u64)> = []
+    for k in f.kids(all) { if f.head(k) == "symbol" { kids.push((plain(f.arg(k, 0)), k)) } }
+    for k in kids {
+        if s.fresh.contains(k.0) { if s.now.lookup(k.0) is .Some(t) { b.files[s.file].put_at(k.1, t, 2) } }
+        else if s.freed.contains(k.0) && !needed.contains(k.0) { b.files[s.file].drop(k.1) }
+    }
+    for n in new {
+        let at = f.nodes[all + 1].end
+        let there = false
+        for k in kids {
+            if k.0 == n { there = true }
+            if k.0 < n { at = f.nodes[k.1].end }
+        }
+        if !there { if s.now.lookup(n) is .Some(t) { b.files[s.file].insert(at, t, 2) } }
+    }
+}
+
+// ---- Placing ----
+
+fn library_symbol(lib_id: str, project: str, global_table: str, env: Map<str, str>) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } fails { Refused } {
+    let found = eeschema.library.symbol(plain(lib_id), project, global_table, env) catch { t => { fail no(eeschema.library.trouble(t)) } }
+    found
+}
+
+pub fn place(r: PlaceRequest) -> PlaceReply needs { std.sys.Fs } {
+    try { placed_by(r)? } catch { Refused.Because { why } => PlaceReply { error: why } }
+}
+
+fn Book.sheet_at(b: Book, path: str) -> u64 fails { Refused } {
+    if path.is_empty() { return 0 }
+    for i in 0..b.places.len() { if b.places[i].path == path { return i } }
+    fail no("the requested sheet path $path is not valid for this schematic")
+}
+
+fn unit_count(part: kicad_sexpr.Tree) -> i64 {
+    let n: i64 = 1
+    for u in part.items() {
+        if u.head() != "symbol" { continue }
+        let words = u.arg(0).split("_")
+        if words.len() < 3 { continue }
+        let unit = whole(words[words.len() - 2]) ?? 0
+        if unit > n { n = unit }
+    }
+    n
+}
+
+fn placed_by(r: PlaceRequest) -> PlaceReply needs { std.sys.Fs } fails { Refused } {
+    let colon = r.lib_id.find(":") catch { NotFound { .. } => { fail no("lib_id must specify both a library nickname and an entry name") } }
+    if colon == 0 || colon + 1 == r.lib_id.len() { fail no("lib_id must specify both a library nickname and an entry name") }
+    let book = open(r.path, r.texts)?
+    let dir = std.path.parent(book.root) catch { _ => "." }
+    let .Some(part) = library_symbol(r.lib_id, dir, r.global_table, r.env)? else { fail no("symbol '${r.lib_id}' not found") }
+    let at = book.sheet_at(r.sheet)?
+    let units = unit_count(part)
+    if r.unit < 1 || r.unit > units { fail no("unit ${r.unit} is out of range for symbol '${r.lib_id}' ($units units)") }
+    if r.angle < 0 || r.angle > 270 || r.angle % 90 != 0 { fail no("the angle must be 0, 90, 180 or 270") }
+    if book.settings.reused_sheet_suffixes { fail no("placing with reused sheet suffixes is not supported yet") }
+
+    let here = book.places[at].clone()
+    let own = prefix_of(eeschema.symbol_format.field(part, "Reference"))
+    let reference = r.reference.clone()
+    if reference.is_empty() {
+        let pseudo = part.find("power").is_some() || own.starts_with("#")
+        reference = if pseudo || r.annotate { book.next_reference(own, pseudo) } else { "$own?" }
+    }
+    let id = r.id.clone()
+    if id.is_empty() {
+        let turn = book.symbols.len()
+        loop {
+            id = eeschema.erc.id_from_name("${here.path}/${r.lib_id}/${r.x}/${r.y}/$turn")
+            if book.symbols.all({ s => s.id != id }) { break }
+            turn += 1
+        }
+    } else if book.symbols.any({ s => s.id == id }) { fail no("there already is a symbol $id") }
+
+    let lib_id = "${r.lib_id[0..colon]}:${plain(part.arg(0))}"
+    let shelf = book.shelf(here.file)
+    let others = book.symbols.any { s => s.file == here.file && s.copy == plain(lib_id) }
+    let copy = shelf.keep(book.files[here.file].version, lib_id, part, !others)
+    let pose = Pose { x: snap(r.x), y: snap(r.y), angle: r.angle }
+    let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol")]
+    if !copy.is_empty() { items.push(kicad_sexpr.strings("lib_name", [copy])) }
+    items.push(kicad_sexpr.strings("lib_id", [lib_id]))
+    items.push(kicad_sexpr.atoms("at", [mm(pose.x), mm(pose.y), "${r.angle}"]))
+    items.push(kicad_sexpr.atoms("unit", ["${r.unit}"]))
+    items.push(kicad_sexpr.atoms("body_style", ["1"]))
+    for flag in [("exclude_from_sim", false), ("in_bom", true), ("on_board", true), ("in_pos_files", true)] {
+        items.push(kicad_sexpr.atoms(flag.0, [if yes(part, flag.0, flag.1) { "yes" } else { "no" }]))
+    }
+    items.push(kicad_sexpr.atoms("dnp", ["no"]))
+    items.push(kicad_sexpr.strings("uuid", [id.clone()]))
+    for p in fields_of(part) {
+        let f = field_on(p, pose)
+        items.push(if eeschema.symbol_format.property_name(f) == "Reference" { eeschema.symbol_format.with_text(f, reference) } else { f })
+    }
+    let n: u64 = 0
+    for p in part_pins(part, 1) {
+        items.push(new_pin(p.number, id, n))
+        n += 1
+    }
+    let paths = kicad_sexpr.strings("project", [book.project.clone()]).items()
+    for p in book.places { if p.file == here.file { paths.push(instance(p.path, reference, r.unit)) } }
+    items.push(.List([kicad_sexpr.atom("instances"), .List(move paths)]))
+
+    let end = book.files[here.file].end_before(["sheet", "sheet_instances", "symbol_instances", "embedded_fonts", "embedded_files", "group"])
+    for s in book.symbols { if s.file == here.file { end = book.files[here.file].nodes[s.node].end } }
+    book.files[here.file].insert(end, .List(move items), 1)
+    book.put_shelf(shelf, Set.new())
+    PlaceReply { id, reference, files: book.changed() }
+}
+
+/// To KiCad's own unit, 100 nm.
+fn snap(v: i64) -> i64 { if v < 0 { -((-v + 50) / 100 * 100) } else { (v + 50) / 100 * 100 } }
+
+/// The lowest number no symbol of the project has. Power symbols count from `#PWR01`.
+fn Book.next_reference(b: Book, prefix: str, pseudo: bool) -> str {
+    let taken: Set<i64> = Set.new()
+    for p in b.places {
+        for s in b.symbols {
+            if s.file != p.file { continue }
+            let r = s.on(p.path).0
+            if prefix_of(r) == prefix && whole(r[prefix.len()..r.len()]) is .Some(n) { taken.insert(n) }
+        }
+    }
+    let n: i64 = 1
+    while taken.contains(n) { n += 1 }
+    if pseudo { "${prefix}0$n" } else { "$prefix$n" }
+}
+
+// ---- Updating ----
+
+pub fn update(r: UpdateRequest) -> UpdateReply needs { std.sys.Fs } {
+    try { updated_by(r)? } catch { Refused.Because { why } => UpdateReply { error: why } }
+}
+
+struct Target { symbol: u64, place: u64 }
+
+fn updated_by(r: UpdateRequest) -> UpdateReply needs { std.sys.Fs } fails { Refused } {
+    let out = UpdateReply {}
+    let book = open(r.path, r.texts)?
+    let dir = std.path.parent(book.root) catch { _ => "." }
+    let every = r.symbol_ids.is_empty() && r.references.is_empty() && r.lib_ids.is_empty()
+    let wanted: Vec<str> = []
+    for l in r.lib_ids { wanted.push(plain(l)) }
+    let targets: Vec<Target> = []
+    let seen: Set<u64> = Set.new()
+    for p in 0..book.places.len() {
+        for i in 0..book.symbols.len() {
+            let s = book.symbols[i]
+            if s.file != book.places[p].file || !seen.insert(i) { continue }
+            if every || r.symbol_ids.contains(s.id) || r.references.contains(s.on(book.places[p].path).0) || wanted.contains(s.lib_id) {
+                targets.push(Target { symbol: i, place: p })
+            }
+        }
+    }
+    let parts: Map<str, Option<kicad_sexpr.Tree>> = Map.new()
+    let changing: Set<u64> = Set.new()
+    for t in targets {
+        let s = book.symbols[t.symbol]
+        let lib_id = book.files[s.file].value(s.node, "lib_id")
+        let reason = "symbol not found in active libraries"
+        if !parts.contains(lib_id) {
+            let found: Option<kicad_sexpr.Tree> = .None
+            found = library_symbol(lib_id, dir, r.global_table, r.env) catch { Refused.Because { why } => { out.error = why; .None } }
+            if !out.error.is_empty() { return UpdateReply { error: out.error.clone() } }
+            parts.insert(lib_id.clone(), found)
+        }
+        let row = Updated { symbol_id: s.id.clone(), sheet_path: book.places[t.place].human.clone(), reference: s.on(book.places[t.place].path).0, lib_id: plain(lib_id) }
+        if (parts.lookup(lib_id) ?? .None) is .None {
+            row.reason = reason
+            out.skipped.push(row)
+            continue
+        }
+        out.updated.push(row)
+        changing.insert(t.symbol)
+    }
+    for file in 0..book.files.len() {
+        let shelf = book.shelf(file)
+        let done = false
+        for t in targets {
+            let s = book.symbols[t.symbol].clone()
+            if s.file != file || !changing.contains(t.symbol) { continue }
+            let lib_id = book.files[file].value(s.node, "lib_id")
+            let .Some(fresh) = parts.lookup(lib_id) ?? .None else { continue }
+            done = true
+            let old = shelf.now.lookup(s.copy)
+            if book.part(s) is .Some(p) { old = .Some(book.files[file].tree(p.node)) }
+            let part = if old is .Some(o) { with_maps(fresh, o) } else { fresh }
+            // The id is free once no symbol that stays as it is goes by it.
+            let free = !shelf.fresh.contains(plain(lib_id))
+            for i in 0..book.symbols.len() {
+                if book.symbols[i].file == file && !changing.contains(i) && book.symbols[i].copy == plain(lib_id) { free = false }
+            }
+            let copy = shelf.keep(book.files[file].version, lib_id, part, free)
+            let key = if copy.is_empty() { plain(lib_id) } else { plain(copy) }
+            shelf.freed.insert(s.copy.clone())
+            book.symbols[t.symbol].copy = key
+            let was = book.files[file].tree(s.node)
+            let now = refreshed(was, old, part, copy, r, s.id)
+            if now.pretty_at(1) != was.pretty_at(1) { book.files[file].put(s.node, now) }
+        }
+        if !done { continue }
+        let needed: Set<str> = Set.new()
+        for s in book.symbols {
+            if s.file != file { continue }
+            needed.insert(s.copy.clone())
+            for k in shelf.freed.items() { if book.files[file].child(s.node, "variant").is_some() && book.files[file].raw(s.node).contains(kicad_sexpr.quote(k)) { needed.insert(k.clone()) } }
+        }
+        book.put_shelf(shelf, needed)
+    }
+    out.files = book.changed()
+    out
+}
+
+/// The library symbol with the pin maps and footprints of the copy it replaces.
+fn with_maps(part: kicad_sexpr.Tree, old: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let names = ["associated_footprints", "pin_maps"]
+    let out: Vec<kicad_sexpr.Tree> = []
+    let put = false
+    for x in part.without(names).items() {
+        if !put && (x.head() == "symbol" || x.head() == "embedded_fonts") {
+            put = true
+            for n in names { if old.find(n) is .Some(m) { out.push(m) } }
+        }
+        out.push(x.clone())
+    }
+    .List(move out)
+}
+
+/// A child's new value, after the last of `before` when there is none yet.
+fn set_child(all: Vec<kicad_sexpr.Tree>, value: kicad_sexpr.Tree, before: Vec<str>) -> Vec<kicad_sexpr.Tree> {
+    let items = all.clone()
+    let at: u64 = 0
+    for i in 0..items.len() {
+        if items[i].head() == value.head() {
+            items[i] = value.clone()
+            return items
+        }
+        if before.contains(items[i].head()) { at = i }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+        if i == at { out.push(value.clone()) }
+    }
+    out
+}
+
+fn refreshed(t: kicad_sexpr.Tree, old: Option<kicad_sexpr.Tree>, part: kicad_sexpr.Tree, copy: str, r: UpdateRequest, id: str) -> kicad_sexpr.Tree {
+    let pose = pose_of(t)
+    let items: Vec<kicad_sexpr.Tree> = []
+    let have: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() {
+        if x.head() == "lib_id" && !copy.is_empty() { items.push(kicad_sexpr.strings("lib_name", [copy.clone()])) }
+        if x.head() == "pin" { have.push(x.clone()) } else if x.head() != "lib_name" { items.push(x.clone()) }
+    }
+    let style = whole(t.value("body_style", 0)) ?? (whole(t.value("convert", 0)) ?? 1)
+    // KiCad first makes the pins fit the old library symbol, as it reads the sheet.
+    if old is .Some(o) { have = pins_after(have, old, o, style, id) }
+    let pins = pins_after(have, old, part, style, id)
+    if r.reset_attributes {
+        for flag in [("exclude_from_sim", false), ("in_bom", true), ("on_board", true), ("in_pos_files", true)] {
+            let on = yes(part, flag.0, flag.1)
+            if yes(t, flag.0, flag.1) != on {
+                items = set_child(items, kicad_sexpr.atoms(flag.0, [if on { "yes" } else { "no" }]), ["at", "unit", "body_style", "exclude_from_sim", "in_bom", "on_board"])
+            }
+        }
+    }
+    if r.update_fields || !r.field_names.is_empty() || r.reset_field_positions || r.reset_field_visibilities {
+        for f in fields_of(part) { items = with_field(items, f, pose, r) }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let put = false
+    for x in items {
+        if !put && x.head() == "instances" { put = true; for p in pins { out.push(p.clone()) } }
+        out.push(x.clone())
+    }
+    if !put { for p in pins { out.push(p.clone()) } }
+    .List(move out)
+}
+
+fn with_field(items: Vec<kicad_sexpr.Tree>, f: kicad_sexpr.Tree, pose: Pose, r: UpdateRequest) -> Vec<kicad_sexpr.Tree> {
+    let name = eeschema.symbol_format.property_name(f)
+    let fixed = eeschema.symbol_format.mandatory(name)
+    let want = fixed != "Reference" && (r.update_fields || r.field_names.contains(name))
+    let at = items.len()
+    let last: u64 = 0
+    for i in 0..items.len() {
+        if items[i].head() != "property" { continue }
+        last = i
+        let own = eeschema.symbol_format.property_name(items[i])
+        if if fixed.is_empty() { own == name } else { eeschema.symbol_format.mandatory(own) == fixed } { at = i }
+    }
+    let out = items.clone()
+    if at == items.len() {
+        if !want { return out }
+        let more: Vec<kicad_sexpr.Tree> = []
+        for i in 0..items.len() {
+            more.push(items[i].clone())
+            if i == last { more.push(field_on(f, pose)) }
+        }
+        return more
+    }
+    if want {
+        let text = eeschema.symbol_format.property_text(f)
+        out[at] = eeschema.symbol_format.with_text(out[at], if fixed == "Value" { eeschema.erc.unescape(text) } else { text })
+    }
+    if r.reset_field_positions { out[at] = out[at].with("at", field_at(f, pose, out[at].value("at", 2))) }
+    if r.reset_field_visibilities && hidden(out[at]) != hidden(f) { out[at] = with_hidden(out[at], hidden(f)) }
+    out
+}

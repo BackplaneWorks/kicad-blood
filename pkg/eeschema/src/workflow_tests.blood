@@ -1,0 +1,102 @@
+namespace eeschema.workflow
+
+fn placed(id: str, lib: str, reference: str, x: i64, y: i64, unit: i64, paths: Vec<(str, str)>) -> str {
+    let at = ""
+    for p in paths { at.push("(path \"${p.0}\" (reference \"${p.1}\") (unit $unit)) ") }
+    "(symbol (lib_id \"L:$lib\") (at $x $y 0) (unit $unit) (uuid \"$id\") (property \"Reference\" \"$reference\" (at 0 0 0)) (property \"Value\" \"$lib\" (at 0 0 0)) (instances (project \"p\" $at)))"
+}
+
+fn part(name: str, units: i64, more: str) -> str {
+    let body = ""
+    for u in 1..units + 1 { body.push("(symbol \"${name}_${u}_1\" (pin passive line (at 0 0 0) (length 2.54) (name \"A\") (number \"$u\"))) ") }
+    "(symbol \"L:$name\" $more (property \"Reference\" \"U\" (at 0 0 0)) (property \"Value\" \"$name\" (at 0 0 0)) $body)"
+}
+
+fn sheet_text(id: str, items: str) -> str {
+    "(kicad_sch (version 20250114) (generator \"x\") (uuid \"$id\") (paper \"A4\") (lib_symbols ${part("R", 1, "")} ${part("OP", 2, "")} ${part("GND", 1, "(power)")}) $items)\n"
+}
+
+fn kid(id: str, y: i64, page: str) -> str {
+    "(sheet (at 10 $y) (size 5 5) (uuid \"$id\") (property \"Sheetname\" \"$id\" (at 0 0 0)) (property \"Sheetfile\" \"kid.kicad_sch\" (at 0 0 0)) (instances (project \"p\" (path \"/root\" (page \"$page\")))))"
+}
+
+/// A root with two resistors and a power symbol, and one sheet used twice.
+fn two_level() -> AnnotateRequest {
+    let texts: Map<str, str> = Map.new()
+    texts.insert("/p/p.kicad_sch", sheet_text("root",
+        "${placed("a", "R", "R?", 50, 10, 1, [("/root", "R?"), ("/gone", "R9")])} ${placed("b", "R", "R1", 20, 10, 1, [("/root", "R1")])} ${placed("g", "GND", "#PWR?", 1, 1, 1, [("/root", "#PWR?")])} ${kid("s1", 10, "3")} ${kid("s2", 30, "2")} (sheet_instances (path \"/\" (page \"1\")))"))
+    texts.insert("/p/kid.kicad_sch", sheet_text("kid",
+        "${placed("c", "R", "R?", 5, 5, 1, [("/root/s1", "R?"), ("/root/s2", "R?")])} ${placed("d", "OP", "U?", 5, 5, 1, [("/root/s1", "U?"), ("/root/s2", "U?")])} ${placed("e", "OP", "U?", 9, 5, 2, [("/root/s1", "U?"), ("/root/s2", "U?")])}"))
+    AnnotateRequest { path: "/p/p.kicad_sch", texts }
+}
+
+fn all() -> AnnotateRequest { AnnotateRequest { path: "/p/p.kicad_sch", texts: Map.new() } }
+
+fn told(r: AnnotateReply) -> str {
+    let out = r.error.clone()
+    for c in r.changes { out.push("${c.symbol_id}@${c.sheet_path}:${c.old_reference}>${c.new_reference} ") }
+    out
+}
+
+test "annotation follows pages, packs units and leaves power symbols alone" {
+    provide { std.sys.MemFs } {
+        let a = annotate(two_level())
+        // s2 is page 2, so it is numbered before s1. Without a start number KiCad 17.4 begins at 2.
+        assert told(a) == "a@p:R?>R2 c@p/s2:R?>R3 c@p/s1:R?>R4 d@p/s2:U?A>U2A e@p/s2:U?B>U2B d@p/s1:U?A>U3A e@p/s1:U?B>U3B "
+        assert a.total_symbols_checked == 8 && a.annotated_count == 7 && a.files.len() == 2
+        let root = a.files[0].text.clone()
+        assert root.contains("(reference \"R2\")") && !root.contains("/gone") && root.contains("#PWR?")
+        // Nothing is left to do on the result.
+        let again = two_level()
+        for f in a.files { again.texts.insert(f.path.clone(), f.text.clone()) }
+        let b = annotate(again)
+        assert b.error.is_empty() && b.changes.is_empty() && b.files.is_empty() && b.total_symbols_checked == 8
+    }
+}
+
+test "annotation of one sheet keeps clear of numbers elsewhere" {
+    provide { std.sys.MemFs } {
+        let r = two_level()
+        r.scope = "sheet"
+        r.sheet = "/root/s1"
+        assert told(annotate(r)) == "c@p/s1:R?>R2 d@p/s1:U?A>U2A e@p/s1:U?B>U2B "
+        r.algo = "sheet_x100"
+        assert told(annotate(r)) == "c@p/s1:R?>R301 d@p/s1:U?A>U301A e@p/s1:U?B>U301B "
+        r.scope = "selection"
+        r.selection = ["e"]
+        assert told(annotate(r)) == "e@p/s1:U?B>U301B "
+        r.sheet = "/nope"
+        assert annotate(r).error == "the requested sheet path /nope is not valid for this schematic"
+        let full = two_level()
+        full.reset_existing = true
+        full.start_number = 10
+        assert told(annotate(full)).starts_with("b@p:R1>R11 a@p:R?>R12 ")
+    }
+}
+
+test "the project names the root's uuid and the numbers not to use again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/p.kicad_sch", sheet_text("own", placed("a", "R", "R?", 5, 5, 1, [("/named", "R?")])))?
+        std.sys.write_text("/p/p.kicad_pro", "{\"schematic\":{\"reuse_designators\":false,\"used_designators\":\"R1-3,R5\",\"top_level_sheets\":[{\"filename\":\"p.kicad_sch\",\"name\":\"p\",\"uuid\":\"named\"}]}}")?
+        let a = annotate(all())
+        assert told(a) == "a@p:R?>R4 "
+        assert a.files[0].text.contains("(path \"/named\"") && !a.files[0].text.contains("/own")
+        std.sys.write_text("/p/p.kicad_pro", "{")?
+        assert annotate(all()).error == "'/p/p.kicad_pro' is not valid JSON"
+        std.sys.write_text("/p/p.kicad_sch", "(kicad_sch (version 20211123) (uuid \"own\"))")?
+        std.sys.write_text("/p/p.kicad_pro", "{}")?
+        assert annotate(all()).error.contains("saved by KiCad 6")
+    }
+}
+
+test "text variables come from the symbol, the sheet and the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/p.kicad_pro", "{\"text_variables\":{\"V\":\"5V\"}}")?
+        std.sys.write_text("/p/p.kicad_sch", sheet_text("own", "(title_block (title \"T\")) ${placed("a", "R", "R1", 5, 5, 1, [("/own", "R1")])}"))?
+        let b = open("/p/p.kicad_sch", Map.new())?
+        let s = b.symbols[0]
+        assert b.text_on(s, 0, r"${value} ${REFERENCE} ${V} ${TITLE} ${SIM.TYPE}. ${NOPE} ${open") == r"R R1 5V T . ${NOPE} ${open"
+    }
+}
