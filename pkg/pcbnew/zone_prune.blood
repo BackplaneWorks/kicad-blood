@@ -1,0 +1,340 @@
+/// Pruning copper narrower than the minimum width, point for point as KiCad's ZONE_FILLER does it.
+namespace pcbnew.polygon
+
+priv fn clip_ring(ring: Vec<Point>) -> Vec<kicad_geom.clip.P> {
+    let out: Vec<kicad_geom.clip.P> = []
+    for p in ring { out.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+    out
+}
+
+fn clip_rings(rings: Vec<Vec<Point>>) -> Vec<Vec<kicad_geom.clip.P>> {
+    let out: Vec<Vec<kicad_geom.clip.P>> = []
+    for ring in rings { if ring.len() > 2 { out.push(clip_ring(ring)) } }
+    out
+}
+
+fn rings_of(s: kicad_geom.clip.PolySet) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for path in s.rings() {
+        let ring: Vec<Point> = []
+        for p in path { ring.push(point(p.x, p.y)) }
+        out.push(move ring)
+    }
+    out
+}
+
+/// dropSmallPolygons
+priv fn drop_small(move s: kicad_geom.clip.PolySet, size: i64) -> kicad_geom.clip.PolySet {
+    let out = kicad_geom.clip.PolySet.new()
+    for poly in s.polys {
+        if poly.is_empty() || poly[0].is_empty() { continue }
+        let lo = poly[0][0]
+        let hi = lo
+        for p in poly[0] {
+            lo = kicad_geom.clip.P { x: std.num.min(lo.x, p.x), y: std.num.min(lo.y, p.y) }
+            hi = kicad_geom.clip.P { x: std.num.max(hi.x, p.x), y: std.num.max(hi.y, p.y) }
+        }
+        if hi.x - lo.x >= size || hi.y - lo.y >= size { out.polys.push(poly.clone()) }
+    }
+    out
+}
+
+/// The corners of every outline on one round list, each outline running on into the next (VERTEX_SET).
+priv struct Walk {
+    at: Vec<kicad_geom.clip.P> = []
+    /// Which outline a corner is on, and where in it.
+    ring: Vec<u64> = []
+    slot: Vec<u64> = []
+    prev: Vec<u64> = []
+    next: Vec<u64> = []
+    gone: Vec<bool> = []
+    /// Its place along the Morton curve.
+    rank: Vec<u64> = []
+}
+
+priv fn Walk.drop(mut w: Walk, v: u64) {
+    w.next[w.prev[v]] = w.next[v]
+    w.prev[w.next[v]] = w.prev[v]
+    w.gone[v] = true
+}
+
+priv fn Walk.turn(w: Walk, a: u64, b: u64, c: u64) -> i64 {
+    let (p, q, r) = (w.at[a], w.at[b], w.at[c])
+    (q.y - p.y) * (r.x - q.x) - (q.x - p.x) * (r.y - q.y)
+}
+
+priv fn Walk.beside(w: Walk, v: u64, own: bool) -> (u64, u64) {
+    let a = w.prev[v]
+    let c = w.next[v]
+    if own {
+        while w.ring[a] != w.ring[v] { a = w.prev[a] }
+        while w.ring[c] != w.ring[v] { c = w.next[c] }
+    }
+    (a, c)
+}
+
+/// VERTEX::isEar
+priv fn Walk.is_ear(w: Walk, dents: kicad_geom.RTree, v: u64, own: bool) -> bool {
+    let (ia, ic) = w.beside(v, own)
+    if w.turn(ia, v, ic) >= 0 { return false }
+    let (a, b, c) = (w.at[ia], w.at[v], w.at[ic])
+    for i in kicad_geom.query(dents, ring_box([point(a.x, a.y), point(b.x, b.y), point(c.x, c.y)], 0)) {
+        if i == ia || i == ic || (own && w.ring[i] != w.ring[v]) { continue }
+        let p = w.at[i]
+        if (c.x - p.x) * (a.y - p.y) - (a.x - p.x) * (c.y - p.y) >= 0 &&
+            (a.x - p.x) * (b.y - p.y) - (b.x - p.x) * (a.y - p.y) >= 0 &&
+            (b.x - p.x) * (c.y - p.y) - (c.x - p.x) * (b.y - p.y) >= 0 { return false }
+    }
+    true
+}
+
+priv fn morton(v: u64) -> u64 {
+    let x = (v | (v << 8)) & 0x00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F
+    x = (x | (x << 2)) & 0x33333333
+    (x | (x << 1)) & 0x55555555
+}
+
+priv fn walk_of(s: kicad_geom.clip.PolySet) -> Option<Walk> {
+    let w = Walk {}
+    let tail: u64 = 0
+    for r in 0..s.polys.len() {
+        let ring = s.polys[r][0].clone()
+        let n = ring.len()
+        let way = 0.0
+        for i in 0..n {
+            let a = ring[i]
+            let b = ring[(i + 1) % n]
+            way += (b.x - a.x).to_f64() * (b.y + a.y).to_f64()
+        }
+        let last = kicad_geom.clip.P { x: 0, y: 0 }
+        let first = true
+        for k in 0..n {
+            let i = if way > 0.0 { n - 1 - k } else { k }
+            let p = ring[i]
+            // Corners within seven nanometres of the one before are passed over.
+            if !first && (p.x - last.x) * (p.x - last.x) + (p.y - last.y) * (p.y - last.y) <= 50 { continue }
+            let v = w.at.len()
+            w.at.push(p)
+            w.ring.push(r)
+            w.slot.push(i)
+            w.gone.push(false)
+            w.rank.push(0)
+            if v == 0 {
+                w.prev.push(0)
+                w.next.push(0)
+            } else {
+                let after = w.next[tail]
+                w.prev.push(tail)
+                w.next.push(after)
+                w.prev[after] = v
+                w.next[tail] = v
+            }
+            tail = v
+            last = p
+            first = false
+        }
+        if !w.at.is_empty() && w.next[tail] != tail && w.at[tail].x == w.at[w.next[tail]].x && w.at[tail].y == w.at[w.next[tail]].y { w.drop(w.next[tail]) }
+    }
+    if w.at.len() < 3 { return .None }
+    let v = w.next[tail]
+    while v != tail {
+        let on = w.next[v]
+        if w.at[v].x == w.at[on].x && w.at[v].y == w.at[on].y { w.drop(v) }
+        v = on
+    }
+    if w.gone[0] || w.next[tail] == tail { return .None }
+    let lo = w.at[0]
+    let hi = lo
+    for poly in s.polys { for p in poly[0] {
+        lo = kicad_geom.clip.P { x: std.num.min(lo.x, p.x), y: std.num.min(lo.y, p.y) }
+        hi = kicad_geom.clip.P { x: std.num.max(hi.x, p.x), y: std.num.max(hi.y, p.y) }
+    } }
+    let keys: Vec<(u64, i64, i64, u64, u64)> = []
+    let wide = (hi.x - lo.x).to_f64()
+    let high = (hi.y - lo.y).to_f64()
+    if wide <= 0.0 || high <= 0.0 { return .None }
+    for i in 0..w.at.len() {
+        if w.gone[i] { continue }
+        let p = w.at[i]
+        let x = ((p.x - lo.x).to_f64() / wide * 32767.0).to_u64()
+        let y = ((p.y - lo.y).to_f64() / high * 32767.0).to_u64()
+        keys.push((morton(x) | (morton(y) << 1), p.x, p.y, w.slot[i], i))
+    }
+    keys.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)).then(a.3.cmp(b.3)))
+    for i in 0..keys.len() { w.rank[keys[i].4] = i }
+    .Some(w)
+}
+
+/// ZONE_FILLER::connect_nearby_polys: a line of no width between corners of deflated copper that stand within a
+/// minimum width of each other. Every polygon is one outline.
+fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.clip.PolySet {
+    let .Some(w) = walk_of(s) else { return s }
+    let along: Vec<Vec<f64>> = []
+    for poly in s.polys {
+        let run: Vec<f64> = [0.0]
+        let n = poly[0].len()
+        for i in 0..n {
+            let a = poly[0][i]
+            let b = poly[0][(i + 1) % n]
+            let x = (b.x - a.x).to_f64()
+            let y = (b.y - a.y).to_f64()
+            run.push(run[i] + std.f64.sqrt(x * x + y * y))
+        }
+        along.push(move run)
+    }
+    let spots: Vec<kicad_geom.Entry> = []
+    let hollow: Vec<kicad_geom.Entry> = []
+    for i in 0..w.at.len() {
+        if w.gone[i] { continue }
+        let here = kicad_geom.Entry { area: dot_box(point(w.at[i].x, w.at[i].y), 0), id: i }
+        // Among its own outline's corners alone one may stick out that doesn't on the list, and the other way round.
+        let (a, c) = w.beside(i, true)
+        if w.turn(w.prev[i], i, w.next[i]) >= 0 { hollow.push(here) }
+        if w.turn(a, i, c) < 0 { spots.push(here) }
+    }
+    let tree = kicad_geom.pack(move spots)
+    let dents = kicad_geom.pack(move hollow)
+    let taken: Vec<bool> = []
+    for _ in 0..w.at.len() { taken.push(false) }
+    let links: Vec<(u64, u64, u64, u64, u64)> = []
+    let v = w.next[0]
+    while v != 0 {
+        let here = v
+        v = w.next[v]
+        if taken[here] { continue }
+        let p = w.at[here]
+        let near: Vec<(i64, bool, i64, u64)> = []
+        for j in kicad_geom.query(tree, dot_box(point(p.x, p.y), reach)) {
+            let q = w.at[j]
+            let far = (q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)
+            if far == 0 || far >= reach * reach { continue }
+            if w.ring[j] == w.ring[here] {
+                let run = along[w.ring[here]].clone()
+                let way = std.f64.abs(run[w.slot[j]] - run[w.slot[here]])
+                if std.f64.min(way, run[run.len() - 1] - way) < reach.to_f64() { continue }
+            }
+            // Among equals the first after this one on the curve comes first, then those before it.
+            let step = w.rank[j].to_i64() - w.rank[here].to_i64()
+            near.push((far, step < 0, std.num.max(step, -step), j))
+        }
+        if near.is_empty() || !w.is_ear(dents, here, false) { continue }
+        near.sort()
+        for entry in near {
+            let q = entry.3
+            if !w.is_ear(dents, q, true) { continue }
+            taken[here] = true
+            if !taken[q] {
+                links.push((w.ring[here], w.ring[q], w.slot[here], w.slot[q], q))
+                // One line does for the corners around it.
+                for e in [here, q] {
+                    taken[e] = true
+                    let back = w.prev[e]
+                    let on = w.next[e]
+                    taken[back] = true
+                    taken[w.prev[back]] = true
+                    taken[on] = true
+                    taken[w.next[on]] = true
+                }
+            }
+            break
+        }
+    }
+    if links.is_empty() { return s }
+    links.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.2.cmp(b.2) })
+    let k: u64 = 0
+    while k < links.len() {
+        let r = links[k].0
+        let ring = s.polys[r][0].clone()
+        let out: Vec<kicad_geom.clip.P> = []
+        for i in 0..ring.len() {
+            out.push(ring[i])
+            while k < links.len() && links[k].0 == r && links[k].2 == i {
+                out.push(w.at[links[k].4])
+                out.push(ring[i])
+                k += 1
+            }
+        }
+        s.polys[r][0] = move out
+    }
+    s
+}
+
+/// ZONE_FILLER::pruneMinWidth, for copper that higher zones were taken out of. `strip` stands in for the copper of
+/// zones of the same net beside this one.
+fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let radius = minimum / 2 - 1000
+    let before = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
+    let whole = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
+    if !strip.is_empty() {
+        whole = whole.with(.Union, kicad_geom.clip.PolySet.of_rings(clip_rings(strip), .Union, []).grown(1000, .Round, error))
+    }
+    let core = drop_small(connect_nearby(whole.grown(-radius, .Square, error).fractured(), minimum), minimum)
+    rings_of(core.grown_joined(radius, .Round, error).with(.Intersect, before))
+}
+
+/// The first prune of a solid fill: deflated, joined where it nearly meets, and grown back.
+fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let radius = minimum / 2 - 1000
+    let core = drop_small(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []).grown(-radius, .Square, error), minimum)
+    rings_of(connect_nearby(core.fractured(), minimum).grown_joined(radius, .Round, error))
+}
+
+priv fn near_side(p: Point, a: Point, b: Point) -> f64 {
+    let x = (b.x - a.x).to_f64()
+    let y = (b.y - a.y).to_f64()
+    let dx = (p.x - a.x).to_f64()
+    let dy = (p.y - a.y).to_f64()
+    let long = x * x + y * y
+    let t = if long > 0.0 { std.f64.max(0.0, std.f64.min(1.0, (dx * x + dy * y) / long)) } else { 0.0 }
+    dx -= t * x
+    dy -= t * y
+    dx * dx + dy * dy
+}
+
+/// Does one zone lie in a cutout of the other, further than `reach` from its edge? Outlines come first, cutouts after.
+pub fn stands_in_cutout(one: Vec<Vec<Point>>, two: Vec<Vec<Point>>, reach: i64) -> bool {
+    for turned in [false, true] {
+        let around = if turned { two.clone() } else { one.clone() }
+        let within = if turned { one.clone() } else { two.clone() }
+        if around.len() < 2 || within.is_empty() || within[0].is_empty() { continue }
+        for k in 1..around.len() {
+            let hole = around[k].clone()
+            if !in_ring(hole, within[0][0]) { continue }
+            let away = true
+            for i in 0..hole.len() {
+                let a = hole[i]
+                let b = hole[(i + 1) % hole.len()]
+                for j in 0..within[0].len() {
+                    let c = within[0][j]
+                    let d = within[0][(j + 1) % within[0].len()]
+                    let least = std.f64.min(std.f64.min(near_side(a, c, d), near_side(b, c, d)), std.f64.min(near_side(c, a, b), near_side(d, a, b)))
+                    if least <= reach.to_f64() * reach.to_f64() { away = false; break }
+                    if (turn(a, b, c) > 0) != (turn(a, b, d) > 0) && (turn(c, d, a) > 0) != (turn(c, d, b) > 0) { away = false; break }
+                }
+                if !away { break }
+            }
+            if away { return true }
+        }
+    }
+    false
+}
+
+test "a zone well inside a cutout stands off" {
+    let sheet: Vec<Vec<Point>> = [rectangle(0, 0, 1000, 1000), rectangle(200, 200, 800, 800)]
+    assert stands_in_cutout(sheet, [rectangle(400, 400, 600, 600)], 150)
+    assert !stands_in_cutout(sheet, [rectangle(400, 400, 600, 600)], 250)
+    assert !stands_in_cutout(sheet, [rectangle(400, 400, 900, 600)], 50)
+    assert stands_in_cutout([rectangle(400, 400, 600, 600)], sheet, 150)
+}
+
+/// A join, cut or crossing as Clipper lays its corners.
+fn clipped(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
+    let how: kicad_geom.clip.Joining = match op { .Union => .Union, .Intersection => .Intersect, .Difference => .Subtract, .Xor => .Exclusive }
+    rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(a), how, clip_rings(b)))
+}
+
+fn clip_grown(paths: Vec<Vec<Point>>, distance: i64, error: i64, strategy: CornerStrategy) -> Vec<Vec<Point>> {
+    let corners: kicad_geom.clip.Corners = match strategy { .Round => .Round, .Chamfer => .Square, .Miter => .Miter }
+    rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown(distance, corners, error))
+}
