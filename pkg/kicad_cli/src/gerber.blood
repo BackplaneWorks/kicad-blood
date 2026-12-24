@@ -322,6 +322,37 @@ fn field(value: str) -> str {
     value.replace("\\", "\\005C").replace(",", "\\002C").replace("*", "\\002A").replace("%", "\\0025").replace("\n", "\\000A").replace("\r", "\\000D")
 }
 
+// GbrMakeProjectGUIDfromString uses 30 hexadecimal digits from the low
+// bytes of the filename's first 15 characters, with fixed version/variant.
+fn project_guid(stem: str) -> str {
+    let filename = "${stem}.kicad_pcbXXXXXXXXXXXXXXX"
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for c in filename.chars() {
+        if n == 30 { break }
+        for digit in [(c.to_u64() >> 4) & 15, c.to_u64() & 15] {
+            if n == 8 || n == 18 { out.push_str("-") }
+            if n == 12 { out.push_str("-4") }
+            if n == 15 { out.push_str("-9") }
+            out.push_byte(hex.byte(digit))
+            n += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn project_field(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in value.chars() {
+        if c < 32 || c >= 127 || c == 44 { out.push_byte(95) }
+        else if c == 42 { out.push_str("\\u002A") }
+        else if c == 37 { out.push_str("\\u0025") }
+        else { out.push_byte(c.to_u8()) }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
 fn net_attr(mut out: std.bytes.Bytes, name: str) {
     out.push_str("%TO.N,")
     out.push_str(field(name))
@@ -487,24 +518,31 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                 let af = pad_aper_func(p, layer)
                 let ang = p.angle_mdeg % 360000
                 if ang < 0 { ang = ang + 360000 }
-                if opts.x2 && opts.netlist && is_copper_layer(layer) {
-                    body.push_str("%TO.P,")
-                    body.push_str(field(board.footprints[i].refdes))
-                    body.push_byte(44)
-                    body.push_str(field(p.num))
-                    if !p.pin_function.is_empty() {
-                        body.push_byte(44)
-                        body.push_str(field(p.pin_function))
+                if opts.x2 && opts.netlist {
+                    let reference = field(board.footprints[i].refdes)
+                    if layer == "F.Cu" || layer == "B.Cu" {
+                        body.push_str("%TO.P,$reference,")
+                        body.push_str(field(p.num))
+                        if !p.num.is_empty() && !p.pin_function.is_empty() {
+                            body.push_byte(44)
+                            body.push_str(field(p.pin_function))
+                        }
+                        body.push_str("*%\n")
+                    } else {
+                        body.push_str("%TO.C,$reference*%\n")
                     }
-                    body.push_str("*%\n")
-                    net_attr(mut body, p.net)
+                    if is_copper_layer(layer) {
+                        // Numberless mechanical pads are outside the netlist.
+                        if p.net.is_empty() && !p.num.is_empty() { net_attr(mut body, "N/C") }
+                        else { net_attr(mut body, p.net) }
+                    }
                 }
                 let outline = if p.shape == "custom" && margin == 0 { custom_outline(p) } else { "" }
                 if !outline.is_empty() {
                     let code = intern_aperture(mut tab, outline, 1, 1, af)
                     emit_dcode(mut body, mut active_d, code)
                     push_coord(mut body, p.x, p.y, "D03")
-                    if opts.x2 && opts.netlist && is_copper_layer(layer) { body.push_str("%TD*%\n") }
+                    if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
                     j += 1
                     continue
                 }
@@ -570,32 +608,37 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                         for pt in poly.pts { push_coord(mut body, pt.x, pt.y, "D01") }
                     }
                 }
-                if opts.x2 && opts.netlist && is_copper_layer(layer) { body.push_str("%TD*%\n") }
+                if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
         j = 0
         while j < board.footprints[i].lines.len() {
             if board.footprints[i].lines[j].layer == layer {
+                if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 let code = intern_aperture(mut tab, "C", board.footprints[i].lines[j].width_nm, 0, stroke_fn)
                 emit_dcode(mut body, mut active_d, code)
                 push_coord(mut body, board.footprints[i].lines[j].x1, board.footprints[i].lines[j].y1, "D02")
                 push_coord(mut body, board.footprints[i].lines[j].x2, board.footprints[i].lines[j].y2, "D01")
+                if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
         j = 0
         while j < board.footprints[i].arcs.len() {
             if board.footprints[i].arcs[j].layer == layer {
+                if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 let code = intern_aperture(mut tab, "C", board.footprints[i].arcs[j].width_nm, 0, stroke_fn)
                 emit_dcode(mut body, mut active_d, code)
                 push_arc_3pt(mut body, board.footprints[i].arcs[j].x1, board.footprints[i].arcs[j].y1, board.footprints[i].arcs[j].mx, board.footprints[i].arcs[j].my, board.footprints[i].arcs[j].x2, board.footprints[i].arcs[j].y2)
+                if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
         j = 0
         while j < board.footprints[i].circles.len() {
             if board.footprints[i].circles[j].layer == layer {
+                if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 let c = board.footprints[i].circles[j]
                 let dx = (c.ex - c.cx).to_f64()
                 let dy = (c.ey - c.cy).to_f64()
@@ -610,6 +653,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                     push_arc_3pt(mut body, c.cx + r, c.cy, c.cx, c.cy + r, c.cx - r, c.cy)
                     push_arc_3pt(mut body, c.cx - r, c.cy, c.cx, c.cy - r, c.cx + r, c.cy)
                 }
+                if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
@@ -626,6 +670,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         j = 0
         while j < board.footprints[i].rects.len() {
             if board.footprints[i].rects[j].layer == layer {
+                if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 let r = board.footprints[i].rects[j]
                 if r.radius_nm > 0 && r.x1 != r.x2 && r.y1 != r.y2 {
                     if !r.fill {
@@ -649,12 +694,14 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                     push_coord(mut body, r.x1, r.y2, "D01")
                     push_coord(mut body, r.x1, r.y1, "D01")
                 }
+                if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
         j = 0
         while j < board.footprints[i].polys.len() {
             if board.footprints[i].polys[j].layer == layer {
+                if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 if !board.footprints[i].polys[j].fill || board.footprints[i].polys[j].width_nm > 0 {
                     let code = intern_aperture(mut tab, "C", board.footprints[i].polys[j].width_nm, 0, stroke_fn)
                     emit_dcode(mut body, mut active_d, code)
@@ -662,10 +709,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                 let etched = opts.x2 && board.footprints[i].polys[j].fill && is_copper_layer(layer)
                 if etched {
                     body.push_str("%TA.AperFunction,EtchedComponent*%\n")
-                    if opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 }
                 graphic_polygon(mut body, board.footprints[i].polys[j])
-                if etched { body.push_str("%TD*%\n") }
+                if etched || (opts.x2 && opts.netlist) { body.push_str("%TD*%\n") }
             }
             j = j + 1
         }
@@ -790,6 +836,8 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
     let out = std.bytes.Bytes.with_capacity(body.len() + 2048)
     if opts.x2 {
         out.push_str("%TF.GenerationSoftware,Backplane,kicad-blood,0.1.0*%\n")
+        let rev = if board.revision.is_empty() { "rev?" } else { project_field(board.revision) }
+        out.push_str("%TF.ProjectId,${project_field(board.name)},${project_guid(board.name)},$rev*%\n")
         out.push_str("%TF.SameCoordinates,Original*%\n")
         let ff = x2_file_function(layer, board.copper_layers)
         out.push_str("%TF.FileFunction,${ff}*%\n")
@@ -877,7 +925,10 @@ pub fn export_gbrjob(board: kicad_cli.model.BoardModel, layers: [str], protel_ex
     out.push_str("  },\n")
     out.push_str("  \"GeneralSpecs\": {\n")
     out.push_str("    \"ProjectId\": {\n")
-    out.push_str("      \"Name\": \"${board.name}\"\n")
+    out.push_str("      \"Name\": ${std.json.encode(board.name)},\n")
+    out.push_str("      \"GUID\": \"${project_guid(board.name)}\",\n")
+    let revision = if board.revision.is_empty() { "rev?" } else { board.revision.clone() }
+    out.push_str("      \"Revision\": ${std.json.encode(revision)}\n")
     out.push_str("    },\n")
     out.push_str("    \"Size\": {\n")
     out.push_str("      \"X\": ${sx},\n")
@@ -896,7 +947,7 @@ pub fn export_gbrjob(board: kicad_cli.model.BoardModel, layers: [str], protel_ex
         let ff = x2_file_function(lay, board.copper_layers)
         let fp = x2_file_polarity(lay)
         out.push_str("    {\n")
-        out.push_str("      \"Path\": \"${fname}\",\n")
+        out.push_str("      \"Path\": ${std.json.encode(fname)},\n")
         out.push_str("      \"FileFunction\": \"${ff}\",\n")
         out.push_str("      \"FilePolarity\": \"${fp}\"\n")
         out.push_str("    }")
