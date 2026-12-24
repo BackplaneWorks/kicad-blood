@@ -181,7 +181,17 @@ priv fn passes(b: pcbnew.board.Board, i: u64) -> u64 {
     m
 }
 
-/// KiCad's effective shape of an item on a layer, and how much the solder mask adds to it.
+/// Use the padstack maximum only where the secondary drill or machining reaches.
+priv fn physical_bore(b: pcbnew.board.Board,i: u64,layer: u64) -> pcbnew.geom.Span {
+    let it = b.items[i]
+    if it.machined_hole != NONE {
+        let mask = if it.kind == .Via { b.vias[it.sub].machined } else { b.pads[it.sub].machined }
+        if pcbnew.board.has(mask,layer) { return pcbnew.geom.Span { first:it.machined_hole,len:1 } }
+    }
+    it.hole
+}
+
+/// KiCad effective shape on a layer, and how much the solder mask adds to it.
 priv fn body(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> (pcbnew.geom.Span, i64) {
     let it = b.items[i]
     let mask = layer is 1 | 3
@@ -190,23 +200,23 @@ priv fn body(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> (pcbnew.geo
     match it.kind {
         .Track | .Arc => { return (on_layer(b, i, NONE), if mask { mask_extra(b, i) } else { 0 }) }
         .Via => {
-            if stands_on(b, i) & bit == 0 { return (it.hole, 0) }
+            if stands_on(b, i) & bit == 0 { return (physical_bore(b,i,layer), 0) }
             if mask { return (face(s, b, i, layer), mask_extra(b, i)) }
             return (shape(s, b, i, layer), 0)
         }
         .Pad => {
             let plated = b.pads[it.sub].kind == .Plated
-            if layer == pcbnew.board.EDGE { return (it.hole, 0) }
+            if layer == pcbnew.board.EDGE { return (physical_bore(b,i,layer), 0) }
             if plated {
                 let front = FRONT_TECH & bit != 0
                 let back = BACK_TECH & bit != 0
                 let cu: u64 = if front { 0 } else if back { 2 } else { layer }
                 let ring = it.layers & bit != 0 && (mask || cu >= 64 || pcbnew.board.ALL_CU & pcbnew.board.bit(cu) == 0 || s.flash[i] & pcbnew.board.bit(cu) != 0)
-                if !ring { return (it.hole, 0) }
+                if !ring { return (physical_bore(b,i,layer), 0) }
             }
             if mask && it.layers & bit != 0 { return (face(s, b, i, layer), 0) }
             let own = on_layer(b, i, layer)
-            return (if own.len > 0 { own } else if it.shapes.is_empty() { it.hole } else { it.shapes[0].span }, 0)
+            return (if own.len > 0 { own } else if it.shapes.is_empty() { physical_bore(b,i,layer) } else { it.shapes[0].span }, 0)
         }
         .Shape => { return (on_layer(b, i, NONE), if mask && it.layers & pcbnew.board.ALL_CU != 0 { mask_extra(b, i) } else { 0 }) }
         _ => { return (on_layer(b, i, NONE), 0) }
@@ -277,7 +287,7 @@ priv fn physical_on(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, x:
     let hole = pcbnew.geom.FAR
     for k in [x, y] {
         let o = if k == x { y } else { x }
-        if b.items[k].kind == .Pad && b.items[k].hr > 0 && b.items[o].kind != .Footprint { hole = std.f64.min(hole, pcbnew.geom.gap(b.geo, b.items[k].hole, body(s, b, o, layer).0, far).d) }
+        if (b.items[k].kind == .Pad || b.items[k].machined_hole != NONE) && b.items[k].hr > 0 && b.items[o].kind != .Footprint { hole = std.f64.min(hole, pcbnew.geom.gap(b.geo, physical_bore(b,k,layer), body(s, b, o, layer).0, far).d) }
     }
     if !hits(near_, far) && !(hole < far.to_f64()) { return false }
     let told = false
@@ -295,10 +305,10 @@ priv fn physical_on(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, x:
         if b.items[k].hr == 0 { continue }
         let o = if k == i { j } else { i }
         let h = if b.items[o].kind == .Footprint {
-            pcbnew.outline.gap(b.geo, yard(s, b, o, layer), b.items[k].hole, least)
+            pcbnew.outline.gap(b.geo, yard(s, b, o, layer), physical_bore(b,k,layer), least)
         } else {
             let q = body(s, b, o, layer)
-            swollen(pcbnew.geom.gap(b.geo, b.items[k].hole, q.0, std.num.max(0i64, least + q.1)), q.1)
+            swollen(pcbnew.geom.gap(b.geo, physical_bore(b,k,layer), q.0, std.num.max(0i64, least + q.1)), q.1)
         }
         if !hits(h, least) { continue }
         physical_hit(mut log, s, b, "hole_clearance", i, j, h, layer, drill, least)
@@ -340,13 +350,13 @@ priv fn physical_zone(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, 
         let shown = body(s, b, i, layer)
         if it.kind == .Pad && s.flash[i] & bit == 0 && pcbnew.board.ALL_CU & bit != 0 {
             if it.hr == 0 { continue }
-            shown = (it.hole, 0)
+            shown = (physical_bore(b,i,layer), 0)
         }
         let kinds: [pcbnew.rules.Ct; 2] = [.Physical, .PhysicalHole]
         for k in kinds {
             if k == .PhysicalHole {
                 if it.hr == 0 { continue }
-                shown = (it.hole, 0)
+                shown = (physical_bore(b,i,layer), 0)
             }
             let rule = pcbnew.rules.find(s.rules, b, k, i, z, layer)
             let gap = rule.min ?? 0
