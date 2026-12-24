@@ -1,0 +1,659 @@
+namespace eeschema.library
+
+// Symbol and footprint libraries through the library tables: the engine side of
+// KiCad's library commands. `kind` is "symbol", "footprint" or "design_block".
+
+/// A table row and the place it points to. `scope` is "project" or "global".
+pub struct Row { pub row: kicad_sexpr.LibraryRow, pub path: str, pub scope: str }
+
+priv enum Trouble { Because { why: str } }
+
+fn because(why: str) -> Trouble { Trouble.Because { why: why.clone() } }
+
+fn table_file(kind: str) -> str {
+    if kind == "symbol" { "sym-lib-table" } else if kind == "footprint" { "fp-lib-table" }
+    else if kind == "design_block" { "design-block-lib-table" } else { "" }
+}
+
+fn table_token(kind: str) -> str {
+    if kind == "symbol" { "sym_lib_table" } else if kind == "footprint" { "fp_lib_table" } else { "design_block_lib_table" }
+}
+
+fn rows_at(path: str, scope: str, vars: Map<str, str>, depth: u64, mut out: Vec<Row>) needs { std.sys.Fs } {
+    if depth > 8 || path.is_empty() { return }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => { return } }
+    let rows = kicad_sexpr.read_table(text) catch { kicad_sexpr.Bad { .. } => { return } }
+    for r in rows {
+        let full = kicad_sexpr.expand(r.uri, vars)
+        if r.kind == "Table" {
+            if !r.disabled { rows_at(full, scope, vars, depth + 1, mut out) }
+            continue
+        }
+        while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+        out.push(Row { row: r.clone(), path: move full, scope: scope.clone() })
+    }
+}
+
+fn variables(project: str, env: Map<str, str>) -> Map<str, str> {
+    let vars = env.clone()
+    vars.insert("KIPRJMOD", project.clone())
+    vars
+}
+
+/// Every library of a kind, the project's first, tables inside tables included.
+pub fn rows(kind: str, project: str, global_table: str, env: Map<str, str>) -> Vec<Row> needs { std.sys.Fs } {
+    let vars = variables(project, env)
+    let out: Vec<Row> = []
+    if !project.is_empty() { rows_at("$project/${table_file(kind)}", "project", vars, 0, mut out) }
+    rows_at(global_table, "global", vars, 0, mut out)
+    out
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let at = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return false } }
+    let s = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => { return false } }
+    s.kind == std.sys.FileKind.Dir
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => { fail because("cannot read '$path'") } }
+}
+
+// Beside the target, then renamed over it: a reader never sees half a file. A link
+// keeps its place, its target changes.
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    let to = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let part = "$to.part"
+    let done = try {
+        std.sys.write_text(part, text)?
+        std.sys.Fs.rename(part, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !done {
+        std.sys.Fs.remove(part) catch { std.sys.IoError { .. } => {} }
+        fail because("cannot write '$path'")
+    }
+}
+
+fn files_in(folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let list = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => { fail because("cannot read '$folder'") } }
+    let out: Vec<str> = []
+    for f in list { if f.name.ends_with(ending) { out.push(f.name.clone()) } }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+// ---- Tables ----
+
+@derive(std.Json)
+pub struct TableRequest {
+    pub kind: str, pub scope: str = "both", pub substituted: bool = false,
+    pub project: str = "", pub global_table: str = "", pub env: Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct TableRow {
+    pub nickname: str, pub uri: str, pub scope: str, pub plugin_type: str, pub description: str, pub options: str,
+    pub disabled: bool, pub hidden: bool, pub writable: bool,
+}
+
+@derive(std.Json)
+pub struct TableReply { pub path: str = "", pub valid: bool = true, pub error: str = "", pub rows: Vec<TableRow> }
+
+pub fn get_table(r: TableRequest) -> TableReply needs { std.sys.Fs } {
+    let out = TableReply { rows: [] }
+    if table_file(r.kind).is_empty() {
+        out.valid = false
+        out.error = "a valid library type is required"
+        return out
+    }
+    if r.scope != "both" {
+        out.path = if r.scope == "project" { "${r.project}/${table_file(r.kind)}" } else { r.global_table.clone() }
+        if (if r.scope == "project" { r.project.is_empty() } else { r.global_table.is_empty() }) {
+            out.path = ""
+            out.valid = false
+            out.error = if r.scope == "project" { "no project is currently loaded" } else { "global library table is not available" }
+            return out
+        }
+        let text = std.sys.Fs.read_text(out.path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let bad = try { kicad_sexpr.read_table(text)?; false } catch { kicad_sexpr.Bad { .. } => true }
+        if bad {
+            out.valid = false
+            out.error = "the table has a syntax error"
+            return out
+        }
+    }
+    for x in rows(r.kind, r.project, r.global_table, r.env) {
+        if r.scope != "both" && x.scope != r.scope { continue }
+        out.rows.push(TableRow {
+            nickname: x.row.name.clone(), uri: if r.substituted { x.path.clone() } else { x.row.uri.clone() }, scope: x.scope.clone(),
+            plugin_type: x.row.kind.clone(), description: x.row.descr.clone(), options: x.row.options.clone(),
+            disabled: x.row.disabled, hidden: x.row.hidden, writable: x.row.kind == "KiCad",
+        })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct AddRequest {
+    pub kind: str, pub scope: str, pub nickname: str, pub uri: str, pub plugin_type: str = "KiCad", pub description: str = "",
+    pub options: str = "", pub disabled: bool = false, pub hidden: bool = false,
+    pub project: str = "", pub global_table: str = "", pub env: Map<str, str>,
+}
+
+/// `code` is a KiCad LibraryCommandStatus code. `error` refuses the request as a whole.
+@derive(std.Json)
+pub struct AddReply { pub code: str = "", pub message: str = "", pub error: str = "" }
+
+/// Adds a row to the project or global table. A KiCad library that isn't there yet is made.
+pub fn add_entry(r: AddRequest) -> AddReply needs { std.sys.Fs } {
+    if r.nickname.is_empty() { return AddReply { error: "library nickname is required" } }
+    if r.uri.is_empty() { return AddReply { error: "library URI is required" } }
+    if table_file(r.kind).is_empty() { return AddReply { error: "a valid library type is required" } }
+    if r.scope != "project" && r.scope != "global" {
+        return AddReply { error: "LTS_BOTH is invalid for AddLibraryTableEntry; choose one table" }
+    }
+    let project = r.scope == "project"
+    if project && r.project.is_empty() { return AddReply { code: "LCS_NOT_FOUND", message: "No project is currently loaded" } }
+    if !project && r.global_table.is_empty() {
+        return AddReply { code: "LCS_NOT_FOUND", message: "Global library table is not available" }
+    }
+    let table = if project { "${r.project}/${table_file(r.kind)}" } else { r.global_table.clone() }
+    try {
+        let text = if exists(table) { read_file(table)? } else { "" }
+        let rows = kicad_sexpr.read_table(text) catch {
+            kicad_sexpr.Bad { at } => { fail because("the table '$table' has a syntax error at byte $at") }
+        }
+        if kicad_sexpr.table_row(rows, r.nickname).is_some() {
+            return AddReply { code: "LCS_ALREADY_EXISTS", message: "Library '${r.nickname}' already exists in table" }
+        }
+        let uri = r.uri.clone()
+        if project && !uri.contains("$${") && !uri.starts_with("/") {
+            while uri.starts_with("./") { uri = uri[2..uri.len()].clone() }
+            uri = "$${KIPRJMOD}/$uri"
+        }
+        let path = kicad_sexpr.expand(uri, variables(r.project, r.env))
+        if r.plugin_type == "KiCad" && !exists(path) { make_library(r.kind, path, r.disabled)? }
+        let row = kicad_sexpr.LibraryRow {
+            name: r.nickname.clone(), kind: r.plugin_type.clone(), uri, options: r.options.clone(), descr: r.description.clone(),
+            disabled: r.disabled, hidden: r.hidden,
+        }
+        let new = kicad_sexpr.add_row(text, table_token(r.kind), row) catch {
+            kicad_sexpr.Bad { at } => { fail because("the table '$table' has a syntax error at byte $at") }
+        }
+        write_file(table, new)?
+        AddReply { code: "LCS_OK" }
+    } catch { Trouble.Because { why } => AddReply { code: "LCS_ERROR", message: why } }
+}
+
+fn make_library(kind: str, path: str, disabled: bool) needs { std.sys.Fs } fails { Trouble } {
+    if kind == "symbol" {
+        let folder = std.path.parent(path) ?? "/"
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => { fail because("Failed to create directory '$folder'") } }
+        if !disabled { write_file(path, eeschema.symbol_format.write([]))? }
+        return
+    }
+    let leaf = std.path.file_name(path) ?? ""
+    if kind == "footprint" && leaf.contains(".") && !leaf.ends_with(".pretty") { return }
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => {
+            let what = if kind == "footprint" { "footprint" } else { "design block" }
+            fail because("Failed to create $what library directory '$path'")
+        }
+    }
+}
+
+// ---- Items ----
+
+/// One item as its library stores it. A footprint has no parent and keeps its own text.
+priv struct Item { name: str, symbol: Option<eeschema.symbol_format.Entry>, text: str }
+
+fn symbols_of(text: str, what: str) -> Vec<eeschema.symbol_format.Entry> fails { Trouble } {
+    eeschema.symbol_format.read(text) catch {
+        eeschema.symbol_format.Bad.NotALibrary => {
+            fail because("$what: expected the content of a .kicad_sym file, starting with (kicad_symbol_lib ...)")
+        }
+        eeschema.symbol_format.Bad.Syntax { at } => { fail because("$what: syntax error at byte $at") }
+        eeschema.symbol_format.Bad.Newer { version } => { fail because("$what: format $version is newer than this build reads") }
+    }
+}
+
+/// The symbols of a `.kicad_sym` file or of a folder that has one file for each.
+pub fn load_symbols(path: str) -> Vec<eeschema.symbol_format.Entry> needs { std.sys.Fs } fails { Trouble } {
+    if !is_dir(path) { return symbols_of(read_file(path)?, path)? }
+    let out: Vec<eeschema.symbol_format.Entry> = []
+    for f in files_in(path, ".kicad_sym")? {
+        for e in symbols_of(read_file("$path/$f")?, f)? { out.push(e.clone()) }
+    }
+    out
+}
+
+// Only `changed` is written to a folder library; a file library is written whole.
+fn store_symbols(path: str, all: [eeschema.symbol_format.Entry], changed: [str], gone: [str]) needs { std.sys.Fs } fails { Trouble } {
+    if !is_dir(path) { return write_file(path, eeschema.symbol_format.write(all))?; return }
+    for e in all {
+        if !has(changed, e.name) { continue }
+        write_file("$path/${kicad_sexpr.item_file_name(e.name)}.kicad_sym", eeschema.symbol_format.write([
+            eeschema.symbol_format.Entry { name: e.name.clone(), parent: e.parent.clone(), body: e.body.clone() }]))?
+    }
+    for n in gone {
+        let f = "$path/${kicad_sexpr.item_file_name(n)}.kicad_sym"
+        std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { fail because("cannot delete '$f'") } }
+    }
+}
+
+fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+fn joined(names: [str]) -> str {
+    let out = ""
+    for n in names {
+        if !out.is_empty() { out.push(", ") }
+        out.push(n)
+    }
+    out
+}
+
+fn without_nickname(id: str) -> str {
+    let at = id.find(":") catch { NotFound { .. } => { return id.clone() } }
+    id[at + 1..id.len()].clone()
+}
+
+// Place of the footprint's name in the text of a `.kicad_mod`.
+fn footprint_name(text: str, what: str) -> (u64, u64) fails { Trouble } {
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => { fail because("$what: syntax error at byte $at") } }
+    let i: u64 = 0
+    while i + 2 < nodes.len() && nodes[i].list {
+        let head: view str = text[nodes[i + 1].start..nodes[i + 1].end]
+        if head == "footprint" || head == "module" { return (nodes[i + 2].start, nodes[i + 2].end) }
+        if head != "kicad_footprint_lib" { break }
+        let .Some(inner) = kicad_sexpr.child(text, nodes, i, "footprint") else { break }
+        i = inner
+    }
+    fail because("$what: expected the content of a .kicad_mod file, starting with (footprint ...)")
+}
+
+fn footprint_named(text: str, name: str) -> str fails { Trouble } {
+    let at = footprint_name(text, name)?
+    "${text[0..at.0]}${kicad_sexpr.quote(name)}${text[at.1..text.len()]}"
+}
+
+fn footprints_of(path: str) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<Item> = []
+    let one = !is_dir(path)
+    let folder = if one { std.path.parent(path) ?? "" } else { path.clone() }
+    let names: Vec<str> = []
+    if one { names.push(std.path.file_name(path) ?? "") } else { names = files_in(path, ".kicad_mod")? }
+    for f in names {
+        let text = read_file("$folder/$f")?
+        footprint_name(text, f)?
+        // A footprint on disk goes by its file's name.
+        let name = f.strip_suffix(".kicad_mod") ?? f.clone()
+        out.push(Item { name: name.clone(), symbol: .None, text })
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct NamedText { pub name: str, pub text: str }
+
+@derive(std.Json)
+pub struct ItemsRequest {
+    pub kind: str, pub library: str,
+    /// Where ImportLibraryItems reads from: one of these.
+    pub source_path: str = "", pub source_text: str = "", pub source_library: str = "", pub source_plugin_type: str = "",
+    pub names: Vec<str> = [], pub rename: Map<str, str> = Map.new<str, str>(),
+    pub overwrite: bool = false, pub dry_run: bool = false,
+    /// What SaveLibraryItems stores: `(symbol ...)` in the current format or `(footprint ...)`.
+    pub items: Vec<NamedText> = [],
+    pub project: str = "", pub global_table: str = "", pub env: Map<str, str>,
+}
+
+/// `status` is a KiCad LibraryItemStatus.
+@derive(std.Json)
+pub struct ItemResult {
+    pub library: str, pub name: str, pub status: str, pub source_name: str = "", pub replaced: bool = false, pub message: str = "",
+}
+
+/// `error` refuses the request as a whole; nothing was written then.
+@derive(std.Json)
+pub struct ItemsReply {
+    pub items: Vec<ItemResult> = [], pub library_path: str = "", pub source_plugin_type: str = "",
+    pub messages: Vec<str> = [], pub error: str = "",
+}
+
+fn library(all: [Row], kind: str, name: str) -> Row fails { Trouble } {
+    if name.is_empty() { fail because("library (the destination library's nickname) is required") }
+    let own: Vec<str> = []
+    for x in all {
+        if x.row.name == name {
+            if x.row.disabled { fail because("$kind library '$name' is disabled") }
+            return x.clone()
+        }
+        if x.scope == "project" { own.push(x.row.name.clone()) }
+    }
+    own.sort_by { a, b => a.cmp(b) }
+    let list = joined(own)
+    fail because("no $kind library '$name' in the library tables (project libraries: ${if list.is_empty() { "none" } else { list }}); add its row with AddLibraryTableEntry, which also creates a new KiCad library")
+}
+
+fn writable(all: [Row], kind: str, name: str) -> Row fails { Trouble } {
+    let x = library(all, kind, name)?
+    if x.row.kind != "KiCad" { fail because("$kind library '$name' is a ${x.row.kind} library, which is read-only") }
+    x
+}
+
+fn kicad_only(plugin: str, path: str, kind: str) fails { Trouble } {
+    if !plugin.is_empty() && plugin != "KiCad" { fail because("reading $plugin libraries is not supported yet") }
+    let leaf = std.path.file_name(path) ?? ""
+    let at = leaf.find(".") catch { NotFound { .. } => { return } }
+    let own = if kind == "symbol" { leaf.ends_with(".kicad_sym") || leaf.ends_with(".kicad_symdir") }
+        else { leaf.ends_with(".kicad_mod") || leaf.ends_with(".pretty") }
+    if !own && plugin.is_empty() { fail because("reading '${leaf[at..leaf.len()]}' libraries is not supported yet") }
+}
+
+/// The items of the source, each standing alone, by name.
+fn source(r: ItemsRequest, all: [Row]) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } {
+    let path = ""
+    if !r.source_path.is_empty() {
+        path = kicad_sexpr.expand(r.source_path, variables(r.project, r.env))
+        if !path.starts_with("/") { path = "${r.project}/$path" }
+        path = std.path.normalize(path)
+        if !exists(path) { fail because("source_path '$path' does not exist") }
+        kicad_only(r.source_plugin_type, path, r.kind)?
+    } else if r.source_text.is_empty() && !r.source_library.is_empty() {
+        let from = library(all, r.kind, r.source_library)?
+        if from.row.kind != "KiCad" { fail because("reading ${from.row.kind} libraries is not supported yet") }
+        path = from.path.clone()
+    } else if r.source_text.is_empty() {
+        fail because("ImportLibraryItems needs a source: source_path, source_text or source_library")
+    }
+    let out: Vec<Item> = []
+    if r.kind == "footprint" {
+        if !path.is_empty() { return footprints_of(path)? }
+        let at = footprint_name(r.source_text, "source_text")?
+        let written = r.source_text[at.0..at.1].clone()
+        // KiCad reads it by way of a file, whose name it then goes by.
+        let name = kicad_sexpr.item_file_name(without_nickname(kicad_sexpr.unquote(written)))
+        out.push(Item { name, symbol: .None, text: r.source_text.clone() })
+        return out
+    }
+    let entries = if path.is_empty() { symbols_of(r.source_text, "source_text")? } else { load_symbols(path)? }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let body = eeschema.symbol_format.flat(entries, i)
+        out.push(Item { name: name.clone(), text: "", symbol: match body {
+            .Some(b) => .Some(eeschema.symbol_format.Entry { name, parent: "", body: b }),
+            .None => .None,
+        } })
+    }
+    out
+}
+
+/// Copies symbols or footprints from a file, a folder, text or another library into a KiCad library.
+pub fn import_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
+    try {
+        if r.kind != "symbol" && r.kind != "footprint" { fail because("ImportLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
+        let all = rows(r.kind, r.project, r.global_table, r.env)
+        let to = writable(all, r.kind, r.library)?
+        let from = source(r, all)?
+        store(r, to, move from, true)?
+    } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+/// Writes given items into a KiCad library, each under its own name.
+pub fn save_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
+    try {
+        if r.kind != "symbol" && r.kind != "footprint" { fail because("SaveLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
+        if r.items.is_empty() { fail because("SaveLibraryItems needs items") }
+        let all = rows(r.kind, r.project, r.global_table, r.env)
+        let to = writable(all, r.kind, r.library)?
+        let from: Vec<Item> = []
+        for x in r.items {
+            if r.kind == "footprint" {
+                footprint_name(x.text, x.name)?
+                from.push(Item { name: x.name.clone(), symbol: .None, text: x.text.clone() })
+                continue
+            }
+            let t = kicad_sexpr.tree(x.text) catch { kicad_sexpr.Bad { at } => { fail because("${x.name}: syntax error at byte $at") } }
+            if t.head() != "symbol" { fail because("${x.name}: expected (symbol ...)") }
+            from.push(Item { name: x.name.clone(), text: "", symbol: .Some(eeschema.symbol_format.entry(t)) })
+        }
+        store(r, to, move from, false)?
+    } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> ItemsReply needs { std.sys.Fs } fails { Trouble } {
+    let out = ItemsReply { library_path: to.path.clone(), source_plugin_type: if importing { "KiCad" } else { "" } }
+    if importing { from.sort_by { a, b => a.name.cmp(b.name) } }
+    let symbols: Vec<eeschema.symbol_format.Entry> = []
+    let present: Vec<str> = []
+    if r.kind == "symbol" {
+        if exists(to.path) { symbols = load_symbols(to.path)? }
+        for e in symbols { present.push(e.name.clone()) }
+    } else if exists(to.path) {
+        for f in files_in(to.path, ".kicad_mod")? { present.push(f.strip_suffix(".kicad_mod") ?? "") }
+    }
+    let changed: Vec<str> = []
+    // In the order asked for, or all of them.
+    let order: Vec<(str, Option<u64>)> = []
+    if r.names.is_empty() { for i in 0..from.len() { order.push((from[i].name.clone(), .Some(i))) } }
+    for n in r.names {
+        let at: Option<u64> = .None
+        for i in 0..from.len() { if from[i].name == n { at = .Some(i) } }
+        order.push((n.clone(), at))
+    }
+    for o in order {
+        let .Some(at) = o.1 else {
+            let wanted = r.rename.lookup(o.0) ?? o.0.clone()
+            let name = if r.kind == "symbol" { eeschema.symbol_format.stored_name(wanted) } else { move wanted }
+            out.items.push(ItemResult { library: r.library.clone(), name, status: "LIS_NOT_FOUND", source_name: o.0.clone(),
+                message: "no ${r.kind} '${o.0}' in the source (${from.len()} ${r.kind}s)" })
+            continue
+        }
+        let x = from[at]
+        let wanted = r.rename.lookup(x.name) ?? x.name.clone()
+        let name = if r.kind == "symbol" { eeschema.symbol_format.stored_name(wanted) } else { wanted.clone() }
+        let row = ItemResult { library: r.library.clone(), name: name.clone(), status: "LIS_SAVED",
+            source_name: if importing && name != x.name { x.name.clone() } else { "" } }
+        // A footprint goes by its file's name.
+        let key = if r.kind == "symbol" { name.clone() } else { kicad_sexpr.item_file_name(name) }
+        let there = has(present, key)
+        if name.is_empty() {
+            row.status = "LIS_FAILED"
+            row.message = "the item has no name"
+        } else if there && !r.overwrite {
+            row.status = "LIS_EXISTS"
+            row.message = "already in the library; set overwrite to replace it"
+        } else if r.kind == "symbol" && x.symbol.is_none() {
+            row.status = "LIS_FAILED"
+            row.message = "the symbol it derives from is not in the source"
+        } else if r.dry_run {
+            row.status = "LIS_WOULD_SAVE"
+            row.replaced = there
+        } else {
+            row.replaced = there
+            if x.symbol is .Some(e) {
+                let new = eeschema.symbol_format.Entry { name: name.clone(), parent: e.parent.clone(),
+                    body: if e.name == name { e.body.clone() } else { eeschema.symbol_format.renamed(e.body, name) } }
+                let at = eeschema.symbol_format.find(symbols, name)
+                if at is .Some(i) { symbols[i] = move new } else { symbols.push(move new) }
+                changed.push(name.clone())
+            } else {
+                if !exists(to.path) {
+                    std.sys.Fs.make_dir_all(to.path) catch { std.sys.IoError { .. } => { fail because("cannot create '${to.path}'") } }
+                }
+                write_file("${to.path}/$key.kicad_mod", footprint_named(x.text, name)?)?
+            }
+            if !there { present.push(move key) }
+        }
+        out.items.push(move row)
+    }
+    if !changed.is_empty() { store_symbols(to.path, symbols, changed, [])? }
+    out
+}
+
+/// Deletes items. Symbols that derive from a deleted one go with it, and are named in its
+/// message; KiCad leaves the deeper ones behind without a parent.
+pub fn delete_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
+    try {
+        if r.kind != "symbol" && r.kind != "footprint" { fail because("DeleteLibraryItems needs type LT_SYMBOL or LT_FOOTPRINT") }
+        if r.names.is_empty() { fail because("DeleteLibraryItems needs names") }
+        let to = writable(rows(r.kind, r.project, r.global_table, r.env), r.kind, r.library)?
+        let out = ItemsReply { library_path: to.path.clone() }
+        let symbols = if r.kind == "symbol" { load_symbols(to.path)? } else { [] }
+        let gone: Vec<str> = []
+        for n in r.names {
+            let row = ItemResult { library: r.library.clone(), name: n.clone(), status: "LIS_DELETED" }
+            if r.kind == "footprint" {
+                let f = "${to.path}/${kicad_sexpr.item_file_name(n)}.kicad_mod"
+                if exists(f) {
+                    std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { row.status = "LIS_FAILED"; row.message = "cannot delete '$f'" } }
+                } else { row.status = "LIS_NOT_FOUND" }
+            } else if eeschema.symbol_format.find(symbols, n).is_none() {
+                // A name asked for twice, or taken along with its parent, is already done.
+                if !has(gone, n) { row.status = "LIS_NOT_FOUND" }
+            } else {
+                let more = eeschema.symbol_format.descendants(symbols, n)
+                if !more.is_empty() { row.message = "also deleted, as they derive from it: ${joined(more)}" }
+                more.push(n.clone())
+                let kept: Vec<eeschema.symbol_format.Entry> = []
+                for e in symbols { if !has(more, e.name) { kept.push(e.clone()) } }
+                symbols = move kept
+                for m in more { gone.push(m.clone()) }
+            }
+            out.items.push(move row)
+        }
+        if !gone.is_empty() { store_symbols(to.path, symbols, [], gone)? }
+        out
+    } catch { Trouble.Because { why } => ItemsReply { error: why } }
+}
+
+@derive(std.Json)
+pub struct LibraryId { pub library: str, pub name: str }
+
+@derive(std.Json)
+pub struct ListReply { pub items: Vec<LibraryId> = [], pub error: str = "" }
+
+/// Names in the given library, or with `library` empty in every library of the kind.
+pub fn list_items(r: ItemsRequest) -> ListReply needs { std.sys.Fs } {
+    try {
+        let all = rows(r.kind, r.project, r.global_table, r.env)
+        let out = ListReply {}
+        let wanted: Vec<Row> = []
+        if r.library.is_empty() {
+            for x in all { if !x.row.disabled && x.row.kind == "KiCad" { wanted.push(x.clone()) } }
+        } else { wanted.push(writable(all, r.kind, r.library)?) }
+        for x in wanted {
+            let names: Vec<str> = []
+            if r.kind == "symbol" { for e in load_symbols(x.path)? { names.push(e.name.clone()) } }
+            else { for f in files_in(x.path, ".kicad_mod")? { names.push(f.strip_suffix(".kicad_mod") ?? "") } }
+            names.sort_by { a, b => a.cmp(b) }
+            for n in names { out.items.push(LibraryId { library: x.row.name.clone(), name: n.clone() }) }
+        }
+        out
+    } catch { Trouble.Because { why } => ListReply { error: why } }
+}
+
+@derive(std.Json)
+pub struct TextsReply { pub items: Vec<NamedText> = [], pub missing: Vec<str> = [], pub error: str = "" }
+
+/// The text of each item in `names`: a symbol stands alone and goes by `LIBRARY:NAME`, as on a sheet.
+pub fn get_items(r: ItemsRequest) -> TextsReply needs { std.sys.Fs } {
+    try {
+        let x = writable(rows(r.kind, r.project, r.global_table, r.env), r.kind, r.library)?
+        let out = TextsReply {}
+        for n in r.names {
+            if r.kind == "symbol" {
+                match load_symbol(x, n)? {
+                    .Some(t) => out.items.push(NamedText { name: n.clone(), text: eeschema.symbol_format.named(t, "${r.library}:$n", n).pretty() }),
+                    .None => out.missing.push(n.clone()),
+                }
+            } else {
+                let f = "${x.path}/${kicad_sexpr.item_file_name(n)}.kicad_mod"
+                if exists(f) { out.items.push(NamedText { name: n.clone(), text: read_file(f)? }) } else { out.missing.push(n.clone()) }
+            }
+        }
+        out
+    } catch { Trouble.Because { why } => TextsReply { error: why } }
+}
+
+/// One symbol, standing alone. From a folder library only the files it needs are read.
+fn load_symbol(x: Row, name: str) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } fails { Trouble } {
+    let entries: Vec<eeschema.symbol_format.Entry> = []
+    if is_dir(x.path) {
+        let next = name.clone()
+        while !next.is_empty() && eeschema.symbol_format.find(entries, next).is_none() {
+            let f = "${x.path}/${kicad_sexpr.item_file_name(next)}.kicad_sym"
+            if !exists(f) { break }
+            let up = ""
+            for e in symbols_of(read_file(f)?, f)? {
+                if e.name == next { up = e.parent.clone() }
+                entries.push(e.clone())
+            }
+            next = up
+        }
+    } else { entries = load_symbols(x.path)? }
+    let .Some(at) = eeschema.symbol_format.find(entries, name) else { return .None }
+    eeschema.symbol_format.flat(entries, at)
+}
+
+/// The library symbol of `LIBRARY:NAME`, standing alone, under its bare name.
+pub fn symbol(library_id: str, project: str, global_table: str, env: Map<str, str>) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } fails { Trouble } {
+    let at = library_id.find(":") catch { NotFound { .. } => { return .None } }
+    let nickname = library_id[0..at].clone()
+    for x in rows("symbol", project, global_table, env) {
+        if x.row.name == nickname && !x.row.disabled {
+            if x.row.kind != "KiCad" { fail because("reading ${x.row.kind} libraries is not supported yet") }
+            return load_symbol(x, library_id[at + 1..library_id.len()].clone())?
+        }
+    }
+    .None
+}
+
+pub fn trouble(t: Trouble) -> str { match t { Trouble.Because { why } => why.clone() } }
+
+@derive(std.Json)
+pub struct PluginType {
+    pub kind: str, pub name: str, pub description: str, pub library_extensions: Vec<str>, pub item_extensions: Vec<str>,
+    pub library_is_folder: bool, pub can_read: bool, pub can_write: bool,
+}
+
+@derive(std.Json)
+pub struct PluginReply { pub types: Vec<PluginType> = [], pub error: str = "" }
+
+@derive(std.Json)
+pub struct PluginRequest { pub kind: str = "" }
+
+/// The formats this engine reads and writes. KiCad's own for now.
+pub fn plugin_types(kind: str) -> PluginReply {
+    let out = PluginReply {}
+    if kind == "symbol" || kind.is_empty() {
+        out.types.push(PluginType { kind: "symbol", name: "KiCad", description: "KiCad symbol library files",
+            library_extensions: ["kicad_sym"], item_extensions: ["kicad_sym"], library_is_folder: false, can_read: true, can_write: true })
+    }
+    if kind == "footprint" || kind.is_empty() {
+        out.types.push(PluginType { kind: "footprint", name: "KiCad", description: "KiCad footprint files",
+            library_extensions: ["pretty"], item_extensions: ["kicad_mod"], library_is_folder: true, can_read: true, can_write: true })
+    }
+    if out.types.is_empty() { out.error = "GetLibraryPluginTypes needs type LT_SYMBOL or LT_FOOTPRINT" }
+    out
+}
+
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    match op {
+        "GetLibraryTable" => .Some(std.json.encode(get_table(std.json.decode<TableRequest>(input)?))),
+        "AddLibraryTableEntry" => .Some(std.json.encode(add_entry(std.json.decode<AddRequest>(input)?))),
+        "GetLibraryPluginTypes" => .Some(std.json.encode(plugin_types(std.json.decode<PluginRequest>(input)?.kind))),
+        "ImportLibraryItems" => .Some(std.json.encode(import_items(std.json.decode<ItemsRequest>(input)?))),
+        "SaveLibraryItems" => .Some(std.json.encode(save_items(std.json.decode<ItemsRequest>(input)?))),
+        "DeleteLibraryItems" => .Some(std.json.encode(delete_items(std.json.decode<ItemsRequest>(input)?))),
+        "GetLibraryItems" => .Some(std.json.encode(list_items(std.json.decode<ItemsRequest>(input)?))),
+        "GetItemsFromLibrary" => .Some(std.json.encode(get_items(std.json.decode<ItemsRequest>(input)?))),
+        _ => .None,
+    }
+}

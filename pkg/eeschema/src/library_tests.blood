@@ -1,0 +1,116 @@
+namespace eeschema.library
+
+fn sym(name: str, more: str, unit: bool) -> str {
+    let body = if unit { "(symbol \"${name}_1_1\" (pin input line (at 0 0 0) (length 2.54) (name \"A\") (number \"1\")))" } else { "" }
+    "(symbol \"$name\" $more (property \"Reference\" \"U\" (at 0 0 0)) (property \"Value\" \"$name\" (at 0 0 0)) $body)"
+}
+
+fn three() -> str {
+    "(kicad_symbol_lib (version 20241209) (generator \"x\") ${sym("Base", "", true)} ${sym("Kid", "(extends \"Base\")", false)} ${sym("Grand", "(extends \"Kid\")", false)})"
+}
+
+fn ask(kind: str, library: str) -> ItemsRequest {
+    ItemsRequest { kind: kind.clone(), library: library.clone(), project: "/p", env: Map.new<str, str>() }
+}
+
+fn add(kind: str, nickname: str, uri: str) -> AddReply needs { std.sys.Fs } {
+    add_entry(AddRequest { kind: kind.clone(), scope: "project", nickname: nickname.clone(), uri: uri.clone(), project: "/p", env: Map.new<str, str>() })
+}
+
+fn states(r: ItemsReply) -> str {
+    let out = r.error.clone()
+    for i in r.items { out.push("${i.name}:${i.status}${if i.replaced { "!" } else { "" }} ") }
+    out
+}
+
+test "symbols are imported, renamed, replaced and deleted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "sub/D.kicad_sym").code == "LCS_OK"
+        assert add("symbol", "D", "x.kicad_sym").code == "LCS_ALREADY_EXISTS"
+        let r = ask("symbol", "D")
+        r.source_text = three()
+        r.dry_run = true
+        assert states(import_items(r)) == "Base:LIS_WOULD_SAVE Grand:LIS_WOULD_SAVE Kid:LIS_WOULD_SAVE "
+        assert load_symbols("/p/sub/D.kicad_sym")?.is_empty()
+        r.dry_run = false
+        r.names = ["Nope", "Grand"]
+        r.rename.insert("Grand", "G:1")
+        let a = import_items(r)
+        assert states(a) == "Nope:LIS_NOT_FOUND G{colon}1:LIS_SAVED " && a.items[1].source_name == "Grand"
+        let all = load_symbols("/p/sub/D.kicad_sym")?
+        assert all.len() == 1 && all[0].parent.is_empty() && all[0].body.value("symbol", 0) == "G{colon}1_1_1"
+        assert states(import_items(r)) == "Nope:LIS_NOT_FOUND G{colon}1:LIS_EXISTS "
+        r.overwrite = true
+        assert states(import_items(r)) == "Nope:LIS_NOT_FOUND G{colon}1:LIS_SAVED! "
+        // What derives from a deleted symbol goes too.
+        std.sys.write_text("/p/sub/D.kicad_sym", three())?
+        let d = ask("symbol", "D")
+        d.names = ["Base", "Kid", "Zed"]
+        let gone = delete_items(d)
+        assert states(gone) == "Base:LIS_DELETED Kid:LIS_DELETED Zed:LIS_NOT_FOUND " && gone.items[0].message.contains("Kid, Grand")
+        assert load_symbols("/p/sub/D.kicad_sym")?.is_empty()
+    }
+}
+
+test "a folder library changes only the files it must" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/F.kicad_symdir")?
+        assert add("symbol", "F", "F.kicad_symdir").code == "LCS_OK"
+        std.sys.write_text("/p/F.kicad_symdir/Base.kicad_sym", "(kicad_symbol_lib (version 20241209) (generator \"x\") ${sym("Base", "", true)})")?
+        std.sys.write_text("/p/F.kicad_symdir/Kid.kicad_sym", "(kicad_symbol_lib (version 20241209) (generator \"x\") ${sym("Kid", "(extends \"Base\")", false)})")?
+        let before = std.sys.Fs.read_text("/p/F.kicad_symdir/Base.kicad_sym")?
+        let found = symbol("F:Kid", "/p", "", Map.new<str, str>())?.get()?
+        assert found.value("symbol", 0) == "Kid_1_1" && found.find("extends").is_none()
+        let r = ask("symbol", "F")
+        r.source_text = "(kicad_symbol_lib (version 20241209) (generator \"x\") ${sym("New", "", true)})"
+        assert states(import_items(r)) == "New:LIS_SAVED "
+        assert std.sys.Fs.read_text("/p/F.kicad_symdir/Base.kicad_sym")? == before && std.sys.Fs.exists("/p/F.kicad_symdir/New.kicad_sym")?
+        r.names = ["Base"]
+        assert states(delete_items(r)) == "Base:LIS_DELETED "
+        assert list_items(ask("symbol", "F")).items.len() == 1 && !std.sys.Fs.exists("/p/F.kicad_symdir/Kid.kicad_sym")?
+    }
+}
+
+test "footprints go by their file names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/v.pretty")?
+        std.sys.write_text("/p/v.pretty/A.kicad_mod", "(footprint \"Inner\" (version 20241229) (layer \"F.Cu\"))")?
+        assert add("footprint", "FD", "fd.pretty").code == "LCS_OK"
+        let r = ask("footprint", "FD")
+        r.source_path = "v.pretty"
+        assert states(import_items(r)) == "A:LIS_SAVED "
+        assert std.sys.Fs.read_text("/p/fd.pretty/A.kicad_mod")?.starts_with("(footprint \"A\" (version")
+        r.source_path = ""
+        r.source_text = "(kicad_footprint_lib (version 20261031) (footprint \"L:One\" (layer \"F.Cu\")))"
+        r.rename.insert("One", "x/y")
+        assert states(import_items(r)) == "x/y:LIS_SAVED "
+        assert std.sys.Fs.read_text("/p/fd.pretty/x_y.kicad_mod")?.contains("(footprint \"x/y\" (layer")
+        r.names = ["x/y", "none"]
+        assert states(delete_items(r)) == "x/y:LIS_DELETED none:LIS_NOT_FOUND "
+        assert list_items(ask("footprint", "FD")).items.len() == 1
+    }
+}
+
+test "a request that cannot be served changes nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert add("symbol", "D", "D.kicad_sym").code == "LCS_OK"
+        std.sys.write_text("/p/sym-lib-table", "${std.sys.Fs.read_text("/p/sym-lib-table")?.strip_suffix(")\n") ?? ""}\t(lib (name \"E\") (type \"EAGLE\") (uri \"/e.lbr\") (options \"\") (descr \"\"))\n)\n")?
+        for library in ["", "ZZ", "E"] {
+            let r = ask("symbol", library)
+            r.source_text = three()
+            assert !import_items(r).error.is_empty()
+        }
+        for text in ["", "(foo", "(foo)"] {
+            let r = ask("symbol", "D")
+            r.source_text = text.clone()
+            assert !import_items(r).error.is_empty()
+        }
+        // A broken library is never written over.
+        std.sys.write_text("/p/D.kicad_sym", "(kicad_symbol_lib (version 20241209) (symbol \"A\"")?
+        let r = ask("symbol", "D")
+        r.source_text = three()
+        assert !import_items(r).error.is_empty() && std.sys.Fs.read_text("/p/D.kicad_sym")?.ends_with("(symbol \"A\"")
+    }
+}
