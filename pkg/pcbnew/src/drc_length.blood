@@ -1,0 +1,679 @@
+namespace pcbnew.parts
+
+// How long a routed connection is, to the nanometre, as KiCad's
+// LENGTH_DELAY_CALCULATION works it out: tracks first join into whole lines,
+// then each line is cut where it enters a via or a pad and goes straight to
+// its centre, and every part is rounded the way KiCad rounds it.
+
+const PI: f64 = 3.14159265358979323846
+const RADIANS: f64 = PI / 180.0
+/// How far the polygon that stands for an arc may leave it.
+const ARC_ERROR: i64 = 1000
+
+// ---- whole number geometry ----
+
+/// `n` * `v` / `d` to the nearest whole number, halves away from zero, without overflow.
+priv fn rescale(n: i64, v: i64, d: i64) -> i64 {
+    if n == 0 || v == 0 || d == 0 { return 0 }
+    let c = d.abs().to_u64()
+    let p = std.u64.mul_wide(n.abs().to_u64(), v.abs().to_u64())
+    let hi = p.hi
+    let lo = p.lo
+    if lo > NONE - c / 2 { hi += 1; lo = lo - (NONE - c / 2) - 1 } else { lo += c / 2 }
+    let q: u64 = 0
+    if hi == 0 { q = lo / c } else {
+        let rest = hi % c
+        for k in 0..64 {
+            let over = rest >> 63 != 0
+            rest = (rest << 1) | ((lo >> (63 - k)) & 1)
+            q = q << 1
+            if over || rest >= c {
+                rest = std.u64.wrapping_sub(rest, c)
+                q = q | 1
+            }
+        }
+    }
+    let minus = ((n < 0) != (v < 0)) != (d < 0)
+    if minus { -q.to_i64() } else { q.to_i64() }
+}
+
+priv fn square(v: pcbnew.geom.P) -> i64 { v.x * v.x + v.y * v.y }
+priv fn times(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { a.x * b.x + a.y * b.y }
+priv fn across(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { a.x * b.y - a.y * b.x }
+
+priv fn long(v: pcbnew.geom.P) -> f64 {
+    let x = v.x.to_f64().abs()
+    let y = v.y.to_f64().abs()
+    if x == y { x * 1.4142135623730951 } else { std.f64.hypot(x, y) }
+}
+
+/// SEG::Length, a whole number.
+priv fn whole_length(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { pcbnew.geom.round(long(pcbnew.geom.sub(b, a))) }
+
+/// SEG::NearestPoint; `line` runs on past the ends.
+priv fn foot(a: pcbnew.geom.P, b: pcbnew.geom.P, p: pcbnew.geom.P, line: bool) -> pcbnew.geom.P {
+    let d = pcbnew.geom.sub(b, a)
+    let l = square(d)
+    if l == 0 { return a }
+    let t = times(d, pcbnew.geom.sub(p, a))
+    if !line {
+        if t < 0 { return a }
+        if t > l { return b }
+    }
+    pcbnew.geom.pt(a.x + rescale(t, d.x, l), a.y + rescale(t, d.y, l))
+}
+
+/// SEG::SquaredDistance to a point, rounded to whole square nanometres.
+priv fn away(a: pcbnew.geom.P, b: pcbnew.geom.P, p: pcbnew.geom.P) -> i64 {
+    let ab = pcbnew.geom.sub(b, a)
+    let ap = pcbnew.geom.sub(p, a)
+    let e = times(ap, ab)
+    if e <= 0 { return square(ap) }
+    let f = square(ab)
+    if e >= f { return square(pcbnew.geom.sub(p, b)) }
+    let c = across(ab, ap).to_f64()
+    pcbnew.geom.round(c * c / f.to_f64())
+}
+
+/// SEG::Intersect of `a`-`b` with `c`-`d`, worked out along the second.
+priv fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x)
+        || std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return .None }
+    let e = pcbnew.geom.sub(b, a)
+    let f = pcbnew.geom.sub(d, c)
+    let o = pcbnew.geom.sub(c, a)
+    let det = across(f, e)
+    if det == 0 {
+        if across(e, o) != 0 { return .None }
+        let level = e.x.abs() >= e.y.abs()
+        let (s0, s1, t0, t1) = if level { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
+        let lo = std.num.max(std.num.min(s0, s1), std.num.min(t0, t1))
+        let hi = std.num.min(std.num.max(s0, s1), std.num.max(t0, t1))
+        if lo > hi { return .None }
+        let at = (lo + hi) / 2
+        let (u0, u1) = if level { (a.y, b.y) } else { (a.x, b.x) }
+        let other = u0 + rescale(at - s0, u1 - u0, s1 - s0)
+        return .Some(if level { pcbnew.geom.pt(at, other) } else { pcbnew.geom.pt(other, at) })
+    }
+    let p = across(f, o)
+    let q = across(e, o)
+    if det > 0 { if q < 0 || q > det || p < 0 || p > det { return .None } }
+    else { if q > 0 || q < det || p > 0 || p < det { return .None } }
+    .Some(pcbnew.geom.pt(c.x + rescale(q, f.x, det), c.y + rescale(q, f.y, det)))
+}
+
+/// SEG::SquaredDistance between `a`-`b` and `c`-`d`, with SEG::NearestPoint on the first.
+priv fn nearest(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P) -> (i64, pcbnew.geom.P) {
+    if meet(a, b, c, d) is .Some(p) {
+        // A point is not a line to the distance, though the two may cross.
+        if a == b { return (away(c, d, a), p) }
+        if c == d { return (away(a, b, c), p) }
+        return (0, p)
+    }
+    let u = foot(a, b, c, false)
+    let v = foot(a, b, d, false)
+    let best = (square(pcbnew.geom.sub(foot(c, d, a, false), a)), a)
+    for other in [(square(pcbnew.geom.sub(foot(c, d, b, false), b)), b), (square(pcbnew.geom.sub(u, c)), u), (square(pcbnew.geom.sub(v, d)), v)] {
+        if other.0 < best.0 { best = other }
+    }
+    if a == b { return (away(c, d, a), best.1) }
+    if c == d { return (away(a, b, c), best.1) }
+    best
+}
+
+/// VECTOR2I::Resize.
+priv fn resized(v: pcbnew.geom.P, len: i64) -> pcbnew.geom.P {
+    if v.x == 0 && v.y == 0 { return v }
+    let x = v.x.to_f64().abs()
+    let y = v.y.to_f64().abs()
+    let k = if x == y { 0.7071067811865476 / x } else { 1.0 / (x * x + y * y).sqrt() }
+    let to = pcbnew.geom.pt(pcbnew.geom.round(x * k * len.to_f64()), pcbnew.geom.round(y * k * len.to_f64()))
+    pcbnew.geom.pt(if v.x < 0 { -to.x } else { to.x }, if v.y < 0 { -to.y } else { to.y })
+}
+
+/// CIRCLE::IntersectLine: where the line through `a` and `b` crosses the circle.
+priv fn line_circle(c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Vec<pcbnew.geom.P> {
+    let m = foot(a, b, c, true)
+    let off = whole_length(m, c)
+    if off > r + 4 { return [] }
+    if off >= r - 4 { return [m] }
+    let v = resized(pcbnew.geom.sub(b, a), (r * r - off * off).to_f64().sqrt().to_i64())
+    [pcbnew.geom.add(m, v), pcbnew.geom.sub(m, v)]
+}
+
+/// The angle of a vector in degrees, exact on the axes and the diagonals.
+priv fn degrees(v: pcbnew.geom.P) -> f64 {
+    if v.y == 0 { return if v.x >= 0 { 0.0 } else { -180.0 } }
+    if v.x == 0 { return if v.y > 0 { 90.0 } else { -90.0 } }
+    if v.x == v.y { return if v.x > 0 { 45.0 } else { -135.0 } }
+    if v.x == -v.y { return if v.x > 0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(v.y.to_f64(), v.x.to_f64()) / RADIANS
+}
+
+priv fn turn(a: f64) -> f64 {
+    let v = a
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    v
+}
+
+// ---- lines made of straight parts and arcs ----
+
+/// SHAPE_ARC. A straight one has no centre worth the name.
+@derive(Copy)
+priv struct Curve { a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P, c: pcbnew.geom.P, r: f64, width: i64 = 0 }
+
+/// Far enough out that KiCad takes the arc for a line.
+const ENDLESS: f64 = 1073741823.5
+
+priv fn curve_of(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P, width: i64) -> Curve {
+    let .Some(circle) = pcbnew.geom.arc_center(a, m, z) else {
+        return Curve { a, m, z, c: pcbnew.geom.mid(a, z), r: 4000000000.0, width }
+    }
+    Curve { a, m, z, c: circle.0, r: long(pcbnew.geom.sub(a, circle.0)), width }
+}
+
+priv fn Curve.leftward(q: Curve) -> bool { across(pcbnew.geom.sub(q.z, q.m), pcbnew.geom.sub(q.a, q.m)) > 0 }
+
+/// SHAPE_ARC::IsEffectiveLine.
+priv fn Curve.straight(q: Curve) -> bool {
+    if times(pcbnew.geom.sub(q.m, q.a), pcbnew.geom.sub(q.z, q.m)) <= 0 { return false }
+    let u = q.a
+    let v = q.m
+    let s = q.m
+    let t = q.z
+    if square(pcbnew.geom.sub(v, u)) < square(pcbnew.geom.sub(t, s)) { u = q.m; v = q.z; s = q.a; t = q.m }
+    let d = pcbnew.geom.sub(v, u)
+    let l = square(d)
+    if l == 0 { return false }
+    let x = across(d, pcbnew.geom.sub(s, u))
+    let y = across(d, pcbnew.geom.sub(t, u))
+    rescale(x, x, l) <= 1 && rescale(y, y, l) <= 1
+}
+
+/// SHAPE_ARC::GetCentralAngle in degrees; positive ones turn from x to y.
+priv fn Curve.sweep(q: Curve) -> f64 {
+    if q.a == q.z { return 360.0 }
+    if q.straight() || q.r >= 3999999999.0 { return 0.0 }
+    let v = degrees(pcbnew.geom.sub(q.z, q.c)) - degrees(pcbnew.geom.sub(q.a, q.c))
+    if q.leftward() { if v < 0.0 { v += 360.0 } } else { if v > 0.0 { v -= 360.0 } }
+    v
+}
+
+priv fn Curve.length(q: Curve) -> f64 {
+    let v = q.sweep()
+    if v == 0.0 { whole_length(q.a, q.z).to_f64() } else { (q.r * (v * RADIANS)).abs() }
+}
+
+/// SHAPE_ARC::ConstructFromStartEndCenter: a part of `q`.
+priv fn Curve.part(q: Curve, a: pcbnew.geom.P, z: pcbnew.geom.P) -> Curve {
+    let v = turn(turn(degrees(pcbnew.geom.sub(z, q.c))) - turn(degrees(pcbnew.geom.sub(a, q.c))))
+    if !q.leftward() { v -= 360.0 }
+    curve_of(a, pcbnew.geom.rotate_about(a, q.c, 0.0 - v / 2.0), z, 0)
+}
+
+/// SHAPE_ARC::IntersectLine.
+priv fn Curve.crossed(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    if a == b || q.r >= ENDLESS { return out }
+    let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
+    let sweep = q.sweep()
+    for p in line_circle(q.c, q.r.to_i64(), a, b) {
+        let at = turn(degrees(pcbnew.geom.sub(p, q.c)))
+        if sweep >= 0.0 {
+            while at < from { at += 360.0 }
+            if at <= from + sweep { out.push(p) }
+        } else {
+            while at > from { at -= 360.0 }
+            if at >= from + sweep { out.push(p) }
+        }
+    }
+    out
+}
+
+/// SHAPE_ARC::ConvertToPolyline.
+priv fn Curve.points(q: Curve) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = [q.a]
+    let sweep = q.sweep()
+    let far = q.r + q.width.to_f64() / 2.0
+    let half = std.f64.max(1.0, ARC_ERROR.to_f64() / 2.0)
+    let flat = std.f64.floor(away(q.a, q.z, q.m).to_f64().sqrt()) < half
+    if !(far < half || sweep == 0.0 || flat) {
+        let reach = std.num.max(far.to_i64(), 1)
+        let step = std.f64.min(45.0, std.f64.acos(1.0 - ARC_ERROR.to_f64() / reach.to_f64()) / RADIANS * 2.0)
+        let n = std.num.max(pcbnew.geom.round(sweep.abs() / step), 2)
+        let around = std.num.max((n.to_f64() * 360.0 / sweep.abs()).to_i64(), 3)
+        let miss = pcbnew.geom.round((reach.to_f64() * (1.0 - 1.0 / (PI / around.to_f64()).cos())).abs())
+        let r = q.r + miss.to_f64() / 2.0
+        let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
+        for k in 0..n {
+            let at = (from + sweep * (2 * k + 1).to_f64() / (2 * n).to_f64()) * RADIANS
+            let p = pcbnew.geom.pt(pcbnew.geom.round(q.c.x.to_f64() + r * at.cos()), pcbnew.geom.round(q.c.y.to_f64() + r * at.sin()))
+            if out[out.len() - 1] != p { out.push(p) }
+        }
+    }
+    if out[out.len() - 1] != q.z { out.push(q.z) }
+    out
+}
+
+/// SHAPE_LINE_CHAIN: points, the one or two arcs each lies on, and the arcs.
+priv struct Path {
+    pts: Vec<pcbnew.geom.P> = []
+    on: Vec<(u64, u64)> = []
+    arcs: Vec<Curve> = []
+}
+
+priv fn Path.first(p: Path) -> pcbnew.geom.P { p.pts[0] }
+priv fn Path.last(p: Path) -> pcbnew.geom.P { p.pts[p.pts.len() - 1] }
+priv fn Path.shared(p: Path, i: u64) -> bool { p.on[i].0 != NONE && p.on[i].1 != NONE }
+priv fn Path.arc_at(p: Path, i: u64) -> u64 { if p.shared(i) { p.on[i].1 } else { p.on[i].0 } }
+
+/// Whether the part after point `i` belongs to an arc.
+priv fn Path.curved(p: Path, i: u64) -> bool {
+    i + 1 < p.pts.len() && p.arc_at(i) != NONE && p.arc_at(i) == p.on[i + 1].0
+}
+
+priv fn Path.begins(p: Path, i: u64) -> bool {
+    p.curved(i) && (p.shared(i) || p.arcs[p.arc_at(i)].a == p.pts[i])
+}
+
+priv fn Path.put(mut p: Path, q: pcbnew.geom.P) {
+    if !p.pts.is_empty() && p.last() == q { return }
+    p.pts.push(q)
+    p.on.push((NONE, NONE))
+}
+
+priv fn moved(k: u64, by: u64) -> u64 { if k == NONE { NONE } else { k + by } }
+
+priv fn Path.join(mut p: Path, q: Path) {
+    if q.pts.is_empty() { return }
+    let n = p.arcs.len()
+    for a in q.arcs { p.arcs.push(a) }
+    if p.pts.is_empty() || q.first() != p.last() {
+        p.pts.push(q.first())
+        p.on.push((moved(q.on[0].0, n), moved(q.on[0].1, n)))
+    } else if q.curved(0) {
+        let k = p.on.len() - 1
+        let old = p.on[k]
+        p.on[k] = if old.0 == NONE { (q.on[0].0 + n, old.1) } else { (old.0, q.on[0].0 + n) }
+    }
+    for i in 1..q.pts.len() {
+        p.pts.push(q.pts[i])
+        p.on.push((moved(q.on[i].0, n), moved(q.on[i].1, n)))
+    }
+    if p.pts.len() > 1 && p.shared(0) {
+        p.pts.push(p.pts[0])
+        p.on.push((p.on[0].0, NONE))
+        p.on[0] = (p.on[0].1, NONE)
+    }
+}
+
+priv fn Path.bend(mut p: Path, q: Curve) {
+    let pts = q.points()
+    if pts.len() < 3 {
+        let on: Vec<(u64, u64)> = []
+        for _ in pts { on.push((NONE, NONE)) }
+        p.join(Path { pts, on })
+        return
+    }
+    let on: Vec<(u64, u64)> = []
+    for _ in pts { on.push((0, NONE)) }
+    let bare = q
+    bare.width = 0
+    p.join(Path { pts, on, arcs: [bare] })
+}
+
+priv fn Path.reversed(p: Path) -> Path {
+    let out = Path {}
+    let n = p.arcs.len()
+    for i in 0..p.pts.len() {
+        let k = p.pts.len() - 1 - i
+        out.pts.push(p.pts[k])
+        let was = p.on[k]
+        let a = if was.0 == NONE { NONE } else { n - 1 - was.0 }
+        let z = if was.1 == NONE { NONE } else { n - 1 - was.1 }
+        out.on.push(if z != NONE { (z, a) } else { (a, z) })
+    }
+    for i in 0..n {
+        let q = p.arcs[n - 1 - i]
+        let a = q.a
+        // The radius stays that of the old start, as in KiCad.
+        q.a = q.z
+        q.z = a
+        out.arcs.push(q)
+    }
+    out
+}
+
+/// Where the straight part or the arc at point `i` ends, or none after the last.
+priv fn Path.next(p: Path, i: u64) -> u64 {
+    let last = p.pts.len() - 1
+    if i >= last { return NONE }
+    if p.on[i].0 == NONE { return if i + 1 == last { NONE } else { i + 1 } }
+    let arc = p.arc_at(i)
+    let k = i
+    while k < last && p.arc_at(k) == arc { k += 1 }
+    if k - i > 1 && p.on[k].0 != arc && p.on[k].1 != arc { k -= 1 }
+    if k == last { NONE } else { k }
+}
+
+/// SHAPE_LINE_CHAIN::Slice from point `from` through point `to`.
+priv fn Path.slice(p: Path, from: u64, to: u64) -> Path {
+    let out = Path {}
+    let i = from
+    if p.curved(i) && !p.begins(i) {
+        if from == to {
+            out.put(p.pts[i])
+            return out
+        }
+        let arc = p.arc_at(i)
+        while i <= to && p.arc_at(i) == arc {
+            out.pts.push(p.pts[i])
+            out.on.push((0, NONE))
+            i += 1
+        }
+        out.arcs.push(p.arcs[arc].part(p.pts[from], out.last()))
+    }
+    let start = i
+    while i != NONE && i <= to && i < p.pts.len() {
+        let next = p.next(i)
+        if p.begins(i) {
+            let arc = p.arc_at(i)
+            if (next == NONE && to != p.pts.len() - 1) || (next != NONE && next > to) {
+                if i == to {
+                    out.put(p.pts[i])
+                    return out
+                }
+                let slot = out.arcs.len()
+                while i <= to && p.arc_at(i) == arc {
+                    out.pts.push(p.pts[i])
+                    out.on.push((slot, NONE))
+                    i += 1
+                }
+                out.arcs.push(p.arcs[arc].part(p.arcs[arc].a, p.pts[to]))
+                return out
+            }
+            out.bend(p.arcs[arc])
+            if next == NONE { return out }
+        } else {
+            if i == start { out.put(p.pts[i]) }
+            if !(next != NONE && p.curved(next)) && i + 1 < p.pts.len() && i < to { out.put(p.pts[i + 1]) }
+        }
+        i = next
+    }
+    out
+}
+
+/// SHAPE_LINE_CHAIN::Length, which drops the fraction of every arc.
+priv fn Path.length(p: Path) -> i64 {
+    let total: i64 = 0
+    for i in 1..p.pts.len() { if !p.curved(i - 1) { total += whole_length(p.pts[i - 1], p.pts[i]) } }
+    for q in p.arcs { total = (total.to_f64() + q.length()).to_i64() }
+    total
+}
+
+/// The path with everything before point `out` (after it when `!forward`) replaced by the way over `hit` to `centre`.
+priv fn Path.cut(p: Path, centre: pcbnew.geom.P, hit: Option<pcbnew.geom.P>, out: u64, forward: bool) -> Path {
+    let q = Path {}
+    if forward {
+        q.put(centre)
+        if hit is .Some(x) { q.put(x) }
+        q.join(p.slice(out, p.pts.len() - 1))
+    } else {
+        q.join(p.slice(0, out))
+        if hit is .Some(x) { q.put(x) }
+        q.put(centre)
+    }
+    q
+}
+
+// ---- vias and pads ----
+
+priv fn in_circle(c: pcbnew.geom.P, r: i64, p: pcbnew.geom.P) -> bool {
+    let d = square(pcbnew.geom.sub(p, c))
+    d == 0 || d < r * r
+}
+
+/// The radius of a via's pad on a layer, whether or not it is there.
+priv fn via_radius(it: pcbnew.board.Item, layer: u64) -> i64 {
+    for s in it.shapes { if pcbnew.board.has(s.mask, layer) { return s.size / 2 } }
+    it.width / 2
+}
+
+priv fn clip_at_via(p: Path, c: pcbnew.geom.P, r: i64) -> Option<Path> {
+    let forward = in_circle(c, r, p.first())
+    if !forward && !in_circle(c, r, p.last()) { return .None }
+    let n = p.pts.len()
+    for k in 1..n {
+        let i = if forward { k } else { n - 1 - k }
+        let out = p.pts[i]
+        if in_circle(c, r, out) { continue }
+        let back = p.pts[if forward { i - 1 } else { i + 1 }]
+        let hit: Option<pcbnew.geom.P> = .None
+        for x in line_circle(c, r, out, back) {
+            if away(out, back, x) > 3 { continue }
+            if hit is .Some(o) { if square(pcbnew.geom.sub(x, out)) >= square(pcbnew.geom.sub(o, out)) { continue } }
+            hit = .Some(x)
+        }
+        return .Some(p.cut(c, hit, i, forward))
+    }
+    .None
+}
+
+/// SHAPE_LINE_CHAIN::PointInside for one ring.
+priv fn in_ring(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
+    let hit = false
+    let a = ring[ring.len() - 1]
+    for b in ring {
+        if (a.y >= p.y) != (b.y >= p.y) && p.x - a.x < rescale(b.x - a.x, p.y - a.y, b.y - a.y) { hit = !hit }
+        a = b
+    }
+    hit
+}
+
+/// Rings are outlines and holes, so a point inside is in an odd number.
+priv fn in_rings(rings: Vec<Vec<pcbnew.geom.P>>, p: pcbnew.geom.P) -> bool {
+    let hit = false
+    for ring in rings { if ring.len() > 2 && in_ring(ring, p) { hit = !hit } }
+    hit
+}
+
+/// Half as KiCad halves a vector: a half goes away from zero.
+priv fn halved(v: i64) -> i64 { if v < 0 { (v - 1) / 2 } else { (v + 1) / 2 } }
+
+/// Where the part from `out` to `back` meets the outline, as SHAPE_POLY_SET::Collide places it.
+priv fn rim(rings: Vec<Vec<pcbnew.geom.P>>, out: pcbnew.geom.P, back: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    if in_rings(rings, out) && in_rings(rings, back) {
+        return .Some(pcbnew.geom.pt(halved(out.x + back.x), halved(out.y + back.y)))
+    }
+    for ring in rings {
+        for i in 0..ring.len() {
+            let (d, at) = nearest(ring[i], ring[(i + 1) % ring.len()], out, back)
+            if d == 0 { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn clip_at_pad(p: Path, c: pcbnew.geom.P, rings: Vec<Vec<pcbnew.geom.P>>) -> Option<Path> {
+    let forward = in_rings(rings, p.first())
+    if !forward && !in_rings(rings, p.last()) { return .None }
+    let n = p.pts.len()
+    for k in 1..n {
+        let i = if forward { k } else { n - 1 - k }
+        let out = p.pts[i]
+        if in_rings(rings, out) { continue }
+        let j = if forward { i - 1 } else { i + 1 }
+        let back = p.pts[j]
+        let hit: Option<pcbnew.geom.P> = .None
+        let arc = p.arc_at(j)
+        if arc != NONE && p.arc_at(i) == arc {
+            let best: i64 = 0
+            for ring in rings {
+                for e in 0..ring.len() {
+                    let u = ring[e]
+                    let v = ring[(e + 1) % ring.len()]
+                    for x in p.arcs[arc].crossed(u, v) {
+                        if away(u, v, x) > 3 { continue }
+                        let d = square(pcbnew.geom.sub(x, back))
+                        if hit.is_none() || d < best {
+                            best = d
+                            hit = .Some(x)
+                        }
+                    }
+                }
+            }
+        }
+        if hit.is_none() { hit = rim(rings, out, back) }
+        return .Some(p.cut(c, hit, i, forward))
+    }
+    .None
+}
+
+// ---- whole connections ----
+
+/// What KiCad adds up for the items of one net that a rule covers.
+@derive(Copy)
+priv struct Measured { route: i64 = 0, vias: i64 = 0, delay: i64 = 0 }
+
+priv struct Ends { ids: Map<(i64, i64), u64> = Map.new(), leads: Vec<Vec<u64>> = [] }
+
+priv struct Lead { layer: u64, path: Path, gone: bool = false, used: bool = false }
+
+/// Stretches one end of `leads[k]` by the only other line that ends there on its layer.
+priv fn extend(mut leads: Vec<Lead>, ends: Ends, k: u64, at: pcbnew.geom.P, start: bool) -> bool {
+    let .Some(id) = ends.ids.get_view((at.x, at.y)) else { return false }
+    let slot = id.to_owned()
+    let other = NONE
+    let count: u64 = 0
+    for j in ends.leads[slot] {
+        if leads[j].layer != leads[k].layer { continue }
+        count += 1
+        if j != k && !leads[j].gone && !leads[j].used { other = j }
+    }
+    if count != 2 || other == NONE { return false }
+    leads[other].gone = true
+    let tail = leads[other].path.clone()
+    if start {
+        if tail.first() == leads[k].path.first() { tail = tail.reversed() }
+        tail.join(leads[k].path)
+        leads[k].path = tail
+    } else {
+        if tail.first() != leads[k].path.last() { tail = tail.reversed() }
+        leads[k].path.join(tail)
+    }
+    true
+}
+
+/// The copper between which a signal runs through via `i`, as places in the stack.
+priv fn via_span(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, used: u64) -> (u64, u64) {
+    let layers = used
+    let pad = NONE
+    for j in s.links.near[i] {
+        if j >= b.items.len() || b.items[j].kind != .Pad { continue }
+        if pad == NONE || b.items[j].uuid < b.items[pad].uuid { pad = j }
+    }
+    if pad != NONE {
+        let it = b.items[pad]
+        if b.pads[it.sub].kind is .Plated | .Unplated { layers |= b.items[b.fps[it.fp].item].layers } else {
+            for k in 0..b.copper {
+                let layer = pcbnew.board.stack_layer(b, k)
+                if pcbnew.board.has(it.layers, layer) { layers |= pcbnew.board.bit(layer); break }
+            }
+        }
+    }
+    let first = NONE
+    let last: u64 = 0
+    for k in 0..b.copper {
+        if pcbnew.board.has(layers, pcbnew.board.stack_layer(b, k)) {
+            if first == NONE { first = k }
+            last = k
+        }
+    }
+    if first == NONE { (0, 0) } else { (first, last) }
+}
+
+/// LENGTH_DELAY_CALCULATION::CalculateLengthDetails for `members`, sorted by UUID.
+priv fn measure(s: pcbnew.drc.State, b: pcbnew.board.Board, members: Vec<u64>, timing: u64) -> Measured {
+    let out = Measured {}
+    let leads: Vec<Lead> = []
+    let ends = Ends {}
+    let vias: Vec<u64> = []
+    let pads: Vec<u64> = []
+    for i in members {
+        let it = b.items[i]
+        if it.kind == .Via { vias.push(i) }
+        if it.kind == .Pad { pads.push(i) }
+        if !(it.kind is .Track | .Arc) { continue }
+        let path = Path { pts: [it.at, it.end], on: [(NONE, NONE), (NONE, NONE)] }
+        if it.kind == .Arc {
+            path = Path {}
+            path.bend(curve_of(it.at, it.mid, it.end, it.width))
+        }
+        let k = leads.len()
+        for p in [path.first(), path.last()] {
+            let slot = ends.leads.len()
+            if ends.ids.get_view((p.x, p.y)) is .Some(id) { slot = id.to_owned() } else {
+                ends.ids.insert((p.x, p.y), slot)
+                ends.leads.push([])
+            }
+            // A line that ends where it starts is there once.
+            if ends.leads[slot].is_empty() || ends.leads[slot][ends.leads[slot].len() - 1] != k { ends.leads[slot].push(k) }
+        }
+        leads.push(Lead { layer: pcbnew.drc.low(it.layers), path })
+    }
+    let radii: Vec<i64> = []
+    for v in vias {
+        let it = b.items[v]
+        let r = it.width / 2
+        for q in it.shapes { r = std.num.max(r, q.size / 2) }
+        radii.push(r)
+        if !b.use_height { continue }
+        let used: u64 = 0
+        for l in leads {
+            for p in [l.path.first(), l.path.last()] {
+                if p == it.at || in_circle(it.at, via_radius(it, l.layer), p) { used |= pcbnew.board.bit(l.layer) }
+            }
+        }
+        let (first, last) = via_span(s, b, v, used)
+        let height = if first == last { 0 } else { barrel_height(b, first, last) }
+        out.vias += 1
+        out.route += height
+        if timing != NONE { out.delay += barrel_delay(b, v, first, last, height, s.rules.timings[timing]) }
+    }
+    for v in pads {
+        let q = b.pads[b.items[v].sub]
+        out.route += q.die_length
+        if timing != NONE { out.delay += q.die_delay }
+    }
+    for k in 0..leads.len() {
+        if leads[k].gone { continue }
+        leads[k].used = true
+        loop {
+            let start = leads[k].path.first()
+            let end = leads[k].path.last()
+            let front = extend(mut leads, ends, k, start, true)
+            let rear = extend(mut leads, ends, k, end, false)
+            if !front && !rear { break }
+        }
+        let path = leads[k].path.clone()
+        let layer = leads[k].layer
+        for j in 0..vias.len() {
+            let c = b.items[vias[j]].at
+            if !near_box(c, radii[j], path.first()) && !near_box(c, radii[j], path.last()) { continue }
+            if clip_at_via(path, c, via_radius(b.items[vias[j]], layer)) is .Some(q) { path = q }
+        }
+        for j in pads {
+            let c = b.items[j].at
+            if path.first() != c && path.last() != c { continue }
+            if s.flash[j] & pcbnew.board.bit(layer) == 0 { continue }
+            if clip_at_pad(path, c, pcbnew.teardrops.pad_outline(b, j, layer)) is .Some(q) { path = q }
+        }
+        let run = path.length()
+        out.route += run
+        if timing != NONE { out.delay += line_delay(s.rules.timings[timing], layer, run.to_f64()) }
+    }
+    out
+}
+
+priv fn near_box(c: pcbnew.geom.P, r: i64, p: pcbnew.geom.P) -> bool { (p.x - c.x).abs() <= r && (p.y - c.y).abs() <= r }

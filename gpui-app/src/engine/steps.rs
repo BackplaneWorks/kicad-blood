@@ -1,27 +1,42 @@
 //! The person's steps, numbered over all files, so that several sheets have one order of undoing.
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 thread_local! {
-    static SAME: Cell<Option<u64>> = const { Cell::new(None) };
+    static SAME: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
 }
 
 fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// Blood keeps a separate redo stack for each document. If an overlapping
+// agent edit clears one stack, every sheet of that action must stop offering
+// redo, even if the others still have their local entries.
+#[derive(Debug)]
+struct Group {
+    step: u64,
+    invalid: AtomicBool,
+}
+
 /// Whatever `change` does to any number of files is one step.
 pub fn together<T>(change: impl FnOnce() -> T) -> T {
-    struct Before(Option<u64>);
-    impl Drop for Before {
+    if SAME.with_borrow(Option::is_some) {
+        return change();
+    }
+    struct Reset;
+    impl Drop for Reset {
         fn drop(&mut self) {
-            SAME.set(self.0);
+            SAME.take();
         }
     }
-    let before = SAME.get();
-    let _end = Before(before);
-    SAME.set(before.or_else(|| Some(next())));
+    let _end = Reset;
+    SAME.set(Some(Arc::new(Group {
+        step: next(),
+        invalid: AtomicBool::new(false),
+    })));
     change()
 }
 
@@ -29,10 +44,21 @@ pub fn together<T>(change: impl FnOnce() -> T) -> T {
 struct Entry {
     // Shared by all files in one user action.
     step: u64,
+    group: Option<Arc<Group>>,
     // Current group identity in this document's Blood history.
     revision: u64,
     // Global order in which the entry reached its current stack.
     order: u64,
+}
+
+impl Entry {
+    fn can_redo(&self, edited: u64) -> bool {
+        self.order > edited
+            && !self
+                .group
+                .as_ref()
+                .is_some_and(|g| g.invalid.load(Ordering::Relaxed))
+    }
 }
 
 /// Those of one file.
@@ -61,9 +87,11 @@ impl Steps {
     }
 
     pub(super) fn edit(&mut self, revision: u64) {
-        self.edited = SAME.get().unwrap_or_else(next);
+        let group = SAME.with_borrow(Clone::clone);
+        self.edited = group.as_ref().map_or_else(next, |g| g.step);
         self.done.push(Entry {
             step: self.edited,
+            group,
             revision,
             order: self.edited,
         });
@@ -72,6 +100,9 @@ impl Steps {
 
     pub(super) fn clear_redo(&mut self) {
         for entry in self.undone.drain(..) {
+            if let Some(group) = entry.group {
+                group.invalid.store(true, Ordering::Relaxed);
+            }
             self.pages.remove(&entry.step);
         }
     }
@@ -93,6 +124,7 @@ impl Steps {
         let entry = from.remove(i);
         to.push(Entry {
             step: entry.step,
+            group: entry.group,
             revision,
             order: next(),
         });
@@ -111,7 +143,7 @@ impl Steps {
     pub fn next(&self, edited: u64) -> Option<u64> {
         self.undone
             .last()
-            .filter(|u| u.order > edited)
+            .filter(|u| u.can_redo(edited))
             .map(|u| u.step)
     }
     /// The step that undo or redo would take in this file alone.
@@ -134,7 +166,7 @@ pub fn due<'a>(files: impl Iterator<Item = &'a Steps> + Clone, redo: bool) -> Op
     let edited = files.clone().map(Steps::edited).max()?;
     files
         .filter_map(|s| s.undone.last())
-        .filter(|e| e.order > edited)
+        .filter(|e| e.can_redo(edited))
         .max_by_key(|e| e.order)
         .map(|e| e.step)
 }
@@ -208,4 +240,22 @@ fn replay_order_across_sheets_follows_the_stack_not_the_original_edit_time() {
     assert_eq!(due([&a, &b].into_iter(), false), first);
     a.replay(false, 4, 5);
     assert_eq!(a.last(), third);
+}
+
+#[test]
+fn losing_a_group_on_one_sheet_only_blocks_that_group() {
+    let (mut a, mut b, mut c) = (Steps::default(), Steps::default(), Steps::default());
+    c.edit(1);
+    let independent = c.last();
+    together(|| {
+        a.edit(1);
+        together(|| b.edit(1));
+    });
+    assert_eq!(a.last(), b.last());
+    a.replay(false, 1, 2);
+    b.replay(false, 1, 2);
+    c.replay(false, 1, 2);
+    a.clear_redo();
+    assert_eq!(b.at(true), None);
+    assert_eq!(due([&a, &b, &c].into_iter(), true), independent);
 }

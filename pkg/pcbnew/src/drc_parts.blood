@@ -727,6 +727,7 @@ priv struct Connection {
     net: u64
     members: Vec<u64>
     route: f64 = 0.0
+    delay: f64 = 0.0
     vias: i64 = 0
 }
 
@@ -736,101 +737,121 @@ priv fn skew_reference(a: Connection, b: Connection) -> bool {
     a.route > b.route || (a.route == b.route && a.net < b.net)
 }
 
+/// The rules KiCad gathers whole connections for. It gathers once per rule, whatever the rule limits.
+const GATHERED: [pcbnew.rules.Ct; 6] = [.Length, .ChainLength, .StubLength, .ReturnPath, .Skew, .ViaCount]
+
 priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
-    for kind in [pcbnew.rules.Ct.Length, pcbnew.rules.Ct.ChainLength, pcbnew.rules.Ct.StubLength, pcbnew.rules.Ct.Skew, pcbnew.rules.Ct.ViaCount] {
-        if !pcbnew.rules.has_rules(s.rules, kind) { continue }
-        let chain_ids: Map<str, u64> = Map.new()
-        let by_rule: Vec<Vec<Connection>> = []
-        let index: Vec<Map<u64, u64>> = []
-        for _ in s.rules.rules { by_rule.push([])
-            index.push(Map.new()) }
-        for i in 0..b.items.len() {
-            let it = b.items[i]
-            if !(it.kind is .Track | .Arc | .Via | .Pad) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
+    let by_rule: Vec<Vec<Connection>> = []
+    let index: Vec<Map<u64, u64>> = []
+    let any = false
+    for _ in s.rules.rules { by_rule.push([])
+        index.push(Map.new()) }
+    for kind in GATHERED { any = any || pcbnew.rules.has_rules(s.rules, kind) }
+    if !any { return }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc | .Via | .Pad) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
+        for kind in GATHERED {
+            if !pcbnew.rules.has_rules(s.rules, kind) { continue }
             let f = pcbnew.rules.find(s.rules, b, kind, i, NONE, pcbnew.drc.low(it.layers))
             let rule = f.rule
             if rule == NONE || f.severity == .Ignore { continue }
-            if kind == .StubLength && b.nets[it.net].chain.is_empty() { continue }
-            let key = it.net
-            if kind == .ChainLength {
-                let chain = b.nets[it.net].chain
-                if chain.is_empty() { continue }
-                if chain_ids.get_view(chain) is .Some(id) { key = id.to_owned() }
-                else { chain_ids.insert(chain.clone(), key) }
-            }
             let k = by_rule[rule].len()
-            if index[rule].get_view(key) is .Some(id) {
+            if index[rule].get_view(it.net) is .Some(id) {
                 k = id.to_owned()
+                let n = by_rule[rule][k].members.len()
+                if by_rule[rule][k].members[n - 1] == i { continue }
             } else {
                 by_rule[rule].push(Connection { net: it.net, members: [] })
-                index[rule].insert(key, k)
+                index[rule].insert(it.net, k)
             }
             by_rule[rule][k].members.push(i)
-            if f.flags & 2 != 0 {
-                let id = s.rules.nets[it.net].timing
-                if id != NONE {
-                    by_rule[rule][k].route += delay(s, b, i, id).to_f64()
-                }
+        }
+    }
+    for rule in 0..by_rule.len() {
+        if by_rule[rule].is_empty() { continue }
+        for j in 0..by_rule[rule].len() {
+            by_rule[rule][j].members.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) }
+            let m = measure(s, b, by_rule[rule][j].members, s.rules.nets[by_rule[rule][j].net].timing)
+            by_rule[rule][j].route = m.route.to_f64()
+            by_rule[rule][j].delay = m.delay.to_f64()
+            by_rule[rule][j].vias = m.vias
+        }
+        for l in s.rules.rules[rule].limits {
+            let kind = l.kind
+            if !(kind is .Length | .ChainLength | .StubLength | .Skew | .ViaCount) { continue }
+            let timed = l.flags & 2 != 0
+            // Each limit reads the one of the two it is about.
+            let groups: Vec<Connection> = []
+            for c in by_rule[rule] {
+                if kind is .ChainLength | .StubLength && b.nets[c.net].chain.is_empty() { continue }
+                let g = c.clone()
+                if timed { g.route = g.delay }
+                groups.push(g)
+            }
+            if kind == .ChainLength { groups = chained(b, groups) }
+            if groups.is_empty() { continue }
+            if kind == .StubLength {
+                check_stubs(mut log, s, b, groups, rule, l)
                 continue
             }
-            if it.kind == .Via {
-                by_rule[rule][k].vias += 1
-                by_rule[rule][k].route += via_run(s, b, i, NONE).to_f64()
-            }
-            if it.kind == .Pad { by_rule[rule][k].route += b.pads[it.sub].die_length.to_f64() }
-            if it.kind is .Track | .Arc { by_rule[rule][k].route += clipped_length(s, b, i) }
-        }
-        for rule in 0..by_rule.len() {
-            if by_rule[rule].is_empty() { continue }
             let longest: u64 = 0
-            for j in 0..by_rule[rule].len() {
-                if skew_reference(by_rule[rule][j], by_rule[rule][longest]) { longest = j }
-                by_rule[rule][j].members.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) }
-            }
-            for l in s.rules.rules[rule].limits {
-                if l.kind != kind { continue }
-                if kind == .StubLength {
-                    check_stubs(mut log, s, b, by_rule[rule], rule, l)
-                    continue
+            for j in 1..groups.len() { if longer(b, groups[j], groups[longest]) { longest = j } }
+            for k in 0..groups.len() {
+                let group = groups[k].clone()
+                let ref_id = longest
+                if kind == .Skew && l.flags & 1 != 0 {
+                    let mate = s.rules.nets[group.net].mate
+                    let other = NONE
+                    for j in 0..groups.len() { if groups[j].net == mate { other = j } }
+                    if other == NONE { continue }
+                    ref_id = if skew_reference(group, groups[other]) { k } else { other }
                 }
-                for k in 0..by_rule[rule].len() {
-                    let group = by_rule[rule][k]
-                    let ref_id = longest
-                    if kind == .Skew && l.flags & 1 != 0 {
-                        let mate = s.rules.nets[group.net].mate
-                        let .Some(other) = index[rule].get_view(mate) else { continue }
-                        ref_id = if skew_reference(group, by_rule[rule][other.to_owned()]) { k } else { other.to_owned() }
-                    }
-                    let route = if kind == .ChainLength {
-                        chain_measure(s, b, b.nets[group.net].chain, l.flags & 2 != 0, group.route)
-                    } else { group.route }
-                    let value = if kind == .ViaCount { group.vias } else if kind == .Skew {
-                        pcbnew.geom.round(by_rule[rule][ref_id].route - group.route)
-                    } else { pcbnew.geom.round(route) }
-                    let limit: i64 = -1
-                    if l.max is .Some(m) { if value > m { limit = m } }
-                    if l.min is .Some(m) { if value < m && (kind != .Skew || k != ref_id) { limit = m } }
-                    if limit < 0 { continue }
-                    let first = group.members[0]
-                    let last = group.members[group.members.len() - 1]
-                    let tag = if kind == .Skew { "skew_out_of_range" } else if kind is .Length | .ChainLength { "length_out_of_range" } else { "too_many_vias" }
-                    let v = pcbnew.drc.single(tag, last, b.items[first].at, pcbnew.drc.low(b.items[first].layers))
-                    if kind is .Length | .ChainLength { v.items = group.members.clone() }
-                    v.actual = value
-                    v.limit = limit
-                    v.rule = rule
-                    pcbnew.drc.add(mut log, b, s, move v)
-                }
+                let route = if kind == .ChainLength { chain_measure(s, b, b.nets[group.net].chain, timed, group.route) } else { group.route }
+                let value = if kind == .ViaCount { group.vias } else if kind == .Skew {
+                    pcbnew.geom.round(groups[ref_id].route - group.route)
+                } else { pcbnew.geom.round(route) }
+                let limit: i64 = -1
+                if l.max is .Some(m) { if value > m { limit = m } }
+                if l.min is .Some(m) { if value < m && (kind != .Skew || k != ref_id) { limit = m } }
+                if limit < 0 { continue }
+                let first = group.members[0]
+                let last = group.members[group.members.len() - 1]
+                let tag = if kind == .Skew { "skew_out_of_range" } else if kind is .Length | .ChainLength { "length_out_of_range" } else { "too_many_vias" }
+                let v = pcbnew.drc.single(tag, last, b.items[first].at, pcbnew.drc.low(b.items[first].layers))
+                if kind is .Length | .ChainLength { v.items = group.members.clone() }
+                v.actual = value
+                v.limit = limit
+                v.rule = rule
+                pcbnew.drc.add(mut log, b, s, move v)
             }
         }
     }
 }
 
-priv fn delay(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, id: u64) -> i64 {
-    let it = b.items[i]
-    if it.kind == .Pad { return b.pads[it.sub].die_delay }
-    if it.kind == .Via { return via_run(s, b, i, id) }
-    line_delay(s.rules.timings[id], pcbnew.drc.low(it.layers), clipped_length(s, b, i))
+/// Of several connections KiCad takes the first longest in order of net name.
+priv fn longer(b: pcbnew.board.Board, x: Connection, y: Connection) -> bool {
+    x.route > y.route || (x.route == y.route && b.nets[x.net].name < b.nets[y.net].name)
+}
+
+/// The connections of each net chain added up.
+priv fn chained(b: pcbnew.board.Board, groups: Vec<Connection>) -> Vec<Connection> {
+    let out: Vec<Connection> = []
+    let index: Map<str, u64> = Map.new()
+    for g in groups {
+        let chain = b.nets[g.net].chain
+        if index.get_view(chain) is .Some(id) {
+            let k = id.to_owned()
+            out[k].route += g.route
+            out[k].vias += g.vias
+            for i in g.members { out[k].members.push(i) }
+        } else {
+            index.insert(chain.clone(), out.len())
+            out.push(g.clone())
+        }
+    }
+    for k in 0..out.len() { out[k].members.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) } }
+    out
 }
 
 priv fn line_delay(t: pcbnew.rules.Timing, layer: u64, distance: f64) -> i64 {
@@ -842,42 +863,20 @@ priv fn line_delay(t: pcbnew.rules.Timing, layer: u64, distance: f64) -> i64 {
     0
 }
 
-/// Count only the traversed barrel. A same-side stub has no vertical run.
-priv fn via_run(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64, timing: u64) -> i64 {
-    if (!b.use_height && timing == NONE) || b.copper < 2 { return 0 }
-    let layers: u64 = 0
-    let pad = NONE
-    for j in s.links.near[i] {
-        if j >= b.items.len() { continue }
-        let it = b.items[j]
-        if it.kind == .Pad && (pad == NONE || it.uuid < b.items[pad].uuid) { pad = j }
-        if !(it.kind is .Track | .Arc) { continue }
-        let span = pcbnew.drc.on_layer(b, i, pcbnew.drc.low(it.layers))
-        if pcbnew.drc.near_point(b, span, it.at, 0) || pcbnew.drc.near_point(b, span, it.end, 0) { layers |= it.layers }
-    }
-    if pad != NONE {
-        let item = b.items[pad]
-        if b.pads[item.sub].kind is .Plated | .Unplated {
-            layers |= b.items[b.fps[item.fp].item].layers
-        } else { layers |= item.layers }
-    }
-    let first = NONE
-    let last: u64 = 0
-    for k in 0..b.copper {
-        if pcbnew.board.has(layers, pcbnew.board.stack_layer(b, k)) {
-            if first == NONE { first = k }
-            last = k
-        }
-    }
-    if first == NONE || first == last { return 0 }
-    let height = barrel_height(b, first, last)
-    if timing == NONE { return height }
-    barrel_delay(b, i, first, last, height, s.rules.timings[timing])
+/// The copper of a board without a stackup.
+const COPPER: i64 = 35000
+
+priv fn copper_depth(b: pcbnew.board.Board, k: u64, core: i64) -> i64 {
+    k.to_i64() * (COPPER + core) + (if k == 0 { 0 } else if k + 1 == b.copper { COPPER } else { COPPER / 2 })
 }
 
 priv fn barrel_height(b: pcbnew.board.Board, first: u64, last: u64) -> i64 {
     if b.copper_z.len() == b.copper { b.copper_z[last] - b.copper_z[first] } else {
-        pcbnew.geom.round(b.thickness.to_f64() * (last - first).to_f64() / (b.copper - 1).to_f64())
+        // KiCad's stackup for a board that has none.
+        let masks: i64 = (if pcbnew.board.has(b.enabled, pcbnew.board.F_MASK) { 1 } else { 0 }) + (if pcbnew.board.has(b.enabled, pcbnew.board.B_MASK) { 1 } else { 0 })
+        let copper = b.copper.to_i64()
+        let core = (b.thickness - COPPER * copper - 10000 * masks) / std.num.max(copper - 1, 1)
+        copper_depth(b, last, core) - copper_depth(b, first, core)
     }
 }
 
@@ -892,98 +891,15 @@ priv fn barrel_delay(b: pcbnew.board.Board, i: u64, first: u64, last: u64, heigh
                 bottom = layer
             }
         }
+        // The last of two overrides for the same layers counts.
+        let found: Option<i64> = .None
         for o in t.overrides {
             if o.0 == pcbnew.board.stack_layer(b, first) && o.1 == pcbnew.board.stack_layer(b, last)
-                && o.2 == top && o.3 == bottom { return o.4 }
+                && o.2 == top && o.3 == bottom { found = .Some(o.4) }
         }
+        if found is .Some(v) { return v }
     }
     (t.via.to_f64() * (height.to_f64() / 1000000.0)).to_i64()
-}
-
-/// Replace a straight run inside terminal copper with the direct path
-/// from the pad or via centre to the point where the trace exits.
-priv fn clipped_length(s: pcbnew.drc.State, b: pcbnew.board.Board, i: u64) -> f64 {
-    let it = b.items[i]
-    let total = length(b, i)
-    let layer = pcbnew.drc.low(it.layers)
-    for j in s.links.near[i] {
-        if j >= b.items.len() { continue }
-        let other = b.items[j]
-        if !(other.kind is .Pad | .Via) { continue }
-        // KiCad optimises a merged trace only when it ends at the pad
-        // centre. An off-centre endpoint alone must keep its drawn length.
-        if other.kind == .Pad && it.at != other.at && it.end != other.at {
-            let centred = false
-            for k in s.links.near[j] {
-                if k >= b.items.len() { continue }
-                let line = b.items[k]
-                if line.kind is .Track | .Arc && line.layers == it.layers && (line.at == other.at || line.end == other.at) {
-                    centred = true
-                    break
-                }
-            }
-            if !centred { continue }
-        }
-        let span = pcbnew.drc.on_layer(b, j, layer)
-        let start = pcbnew.drc.near_point(b, span, it.at, 0)
-        let end = pcbnew.drc.near_point(b, span, it.end, 0)
-        if !start && !end { continue }
-        if start && end { return 0.0 }
-        let inside = if start { it.at } else { it.end }
-        if inside == other.at { continue }
-        let outside = if start { it.end } else { it.at }
-        let origin = inside
-        if it.kind == .Arc {
-            let .Some(circle) = pcbnew.geom.arc_center(inside, it.mid, outside) else { continue }
-            let angle = pcbnew.geom.angle_of(circle.0, inside)
-            let sweep = pcbnew.geom.arc_sweep(inside, it.mid, outside, circle.0)
-            let lo = 0.0
-            let hi = 1.0
-            for _ in 0..34 {
-                let f = (lo + hi) * 0.5
-                let q = radial(circle.0, circle.1, angle + sweep * f)
-                if terminal_contains(b, j, span, q) { lo = f } else { hi = f }
-            }
-            let hit = radial(circle.0, circle.1, angle + sweep * lo)
-            total += pcbnew.geom.norm(other.at, hit) - circle.1 * sweep.abs() * lo
-            continue
-        }
-        for _ in 0..34 {
-            let m = pcbnew.geom.mid(inside, outside)
-            if m == inside || m == outside { break }
-            if terminal_contains(b, j, span, m) { inside = m } else { outside = m }
-        }
-        total += pcbnew.geom.norm(other.at, inside) - pcbnew.geom.norm(origin, inside)
-    }
-    std.f64.max(0.0, total)
-}
-
-/// The length calculator clips against an inscribed polygon. In a
-/// roundrect corner, compare against the chord bracketing the test ray.
-priv fn terminal_contains(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, point: pcbnew.geom.P) -> bool {
-    let it = b.items[i]
-    if it.kind != .Pad || b.pads[it.sub].shape != .RoundRect || span.len != 1 {
-        return pcbnew.drc.near_point(b, span, point, 0)
-    }
-    let pad = b.pads[it.sub]
-    let p = pcbnew.geom.sub(pcbnew.geom.rotate(pcbnew.geom.sub(point, it.at), -it.deg), pad.offset)
-    let radius = b.geo.prims[span.first].r
-    let x = p.x.abs() - pad.size.x / 2 + radius
-    let y = p.y.abs() - pad.size.y / 2 + radius
-    if x <= 0 || y <= 0 { return x <= radius && y <= radius }
-    if radius <= 0 || x > radius || y > radius { return false }
-    let pi = 3.141592653589793
-    let r = radius.to_f64()
-    let tolerance = std.num.clamp(b.max_error, 1, radius).to_f64()
-    let steps = std.f64.max(16.0, std.f64.ceil(pi / std.f64.acos(1.0 - tolerance / r)))
-    let delta = 2.0 * pi / steps
-    let segments = std.f64.ceil(steps / 4.0)
-    let first = (pi * 0.5 - (segments - 2.0) * delta) * 0.5
-    let a = std.f64.atan2(y.to_f64(), x.to_f64())
-    let left = if a < first { 0.0 } else { first + ((a - first) / delta).floor() * delta }
-    let right = if a < first { first } else { std.f64.min(pi * 0.5, left + delta) }
-    let normal = (left + right) * 0.5
-    x.to_f64() * normal.cos() + y.to_f64() * normal.sin() <= r * ((right - left) * 0.5).cos()
 }
 
 test "generated microvia stacks tile either direction with one hop per dielectric" {

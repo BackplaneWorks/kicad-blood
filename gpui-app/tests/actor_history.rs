@@ -125,3 +125,42 @@ fn agent_replay_skips_a_newer_person_step() {
     assert_eq!(doc.text().unwrap(), before);
     assert!(!doc.dirty());
 }
+
+#[test]
+#[ignore = "requires two sheets with KB_TEST_SHEET, KB_TEST_REFS, KB_TEST_OTHER and KB_TEST_OTHER_REF"]
+fn overlapping_agent_edit_cannot_leave_half_a_group_to_redo() {
+    use kicad_blood_gpui::engine::steps::{due, together};
+    let open = |var| Document::open(&PathBuf::from(std::env::var_os(var).unwrap())).unwrap();
+    let mut a = open("KB_TEST_SHEET");
+    let mut b = open("KB_TEST_OTHER");
+    let refs = std::env::var("KB_TEST_REFS").unwrap();
+    let (first, other) = refs.split_once(',').unwrap();
+    let movement = |id| Edit::Move {
+        ids: vec![id],
+        delta: [0., 1.27],
+    };
+    let left = movement(a.find(first).unwrap());
+    let independent = movement(a.find(other).unwrap());
+    let right = movement(
+        b.find(&std::env::var("KB_TEST_OTHER_REF").unwrap())
+            .unwrap(),
+    );
+    let original = b.text().unwrap();
+    together(|| {
+        a.apply(&left).unwrap();
+        b.apply(&right).unwrap();
+    });
+    let group = a.history().last();
+    assert!(group.is_some());
+    assert_eq!(group, b.history().last());
+    a.undo().unwrap();
+    b.undo().unwrap();
+    let redo = |a: &Document, b: &Document| due([a.history(), b.history()].into_iter(), true);
+    a.apply_actor("agent-layout", &independent).unwrap();
+    assert_eq!(redo(&a, &b), group);
+    a.apply_actor("agent-layout", &left).unwrap();
+    assert_eq!(a.history().at(true), None);
+    assert_eq!(redo(&a, &b), None);
+    assert_eq!(b.history().at(true), None);
+    assert_eq!(b.text().unwrap(), original);
+}

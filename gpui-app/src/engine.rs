@@ -453,6 +453,7 @@ trait Session {
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
+    fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -931,6 +932,11 @@ impl Document {
     pub fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String> {
         let _turn = self.turn()?;
         self.engine.corners(ids, how)
+    }
+    /// How many of these would be left as they are.
+    pub fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.engine.mending(ids, how)
     }
     /// Which of these zones can become one.
     pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {

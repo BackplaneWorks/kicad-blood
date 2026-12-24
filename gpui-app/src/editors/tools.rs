@@ -112,6 +112,18 @@ pub struct Place {
     pub about: Option<XY>,
 }
 
+/// What is done to drawings, with lengths in mm.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mend {
+    /// Corners of outlines and zones go that are this near to the line without them.
+    Simplify { tolerance: f64 },
+    /// Ends of lines, arcs and curves less than this apart are made to meet.
+    Heal { tolerance: f64 },
+    /// A second drawing around each, or inside it when `by` is less than zero.
+    Outset { by: f64, round: bool },
+}
+
 /// What drawings, tracks and zones are made into.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +240,8 @@ pub enum Edit {
         #[serde(default)]
         keep: bool,
     },
+    /// Outlines with fewer corners, lines whose ends meet, or outlines around. Boards only.
+    Mend { ids: Vec<u64>, how: Mend },
     /// Zones that touch, as one in the place of the first. Boards only.
     MergeZones { ids: Vec<u64> },
     /// A zone without what is inside these points. It may fall in pieces. Boards only.

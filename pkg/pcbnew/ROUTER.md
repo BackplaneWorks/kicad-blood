@@ -521,14 +521,37 @@ compacts the item list and remaps footprint ranges, tables, targets,
 generated groups and live obstacles. Resolve item numbers again after
 success. The plain packed tree retains retired entries and unused
 primitives until the snapshot closes. The next configured query rebuilds
-its rule state. Undo of an original deletion still requires reopening.
+its rule state.
+
+After the document undoes the most recent original-track deletion,
+call `pcbnew.router.restore_tracks(mut snap, ids)` with exactly the
+UUIDs restored by that undo, in any order. Deleted records reuse their
+original geometry. Surviving tracks keep any later changes. The snapshot
+retains one record per missing original track. Restore batches in reverse
+deletion order. Reopen for a partial undo, an out-of-order undo or a
+UUID that still belongs to an appended track. Resolve item numbers again on success.
+
+For a mixed edit, keep the original UUIDs separate from the appended
+suffix. For example, to replace an original segment while keeping its
+UUID, call `delete_tracks` first and then append its replacement using
+`splice_tracks`. On undo, remove that suffix with `splice_tracks` before
+calling `restore_tracks`. An unrelated appended segment can remain in
+place. The two calls are independent. Keep previews paused until both
+succeed and reopen from the committed document if either fails.
 
 The deletion replay removed 64 original tracks per board in a private
-document and compared with a fresh parse. All remaining item UUIDs and
-net numbers agreed in order, as did 384 collision responses. Removing
-the tracks from the snapshot took 0.141 ms on FCC, 0.217 ms on FM1 and
-4.809 ms on QPP in one run, excluding document updates and subsequent
-rule preparation.
+document and compared with a fresh parse. It then undid the document
+edit, checked the original bytes and restored the snapshot. All item
+UUIDs and net numbers agreed in order at both stages, as did 384
+collision responses after deletion and 384 after restoration. The
+following single-run measurements exclude document updates and
+subsequent rule preparation.
+
+| Board | Delete (ms) | Restore (ms) |
+| --- | ---: | ---: |
+| FCC | 0.256 | 0.122 |
+| FM1 | 0.306 | 0.315 |
+| QPP | 3.156 | 0.637 |
 
 The [reshape probe](../router_probe/src/reshape.blood) appended 64 tracks
 per board, removed them and reshaped 64 existing tracks. It compared

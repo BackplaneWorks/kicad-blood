@@ -1,6 +1,6 @@
 """Compare IPC Gerber artwork to KiCad and require atomic rejection of unsupported plots.
 
-Usage: gerber_export.py SERVER KICAD_CLI BOARD [BOARD ...] [--decline UNSUPPORTED_BOARD]
+Usage: gerber_export.py SERVER KICAD_CLI BOARD [BOARD ...] [--layers F.SilkS,B.SilkS] [--decline UNSUPPORTED_BOARD]
 """
 import argparse
 import json
@@ -20,7 +20,7 @@ def artwork(data):
             if not re.search(r'TF\.(GenerationSoftware|CreationDate)|G04 Created by', line)]
 
 
-def check(server, oracle, board, decline):
+def check(server, oracle, board, decline, selected):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         path = root / board.name
@@ -38,7 +38,11 @@ def check(server, oracle, board, decline):
             declared = re.findall(r'^\s*\(\d+\s+"([^"]+)"\s+', source_text, re.M)
             layers = [name for name in declared
                       if name.endswith((".Cu", ".Mask", ".Paste")) or name in ("Edge.Cuts", "F.Fab")]
-            assert "F.Cu" in layers, board
+            if selected:
+                layers = selected.split(",")
+                assert set(layers).issubset(declared), (board, layers)
+            else:
+                assert "F.Cu" in layers, board
             if decline:
                 # A drill chart contributes marks even when its drawing layer is omitted.
                 chart = "(drill_chart" in source_text
@@ -88,9 +92,10 @@ if __name__ == "__main__":
     parser.add_argument("server")
     parser.add_argument("oracle")
     parser.add_argument("boards", nargs="+", type=Path)
+    parser.add_argument("--layers", help="Exact comma-separated layer names for the live and reference exports")
     parser.add_argument("--decline", action="append", type=Path, default=[])
     args = parser.parse_args()
     for board in args.decline:
-        check(args.server, args.oracle, board, True)
+        check(args.server, args.oracle, board, True, args.layers)
     for board in args.boards:
-        check(args.server, args.oracle, board, False)
+        check(args.server, args.oracle, board, False, args.layers)

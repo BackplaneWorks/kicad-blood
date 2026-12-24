@@ -1,6 +1,6 @@
 //! Break Track, corners rounded, cut or drawn on until they meet, and drawn areas put together.
 use super::*;
-use crate::editors::tools::{Corner, Form, Keepout, Together, ZoneSpec};
+use crate::editors::tools::{Corner, Form, Keepout, Mend, Together, ZoneSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
@@ -8,6 +8,7 @@ pub enum Act {
     Corner(Corner),
     Together(Together),
     Convert(To),
+    Mend(Mend),
     /// What is converted stays, or no longer does.
     Keep,
 }
@@ -29,10 +30,21 @@ pub struct Last {
     pub chamfer: f64,
     pub dogbone: f64,
     pub keep: bool,
+    pub simplify: f64,
+    pub heal: f64,
+    pub outset: f64,
 }
 impl Default for Last {
     fn default() -> Self {
-        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false }
+        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false, simplify: 0.1, heal: 0.5, outset: 1. }
+    }
+}
+/// What the prompt line asks for.
+pub fn mend_asks(how: Mend) -> &'static str {
+    match how {
+        Mend::Simplify { .. } => "Take out corners this near to the line without them",
+        Mend::Heal { .. } => "Join ends less than this apart",
+        Mend::Outset { .. } => "Distance around it",
     }
 }
 /// What the prompt line asks for.
@@ -63,6 +75,14 @@ impl KicadBloodPane {
         match act {
             Act::Keep => {}
             Act::Break => return self.break_track(),
+            Act::Mend(how) => {
+                let mm = match how {
+                    Mend::Simplify { .. } => last.simplify,
+                    Mend::Heal { .. } => last.heal,
+                    Mend::Outset { .. } => last.outset,
+                };
+                self.ask(Ask::Mend(how), tool_options::shown(mm, mils));
+            }
             Act::Convert(to) => return self.convert(to),
             Act::Corner(Corner::Extend) => return self.cut_corners(Corner::Extend),
             Act::Corner(corner) => {
@@ -113,15 +133,51 @@ impl KicadBloodPane {
         });
         Ok(())
     }
+    /// A length as typed, in mm. A bare number is in the units shown.
+    fn typed(&self, value: &str) -> Result<f64, String> {
+        match value.trim().parse::<f64>() {
+            Ok(n) if self.ui.status_bar.use_mils => Ok(n * 0.0254),
+            Ok(n) => Ok(n),
+            _ => crate::engine::length(value),
+        }
+    }
+    /// The length typed for fewer corners, ends that meet or an outline around.
+    pub(super) fn mend_answer(&mut self, how: Mend, value: &str) -> Result<(), String> {
+        let mm = self.typed(value)?;
+        let last = &mut self.corners;
+        let how = match how {
+            Mend::Simplify { .. } => {
+                last.simplify = mm;
+                Mend::Simplify { tolerance: mm }
+            }
+            Mend::Heal { .. } => {
+                last.heal = mm;
+                Mend::Heal { tolerance: mm }
+            }
+            Mend::Outset { round, .. } => {
+                last.outset = mm;
+                Mend::Outset { by: mm, round }
+            }
+        };
+        let sheet = self.sheet()?;
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        let failed = sheet.doc.mending(&ids, how)?;
+        let n = self.apply(&[Edit::Mend { ids, how }])?.len();
+        let s = if n == 1 { "" } else { "s" };
+        let mut said = match how {
+            Mend::Simplify { .. } => format!("{n} outline{s} simplified"),
+            Mend::Heal { .. } => format!("{n} line{s} moved so that the ends meet"),
+            Mend::Outset { .. } => format!("{n} new item{s} around the selection"),
+        };
+        if failed > 0 {
+            said += &format!(". {failed} left out");
+        }
+        self.message = Some(said);
+        Ok(())
+    }
     /// The length typed for a corner.
     pub(super) fn corner_answer(&mut self, corner: Corner, value: &str) -> Result<(), String> {
-        let mils = self.ui.status_bar.use_mils;
-        // A bare number is in the units shown.
-        let mm = match value.trim().parse::<f64>() {
-            Ok(n) if mils => n * 0.0254,
-            Ok(n) => n,
-            _ => crate::engine::length(value)?,
-        };
+        let mm = self.typed(value)?;
         let corner = match corner {
             Corner::Fillet { .. } => {
                 self.corners.fillet = mm;
