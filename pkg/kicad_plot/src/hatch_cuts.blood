@@ -1,0 +1,187 @@
+/// The hatch of a shape as KiCad fills it in: the lines or the grid within the shape, less the
+/// texts and shapes that lie on it. EDA_SHAPE::UpdateHatching and PCB_SHAPE::getHatchingKnockouts.
+namespace kicad_plot
+
+priv const NOBODY: u64 = 18446744073709551615
+/// How closely what cuts into a hatch follows its curves.
+priv const COARSE: i64 = 20000
+
+/// The hatch a shape is filled with, if any.
+fn BoardPlot.hatch_kind(b: BoardPlot, i: u64) -> Option<Hatch> {
+    let fill = b.d.kid(i, "fill")
+    if fill == NOBODY { return .None }
+    hatch_of(if b.d.kid(fill, "type") != NOBODY { b.d.string(fill, "type") } else { b.d.word(fill, 0) })
+}
+
+/// What the hatch of a shape covers, one outline to a piece. `outside` has the round ends of
+/// what cuts into it hold their circles, as everywhere but among a layer's joined polygons.
+fn BoardPlot.hatch_ink(mut b: BoardPlot, i: u64, on: Mask, part: u64, outside: bool = true) -> PolySet fails { Unsupported } {
+    let none = PolySet.new()
+    let .Some(kind) = b.hatch_kind(i) else { return none }
+    let s = b.read_drawn(i, on, part, false, true)?
+    let width = s.width
+    if width <= 0 || s.form == "line" { return none }
+    let area = b.hatched_area(i, s)?
+    if area.polys.is_empty() || area.polys[0][0].is_empty() { return none }
+    let layer = b.main_layer(i, on)
+    let cuts = b.hatch_cuts(i, part, layer, width * 5, outside)?
+    hatched(area, kind, width, cuts)
+}
+
+/// The layer a shape is on, its solder mask aside.
+fn BoardPlot.main_layer(b: BoardPlot, i: u64, on: Mask) -> u64 {
+    if on.has(F_CU) { return F_CU }
+    if on.has(B_CU) { return B_CU }
+    let single = b.d.kid(i, "layer")
+    let name = if single != NOBODY { b.d.word(single, 0) } else { b.d.word(b.d.kid(i, "layers"), 0) }
+    layer_number(name)
+}
+
+// The area within a shape's own line.
+fn BoardPlot.hatched_area(b: BoardPlot, i: u64, s: Drawn) -> PolySet fails { Unsupported } {
+    let area = PolySet.new()
+    if s.form == "circle" { area.circle(s.a, high(1, near(distance(s.a, s.b))), b.error, 0) } else if s.form == "rect" {
+        let (l, t, r, u) = (low(s.a.x, s.b.x), low(s.a.y, s.b.y), high(s.a.x, s.b.x), high(s.a.y, s.b.y))
+        let radius = low(s.radius, low(r - l, u - t) / 2)
+        if radius <= 0 { area.add([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }]) } else if 2 * radius == r - l || 2 * radius == u - t {
+            area.add(oval_box(l, t, r, u, radius, false))
+        } else { area.add(round_box(l, t, r, u, radius, false)) }
+    } else if s.form == "poly" { if s.pts.len() > 2 { area.add(s.pts) } } else if s.form == "curve" {
+        let pts: Vec<P> = []
+        for p in s.pieces {
+            push_new(mut pts, p.a)
+            push_new(mut pts, p.b)
+        }
+        if pts.len() > 2 { area.add(pts) }
+    } else { fail Unsupported { what: "hatched ${s.form}" } }
+    area
+}
+
+// KiCad cuts a hatch where another text or shape of its layer comes near.
+fn BoardPlot.hatch_cuts(mut b: BoardPlot, me: u64, part: u64, layer: u64, room: i64, outside: bool) -> PolySet fails { Unsupported } {
+    let out = PolySet.new()
+    let around = b.shape_box(me, part)?
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        let kind = b.d.name(t.node).to_owned()
+        if t.node == me || !t.on.has(layer) || b.main_layer(t.node, t.on) != layer { continue }
+        if kind == "gr_text" { b.cut_words(t.node, b.d.said(t.node, 0), NOBODY, layer, room, outside, around, mut out)? } else if kind.starts_with("gr_") {
+            b.cut_shape(t.node, t.on, NOBODY, room, outside, around, mut out)?
+        }
+    }
+    let front = layer == layer_number("F.CrtYd")
+    let yard = front || layer == layer_number("B.CrtYd")
+    if yard && b.yards.is_empty() && !b.parts.is_empty() { b.yards = courtyards(b.d.text)? }
+    for k in 0..b.parts.len() {
+        if k == part { continue }
+        if yard && b.parts[k].back != front { for poly in b.yards[k].polys { out.polys.push(poly.clone()) } }
+        for x in 0..b.parts[k].texts.len() {
+            let t = b.parts[k].texts[x]
+            let kind = b.d.name(t.node).to_owned()
+            if !t.on.has(layer) || kind == "dimension" { continue }
+            let role = b.d.word(t.node, 0)
+            // Fields cut, free texts of a part do not.
+            if kind != "property" && role != "reference" && role != "value" || b.is_hidden(t.node) { continue }
+            b.cut_words(t.node, b.d.said(t.node, 1), k, layer, room, outside, around, mut out)?
+        }
+        for x in 0..b.parts[k].shapes.len() {
+            let t = b.parts[k].shapes[x]
+            let kind = b.d.name(t.node).to_owned()
+            if !kind.starts_with("fp_") || is_text_box(kind) || !t.on.has(layer) || b.main_layer(t.node, t.on) != layer { continue }
+            b.cut_shape(t.node, t.on, k, room, outside, around, mut out)?
+        }
+    }
+    out
+}
+
+// A box around a text, turned with it.
+fn BoardPlot.cut_words(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64, room: i64, outside: bool, around: Box, mut out: PolySet) fails { Unsupported } {
+    let (shown, at, angle) = b.reading(i, raw, part, layer)?
+    if shown.is_empty() || !b.words_box(i, part)?.meets(around) { return }
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    let (t, pen) = b.label(i, shown, at, angle)?
+    let ink = PolySet.new()
+    let drawn = false
+    if b.d.kid(f, "face") != NOBODY {
+        if b.glyph_rings(i, f, shown, at, angle)? is .Some(rings) {
+            for r in rings { if r.bar { ink.oval(r.pts[0], r.pts[1], pen, COARSE, 0, outside) } else { ink.add(r.pts) } }
+            drawn = true
+        }
+    }
+    if !drawn { for s in b.font.strokes(t, b.stored_pen(f)) { ink.oval(s.a, s.b, pen, COARSE, 0, outside) } }
+    let more = room
+    // KiCad allows for its own error once more around a text that is not cut out.
+    if outside && !b.is_cut_out(i) { ink = ink.simplified().grown(COARSE, .Round, COARSE) }
+    if b.is_cut_out(i) {
+        let (_, tall) = b.text_size(i)
+        more += high(near(pen.to_f64() / 2.0), near(tall.to_f64() / 9.0))
+    }
+    let pts: Vec<P> = []
+    for poly in ink.polys { for p in poly[0] { pts.push(spin_about(p, at, -angle)) } }
+    if pts.is_empty() { return }
+    let r = box_around(pts).grown(more)
+    let ring = [P { x: r.x, y: r.y }, P { x: r.right(), y: r.y }, P { x: r.right(), y: r.bottom() }, P { x: r.x, y: r.bottom() }]
+    for k in 0..4 { ring[k] = spin_about(ring[k], at, angle) }
+    out.add(ring)
+}
+
+fn far_circle(at: P, radius: i64, outside: bool) -> Vec<P> {
+    let n = circle_steps(radius, COARSE)
+    circle_corners(at, radius + (if outside { corner_gain(radius, (n + 7) / 8 * 8) } else { 0 }), n)
+}
+
+// EDA_SHAPE::TransformShapeToPolygon with room around it. Any fill counts as solid, any line as whole.
+fn BoardPlot.cut_shape(mut b: BoardPlot, i: u64, on: Mask, part: u64, room: i64, outside: bool, around: Box, mut out: PolySet) fails { Unsupported } {
+    if !b.shape_box(i, part)?.meets(around) { return }
+    if is_text_box(b.d.name(i)) {
+        let r = b.frame_of(i, part)?
+        out.add(r.corners)
+        let stroke = b.d.kid(i, "stroke")
+        let width = if stroke == NOBODY { 0 } else { b.d.length(stroke, "width") }
+        if b.has_border(i) && width > 0 { for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, COARSE, 0, outside) } }
+        return
+    }
+    let saved = b.error
+    b.error = COARSE
+    let read = try b.read_drawn(i, on, part, false, true)
+    b.error = saved
+    let s = read?
+    let solid = s.solid || b.hatch_kind(i) is .Some(_)
+    let width = s.width + 2 * room
+    let sides: Vec<Seg> = []
+    if s.form == "line" { sides.push(Seg { a: s.a, b: s.b }) } else if s.form == "curve" { for p in s.pieces { sides.push(p) } } else if s.form == "arc" {
+        out.arc(s.a, s.m, s.b, width, COARSE, false)
+    } else if s.form == "circle" {
+        let r = high(1, near(distance(s.a, s.b)))
+        let inner = r - width / 2
+        let one = PolySet.new()
+        one.add(far_circle(s.a, if solid || inner <= 0 { r + width / 2 } else { inner + width }, outside))
+        if !solid && inner > 0 {
+            one.polys[0].push(far_circle(s.a, inner, false))
+            one = (move one).fractured()
+        }
+        out.append(one)
+    } else if s.form == "rect" {
+        let (l, t, r, u) = (low(s.a.x, s.b.x), low(s.a.y, s.b.y), high(s.a.x, s.b.x), high(s.a.y, s.b.y))
+        let radius = low(s.radius, low(r - l, u - t) / 2)
+        if radius > 0 && solid {
+            out.soft(P { x: l + (r - l) / 2, y: t + (u - t) / 2 }, P { x: r - l, y: u - t }, 0.0, radius, 0.0, [false, false, false, false], width / 2, COARSE, outside)
+        } else if radius > 0 {
+            for e in box_edges(l, t, r, u, radius) { if e.curve { out.arc(e.a, e.mid, e.b, width, COARSE, false) } else { sides.push(Seg { a: e.a, b: e.b }) } }
+        } else {
+            let c: [P; 4] = [s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }]
+            if solid { out.add(c) }
+            for k in 0..4 { sides.push(Seg { a: c[k], b: c[(k + 1) % 4] }) }
+        }
+    } else {
+        let ring: Vec<P> = []
+        for p in s.pts { push_new(mut ring, p) }
+        if ring.len() < 2 { return }
+        if solid {
+            let one = PolySet.new()
+            one.add(ring)
+            out.append(one.grown(width / 2 + COARSE, .Round, COARSE))
+        } else { for k in 0..ring.len() { sides.push(Seg { a: ring[k], b: ring[(k + 1) % ring.len()] }) } }
+    }
+    for e in sides { out.oval(e.a, e.b, width, COARSE, 0, outside) }
+}

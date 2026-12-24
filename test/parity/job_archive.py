@@ -57,8 +57,8 @@ def failure_cases(cli, project):
         # First reject traversal during planning, then force a filesystem
         # error during execution after the first job has already succeeded.
         for path in ("../outside.csv", "x" * 300 + ".csv"):
-            jobs = [{"id": "a", "type": "pos", "settings": {"output_filename": "good.csv"}},
-                    {"id": "b", "type": "pos", "settings": {"output_filename": path}}]
+            jobs = [{"id": "a", "type": "pcb_export_pos", "settings": {"output_filename": "good.csv"}},
+                    {"id": "b", "type": "pcb_export_pos", "settings": {"output_filename": path}}]
             plan.write_text(json.dumps({"jobs": jobs, "outputs": [output]}))
             result = subprocess.run([cli, "jobset", "run", "--stop-on-error", "-f", plan, project],
                                     env=env, capture_output=True)

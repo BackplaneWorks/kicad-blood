@@ -1,0 +1,380 @@
+/// The order in which KiCad comes to the items of a sheet: that of the R*-tree it keeps them in,
+/// KIRTREE::DYNAMIC_RTREE with sixteen to a node, by kind and place.
+namespace kicad_plot
+
+priv const FULL: u64 = 16
+priv const LEAST: u64 = 6
+/// How many entries a full leaf puts in anew before it splits.
+priv const AGAIN: u64 = 4
+priv const FARTHEST: i64 = 9223372036854775807
+
+/// The room something takes: its kind, then its place.
+@derive(Copy)
+struct Room { lo: [i64; 3], hi: [i64; 3] }
+
+/// A place in a node: an item in a leaf, a node elsewhere.
+@derive(Copy)
+struct Slot { room: Room, what: u64 }
+
+struct Branch { level: u64, slots: Vec<Slot> }
+
+struct Shelf { nodes: Vec<Branch>, root: u64 }
+
+fn room_of(kind: i64, b: Box) -> Room { Room { lo: [kind, b.x, b.y], hi: [kind, b.right(), b.bottom()] } }
+
+fn Room.volume(r: Room) -> i64 { (r.hi[0] - r.lo[0]) * (r.hi[1] - r.lo[1]) * (r.hi[2] - r.lo[2]) }
+
+fn Room.edges(r: Room) -> i64 { r.hi[0] - r.lo[0] + r.hi[1] - r.lo[1] + r.hi[2] - r.lo[2] }
+
+fn Room.with(r: Room, q: Room) -> Room {
+    Room {
+        lo: [low(r.lo[0], q.lo[0]), low(r.lo[1], q.lo[1]), low(r.lo[2], q.lo[2])], hi: [high(r.hi[0], q.hi[0]), high(r.hi[1], q.hi[1]), high(r.hi[2], q.hi[2])]
+    }
+}
+
+fn Room.touches(r: Room, q: Room) -> bool {
+    for d in 0..3 { if r.lo[d] > q.hi[d] || r.hi[d] < q.lo[d] { return false } }
+    true
+}
+
+fn Room.shared(r: Room, q: Room) -> i64 {
+    let out: i64 = 1
+    for d in 0..3 {
+        let (a, b) = (high(r.lo[d], q.lo[d]), low(r.hi[d], q.hi[d]))
+        if a > b { return 0 }
+        out *= b - a
+    }
+    out
+}
+
+fn room_around(slots: [Slot], from: u64, to: u64) -> Room {
+    let r = slots[from].room
+    for k in (from + 1)..to { r = r.with(slots[k].room) }
+    r
+}
+
+/// The entries as std::sort leaves them, by their least or greatest edge along an axis. `both` has the other edge
+/// decide between equals.
+fn sorted_slots(slots: [Slot], axis: u64, upper: bool, both: bool) -> Vec<Slot> {
+    let first: Vec<i64> = []
+    let then: Vec<i64> = []
+    for s in slots {
+        first.push(if upper { s.room.hi[axis] } else { s.room.lo[axis] })
+        then.push(if !both { 0 } else if upper { s.room.lo[axis] } else { s.room.hi[axis] })
+    }
+    let keys: Vec<u64> = []
+    for i in 0..slots.len() {
+        let below: u64 = 0
+        for j in 0..slots.len() { if first[j] < first[i] || first[j] == first[i] && then[j] < then[i] { below += 1 } }
+        keys.push(below)
+    }
+    let out: Vec<Slot> = []
+    for k in kicad_geom.order.library(keys) { out.push(slots[k]) }
+    out
+}
+
+/// The edges of both halves, over every place to split at.
+fn split_edges(slots: [Slot]) -> i64 {
+    let sum: i64 = 0
+    for k in LEAST..slots.len() - LEAST + 1 { sum += 2 * (room_around(slots, 0, k).edges() + room_around(slots, k, slots.len()).edges()) }
+    sum
+}
+
+fn split_overlap(slots: [Slot], k: u64) -> i64 {
+    let (a, b) = (room_around(slots, 0, k), room_around(slots, k, slots.len()))
+    // Halves that only touch have nothing in common, unlike two nodes that do.
+    for d in 0..3 { if high(a.lo[d], b.lo[d]) >= low(a.hi[d], b.hi[d]) { return 0 } }
+    a.shared(b)
+}
+
+fn split_place(slots: [Slot]) -> u64 {
+    let best = LEAST
+    let least = FARTHEST
+    let size = FARTHEST
+    for k in LEAST..slots.len() - LEAST + 1 {
+        let over = split_overlap(slots, k)
+        let all = room_around(slots, 0, k).volume() + room_around(slots, k, slots.len()).volume()
+        if over < least || over == least && all < size {
+            best = k
+            least = over
+            size = all
+        }
+    }
+    best
+}
+
+fn Shelf.new() -> Shelf { Shelf { nodes: [], root: NOWHERE } }
+
+fn Shelf.fresh(mut s: Shelf, level: u64) -> u64 {
+    s.nodes.push(Branch { level, slots: [] })
+    s.nodes.len() - 1
+}
+
+fn Shelf.extent(s: Shelf, n: u64) -> Room { room_around(s.nodes[n].slots, 0, s.nodes[n].slots.len()) }
+
+/// Room for a node's child as it has become, in each node of the path above it.
+fn Shelf.adjust(mut s: Shelf, path: [u64], child: u64) {
+    let below = child
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        s.refit(path[i], below)
+        below = path[i]
+    }
+}
+
+fn Shelf.refit(mut s: Shelf, parent: u64, child: u64) {
+    let r = s.extent(child)
+    for k in 0..s.nodes[parent].slots.len() {
+        if s.nodes[parent].slots[k].what == child {
+            s.nodes[parent].slots[k].room = r
+            return
+        }
+    }
+}
+
+/// The node of a level where `r` fits best, and the nodes above it.
+fn Shelf.choose(s: Shelf, r: Room, level: u64, leaf: bool) -> (u64, Vec<u64>) {
+    let path: Vec<u64> = []
+    let at = s.root
+    while s.nodes[at].level > level {
+        path.push(at)
+        let n = s.nodes[at].slots.len()
+        let best: u64 = 0
+        let (more, grown, size) = (FARTHEST, FARTHEST, FARTHEST)
+        for i in 0..n {
+            let own = s.nodes[at].slots[i].room
+            let wide = own.with(r)
+            let over: i64 = 0
+            // Just above the leaves, what matters first is how much more the nodes overlap.
+            if leaf && s.nodes[at].level == 1 {
+                for j in 0..n { if j != i { over += s.nodes[at].slots[j].room.shared(wide) - s.nodes[at].slots[j].room.shared(own) } }
+            }
+            let v = own.volume()
+            let g = wide.volume() - v
+            if over < more || over == more && (g < grown || g == grown && v < size) {
+                best = i
+                more = over
+                grown = g
+                size = v
+            }
+        }
+        at = s.nodes[at].slots[best].what
+    }
+    (at, path)
+}
+
+fn Shelf.add(mut s: Shelf, r: Room, what: u64) {
+    if s.root == NOWHERE { s.root = s.fresh(0) }
+    let tried = false
+    s.insert(Slot { room: r, what }, mut tried)
+}
+
+fn Shelf.insert(mut s: Shelf, e: Slot, mut tried: bool) {
+    let (leaf, path) = s.choose(e.room, 0, true)
+    if s.nodes[leaf].slots.len() < FULL {
+        s.nodes[leaf].slots.push(e)
+        s.adjust(path, leaf)
+        return
+    }
+    let slots: Vec<Slot> = s.nodes[leaf].slots.clone()
+    if tried {
+        slots.push(e)
+        s.split(leaf, slots, path)
+        return
+    }
+    // The first time a leaf overflows, what lies farthest from its middle looks for another place.
+    tried = true
+    let mid = s.extent(leaf)
+    slots.push(e)
+    let far: Vec<i64> = []
+    for q in slots {
+        let sum: i64 = 0
+        for d in 0..3 {
+            let v = (q.room.lo[d].to_f64() + q.room.hi[d].to_f64()) / 2.0 - (mid.lo[d].to_f64() + mid.hi[d].to_f64()) / 2.0
+            sum += (v * v).to_i64()
+        }
+        far.push(sum)
+    }
+    let keys: Vec<u64> = []
+    for a in far { keys.push((FARTHEST - a).to_u64()) }
+    let order = kicad_geom.order.library(keys)
+    s.nodes[leaf].slots = []
+    for k in AGAIN..order.len() { s.nodes[leaf].slots.push(slots[order[k]]) }
+    s.adjust(path, leaf)
+    for k in 0..AGAIN { s.insert(slots[order[k]], mut tried) }
+}
+
+/// Shares the entries of a node that is too full with a new one beside it.
+fn Shelf.split(mut s: Shelf, node: u64, all: Vec<Slot>, above: Vec<u64>) {
+    let level = s.nodes[node].level
+    let leaf = level == 0
+    let slots = all.clone()
+    let axis: u64 = 0
+    let least = FARTHEST
+    for d in 0..3 {
+        slots = sorted_slots(slots, d, false, leaf)
+        let sum = split_edges(slots)
+        if leaf {
+            slots = sorted_slots(slots, d, true, true)
+            sum += split_edges(slots)
+        }
+        if sum < least {
+            least = sum
+            axis = d
+        }
+    }
+    slots = sorted_slots(slots, axis, false, leaf)
+    let cut = split_place(slots)
+    if leaf {
+        let other = sorted_slots(slots, axis, true, true)
+        let k = split_place(other)
+        if split_overlap(other, k) < split_overlap(slots, cut) {
+            slots = move other
+            cut = k
+        }
+    }
+    let twin = s.fresh(level)
+    s.nodes[node].slots = []
+    for k in 0..slots.len() { if k < cut { s.nodes[node].slots.push(slots[k]) } else { s.nodes[twin].slots.push(slots[k]) } }
+    let path = above.clone()
+    let one = Slot { room: s.extent(twin), what: twin }
+    if path.is_empty() {
+        let root = s.fresh(s.nodes[s.root].level + 1)
+        s.nodes[root].slots.push(Slot { room: s.extent(node), what: node })
+        s.nodes[root].slots.push(one)
+        s.root = root
+        return
+    }
+    let parent = path[path.len() - 1]
+    s.refit(parent, node)
+    let up: Vec<u64> = []
+    for k in 0..path.len() - 1 { up.push(path[k]) }
+    s.hang(parent, one, up)
+}
+
+/// Puts a node below another, which splits when it is full.
+fn Shelf.hang(mut s: Shelf, parent: u64, e: Slot, above: Vec<u64>) {
+    if s.nodes[parent].slots.len() < FULL {
+        s.nodes[parent].slots.push(e)
+        s.adjust(above, parent)
+        return
+    }
+    let slots: Vec<Slot> = s.nodes[parent].slots.clone()
+    slots.push(e)
+    s.split(parent, slots, above)
+}
+
+// The last entry takes the place of one that goes.
+fn Shelf.drop_slot(mut s: Shelf, node: u64, k: u64) {
+    let last = s.nodes[node].slots.len() - 1
+    if k != last { s.nodes[node].slots[k] = s.nodes[node].slots[last] }
+    let _ = (try s.nodes[node].slots.pop()).ok()
+}
+
+fn Shelf.take(mut s: Shelf, node: u64, r: Room, what: u64, mut orphans: Vec<u64>) -> bool {
+    let leaf = s.nodes[node].level == 0
+    for i in 0..s.nodes[node].slots.len() {
+        let e = s.nodes[node].slots[i]
+        if !e.room.touches(r) { continue }
+        if leaf {
+            if e.what != what { continue }
+            s.drop_slot(node, i)
+            return true
+        }
+        if !s.take(e.what, r, what, mut orphans) { continue }
+        let left = s.nodes[e.what].slots.len()
+        if left == 0 { s.drop_slot(node, i) } else {
+            s.nodes[node].slots[i].room = s.extent(e.what)
+            if left < LEAST && node != s.root {
+                orphans.push(e.what)
+                s.drop_slot(node, i)
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Takes an item out, looking where it is thought to be first.
+fn Shelf.remove(mut s: Shelf, r: Room, what: u64) -> bool {
+    if s.root == NOWHERE { return false }
+    let orphans: Vec<u64> = []
+    let all = Room { lo: [-FARTHEST, -FARTHEST, -FARTHEST], hi: [FARTHEST, FARTHEST, FARTHEST] }
+    if !s.take(s.root, r, what, mut orphans) && !s.take(s.root, all, what, mut orphans) { return false }
+    // Nodes left with too few entries hand them back to the tree.
+    for o in orphans {
+        let level = s.nodes[o].level
+        for e in s.nodes[o].slots.clone() {
+            if level == 0 {
+                let tried = false
+                s.insert(e, mut tried)
+            } else {
+                let (at, path) = s.choose(e.room, level, false)
+                s.hang(at, e, path)
+            }
+        }
+    }
+    while s.nodes[s.root].level > 0 && s.nodes[s.root].slots.len() == 1 { s.root = s.nodes[s.root].slots[0].what }
+    if s.nodes[s.root].slots.is_empty() { s.root = NOWHERE }
+    true
+}
+
+/// The items in the order of the tree.
+fn Shelf.items(s: Shelf) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.root != NOWHERE { s.walk(s.root, mut out) }
+    out
+}
+
+fn Shelf.walk(s: Shelf, node: u64, mut out: Vec<u64>) {
+    for e in s.nodes[node].slots { if s.nodes[node].level == 0 { out.push(e.what) } else { s.walk(e.what, mut out) } }
+}
+
+fn next_draw(mut x: u64, n: u64) -> i64 {
+    x = (x * 1103515245 + 12345) & 0x7fffffff
+    ((x >> 8) % n).to_i64()
+}
+
+fn drawn_room(mut x: u64) -> Room {
+    let kind = 1 + next_draw(mut x, 9)
+    let a = next_draw(mut x, 400) * 12700
+    let b = next_draw(mut x, 300) * 12700
+    let c = a + next_draw(mut x, 20) * 12700
+    let d = b + next_draw(mut x, 20) * 12700
+    Room { lo: [kind, a, b], hi: [kind, c, d] }
+}
+
+fn Shelf.check_sum(s: Shelf) -> u64 {
+    let out: u64 = 0
+    for i in s.items() { out = (out * 31 + i) & 0xffffffff }
+    out
+}
+
+test "items come out in the order of KiCad's own tree" {
+    // The sums are those of dynamic_rtree.h given the same boxes.
+    let x: u64 = 12345
+    let s = Shelf.new()
+    let at: Vec<Room> = []
+    for i in 0..3000u64 {
+        at.push(drawn_room(mut x))
+        s.add(at[i], i)
+    }
+    assert s.check_sum() == 2412369130
+    for i in 0..3000u64 {
+        if i % 3 != 0 { continue }
+        assert s.remove(at[i], i)
+        at[i] = drawn_room(mut x)
+        s.add(at[i], i)
+    }
+    assert s.check_sum() == 3262504284
+    for i in 0..3000u64 {
+        if i % 7 == 0 { continue }
+        // Some have moved since they were put in.
+        let r = if i % 5 == 0 { drawn_room(mut x) } else { at[i] }
+        assert s.remove(r, i)
+    }
+    assert s.check_sum() == 3407422296 && s.items().len() == 429
+    for i in 0..3000u64 { if i % 7 == 0 { assert s.remove(at[i], i) } }
+    assert s.items().is_empty()
+}

@@ -165,6 +165,10 @@ fn bridge_reason(args: [str], reason: str) -> u8 needs { std.sys.Process, std.sy
     }
 }
 
+/// KiCad's exit codes for rules that are broken and for a jobset with a job that failed.
+const RULE_VIOLATIONS: u8 = 5
+const JOBS_FAILED: u8 = 6
+
 fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "structure" {
         return kicad_cli.gerber.structure_command(args[2..args.len()])
@@ -221,49 +225,52 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             .NeedBridge => return bridge(args),
             .Error { msg } => {
                 std.sys.Stdio.eprintln("jobset run: $msg")
-                return 1
+                return JOBS_FAILED
             }
             .Ready { jobs } => {
-                let overall: u8 = 0
+                let failed = false
                 let i: u64 = 0
                 while i < jobs.len() {
                     let group = jobs[i].group
-                    let dest = jobs[i].archive.clone()
-                    let dir = if dest.is_empty() { jobs[i].out_dir.clone() } else { kicad_cli.job_archive.stage(dest) }
+                    let dest = jobs[i].out_dir.clone()
+                    let archive = jobs[i].archive
+                    let dir = kicad_cli.job_archive.stage(dest)
                     if dir.is_empty() {
                         std.sys.Stdio.eprintln("jobset run: failed to stage $dest")
-                        return 1
+                        return JOBS_FAILED
                     }
-                    if dest.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return 1 } }
-                    let status: u8 = 0
+                    // Rule violations fail a run but still deliver its files, any other failure delivers none.
+                    let broken = false
+                    let status = false
                     while i < jobs.len() && jobs[i].group == group {
                         let argv = jobs[i].argv.clone()
-                        if !dest.is_empty() {
-                            for k in 1..argv.len() {
-                                if argv[k-1] == "-o" {
-                                    let path = kicad_cli.paths.join(dir, argv[k])
-                                    argv[k] = move path
-                                    break
-                                }
+                        for k in 1..argv.len() {
+                            if argv[k-1] == "-o" || argv[k-1] == "--report-path" {
+                                let path = if argv[k].is_empty() { dir.clone() } else { kicad_cli.paths.join(dir, argv[k]) }
+                                argv[k] = move path
                             }
                         }
                         let rc = run_cli(argv.view_of())
-                        i += 1
                         if rc != 0 {
-                            status = rc
-                            if stop_on_error { break }
+                            status = true
+                            if rc != RULE_VIOLATIONS { broken = true }
+                            std.sys.Stdio.eprintln("jobset run: job '${jobs[i].id}' failed with code $rc")
                         }
+                        i += 1
+                        if status && stop_on_error { break }
                     }
-                    if !dest.is_empty() && !kicad_cli.job_archive.finish(dir, dest, status == 0) {
-                        std.sys.Stdio.eprintln("jobset run: failed to produce $dest")
-                        if status == 0 { status = 1 }
+                    let done = if archive { kicad_cli.job_archive.finish(dir, dest, !broken) } else if !broken { kicad_cli.job_archive.deliver(dir, dest) } else {
+                        std.sys.Fs.remove_tree(dir) catch { _ => () }
+                        false
                     }
-                    if status != 0 {
-                        overall = status
-                        if stop_on_error { return overall }
+                    if !done { std.sys.Stdio.eprintln("jobset run: nothing delivered to $dest") }
+                    if status || !done {
+                        failed = true
+                        if stop_on_error { return JOBS_FAILED }
                     }
+                    while i < jobs.len() && jobs[i].group == group { i += 1 }
                 }
-                return overall
+                return if failed { JOBS_FAILED } else { 0 }
             }
         }
     }
@@ -360,6 +367,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let no_x2 = false
     let no_protel = false
     let no_netlist = false
+    // Pads and their numbers on the fabrication layers, and parts not placed hidden, sketched or crossed out.
+    let fab: Vec<bool> = [false, false, false, false, false]
     let split_pth = false
     let exclude_dnp = false
     let smd_only = false
@@ -475,6 +484,21 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i = i + 1
         } else if a == "--subtract-soldermask" && fmt == "gerbers" {
             subtract = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--sp" || a == "--sketch-pads-on-fab-layers") {
+            fab[0] = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--spn" || a == "--sketch-pad-numbers") {
+            fab[1] = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--hdnp" || a == "--hide-DNP-footprints-on-fab-layers") {
+            fab[2] = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--sdnp" || a == "--sketch-DNP-footprints-on-fab-layers") {
+            fab[3] = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--cdnp" || a == "--crossout-DNP-footprints-on-fab-layers") {
+            fab[4] = true
             i += 1
         } else if a == "--no-netlist" && fmt == "gerbers" {
             no_netlist = true
@@ -658,7 +682,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let trouble = ""
                 try {
                     let plot = kicad_cli.plot.gerber_board(input_path)?
-                    if board_params { kicad_cli.gerber.saved_fab(src, mut plot) }
+                    if board_params { kicad_cli.gerber.saved_fab(src, mut plot) } else { plot.show_on_fab(fab[0], fab[1], fab[2], fab[3], fab[4]) }
                     if opts.netlist { plot.settle_nets(std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? "") }
                     board.revision = plot.revision()?
                     for lay in layers { drawn.push(kicad_cli.gerber.plotted_layer(mut plot, board, lay, opts, common, subtract)?) }

@@ -214,6 +214,8 @@ pub struct BoardPlot {
     tracks: Vec<Thing>
     vias: Vec<Thing>
     zones: Vec<Thing>
+    /// The drill maps, drawn over everything else on their layers.
+    maps: Vec<Thing>
     titles: Vec<str>
     enabled: Mask
     vars: Map<str, str>
@@ -263,7 +265,7 @@ pub struct BoardPlot {
 fn silent(kind: view str) -> bool {
     for s in [
         "version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property", "net", "net_class"
-        "embedded_fonts", "embedded_files", "group", "generated", "image", "point", "gr_point", "variants", "component_classes", "net_chain"
+        "embedded_fonts", "embedded_files", "group", "generated", "image", "point", "gr_point", "constraint", "variants", "component_classes", "net_chain"
     ] { if kind == s { return true } }
     false
 }
@@ -274,7 +276,7 @@ fn silent_in_part(kind: view str) -> bool {
         "embedded_fonts", "embedded_files", "duplicate_pad_numbers_are_jumpers", "zone", "group", "net_tie_pad_groups", "locked", "placed"
         "clearance", "solder_mask_margin", "solder_paste_margin", "solder_paste_ratio", "solder_paste_margin_ratio", "zone_connect"
         "thermal_width", "thermal_gap", "private_layers", "component_classes", "version", "generator", "generator_version", "stackup"
-        "image", "point", "fp_point", "autoplace_cost90", "autoplace_cost180", "properties", "component_class", "variants", "jumper_pad_groups", "height"
+        "image", "point", "fp_point", "constraint", "autoplace_cost90", "autoplace_cost180", "properties", "component_class", "variants", "jumper_pad_groups", "height"
         "custom_property", "variant"
     ] { if kind == s { return true } }
     false
@@ -378,6 +380,13 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
 
 /// The board `text`, whose project and drawing sheet lie beside `path`.
 pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
+    let b = board_as_kept(move text, path, options)?
+    // KiCad brings drill charts up to date whenever it loads a board.
+    if b.with_charts()? is .Some(now) { return board_as_kept(now, path, options)? }
+    move b
+}
+
+fn board_as_kept(move text: str, path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     text = with_via_drills(with_project_margins(with_known_layers(text), pro), pro)
@@ -501,7 +510,7 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
     }
     let b = BoardPlot {
         o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: []
-        parts: [], tracks: [], vias: [], zones: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
+        parts: [], tracks: [], vias: [], zones: [], maps: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces, type_faces: move type_faces
@@ -516,8 +525,6 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         if !b.d.n[now].list { continue }
         let kind = b.d.name(now)
         if kind == "net" { b.nets.insert(b.d.word(now, 0), b.d.word(now, 1)) }
-        // KiCad marks a drill chart's holes on every layer it plots.
-        if kind == "drill_chart" { fail Unsupported { what: "drill_chart" } }
         if silent(kind) { continue }
         if kind == "footprint" || kind == "module" {
             b.read_part(now)?
@@ -529,7 +536,7 @@ pub fn board_from(move text: str, path: str, options: BoardOptions) -> BoardPlot
         }
         let item = Thing { node: now, on: b.d.layers(now, b.copper) }
         if kind == "dimension" { b.settle_words(now) }
-        if kind == "segment" || kind == "arc" { b.tracks.push(item) } else if kind == "zone" { b.zones.push(item) } else { b.drawings.push(item) }
+        if kind == "drill_map" { b.maps.push(item) } else if kind == "segment" || kind == "arc" { b.tracks.push(item) } else if kind == "zone" { b.zones.push(item) } else { b.drawings.push(item) }
     }
     if options.gerber || b.sheds() { b.sort_wires() }
     move b
@@ -978,14 +985,24 @@ fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64
 }
 
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
+    b.outlined_shape(mut c, i, on, part, layer)?
+    // The mask over hatched copper opens as a whole, and a sketched part has no fills.
+    if b.hatch_kind(i) is .None || !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) { return }
+    if part != NOWHERE && b.o.sketch_dnp && is_fab(layer) && b.parts[part].dnp { return }
+    for poly in b.hatch_ink(i, on, part)?.polys { c.chain(poly[0].clone(), true, 0) }
+}
+
+// A shape without its hatch.
+fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
     if is_text_box(kind) {
         b.boxed_text(mut c, i, part, layer)?
         return
     }
-    if kind == "table" {
+    if kind == "table" || kind == "drill_chart" {
         b.table(mut c, i, part, layer)?
+        if kind == "drill_chart" && part == NOWHERE { b.chart_marks(mut c, i)? }
         return
     }
     if kind == "dimension" {
@@ -1011,7 +1028,7 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         let v = b.d.word(fill, 0)
         if b.d.kid(fill, "type") != NOWHERE { v = b.d.string(fill, "type") }
         solid = v == "yes" || v == "solid"
-        if v.contains("hatch") { fail Unsupported { what: "hatched shape" } }
+        if v.contains("hatch") { solid = !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) }
     } else { solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on.has(EDGE_CUTS) }
     if width <= 0 && !solid { width = 100000 }
     if b.d.kid(i, "start_shape") != NOWHERE || b.d.kid(i, "end_shape") != NOWHERE { fail Unsupported { what: "line ending" } }
@@ -1927,7 +1944,11 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
     }
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
-        if !t.on.has(layer) { continue }
+        if !t.on.has(layer) {
+            // The marks of a drill chart are on every layer of KiCad 17.4's, whichever has the chart.
+            if b.d.name(t.node) == "drill_chart" { b.chart_marks(mut c, t.node)? }
+            continue
+        }
         if b.d.name(t.node) == "gr_text" {
             let raw = b.d.said(t.node, 0)
             b.draw_text(mut c, t.node, raw, NOWHERE, layer)?
@@ -2066,8 +2087,17 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
             b.layer(mut c, layer)?
             on = on.with(only(layer))
         }
-        if b.o.drill != 0 { c.turns.push(c.ops.len()) }
-        b.drill_marks(mut c, on)
+        let mapped = false
+        for layer in run {
+            if !b.maps.any({ t => t.on.has(layer) }) { continue }
+            b.drill_maps(mut c, layer)?
+            mapped = true
+        }
+        // A page with a drill map has no white holes.
+        if !mapped {
+            if b.o.drill != 0 { c.turns.push(c.ops.len()) }
+            b.drill_marks(mut c, on)
+        }
         if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
     }
     if b.o.mono {
