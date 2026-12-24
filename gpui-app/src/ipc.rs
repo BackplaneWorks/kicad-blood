@@ -954,6 +954,12 @@ fn handle_unix_stream(
     stop: Arc<AtomicBool>,
     peer: takeover::Peer,
 ) {
+    // macOS inherits O_NONBLOCK from the listener. A pause between requests
+    // would otherwise make BufRead::lines terminate on WouldBlock.
+    if let Err(err) = stream.set_nonblocking(false) {
+        eprintln!("Cannot set blocking mode on accepted KiCad IPC stream: {err}");
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(writer_stream) = stream.try_clone() else {
@@ -1045,6 +1051,52 @@ fn handle_stream<R: std::io::Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_nonblocking_stream_survives_delayed_second_ping() {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Reproduce Darwin's accepted socket flags even on Linux.
+        server.set_nonblocking(true).unwrap();
+        let timeout = Duration::from_secs(3);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let mut client = BufReader::new(client);
+        let (tx, rx) = mpsc::channel();
+        let send_ping = |client: &mut BufReader<std::os::unix::net::UnixStream>, id: u64| {
+            writeln!(client.get_mut(), "{}", json!({"id": id, "cmd": "ping"})).unwrap();
+        };
+        // Queue the first request before the worker starts, so the regression
+        // exercises the idle gap after a successful response.
+        send_ping(&mut client, 1);
+        let worker = thread::spawn(move || {
+            let peer = TRUSTED_HUB.peer(&server);
+            handle_unix_stream(
+                server,
+                tx,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                peer,
+            );
+        });
+        for id in 1..=2 {
+            if id == 2 {
+                thread::sleep(Duration::from_millis(50));
+                send_ping(&mut client, id);
+            }
+            let req = rx.recv_timeout(timeout).unwrap();
+            assert_eq!(req.command, IpcCommand::Ping);
+            req.reply_tx.send(Ok(json!("pong"))).unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"id": id, "ok": true, "result": "pong"})
+            );
+        }
+        drop(client);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn items_may_be_named_and_a_bad_one_is_refused() {

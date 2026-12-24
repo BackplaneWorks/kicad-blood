@@ -1394,6 +1394,76 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
     b.to_str() ?? ""
 }
 
+priv fn odb_part_name(lib_id: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(lib_id.len())
+    for i in 0..lib_id.len() {
+        let c = lib_id.byte(i)
+        if c == ':' || c == ' ' || c == '/' { o.push_byte('_') }
+        else { o.push_byte(c) }
+    }
+    o.to_str() ?? lib_id.clone()
+}
+
+priv fn odb_prop_key(k: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(k.len())
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c == ' ' { o.push_byte('_') } else { o.push_byte(c) }
+    }
+    o.to_str() ?? k.clone()
+}
+
+priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str, is_bot: bool) -> (u64, str) {
+    let (_, net_id) = collect_all_nets(board)
+    let cbuf = std.bytes.Bytes.with_capacity(16384)
+    cbuf.push_str("UNITS=MM\n@0 .comp_mount_type\n@1 .no_pop\n")
+    let pkg_tbl = sym_new()
+    let count: u64 = 0
+    let mir = if is_bot { "M" } else { "N" }
+    for fp in board.footprints {
+        if fp.layer != want_layer { continue }
+        let pname = if !fp.lib_id.is_empty() { odb_part_name(fp.lib_id) } else { fp.value.clone() }
+        let pidx = sym_intern(mut pkg_tbl, pname)
+        let rot = norm_mdeg(-fp.angle_mdeg)
+        let mtype: u64 = if fp.smd { 1 } else if fp.through_hole { 2 } else { 0 }
+        cbuf.push_str("CMP "); cbuf.push_u64(pidx); cbuf.push_str(" ")
+        push_mm(mut cbuf, fp.x); cbuf.push_str(" "); push_mm(mut cbuf, -fp.y)
+        cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, rot * 1000, 3)
+        cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
+        cbuf.push_str(fp.refdes); cbuf.push_str(" "); cbuf.push_str(pname)
+        cbuf.push_str(" ;0="); cbuf.push_u64(mtype)
+        if fp.dnp { cbuf.push_str(",1") }
+        cbuf.push_str("\n")
+        let has_val_prop = false
+        for pr in fp.props {
+            if pr.key == "Reference" || pr.key == "Footprint" || pr.key == "Sheetfile" || pr.key == "Sheetname" || pr.key.starts_with("ki_") {
+                continue
+            }
+            if pr.key == "Value" { has_val_prop = true }
+            cbuf.push_str("PRP "); cbuf.push_str(odb_prop_key(pr.key))
+            cbuf.push_str(" '"); cbuf.push_str(pr.val); cbuf.push_str("'\n")
+        }
+        if !has_val_prop {
+            cbuf.push_str("PRP Value '"); cbuf.push_str(fp.value); cbuf.push_str("'\n")
+        }
+        let pin_i: u64 = 0
+        for pad in fp.pads {
+            if pad.kind == "np_thru_hole" { continue }
+            let nid = net_id.lookup(pad.net) ?? 0
+            let prot = norm_mdeg(-pad.angle_mdeg)
+            let pnum = if pad.num.is_empty() { "${pin_i + 1}" } else { pad.num.clone() }
+            cbuf.push_str("TOP "); cbuf.push_u64(pin_i); cbuf.push_str(" ")
+            push_mm(mut cbuf, pad.x); cbuf.push_str(" "); push_mm(mut cbuf, -pad.y)
+            cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, prot * 1000, 3)
+            cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
+            cbuf.push_u64(nid); cbuf.push_str(" 0 "); cbuf.push_str(pnum); cbuf.push_str("\n")
+            pin_i += 1
+        }
+        count += 1
+    }
+    (count, cbuf.to_str() ?? "")
+}
+
 pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool needs { std.sys.Fs } {
     mkdir_p(out_dir)
     mkdir_p(std.path.join(out_dir, "matrix"))
@@ -1594,24 +1664,12 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     }
 
     // Top & Bottom components
-    for side in [("comp_+_top", "F.Cu"), ("comp_+_bot", "B.Cu")] {
-        let cbuf = std.bytes.Bytes.new()
-        cbuf.push_str("UNITS=MM\n")
-        let idx: u64 = 0
-        for fp in board.footprints {
-            if fp.layer != side.1 { continue }
-            let rot = norm_mdeg(fp.angle_mdeg)
-            cbuf.push_str("CMP "); cbuf.push_u64(idx); cbuf.push_str(" ")
-            push_mm(mut cbuf, fp.x); cbuf.push_str(" "); push_mm(mut cbuf, -fp.y)
-            cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, rot * 1000, 3)
-            cbuf.push_str(" N "); cbuf.push_str(fp.refdes); cbuf.push_str(" "); cbuf.push_str(fp.value)
-            cbuf.push_str(" ;\n")
-            idx += 1
-        }
-        if idx > 0 {
+    for side in [("comp_+_top", "F.Cu", false), ("comp_+_bot", "B.Cu", true)] {
+        let (cnt, content) = build_components_file(board, side.1, side.2)
+        if cnt > 0 {
             let cdir = std.path.join(layers_dir, side.0)
             mkdir_p(cdir)
-            if !write_file(std.path.join(cdir, "components"), cbuf.to_str() ?? "") { return false }
+            if !write_file(std.path.join(cdir, "components"), content) { return false }
         }
     }
 

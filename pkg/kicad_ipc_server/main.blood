@@ -1,5 +1,5 @@
 /// `kicad-cli api-server` in Blood: one thread, one poller, any number of
-/// clients. Nothing here signals another process: the server ends by the
+/// clients. The server owns its solver child and ends by the
 /// Shutdown command, when its parent goes, or after idling.
 namespace kicad_ipc_server.main
 
@@ -147,7 +147,7 @@ priv fn push(fd: i32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
 }
 
 /// Answer the whole frames in the inbox, up to one that waits. False to hang up.
-priv fn serve(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
+priv fn serve(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if !c.greeted {
         if c.inbox.len() < 8 { return true }
         if !kicad_ipc.greeted(c.inbox.view_of()) { return false }
@@ -161,6 +161,14 @@ priv fn serve(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, 
             .Whole { head, from, to } => {
                 let now = millis()
                 let a = kicad_ipc.handle(mut s, c.inbox.view_range(from, to), now, now)
+                if a.simulation is .Some(task) {
+                    let q = task.request
+                    a = match task.op {
+                        "RunSimulation" => kicad_ipc.simulation_result(s, runner.run(q))
+                        "GetSimulationResult" => kicad_ipc.simulation_result(s, runner.collect(q.run_id, q.wait_ms ?? 250))
+                        _ => kicad_ipc.simulation_stopped(s, runner.stop(q.run_id))
+                    }
+                }
                 if a.again > now {
                     c.head = c.inbox.view_range(head, from).to_vec()
                     c.parked = c.inbox.view_range(from, to).to_vec()
@@ -177,13 +185,13 @@ priv fn serve(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, 
 }
 
 /// Ask a waiting request again.
-priv fn retry(mut s: kicad_ipc.Server, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env } {
+priv fn retry(mut s: kicad_ipc.Server, mut runner: eeschema.sim.Runner, mut c: Conn) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let now = millis()
     let a = kicad_ipc.handle(mut s, c.parked, c.arrived, now)
     if a.again > now { return true }
     kicad_ipc.push_frame(mut c.outbox, c.head, a.bytes.view_of())
     c.parked.clear()
-    serve(mut s, mut c)
+    serve(mut s, mut runner, mut c)
 }
 
 priv struct Loop { conns: Map<i32, Conn> }
@@ -282,7 +290,9 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
     for _ in 0u64..65536 { buf.push(0u8) }
     let last = millis()
     let checked = last
+    let runner = eeschema.sim.Runner.new()
     while !s.stop {
+        if runner.busy() { let _ = runner.collect(0, 0) }
         let busy = false
         loop {
             let cli = WinPipe.accept(listener)
@@ -313,7 +323,7 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
                 continue
             }
             if c.inbox.len() > 0 {
-                let ok1 = serve(mut s, mut c)
+                let ok1 = serve(mut s, mut runner, mut c)
                 if !ok1 || !push_winpipe(h, mut c.outbox) {
                     WinPipe.close_client(h)
                     continue
@@ -332,7 +342,7 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
         for k in waiting {
             let held = conns.remove(k)
             let .Some(c) = held else { continue }
-            let ok2 = retry(mut s, mut c)
+            let ok2 = retry(mut s, mut runner, mut c)
             if ok2 && push_winpipe(k, mut c.outbox) {
                 conns.insert(k, move c)
             } else {
@@ -346,6 +356,7 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
         }
         if !busy { WinPipe.sleep_ms(1) }
     }
+    runner.close()
     let left: Vec<i64> = []
     for k in conns.keys_view() { left.push(k) }
     for k in left { WinPipe.close_client(k) }
@@ -355,6 +366,7 @@ priv fn run_winpipe(mut s: kicad_ipc.Server, o: Options) needs { std.sys.Host, W
 
 priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError, Usage } {
     let s = kicad_ipc.server(o.human)
+    s.solver = true
     s.descriptor = descriptor()
     if !o.file.is_empty() {
         if kicad_ipc.preload(mut s, o.file) is .Some(problem) { fail Usage { why: problem.clone() } }
@@ -388,10 +400,12 @@ priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError,
     let ready: Vec<std.sys.PollEvent> = []
     let last = millis()
     let checked = last
+    let runner = eeschema.sim.Runner.new()
     while !s.stop {
+        if runner.busy() { let _ = runner.collect(0, 0) }
         let now = millis()
         // Wake for the first waiting request, the idle limit or the parent.
-        let due = now + 3600000
+        let due = now + if runner.busy() { 10 } else { 3600000 }
         for c in l.conns.values_view() { if !c.parked.is_empty() { due = std.num.min(due, c.again) } }
         if o.idle > 0 { due = std.num.min(due, last + o.idle) }
         if o.parent > 0 { due = std.num.min(due, checked + 1000) }
@@ -411,7 +425,7 @@ priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError,
             let got = pull(fd1, mut c.inbox)
             if got.is_none() { drop_client(mut l, mut p, fd1); continue }
             busy = true
-            let ok1 = serve(mut s, mut c)
+            let ok1 = serve(mut s, mut runner, mut c)
             settle(mut l, mut p, fd1, move c, ok1)
         }
         let after = millis()
@@ -423,7 +437,7 @@ priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError,
         for k in waiting {
             let held = l.conns.remove(k)
             let .Some(c) = held else { continue }
-            let ok2 = retry(mut s, mut c)
+            let ok2 = retry(mut s, mut runner, mut c)
             settle(mut l, mut p, k, move c, ok2)
         }
         if o.idle > 0 && waiting.is_empty() && after >= last + o.idle { break }
@@ -432,6 +446,7 @@ priv fn run(o: Options) needs { std.sys.Host, WinPipe } fails { std.sys.IoError,
             if !alive(o.parent) { break }
         }
     }
+    runner.close()
     let left: Vec<i32> = []
     for k in l.conns.keys_view() { left.push(k) }
     for k in left { drop_client(mut l, mut p, k) }
