@@ -53,6 +53,54 @@ assert int(brc) == (5 if len(b["violations"]) + len(b["unconnected_items"]) > 0 
 assert "** End of Report **" in open(rpt).read()
 print(f"PASS {name}: blood_nonlib={len(bv)} kicad_nonlib={len(kv)} unconnected={len(b['unconnected_items'])} rc={brc}")
 PY
+  # Native --schematic-parity check on unmodified board
+  set +e
+  "$BIN" pcb drc --schematic-parity --format json --severity-all --exit-code-violations -o "$TMP/$NAME.blood.par.json" "$B" >/dev/null
+  PBRC=$?
+  "$KICAD_CLI" pcb drc --schematic-parity --format json --severity-all --exit-code-violations -o "$TMP/$NAME.kicad.par.json" "$B" >/dev/null
+  PKRC=$?
+  set -e
+  python3 - "$NAME" "$TMP/$NAME.blood.par.json" "$TMP/$NAME.kicad.par.json" << 'PY'
+import json, sys
+name, bp, kp = sys.argv[1:]
+b = json.load(open(bp))
+k = json.load(open(kp))
+bsp = [v["type"] for v in b.get("schematic_parity", [])]
+ksp = [v["type"] for v in k.get("schematic_parity", [])]
+assert bsp == ksp, f"{name}: schematic_parity mismatch blood={bsp} != kicad={ksp}"
+print(f"  parity {name}: blood={len(bsp)} ({bsp[:4]}) kicad={len(ksp)} ({ksp[:4]})")
+PY
 done
 [ "$TESTED" -ge 1 ] || { echo "FAIL: no corpus boards found under BOARD_ROOT=${BOARD_ROOT:-}" >&2; exit 1; }
+
+# Mutated FCC schematic-parity differential test (value mismatch -> schematic_parity violation + rc=5)
+FCC_DIR="${BOARD_ROOT:-}/usb-test-board"
+if [ -f "$FCC_DIR/usb-test-board.kicad_pcb" ] && [ -f "$FCC_DIR/usb-test-board.kicad_sch" ]; then
+  MUT="$TMP/mut-fcc"
+  cp -r "$FCC_DIR" "$MUT"
+  python3 - "$MUT/usb-test-board.kicad_pcb" << 'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+assert '"10kR"' in s
+open(p, "w").write(s.replace('"10kR"', '"999kR"', 1))
+PY
+  set +e
+  "$BIN" pcb drc --schematic-parity --format json --severity-all --exit-code-violations -o "$TMP/mut.blood.json" "$MUT/usb-test-board.kicad_pcb" >/dev/null
+  MBRC=$?
+  "$KICAD_CLI" pcb drc --schematic-parity --format json --severity-all --exit-code-violations -o "$TMP/mut.kicad.json" "$MUT/usb-test-board.kicad_pcb" >/dev/null
+  MKRC=$?
+  set -e
+  python3 - "$TMP/mut.blood.json" "$TMP/mut.kicad.json" "$MBRC" "$MKRC" << 'PY'
+import json, sys
+bp, kp, brc, krc = sys.argv[1:]
+b = json.load(open(bp)).get("schematic_parity", [])
+k = json.load(open(kp)).get("schematic_parity", [])
+assert int(brc) == 5 and int(krc) == 5, f"expected rc=5, got blood={brc} kicad={krc}"
+bt = [v["type"] for v in b]
+kt = [v["type"] for v in k]
+assert bt == kt and len(bt) >= 1, f"schematic_parity mismatch: blood={bt} kicad={kt}"
+print(f"PASS mutated FCC --schematic-parity: blood={bt} kicad={kt} rc={brc}")
+PY
+fi
 echo "ALL_CLI_DRC_CHECKS_PASSED ($TESTED boards)"
