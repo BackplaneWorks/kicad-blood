@@ -2,7 +2,7 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
-mod plan;
+pub(crate) mod plan;
 mod review;
 mod text;
 pub use paint::{Prepared, capture_png, prepare};

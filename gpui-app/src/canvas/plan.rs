@@ -10,6 +10,7 @@ const VERIFIED: u32 = 0x5cd173ff;
 const PROBLEM: u32 = 0xff6a60ff;
 const NOTE: u32 = 0xfad65cf2;
 const REJECTED: u32 = 0x737878;
+const DRAFT: u32 = 0x3b9ddd;
 
 fn tint(rgb: u32, alpha: f64) -> u32 {
     rgb << 8 | (alpha * 255.).round() as u32
@@ -253,6 +254,24 @@ fn inner(rings: &[Vec<XY>]) -> XY {
     best.1
 }
 
+/// The lines of a note and how much room it takes on the screen, right and down of its place.
+fn note(text: &str) -> (Vec<String>, XY) {
+    let lines = super::review::wrap(text, 40);
+    let wide = lines.iter().map(|l| text_width(l) * 10.5).fold(0., f64::max);
+    let room = [wide + 12., lines.len() as f64 * 15. + 6.];
+    (lines, room)
+}
+/// The note at a place on the board.
+pub fn note_at(view: &View, [x, y]: XY, px_per_mm: f64) -> Option<&str> {
+    let mut notes = view.plan.notes.iter().filter(|n| n.layer == "*" || n.layer == view.layer);
+    let on = |n: &&crate::plan::Note| {
+        let ([dx, dy], [w, h]) = ([(x - n.at[0]) * px_per_mm, (y - n.at[1]) * px_per_mm], note(&n.text).1);
+        (0. ..=w).contains(&dx) && (0. ..=h).contains(&dy)
+    };
+    // The last one drawn is on top.
+    notes.rfind(on).map(|n| n.id.as_str())
+}
+
 pub(super) fn draw(batch: &mut Batch, view: &View, t: Transform, frame: Rect) {
     if view.alone {
         batch.rect(view.backdrop << 8 | 0xd2, frame);
@@ -285,14 +304,24 @@ pub(super) fn draw(batch: &mut Batch, view: &View, t: Transform, frame: Rect) {
     }
     for n in view.plan.notes.iter().filter(|n| n.layer == "*" || on(&n.layer)) {
         let [x, y] = t.project(n.at);
-        let lines = super::review::wrap(&n.text, 40);
-        let wide = lines.iter().map(|l| text_width(l) * 10.5).fold(0., f64::max);
-        let area = [x, y, x + wide + 12., y + lines.len() as f64 * 15. + 6.];
-        batch.rect(0x6b5a1cff, [area[0] - 1., area[1] - 1., area[2] + 1., area[3] + 1.]);
+        let (lines, [w, h]) = note(&n.text);
+        let area = [x, y, x + w, y + h];
+        let (rim, r) = if view.selected.contains(&n.id) { (INK, 2.5) } else { (0x6b5a1cff, 1.) };
+        batch.rect(rim, [area[0] - r, area[1] - r, area[2] + r, area[3] + r]);
         batch.rect(NOTE | 0xff, area);
         for (i, line) in lines.iter().enumerate() {
             batch.text(0x1a1a1aff, [x + 6. + text_width(line) * 10.5 * 0.5, y + 10.5 + i as f64 * 15.], line, 10.5, 0.);
         }
+    }
+    if let Some(d) = &view.draft {
+        let path: Vec<XY> = d.path.iter().map(|&p| t.project(p)).collect();
+        if d.plane && path.len() > 2 {
+            batch.area(tint(DRAFT, 0.3), &path);
+        } else if !d.plane {
+            batch.area(tint(DRAFT, 0.4), &band(&path, (1.5 * t.scale).max(12.)));
+        }
+        outline(batch, INK, &path, d.plane, 1.6, None, frame);
+        handles(batch, DRAFT, &path, None);
     }
     head(batch, view, frame);
 }
@@ -324,7 +353,7 @@ fn plane(batch: &mut Batch, view: &View, p: &Plane, t: Transform, frame: Rect) {
         outline(batch, edge, ring, true, width, dash, frame);
     }
     if chosen {
-        handles(batch, rgb, &rings[0]);
+        handles(batch, rgb, &rings[0], picked_corner(view, &p.id));
     }
     let [x, y] = inner(&rings);
     let size = rings[0].iter().fold([f64::MAX, f64::MIN], |a, q| [a[0].min(q[1]), a[1].max(q[1])]);
@@ -332,8 +361,15 @@ fn plane(batch: &mut Batch, view: &View, p: &Plane, t: Transform, frame: Rect) {
         label(batch, [x, y], &p.net, &marks(p.status, p.edited, p.locked), problems, tint(rgb, 1.));
     }
 }
-fn handles(batch: &mut Batch, rgb: u32, path: &[XY]) {
-    for &[x, y] in path {
+fn picked_corner(view: &View, id: &str) -> Option<usize> {
+    view.corner.as_ref().filter(|c| c.0 == id).map(|c| c.1)
+}
+fn handles(batch: &mut Batch, rgb: u32, path: &[XY], picked: Option<usize>) {
+    for (i, &[x, y]) in path.iter().enumerate() {
+        if picked == Some(i) {
+            batch.rect(0x131717ff, [x - 8., y - 8., x + 8., y + 8.]);
+            batch.rect(INK, [x - 7., y - 7., x + 7., y + 7.]);
+        }
         batch.rect(INK, [x - 4., y - 4., x + 4., y + 4.]);
         batch.rect(tint(rgb, 1.), [x - 3., y - 3., x + 3., y + 3.]);
     }
@@ -398,7 +434,7 @@ fn corridor(batch: &mut Batch, view: &View, c: &Corridor, t: Transform, frame: R
         }
     }
     if chosen {
-        handles(batch, rgb, &path);
+        handles(batch, rgb, &path, picked_corner(view, &c.id));
     }
 }
 fn named(batch: &mut Batch, view: &View, c: &Corridor, t: Transform) {

@@ -9,6 +9,9 @@ use std::{
     time::SystemTime,
 };
 
+mod change;
+pub use change::{Change, For, matching};
+
 /// The newest format this knows. A plan in a newer one is refused.
 const FORMAT: u64 = 1;
 const HISTORY: usize = 500;
@@ -109,6 +112,8 @@ pub struct Note {
     /// `*` for every layer.
     pub layer: String,
     pub text: String,
+    /// The item it is about, if it is about one.
+    pub target: String,
 }
 /// Something about the plan that will not work.
 #[derive(Clone, Debug, PartialEq)]
@@ -216,10 +221,18 @@ impl Plan {
             splits: list(&raw, "splits", |s| Ok(Split { id: need(s, "id")?, layer: need(s, "layer")?, path: points(&s["path"])? }))?,
             notes: list(&raw, "notes", |n| {
                 let layer = n["layer"].as_str().unwrap_or("*").to_owned();
-                Ok(Note { id: need(n, "id")?, at: point(&n["at"])?, layer, text: text(n, "text") })
+                Ok(Note { id: need(n, "id")?, at: point(&n["at"])?, layer, text: text(n, "text"), target: text(n, "target") })
             })?,
             raw,
         })
+    }
+    /// For a board that has none yet.
+    pub fn empty(board: &str) -> Self {
+        let mut raw = json!({ "board": board, "format": FORMAT, "revision": 0 });
+        for key in ["layers", "groups", "corridors", "planes", "splits", "notes", "constraints", "history"] {
+            raw[key] = json!([]);
+        }
+        Self { raw, ..Self::default() }
     }
     pub fn revision(&self) -> u64 {
         self.raw["revision"].as_u64().unwrap_or(0)
@@ -235,6 +248,27 @@ impl Plan {
         let corridors = self.corridors.iter().map(|c| (&c.id, &c.layer));
         let planes = self.planes.iter().map(|p| (&p.id, &p.layer));
         corridors.chain(planes).find(|i| i.0 == id).map(|i| i.1.as_str())
+    }
+    pub fn has(&self, id: &str) -> bool {
+        self.layer_of(id).is_some() || self.notes.iter().any(|n| n.id == id)
+    }
+    /// The corners a picked item is reshaped by.
+    pub fn corners(&self, id: &str) -> &[XY] {
+        let corridor = self.corridors.iter().find(|c| c.id == id).map(|c| &c.path[..]);
+        corridor.or_else(|| self.planes.iter().find(|p| p.id == id)?.outline.first().map(|o| &o[..])).unwrap_or_default()
+    }
+    /// The corner of `id` within `reach` of a place.
+    pub fn corner(&self, id: &str, at: XY, reach: f64) -> Option<usize> {
+        let far = |p: &XY| (p[0] - at[0]).hypot(p[1] - at[1]);
+        let near = self.corners(id).iter().enumerate().min_by(|a, b| far(a.1).total_cmp(&far(b.1)))?;
+        (far(near.1) <= reach).then_some(near.0)
+    }
+    /// Which corner a new one at `at` would come before, and how far the line is from there.
+    pub fn between(&self, id: &str, at: XY) -> Option<(usize, f64)> {
+        let c = self.corners(id);
+        let closed = self.planes.iter().any(|p| p.id == id);
+        let last = (closed && c.len() > 2).then(|| (c.len(), distance(at, c[c.len() - 1], c[0])));
+        c.windows(2).enumerate().map(|(i, s)| (i + 1, distance(at, s[0], s[1]))).chain(last).min_by(|a, b| a.1.total_cmp(&b.1))
     }
     /// RRGGBB, always the same one for a group or net without its own.
     pub fn corridor_color(&self, c: &Corridor) -> u32 {
@@ -302,6 +336,16 @@ impl Plan {
         }
         out
     }
+    /// Whether an item is as it is in `other`.
+    fn same(&self, other: &Self, id: &str) -> bool {
+        fn of<'a, T: PartialEq>(list: &'a [T], id: &str, name: fn(&T) -> &str) -> Option<&'a T> {
+            list.iter().find(|i| name(i) == id)
+        }
+        self.has(id)
+            && of(&self.corridors, id, |c| &c.id) == of(&other.corridors, id, |c| &c.id)
+            && of(&self.planes, id, |p| &p.id) == of(&other.planes, id, |p| &p.id)
+            && of(&self.notes, id, |n| &n.id) == of(&other.notes, id, |n| &n.id)
+    }
     pub fn name<'a>(&'a self, c: &'a Corridor) -> &'a str {
         self.group(&c.group).map_or(&c.id, |g| &g.name)
     }
@@ -362,6 +406,7 @@ pub enum Decision {
     RejectLayer(String),
     /// Nothing that is not routed yet stays approved, and the agent plans anew.
     Replan,
+    Shape(Change),
 }
 
 impl Plan {
@@ -426,19 +471,33 @@ impl Plan {
                 constrain(&mut raw, "replan", "", "the person asked for a new plan: keep every person edit, lock and note");
                 ("replan", vec![])
             }
+            Decision::Shape(change) => change.apply(self, &mut raw)?,
         };
-        let revision = self.revision() + 1;
-        raw["revision"] = json!(revision);
-        let history = array(&mut raw, "history");
-        history.push(json!({ "actor": "person", "at": now(), "items": items, "op": op, "revision": revision }));
-        let over = history.len().saturating_sub(HISTORY);
-        history.drain(..over);
+        signed(&mut raw, self.revision() + 1, op, &items);
         // Through the reader again, so that what is shown is what the file says.
         Self::parse(&raw.to_string())
     }
-    fn write(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(&self.raw).map(|s| s + "\n").map_err(|e| e.to_string())
+    /// As it was in `before`, as a new revision: what has happened stays in the history.
+    fn back_to(&self, before: &Self, op: &str) -> Result<Self, String> {
+        let mut raw = before.raw.clone();
+        raw["history"] = self.raw["history"].clone();
+        signed(&mut raw, self.revision() + 1, op, &[]);
+        Self::parse(&raw.to_string())
     }
+    fn write(&self) -> Result<String, String> {
+        // In KiCad's order, so that its next save changes nothing but what it means to.
+        let mut raw = self.raw.clone();
+        raw.sort_all_objects();
+        serde_json::to_string_pretty(&raw).map(|s| s + "\n").map_err(|e| e.to_string())
+    }
+}
+/// Every change the person makes is a revision of its own, and in the history.
+fn signed(raw: &mut Value, revision: u64, op: &str, items: &[String]) {
+    raw["revision"] = json!(revision);
+    let history = array(raw, "history");
+    history.push(json!({ "actor": "person", "at": now(), "items": items, "op": op, "revision": revision }));
+    let over = history.len().saturating_sub(HISTORY);
+    history.drain(..over);
 }
 fn array<'a>(raw: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
     if !raw[key].is_array() {
@@ -458,15 +517,19 @@ fn each(raw: &mut Value, ids: &BTreeSet<String>, mut change: impl FnMut(&mut Val
 fn forget(raw: &mut Value, kind: &str, target: &str) {
     array(raw, "constraints").retain(|k| !(k["kind"] == kind && k["target"] == target && k["author"] == "person"));
 }
-/// What the agent's next plan has to respect. The newest of a kind replaces the one before.
-fn constrain(raw: &mut Value, kind: &str, target: &str, why: &str) {
-    forget(raw, kind, target);
+/// The first ID with this letter that nothing in the plan has.
+fn free(raw: &Value, letter: &str) -> String {
     let taken = |id: &str| {
         ["groups", "corridors", "planes", "splits", "notes", "constraints"]
             .iter()
             .any(|key| raw[key].as_array().is_some_and(|a| a.iter().any(|v| v["id"] == id)))
     };
-    let id = (1..).map(|n| format!("k-{n}")).find(|id| !taken(id)).expect("some number is free");
+    (1..).map(|n| format!("{letter}-{n}")).find(|id| !taken(id)).expect("some number is free")
+}
+/// What the agent's next plan has to respect. The newest of a kind replaces the one before.
+fn constrain(raw: &mut Value, kind: &str, target: &str, why: &str) {
+    forget(raw, kind, target);
+    let id = free(raw, "k");
     array(raw, "constraints").push(json!({ "author": "person", "id": id, "kind": kind, "ref": "", "target": target, "text": why }));
 }
 
@@ -494,6 +557,10 @@ pub struct PlanFile {
     pub plan: Option<Plan>,
     /// Why there is a file but no plan. Such a file is never written.
     pub error: Option<String>,
+    /// The plans before the person's last changes, and those taken back. They end where somebody
+    /// else has changed the plan.
+    undo: Vec<Plan>,
+    redo: Vec<Plan>,
 }
 impl PlanFile {
     pub fn beside(board: &Path) -> Self {
@@ -518,18 +585,58 @@ impl PlanFile {
             Ok(plan) => self.plan = plan,
             Err(e) => self.error = Some(e),
         }
-        before != (self.plan.clone(), self.error.clone())
+        let changed = before != (self.plan.clone(), self.error.clone());
+        if changed {
+            self.undo.clear();
+            self.redo.clear();
+        }
+        changed
     }
     /// Writes the person's decision about the plan they see. If the file has changed since, nothing
-    /// is written: they would approve something they have not looked at.
+    /// is approved: they have not looked at it. Moving or drawing goes on as long as what it is
+    /// about is still the same.
     pub fn decide(&mut self, decision: &Decision) -> Result<(), String> {
-        let shown = self.plan.as_ref().ok_or("This board has no routing plan")?;
-        if read(&self.path)?.as_ref() != Some(shown) {
+        let shown = self.plan.clone();
+        if shown.is_none() && !matches!(decision, Decision::Shape(_)) {
+            return Err("This board has no routing plan".into());
+        }
+        if read(&self.path)? != shown {
             self.looked = false;
             self.refresh();
-            return Err("The plan has just changed. Look at it again, then decide".into());
+            let still = match (decision, &self.plan, &shown) {
+                (Decision::Shape(change), Some(now), Some(shown)) => change.alone().is_some_and(|ids| ids.iter().all(|id| now.same(shown, id))),
+                _ => false,
+            };
+            if !still {
+                return Err("The plan has just changed. Look at it again, then decide".into());
+            }
         }
-        let next = shown.decide(decision)?;
+        let before = self.plan.clone().unwrap_or_else(|| self.blank());
+        self.write(before.decide(decision)?)?;
+        self.undo.push(before);
+        self.redo.clear();
+        Ok(())
+    }
+    pub fn blank(&self) -> Plan {
+        Plan::empty(&self.path.with_extension("kicad_pcb").file_name().unwrap_or_default().to_string_lossy())
+    }
+    /// Takes back the person's last change of the plan, or makes it again.
+    pub fn step(&mut self, again: bool) -> Result<(), String> {
+        let shown = self.plan.clone().ok_or("This board has no routing plan")?;
+        if read(&self.path)?.as_ref() != Some(&shown) {
+            self.looked = false;
+            self.refresh();
+            return Err("Somebody else has just changed the plan, so your changes before that stay".into());
+        }
+        let from = if again { &self.redo } else { &self.undo };
+        let to = from.last().ok_or(if again { "Nothing to redo in the plan" } else { "Nothing to undo in the plan" })?;
+        self.write(shown.back_to(to, if again { "redo" } else { "undo" })?)?;
+        let (from, to) = if again { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        from.pop();
+        to.push(shown);
+        Ok(())
+    }
+    fn write(&mut self, next: Plan) -> Result<(), String> {
         crate::engine::persist(&self.path, next.write()?.as_bytes())
             .map_err(|e| format!("Cannot save {}: {e}", self.path.display()))?;
         self.seen = self.on_disk();
@@ -546,6 +653,13 @@ fn read(path: &Path) -> Result<Option<Plan>, String> {
     }
 }
 
+/// A corridor or plane while it is being drawn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Draft {
+    pub plane: bool,
+    /// Its corners, the last one under the mouse.
+    pub path: Vec<XY>,
+}
 /// A plan as it is on the canvas.
 #[derive(Clone, Debug, Default)]
 pub struct View {
@@ -554,6 +668,9 @@ pub struct View {
     /// The layer whose items are shown.
     pub layer: String,
     pub selected: BTreeSet<String>,
+    /// The corner of a picked item that Delete would remove.
+    pub corner: Option<(String, usize)>,
+    pub draft: Option<Draft>,
     /// The board steps back behind the plan, into this colour (RRGGBB).
     pub alone: bool,
     pub backdrop: u32,
@@ -588,7 +705,7 @@ pub(crate) mod tests {
       "notes": [{"id": "n-1", "at": [1, 1], "layer": "*", "text": "keep away from U2", "author": "person", "target": "c-1"}],
       "constraints": [], "history": []}"##;
 
-    fn ids(names: &[&str]) -> BTreeSet<String> {
+    pub(crate) fn ids(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
 
@@ -672,6 +789,49 @@ pub(crate) mod tests {
             assert!(file.refresh() && file.error.is_some() && file.decide(&approve).is_err(), "{bad}");
             assert_eq!(std::fs::read_to_string(file.path()).unwrap(), bad);
         }
+    }
+
+    #[test]
+    fn changes_are_undone_until_somebody_else_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = PlanFile::beside(&dir.path().join("keep.kicad_pcb"));
+        file.refresh();
+        assert!(file.decide(&Decision::Replan).is_err());
+        // The first thing drawn makes the plan.
+        let plane = Change::Plane { layer: "F.Cu".into(), outline: vec![[0., 0.], [9., 0.], [9., 9.]], net: "GND".into() };
+        file.decide(&Decision::Shape(plane)).unwrap();
+        assert_eq!(file.plan.as_ref().unwrap().raw["board"], "keep.kicad_pcb");
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        let keys: Vec<&str> = written.lines().filter(|l| l.starts_with("  \"")).collect();
+        assert!(keys.len() == 11 && keys.is_sorted(), "{keys:?}");
+        let drag = |x: f64| Decision::Shape(Change::Move { ids: ids(&["p-1"]), by: [x, 0.] });
+        let x = |f: &PlanFile| f.plan.as_ref().unwrap().planes.first().map(|p| p.outline[0][0][0]);
+        file.decide(&drag(1.)).unwrap();
+        file.step(false).unwrap();
+        assert_eq!(x(&file), Some(0.));
+        file.step(false).unwrap();
+        assert!(x(&file).is_none() && file.step(false).is_err());
+        file.step(true).unwrap();
+        file.step(true).unwrap();
+        assert!(x(&file) == Some(1.) && file.step(true).is_err());
+        let plan = file.plan.as_ref().unwrap();
+        let history: Vec<_> = plan.raw["history"].as_array().unwrap().iter().map(|h| h["op"].as_str().unwrap()).collect();
+        assert_eq!((history, plan.revision()), (vec!["add", "move", "undo", "undo", "redo", "redo"], 6));
+
+        // An agent changes something else: the drag still holds. What it drags has changed: it does not.
+        let write = |f: &PlanFile, from: &str, to: &str| {
+            let s = std::fs::read_to_string(f.path()).unwrap();
+            assert!(s.contains(from));
+            std::fs::write(f.path(), s.replace(from, to)).unwrap();
+        };
+        write(&file, "\"groups\": []", "\"groups\": [{\"id\": \"g-9\"}]");
+        file.decide(&drag(1.)).unwrap();
+        assert!(x(&file) == Some(2.) && file.plan.as_ref().unwrap().groups.len() == 1);
+        write(&file, "\"GND\"", "\"+3V3\"");
+        assert!(file.step(false).is_err() && file.decide(&drag(1.)).is_ok());
+        write(&file, "\"+3V3\"", "\"GND\"");
+        assert!(file.decide(&drag(1.)).unwrap_err().contains("just changed"));
+        assert!(x(&file) == Some(3.) && file.undo.is_empty());
     }
 
     #[test]

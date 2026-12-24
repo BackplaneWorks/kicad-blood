@@ -93,9 +93,9 @@ struct Sheet {
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
-    /// The routing plan beside the board, and the revision of the board it was last checked against.
+    /// The routing plan beside the board, and what of the board it was last checked against.
     plan: crate::plan::PlanFile,
-    planned: Option<u64>,
+    planned: Option<plan::Planned>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -582,6 +582,10 @@ enum Ask {
     Property { id: u64, fields: Vec<(String, String)>, index: usize },
     /// A setting of the tool in hand.
     Option(Opt),
+    /// What a corridor or plane just drawn is for, and a note on the routing plan.
+    PlanNets { layer: String, path: Vec<XY> },
+    PlanNet { layer: String, outline: Vec<XY> },
+    PlanNote { layer: String, at: XY, target: String },
 }
 struct Prompt {
     ask: Ask,
@@ -659,6 +663,10 @@ pub struct KicadBloodPane {
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
     watching_plan: bool,
+    /// What the mouse is doing to the routing plan.
+    plan_hand: Option<plan::Hand>,
+    /// Where the mouse last was on the canvas, for a note.
+    plan_at: XY,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -862,6 +870,8 @@ impl KicadBloodPane {
             project,
             refocus: false,
             watching_plan: false,
+            plan_hand: None,
+            plan_at: [0.; 2],
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -1987,6 +1997,8 @@ impl KicadBloodPane {
         let choices = match &ask {
             Ask::Property { fields, index, .. } => self.choices(&fields[*index].0),
             Ask::Option(o) => self.choices(o.label()),
+            Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
+            Ask::PlanNet { .. } => self.choices("Net"),
             _ => vec![],
         };
         self.prompt = Some(Prompt { ask, value: value.into(), choices, typed: false, at: None });
@@ -2050,6 +2062,7 @@ impl KicadBloodPane {
                 let result = self.find(typed, value, cx);
                 return self.say(result);
             }
+            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } => return self.plan_answer(ask, value),
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2187,7 +2200,7 @@ impl KicadBloodPane {
             && cmd && !m.shift && !m.alt && k.key == "n" {
             return self.new_footprint(cx);
         }
-        if !cmd && !m.alt && !m.shift && self.plan_key(&k.key, cx) {
+        if !m.alt && self.plan_key(&k.key, cmd, m.shift, cx) {
             return;
         }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
@@ -2358,6 +2371,8 @@ impl KicadBloodPane {
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
+            PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
+            PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
@@ -2629,7 +2644,8 @@ impl KicadBloodPane {
             | UiAction::CycleReviewDim
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
-            UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) => self.plan_action(action, cx),
+            UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) | UiAction::DrawPlan { .. } | UiAction::AddPlanNote
+            | UiAction::StepPlan { .. } => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -2730,7 +2746,7 @@ impl KicadBloodPane {
         let at = sheet.view.snap(raw);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
-        if self.click_plan(raw, mods.shift) {
+        if self.click_plan(raw, at, mods.shift, e.click_count) {
             return self.sync();
         }
         let Ok((sheet, filter)) = self.picked() else { return };
@@ -2756,6 +2772,11 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
+        if self.drag_plan(raw, at, threshold, e.pressed_button == Some(MouseButton::Left)) {
+            self.sync();
+            return cx.notify();
+        }
+        let Ok(sheet) = self.sheet() else { return };
         sheet.tools.moved(at, threshold);
         if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
@@ -2770,6 +2791,10 @@ impl KicadBloodPane {
         cx.notify();
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drop_plan() {
+            self.sync();
+            return cx.notify();
+        }
         let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
@@ -3343,6 +3368,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
         "view.plan" => return Some(Act(UiAction::TogglePanel(ui::PanelId::Plan))),
         "view.plan_view" => Command::PlanView,
+        "plan.corridor" => Command::PlanCorridor,
+        "plan.plane" => Command::PlanPlane,
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
@@ -3563,6 +3590,9 @@ impl Render for KicadBloodPane {
                 Ask::Find => "Find".to_string(),
                 Ask::Property { fields, index, .. } => fields[*index].0.clone(),
                 Ask::Option(option) => option.label().to_string(),
+                Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
+                Ask::PlanNet { .. } => "Net of the plane".to_string(),
+                Ask::PlanNote { .. } => "Note for the agent".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
             // A window of the list that keeps the chosen one in it.

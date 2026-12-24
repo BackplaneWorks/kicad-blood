@@ -134,6 +134,11 @@ pub enum UiAction {
     PickPlanItem { id: String, add: bool },
     /// Only a click or a key of the person's makes one of these.
     DecidePlan(crate::plan::Decision),
+    /// Begin to draw, or to write.
+    DrawPlan { plane: bool },
+    AddPlanNote,
+    /// Takes back the person's last change of the plan, or makes it again.
+    StepPlan { again: bool },
 
     // Properties Inspector
     SetProperty {

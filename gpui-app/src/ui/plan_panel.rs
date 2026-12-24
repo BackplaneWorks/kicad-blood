@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb, uniform_list};
 
-use crate::plan::{Decision, Status, View, pick, problems_of};
+use crate::plan::{Change, Decision, Status, View, pick, problems_of};
 use crate::theme::Theme;
 use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
@@ -151,6 +151,38 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
                 .on_mouse_down(MouseButton::Left, press(UiAction::TogglePanel(PanelId::Plan)))
                 .child(icon(Icon::Close).size(px(12.)).text_color(t.dim())),
         );
+    let shape = |some: bool, d: &dyn Fn(BTreeSet<String>) -> Change| (some && !chosen.is_empty()).then(|| UiAction::DecidePlan(Decision::Shape(d(chosen.clone()))));
+    let (corridors, elsewhere) = view.as_ref().map_or((0, false), |v| {
+        let n = v.plan.corridors.iter().filter(|c| chosen.contains(&c.id)).count();
+        (n, chosen.iter().any(|id| v.plan.layer_of(id).is_some_and(|l| l != layer)))
+    });
+    let some = corridors > 0;
+    let tools = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .bg(t.raise())
+        .border_b_1()
+        .border_color(t.line())
+        .child(button("plan-corridor", "Draw corridor".into(), "Draw the way a group of nets goes, on the active layer (Ctrl+Shift+B)", false, Some(UiAction::DrawPlan { plane: false })))
+        .child(button("plan-plane", "Draw plane".into(), "Draw a plane region on the active layer (Ctrl+Shift+N)", false, Some(UiAction::DrawPlan { plane: true })))
+        .child(button("plan-note", "Note".into(), "Write a note for the agent (N in plan view)", false, Some(UiAction::AddPlanNote)))
+        .when(view.is_some(), |d| {
+            d.child(div().w(px(8.)))
+                .child(button("plan-earlier", "Earlier".into(), "Route the picked corridors earlier ([ in plan view)", false, shape(some, &|ids| Change::Order { ids, later: false })))
+                .child(button("plan-later", "Later".into(), "Route the picked corridors later (] in plan view)", false, shape(some, &|ids| Change::Order { ids, later: true })))
+                .child(button("plan-wider", "Wider".into(), "Widen the picked corridors (W in plan view)", false, shape(some, &|ids| Change::Widen { ids, by: 1.2 })))
+                .child(button("plan-narrower", "Narrower".into(), "Narrow the picked corridors (Shift+W in plan view)", false, shape(some, &|ids| Change::Widen { ids, by: 1. / 1.2 })))
+                .child(button("plan-layer", format!("Move to {layer}"), "Move the picked items to the active layer", false, shape(elsewhere, &|ids| Change::ToLayer { ids, layer: layer.clone() })))
+                .child(button("plan-merge", "Merge".into(), "Route the groups of the picked corridors as one bus", false, shape(corridors > 1, &Change::Merge)))
+                .child(button("plan-delete", "Delete".into(), "Delete the picked items (Delete in plan view)", false, shape(true, &Change::Delete)))
+                .child(div().w(px(8.)))
+                .child(button("plan-undo", "Undo".into(), "Take back your last change of the plan (Ctrl+Z in plan view)", false, Some(UiAction::StepPlan { again: false })))
+                .child(button("plan-redo", "Redo".into(), "Make it again (Ctrl+Shift+Z in plan view)", false, Some(UiAction::StepPlan { again: true })))
+        });
     let cell = |w: f32| div().w(px(w)).flex_shrink_0().overflow_hidden().whitespace_nowrap();
     let head = div()
         .h(px(24.))
@@ -172,7 +204,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
     let shown = Arc::new(view.as_ref().map(|v| rows(v, state.hide_done)).unwrap_or_default());
     let empty = match (&state.error, &view) {
         (Some(e), _) => Some(e.clone()),
-        (None, None) => Some("This board has no routing plan yet. An agent can propose one".into()),
+        (None, None) => Some("This board has no routing plan yet. Draw a corridor or a plane, or let an agent propose one".into()),
         _ if shown.is_empty() => Some("Nothing to show".into()),
         _ => None,
     };
@@ -222,7 +254,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
     });
     div()
         .id("plan-panel")
-        .h(px(200.))
+        .h(px(230.))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -231,6 +263,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
         .border_t_1()
         .border_color(t.line())
         .child(bar)
+        .when(state.error.is_none(), |d| d.child(tools))
         .when(view.is_some(), |d| d.child(head))
         .when_some(empty, |d, why| d.child(div().px_2().py_2().text_size(px(11.)).text_color(t.dim()).child(SharedString::from(why))))
         .child(list.flex_1().min_h_0())
