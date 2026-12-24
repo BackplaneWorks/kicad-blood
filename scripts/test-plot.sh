@@ -38,6 +38,8 @@ if [ -d "$ref" ]; then
         sch+=("$ref/qa/data/$f/$(basename "$f")")
     done
     sch+=("$ref/qa/data/pcbnew/drc_net_chain_tuning_profiles/test_drc_net_chain_tuning_profiles" "$ref/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213" "$ref/demos/interf_u/interf_u" "$ref/demos/tiny_tapeout/tinytapeout-demo")
+    # Text in outline fonts, whose files a PDF holds.
+    sch+=("$ref/demos/cm5_minima/CM5_MINIMA_3")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
 fi
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
