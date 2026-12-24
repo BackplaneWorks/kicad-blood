@@ -497,7 +497,7 @@ priv fn lines_meet(a: pcbnew.board.Item, c: pcbnew.board.Item) -> bool {
     x >= -2147483648.0 && x <= 2147483647.0 && y >= -2147483648.0 && y <= 2147483647.0
 }
 
-priv fn abreast(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
+priv fn abreast(q: Bundle, s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
     let x = b.items[p]
     let y = b.items[n]
     if x.layers & y.layers == 0 { return .None }
@@ -530,6 +530,9 @@ priv fn abreast(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> O
         }
     }
     let gap = best.to_i64() - (x.width + y.width) / 2
+    // In-range gaps contribute only to an active uncoupled length limit.
+    // Avoid querying all intervening copper for an unused projection.
+    if !measure_length(q) && !outside_gap(q, gap) { return .None }
     if blocked(s, b, p, n, from, to, [pa, pb, na, nb]) { return .None }
     .Some(Run2 { p, n, gap, coupled: side_by_side(b, p, n) })
 }
@@ -579,17 +582,50 @@ priv fn blocked(
 /// Items of one pair that share the same gap and uncoupled-length rules.
 struct Bundle { gap: pcbnew.rules.Found, loose: pcbnew.rules.Found }
 
-pub fn pairs(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board) {
-    let sets: Vec<Bundle> = []
-    let ps: Vec<Vec<u64>> = []
-    let ns: Vec<Vec<u64>> = []
-    let known: Map<str, u64> = Map.new()
+// Keep both polarities together, including when several names resolve
+// to one positive net. Preserve the source order within each pair.
+pub fn pair_sets(s: pcbnew.drc.State, b: pcbnew.board.Board) -> Vec<Vec<u64>> {
+    let sets: Vec<Vec<u64>> = []
+    let index: Map<u64, u64> = Map.new()
     let tuning: Map<str, bool> = Map.new()
     for g in b.groups {
         if g.tuning { for id in g.members { tuning.insert(id.clone(), true) } }
     }
     for i in s.paired {
         if !tuning.is_empty() && tuning.contains(b.items[i].uuid) { continue }
+        let net = b.items[i].net
+        let key = if positive(b.nets[net].name) { net } else { s.rules.nets[net].mate }
+        let at = index.get(key) ?? sets.len()
+        if at == sets.len() {
+            index.insert(key, at)
+            sets.push([])
+        }
+        sets[at].push(i)
+    }
+    sets
+}
+
+priv fn measure_length(q: Bundle) -> bool {
+    q.loose.any && q.loose.severity != .Ignore && (q.loose.max ?? -1) >= 0
+}
+
+priv fn outside_gap(q: Bundle, gap: i64) -> bool {
+    let eps: i64 = 500
+    let lo = q.gap.min ?? -1
+    let hi = q.gap.max ?? -1
+    (lo >= 0 && gap < lo - eps) || (hi >= 0 && gap > hi + eps)
+}
+
+pub fn pairs(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    for group in pair_sets(s, b) { check_pair(mut log, r, s, b, group) }
+}
+
+pub fn check_pair(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    let sets: Vec<Bundle> = []
+    let ps: Vec<Vec<u64>> = []
+    let ns: Vec<Vec<u64>> = []
+    let known: Map<str, u64> = Map.new()
+    for i in on {
         if !pcbnew.drc.paired(r, b, i) { continue }
         let it = b.items[i]
         let mate = s.rules.nets[it.net].mate
@@ -630,20 +666,18 @@ priv fn length(b: pcbnew.board.Board, i: u64) -> f64 {
 }
 
 priv fn bundle(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, q: Bundle, ps: [u64], ns: [u64]) {
-    let eps: i64 = 500
+    if !measure_length(q) && (q.gap.min ?? -1) < 0 && (q.gap.max ?? -1) < 0 { return }
     let bad: Vec<Run2> = []
     let joined = 0.0
     for p in ps {
         for n in ns {
             let got: Option<Run2> = if b.items[p].kind == .Track && b.items[n].kind == .Track {
-                abreast(s, b, p, n)
+                abreast(q, s, b, p, n)
             } else if b.items[p].kind == .Arc && b.items[n].kind == .Arc {
                 arcs(s, b, p, n)
             } else { .None }
             if got is .Some(c) {
-                let low = if q.gap.min is .Some(m) { m >= 0 && c.gap < m - eps } else { false }
-                let high = if q.gap.max is .Some(m) { m >= 0 && c.gap > m + eps } else { false }
-                if low || high { bad.push(c) } else { joined += c.coupled }
+                if outside_gap(q, c.gap) { bad.push(c) } else { joined += c.coupled }
             }
         }
     }
