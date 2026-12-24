@@ -5,7 +5,7 @@ pub mod coedit;
 pub mod editors;
 pub mod engine;
 pub mod ipc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod nng;
 pub mod review_focus;
 pub mod theme;
