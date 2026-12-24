@@ -393,7 +393,7 @@ pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { 
     if ns[0].after != ns.len() || !matches(zone, ns, 0, "zone") ||
         uuid.is_empty() || (!known.is_empty() && known.lower() != uuid.lower()) ||
         kicad_sexpr.child(zone, ns, 0, "keepout").is_some() ||
-        !layer.ends_with(".Cu") || layer.contains("\"") || layer.contains("\\") ||
+        !layer.contains(".") || layer.contains("&") || layer.contains("\"") || layer.contains("\\") ||
         layer.contains("\n") || layer.contains("\r") || layer.contains("*") ||
         !on_layer(zone, ns, 0, layer) { fail kicad_sexpr.Bad { at: 0 } }
     let old = record(zone, ns, 0, layer)?
@@ -508,9 +508,38 @@ pub fn with_fills(source: str, fills: [pcbnew.zone_board.ZoneFillResult]) -> str
     poured(source, fills, false)?
 }
 
+/// Copper layers that a board from before 20200922 calls by names of its own, with KiCad's names for them.
+priv fn own_names(s: str, ns: [kicad_sexpr.Node]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if (std.num.parse_i64(field(s, ns, 0, "version")) ?? 0) >= 20200922 { return out }
+    let .Some(table) = kicad_sexpr.child(s, ns, 0, "layers") else { return out }
+    let copper: Vec<str> = []
+    let i = table + 2
+    while i < ns[table].after {
+        if !ns[i].list || i + 3 >= ns[i].after || atom(s, ns[i+3]) == "user" { break }
+        copper.push(atom(s, ns[i+2]))
+        i = ns[i].after
+    }
+    // The place in the list counts, not the number.
+    for k in 0..copper.len() {
+        let name = if k == 0 { "F.Cu" } else if k + 1 == copper.len() { "B.Cu" } else { "In$k.Cu" }
+        if !copper[k].ends_with(".Cu") { out.insert(copper[k].clone(), name) }
+    }
+    out
+}
+
+/// The zone with its layer called as KiCad calls it.
+priv fn known_layer(zone: str, names: Map<str, str>) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(zone)?
+    let .Some(name) = names.lookup(field(zone, ns, 0, "layer")) else { return zone.clone() }
+    let .Some(i) = kicad_sexpr.child(zone, ns, 0, "layer") else { return zone.clone() }
+    "${zone[0..ns[i+2].start]}$name${zone[ns[i+2].end..zone.len()]}"
+}
+
 priv fn poured(source: str, fills: [pcbnew.zone_board.ZoneFillResult], drop_teardrops: bool) -> str fails { kicad_sexpr.Bad } {
     let ns = kicad_sexpr.parse(source)?
     if ns.is_empty() { return source.clone() }
+    let names = own_names(source, ns)
     let of: Map<str, Vec<u64>> = Map.new()
     for k in 0..fills.len() {
         let id = fills[k].uuid.lower()
@@ -539,6 +568,7 @@ priv fn poured(source: str, fills: [pcbnew.zone_board.ZoneFillResult], drop_tear
                 out.push_str(source[cursor..ns[i].start].trim_end())
                 cursor = ns[i].end
             } else if of.lookup(id.lower()) is .Some(rows) {
+                if names.len() > 0 { zone = known_layer(zone, names)? }
                 for k in rows { zone = patch(zone, id, fills[k].layer_name, fills[k].pours)? }
                 out.push_str(source[cursor..ns[i].start])
                 out.push_str(zone)
