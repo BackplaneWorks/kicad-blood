@@ -265,8 +265,14 @@ impl Making<'_, '_> {
                 let turn = (turn > 1e-9 && turn < TAU - 1e-9).then_some((a, turn));
                 round(place(d, 10), m, [-m[1] * k, m[0] * k], turn, &map).into_iter().for_each(|s| put(self.out, s, width));
             }
-            "HATCH" => match hatch::solid(d, &flat) {
-                Ok(shape) => self.out.pieces.push(Piece { shape, width: Some(0.), filled: true, layer: layer.to_owned(), line_colour: None, fill_colour: None }),
+            "HATCH" => match hatch::read(d, &flat, MOST.saturating_sub(self.out.pieces.len())) {
+                Ok(shapes) => for shape in shapes {
+                    if matches!(shape, Shape::Area(..)) {
+                        self.out.pieces.push(Piece { shape, width: Some(0.), filled: true, layer: layer.to_owned(), line_colour: None, fill_colour: None });
+                    } else {
+                        put(self.out, shape, width);
+                    }
+                },
                 Err(reason) => *self.out.left_out.entry(reason.into()).or_default() += 1,
             },
             "LWPOLYLINE" => {

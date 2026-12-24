@@ -1,17 +1,19 @@
-//! Solid DXF hatch paths in the entity's object coordinate system.
+//! DXF hatch paths in the entity's object coordinate system.
 //! Reject a broken boundary as a whole: omitting one loop could fill a hole.
 use super::*;
 
-pub(super) fn solid(data: &[Pair], map: &Map) -> Result<Shape, &'static str> {
-    if whole(data, 70) != 1 {
-        return Err("pattern hatches");
-    }
+#[path = "drawing_pattern.rs"]
+mod pattern;
+
+pub(super) fn read(data: &[Pair], map: &Map, limit: usize) -> Result<Vec<Shape>, &'static str> {
     if whole(data, 450) != 0 {
         return Err("gradient hatches");
     }
-    rings(data, map)
-        .map(|r| Shape::Area(r, true))
-        .ok_or("invalid or unsupported hatch boundaries")
+    let boundaries = rings(data, map).ok_or("invalid or unsupported hatch boundaries")?;
+    if whole(data, 70) == 1 {
+        return Ok(vec![Shape::Area(boundaries, true)]);
+    }
+    pattern::lines(data, map, &boundaries, limit).ok_or("invalid or overly dense hatch patterns")
 }
 
 // Each boundary and each edge starts with its own group marker.
