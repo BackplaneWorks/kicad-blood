@@ -7,6 +7,8 @@ use std::borrow::Cow;
 #[derive(Default)]
 pub(super) struct Variables {
     project: HashMap<String, String>,
+    // The manager may already be editing an entirely different variant.
+    descriptions: HashMap<String, String>,
     titles: HashMap<PathBuf, HashMap<String, String>>,
 }
 impl Variables {
@@ -41,6 +43,21 @@ impl Variables {
         }
         Self {
             project: crate::engine::of_project(project).into_iter().collect(),
+            descriptions: project["schematic"]["variants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let name = v["name"].as_str()?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        name.to_owned(),
+                        v["description"].as_str().unwrap_or_default().to_owned(),
+                    ))
+                })
+                .collect(),
             titles,
         }
     }
@@ -80,7 +97,13 @@ impl Table {
             "FILENAME" => Some(file.file_name()?.to_string_lossy().into_owned()),
             "FILEPATH" => Some(file.display().to_string()),
             "VARIANT" | "VARIANTNAME" => Some(self.variant.clone()),
-            "VARIANT_DESC" => Some(self.manager.description.clone()),
+            "VARIANT_DESC" => Some(
+                self.variables
+                    .descriptions
+                    .get(&self.variant)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
             "SIM.DEVICE" | "SIM.TYPE" | "SIM.PINS" | "SIM.PARAMS" | "SIM.LIBRARY" | "SIM.NAME" => {
                 Some(String::new())
             }
@@ -152,6 +175,39 @@ mod tests {
     use super::super::{collect_project, sexpr};
     use super::{PathBuf, Table, Variables};
     use serde_json::json;
+
+    #[test]
+    fn export_uses_selected_variant_even_while_drafting_another() {
+        let file = PathBuf::from("root.kicad_sch");
+        let sheet = sexpr::parse(
+            r#"(kicad_sch
+            (symbol (uuid "x") (property "Reference" "R1")
+             (property "Value" "${VARIANT}/${VARIANTNAME}/${VARIANT_DESC}")))"#,
+        )
+        .unwrap();
+        let sheets = vec![(file.clone(), sheet)];
+        let (symbols, parts) =
+            collect_project(&sheets, |_| vec!["/root".into()], "root", &json!({}));
+        let mut table = Table::new(
+            file,
+            symbols,
+            parts,
+            &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"}]}),
+        );
+        table.variables = Variables::load(
+            &sheets,
+            &json!({"schematic":{"variants":[
+                {"name":"A","description":"Production"},{"name":"B","description":"Test"}
+            ]}}),
+        );
+        table.manager.description = "Draft".into();
+        for (name, expected) in [("A", "A/A/Production"), ("B", "B/B/Test"), ("", "//")] {
+            table.variant = name.into();
+            table.arrange();
+            assert_eq!(table.resolved(0, 1), expected);
+            assert!(table.csv().contains(expected));
+        }
+    }
 
     #[test]
     fn group_by_expansion_but_edit_original() {
