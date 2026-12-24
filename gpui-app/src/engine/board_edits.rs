@@ -658,7 +658,7 @@ impl Doc {
                     batch.put.push(n);
                 }
             }
-            Edit::Duplicate { ids, delta } => {
+            Edit::Duplicate { ids, delta, numbers } => {
                 for t in self.owners(ids)? {
                     let mut n = self.expression(t)?;
                     if n.key() == "group" {
@@ -670,9 +670,18 @@ impl Doc {
                         // The copy is no longer the part the schematic knows.
                         n.items_mut().retain(|c| !matches!(c.key(), "path" | "sheetname" | "sheetfile"));
                     } else if n.key() == "symbol" {
-                        super::placement::unnumber(&mut n);
+                        // The number of this copy of the sheet, which the field need not repeat.
+                        match (numbers, self.reference(&n)) {
+                            (Some(_), Some(name)) => super::clipboard::name(&mut n, &name),
+                            (Some(_), None) => {}
+                            (None, _) => super::placement::unnumber(&mut n),
+                        }
                     }
                     batch.put.push(n);
+                }
+                if let Some(numbers) = numbers.as_ref().filter(|_| !board) {
+                    let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+                    self.renumber(&mut batch.put, numbers, &sheet)?;
                 }
             }
             Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,

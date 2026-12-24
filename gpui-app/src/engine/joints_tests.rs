@@ -61,7 +61,7 @@ fn what_moves_takes_its_dots_along() {
     undone(&mut doc, &Edit::Move { ids: two.clone(), delta: [0., 5.] }, &[]);
     undone(&mut doc, &Edit::Move { ids: two.clone(), delta: [-10., 0.] }, &[[55., 50.]]);
     undone(&mut doc, &Edit::Drag { ids: two.clone(), delta: [-10., 0.] }, &[[55., 50.]]);
-    undone(&mut doc, &Edit::Duplicate { ids: two.clone(), delta: [-10., 0.] }, &[[55., 50.], [65., 50.]]);
+    undone(&mut doc, &Edit::Duplicate { ids: two.clone(), delta: [-10., 0.], numbers: None }, &[[55., 50.], [65., 50.]]);
     // A pin on the middle of a wire; the other pin after half a turn about its middle.
     let part = ids(&mut doc, &[9]);
     undone(&mut doc, &Edit::Move { ids: part.clone(), delta: [-2., 0.] }, &[[58., 50.], [65., 50.]]);

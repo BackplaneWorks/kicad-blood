@@ -53,7 +53,7 @@ impl KicadBloodPane {
     }
     /// Pasted and new symbols on a sheet with the references that the whole project has.
     pub(super) fn numbered<'a>(&mut self, edits: &'a [Edit]) -> Result<Cow<'a, [Edit]>, String> {
-        let open = |e: &Edit| matches!(e, Edit::Paste { taken: None, .. } | Edit::PlaceSymbol { numbers: None, .. });
+        let open = |e: &Edit| matches!(e, Edit::Paste { numbers: None, .. } | Edit::Duplicate { numbers: None, .. } | Edit::PlaceSymbol { numbers: None, .. });
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
             return Ok(edits.into());
         }
@@ -61,8 +61,9 @@ impl KicadBloodPane {
         let mut edits = edits.to_vec();
         for e in &mut edits {
             match e {
-                Edit::Paste { taken: taken @ None, .. } => *taken = Some(all.clone()),
-                Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers(all.clone()),
+                Edit::Paste { numbers: numbers @ None, .. }
+                | Edit::Duplicate { numbers: numbers @ None, .. }
+                | Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers(all.clone()),
                 _ => {}
             }
         }
@@ -83,6 +84,6 @@ impl KicadBloodPane {
             _ => start,
         };
         let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), after(i))).collect();
-        Some(crate::editors::tools::Numbers { taken, copies, shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true) })
+        Some(crate::editors::tools::Numbers { taken, copies, by_page: matches!(how["annotation"]["method"].as_u64(), Some(1 | 2)), shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true) })
     }
 }

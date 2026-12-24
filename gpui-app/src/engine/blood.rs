@@ -1651,8 +1651,8 @@ impl Session for Doc {
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
         }
-        if let Edit::Paste { text, from, to, taken } = edit {
-            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], taken.as_deref());
+        if let Edit::Paste { text, from, to, numbers } = edit {
+            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], numbers.as_ref());
         }
         if let Edit::UpdateSymbols { lib_ids } = edit {
             return self.update_symbols(actor, lib_ids);

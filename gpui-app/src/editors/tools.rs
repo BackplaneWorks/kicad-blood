@@ -183,6 +183,8 @@ pub struct Numbers {
     pub taken: Vec<String>,
     /// The copies of the sheet by KiCad's paths, each with the number that new ones come after.
     pub copies: Vec<(String, u64)>,
+    /// Those numbers are by the page: a copied part begins there too, not at its own number.
+    pub by_page: bool,
     /// The copies tell their parts apart by a suffix, and share the number.
     pub shared: bool,
 }
@@ -205,15 +207,21 @@ pub enum Edit {
         mirror: Mirror,
     },
     Delete { ids: Vec<u64> },
-    Duplicate { ids: Vec<u64>, delta: XY },
+    Duplicate {
+        ids: Vec<u64>,
+        delta: XY,
+        /// Without it symbols lose their numbers.
+        #[serde(default)]
+        numbers: Option<Numbers>,
+    },
     /// What KiCad or this editor copied, moved from `from` to `to`.
     Paste {
         text: String,
         from: XY,
         to: XY,
-        /// The references that the project's sheets have. Without them pasted symbols lose their numbers.
+        /// Without it pasted symbols lose their numbers.
         #[serde(default)]
-        taken: Option<Vec<String>>,
+        numbers: Option<Numbers>,
     },
     PlaceSymbol {
         lib_id: String,
@@ -1155,7 +1163,7 @@ impl Tools {
             return self.drop_carried();
         }
         if let Phase::Paste { text, from, .. } = &self.phase {
-            let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, taken: None };
+            let edit = Edit::Paste { text: text.to_string(), from: *from, to: at, numbers: None };
             self.phase = Phase::Idle;
             return vec![edit];
         }
@@ -1422,7 +1430,7 @@ impl Tools {
             return vec![];
         }
         vec![match (copy, drag) {
-            (true, _) => Edit::Duplicate { ids, delta },
+            (true, _) => Edit::Duplicate { ids, delta, numbers: None },
             (_, true) => Edit::Drag { ids, delta },
             _ => Edit::Move { ids, delta },
         }]
