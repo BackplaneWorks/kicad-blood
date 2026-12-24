@@ -6,8 +6,8 @@ use crate::editors::sexpr::parse;
 fn a_part_takes_over_what_its_symbol_says() {
     let netlist = parse(
         r#"(export (components (comp (ref "R7") (value "10k") (footprint "R:R_0402") (datasheet "") (description "Resistor")
-            (property (name "MPN") (value "ABC")) (property (name "Sheetname") (value "/")) (property (name "Sheetfile") (value "/p/sub/a.kicad_sch"))
-            (fields (field (name "DNP") "DNP")) (sheetpath (names "/A/") (tstamps "/s")) (tstamps "/s/u")))
+            (property (name "dnp")) (property (name "Sheetname") (value "/")) (property (name "Sheetfile") (value "/p/sub/a.kicad_sch"))
+            (fields (field (name "MPN") "ABC") (field (name "Footprint") "R:R_0402") (field (name "Datasheet"))) (sheetpath (names "/A/") (tstamps "/s")) (tstamps "/s/u")))
           (nets (net (name "N2") (node (ref "R7") (pin "1") (pinfunction "A_1") (pintype "passive")))))"#,
     )
     .unwrap();
@@ -31,6 +31,17 @@ fn a_part_takes_over_what_its_symbol_says() {
     assert_eq!(pads, ["N2", "", ""]);
     assert!(told.iter().any(|t| t == "pad 1 N1 → N2"), "{told:?}");
     assert!(bring_up(&mut fp, &parts[0], &nodes, &mut |_, _| {}).is_empty());
+}
+
+#[test]
+fn a_symbol_is_linked_by_its_sheet_and_every_unit() {
+    let linked = |stamps: &str| {
+        let netlist = format!(r#"(export (components (comp (ref "U1") {stamps})) (nets))"#);
+        read_netlist(&parse(&netlist).unwrap(), Path::new("/p")).unwrap().0.remove(0).units
+    };
+    assert_eq!(linked(r#"(sheetpath (names "/A/") (tstamps "/s/")) (tstamps "u" "v")"#), ["/s/u", "/s/v"]);
+    assert_eq!(linked(r#"(sheetpath (names "/") (tstamps "/")) (tstamps "u")"#), ["/u"]);
+    assert_eq!(linked(r#"(sheetpath (names "/A/") (tstamps "/s/u")) (tstamps "/s/u")"#), ["/s/u"]);
 }
 
 fn real() -> (PathBuf, Document) {
@@ -133,6 +144,13 @@ fn a_board_follows_its_schematic() {
     let made = doc.update_board(plan).unwrap();
     println!("note: written in {:?}, {} new parts selected", began.elapsed(), made.len());
     let after = doc.text().unwrap();
+    // KiCad's parity check does not look at the links, so look here.
+    let drawn: BTreeSet<String> = read_sheets(&root).unwrap().into_values().flat_map(|d| d.units).collect();
+    let on_board = parse(&after).unwrap();
+    let links: Vec<_> = on_board.all("footprint").filter(|f| !has(f, "board_only")).map(|f| word(f, "path")).filter(|p| !p.is_empty()).collect();
+    let lost: Vec<_> = links.iter().filter(|p| !drawn.contains(*p)).collect();
+    println!("note: {} of {} links lead to a symbol", links.len() - lost.len(), links.len());
+    assert!(lost.is_empty(), "{:?}", &lost[..lost.len().min(4)]);
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before, "undo gives the board back");
     doc.redo().unwrap();

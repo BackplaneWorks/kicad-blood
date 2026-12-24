@@ -1,0 +1,658 @@
+namespace pcbnew.flex_drc
+
+// Rigid-flex checks, after the fork's `pcbnew/drc/drc_test_provider_board_structure.cpp`.
+// Copper outlines carry their arc error on the outside, as they do there.
+
+pub struct Violation {
+    pub code: str
+    pub message: str
+    pub at: pcbnew.geom.P
+    /// Item UUIDs; for the bend radius check, the bend.
+    pub items: Vec<str> = []
+    /// KiCad layer number, or -1.
+    pub layer: i64 = -1
+}
+
+/// Arc error of copper outlines.
+const ERR: i64 = 5000
+const PI: f64 = 3.14159265358979323846
+
+/// Corners for a full circle, a multiple of 8.
+priv fn sides(r: i64) -> u64 {
+    let rel = ERR.to_f64() / std.num.max(r, 1).to_f64()
+    let step = if rel >= 1.0 { 45.0 } else { std.f64.min(45.0, 360.0 / PI * std.f64.acos(1.0 - rel)) }
+    (std.num.max(pcbnew.geom.round(360.0 / step), 2).to_u64() + 7) / 8 * 8
+}
+
+/// The disk swept from `a` to `b`. Long sides are exact, the ends lie on or outside the true arc.
+priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, r: i64) -> Vec<pcbnew.polygon.Point> {
+    let n = sides(r)
+    let step = 2.0 * PI / n.to_f64()
+    let big = (r + pcbnew.geom.round(r.to_f64() * (1.0 / std.f64.cos(PI / n.to_f64()) - 1.0))).to_f64()
+    let turn = if a == b { 0.0 } else { std.f64.atan2((b.y - a.y).to_f64(), (b.x - a.x).to_f64()) }
+    let c = std.f64.cos(turn)
+    let s = std.f64.sin(turn)
+    let out: Vec<pcbnew.polygon.Point> = []
+    for end in 0..2 {
+        let o = if end == 0 { b } else { a }
+        let from = if end == 0 { -PI / 2.0 } else { PI / 2.0 }
+        for k in 0..n / 2 {
+            let t = from + step * (k.to_f64() + 0.5)
+            let x = big * std.f64.cos(t)
+            let y = big * std.f64.sin(t)
+            out.push(pcbnew.polygon.point(o.x + pcbnew.geom.round(x * c - y * s), o.y + pcbnew.geom.round(x * s + y * c)))
+        }
+    }
+    pcbnew.shapes.clean(out)
+}
+
+/// Segments along an arc of `sweep` radians.
+priv fn chords(r: f64, sweep: f64) -> u64 {
+    let rel = ERR.to_f64() / std.f64.max(r, 1.0)
+    let step = if rel >= 1.0 { PI / 4.0 } else { std.f64.min(PI / 4.0, 2.0 * std.f64.acos(1.0 - rel)) }
+    std.num.max(pcbnew.geom.round(sweep / step), 2).to_u64() + 1
+}
+
+priv fn at(x: f64, y: f64, r: f64, t: f64) -> pcbnew.polygon.Point {
+    pcbnew.polygon.point(pcbnew.geom.round(x + r * std.f64.cos(t)), pcbnew.geom.round(y + r * std.f64.sin(t)))
+}
+
+/// Points along an arc. `out` puts the error of the chords outside the circle, else inside.
+priv fn sweep_to(mut ring: Vec<pcbnew.polygon.Point>, x: f64, y: f64, r: f64, from: f64, by: f64, out: bool) {
+    let n = chords(r, std.f64.abs(by))
+    let step = by / n.to_f64()
+    if !out {
+        for i in 0..=n { ring.push(at(x, y, r, from + step * i.to_f64())) }
+        return
+    }
+    let full = std.f64.max(3.0, std.f64.round(2.0 * PI / std.f64.abs(step)))
+    let big = r + std.f64.round(r * (1.0 / std.f64.cos(PI / full) - 1.0))
+    ring.push(at(x, y, r, from))
+    for i in 0..n { ring.push(at(x, y, big, from + step * (i.to_f64() + 0.5))) }
+    ring.push(at(x, y, r, from + by))
+}
+
+/// Copper of an arc track, or nothing when it is as good as straight.
+priv fn arc(it: pcbnew.board.Item) -> Option<Vec<pcbnew.polygon.Point>> {
+    let half = it.width / 2
+    let a = it.at
+    let b = it.end
+    let mx = (it.mid.x - a.x).to_f64()
+    let my = (it.mid.y - a.y).to_f64()
+    let ex = (b.x - a.x).to_f64()
+    let ey = (b.y - a.y).to_f64()
+    let cross = mx * ey - my * ex
+    let len = std.f64.hypot(ex, ey)
+    if len == 0.0 || std.f64.abs(cross) / len <= 1.5 { return .None }
+    let m2 = mx * mx + my * my
+    let e2 = ex * ex + ey * ey
+    let x = a.x.to_f64() + (ey * m2 - my * e2) / (2.0 * cross)
+    let y = a.y.to_f64() + (mx * e2 - ex * m2) / (2.0 * cross)
+    let r = std.f64.hypot(a.x.to_f64() - x, a.y.to_f64() - y)
+    // From one end to the other with the angle growing.
+    let (p, q) = if cross < 0.0 { (b, a) } else { (a, b) }
+    let from = std.f64.atan2(p.y.to_f64() - y, p.x.to_f64() - x)
+    let by = std.f64.atan2(q.y.to_f64() - y, q.x.to_f64() - x) - from
+    if by <= 0.0 { by += 2.0 * PI }
+    let w = half.to_f64()
+    let ring: Vec<pcbnew.polygon.Point> = []
+    sweep_to(mut ring, p.x.to_f64(), p.y.to_f64(), w, from - PI, PI, true)
+    sweep_to(mut ring, x, y, r + w, from, by, true)
+    sweep_to(mut ring, q.x.to_f64(), q.y.to_f64(), w, from + by, PI, true)
+    if r > w { sweep_to(mut ring, x, y, r - w, from + by, -by, false) }
+    .Some(pcbnew.shapes.clean(ring))
+}
+
+/// Copper of `span` grown by `extra`.
+priv fn copper(g: pcbnew.geom.Geo, span: pcbnew.geom.Span, extra: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in span.first..span.first + span.len {
+        let q = g.prims[k]
+        let r = q.r + extra
+        if q.closed && q.fill && q.len > 2 {
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for e in q.first..q.first + q.len { ring.push(pcbnew.polygon.point(g.pts[e].x, g.pts[e].y)) }
+            for x in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move ring }) { parts.push(x.clone()) }
+        }
+        if r <= 0 { continue }
+        let last = if q.closed && q.len > 2 { q.len } else if q.len > 1 { q.len - 1 } else { 1 }
+        for e in 0..last { parts.push(oval(g.pts[q.first + e], g.pts[q.first + (e + 1) % q.len], r)) }
+    }
+    if parts.len() < 2 { parts } else { pcbnew.polygon.boolean(parts, [], .Union) }
+}
+
+priv fn box_of(set: Vec<Vec<pcbnew.polygon.Point>>) -> pcbnew.geom.Box2 {
+    let b = pcbnew.geom.box_empty()
+    for r in set { for p in r { b = pcbnew.geom.box_add(b, pcbnew.geom.pt(p.x, p.y), 0) } }
+    b
+}
+
+/// The middle of what is left, or `or` when nothing is.
+priv fn anchor(set: Vec<Vec<pcbnew.polygon.Point>>, or: pcbnew.geom.P) -> pcbnew.geom.P {
+    if set.is_empty() { return or }
+    let b = box_of(set)
+    pcbnew.geom.pt((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2)
+}
+
+/// A corner of a gap: furthest right, then highest on the page. Clipper mostly starts there too.
+priv fn first_corner(set: Vec<Vec<pcbnew.polygon.Point>>) -> pcbnew.geom.P {
+    let best = set[0][0]
+    for r in set { for p in r { if p.x > best.x || (p.x == best.x && p.y < best.y) { best = p } } }
+    pcbnew.geom.pt(best.x, best.y)
+}
+
+priv fn grown(set: Vec<Vec<pcbnew.polygon.Point>>, by: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    if by <= 0 { set.clone() } else { pcbnew.polygon.offset(set, by, sides(by) / 2) }
+}
+
+/// A fixed area that many items are held against, with its box.
+priv struct Area { rings: Vec<Vec<pcbnew.polygon.Point>>, bb: pcbnew.geom.Box2 }
+
+priv fn area(move rings: Vec<Vec<pcbnew.polygon.Point>>) -> Area { Area { bb: box_of(rings), rings } }
+
+priv fn meet(a: Area, set: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    if set.is_empty() || !pcbnew.geom.box_hits(a.bb, box_of(set)) { [] } else { pcbnew.shapes.both(set, a.rings) }
+}
+
+/// Whether a box lies in the area and away from its edges.
+priv fn swallows(a: Area, b: pcbnew.geom.Box2) -> bool {
+    if a.rings.is_empty() { return false }
+    for r in a.rings {
+        for i in 0..r.len() {
+            let p = r[i]
+            let q = r[(i + 1) % r.len()]
+            if std.num.max(p.x, q.x) >= b.x0 && std.num.min(p.x, q.x) <= b.x1 && std.num.max(p.y, q.y) >= b.y0 && std.num.min(p.y, q.y) <= b.y1 {
+                return false
+            }
+        }
+    }
+    pcbnew.polygon.contains(a.rings, pcbnew.polygon.point(b.x0, b.y0))
+}
+
+priv fn mm(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 2) }
+priv fn nm(v: f64) -> i64 { pcbnew.geom.round(v * 1000000.0) }
+
+priv struct Check {
+    b: pcbnew.board.Board
+    s: pcbnew.structure.Structure
+    /// Items with teardrops switched on.
+    drops: Set<str>
+    tracks: Vec<u64>
+    pads: Vec<u64>
+    copper: u64
+    out: Vec<Violation> = []
+}
+
+priv struct Strip { bend: u64, shape: Area, keep: Area }
+
+priv fn Check.say(mut c: Check, code: str, message: str, at: pcbnew.geom.P, items: [u64], layer: i64) {
+    let ids: Vec<str> = []
+    for i in items { ids.push(c.b.items[i].uuid.clone()) }
+    let on = if layer >= 0 || items.len == 0 { layer } else { own_layer(c.b, items[0]) }
+    c.out.push(Violation { code: code.clone(), message: message.clone(), at, items: move ids, layer: on })
+}
+
+/// Where KiCad says an item is; for an arc that is its centre.
+priv fn spot(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
+    let it = b.items[i]
+    if it.kind == .Arc { if pcbnew.geom.arc_center(it.at, it.mid, it.end) is .Some(c) { let (p, _) = c; return p } }
+    it.at
+}
+
+/// The layer KiCad files an item under.
+priv fn own_layer(b: pcbnew.board.Board, i: u64) -> i64 {
+    let it = b.items[i]
+    if it.layers == 0 { -1 } else { pcbnew.drc.low(it.layers).to_i64() }
+}
+
+priv fn Check.pad_name(c: Check, i: u64) -> str {
+    let it = c.b.items[i]
+    "${c.b.fps[it.fp].reference}-${c.b.pads[it.sub].number}"
+}
+
+/// Copper on every layer together with the hole.
+priv fn Check.whole(c: Check, i: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = c.b.items[i]
+    let on = it.layers & c.copper
+    if on == 0 { on = it.layers }
+    let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for s in it.shapes { if s.mask & on != 0 { for r in copper(c.b.geo, s.span, 0) { parts.push(r.clone()) } } }
+    if it.hr > 0 { parts.push(oval(it.ha, it.hb, it.hr)) }
+    if parts.len() < 2 { parts } else { pcbnew.polygon.boolean(parts, [], .Union) }
+}
+
+priv fn Check.track(c: Check, i: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = c.b.items[i]
+    if it.kind == .Arc { if arc(it) is .Some(ring) { return pcbnew.polygon.boolean([ring.clone()], [], .Union) } }
+    if it.shapes.is_empty() { [] } else { copper(c.b.geo, it.shapes[0].span, 0) }
+}
+
+priv fn stack_of(s: pcbnew.structure.Structure, owner: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for r in s.regions { if r.id == owner { at = pcbnew.structure.stack_at(s, r) } }
+    at
+}
+
+priv fn shape_of(s: pcbnew.structure.Structure, owner: str) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in s.regions { if r.id == owner { out = pcbnew.shapes.rings(r.shape) } }
+    out
+}
+
+const NO: str = "flex_structure"
+
+/// All checks of a construction against its board.
+pub fn check(move b: pcbnew.board.Board, s: pcbnew.structure.Structure, drops: Set<str>, min_radius: Option<f64>) -> Vec<Violation> {
+    let c = Check { s: s.clone(), drops: drops.clone(), tracks: [], pads: [], copper: pcbnew.board.copper_mask(b.copper), b }
+    if pcbnew.structure.is_empty(s) { return [] }
+    let errors = pcbnew.structure.validate(s)
+    let zero = pcbnew.geom.pt(0, 0)
+    for e in errors { c.say(NO, e, zero, [], -1) }
+    if errors.is_empty() {
+        for i in 0..c.b.items.len() {
+            match c.b.items[i].kind {
+                .Track | .Arc | .Via => c.tracks.push(i), .Pad => c.pads.push(i), _ => {}
+            }
+        }
+        run(mut c)
+    }
+    for i in 0..s.bends.len() {
+        let bend = s.bends[i]
+        let least = min_radius ?? pcbnew.structure.bend_mm(s, bend)
+        if bend.radius >= least { continue }
+        c.out.push(Violation {
+            code: "flex_min_bend_radius", items: [bend.id.clone()], layer: 0, at: pcbnew.geom.pt(bend.start.x, bend.start.y)
+            message: "${bend.id} below minimum radius ${std.text.fmt_f64_fixed_ties_even(least, 6)} mm"
+        })
+    }
+    c.out
+}
+
+priv fn run(mut c: Check) {
+    let all: Vec<Vec<pcbnew.polygon.Point>> = []
+    let flex: Vec<Vec<pcbnew.polygon.Point>> = []
+    let rigid: Vec<Vec<pcbnew.polygon.Point>> = []
+    let domains: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+    for _ in 0..64 { domains.push([]) }
+    for k in 0..c.s.regions.len() {
+        let r = c.s.regions[k].clone()
+        let shape = pcbnew.shapes.rings(r.shape)
+        if pcbnew.shapes.solid(pcbnew.shapes.both(shape, all)) {
+            c.say(NO, "region ${r.name} overlaps another region", pcbnew.geom.pt(r.shape.outline[0].x, r.shape.outline[0].y), [], -1)
+        }
+        all = pcbnew.shapes.join(all, shape)
+        let .Some(i) = pcbnew.structure.stack_at(c.s, r) else { continue }
+        for l in c.s.stacks[i].copper {
+            if l >= 64 { continue }
+            let next = pcbnew.shapes.join(domains[l.to_u64()], shape)
+            domains[l.to_u64()] = move next
+        }
+        if c.s.stacks[i].flex { flex = pcbnew.shapes.join(flex, shape) } else { rigid = pcbnew.shapes.join(rigid, shape) }
+    }
+    let edge: Vec<Vec<pcbnew.polygon.Point>> = []
+    for p in pcbnew.structure.board_outline(c.b) { for r in pcbnew.shapes.rings(p) { edge.push(r.clone()) } }
+    if !edge.is_empty() {
+        let odd = pcbnew.polygon.boolean(all, edge, .Xor)
+        if pcbnew.shapes.solid(odd) {
+            c.say(NO, "regions must cover the board outline without gaps or excess", first_corner(odd), [], -1)
+        }
+    }
+    let carried: Vec<Area> = []
+    for d in domains { carried.push(area(d.clone())) }
+    extents(mut c, carried)
+    let strips = bends(mut c)
+    bend_keepout(mut c, strips)
+    transition(mut c, rigid, flex)
+    for s in strips { crossings(mut c, s) }
+    openings(mut c)
+    stiffeners(mut c, strips)
+    if c.s.limits.teardrops && !flex.is_empty() { teardrops(mut c, flex) }
+}
+
+/// Copper must lie in regions whose stack has its layer.
+priv fn extents(mut c: Check, carried: Vec<Area>) {
+    for i in c.tracks.clone() {
+        let it = c.b.items[i].clone()
+        if it.kind == .Via {
+            if pcbnew.structure.region_at(c.s, pcbnew.polygon.point(it.at.x, it.at.y)) is .Some(r) {
+                let home = c.s.regions[r].clone()
+                if pcbnew.structure.stack_at(c.s, home) is .Some(k) {
+                    let has: u64 = 0
+                    for l in c.s.stacks[k].copper { if l < 64 { has |= pcbnew.board.bit(l.to_u64()) } }
+                    let on = it.layers & c.copper
+                    if on & ~has != 0 {
+                        let top = pcbnew.drc.low(on)
+                        let bottom = top
+                        for l in 0..64 {
+                            if pcbnew.board.has(on, l) && pcbnew.board.stack_order(c.b, l) > pcbnew.board.stack_order(c.b, bottom) { bottom = l }
+                        }
+                        let text = "via span ${c.b.names[top]}-${c.b.names[bottom]} is not carried by region '${home.name}' (sub-stack '${c.s.stacks[k].name}')"
+                        c.say(NO, text, it.at, [i], top.to_i64())
+                        continue
+                    }
+                }
+            }
+        }
+        extent(mut c, i, carried)
+    }
+    for i in c.pads.clone() { extent(mut c, i, carried) }
+    for i in 0..c.b.items.len() {
+        if c.b.items[i].kind != .Zone || c.b.zones[c.b.items[i].sub].rule_area { continue }
+        for l in 0..64 {
+            let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+            for s in c.b.items[i].shapes { if l % 2 == 0 && pcbnew.board.has(s.mask, l) { for r in copper(c.b.geo, s.span, 0) { rings.push(r.clone()) } } }
+            if rings.is_empty() || !pcbnew.shapes.solid(pcbnew.shapes.less(rings, carried[l].rings)) { continue }
+            let at = c.b.items[i].at
+            c.say(NO, "zone fill exceeds its regional copper extent; refill zones", at, [i], l.to_i64())
+        }
+    }
+}
+
+priv fn extent(mut c: Check, i: u64, carried: Vec<Area>) {
+    let it = c.b.items[i].clone()
+    for l in 0..64 {
+        if !pcbnew.board.has(it.layers & c.copper, l) { continue }
+        let span = pcbnew.drc.on_layer(c.b, i, l)
+        if span.len == 0 || swallows(carried[l], pcbnew.geom.box_grow(pcbnew.geom.span_box(c.b.geo, span), 2 * ERR)) { continue }
+        if pcbnew.shapes.solid(pcbnew.shapes.less(if it.kind == .Arc { c.track(i) } else { copper(c.b.geo, span, 0) }, carried[l].rings)) {
+            let text = "copper on ${c.b.names[l]} outside the regions that carry it"
+            c.say(NO, text, spot(c.b, i), [i], l.to_i64())
+        }
+    }
+}
+
+priv fn bends(mut c: Check) -> Vec<Strip> {
+    let out: Vec<Strip> = []
+    let keep = nm(c.s.limits.bend)
+    for k in 0..c.s.bends.len() {
+        let bend = c.s.bends[k].clone()
+        let .Some(quad) = pcbnew.structure.strip(c.s, bend) else { continue }
+        let shape = pcbnew.shapes.rings(quad)
+        let at = pcbnew.geom.pt(bend.start.x, bend.start.y)
+        if pcbnew.shapes.solid(pcbnew.shapes.less(shape, shape_of(c.s, bend.owner))) {
+            c.say(NO, "bend ${bend.id} strip extends outside its flex region", at, [], -1)
+        }
+        for o in out {
+            if pcbnew.shapes.solid(pcbnew.shapes.both(shape, o.shape.rings)) {
+                let other = c.s.bends[o.bend].id.clone()
+                c.say(NO, "bend strips ${bend.id} and $other overlap", at, [], -1)
+            }
+        }
+        out.push(Strip { bend: k, keep: area(grown(shape, keep)), shape: area(move shape) })
+    }
+    out
+}
+
+priv fn bend_keepout(mut c: Check, strips: Vec<Strip>) {
+    let near = mm(c.s.limits.bend)
+    let code = "flex_bend_keepout"
+    for s in strips {
+        let name = c.s.bends[s.bend].id.clone()
+        for i in c.tracks.clone() {
+            if c.b.items[i].kind != .Via || !pcbnew.shapes.solid(meet(s.keep, c.whole(i))) { continue }
+            let at = c.b.items[i].at
+            c.say(code, "via within $near mm of bend $name", at, [i], -1)
+        }
+        for f in 0..c.b.fps.len() {
+            let hit = false
+            let fp = c.b.fps[f].clone()
+            for i in fp.first..fp.first + fp.count {
+                if c.b.items[i].kind != .Pad || !pcbnew.shapes.solid(meet(s.keep, c.whole(i))) { continue }
+                let what = if c.b.pads[c.b.items[i].sub].kind == .Unplated { "hole" } else { "pad" }
+                let at = c.b.items[i].at
+                let text = "$what ${c.pad_name(i)} within $near mm of bend $name"
+                c.say(code, text, at, [i], -1)
+                hit = true
+            }
+            if hit { continue }
+            for side in [pcbnew.board.F_CRTYD, pcbnew.board.B_CRTYD] {
+                let got = meet(s.keep, yard(c.b, f, side))
+                if !pcbnew.shapes.solid(got) { continue }
+                let at = anchor(got, c.b.items[fp.item].at)
+                c.say(code, "courtyard of ${fp.reference} within $near mm of bend $name", at, [fp.item], side.to_i64())
+                break
+            }
+        }
+    }
+}
+
+priv fn yard(b: pcbnew.board.Board, f: u64, side: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let ids: Vec<u64> = []
+    for i in b.fps[f].first..b.fps[f].first + b.fps[f].count {
+        if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers, side) { ids.push(i) }
+    }
+    if ids.is_empty() { return [] }
+    let got = pcbnew.outline.join(b, ids, 20000)
+    if !got.open.is_empty() { return [] }
+    let set: Vec<Vec<pcbnew.polygon.Point>> = []
+    for r in got.rings {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in r { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+        set = pcbnew.polygon.boolean(set, pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move ring }), .Xor)
+    }
+    pcbnew.polygon.offset(set, -ERR, 8)
+}
+
+priv fn transition(mut c: Check, rigid: Vec<Vec<pcbnew.polygon.Point>>, flex: Vec<Vec<pcbnew.polygon.Point>>) {
+    let by = nm(c.s.limits.transition)
+    if by <= 0 || flex.is_empty() || rigid.is_empty() { return }
+    let zone = area(pcbnew.shapes.join(pcbnew.shapes.both(grown(rigid, by), flex), pcbnew.shapes.both(grown(flex, by), rigid)))
+    if zone.rings.is_empty() { return }
+    let near = mm(c.s.limits.transition)
+    let ids = c.tracks.filter { i => c.b.items[i].kind == .Via }.map { i => i }
+    ids.append_cloned(c.pads)
+    for i in ids {
+        if !pcbnew.shapes.solid(meet(zone, c.whole(i))) { continue }
+        let what = if c.b.items[i].kind == .Via { "via" } else { "pad ${c.pad_name(i)}" }
+        let at = c.b.items[i].at
+        c.say("flex_transition_keepout", "$what within $near mm of rigid-flex boundary", at, [i], -1)
+    }
+}
+
+/// Tracks cross a bend at a right angle, and neighbouring layers do not run on top of each other in it.
+priv fn crossings(mut c: Check, s: Strip) {
+    let bend = c.s.bends[s.bend].clone()
+    let code = "flex_bend_crossing_angle"
+    let ax = (bend.end.x - bend.start.x).to_f64()
+    let ay = (bend.end.y - bend.start.y).to_f64()
+    let width = pcbnew.structure.strip_mm(bend, pcbnew.structure.bend_mm(c.s, bend)) * 1000000.0
+    let inside: Vec<(u64, Vec<Vec<pcbnew.polygon.Point>>)> = []
+    for i in c.tracks.clone() {
+        let it = c.b.items[i].clone()
+        if it.kind == .Via || !pcbnew.geom.box_hits(it.bb, s.shape.bb) { continue }
+        let hit = meet(s.shape, c.track(i))
+        if !pcbnew.shapes.solid(hit) { continue }
+        let at = anchor(hit, it.at)
+        inside.push((i, move hit))
+        let dx = (it.end.x - it.at.x).to_f64()
+        let dy = (it.end.y - it.at.y).to_f64()
+        let len = std.f64.hypot(dx, dy)
+        if len <= 0.0 { continue }
+        let angle = std.f64.acos(std.f64.min(1.0, std.f64.abs(dx * ax + dy * ay) / (len * std.f64.hypot(ax, ay)))) * 180.0 / PI
+        if it.kind == .Arc {
+            c.say(code, "arc track inside bend ${bend.id}; cross bends with straight perpendicular segments", at, [i], -1)
+        } else if angle + 0.000001 < c.s.limits.crossing {
+            let text = "track crosses bend ${bend.id} at ${std.text.fmt_f64_fixed_ties_even(angle, 1)} deg, minimum ${std.text.fmt_f64_fixed_ties_even(c.s.limits.crossing, 1)} deg"
+            c.say(code, text, at, [i], -1)
+        }
+    }
+    if !c.s.limits.stacked { return }
+    let .Some(k) = stack_of(c.s, bend.owner) else { return }
+    let foils: Vec<(i64, i64)> = []
+    for l in c.s.stacks[k].layers { if l.copper >= 0 { foils.push((l.z, l.copper)) } }
+    foils.sort()
+    for n in 1..foils.len() {
+        let (_, la) = foils[n - 1]
+        let (_, lb) = foils[n]
+        for one in inside {
+            let (i, sa) = one
+            if own_layer(c.b, i) != la { continue }
+            for two in inside {
+                let (j, sb) = two
+                if own_layer(c.b, j) != lb { continue }
+                let both = pcbnew.shapes.both(sa, sb)
+                let limit = 0.25 * std.num.max(c.b.items[i].width, c.b.items[j].width).to_f64() * width
+                if both.is_empty() || pcbnew.shapes.area(both) <= limit { continue }
+                let text = "${c.b.names[la.to_u64()]} and ${c.b.names[lb.to_u64()]} tracks stacked in bend ${bend.id}; stagger them"
+                let at = anchor(both, c.b.items[i].at)
+                c.say("flex_stacked_copper", text, at, [i, j], la)
+            }
+        }
+    }
+}
+
+priv fn openings(mut c: Check) {
+    let margin = nm(c.s.limits.opening)
+    for x in c.s.coverlays.clone() {
+        let film = pcbnew.shapes.rings(x.coverage)
+        for o in x.openings { film = pcbnew.shapes.less(film, pcbnew.shapes.rings(o)) }
+        let cover = area(move film)
+        // The film lies on the outermost copper of its region's stack.
+        let layer = if x.top { 0 } else { 2 }
+        for r in c.s.regions {
+            if r.id != x.owner { continue }
+            let .Some(k) = pcbnew.structure.stack_at(c.s, r) else { continue }
+            let best: Option<i64> = .None
+            for l in c.s.stacks[k].layers {
+                if l.copper < 0 { continue }
+                let better = if best is .Some(z) { if x.top { l.z > z } else { l.z < z } } else { true }
+                if better { best = .Some(l.z); layer = l.copper }
+            }
+        }
+        for i in c.pads.clone() {
+            let it = c.b.items[i].clone()
+            if !pcbnew.board.has(it.layers, layer.to_u64()) || c.b.pads[it.sub].kind == .Unplated { continue }
+            let hit = meet(cover, copper(c.b.geo, pcbnew.drc.on_layer(c.b, i, layer.to_u64()), margin))
+            if !pcbnew.shapes.solid(hit) { continue }
+            let text = "pad ${c.pad_name(i)} needs a coverlay ${x.id} opening at least ${mm(c.s.limits.opening)} mm larger"
+            c.say("flex_coverlay_opening", text, anchor(hit, it.at), [i], layer)
+        }
+    }
+}
+
+priv fn stiffeners(mut c: Check, strips: Vec<Strip>) {
+    let by = nm(c.s.limits.stiffener)
+    let code = "flex_stiffener_clearance"
+    let around: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+    for s in strips { around.push(grown(s.shape.rings, by)) }
+    let list = c.s.stiffeners.clone()
+    for k in 0..list.len() {
+        let x = list[k].clone()
+        let shape = pcbnew.shapes.rings(x.shape)
+        let corner = pcbnew.geom.pt(x.shape.outline[0].x, x.shape.outline[0].y)
+        for o in 0..k {
+            if list[o].top != x.top { continue }
+            let hit = pcbnew.shapes.both(shape, pcbnew.shapes.rings(list[o].shape))
+            if pcbnew.shapes.solid(hit) { c.say(code, "stiffeners ${list[o].id} and ${x.id} overlap on the same side", anchor(hit, corner), [], -1) }
+        }
+        let spill = pcbnew.shapes.less(shape, shape_of(c.s, x.owner))
+        if pcbnew.shapes.solid(spill) { c.say(code, "stiffener ${x.id} extends outside its region", anchor(spill, corner), [], -1) }
+        for n in 0..strips.len() {
+            let hit = pcbnew.shapes.both(shape, around[n])
+            if !pcbnew.shapes.solid(hit) { continue }
+            let text = "stiffener ${x.id} within ${mm(c.s.limits.stiffener)} mm of bend ${c.s.bends[strips[n].bend].id}"
+            c.say(code, text, anchor(hit, corner), [], -1)
+        }
+    }
+}
+
+priv fn teardrops(mut c: Check, flex: Vec<Vec<pcbnew.polygon.Point>>) {
+    let drops: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+    for _ in 0..64 { drops.push([]) }
+    for i in 0..c.b.items.len() {
+        if c.b.items[i].kind != .Zone { continue }
+        let z = c.b.zones[c.b.items[i].sub].clone()
+        if !z.teardrop { continue }
+        let rings = pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: if z.outline.is_empty() { [] } else { z.outline[0].map { p => pcbnew.polygon.point(p.x, p.y) } } })
+        for l in 0..64 {
+            if !pcbnew.board.has(c.b.items[i].layers, l) { continue }
+            let next = pcbnew.shapes.join(drops[l], rings)
+            drops[l] = move next
+        }
+    }
+    let told: Set<(u64, u64)> = Set.new()
+    let area_of = pcbnew.shapes.pieces(flex)
+    let lands = c.tracks.filter { i => c.b.items[i].kind == .Via }.map { i => i }
+    lands.append_cloned(c.pads)
+    for t in c.tracks.clone() {
+        let it = c.b.items[t].clone()
+        if it.kind == .Via { continue }
+        let l = pcbnew.drc.low(it.layers)
+        for end in [it.at, it.end] {
+            for i in lands {
+                let land = c.b.items[i].clone()
+                if land.net != it.net || !pcbnew.board.has(land.layers, l) { continue }
+                if !pcbnew.geom.box_hits(land.bb, pcbnew.geom.box_add(pcbnew.geom.box_empty(), end, 0)) || !touches(c.b, i, end) { continue }
+                if c.drops.contains(land.uuid) || told.contains((i, l)) { continue }
+                let at = pcbnew.polygon.point(land.at.x, land.at.y)
+                if !area_of.any({ p => pcbnew.shapes.holds(p, at) }) { continue }
+                let shape = copper(c.b.geo, pcbnew.drc.on_layer(c.b, i, l), it.width / 2)
+                if pcbnew.shapes.solid(pcbnew.shapes.both(shape, drops[l])) { continue }
+                told.insert((i, l))
+                let what = if land.kind == .Via { "via" } else { "pad" }
+                c.say("flex_missing_teardrop", "track meets $what on flex without a teardrop", land.at, [i, t], l.to_i64())
+            }
+        }
+    }
+}
+
+/// A point on the copper of any layer or in the hole.
+priv fn touches(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.P) -> bool {
+    let it = b.items[i]
+    for s in it.shapes { if pcbnew.drc.near_point(b, s.span, p, 0) { return true } }
+    it.hr > 0 && pcbnew.geom.point_seg(p, it.ha, it.hb).d <= it.hr.to_f64()
+}
+
+/// UUIDs of pads and vias with `(teardrops (enabled yes))`.
+pub fn with_teardrops(src: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let n = kicad_sexpr.parse(src) catch { _ => return out }
+    let i: u64 = 1
+    while i < n.len() {
+        if !n[i].list { i += 1; continue }
+        let head: view str = src[n[i + 1].start..n[i + 1].end]
+        if head != "footprint" && head != "pad" && head != "via" { i = n[i].after; continue }
+        if head != "footprint" {
+            if kicad_sexpr.child(src, n, i, "teardrops") is .Some(t) {
+                let on = if kicad_sexpr.child(src, n, t, "enabled") is .Some(e) { src[n[e + 2].start..n[e + 2].end] == "yes" } else { false }
+                if on { if kicad_sexpr.child(src, n, i, "uuid") is .Some(u) {
+                    let raw = src[n[u + 2].start..n[u + 2].end].clone()
+                    out.insert(raw.replace("\"", "").clone())
+                } }
+            }
+            i = n[i].after
+            continue
+        }
+        // Into the footprint: its pads follow.
+        i += 2
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Request { json: std.json.Value = .Null, board: str = "", min_radius_mm: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct Row { code: str = "", message: str = "", x_mm: f64 = 0.0, y_mm: f64 = 0.0, item_ids: Vec<str> = [], layer: i64 = 0 }
+
+@derive(std.Json)
+priv struct Reply { violations: Vec<Row> = [], error: str = "" }
+
+/// `rigid_flex.drc`: `json` is the construction, `board` the text of the board file.
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op != "rigid_flex.drc" { return .None }
+    let r = std.json.decode<Request>(input)?
+    let reply = try {
+        if r.min_radius_mm is .Some(v) { if !(v >= 0.0) || !std.f64.is_finite(v) { fail pcbnew.structure.Bad { why: "Invalid minimum radius" } } }
+        let s = pcbnew.structure.parse(r.json)?
+        let found = check(pcbnew.board.parse(r.board)?, s, with_teardrops(r.board), r.min_radius_mm)
+        Reply { violations: found.map { v => Row {
+            code: v.code.clone(), message: v.message.clone(), item_ids: v.items.clone(), layer: v.layer
+            x_mm: v.at.x.to_f64() * 0.000001, y_mm: v.at.y.to_f64() * 0.000001
+        } } }
+    } catch {
+        pcbnew.structure.Bad { why } => Reply { error: why.clone() }
+        pcbnew.board.Bad { why } => Reply { error: why.clone() }
+    }
+    .Some(std.json.encode(reply))
+}

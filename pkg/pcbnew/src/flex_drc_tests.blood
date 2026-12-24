@@ -1,0 +1,60 @@
+namespace pcbnew.flex_drc
+
+priv fn rect(x: i64, y: i64, w: i64, h: i64) -> pcbnew.shapes.Poly {
+    let m: i64 = 1000000
+    pcbnew.shapes.Poly { outline: [pcbnew.polygon.point(x * m, y * m), pcbnew.polygon.point((x + w) * m, y * m)
+        pcbnew.polygon.point((x + w) * m, (y + h) * m), pcbnew.polygon.point(x * m, (y + h) * m)] }
+}
+
+/// A 40 x 20 mm two-layer flex board with a 90 degree bend at x = 20 that curves to the right.
+priv fn ribbon() -> pcbnew.structure.Structure {
+    let bend = pcbnew.structure.Bend {
+        id: "b", owner: "f", start: pcbnew.polygon.point(20000000, 0), end: pcbnew.polygon.point(20000000, 20000000)
+        angle: 90.0, radius: 1.0, left: false
+    }
+    pcbnew.structure.Structure {
+        stacks: [pcbnew.structure.Stack { id: "s", name: "s", flex: true, copper: [0, 2]
+            materials: [pcbnew.structure.Material { id: "t", category: "copper", thickness: 18000 }
+                pcbnew.structure.Material { id: "pi", category: "dielectric", thickness: 50000 }
+                pcbnew.structure.Material { id: "u", category: "copper", thickness: 18000 }]
+            layers: [pcbnew.structure.Layer { material: "t", copper: 0, z: 68000 }, pcbnew.structure.Layer { material: "pi", z: 18000 }
+                pcbnew.structure.Layer { material: "u", copper: 2 }] }]
+        regions: [pcbnew.structure.Region { id: "f", name: "f", stack: "s", shape: rect(0, 0, 40, 20) }]
+        bends: [move bend], unknown: std.json.object().finish()
+    }
+}
+
+priv fn codes(items: str, s: pcbnew.structure.Structure) -> Vec<str> fails { pcbnew.board.Bad } {
+    let text = "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (gr_rect (start 0 0) (end 40 20) (stroke (width 0.1)) (layer \"Edge.Cuts\") (uuid \"e\")) $items)"
+    let out = check(pcbnew.board.parse(text)?, s, with_teardrops(text), .None).map { v => v.code.clone() }
+    out.sort()
+    out
+}
+
+test "a square crossing is fine, a slanted track and a via in the bend are not" {
+    assert codes("(segment (start 10 5) (end 30 5) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"a\"))", ribbon())?.is_empty()
+    let bad = "(segment (start 10 5) (end 30 15) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"a\")) (via (at 20.5 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"v\"))"
+    assert codes(bad, ribbon())? == ["flex_bend_crossing_angle", "flex_bend_keepout"]
+}
+
+test "tracks on both faces of a bend must not run on top of each other" {
+    let pair = "(segment (start 10 5) (end 30 5) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"a\")) (segment (start 10 5) (end 30 5) (width 0.2) (layer \"B.Cu\") (net \"A\") (uuid \"b\"))"
+    assert codes(pair, ribbon())? == ["flex_stacked_copper"]
+    let s = ribbon()
+    s.limits.stacked = false
+    assert codes(pair, s)?.is_empty()
+}
+
+test "regions cover the board, and copper stays on layers its region has" {
+    let s = ribbon()
+    s.regions[0].shape = rect(0, 0, 39, 20)
+    assert codes("(segment (start 30 5) (end 39.5 5) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"a\"))", s)? == ["flex_structure", "flex_structure"]
+}
+
+test "a track joins a pad on flex with a teardrop, when asked for" {
+    let s = ribbon()
+    s.limits.teardrops = true
+    let via = "(segment (start 5 5) (end 10 5) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"a\")) (via (at 5 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") EXTRA (net \"A\") (uuid \"v\"))"
+    assert codes(via.replace("EXTRA", ""), s)? == ["flex_missing_teardrop"]
+    assert codes(via.replace("EXTRA", "(teardrops (enabled yes))"), s)?.is_empty()
+}

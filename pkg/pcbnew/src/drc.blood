@@ -694,7 +694,8 @@ const QUIET: [str; 9] = [
     "missing_courtyard", "footprint_filters_mismatch", "footprint_type_mismatch"
     "tuning_profile_track_geometries", "track_not_centered_on_via", "", "", "", ""
 ]
-const SOFT: [str; 24] = [
+const SOFT: [str; 27] = [
+    "flex_bend_crossing_angle", "flex_stacked_copper", "flex_missing_teardrop"
     "missing_tuning_profile"
     "generic_warning"
     "holes_co_located", "hole_to_hole", "track_dangling", "via_dangling", "copper_outside_board"
@@ -907,7 +908,8 @@ priv fn sizes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
                 range(mut log, run, s, b, "via_diameter", i, f, e.1, e.1, it.at, e.0)
                 let g = pcbnew.rules.find(r, b, .Annular, i, NONE, e.0)
                 let ring = e.1 / 2 - b.vias[it.sub].drill / 2
-                range(mut log, run, s, b, "annular_width", i, g, ring, ring, it.at, e.0)
+                let distance = if ring < 0 { -ring } else { ring }
+                range(mut log, run, s, b, "annular_width", i, g, distance, distance, it.at, e.0)
             }
             let kind = if b.vias[it.sub].kind == .Micro { "microvia_drill_out_of_range" } else { "drill_out_of_range" }
             let d = b.vias[it.sub].drill
@@ -954,7 +956,13 @@ priv fn ring_of_pad(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         let dy = p.size.y - p.drill.y
         let ring = std.num.min(dx, dy) / 2
         if ring < 0 { ring = -ring }
-        if simple && !near.is_empty() && !cut && !covered {
+        let axial: i64 = -1
+        if !p.normal && near.is_empty() {
+            for part in it.shapes { if pcbnew.board.has(part.mask,e.0) { axial = part.ring } }
+        }
+        if axial >= 0 {
+            ring = axial
+        } else if simple && !near.is_empty() && !cut && !covered {
             // Same-number pads only add copper; a round pad keeps its own ring.
             if p.shape != .Circle && f.min is .Some(m) { if ring >= m { continue } }
             if p.shape != .Circle { ring = united_ring(b, i, near, e.0) }
@@ -1045,8 +1053,14 @@ priv fn rim(b: pcbnew.board.Board, q: pcbnew.geom.Prim) -> Vec<pcbnew.geom.P> {
         if r > 0.0 {
             for k in 0..64 {
                 let a = k.to_f64() * 0.09817477042468103
-                out.push(pcbnew.geom.pt(u.x + pcbnew.geom.round(a.cos() * r), u.y + pcbnew.geom.round(a.sin() * r)))
-                out.push(pcbnew.geom.pt(v.x + pcbnew.geom.round(a.cos() * r), v.y + pcbnew.geom.round(a.sin() * r)))
+                // Only the outward semicircles belong to the rim of an oval.
+                let dot = a.cos()*(v.x-u.x).to_f64()+a.sin()*(v.y-u.y).to_f64()
+                if q.len != 2 || dot <= 0.0 {
+                    out.push(pcbnew.geom.pt(u.x + pcbnew.geom.round(a.cos() * r), u.y + pcbnew.geom.round(a.sin() * r)))
+                }
+                if q.len != 2 || dot >= 0.0 {
+                    out.push(pcbnew.geom.pt(v.x + pcbnew.geom.round(a.cos() * r), v.y + pcbnew.geom.round(a.sin() * r)))
+                }
             }
         }
     }
@@ -1576,7 +1590,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
     let far = std.num.max(s.far.edge, s.far.silk)
     for i in on {
         let it = b.items[i]
-        if it.kind == .Footprint || it.shapes.is_empty() { continue }
+        if it.kind == .Footprint || (it.shapes.is_empty() && it.visual.len == 0) { continue }
         let cu = it.layers & pcbnew.board.copper_mask(b.copper) != 0 && !(it.kind == .Pad && bare_hole(b, i))
         let silk = pcbnew.board.has(it.layers, pcbnew.board.F_SILK) || pcbnew.board.has(it.layers, pcbnew.board.B_SILK)
         if !cu && !silk { continue }
@@ -1626,7 +1640,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             }
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
-            let inside = false
+            let inside = it.visual.len > 0 && pcbnew.outline.gap(b.geo,s.outline,it.visual,0).d == 0.0
             for part in it.shapes {
                 if pcbnew.outline.gap(b.geo, s.outline, part.span, 0).d == 0.0 { inside = true }
             }
@@ -1705,7 +1719,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let custom = pcbnew.rules.has_rules(r, .Disallow)
     for i in on {
         let it = b.items[i]
-        if (it.kind is .Text | .Field | .TextBox | .Dimension | .Other) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
+        if ((it.kind is .Text | .Field | .TextBox | .Dimension) || it.plotted_annotation) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
             add(mut log, b, s, single("text_on_edge_cuts", i, it.at, pcbnew.board.EDGE))
         }
         if it.kind == .Zone {

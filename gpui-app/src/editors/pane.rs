@@ -12,7 +12,7 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -1899,18 +1899,7 @@ impl KicadBloodPane {
                     self.ask(Ask::Part, "");
                 }
             }
-            UpdatePcb => {
-                let sch = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic too")?;
-                if sch.doc.dirty() {
-                    return Err("Save the schematic first".into());
-                }
-                let path = sch.doc.path().to_owned();
-                if !self.sheets.contains_key(&EditorMode::Pcb) {
-                    return Err("Open the board too".into());
-                }
-                self.enter(EditorMode::Pcb, cx);
-                self.apply(&[Edit::UpdateFromSchematic { path }])?;
-            }
+            UpdatePcb => self.open_update_pcb_dialog(),
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
@@ -3347,51 +3336,85 @@ impl KicadBloodPane {
 
     fn open_update_pcb_dialog(&mut self) {
         self.update_pcb_dialog.is_open = true;
-        if let (Some(sch), Some(pcb)) = (
-            self.schematic_root_path(),
-            self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.path().to_path_buf()),
-        ) {
-            match schematic_dialogs::compute_sync_preview(&sch, &pcb) {
-                Ok(diffs) => self.update_pcb_dialog.diffs = diffs,
-                Err(e) => self.update_pcb_dialog.status = Some(e),
-            }
+        self.refresh_update_preview();
+    }
+
+    /// What the update would do to the board, from the schematic as it is saved.
+    fn plan_board_update(&mut self) -> Result<BoardUpdate, String> {
+        let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?;
+        // The board's own schematic, open or not.
+        let own = board.doc.path().with_extension("kicad_sch");
+        let root = if own.is_file() { own } else { self.schematic_root_path().ok_or("This board has no schematic beside it")? };
+        if self.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| s.doc.dirty()) {
+            return Err("Save the schematic first".into());
         }
+        let options = self.update_pcb_dialog.options;
+        let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
+        board.doc.plan_update(&root, options)
+    }
+    fn refresh_update_preview(&mut self) {
+        let made = self.plan_board_update();
+        let dialog = &mut self.update_pcb_dialog;
+        (dialog.lines, dialog.warnings, dialog.status) = match made {
+            Ok(plan) => (plan.lines, plan.warnings, None),
+            Err(why) => (vec![], vec![], Some(why)),
+        };
+    }
+
+    /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
+    fn update_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let plan = self.plan_board_update()?;
+        if plan.lines != self.update_pcb_dialog.lines {
+            return Err("The board or the schematic changed. Look at the new list, then update".into());
+        }
+        if plan.lines.is_empty() {
+            return Err("The board matches the schematic".into());
+        }
+        let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
+        let made = board.doc.update_board(plan)?;
+        board.shared.record(HUMAN_ACTOR_ID, "update from schematic", vec![]);
+        board.tools.set_mode(Mode::Select);
+        board.tools.selection = made.into_iter().collect();
+        self.message = Some(format!("Board updated: {}", self.update_pcb_dialog.summary()));
+        self.enter(EditorMode::Pcb, cx);
+        self.refresh(EditorMode::Pcb)
     }
 
     fn handle_update_pcb_action(
         &mut self,
         action: UpdatePcbAction,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let options = &mut self.update_pcb_dialog.options;
         match action {
             UpdatePcbAction::Close => {
                 self.update_pcb_dialog.is_open = false;
                 self.refocus = true;
             }
             UpdatePcbAction::ToggleRelinkByRef => {
-                self.update_pcb_dialog.options.relink_by_reference =
-                    !self.update_pcb_dialog.options.relink_by_reference;
+                options.relink = !options.relink;
+                self.refresh_update_preview();
             }
             UpdatePcbAction::ToggleDeleteExtra => {
-                self.update_pcb_dialog.options.delete_extra_footprints =
-                    !self.update_pcb_dialog.options.delete_extra_footprints;
+                options.delete_extra = !options.delete_extra;
+                self.refresh_update_preview();
             }
             UpdatePcbAction::ToggleReplaceFootprints => {
-                self.update_pcb_dialog.options.replace_footprints =
-                    !self.update_pcb_dialog.options.replace_footprints;
+                options.replace = !options.replace;
+                self.refresh_update_preview();
             }
-            UpdatePcbAction::RunUpdatePcb => {
-                self.update_pcb_dialog.is_open = false;
-                self.refocus = true;
-                self.run(Command::UpdatePcb, window, cx);
-                return;
-            }
-            UpdatePcbAction::RunBackAnnotate => {
-                self.update_pcb_dialog.is_open = false;
-                self.refocus = true;
-                self.message = Some("Geographic back-annotation queued from PCB layout".into());
-            }
+            UpdatePcbAction::RunUpdatePcb => match self.update_board(cx) {
+                Ok(()) => {
+                    self.update_pcb_dialog.is_open = false;
+                    self.refocus = true;
+                    self.sync();
+                }
+                Err(why) => {
+                    self.refresh_update_preview();
+                    self.update_pcb_dialog.status = Some(why);
+                }
+            },
         }
         cx.notify();
     }
