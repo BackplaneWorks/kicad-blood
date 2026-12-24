@@ -697,6 +697,7 @@ pub struct Run {
     /// Changed items; empty for a whole run.
     hot: Vec<u64>
     drawing_only: bool = false
+    outline_edit: bool = false
     fixed_edges: bool = false
     sliver_layers: u64 = NONE
     sliver_area: Option<pcbnew.geom.Box2> = .None
@@ -731,6 +732,12 @@ pub fn paired(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || ru
 /// board before the change for which this holds are to be dropped; the run lists their successors.
 pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     if run.drawing_only {
+        if run.outline_edit {
+            let k: view str = v.kind
+            if k == "invalid_outline" || k == "creepage" || k == "copper_outside_board" ||
+                k == "copper_edge_clearance" || k == "silk_edge_clearance" ||
+                k == "silk_overlap" || k == "silk_over_copper" { return true }
+        }
         // The check always appends these diagnostics independently of scope.
         if v.kind == "missing_tuning_profile" || v.kind == "net_chain_tuning_profiles" { return true }
         for i in v.items { if is_hot(run, i) { return true } }
@@ -829,8 +836,15 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
     let run = Run { whole: true, hot: [], area: pcbnew.geom.box_empty(), nets: Map.new(), air: Map.new(), pads: Map.new() }
     let c = change ?? return run
     if s.remote { return run }
-    // The board edge decides about every item.
-    for i in c.items { if b.items[i].kind == .Shape && b.items[i].layers & EDGES != 0 { return run } }
+    // A board outline can change containment anywhere, but translating
+    // a standalone edge does not change the copper or its connectivity.
+    for i in c.items {
+        let it = b.items[i]
+        if it.kind != .Shape || it.layers & EDGES == 0 { continue }
+        if !c.translation_only || c.removed_area || c.items.len() != 1 || s.spatial ||
+            it.fp != NONE || it.layers & ~EDGES != 0 { return run }
+        run.outline_edit = true
+    }
     run.whole = false
     // A contact-preserving route refit changes neither the board outline
     // nor the edge rules on stationary geometry. Keep those findings even
@@ -856,7 +870,7 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
     // pad contacts nor courtyards. Keep spatial rule dependencies broad.
     let drawing = c.translation_only && !c.removed_area && !c.items.is_empty() && !s.spatial
     for i in c.items {
-        if !independent_drawing(b.items[i]) { drawing = false }
+        if !run.outline_edit && !independent_drawing(b.items[i]) { drawing = false }
     }
     let broad = c.removed_area
     let poured = false
@@ -1051,6 +1065,7 @@ pub fn both(kind: str, i: u64, j: u64, at: pcbnew.geom.P, layer: u64) -> Violati
 pub struct Schedule {
     pub run: Run
     pub jobs: Vec<Job>
+    outline_items: Vec<u64>
     air_order: Vec<u64>
     priority_job: u64
     widths: Vec<i64>
@@ -1083,13 +1098,18 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
         pads = run.pads.keys()
         pads.sort()
     }
+    // Both edge clearance and silkscreen overlap use global containment.
+    let outline_items: Vec<u64> = []
+    if run.outline_edit {
+        for i in 0..b.items.len() { outline_items.push(i) }
+    }
     let jobs: Vec<Job> = []
     let air_order: Vec<u64> = []
     let priority_job: u64 = 0
     let widths: Vec<i64> = if run.drawing_only { [] } else { width_limits(s, b) }
     for p in 0..PARTS {
-        // Art on a technical layer cannot change copper or board topology.
-        if run.drawing_only && p >= ONCE { continue }
+        // Only outline validation and creepage need board-wide jobs after an edge move.
+        if run.drawing_only && p >= ONCE && !(run.outline_edit && (p == OUTLINE_JOB || p == CREEPAGE_JOB)) { continue }
         if p == CLUSTERS && !run.whole {
             priority_job = jobs.len()
             if !run.all_air && run.air.len() > 1 {
@@ -1131,6 +1151,7 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
             continue
         }
         let n = if p == POURS || p == HOLES { on.len() } else if p == THERMALS { pads.len() } else { around.len() }
+        if run.outline_edit && (p == EDGE_JOB || p == SILK_JOB) { n = outline_items.len() }
         if p >= ONCE { n = 1 }
         let step = if p == POURS || p >= ONCE { 1 } else { 256 }
         let from: u64 = 0
@@ -1141,7 +1162,7 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
             from = end
         }
     }
-    Schedule { air_order: move air_order, priority_job, widths: move widths, run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
+    Schedule { outline_items: move outline_items, air_order: move air_order, priority_job, widths: move widths, run: move run, jobs: move jobs, on: move on, around: move around, pads: move pads }
 }
 
 pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
@@ -1157,7 +1178,7 @@ pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<V
         connection_width(mut log, plan.run, s, b, plan.widths, j.from)
         return log
     }
-    let list: [u64] = if j.part == PAIRS { s.pair_sets[j.from] } else if j.part == POURS || j.part == HOLES { plan.on } else if j.part == THERMALS { plan.pads } else { plan.around }
+    let list: [u64] = if plan.run.outline_edit && (j.part == EDGE_JOB || j.part == SILK_JOB) { plan.outline_items } else if j.part == PAIRS { s.pair_sets[j.from] } else if j.part == POURS || j.part == HOLES { plan.on } else if j.part == THERMALS { plan.pads } else { plan.around }
     work(plan.run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
 }
 
@@ -1229,6 +1250,10 @@ pub struct Job { pub part: u64, from: u64, end: u64 }
 const PARTS: u64 = 21
 const HOLES: u64 = 2
 const POURS: u64 = 4
+const EDGE_JOB: u64 = 5
+const SILK_JOB: u64 = 10
+const OUTLINE_JOB: u64 = 17
+const CREEPAGE_JOB: u64 = 20
 const THERMALS: u64 = 12
 /// From here on jobs consume complete lists, including per-pair and per-layer jobs.
 const CLUSTERS: u64 = 14
@@ -1248,19 +1273,19 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
             physical(mut log, run, s, b, on)
         }
         POURS => pour_gaps(mut log, run, s, b, on)
-        5 => edge_gaps(mut log, run, s, b, on)
+        EDGE_JOB => edge_gaps(mut log, run, s, b, on)
         6 => courtyards(mut log, run, s, b, on)
         7 => keepouts(mut log, run, s, b, on)
         8 => asserts(mut log, run, s, b, on)
         9 => loose_ends(mut log, run, s, b, on)
-        10 => silk(mut log, run, s, b, on)
+        SILK_JOB => silk(mut log, run, s, b, on)
         11 => masks(mut log, run, s, b, on)
         THERMALS => thermals(mut log, run, s, b, on)
         13 => pcbnew.parts.items(mut log, run, s, b, on)
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
         18 => layer_slivers(mut log, s, b, on, run.sliver_layers, if run.whole { .None } else { .Some(run.sliver_area ?? run.area) })
-        20 => creepage(mut log, s, b)
+        CREEPAGE_JOB => creepage(mut log, s, b)
         _ => outline_ok(mut log, run, s, b)
     }
     log
@@ -2533,7 +2558,7 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         if it.layers & 160 == 0 || it.shapes.is_empty() || hidden_text(b, i) || pcbnew.board.is_cell(b, i) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         // The silk side of a pair leads, so look from every silk item near the change.
-        let mine_on = live(run, b, i)
+        let mine_on = run.outline_edit || live(run, b, i)
         let near = pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far))
         for side in 0..2 {
             let first: u64 = if side == 0 { 5 } else { 7 }

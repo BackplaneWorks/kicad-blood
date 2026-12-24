@@ -52,8 +52,12 @@ def check(server, oracle, board, decline):
             for key in ("items", "extensions"):
                 sidecar.write_text(json.dumps({key: {"root": {"board_structure": {"regions": [{}]}}}}))
                 client.ask("Export", format="gerbers", layers=["F.Cu"], want="AS_BAD_REQUEST")
-            sidecar.write_text(json.dumps({"board_structure": "", "viewer_folded_view": False}))
-            assert client.ask("Export", format="gerbers", layers=["F.Cu"])["files"]
+            cleared = {"root": {"board_structure": None}}
+            stale = {"root": {"board_structure": {"regions": [{}]}}}
+            for metadata in ({"board_structure": "", "viewer_folded_view": False},
+                             {"items": cleared}, {"extensions": cleared, "items": stale}):
+                sidecar.write_text(json.dumps(metadata))
+                assert client.ask("Export", format="gerbers", layers=["F.Cu"])["files"]
             print(board.name, len(files), "plots matched and job paths verified")
         finally:
             client.send("kiapi.backplane.Shutdown")
