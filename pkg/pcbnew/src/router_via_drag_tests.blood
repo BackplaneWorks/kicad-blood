@@ -247,3 +247,58 @@ test "via drag enforces inner diameter minimum and rejects zero copper on a laye
     let other = snapshot(move invalid)
     assert preview_via_drag(mut other,0,p,"","",false).is_none()
 }
+
+priv fn stack_pair(extra: str) -> str {
+    let lower = r#"(via micro (at 1 1) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#
+    partial_via("micro","$lower $extra")
+}
+
+test "stack drag checks the companion layer and restores the snapshot after refusal" {
+    let src = stack_pair(r#"(segment (start 3 0) (end 3 2) (width 0.2) (layer "In2.Cu") (net "B") (uuid "blocker"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    assert preview_stack_drag(mut snap,0,pt(3000000,1000000),"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
+    let p = pt(1500000,1000000)
+    assert preview_via_drag(mut snap,0,p,"","",true).is_none()
+    let .Some(plan) = preview_stack_drag(mut snap,0,p,"","") else { assert false; return }
+    assert plan.companions.len() == 1
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let hold = pcbnew.coedit.RegionLease { lease_id:"lower",actor_id:"",
+        bbox:pcbnew.coedit.BBoxNm.from_rect(900000,900000,1100000,1100000),layer_mask:64,held_uuids:[] }
+    assert reg.acquire(hold)
+    assert via_drag_delta(snap,plan,"bot",0,[],reg).is_none()
+    assert reg.release("lower")
+    assert via_drag_delta(snap,plan,"bot",0,[],reg).is_some()
+}
+
+test "stack drag moves one shared landing trace once from either seed" {
+    let src = stack_pair(r#"(segment (start 1 1) (end 5 1) (width 0.2) (layer "In1.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(2000000,1000000)
+    for i in 0..2u64 {
+        let .Some(plan) = preview_stack_drag(mut snap,i,p,"","") else { assert false; return }
+        assert plan.tracks.removed.len() == 1 && plan.tracks.changed.len() == 1
+        assert plan.tracks.changed[0].b == p && plan.tracks.changed[0].trace.layers == 16
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,["20000000-0000-4000-8000-000000000001"],reg) else { assert false; return }
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+        assert after.items.len() == 3
+        for it in after.items { assert it.at == plane(p) || it.end == plane(p) }
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+}
+
+test "stack drag rejects locked or electrically inconsistent companions" {
+    let src = stack_pair("")
+    for text in [src.replace("(size 0.6) (drill 0.3) (layers \"In1.Cu\"", "(locked yes) (size 0.6) (drill 0.3) (layers \"In1.Cu\""),
+                 src.replace("\"In2.Cu\") (net \"A\")","\"In2.Cu\") (net \"B\")")] {
+        let b = pcbnew.board.parse(text)?
+        let snap = snapshot(move b)
+        assert preview_stack_drag(mut snap,0,pt(2000000,2000000),"","").is_none()
+    }
+}
