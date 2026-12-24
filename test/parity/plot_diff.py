@@ -8,7 +8,10 @@ number of times, to the last printed digit. A text counts as one shape, with its
 hidden string and all its strokes. The order of shapes is KiCad's own R-tree order,
 so it is checked by the picture instead: overlapping shapes in another order give
 other pixels. Which of two crossing wires is on top follows from that order alone, so
-up to ORDER pixels a page may differ when every shape matches; they are still reported. PDF:
+up to ORDER pixels a page may differ when every shape matches; they are still reported.
+A filled polygon without an edge may start at another of its points, since Clipper picks
+that by the order of its sweep and it draws nothing; all its points must follow in the
+same order and the same direction. PDF:
 the same comparison on each page's drawing operators, with the glyphs they draw, and the
 links, menus, bookmarks and document facts.
 """
@@ -27,6 +30,7 @@ BOARDS = {
     "FM1": J / "MVAVE_FM1/boards/fm1_main/fm1_main",
 }
 LAYERS = "F.Cu,B.Cu,F.Silkscreen,F.Mask,F.Fab,Edge.Cuts"
+MORE = "In1.Cu,B.Silkscreen,B.Mask,F.Paste,B.Paste,B.Fab,F.Courtyard,User.Drawings,User.Comments,Edge.Cuts"
 CASES = {
     "sch-svg": lambda b, out: ["sch", "export", "svg", "-o", f"{out}/", f"{b}.kicad_sch"],
     "sch-pdf": lambda b, out: ["sch", "export", "pdf", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
@@ -35,6 +39,7 @@ CASES = {
                                     "--exclude-pdf-metadata", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "sch-pdf-menus": lambda b, out: ["sch", "export", "pdf", "--exclude-pdf-hierarchical-links", "-o", f"{out}/sch.pdf", f"{b}.kicad_sch"],
     "pcb-svg": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
+    "pcb-svg-back": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", MORE, "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Cu,F.Mask,F.Silkscreen,Edge.Cuts",
                                "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
 }
@@ -47,6 +52,15 @@ ORDER = 64
 TOKEN = re.compile(r'<g style="(?P<style>[^"]*)"[^>]*>|(?P<text><g class="stroked-text">.*?</g>)'
                    r'|(?P<hidden>(?:<g transform="[^"]*">\n)?<text .*?</text>\n(?:</g>\n)?)'
                    r'|(?P<image><image .*?/>)|(?P<shape><(?:path|circle|rect|line) .*?/>)', re.S)
+
+
+RING = re.compile(r'(<path style="fill:#[^"]*stroke:none;[^"]*"\s*d="M )([^A-Za-z"]*?)(\s*Z" />)')
+
+
+def from_first(points):
+    """The same closed ring, starting where that gives the smallest list."""
+    low = min(points)
+    return min(points[i:] + points[:i] for i, p in enumerate(points) if p == low)
 
 
 def svg_shapes(text):
@@ -69,7 +83,9 @@ def svg_shapes(text):
             out[re.sub(r"base64,[^\"]*", hashlib.sha1(pixels.tobytes()).hexdigest(), m[0])] += 1
         else:
             # A polygon carries its whole style, so the group around it means nothing.
-            out[m[0] if 'style="' in m[0] else f"{style}\n{m[0]}"] += 1
+            ring = RING.fullmatch(m[0])
+            shape = ring[1] + "\n".join(from_first(ring[2].split())) + ring[3] if ring else m[0]
+            out[shape if 'style="' in shape else f"{style}\n{shape}"] += 1
     return out
 
 

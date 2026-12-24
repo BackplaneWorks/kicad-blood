@@ -1,0 +1,1060 @@
+/// Plots the layers of a board the way KiCad does: which items, in which order, in which shape.
+namespace kicad_plot
+
+pub struct BoardOptions {
+    pub frame: bool = true
+    /// Drill marks: 0 none, 1 small, 2 as large as the hole.
+    pub drill: u64 = 2
+    pub refs: bool = true
+    pub values: bool = true
+    pub mono: bool = false
+    /// Drawn for a PDF, which has its own way with arcs, with property menus and bookmarks.
+    pub pdf: bool = false
+    pub popups: bool = false
+    pub version: str = ""
+    pub theme: str = ""
+    /// KiCad's settings folder.
+    pub config: str = ""
+}
+
+priv const NOWHERE: u64 = 18446744073709551615
+
+/// The text of a file and its flat list of nodes.
+struct Source {
+    text: str
+    n: Vec<kicad_sexpr.Node>
+}
+
+fn Source.raw(d: Source, i: u64) -> view str { d.text[d.n[i].start..d.n[i].end] }
+
+fn Source.name(d: Source, i: u64) -> view str {
+    let k = if d.n[i].list && i + 1 < d.n[i].after { i + 1 } else { i }
+    d.text[d.n[k].start..d.n[k].end]
+}
+
+/// Argument `k` of list `i`, or `NOWHERE`.
+fn Source.arg(d: Source, i: u64, k: u64) -> u64 {
+    if i == NOWHERE { return NOWHERE }
+    let j = i + 2
+    let left = k
+    while j < d.n[i].after {
+        if left == 0 { return j }
+        left -= 1
+        j = d.n[j].after
+    }
+    NOWHERE
+}
+
+fn Source.kid(d: Source, i: u64, name: str) -> u64 {
+    if i == NOWHERE { return NOWHERE }
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list && d.name(j) == name { return j }
+        j = d.n[j].after
+    }
+    NOWHERE
+}
+
+fn Source.word(d: Source, i: u64, k: u64) -> str {
+    let j = d.arg(i, k)
+    if j == NOWHERE { "" } else { kicad_sexpr.unquote(d.raw(j).to_owned()) }
+}
+
+fn Source.string(d: Source, i: u64, name: str) -> str { d.word(d.kid(i, name), 0) }
+
+fn nanometres(s: view str) -> i64 {
+    let t = s.to_owned()
+    kicad_sexpr.fixed(t, 6) ?? near(number(t) * 1000000.0)
+}
+
+fn Source.size(d: Source, i: u64, k: u64) -> i64 {
+    let j = d.arg(i, k)
+    if j == NOWHERE { 0 } else { nanometres(d.raw(j)) }
+}
+
+fn Source.length(d: Source, i: u64, name: str) -> i64 { d.size(d.kid(i, name), 0) }
+
+fn Source.given(d: Source, i: u64, name: str) -> Option<i64> {
+    let k = d.kid(i, name)
+    if k == NOWHERE { .None } else { .Some(d.size(k, 0)) }
+}
+
+fn Source.real(d: Source, i: u64, k: u64) -> f64 {
+    let j = d.arg(i, k)
+    if j == NOWHERE { 0.0 } else { number(d.raw(j).to_owned()) }
+}
+
+fn Source.at(d: Source, i: u64) -> P { P { x: d.size(i, 0), y: d.size(i, 1) } }
+fn Source.spot(d: Source, i: u64, name: str) -> P { d.at(d.kid(i, name)) }
+
+/// `(name yes)`, `(name)` and a bare `name` are all true.
+fn Source.flag(d: Source, i: u64, name: str) -> bool {
+    if i == NOWHERE { return false }
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list {
+            if d.name(j) == name {
+                let a = d.arg(j, 0)
+                return a == NOWHERE || d.raw(a) != "no" && d.raw(a) != "false"
+            }
+        } else if d.raw(j) == name { return true }
+        j = d.n[j].after
+    }
+    false
+}
+
+fn Source.layers(d: Source, i: u64, copper: Mask) -> Mask {
+    let m = no_layers()
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list {
+            let h = d.name(j)
+            if h == "layer" || h == "layers" {
+                let k = j + 2
+                while k < d.n[j].after {
+                    if !d.n[k].list && d.raw(k) != "knockout" { m = m.with(named_layers(kicad_sexpr.unquote(d.raw(k).to_owned()), copper)) }
+                    k = d.n[k].after
+                }
+            }
+        }
+        j = d.n[j].after
+    }
+    m
+}
+
+fn Source.outline(d: Source, i: u64) -> Vec<P> {
+    let out: Vec<P> = []
+    let k = d.kid(i, "pts")
+    if k == NOWHERE { return out }
+    let j = k + 2
+    while j < d.n[k].after {
+        if d.name(j) == "arc" {
+            let a = d.spot(j, "start")
+            if out.is_empty() || !is_at(out[out.len() - 1], a) { out.push(a) }
+            flat_arc(mut out, a, d.spot(j, "mid"), d.spot(j, "end"))
+        } else { out.push(d.at(j)) }
+        j = d.n[j].after
+    }
+    out
+}
+
+fn Source.curved(d: Source, i: u64) -> bool { d.kid(d.kid(i, "pts"), "arc") != NOWHERE }
+
+/// A drawn thing and the layers it is on.
+@derive(Copy)
+struct Thing {
+    node: u64
+    on: Mask
+}
+
+struct Part {
+    node: u64
+    at: P
+    angle: f64
+    back: bool
+    dnp: bool
+    own: Mask
+    reference: str
+    value: str
+    fields: Vec<(str, str)>
+    texts: Vec<Thing>
+    shapes: Vec<Thing>
+    pads: Vec<Thing>
+}
+
+/// A board read from its file, ready to plot.
+pub struct BoardPlot {
+    d: Source
+    o: BoardOptions
+    font: Font
+    theme: BoardTheme
+    copper: Mask
+    stack: u64
+    version: u64
+    drawings: Vec<Thing>
+    parts: Vec<Part>
+    tracks: Vec<Thing>
+    vias: Vec<Thing>
+    zones: Vec<Thing>
+    titles: Vec<str>
+    enabled: Mask
+    vars: Map<str, str>
+    title: Map<str, str>
+    paper: str
+    pub w: f64
+    pub h: f64
+    frame: kicad_sexpr.Tree
+    file: str
+    mask_margin: i64
+    paste_margin: i64
+    paste_ratio: f64
+    least_mask: i64
+    margin_rules: bool
+    error: i64
+    dash_ratio: f64
+    gap_ratio: f64
+    /// Whether each part drew something on the page.
+    drew: Vec<bool>
+}
+
+// What a board file holds that is never plotted.
+fn silent(kind: view str) -> bool {
+    for s in [
+        "version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property", "net", "net_class"
+        "embedded_fonts", "embedded_files", "group", "generated", "image", "point", "gr_point", "variants", "component_classes", "net_chain"
+    ] { if kind == s { return true } }
+    false
+}
+
+fn silent_in_part(kind: view str) -> bool {
+    for s in [
+        "layer", "uuid", "tstamp", "tedit", "transform", "at", "descr", "tags", "path", "sheetname", "sheetfile", "attr", "units", "model"
+        "embedded_fonts", "embedded_files", "duplicate_pad_numbers_are_jumpers", "zone", "group", "net_tie_pad_groups", "locked", "placed"
+        "clearance", "solder_mask_margin", "solder_paste_margin", "solder_paste_ratio", "solder_paste_margin_ratio", "zone_connect"
+        "thermal_width", "thermal_gap", "private_layers", "component_classes", "version", "generator", "generator_version", "stackup"
+        "image", "point", "fp_point", "autoplace_cost90", "autoplace_cost180", "properties", "component_class", "variants", "jumper_pad_groups"
+    ] { if kind == s { return true } }
+    false
+}
+
+fn BoardPlot.read_part(mut b: BoardPlot, i: u64) fails { Unsupported } {
+    let t = b.d.kid(i, "transform")
+    let p = Part {
+        node: i, at: b.d.spot(i, "at"), angle: b.d.real(b.d.kid(i, "at"), 2), back: b.d.string(i, "layer") == "B.Cu"
+        dnp: b.d.flag(b.d.kid(i, "attr"), "dnp"), own: no_layers(), reference: "", value: "", fields: [], texts: [], shapes: [], pads: []
+    }
+    if t != NOWHERE {
+        p.at = b.d.spot(t, "translate")
+        p.angle = b.d.real(b.d.kid(t, "rotate"), 0)
+        let s = b.d.kid(t, "scale")
+        if s != NOWHERE && (b.d.real(s, 0) != 1.0 || b.d.real(s, 1) != 1.0) { fail Unsupported { what: "scaled footprint" } }
+    }
+    let own = b.d.kid(i, "private_layers")
+    if own != NOWHERE {
+        let k = own + 2
+        while k < b.d.n[own].after {
+            p.own = p.own.with(named_layers(kicad_sexpr.unquote(b.d.raw(k).to_owned()), b.copper))
+            k = b.d.n[k].after
+        }
+    }
+    // The reference is drawn first, then the value, then the other fields and texts.
+    let first: Vec<Thing> = []
+    let second: Vec<Thing> = []
+    let loose: Vec<Thing> = []
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list { continue }
+        let kind = b.d.name(now)
+        if silent_in_part(kind) { continue }
+        let item = Thing { node: now, on: b.d.layers(now, b.copper) }
+        if kind == "pad" { p.pads.push(item) } else if kind == "property" || kind == "fp_text" {
+            let label = b.d.word(now, 0)
+            let text = b.d.word(now, 1)
+            let role = if kind == "fp_text" && label == "reference" { "Reference" } else if kind == "fp_text" && label == "value" { "Value" } else { label.clone() }
+            if role == "Reference" {
+                p.reference = text.clone()
+                first = [item]
+            } else if role == "Value" {
+                p.value = text.clone()
+                second = [item]
+            } else if kind == "property" {
+                if b.d.kid(now, "at") != NOWHERE { p.texts.push(item) }
+            } else { loose.push(item) }
+            if kind == "property" || role != label { p.fields.push((role, text)) }
+        } else { p.shapes.push(item) }
+    }
+    for t in second { first.push(t) }
+    for t in p.texts { first.push(t) }
+    for t in loose { first.push(t) }
+    p.texts = move first
+    b.parts.push(move p)
+}
+
+/// Reads the board at `path` and its project.
+pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unsupported { what: "board file" } }
+    let nodes = kicad_sexpr.parse(text) catch { _ => fail Unsupported { what: "board file" } }
+    let d = Source { text: move text, n: move nodes }
+    if d.name(0) != "kicad_pcb" { fail Unsupported { what: "board file" } }
+    let page: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_pcb")]
+    for name in ["paper", "title_block", "embedded_files"] {
+        let k = d.kid(0, name)
+        if k != NOWHERE { page.push(kicad_sexpr.build(d.text, d.n, k)) }
+    }
+    let root = kicad_sexpr.Tree.List(page)
+    let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
+    let vars: Map<str, str> = Map.new()
+    let sheet = ""
+    let error: i64 = 5000
+    let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
+    if !pro.is_empty() {
+        let set = std.json.Value.parse(pro) catch { _ => fail Unsupported { what: "project file" } }
+        if set.get_view("text_variables") is .Some(v) {
+            if v is .Object { keys, values } { for i in 0..keys.len() { vars.insert(keys[i].clone(), values[i].as_str() ?? "") } }
+        }
+        if set.get_view("pcbnew") is .Some(v) { if v.get_view("page_layout_descr_file") is .Some(f) { sheet = f.as_str() ?? "" } }
+        if set.get_view("board") is .Some(v) {
+            if v.get_view("design_settings") is .Some(s) {
+                if s.get_view("rules") is .Some(r) {
+                    if r.get_view("max_error") is .Some(m) { error = near((m.as_f64() ?? 0.005) * 1000000.0) }
+                }
+            }
+        }
+    }
+    let rules = (try std.sys.Fs.read_text("$stem.kicad_dru")).ok() ?? ""
+    let dir = std.path.parent(path) catch { _ => "." }
+    let sizes: (str, f64, f64) = if root.find("paper") is .Some(_) { paper_size(root)? } else { ("A4", 11693.0, 8268.0) }
+    let (paper, w, h) = sizes
+    let title: Map<str, str> = Map.new()
+    for k in ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY"] { title.insert(k.clone(), "") }
+    for i in 1..10 { title.insert("COMMENT$i", "") }
+    if root.find("title_block") is .Some(t) {
+        for x in t.items() {
+            let kind = x.head()
+            if kind == "title" { title.insert("TITLE", x.arg(0)) }
+            if kind == "date" { title.insert("ISSUE_DATE", x.arg(0)) }
+            if kind == "rev" { title.insert("REVISION", x.arg(0)) }
+            if kind == "company" { title.insert("COMPANY", x.arg(0)) }
+            if kind == "comment" { title.insert("COMMENT${x.arg(0)}", x.arg(1)) }
+        }
+    }
+    let titles: Vec<str> = []
+    for i in 0..128 { titles.push(layer_title(i)) }
+    let enabled = no_layers()
+    let list = d.kid(0, "layers")
+    if list == NOWHERE { fail Unsupported { what: "board without layers" } }
+    let count: u64 = 0
+    let k = list + 2
+    while k < d.n[list].after {
+        if d.n[k].list {
+            let id = layer_number(kicad_sexpr.unquote(d.raw(k + 2).to_owned()))
+            if id < 128 {
+                enabled = enabled.with(only(id))
+                if is_copper(id) { count += 1 }
+                let user = d.word(k, 2)
+                if !user.is_empty() && user != "hide" { titles[id] = user }
+            }
+        }
+        k = d.n[k].after
+    }
+    let set = d.kid(0, "setup")
+    let params = d.kid(set, "pcbplotparams")
+    let dash = d.real(d.kid(params, "dashed_line_dash_ratio"), 0)
+    let gap = d.real(d.kid(params, "dashed_line_gap_ratio"), 0)
+    let version = number(d.string(0, "version")).to_u64()
+    let theme = board_theme(options.theme, options.config)?
+    let frame = if options.frame { frame_sheet(sheet, root, dir)? } else { kicad_sexpr.Tree.List([]) }
+    let b = BoardPlot {
+        o: options.clone(), font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: []
+        parts: [], tracks: [], vias: [], zones: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
+        mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
+        paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
+        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error
+        dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], d: move d
+    }
+    k = 2
+    while k < b.d.n[0].after {
+        let now = k
+        k = b.d.n[k].after
+        if !b.d.n[now].list { continue }
+        let kind = b.d.name(now)
+        if silent(kind) { continue }
+        if kind == "footprint" || kind == "module" {
+            b.read_part(now)?
+            continue
+        }
+        if kind == "via" {
+            b.vias.push(Thing { node: now, on: b.via_layers(now) })
+            continue
+        }
+        let item = Thing { node: now, on: b.d.layers(now, b.copper) }
+        if kind == "segment" || kind == "arc" { b.tracks.push(item) } else if kind == "zone" { b.zones.push(item) } else { b.drawings.push(item) }
+    }
+    move b
+}
+
+// Place of a copper layer from the front, 0 for the front itself.
+fn BoardPlot.depth(b: BoardPlot, layer: u64) -> u64 {
+    if layer == F_CU { 0 } else if layer == B_CU { b.stack - 1 } else { (layer - 2) / 2 }
+}
+
+fn BoardPlot.via_layers(b: BoardPlot, i: u64) -> Mask {
+    let m = b.copper
+    if b.d.flag(i, "blind") || b.d.flag(i, "buried") || b.d.flag(i, "micro") {
+        let ends = b.d.kid(i, "layers")
+        let from = b.depth(layer_number(b.d.word(ends, 0)))
+        let to = b.depth(layer_number(b.d.word(ends, 1)))
+        if from > to {
+            let t = from
+            from = to
+            to = t
+        }
+        m = no_layers()
+        for k in from..=to { m = m.with(only(if k == 0 { F_CU } else if k + 1 == b.stack { B_CU } else { 2 * k + 2 })) }
+    }
+    let board = b.d.kid(b.d.kid(0, "setup"), "tenting")
+    let own = b.d.kid(i, "tenting")
+    for side in [("front", F_CU, F_MASK), ("back", B_CU, B_MASK)] {
+        if !m.has(side.1) { continue }
+        let covered = board == NOWHERE || b.d.flag(board, side.0)
+        let v = b.d.kid(own, side.0)
+        if v != NOWHERE {
+            let w = b.d.word(v, 0)
+            if w == "yes" { covered = true }
+            if w == "no" { covered = false }
+        } else if own != NOWHERE && b.d.flag(own, side.0) { covered = true }
+        if !covered { m = m.with(only(side.2)) }
+    }
+    m
+}
+
+/// The layers a comma-separated list names; nothing when a name is unknown.
+pub fn BoardPlot.pick(b: BoardPlot, list: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for raw in list.split(",") {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        let id = NO_LAYER
+        for i in 0..128 { if (i < 64 || i % 2 == 1) && b.titles[i] == name && id == NO_LAYER { id = i } }
+        if id == NO_LAYER { id = layer_number(name) }
+        if id == NO_LAYER { for i in 0..128 { if (i < 64 || i % 2 == 1) && layer_title(i) == name { id = i } } }
+        if id == NO_LAYER { return .None }
+        if !out.contains(id) { out.push(id) }
+    }
+    .Some(out)
+}
+
+pub fn BoardPlot.title_of(b: BoardPlot, layer: u64) -> str { b.titles[layer].clone() }
+
+/// Whether a layer is one the board has; copper layers it lacks are not plotted.
+pub fn BoardPlot.keeps(b: BoardPlot, layer: u64) -> bool { !is_copper(layer) || b.enabled.has(layer) }
+
+/// What the file says about itself, with its variables filled in.
+pub fn BoardPlot.heading(b: BoardPlot) -> Heading fails { Unsupported } {
+    let h = Heading { title: b.fill("$${TITLE}", NOWHERE, F_CU, 0)?, author: "", subject: "" }
+    if b.vars.lookup("AUTHOR") is .Some(v) { h.author = v }
+    if b.vars.lookup("SUBJECT") is .Some(v) { h.subject = v }
+    h
+}
+
+fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64) -> Option<str> fails { Unsupported } {
+    if key == "LAYER" { return .Some(b.titles[layer].clone()) }
+    if part != NOWHERE {
+        let p = b.parts[part]
+        if key == "REFERENCE" { return .Some(p.reference.clone()) }
+        if key == "VALUE" { return .Some(b.fill(p.value, part, layer, depth + 1)?) }
+        if key.starts_with("FOOTPRINT_") || key.ends_with(")") || key == "DNP" || key.starts_with("EXCLUDE_") { fail Unsupported { what: "variable $key" } }
+        for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
+    }
+    if key.contains(":") || key.starts_with("CURRENT_") || key.starts_with("DRC_") || key.starts_with("ERC_") || key.starts_with("VARIANT") {
+        fail Unsupported { what: "variable $key" }
+    }
+    if b.title.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
+    if b.vars.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
+    if key == "FILENAME" { return .Some(base_name(b.file)) }
+    if key == "PROJECTNAME" || key == "FILEPATH" || key == "PAPER" || key == "#" || key == "##" { fail Unsupported { what: "variable $key" } }
+    .None
+}
+
+priv const ESCAPES: [(str, str); 14] = [
+    ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|"), ("comma", ",")
+    ("colon", ":"), ("space", " "), ("dollar", "$"), ("tab", "\t"), ("return", "\n"), ("brace", "{")
+]
+
+// A text with its variables and `{slash}` escapes filled in. Unknown ones stay.
+fn BoardPlot.fill(b: BoardPlot, s: str, part: u64, layer: u64, depth: u64) -> str fails { Unsupported } {
+    if s.contains("@{") { fail Unsupported { what: "text expression" } }
+    if !s.contains("{") || depth > 8 { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let dollar = c == '$' && i + 1 < s.len() && s.byte(i + 1) == '{'
+        let plain = c == '{' && (i == 0 || s.byte(i - 1) != '~' && s.byte(i - 1) != '_' && s.byte(i - 1) != '^')
+        let from = if dollar { i + 2 } else { i + 1 }
+        let e = from
+        while e < s.len() && s.byte(e) != '}' { e += 1 }
+        if !dollar && !plain || e == s.len() {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let key = s[from..e].clone()
+        let got: Option<str> = .None
+        if dollar { got = b.variable(key, part, layer, depth)? } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
+        if got is .Some(v) { out.push_str(v) } else { out.push_str(s[i..e + 1]) }
+        i = e + 1
+    }
+    out.into_str_lossy()
+}
+
+// Draws the text of `i`, which reads `raw` and belongs to part `part`.
+fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
+    let shown = b.fill(raw, part, layer, 0)?
+    if shown.is_empty() { return }
+    let mark = b.d.arg(b.d.kid(i, "layer"), 1)
+    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+    let at = b.d.spot(i, "at")
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    if part != NOWHERE { at = b.parts[part].world(at) }
+    if part != NOWHERE && !b.d.flag(i, "unlocked") {
+        while angle > 90.0 { angle -= 180.0 }
+        while angle <= -90.0 { angle += 180.0 }
+    } else { angle = turn(angle) }
+    let fx = b.d.kid(i, "effects")
+    let f = b.d.kid(fx, "font")
+    let j = b.d.kid(fx, "justify")
+    let color = b.theme.of(layer)
+    if b.d.kid(f, "face") != NOWHERE {
+        let saved = b.d.kid(i, "render_cache")
+        if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
+        c.pen.color = color
+        let k = saved + 2
+        while k < b.d.n[saved].after {
+            if b.d.n[k].list && b.d.name(k) == "polygon" {
+                let pts = b.d.kid(k, "pts")
+                if b.d.n[pts].after != b.d.n[k].after { fail Unsupported { what: "outline font" } }
+                c.chain(b.d.outline(k), true, 0)
+            }
+            k = b.d.n[k].after
+        }
+        return
+    }
+    if b.d.kid(f, "line_spacing") != NOWHERE && shown.contains("\n") { fail Unsupported { what: "line spacing" } }
+    let size = b.d.kid(f, "size")
+    let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
+    let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
+    let bold = b.d.flag(f, "bold")
+    let t = Label {
+        text: shown, at, angle, w, h, hjust: if b.d.flag(j, "left") { LOW } else if b.d.flag(j, "right") { HIGH } else { MID }
+        vjust: if b.d.flag(j, "top") { LOW } else if b.d.flag(j, "bottom") { HIGH } else { MID }, italic: b.d.flag(f, "italic"), bold
+        mirror: b.d.flag(j, "mirror")
+    }
+    let pen = text_pen(b.d.length(f, "thickness"), w, h, bold, 0)
+    if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
+}
+
+fn Part.world(p: Part, q: P) -> P { plus(p.at, spin_about(q, P { x: 0, y: 0 }, p.angle)) }
+
+fn BoardPlot.is_hidden(b: BoardPlot, i: u64) -> bool { b.d.flag(i, "hide") || b.d.flag(b.d.kid(i, "effects"), "hide") }
+
+fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fails { Unsupported } {
+    for x in 0..b.parts[k].texts.len() {
+        let t = b.parts[k].texts[x]
+        if !t.on.has(layer) { continue }
+        let kind = b.d.name(t.node)
+        let role = b.d.word(t.node, 0)
+        let field = kind == "property" || role == "reference" || role == "value"
+        if field && b.is_hidden(t.node) { continue }
+        if !field && b.is_hidden(t.node) { fail Unsupported { what: "hidden footprint text" } }
+        let is_ref = role == "Reference" || role == "reference"
+        let is_value = role == "Value" || role == "value"
+        if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
+        let raw = b.d.word(t.node, 1)
+        if !b.o.refs && (is_ref || raw == "$${REFERENCE}") || !b.o.values && (is_value || raw == "$${VALUE}") { continue }
+        b.drew[k] = true
+        b.draw_text(mut c, t.node, raw, k, layer)?
+    }
+}
+
+fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
+    let kind = b.d.name(i).to_owned()
+    let form = if kind.starts_with("gr_") || kind.starts_with("fp_") { kind[3..kind.len()].clone() } else { kind.clone() }
+    if form != "line" && form != "arc" && form != "circle" && form != "rect" && form != "poly" { fail Unsupported { what: kind } }
+    let stroke = b.d.kid(i, "stroke")
+    let width = if stroke == NOWHERE { b.d.length(i, "width") } else { b.d.length(stroke, "width") }
+    let style = b.d.string(stroke, "type")
+    let fill = b.d.kid(i, "fill")
+    let solid = false
+    if fill != NOWHERE {
+        let v = b.d.word(fill, 0)
+        if b.d.kid(fill, "type") != NOWHERE { v = b.d.string(fill, "type") }
+        solid = v == "yes" || v == "solid"
+        if v.contains("hatch") { fail Unsupported { what: "hatched shape" } }
+    } else { solid = width == 0 && (form == "rect" || form == "circle") || form == "poly" && !on.has(EDGE_CUTS) }
+    if width <= 0 && !solid { width = 200000 }
+    if b.d.kid(i, "start_shape") != NOWHERE || b.d.kid(i, "end_shape") != NOWHERE { fail Unsupported { what: "line ending" } }
+    let home = layer
+    if !is_copper(layer) && (on.has(F_CU) || on.has(B_CU)) {
+        home = if on.has(F_CU) { F_CU } else { B_CU }
+        if b.margin_rules { fail Unsupported { what: "solder mask rule" } }
+        let more = b.d.given(i, "solder_mask_margin") ?? b.mask_margin
+        if more < 0 { fail Unsupported { what: "negative solder mask margin" } }
+        width += 2 * more
+    }
+    c.pen.color = b.theme.of(home)
+    if !style.is_empty() && style != "solid" && style != "default" { fail Unsupported { what: "dashed line" } }
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    let level = true
+    if part != NOWHERE {
+        let q = turn(b.parts[part].angle)
+        level = q == 0.0 || q == 90.0 || q == 180.0 || q == 270.0
+        if form != "rect" || level {
+            a = b.parts[part].world(a)
+            e = b.parts[part].world(e)
+        }
+    }
+    if form == "line" { c.segment(a, e, width) } else if form == "circle" {
+        let o = b.d.spot(i, "center")
+        if part != NOWHERE { o = b.parts[part].world(o) }
+        let r = high(1, near(distance(o, e)))
+        if solid { c.circle(o, 2 * r + width, true, 0) } else { c.circle(o, 2 * r, false, width) }
+    } else if form == "arc" {
+        if b.d.kid(i, "mid") == NOWHERE { fail Unsupported { what: "arc of an old board" } }
+        let m = b.d.spot(i, "mid")
+        if part != NOWHERE { m = b.parts[part].world(m) }
+        let o = arc_center(real(a), real(m), real(e))
+        let z = P { x: near(o.x), y: near(o.y) }
+        let from = bearing((a.x - z.x).to_f64(), (a.y - z.y).to_f64())
+        let to = bearing((e.x - z.x).to_f64(), (e.y - z.y).to_f64())
+        // KiCad keeps arcs clockwise on the page and turns the others around.
+        let det = (e.x - a.x).to_f64() * (m.y - a.y).to_f64() - (e.y - a.y).to_f64() * (m.x - a.x).to_f64()
+        if det > 0.0 {
+            let t = from
+            from = to
+            to = t
+        }
+        if to == from { to = from + 360.0 }
+        while to < from { to += 360.0 }
+        let r = high(1, near(distance(z, if det > 0.0 { e } else { a })))
+        if to - from == 360.0 { c.circle(z, 2 * r, false, width) } else { c.arc(real(z), r.to_f64(), from, to - from, false, width) }
+    } else if form == "rect" && level {
+        let radius = b.d.length(i, "radius")
+        let l = low(a.x, e.x)
+        let t = low(a.y, e.y)
+        let r = high(a.x, e.x)
+        let u = high(a.y, e.y)
+        radius = low(radius, low(r - l, u - t) / 2)
+        if radius <= 0 { c.chain([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }], solid, width) } else {
+            if 2 * radius == r - l || 2 * radius == u - t { fail Unsupported { what: "round box without sides" } }
+            let pts = round_box(l, t, r, u, radius, b.o.pdf)
+            if b.o.pdf { c.poly(move pts, solid, width) } else { c.chain(move pts, solid, width) }
+        }
+    } else {
+        let pts: Vec<P> = []
+        if form == "rect" {
+            if b.d.length(i, "radius") > 0 { fail Unsupported { what: "turned round box" } }
+            pts = [a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }]
+        } else {
+            if b.o.pdf && b.d.curved(i) { fail Unsupported { what: "polygon with arcs in a PDF" } }
+            pts = b.d.outline(i)
+        }
+        if part != NOWHERE { for k in 0..pts.len() { pts[k] = b.parts[part].world(pts[k]) } }
+        if pts.len() < 2 { return }
+        if width > 0 { c.chain(pts.clone(), false, width) }
+        if solid {
+            // The union that readies a filling leaves it turning the positive way.
+            let ring = ring_of(pts)
+            let one = pcbnew.polygon.boolean([ring.clone()], [], .Union)
+            let known: Set<pcbnew.polygon.Point> = Set.new()
+            for p in ring { let _ = known.insert(p) }
+            let whole: Vec<P> = []
+            for p in ring { whole.push(P { x: p.x, y: p.y }) }
+            let left: u64 = 0
+            for r in one { for p in r { if known.contains(p) { left += 1 } else { fail Unsupported { what: "polygon that crosses itself" } } } }
+            if one.len() == 1 && left <= known.len() { c.chain(whole, true, 0) } else if one.len() > 0 { fail Unsupported { what: "polygon in several parts" } }
+        }
+    }
+}
+
+fn distance(a: P, b: P) -> f64 {
+    let x = (a.x - b.x).to_f64()
+    let y = (a.y - b.y).to_f64()
+    std.f64.sqrt(x * x + y * y)
+}
+
+/// The hole of a pad: its two sizes, and whether it is a slot.
+fn BoardPlot.hole(b: BoardPlot, i: u64) -> (P, bool) {
+    let kind = b.d.word(i, 1)
+    if kind != "thru_hole" && kind != "np_thru_hole" { return (P { x: 0, y: 0 }, false) }
+    let k = b.d.kid(i, "drill")
+    let v: Vec<i64> = []
+    let slot = false
+    if k != NOWHERE {
+        let j = k + 2
+        while j < b.d.n[k].after {
+            if !b.d.n[j].list { if b.d.raw(j) == "oval" { slot = true } else { v.push(nanometres(b.d.raw(j))) } }
+            j = b.d.n[j].after
+        }
+    }
+    if v.is_empty() { return (if kind == "thru_hole" { P { x: 1, y: 1 } } else { P { x: 0, y: 0 } }, false) }
+    (P { x: v[0], y: if v.len() > 1 { v[1] } else { v[0] } }, slot)
+}
+
+fn BoardPlot.pad_size(b: BoardPlot, i: u64) -> P {
+    let s = b.d.spot(i, "size")
+    if s.x <= 0 || s.y <= 0 { P { x: 1000, y: 1000 } } else { s }
+}
+
+// Whether a pad has copper on a copper layer it is on.
+fn BoardPlot.has_copper(b: BoardPlot, i: u64, layer: u64) -> bool fails { Unsupported } {
+    let kind = b.d.word(i, 1)
+    if kind == "np_thru_hole" {
+        let (hole, slot) = b.hole(i)
+        let size = b.pad_size(i)
+        let off = b.d.spot(b.d.kid(i, "drill"), "offset")
+        let form = b.d.word(i, 2)
+        if off.x == 0 && off.y == 0 {
+            if form == "circle" && !slot && hole.x >= size.x { return false }
+            if form == "oval" && slot && hole.x >= size.x && hole.y >= size.y { return false }
+        }
+    }
+    if kind == "thru_hole" && b.d.flag(i, "remove_unused_layers") {
+        if b.d.flag(i, "keep_end_layers") && (layer == F_CU || layer == B_CU) { return true }
+        if b.d.kid(i, "zone_layer_connections") != NOWHERE {
+            if named_kids(b.d, b.d.kid(i, "zone_layer_connections"), b.copper).has(layer) { return true }
+        }
+        fail Unsupported { what: "pad without its unused layers" }
+    }
+    true
+}
+
+fn named_kids(d: Source, i: u64, copper: Mask) -> Mask {
+    let m = no_layers()
+    let j = i + 2
+    while j < d.n[i].after {
+        m = m.with(named_layers(kicad_sexpr.unquote(d.raw(j).to_owned()), copper))
+        j = d.n[j].after
+    }
+    m
+}
+
+fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
+    let pad = b.parts[k].pads[x]
+    let i = pad.node
+    let own = b.parts[k].node
+    if is_copper(layer) && !b.has_copper(i, layer)? { return }
+    if b.d.kid(i, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
+    let size = b.pad_size(i)
+    let more = P { x: 0, y: 0 }
+    let mask = layer == F_MASK || layer == B_MASK
+    let paste = layer == F_PASTE || layer == B_PASTE
+    let form = b.d.word(i, 2)
+    if (mask || paste) && pad.on.copper() {
+        if b.margin_rules { fail Unsupported { what: "margin rule" } }
+        let name = if mask { "solder_mask_margin" } else { "solder_paste_margin" }
+        let m = b.d.given(i, name) ?? b.d.given(own, name) ?? (if mask { b.mask_margin } else { b.paste_margin })
+        more = P { x: m, y: m }
+        if paste {
+            let r = b.paste_ratio
+            for at in [own, i] {
+                for word in ["solder_paste_ratio", "solder_paste_margin_ratio"] {
+                    let z = b.d.kid(at, word)
+                    if z != NOWHERE { r = b.d.real(z, 0) }
+                }
+            }
+            more = P { x: m + near(size.x.to_f64() * r), y: m + near(size.y.to_f64() * r) }
+        }
+        let least = low(size.x, size.y)
+        if mask || form != "custom" {
+            more.x = high(more.x, if mask { -(least / 2) } else { -(size.x / 2) })
+            more.y = high(more.y, if mask { -(least / 2) } else { -(size.y / 2) })
+        }
+    }
+    let full = P { x: size.x + 2 * more.x, y: size.y + 2 * more.y }
+    if form != "custom" && (full.x <= 0 || full.y <= 0) { return }
+    let at = b.parts[k].world(b.d.spot(i, "at"))
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    let zero = P { x: 0, y: 0 }
+    let pos = plus(at, spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
+    c.pen.color = b.theme.of(layer)
+    if form == "circle" || form == "oval" {
+        let (hole, _) = b.hole(i)
+        if is_copper(layer) && b.o.drill == 0 && b.d.word(i, 1) == "np_thru_hole" && is_at(full, hole) { return }
+        b.drew[k] = true
+        if form == "circle" { c.circle(pos, full.x, true, 0) } else { flash_oval(mut c, pos, full, angle) }
+        return
+    }
+    b.drew[k] = true
+    let small = low(size.x, size.y).to_f64()
+    let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
+    let corner = b.d.kid(i, "chamfer")
+    let none: [bool; 4] = [false, false, false, false]
+    if form == "roundrect" && corner != NOWHERE && b.d.real(b.d.kid(i, "chamfer_ratio"), 0) > 0.0 {
+        if more.x > 0 { fail Unsupported { what: "grown chamfered pad" } }
+        let cut: [bool; 4] = [
+            b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
+        ]
+        let least = low(full.x, full.y).to_f64()
+        let length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        flash(mut c, soft_box(pos, full.x, full.y, angle, near(least * ratio), cut, length, b.error))
+    } else if form == "roundrect" && ratio > 0.0 || form == "rect" && more.x > 0 {
+        let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x) } else {
+            near(low(full.x, full.y).to_f64() * ratio)
+        }
+        flash(mut c, soft_box(pos, full.x, full.y, angle, radius, none, 0, 5080))
+    } else if form == "rect" || form == "roundrect" {
+        let hx = full.x / 2
+        let hy = full.y / 2
+        flash(mut c, turned([P { x: -hx, y: hy }, P { x: -hx, y: -hy }, P { x: hx, y: -hy }, P { x: hx, y: hy }], pos, angle))
+    } else if form == "trapezoid" {
+        if more.x != 0 { fail Unsupported { what: "grown trapezoid pad" } }
+        let hx = size.x / 2
+        let hy = size.y / 2
+        let t = b.d.spot(i, "rect_delta")
+        // The file has them the other way round.
+        let tx = t.x / 2
+        let ty = t.y / 2
+        flash(mut c, turned([
+            P { x: -hx - ty, y: hy + tx }, P { x: hx + ty, y: hy - tx }, P { x: hx - ty, y: -hy + tx }, P { x: -hx + ty, y: -hy - tx }
+        ], pos, angle))
+    } else if form == "custom" {
+        if more.x != 0 { fail Unsupported { what: "grown custom pad" } }
+        for ring in b.custom(i, size)? { flash(mut c, turned(ring, pos, angle)) }
+    } else { fail Unsupported { what: "pad shape $form" } }
+}
+
+fn turned(pts: [P], at: P, angle: f64) -> Vec<P> {
+    let out: Vec<P> = []
+    for p in pts { out.push(plus(at, spin_about(p, P { x: 0, y: 0 }, angle))) }
+    out
+}
+
+fn flash(mut c: Canvas, move pts: Vec<P>) {
+    pts.push(pts[0])
+    c.poly(move pts, true, 0)
+}
+
+fn flash_oval(mut c: Canvas, at: P, size: P, angle: f64) {
+    let a = angle
+    let w = size.x
+    let h = size.y
+    if w > h {
+        w = size.y
+        h = size.x
+        a += 90.0
+    }
+    let half = (h - w) / 2
+    let zero = P { x: 0, y: 0 }
+    c.segment(plus(at, spin_about(P { x: 0, y: -half }, zero, a)), plus(at, spin_about(P { x: 0, y: half }, zero, a)), w)
+}
+
+// The copper of a custom pad, before it is turned: its anchor joined with its drawings.
+fn BoardPlot.custom(b: BoardPlot, i: u64, size: P) -> Vec<Vec<P>> fails { Unsupported } {
+    let zero = P { x: 0, y: 0 }
+    let base: Vec<P> = if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" {
+        let x = -(size.x / 2)
+        let y = -(size.y / 2)
+        [P { x, y }, P { x: x + size.x, y }, P { x: x + size.x, y: y + size.y }, P { x, y: y + size.y }]
+    } else { circle_polygon(zero, size.x / 2, b.error, 0) }
+    let more: Vec<Vec<pcbnew.polygon.Point>> = []
+    let list = b.d.kid(i, "primitives")
+    if list == NOWHERE { return [base] }
+    let j = list + 2
+    while j < b.d.n[list].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list { continue }
+        let kind = b.d.name(now).to_owned()
+        if kind == "gr_bbox" || kind == "gr_vector" { continue }
+        let width = b.d.length(now, "width")
+        let fill = b.d.word(b.d.kid(now, "fill"), 0)
+        let solid = fill == "yes" || fill == "solid" || fill.is_empty() && (kind == "gr_poly" || width == 0)
+        if kind == "gr_poly" && solid {
+            let ring = ring_of(b.d.outline(now))
+            if width / 2 > 0 {
+                let from: Vec<P> = []
+                for p in ring { if from.is_empty() || !is_at(from[from.len() - 1], P { x: p.x, y: p.y }) { from.push(P { x: p.x, y: p.y }) } }
+                let grown: Vec<pcbnew.polygon.Point> = []
+                for p in swell(from, width / 2, b.error) { grown.push(pcbnew.polygon.point(p.x, p.y)) }
+                more.push(grown)
+            } else { more.push(ring) }
+        } else if kind == "gr_line" {
+            more.push(ring_of(oval_polygon(b.d.spot(now, "start"), b.d.spot(now, "end"), width, b.error)))
+        } else if kind == "gr_circle" && solid {
+            let o = b.d.spot(now, "center")
+            more.push(ring_of(circle_polygon(o, high(1, near(distance(o, b.d.spot(now, "end")))) + width / 2, b.error, 0)))
+        } else if kind == "gr_rect" && solid && width == 0 && b.d.length(now, "radius") == 0 {
+            let a = b.d.spot(now, "start")
+            let e = b.d.spot(now, "end")
+            more.push(ring_of([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }]))
+        } else { fail Unsupported { what: "$kind in a pad" } }
+    }
+    if more.is_empty() { return [base] }
+    let out: Vec<Vec<P>> = []
+    for r in pcbnew.polygon.boolean([ring_of(base)], more, .Union) {
+        if pcbnew.polygon.area2([r.clone()]) < 0 { fail Unsupported { what: "hole in a pad" } }
+        let pts: Vec<P> = []
+        for p in r { pts.push(P { x: p.x, y: p.y }) }
+        out.push(pts)
+    }
+    out
+}
+
+// A ring for the polygon union: turning the positive way, without its first point repeated.
+fn ring_of(pts: [P]) -> Vec<pcbnew.polygon.Point> {
+    let r: Vec<pcbnew.polygon.Point> = []
+    let n = pts.len()
+    if n > 1 && is_at(pts[0], pts[n - 1]) { n -= 1 }
+    for i in 0..n { r.push(pcbnew.polygon.point(pts[i].x, pts[i].y)) }
+    if pcbnew.polygon.area2([r.clone()]) < 0 { r.reverse() }
+    r
+}
+
+fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
+    let i = t.node
+    let width = b.d.length(i, "width")
+    let home = layer
+    if !is_copper(layer) {
+        home = if t.on.has(F_CU) { F_CU } else { B_CU }
+        width += 2 * high(b.d.given(i, "solder_mask_margin") ?? b.mask_margin, -(width / 2))
+    }
+    c.pen.color = b.theme.of(home)
+    let a = b.d.spot(i, "start")
+    let e = b.d.spot(i, "end")
+    if b.d.name(i) == "segment" {
+        c.segment(a, e, width)
+        return
+    }
+    let m = b.d.spot(i, "mid")
+    let z = arc_center(real(a), real(m), real(e))
+    let o = P { x: near(z.x), y: near(z.y) }
+    let from = bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
+    let half = bearing((m.x - o.x).to_f64(), (m.y - o.y).to_f64())
+    let to = bearing((e.x - o.x).to_f64(), (e.y - o.y).to_f64())
+    let r = distance(a, o)
+    if distance(a, m) < 10.0 && distance(m, e) < 10.0 { c.segment(a, e, width) } else {
+        c.arc(real(o), r, from, half_turn(half - from) + half_turn(to - half), false, width)
+    }
+}
+
+/// Degrees in (-180, 180].
+fn half_turn(a: f64) -> f64 {
+    let v = turn(a)
+    if v > 180.0 { v - 360.0 } else { v }
+}
+
+fn BoardPlot.zone(mut b: BoardPlot, mut c: Canvas, i: u64, layer: u64) fails { Unsupported } {
+    if b.d.kid(i, "keepout") != NOWHERE { return }
+    c.pen.color = b.theme.of(layer)
+    let islands: Vec<u64> = []
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
+        let own = b.d.string(now, "layer")
+        if !own.is_empty() && layer_number(own) != layer { continue }
+        if b.version < 20250210 && b.d.string(i, "filled_areas_thickness") != "no" { fail Unsupported { what: "zone fill of an old board" } }
+        if b.d.flag(now, "island") { islands.push(now) } else { c.chain(b.d.outline(now), true, 0) }
+    }
+    for k in 0..islands.len() { c.chain(b.d.outline(islands[islands.len() - 1 - k]), true, 0) }
+}
+
+fn BoardPlot.via_width(b: BoardPlot, i: u64) -> i64 { b.d.length(i, "size") }
+
+fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsupported } {
+    let mask = layer == F_MASK || layer == B_MASK
+    if mask && b.least_mask > 0 { fail Unsupported { what: "least solder mask width" } }
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        if !t.on.has(layer) { continue }
+        if b.d.name(t.node) == "gr_text" {
+            let raw = b.d.word(t.node, 0)
+            b.draw_text(mut c, t.node, raw, NOWHERE, layer)?
+        } else { b.shape(mut c, t.node, t.on, NOWHERE, layer)? }
+    }
+    for k in 0..b.parts.len() { b.part_texts(mut c, k, layer)? }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].shapes.len() {
+            let t = b.parts[k].shapes[x]
+            if !t.on.has(layer) || b.parts[k].own.has(layer) { continue }
+            b.drew[k] = true
+            b.shape(mut c, t.node, t.on, k, layer)?
+        }
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() { if b.parts[k].pads[x].on.has(layer) { b.pad(mut c, k, x, layer)? } }
+    }
+    for x in 0..b.vias.len() {
+        let t = b.vias[x]
+        if !t.on.has(layer) { continue }
+        if b.d.kid(t.node, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
+        let width = b.via_width(t.node)
+        if mask {
+            if b.margin_rules { fail Unsupported { what: "margin rule" } }
+            width += 2 * high(b.mask_margin, -(width / 2))
+        } else if b.d.flag(t.node, "remove_unused_layers") {
+            let ends = b.d.kid(t.node, "layers")
+            let end = layer_number(b.d.word(ends, 0)) == layer || layer_number(b.d.word(ends, 1)) == layer
+            if !end || !b.d.flag(t.node, "keep_end_layers") {
+                let forced = b.d.kid(t.node, "zone_layer_connections")
+                if forced == NOWHERE || !named_kids(b.d, forced, b.copper).has(layer) { fail Unsupported { what: "via without its unused layers" } }
+            }
+        }
+        if width <= 0 { continue }
+        c.pen.color = b.theme.of(layer)
+        c.circle(b.d.spot(t.node, "at"), width, true, 0)
+    }
+    for x in 0..b.tracks.len() {
+        let t = b.tracks[x]
+        if t.on.has(layer) { b.track(mut c, t, layer) }
+    }
+    for x in 0..b.zones.len() {
+        let t = b.zones[x]
+        if t.on.has(layer) { b.zone(mut c, t.node, layer)? }
+    }
+}
+
+fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
+    if b.o.drill == 0 { return }
+    let small: i64 = if b.o.drill == 1 { 350000 } else { 1000000000 }
+    let white = rgb(255, 255, 255)
+    c.pen.color = white
+    for x in 0..b.vias.len() {
+        let t = b.vias[x]
+        if !t.on.meets(on) { continue }
+        c.circle(b.d.spot(t.node, "at"), within(low(small, b.d.length(t.node, "drill")), b.via_width(t.node) - 1), true, 0)
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() {
+            let t = b.parts[k].pads[x]
+            let (hole, slot) = b.hole(t.node)
+            if hole.x == 0 { continue }
+            let size = b.pad_size(t.node)
+            c.pen.color = if t.on.meets(on) && (size.x > hole.x || size.y > hole.y) { white } else { rgb(0, 0, 0) }
+            let at = b.parts[k].world(b.d.spot(t.node, "at"))
+            if slot {
+                let wide = P { x: within(hole.x, size.x - 1), y: within(hole.y, size.y - 1) }
+                flash_oval(mut c, at, wide, b.d.real(b.d.kid(t.node, "at"), 2))
+            } else { c.circle(at, within(low(small, hole.x), size.x - 1), true, 0) }
+        }
+    }
+}
+
+fn within(v: i64, most: i64) -> i64 { if v < 1 { 1 } else { low(v, most) } }
+
+/// Plots one page: each of `runs` is a set of layers drawn one after another, with its drill marks on top.
+pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: u64, count: u64) -> Canvas fails { Unsupported } {
+    let c = Canvas.new(1000000.0)
+    c.dash_ratio = b.dash_ratio
+    c.gap_ratio = b.gap_ratio
+    if b.o.frame {
+        let facts = PageFacts {
+            number: "$number", count, name: name.clone(), path: "", file: b.file.clone(), paper: b.paper.clone(), w: b.w, h: b.h, first: number == 1
+            layer: name.clone(), version: b.o.version.clone(), title: b.title.clone(), vars: b.vars.clone()
+        }
+        plot_sheet(mut c, mut b.font, b.frame, facts, b.theme.frame, 21200, 25400.0)?
+    }
+    for run in runs {
+        b.drew = []
+        for _ in 0..b.parts.len() { b.drew.push(false) }
+        let on = no_layers()
+        for layer in run {
+            b.layer(mut c, layer)?
+            on = on.with(only(layer))
+        }
+        b.drill_marks(mut c, on)
+    }
+    if b.o.mono {
+        for i in 0..c.ops.len() {
+            let k = c.ops[i].pen.color
+            let v = if k.r == 1.0 && k.g == 1.0 && k.b == 1.0 && k.a == 1.0 { 255 } else { 0 }
+            c.ops[i].pen.color = rgb(v, v, v)
+        }
+    }
+    move c
+}
