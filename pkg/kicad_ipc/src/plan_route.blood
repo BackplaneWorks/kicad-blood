@@ -3,14 +3,15 @@
 namespace kicad_ipc
 
 /// What still wants a track, as KiCad's ratsnest has it: poured copper connects too.
-priv struct Loose { pads: Set<str>, nets: Set<str> }
+/// `pad_nets` are the nets whose gap ends on a pad, `nets` those with any gap.
+priv struct Loose { pads: Set<str>, pad_nets: Set<str>, nets: Set<str> }
 
 /// KiCad's job "nets in several pieces" of the design rule check.
 priv const RATSNEST_JOB: u64 = 14
 
 priv fn loose_ends(text: str) -> Loose fails { Failed } {
     let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { why } => fail Failed { why: "cannot parse board: $why" } }
-    let out = Loose { pads: Set.new(), nets: Set.new() }
+    let out = Loose { pads: Set.new(), pad_nets: Set.new(), nets: Set.new() }
     // Without the project: no severity or exclusion there may hide a connection.
     provide { std.tasks.Tasks.Deterministic } {
         let s = pcbnew.drc.prepare(mut b, "", "")
@@ -21,8 +22,11 @@ priv fn loose_ends(text: str) -> Loose fails { Failed } {
                 if v.kind != "unconnected_items" { continue }
                 for i in v.items {
                     let it = b.items[i]
-                    if it.kind == .Pad { let _ = out.pads.insert(it.uuid.clone()) }
-                    if it.net < b.nets.len() { let _ = out.nets.insert(b.nets[it.net].name.clone()) }
+                    if it.net >= b.nets.len() { continue }
+                    let _ = out.nets.insert(b.nets[it.net].name.clone())
+                    if it.kind != .Pad { continue }
+                    let _ = out.pads.insert(it.uuid.clone())
+                    let _ = out.pad_nets.insert(b.nets[it.net].name.clone())
                 }
             }
         }
@@ -109,7 +113,7 @@ priv fn plan_progress(p: Plan, l: Loose) -> str {
                 if st == "routed" || st == "verified" {
                     for g in plan_rows(p, "groups") {
                         if js(g, "id") != js(x, "group") { continue }
-                        for net in jl(g, "nets") { if l.nets.contains(net) { open += 1 } }
+                        for net in jl(g, "nets") { if l.pad_nets.contains(net) { open += 1 } }
                     }
                 }
             }
@@ -310,11 +314,19 @@ priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
     good("kiapi.backplane.plan.RoutePlanResponse", move reply)
 }
 
+/// The turn from one direction to another, -180 to 180 degrees, in radians.
+priv fn turn(c: pcbnew.geom.P, from: pcbnew.geom.P, to: pcbnew.geom.P) -> f64 {
+    let a = std.f64.atan2((to.y - c.y).to_f64(), (to.x - c.x).to_f64()) - std.f64.atan2((from.y - c.y).to_f64(), (from.x - c.x).to_f64())
+    let half = 3.141592653589793
+    if a > half { a - 2.0 * half } else if a <= -half { a + 2.0 * half } else { a }
+}
+
+/// As KiCad measures it: an arc about its centre in whole nanometres.
 priv fn copper_length(it: pcbnew.board.Item) -> f64 {
     if it.kind == .Arc {
         if pcbnew.geom.arc_center(it.at, it.mid, it.end) is .Some(c) {
-            let a = pcbnew.geom.arc_sweep(it.at, it.mid, it.end, c.0)
-            return c.1 * std.f64.max(a, -a)
+            let a = turn(c.0, it.at, it.mid) + turn(c.0, it.mid, it.end)
+            return pcbnew.geom.norm(c.0, it.at) * std.f64.max(a, -a)
         }
     }
     pcbnew.geom.norm(it.at, it.end)
