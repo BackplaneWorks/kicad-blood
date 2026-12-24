@@ -1,0 +1,357 @@
+/// `pcb export stackup`: the board's stackup as a table or as the JSON of KiCad's own message.
+namespace kicad_cli.stackup
+
+struct Wish {
+    input: str = ""
+    out: str = ""
+    json: bool = false
+    inches: bool = false
+    color: bool = true
+    material: bool = true
+    thickness: bool = true
+    epsilon: bool = true
+    loss: bool = true
+    finish: bool = true
+    options: bool = true
+}
+
+enum Read { Done(Wish), Refused(str), Unknown }
+
+fn read_wish(args: [str]) -> Read {
+    let w = Wish {}
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if !w.input.is_empty() { return .Unknown }
+            w.input = move a
+            continue
+        }
+        let (name, value, given) = (a.clone(), "", false)
+        if a.starts_with("--") {
+            if (try a.find("=")).ok() is .Some(k) {
+                name = a[0..k].clone()
+                value = a[k + 1..a.len()].clone()
+                given = true
+            }
+        }
+        if name == "-o" || name == "--output" || name == "--format" || name == "--units" {
+            if !given {
+                if i >= args.len() { return .Unknown }
+                value = args[i].clone()
+                i += 1
+            }
+            if name == "--format" {
+                if value != "json" && value != "csv" { return .Refused("Invalid format") }
+                w.json = value == "json"
+            } else if name == "--units" {
+                if value != "mm" && value != "in" && value != "inch" { return .Refused("Invalid units specified") }
+                w.inches = value != "mm"
+            } else { w.out = value }
+            continue
+        }
+        if given { return .Unknown }
+        match name {
+            "--exclude-color" => w.color = false,
+            "--exclude-material" => w.material = false,
+            "--exclude-thickness" => w.thickness = false,
+            "--exclude-epsilon-r" => w.epsilon = false,
+            "--exclude-loss-tangent" => w.loss = false,
+            "--exclude-finish" => w.finish = false,
+            "--exclude-board-options" => w.options = false,
+            _ => return .Unknown
+        }
+    }
+    if w.input.is_empty() { return .Unknown }
+    .Done(move w)
+}
+
+// A number for people: ten digits and never a power of ten for small ones.
+fn shown(v: f64) -> str {
+    if v == 0.0 || std.f64.abs(v) > 0.0001 { return eeschema.sim.general_to(v, 10) }
+    trimmed(kicad_plot.fixed_text(v, 16))
+}
+
+fn trimmed(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    let all = std.bytes.of_str(s)
+    while end > 0 && all[end - 1] == '0' { end -= 1 }
+    if end > 0 && all[end - 1] == '.' { end -= 1 }
+    s[0..end].clone()
+}
+
+fn length(nm: i64, inches: bool) -> str {
+    if inches { "${trimmed(kicad_plot.fixed_text(nm.to_f64() / 25400000.0, 8))} in" } else { "${trimmed(kicad_plot.fixed_text(nm.to_f64() / 1000000.0, 10))} mm" }
+}
+
+fn row(mut out: std.bytes.Bytes, cells: [str]) {
+    for k in 0..cells.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_str(cells[k].replace("\"", "\"\""))
+        out.push_byte('"')
+    }
+    out.push_byte(10)
+}
+
+fn table(s: kicad_plot.Stackup, titles: [str], w: Wish) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let head: Vec<str> = ["Layer", "Type", "Sublayer"]
+    if w.thickness {
+        head.push("Thickness")
+        head.push("Locked")
+    }
+    for (on, name) in [(w.material, "Material"), (w.color, "Color"), (w.epsilon, "EpsilonR"), (w.loss, "LossTg")] { if on { head.push(name.clone()) } }
+    row(mut out, head)
+    for n in 0..s.lines.len() {
+        let line = s.lines[n]
+        let slab = line.kind == .Dielectric
+        let coated = slab || line.kind == .Mask
+        let named = coated || line.kind == .Silk
+        for k in 0..line.plies.len() {
+            let p = line.plies[k]
+            let cells: Vec<str> = [titles[n].clone(), line.title.clone(), if slab && line.plies.len() > 1 { "${k + 1}/${line.plies.len()}" } else { "" }]
+            if w.thickness {
+                cells.push(if coated || line.kind == .Copper { length(p.thickness, w.inches) } else { "" })
+                cells.push(if p.locked { "yes" } else { "" })
+            }
+            if w.material { cells.push(if named { p.material.clone() } else { "" }) }
+            // The colour of the first ply stands for them all.
+            if w.color { cells.push(if named { line.plies[0].color.clone() } else { "" }) }
+            if w.epsilon { cells.push(if coated { shown(p.epsilon) } else { "" }) }
+            if w.loss { cells.push(if coated { shown(p.loss) } else { "" }) }
+            row(mut out, cells)
+        }
+    }
+    if w.finish || w.options {
+        out.push_byte(10)
+        row(mut out, ["Property", "Value"])
+        if w.finish { row(mut out, ["Finish", s.finish.clone()]) }
+        if w.options {
+            if s.controlled { row(mut out, ["Impedance Controlled", "yes"]) }
+            if s.plated { row(mut out, ["Plated edges", "yes"]) }
+            if s.connector == .Bevelled { row(mut out, ["EdgeConnector", "yes,bevelled"]) } else if s.connector == .Plain { row(mut out, ["EdgeConnector", "yes"]) }
+        }
+    }
+    out
+}
+
+// A message as Protocol Buffers print it: what has its usual value is left out.
+struct Message { out: std.bytes.Bytes, depth: u64 = 0, first: bool = true }
+
+fn Message.item(mut m: Message) {
+    if !m.first { m.out.push_byte(',') }
+    m.first = false
+    m.line()
+}
+
+fn Message.line(mut m: Message) {
+    m.out.push_byte(10)
+    for _ in 0..m.depth { m.out.push_byte(' ') }
+}
+
+fn Message.key(mut m: Message, name: str) {
+    m.item()
+    m.out.push_str("\"$name\": ")
+}
+
+fn Message.open(mut m: Message, mark: u8) {
+    m.out.push_byte(mark)
+    m.depth += 1
+    m.first = true
+}
+
+fn Message.close(mut m: Message, mark: u8) {
+    m.depth -= 1
+    if !m.first { m.line() }
+    m.first = false
+    m.out.push_byte(mark)
+}
+
+fn Message.begin(mut m: Message, name: str) {
+    m.key(name)
+    m.open('{')
+}
+
+fn Message.end(mut m: Message) { m.close('}') }
+
+fn Message.quoted(mut m: Message, s: str) {
+    m.out.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        match c {
+            34 => m.out.push_str("\\\""),
+            92 => m.out.push_str("\\\\"),
+            8 => m.out.push_str("\\b"),
+            9 => m.out.push_str("\\t"),
+            10 => m.out.push_str("\\n"),
+            12 => m.out.push_str("\\f"),
+            13 => m.out.push_str("\\r"),
+            _ => if c < 32 || c == '<' || c == '>' || c == 127 {
+                m.out.push_str("\\u00")
+                m.out.push_byte(48 + c / 16)
+                m.out.push_byte(if c % 16 < 10 { 48 + c % 16 } else { 87 + c % 16 })
+            } else { m.out.push_byte(c) }
+        }
+    }
+    m.out.push_byte('"')
+}
+
+fn Message.words(mut m: Message, name: str, s: str) {
+    if s.is_empty() { return }
+    m.key(name)
+    m.quoted(s)
+}
+
+fn Message.real(mut m: Message, name: str, v: f64) {
+    if v == 0.0 { return }
+    m.key(name)
+    let short = eeschema.sim.general_to(v, 15)
+    let same = (std.num.parse_f64(short) ?? 0.0) == v
+    m.out.push_str(if same { short } else { eeschema.sim.general_to(v, 17) })
+}
+
+fn Message.truth(mut m: Message, name: str, v: bool) {
+    if !v { return }
+    m.key(name)
+    m.out.push_str("true")
+}
+
+fn Message.distance(mut m: Message, name: str, nm: i64) {
+    m.begin(name)
+    if nm != 0 { m.words("valueNm", "$nm") }
+    m.end()
+}
+
+fn message(s: kicad_plot.Stackup, titles: [str]) -> std.bytes.Bytes {
+    let m = Message { out: std.bytes.Bytes.new() }
+    m.open('{')
+    m.begin("finish")
+    m.words("typeName", s.finish)
+    m.end()
+    m.begin("impedance")
+    m.truth("isControlled", s.controlled)
+    m.end()
+    m.begin("edge")
+    m.begin("connector")
+    m.words("type", if s.connector == .Bevelled { "BECT_BEVELED" } else if s.connector == .Plain { "BECT_PLAIN" } else { "BECT_NONE" })
+    m.end()
+    m.begin("plating")
+    m.truth("hasEdgePlating", s.plated)
+    m.end()
+    m.end()
+    m.key("layers")
+    m.open('[')
+    let copper = 0u64
+    for n in 0..s.lines.len() {
+        let line = s.lines[n]
+        let first = line.plies[0]
+        m.item()
+        m.open('{')
+        m.distance("thickness", first.thickness)
+        m.words("layer", if line.layer is .Some(l) { "BL_${kicad_plot.layer_code(l).replace(".", "_")}" } else { "BL_UNDEFINED" })
+        m.truth("enabled", true)
+        m.words("type", match line.kind {
+            .Copper => "BSLT_COPPER", .Dielectric => "BSLT_DIELECTRIC", .Silk => "BSLT_SILKSCREEN", .Mask => "BSLT_SOLDERMASK", .Paste => "BSLT_SOLDERPASTE"
+        })
+        if line.kind == .Dielectric {
+            m.begin("dielectric")
+            m.key("layer")
+            m.open('[')
+            for k in 0..line.plies.len() {
+                let p = line.plies[k]
+                m.item()
+                m.open('{')
+                m.real("epsilonR", p.epsilon)
+                m.real("lossTangent", p.loss)
+                m.words("materialName", p.material)
+                m.distance("thickness", p.thickness)
+                m.truth("thicknessLocked", p.locked)
+                m.real("specFrequency", p.hertz)
+                m.words("dielectricModel", if p.causal { "DM_DJORDJEVIC_SARKAR" } else { "DM_CONSTANT" })
+                // That of the first is the line's.
+                if k > 0 && kicad_plot.is_told(p.color) { m.words("colorName", p.color) }
+                m.close('}')
+            }
+            m.close(']')
+            m.words("type", if line.title == "core" { "BSDT_CORE" } else if line.title == "prepreg" { "BSDT_PREPREG" } else { "BSDT_NONE" })
+            m.end()
+        }
+        let colored = line.kind != .Copper && line.kind != .Paste && kicad_plot.is_told(first.color)
+        if colored {
+            let c = kicad_plot.color_parts(first.color)
+            m.begin("color")
+            for (name, v) in [("r", c.0), ("g", c.1), ("b", c.2), ("a", c.3)] { m.real(name, v.to_f64() / 255.0) }
+            m.end()
+        }
+        if line.kind == .Copper {
+            copper += 1
+            m.words("materialName", "copper")
+        }
+        if line.kind != .Dielectric { m.words("userName", titles[n]) }
+        if line.kind == .Mask {
+            m.begin("soldermask")
+            m.real("epsilonR", first.epsilon)
+            m.real("lossTangent", first.loss)
+            m.words("materialName", first.material)
+            m.distance("thickness", first.thickness)
+            m.end()
+        }
+        if line.kind == .Silk {
+            m.begin("silkscreen")
+            m.words("materialName", first.material)
+            m.end()
+        }
+        if colored { m.words("colorName", first.color) }
+        m.close('}')
+    }
+    m.close(']')
+    m.distance("boardThickness", s.thickness)
+    m.key("copperLayerCount")
+    m.out.push_str("$copper")
+    m.close('}')
+    m.out.push_byte(10)
+    move m.out
+}
+
+/// Runs the command. What we leave to KiCad comes back as the bridge's code.
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let w = match read_wish(args) {
+        .Done(w) => w,
+        .Refused(why) => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        }
+        .Unknown => return kicad_cli.plot.BRIDGE
+    }
+    if w.out.contains("$$") { return kicad_cli.plot.BRIDGE }
+    let path = kicad_cli.paths.portable(w.input)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
+        return 3
+    }
+    let out = std.bytes.Bytes.new()
+    try {
+        let b = kicad_cli.plot.gerber_board(path)?
+        let s = b.stackup()?
+        let titles: Vec<str> = []
+        for line in s.lines { titles.push(if line.layer is .Some(l) { b.title_of(l) } else { "Dielectric ${line.number}" }) }
+        out = if w.json { message(s, titles) } else { table(s, titles, w) }
+    } catch { kicad_plot.Unsupported { what } => {
+        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
+        return kicad_cli.plot.BRIDGE
+    } }
+    let dest = if w.out.is_empty() {
+        let name = kicad_plot.base_name(path)
+        "${if name.ends_with(".kicad_pcb") { name[0..name.len() - 10].clone() } else { name.clone() }}_stackup.${if w.json { "json" } else { "csv" }}"
+    } else { kicad_cli.paths.portable(w.out) }
+    let dir = std.path.parent(dest) catch { _ => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
+    if dest.ends_with("/") || !kicad_cli.paths.publish(dest, out.to_str() ?? "") {
+        std.sys.Stdio.eprintln("Failed to create file '$dest'.")
+        return 4
+    }
+    let _ = try std.sys.Stdio.write_out("Wrote board stackup to '$dest'.\n")
+    0
+}

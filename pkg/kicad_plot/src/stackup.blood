@@ -1,0 +1,255 @@
+/// The stackup of a board: every line KiCad has in its board setup, from the front to the back, fitted
+/// to the layers the board has.
+namespace kicad_plot
+
+priv const NO_LINE: u64 = 18446744073709551615
+
+/// A material of a line. Only a dielectric can have more than one.
+pub struct Ply {
+    pub color: str = ""
+    pub material: str = ""
+    pub thickness: i64 = 0
+    pub locked: bool = false
+    pub epsilon: f64 = 1.0
+    pub loss: f64 = 0.0
+    pub hertz: f64 = 0.0
+    // Djordjevic-Sarkar, else constant.
+    pub causal: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum StackKind { Copper, Dielectric, Paste, Mask, Silk }
+
+/// A line of the stackup. A dielectric has a number instead of a layer.
+pub struct StackLine {
+    pub kind: StackKind
+    pub layer: Option<u64> = .None
+    pub number: u64 = 1
+    pub title: str
+    pub plies: Vec<Ply>
+}
+
+@derive(Copy, Eq)
+pub enum EdgeConnector { None, Plain, Bevelled }
+
+pub struct Stackup {
+    pub lines: Vec<StackLine>
+    pub finish: str = "None"
+    pub controlled: bool = false
+    pub plated: bool = false
+    pub connector: EdgeConnector = .None
+    pub thickness: i64
+}
+
+/// Whether a colour or a material says something.
+pub fn is_told(s: str) -> bool { !s.is_empty() && s.lower() != "not specified" }
+
+fn fresh_line(kind: StackKind, layer: Option<u64>, number: u64) -> StackLine {
+    let blank = "Not specified"
+    let (title, ply) = match kind {
+        .Copper => ("copper", Ply { thickness: 35000 }),
+        .Dielectric => ("core", Ply { color: blank.clone(), material: "FR4", epsilon: 4.5, loss: 0.02, hertz: 1000000000.0 }),
+        .Paste => ("solderpaste", Ply {}),
+        .Mask => ("soldermask", Ply { color: blank.clone(), material: blank.clone(), thickness: 10000, epsilon: 3.3 }),
+        .Silk => ("silkscreen", Ply { color: blank.clone(), material: blank.clone() })
+    }
+    StackLine { kind, layer: layer.clone(), number, title, plies: [move ply] }
+}
+
+fn BoardPlot.usual_stack(b: BoardPlot, thickness: i64) -> Vec<StackLine> {
+    let layers = b.copper_upward()
+    layers.reverse()
+    let n = layers.len().to_i64()
+    let left = thickness - 35000 * n
+    for l in [F_MASK, B_MASK] { if b.enabled.has(l) { left -= 10000 } }
+    let out: Vec<StackLine> = []
+    for (l, kind, title) in [(F_SILK, StackKind.Silk, "Top Silk Screen"), (F_PASTE, StackKind.Paste, "Top Solder Paste"), (F_MASK, StackKind.Mask, "Top Solder Mask")] {
+        if b.enabled.has(l) { out.push(StackLine { title: title.clone(), ..fresh_line(kind, .Some(l), 1) }) }
+    }
+    for k in 0..layers.len() {
+        out.push(fresh_line(.Copper, .Some(layers[k]), 1))
+        if k + 1 == layers.len() { break }
+        let one = fresh_line(.Dielectric, .None, k + 1)
+        one.plies[0].thickness = left / high(1, n - 1)
+        if k % 2 == 1 { one.title = "prepreg" }
+        out.push(move one)
+    }
+    for (l, kind, title) in [(B_MASK, StackKind.Mask, "Bottom Solder Mask"), (B_PASTE, StackKind.Paste, "Bottom Solder Paste"), (B_SILK, StackKind.Silk, "Bottom Silk Screen")] {
+        if b.enabled.has(l) { out.push(StackLine { title: title.clone(), ..fresh_line(kind, .Some(l), 1) }) }
+    }
+    out
+}
+
+// Old boards kept no opacity with a colour of one's own.
+fn aged_color(name: str, kind: StackKind) -> str {
+    let p = color_parts(name)
+    "#${hex_pair(p.0)}${hex_pair(p.1)}${hex_pair(p.2)}${if kind == .Mask { "D4" } else { "FF" }}"
+}
+
+fn hex_pair(v: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    "${digits[v / 16..v / 16 + 1]}${digits[v % 16..v % 16 + 1]}"
+}
+
+// A line of the file.
+fn BoardPlot.told_line(b: BoardPlot, i: u64, move line: StackLine) -> StackLine {
+    let old = (std.num.parse_u64(b.d.word(b.d.kid(0, "version"), 0)) ?? 99999999) < 20210824
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list {
+            if b.d.raw(now) == "addsublayer" { line.plies.push(Ply {}) }
+            continue
+        }
+        let last = line.plies.len() - 1
+        match b.d.name(now) {
+            "type" => line.title = b.d.word(now, 0),
+            "thickness" => {
+                line.plies[last].thickness = b.d.size(now, 0)
+                if line.kind == .Dielectric && b.d.word(now, 1) == "locked" { line.plies[last].locked = true }
+            }
+            "material" => line.plies[last].material = b.d.word(now, 0),
+            "epsilon_r" => line.plies[last].epsilon = b.d.real(now, 0),
+            "loss_tangent" => line.plies[last].loss = b.d.real(now, 0),
+            "spec_frequency" => line.plies[last].hertz = b.d.real(now, 0),
+            "dielectric_model" => line.plies[last].causal = b.d.word(now, 0) == "djordjevic_sarkar",
+            "color" => {
+                let name = b.d.word(now, 0)
+                line.plies[last].color = if old && name.starts_with("#") { aged_color(name, line.kind) } else { name }
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+/// The stackup, where the file has one, over the one KiCad gives a new board.
+pub fn BoardPlot.stackup(b: BoardPlot) -> Stackup fails { Unsupported } {
+    let thickness = b.d.given(b.d.kid(0, "general"), "thickness") ?? 1600000
+    let out = Stackup { lines: b.usual_stack(thickness), thickness }
+    let stackup = b.d.kid(b.d.kid(0, "setup"), "stackup")
+    if stackup == NO_LINE { return out }
+    let own: Vec<StackLine> = []
+    let seen: Set<u64> = Set.new()
+    let (number, again) = (0u64, false)
+    let j = stackup + 2
+    while j < b.d.n[stackup].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list { continue }
+        let word = b.d.word(now, 0)
+        match b.d.name(now) {
+            "copper_finish" => out.finish = word,
+            "edge_plating" => out.plated = word == "yes",
+            "dielectric_constraints" => out.controlled = word == "yes",
+            "edge_connector" => out.connector = if word == "yes" { .Plain } else if word == "bevelled" { .Bevelled } else { .None },
+            "layer" => {
+                let id = layer_number(word)
+                // Any other name is a dielectric's, the names KiCad shows too.
+                if id == NO_LAYER || layer_code(id) != word {
+                    number += 1
+                    if !again && own.len() < 128 { own.push(b.told_line(now, fresh_line(.Dielectric, .None, number))) }
+                    continue
+                }
+                let kind = if is_copper(id) { StackKind.Copper } else if id == F_MASK || id == B_MASK { StackKind.Mask } else if id == F_PASTE || id == B_PASTE { StackKind.Paste } else if id == F_SILK || id == B_SILK { StackKind.Silk } else {
+                    fail Unsupported { what: "a stackup with the layer '$word'" }
+                }
+                // Boards put together by old versions can have it all twice.
+                if !seen.insert(id) { again = true }
+                if !again && own.len() < 128 { own.push(b.told_line(now, fresh_line(kind, .Some(id), 1))) }
+            }
+            _ => {}
+        }
+    }
+    for k in 0..out.lines.len() {
+        for s in own {
+            let same = match (s.layer, out.lines[k].layer) {
+                (.Some(x), .Some(y)) => x == y,
+                (.None, .None) => s.number == out.lines[k].number,
+                _ => false
+            }
+            if same {
+                out.lines[k] = s.clone()
+                break
+            }
+        }
+    }
+    out
+}
+
+// Every name of a colour KiCad knows. It heeds no case and no spaces between their words.
+priv const CSS: [str; 149] = [
+    "aliceblue F0F8FF", "antiquewhite FAEBD7", "aqua 00FFFF", "aquamarine 7FFFD4", "azure F0FFFF", "beige F5F5DC", "bisque FFE4C4", "black 000000",
+    "blanchedalmond FFEBCD", "blue 0000FF", "blueviolet 8A2BE2", "brown A52A2A", "burlywood DEB887", "cadetblue 5F9EA0", "chartreuse 7FFF00",
+    "chocolate D2691E", "coral FF7F50", "cornflowerblue 6495ED", "cornsilk FFF8DC", "crimson DC143C", "cyan 00FFFF", "darkblue 00008B",
+    "darkcyan 008B8B", "darkgoldenrod B8860B", "darkgray A9A9A9", "darkgreen 006400", "darkgrey A9A9A9", "darkkhaki BDB76B", "darkmagenta 8B008B",
+    "darkolivegreen 556B2F", "darkorange FF8C00", "darkorchid 9932CC", "darkred 8B0000", "darksalmon E9967A", "darkseagreen 8FBC8F",
+    "darkslateblue 483D8B", "darkslategray 2F4F4F", "darkslategrey 2F4F4F", "darkturquoise 00CED1", "darkviolet 9400D3", "deeppink FF1493",
+    "deepskyblue 00BFFF", "dimgray 696969", "dimgrey 696969", "dodgerblue 1E90FF", "firebrick B22222", "floralwhite FFFAF0", "forestgreen 228B22",
+    "fuchsia FF00FF", "gainsboro DCDCDC", "ghostwhite F8F8FF", "gold FFD700", "goldenrod DAA520", "gray 808080", "green 008000", "greenyellow ADFF2F",
+    "grey 808080", "honeydew F0FFF0", "hotpink FF69B4", "indianred CD5C5C", "indigo 4B0082", "ivory FFFFF0", "khaki F0E68C", "lavender E6E6FA",
+    "lavenderblush FFF0F5", "lawngreen 7CFC00", "lemonchiffon FFFACD", "lightblue ADD8E6", "lightcoral F08080", "lightcyan E0FFFF",
+    "lightgoldenrodyellow FAFAD2", "lightgray D3D3D3", "lightgreen 90EE90", "lightgrey D3D3D3", "lightpink FFB6C1", "lightsalmon FFA07A",
+    "lightseagreen 20B2AA", "lightskyblue 87CEFA", "lightslategray 778899", "lightslategrey 778899", "lightsteelblue B0C4DE", "lightyellow FFFFE0",
+    "lime 00FF00", "limegreen 32CD32", "linen FAF0E6", "magenta FF00FF", "maroon 800000", "mediumaquamarine 66CDAA", "mediumblue 0000CD",
+    "mediumorchid BA55D3", "mediumpurple 9370DB", "mediumseagreen 3CB371", "mediumslateblue 7B68EE", "mediumspringgreen 00FA9A",
+    "mediumturquoise 48D1CC", "mediumvioletred C71585", "midnightblue 191970", "mintcream F5FFFA", "mistyrose FFE4E1", "moccasin FFE4B5",
+    "navajowhite FFDEAD", "navy 000080", "oldlace FDF5E6", "olive 808000", "olivedrab 6B8E23", "orange FFA500", "orangered FF4500", "orchid DA70D6",
+    "palegoldenrod EEE8AA", "palegreen 98FB98", "paleturquoise AFEEEE", "palevioletred DB7093", "papayawhip FFEFD5", "peachpuff FFDAB9",
+    "peru CD853F", "pink FFC0CB", "plum DDA0DD", "powderblue B0E0E6", "purple 800080", "rebeccapurple 663399", "red FF0000", "rosybrown BC8F8F",
+    "royalblue 4169E1", "saddlebrown 8B4513", "salmon FA8072", "sandybrown F4A460", "seagreen 2E8B57", "seashell FFF5EE", "sienna A0522D",
+    "silver C0C0C0", "skyblue 87CEEB", "slateblue 6A5ACD", "slategray 708090", "slategrey 708090", "snow FFFAFA", "springgreen 00FF7F",
+    "steelblue 4682B4", "tan D2B48C", "teal 008080", "thistle D8BFD8", "tomato FF6347", "turquoise 40E0D0", "violet EE82EE", "violetred D02090",
+    "wheat F5DEB3", "white FFFFFF", "whitesmoke F5F5F5", "yellow FFFF00", "yellowgreen 9ACD32"
+]
+
+/// The red, green, blue and opacity of a colour's name, 0 to 255. One KiCad does not know is black.
+pub fn color_parts(name: str) -> (u64, u64, u64, u64) {
+    let s = name.trim()
+    if s.starts_with("#") && s.len() >= 7 {
+        // As many digits as there are, the last eight of them count.
+        let v: u64 = 0
+        let any = false
+        for c in std.bytes.of_str(s[1..s.len()]) {
+            let .Some(d) = hex_value(c) else { break }
+            v = (v & 0xFFFFFFF) * 16 + d
+            any = true
+        }
+        if any {
+            return if s.len() >= 9 { ((v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255) } else { ((v >> 16) & 255, (v >> 8) & 255, v & 255, 255) }
+        }
+    }
+    let black = (0u64, 0u64, 0u64, 255u64)
+    if name.starts_with("#") && (name.len() == 4 || name.len() == 5) {
+        let v: Vec<u64> = []
+        for c in std.bytes.of_str(name[1..name.len()]) {
+            let .Some(d) = hex_value(c) else { return black }
+            v.push(d * 17)
+        }
+        return (v[0], v[1], v[2], if v.len() == 4 { v[3] } else { 255 })
+    }
+    if name.starts_with(" ") || name.ends_with(" ") { return black }
+    let plain = name.replace(" ", "").lower()
+    for row in CSS {
+        let at = row.len() - 7
+        if at != plain.len() || row[0..at] != plain { continue }
+        let v = 0u64
+        for c in std.bytes.of_str(row[at + 1..row.len()]) { v = v * 16 + (hex_value(c) ?? 0) }
+        return (v >> 16, (v >> 8) & 255, v & 255, 255)
+    }
+    black
+}
+
+fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+test "colour names" {
+    assert color_parts("Green") == (0u64, 128u64, 0u64, 255u64) && color_parts("orange red") == (255u64, 69u64, 0u64, 255u64)
+    assert color_parts("#10203040") == (16u64, 32u64, 48u64, 64u64) && color_parts("#1020") == (17u64, 0u64, 34u64, 0u64)
+    assert color_parts("Polyimide") == (0u64, 0u64, 0u64, 255u64) && aged_color("#102030", .Mask) == "#102030D4"
+}
