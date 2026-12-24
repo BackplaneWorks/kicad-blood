@@ -268,6 +268,24 @@ pub fn render_top_bar(
     theme: &Theme,
     on_action: &UiCallback,
 ) -> impl IntoElement {
+    TopBar(state.clone(), *theme, on_action.clone())
+}
+
+#[derive(gpui::IntoElement)]
+struct TopBar(ToolbarState, Theme, UiCallback);
+
+impl gpui::RenderOnce for TopBar {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        top_bar(&self.0, &self.1, &self.2, f32::from(window.viewport_size().width))
+    }
+}
+
+fn top_bar(
+    state: &ToolbarState,
+    theme: &Theme,
+    on_action: &UiCallback,
+    width: f32,
+) -> impl IntoElement + use<> {
     let t = *theme;
     let mut mode_tabs = div()
         .flex()
@@ -303,7 +321,7 @@ pub fn render_top_bar(
                     cb(UiAction::SwitchMode(mode), window, cx);
                 })
                 .child(icon(mode.icon()).size(px(14.0)).text_color(ic_color))
-                .child(mode.label()),
+                .when(active || width >= 1150., |tab| tab.child(mode.label())),
         );
     }
 
@@ -316,6 +334,7 @@ pub fn render_top_bar(
                       accent: bool,
                       enabled: bool| {
         let cb = on_action.clone();
+        let label = label.filter(|_| width >= 860.);
         let fg = if accent {
             theme.on_accent()
         } else if enabled {
@@ -363,7 +382,8 @@ pub fn render_top_bar(
         .justify_between()
         .gap_2()
         .px_2()
-        .overflow_hidden()
+        .id("editor-top-bar")
+        .overflow_x_scroll()
         .bg(theme.panel())
         .border_b_1()
         .border_color(theme.line())
@@ -372,7 +392,7 @@ pub fn render_top_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .min_w_0()
+                .min_w(px(if width >= 1150. { 550. } else { 315. }))
                 .gap_3()
                 .child(
                     div()
@@ -380,6 +400,8 @@ pub fn render_top_bar(
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .id("editor-title")
+                        .tooltip(tooltip(state.project_title.clone(), None, t))
                         .max_w(px(210.0))
                         .min_w_0()
                         .overflow_hidden()
@@ -395,7 +417,7 @@ pub fn render_top_bar(
                                     .bg(theme.accent()),
                             )
                         })
-                        .child(SharedString::from(state.project_title.clone())),
+                        .child(div().min_w_0().truncate().child(SharedString::from(state.project_title.clone()))),
                 )
                 .child(mode_tabs),
         )
