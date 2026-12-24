@@ -397,6 +397,7 @@ pub struct KicadBloodPane {
     reading: bool,
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
+    studio_generation: u64,
     message: Option<String>,
     loading: Option<PathBuf>,
     panning: Option<Point<Pixels>>,
@@ -563,6 +564,7 @@ impl KicadBloodPane {
             behind: false,
             reading: false,
             stale_3d: false,
+            studio_generation: 0,
             message,
             loading: None,
             panning: None,
@@ -773,6 +775,12 @@ impl KicadBloodPane {
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
         self.refocus = true;
+        self.studio_generation += 1;
+        if mode != EditorMode::Viewer3D {
+            if let Some(viewer) = &self.viewer {
+                viewer.update(cx, |v, _| v.hide());
+            }
+        }
         self.ui.apply_local(&UiAction::SwitchMode(mode));
         self.title(cx);
         if let Some(sheet) = self.sheets.get_mut(&mode) {
@@ -829,14 +837,20 @@ impl KicadBloodPane {
     /// The board as it stands, unsaved edits included.
     fn board_3d(&mut self) -> Result<impl FnOnce() -> Result<viewer3d::Board3dSummary, String> + Send + use<>, String> {
         let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or("No board is open")?;
+        let highlight = sheet.tools.selection.first().copied()
+            .and_then(|id| sheet.doc.properties(id).ok())
+            .and_then(|props| props.into_iter().find(|p| p.0 == "Reference").map(|p| p.1));
         let (text, path) = (sheet.doc.text()?, sheet.doc.path().to_owned());
         Ok(move || {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            viewer3d::Board3dSummary::from_text_named(&name, &text, Some(path))
+            let mut board = viewer3d::Board3dSummary::from_text_named(&name, &text, Some(path))?;
+            board.highlight = highlight;
+            Ok(board)
         })
     }
     fn open_3d(&mut self, cx: &mut Context<Self>) {
         self.stale_3d = false;
+        let generation = self.studio_generation;
         let read = match self.board_3d() {
             Ok(read) => read,
             Err(e) => return self.message = Some(format!("3D: {e}")),
@@ -845,6 +859,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let board = task.await;
             let _ = this.update(cx, |this, cx| {
+                if generation != this.studio_generation { return; }
                 match board {
                     Ok(board) => match &this.viewer {
                         Some(viewer) => viewer.update(cx, |v, cx| v.sync_board_live(board, cx)),
@@ -862,9 +877,13 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Viewer3D || !std::mem::take(&mut self.stale_3d) {
             return;
         }
+        self.studio_generation += 1;
+        let generation = self.studio_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-            let _ = this.update(cx, |this, cx| this.open_3d(cx));
+            let _ = this.update(cx, |this, cx| {
+                if generation == this.studio_generation { this.open_3d(cx); }
+            });
         })
         .detach();
     }
