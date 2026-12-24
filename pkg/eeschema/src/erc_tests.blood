@@ -321,7 +321,7 @@ test "duplicate and empty sheet page numbers follow KiCad repair and sort order"
     assert(m1.sheets[2].human_path == "/C/" && m1.sheets[2].page == "3")
     assert(m1.sheets[3].human_path == "/A/" && m1.sheets[3].page == "19")
 
-    // Case 2: duplicate empty pages (""/"" -> first keeps "", second gets "2" and sorts before "")
+    // Case 2: explicit (page "") reads as "#" -> first keeps "#", second gets "2" and sorts before "#"
     let root_empty = Screen.parse("root.kicad_sch", """
 (kicad_sch (version 20261130) (uuid "r2")
   (sheet (at 10 10) (size 10 10) (uuid "s-1")
@@ -336,7 +336,7 @@ test "duplicate and empty sheet page numbers follow KiCad repair and sort order"
     assert(m2.sheets.len() == 3)
     assert(m2.sheets[0].human_path == "/" && m2.sheets[0].page == "1")
     assert(m2.sheets[1].human_path == "/Second/" && m2.sheets[1].page == "2")
-    assert(m2.sheets[2].human_path == "/First/" && m2.sheets[2].page == "")
+    assert(m2.sheets[2].human_path == "/First/" && m2.sheets[2].page == "#")
 
     // Case 3: duplicates processed in page order (A=5 with inner 5, B=3 with inner 3 -> B/Inner=2, A/Inner=4)
     let inner = Screen.parse("inner.kicad_sch", """
@@ -373,4 +373,66 @@ test "duplicate and empty sheet page numbers follow KiCad repair and sort order"
     assert(m3.sheets[2].human_path == "/B/" && m3.sheets[2].page == "3")
     assert(m3.sheets[3].human_path == "/A/InA/" && m3.sheets[3].page == "4")
     assert(m3.sheets[4].human_path == "/A/" && m3.sheets[4].page == "5")
+}
+
+test "eeschema parity: absent pages, whitespace strip, missing uuids, root FILENAME, trimmed/slashed sheets, null settings" {
+    // 1. Absent page numbers all get next free integers; whitespace inside page numbers is stripped.
+    let sub = Screen.parse("dir/sub.kicad_sch", """
+(kicad_sch (version 20261130) (uuid "sub-u")
+  (text "$${FILENAME}" (at 10 10 0) (uuid "t-fn"))
+  (wire (pts (xy 0 0) (xy 10 0)))
+  (wire (pts (xy 0 10) (xy 10 10)))
+  (label "SIG_A" (at 5 0 0))
+  (label "SIG_B" (at 5 10 0))
+)
+""")?
+    let root = Screen.parse("dir/root.kicad_sch", """
+(kicad_sch (version 20261130) (uuid "root-u")
+  (sheet (at 10 10) (size 10 10) (uuid "s-1")
+    (property "Sheetname" "TPS25730 ") (property "Sheetfile" "sub.kicad_sch"))
+  (sheet (at 20 10) (size 10 10) (uuid "s-2")
+    (property "Sheetname" "A/B") (property "Sheetfile" "sub.kicad_sch")
+    (instances (project "p" (path "/root-u" (page " 4 2 ")))))
+)
+""")?
+    let s = Settings.parse("""
+{
+  "erc": {
+    "erc_exclusions": [
+      {"marker": {"error_type": "ERCET_PIN_NOT_CONNECTED", "position": null, "items": null}, "comment": null},
+      {"marker": {"error_type": "ERCET_LABEL_DANGLING", "position": {"x_nm": 1000, "y_nm": 2000}, "items": [{"value": "abc"}]}, "comment": "ok"}
+    ]
+  },
+  "schematic": {
+    "bus_aliases": null,
+    "net_chains": null,
+    "top_level_sheets": null
+  }
+}
+""")?
+    assert(s.exclusions.len() == 2)
+    let m = Model.build([move root, move sub], s, "p")
+    assert(m.sheets.len() == 3)
+    assert(m.sheets[0].human_path == "/" && m.sheets[0].page == "1")
+    assert(m.sheets[1].human_path == "/TPS25730/" && m.sheets[1].page == "2")
+    assert(m.sheets[2].human_path == "/A{slash}B/" && m.sheets[2].page == "42")
+
+    // ${FILENAME} on subsheets resolves to root file name ("root.kicad_sch")
+    let fn_hits: u64 = 0
+    for t in m.sheet_texts {
+        if t.id == "t-fn" {
+            assert(t.shown == "root.kicad_sch")
+            fn_hits += 1
+        }
+    }
+    assert(fn_hits == 2)
+
+    // Missing-UUID wires/labels stay distinct components (SIG_A != SIG_B)
+    let seen_a = false
+    let seen_b = false
+    for c in m.components {
+        if c.name == "/TPS25730/SIG_A" { seen_a = true }
+        if c.name == "/TPS25730/SIG_B" { seen_b = true }
+    }
+    assert(seen_a && seen_b)
 }
