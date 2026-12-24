@@ -583,6 +583,32 @@ copper remains connected. The probe includes that error. It compares
 the rendered, refilled edit to the original board as loaded and checks
 that undo of the route alone restores the input bytes.
 
+### Native loader check on Linux
+
+Append `--stdout` to either fanout invocation to emit the refilled
+board bytes after the error and undo checks succeed. The Linux helper
+passes that stream through an anonymous seekable buffer to the native
+KiCad board loader. Supply the optional shove JSON as one more argument
+after the base path.
+
+```sh
+blood build router_probe.fanout.main -o "$TMPDIR/fanout"
+python3 pkg/router_probe/fanout_reopen.py --cli "$KICAD_CLI" "$TMPDIR/fanout" "$BASE"
+```
+
+The helper runs `pcb downgrade --dry-run`. No downgraded board is
+written. Compatibility messages describe potential changes on export
+to an older format. The dry run establishes that KiCad can load the
+rendered bytes. Error identity comparisons are performed by Blood
+with the project and design rules loaded.
+
+KiCad 10.99.0-bp.17.4 loaded eight refilled edits through this interface.
+They covered one via drag each on FCC, FM1 and QPP, the four connected
+RUN offsets above and a QPP F.Cu GND shove at x = 91.2 mm from y = 71.2
+to 71.6 mm. Blood preserved the original error identities on every edit
+(eight errors on FCC, none on FM1 and QPP). KiCad reported 60 footprint
+simulation exclusions that would be lost on QPP downgrade.
+
 These probes leave the fixtures on disk unchanged. The recorded gestures
 check final geometry where available. They do not establish equivalence
 for every intermediate cursor position or for live editor interaction.

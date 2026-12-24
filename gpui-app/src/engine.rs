@@ -472,6 +472,7 @@ trait Session {
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
+    fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -909,6 +910,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.spots(ids, parts)
     }
+    /// Which of these zones can become one.
+    pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
+        let _turn = self.turn()?;
+        self.engine.merging(ids)
+    }
     pub fn zones(&mut self) -> Result<Vec<ZoneLine>, String> {
         let _turn = self.turn()?;
         self.engine.zones()
@@ -1012,8 +1018,9 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
-pub(crate) use blood::look::picked;
+pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub use blood::zone_shapes::Merging;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;

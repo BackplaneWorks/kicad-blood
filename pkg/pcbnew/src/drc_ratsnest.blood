@@ -65,21 +65,24 @@ priv fn earlier_edge(nodes: [AirNode], x: AirEdge, y: AirEdge) -> bool {
 
 // Keep the first sorted anchor at each position after coincident groups
 // have been joined. Its index wins every tie against a colocated anchor.
-priv const AIR_COLUMN_SIZE: u64 = 128
+priv const AIR_COLUMN_BITS: u64 = 8
+priv const AIR_COLUMN_SIZE: u64 = 1u64 << AIR_COLUMN_BITS
+priv const AIR_Y_BIAS: i64 = 1i64 << (63 - AIR_COLUMN_BITS.to_i64())
 priv struct AirColumn { first: u64, end: u64, xmin: i64, xmax: i64 }
 priv struct AirGrid {
     ids: Vec<u64> = []
     columns: Vec<AirColumn> = []
+    ys: Vec<i64> = []
     next: Vec<u64> = []
     prev: Vec<u64> = []
 }
 
 priv fn air_grid(nodes: [AirNode]) -> AirGrid {
     let grid = AirGrid {
-        ids: Vec.with_capacity(nodes.len()), next: Vec.with_capacity(nodes.len()), prev: Vec.with_capacity(nodes.len())
+        ys: Vec.with_capacity(nodes.len()), ids: Vec.with_capacity(nodes.len()), next: Vec.with_capacity(nodes.len()), prev: Vec.with_capacity(nodes.len())
     }
-    // Sort by a single integer. The seven low bits give the original
-    // x-order within a 128-anchor column, including ties at equal y.
+    // Sort by a single integer. The low bits give the original
+    // x-order within a column, including ties at equal y.
     let column: Vec<u64> = Vec.with_capacity(AIR_COLUMN_SIZE)
     let keys: Vec<u64> = Vec.with_capacity(AIR_COLUMN_SIZE)
     let packed = true
@@ -87,7 +90,7 @@ priv fn air_grid(nodes: [AirNode]) -> AirGrid {
         if i == 0 || nodes[i].pos != nodes[i-1].pos {
             column.push(i)
             let y = nodes[i].pos.y
-            if y < -72057594037927936 || y >= 72057594037927936 { packed = false }
+            if y < -AIR_Y_BIAS || y >= AIR_Y_BIAS { packed = false }
         }
         if column.len() < AIR_COLUMN_SIZE && i+1 < nodes.len() { continue }
         if column.is_empty() { break }
@@ -95,16 +98,17 @@ priv fn air_grid(nodes: [AirNode]) -> AirGrid {
         grid.columns.push(AirColumn { first, end: first + column.len(), xmin: nodes[column[0]].pos.x, xmax: nodes[column[column.len()-1]].pos.x })
         if packed {
             for k in 0..column.len() {
-                keys.push(((nodes[column[k]].pos.y + 72057594037927936).to_u64() << 7) | k)
+                keys.push(((nodes[column[k]].pos.y + AIR_Y_BIAS).to_u64() << AIR_COLUMN_BITS) | k)
             }
             keys.sort()
-            for key in keys { grid.ids.push(column[key & 127]) }
+            for key in keys { grid.ids.push(column[key & (AIR_COLUMN_SIZE-1)]) }
             keys.clear()
         } else {
             column.sort_by { a,b => nodes[a].pos.y.cmp(nodes[b].pos.y).then(a.cmp(b)) }
             for id in column { grid.ids.push(id) }
         }
-        for _ in column {
+        for index in first..grid.ids.len() {
+            grid.ys.push(nodes[grid.ids[index]].pos.y)
             grid.next.push(0)
             grid.prev.push(0)
         }
@@ -119,15 +123,16 @@ priv fn air_grid(nodes: [AirNode]) -> AirGrid {
 priv fn grid_edges(nodes: [AirNode], mut grid: AirGrid, mut best: Vec<AirEdge>, omit: u64) {
     // Rebuild run boundaries after each union pass. A run may cross
     // columns, so searches stop as soon as a jump leaves the column.
-    for k in 0..grid.ids.len() {
-        let g = nodes[grid.ids[k]].group
-        grid.prev[k] = if k > 0 && nodes[grid.ids[k-1]].group == g { grid.prev[k-1] } else { k }
-        grid.next[k] = k + 1
-    }
-    let back = grid.ids.len()
-    while back > 1 {
-        back -= 1
-        if nodes[grid.ids[back-1]].group == nodes[grid.ids[back]].group { grid.next[back-1] = grid.next[back] }
+    let start: u64 = 0
+    while start < grid.ids.len() {
+        let g = nodes[grid.ids[start]].group
+        let end = start + 1
+        while end < grid.ids.len() && nodes[grid.ids[end]].group == g { end += 1 }
+        for k in start..end {
+            grid.prev[k] = start
+            grid.next[k] = end
+        }
+        start = end
     }
     for idx in 0..grid.ids.len() {
         let i = grid.ids[idx]
@@ -149,7 +154,7 @@ priv fn grid_edges(nodes: [AirNode], mut grid: AirGrid, mut best: Vec<AirEdge>, 
                 let hi = if local { idx } else { col.end }
                 while lo < hi {
                     let mid = (lo + hi) / 2
-                    if nodes[grid.ids[mid]].pos.y < p.y { lo = mid + 1 } else { hi = mid }
+                    if grid.ys[mid] < p.y { lo = mid + 1 } else { hi = mid }
                 }
                 for up in [true,false] {
                     let cursor = if local { if up { grid.next[idx] } else { grid.prev[idx] } } else { lo }
@@ -160,13 +165,13 @@ priv fn grid_edges(nodes: [AirNode], mut grid: AirGrid, mut best: Vec<AirEdge>, 
                             if cursor <= col.first { break }
                             cursor -= 1
                         }
+                        if (p.y-grid.ys[cursor]).abs() > edge.length { break }
                         let j = grid.ids[cursor]
-                        let q = nodes[j].pos
-                        if (p.y-q.y).abs() > edge.length { break }
                         if nodes[j].group == g {
                             cursor = if up { grid.next[cursor] } else { grid.prev[cursor] }
                             continue
                         }
+                        let q = nodes[j].pos
                         if (p.x-q.x).abs() <= edge.length {
                             let e = AirEdge { a: std.num.min(i,j), z: std.num.max(i,j), length: pcbnew.geom.round(pcbnew.geom.norm(p,q)) }
                             if earlier_edge(nodes,e,edge) { edge = e }
