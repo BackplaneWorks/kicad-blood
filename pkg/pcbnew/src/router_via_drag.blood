@@ -647,28 +647,46 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
     let start = snap.board.items[seed].at
     let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
     let .Some(left) = stack_heads(snap,first.moving,offset,snap.board.items[seed].net) else { return .None }
-    snap.configured[0].index.moving = first.moving.clone()
-    let hit = column_hit(mut snap.configured[0],left)
-    snap.configured[0].index.moving.clear()
-    let .Some(id) = hit else { return .None }
-    let .Some(second) = stack_members(snap,id) else { return .None }
-    for i in second.moving {
-        if snap.board.items[i].locked || snap.board.items[i].net != snap.board.items[id].net { return .None }
-    }
+    // Collect all directly obstructing stacks before routing the primary
+    // column. Only hide leads whose replacement is verified below.
     let hidden = first.moving.clone()
-    for i in second.moving { hidden.push(i) }
-    // The foreign column's incident tracks leave their original sites
-    // too. Only accept a plan that actually replaces every hidden lead.
-    let incident: Vec<u64> = []
-    snap.configured[0].index.moving = second.moving.clone()
-    for i in second.moving {
-        if second.bridges.contains(i) { continue }
-        if via_spokes(snap.configured[0],i) is .Some(ids) {
-            for j in ids { incident.push(j); hidden.push(j) }
+    let blockers: Vec<(u64,StackMembers,Vec<u64>)> = []
+    loop {
+        snap.configured[0].index.moving = hidden.clone()
+        let hit = column_hit(mut snap.configured[0],left)
+        snap.configured[0].index.moving.clear()
+        let .Some(id) = hit else { break }
+        if blockers.len() >= 8 { return .None }
+        let .Some(group) = stack_members(snap,id) else { return .None }
+        for i in group.moving {
+            if hidden.contains(i) || snap.board.items[i].locked || snap.board.items[i].net != snap.board.items[id].net { return .None }
+            hidden.push(i)
         }
+        let incident: Vec<u64> = []
+        snap.configured[0].index.moving = group.moving.clone()
+        for i in group.moving {
+            if group.bridges.contains(i) { continue }
+            if via_spokes(snap.configured[0],i) is .Some(ids) {
+                for j in ids { incident.push(j); hidden.push(j) }
+            }
+        }
+        snap.configured[0].index.moving.clear()
+        blockers.push((id,move group,move incident))
     }
-    snap.configured[0].index.moving.clear()
+    if blockers.is_empty() { return .None }
     let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owner,hidden) else { return .None }
+    let fixed = column_copper(snap.board,left,plan.tracks.changed)
+    for (id,group,incident) in blockers {
+        if !place_blocker(mut snap,id,project,rules,first,group,incident,mut fixed,mut plan,blockers.len() == 1) { return .None }
+    }
+    .Some(move plan)
+}
+
+// Each branch avoids the other original sites and all previously
+// accepted destinations. Abandon the whole preview if any branch fails.
+priv fn place_blocker(mut snap: Snapshot,id: u64,project: str,rules: str,first: StackMembers,
+                      second: StackMembers,incident: Vec<u64>,mut fixed: Vec<(Segment,i64)>,
+                      mut plan: ViaDrag,allow_chain: bool) -> bool {
     // The ordering of hidden items decides who owns a shared landing.
     let reverse = second.moving.clone()
     for i in first.moving { reverse.push(i) }
@@ -676,7 +694,6 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
     let net = snap.board.items[id].net
     // Sample cardinal and diagonal translations in increasing steps.
     // Bound displacement to 2 mm and limit expensive fanout retries.
-    let fixed = column_copper(snap.board,left,plan.tracks.changed)
     let chained: Vec<Point> = []
     let retries: u64 = 0
     for k in 1..21i64 {
@@ -693,6 +710,7 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
             let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owner,reverse) else {
                 // A keepout, invalid drill or fixed track alone cannot
                 // be resolved by moving another column.
+                if !allow_chain { continue }
                 snap.configured[0].index.moving = reverse.clone()
                 let next = column_hit(mut snap.configured[0],right)
                 snap.configured[0].index.moving.clear()
@@ -700,12 +718,21 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
                 continue
             }
             for i in incident {
-                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
+                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return false }
             }
             let leads = column_copper(snap.board,[],other.tracks.changed)
             if !columns_clear(mut snap.configured[0],fixed,leads) { continue }
+            if !allow_chain {
+                // A lead joining two blockers would need both ends
+                // rerouted together. Never replace it twice.
+                for uuid in other.tracks.removed {
+                    if plan.tracks.removed.contains(uuid) { return false }
+                }
+                for span in moved { fixed.push(span) }
+                for span in leads { fixed.push(span) }
+            }
             merge_column(mut plan,other)
-            return .Some(move plan)
+            return true
         }
         if retries >= 32 { break }
     }
@@ -714,10 +741,10 @@ priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rule
     for delta in chained {
         if column_chain(mut snap,id,delta,project,rules,first.moving,second,fixed,incident) is .Some(extra) {
             merge_column(mut plan,extra)
-            return .Some(move plan)
+            return true
         }
     }
-    .None
+    false
 }
 
 priv fn merge_column(mut plan: ViaDrag,other: ViaDrag) {
