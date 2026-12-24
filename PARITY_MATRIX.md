@@ -59,11 +59,12 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 
 | Subsystem | Package / Path | Scope | Status |
 | --- | --- | --- | --- |
-| Desktop App Shell | `gpui-app/` | Native Rust + GPUI `0.2.2` application, zero wxWidgets/GTK/Qt | In Progress |
-| 2D GPU Canvas | `gpui-app/src/canvas/` | Pan/zoom, layer stack rendering, hit-testing & selection from Wing 1 C-ABI display lists | In Progress |
-| Schematic & PCB Editors | `gpui-app/src/editors/` | Interactive editing, inspector, layer manager, cross-probe, actor attribution badges | In Progress |
-| 3D Viewer | `gpui-app/` + `sexcrandr` | Native 3D PCB preview via SexyRendr | Planned |
-| Backplane Embed View | `gpui-app/` (`KicadBloodPane`) | Embeddable GPUI pane for Backplane desktop client (no X11/child-window reparenting) | Planned |
+| Desktop App Shell | `gpui-app/` | Rust + GPUI 0.2.2, 172 SVG icons, dark and light themes, tooltips and command palette | In progress. Icon gallery checked at 100% and 125%. Launch and paint targets still need final measurements. |
+| 2D GPU Canvas | `gpui-app/src/canvas/` | Layer stack, pan/zoom, hit tests, Unicode text and pin/pad outlines | PCB visual checks passed on usb-test-board, Quad_Power_Profiler and MVAVE_FM1 at 100%, 125% and 150% on `a2b1f92`. |
+| Schematic & PCB Editors | `gpui-app/src/editors/` | Hierarchy, symbol browser, BOM, tool options, inspector, checks and co-edit | Partial. On all three boards move/save/undo/save restored identical bytes. DRC counts matched KiCad 10.99 with matching fonts. Zone refill still has clearance discrepancies. Routing and ERC comparisons remain open. |
+| Symbol & Footprint Editors | `gpui-app/src/editors/library/` | Graphic tools, pin/pad table, units, alternate bodies, derived symbols, footprint creation and model paths | Partial. KiCad CLI 10.99 plotted saved libraries including alternate bodies (`4c7b4bb`). |
+| 3D Viewer | `gpui-app/src/viewer3d/` + `sexcrandr` | SexyRendr only. Native studio, layer and camera controls, scene cache, selection locator, reload, PNG save and clipboard | Linux X11 child window verified on all three boards. Requires the separate SexyRendr bundle. QPP scene preparation took 22.5 s cold and 27.4 ms on an in-process cache hit, excluding GPU startup. Windows docking and macOS standalone window need runtime checks. |
+| Backplane Embed View | `gpui-app/` (`KicadBloodPane`) | Direct GPUI pane for 2D editing, IPC client and authenticated hub handoff | In progress. Linux NNG takeover and revocation tested (`39a605d`). Desktop, host and web integration tracked by Wing 4. |
 
 ---
 
