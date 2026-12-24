@@ -5,9 +5,9 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, list, num};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-type At = (i64, i64);
+pub(super) type At = (i64, i64);
 
-fn nm([x, y]: XY) -> At {
+pub(super) fn nm([x, y]: XY) -> At {
     ((x * 1e6).round() as i64, (y * 1e6).round() as i64)
 }
 /// On the line, its ends too.
@@ -141,7 +141,7 @@ fn dots(before: &Sheet, after: &Sheet, touched: &HashSet<(u64, u64)>) -> (Vec<At
     (add, gone)
 }
 
-fn dot(p: At) -> Sexpr {
+pub(super) fn dot(p: At) -> Sexpr {
     list(
         "junction",
         [
@@ -212,17 +212,34 @@ impl Doc {
                 });
             }
             Doing::Write(put, keys, gone) => {
-                let kept = if put.iter().any(|n| n.key() == "symbol" && n.get("lib_id").is_some()) { self.section("lib_symbols").ok() } else { None };
+                // One that only goes elsewhere takes its pins along.
+                let mut slid = HashMap::new();
+                for (n, k) in put.iter().zip(keys).filter(|(n, _)| n.key() == "symbol" && n.get("lib_id").is_some()) {
+                    let Some(&id) = self.stable.get(k) else { continue };
+                    let was = self.expression(self.get(id)?)?;
+                    let same = ["lib_id", "lib_name", "unit", "body_style", "convert", "mirror"].iter().all(|w| was.get(w) == n.get(w));
+                    let turn = |n: &Sexpr| n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
+                    if let (true, Some(a), Some(b), Some(c)) = (same && turn(&was) == turn(n), was.xy("at"), n.xy("at"), before.get(k)) {
+                        let d = nm([b[0] - a[0], b[1] - a[1]]);
+                        slid.insert(*k, c.moved(&|p| (p.0 + d.0, p.1 + d.1)));
+                    }
+                }
+                let asks = |(n, k): (&Sexpr, &(u64, u64))| n.key() == "symbol" && n.get("lib_id").is_some() && !slid.contains_key(k);
+                let whole = if put.iter().zip(keys).any(asks) {
+                    let text = read(1 << 16, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+                    Some(sexpr::parse(&decode_snapshot(text)?).map_err(|e| format!("The sheet's symbols: {e}"))?)
+                } else {
+                    None
+                };
                 // Those that a placed or pasted symbol brings with it go before the sheet's own.
-                let own = list("kicad_sch", kept);
-                let mut symbols = library(&own);
+                let mut symbols = whole.as_ref().map(library).unwrap_or_default();
                 symbols.extend(put.iter().filter(|n| n.key() == "symbol" && n.get("lib_id").is_none()).map(|n| (n.arg(0), n)));
                 for k in gone {
                     after.remove(&k);
                     touched.insert(k);
                 }
                 for (n, k) in put.iter().zip(keys) {
-                    after.insert(*k, Contact::of(n, &symbols));
+                    after.insert(*k, slid.remove(k).unwrap_or_else(|| Contact::of(n, &symbols)));
                     touched.insert(*k);
                 }
             }

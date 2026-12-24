@@ -467,6 +467,7 @@ trait Session {
     fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
+    fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
@@ -1006,6 +1007,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.zones()
     }
+    /// What comes along when these are dragged on a sheet.
+    pub fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String> {
+        let _turn = self.turn()?;
+        self.engine.pulled(ids)
+    }
     /// What these turn about, or mirror at.
     pub fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String> {
         let _turn = self.turn()?;
@@ -1141,6 +1147,7 @@ pub(crate) use blood::ellipses;
 pub(crate) use blood::corner_cuts::center as arc_center;
 pub use blood::figures::{Drawn, ZoneLine};
 pub use blood::pivots::Pivot;
+pub use blood::sheet_drag::Pulled;
 pub(crate) use blood::new_copies;
 pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;

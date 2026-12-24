@@ -2,7 +2,7 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left, Oval};
-use crate::engine::{Drawn, dimensions::{self, Dimension, Kind}};
+use crate::engine::{Drawn, Pulled, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -658,6 +658,10 @@ enum Phase {
 pub struct Tools {
     mode: Mode,
     phase: Phase,
+    /// The mouse drags with wires joined, as KiCad does on sheets, instead of moving.
+    pub keeps_wires: bool,
+    /// What comes along with the selection that is dragged.
+    pulled: Option<Pulled>,
     pub selection: BTreeSet<u64>,
     /// The points of the selected item, when it is one that has some.
     pub figure: Option<(u64, Drawn)>,
@@ -714,6 +718,8 @@ impl Default for Tools {
         Self {
             mode: Mode::Select,
             phase: Phase::Idle,
+            keeps_wires: false,
+            pulled: None,
             selection: BTreeSet::new(),
             figure: None,
             grip: None,
@@ -930,6 +936,7 @@ impl Tools {
     /// Escape: drop the operation, then the tool, then the selection, one per press.
     pub fn cancel(&mut self) {
         self.each = None;
+        self.pulled = None;
         if self.busy() {
             self.phase = Phase::Idle;
         } else if self.mode != Mode::Select {
@@ -963,6 +970,7 @@ impl Tools {
     /// `M`, `D` or Ctrl+D: the selection follows the cursor until a click.
     pub fn pick_up(&mut self, drag: bool, copy: bool, doc: &mut dyn Picker) {
         self.set_mode(Mode::Select);
+        self.pulled = None;
         if self.ensure_selection(doc) {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
@@ -1115,6 +1123,14 @@ impl Tools {
             Phase::Carry { from, to, drag: false, copy: false, .. } => Some(sub(to, from)),
             _ => None,
         }
+    }
+    /// What is dragged on a sheet, until it is known what comes along.
+    pub fn dragged(&self) -> Option<Vec<u64>> {
+        let on = self.keeps_wires && self.pulled.is_none() && matches!(self.phase, Phase::Carry { drag: true, .. });
+        on.then(|| self.ids())
+    }
+    pub fn pull(&mut self, pulled: Pulled) {
+        self.pulled = Some(pulled);
     }
     /// The nets being drawn.
     pub fn drawing(&self) -> Vec<&str> {
@@ -1328,12 +1344,13 @@ impl Tools {
         match &mut self.phase {
             Phase::Pressed { at: from, hit, mods } if dist(*from, at) > threshold => {
                 let (from, hit, mods) = (*from, *hit, *mods);
+                self.pulled = None;
                 self.phase = match hit {
                     Some(id) => {
                         if !self.selection.contains(&id) {
                             self.select([id], mods);
                         }
-                        Phase::Carry { from, to: at, drag: false, picked: false, copy: false }
+                        Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
                     }
                     None => Phase::Marquee { from, to: at, mods },
                 };
@@ -1707,6 +1724,7 @@ impl Tools {
         let Phase::Carry { from, drag, copy, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return vec![];
         };
+        self.pulled = None;
         let (ids, delta) = (self.ids(), sub(self.cursor, from));
         self.carry_next();
         if same(delta, [0.; 2]) && !copy {
@@ -1911,13 +1929,22 @@ impl Tools {
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
             }
-            Phase::Carry { from, to, .. } => {
+            Phase::Carry { from, to, drag, .. } => {
                 let d = sub(*to, *from);
-                items
-                    .iter()
-                    .filter(|i| self.selection.contains(&i.id))
-                    .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i })
-                    .collect()
+                let pulled = self.pulled.as_ref().filter(|_| *drag);
+                let mut out: Vec<Item> = pulled
+                    .into_iter()
+                    .flat_map(|p| p.wires(d))
+                    .flat_map(|(bus, path)| run(&path, if bus { 0.3 } else { 0.1524 }, color(if bus { "Buses" } else { "Wires" })))
+                    .collect();
+                let along: std::collections::HashSet<u64> = pulled.iter().flat_map(|p| &p.ids).copied().collect();
+                out.extend(
+                    items
+                        .iter()
+                        .filter(|i| self.selection.contains(&i.id) || along.contains(&i.id))
+                        .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }),
+                );
+                out
             }
             Phase::Paste { shapes, from, .. } => {
                 let d = sub(self.cursor, *from);

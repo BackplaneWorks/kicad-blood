@@ -3310,8 +3310,17 @@ impl KicadBloodPane {
             self.sync();
             return cx.notify();
         }
+        let schematic = self.mode() == EditorMode::Schematic;
         let Ok(sheet) = self.sheet() else { return };
+        sheet.tools.keeps_wires = schematic;
         sheet.tools.moved(at, threshold);
+        if let Some(ids) = sheet.tools.dragged() {
+            match sheet.doc.pulled(&ids) {
+                Ok(pulled) => sheet.tools.pull(pulled),
+                Err(why) => self.message = Some(why),
+            }
+        }
+        let Ok(sheet) = self.sheet() else { return };
         if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
                 let (tools, mut pick) = sheet.picking(filter);

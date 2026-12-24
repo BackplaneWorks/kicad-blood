@@ -59,6 +59,8 @@ pub(crate) mod figures;
 pub(crate) mod ellipses;
 #[path = "pivots.rs"]
 pub mod pivots;
+#[path = "sheet_drag.rs"]
+pub mod sheet_drag;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]
@@ -341,6 +343,10 @@ impl Profile {
 }
 
 pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, String> {
+    Ok(Box::new(open_doc(path)?))
+}
+
+fn open_doc(path: &Path) -> R<Doc> {
     let mut profile = Profile::start();
     library()?;
     profile.mark("engine_load");
@@ -380,7 +386,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     doc.refresh()?;
     doc.fonts.none = false;
     agents::offer(h, path, stamp);
-    Ok(Box::new(doc))
+    Ok(doc)
 }
 
 impl Doc {
@@ -1583,6 +1589,9 @@ impl Session for Doc {
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
+    }
+    fn pulled(&mut self, ids: &[u64]) -> R<sheet_drag::Pulled> {
+        Doc::pulled(self, ids)
     }
     fn pivot(&mut self, ids: &[u64], turn: bool) -> R<pivots::Pivot> {
         Doc::pivot(self, ids, turn)
