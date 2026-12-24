@@ -451,6 +451,8 @@ trait Session {
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
+    fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
+    fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -852,6 +854,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.spots(ids, parts)
     }
+    pub fn zones(&mut self) -> Result<Vec<ZoneLine>, String> {
+        let _turn = self.turn()?;
+        self.engine.zones()
+    }
+    /// The points of a zone or a drawing. None for what has none to take hold of.
+    pub fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String> {
+        let _turn = self.turn()?;
+        self.engine.figure(id)
+    }
     /// The footprints at the other end of the ratsnest from these.
     pub fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
@@ -945,6 +956,7 @@ pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
+pub use blood::figures::{Drawn, ZoneLine};
 pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
