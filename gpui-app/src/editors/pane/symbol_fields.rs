@@ -101,6 +101,7 @@ struct Row {
 enum Typing {
     Cell,
     Preset,
+    Format(formats::Field),
     Filter,
     NewField,
     Rename(usize),
@@ -145,6 +146,7 @@ pub(super) enum Action {
     Open(usize),
     View(presets::Command),
     NextFormat,
+    Format(formats::Command),
     Grouped,
     Listed,
     Filter,
@@ -485,6 +487,7 @@ impl Table {
                     self.step(|t| t.put(row, c, &text.text));
                 }
             }
+            Typing::Format(field) => self.formats.set(field, text.text),
             Typing::Preset => self.views.name = name,
             Typing::Filter => {}
             Typing::NewField | Typing::Rename(_) if name.is_empty() => {}
@@ -748,7 +751,13 @@ impl KicadBloodPane {
         if action != Action::View(presets::Command::Delete) {
             table.views.deleting = false;
         }
+        if action != Action::Format(formats::Command::Delete) {
+            table.formats.deleting = false;
+        }
         match action {
+            Action::Format(command) => if let Err(e) = table.format_command(command) {
+                table.error = e;
+            },
             Action::View(command) => if let Err(e) = table.view_command(command) {
                 table.error = e;
             },

@@ -38,7 +38,7 @@ impl Scope {
 }
 
 pub(super) struct Views {
-    original: Vec<u8>,
+    pub(super) original: Vec<u8>,
     choices: Vec<Value>,
     current: usize,
     pub name: String,

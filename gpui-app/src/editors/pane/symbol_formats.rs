@@ -1,7 +1,7 @@
 //! Export formatting is independent of the columns and grouping in a BOM view.
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(super) struct Format {
     pub name: String,
@@ -29,7 +29,12 @@ impl Default for Format {
     }
 }
 
-pub(super) struct Formats(Vec<Format>);
+pub(super) struct Formats {
+    choices: Vec<Format>,
+    active: Format,
+    pub open: bool,
+    pub deleting: bool,
+}
 impl Formats {
     pub fn load(sheet: &Value) -> Self {
         let mut formats = vec![];
@@ -61,13 +66,19 @@ impl Formats {
                 formats.push(f)
             }
         }
-        Self(formats)
+        Self {
+            active: formats[0].clone(),
+            choices: formats,
+            open: false,
+            deleting: false,
+        }
     }
     pub fn current(&self) -> &Format {
-        &self.0[0]
+        &self.active
     }
     pub fn next(&mut self) {
-        self.0.rotate_left(1)
+        self.choices.rotate_left(1);
+        self.active = self.choices[0].clone();
     }
 }
 impl Format {
@@ -280,4 +291,203 @@ fn compare_kicad_formats() {
         }
         table.formats.next();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::editors::pane) enum Field {
+    Name,
+    Columns,
+    Quotes,
+    References,
+    Range,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::editors::pane) enum Command {
+    Toggle,
+    Edit(Field),
+    Tabs,
+    Lines,
+    Mark,
+    Save,
+    Delete,
+}
+
+impl Formats {
+    pub fn text(&self, field: Field) -> String {
+        let f = &self.active;
+        match field {
+            Field::Name => return f.name.clone(),
+            Field::Columns => &f.field_delimiter,
+            Field::Quotes => &f.string_delimiter,
+            Field::References => &f.ref_delimiter,
+            Field::Range => &f.ref_range_delimiter,
+        }
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+    }
+    pub fn set(&mut self, field: Field, text: String) {
+        let f = &mut self.active;
+        let dest = match field {
+            Field::Name => {
+                f.name = text.trim().to_owned();
+                return;
+            }
+            Field::Columns => &mut f.field_delimiter,
+            Field::Quotes => &mut f.string_delimiter,
+            Field::References => &mut f.ref_delimiter,
+            Field::Range => &mut f.ref_range_delimiter,
+        };
+        dest.clear();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('\\', Some('t')) => {
+                    dest.push('\t');
+                    chars.next();
+                }
+                ('\\', Some('\\')) => {
+                    dest.push('\\');
+                    chars.next();
+                }
+                _ => dest.push(c),
+            }
+        }
+    }
+    pub fn flags(&self) -> (bool, bool, bool) {
+        (
+            self.active.keep_tabs,
+            self.active.keep_line_breaks,
+            self.active.include_byte_order_mark,
+        )
+    }
+    fn project(&self, original: &[u8], delete: bool) -> Result<Value, String> {
+        let mut project: Value =
+            serde_json::from_slice(original).map_err(|_| "Cannot read this project")?;
+        let sheet = project
+            .get_mut("schematic")
+            .filter(|v| v.is_object())
+            .ok_or("Missing schematic settings")?;
+        let name = self.active.name.as_str();
+        if name.is_empty()
+            || ["CSV", "TSV", "Semicolons"]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Err("Give your format a name different from the built-in formats".into());
+        }
+        if !delete && self.active.field_delimiter.is_empty() {
+            return Err("Choose a column separator".into());
+        }
+        if sheet
+            .get("bom_fmt_settings")
+            .is_some_and(|s| !s.is_object())
+        {
+            return Err("Invalid project format".into());
+        }
+        let presets = sheet
+            .as_object_mut()
+            .unwrap()
+            .entry("bom_fmt_presets")
+            .or_insert_with(|| Value::Array(vec![]))
+            .as_array_mut()
+            .ok_or("Invalid format presets")?;
+        let found = presets.iter().position(|v| v["name"] == name);
+        if delete {
+            presets.remove(found.ok_or("No saved format by that name")?);
+            if sheet["bom_fmt_settings"]["name"] == name {
+                sheet["bom_fmt_settings"]["name"] = Value::String(String::new());
+            }
+        } else {
+            let data = serde_json::to_value(&self.active).map_err(|e| e.to_string())?;
+            let merge = |dest: &mut Value| {
+                if dest.is_null() {
+                    *dest = data.clone()
+                } else if let Some(map) = dest.as_object_mut() {
+                    map.extend(data.as_object().unwrap().clone())
+                }
+            };
+            if let Some(index) = found {
+                merge(&mut presets[index])
+            } else {
+                presets.push(data.clone())
+            }
+            merge(&mut sheet["bom_fmt_settings"]);
+        }
+        Ok(project)
+    }
+}
+impl super::Table {
+    pub(super) fn format_command(&mut self, cmd: Command) -> Result<(), String> {
+        let formats = &mut self.formats;
+        match cmd {
+            Command::Toggle => formats.open ^= true,
+            Command::Edit(field) => {
+                self.typing = Some((
+                    super::Typing::Format(field),
+                    super::TextBox::line(formats.text(field)),
+                ))
+            }
+            Command::Tabs => formats.active.keep_tabs ^= true,
+            Command::Lines => formats.active.keep_line_breaks ^= true,
+            Command::Mark => formats.active.include_byte_order_mark ^= true,
+            Command::Save | Command::Delete => {
+                let delete = cmd == Command::Delete;
+                let project = formats.project(&self.views.original, delete)?;
+                if delete && !std::mem::take(&mut formats.deleting) {
+                    formats.deleting = true;
+                    return Err("Click Delete format again to confirm".into());
+                }
+                let mut bytes = serde_json::to_vec_pretty(&project).map_err(|e| e.to_string())?;
+                bytes.push(b'\n');
+                crate::engine::replace_unchanged(
+                    &self.root.with_extension("kicad_pro"),
+                    &self.views.original,
+                    &bytes,
+                )
+                .map_err(|e| e.to_string())?;
+                self.views.original = bytes;
+                *formats = Formats::load(&project["schematic"]);
+                formats.open = true;
+                self.note = if delete {
+                    "Format removed"
+                } else {
+                    "Export format saved to project"
+                }
+                .into();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn format_save_update_delete_preserves_other_project_settings() {
+    use serde_json::json;
+    let project = json!({"schematic":{"bom_settings":{"name":"My view"},"bom_fmt_settings":{"future":3},"bom_fmt_presets":[{"name":"Shop","extra":true}]}});
+    let bytes = serde_json::to_vec(&project).unwrap();
+    let mut list = Formats::load(&project["schematic"]);
+    list.set(Field::Name, "TSV".into());
+    assert!(list.project(&bytes, false).is_err());
+    list.set(Field::Name, "Shop".into());
+    list.set(Field::Columns, r"\t".into());
+    list.set(Field::References, ", ".into());
+    list.set(Field::Range, r"\\t".into());
+    assert_eq!(list.text(Field::Range), r"\\t");
+    let saved = list.project(&bytes, false).unwrap();
+    let sheet = &saved["schematic"];
+    assert_eq!(sheet["bom_fmt_settings"]["future"], 3);
+    assert_eq!(sheet["bom_settings"], project["schematic"]["bom_settings"]);
+    assert_eq!(sheet["bom_fmt_presets"][0]["extra"], true);
+    assert_eq!(sheet["bom_fmt_presets"][0]["field_delimiter"], "\t");
+    assert_eq!(Formats::load(sheet).current(), list.current());
+    let removed = list
+        .project(&serde_json::to_vec(&saved).unwrap(), true)
+        .unwrap();
+    assert_eq!(removed["schematic"]["bom_fmt_presets"], json!([]));
+    assert_eq!(removed["schematic"]["bom_fmt_settings"]["name"], "");
+    assert_eq!(
+        list.project(&serde_json::to_vec(&removed).unwrap(), false)
+            .unwrap()["schematic"]["bom_fmt_presets"][0]["name"],
+        "Shop"
+    );
 }
