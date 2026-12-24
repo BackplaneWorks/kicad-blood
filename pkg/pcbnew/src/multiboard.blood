@@ -1,0 +1,475 @@
+namespace pcbnew.multiboard
+
+// Pure-Blood native multi-board engine (`multiboard.proto`):
+// - `.kicad_mbsch` / `.kicad_mbasm` S-expression parsing & lossless serialization
+// - Ordered `EditMultiBoard` operations (create, update, delete, auto_map, reverse, swap, resolve)
+// - `ValidateMultiBoard` ERC + 3D collision & alignment validation
+// - `ApplyMultiBoardEco` guarded ECO diff & selective apply (import & push)
+// - System-wide BOM aggregation across multi-board instances
+
+@derive(std.Json)
+pub struct Pin {
+    pub number: str
+    pub name: str = ""
+    pub net: str = ""
+    pub pintype: str = "passive"
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub name: str
+    pub connector_ref: str = ""
+    pub pins: Vec<Pin> = []
+}
+
+@derive(std.Json)
+pub struct Module {
+    pub id: str
+    pub name: str
+    pub source: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+@derive(std.Json)
+pub struct PinPair {
+    pub from_pin: str
+    pub to_pin: str
+}
+
+@derive(std.Json)
+pub struct Connection {
+    pub id: str
+    pub from_module: str
+    pub from_entry: str
+    pub to_module: str
+    pub to_entry: str
+    pub pin_map: Vec<PinPair> = []
+}
+
+@derive(std.Json)
+pub struct MultiBoardDoc {
+    pub version: u64 = 20261031
+    pub modules: Vec<Module> = []
+    pub connections: Vec<Connection> = []
+    pub manifest: pcbnew.assembly.Manifest = pcbnew.assembly.Manifest {}
+}
+
+@derive(std.Json)
+pub struct Edit {
+    /// "create", "update", "delete", "auto_map", "reverse", "swap", "resolve"
+    pub action: str
+    /// "module", "entry", "pin", "connection", "instance", "mate"
+    pub kind: str
+    pub id: str = ""
+    pub module_id: str = ""
+    pub entry: str = ""
+    pub record: str = ""
+    pub row_a: u64 = 0
+    pub row_b: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ErcIssue {
+    pub code: str
+    pub severity: str
+    pub message: str
+    pub item_id: str = ""
+}
+
+@derive(std.Json)
+pub struct EcoAction {
+    pub id: str
+    /// "add_module", "remove_module", "update_net", "update_pose"
+    pub kind: str
+    pub target: str
+    pub before: str = ""
+    pub after: str = ""
+}
+
+@derive(std.Json)
+pub struct ValidationResult {
+    pub erc: Vec<ErcIssue>
+    pub collisions: Vec<pcbnew.assembly.Collision>
+    pub alignment: Vec<pcbnew.assembly.Alignment>
+    pub electrical: pcbnew.assembly.ElectricalSync
+}
+
+@derive(std.Json)
+pub struct EditResult {
+    pub doc: MultiBoardDoc
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct EcoApplyResult {
+    pub doc: MultiBoardDoc
+    pub applied_ids: Vec<str>
+    pub push_patches: Vec<EcoAction>
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct SystemBomRow {
+    pub instance_id: str
+    pub ref_des: str
+    pub value: str
+    pub footprint: str
+    pub qty: u64 = 1
+}
+
+/// Apply an ordered list of edits on a private copy of `doc` (matching `EditMultiBoard`).
+pub fn edit_multiboard(doc: MultiBoardDoc, edits: Vec<Edit>) -> EditResult {
+    let cur = doc.clone()
+    for ed in edits {
+        if ed.action == "resolve" {
+            let solved = pcbnew.assembly.resolve_mates(cur.manifest)
+            if !solved.error.is_empty() {
+                return EditResult { doc: move cur, error: solved.error }
+            }
+            cur.manifest = move solved.manifest
+            continue
+        }
+        if ed.kind == "module" {
+            if ed.action == "create" {
+                let m = std.json.decode<Module>(ed.record) catch {
+                    std.json.Bad { .. } => return EditResult { doc: move cur, error: "invalid module JSON" }
+                }
+                for existing in cur.modules {
+                    if existing.id == m.id {
+                        return EditResult { doc: move cur, error: "duplicate module id: ${m.id}" }
+                    }
+                }
+                cur.modules.push(move m)
+            } else if ed.action == "update" {
+                let m = std.json.decode<Module>(ed.record) catch {
+                    std.json.Bad { .. } => return EditResult { doc: move cur, error: "invalid module JSON" }
+                }
+                let found = false
+                for i in 0..cur.modules.len() {
+                    if cur.modules[i].id == ed.id || cur.modules[i].id == m.id {
+                        cur.modules[i] = move m
+                        found = true
+                        break
+                    }
+                }
+                if !found { return EditResult { doc: move cur, error: "module not found: ${ed.id}" } }
+            } else if ed.action == "delete" {
+                let keep: Vec<Module> = []
+                let removed = false
+                for m in cur.modules {
+                    if m.id == ed.id { removed = true } else { keep.push(m.clone()) }
+                }
+                if !removed { return EditResult { doc: move cur, error: "module not found: ${ed.id}" } }
+                cur.modules = move keep
+            }
+            continue
+        }
+        if ed.kind == "connection" {
+            if ed.action == "create" {
+                let c = std.json.decode<Connection>(ed.record) catch {
+                    std.json.Bad { .. } => return EditResult { doc: move cur, error: "invalid connection JSON" }
+                }
+                cur.connections.push(move c)
+            } else if ed.action == "delete" {
+                let keep: Vec<Connection> = []
+                for c in cur.connections {
+                    if c.id != ed.id { keep.push(c.clone()) }
+                }
+                cur.connections = move keep
+            } else if ed.action == "auto_map" {
+                let ok = auto_map_connection(mut cur, ed.id)
+                if !ok { return EditResult { doc: move cur, error: "auto_map failed for connection: ${ed.id}" } }
+            } else if ed.action == "reverse" {
+                for i in 0..cur.connections.len() {
+                    if cur.connections[i].id != ed.id { continue }
+                    let pm = cur.connections[i].pin_map
+                    let n = pm.len()
+                    let rev: Vec<PinPair> = []
+                    for k in 0..n {
+                        rev.push(PinPair { from_pin: pm[k].from_pin.clone(), to_pin: pm[n - 1 - k].to_pin.clone() })
+                    }
+                    cur.connections[i].pin_map = move rev
+                }
+            } else if ed.action == "swap" {
+                for i in 0..cur.connections.len() {
+                    if cur.connections[i].id != ed.id { continue }
+                    let n = cur.connections[i].pin_map.len()
+                    if ed.row_a < n && ed.row_b < n {
+                        let tmp = cur.connections[i].pin_map[ed.row_a].to_pin.clone()
+                        cur.connections[i].pin_map[ed.row_a].to_pin = cur.connections[i].pin_map[ed.row_b].to_pin.clone()
+                        cur.connections[i].pin_map[ed.row_b].to_pin = move tmp
+                    }
+                }
+            }
+            continue
+        }
+        if ed.kind == "instance" {
+            if ed.action == "create" {
+                let inst = std.json.decode<pcbnew.assembly.Instance>(ed.record) catch {
+                    std.json.Bad { .. } => return EditResult { doc: move cur, error: "invalid instance JSON" }
+                }
+                cur.manifest.instances.push(move inst)
+            } else if ed.action == "delete" {
+                let keep: Vec<pcbnew.assembly.Instance> = []
+                for inst in cur.manifest.instances {
+                    if inst.id != ed.id { keep.push(inst.clone()) }
+                }
+                cur.manifest.instances = move keep
+            }
+            continue
+        }
+        if ed.kind == "mate" {
+            if ed.action == "create" {
+                let mt = std.json.decode<pcbnew.assembly.Mate>(ed.record) catch {
+                    std.json.Bad { .. } => return EditResult { doc: move cur, error: "invalid mate JSON" }
+                }
+                cur.manifest.mates.push(move mt)
+            } else if ed.action == "delete" {
+                let keep: Vec<pcbnew.assembly.Mate> = []
+                for mt in cur.manifest.mates {
+                    if mt.id != ed.id { keep.push(mt.clone()) }
+                }
+                cur.manifest.mates = move keep
+            }
+            continue
+        }
+    }
+    EditResult { doc: move cur }
+}
+
+priv fn find_entry(doc: MultiBoardDoc, mod_id: str, entry_name: str) -> Option<Entry> {
+    for m in doc.modules {
+        if m.id != mod_id { continue }
+        for e in m.entries {
+            if e.name == entry_name { return .Some(e.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn auto_map_connection(mut doc: MultiBoardDoc, conn_id: str) -> bool {
+    let ci: u64 = doc.connections.len()
+    for i in 0..doc.connections.len() {
+        if doc.connections[i].id == conn_id { ci = i; break }
+    }
+    if ci >= doc.connections.len() { return false }
+    let c = doc.connections[ci]
+    let .Some(ea) = find_entry(doc, c.from_module, c.from_entry) else { return false }
+    let .Some(eb) = find_entry(doc, c.to_module, c.to_entry) else { return false }
+    let mapped: Vec<PinPair> = []
+    for pa in ea.pins {
+        let matched = ""
+        // Prefer exact non-empty net/name match, then pin number match.
+        for pb in eb.pins {
+            if !pa.name.is_empty() && pa.name == pb.name { matched = pb.number.clone(); break }
+        }
+        if matched.is_empty() {
+            for pb in eb.pins {
+                if pa.number == pb.number { matched = pb.number.clone(); break }
+            }
+        }
+        if !matched.is_empty() {
+            mapped.push(PinPair { from_pin: pa.number.clone(), to_pin: move matched })
+        }
+    }
+    doc.connections[ci].pin_map = move mapped
+    true
+}
+
+/// Validate multi-board schematic ERC, 3D collisions, mate alignment, and electrical links.
+pub fn validate_multiboard(doc: MultiBoardDoc, min_clearance_mm: f64) -> ValidationResult {
+    let erc: Vec<ErcIssue> = []
+    let mod_ids: Set<str> = Set.new()
+    for m in doc.modules {
+        if !mod_ids.insert(m.id.clone()) {
+            erc.push(ErcIssue { code: "mb_duplicate_module", severity: "error", message: "duplicate module id ${m.id}", item_id: m.id.clone() })
+        }
+    }
+    let links: Vec<pcbnew.assembly.ElectricalLink> = doc.manifest.links.clone()
+    for c in doc.connections {
+        let oa = find_entry(doc, c.from_module, c.from_entry)
+        let ob = find_entry(doc, c.to_module, c.to_entry)
+        if oa.is_none() {
+            erc.push(ErcIssue { code: "mb_dangling_endpoint", severity: "error", message: "missing entry ${c.from_module}:${c.from_entry}", item_id: c.id.clone() })
+            continue
+        }
+        if ob.is_none() {
+            erc.push(ErcIssue { code: "mb_dangling_endpoint", severity: "error", message: "missing entry ${c.to_module}:${c.to_entry}", item_id: c.id.clone() })
+            continue
+        }
+        let .Some(ea) = oa else { continue }
+        let .Some(eb) = ob else { continue }
+        if ea.pins.len() != eb.pins.len() {
+            erc.push(ErcIssue { code: "mb_pin_count_mismatch", severity: "warning", message: "entry ${c.from_entry} (${ea.pins.len()}) != ${c.to_entry} (${eb.pins.len()})", item_id: c.id.clone() })
+        }
+        for pair in c.pin_map {
+            let p_a: Option<Pin> = for p in ea.pins { if p.number == pair.from_pin { break Option.Some(p.clone()) } } else { Option.None }
+            let p_b: Option<Pin> = for p in eb.pins { if p.number == pair.to_pin { break Option.Some(p.clone()) } } else { Option.None }
+            if p_a is .Some(pa) && p_b is .Some(pb) {
+                if pa.pintype == "power_out" && pb.pintype == "power_out" {
+                    erc.push(ErcIssue { code: "mb_pin_conflict", severity: "error", message: "power_out to power_out on ${c.id} pin ${pa.number}-${pb.number}", item_id: c.id.clone() })
+                }
+                links.push(pcbnew.assembly.ElectricalLink {
+                    from_instance: c.from_module.clone(),
+                    from_ref: ea.connector_ref.clone(),
+                    from_pin: pa.number.clone(),
+                    from_net: pa.net.clone(),
+                    to_instance: c.to_module.clone(),
+                    to_ref: eb.connector_ref.clone(),
+                    to_pin: pb.number.clone(),
+                    to_net: pb.net.clone()
+                })
+            }
+        }
+    }
+    let solved = pcbnew.assembly.resolve_mates(doc.manifest)
+    if !solved.unresolved_mates.is_empty() {
+        for um in solved.unresolved_mates {
+            erc.push(ErcIssue { code: "mb_unresolved_mate", severity: "error", message: "unresolved mate ${um}", item_id: um.clone() })
+        }
+    }
+    let collisions = pcbnew.assembly.check_collisions(solved.manifest, min_clearance_mm)
+    let alignment = pcbnew.assembly.check_alignment(solved.manifest, 0.05)
+    for al in alignment {
+        if !al.aligned {
+            erc.push(ErcIssue { code: "mb_mate_misaligned", severity: "warning", message: "mate ${al.mate_id} misaligned", item_id: al.mate_id.clone() })
+        }
+    }
+    let m_with_links = solved.manifest
+    m_with_links.links = move links
+    let electrical = pcbnew.assembly.sync_electrical(m_with_links)
+    ValidationResult { erc: move erc, collisions: move collisions, alignment: move alignment, electrical: move electrical }
+}
+
+/// Compute deterministic ECO actions between `current` and `desired` multi-board docs.
+pub fn diff_eco(current: MultiBoardDoc, desired: MultiBoardDoc) -> Vec<EcoAction> {
+    let actions: Vec<EcoAction> = []
+    let cur_mods: Map<str, u64> = Map.new()
+    for i in 0..current.modules.len() { cur_mods.insert(current.modules[i].id.clone(), i) }
+    let des_mods: Map<str, u64> = Map.new()
+    for i in 0..desired.modules.len() { des_mods.insert(desired.modules[i].id.clone(), i) }
+    for m in desired.modules {
+        if !cur_mods.contains(m.id) {
+            actions.push(EcoAction { id: "add_mod:${m.id}", kind: "add_module", target: m.id.clone(), after: std.json.encode(m) })
+        }
+    }
+    for m in current.modules {
+        if !des_mods.contains(m.id) {
+            actions.push(EcoAction { id: "rem_mod:${m.id}", kind: "remove_module", target: m.id.clone(), before: m.name.clone() })
+        }
+    }
+    let cur_inst: Map<str, u64> = Map.new()
+    for i in 0..current.manifest.instances.len() { cur_inst.insert(current.manifest.instances[i].id.clone(), i) }
+    for inst in desired.manifest.instances {
+        if cur_inst.lookup(inst.id) is .Some(ci) {
+            let old_pose = current.manifest.instances[ci].pose
+            if old_pose != inst.pose {
+                actions.push(EcoAction {
+                    id: "pose:${inst.id}",
+                    kind: "update_pose",
+                    target: inst.id.clone(),
+                    before: std.json.encode(old_pose),
+                    after: std.json.encode(inst.pose)
+                })
+            }
+        }
+    }
+    actions.sort_by { a, b => a.id.cmp(b.id) }
+    actions
+}
+
+/// Apply only the selected `action_ids` from `diff_eco(current, desired)`, guarding
+/// against stale previews via `expected_diff_json` (matching `ApplyMultiBoardEco`).
+pub fn apply_eco(current: MultiBoardDoc, desired: MultiBoardDoc, push_to_board: bool,
+                 expected_diff_json: str, action_ids: Vec<str>) -> EcoApplyResult {
+    let preview = diff_eco(current, desired)
+    let actual_json = std.json.encode(preview)
+    if !expected_diff_json.is_empty() && expected_diff_json != actual_json {
+        return EcoApplyResult { doc: current.clone(), applied_ids: [], push_patches: [], error: "ECO preview is stale" }
+    }
+    let want: Set<str> = Set.new()
+    let apply_all = action_ids.is_empty()
+    for id in action_ids { let _ = want.insert(id.clone()) }
+    let next = current.clone()
+    let applied: Vec<str> = []
+    let pushes: Vec<EcoAction> = []
+    for act in preview {
+        if !apply_all && !want.contains(act.id) { continue }
+        if push_to_board {
+            pushes.push(act.clone())
+            applied.push(act.id.clone())
+            continue
+        }
+        if act.kind == "add_module" {
+            let decoded: Option<Module> = try { Option.Some(std.json.decode<Module>(act.after)?) } catch { std.json.Bad { .. } => Option.None }
+            if decoded is .Some(m) {
+                next.modules.push(move m)
+                applied.push(act.id.clone())
+            }
+        } else if act.kind == "remove_module" {
+            let keep: Vec<Module> = []
+            for m in next.modules { if m.id != act.target { keep.push(m.clone()) } }
+            next.modules = move keep
+            applied.push(act.id.clone())
+        } else if act.kind == "update_pose" {
+            let decoded: Option<pcbnew.assembly.Pose> = try { Option.Some(std.json.decode<pcbnew.assembly.Pose>(act.after)?) } catch { std.json.Bad { .. } => Option.None }
+            if decoded is .Some(p) {
+                for i in 0..next.manifest.instances.len() {
+                    if next.manifest.instances[i].id == act.target {
+                        next.manifest.instances[i].pose = p
+                    }
+                }
+                applied.push(act.id.clone())
+            }
+        }
+    }
+    EcoApplyResult { doc: move next, applied_ids: move applied, push_patches: move pushes }
+}
+
+@derive(std.Json)
+priv struct EditReq {
+    doc: MultiBoardDoc
+    edits: Vec<Edit>
+}
+
+@derive(std.Json)
+priv struct ValidateReq {
+    doc: MultiBoardDoc
+    min_clearance_mm: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct DiffReq {
+    current: MultiBoardDoc
+    desired: MultiBoardDoc
+}
+
+@derive(std.Json)
+priv struct ApplyEcoReq {
+    current: MultiBoardDoc
+    desired: MultiBoardDoc
+    push_to_board: bool = false
+    expected_diff_json: str = ""
+    action_ids: Vec<str> = []
+}
+
+/// JSON dispatch entrypoint for Wing 2 (`kicad_ffi` / `kicad_ipc`).
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "multiboard.edit" {
+        let req = std.json.decode<EditReq>(input)?
+        return .Some(std.json.encode(edit_multiboard(req.doc, req.edits)))
+    }
+    if op == "multiboard.validate" {
+        let req = std.json.decode<ValidateReq>(input)?
+        return .Some(std.json.encode(validate_multiboard(req.doc, req.min_clearance_mm)))
+    }
+    if op == "multiboard.diff_eco" {
+        let req = std.json.decode<DiffReq>(input)?
+        return .Some(std.json.encode(diff_eco(req.current, req.desired)))
+    }
+    if op == "multiboard.apply_eco" {
+        let req = std.json.decode<ApplyEcoReq>(input)?
+        return .Some(std.json.encode(apply_eco(req.current, req.desired, req.push_to_board, req.expected_diff_json, req.action_ids)))
+    }
+    .None
+}

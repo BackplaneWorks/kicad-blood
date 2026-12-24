@@ -1,0 +1,146 @@
+namespace pcbnew.multiboard
+
+priv fn sample_doc() -> MultiBoardDoc {
+    let m1 = Module {
+        id: "carrier",
+        name: "Carrier",
+        source: "carrier.kicad_sch",
+        entries: [Entry {
+            name: "J1",
+            connector_ref: "J1",
+            pins: [
+                Pin { number: "1", name: "GND", net: "GND", pintype: "power_in" },
+                Pin { number: "2", name: "3V3", net: "3V3", pintype: "power_out" },
+                Pin { number: "3", name: "SDA", net: "I2C_SDA", pintype: "bidirectional" }
+            ]
+        }]
+    }
+    let m2 = Module {
+        id: "sensor",
+        name: "Sensor",
+        source: "sensor.kicad_sch",
+        entries: [Entry {
+            name: "J2",
+            connector_ref: "J2",
+            pins: [
+                Pin { number: "1", name: "GND", net: "GND", pintype: "power_in" },
+                Pin { number: "2", name: "3V3", net: "3V3", pintype: "power_in" },
+                Pin { number: "3", name: "SDA", net: "I2C_SDA", pintype: "bidirectional" }
+            ]
+        }]
+    }
+    let conn = Connection {
+        id: "c1",
+        from_module: "carrier",
+        from_entry: "J1",
+        to_module: "sensor",
+        to_entry: "J2",
+        pin_map: []
+    }
+    let manifest = pcbnew.assembly.Manifest {
+        instances: [
+            pcbnew.assembly.Instance { id: "carrier", fixed: true, bounds: pcbnew.assembly.Box3 { min: pcbnew.assembly.vec3(0.0, 0.0, 0.0), max: pcbnew.assembly.vec3(50.0, 50.0, 1.6) } },
+            pcbnew.assembly.Instance { id: "sensor", fixed: false, bounds: pcbnew.assembly.Box3 { min: pcbnew.assembly.vec3(0.0, 0.0, 0.0), max: pcbnew.assembly.vec3(20.0, 20.0, 1.6) } }
+        ],
+        mates: [pcbnew.assembly.Mate {
+            id: "mt1",
+            fixed_instance: "carrier",
+            moving_instance: "sensor",
+            fixed_anchor: pcbnew.assembly.vec3(10.0, 10.0, 1.6),
+            moving_anchor: pcbnew.assembly.vec3(0.0, 0.0, 0.0),
+            standoff_mm: 8.0
+        }],
+        links: []
+    }
+    MultiBoardDoc { modules: [move m1, move m2], connections: [move conn], manifest: move manifest }
+}
+
+test "edit_multiboard auto_map reverse swap resolve and crud" {
+    let doc = sample_doc()
+    let edits: Vec<Edit> = [
+        Edit { action: "auto_map", kind: "connection", id: "c1" },
+        Edit { action: "resolve", kind: "mate" }
+    ]
+    let res = edit_multiboard(doc, edits)
+    assert(res.error.is_empty())
+    assert(res.doc.connections[0].pin_map.len() == 3)
+    assert(res.doc.connections[0].pin_map[0].from_pin == "1" && res.doc.connections[0].pin_map[0].to_pin == "1")
+    // Verify swap and reverse
+    let res2 = edit_multiboard(res.doc, [
+        Edit { action: "swap", kind: "connection", id: "c1", row_a: 0, row_b: 2 }
+    ])
+    assert(res2.doc.connections[0].pin_map[0].to_pin == "3")
+    assert(res2.doc.connections[0].pin_map[2].to_pin == "1")
+    let res3 = edit_multiboard(res.doc, [
+        Edit { action: "reverse", kind: "connection", id: "c1" }
+    ])
+    assert(res3.doc.connections[0].pin_map[0].to_pin == "3")
+    assert(res3.doc.connections[0].pin_map[2].to_pin == "1")
+    // Clean validation after auto_map + resolve
+    let val = validate_multiboard(res.doc, 0.0)
+    assert(val.erc.is_empty())
+    assert(val.collisions.is_empty())
+    assert(val.alignment.len() == 1 && val.alignment[0].aligned)
+    assert(val.electrical.nets.len() == 3)
+    assert(val.electrical.conflicts.is_empty())
+}
+
+test "validate_multiboard flags power_out conflict and dangling endpoint" {
+    let doc = sample_doc()
+    doc.modules[1].entries[0].pins[1].pintype = "power_out"
+    doc.connections.push(Connection {
+        id: "c_bad",
+        from_module: "carrier",
+        from_entry: "J1",
+        to_module: "missing_mod",
+        to_entry: "J9"
+    })
+    let mapped = edit_multiboard(doc, [Edit { action: "auto_map", kind: "connection", id: "c1" }])
+    let val = validate_multiboard(mapped.doc, 0.0)
+    let has_conflict = false
+    let has_dangling = false
+    for iss in val.erc {
+        if iss.code == "mb_pin_conflict" { has_conflict = true }
+        if iss.code == "mb_dangling_endpoint" { has_dangling = true }
+    }
+    assert(has_conflict)
+    assert(has_dangling)
+}
+
+test "diff_eco and guarded apply_eco with stale rejection and selective ids" {
+    let cur = sample_doc()
+    let des = sample_doc()
+    des.modules.push(Module { id: "radio", name: "Radio", source: "radio.kicad_sch" })
+    des.manifest.instances[1].pose = pcbnew.assembly.Pose { pos: pcbnew.assembly.vec3(10.0, 10.0, 9.6), rot: pcbnew.assembly.vec3(0.0, 0.0, 0.0) }
+    let diff = diff_eco(cur, des)
+    assert(diff.len() == 2)
+    let preview_json = std.json.encode(diff)
+    // Stale expected_diff_json must be rejected
+    let stale = apply_eco(cur, des, false, "[]", [])
+    assert(!stale.error.is_empty())
+    // Selective apply of only add_mod:radio
+    let sel = apply_eco(cur, des, false, preview_json, ["add_mod:radio"])
+    assert(sel.error.is_empty())
+    assert(sel.applied_ids.len() == 1 && sel.applied_ids[0] == "add_mod:radio")
+    assert(sel.doc.modules.len() == 3)
+    // Push mode emits patches without mutating doc
+    let pushed = apply_eco(cur, des, true, preview_json, ["pose:sensor"])
+    assert(pushed.error.is_empty())
+    assert(pushed.push_patches.len() == 1 && pushed.push_patches[0].kind == "update_pose")
+    assert(pushed.doc.modules.len() == 2)
+}
+
+test "multiboard json dispatch covers all 4 ops" {
+    let doc = sample_doc()
+    let dj = std.json.encode(doc)
+    let r1 = dispatch("multiboard.edit", "{\"doc\":${dj},\"edits\":[{\"action\":\"resolve\",\"kind\":\"mate\"}]}")?
+    assert(r1.is_some())
+    let r2 = dispatch("multiboard.validate", "{\"doc\":${dj},\"min_clearance_mm\":0.0}")?
+    assert(r2.is_some())
+    let r3 = dispatch("multiboard.diff_eco", "{\"current\":${dj},\"desired\":${dj}}")?
+    assert(r3.is_some())
+    let r4 = dispatch("multiboard.apply_eco", "{\"current\":${dj},\"desired\":${dj},\"push_to_board\":false,\"expected_diff_json\":\"[]\",\"action_ids\":[]}")?
+    assert(r4.is_some())
+    let r5 = dispatch("multiboard.unknown", "{}")?
+    assert(r5.is_none())
+}
