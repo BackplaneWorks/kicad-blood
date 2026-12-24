@@ -290,7 +290,21 @@ def main():
             assert b"DROPPED_SUBSHEET_VAL" not in power_sch.read_bytes(), "CMA_DROP wrote abandoned edit to disk!"
             assert power_sch.read_bytes() == power_before_drop, "CMA_DROP modified power.kicad_sch on disk!"
 
-            # 7b) Multi-sheet BeginCommit / EndCommit(CMA_COMMIT = 1) on root commits child edits
+            # 7b) Multi-sheet BeginCommit / EndCommit(CMA_COMMIT = 1) across TWO child sheets
+            # (power.kicad_sch + mcu.kicad_sch), followed by single-step v2 UndoActor & RedoActor.
+            mcu_sch = power_sch.parent / "mcu.kicad_sch"
+            mcu_before = mcu_sch.read_bytes()
+            doc_mcu = ufield(1, 1) + ld(3, ld(2, "/MCU/"))
+            hdr_mcu = ld(1, doc_mcu)
+            st_ms, _, gi_mcu = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_mcu) + ufield(2, 35))
+            assert st_ms == 1, f"GetItems(SYMBOL) on mcu.kicad_sch failed: {st_ms}"
+            mcu_any = next(v for fn, _, v in fields(gi_mcu) if fn == 3)
+            mcu_url = next(v.decode() for fn, _, v in fields(mcu_any) if fn == 1)
+            mcu_pb = next(v for fn, _, v in fields(mcu_any) if fn == 2)
+            mcu_id = next(v for fn, _, v in fields(mcu_pb) if fn == 1)
+            mcu_sp = next(v for fn, _, v in fields(mcu_pb) if fn == 2)
+            hdr_from_mcu = ld(1, ufield(1, 1) + ld(3, mcu_sp))
+
             st_bc2, _, bc_rep2 = nng_call(s, "kiapi.common.commands.BeginCommit", ld(1, root_doc))
             assert st_bc2 == 1
             commit_id2 = next(v for fn, _, v in fields(bc_rep2) if fn == 1)
@@ -299,12 +313,29 @@ def main():
             upd_sym_pb = ld(1, sym_id) + ld(2, sym_sp) + ld(3, new_pos) + ld(8, new_val)
             upd_sym_any = ld(1, sym_url) + ld(2, upd_sym_pb)
             st_u, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_sym) + ld(2, upd_sym_any))
-            assert st_u == 1, f"UpdateItems(SYMBOL) on power.kicad_sch with returned sheet_path failed: {st_u}"
+            assert st_u == 1, f"UpdateItems(SYMBOL) on power.kicad_sch failed: {st_u}"
+            upd_mcu_pb = ld(1, mcu_id) + ld(2, mcu_sp) + ld(8, ld(3, ld(5, "UPDATED_MCU_VAL")))
+            st_um, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_mcu) + ld(2, ld(1, mcu_url) + ld(2, upd_mcu_pb)))
+            assert st_um == 1, f"UpdateItems(SYMBOL) on mcu.kicad_sch failed: {st_um}"
             st_ec2, _, _ = nng_call(s, "kiapi.common.commands.EndCommit", ld(1, commit_id2) + ufield(2, 1) + ld(3, "multi-sheet commit") + ld(4, root_doc))
             assert st_ec2 == 1, f"EndCommit(CMA_COMMIT) on root failed: {st_ec2}"
+
+            # Single v2.UndoActor must undo BOTH power.kicad_sch and mcu.kicad_sch in one step!
+            st_un, _, un_rep = nng_call(s, "kiapi.backplane.v2.UndoActor", ld(1, '{"doc_id":"sch"}'))
+            assert st_un == 1, f"v2.UndoActor failed: {st_un}"
+            st_gp1, _, gi_p1 = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_sym) + ufield(2, 35))
+            st_gm1, _, gi_m1 = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_from_mcu) + ufield(2, 35))
+            assert st_gp1 == 1 and b"UPDATED_SUBSHEET_VAL" not in gi_p1, "single UndoActor did not undo power.kicad_sch!"
+            assert st_gm1 == 1 and b"UPDATED_MCU_VAL" not in gi_m1, "single UndoActor did not undo mcu.kicad_sch!"
+
+            # Single v2.RedoActor must restore BOTH power.kicad_sch and mcu.kicad_sch in one step!
+            st_re, _, re_rep = nng_call(s, "kiapi.backplane.v2.RedoActor", ld(1, '{"doc_id":"sch"}'))
+            assert st_re == 1, f"v2.RedoActor failed: {st_re}"
             st_sv3, _, _ = nng_call(s, "kiapi.common.commands.SaveDocument", root_doc)
-            assert st_sv3 == 1, f"SaveDocument after multi-sheet commit failed: {st_sv3}"
-            assert b"UPDATED_SUBSHEET_VAL" in power_sch.read_bytes(), "committed symbol Value missing on disk"
+            assert st_sv3 == 1, f"SaveDocument after multi-sheet commit+redo failed: {st_sv3}"
+            assert b"UPDATED_SUBSHEET_VAL" in power_sch.read_bytes(), "redone power.kicad_sch Value missing on disk"
+            assert b"UPDATED_MCU_VAL" in mcu_sch.read_bytes(), "redone mcu.kicad_sch Value missing on disk"
+            assert mcu_sch.read_bytes() != mcu_before
             assert root_sch.read_bytes() == root_before, "ROOT schematic mutated by subsheet symbol UpdateItems!"
 
             # 8) Symbol UpdateItems regression on a root schematic (FM1 root FID1 case)
