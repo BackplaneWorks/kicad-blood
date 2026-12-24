@@ -246,6 +246,7 @@ priv fn pad_on_layer(pad: kicad_cli.model.Pad, lay: str) -> bool {
     for l in pad.layers {
         let cl = canon_layer(l)
         if cl == lay { return true }
+        if l == "F&B.Cu" && (lay == "F.Cu" || lay == "B.Cu") { return true }
         if lay.ends_with(".Cu") && (l == "*.Cu" || (lay == "F.Cu" && l == "F.*") || (lay == "B.Cu" && l == "B.*")) { return true }
         if lay.ends_with(".Mask") && (l == "*.Mask" || (lay == "F.Mask" && l == "F.*") || (lay == "B.Mask" && l == "B.*")) { return true }
         if lay.ends_with(".Paste") && (l == "*.Paste" || (lay == "F.Paste" && l == "F.*") || (lay == "B.Paste" && l == "B.*")) { return true }
@@ -470,6 +471,8 @@ priv fn plot_label(t: kicad_cli.model.GrText, text: str) -> kicad_plot.Label {
 priv fn resolve_label(mut t: kicad_cli.model.GrText, refdes: str, value: str, revision: str,
                       places: kicad_plot.FontPlaces, mut cache: Map<str, Vec<Vec<kicad_plot.P>>>)
                       needs { std.sys.Fs } {
+    // Effective pen width is capped even for microscopic artwork labels.
+    t.thickness_nm = kicad_plot.clamp_pen(t.thickness_nm, t.size_x_nm, t.size_y_nm)
     if t.family.is_empty() { return }
     let text = t.text.replace(r#"${REFERENCE}"#, refdes).replace(r#"${VALUE}"#, value).replace(r#"${REVISION}"#, revision)
     let label = plot_label(t, text)
@@ -1290,6 +1293,7 @@ priv fn via_lands(board: kicad_cli.model.BoardModel, layer: DrillLayer) -> Vec<V
     move out
 }
 
+// Via-in-pad requires overlap. A drill tangent to copper does not intersect its interior.
 priv fn touches_land(paths: Vec<Vec<pcbnew.polygon.Point>>, x: i64, y: i64, r: f64) -> bool {
     if pcbnew.polygon.contains(paths, pcbnew.polygon.point(x,y)) { return true }
     for ring in paths {
@@ -1303,7 +1307,7 @@ priv fn touches_land(paths: Vec<Vec<pcbnew.polygon.Point>>, x: i64, y: i64, r: f
             let t = std.f64.min(1.0, std.f64.max(0.0, (px*dx+py*dy)/std.f64.max(1.0,dx*dx+dy*dy)))
             let ex = px-t*dx
             let ey = py-t*dy
-            if ex*ex+ey*ey <= r*r { return true }
+            if ex*ex+ey*ey < r*r { return true }
         }
     }
     false
@@ -1323,7 +1327,7 @@ priv fn is_via_in_pad(lands: [ViaLand], vx: i64, vy: i64, drill_r: i64) -> bool 
         let r = drill_r.to_f64()
         if pad.shape == "circle" {
             let lim = hw.to_f64() + r
-            if dx * dx + dy * dy <= lim * lim { return true }
+            if dx * dx + dy * dy < lim * lim { return true }
         } else if pad.shape == "roundrect" || pad.shape == "oval" {
             // An oval is a capsule with semicircular ends. A hole can
             // intersect its bounding box while missing both end caps.
@@ -1332,11 +1336,11 @@ priv fn is_via_in_pad(lands: [ViaLand], vx: i64, vy: i64, drill_r: i64) -> bool 
             let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
             let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
             let lim = cr + r
-            if ix * ix + iy * iy <= lim * lim { return true }
+            if ix * ix + iy * iy < lim * lim { return true }
         } else {
             let ix = std.f64.max(dx - hw.to_f64(), 0.0)
             let iy = std.f64.max(dy - hh.to_f64(), 0.0)
-            if ix * ix + iy * iy <= r * r { return true }
+            if ix * ix + iy * iy < r * r { return true }
         }
     }
     false
@@ -1389,7 +1393,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel, layer: DrillLayer)
                 let tk = "P:$d_w"
                 if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d_w, false, false)) }
                 let half = (d_l - d_w) / 2
-                let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 0 }
+                let extra_rot = if pad.drill_y_nm > pad.drill_nm { 90000 } else { 180000 }
                 let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
                 let p1 = xform_rot(pad.x, pad.y, rot, half, 0)
                 let p2 = xform_rot(pad.x, pad.y, rot, -half, 0)
@@ -1545,7 +1549,7 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
         if stack_entry(board, odb_name) is .Some(sm) {
             th = sm.thickness
             if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { eps = sm.epsilon.clone() }
-            if !sm.material.is_empty() { mat = to_lower_ascii(sm.material) }
+            if !sm.material.is_empty() { mat = legal_entity(sm.material) }
         }
         if th > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(th)); b.push_str("\n") }
         b.push_str(".dielectric_constant="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(eps))); b.push_str("\n")
@@ -1553,7 +1557,7 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
     } else if is_silk {
         let mat = "not_specified"
         if stack_entry(board, odb_name) is .Some(sm) {
-            if !sm.material.is_empty() { mat = to_lower_ascii(sm.material) }
+            if !sm.material.is_empty() { mat = legal_entity(sm.material) }
         }
         b.push_str("material="); b.push_str(mat); b.push_str("\n")
     } else if is_diel {
@@ -1561,7 +1565,7 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
             if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\n") }
             if kicad_cli.model.mm_to_nm(sm.epsilon) > 0 { b.push_str(".dielectric_constant="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.epsilon))); b.push_str("\n") }
             if kicad_cli.model.mm_to_nm(sm.loss) > 0 { b.push_str(".loss_tangent="); b.push_str(fmt_mm_odb(kicad_cli.model.mm_to_nm(sm.loss))); b.push_str("\n") }
-            if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
+            if !sm.material.is_empty() { b.push_str("material="); b.push_str(legal_entity(sm.material)); b.push_str("\n") }
         } else {
             let bth = if board.thickness_nm > 90000 { board.thickness_nm } else { 1600000 }
             let dth = bth - 90000
@@ -2064,7 +2068,7 @@ priv fn courtyard_holes(fp: kicad_cli.model.Footprint) -> Vec<Vec<kicad_plot.P>>
     move holes
 }
 
-priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P], holes: Vec<Vec<kicad_plot.P>> = []) {
+priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P], holes: Vec<Vec<kicad_plot.P>> = [], full_round: bool = false) {
     if pts.len() < 3 { return }
     b.push_str("CT\nOB ")
     // ODB++ islands wind clockwise after the Y flip. Preserve the
@@ -2078,7 +2082,7 @@ priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P], holes: Vec<Vec<kica
         area += a.x.to_f64()*z.y.to_f64() - a.y.to_f64()*z.x.to_f64()
     }
     for i in 0..n+2 {
-        let j = if i == 0 { 0 } else if closed { (i+n-2)%n } else { (i-1)%n }
+        let j = if i == 0 { 0 } else if closed && !full_round { (i+n-2)%n } else { (i-1)%n }
         let pt = pts[if area < 0.0 && j != 0 { n-j } else { j }]
         if i > 0 { b.push_str("OS ") }
         b.push_str(fmt_mm_odb(pt.x)); b.push_str(" "); b.push_str(fmt_mm_odb(-pt.y))
@@ -2375,7 +2379,9 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             let angle = pad.angle_mdeg-fp.angle_mdeg
             let center = xform_rot(lp.x, lp.y, angle, pad.offset_x, pad.offset_y)
             let path = pin_outline(pad, center, angle, error)
-            contour(mut b, path)
+            // Fully rounded corners coincide on the short axis. Keep both
+            // vertices at the contour seam instead of backing up a step.
+            contour(mut b, path, [], pad.shape == "roundrect" && pad.rratio_ppb == 500000000)
         }
     }
 }
