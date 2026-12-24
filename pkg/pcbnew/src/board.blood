@@ -65,6 +65,7 @@ pub struct Item {
     /// Drilled hole as a stadium: axis `ha`-`hb`, radius `hr`. No hole when `hr` is 0.
     pub ha: pcbnew.geom.P
     pub hb: pcbnew.geom.P
+    pub machined_hole: u64 = NONE
     pub hr: i64 = 0
     pub hole: pcbnew.geom.Span
     /// Index into the per-kind table: pads, vias, zones, texts or shapes.
@@ -565,6 +566,7 @@ priv fn put(mut b: Board, move it: Item) -> u64 {
         it.hole = pcbnew.geom.Span { first: h, len: 1 }
         bb = pcbnew.geom.box_union(bb, b.geo.prims[h].bb)
     }
+    if it.machined_hole != NONE { bb = pcbnew.geom.box_union(bb,b.geo.prims[it.machined_hole].bb) }
     if it.visual.len > 0 { bb = pcbnew.geom.span_box(b.geo, it.visual) }
     if bb.x1 < bb.x0 { bb = pcbnew.geom.box_add(bb, it.at, 0) }
     it.bb = bb
@@ -614,7 +616,8 @@ priv fn tented(d: Doc, i: u64, open: u64) -> u64 {
 
 // Stack order matters for bottom-entering drills because B.Cu has ID 2.
 // A partial knockout prevents zone connectivity even if some rim remains.
-priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
+priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64) -> u64 {
+    let diameter = primary
     let mask: u64 = 0
     let j = i + 2
     while j < d.n[i].after {
@@ -629,6 +632,7 @@ priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
             let z = layer_id(word(d, ends, 1))
             let copper = copper_mask(b.copper)
             if !has(copper, a) || !has(copper, z) { continue }
+            diameter = std.num.max(diameter,length(d,child,"size"))
             let x = stack_order(b, a)
             let y = stack_order(b, z)
             for k in std.num.min(x,y)..std.num.max(x,y)+1 { mask |= bit(stack_layer(b, k)) }
@@ -636,6 +640,7 @@ priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
             let mode = word(d, child, 0)
             let size = length(d, child, "size")
             if size <= 0 || (mode != "countersink" && mode != "counterbore") { continue }
+            diameter = std.num.max(diameter,size)
             let angle = num_at(d, kid_arg(d, child, "angle"))
             let slope = if mode == "countersink" && angle > 0.0 {
                 let half = angle * 3.141592653589793 / 360.0
@@ -655,6 +660,9 @@ priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
                 if dist < depth && 2.0 * dist.to_f64() * slope < size.to_f64() { mask |= bit(stack_layer(b,k)) }
             }
         }
+    }
+    if mask != 0 && it.hr > 0 && diameter/2 > it.hr {
+        it.machined_hole = b.geo.seg(it.at,it.at,diameter/2)
     }
     mask
 }
@@ -682,7 +690,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     for k in 0..b.copper {
         if k >= lo && k <= hi { it.layers |= bit(stack_layer(b, k)) }
     }
-    let v = Via { kind, drill, machined: machined_layers(b, d, i), free: flag(d, i, "free"), open: b.vias_open }
+    let v = Via { kind, drill, free: flag(d, i, "free"), open: b.vias_open }
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
@@ -702,6 +710,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     it.hb = it.at
     // A 1 nm drill is still a hole.
     it.hr = if drill > 0 { std.num.max(drill / 2, 1) } else { 0 }
+    v.machined = machined_layers(mut b, d, i, mut it, drill)
     let stack = kid(d, i, "padstack")
     if stack == NONE {
         let id = b.geo.seg(it.at, it.at, it.width / 2)
@@ -916,7 +925,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let size = pad_size(d, i)
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill }
-    if dr != NONE { p.machined = machined_layers(b, d, i) }
+    if dr != NONE { p.machined = machined_layers(mut b, d, i, mut it, drill.x) }
     if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
     p.die_length = length(d, i, "die_length")
     p.pin_function = string(d, i, "pinfunction")
