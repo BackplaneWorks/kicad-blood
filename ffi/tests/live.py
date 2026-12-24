@@ -1,6 +1,6 @@
 """Operations on open documents, judged by kicad-cli: live.py LIB BOARD.kicad_pcb [seed]
 The project is copied; nothing in it is written. Needs KICAD_CLI."""
-import random, re, shutil, sys
+import difflib, random, re, shutil, sys
 from collections import Counter
 from pathlib import Path
 from kb import *
@@ -418,10 +418,14 @@ def netlist(tmp):
             if m[1] is not None: net = m[1]
             else: out[m[2], m[3]] = net
         return out
-    mine, theirs = table(doc.op('SchExportNetlist')['netlist']), table(nets(root))
+    said, kept = doc.op('SchExportNetlist')['netlist'], nets(root)
+    undated = lambda t: re.sub(r'\d{4}-\d\d-\d\dT[\d:]{8}', '', t, count=1)
+    near = [l for l in difflib.unified_diff(undated(kept).splitlines(), undated(said).splitlines(), n=0, lineterm='')][2:]
+    assert not [l for l in near if '(class' in l], near[:6]
+    mine, theirs = table(said), table(kept)
     assert mine == theirs and mine, [(k, mine.get(k), theirs.get(k)) for k in mine.keys() | theirs.keys() if mine.get(k) != theirs.get(k)][:5]
     doc.close()
-    print(f'  netlist: {len(mine)} pins on the nets KiCad names')
+    print(f'  netlist: {len(mine)} pins on the nets KiCad names, {"the same text" if not near else str(len(near)) + " lines differ"}')
     return theirs
 
 
