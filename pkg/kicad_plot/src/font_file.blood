@@ -1,0 +1,425 @@
+/// Reads the letters of a TrueType font file as FreeType does: fitted to the pixel grid of a size
+/// by the font's own programs.
+namespace kicad_plot
+
+/// The parts of a font file that are used, and where they are in it.
+struct FontFile {
+    d: Vec<u8>
+    tables: Map<u64, (u64, u64)>
+    upem: i64
+    flags: u64
+    wide_places: bool
+    glyphs: u64
+    advances: u64
+    /// Where the table from characters to letters starts, and its format.
+    map: u64
+    map_kind: u64
+    up: i64
+    down: i64
+}
+
+/// A font at one size, and the interpreter for its programs.
+pub struct SizedFont {
+    f: FontFile
+    h: Hinter
+    /// The font's units to 26.6 pixels in 16.16, as programs use it and as asked for.
+    scale: i64
+    asked: i64
+    hinted: bool
+    known: Map<u64, Outline>
+}
+
+/// The points of a letter in 26.6 pixels, and the last point of each ring.
+pub struct Outline {
+    pub x: Vec<i64>
+    pub y: Vec<i64>
+    pub on: Vec<bool>
+    pub ends: Vec<u64>
+}
+
+priv const NO_FONT: str = "outline font"
+
+fn FontFile.u8(f: FontFile, at: u64) -> u64 { if at < f.d.len() { f.d[at].to_u64() } else { 0 } }
+
+fn FontFile.u16(f: FontFile, at: u64) -> u64 { if at + 2 > f.d.len() { 0 } else { f.d[at].to_u64() * 256 + f.d[at + 1].to_u64() } }
+
+fn FontFile.i16(f: FontFile, at: u64) -> i64 { short(f.u16(at).to_i64()) }
+
+fn FontFile.u32(f: FontFile, at: u64) -> u64 { f.u16(at) * 65536 + f.u16(at + 2) }
+
+fn tag_of(name: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 { v = v * 256 + name.byte(i).to_u64() }
+    v
+}
+
+// Where a table starts and how long it is, nothing for one that isn't there.
+fn FontFile.table(f: FontFile, name: str) -> (u64, u64) { (try f.tables.get(tag_of(name))).ok() ?? (0, 0) }
+
+fn read_font(move d: Vec<u8>) -> FontFile fails { Unsupported } {
+    let f = FontFile { d: move d, tables: Map.new(), upem: 0, flags: 0, wide_places: false, glyphs: 0, advances: 0, map: 0, map_kind: 0, up: 0, down: 0 }
+    if f.u32(0) != 0x00010000 && f.u32(0) != 0x74727565 { fail Unsupported { what: NO_FONT } }
+    for i in 0..f.u16(4) {
+        let r = 12 + 16 * i
+        let (at, size) = (f.u32(r + 8), f.u32(r + 12))
+        if at + size <= f.d.len() { let _ = f.tables.insert(f.u32(r), (at, size)) }
+    }
+    let (head, _) = f.table("head")
+    let (maxp, _) = f.table("maxp")
+    let (hhea, _) = f.table("hhea")
+    let (vary, _) = f.table("fvar")
+    if head == 0 || maxp == 0 || hhea == 0 || vary != 0 || f.table("glyf").0 == 0 || f.table("loca").0 == 0 { fail Unsupported { what: NO_FONT } }
+    f.flags = f.u16(head + 16)
+    f.upem = f.u16(head + 18).to_i64()
+    f.wide_places = f.u16(head + 50) != 0
+    f.glyphs = f.u16(maxp + 4)
+    f.advances = f.u16(hhea + 34)
+    let (os2, _) = f.table("OS/2")
+    f.up = if os2 != 0 { f.i16(os2 + 68) } else { f.i16(hhea + 4) }
+    f.down = if os2 != 0 { f.i16(os2 + 70) } else { f.i16(hhea + 6) }
+    // FreeType takes the last table for all of Unicode, else the last for its first plane.
+    let (cmap, _) = f.table("cmap")
+    let best: u64 = 0
+    for i in 0..f.u16(cmap + 2) {
+        let r = cmap + 4 + 8 * i
+        let (who, how) = (f.u16(r), f.u16(r + 2))
+        let at = cmap + f.u32(r + 4)
+        let kind = f.u16(at)
+        let rank: u64 = if who == 3 && how == 10 || who == 0 && how == 4 { 2 } else if who == 3 && how == 1 || who == 0 && how != 5 { 1 } else { 0 }
+        if rank == 0 || rank < best || kind != 4 && kind != 12 && kind != 6 { continue }
+        best = rank
+        f.map = at
+        f.map_kind = kind
+    }
+    if f.upem == 0 || best == 0 || f.glyph_of(65) == 0 { fail Unsupported { what: NO_FONT } }
+    move f
+}
+
+/// The letter for a character, 0 when the font has none.
+fn FontFile.glyph_of(f: FontFile, c: u64) -> u64 {
+    let m = f.map
+    if f.map_kind == 12 {
+        for i in 0..f.u32(m + 12) {
+            let r = m + 16 + 12 * i
+            if c >= f.u32(r) && c <= f.u32(r + 4) { return f.u32(r + 8) + c - f.u32(r) }
+        }
+        return 0
+    }
+    if f.map_kind == 6 {
+        let first = f.u16(m + 6)
+        return if c >= first && c < first + f.u16(m + 8) { f.u16(m + 10 + 2 * (c - first)) } else { 0 }
+    }
+    if c > 0xFFFF { return 0 }
+    let twice = f.u16(m + 6)
+    for i in 0..twice / 2 {
+        let e = m + 14 + 2 * i
+        if c > f.u16(e) { continue }
+        let s = e + twice + 2
+        let first = f.u16(s)
+        if c < first { return 0 }
+        let add = f.u16(s + twice)
+        let far = f.u16(s + 2 * twice)
+        if far == 0 { return (c + add) % 65536 }
+        if far == 0xFFFF { return 0 }
+        let g = f.u16(s + 2 * twice + far + 2 * (c - first))
+        return if g == 0 { 0 } else { (g + add) % 65536 }
+    }
+    0
+}
+
+/// The advance of a letter in the font's units, and the space on its left.
+fn FontFile.width_of(f: FontFile, g: u64) -> (i64, i64) {
+    let (at, _) = f.table("hmtx")
+    if f.advances == 0 { return (0, 0) }
+    if g < f.advances { return (f.u16(at + 4 * g).to_i64(), f.i16(at + 4 * g + 2)) }
+    (f.u16(at + 4 * (f.advances - 1)).to_i64(), f.i16(at + 4 * f.advances + 2 * (g - f.advances)))
+}
+
+// Where a letter's data starts and how long it is.
+fn FontFile.place_of(f: FontFile, g: u64) -> (u64, u64) {
+    let (loca, size) = f.table("loca")
+    let (glyf, all) = f.table("glyf")
+    let step: u64 = if f.wide_places { 4 } else { 2 }
+    if g >= f.glyphs || (g + 1) * step > size { return (0, 0) }
+    let (a, b) = if f.wide_places { (f.u32(loca + 4 * g), f.u32(loca + 4 * g + 4)) } else { (2 * f.u16(loca + 2 * g), 2 * f.u16(loca + 2 * g + 2)) }
+    if a > all || b <= a { (0, 0) } else { (glyf + a, if b > all { all - a } else { b - a }) }
+}
+
+/// A font at a height in 64ths of a point and 1152 dots to the inch.
+pub fn size_font(move d: Vec<u8>, points: i64) -> SizedFont fails { Unsupported } {
+    let f = read_font(move d)?
+    let (fpgm, font_size) = f.table("fpgm")
+    let (prep, prep_size) = f.table("prep")
+    let (cvt, cvt_size) = f.table("cvt ")
+    // FreeType fits the letters of a font without programs in a way of its own.
+    if font_size == 0 && prep_size <= 7 { fail Unsupported { what: NO_FONT } }
+    let height = (points * 1152 + 36) / 72
+    let asked = div_fix(height, f.upem)
+    let ppem = (height + 32) >> 6
+    let scale = if f.flags & 8 != 0 { div_fix(ppem * 64, f.upem) } else { asked }
+    let values: Vec<i64> = []
+    for i in 0..cvt_size / 2 { values.push(f.i16(cvt + 2 * i)) }
+    let (maxp, _) = f.table("maxp")
+    let full = f.u32(maxp) >= 0x10000
+    let stack = if full { f.u16(maxp + 24) } else { 0 }
+    let store = if full { f.u16(maxp + 18) } else { 0 }
+    let twilight = if full { f.u16(maxp + 16) } else { 0 }
+    let made = hinter_of(f.d[fpgm..fpgm + font_size], f.d[prep..prep + prep_size], values, stack, store, twilight, f.glyphs, scale, ppem)
+    let .Some(h) = made else { fail Unsupported { what: NO_FONT } }
+    SizedFont { f: move f, h: move h, scale, asked, hinted: true, known: Map.new() }
+}
+
+// The four extra points of a letter: its left and right ends, and its top and bottom.
+@derive(Copy)
+struct Phantoms { left: i64, right: i64, mid: i64, top: i64, low: i64 }
+
+fn Outline.new() -> Outline { Outline { x: [], y: [], on: [], ends: [] } }
+
+/// How far lines reach above and below their base in 26.6 pixels, whole pixels each.
+fn SizedFont.reach_up_down(s: SizedFont) -> (i64, i64) {
+    let (hhea, _) = s.f.table("hhea")
+    let (os2, _) = s.f.table("OS/2")
+    let up = s.f.i16(hhea + 4)
+    let down = s.f.i16(hhea + 6)
+    if os2 != 0 && s.f.u16(os2 + 62) & 128 != 0 || up == 0 && down == 0 && os2 != 0 {
+        up = s.f.i16(os2 + 68)
+        down = s.f.i16(os2 + 70)
+        if up == 0 && down == 0 {
+            up = s.f.u16(os2 + 74).to_i64()
+            down = -s.f.u16(os2 + 76).to_i64()
+        }
+    }
+    (((mul_fix(up, s.asked) + 63) >> 6) << 6, (mul_fix(down, s.asked) >> 6) << 6)
+}
+
+/// How many letters the font has.
+pub fn SizedFont.count(s: SizedFont) -> u64 { s.f.glyphs }
+
+/// The outline of a letter.
+pub fn SizedFont.outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupported } {
+    if (try s.known.get(g)).ok() is .Some(o) { return o.clone() }
+    let store = s.h.store.clone()
+    let cvt = s.h.cvt.clone()
+    let control = s.h.start.control
+    s.hinted = control & 1 == 0
+    if control & 2 != 0 { s.h.start = plain_graphics() }
+    s.h.compat = if control & 4 != 0 { 0 } else { 4 }
+    let o = Outline.new()
+    let ends = s.load(g, 0, mut o) catch { e => {
+        s.h.store = store.clone()
+        s.h.cvt = cvt.clone()
+        fail e
+    } }
+    s.h.store = store.clone()
+    s.h.cvt = cvt.clone()
+    if ends.left != 0 { for i in 0..o.x.len() { o.x[i] -= ends.left } }
+    let _ = s.known.insert(g, o.clone())
+    o
+}
+
+fn SizedFont.load(mut s: SizedFont, g: u64, depth: u64, mut o: Outline) -> Phantoms fails { Unsupported } {
+    if depth > 8 || g >= s.f.glyphs { fail Unsupported { what: NO_FONT } }
+    let (at, size) = s.f.place_of(g)
+    let count: i64 = if size >= 10 { s.f.i16(at) } else { 0 }
+    let (left, top): (i64, i64) = if count == 0 { (0, 0) } else { (s.f.i16(at + 2), s.f.i16(at + 8)) }
+    let (advance, bearing) = s.f.width_of(g)
+    let (high_at, tall) = (s.f.up, size_of(s.f.up - s.f.down))
+    let (vhea, _) = s.f.table("vhea")
+    let (vmtx, vsize) = s.f.table("vmtx")
+    if vhea != 0 && vmtx != 0 {
+        let n = s.f.u16(vhea + 34)
+        if n > 0 {
+            let r = if g < n { g } else { n - 1 }
+            let b = if g < n { vmtx + 4 * g + 2 } else { vmtx + 4 * n + 2 * (g - n) }
+            high_at = top + if b + 2 <= vmtx + vsize { s.f.i16(b) } else { 0i64 }
+            tall = s.f.u16(vmtx + 4 * r).to_i64()
+        }
+    }
+    let p = Phantoms { left: left - bearing, right: left - bearing + advance, mid: advance / 2, top: high_at, low: high_at - tall }
+    if count > 0 { return s.simple(at + 10, at + size, count.to_u64(), p, mut o)? }
+    let q = Phantoms { left: mul_fix(p.left, s.scale), right: mul_fix(p.right, s.scale), mid: mul_fix(p.mid, s.scale), top: mul_fix(p.top, s.scale), low: mul_fix(p.low, s.scale) }
+    if count == 0 { q } else { s.compound(at + 10, at + size, depth, q, mut o)? }
+}
+
+fn SizedFont.simple(mut s: SizedFont, from: u64, limit: u64, rings: u64, p: Phantoms, mut o: Outline) -> Phantoms fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    s.h.clear_points()
+    let at = from
+    let n: u64 = 0
+    if at + 2 * rings + 2 > limit { fail bad }
+    for i in 0..rings {
+        let e = s.f.u16(at)
+        if e + 1 <= n && i > 0 { fail bad }
+        n = e + 1
+        s.h.ends.push(e)
+        at += 2
+    }
+    let size = s.f.u16(at)
+    at += 2
+    if at + size > limit { fail bad }
+    let code: Vec<u8> = s.f.d[at..at + size].to_vec()
+    at += size
+    let flags: Vec<u64> = []
+    while flags.len() < n {
+        if at >= limit { fail bad }
+        let c = s.f.u8(at)
+        at += 1
+        flags.push(c)
+        if c & 8 != 0 {
+            if at >= limit || flags.len() + s.f.u8(at) > n { fail bad }
+            for _ in 0..s.f.u8(at) { flags.push(c) }
+            at += 1
+        }
+    }
+    let sides: [Vec<i64>; 2] = [[], []]
+    for side in 0..2 {
+        let (small, same): (u64, u64) = if side == 0 { (2, 16) } else { (4, 32) }
+        let v: i64 = 0
+        for c in flags {
+            if c & small != 0 {
+                v += if c & same != 0 { s.f.u8(at).to_i64() } else { -s.f.u8(at).to_i64() }
+                at += 1
+            } else if c & same == 0 {
+                v += s.f.i16(at)
+                at += 2
+            }
+            sides[side].push(v)
+        }
+        if at > limit { fail bad }
+    }
+    for i in 0..n { s.h.point(sides[0][i], sides[1][i], flags[i] & 1) }
+    s.h.point(p.left, 0, 0)
+    s.h.point(p.right, 0, 0)
+    s.h.point(p.mid, p.top, 0)
+    s.h.point(p.mid, p.low, 0)
+    let base = s.h.twilight
+    for i in base..base + n + 4 {
+        let (x, y) = (mul_fix(s.h.ux[i], s.scale), mul_fix(s.h.uy[i], s.scale))
+        s.h.ox[i] = x
+        s.h.oy[i] = y
+        s.h.cx[i] = x
+        s.h.cy[i] = y
+    }
+    s.h.unit = s.scale
+    let q = s.fit(code, false)
+    let first = o.x.len()
+    for i in 0..n {
+        o.x.push(s.h.cx[base + i])
+        o.y.push(s.h.cy[base + i])
+        o.on.push(s.h.tags[base + i] & 1 != 0)
+    }
+    for e in s.h.ends { o.ends.push(first + e) }
+    q
+}
+
+// Runs a letter's program over the points that are laid out, and says where its ends are then.
+fn SizedFont.fit(mut s: SizedFont, code: [u8], composite: bool) -> Phantoms {
+    let k = s.h.ox.len() - 4
+    let was = Phantoms { left: s.h.cx[k], right: s.h.cx[k + 1], mid: s.h.cx[k + 2], top: s.h.cy[k + 2], low: s.h.cy[k + 3] }
+    if !s.hinted { return was }
+    s.h.cx[k] = pixel(s.h.cx[k])
+    s.h.cx[k + 1] = pixel(s.h.cx[k + 1])
+    s.h.cy[k + 2] = pixel(s.h.cy[k + 2])
+    s.h.cy[k + 3] = pixel(s.h.cy[k + 3])
+    if !code.is_empty() {
+        s.h.codes[2] = code.to_vec()
+        s.h.composite = composite
+        let _ = s.h.run(2)
+    }
+    if s.h.compat != 0 { return was }
+    Phantoms { left: s.h.cx[k], right: s.h.cx[k + 1], mid: s.h.cx[k + 2], top: s.h.cy[k + 2], low: s.h.cy[k + 3] }
+}
+
+fn SizedFont.compound(mut s: SizedFont, from: u64, limit: u64, depth: u64, p: Phantoms, mut o: Outline) -> Phantoms fails { Unsupported } {
+    let bad = Unsupported { what: NO_FONT }
+    let (start, first_ring) = (o.x.len(), o.ends.len())
+    let at = from
+    let now = p
+    let flags: u64 = 0x20
+    while flags & 0x20 != 0 {
+        if at + 6 > limit { fail bad }
+        flags = s.f.u16(at)
+        let g = s.f.u16(at + 2)
+        at += 4
+        let (a, b): (i64, i64) = (0, 0)
+        if flags & 1 != 0 {
+            a = if flags & 2 != 0 { s.f.i16(at) } else { s.f.u16(at).to_i64() }
+            b = if flags & 2 != 0 { s.f.i16(at + 2) } else { s.f.u16(at + 2).to_i64() }
+            at += 4
+        } else {
+            a = s.f.u8(at).to_i64()
+            b = s.f.u8(at + 1).to_i64()
+            if flags & 2 != 0 && a > 127 { a -= 256 }
+            if flags & 2 != 0 && b > 127 { b -= 256 }
+            at += 2
+        }
+        let (xx, xy, yx, yy): (i64, i64, i64, i64) = (0x10000, 0, 0, 0x10000)
+        let scaled = flags & 0xC8 != 0
+        if flags & 8 != 0 {
+            xx = s.f.i16(at) * 4
+            yy = xx
+            at += 2
+        } else if flags & 0x40 != 0 {
+            xx = s.f.i16(at) * 4
+            yy = s.f.i16(at + 2) * 4
+            at += 4
+        } else if flags & 0x80 != 0 {
+            xx = s.f.i16(at) * 4
+            yx = s.f.i16(at + 2) * 4
+            xy = s.f.i16(at + 4) * 4
+            yy = s.f.i16(at + 6) * 4
+            at += 8
+        }
+        if at > limit || scaled && flags & 0x800 != 0 { fail bad }
+        let n = o.x.len()
+        let part = s.load(g, depth + 1, mut o)?
+        if flags & 0x200 != 0 { now = part }
+        if o.x.len() == n { continue }
+        if scaled {
+            for i in n..o.x.len() {
+                let (x, y) = (o.x[i], o.y[i])
+                o.x[i] = mul_fix(x, xx) + mul_fix(y, xy)
+                o.y[i] = mul_fix(x, yx) + mul_fix(y, yy)
+            }
+        }
+        let (dx, dy): (i64, i64) = (0, 0)
+        if flags & 2 == 0 {
+            let (k, l) = (start + a.to_u64(), n + b.to_u64())
+            if k >= n || l >= o.x.len() { fail bad }
+            dx = o.x[k] - o.x[l]
+            dy = o.y[k] - o.y[l]
+        } else {
+            dx = mul_fix(a, s.scale)
+            dy = mul_fix(b, s.scale)
+            if flags & 4 != 0 && s.hinted {
+                if s.h.compat == 0 { dx = pixel(dx) }
+                dy = pixel(dy)
+            }
+        }
+        for i in n..o.x.len() {
+            o.x[i] += dx
+            o.y[i] += dy
+        }
+    }
+    if flags & 0x100 == 0 || o.x.len() == start || !s.hinted { return now }
+    let size = s.f.u16(at)
+    if size == 0 { return now }
+    if at + 2 + size > limit { fail bad }
+    let code: Vec<u8> = s.f.d[at + 2..at + 2 + size].to_vec()
+    s.h.clear_points()
+    for i in start..o.x.len() { s.h.point(o.x[i], o.y[i], if o.on[i] { 1 } else { 0 }) }
+    s.h.point(now.left, 0, 0)
+    s.h.point(now.right, 0, 0)
+    s.h.point(now.mid, now.top, 0)
+    s.h.point(now.mid, now.low, 0)
+    for i in first_ring..o.ends.len() { s.h.ends.push(o.ends[i] - start) }
+    s.h.unit = 0x10000
+    let q = s.fit(code, true)
+    for i in start..o.x.len() {
+        let k = s.h.twilight + i - start
+        o.x[i] = s.h.cx[k]
+        o.y[i] = s.h.cy[k]
+        o.on[i] = s.h.tags[k] & 1 != 0
+    }
+    q
+}
