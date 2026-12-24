@@ -79,6 +79,61 @@ pub(super) struct Scene {
     pub dir: Arc<tempfile::TempDir>,
 }
 
+// Reopening the same saved PCB should not start Python. The companion reports
+// the inputs it hashed, including model candidates which did not exist yet.
+struct CachedScene {
+    source: PathBuf,
+    helper: PathBuf,
+    text: Arc<str>,
+    info: Value,
+}
+
+static LAST_SCENE: std::sync::Mutex<Option<Arc<CachedScene>>> = std::sync::Mutex::new(None);
+
+impl CachedScene {
+    fn valid(&self) -> bool {
+        let Some(inputs) = self.info["inputs"].as_object() else {
+            return false;
+        };
+        if inputs.is_empty() {
+            return false;
+        }
+        for (path, stamp) in inputs {
+            match fs::metadata(path) {
+                Ok(meta) => {
+                    let Some(time) = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    else {
+                        return false;
+                    };
+                    if stamp[0].as_u64() != Some(meta.len())
+                        || stamp[1].as_u64() != Some(time.as_nanos() as u64)
+                    {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && stamp.is_null() => (),
+                _ => return false,
+            }
+        }
+        let Some(scene) = self.info["scene_json"].as_str().map(Path::new) else {
+            return false;
+        };
+        let Some(parent) = scene.parent() else {
+            return false;
+        };
+        scene.is_file()
+            && self.info["assets"].as_array().is_some_and(|assets| {
+                !assets.is_empty()
+                    && assets
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|name| parent.join(name).is_file()))
+            })
+    }
+}
+
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-studio-").tempdir()?);
@@ -95,25 +150,6 @@ impl Scene {
             "Missing SexyRendr scene helper {}",
             helper.display()
         );
-        let mut cmd = if let Some(python) = env::var_os("BACKPLANE_SEXCRANDR_PYTHON") {
-            Command::new(python)
-        } else if Command::new("uv").arg("--version").output().is_ok() {
-            let mut uv = Command::new("uv");
-            uv.args([
-                "run",
-                "--no-project",
-                "--with",
-                "numpy",
-                "--with",
-                "pillow",
-                "--with",
-                "pymupdf",
-                "python",
-            ]);
-            uv
-        } else {
-            Command::new("python3")
-        };
         let source = board
             .source_path
             .as_deref()
@@ -137,27 +173,58 @@ impl Scene {
         if !saved {
             fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
         }
-        cmd.current_dir(dir.path())
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg(helper)
-            .arg("prepare")
-            .arg("--pcb")
-            .arg(&pcb);
-        if let Some(cli) = env::var_os("KICAD_CLI") {
-            cmd.arg("--kicad-cli").arg(cli);
-        }
-        let out = cmd
-            .output()
-            .context("Starting SexyRendr scene preparation")?;
-        ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .last()
-                .unwrap_or("Scene preparation failed")
-        );
-        let info: Value = serde_json::from_slice(&out.stdout)?;
+        let cached = LAST_SCENE.lock().ok().and_then(|slot| slot.clone());
+        let hit = cached.filter(|entry| {
+            saved
+                && entry.source == source
+                && entry.helper == helper
+                && entry.text == board.text
+                && entry.valid()
+        });
+        let info = if let Some(entry) = hit {
+            entry.info.clone()
+        } else {
+            let mut cmd = if let Some(python) = env::var_os("BACKPLANE_SEXCRANDR_PYTHON") {
+                Command::new(python)
+            } else if Command::new("uv").arg("--version").output().is_ok() {
+                let mut uv = Command::new("uv");
+                uv.args([
+                    "run",
+                    "--no-project",
+                    "--with",
+                    "numpy",
+                    "--with",
+                    "pillow",
+                    "--with",
+                    "pymupdf",
+                    "python",
+                ]);
+                uv
+            } else {
+                Command::new("python3")
+            };
+            cmd.current_dir(dir.path())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .arg(&helper)
+                .arg("prepare")
+                .arg("--pcb")
+                .arg(&pcb);
+            if let Some(cli) = env::var_os("KICAD_CLI") {
+                cmd.arg("--kicad-cli").arg(cli);
+            }
+            let out = cmd
+                .output()
+                .context("Starting SexyRendr scene preparation")?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("Scene preparation failed")
+            );
+            serde_json::from_slice::<Value>(&out.stdout)?
+        };
         let manifest = PathBuf::from(
             info["scene_json"]
                 .as_str()
@@ -179,6 +246,14 @@ impl Scene {
                 ),
                 "Unexpected cache path"
             );
+            if let Ok(mut slot) = LAST_SCENE.lock() {
+                *slot = Some(Arc::new(CachedScene {
+                    source,
+                    helper,
+                    text: board.text.clone(),
+                    info,
+                }));
+            }
             if let Some(reference) = &board.highlight {
                 // Copy only the texture being marked. Keep the shared cache immutable,
                 // including when two panes cross-probe different parts of the same PCB.
@@ -415,6 +490,28 @@ mod tests {
         assert!(!out.exists());
     }
     #[test]
+    fn scene_cache_invalidates_when_model_appears_or_asset_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scene.json");
+        let model = dir.path().join("component.step");
+        let asset = dir.path().join("top.png");
+        fs::write(&file, "{}").unwrap();
+        fs::write(&asset, "asset").unwrap();
+        let cached = CachedScene {
+            source: PathBuf::new(),
+            helper: PathBuf::new(),
+            text: "board".into(),
+            info: serde_json::json!({"scene_json":file,"inputs":{(model.to_str().unwrap()):null},"assets":["top.png"]}),
+        };
+        assert!(cached.valid());
+        fs::write(&model, "new model").unwrap();
+        assert!(!cached.valid());
+        fs::remove_file(model).unwrap();
+        fs::remove_file(asset).unwrap();
+        assert!(!cached.valid());
+    }
+
+    #[test]
     fn probe_leaves_cached_texture_unchanged() {
         let cache = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -468,6 +565,13 @@ fn native_png_capture() {
         samples: 4,
         scene_json: None,
     };
+    let bridge = SexcrandrBridge::discover();
+    let first = Scene::prepare(&board, bridge.clone()).unwrap();
+    let start = Instant::now();
+    let second = Scene::prepare(&board, bridge).unwrap();
+    eprintln!("Scene reopen: {:?}", start.elapsed());
+    assert_eq!(first.manifest, second.manifest);
+    assert!(LAST_SCENE.lock().unwrap().as_ref().unwrap().valid());
     let report = capture_3d_png(&board, &SexcrandrBridge::discover(), &request, &out).unwrap();
     assert_eq!((report.width, report.height), (960, 640));
     let img = image::open(out).unwrap().to_rgb8();
