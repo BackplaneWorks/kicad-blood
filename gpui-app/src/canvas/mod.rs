@@ -15,6 +15,15 @@ use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{FrameStats, Rect, Viewport, XY};
 
 pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
+    surface(view, scene, 0x10161e, false)
+}
+
+/// Draw with the host's current theme, without changing document layer colours.
+pub fn render_themed(view: &Viewport, scene: &Scene, theme: &crate::theme::Theme) -> impl IntoElement + use<> {
+    surface(view, scene, theme.canvas_bg, theme.preset.is_light())
+}
+
+fn surface(view: &Viewport, scene: &Scene, background: u32, light: bool) -> impl IntoElement + use<> {
     let measured = view.clone();
     let view = view.clone();
     let scene = scene.clone();
@@ -32,8 +41,8 @@ pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
         },
         move |bounds, frame, w, cx| {
             w.with_content_mask(Some(ContentMask { bounds }), |w| {
-                w.paint_quad(gpui::fill(bounds, gpui::rgb(0x10161e)));
-                paint::draw(w, cx, &view, &scene, frame);
+                w.paint_quad(gpui::fill(bounds, gpui::rgb(background)));
+                paint::draw(w, cx, &view, &scene, frame, background, light);
             });
         },
     )

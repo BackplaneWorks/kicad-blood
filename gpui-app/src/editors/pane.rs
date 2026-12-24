@@ -3256,7 +3256,7 @@ impl Render for KicadBloodPane {
         } else if let Some(sheet) = self.sheets.get(&mode) {
             middle = middle
                 .cursor(CursorStyle::Crosshair)
-                .child(canvas::render(&sheet.view, &sheet.scene))
+                .child(canvas::render_themed(&sheet.view, &sheet.scene, theme))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
