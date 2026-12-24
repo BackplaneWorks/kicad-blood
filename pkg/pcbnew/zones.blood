@@ -201,10 +201,77 @@ priv fn in_ring(path: Vec<Point>, p: Point) -> bool {
     hit
 }
 
+// Consecutive edges of a routed outline tend to be local. Store one
+// envelope per 32 edges, including the edge from the previous block.
+// Long straight edges use the same bounded storage as short ones.
+priv struct RayBlock {
+    ymin: i64
+    ymax: i64
+    xmin: i64
+    xmax: i64
+}
+
+priv fn ray_index(paths: Vec<Vec<Point>>) -> Vec<Vec<RayBlock>> {
+    let rows: Vec<Vec<RayBlock>> = []
+    for path in paths {
+        let blocks: Vec<RayBlock> = []
+        if path.len() >= 256 {
+            let a = path[path.len()-1]
+            let start: u64 = 0
+            while start < path.len() {
+                let end = std.num.min(start + 32, path.len())
+                let ymin = a.y
+                let ymax = a.y
+                let xmin = a.x
+                let xmax = a.x
+                for j in start..end {
+                    a = path[j]
+                    ymin = std.num.min(ymin, a.y)
+                    ymax = std.num.max(ymax, a.y)
+                    xmin = std.num.min(xmin, a.x)
+                    xmax = std.num.max(xmax, a.x)
+                }
+                blocks.push(RayBlock { ymin, ymax, xmin, xmax })
+                start = end
+            }
+        }
+        rows.push(move blocks)
+    }
+    rows
+}
+
+priv fn indexed_hit(path: Vec<Point>, blocks: Vec<RayBlock>, p: Point) -> bool {
+    if blocks.is_empty() { return in_ring(path, p) }
+    let a = path[path.len()-1]
+    let hit = false
+    let start: u64 = 0
+    for block in blocks {
+        let end = std.num.min(start + 32, path.len())
+        if p.y >= block.ymin && p.y < block.ymax && p.x <= block.xmax {
+            if p.x < block.xmin {
+                // Every crossing is to the right. Interior vertices
+                // contribute twice, leaving just the end signs.
+                if (a.y > p.y) != (path[end-1].y > p.y) { hit = !hit }
+            } else {
+                for j in start..end {
+                    let b = path[j]
+                    if (a.y > p.y) != (b.y > p.y) && (cross(sub(b,a),sub(p,a)) > 0) == (b.y > a.y) {
+                        hit = !hit
+                    }
+                    a = b
+                }
+            }
+        }
+        a = path[end-1]
+        start = end
+    }
+    hit
+}
+
 // The innermost enclosing ring owns an anchor. A negative owner is a
 // void. A hole is attached only to its immediate exterior, even if nested.
 // Checking candidates in ascending |area| order lets us stop at the very first hit.
-priv fn owner(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>,
+priv fn owner(paths: Vec<Vec<Point>>, rays: Vec<Vec<RayBlock>>, tree: kicad_geom.RTree, areas: Vec<i64>,
               p: Point, min_area: i64, skip_connected: Set<u64>, check_skip: bool) -> u64 {
     let pos = kicad_geom.Point { x: p.x, y: p.y }
     let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
@@ -228,7 +295,7 @@ priv fn owner(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>,
         if check_skip && ci + 1 == cands.len() && areas[i] > 0 && skip_connected.contains(i) {
             return i
         }
-        if in_ring(paths[i], p) { return i }
+        if indexed_hit(paths[i], rays[i], p) { return i }
     }
     paths.len()
 }
@@ -251,6 +318,7 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         parent.push(i)
     }
     let tree = kicad_geom.pack(move entries)
+    let rays = ray_index(paths)
     let total = areas.clone()
     let empty_set: Set<u64> = Set.new()
     for i in 0..paths.len() {
@@ -269,12 +337,12 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
                 only_id = h
             }
         }
-        let id = if larger == 1 { only_id } else { owner(paths, tree, areas, p, -areas[i], empty_set, false) }
+        let id = if larger == 1 { only_id } else { owner(paths, rays, tree, areas, p, -areas[i], empty_set, false) }
         parent[i] = id
         if id < paths.len() { total[id] += areas[i] }
     }
     for p in z.anchors {
-        let id = owner(paths, tree, areas, p, 0, connected, true)
+        let id = owner(paths, rays, tree, areas, p, 0, connected, true)
         if id < paths.len() && areas[id] > 0 { let _ = connected.insert(id) }
     }
     // Thermal-relief TH pads have their center inside the drilled hole; check their
@@ -291,7 +359,7 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
                     t.center.x + std.f64.round(ring_r.to_f64() * std.f64.cos(a)).to_i64(),
                     t.center.y + std.f64.round(ring_r.to_f64() * std.f64.sin(a)).to_i64()
                 )
-                let id = owner(paths, tree, areas, probe, 0, connected, true)
+                let id = owner(paths, rays, tree, areas, probe, 0, connected, true)
                 if id < paths.len() && areas[id] > 0 {
                     let _ = connected.insert(id)
                 }
@@ -470,7 +538,7 @@ priv fn thermal_clearance_rings(t: Thermal, steps: u64, max_error: i64) -> Vec<V
 }
 
 /// Fast point-in-polygon check against a prebuilt R-tree of filled copper rings.
-priv fn point_in_copper(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: Vec<i64>, p: Point) -> bool {
+priv fn point_in_copper(paths: Vec<Vec<Point>>, rays: Vec<Vec<RayBlock>>, tree: kicad_geom.RTree, areas: Vec<i64>, p: Point) -> bool {
     let pos = kicad_geom.Point { x: p.x, y: p.y }
     let hits = kicad_geom.query(tree, kicad_geom.bounds(pos, pos))
     if hits.is_empty() { return false }
@@ -482,7 +550,7 @@ priv fn point_in_copper(paths: Vec<Vec<Point>>, tree: kicad_geom.RTree, areas: V
         sa.cmp(sb)
     }
     for i in cands {
-        if in_ring(paths[i], p) { return areas[i] > 0 }
+        if indexed_hit(paths[i], rays[i], p) { return areas[i] > 0 }
     }
     false
 }
@@ -507,6 +575,7 @@ priv fn build_ring_index(paths: Vec<Vec<Point>>) -> (kicad_geom.RTree, Vec<i64>)
 /// Classify resolved thermal relief spokes for each thermal pad against filled zone copper.
 pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, half_steps: u64, max_error: i64) -> Vec<ThermalSpokeReport> {
     let (tree, areas) = build_ring_index(copper)
+    let rays = ray_index(copper)
     let reports: Vec<ThermalSpokeReport> = []
     for t in thermals {
         let connected: Vec<bool> = []
@@ -524,7 +593,7 @@ pub fn classify_thermal_spokes(copper: Vec<Vec<Point>>, thermals: Vec<Thermal>, 
                     t.center.x + std.f64.round((exit_d + probe_extra).to_f64() * dx).to_i64(),
                     t.center.y + std.f64.round((exit_d + probe_extra).to_f64() * dy).to_i64()
                 )
-                let ok = point_in_copper(copper, tree, areas, probe)
+                let ok = point_in_copper(copper, rays, tree, areas, probe)
                 connected.push(ok)
                 if ok { count += 1 }
             }
@@ -608,6 +677,7 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
     // clipped against zone extents, board perimeter, drilled holes and all non-thermal obstacles.
     if !active_thermals.is_empty() && !copper.is_empty() {
         let (tree, areas) = build_ring_index(copper)
+        let rays = ray_index(copper)
         let spokes: Vec<Vec<Point>> = []
         let hole_cuts: Vec<Vec<Point>> = []
         let cand_tidx: Vec<u64> = []
@@ -643,7 +713,7 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
                         std.f64.round(t.center.x.to_f64() + dist * dx).to_i64(),
                         std.f64.round(t.center.y.to_f64() + dist * dy).to_i64()
                     )
-                    if point_in_copper(copper, tree, areas, probe) {
+                    if point_in_copper(copper, rays, tree, areas, probe) {
                         hits_copper = true
                         break
                     }
