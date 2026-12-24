@@ -487,6 +487,7 @@ trait Session {
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
     fn properties(&mut self, id: u64) -> Result<Properties, String>;
+    fn tried(&mut self, id: u64, changes: &[(String, String)]) -> Result<Properties, String>;
 }
 
 impl Document {
@@ -1165,6 +1166,11 @@ impl Document {
     pub fn properties(&mut self, id: u64) -> Result<Properties, String> {
         let _turn = agents::person();
         self.engine.properties(id)
+    }
+    /// What could be edited of a board's item if these properties were set, one after the other. Nothing changes.
+    pub fn tried(&mut self, id: u64, changes: &[(String, String)]) -> Result<Properties, String> {
+        let _turn = agents::person();
+        self.engine.tried(id, changes)
     }
     pub fn check(&mut self) -> Result<Vec<Marker>, String> {
         let report = self.start_check()?.run()?;

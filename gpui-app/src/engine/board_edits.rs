@@ -1242,6 +1242,26 @@ impl Doc {
         Ok(())
     }
 
+    /// What could be edited of an item after these changes, tried on a copy.
+    pub(super) fn try_properties(&mut self, id: u64, changes: &[(String, String)]) -> R<Properties> {
+        let mut n = self.expression(self.get(id)?)?;
+        let mut locked = self.inherited_lock(id).map(|_| "yes");
+        for (key, value) in changes {
+            if let Some(lock) = locked.as_mut().filter(|_| key == "Locked") {
+                // The lock of its group, which is not written here.
+                *lock = if yes(value)? { "yes" } else { "no" };
+                continue;
+            }
+            self.set_board_property(&mut n, key, value)?;
+        }
+        let mut fields = self.board_properties(&n);
+        fields.extend(n.all("property").filter(|f| f.items().len() > 2 && f.items()[1].items().is_empty()).map(|f| (f.arg(0), f.arg(1), true)));
+        if let Some((field, lock)) = fields.iter_mut().find(|f| f.0 == "Locked").zip(locked) {
+            field.1 = lock.into();
+        }
+        fields.retain(|f| f.2);
+        Ok(fields)
+    }
     /// What a board item offers for editing beyond its fields, in the order a person reads it.
     pub(super) fn board_properties(&self, n: &Sexpr) -> Vec<(String, String, bool)> {
         let kind = n.key();
@@ -1705,4 +1725,54 @@ fn footprint_angle_turns_picture_about_board_anchor() {
     let pic = fp.get("image").unwrap();
     assert_eq!(pic.xy("at"), Some([23., 25.]));
     assert_eq!(pic.get("rotate").unwrap().num(0), Some(45.));
+}
+
+/// Trying changes shows just what making them gives, for some items of each kind.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn what_is_tried_is_what_comes() {
+    let mut doc = Document::open(std::path::Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let ids: std::collections::BTreeSet<u64> = doc.scene().unwrap().items().iter().map(|i| i.id).collect();
+    let free = |p: Properties| p.into_iter().filter(|f| f.2).collect::<Vec<_>>();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let (mut made, mut refused) = (0, 0);
+    for id in ids {
+        if doc.uuid(id).is_err() {
+            continue;
+        }
+        let own = free(doc.properties(id).unwrap());
+        assert_eq!(doc.tried(id, &[]).unwrap(), own, "{:?}", doc.kind(id));
+        let n = seen.entry(doc.kind(id).unwrap().0).or_default();
+        *n += 1;
+        if *n > 6 {
+            continue;
+        }
+        let before = doc.text().unwrap();
+        for (key, now, _) in &own {
+            let to = match (now.as_str(), now.trim_end_matches(" mm").parse::<f64>()) {
+                ("yes", _) => "no".to_owned(),
+                ("no", _) => "yes".to_owned(),
+                (_, Ok(v)) => format!("{}", ((v + 0.1) * 1e6).round() / 1e6),
+                _ if key == "Net" => String::new(),
+                _ => continue,
+            };
+            let shown = doc.tried(id, &[(key.clone(), to.clone())]);
+            assert!(doc.text().unwrap() == before, "trying {key} changed the board");
+            let edit = Edit::SetProperties { changes: vec![(id, key.clone(), to.clone())] };
+            match (shown, doc.apply(&edit)) {
+                (Ok(shown), Ok(_)) => {
+                    assert_eq!(shown, free(doc.properties(id).unwrap()), "{key} = {to}");
+                    doc.undo().unwrap();
+                    made += 1;
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a, b);
+                    refused += 1;
+                }
+                (a, b) => panic!("{key} = {to}: tried {a:?}, made {b:?}"),
+            }
+        }
+    }
+    assert!(made > 0);
+    eprintln!("fill: tried: {made} changes as shown, {refused} refused alike, {seen:?}");
 }

@@ -5,7 +5,7 @@ type Properties = Vec<(String, String, bool)>;
 pub(super) const DIFFERENT: &str = "(different)";
 
 /// The fields all have, with their value where it is the same.
-fn common(all: impl Iterator<Item = Result<Properties, String>>, sheet: bool) -> Result<Properties, String> {
+pub(super) fn common(all: impl Iterator<Item = Result<Properties, String>>, sheet: bool) -> Result<Properties, String> {
     let mut out: Option<Properties> = None;
     for fields in all {
         let fields = fields?;

@@ -14,6 +14,8 @@ mod arrange;
 mod drops;
 #[path = "pad.rs"]
 mod pad;
+#[path = "item_form.rs"]
+mod item_form;
 #[path = "cleanup.rs"]
 mod cleanup;
 #[path = "cleanup_drawings.rs"]
@@ -32,6 +34,8 @@ pub(super) enum Kind {
     Drops,
     /// Pad Properties.
     Pad,
+    /// Properties of what is selected.
+    Own,
     /// Cleanup Graphics.
     Neaten,
     Layers,
@@ -51,6 +55,7 @@ impl Kind {
             Self::Tracks => ("Edit Tracks & Vias", Icon::RouteTrack, "Apply"),
             Self::Drops => ("Edit Teardrops", Icon::Teardrop, "Apply"),
             Self::Pad => ("Pad Properties", Icon::Properties, "Apply"),
+            Self::Own => ("Properties", Icon::Properties, "Apply"),
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
@@ -124,6 +129,7 @@ pub(super) struct Form {
     ink: text_graphics::Ink,
     drops: drops::Drops,
     pads: pad::Pads,
+    own: item_form::Own,
     tidy: cleanup::Tidy,
     neat: cleanup_drawings::Neat,
     brought: import_drawing::Brought,
@@ -167,6 +173,7 @@ impl Form {
             ink: Default::default(),
             drops: Default::default(),
             pads: Default::default(),
+            own: Default::default(),
             tidy: Default::default(),
             neat: Default::default(),
             brought: Default::default(),
@@ -263,6 +270,7 @@ impl Form {
             Kind::CleanUp => self.lay_out_cleanup(copper()),
             Kind::Drops => self.lay_out_drops(copper()),
             Kind::Pad => self.lay_out_pad(),
+            Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
@@ -396,6 +404,7 @@ impl Form {
             Kind::CleanUp => self.tidy_edit(),
             Kind::Drops => self.drops_edit(),
             Kind::Pad => self.pad_edit(),
+            Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
             _ => self.place(),
         }
@@ -518,6 +527,7 @@ impl KicadBloodPane {
             Kind::Ink => return self.open_ink(),
             Kind::Import => return self.open_import(),
             Kind::Pad => return self.open_pad(),
+            Kind::Own => return self.open_own(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -669,7 +679,7 @@ impl KicadBloodPane {
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Drops => what,
-            Kind::Pad => what.replacen("Changes", "Changed", 1),
+            Kind::Pad | Kind::Own => what.replacen("Changes", "Changed", 1),
             Kind::Layers if zones => "Layers swapped. B fills the zones that moved".into(),
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),

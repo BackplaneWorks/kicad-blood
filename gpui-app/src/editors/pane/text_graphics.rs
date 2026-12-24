@@ -768,6 +768,7 @@ impl KicadBloodPane {
                 }
             }
         }
+        self.settle_own();
         if let Some(form) = self.bulk.as_mut() {
             form.settle();
         }
