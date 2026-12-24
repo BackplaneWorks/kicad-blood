@@ -24,6 +24,8 @@ priv struct Words {
     parts: Vec<PartWords>
     path: str
     today: str
+    // What expressions, `@{...}`, can ask.
+    world: kicad_plot.World
 }
 
 priv const ESCAPES: [(str, str); 14] = [
@@ -96,19 +98,78 @@ priv fn fill(w: Words, s: str, part: Option<u64>, layer: str, depth: u64) -> str
     let i: u64 = 0
     while i < s.len() {
         let c = s.byte(i)
+        // An expression: what stands in it is filled in first.
+        if c == '@' && i + 1 < s.len() && s.byte(i + 1) == '{' { out.push_str("@{"); i += 2; continue }
         let dollar = c == '$' && i + 1 < s.len() && s.byte(i + 1) == '{'
         let plain = c == '{' && (i == 0 || s.byte(i - 1) != '~' && s.byte(i - 1) != '_' && s.byte(i - 1) != '^')
         let from = if dollar { i + 2 } else { i + 1 }
         let e = from
-        while e < s.len() && s.byte(e) != '}' { e += 1 }
+        let deep: u64 = 0
+        while e < s.len() && (s.byte(e) != '}' || deep > 0) {
+            if dollar && s.byte(e) == '{' && s.byte(e - 1) == '$' { deep += 1 }
+            if s.byte(e) == '}' { deep -= 1 }
+            e += 1
+        }
         if !dollar && !plain || e == s.len() { out.push_byte(c); i += 1; continue }
         let key = s[from..e].clone()
+        // A name can be made of others.
+        if dollar && key.contains("$${") {
+            key = fill(w, key, part, layer, depth + 1)
+            if variable(w, key, part, layer, depth) is .Some(v) { out.push_str(v) } else { out.push_str("$${"); out.push_str(key); out.push_byte('}') }
+            i = e + 1
+            continue
+        }
         let got: Option<str> = .None
         if dollar { got = variable(w, key, part, layer, depth) } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
         if got is .Some(v) { out.push_str(v) } else { out.push_str(s[i..e + 1]) }
         i = e + 1
     }
     out.to_str() ?? s.clone()
+}
+
+/// The text with the brackets its end leaves open closed, of variables and expressions. `quoted`
+/// hides those between the quotes of an expression, which are only letters.
+priv fn closed(s: str, quoted: bool) -> str {
+    if !s.contains("$${") && !s.contains("@{") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let deep: Vec<bool> = []
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let before: u8 = if i > 0 { s.byte(i - 1) } else { 0 }
+        if quote != 0 {
+            if c == quote && before != '\\' { quote = 0 }
+            if quoted && c == '{' { out.push_byte(2); continue }
+            if quoted && c == '}' { out.push_byte(3); continue }
+        } else if c == '{' {
+            if before == '@' || before == '$' || !deep.is_empty() { deep.push(before == '@') }
+        } else if c == '}' {
+            let _ = deep.pop() ?? false
+        } else if c == 39 || c == '"' {
+            for x in deep { if x { quote = c } }
+        }
+        out.push_byte(c)
+    }
+    for _ in deep { out.push_byte('}') }
+    out.to_str() ?? s.clone()
+}
+
+/// The text with its expressions worked out. What version control has to say is asked as it comes up:
+/// a question can be made of variables, or of other answers.
+priv fn reckoned(mut w: Words, given: str) -> str needs { std.sys.Fs } {
+    let s = given.clone()
+    for _ in 0..12 {
+        let asked: Vec<kicad_plot.Asked> = []
+        let next = kicad_plot.worked_out(closed(s, true), w.world, mut asked).replace("\u{2}", "{").replace("\u{3}", "}")
+        let news = false
+        for q in asked {
+            if w.world.answers.lookup(q.key()) is .Some(_) { continue }
+            if (try kicad_plot.vcs_answer(q.name, q.args, w.path)).ok() is .Some(v) { w.world.answers.insert(q.key(), v); news = true }
+        }
+        if next == s && !news { break }
+        s = next
+    }
+    move s
 }
 
 priv fn today() -> str needs { std.sys.Clock } {
@@ -119,7 +180,7 @@ priv fn today() -> str needs { std.sys.Clock } {
 
 /// Whether anything but the paths of 3D models has a variable.
 priv fn worth_reading(src: str) -> bool {
-    if src.contains("%R") || src.contains("%V") { return true }
+    if src.contains("%R") || src.contains("%V") || src.contains("@{") { return true }
     for x in ESCAPES { if src.contains("{${x.0}}") { return true } }
     let at: u64 = 0
     while at < src.len() {
@@ -155,7 +216,8 @@ priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
 pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !worth_reading(src) { return .None }
     let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
-    let w = Words { title: Map.new(), vars: Map.new(), rules: .None, layers: Map.new(), parts: [], path: path.clone(), today: today() }
+    let w = Words { title: Map.new(), vars: Map.new(), rules: .None, layers: Map.new(), parts: [], path: path.clone(), today: today(),
+        world: if src.contains("@{") { kicad_cli.plot.world_now() } else { kicad_plot.World {} } }
     let stem = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     if !project.is_empty() {
@@ -218,7 +280,13 @@ pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Cl
         // Older parts write `%R` and `%V`.
         let given = if kind == "fp_text" { said.replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}") } else { said.clone() }
         if !given.contains("{") { continue }
+        // One after a backslash is only text, and left open if its end is not written.
+        given = closed(given.replace("\\@{", "\u{1}").replace("\\$${", "\u{4}"), false)
         let now = if kind == "fp_text" && is_own(given) { given.clone() } else { fill(w, given, part, kicad_cli.model.child_arg(src, nodes, k, "layer", 0), 0) }
+        if now.contains("@{") { now = reckoned(mut w, now) }
+        // Boxes are read once more when their lines are broken.
+        let guard = if kind.ends_with("_text_box") || kind == "table_cell" { "\\" } else { "" }
+        now = now.replace("\u{1}", "$guard@{").replace("\u{4}", "$${")
         if now == said { continue }
         out.push_str(src[done..nodes[at].start])
         out.push_str(kicad_sexpr.quote(now))
@@ -297,4 +365,24 @@ test "variables of a project from before KiCad 6 are read" {
     let vars: Map<str, str> = Map.new()
     old_project_vars("[general]\nversion=1\n[text_variables]\n1=plot:files/\n2=stuff:what you want\n[cvpcb]\nversion=1\n", mut vars)
     assert vars.lookup("stuff") == .Some("what you want") && vars.lookup("plot") == .Some("files/") && vars.len() == 2
+}
+
+test "expressions in texts are worked out as the interchange exports of KiCad do" {
+    provide { std.sys.MemFs() } {
+        let w = Words { title: Map.new(), vars: Map.new(), rules: .None, layers: Map.new(), parts: [], path: "/none/t.kicad_pcb", today: "", world: kicad_plot.World {} }
+        w.vars.insert("N", "4")
+        w.vars.insert("M", "2.5")
+        w.vars.insert("KEY", "M")
+        w.vars.insert("OPEN", "@{2*3")
+        // Asked of KiCad 10.99.0-bp.17.4; `test/parity/interchange_texts.py` asks more.
+        let said: [(str, str)] = [
+            ("@{$${N}*2}", "8"), ("@{$${N}", "4"), ("x $${N", "x 4"), ("a $${N} $${M", "a 4 2.5"), ("$${NONE", "$${NONE}"),
+            ("@{1+2", "3"), ("@{1+2 b", "@{1+2 b}"), ("$${OPEN}", "6"), ("@{'$${OPEN}'}", "6"), ("@{1+2} {", "3 {"), ("@{1}}", "1}"),
+            ("@{'a{b'}", "a{b"), ("@{'}'}", "}"), ("@{'a{'+'b}'}", "a{b}"), ("@{'@{1}'}", "1"), ("$${$${KEY}}", "2.5"), ("$${$${N}}", "$${4}"),
+        ]
+        for x in said {
+            let now = reckoned(mut w, fill(w, closed(x.0, false), .None, "F.Cu", 0))
+            assert now == x.1
+        }
+    }
 }

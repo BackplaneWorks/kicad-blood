@@ -774,21 +774,7 @@ struct Frame { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64, fp: u64, pad: bool
 
 priv fn place(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     if f.fp == NONE { return p }
-    if f.sx == 1.0 && f.sy == 1.0 { return pcbnew.geom.add(f.at, pcbnew.geom.rotate(p, f.deg)) }
-    // Scaled places round once, after the turn.
-    let x = p.x.to_f64() * f.sx
-    let y = p.y.to_f64() * f.sy
-    let quarter = f.deg / 90.0
-    let c = (f.deg * 0.017453292519943295).cos()
-    let s = (f.deg * 0.017453292519943295).sin()
-    if quarter == std.f64.floor(quarter) {
-        c = std.f64.floor(c + 0.5)
-        s = std.f64.floor(s + 0.5)
-    }
-    pcbnew.geom.pt(
-        pcbnew.geom.round(f.at.x.to_f64() + y * s + x * c)
-        pcbnew.geom.round(f.at.y.to_f64() + y * c - x * s)
-    )
+    pcbnew.geom.placed(p.x.to_f64() * f.sx, p.y.to_f64() * f.sy, f.deg, f.at)
 }
 
 /// How far lines and round things grow with a footprint.
@@ -1318,7 +1304,7 @@ priv fn axial_ring(d: Doc, node: u64, form: PadShape, drill: pcbnew.geom.P, g: G
     abs(size.x/2-drill.x/2)
 }
 
-priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
+priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
     let it = listed(.Pad, d, i)
     let at = kid(d, i, "at")
     it.fp = f.fp
@@ -1332,7 +1318,11 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     if type_name == "np_thru_hole" { kind = .Unplated }
     if type_name == "connect" { kind = .Edge }
     let form = pad_shape(word(d, i, 2))
-    it.layers = mask_of(d, i, copper_mask(b.copper))
+    let copper = copper_mask(b.copper)
+    it.layers = mask_of(d, i, copper)
+    // FOOTPRINT::FixUpPadsForBoard adds copper before padstack shapes
+    // are resolved. Mask and paste openings stay exactly as listed.
+    if kind == .Plated && expand_plated { it.layers |= copper }
     it.net = net_of(mut b, d, i)
     it.locked = flag(d, i, "locked")
     it.clearance = maybe_length(d, i, "clearance")
@@ -1674,12 +1664,18 @@ priv fn squeezed(f: Frame, e: pcbnew.ellipse.Ellipse) -> pcbnew.ellipse.Ellipse 
     q
 }
 
+/// An arc in the file that KiCad reads as a line or a straight track.
+priv fn straight(d: Doc, i: u64) -> bool {
+    let m = kid(d, i, "mid")
+    m != NONE && pcbnew.geom.straight(point(d, kid(d, i, "start")), point(d, m), point(d, kid(d, i, "end")))
+}
+
 priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> (Shape, pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P) {
     let h: view str = head(d, i)
     let r = width / 2
     let a = place(f, point(d, kid(d, i, "start")))
     let e = place(f, point(d, kid(d, i, "end")))
-    if h.ends_with("_line") {
+    if h.ends_with("_line") || (h.ends_with("_arc") && !h.ends_with("_ellipse_arc") && straight(d, i)) {
         let _ = b.geo.seg(a, e, r)
         return (Shape { form: .Line }, a, e, pcbnew.geom.mid(a, e))
     }
@@ -2343,14 +2339,10 @@ priv fn topmost(mask: u64) -> u64 {
 
 priv fn library_point(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     let d = pcbnew.geom.sub(p, f.at)
-    if f.sx == 1.0 && f.sy == 1.0 { return pcbnew.geom.rotate(d, -f.deg) }
-    let t = f.deg * 0.017453292519943295
+    let (s, c) = pcbnew.geom.sin_cos(-f.deg)
     let x = d.x.to_f64()
     let y = d.y.to_f64()
-    pcbnew.geom.pt(
-        pcbnew.geom.round((x * t.cos() - y * t.sin()) / f.sx)
-        pcbnew.geom.round((y * t.cos() + x * t.sin()) / f.sy)
-    )
+    pcbnew.geom.pt(pcbnew.geom.round((y * s + x * c) / f.sx), pcbnew.geom.round((y * c - x * s) / f.sy))
 }
 
 // SHAPE_LINE_CHAIN::Simplify(0) before unfracturing old zone fills.
@@ -2695,12 +2687,13 @@ priv fn read_footprint(mut b: Board, d: Doc, i: u64) {
     let own = b.items.len()
     b.items.push(move it)
     let me = fr.fp
+    let expand_plated = kid(d, i, "stackup") == NONE
     let j = i + 2
     while j < d.n[i].after {
         if d.n[j].list {
             let h: view str = head(d, j)
             if h == "pad" {
-                read_pad(mut b, d, j, fr)
+                read_pad(mut b, d, j, fr, expand_plated)
             } else if h == "property" {
                 let name = word(d, j, 0)
                 let value = word(d, j, 1)
@@ -2942,7 +2935,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
             if h == "segment" {
                 read_track(mut b, d, j, false)
             } else if h == "arc" {
-                read_track(mut b, d, j, true)
+                read_track(mut b, d, j, !straight(d, j))
             } else if h == "via" {
                 read_via(mut b, d, j)
             } else if h == "footprint" || h == "module" {

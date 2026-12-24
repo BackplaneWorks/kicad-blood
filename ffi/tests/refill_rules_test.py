@@ -1,4 +1,5 @@
-"""Run with LIBRARY BOARD... on the three reference boards, using in-memory documents."""
+"""Run with LIBRARY BOARD... on the reference boards and optional issue5830, using in-memory documents."""
+from collections import Counter
 import ctypes as c
 import json
 import sys
@@ -36,6 +37,18 @@ def check(lib, path):
         return buf.raw
 
     try:
+        if path.stem == "issue5830":
+            # KiCad 17.4 keeps 35 inner-layer via rings on this four-layer
+            # board. The original file has empty lists for all 48 vias.
+            for redraw in (False, True):
+                result = call(b"RefillBoard", dict(base_seq=0, project=project, dru=dru,
+                                                   teardrops=redraw))
+                kept = {r["uuid"]: tuple(r["layers"]) for r in result["rings"]}
+                assert len(kept) == len(result["rings"]) == 48
+                assert Counter(kept.values()) == {("In1.Cu",): 29, ("In2.Cu",): 6, (): 13}
+                assert serialized() == data
+            print(path.stem, "48 via ring decisions match KiCad layer counts", flush=True)
+            return
         rows = call(b"QueryNetPoursAndIslands", {"layer": "F.Cu"})
         row = next(r for r in rows if r["pours"] and not r["keepout"])
         base = dict(base_seq=0, layer="F.Cu", uuids=[row["uuid"]])
@@ -69,6 +82,10 @@ def check(lib, path):
         ]}}}
         rebuild = dict(base_seq=0, teardrops=True, project=json.dumps(settings))
         rebuilt = call(board, rebuild)
+        for result in (preview, rebuilt):
+            rings = result["rings"]
+            assert len({r["uuid"] for r in rings}) == len(rings)
+            assert all(r["uuid"] and isinstance(r["layers"], list) for r in rings)
         assert isinstance(rebuilt["drops"], list)
         assert all("(attr (teardrop" in drop for drop in rebuilt["drops"])
         assert serialized() == data

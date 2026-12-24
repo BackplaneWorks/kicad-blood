@@ -26,8 +26,8 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
 
 /// The board's outline drawn with KiCad's chords, or nothing where KiCad finds it open or crossing itself.
 pub fn sound(b: pcbnew.board.Board, ids: [u64]) -> Option<Vec<Vec<pcbnew.geom.P>>> {
-    let joined = join_shapes(b, ids, 20000, false, b.setup.max_error)
-    if !joined.open.is_empty() || joined.rings.is_empty() { return .None }
+    let joined = draw(b, ids, b.setup.max_error, false)
+    if !joined.sound() || joined.rings.is_empty() { return .None }
     let rings = settle(joined.rings)
     if tangled(rings) { return .None }
     .Some(rings)
@@ -38,16 +38,14 @@ pub fn sound(b: pcbnew.board.Board, ids: [u64]) -> Option<Vec<Vec<pcbnew.geom.P>
 pub fn settle(rings: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> {
     let boxes: Vec<pcbnew.geom.Box2> = []
     for ring in rings {
-        let bb = pcbnew.geom.box_empty()
-        for p in ring { bb = pcbnew.geom.box_add(bb, p, 0) }
-        boxes.push(bb)
+        boxes.push(ring_box(ring))
     }
     let crossing: Vec<bool> = []
     for _ in rings { crossing.push(false) }
     let any = false
     for i in 0..rings.len() {
         for j in i + 1..rings.len() {
-            if crossing[i] && crossing[j] || !pcbnew.geom.box_hits(boxes[i], boxes[j]) || !rings_meet(rings[i], boxes[i], rings[j], boxes[j]) { continue }
+            if crossing[i] && crossing[j] || !pcbnew.geom.box_hits(boxes[i], boxes[j]) || rings_meet(rings[i], boxes[i], rings[j], boxes[j]) is .None { continue }
             crossing[i] = true
             crossing[j] = true
             any = true
@@ -62,13 +60,14 @@ pub fn settle(rings: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> {
         let above: u64 = 0
         for j in 0..rings.len() { if j != i && encloses(rings[j], rings[i][0]) { above += 1 } }
         let hole = above > 0 && (above % 2 == 1 || crossing[i])
-        let path: Vec<kicad_geom.clip.P> = []
-        for p in rings[i] { path.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        let path = clip_ring(rings[i])
         if hole { cut.add(path) } else {
             whole.add(path)
             if above > 0 { islands.add(path) }
         }
     }
+    // Outlines side by side that cross stay as they are, and are complained of.
+    if cut.polys.is_empty() { return rings.clone() }
     let area = whole.with(.Subtract, (move cut).simplified())
     if !islands.polys.is_empty() { area = area.with(.Union, (move islands).simplified()) }
     let out: Vec<Vec<pcbnew.geom.P>> = []
@@ -80,22 +79,28 @@ pub fn settle(rings: Vec<Vec<pcbnew.geom.P>>) -> Vec<Vec<pcbnew.geom.P>> {
     out
 }
 
-/// Do two contours have a point in common?
-priv fn rings_meet(a: [pcbnew.geom.P], abb: pcbnew.geom.Box2, b: [pcbnew.geom.P], bbb: pcbnew.geom.Box2) -> bool {
+priv fn ring_box(ring: [pcbnew.geom.P]) -> pcbnew.geom.Box2 {
+    let bb = pcbnew.geom.box_empty()
+    for p in ring { bb = pcbnew.geom.box_add(bb, p, 0) }
+    bb
+}
+
+/// The first point two contours have in common.
+priv fn rings_meet(a: [pcbnew.geom.P], abb: pcbnew.geom.Box2, b: [pcbnew.geom.P], bbb: pcbnew.geom.Box2) -> Option<pcbnew.geom.P> {
     let near: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
     for j in 0..b.len() {
         let u = b[j]
         let v = b[(j + 1) % b.len()]
         if pcbnew.geom.box_hits(abb, pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), u, 0), v, 0)) { near.push((u, v)) }
     }
-    if near.is_empty() { return false }
+    if near.is_empty() { return .None }
     for i in 0..a.len() {
         let u = a[i]
         let v = a[(i + 1) % a.len()]
         if !pcbnew.geom.box_hits(bbb, pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), u, 0), v, 0)) { continue }
-        for s in near { if pcbnew.parts.meet(u, v, s.0, s.1) is .Some(_) { return true } }
+        for s in near { if pcbnew.parts.meet(u, v, s.0, s.1) is .Some(p) { return .Some(p) } }
     }
-    false
+    .None
 }
 
 /// SHAPE_LINE_CHAIN::PointInside.
@@ -109,29 +114,6 @@ priv fn encloses(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
         if p.x - u.x < pcbnew.parts.rescale(v.x - u.x, p.y - u.y, v.y - u.y) { odd = !odd }
     }
     odd
-}
-
-/// checkSelfIntersections: do two sides meet anywhere but end to end?
-pub fn tangled(rings: Vec<Vec<pcbnew.geom.P>>) -> bool {
-    let sides: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
-    for ring in rings {
-        for i in 0..ring.len() {
-            let a = ring[i]
-            let z = ring[(i + 1) % ring.len()]
-            if a == z { continue }
-            sides.push(if a.x < z.x || (a.x == z.x && a.y < z.y) { (a, z) } else { (z, a) })
-        }
-    }
-    sides.sort_by { p, q => p.0.x.cmp(q.0.x).then(p.0.y.cmp(q.0.y)).then(p.1.x.cmp(q.1.x)).then(p.1.y.cmp(q.1.y)) }
-    for i in 0..sides.len() {
-        let (a, z) = sides[i]
-        for j in i + 1..sides.len() {
-            let (c, e) = sides[j]
-            if c.x > z.x || (c.x == z.x && c.y > z.y) { break }
-            if (a == c && z == e) || sides_cross(a, z, c, e) { return true }
-        }
-    }
-    false
 }
 
 /// SEG::Intersect without the end points. Both sides run left to right.
@@ -159,9 +141,9 @@ priv fn sides_cross(a: pcbnew.geom.P, z: pcbnew.geom.P, c: pcbnew.geom.P, e: pcb
 /// The board area as the closed contours KiCad cuts it into: arcs become the chords KiCad picks, and a doubled line
 /// joins each hole to its outline.
 pub fn cut_open(b: pcbnew.board.Board, ids: [u64]) -> Vec<Vec<pcbnew.geom.P>> {
-    let joined = join_shapes(b, ids, 20000, false, b.setup.max_error)
+    let joined = draw(b, ids, b.setup.max_error, false)
     let out: Vec<Vec<pcbnew.geom.P>> = []
-    if !joined.open.is_empty() { return out }
+    if !joined.sound() { return out }
     let whole = settle(joined.rings)
     // KiCad's joining lines run to the left and those of `fracture` to the right, hence the half turn.
     // It also makes the lower of two leftmost corners the one KiCad starts from.
@@ -331,12 +313,7 @@ priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps:
                     ends.push(End { p:runs[i][0],owner:i })
                     ends.push(End { p:runs[i][runs[i].len()-1],owner:i })
                 }
-                let pair = Nearest {}
-                let size = ends.len()
-                closest(mut pair,mut ends,p,0,size)
-                let first = pair.a
-                let second = pair.b
-                if second == pcbnew.geom.NONE { second = first }
+                let (first, second) = partners(move ends, p)
                 let key = std.num.min(first,second)*runs.len()+std.num.max(first,second)
                 if gaps.insert(key) {
                     out.open.push(p)
@@ -352,65 +329,110 @@ priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps:
 @derive(Copy)
 priv struct End { p: pcbnew.geom.P, owner: u64 }
 
+/// The eight ends nearest to a point, as KiCad's search tree (nanoflann) hands them out: of equals, the first it meets.
 priv struct Nearest {
-    a: u64 = pcbnew.geom.NONE
-    b: u64 = pcbnew.geom.NONE
-    da: f64 = pcbnew.geom.FAR
-    db: f64 = pcbnew.geom.FAR
+    owners: Vec<u64> = []
+    far: Vec<f64> = []
 }
 
-priv fn axis(p: pcbnew.geom.P, vertical: bool) -> i64 {
-    if vertical { p.y } else { p.x }
+priv fn Nearest.offer(mut n: Nearest, d: f64, owner: u64) {
+    let i = n.far.len()
+    if i == 8 && n.far[7] <= d { return }
+    n.far.push(d)
+    n.owners.push(owner)
+    while i > 0 && n.far[i-1] > d {
+        n.far[i] = n.far[i-1]
+        n.owners[i] = n.owners[i-1]
+        i -= 1
+    }
+    n.far[i] = d
+    n.owners[i] = owner
+    if n.far.len() > 8 {
+        let _ = n.far.pop() catch { _ => 0.0 }
+        let _ = n.owners.pop() catch { _ => 0 }
+    }
 }
 
-// Equal-distance endpoints are common at a branch. Visit the nearer
-// spatial partition first, with the same ten-endpoint leaves as KiCad.
-priv fn closest(mut pair: Nearest, mut ends: Vec<End>, p: pcbnew.geom.P, lo: u64, hi: u64) {
-    if hi-lo <= 10 {
+/// The owner of the nearest end and the next nearest of another one, or the same again when there is none.
+fn partners(move ends: Vec<End>, p: pcbnew.geom.P) -> (u64, u64) {
+    let n = Nearest {}
+    let size = ends.len()
+    let bb = pcbnew.geom.box_empty()
+    for e in ends { bb = pcbnew.geom.box_add(bb, e.p, 0) }
+    leaf(mut n, mut ends, p, 0, size, [bb.x0.to_f64(), bb.x1.to_f64(), bb.y0.to_f64(), bb.y1.to_f64()])
+    let first = n.owners[0]
+    for o in n.owners { if o != first { return (first, o) } }
+    (first, first)
+}
+
+priv fn axis(p: pcbnew.geom.P, vertical: bool) -> f64 { (if vertical { p.y } else { p.x }).to_f64() }
+
+priv fn swap_ends(mut ends: Vec<End>, i: u64, j: u64) {
+    let t = ends[i]
+    ends[i] = ends[j]
+    ends[j] = t
+}
+
+/// divideTree and searchLevel in one. `room` is the space this branch was given, which may be wider than its ends.
+priv fn leaf(mut n: Nearest, mut ends: Vec<End>, p: pcbnew.geom.P, lo: u64, hi: u64, room: [f64; 4]) {
+    let count = hi - lo
+    if count <= 10 {
         for j in lo..hi {
-            let i = ends[j].owner
-            let d = pcbnew.geom.norm(p,ends[j].p)
-            if d < pair.da {
-                if i != pair.a {
-                    pair.b = pair.a
-                    pair.db = pair.da
-                }
-                pair.a = i
-                pair.da = d
-            } else if i != pair.a && d < pair.db {
-                pair.b = i
-                pair.db = d
-            }
+            let dx = (p.x - ends[j].p.x).to_f64()
+            let dy = (p.y - ends[j].p.y).to_f64()
+            n.offer(dx * dx + dy * dy, ends[j].owner)
         }
         return
     }
-    let bb = pcbnew.geom.box_empty()
-    for j in lo..hi { bb = pcbnew.geom.box_add(bb,ends[j].p,0) }
-    let vertical = bb.y1-bb.y0 > bb.x1-bb.x0
-    let sum = if vertical { bb.y1+bb.y0 } else { bb.x1+bb.x0 }
-    let left = lo
-    let split = (lo+hi)/2
-    for equal in [false,true] {
-        let right = hi
-        while left < right {
-            let v = 2*axis(ends[left].p,vertical)
-            if v < sum || (equal && v == sum) { left += 1
-                continue }
-            right -= 1
-            let other = 2*axis(ends[right].p,vertical)
-            if other > sum || (!equal && other == sum) { continue }
-            let tmp = ends[right]
-            ends[right] = ends[left]
-            ends[left] = tmp
+    let widest = std.f64.max(room[1] - room[0], room[3] - room[2])
+    let vertical = false
+    let spread = -1.0
+    let least = 0.0
+    let most = 0.0
+    for up in [false, true] {
+        if (if up { room[3] - room[2] } else { room[1] - room[0] }) < (1.0 - 0.00001) * widest { continue }
+        let low = axis(ends[lo].p, up)
+        let high = low
+        for j in lo..hi {
+            low = std.f64.min(low, axis(ends[j].p, up))
+            high = std.f64.max(high, axis(ends[j].p, up))
         }
-        split = if equal { std.num.min(split,left) } else { std.num.max(split,left) }
+        if high - low > spread {
+            vertical = up
+            spread = high - low
+            least = low
+            most = high
+        }
     }
-    if 2*axis(p,vertical) < sum {
-        closest(mut pair,mut ends,p,lo,split)
-        closest(mut pair,mut ends,p,split,hi)
+    let cut = std.f64.max(least, std.f64.min(most, if vertical { (room[2] + room[3]) / 2.0 } else { (room[0] + room[1]) / 2.0 }))
+    let left: u64 = 0
+    let split: u64 = 0
+    for equal in [false, true] {
+        let right = count - 1
+        loop {
+            while left <= right && (axis(ends[lo+left].p, vertical) < cut || (equal && axis(ends[lo+left].p, vertical) == cut)) { left += 1 }
+            while right > 0 && left <= right && (axis(ends[lo+right].p, vertical) > cut || (!equal && axis(ends[lo+right].p, vertical) == cut)) { right -= 1 }
+            if left > right || right == 0 { break }
+            swap_ends(mut ends, lo + left, lo + right)
+            left += 1
+            right -= 1
+        }
+        if !equal { split = left }
+    }
+    split = lo + if split > count / 2 { split } else if left < count / 2 { left } else { count / 2 }
+    let below = axis(ends[lo].p, vertical)
+    for j in lo..split { below = std.f64.max(below, axis(ends[j].p, vertical)) }
+    let above = axis(ends[split].p, vertical)
+    for j in split..hi { above = std.f64.min(above, axis(ends[j].p, vertical)) }
+    let under = if vertical { [room[0], room[1], room[2], cut] } else { [room[0], cut, room[2], room[3]] }
+    let over = if vertical { [room[0], room[1], cut, room[3]] } else { [cut, room[1], room[2], room[3]] }
+    let at = axis(p, vertical)
+    if (at - below) + (at - above) < 0.0 {
+        leaf(mut n, mut ends, p, lo, split, under)
+        leaf(mut n, mut ends, p, split, hi, over)
     } else {
-        closest(mut pair,mut ends,p,split,hi)
-        closest(mut pair,mut ends,p,lo,split)
+        leaf(mut n, mut ends, p, split, hi, over)
+        leaf(mut n, mut ends, p, lo, split, under)
     }
 }
 
@@ -553,162 +575,4 @@ pub fn between(g: pcbnew.geom.Geo, a: Area, b: Area, limit: i64) -> pcbnew.geom.
         if holds(g, b, at) { return pcbnew.geom.Hit { d: 0.0, at } }
     }
     pcbnew.geom.gap(g, a.edges, b.edges, limit)
-}
-
-pub struct Problem { pub a: u64, pub b: u64, pub at: pcbnew.geom.P }
-
-// Intersections at a shared endpoint alone do not make two cutouts overlap.
-priv fn crossing(a: [pcbnew.geom.P], b: [pcbnew.geom.P]) -> Option<pcbnew.geom.P> {
-    for i in 0..a.len() {
-        let p = a[i]
-        let q = a[(i+1)%a.len()]
-        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),p,0),q,0)
-        for j in 0..b.len() {
-            let r = b[j]
-            let s = b[(j+1)%b.len()]
-            if (r.x < bb.x0 && s.x < bb.x0) || (r.x > bb.x1 && s.x > bb.x1) ||
-               (r.y < bb.y0 && s.y < bb.y0) || (r.y > bb.y1 && s.y > bb.y1) { continue }
-            if pcbnew.geom.seg_cross(p,q,r,s) is .Some(x) {
-                if x != p && x != q && x != r && x != s { return .Some(x) }
-            }
-        }
-    }
-    .None
-}
-
-/// TestBoardOutlinesGraphicItems emits one marker per tiny graphic and per
-/// intersecting pair of closed outlines. Nested cutouts are allowed.
-pub fn problems(b: pcbnew.board.Board, ids: [u64], rings: Rings) -> Vec<Problem> {
-    let out: Vec<Problem> = []
-    for id in ids {
-        let it = b.items[id]
-        let shape = b.shapes[it.sub]
-        let size = match shape.form {
-            .Arc => pcbnew.geom.norm(it.at,it.mid)+pcbnew.geom.norm(it.mid,it.end)
-            .Circle => shape.radius.to_f64()
-            .Line | .Rect => pcbnew.geom.norm(it.at,it.end)
-            _ => { continue }
-        }
-        if size <= 1000.0 { out.push(Problem { a:id, b:pcbnew.geom.NONE, at:it.at }) }
-    }
-    if !rings.open.is_empty() {
-        let ends: Vec<End> = []
-        for id in ids {
-            let it = b.items[id]
-            if !(b.shapes[it.sub].form is .Arc | .Line | .Curve) { continue }
-            ends.push(End { p:it.at,owner:id })
-            ends.push(End { p:it.end,owner:id })
-        }
-        let count = ends.len()
-        let seen: Set<u64> = Set.new()
-        for p in rings.open {
-            let pair = Nearest {}
-            closest(mut pair,mut ends,p,0,count)
-            let a = pair.a
-            if a == pcbnew.geom.NONE { continue }
-            let z = if pair.b == pcbnew.geom.NONE { a } else { pair.b }
-            let key = std.num.min(a,z)*b.items.len()+std.num.max(a,z)
-            if seen.insert(key) { out.push(Problem { a,b:z,at:marker_position(b,a,z,p) }) }
-        }
-    }
-    let boxes: Vec<pcbnew.geom.Box2> = []
-    let order: Vec<u64> = []
-    for i in 0..rings.rings.len() {
-        let bb = pcbnew.geom.box_empty()
-        for p in rings.rings[i] { bb = pcbnew.geom.box_add(bb,p,0) }
-        boxes.push(bb)
-        order.push(i)
-    }
-    order.sort_by { i,j => boxes[i].x0.cmp(boxes[j].x0) }
-    for u in 0..order.len() {
-        let i = order[u]
-        for v in u+1..order.len() {
-            let j = order[v]
-            if boxes[j].x0 >= boxes[i].x1 { break }
-            if !pcbnew.geom.box_hits(boxes[i],boxes[j]) { continue }
-            let .Some(at) = crossing(rings.rings[i],rings.rings[j]) else { continue }
-            let a = rings.owners[std.num.min(i,j)]
-            let z = rings.owners[std.num.max(i,j)]
-            let pos = marker_position(b,a,z,at)
-            out.push(Problem { a,b:z,at:pos })
-        }
-    }
-    out
-}
-
-// VECTOR2I division rounds half units away from zero.
-priv fn marker_mid(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
-    pcbnew.geom.pt(pcbnew.geom.round((a.x+b.x).to_f64()/2.0),pcbnew.geom.round((a.y+b.y).to_f64()/2.0))
-}
-
-// Use the radial witness on a circular edge when the projection falls
-// within the arc. Outside its sweep, the nearest point is an endpoint.
-priv fn radial_marker(arc: pcbnew.board.Item, line: pcbnew.board.Item) -> Option<pcbnew.geom.P> {
-    let .Some(c) = pcbnew.geom.arc_center(arc.at,arc.mid,arc.end) else { return .None }
-    let p = pcbnew.geom.point_seg(c.0,line.at,line.end).at
-    let d = pcbnew.geom.norm(c.0,p)
-    if d <= c.1 { return .None }
-    let sweep = pcbnew.geom.arc_sweep(arc.at,arc.mid,arc.end,c.0)
-    let angle = pcbnew.geom.angle_of(c.0,p)-pcbnew.geom.angle_of(c.0,arc.at)
-    if sweep < 0.0 { angle = -angle }
-    if angle < 0.0 { angle += 6.283185307179586 }
-    if angle > std.f64.max(sweep,-sweep) { return .None }
-    let dx = (p.x-c.0.x).to_f64()/d
-    let dy = (p.y-c.0.y).to_f64()/d
-    // KiCad rounds to the arc centreline before moving out by half
-    // the stroke. Combining the two distances shifts markers by 1 nm.
-    let point = pcbnew.geom.add(c.0,pcbnew.geom.pt(pcbnew.geom.round(dx*c.1),pcbnew.geom.round(dy*c.1)))
-    let gap = pcbnew.geom.norm(point,p)
-    if gap == 0.0 { return .Some(p) }
-    dx = (p.x-point.x).to_f64()/gap
-    dy = (p.y-point.y).to_f64()/gap
-    let r = (arc.width/2).to_f64()
-    let w = (line.width/2).to_f64()
-    let x = pcbnew.geom.add(point,pcbnew.geom.pt(pcbnew.geom.round(dx*r),pcbnew.geom.round(dy*r)))
-    let y = pcbnew.geom.sub(p,pcbnew.geom.pt(pcbnew.geom.round(dx*w),pcbnew.geom.round(dy*w)))
-    .Some(marker_mid(x,y))
-}
-
-// KiCad uses the centre of the overlapping boxes, falling back to the
-// midpoint between the nearest strokes of the two owner graphics.
-priv fn marker_position(b: pcbnew.board.Board, a: u64, z: u64, fallback: pcbnew.geom.P) -> pcbnew.geom.P {
-    let x = b.items[a].bb
-    let y = b.items[z].bb
-    let lo = pcbnew.geom.pt(std.num.max(x.x0,y.x0),std.num.max(x.y0,y.y0))
-    let hi = pcbnew.geom.pt(std.num.min(x.x1,y.x1),std.num.min(x.y1,y.y1))
-    if hi.x > lo.x && hi.y > lo.y { return pcbnew.geom.mid(lo,hi) }
-    for pair in [(a,z),(z,a)] {
-        let arc = b.items[pair.0]
-        let line = b.items[pair.1]
-        if b.shapes[arc.sub].form == .Arc && b.shapes[line.sub].form == .Line {
-            if radial_marker(arc,line) is .Some(at) { return at }
-        }
-    }
-    let u = b.geo.prims[b.items[a].shapes[0].span.first]
-    let v = b.geo.prims[b.items[z].shapes[0].span.first]
-    let n = if u.closed { u.len } else { u.len-1 }
-    let m = if v.closed { v.len } else { v.len-1 }
-    let best = pcbnew.geom.FAR
-    let pos = fallback
-    for i in 0..n {
-        let p = b.geo.pts[u.first+i]
-        let q = b.geo.pts[u.first+(i+1)%u.len]
-        for j in 0..m {
-            let r = b.geo.pts[v.first+j]
-            let s = b.geo.pts[v.first+(j+1)%v.len]
-            let h = pcbnew.geom.seg_seg(p,q,r,s)
-            if h.d >= best { continue }
-            best = h.d
-            let other = pcbnew.geom.point_seg(h.at,p,q).at
-            pos = marker_mid(h.at,other)
-            let d = pcbnew.geom.norm(h.at,other)
-            if d > 0.0 && u.r != v.r {
-                // Apply each half-width before rounding the midpoint.
-                let left = pcbnew.geom.add(other,pcbnew.parts.resized(pcbnew.geom.sub(h.at,other),u.r))
-                let right = pcbnew.geom.add(h.at,pcbnew.parts.resized(pcbnew.geom.sub(left,h.at),v.r))
-                pos = marker_mid(left,right)
-            }
-        }
-    }
-    pos
 }

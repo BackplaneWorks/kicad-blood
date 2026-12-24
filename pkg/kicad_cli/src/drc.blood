@@ -39,10 +39,16 @@ priv fn refill_board_zones(path: str, raw: str, variant: str = "") -> Result<str
         let _ = try pcbnew.board.read_project(mut b, project)
     }
     let _ = pcbnew.drc.load_drawing_sheet(mut b, raw, path)
+    // A board that uses teardrops gets them anew with its pours, as KiCad makes them.
+    if pcbnew.zone_board.refill_rebuilt(b, project, dru) is .Some(made) {
+        let whole = pcbnew.zone_io.rebuilt(raw, b, made) catch { _ => return .Err("failed to write refilled zones and teardrops") }
+        return .Ok(move whole)
+    }
     let rules = pcbnew.rules.prepare(mut b, project, dru)
     let empty_filter: Set<str> = Set.new()
-    let filled = pcbnew.zone_board.refill_board_parallel(b, rules, empty_filter)
-    let out = pcbnew.zone_io.with_fills(raw, filled) catch { _ => return .Err("failed to write refilled zones") }
+    let refilled = pcbnew.zone_board.refill_board_rings(b, rules, empty_filter)
+    let out = pcbnew.zone_io.with_fills(raw, refilled.fills) catch { _ => return .Err("failed to write refilled zones") }
+    let out = pcbnew.zone_io.write_rings(out, refilled.rings) catch { _ => return .Err("failed to write kept zone rings") }
     .Ok(move out)
 }
 
@@ -65,6 +71,25 @@ priv fn message_of(s: pcbnew.drc.State, v: pcbnew.drc.Violation) -> str {
     }
     if v.rule != pcbnew.board.NONE { message.push(", rule ${s.rules.rules[v.rule].name}") }
     message
+}
+
+priv fn parity_participant(b: pcbnew.board.Board, by_uuid: Map<str, u64>, id: str, px_nm: i64, py_nm: i64) -> u64 {
+    if !id.is_empty() { return by_uuid.lookup(id) ?? pcbnew.board.NONE }
+    let near_id = pcbnew.board.NONE
+    let best_d: i64 = 1001
+    for j in 0..b.items.len() {
+        let it = b.items[j]
+        if it.kind != .Footprint || !it.uuid.is_empty() { continue }
+        let dx = (it.at.x - px_nm).abs()
+        let dy = (it.at.y - py_nm).abs()
+        let d = if dx > dy { dx } else { dy }
+        if d == 0 { return j }
+        if d < best_d {
+            best_d = d
+            near_id = j
+        }
+    }
+    near_id
 }
 
 /// A marker and its participants have independent positions. A board-level
@@ -206,9 +231,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         let sch_exists = std.sys.Fs.exists(sch_path) catch { _ => false }
         if sch_exists {
             let knet = kicad_cli.netlist.export_netlist(sch_path, "kicadsexpr", Map.new(), .Some(kicad_cli.erc.library_home())) catch { _ => return error("Failed to load $sch_path") }
-            let findings = pcbnew.drc_parity.check(pcb_text, knet, b.setup.severities)
+            let findings = pcbnew.drc_parity.check_report(mut b, pcb_text, knet)
             let by_uuid: Map<str, u64> = Map.new()
-            for j in 0..b.items.len() { by_uuid.insert(b.items[j].uuid.clone(), j) }
+            for j in 0..b.items.len() {
+                if !b.items[j].uuid.is_empty() { by_uuid.insert(b.items[j].uuid.clone(), j) }
+            }
             for f in findings {
                 let keep = if f.severity == "error" { inc_err } else if f.severity == "warning" { inc_warn } else { false }
                 if !keep { continue }
@@ -217,7 +244,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 let items_json = "["
                 let rpt_items = ""
                 for id in f.items {
-                    participant(b, by_uuid.lookup(id) ?? pcbnew.board.NONE, unit, mut items_json, mut rpt_items)
+                    participant(b, parity_participant(b, by_uuid, id, px_nm, py_nm), unit, mut items_json, mut rpt_items)
                 }
                 items_json.push("]")
                 let row = "{\"description\":${std.json.encode(f.message)},\"items\":$items_json"
@@ -366,5 +393,26 @@ test "pcb drc JSON omits pos on missing_footprint and preserves pos on placed ma
         assert j.contains("\"items\":[],\"severity\":\"warning\",\"type\":\"missing_footprint\"")
         // footprint_symbol_mismatch (R1 at 10,10) keeps top-level "pos"
         assert j.contains("\"pos\":{\"x\":10.0,\"y\":10.0},\"severity\":\"warning\",\"type\":\"footprint_symbol_mismatch\"")
+    }
+}
+
+test "pcb drc schematic parity matches anonymous extra_footprint by position without by_uuid collision" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let pcb = r#"(kicad_pcb (version 20221018) (generator pcbnew)
+          (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 40 40) (stroke (width 0.1)) (layer "Edge.Cuts"))
+          (footprint "R" (layer "F.Cu") (at 12 18)
+            (fp_text reference "R9" (at 0 0) (layer "F.SilkS"))
+            (fp_text value "10k" (at 0 0) (layer "F.Fab")))
+          (segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net 0)))"#
+        let sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+          (uuid "00000000-0000-4000-8000-000000000020"))"#
+        std.sys.write_text("/anon.kicad_pcb", pcb)?
+        std.sys.write_text("/anon.kicad_sch", sch)?
+        assert run(["--format", "json", "--schematic-parity", "-o", "/anon.json", "/anon.kicad_pcb"]) == 0
+        let j = std.sys.Fs.read_text("/anon.json")?
+        assert j.contains("\"description\":\"Footprint R9\",\"pos\":{\"x\":12.0,\"y\":18.0},\"uuid\":\"")
+        assert !j.contains("\"description\":\"Footprint R9\",\"pos\":{\"x\":12.0,\"y\":18.0},\"uuid\":\"\"")
+        assert j.contains("\"type\":\"extra_footprint\"")
     }
 }
