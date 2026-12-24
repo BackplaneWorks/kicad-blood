@@ -34,8 +34,13 @@ impl Sheet {
 
     fn review_info(&self, scene: &Scene) -> Value {
         let mut info = json!({"ok":true, "doc_id":self.doc.path(), "seq":self.shown,
-            "active":scene.review.is_some(),"missing":[]});
+            "active":scene.review.is_some(),"missing":[],"revision":self.focus_revision,
+            "matched_refs":[],"matched_nets":[],"airwires":0,"bbox_mm":scene.bounds()});
         if let Some(view) = &scene.review {
+            info["matched_nets"] = json!(view.nets.iter().map(|n| &n.name).collect::<Vec<_>>());
+            info["matched_refs"] = json!(view.parts);
+            info["airwires"] = json!(view.nets.iter().map(|n| n.unrouted).sum::<usize>());
+            info["bbox_mm"] = json!(view.bounds.unwrap_or_else(|| scene.bounds()));
             info["bounds_mm"] = json!(view.bounds);
             info["missing"] = json!(view.missing);
             info["refs"] = json!(view.parts);
@@ -62,8 +67,31 @@ fn parse_focus(spec: &Value) -> Result<ReviewFocus, String> {
         if let Some(v) = value.get_mut(key)
             && v.is_string()
         {
-            *v = json!([v.take()]);
+            *v = json!(
+                v.as_str()
+                    .unwrap()
+                    .split(',')
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+            );
         }
+    }
+    // KiCad v2 uses {kind, target}, while the embedded editor also accepts
+    // {ref} and {net}. Keep the original spec intact for GetReviewFocus.
+    if let Some(notes) = value.get_mut("callouts").and_then(Value::as_array_mut) {
+        for note in notes {
+            let key = match note["kind"].as_str() {
+                Some("ref") => "ref",
+                Some("net") => "net",
+                _ => continue,
+            };
+            if note.get(key).is_none() {
+                note[key] = note["target"].clone();
+            }
+        }
+    }
+    if let Some(drc) = value.get("drc").and_then(Value::as_bool) {
+        value["markers"] = drc.into();
     }
     let mut f: ReviewFocus = serde_json::from_value(value).map_err(|e| e.to_string())?;
     for (key, field) in [("callout_ref", "ref"), ("callout_net", "net")] {
@@ -153,7 +181,14 @@ impl KicadBloodPane {
             return request.reply_err("Document closed");
         };
         if cmd == review::RENDER {
-            return sheet.render_review(params, request, cx);
+            let fmt = params
+                .get("format")
+                .or_else(|| params["spec"].get("format"));
+            match fmt.and_then(Value::as_str).unwrap_or("png") {
+                "png" => return sheet.render_review(params, request, cx),
+                "svg" => {}
+                _ => return request.reply_err("Expected png or svg"),
+            }
         }
         if cmd == review::SET
             && let Err(e) = parse_focus(params.get("spec").unwrap_or(&params))
@@ -176,6 +211,9 @@ impl KicadBloodPane {
                         .filter(|s| s.doc.path() == path)
                         .ok_or("Document closed during review")?;
                     sheet.catch_up()?;
+                    if cmd == review::RENDER {
+                        return Ok(state);
+                    }
                     let info = sheet.review_info(&sheet.scene);
                     for (key, value) in info.as_object().unwrap() {
                         if state.get(key).is_none() {
@@ -265,5 +303,28 @@ impl Sheet {
                 }
             })
             .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_focus;
+    use serde_json::json;
+    #[test]
+    fn v2_and_embedded_callouts_resolve_to_the_same_anchors() {
+        let native = parse_focus(&json!({"nets":"USB+, USB-","refs":"U1,U2","callouts":[
+            {"kind":"ref","target":"U1","label":"Part"},
+            {"kind":"net","target":"USB+","label":"Track"},
+            {"kind":"xy","x_mm":1.5,"y_mm":2.5,"label":"XY"}
+        ]}))
+        .unwrap();
+        let embedded = parse_focus(
+            &json!({"nets":["USB+","USB-"],"refs":["U1","U2"],"callouts":[
+                {"ref":"U1","label":"Part"},{"net":"USB+","label":"Track"},
+                {"x":1.5,"y":2.5,"label":"XY"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(native, embedded);
     }
 }
