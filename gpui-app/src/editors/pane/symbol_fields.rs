@@ -63,7 +63,7 @@ struct Symbol {
 struct Part {
     inherited: variants::Inherited,
     reference: String,
-    unit_refs: Vec<String>,
+    unit_refs: Vec<(String, variants::Inherited)>,
     symbols: Vec<usize>,
 }
 
@@ -268,7 +268,10 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
     }
     let mut parts: Vec<Part> = parts.into_iter().map(|(key, mut units)| {
         units.sort_by_key(|u| u.0);
-        let unit_refs = units.iter_mut().filter_map(|u| u.2.take()).collect();
+        let multiple = units.len() > 1;
+        let unit_refs = units.iter_mut().filter_map(|u| {
+            u.2.take().or_else(|| multiple.then(|| key.clone())).map(|name| (name, u.3))
+        }).collect();
         // A package can have units on different sheets. Only a mark
         // inherited by every placed unit is forced for the whole package.
         let inherited = units.iter().map(|u| u.3).reduce(variants::Inherited::common).unwrap_or_default();
@@ -387,9 +390,28 @@ impl Table {
         let bom = self.columns.iter().position(|c| c.name == BOM);
         let shown: Vec<usize> = self.shown().collect();
         let by: Vec<usize> = (0..self.columns.len()).filter(|&c| self.columns[c].group && !matches!(self.columns[c].name.as_str(), QUANTITY | NUMBER)).collect();
+        // KiCad filters placed units before combining them into a package. Recompute
+        // the row's forced marks from the units still visible on this pass.
+        let reference_filter = pattern.as_ref().filter(|_| matches!(self.views.scope, presets::Scope::Reference));
+        let hide_dnp = self.views.exclude_dnp;
+        let listed = self.listed;
+        let eligible = |(name, flags): &&(String, variants::Inherited)| {
+            (!hide_dnp || flags.value(DNP).is_none())
+                && (!listed || flags.value(BOM).is_none())
+                && reference_filter.is_none_or(|re| re.is_match(name))
+        };
         let mut groups: Vec<Vec<usize>> = vec![];
         let mut known: HashMap<Vec<&str>, usize> = HashMap::new();
-        for p in 0..self.parts.len() {
+        let mut visible = Vec::with_capacity(self.parts.len());
+        for (p, part) in self.parts.iter_mut().enumerate() {
+            if !part.unit_refs.is_empty() {
+                let Some(flags) = part.unit_refs.iter().filter(eligible).map(|u| u.1)
+                    .reduce(variants::Inherited::common) else { continue };
+                part.inherited = flags;
+            }
+            visible.push(p);
+        }
+        for p in visible {
             if self.listed && bom.is_some_and(|c| !self.of_part(p, c).is_empty()) {
                 continue;
             }

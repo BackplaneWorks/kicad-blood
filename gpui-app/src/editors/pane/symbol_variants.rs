@@ -403,6 +403,60 @@ mod inherited_tests {
     use serde_json::json;
 
     #[test]
+    fn matching_unit_must_itself_pass_sheet_filters() {
+        let root = sexpr::parse(
+            r#"(kicad_sch (version 20260722)
+            (sheet (uuid "a") (in_bom no))
+            (sheet (uuid "b") (dnp yes)))"#,
+        )
+        .unwrap();
+        let child = sexpr::parse(
+            r#"(kicad_sch (version 20260722)
+            (lib_symbols (symbol "x:Logic" (symbol "Logic_1_1") (symbol "Logic_2_1")))
+            (symbol (lib_id "x:Logic") (uuid "x") (property "Reference" "U1")
+                (instances (project "p"
+                  (path "/r/a" (reference "U1") (unit 1))
+                  (path "/r/b" (reference "U1") (unit 2))))))"#,
+        )
+        .unwrap();
+        let sheets = vec![("root".into(), root), ("child".into(), child)];
+        let (symbols, parts) = collect_variant(
+            &sheets,
+            |path| {
+                if path == Path::new("root") {
+                    vec!["/r".into()]
+                } else {
+                    vec!["/r/a".into(), "/r/b".into()]
+                }
+            },
+            "p",
+            &json!({}),
+            "",
+        );
+        let mut t = Table::new("p".into(), symbols, parts, &json!({"filter_string":"U1B"}));
+        assert_eq!(t.rows.len(), 1);
+        assert!(t.parts[0].inherited.value(DNP).is_some());
+        assert!(t.csv().contains("U1"));
+        t.views.exclude_dnp = true;
+        t.arrange();
+        assert!(t.rows.is_empty());
+        t.filter.clear();
+        t.arrange();
+        assert_eq!(t.rows.len(), 1);
+        assert!(!t.csv().contains("U1"));
+        t.listed = true;
+        t.arrange();
+        assert!(t.rows.is_empty());
+        t.views.exclude_dnp = false;
+        t.arrange();
+        assert_eq!(t.rows.len(), 1);
+        assert!(t.parts[0].inherited.value(DNP).is_some());
+        t.listed = false;
+        t.arrange();
+        assert!(t.parts[0].inherited.value(DNP).is_none());
+    }
+
+    #[test]
     fn ancestors_and_repeated_sheets_do_not_stamp_symbol_values() {
         let root = sexpr::parse(
             r#"(kicad_sch (version 20260722)
