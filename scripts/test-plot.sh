@@ -25,6 +25,10 @@ python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom pcb-p
 # KiCad's own boards: fully round boxes, an empty board, and parts to cross out that have no courtyard.
 ref=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")/.ref/Backplane_KiCad
 if [ -d "$ref" ]; then
+    # A drill chart with its marks, and drill maps.
+    for how in svg_bytes board_pdfs gerber_bytes; do
+        python3 "$ROOT/test/parity/$how.py" "$bin" "$ref/qa/data/pcbnew/api_kitchen_sink.kicad_pcb"
+    done
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-bottom "$ref/qa/data/pcbnew/issue24875_fullround/issue24875_fullround"
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom "$ref/qa/data/eeschema/spice_netlists/cmos_not/cmos_not" "$ref/demos/openair-max/One-Air-Max"
     # Text in outline fonts, read from the fonts themselves, and the room it takes on a fitted page.
