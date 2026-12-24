@@ -505,7 +505,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
 
     // Track bus member taps: key "bus_root_id:MEMBER_NAME" -> dsu node (wire domain)
     // Populated after bus DSU is finalized!
-    let bus_label_anchors: Vec<(u64, eeschema.schematic.Pt, str, Vec<str>)> = [] // (sheet_id, pt, raw, members)
+    let bus_label_anchors: Vec<(u64, eeschema.schematic.Pt, str, Vec<str>, u64)> = [] // (sheet_id, pt, raw, members)
     let wire_label_at_pt: Map<str, Vec<str>> = Map.new() // "sheet_id:x:y" -> local/hlabel names at this pt
 
     // 2. Process each sheet instance
@@ -609,7 +609,12 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
                         bus_pt_seen.insert(k)
                         bus_conn_pts.push(lbl.at)
                     }
-                    bus_label_anchors.push((sheet_id, lbl.at, lbl.text.clone(), exp.1))
+                    let bprio: u64 = match lbl.kind {
+                        .Global => 8
+                        .Local => 4
+                        .Hierarchical => 3
+                    }
+                    bus_label_anchors.push((sheet_id, lbl.at, lbl.text.clone(), exp.1, bprio))
                     if lbl.kind == .Hierarchical {
                         let hk = "$sheet_id:${lbl.text}"
                         if hlabel_bus_nodes.lookup(hk) is .Some(prev_b) {
@@ -671,7 +676,7 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
                             bus_pt_seen.insert(k)
                             bus_conn_pts.push(sp.at)
                         }
-                        bus_label_anchors.push((sheet_id, sp.at, sp.name.clone(), exp.1))
+                        bus_label_anchors.push((sheet_id, sp.at, sp.name.clone(), exp.1, 2))
                     } else {
                         let _ = get_or_add_node(mut dsu, mut pt_nodes, pk)
                         let k = "${sp.at.x}:${sp.at.y}"
@@ -964,15 +969,35 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
 
     // 4. Resolve Bus Member Connectivity across all sheets!
     // Map each bus_dsu root -> set of member names defined on that bus,
-    // AND connect any local/hierarchical label matching a bus member on the same sheet!
+    // AND track each bus root's shallowest human_path for KiCad bus-member net naming (PRIORITY_BUS_MEMBER).
     let bus_root_members: Map<u64, Set<str>> = Map.new()
+    let bus_root_path: Map<u64, (u64, str)> = Map.new()
     let bus_member_nodes: Map<str, u64> = Map.new() // "bus_root:MEMBER" -> dsu node
+    let bus_member_claims: Vec<(u64, str, str)> = [] // (dsu_node, bus_human_path, member_name)
     for anchor in bus_label_anchors {
         let sid = anchor.0
         let apt = anchor.1
         let members = anchor.3
+        let aprio = anchor.4
+        let sh_path = sheets[sid].human_path.clone()
         if bus_pt_nodes.lookup(pt_key(sid, apt)) is .Some(bnode) {
             let broot = dsu_find(mut bus_dsu, bnode)
+            if bus_root_path.lookup(broot) is .Some(cur) {
+                let d_new = sh_path.split("/").len()
+                let d_cur = cur.1.split("/").len()
+                let better = if aprio != cur.0 {
+                    aprio > cur.0
+                } else if d_new != d_cur {
+                    d_new < d_cur
+                } else {
+                    sh_path < cur.1
+                }
+                if better {
+                    bus_root_path.insert(broot, (aprio, sh_path.clone()))
+                }
+            } else {
+                bus_root_path.insert(broot, (aprio, sh_path.clone()))
+            }
             let mset = if bus_root_members.lookup(broot) is .Some(s) { s } else { Set.new() }
             for m in members {
                 mset.insert(m.clone())
@@ -985,6 +1010,22 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
                 }
             }
             bus_root_members.insert(broot, move mset)
+        }
+    }
+    // Now that bus_root_path has the final winning path for every bus_root, emit bus_member_claims
+    for anchor in bus_label_anchors {
+        let sid = anchor.0
+        let apt = anchor.1
+        let members = anchor.3
+        if bus_pt_nodes.lookup(pt_key(sid, apt)) is .Some(bnode) {
+            let broot = dsu_find(mut bus_dsu, bnode)
+            let bpath = if bus_root_path.lookup(broot) is .Some(cur) { cur.1 } else { sheets[sid].human_path.clone() }
+            for m in members {
+                let bm_key = "$broot:$m"
+                if bus_member_nodes.lookup(bm_key) is .Some(bm_node) {
+                    bus_member_claims.push((bm_node, bpath.clone(), m.clone()))
+                }
+            }
         }
     }
 
@@ -1026,6 +1067,8 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
                                 let bm_key = "$broot:$wlbl"
                                 let bm_node = get_or_add_node(mut dsu, mut bus_member_nodes, bm_key)
                                 dsu_union(mut dsu, wnode, bm_node)
+                                let bpath = if bus_root_path.lookup(broot) is .Some(cur) { cur.1 } else { sheets[be.sheet_id].human_path.clone() }
+                                bus_member_claims.push((bm_node, bpath, wlbl.clone()))
                             }
                         }
                     }
@@ -1111,9 +1154,41 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
         }
     }
 
-    // 6. Assign canonical KiCad net names
+    let root_to_bus_claims: Map<u64, Vec<(str, str)>> = Map.new()
+    for bmc in bus_member_claims {
+        let r = dsu_find(mut dsu, bmc.0)
+        if root_to_bus_claims.lookup(r) is .Some(bv) {
+            bv.push((bmc.1.clone(), bmc.2.clone()))
+            root_to_bus_claims.insert(r, move bv)
+        } else {
+            root_to_bus_claims.insert(r, [(bmc.1.clone(), bmc.2.clone())])
+        }
+    }
+
+    // Track multi-unit symbols (refdes appearing with >1 distinct unit) and duplicate pin names per symbol instance
+    let ref_units: Map<str, Set<i64>> = Map.new()
+    for inst in instances {
+        if inst.is_power || inst.refdes.is_empty() { continue }
+        let uset = if ref_units.lookup(inst.refdes) is .Some(s) { s } else { Set.new() }
+        uset.insert(inst.unit)
+        ref_units.insert(inst.refdes.clone(), move uset)
+    }
+    let sym_dup_pin_names: Vec<Set<str>> = []
+    for inst in instances {
+        let seen_pn: Set<str> = Set.new()
+        let dups: Set<str> = Set.new()
+        for p in inst.pins {
+            if !p.name.is_empty() && p.name != "~" {
+                if !seen_pn.insert(p.name.clone()) { dups.insert(p.name.clone()) }
+            }
+        }
+        sym_dup_pin_names.push(move dups)
+    }
+
+    // 6. Assign canonical KiCad net names (matching KiCad conn_claims.h priority order)
     let nets: Vec<ResolvedNet> = []
     let root_to_net_idx: Map<u64, u64> = Map.new()
+    let used_net_names: Set<str> = Set.new()
 
     for r in active_roots {
         let pins = root_to_pins.lookup(r) ?? []
@@ -1133,52 +1208,118 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
         let is_global = false
         let net_name = ""
 
-        if root_to_power.lookup(r) is .Some(pw_name) {
+        if root_to_global.lookup(r) is .Some(gl_name) {
+            net_name = gl_name
+            is_global = true
+        } else if root_to_power.lookup(r) is .Some(pw_name) {
             net_name = pw_name
             is_power = true
             is_global = true
-        } else if root_to_global.lookup(r) is .Some(gl_name) {
-            net_name = gl_name
-            is_global = true
-        } else if !labels.is_empty() {
-            // Pick shallowest sheet path, then lexicographically smallest full name
+        } else if root_to_bus_claims.lookup(r) is .Some(bclaims) {
             let best_depth: u64 = 999999
             let best_name = ""
-            for lbl in labels {
-                let full = "${lbl.sheet_human_path}${lbl.text}"
-                let depth = lbl.sheet_human_path.split("/").len()
+            for bc in bclaims {
+                let full = "${bc.0}${bc.1}"
+                let depth = bc.0.split("/").len()
                 if depth < best_depth || (depth == best_depth && (best_name.is_empty() || full < best_name)) {
                     best_depth = depth
                     best_name = full
                 }
             }
             net_name = best_name
+        } else if !labels.is_empty() {
+            // KiCad priority: Local (4) > Hierarchical (3) > SheetPin (2); ties broken by shallowest depth then smallest full name
+            let best_prio: u64 = 0
+            let best_depth: u64 = 999999
+            let best_name = ""
+            for lbl in labels {
+                let prio: u64 = match lbl.kind {
+                    .Global => 8
+                    .Local => 4
+                    .Hierarchical => 3
+                }
+                let full = "${lbl.sheet_human_path}${lbl.text}"
+                let depth = lbl.sheet_human_path.split("/").len()
+                let better = if prio != best_prio {
+                    prio > best_prio
+                } else if depth != best_depth {
+                    depth < best_depth
+                } else {
+                    best_name.is_empty() || full < best_name
+                }
+                if better {
+                    best_prio = prio
+                    best_depth = depth
+                    best_name = full
+                }
+            }
+            net_name = best_name
         } else {
-            // Unnamed net: derive from first non-power pin
-            let first_ref = ""
-            let first_pnum = ""
-            let first_pname = ""
+            // Unnamed net: compute KiCad candidate net name for every non-power pin and pick the smallest
+            let has_nc = false
             for pr in pins {
-                if !pr.is_power_sym {
-                    first_ref = pr.refdes.clone()
-                    first_pnum = pr.pin_number.clone()
-                    first_pname = pr.pin_name.clone()
-                    break
+                if instances[pr.sym_idx].pins[pr.pin_idx].has_no_connect { has_nc = true }
+            }
+            let open = real_pin_count == 1 || has_nc
+            let best_cand = ""
+            let best_depth: u64 = 999999
+            let best_named = false
+            for pr in pins {
+                if pr.is_power_sym { continue }
+                let inst = instances[pr.sym_idx]
+                let multi = if ref_units.get_view(pr.refdes) is .Some(us) { us.len() > 1 } else { false }
+                let ref_with_unit = if multi && inst.unit >= 1 {
+                    "${pr.refdes}${eeschema.erc.letter_unit(inst.unit.to_u64(), 65)}"
+                } else {
+                    pr.refdes.clone()
+                }
+                let pname = pr.pin_name.clone()
+                let has_name = !pname.is_empty() && pname != "~" && pname != pr.pin_number
+                let twin = sym_dup_pin_names[pr.sym_idx].contains(pname)
+                let prefix = if open { "unconnected-(" } else { "Net-(" }
+                let esc_name = eeschema.erc.escape_net(pname)
+                let esc_pad = eeschema.erc.escape_net(pr.pin_number)
+                let cand = if has_name {
+                    if open || twin { "$prefix$ref_with_unit-$esc_name-Pad$esc_pad)" }
+                    else { "$prefix$ref_with_unit-$esc_name)" }
+                } else {
+                    "$prefix${pr.refdes}-Pad$esc_pad)"
+                }
+                let depth = inst.sheet_human_path.split("/").len()
+                let named = !cand.contains("-Pad")
+                let better = if best_cand.is_empty() {
+                    true
+                } else if depth != best_depth {
+                    depth < best_depth
+                } else if named != best_named {
+                    named
+                } else {
+                    cand < best_cand
+                }
+                if better {
+                    best_cand = cand
+                    best_depth = depth
+                    best_named = named
                 }
             }
-            if real_pin_count == 1 {
-                if !first_pname.is_empty() && first_pname != "~" {
-                    net_name = "unconnected-($first_ref-$first_pname-Pad$first_pnum)"
-                } else {
-                    net_name = "unconnected-($first_ref-Pad$first_pnum)"
-                }
-            } else {
-                if !first_pname.is_empty() && first_pname != "~" {
-                    net_name = "Net-($first_ref-$first_pname)"
-                } else {
-                    net_name = "Net-($first_ref-Pad$first_pnum)"
+            net_name = best_cand
+        }
+
+        // Disambiguate colliding unnamed net names with _1, _2, ...
+        if !net_name.is_empty() && !is_power && !is_global && labels.is_empty() && !root_to_bus_claims.contains(r) {
+            if !used_net_names.insert(net_name.clone()) {
+                let n: u64 = 1
+                loop {
+                    let cand = "${net_name}_$n"
+                    if used_net_names.insert(cand.clone()) {
+                        net_name = cand
+                        break
+                    }
+                    n += 1
                 }
             }
+        } else if !net_name.is_empty() {
+            used_net_names.insert(net_name.clone())
         }
 
         let net_idx = nets.len()
