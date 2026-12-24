@@ -17,8 +17,21 @@ priv fn sheet(tag: str, role: str, function: str) -> FlexPlot {
         tab: new_aperture_table(), body: std.bytes.Bytes.new() }
 }
 
-priv fn mm(n: i64) -> str { kicad_cli.model.nm_to_mm_fixed(n,3) }
-priv fn fmt(n: f64, digits: u64) -> str { kicad_cli.model.nm_to_mm_fixed(round_nm(n*1000000.0),digits) }
+// KiCad prints the binary number: 29500 nm are 0.029 mm.
+priv fn mm(n: i64) -> str { fmt(n.to_f64()*1e-6,3) }
+priv fn fmt(n: f64, digits: u64) -> str { kicad_plot.fixed_text(n,digits) }
+/// The first `n` letters.
+priv fn left(s: str, n: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    let k: u64 = 0
+    for i in 0..bytes.len() {
+        // Later bytes of a letter start with the bits 10.
+        if (bytes[i] & 192) == 128 { continue }
+        if k == n { return s[0..i].clone() }
+        k += 1
+    }
+    s.clone()
+}
 priv fn face(top: bool) -> str { if top { "Top" } else { "Bot" } }
 priv fn side(top: bool) -> str { if top { "TOP" } else { "BOT" } }
 priv fn flex_field(v: str) -> str {
@@ -35,19 +48,28 @@ priv fn FlexPlot.attr(mut p: FlexPlot, key: str, value: str) {
     p.attrs = "${p.attrs}%TFBackplane.$key,${flex_field(value)}*%\n"
 }
 
-priv fn FlexPlot.area(mut p: FlexPlot, shape: pcbnew.shapes.Poly, positive: bool) {
-    for i in 0..=shape.holes.len() {
-        let pts: Vec<kicad_cli.model.Pt> = []
-        let dark = (i == 0) == positive
-        if !dark { p.body.push_str("%LPC*%\n") }
-        if i == 0 {
-            for q in shape.outline { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
-        } else {
-            for q in shape.holes[i-1] { pts.push(kicad_cli.model.Pt { x: q.x, y: q.y }) }
-        }
-        push_region_poly(mut p.body,pts)
-        if !dark { p.body.push_str("%LPD*%\n") }
+priv fn FlexPlot.region(mut p: FlexPlot, path: [pcbnew.polygon.Point]) {
+    p.body.push_str("G36*\n")
+    p.run(path,true)
+    p.body.push_str("G37*\n")
+}
+/// One closed stroke through all the points. A region says its interpolation after the first.
+priv fn FlexPlot.run(mut p: FlexPlot, path: [pcbnew.polygon.Point], filled: bool) {
+    for i in 0..path.len() {
+        push_coord(mut p.body,path[i].x,path[i].y,if i == 0 { "D02" } else { "D01" })
+        if i == 0 && filled { p.body.push_str("G01*\n") }
     }
+    push_coord(mut p.body,path[0].x,path[0].y,"D01")
+}
+priv fn FlexPlot.area(mut p: FlexPlot, shape: pcbnew.shapes.Poly, positive: bool) {
+    if shape.outline.len() < 3 { return }
+    if !positive { p.body.push_str("%LPC*%\n") }
+    p.region(shape.outline)
+    if !shape.holes.is_empty() {
+        p.body.push_str(if positive { "%LPC*%\n" } else { "%LPD*%\n" })
+        for hole in shape.holes { if hole.len() >= 2 { p.region(hole) } }
+    }
+    if !positive || !shape.holes.is_empty() { p.body.push_str("%LPD*%\n") }
 }
 
 priv fn FlexPlot.pen(mut p: FlexPlot, w: i64) {
@@ -71,16 +93,27 @@ priv fn FlexPlot.dash(mut p: FlexPlot,a: pcbnew.polygon.Point,b: pcbnew.polygon.
     }
 }
 priv fn FlexPlot.outline(mut p: FlexPlot,path: [pcbnew.polygon.Point],w: i64) {
-    for i in 0..path.len() {
-        let a = path[i]; let b = path[(i+1)%path.len()]
-        if w == 0 { p.dash(a,b) } else { p.segment(a.x,a.y,b.x,b.y,w) }
+    if path.len() < 2 { return }
+    if w > 0 {
+        p.pen(w)
+        p.run(path,false)
+        return
     }
+    for i in 0..path.len() { p.dash(path[i],path[(i+1)%path.len()]) }
 }
 priv fn FlexPlot.label(mut p: FlexPlot,x: i64,y: i64,h: i64,center: bool,text: str) {
     let w = (h+4)/8
     p.pen(w)
-    push_stroke_text(mut p.body,kicad_cli.model.GrText { x,y,angle_mdeg:0,size_x_nm:h,size_y_nm:h,
-        thickness_nm:w, flags:if center { 0 } else { kicad_scene.LEFT }, text:text.clone(),layer:"" })
+    let style = kicad_scene.TextStyle { width:h,height:h,thick:w,angle:0,spacing:1000000,
+        flags:if center { 0 } else { kicad_scene.LEFT } }
+    let ink = kicad_scene.stroke_text(text,kicad_scene.Pt { x,y },style)
+    // The pen is lifted after every piece of a letter.
+    for r in ink.runs {
+        for i in r.first.to_u64()+1..r.first.to_u64()+r.count.to_u64() {
+            let a = ink.points[i-1]; let b = ink.points[i]
+            p.segment(a.x,a.y,b.x,b.y,w)
+        }
+    }
 }
 
 priv fn materials(s: pcbnew.structure.Structure) -> Vec<FlexPlot> {
@@ -211,7 +244,7 @@ priv fn regions(s: pcbnew.structure.Structure) -> FlexPlot {
 priv fn ply(row: u64, layer: str, m: pcbnew.structure.Material) -> str {
     let dk = if m.er > 0.0 { fmt(m.er,2) } else { "-" }
     let df = if m.loss > 0.0 { fmt(m.loss,4) } else { "-" }
-    "$row\t$layer\t${m.material}\t${m.category}\t${mm(m.thickness)}\t$dk\t$df"
+    "$row\t$layer\t${left(m.material,34)}\t${left(m.category,12)}\t${mm(m.thickness)}\t$dk\t$df"
 }
 
 priv fn note_rows(s: pcbnew.structure.Structure, board: kicad_cli.model.BoardModel) -> Vec<(str,bool)> {
@@ -369,9 +402,34 @@ priv fn notes(s: pcbnew.structure.Structure, board: kicad_cli.model.BoardModel, 
         y += 2040000
     }
     let left = x-1020000; let right = x+width+1020000; let top = e.top-2040000
-    p.segment(left,top,right,top,100000); p.segment(right,top,right,y,100000)
-    p.segment(right,y,left,y,100000); p.segment(left,y,left,top,100000)
+    p.outline([pcbnew.polygon.point(left,top),pcbnew.polygon.point(left,y),
+        pcbnew.polygon.point(right,y),pcbnew.polygon.point(right,top)],100000)
     move p
+}
+
+/// The board outline as KiCad draws it: arcs in its own chords, the points in its order.
+priv fn drawn_outline(b: pcbnew.board.Board, whole: Vec<pcbnew.shapes.Poly>) -> Vec<pcbnew.shapes.Poly> {
+    let ids: Vec<u64> = []
+    for i in 0..b.items.len() {
+        if b.items[i].kind == .Shape && pcbnew.board.has(b.items[i].layers,pcbnew.board.EDGE) { ids.push(i) }
+    }
+    let .Some(rings) = pcbnew.outline.sound(b,ids) else { return whole.clone() }
+    let all = kicad_plot.PolySet.new()
+    for ring in rings {
+        let path: Vec<kicad_plot.P> = []
+        for q in ring { path.push(kicad_plot.P { x:q.x,y:q.y }) }
+        let one = kicad_plot.PolySet.new()
+        one.polys.push([move path])
+        // A ring in another is a hole in it.
+        all = all.with(.Exclusive,one)
+    }
+    let out: Vec<pcbnew.shapes.Poly> = []
+    for poly in all.with(.Union,kicad_plot.PolySet.new()).polys {
+        let outline: Vec<pcbnew.polygon.Point> = []
+        for q in poly[0] { outline.push(pcbnew.polygon.point(q.x,q.y)) }
+        out.push(pcbnew.shapes.Poly { outline: move outline })
+    }
+    move out
 }
 
 @derive(std.Json)
@@ -397,7 +455,7 @@ pub fn construction(board: kicad_cli.model.BoardModel,src: str,path: str,dir: st
     let outlines = pcbnew.structure.board_outline(b)
     if outlines.is_empty() && s.regions.is_empty() { return .None }
     let plots = materials(s)
-    plots.push(regions(s)); plots.push(notes(s,board,outlines))
+    plots.push(regions(s)); plots.push(notes(s,board,drawn_outline(b,outlines)))
     let manifest = Construction {
         board:path.clone(), structure:pcbnew.structure.write(s),
         origin_nm:if aux { [board.aux_x,board.aux_y] } else { [0,0] },
