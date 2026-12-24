@@ -233,7 +233,7 @@ priv fn fp_short_name(lib_id: str) -> str {
 
 /// `${REFERENCE}`, `${VALUE}` and the part's own fields inside a text.
 priv fn filled_in(fp: kicad_cli.model.Footprint, text: str) -> str {
-    let out = text.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value)
+    let out = text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
     for p in fp.props {
         let b = std.bytes.Bytes.new()
         b.push_byte(36); b.push_byte(123); b.push_str(p.key); b.push_byte(125)
@@ -904,8 +904,8 @@ pub fn ipc_strokes(input: kicad_scene.StrokedText) -> kicad_scene.StrokedText {
     kicad_scene.StrokedText { runs: move runs, points: move points }
 }
 
-priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, prec: Dimensions) {
-    let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
+priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, shown: str, fp_val: str, t: kicad_cli.model.GrText, prec: Dimensions) {
+    let txt = t.text.replace(r#"${REFERENCE}"#, shown).replace(r#"${VALUE}"#, fp_val)
     if txt.is_empty() { return }
     let body = std.bytes.Bytes.new()
     if !t.outlines.is_empty() {
@@ -1045,7 +1045,7 @@ priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad
     }
     for t in board.gr_texts {
         if canon_layer(t.layer) != lay { continue }
-        emit_text_feat(mut out, mut d, "", "", t, prec)
+        emit_text_feat(mut out, mut d, "", "", "", t, prec)
     }
     for fp in board.footprints {
         for l in fp.lines {
@@ -1083,7 +1083,7 @@ priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad
         }
         for t in fp.texts {
             if canon_layer(t.layer) != lay { continue }
-            emit_text_feat(mut out, mut d, fp.refdes, fp.value, t, prec)
+            emit_text_feat(mut out, mut d, fp.refdes, fp.shown_ref, fp.value, t, prec)
         }
     }
 }
@@ -1211,7 +1211,8 @@ priv fn trapezoid(pad: kicad_cli.model.Pad) -> Vec<kicad_cli.model.Pt> {
      kicad_cli.model.Pt { x: x - b, y: -y + a }, kicad_cli.model.Pt { x: -x + b, y: -y - a }]
 }
 
-priv fn pad_prim_for_layer(mut d: Dicts, pad: kicad_cli.model.Pad, lay: str, prec: Dimensions) -> (bool, str) {
+priv fn pad_prim_for_layer(mut d: Dicts, whole: kicad_cli.model.Pad, lay: str, prec: Dimensions) -> (bool, str) {
+    let pad = if whole.lands.is_empty() { whole.clone() } else { kicad_cli.model.pad_on(whole, lay) }
     if bare_hole(pad) && lay.ends_with(".Cu") {
         let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
         return (true, intern_hollow_circle(mut d, diam, prec))
@@ -1344,11 +1345,11 @@ priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, copper: [str
     body.push_str("\" diameter=\""); push_length(mut body, via.drill_nm, prec)
     body.push_str("\" platingStatus=\"VIA\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"0.0\" y=\"0.0\"/>\n")
     let rows: Vec<(str, str)> = []
-    for lay in copper { rows.push((label_of(d, lay), prim.clone())) }
+    for lay in copper { rows.push((label_of(d, lay), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, lay), prec))) }
     if via.filling { rows.push((hole.fill.clone(), intern_hollow_circle(mut d, via.drill_nm, prec))) }
     if via.capping { rows.push((hole.cap.clone(), intern_hollow_circle(mut d, via.drill_nm, prec))) }
-    if via.tent_front { rows.push((tent_f.clone(), prim.clone())) }
-    if via.tent_back { rows.push((tent_b.clone(), prim.clone())) }
+    if via.tent_front { rows.push((tent_f.clone(), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, "F.Cu"), prec))) }
+    if via.tent_back { rows.push((tent_b.clone(), intern_hollow_circle(mut d, kicad_cli.model.via_size_on(via, "B.Cu"), prec))) }
     for row in rows {
         body.push_str("          <PadstackPadDef layerRef=\""); push_xml_esc(mut body, row.0)
         body.push_str("\" padUse=\"REGULAR\"><Location x=\"0.0\" y=\"0.0\"/><UserPrimitiveRef id=\"")
@@ -1703,7 +1704,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
     }
     for t in fp.texts {
         if t.is_field { continue }
-        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value) }
+        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value) }
         if txt.is_empty() { continue }
         let at = fp_local_pt(fp, t.x, t.y, unflip)
         let tang = norm_deg_mdeg(t.angle_mdeg - fp.angle_mdeg)
@@ -1873,7 +1874,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         if t.is_field { continue }
         let tl = canon_layer(t.layer)
         if tl != target_lay { continue }
-        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value) }
+        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value) }
         if txt.is_empty() { continue }
         let lp = fp_local_pt(fp, t.x, t.y, unflip)
         let tang = norm_deg_mdeg(t.angle_mdeg - fp.angle_mdeg)
@@ -2172,6 +2173,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     // A reference used twice, or none, still names one part only.
     let parts_named: Map<str, bool> = Map.new()
     for fp in mut board.footprints {
+        fp.shown_ref = fp.refdes.clone()
         if fp.refdes.is_empty() { fp.refdes = "NOREF_${fp.uuid[0..std.num.min(fp.uuid.len(), 8)]}" }
         let base = fp.refdes.clone()
         let n: u64 = 0
@@ -2470,7 +2472,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 let via = board.vias[vi]
                 if via.net != nname || !via_cu[vi].contains(cu_name) { continue }
                 let (ps_id, _) = via_ps[vi]
-                let std_circ = intern_pad_std_prim(mut dicts, "circle", via.size_nm, via.size_nm, 0, prec)
+                let std_circ = intern_pad_std_prim(mut dicts, "circle", kicad_cli.model.via_size_on(via, cu_name), kicad_cli.model.via_size_on(via, cu_name), 0, prec)
                 via_buf.push_str("<Pad padstackDefRef=\""); via_buf.push_str(ps_id)
                 via_buf.push_str("\"><Location x=\""); push_length(mut via_buf, via.x, prec)
                 via_buf.push_str("\" y=\""); push_length(mut via_buf, -via.y, prec)
@@ -2527,7 +2529,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
             if !via.tent_front { continue }
-            let (ps_id, prim_id) = via_ps[vi]
+            let (ps_id, _) = via_ps[vi]
+            let prim_id = intern_hollow_circle(mut dicts, kicad_cli.model.via_size_on(via, "F.Cu"), prec)
             lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
             lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
             lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
@@ -2540,7 +2543,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
             if !via.tent_back { continue }
-            let (ps_id, prim_id) = via_ps[vi]
+            let (ps_id, _) = via_ps[vi]
+            let prim_id = intern_hollow_circle(mut dicts, kicad_cli.model.via_size_on(via, "B.Cu"), prec)
             lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
             lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
             lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
@@ -3242,4 +3246,25 @@ test "ipc2581 reads the copper layer names of old files" {
     assert(xml.contains("<LayerFeature layerRef=\"Dessus_Dessous\""))
     assert(xml.contains("mountType=\"THMT\""))
     assert(!xml.contains("layerRef=\"F.Cu\""))
+}
+
+test "ipc2581 gives a pad and a via their own shape on each layer" {
+    let pcb = r#"(kicad_pcb (version 20260410) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user))
+        (footprint "Lib:N" (layer "F.Cu") (at 5 5) (property "Reference" "J1" (at 0 0) (layer "F.Fab")) (property "Value" "v" (at 0 1) (layer "F.Fab"))
+            (pad "1" thru_hole rect (at 0 0) (size 1.7 1.7) (drill 0.9) (layers "*.Cu" "*.Mask") (net "A")
+                (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2)) (layer "B.Cu" (shape oval) (size 1.9 1.4)))))
+        (via (at 9 9) (size 0.4) (drill 0.3) (layers "F.Cu" "B.Cu") (padstack (mode custom) (layer "B.Cu" (size 0.6))) (net "A"))
+    )"#
+    let board = kicad_cli.model.parse_board(pcb, "t")
+    let pad = board.footprints[0].pads[0]
+    assert(kicad_cli.model.pad_on(pad, "F.Mask").shape == "rect")
+    assert(kicad_cli.model.pad_on(pad, "In2.Cu").sx == 1200000)
+    assert(kicad_cli.model.pad_on(pad, "B.Mask").sy == 1400000)
+    assert(kicad_cli.model.via_size_on(board.vias[0], "F.Cu") == 400000)
+    assert(kicad_cli.model.via_size_on(board.vias[0], "B.Cu") == 600000)
+    let xml = export_ipc2581(board, Ipc2581Options {})
+    assert(xml.contains("<Oval width=\"1.900000\" height=\"1.400000\"/>"))
+    assert(xml.contains("<Circle diameter=\"1.200000\"/>"))
+    assert(xml.contains("<Circle diameter=\"0.600000\"/>"))
 }

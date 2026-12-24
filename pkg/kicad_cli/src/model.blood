@@ -102,6 +102,7 @@ pub struct Via {
     pub layers: Vec<str>
     pub net: str
     pub kind: str
+    pub lands: Vec<LayerLand> = []
 }
 
 pub struct GrLine {
@@ -181,7 +182,23 @@ pub struct GrText {
     pub layer: str
 }
 
+/// A pad's or via's shape on one layer, where it differs from its front.
+pub struct LayerLand {
+    pub layer: str
+    pub shape: str
+    pub sx: i64
+    pub sy: i64
+    pub rratio_ppb: i64 = 0
+    pub delta_x: i64 = 0
+    pub delta_y: i64 = 0
+    pub chamfer_ppb: i64 = 0
+    pub chamfers: Vec<str> = []
+    pub offset_x: i64 = 0
+    pub offset_y: i64 = 0
+}
+
 pub struct Pad {
+    pub lands: Vec<LayerLand> = []
     pub front_cut: Machining = Machining {}
     pub back_cut: Machining = Machining {}
     pub clearance: i64 = -1
@@ -218,6 +235,8 @@ pub struct Pad {
 }
 
 pub struct Footprint {
+    // What `${REFERENCE}` reads, where an export had to rename the part.
+    pub shown_ref: str = ""
     pub uuid: str = ""
     pub tie_groups: Vec<str> = []
     pub lib_id: str
@@ -1053,6 +1072,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     }
                 }
                 board.vias.push(Via {
+                    lands: layer_lands(src, nodes, cur),
                     remove_unused: child_arg(src, nodes, cur, "remove_unused_layers", 0) == "yes",
                     keep_ends: child_arg(src, nodes, cur, "keep_end_layers", 0) == "yes",
                     zone_layers: move zones,
@@ -1270,6 +1290,66 @@ pub fn land_center(p: Pad) -> Pt {
 fn paste_delta(span: i64, ratio: i64) -> i64 {
     let delta = span.to_f64() * ratio.to_f64() / 1000000000.0
     if delta < 0.0 { (delta - 0.5).to_i64() } else { (delta + 0.5).to_i64() }
+}
+
+/// Which of a pad's per-layer shapes a layer takes: masks and paste follow the copper beside them.
+priv fn land_at(lands: [LayerLand], layer: str) -> Option<u64> {
+    let want = if layer.starts_with("F.") { "F.Cu" } else if layer.starts_with("B.") { "B.Cu" } else { layer.clone() }
+    for i in 0..lands.len() {
+        if lands[i].layer == want || lands[i].layer == "Inner" && want.starts_with("In") { return .Some(i) }
+    }
+    .None
+}
+
+/// The pad as it is on one layer.
+pub fn pad_on(p: Pad, layer: str) -> Pad {
+    let .Some(i) = land_at(p.lands, layer) else { return p.clone() }
+    let x = p.lands[i]
+    let out = p.clone()
+    out.shape = x.shape.clone()
+    out.sx = x.sx; out.sy = x.sy
+    out.rratio_ppb = x.rratio_ppb
+    out.delta_x = x.delta_x; out.delta_y = x.delta_y
+    out.chamfer_ppb = x.chamfer_ppb
+    out.chamfers = x.chamfers.clone()
+    out.offset_x = x.offset_x; out.offset_y = x.offset_y
+    move out
+}
+
+pub fn via_size_on(v: Via, layer: str) -> i64 {
+    let .Some(i) = land_at(v.lands, layer) else { return v.size_nm }
+    v.lands[i].sx
+}
+
+priv fn word_list(src: str, nodes: [kicad_sexpr.Node], parent: u64, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_child(src, nodes, parent, name) is .Some(c) {
+        let k = c + 2
+        while k < nodes[c].after { out.push(atom_str(src, nodes, k)); k = nodes[k].after }
+    }
+    move out
+}
+
+priv fn layer_lands(src: str, nodes: [kicad_sexpr.Node], item: u64) -> Vec<LayerLand> {
+    let out: Vec<LayerLand> = []
+    let .Some(ps) = find_child(src, nodes, item, "padstack") else { return move out }
+    let k = ps + 2
+    while k < nodes[ps].after {
+        if nodes[k].list && list_head(src, nodes, k) == "layer" {
+            let sx = mm_to_nm(child_arg(src, nodes, k, "size", 0))
+            let sy = child_arg(src, nodes, k, "size", 1)
+            out.push(LayerLand {
+                layer: nth_arg(src, nodes, k, 0), shape: child_arg(src, nodes, k, "shape", 0),
+                sx: sx, sy: if sy.is_empty() { sx } else { mm_to_nm(sy) },
+                rratio_ppb: parse_scaled_i64(child_arg(src, nodes, k, "roundrect_rratio", 0), 9),
+                delta_x: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 0)), delta_y: mm_to_nm(child_arg(src, nodes, k, "rect_delta", 1)),
+                chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, k, "chamfer_ratio", 0), 9), chamfers: word_list(src, nodes, k, "chamfer"),
+                offset_x: mm_to_nm(child_arg(src, nodes, k, "offset", 0)), offset_y: mm_to_nm(child_arg(src, nodes, k, "offset", 1)),
+            })
+        }
+        k = nodes[k].after
+    }
+    move out
 }
 
 pub fn land_margin(p: Pad, layer: str) -> Pt {
@@ -1500,6 +1580,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
                 let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
+                    lands: layer_lands(src, nodes, cur),
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
                     back_cut: machining(src,nodes,cur,"back_post_machining"),
                     clearance: if clearance.is_empty() { -1 } else { mm_to_nm(clearance) },
