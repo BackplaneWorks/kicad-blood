@@ -1000,10 +1000,10 @@ mod tests {
 
     #[test]
     fn resolves_real_fcc_multi_sheet_focus_if_present() {
-        let fcc = Path::new("/home/user/Documents/i2cjak/usb-test-board/usb-test-board.kicad_sch");
-        if !fcc.is_file() {
+        let Some(path) = std::env::var_os("KICAD_TEST_FCC_SCH") else {
             return;
-        }
+        };
+        let fcc = Path::new(&path);
         let res = resolve_schematic_focus(
             fcc,
             Some(fcc),
