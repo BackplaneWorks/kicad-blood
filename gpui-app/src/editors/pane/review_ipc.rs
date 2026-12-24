@@ -262,6 +262,18 @@ impl KicadBloodPane {
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             return request.reply_err("Document closed");
         };
+        // Fast local diagnostic for screenshot tools. Polling the full review state
+        // refreshes the pane and would itself generate the frames being measured.
+        if cmd == review::GET && params.get("frame_stats_only") == Some(&Value::Bool(true)) {
+            let frame = sheet.view.frame_stats();
+            return request.reply_ok(json!({
+                "presented": frame.presented_frame,
+                "complete": frame.complete && frame.presented_frame == frame.frames && frame.frames > 0,
+                "interval_ms": frame.present_interval.map(|dt| dt.as_secs_f64() * 1000.),
+                "paint_ms": frame.paint_time.as_secs_f64() * 1000.,
+                "items": frame.items,
+            }));
+        }
         if cmd == review::RENDER {
             let fmt = params
                 .get("format")
