@@ -68,6 +68,8 @@ priv struct Area {
     rings: Vec<Vec<Corner>> = []
     pours: Vec<Pour> = []
     custom: Vec<(str, str)> = []
+    /// 0 = absent, 1 = (filled_areas_thickness yes), 2 = (filled_areas_thickness no)
+    filled_areas_thickness: u64 = 0
 }
 
 priv fn is_copper(n: u64) -> bool { n >= F_CU && n <= B_CU }
@@ -250,7 +252,8 @@ priv fn area_of(text: str, numbered: Map<str, str>) -> Area fails { Unsupported 
             if p.layer == 0 && !z.layers.is_empty() { p.layer = z.layers[0] }
             z.pours.push(move p)
         } else if h == "custom_property" { z.custom.push((word(r, j, 0), word(r, j, 1))) }
-        else if h != "filled_areas_thickness" { fail Unsupported { what: "($h ...) in a zone" } }
+        else if h == "filled_areas_thickness" { z.filled_areas_thickness = if yes_word(r, j) { 1 } else { 2 } }
+        else { fail Unsupported { what: "($h ...) in a zone" } }
         j = r.nodes[j].after
     }
     z.layers = ordered(z.layers.clone())
@@ -370,6 +373,11 @@ priv fn area_text(z: Area, board: [u64], numbered: Map<str, str>) -> str fails {
     pads.push(pair_of("clearance", len_text(z.clearance)))
     o.push(.List(move pads))
     o.push(pair_of("min_thickness", len_text(z.least)))
+    if z.filled_areas_thickness == 2 {
+        o.push(pair_of("filled_areas_thickness", "no"))
+    } else if z.filled_areas_thickness == 1 {
+        o.push(pair_of("filled_areas_thickness", "yes"))
+    }
     if z.rule {
         o.push(.List([kicad_sexpr.atom("keepout"), pair_of("tracks", may(z.no_tracks)), pair_of("vias", may(z.no_vias)), pair_of("pads", may(z.no_pads)), pair_of("copperpour", may(z.no_copper)), pair_of("footprints", may(z.no_parts))]))
         let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("placement"), pair_of("enabled", yes(z.placing))]
@@ -398,7 +406,7 @@ priv fn area_text(z: Area, board: [u64], numbered: Map<str, str>) -> str fails {
 
 priv fn fill_tree(z: Area, plain: bool) -> kicad_sexpr.Tree {
     let f: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fill")]
-    if z.filled { f.push(kicad_sexpr.atom("yes")) }
+    if z.filled || !z.pours.is_empty() { f.push(kicad_sexpr.atom("yes")) }
     if z.mode == 2 { f.push(pair_of("mode", "hatch")) } else if z.mode == 3 { f.push(pair_of("mode", "thieving")) }
     if plain {
         f.push(pair_of("thermal_gap", len_text(z.gap)))
@@ -759,12 +767,12 @@ priv fn take(mut z: Area, b: [u8]) fails { Unsupported } {
 /// Copper of the message, on the layers the zone has. An island mark stays
 /// with the polygon of the same number, as in KiCad.
 priv fn take_pours(mut z: Area, b: [u8]) fails { Unsupported } {
-    z.filled = uint(b, 9) != 0
+    let sent = every(b, 10)
+    z.filled = uint(b, 9) != 0 || !sent.is_empty()
     if !z.filled {
         z.pours.clear()
         return
     }
-    let sent = every(b, 10)
     if sent.is_empty() { return }
     let old = std.mem.replace(mut z.pours, [])
     for f in sent {
@@ -796,9 +804,10 @@ pub fn zone_apply_proto(old: str, msg: [u8], board: [u64], numbered: Map<str, st
 
 /// File text of a new zone. What the message leaves out is as in a zone KiCad
 /// draws with no settings changed.
-pub fn zone_create_proto(msg: [u8], id: str, board: [u64], numbered: Map<str, str> = Map.new()) -> str fails { Unsupported } {
+pub fn zone_create_proto(msg: [u8], id: str, board: [u64], numbered: Map<str, str> = Map.new(), version: i64 = 0) -> str fails { Unsupported } {
     need(uint(msg, 2) != 4, "a teardrop: KiCad makes those itself")?
-    let z = Area { id: id.clone(), layers: [F_CU], style: 3 }
+    let fat: u64 = if version > 0 && version < 20250210 { 2 } else { 0 }
+    let z = Area { id: id.clone(), layers: [F_CU], style: 3, filled_areas_thickness: fat }
     take(mut z, msg)?
     area_text(z, board, numbered)?
 }
@@ -814,8 +823,51 @@ test "numbered-net boards round-trip zones and tracks using board net codes" {
     assert back.net == "GND"
     let old_zone = "(zone (net 3) (net_name \"GND\") (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000012\") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))"
     let pb = zone_to_proto(old_zone, "00000000-0000-4000-8000-000000000012", "b", [F_CU, B_CU], numbered)?
-    let created = zone_create_proto(pb.view_of(), "00000000-0000-4000-8000-000000000013", [F_CU, B_CU], numbered)?
-    assert created.contains("(net 3)") && created.contains("(net_name \"GND\")")
+    let created = zone_create_proto(pb.view_of(), "00000000-0000-4000-8000-000000000013", [F_CU, B_CU], numbered, 20240108)?
+    assert created.contains("(net 3)") && created.contains("(net_name \"GND\")") && created.contains("(filled_areas_thickness no)")
+    let created10 = zone_create_proto(pb.view_of(), "00000000-0000-4000-8000-000000000014", [F_CU, B_CU], Map.new(), 20261031)?
+    assert !created10.contains("filled_areas_thickness")
     let parsed = area_of(created, numbered)?
-    assert parsed.net == "GND"
+    assert parsed.net == "GND" && parsed.filled_areas_thickness == 2
+}
+
+test "KiCad 9 zone edits preserve filled_areas_thickness no, emit fill yes, and never relabel stroked fills" {
+    let numbered: Map<str, str> = Map.new()
+    numbered.insert("0", "")
+    numbered.insert("1", "GND")
+    let z_no = r#"(zone (net 1) (net_name "GND") (layer "B.Cu") (uuid "00000000-0000-4000-8000-000000000021")
+      (hatch edge 0.5) (priority 1) (connect_pads (clearance 0.25)) (min_thickness 0.25)
+      (filled_areas_thickness no)
+      (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.35))
+      (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+      (filled_polygon (layer "B.Cu") (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))))"#
+    let pb = zone_to_proto(z_no, "00000000-0000-4000-8000-000000000021", "b", [F_CU, B_CU], numbered)?
+    // Change priority to 77 via UpdateItems
+    let upd = std.bytes.Bytes.new()
+    upd.push_bytes(pb.view_of())
+    put_uint(mut upd, 8, 77)
+    let out = zone_apply_proto(z_no, upd.view_of(), [F_CU, B_CU], numbered)?
+    assert out.contains("(priority 77)")
+    assert out.contains("(filled_areas_thickness no)")
+    assert out.contains("(fill yes")
+
+    // Stroked legacy fill (absent filled_areas_thickness) must NOT be relabeled as no without a refill
+    let z_stroked = r#"(zone (net 1) (net_name "GND") (layer "B.Cu") (uuid "00000000-0000-4000-8000-000000000022")
+      (hatch edge 0.5) (priority 1) (connect_pads (clearance 0.25)) (min_thickness 0.25)
+      (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.35))
+      (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+      (filled_polygon (layer "B.Cu") (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))))"#
+    let pb_s = zone_to_proto(z_stroked, "00000000-0000-4000-8000-000000000022", "b", [F_CU, B_CU], numbered)?
+    let upd_s = std.bytes.Bytes.new()
+    upd_s.push_bytes(pb_s.view_of())
+    put_uint(mut upd_s, 8, 77)
+    let out_s = zone_apply_proto(z_stroked, upd_s.view_of(), [F_CU, B_CU], numbered)?
+    assert out_s.contains("(priority 77)")
+    assert !out_s.contains("filled_areas_thickness")
+    assert out_s.contains("(fill yes")
+
+    // Explicit (filled_areas_thickness yes) stays yes
+    let z_yes = z_stroked.replace("(min_thickness 0.25)", "(min_thickness 0.25) (filled_areas_thickness yes)")
+    let out_y = zone_apply_proto(z_yes, upd_s.view_of(), [F_CU, B_CU], numbered)?
+    assert out_y.contains("(filled_areas_thickness yes)")
 }
