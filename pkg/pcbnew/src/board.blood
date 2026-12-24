@@ -156,6 +156,7 @@ pub struct Pad {
 pub struct Via {
     pub kind: ViaType
     pub drill: i64
+    pub default_drill: bool = false
     pub remove_unused: bool = false
     pub keep_ends: bool = false
     /// Rings on the first and last layer alone, whatever touches the others.
@@ -326,6 +327,8 @@ pub struct LegacyClass {
     pub name: str
     pub clearance: Option<i64>
     pub track: Option<i64>
+    pub via_drill: Option<i64> = .None
+    pub uvia_drill: Option<i64> = .None
     pub members: Vec<str>
 }
 
@@ -954,10 +957,12 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     it.net = net_of(mut b, d, i)
     it.locked = flag(d, i, "locked")
     let drill = length(d, i, "drill")
+    let default_drill = drill <= 0
     let kind = ViaType.Through
     if flag(d, i, "blind") { kind = .Blind }
     if flag(d, i, "buried") { kind = .Buried }
     if flag(d, i, "micro") { kind = .Micro }
+    if default_drill { drill = if kind == .Micro { 100000 } else { 300000 } }
     let ends = kid(d, i, "layers")
     let lo = stack_order(b, layer_id(word(d, ends, 0)))
     let hi = stack_order(b, layer_id(word(d, ends, 1)))
@@ -969,7 +974,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     for k in 0..b.copper {
         if k >= lo && k <= hi { it.layers |= bit(stack_layer(b, k)) }
     }
-    let v = Via { kind, drill, free: flag(d, i, "free"), open: b.vias_open }
+    let v = Via { kind, drill, default_drill, free: flag(d, i, "free"), open: b.vias_open }
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
@@ -2793,7 +2798,8 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
                 child = d.n[child].after
             }
             b.setup.legacy_classes.push(LegacyClass { name: word(d, entry, 0), members: move members,
-                clearance: maybe_length(d, entry, "clearance"), track: maybe_length(d, entry, "trace_width") })
+                clearance: maybe_length(d, entry, "clearance"), track: maybe_length(d, entry, "trace_width"),
+                via_drill: maybe_length(d, entry, "via_drill"), uvia_drill: maybe_length(d, entry, "uvia_drill") })
         }
         entry = d.n[entry].after
     }
@@ -2883,6 +2889,7 @@ priv fn build_variant(move src: str, move nodes: Vec<kicad_sexpr.Node>, variant:
         let id = net_known(b, word(d,node,1))
         if id != 0 && b.nets[id].declaration == NONE { b.nets[id].declaration = node }
     }
+    resolve_legacy_via_drills(mut b)
     // Cells follow all other items, so those keep the order of the file.
     for t in tables { read_cells(mut b, d, t.0, t.1) }
     let paper = kid(d, 0, "paper")
@@ -3471,11 +3478,85 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
         }
     }
     apply_project_setup(mut b.setup,root)
+    resolve_default_via_drills(mut b, root)
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("rules") is .Some(r) {
         b.max_error = mm_field(r, "max_error", b.max_error)
         if r.get_view("use_height_for_length_calcs") is .Some(h) { b.use_height = h.as_bool() ?? true }
+        // Schema 1 -> 2 migration (board_design_settings.cpp:1150): old .kicad_pro files
+        // stored mask margins in design_settings.rules; schema 2+ keep them in the board file.
+        if ds.get_view("meta") is .Some(meta) {
+            if meta.get_view("version") is .Some(ver) {
+                if (ver.as_i64() ?? 99) < 2 {
+                    b.mask_expansion = mm_field(r, "solder_mask_clearance", b.mask_expansion)
+                    b.mask_min_width = mm_field(r, "solder_mask_min_width", b.mask_min_width)
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_via_drill(mut b: Board, item_idx: u64, sub: u64, drill: i64) {
+    if b.vias[sub].drill == drill { return }
+    b.vias[sub].drill = drill
+    let hr = std.num.max(drill / 2, 1)
+    b.items[item_idx].hr = hr
+    let h = b.geo.seg(b.items[item_idx].ha, b.items[item_idx].hb, hr)
+    b.items[item_idx].hole = pcbnew.geom.Span { first: h, len: 1 }
+    b.items[item_idx].bb = pcbnew.geom.box_union(b.items[item_idx].bb, b.geo.prims[h].bb)
+}
+
+priv fn resolve_legacy_via_drills(mut b: Board) {
+    if b.setup.legacy_classes.is_empty() { return }
+    let any = false
+    for v in b.vias { if v.default_drill { any = true; break } }
+    if !any { return }
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Via { continue }
+        let sub = b.items[i].sub
+        if !b.vias[sub].default_drill { continue }
+        let micro = b.vias[sub].kind == .Micro
+        let net_name = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
+        let drill: i64 = 0
+        let def: i64 = 0
+        for c in b.setup.legacy_classes {
+            let v = if micro { c.uvia_drill } else { c.via_drill }
+            if v is .Some(d) && d > 0 {
+                if c.name == "Default" { def = d }
+                if !net_name.is_empty() && c.members.contains(net_name) { drill = d; break }
+            }
+        }
+        if drill <= 0 { drill = if def > 0 { def } else if micro { 100000 } else { 300000 } }
+        apply_via_drill(mut b, i, sub, drill)
+    }
+}
+
+priv fn resolve_default_via_drills(mut b: Board, root: std.json.Value) {
+    let any = false
+    for v in b.vias { if v.default_drill { any = true; break } }
+    if !any { return }
+    let has_pro_classes = false
+    if root.get_view("net_settings") is .Some(ns) {
+        if ns.get_view("classes") is .Some(cs) { has_pro_classes = cs.len() > 0 }
+    }
+    if !has_pro_classes { return }
+    let nc = kicad_doc.netclass.read(root)
+    for i in 0..b.items.len() {
+        if b.items[i].kind != .Via { continue }
+        let sub = b.items[i].sub
+        if !b.vias[sub].default_drill { continue }
+        let micro = b.vias[sub].kind == .Micro
+        let net_name = if b.items[i].net < b.nets.len() { b.nets[b.items[i].net].name.clone() } else { "" }
+        let ids = nc.of(net_name, [])
+        let key: u64 = if micro { 5 } else { 3 }
+        let drill: i64 = 0
+        if nc.value(ids, key) is .Some(mm) {
+            let nm = std.f64.round(mm * 1000000.0).to_i64()
+            if nm > 0 { drill = nm }
+        }
+        if drill <= 0 { drill = if micro { 100000 } else { 300000 } }
+        apply_via_drill(mut b, i, sub, drill)
     }
 }
 
