@@ -41,6 +41,8 @@ mod change_symbol;
 mod clipboard;
 #[path = "pane/routing.rs"]
 mod routing;
+#[path = "pane/bulk.rs"]
+mod bulk;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -746,6 +748,7 @@ pub struct KicadBloodPane {
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
     page_settings: Option<page_settings::Page>,
+    bulk: Option<bulk::Form>,
     board_setup: BoardSetup,
 }
 
@@ -832,6 +835,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Text { .. } => "text",
         Edit::SetProperty { .. } => "set_property",
         Edit::SetProperties { .. } => "set_properties",
+        Edit::SwapLayers { .. } => "swap_layers",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -942,6 +946,7 @@ impl KicadBloodPane {
             bom_editor: BomEditorState::default(),
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
+            bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
             options,
@@ -2218,6 +2223,9 @@ impl KicadBloodPane {
         if self.page_settings.is_some() {
             return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.bulk.is_some() {
+            return self.bulk_key(&k.key, m.shift, typed.as_deref(), cx);
+        }
         if self.prompt.is_some() {
             return self.prompt_key(&k.key, typed, window, cx);
         }
@@ -2679,6 +2687,12 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::PageSettings) => return self.open_page(cx),
+                    Some(Entry::Bulk(kind)) => {
+                        let opened = self.open_bulk(kind);
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Align(op)) => {
                         self.align_selection(op);
                         cx.notify();
@@ -3485,6 +3499,7 @@ fn tool_command(tool: ToolKind) -> Command {
 
 enum Entry {
     PageSettings,
+    Bulk(bulk::Kind),
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
@@ -3516,6 +3531,9 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.corridor" => Command::PlanCorridor,
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
+        "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
+        "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
+        "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
@@ -3640,6 +3658,7 @@ impl Render for KicadBloodPane {
             || self.update_pcb_dialog.is_open
             || self.spice_sim.is_open
             || self.page_settings.is_some()
+            || self.bulk.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -3946,6 +3965,7 @@ impl Render for KicadBloodPane {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
+            .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
                 d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))

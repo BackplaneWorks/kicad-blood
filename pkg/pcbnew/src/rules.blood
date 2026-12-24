@@ -100,6 +100,7 @@ pub struct Found {
 
 /// Net class values that apply to one net.
 pub struct NetRule {
+    pub timing: u64 = NONE
     pub name: str
     pub classes: Vec<str>
     pub clearance: i64
@@ -126,7 +127,16 @@ priv struct Node {
     column: u64 = NONE
 }
 
+/// Track and barrel rates in attoseconds/mm. Overrides are absolute delays
+/// indexed by the traversed signal span and the physical drill span.
+pub struct Timing {
+    pub rates: Vec<(u64, i64)> = []
+    pub via: i64 = 0
+    pub overrides: Vec<(u64, u64, u64, u64, i64)> = []
+}
+
 pub struct Rules {
+    pub timings: Vec<Timing> = []
     pub missing_profiles: Vec<(str, str)>
     pub conflicting_chains: Vec<str>
     pub rules: Vec<Rule>
@@ -332,8 +342,9 @@ priv fn parse_unit(mut r: Rules, mut x: Lex) -> u64 {
             "mil" => v * 25400.0
             "in" => v * 25400000.0
             "deg" => v
-            "fs" => v
-            "ps" => v * 1000.0
+            "fs" => v * 1000.0
+            "ps" => v * 1000000.0
+            "ns" => v * 1000000000.0
             _ => {
                 x.at = back
                 v
@@ -657,6 +668,36 @@ priv fn profiles(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value, clas
     }
 }
 
+priv fn timing_layer(entry: std.json.Value, key: str) -> u64 {
+    let .Some(q) = entry.get_view(key) else { return NONE }
+    pcbnew.board.layer_id(q.as_str() ?? "")
+}
+
+priv fn timing_profile(profile: std.json.Value) -> Timing {
+    let t = Timing {}
+    if profile.get_view("layer_entries") is .Some(entries) {
+        for i in 0..entries.len() {
+            let .Some(e) = entries.at_view(i) else { continue }
+            if e.get_view("delay") is .Some(d) {
+                t.rates.push((timing_layer(e, "signal_layer"), d.as_i64() ?? 0))
+            }
+        }
+    }
+    let .Some(enabled) = profile.get_view("enable_time_domain_tuning") else { return t }
+    if !(enabled.as_bool() ?? false) { return t }
+    if profile.get_view("via_prop_delay") is .Some(rate) { t.via = rate.as_i64() ?? 0 }
+    if profile.get_view("via_overrides") is .Some(entries) {
+        for i in 0..entries.len() {
+            let .Some(e) = entries.at_view(i) else { continue }
+            if e.get_view("delay") is .Some(d) {
+                t.overrides.push((timing_layer(e, "signal_layer_from"), timing_layer(e, "signal_layer_to"),
+                    timing_layer(e, "via_layer_from"), timing_layer(e, "via_layer_to"), d.as_i64() ?? 0))
+            }
+        }
+    }
+    t
+}
+
 priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
     let all = kicad_doc.netclass.read(root)
     let old = true
@@ -668,12 +709,15 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
     }
     for p in all.strange { r.notes.push("net class pattern '$p' is read as a wildcard only") }
     profiles(mut r, b, root, all.classes)
-    let defined: Map<str, bool> = Map.new()
+    let defined: Map<str, u64> = Map.new()
     if root.get_view("tuning_profiles") is .Some(settings) {
         if settings.get_view("tuning_profiles_impedance_geometric") is .Some(list) {
             for i in 0..list.len() {
                 let .Some(profile) = list.at_view(i) else { continue }
-                if profile.get_view("profile_name") is .Some(name) { defined.insert(name.as_str() ?? "", true) }
+                if profile.get_view("profile_name") is .Some(name) {
+                    defined.insert(name.as_str() ?? "", r.timings.len())
+                    r.timings.push(timing_profile(profile))
+                }
             }
         }
     }
@@ -697,10 +741,12 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         let extra: Vec<str> = []
         if !chain.is_empty() { if chain_classes.get_view(chain) is .Some(name) { extra.push(name.to_owned()) } }
         let own = all.of(net, extra)
+        // The first class that names a profile decides.
+        let profile = ""
+        for h in own { if profile.is_empty() { profile = all.classes[h].profile.clone() } }
+        let timing = if defined.get_view(profile) is .Some(t) { t.to_owned() } else { NONE }
         if !chain.is_empty() {
-            // The first class that names a profile decides. A member without one differs from a member that has one.
-            let profile = ""
-            for h in own { if profile.is_empty() { profile = all.classes[h].profile.clone() } }
+            // A member without a profile differs from a member that has one.
             if chain_profiles.get_view(chain) is .Some(first) {
                 if first != profile && !r.conflicting_chains.contains(chain) { r.conflicting_chains.push(chain.clone()) }
             } else { chain_profiles.insert(chain.clone(), profile.clone()) }
@@ -714,7 +760,7 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
         }
         let classes: Vec<str> = []
         for h in own { classes.push(all.classes[h].name.clone()) }
-        r.nets.push(NetRule { name: all.title(own), classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate })
+        r.nets.push(NetRule { name: all.title(own), timing, classes: move classes, clearance, track: millimetres(all.value(own, 1)), pair_gap: gap, mate })
     }
 }
 

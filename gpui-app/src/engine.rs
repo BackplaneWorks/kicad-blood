@@ -446,6 +446,8 @@ trait Session {
     /// The items as text for the clipboard, held by `from`.
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
+    fn lines(&mut self) -> Result<Vec<Line>, String>;
+    fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
     fn layers(&mut self) -> Result<Vec<LayerInfo>, String>;
@@ -836,6 +838,16 @@ impl Document {
         Ok(result)
     }
 
+    /// Every item of a board, those of footprints left out.
+    pub fn lines(&mut self) -> Result<Vec<Line>, String> {
+        let _turn = self.turn()?;
+        self.engine.lines()
+    }
+    /// What the net classes ask of these nets.
+    pub fn net_sizes(&mut self, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String> {
+        let _turn = self.turn()?;
+        self.engine.net_sizes(&self.path, nets)
+    }
     /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
     /// something, or exactly `reach` far.
     pub fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String> {
@@ -905,6 +917,7 @@ mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
+pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
 pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
 pub(crate) use checks::root_sheet;

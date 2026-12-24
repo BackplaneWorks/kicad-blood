@@ -5,6 +5,7 @@ pub struct StepOptions {
     pub drill_origin: bool = false
     pub arc_segments: u64 = 32
     pub include_components: bool = false
+    pub strict_outline: bool = false
 }
 
 @derive(Copy)
@@ -222,8 +223,8 @@ priv fn abs_i64(v: i64) -> i64 {
 }
 
 priv fn pts_near(x1: i64, y1: i64, x2: i64, y2: i64) -> bool {
-    // 1 um tolerance for chaining Edge.Cuts segments
-    abs_i64(x1 - x2) <= 1000 && abs_i64(y1 - y2) <= 1000
+    // 25 um tolerance matching KiCad BoardOutline chaining
+    abs_i64(x1 - x2) <= 25000 && abs_i64(y1 - y2) <= 25000
 }
 
 priv fn sample_arc_segs(
@@ -362,14 +363,68 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
         }
         add_loop(mut segs,pts)
     }
+    // Also collect footprint Edge.Cuts graphics (e.g. Tiny Tapeout board outlines in footprints)
+    for fp in board.footprints {
+        for g in fp.lines {
+            if g.layer == "Edge.Cuts" && !pts_near(g.x1, -g.y1, g.x2, -g.y2) {
+                segs.push(Seg2 { x1: g.x1, y1: -g.y1, x2: g.x2, y2: -g.y2 })
+            }
+        }
+        for a in fp.arcs {
+            if a.layer == "Edge.Cuts" {
+                sample_arc_segs(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, arc_steps)
+            }
+        }
+        for r in fp.rects {
+            if r.layer != "Edge.Cuts" { continue }
+            let left = std.num.min(r.x1, r.x2)
+            let right = std.num.max(r.x1, r.x2)
+            let bottom = -std.num.max(r.y1, r.y2)
+            let top = -std.num.min(r.y1, r.y2)
+            let radius = std.num.min(r.radius_nm, std.num.min(right - left, top - bottom) / 2)
+            if radius < 0 { continue }
+            let pts: Vec<Pt2> = []
+            for corner in 0..4 {
+                let x = if corner == 0 || corner == 3 { right - radius } else { left + radius }
+                let y = if corner < 2 { top - radius } else { bottom + radius }
+                let steps: u64 = if radius == 0 { 0 } else { std.num.max(arc_steps, 2) }
+                for j in 0..=steps {
+                    let ang = (corner.to_f64() + j.to_f64() / std.num.max(steps, 1).to_f64()) * 1.5707963267948966
+                    pts.push(Pt2 { x: x + std.f64.round(radius.to_f64() * std.f64.cos(ang)).to_i64(),
+                        y: y + std.f64.round(radius.to_f64() * std.f64.sin(ang)).to_i64() })
+                }
+            }
+            add_loop(mut segs, pts)
+        }
+        for g in fp.polys {
+            if g.layer != "Edge.Cuts" { continue }
+            let pts: Vec<Pt2> = []
+            for p in g.pts { pts.push(Pt2 { x: p.x, y: -p.y }) }
+            add_loop(mut segs, pts)
+        }
+        for g in fp.circles {
+            if g.layer != "Edge.Cuts" { continue }
+            let dx = (g.cx - g.ex).to_f64()
+            let dy = (g.cy - g.ey).to_f64()
+            let radius = std.f64.sqrt(dx * dx + dy * dy)
+            let pts: Vec<Pt2> = []
+            let n = std.num.max(arc_steps, 4) * 4
+            for j in 0..n {
+                let t = j.to_f64() * 6.283185307179586 / n.to_f64()
+                pts.push(Pt2 { x: g.cx + (radius * std.f64.cos(t)).to_i64(), y: -g.cy + (radius * std.f64.sin(t)).to_i64() })
+            }
+            add_loop(mut segs, pts)
+        }
+    }
     let loops: Vec<Vec<Pt2>> = []
     let largest: u64 = 0
     let size = 0.0
     while !segs.is_empty() {
-        let .Some(first) = segs.try_remove(0) else { return [] }
+        let .Some(first) = segs.try_remove(0) else { break }
         let poly: Vec<Pt2> = [Pt2 { x:first.x1, y:first.y1 }]
         let x = first.x2
         let y = first.y2
+        let closed = true
         while !pts_near(x,y,first.x1,first.y1) {
             poly.push(Pt2 { x, y })
             let found = false
@@ -382,10 +437,11 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
                 found = true
                 break
             }
-            if !found { return [] }
+            if !found { closed = false; break }
         }
+        if !closed { continue }
         let area = std.f64.abs(polygon_signed_area2(poly))
-        if area == 0.0 { return [] }
+        if area == 0.0 { continue }
         if area > size { largest = loops.len(); size = area }
         loops.push(move poly)
     }
@@ -393,7 +449,7 @@ pub fn profiles(board: kicad_cli.model.BoardModel, arc_steps: u64) -> Vec<Vec<Pt
     for j in 0..loops.len() {
         let idx = if j == 0 { largest } else if j == largest { 0 } else { j }
         let ring = loops[idx]
-        if j > 0 && !inside(ordered[0],ring[0]) { return [] }
+        if j > 0 && !inside(ordered[0],ring[0]) { continue }
         if (polygon_signed_area2(ring) > 0.0) == (j == 0) { ordered.push(ring.clone()) }
         else {
             let rev: Vec<Pt2> = []
@@ -600,7 +656,11 @@ priv fn emit_prism_solid(mut w: StepWriter, board: kicad_cli.model.BoardModel, l
 pub fn export_step(board: kicad_cli.model.BoardModel, opts: StepOptions) -> str {
     let w = writer_new()
     let h = step_header(mut w, board)
-    if board_rep(mut w, board, opts, h, h.shape) == 0 { return "" }
+    if board_rep(mut w, board, opts, h, h.shape) == 0 {
+        if opts.strict_outline { return "" }
+        let rep = emit_raw(mut w, "SHAPE_REPRESENTATION('',(#${h.axis}),#${h.ctx})")
+        let _sdr = emit_raw(mut w, "SHAPE_DEFINITION_REPRESENTATION(#${h.shape},#$rep)")
+    }
     finish_step(mut w)
 }
 
@@ -739,7 +799,7 @@ priv fn finish_step(mut w: StepWriter) -> str {
 }
 
 pub fn export_step_default(board: kicad_cli.model.BoardModel) -> str {
-    export_step(board, StepOptions {})
+    export_step(board, StepOptions { strict_outline: true })
 }
 
 test "step ap214 watertight board slab" {
@@ -831,6 +891,18 @@ test "an open outline cannot turn into an invented rectangular substrate" {
         (gr_line (start 20 8) (end 0 8) (layer "Edge.Cuts")))"#
     let board = kicad_cli.model.checked_board(src, "open")?
     assert export_step_default(board).is_empty()
+    let non_strict = export_step(board, StepOptions {})
+    assert non_strict.contains("ISO-10303-21;") && !non_strict.contains("MANIFOLD_SOLID_BREP")
+}
+
+test "footprint Edge.Cuts outlines produce a real closed board profile" {
+    let src = r#"(kicad_pcb
+        (footprint "outline" (layer "F.Cu") (at 10 20)
+            (fp_rect (start 0 0) (end 30 15) (layer "Edge.Cuts"))))"#
+    let board = kicad_cli.model.checked_board(src, "fp_outline")?
+    let rings = profiles(board, 16)
+    assert rings.len() == 1 && rings[0].len() == 4
+    assert export_step_default(board).contains("MANIFOLD_SOLID_BREP")
 }
 
 test "inner contour first, rounded outer contour, round and slotted drills" {

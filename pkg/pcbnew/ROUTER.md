@@ -21,10 +21,34 @@ World and path are segment arrays. Clearance uses the larger trace rule.
 | diff-pair | path, dx, dy, net, gap | positive and translated negative traces or null |
 | meander | path, count and one of extra, target_nm or reference | tuned path or null |
 
-SketchRoute uses supplied connection order and offsets intermediate guide
-anchors per lane. A* visits capsule corners with 45-degree elbows, default
-margin 2 mm and budget 256 expansions per leg. For two-via fallback give
-the connection alternate, via_width and via_layers covering the whole span.
+### SketchRoute guides
+
+Supply a start, finish, trace and offset for each connection. Results follow
+input order even when the physical order of the lanes differs. The guide is
+an array of points in nm. With no guide each connection runs between its
+terminals. A single point acts as a shared intermediate anchor.
+
+For a multi-point guide, set every offset to `{"x":0,"y":0}` for automatic
+lane assignment. The pitch is the largest sum of width and clearance among
+the connections. Blood samples the stroke along its length, trims tight
+hairpins, and simplifies it within the larger of 0.3 mm and one pitch. It
+snaps turns to 45° increments and ranks lanes by the angles at both ends.
+A connection traverses the guide backwards when that gives a shorter pair
+of terminal approaches. Each bend uses the adjoining segment normals to
+keep the lanes separated. A nonzero offset on any connection selects
+explicit translations for the whole bundle.
+
+With automatic lanes on a shared copper layer, the router first tries a
+detour wide enough for the bundle. It ignores member nets during this
+search, then checks each lane against the full world and already placed
+lanes. If the shared search fails, each lane follows the snapped guide.
+The walk uses A* over capsule corners with 45° elbows. The defaults are
+a 2 mm margin and 256 expansions per leg. KiCad's weighted grid search
+can select a different detour. For two-via fallback supply `alternate`,
+`via_width` and `via_layers` covering the whole span.
+
+### Shove and tuning
+
 Shove reroutes movable blockers between fixed endpoints. Split paths at
 fixed junctions and rule changes before optimization.
 
@@ -49,17 +73,57 @@ previews alone do not verify the complete board or commit changes.
 ## Verification
 
 From the workspace root, run `blood test pkg/pcbnew/src/router*tests.blood`
-and `blood check pkg/pcbnew/src/router*.blood pkg/router_probe/src/*.blood`. With blood on PATH and KICAD_CLI set to the fork,
-run python3 router_oracle.py BOARD.kicad_pcb ... from pkg/pcbnew. The
-driver reads tab-indented boards with UUIDs, matching projects and uniform
-clearance. It compares straight track UUID pairs against clearance and
-shorting_items reports, applying 500 nm DRC epsilon and explicit P/N and
-+/- narrow pair gaps. Custom clearance rules and exclusions are unsupported.
+and `blood check pkg/pcbnew pkg/router_probe`. With Blood on PATH and
+`KICAD_CLI` set to the fork, run
+`python3 pkg/pcbnew/router_oracle.py BOARD.kicad_pcb ...`. The driver
+requires tab-indented straight tracks with UUIDs and uniform clearance.
+Standalone boards without a project use KiCad's default 0.2 mm clearance.
+The comparison uses `--all-track-errors` to include multiple violations
+on one track. It compares unordered UUID pairs for clearance and shorts,
+applying the default 500 nm DRC epsilon and explicit P/N and +/- narrow
+pair gaps. Custom clearance rules and exclusions are unsupported. A board
+with no eligible pairs fails the check. A report at the CLI limit emits
+a warning and still requires exact equality to pass.
 
-Blood 0.0.20 isolated package passed 6/6 VM and 6/6 native tests. Against
-CLI 10.99.0-bp.17.4 candidate counts were 4,902 QPP, 835 usb-test-board,
-3,118 FM1 and 38 issue23868. Both sides reported zero violations for these
-pairs. Positive cases are unit tests only. Router parity remains unverified.
+At `d5bad8c`, all 78 router tests passed on VM and native (five native
+results cached). With the updated driver, KiCad 10.99.0-bp.17.4 and Blood
+agreed on 218 violating pairs across 11,510 candidates on 15 uncapped
+boards. The set included FCC, FM1, QPP, issue23868, issue8909, issue24835,
+issue24951, stacked_pad_clearance/bb-ch340t, teardrop_qfn_thermal_pad_zone
+and six odbpp fixtures (layer_name_collisions, net_name_collision,
+pad_backdrill, pad_roles, reverse_backdrill and slot_machining).
+
+Four further boards reached the board-wide clearance limit of 499.
+Issue22475 and issue22826 matched the emitted track pairs. Blood found
+all 52 reported pairs on stickhub-extra-via and all 324 on issue832, plus
+105 and 606 additional pairs respectively. These two comparisons fail.
+The capped reports cannot establish the status of the additional pairs.
+These checks cover straight-track collisions only.
+
+### Independent geometry check
+
+For a second comparison on Linux, compile the test helper against the
+fork's KiMath sources. From the workspace root with wxWidgets installed,
+set `KICAD_CLI` as above and pass one or more board paths as arguments.
+
+```sh
+ref=.ref/Backplane_KiCad
+out=$(mktemp -d)
+touch "$out/config.h"
+g++ -std=c++20 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    $(wx-config --cxxflags) -I"$out" -I"$ref/libs/kimath/include" -I"$ref/include" \
+    pkg/router_probe/segment_oracle.cpp "$ref/libs/kimath/src/geometry/seg.cpp" \
+    "$ref/libs/kimath/src/math/util.cpp" $(wx-config --libs base) -o "$out/seg-oracle"
+KIMATH_ORACLE="$out/seg-oracle" python3 pkg/pcbnew/router_oracle.py "$@"
+```
+
+The `libs/kimath` Git tree at reference commit `b4f63751` matches the
+17.4 runtime's recorded source commit `aa7c2c72` (tree `d23c2190`).
+Using the same clearance inputs, KiMath and Blood agreed on all 17,193
+candidates across the 19 boards above, including all 1,320 hits. This
+confirms the geometry of the 711 additional hits independently of report
+limits. The helper does not evaluate design rules. The two strict CLI
+comparisons still return failure even when every geometry check agrees.
 
 ## Atomic IPC previews
 
@@ -247,9 +311,19 @@ Layer masks use KiCad bit indices (F.Cu 1, B.Cu 4, In1.Cu 16). For walking,
 optional keepouts are rectangles with min_x, min_y, max_x and max_y.
 Cached copper is included unless cached_pours is false. The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
-track/via keepouts. These checks do not establish board containment or
-resolve custom rule priorities. Candidate detours enclose blocking shapes
-in capsules and may miss feasible paths. Each result is rechecked against
+track/via keepouts. To enable rule evaluation, pass `project` as project
+JSON text or `rules` as design rule text. A positive `drill` in nm also
+enables this mode for proposed vias. Physical hole clearance applies even
+against same-net copper. Either kind of user physical rule activates the
+implicit 1 mm barcode separation unless a matching rule overrides it.
+
+An unassigned pad with pin type `free` and a short net name starting with
+`unconnected-(` permits electrical contact. The hole remains an obstacle
+and physical constraints still apply. Once assigned a regular net name
+the pad follows the usual electrical rules.
+
+These checks do not establish board containment. Candidate detours enclose
+blocking shapes in capsules and may miss feasible paths. Each result is rechecked against
 the parsed shapes. Final DRC and commit-time lease checks remain necessary.
 
 Blood callers can retain board_index for an unchanged parsed board and

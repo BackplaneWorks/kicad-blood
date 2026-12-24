@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from decimal import Decimal
+from collections import Counter
 
 
 def nm(x):
@@ -46,7 +47,14 @@ def pair_gap(settings, net, other, default):
 
 
 def run(board):
-    project = json.loads(board.with_suffix('.kicad_pro').read_text(), parse_float=Decimal)
+    project_path = board.with_suffix('.kicad_pro')
+    if project_path.is_file():
+        project = json.loads(project_path.read_text(), parse_float=Decimal)
+    else:
+        # Standalone QA boards use KiCad's common/netclass.cpp defaults.
+        project = {'net_settings': {'classes': [
+            {'name': 'Default', 'clearance': Decimal('0.2'), 'diff_pair_gap': Decimal('0.25')}
+        ]}}
     clearances = {nm(c['clearance']) for c in project['net_settings']['classes'] if 'clearance' in c}
     if len(clearances) != 1:
         raise ValueError('requires uniform clearance')
@@ -54,8 +62,18 @@ def run(board):
     items = list(tracks(board))
     ids = {s[0] for s in items}
     cli = os.environ.get('KICAD_CLI', 'kicad-cli')
-    output = subprocess.check_output([cli, 'pcb', 'drc', '--format', 'json', '-o', '/dev/stdout', board])
+    # Without --all-track-errors the CLI suppresses additional pairs on
+    # a track that has a violation already. The probe checks every pair.
+    output = subprocess.check_output([cli, 'pcb', 'drc', '--all-track-errors',
+                                      '--format', 'json', '-o', '/dev/stdout', board])
     report, _ = json.JSONDecoder().raw_decode(output[output.index(b'{'):].decode())
+    # drc_engine.cpp limits apply to the entire board, including pads
+    # and arcs. Warn without relaxing the exact UUID-pair comparison.
+    counts = Counter(v['type'] for v in report['violations'])
+    limits = {'clearance': 499, 'shorting_items': 199}
+    for kind, limit in limits.items():
+        if counts[kind] >= limit:
+            print(f'{board}: {kind} reached CLI limit {limit}, report may be incomplete', file=sys.stderr)
     expected = set()
     for v in report['violations']:
         if v['type'] in ('clearance', 'shorting_items'):
@@ -75,13 +93,27 @@ def run(board):
         minimum = pair_gap(project['net_settings'], net, other, gap)
         rows.append(a + b + [max(0, minimum - 500)])
         keys.append(frozenset((u, v)))
+    if not rows:
+        print(f'{board}: no eligible track pairs', file=sys.stderr)
+        return False
     result = subprocess.check_output(['blood', 'run', 'router_probe.oracle.main'],
                                      input=json.dumps(rows).encode()).decode().strip()
     if len(result) != len(keys) or set(result) - set('01'):
         raise ValueError(result[:100])
     actual = {k for k, bit in zip(keys, result) if bit == '1'}
-    print(board.name, len(items), 'tracks', len(keys), 'pairs', len(expected), 'CLI',
+    print(board.parent.name + '/' + board.name, len(items), 'tracks', len(keys), 'pairs', len(expected), 'CLI',
           len(actual), 'Blood', len(expected - actual), 'missed', len(actual - expected), 'extra')
+    # Keep this comparison separate. It checks primitive geometry using
+    # the same clearance inputs, independently of the CLI's report cap.
+    if oracle := os.environ.get('KIMATH_ORACLE'):
+        payload = ''.join(' '.join(map(str, row)) + '\n' for row in rows)
+        reference = subprocess.check_output([oracle], input=payload, text=True).strip()
+        if len(reference) != len(rows) or set(reference) - set('01'):
+            raise ValueError('invalid KiMath response')
+        mismatches = sum(a != b for a, b in zip(reference, result))
+        print('KiMath', len(rows), 'pairs', reference.count('1'), 'hits', mismatches, 'differences')
+        if mismatches:
+            return False
     return actual == expected
 
 
