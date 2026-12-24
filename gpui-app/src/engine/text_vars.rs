@@ -154,6 +154,13 @@ pub(super) fn now() -> String {
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m as usize - 1];
     format!("{week} {month} {d:>2} {:02}:{:02}:{:02} {y}", s / 3600, s / 60 % 60, s % 60)
 }
+/// Local timestamp for KiCad JSON reports.
+pub(super) fn iso_now() -> String {
+    let now = local_time();
+    let [y, m, d] = date(now.div_euclid(86400));
+    let s = now.rem_euclid(86400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
 /// Today where the computer is, as KiCad writes it.
 fn today() -> String {
     let [y, m, d] = date(local_time().div_euclid(86400));

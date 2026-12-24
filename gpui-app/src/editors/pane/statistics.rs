@@ -12,6 +12,7 @@ pub(super) struct Counted {
     asked: u64,
     /// The column that the holes are in order of, and whether the least is first.
     order: (usize, bool),
+    json: bool,
     note: String,
     scroll: ScrollHandle,
 }
@@ -21,13 +22,15 @@ pub(super) enum Command {
     BoardHoles,
     CopperHoles,
     Order(usize),
+    Json,
     Copy,
     Save,
     Close,
 }
 
-fn unit(mils: bool) -> Unit {
-    if mils { Unit::Mils } else { Unit::Mm }
+fn unit(mils: bool, json: bool) -> Unit {
+    // KiCad's CLI offers inches and mm for JSON reports.
+    if !mils { Unit::Mm } else if json { Unit::Inch } else { Unit::Mils }
 }
 fn name(path: &Path) -> String {
     path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
@@ -39,12 +42,14 @@ impl KicadBloodPane {
             return Err("Board Statistics works on boards".into());
         }
         let source = Arc::new(self.sheet()?.doc.counting()?);
-        self.statistics = Some(Counted { source, found: None, asked: 0, order: (0, false), note: String::new(), scroll: ScrollHandle::new() });
+        self.statistics = Some(Counted { source, found: None, asked: 0, order: (0, false), json: false, note: String::new(), scroll: ScrollHandle::new() });
         self.count_board(cx);
         Ok(())
     }
     fn count_board(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.statistics.as_mut() else { return };
+        s.found = None;
+        s.note.clear();
         s.asked += 1;
         let (source, asked, options) = (s.source.clone(), s.asked, self.count_options);
         let work = Arc::downgrade(&source);
@@ -63,10 +68,13 @@ impl KicadBloodPane {
         }).detach();
     }
     fn statistics_report(&mut self) -> Result<(PathBuf, String), String> {
-        let unit = unit(self.ui.status_bar.use_mils);
         let path = self.sheet()?.doc.path().to_owned();
-        let found = self.statistics.as_ref().and_then(|s| s.found.as_ref()).ok_or("Still counting")?.as_ref().map_err(String::clone)?;
-        Ok((path.clone(), found.report(unit, &name(&path), &name(&path))))
+        let state = self.statistics.as_ref().ok_or("Report closed")?;
+        let found = state.found.as_ref().ok_or("Still counting")?.as_ref().map_err(String::clone)?;
+        let unit = unit(self.ui.status_bar.use_mils, state.json);
+        let title = name(&path);
+        let report = if state.json { found.json_report(unit, &title, &title) } else { found.report(unit, &title, &title) };
+        Ok((path, report))
     }
     pub(super) fn statistics_key(&mut self, key: &str, cmd: bool, cx: &mut Context<Self>) {
         match key {
@@ -90,6 +98,13 @@ impl KicadBloodPane {
                 }
                 return;
             }
+            Command::Json => {
+                if let Some(s) = self.statistics.as_mut() {
+                    s.json = !s.json;
+                    s.note.clear();
+                }
+                return;
+            }
             Command::Close => {
                 self.statistics = None;
                 self.refocus = true;
@@ -104,15 +119,16 @@ impl KicadBloodPane {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         s.note = "Report copied".into();
                     }
-                    Ok((path, text)) => return Self::save_statistics(&path, text, cx),
+                    Ok((path, text)) => return Self::save_statistics(&path, text, s.json, cx),
                 }
                 return;
             }
         }
         self.count_board(cx);
     }
-    fn save_statistics(path: &Path, text: String, cx: &mut Context<Self>) {
-        let prompt = cx.prompt_for_new_path(path.parent().unwrap_or(Path::new(".")), Some(&format!("{}_report.txt", name(path))));
+    fn save_statistics(path: &Path, text: String, json: bool, cx: &mut Context<Self>) {
+        let ext = if json { "json" } else { "txt" };
+        let prompt = cx.prompt_for_new_path(path.parent().unwrap_or(Path::new(".")), Some(&format!("{}_report.{ext}", name(path))));
         cx.spawn(async move |this, cx| {
             let note = match prompt.await {
                 Ok(Ok(None)) => return,
@@ -147,7 +163,7 @@ impl Counted {
 
 pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
     let t = *t;
-    let unit = unit(mils);
+    let unit = unit(mils, s.json);
     let click = |command| cx.listener(move |this, _: &MouseDownEvent, _, cx| this.statistics_command(command, cx));
     let switch = |id: &'static str, label: &'static str, on: bool, command| {
         div().id(id).flex().flex_shrink_0().items_center().gap_1().whitespace_nowrap().cursor_pointer().text_color(if on { t.text() } else { t.dim() })
@@ -232,8 +248,9 @@ pub(super) fn render(s: &Counted, options: Options, mils: bool, t: &Theme, cx: &
                 .child(switch("statistics-board-holes", "Subtract holes from board area", options.board_holes, Command::BoardHoles))
                 .child(switch("statistics-copper-holes", "Subtract holes from copper areas", options.copper_holes, Command::CopperHoles)))
             .child(body)
-            .child(div().flex().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_t_1().border_color(t.line())
+            .child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1p5().bg(t.raise()).border_t_1().border_color(t.line())
                 .child(div().flex_1().min_w_0().truncate().text_color(t.dim()).child(SharedString::from(s.note.clone())))
+                .child(switch("statistics-json", if mils { "JSON (in)" } else { "JSON" }, s.json, Command::Json))
                 .child(button("statistics-copy", Icon::Copy, "Copy report", "Ctrl+C", Command::Copy))
                 .child(button("statistics-save", Icon::Save, "Save report", "Ctrl+S", Command::Save))),
     )

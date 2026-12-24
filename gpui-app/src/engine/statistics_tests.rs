@@ -71,6 +71,7 @@ fn an_old_part_without_a_kind_is_through_hole() {
 #[test]
 fn numbers_read_as_in_kicad() {
     assert_eq!(Unit::Mm.area(0.), "0.00 mm²");
+    assert_eq!(Unit::Inch.area(0.), "0.000 in²");
     assert_eq!(Unit::Mm.area(7855.4), "7855.40 mm²");
     assert_eq!(Unit::Mm.area(4979.258), "4979.258 mm²");
     assert_eq!(Unit::Mm.length(1.6), "1.6000 mm");
@@ -78,6 +79,25 @@ fn numbers_read_as_in_kicad() {
     assert_eq!(Unit::Mils.length(2.54), "100.00 mils");
     let rows = [["", "Front"], ["SMD:", "3"]].map(|r| r.map(String::from).to_vec());
     assert_eq!(table(&rows, true), "|      | Front |\n|------|-------|\n|SMD:  |     3 |\n");
+}
+
+#[test]
+fn json_statistics_preserve_types_units_and_unknowns() {
+    let report = |n: Statistics, unit| serde_json::from_str::<serde_json::Value>(&n.json_report(unit, "Ω", "b")).unwrap();
+    let n = report(counting(BOARD).count(Options::default()).unwrap(), Unit::Inch);
+    assert_eq!(n["metadata"]["project"], "Ω");
+    assert_eq!(n["metadata"]["date"].as_str().unwrap().len(), 19);
+    assert_eq!(n["components"]["total"], serde_json::json!({"front":2,"back":1,"total":3}));
+    assert_eq!(n["board"]["height"], "0.7874 in");
+    assert_eq!(n["board"]["front_footprint_density"], n["board"]["front_component_density"]);
+    assert_eq!(n["drill_holes"][0]["plated"], true);
+    assert_eq!(n["drill_holes"][1]["start_layer"], "N/A");
+    assert_eq!(n["vias"]["blind"], 1);
+    let empty = report(Statistics::default(), Unit::Mm);
+    assert_eq!(empty["board"]["has_outline"], false);
+    for field in ["width", "area", "min_track_width", "back_component_density", "front_footprint_density"] {
+        assert_eq!(empty["board"].get(field), Some(&serde_json::Value::Null));
+    }
 }
 
 /// Writes our report of every board, for a comparison with `kicad-cli pcb export stats`.
@@ -94,6 +114,9 @@ fn reports_of_boards() {
             let start = std::time::Instant::now();
             let found = counting.count(Options { padless: on, board_holes: on, copper_holes: on }).unwrap();
             eprintln!("{i} {k} {name} {:.2?}", start.elapsed());
+            for (u, unit) in [("mm", Unit::Mm), ("in", Unit::Inch)] {
+                std::fs::write(out.join(format!("{i}{k}-{u}.json")), found.json_report(unit, &name, &name)).unwrap();
+            }
             std::fs::write(out.join(format!("{i}{k}.txt")), found.report(Unit::Mm, &name, &name)).unwrap();
         }
     }

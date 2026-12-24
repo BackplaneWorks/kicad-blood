@@ -3,7 +3,7 @@
 //! the areas are the same too.
 use super::convert::{Made, Ring, closed_within, made_of};
 use super::cleanup::Solid;
-use super::zone_shapes::{Area, Point, combine, point, size, straightened_within};
+use super::zone_shapes::{Area, Point, combine, size, straightened_within};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr, atom};
 use i_overlay::core::{fill_rule::FillRule, overlay::Overlay, overlay_rule::OverlayRule};
@@ -481,6 +481,7 @@ fn thickness(setup: Option<&Sexpr>, layers: Option<&Sexpr>, board: f64) -> f64 {
 pub enum Unit {
     Mm,
     Mils,
+    Inch,
 }
 fn told(v: f64, digits: usize) -> String {
     let text = format!("{v:.digits$}");
@@ -495,11 +496,13 @@ impl Unit {
     pub fn length(self, mm: f64) -> String {
         match self {
             Self::Mm => format!("{} mm", told(mm, 4)),
+            Self::Inch => format!("{} in", told(mm / 25.4, 4)),
             Self::Mils => format!("{} mils", told(mm / 0.0254, 2)),
         }
     }
     pub fn area(self, mm: f64) -> String {
         match self {
+            Self::Inch => format!("{} in²", told(mm / 645.16, 3)),
             Self::Mm => {
                 let text = told(mm, 3);
                 // A last nothing is left out, as in KiCad.
@@ -594,6 +597,53 @@ impl Statistics {
             ("Back component density", part(1)),
         ]
     }
+    /// Matches the typed fields of kicad-cli pcb export stats --format json.
+    pub fn json_report(&self, unit: Unit, project: &str, board: &str) -> String {
+        use serde_json::json;
+        let sides = |[front, back]: [usize; 2]| json!({"front": front, "back": back, "total": front + back});
+        let total = [0, 1].map(|i| self.parts.iter().map(|p| p[i]).sum());
+        let density = |i: usize| self.density().map(|d| format!("{:.2}", d[i]));
+        let holes: Vec<_> = self.drills.iter().map(|drill| {
+            let [_, shape, x, y, _, source, start, stop] = drill.cells(unit);
+            json!({
+                "count": drill.count, "shape": shape, "x_size": x, "y_size": y,
+                "plated": drill.plated, "source": source, "start_layer": start, "stop_layer": stop,
+            })
+        }).collect();
+        let report = json!({
+            "metadata": {
+                "date": text_vars::iso_now(), "generator": concat!("KiCad Blood ", env!("CARGO_PKG_VERSION")),
+                "project": project, "board_name": board,
+            },
+            "board": {
+                "has_outline": self.outline.is_some(),
+                "width": self.outline.map(|o| unit.length(o[0])),
+                "height": self.outline.map(|o| unit.length(o[1])),
+                "area": self.outline.map(|o| unit.area(o[2])),
+                "front_component_density": density(0), "back_component_density": density(1),
+                "front_copper_area": unit.area(self.copper[0]), "back_copper_area": unit.area(self.copper[1]),
+                "min_track_clearance": self.gap.map(|v| unit.length(v)),
+                "min_track_width": self.track.map(|v| unit.length(v)),
+                "min_drill_diameter": self.drill.map(|v| unit.length(v)),
+                "board_thickness": unit.length(self.thickness),
+                "front_footprint_area": unit.area(self.taken[0]), "back_footprint_area": unit.area(self.taken[1]),
+                "front_footprint_density": density(0), "back_footprint_density": density(1),
+            },
+            "pads": {
+                "through_hole": self.pads[0], "smd": self.pads[1], "connector": self.pads[2],
+                "npth": self.pads[3], "non_component": self.pads[4],
+                "castellated": self.special[0], "press_fit": self.special[1],
+            },
+            "vias": {"through": self.vias[0], "blind": self.vias[1], "buried": self.vias[2], "micro": self.vias[3]},
+            "components": {
+                "tht": sides(self.parts[0]), "smd": sides(self.parts[1]),
+                "unspecified": sides(self.parts[2]), "total": sides(total),
+            },
+            "drill_holes": holes,
+        });
+        serde_json::to_string_pretty(&report).expect("JSON value")
+    }
+
     /// The report that KiCad writes, `FormatBoardStatisticsReport`.
     pub fn report(&self, unit: Unit, project: &str, board: &str) -> String {
         let lines = |all: Vec<(&str, String)>| all.into_iter().map(|(k, v)| format!("- {k}: {v}\n")).collect::<String>();
