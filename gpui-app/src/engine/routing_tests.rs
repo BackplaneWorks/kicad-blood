@@ -40,8 +40,12 @@ fn routes(way: Way, name: &str) {
             if tried >= 60 {
                 break 'nets;
             }
+            // An earlier route may have pushed the via there away.
+            let Ok(s) = doc.route_start(a, "F.Cu", 0.01) else {
+                assert!(way == Way::Shove && pushed > 0);
+                continue;
+            };
             tried += 1;
-            let s = doc.route_start(a, "F.Cu", 0.01).unwrap();
             let sizes = [s.width.unwrap_or(0.2), s.via_size.unwrap_or(0.6), s.via_drill.unwrap_or(0.3)];
             let began = Instant::now();
             let lead = doc.route_lead(&s.net, "F.Cu", sizes, s.at, b, b, true, way, 0.01).unwrap();
