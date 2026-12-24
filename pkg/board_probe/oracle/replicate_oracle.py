@@ -237,7 +237,8 @@ def close(a, b):
     for (u, k), (v, _) in zip(a, b):
         d = abs(u - v)
         if k in ('at', 'rotate', 'angle', 'rotation_angle'): d = min(d, abs(d - 360))
-        if d > 3.1e-6: return False
+        # Each side rounds several times on the way; KiCad itself ends up to 3 nm off, ours 1 nm.
+        if d > 4.1e-6: return False
     return True
 
 
