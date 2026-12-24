@@ -66,8 +66,33 @@ def sheet_refs(argv):
                 m = one(a, 2)
                 return one(one(one(m, 7), 3), 5).decode(), one(one(m, 13), 1)
 
+            def all_symbols(path_filter=b""):
+                spec = ufield(1, 1) + project + path_filter
+                st, why, _, response = c.send("kiapi.common.commands.GetItems", ld(1, ld(1, spec)) + ufield(2, 35))
+                assert st == "AS_OK", (argv[0], st, why)
+                result = {}
+                for n, _, item in fields(response):
+                    if n != 3:
+                        continue
+                    msg = one(item, 2)
+                    uid = one(one(msg, 1), 1).decode()
+                    path = one(msg, 2)
+                    human = one(path, 2).decode().strip("/")
+                    ids = [one(v, 1).decode() for k, _, v in fields(path) if k == 1]
+                    assert ids == [top, by_name[human]], (human, ids)
+                    key = (human, uid)
+                    assert key not in result, key
+                    result[key] = named(item)
+                return result
+
             def look():
-                seen.append({(name, u): named(a) for u, name in subs for u, a in symbols(u).items() if u != MADE})
+                # Query the hierarchy before the first targeted read, and
+                # again after every unsaved instance reference/unit change.
+                all_uses = all_symbols()
+                assert len(all_uses) == 1888 and len({u for _, u in all_uses}) == 907
+                targeted = {(name, uid): named(a) for sub, name in subs for uid, a in symbols(sub).items()}
+                assert all_uses == targeted, (argv[0], len(all_uses), len(targeted))
+                seen.append(all_uses)
 
             def send(command, sub, a, ref, unit=None, uid=None):
                 m = one(a, 2)
@@ -85,6 +110,20 @@ def sheet_refs(argv):
             by_name = {name: u for u, name in subs}
             ch3, ch4 = by_name["Channel 3"], by_name["Channel 4"]
             look()
+            assert not all_symbols(ld(3, ld(1, ld(1, top)))), "explicit root must stay scoped"
+            # Queries with no item type include the same graphics as
+            # KOT_SCH_SHAPE. A repeated sheet repeats its graphics too.
+            def query(kinds):
+                header = ld(1, ld(1, ufield(1, 1) + project))
+                st, why, _, reply = c.send("kiapi.common.commands.GetItems", header + kinds)
+                assert st == "AS_OK", (argv[0], st, why)
+                return [v for n, _, v in fields(reply) if n == 3]
+
+            everything = query(b"")
+            graphics = sorted(query(ufield(2, 24)))
+            assert len(everything) == 8744 and len(graphics) == 189, (len(everything), len(graphics))
+            assert graphics == sorted(v for v in everything if one(v, 1).endswith(b".SchematicGraphicShape"))
+            seen.append(graphics)
             send("UpdateItems", ch3, symbols(ch3)[Q217], "Q9417")
             look()
             # The header names the use; the sheet path inside the item does not.
