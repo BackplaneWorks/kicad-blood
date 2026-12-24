@@ -1,5 +1,10 @@
 """Compare live command discovery, type declarations and descriptor closure."""
+import fcntl
+import json
 import os
+from pathlib import Path
+import subprocess
+import shutil
 import sys
 import tempfile
 
@@ -8,8 +13,75 @@ from oracle_diff import C, DESC, RUNTIME, Side, fields, ld, one
 BP = "kiapi.backplane."
 
 
+def snapshot(path):
+    stat = path.stat()
+    return stat.st_ino, stat.st_mtime_ns, path.read_bytes()
+
+
+def check_locks(server, board):
+    manifest = json.loads(subprocess.check_output([server, "--describe"]))
+    caps = set(manifest["capabilities"])
+    assert {"headless-pcb", "headless-sch", "headless-no-lock", "no-load-migration"} <= caps
+    owner = b'{"username":"Alex","hostname":"workstation","token":"private"}'
+    for kind, suffix, content, held in [
+        (3, ".kicad_pcb", owner, True), (6, ".kicad_pro", owner, False),
+        (1, ".kicad_sch", owner, False), (3, ".kicad_pcb", b"{bad", True),
+        (3, ".kicad_pcb", None, False),
+    ]:
+        src = Path(board).with_suffix(suffix)
+        if not src.exists() or not src.with_suffix(".kicad_pro").exists():
+            continue
+        with tempfile.TemporaryDirectory() as root:
+            for tag, argv in (("ref", [RUNTIME + "/bin/kicad-cli", "api-server"]), ("local", [server])):
+                side = Side(tag, argv, root, board)
+                path = Path(side.dir) / src.name
+                if kind == 1:
+                    for sheet in src.parent.glob("*.kicad_sch"):
+                        shutil.copy(sheet, side.dir)
+                lock = path.with_name("~" + src.stem + ".kicad_pro.lck")
+                handle = None
+                try:
+                    if tag == "local":
+                        wire = side.ask(BP + "GetCapabilities", b"")[3]
+                        assert {v.decode() for n, _, v in fields(wire) if n == 5} == caps
+                    if content is not None:
+                        lock.write_bytes(content)
+                        original = snapshot(lock)
+                        handle = lock.open("rb")
+                        if held:
+                            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    before = snapshot(path)
+                    status, msg, _, response = side.ask(C + "OpenDocument", bytes([8, kind]) + ld(2, str(path)))
+                    assert status == "AS_OK", (tag, msg)
+                    record = one(response, 100)
+                    if content is not None:
+                        assert one(record, 1) == os.fsencode(lock), (tag, kind, record)
+                        assert one(record, 2) == (b"Alex" if content == owner else b"")
+                        assert one(record, 3) == (b"workstation" if content == owner else b"")
+                        assert one(record, 4, 0) == int(held), (tag, record)
+                        assert b"private" not in record
+                    else:
+                        assert not record and not lock.exists()
+                    if kind != 6 and tag == "local":
+                        spec = ld(1, one(response, 1))
+                        rendered = side.ask(C + "SaveDocumentToString", spec)
+                        assert rendered[0] == "AS_OK" and one(rendered[3], 2) == before[2]
+                        assert side.ask(C + "SaveDocument", spec)[0] == "AS_OK"
+                        assert snapshot(path) == before
+                finally:
+                    side.close()
+                    if handle:
+                        handle.close()
+                if content is not None:
+                    assert snapshot(lock) == original
+                else:
+                    assert not lock.exists()
+    print("Foreign lock, unchanged save and capability discovery checks passed")
+
+
 def run(server, board):
     os.environ["KICAD_API_DESCRIPTOR"] = DESC
+    check_locks(server, board)
     with tempfile.TemporaryDirectory() as root:
         ref = Side("oracle", [RUNTIME + "/bin/kicad-cli", "api-server"], root, board)
         local = Side("native", [server], root, board)
