@@ -1493,3 +1493,61 @@ test "zones that never settle lose the islands of the last round too" {
     assert areas.len() == 6
     for one in areas { assert (one.1 - (want.lookup(one.0) ?? 0)).abs() < 200 }
 }
+
+/// A square zone, its id and an old pour as `inner` gives them, poured again and written back.
+priv fn poured_text(inner: str) -> str {
+    let text = r#"(kicad_pcb (version 20221018) (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 0 "") (net 1 "A")
+        (footprint "x" (layer "F.Cu") (at 0 0) (zone (net 0) (layer "F.Cu") (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))
+        (via (at 12 12) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (tstamp 11111111-1111-4111-8111-111111111111))
+        (zone (net 1) (net_name "A") (layer "F.Cu") INNER (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
+            (polygon (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20)))))"#.replace("INNER", inner)
+    let b = pcbnew.board.parse(text) ?? { return "bad" }
+    let r = pcbnew.rules.prepare(mut b, "", "")
+    let fills: Vec<pcbnew.zone_board.ZoneFillResult> = []
+    provide { std.tasks.Tasks.Deterministic } { fills = pcbnew.zone_board.refill_board_parallel(b, r, Set.new()) }
+    pcbnew.zone_io.with_fills(text, fills) ?? "bad"
+}
+
+test "pours reach zones with an old id, a short one in capitals and none at all" {
+    let olds: [str; 3] = ["(tstamp 22222222-2222-4222-8222-222222222222)", "(tstamp 5506BD88) (filled_polygon (pts (xy 11 11) (xy 13 11) (xy 13 13)))", ""]
+    for inner in olds {
+        let out = poured_text(inner)
+        assert out.split("filled_polygon").len() == 2
+        assert !out.contains("(xy 13 11)")
+        let b = pcbnew.board.parse(out)?
+        let z = b.items.len() - 1
+        assert b.items[z].kind == .Zone && b.items[z].shapes.len() == 1
+        // Only a zone without an id gets one, and keeps it.
+        assert out.contains("(uuid ") == inner.is_empty()
+        if inner.is_empty() { assert b.items[z].uuid == pcbnew.zone_io.made_id(1) }
+    }
+}
+
+test "pours reach a zone on a layer that an old board calls by its own name" {
+    let text = r#"(kicad_pcb (version 20171130) (layers (0 Top signal) (1 GND power) (31 "Bottom 2" signal) (44 Edge.Cuts user)) (net 0 "") (net 1 A)
+        (via (at 12 12) (size 0.8) (drill 0.4) (layers Top "Bottom 2") (net 1) (tstamp 5506BD89))
+        (zone (net 1) (net_name A) (layer LAYER) (tstamp 5506BD88) (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
+            (polygon (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20)))))"#
+    for names in [("GND", "In1.Cu"), ("\"Bottom 2\"", "B.Cu")] {
+        let source = text.replace("LAYER", names.0)
+        let b = pcbnew.board.parse(source)?
+        let r = pcbnew.rules.prepare(mut b, "", "")
+        let fills: Vec<pcbnew.zone_board.ZoneFillResult> = []
+        provide { std.tasks.Tasks.Deterministic } { fills = pcbnew.zone_board.refill_board_parallel(b, r, Set.new()) }
+        let out = pcbnew.zone_io.with_fills(source, fills)?
+        assert out.contains("(filled_polygon (layer \"${names.1}\")")
+        let again = pcbnew.board.parse(out)?
+        assert again.items[again.items.len() - 1].shapes.len() == 1
+    }
+}
+
+test "pours reach a zone on the solder mask" {
+    let text = r#"(kicad_pcb (version 20240108) (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (39 "F.Mask" user)) (net 0 "")
+        (zone (net 0) (net_name "") (layer "F.Mask") (uuid "22222222-2222-4222-8222-222222222222") (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.5))
+            (polygon (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 20)))))"#
+    let b = pcbnew.board.parse(text)?
+    let r = pcbnew.rules.prepare(mut b, "", "")
+    let fills: Vec<pcbnew.zone_board.ZoneFillResult> = []
+    provide { std.tasks.Tasks.Deterministic } { fills = pcbnew.zone_board.refill_board_parallel(b, r, Set.new()) }
+    assert pcbnew.zone_io.with_fills(text, fills)?.contains(r#"(filled_polygon (layer "F.Mask")"#)
+}

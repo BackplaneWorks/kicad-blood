@@ -370,6 +370,8 @@ trait Session {
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
+    fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
+    fn all_nets(&mut self) -> Result<Vec<String>, String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -527,6 +529,16 @@ impl Document {
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {
         let _turn = agents::person();
         self.engine.unit_of(id)
+    }
+    /// What a net class would know the net of an item by. A bus is all of its nets.
+    pub fn class_net(&mut self, id: u64) -> Result<Option<String>, String> {
+        let _turn = agents::person();
+        self.engine.class_net(id)
+    }
+    /// The nets of the board, or of the whole project of a schematic.
+    pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
+        let _turn = agents::person();
+        self.engine.all_nets()
     }
     /// The nets in a bus as its sheet names them, and the point of it nearest to `near`.
     pub fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String> {
@@ -1091,6 +1103,11 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
+pub(crate) use blood::look::pattern as net_pattern;
+/// The nets that a bus of this name has by itself, without aliases.
+pub(crate) fn bus_members(name: &str) -> Vec<String> {
+    blood::sheet_nets::members(name, &HashMap::new())
+}
 pub(crate) use blood::tidy_drawings;
 pub use blood::corner_cuts::Tally;
 pub(crate) use blood::pictures::clipping as picture_clip;

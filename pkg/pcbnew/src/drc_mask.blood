@@ -1,0 +1,126 @@
+namespace pcbnew.drc
+
+// With a least mask width KiCad joins all the openings of a side into one area and tests silkscreen against its
+// triangles, so where a marker lands depends on every corner of that area and on where each outline begins.
+
+/// All mask openings on a layer: each grown by half the least width, joined, and shrunk again.
+priv fn whole_mask(s: State, b: pcbnew.board.Board, l: u64) -> pcbnew.parts.Fill {
+    let half = b.mask_min_width / 2
+    let error = b.max_error
+    let order: Vec<(u64, u64)> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Footprint || !pcbnew.board.has(on_mask(b, i), l) || pcbnew.board.is_cell(b, i) || hidden_text(b, i) { continue }
+        if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+        let rank: u64 = if it.kind is .Track | .Arc | .Via { 0 } else if it.fp == NONE { if it.kind == .Zone { 2 } else { 1 } } else {
+            it.fp * 4 + 4 + match it.kind { .Field => 0u64, .Pad => 1, .Zone => 3, _ => 2 }
+        }
+        order.push((rank, i))
+    }
+    order.sort_by { a, z => a.0.cmp(z.0).then(a.1.cmp(z.1)) }
+    let set = kicad_geom.clip.PolySet.new()
+    for o in order {
+        let i = o.1
+        let it = b.items[i]
+        if it.kind == .Zone {
+            let other = kicad_geom.clip.PolySet.new()
+            let sp = on_layer(b, i, l)
+            for k in 0..sp.len {
+                let q = b.geo.prims[sp.first + k]
+                let ring: Vec<kicad_geom.clip.P> = []
+                for e in 0..q.len { ring.push(kicad_geom.clip.P { x: b.geo.pts[q.first + e].x, y: b.geo.pts[q.first + e].y }) }
+                other.add(ring)
+            }
+            set = set.with(.Union, other)
+            continue
+        }
+        let extra = half + mask_extra(b, i)
+        let sp = if it.kind == .Pad { on_layer(b, i, l) } else { face(s, b, i, l) }
+        let own = item_polys(b, i, sp, extra, error)
+        set.append(move own)
+    }
+    let whole = (move set).simplified().grown(-half, .Square, error)
+    let meshes: Vec<pcbnew.triangles.Mesh> = []
+    for poly in whole.polys {
+        let rings: Vec<Vec<pcbnew.geom.P>> = []
+        for ring in poly {
+            let out: Vec<pcbnew.geom.P> = []
+            for p in ring { out.push(pcbnew.geom.pt(p.x, p.y)) }
+            rings.push(move out)
+        }
+        if rings.len() == 1 { for m in move pcbnew.triangles.cut_touching(rings[0]) { meshes.push(move m) } }
+        else if pcbnew.triangles.cut_holed(rings) is .Some(m) { meshes.push(move m) }
+    }
+    pcbnew.parts.fill(meshes)
+}
+
+/// TransformShapeToPolygon with the error outside. `flat` joins the holes to their outlines.
+priv fn item_polys(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i64, error: i64, flat: bool = false) -> kicad_geom.clip.PolySet {
+    if b.items[i].kind == .Pad && b.pads[b.items[i].sub].shape == .Custom { return custom_polys(b, i, sp, extra, error) }
+    let words = b.items[i].kind is .Text | .Field
+    let own = kicad_geom.clip.PolySet.new()
+    for ob in pcbnew.zone_board.drawn_outlines(b, i, sp, if words { 0 } else { extra }, error) {
+        let one = kicad_geom.clip.PolySet.new()
+        for ring in ob.rings { one.add(clip_ring(ring)) }
+        if ob.rings.len() > 1 { one = one.with(.Union, kicad_geom.clip.PolySet.new()) }
+        if ob.gap > 0 { one = one.grown(ob.gap, .Round, error) }
+        if flat && (ob.gap > 0 || ob.rings.len() > 1) { one = (move one).fractured() }
+        own.append(move one)
+    }
+    if words { own = (move own).simplified().grown(extra + error, .Round, error) }
+    move own
+}
+
+/// PAD::TransformShapeToPolygon of a custom pad: the added shapes are joined, then joined to the anchor, turned into
+/// place, and grown or shrunk. The error is added even where the opening is smaller than the copper.
+priv fn custom_polys(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i64, error: i64) -> kicad_geom.clip.PolySet {
+    let (parts, off, at, deg) = pcbnew.zone_board.custom_outlines(b, i, sp, error)
+    let anchor = kicad_geom.clip.PolySet.new()
+    let added = kicad_geom.clip.PolySet.new()
+    for k in 0..parts.len() {
+        let one = kicad_geom.clip.PolySet.new()
+        for ring in parts[k].rings { one.add(clip_ring(ring)) }
+        if parts[k].rings.len() > 1 { one = one.with(.Union, kicad_geom.clip.PolySet.new()) }
+        if parts[k].gap > 0 { one = one.grown(parts[k].gap, .Round, error) }
+        if k == 0 { anchor.append(move one) } else { added.append(move one) }
+    }
+    let whole = if parts.len() > 1 { anchor.with(.Union, (move added).simplified()).fractured() } else { move anchor }
+    let placed = kicad_geom.clip.PolySet.new()
+    for poly in whole.polys {
+        let ring: Vec<kicad_geom.clip.P> = []
+        for p in poly[0] {
+            let q = pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(p.x - off.x, p.y - off.y), deg))
+            ring.push(kicad_geom.clip.P { x: q.x, y: q.y })
+        }
+        placed.add(ring)
+    }
+    placed.grown(extra + error, .Round, error).fractured()
+}
+
+priv fn clip_ring(ring: [pcbnew.polygon.Point]) -> Vec<kicad_geom.clip.P> {
+    let out: Vec<kicad_geom.clip.P> = []
+    for p in ring { out.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+    move out
+}
+
+/// Move the markers of silkscreen over the joined openings to where KiCad has them.
+priv fn settle_whole_mask(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
+    if b.mask_min_width <= 0 { return }
+    let on: Vec<u64> = []
+    let sides: Vec<u64> = []
+    for i in 0..found.len() {
+        let v = found[i]
+        if v.kind != "silk_over_copper" || v.items.len() != 1 || !(v.layer is 5 | 7) || b.items[v.items[0]].plotted_annotation { continue }
+        on.push(i)
+        if !sides.contains(v.layer) { sides.push(v.layer) }
+    }
+    if on.is_empty() { return }
+    let masks = std.tasks.par_map_dynamic(sides, 1, |l: u64| -> pcbnew.parts.Fill { whole_mask(s, b, l - 4) })
+    let rows: [Violation] = found
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
+        let v = rows[i]
+        let own = face(s, b, v.items[0], v.layer)
+        pcbnew.parts.fill_marker(b, v.items[0], own, false, masks[sides.index_of(v.layer) ?? 0], std.num.max(0i64, v.limit)) ?? v.at
+    })
+    for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
+}

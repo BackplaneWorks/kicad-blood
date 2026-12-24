@@ -78,7 +78,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Text { at, .. } => (vec![], vec![*at]),
         Edit::Plate { ends, .. } => (vec![], ends.to_vec()),
         Edit::Sheet { at, size, .. } => (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]]),
-        Edit::SheetPins { id, .. } => (vec![*id], vec![]),
+        Edit::SheetPins { id, .. } | Edit::DropPins { id, .. } => (vec![*id], vec![]),
         Edit::Paste { to, .. } => (vec![], vec![*to]),
         Edit::Unfold { at, label, points, .. } => (vec![], [*at, *label].into_iter().chain(points.iter().copied()).collect()),
         Edit::Wire { points, .. } | Edit::Zone { points, .. } => (vec![], points.clone()),

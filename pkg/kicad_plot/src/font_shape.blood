@@ -21,6 +21,7 @@ struct Shaper {
 priv const LATIN: u64 = 0x6C61746E
 priv const GREEK: u64 = 0x6772656B
 priv const CYRILLIC: u64 = 0x6379726C
+priv const HAN: u64 = 0x68616E69
 
 // The script a character belongs to: 0 for any, nothing for one that is not handled.
 fn script_of(c: u64) -> Option<u64> {
@@ -31,6 +32,11 @@ fn script_of(c: u64) -> Option<u64> {
     if c < 0x370 { return .None }
     if c < 0x400 { return if c == 0x37E || c == 0x385 || c == 0x387 { .Some(0) } else { .Some(GREEK) } }
     if c < 0x530 { return if c >= 0x483 && c <= 0x489 { .None } else { .Some(CYRILLIC) } }
+    if c >= 0x1D00 && c < 0x1DC0 {
+        if c >= 0x1D26 && c <= 0x1D2A || c >= 0x1D5D && c <= 0x1D61 || c >= 0x1D66 && c <= 0x1D6A || c == 0x1DBF { return .Some(GREEK) }
+        return .Some(if c == 0x1D2B || c == 0x1D78 { CYRILLIC } else { LATIN })
+    }
+    if c >= 0x3400 && c < 0x4DC0 || c >= 0x4E00 && c < 0xA000 { return .Some(HAN) }
     if c >= 0x1E00 && c < 0x1F00 { return .Some(LATIN) }
     if c >= 0x1F00 && c < 0x2000 { return .Some(GREEK) }
     if c < 0x2000 || c >= 0x2E00 && c != 0xFFFD { return .None }
@@ -101,7 +107,7 @@ fn FontFile.lookups(f: FontFile, base: u64, script: u64, names: [str]) -> Vec<u6
     if f.u16(sys + 2) != 0xFFFF { picked.push(f.u16(sys + 2)) }
     for i in 0..f.u16(sys + 4) {
         let k = f.u16(sys + 6 + 2 * i)
-        for n in names { if f.u32(list + 2 + 6 * k) == tag_of(n) { picked.push(k) } }
+        for n in names { if !n.is_empty() && f.u32(list + 2 + 6 * k) == tag_of(n) { picked.push(k) } }
     }
     for k in picked {
         let at = list + f.u16(list + 6 + 6 * k)
@@ -147,6 +153,7 @@ fn Shaper.space(mut s: Shaper, f: FontFile, i: u64, kind: u64, at: u64) {
     let p = at
     for bit in 0..8 {
         if (kind >> bit) & 1 == 0 { continue }
+        if bit == 1 { s.cells[i].tall += em_scaled(f.i16(p), s.scale, f.upem) }
         if bit == 2 { s.cells[i].wide += em_scaled(f.i16(p), s.scale, f.upem) }
         if bit >= 4 && f.u16(p) != 0 { s.failed = true }
         p += 2
@@ -475,10 +482,10 @@ fn chars_of(text: str) -> Vec<u64> {
     out
 }
 
-// Characters that Unicode does not take apart and that are no kind of space.
+// Characters that HarfBuzz has no other way to write.
 fn is_whole(c: u64) -> bool {
     for (a, b) in [
-        (0x21u64, 0x7Eu64), (0xA1, 0xAC), (0xAE, 0xBF), (0x391, 0x3A9), (0x3B1, 0x3C9), (0x410, 0x418), (0x41A, 0x438), (0x43A, 0x44F), (0x2010, 0x2010), (0x2012, 0x2027), (0x2030, 0x205E), (0x2070, 0x20CF), (0x2100, 0x2125), (0x2127, 0x2129)
+        (0x20u64, 0x7Eu64), (0xA1, 0xAC), (0xAE, 0xBF), (0x391, 0x3A9), (0x3B1, 0x3C9), (0x410, 0x418), (0x41A, 0x438), (0x43A, 0x44F), (0x2010, 0x2010), (0x2012, 0x2027), (0x2030, 0x205E), (0x2070, 0x20CF), (0x2100, 0x2125), (0x2127, 0x2129)
         (0x212C, 0x2199), (0x219C, 0x21AD), (0x21AF, 0x21CC), (0x21D0, 0x2203), (0x2205, 0x2208), (0x220D, 0x2223), (0x2227, 0x2240), (0x224A, 0x225F)
         (0x2263, 0x226C), (0x2300, 0x2328), (0x232B, 0x2ADB)
     ] { if c >= a && c <= b { return true } }
@@ -486,36 +493,39 @@ fn is_whole(c: u64) -> bool {
 }
 
 /// The letters of a line and their spacing.
-fn SizedFont.shape(s: SizedFont, text: str) -> Vec<Cell> fails { Unsupported } {
+fn SizedFont.shape(s: SizedFont, text: str) -> Vec<Cell> fails { Unsupported } { s.f.shape_at(text, s.asked, (s.asked * s.f.upem + 32768) >> 16, "", false)? }
+
+/// The same at any scale and with a feature more. When `loose`, a character the font does not have
+/// is no reason to give up.
+fn FontFile.shape_at(f: FontFile, text: str, asked: i64, scale: i64, extra: str, loose: bool) -> Vec<Cell> fails { Unsupported } {
     let bad = Unsupported { what: NO_FONT }
     let script: u64 = 0
     let cells: Vec<Cell> = []
     for c in chars_of(text) {
         let .Some(k) = script_of(c) else { fail bad }
         if script == 0 { script = k }
-        let g = s.f.glyph_of(c)
+        let g = f.glyph_of(c)
         // HarfBuzz tries other ways to write what the font does not have, and then its empty box.
-        if g == 0 && !is_whole(c) { fail bad }
+        if g == 0 && !loose && !is_whole(c) { fail bad }
         cells.push(Cell { g, wide: 0, tall: 0, from: cells.len() })
     }
-    let (gsub, _) = s.f.table("GSUB")
-    let (gpos, _) = s.f.table("GPOS")
-    let (kern, _) = s.f.table("kern")
-    let (gdef, _) = s.f.table("GDEF")
-    let kinds = if gdef != 0 && s.f.u16(gdef + 4) != 0 { gdef + s.f.u16(gdef + 4) } else { 0 }
-    let scale = (s.asked * s.f.upem + 32768) >> 16
+    let (gsub, _) = f.table("GSUB")
+    let (gpos, _) = f.table("GPOS")
+    let (kern, _) = f.table("kern")
+    let (gdef, _) = f.table("GDEF")
+    let kinds = if gdef != 0 && f.u16(gdef + 4) != 0 { gdef + f.u16(gdef + 4) } else { 0 }
     let r = Shaper { cells: move cells, base: gsub, places: false, flags: 0, kinds, scale, failed: false }
     if gsub != 0 {
-        r.use_all(s.f, s.f.lookups(gsub, script, ["rvrn"]))
-        r.use_all(s.f, s.f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "abvm", "blwm"]))
+        r.use_all(f, f.lookups(gsub, script, ["rvrn"]))
+        r.use_all(f, f.lookups(gsub, script, ["ltra", "ltrm", "ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt", "abvm", "blwm", extra.clone()]))
     }
-    for i in 0..r.cells.len() { r.cells[i].wide = single_of(single_of(mul_div(s.f.width_of(r.cells[i].g).0, s.asked, 64)) + 512) >> 10 }
+    for i in 0..r.cells.len() { r.cells[i].wide = single_of(single_of(mul_div(f.width_of(r.cells[i].g).0, asked, 64)) + 512) >> 10 }
     if gpos != 0 {
         r.base = gpos
         r.places = true
-        r.use_all(s.f, s.f.lookups(gpos, script, ["kern", "dist", "curs", "calt", "clig", "liga", "rclt", "ccmp", "locl", "rlig"]))
+        r.use_all(f, f.lookups(gpos, script, ["kern", "dist", "curs", "calt", "clig", "liga", "rclt", "ccmp", "locl", "rlig", extra.clone()]))
     }
-    if kern != 0 && s.f.lookups(gpos, script, ["kern"]).is_empty() { r.kern(s.f, kern) }
+    if kern != 0 && f.lookups(gpos, script, ["kern"]).is_empty() { r.kern(f, kern) }
     if r.failed { fail bad }
     r.cells.clone()
 }

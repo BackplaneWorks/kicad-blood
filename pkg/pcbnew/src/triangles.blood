@@ -775,12 +775,23 @@ priv fn cutter(rings: [Vec<pcbnew.geom.P>]) -> Cutter {
 }
 
 /// Cut one outline without holes. `NONE` when KiCad gives up on it.
-pub fn cut(ring: Vec<pcbnew.geom.P>) -> Option<Mesh> {
-    let s = cutter([ring.clone()])
+pub fn cut(ring: Vec<pcbnew.geom.P>) -> Option<Mesh> { cut_holed([ring.clone()]) }
+
+/// Cut an outline and the holes that come after it. Every hole is joined to the outline by a bridge first.
+pub fn cut_holed(rings: Vec<Vec<pcbnew.geom.P>>) -> Option<Mesh> {
+    let s = cutter(rings)
     if s.w <= 0.0 || s.h <= 0.0 { return .Some(Mesh { spots: [], corners: [] }) }
-    let start = s.take(ring, 0)
+    let start = s.take(rings[0], 0)
     if start == NONE || s.prev[start] == s.next[start] { return .Some(Mesh { spots: s.spots.clone(), corners: [] }) }
+    let base = rings[0].len()
+    let holes: Vec<u64> = []
+    for i in 1..rings.len() {
+        let h = s.take(rings[i], base, true)
+        base += rings[i].len()
+        if h != NONE && s.prev[h] != s.next[h] { holes.push(h) }
+    }
     s.given = s.id.len()
+    start = s.bridge_all(start, holes)
     let v = s.thin(start)
     if v != NONE { start = v }
     s.thread(start)
@@ -792,6 +803,183 @@ pub fn cut(ring: Vec<pcbnew.geom.P>) -> Option<Mesh> {
     .Some(Mesh { spots: s.spots.clone(), corners })
 }
 
+/// Join the holes to the outline from left to right, each at its leftmost corner.
+fn Cutter.bridge_all(mut s: Cutter, outer: u64, holes: [u64]) -> u64 {
+    let left: Vec<u64> = []
+    for h in holes {
+        let best = h
+        let p = s.next[h]
+        while p != h {
+            if s.x[p] < s.x[best] || (s.x[p] == s.x[best] && s.y[p] < s.y[best]) { best = p }
+            p = s.next[p]
+        }
+        left.push(best)
+    }
+    left.sort_by { a, b => s.x[a].to_i64().cmp(s.x[b].to_i64()) }
+    let start = outer
+    for h in left {
+        let m = s.bridge_from(h, start)
+        if m == NONE { continue }
+        let back = s.split(m, h)
+        let _ = s.merge_twins(back, s.next[back])
+        start = s.merge_twins(m, s.next[m])
+    }
+    start
+}
+
+/// Drop corners equal to the one before, from `from` up to `upto`.
+fn Cutter.merge_twins(mut s: Cutter, from: u64, upto: u64) -> u64 {
+    let p = from
+    let end = upto
+    loop {
+        let again = false
+        if s.same(p, s.next[p]) {
+            let gone = s.next[p]
+            if gone == end { end = p }
+            s.remove(gone)
+            if p == s.next[p] { return p }
+            p = s.prev[p]
+            again = true
+        } else { p = s.next[p] }
+        if !again && p == end { break }
+    }
+    end
+}
+
+/// The corner of the outline that the leftmost corner of a hole can be joined to.
+fn Cutter.bridge_from(s: Cutter, hole: u64, outer: u64) -> u64 {
+    let hx = s.x[hole]
+    let hy = s.y[hole]
+    let qx = 0.0
+    let m = NONE
+    let p = outer
+    loop {
+        let n = s.next[p]
+        if hy <= s.y[p] && hy >= s.y[n] && s.y[n] != s.y[p] {
+            let x = s.x[p] + (hy - s.y[p]) * (s.x[n] - s.x[p]) / (s.y[n] - s.y[p])
+            if x <= hx && (m == NONE || x > qx) {
+                qx = x
+                if x == hx {
+                    if hy == s.y[p] { return p }
+                    if hy == s.y[n] { return n }
+                }
+                m = if s.x[p] < s.x[n] { p } else { n }
+            }
+        }
+        p = n
+        if p == outer { break }
+    }
+    if m == NONE || hx == qx { return m }
+    let stop = m
+    let mx = s.x[m]
+    let my = s.y[m]
+    let least = 0.0
+    let any = false
+    p = m
+    loop {
+        let x = s.x[p]
+        let y = s.y[p]
+        if hx >= x && x >= mx && hx != x {
+            let held = if hy < my { wound(hx, hy, mx, my, x, y) && wound(mx, my, qx, hy, x, y) && wound(qx, hy, hx, hy, x, y) }
+                else { wound(qx, hy, mx, my, x, y) && wound(mx, my, hx, hy, x, y) && wound(hx, hy, qx, hy, x, y) }
+            if held {
+                let t = (hy - y).abs() / (hx - x)
+                if s.inward(p, hole) && (!any || t < least || (t == least && (x > s.x[m] || (x == s.x[m]
+                    && s.turn(s.prev[m], m, s.prev[p]) < 0.0 && s.turn(s.next[p], m, s.next[m]) < 0.0)))) {
+                    m = p
+                    least = t
+                    any = true
+                }
+            }
+        }
+        p = s.next[p]
+        if p == stop { break }
+    }
+    m
+}
+
+priv fn wound(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) >= 0.0 }
+
+fn Mesh.area(m: Mesh) -> f64 {
+    let sum = 0.0
+    let k: u64 = 0
+    while k + 2 < m.corners.len() {
+        sum += twice([m.spots[m.corners[k]], m.spots[m.corners[k + 1]], m.spots[m.corners[k + 2]]]).abs()
+        k += 3
+    }
+    sum
+}
+
+priv fn twice(r: [pcbnew.geom.P]) -> f64 {
+    let sum = 0.0
+    for i in 0..r.len() {
+        let a = r[i]
+        let b = r[if i + 1 == r.len() { 0 } else { i + 1 }]
+        sum += (a.x + b.x).to_f64() * (a.y - b.y).to_f64()
+    }
+    sum
+}
+
+/// Cut an outline. One that touches itself comes out with triangles over each other, so it is taken apart first.
+pub fn cut_touching(ring: Vec<pcbnew.geom.P>) -> Vec<Mesh> {
+    let whole = twice(ring).abs()
+    if cut(ring) is .Some(m) {
+        let share = if whole > 0.0 { m.area() / whole } else { 1.0 }
+        if share >= 0.99 && share <= 1.01 { return [move m] }
+    }
+    let out: Vec<Mesh> = []
+    for part in apart(ring) { if cut(part) is .Some(m) { out.push(m) } }
+    move out
+}
+
+/// Split an outline wherever one of its corners lies on one of its sides, unless that sets a hole free.
+priv fn apart(ring: Vec<pcbnew.geom.P>) -> Vec<Vec<pcbnew.geom.P>> {
+    let parts: Vec<Vec<pcbnew.geom.P>> = [ring.clone()]
+    let at: u64 = 0
+    while at < parts.len() {
+        while touching(parts[at]) is .Some((v, e)) {
+            let r = parts[at].clone()
+            parts[at] = run(r, (e + 1) % r.len(), v)
+            parts.push(run(r, v, e))
+        }
+        at += 1
+    }
+    move parts
+}
+
+priv fn run(r: [pcbnew.geom.P], from: u64, to: u64) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    let k = from
+    loop {
+        out.push(r[k])
+        if k == to { break }
+        k = (k + 1) % r.len()
+    }
+    move out
+}
+
+/// The first corner on a side, and that side.
+priv fn touching(r: Vec<pcbnew.geom.P>) -> Option<(u64, u64)> {
+    let n = r.len()
+    if n < 4 { return .None }
+    for v in 0..n {
+        let p = r[v]
+        for e in 0..n {
+            if e == v || e == (v + n - 1) % n { continue }
+            let a = r[e]
+            let b = r[(e + 1) % n]
+            if p == a || p == b || p.x < std.num.min(a.x, b.x) - 1 || p.x > std.num.max(a.x, b.x) + 1 || p.y < std.num.min(a.y, b.y) - 1 || p.y > std.num.max(a.y, b.y) + 1 { continue }
+            if pcbnew.parts.away(a, b, p) != 0 { continue }
+            let one = run(r, (e + 1) % n, v)
+            let two = run(r, v, e)
+            if one.len() < 3 || two.len() < 3 { continue }
+            let (x, y) = (twice(one), twice(two))
+            if x != 0.0 && y != 0.0 && (x > 0.0) == (twice(r) > 0.0) && (y > 0.0) == (twice(r) > 0.0) { return .Some((v, e)) }
+        }
+    }
+    .None
+}
+
 /// A zone's fill on one layer.
 pub fn cut_fill(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Vec<Mesh> {
     let out: Vec<Mesh> = []
@@ -799,7 +987,7 @@ pub fn cut_fill(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Vec<Mesh> {
         let q = g.prims[x.first + k]
         let ring: Vec<pcbnew.geom.P> = []
         for e in 0..q.len { ring.push(g.pts[q.first + e]) }
-        if cut(ring) is .Some(m) { out.push(m) }
+        for m in move cut_touching(ring) { out.push(move m) }
     }
     move out
 }

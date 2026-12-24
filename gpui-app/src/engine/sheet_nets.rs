@@ -18,6 +18,8 @@ pub(super) struct SheetNets {
     pub(super) buses: Vec<(Vec<u64>, Vec<String>)>,
     /// The nets in each of those as the sheet's labels have them.
     inside: Vec<Vec<String>>,
+    /// Every net of the project.
+    all: Vec<String>,
     /// What each of those is called, on its sheet and in the project.
     bus_names: Vec<[String; 2]>,
     /// Each bus entry with its net.
@@ -159,6 +161,19 @@ fn vector(name: &str) -> Option<Vec<String>> {
     (a.abs_diff(b) < 4096).then(|| (a.min(b)..=a.max(b)).map(|n| format!("{prefix}{n}{suffix}")).collect())
 }
 
+/// The pattern for all the nets of a bus.
+fn of_bus(name: &str) -> String {
+    match name.find(['[', '{']) {
+        Some(i) if name[i..].starts_with('[') => format!("{}*", &name[..i]),
+        Some(i) => format!("{}.*", name[..i].trim_end_matches(['.', ':'])),
+        None => name.to_owned(),
+    }
+}
+#[test]
+fn a_bus_has_one_pattern() {
+    assert_eq!(["/D[0..7]", "/a/USB{DP DM}", "/X"].map(of_bus), ["/D*", "/a/USB.*", "/X"]);
+}
+
 /// What the project calls its nets, and the name of this copy of the sheet as it stands in them.
 #[derive(Default)]
 struct Project {
@@ -249,6 +264,9 @@ impl Doc {
             let name = self.project.clone();
             let sheet = SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())?;
             let mut found = SheetNets { key, ..Default::default() };
+            if let Some(nets) = netlist.as_ref().and_then(|n| n.get("nets")) {
+                found.all = nets.all("net").filter_map(|n| n.get("name")).map(|n| n.arg(0)).filter(|n| !n.is_empty()).collect();
+            }
             let ones = one_each(&sheet, known.as_ref());
             self.find_buses(&tree, &sheet, &ones, known.as_ref(), &mut found);
             for (uuid, net) in ones {
@@ -265,6 +283,35 @@ impl Doc {
             self.sheet_nets = found;
         }
         Ok(&self.sheet_nets)
+    }
+    pub(super) fn class_net(&mut self, id: u64) -> R<Option<String>> {
+        let t = self.get(id)?;
+        if self.kind != KB_DOC_SCHEMATIC {
+            let net = matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE | KB_ITEM_GRAPHIC).then(|| self.text_at(t.net_off, t.net_len)).transpose()?;
+            return Ok(net.filter(|n| !n.is_empty()).map(str::to_owned));
+        }
+        if matches!(t.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET) {
+            return Ok(None);
+        }
+        let nets = self.sheet_nets()?;
+        if let Some(i) = nets.buses.iter().position(|b| b.0.contains(&id)) {
+            return Ok(Some(of_bus(&nets.bus_names[i][0])));
+        }
+        if t.kind == KB_ITEM_SHEET_PIN {
+            return Ok(nets.sheet_pins.get(&(t.uuid_hi, t.uuid_lo)).filter(|p| !p.1).and_then(|p| p.0.first().cloned()));
+        }
+        Ok(nets.of.get(&id).or_else(|| nets.entries.iter().find(|e| e.0 == id).map(|e| &e.1)).cloned())
+    }
+    pub(super) fn all_nets(&mut self) -> R<Vec<String>> {
+        let mut out: Vec<String> = if self.kind == KB_DOC_SCHEMATIC {
+            let nets = self.sheet_nets()?;
+            nets.all.iter().chain(nets.items.keys()).cloned().collect()
+        } else {
+            self.items.iter().filter(|t| t.net_len > 0).map(|t| self.text_at(t.net_off, t.net_len).map(str::to_owned)).collect::<R<_>>()?
+        };
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
     pub(super) fn sheet_net(&mut self, id: u64) -> R<Option<String>> {
         Ok(self.sheet_nets()?.of.get(&id).cloned())

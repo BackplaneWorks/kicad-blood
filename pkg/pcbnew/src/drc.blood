@@ -42,6 +42,8 @@ pub struct State {
     pub pours: Vec<pcbnew.boxes.Tree>
     fills: Vec<Slot>
     fill_index: Map<u64, u64>
+    marker_index: Map<u64, u64> = Map.new()
+    marker_fills: Vec<pcbnew.parts.Fill> = []
     width_index: Vec<WidthLayer> = []
     surface_rows: Vec<Vec<Violation>> = []
     surface_sight: Vec<u8> = []
@@ -327,8 +329,8 @@ priv fn indexed_geometry(mut b: pcbnew.board.Board, project: str, dru: str,
             if extra != 0 {
                 let front = on_layer(b, i, 1)
                 let back = on_layer(b, i, 3)
-                pair.0 = opened(mut b, front, extra)
-                pair.1 = if back.first == front.first { pair.0 } else { opened(mut b, back, extra) }
+                pair.0 = opened(mut b, i, front, extra)
+                pair.1 = if back.first == front.first { pair.0 } else { opened(mut b, i, back, extra) }
             }
         }
         s.mouths.push(pair)
@@ -856,7 +858,12 @@ priv fn silk_order_changed(s: State, b: pcbnew.board.Board, c: Change, area: pcb
     let layers = 0u64
     for i in c.items {
         if b.items[i].kind == .Footprint { return true }
-        layers |= b.items[i].layers | on_mask(b,i)
+        // With a minimum web the marker comes from a triangulation of
+        // all openings on the side. Even a distant opening can change
+        // the first triangle visited for a stationary silk item.
+        let mask = on_mask(b,i)
+        if b.mask_min_width > 0 && mask != 0 { return true }
+        layers |= b.items[i].layers | mask
     }
     let custom = pcbnew.rules.has_rules(s.rules,.Silk)
     for side in 0..2 {
@@ -864,7 +871,21 @@ priv fn silk_order_changed(s: State, b: pcbnew.board.Board, c: Change, area: pcb
             if !pcbnew.board.has(layers,l) { continue }
             if !custom && !(l is 5 | 7) && !(b.mask_min_width <= 0 && (l is 1 | 3)) { continue }
             let bounds = tree_bounds(s,b,l)
-            if area.x0 <= bounds.x0 || area.x1 >= bounds.x1 || area.y0 <= bounds.y0 || area.y1 >= bounds.y1 { return true }
+            if area.x0 > bounds.x0 && area.x1 < bounds.x1 && area.y0 > bounds.y0 && area.y1 < bounds.y1 { continue }
+            if c.items.len() != 1 { return true }
+            let i = c.items[0]
+            let it = b.items[i]
+            if !(it.kind is .Track | .Via) { return true }
+            // A long track can cross a bound while its only leaf stays
+            // inside. The old box is contained in area, so these shifts
+            // bracket every possible previous position of the leaf.
+            let lo = pcbnew.geom.pt(area.x0-it.bb.x0,area.y0-it.bb.y0)
+            let hi = pcbnew.geom.pt(area.x1-it.bb.x1,area.y1-it.bb.y1)
+            for leaf in item_leaves(s,b,i,l) {
+                let a = middle(pcbnew.geom.box_slide(leaf.bb,lo))
+                let z = middle(pcbnew.geom.box_slide(leaf.bb,hi))
+                if a.x <= bounds.x0 || z.x >= bounds.x1 || a.y <= bounds.y0 || z.y >= bounds.y1 { return true }
+            }
         }
     }
     false
@@ -2703,7 +2724,17 @@ priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i
     pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
 }
 
-priv fn opened(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
+priv fn opened(mut b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
+    let form = b.pads[b.items[i].sub].shape
+    if (extra != 0 && form == .Custom) || (extra > 0 && (form is .Trapezoid | .Chamfered)) {
+        let first = b.geo.prims.len()
+        for poly in item_polys(b, i, sp, extra, b.max_error, true).polys {
+            let f = b.geo.pts.len()
+            for p in poly[0] { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+            let _ = b.geo.seal(f, 0, true, true)
+        }
+        return pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
+    }
     if sp.len > 1 && extra < 0 { return inset_aperture(mut b, sp, -extra) }
     let first = b.geo.prims.len()
     for k in sp.first..sp.first + sp.len {

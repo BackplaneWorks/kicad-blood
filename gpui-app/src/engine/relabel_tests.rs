@@ -117,6 +117,11 @@ fn labels_and_buses_of_a_sheet() {
     }
     println!("swapped {steps} kinds");
     fs::write(out.join("swapped.kicad_sch"), doc.text().unwrap()).unwrap();
+    // Labels that changed places may name another bus.
+    for _ in 0..std::mem::take(&mut steps) {
+        doc.undo().unwrap();
+    }
+    assert!(doc.text().unwrap() == was);
     let mut nets = 0;
     for bus in of(&mut doc, &["bus"]) {
         let Ok((at, inside)) = doc.bus_nets(bus, [0., 0.]) else { continue };

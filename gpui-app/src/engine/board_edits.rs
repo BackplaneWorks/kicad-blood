@@ -750,6 +750,15 @@ impl Doc {
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
             Edit::Sheet { at, size, name, file, pages } if !board => batch = self.draw_sheet(*at, *size, name, file, pages)?,
             Edit::SheetPin { at, name, shape } if !board => batch = self.sheet_pin(*at, name, shape)?,
+            Edit::DropPins { id, names } if !board => {
+                let mut n = self.expression(self.get(*id)?)?;
+                let had = n.items().len();
+                n.items_mut().retain(|c| c.key() != "pin" || !names.contains(&c.arg(0)));
+                if n.items().len() == had {
+                    return Err("The sheet has no such pin".into());
+                }
+                batch.put.push(n);
+            }
             Edit::SheetPins { id, labels } if !board => batch = self.sheet_pins(*id, labels)?,
             Edit::Graphic { shape, .. } if !board => batch = self.sheet_shape(shape)?,
             Edit::ChangeText { ids, to, grid } if !board => batch = self.change_texts(ids, *to, *grid)?,

@@ -1,0 +1,242 @@
+/// Keeps accents a pixel away from the letters they stand on, and tildes tall enough to see, as
+/// FreeType's auto-hinter does since 2.14.
+namespace kicad_plot
+
+// What is done for a character, as in the table.
+priv const GO_UP: u64 = 1
+priv const GO_DOWN: u64 = 2
+priv const GO_UP_2: u64 = 4
+priv const GO_DOWN_2: u64 = 8
+priv const TILDE_TOP: u64 = 0x10
+priv const TILDE_LOW: u64 = 0x20
+priv const TILDE_TOP_2: u64 = 0x40
+priv const TILDE_LOW_2: u64 = 0x80
+priv const NO_BIG_TOP: u64 = 0x100
+priv const NO_BIG_LOW: u64 = 0x200
+priv const NO_SMALL_TOP: u64 = 0x400
+priv const NO_SMALL_LOW: u64 = 0x800
+priv const ANY_HEIGHT: u64 = 0x1000
+
+fn Hints.is_speck(h: Hints, r: u64) -> bool {
+    let p = h.rings[r]
+    h.dots[h.dots[p].next].next == p
+}
+
+/// Notes how far up and down each ring goes.
+fn Hints.measure_rings(mut h: Hints) {
+    for r in 0..h.rings.len() {
+        let (lo, hi) = (FAR, -FAR)
+        if !h.is_speck(r) {
+            for i in h.rings[r]..h.dots[h.rings[r]].prev + 1 {
+                lo = low(lo, h.dots[i].at[1])
+                hi = high(hi, h.dots[i].at[1])
+            }
+        }
+        h.lows[r] = lo
+        h.highs[r] = hi
+    }
+}
+
+fn Hints.shift_ring(mut h: Hints, r: u64, by: i64) {
+    for i in h.rings[r]..h.dots[h.rings[r]].prev + 1 { h.dots[i].at[1] += by }
+}
+
+// Moves the rings wholly above a height, or below it.
+fn Hints.shift_rings(mut h: Hints, top: bool, limit: i64, by: i64) {
+    for r in 0..h.rings.len() {
+        if h.lows[r] >= h.highs[r] { continue }
+        if if top { h.lows[r] > limit } else { h.highs[r] < limit } { h.shift_ring(r, if top { by } else { -by }) }
+    }
+}
+
+fn Hints.end_ring(h: Hints, top: bool) -> u64 {
+    let best: u64 = 0
+    let (lo, hi) = (FAR, -FAR)
+    for r in 0..h.rings.len() {
+        let (a, b) = (h.lows[r], h.highs[r])
+        if if top { b > hi || b == hi && a > lo } else { a < lo || a == lo && b < hi } {
+            lo = a
+            hi = b
+            best = r
+        }
+    }
+    best
+}
+
+fn Hints.next_ring(h: Hints, top: bool) -> u64 {
+    if h.rings.len() < 3 { return 0 }
+    let end = h.end_ring(top)
+    let best: u64 = 0
+    let to = if top { -FAR } else { FAR }
+    for r in 0..h.rings.len() {
+        if r == end { continue }
+        if if top { h.highs[r] > to && h.lows[r] < h.lows[end] } else { h.lows[r] < to && h.highs[r] > h.highs[end] } {
+            to = if top { h.highs[r] } else { h.lows[r] }
+            best = r
+        }
+    }
+    best
+}
+
+// Makes a tilde taller when its waves are lower than a pixel, and says by how much.
+fn Hints.stretch_tilde(mut h: Hints, ring: u64, top: bool) -> i64 {
+    let (lo, hi) = (h.lows[ring], h.highs[ring])
+    if lo == hi { return 0 }
+    let height = hi - lo
+    let least: i64 = 0
+    let taken = false
+    let start = h.rings[ring]
+    let end = h.dots[start].prev + 1
+    for i in start..end {
+        let p = h.dots[i]
+        let y = p.at[1]
+        let (b, a) = (h.dots[p.prev], h.dots[p.next])
+        if p.flags & CONTROL != 0 || b.at[1] != y || a.at[1] != y || y == lo || y == hi || b.flags & CONTROL == 0 || a.flags & CONTROL == 0 { continue }
+        while b.flags & CONTROL != 0 { b = h.dots[b.prev] }
+        while a.flags & CONTROL != 0 { a = h.dots[a.next] }
+        let size = if a.at[1] > y && b.at[1] > y { y - lo } else if a.at[1] < y && b.at[1] < y { hi - y } else { continue }
+        if size < height / 8 { continue }
+        if !taken || size < least {
+            taken = true
+            least = size
+        }
+    }
+    // It stays as it is made here.
+    let limit = lo
+    for r in 0..h.rings.len() {
+        if h.lows[r] >= h.highs[r] || !(if top { h.lows[r] >= limit } else { h.highs[r] <= limit }) { continue }
+        for i in h.rings[r]..h.dots[h.rings[r]].prev + 1 { h.dots[i].flags |= SKIP | if h.dots[i].flags & CONTROL == 0 { TOUCHED << 1 } else { 0 } }
+    }
+    let want = least + 64
+    if height >= want { return 0 }
+    let base = if top { lo } else { hi }
+    for i in start..end { h.dots[i].at[1] = (h.dots[i].at[1] - base) * want / height + base }
+    want - height
+}
+
+// Puts a tilde on the grid, by its middle when it is low, and says how far that moved it.
+fn Hints.align_tilde(mut h: Hints, ring: u64, top: bool) -> i64 {
+    let (lo, hi) = (FAR, -FAR)
+    for i in h.rings[ring]..h.dots[h.rings[ring]].prev + 1 {
+        lo = low(lo, h.dots[i].at[1])
+        hi = high(hi, h.dots[i].at[1])
+    }
+    let edge = if top { lo } else { hi }
+    let by = pixel(edge) - edge
+    if hi - lo < 192 { by += (if top { 1 } else { -1 }) * ((pixel(hi - lo) - (hi - lo)) / 2) }
+    h.shift_ring(ring, by)
+    by
+}
+
+/// Makes tildes ready, before the edges are looked for.
+fn Hints.ready_tildes(mut h: Hints, what: u64) {
+    if what & (TILDE_TOP | TILDE_LOW | TILDE_TOP_2 | TILDE_LOW_2) == 0 { return }
+    h.measure_rings()
+    if what & TILDE_TOP_2 != 0 {
+        let r = h.next_ring(true)
+        let by = h.stretch_tilde(r, true)
+        by += h.align_tilde(r, true)
+        h.shift_rings(true, h.lows[r], by)
+    }
+    if what & TILDE_LOW_2 != 0 {
+        let r = h.next_ring(false)
+        let by = h.stretch_tilde(r, false)
+        by -= h.align_tilde(r, false)
+        h.shift_rings(false, h.highs[r], by)
+    }
+    for (bit, top) in [(TILDE_TOP, true), (TILDE_LOW, false)] {
+        if what & bit == 0 { continue }
+        let r = h.end_ring(top)
+        let _ = h.stretch_tilde(r, top)
+        let _ = h.align_tilde(r, top)
+    }
+}
+
+// The shared heights of the top and bottom of large or small letters.
+fn Axis.letter_ends(a: Axis, large: bool) -> Option<(i64, i64)> {
+    let (top, end) = if large { (TOP, BOTTOM) } else { (X_HEIGHT, SMALL_BOTTOM) }
+    let (hi, lo): (Option<i64>, Option<i64>) = (.None, .None)
+    for b in a.blues {
+        if b.flags & ACTIVE == 0 { continue }
+        if hi is .None && b.flags & top != 0 { hi = .Some(b.shoot_cur) }
+        if lo is .None && b.flags & end != 0 { lo = .Some(b.shoot_cur) }
+    }
+    .Some((hi?, lo?))
+}
+
+/// Leaves out the heights of accents that are part of a letter, and says how tall an accent is at
+/// most.
+fn Hints.ready_accents(mut h: Hints, a: Axis, what: u64) -> i64 {
+    if what == 0 { return 0 }
+    let (large, small) = (a.letter_ends(true), a.letter_ends(false))
+    for (ends, no_top, no_low) in [(large, NO_BIG_TOP, NO_BIG_LOW), (small, NO_SMALL_TOP, NO_SMALL_LOW)] {
+        let .Some(t) = ends else { continue }
+        let seventh = (t.0 - t.1) / 7 + 16
+        for i in 0..h.sides[1].edges.len() {
+            let y = h.sides[1].edges[i].pos
+            if what & no_top != 0 && y > t.0 + seventh || what & no_low != 0 && y < t.1 - seventh { h.sides[1].edges[i].flags |= NO_BLUE }
+        }
+    }
+    if what & ANY_HEIGHT != 0 { return 0 }
+    if small is .Some(t) { return 2 * (t.0 - t.1) / 3 }
+    if large is .Some(t) { return (t.0 - t.1) / 2 }
+    mul_fix(h.upem * 4 / 10, a.scale)
+}
+
+// Whether a ring is above, below or in the width of the others.
+fn Hints.overlaps(h: Hints, ring: u64) -> bool {
+    let (a0, a1, b0, b1) = (FAR, -FAR, FAR, -FAR)
+    for r in 0..h.rings.len() {
+        if h.is_speck(r) { continue }
+        for i in h.rings[r]..h.dots[h.rings[r]].prev + 1 {
+            let x = h.dots[i].at[0]
+            if r == ring {
+                a0 = low(a0, x)
+                a1 = high(a1, x)
+            } else {
+                b0 = low(b0, x)
+                b1 = high(b1, x)
+            }
+        }
+    }
+    b0 <= a1 && a1 <= b1 || b0 <= a0 && a0 <= b1 || a1 >= b1 && a0 <= b0
+}
+
+/// Moves accents away from their letter, after all else is done.
+fn Hints.part_accents(mut h: Hints, what: u64, tallest: i64) {
+    let n = h.rings.len()
+    if what & (GO_UP | GO_DOWN) != 0 && n >= 2 || what & (GO_UP_2 | GO_DOWN_2) != 0 && n >= 3 { h.measure_rings() } else { return }
+    if what & GO_UP != 0 || what & GO_UP_2 != 0 && n >= 3 { if !h.part_side(what & GO_UP_2 != 0, what & GO_UP != 0, what & TILDE_TOP != 0, what & TILDE_TOP_2 != 0, true, tallest) { return } }
+    if what & GO_DOWN != 0 || what & GO_DOWN_2 != 0 && n >= 3 { let _ = h.part_side(what & GO_DOWN_2 != 0, what & GO_DOWN != 0, what & TILDE_LOW != 0, what & TILDE_LOW_2 != 0, false, tallest) }
+}
+
+// One side of a letter; false when nothing more is to be done to it.
+fn Hints.part_side(mut h: Hints, second: bool, first: bool, tilde: bool, tilde_2: bool, top: bool, tallest: i64) -> bool {
+    let ring = if second { h.next_ring(top) } else { h.end_ring(top) }
+    if !h.overlaps(ring) { return false }
+    let (lo, hi) = (h.lows[ring], h.highs[ring])
+    let height = hi - lo
+    if height > tallest { return false }
+    let gap: i64 = 64
+    for r in 0..h.rings.len() {
+        if r == ring { continue }
+        let (a, b) = (h.lows[r], h.highs[r])
+        if top && a < lo { gap = low(gap, lo - b) }
+        if !top && b > hi { gap = low(gap, a - hi) }
+    }
+    let by = 64 - gap
+    let center: i64 = 0
+    if tilde || tilde_2 {
+        let t = if first || tilde_2 { ring } else { h.end_ring(top) }
+        let tall = h.highs[t] - h.lows[t]
+        let at = if top { lo + by } else { hi - by }
+        if second && tilde { at += if top { height } else { -height } }
+        if at % 64 == 0 && tall < 192 { center = (pixel(tall) - tall) / 2 }
+    }
+    let all = by + if first && tilde || second && tilde_2 { center } else { 0 }
+    if all == 0 || all < -2 || all > 66 && by > 66 { return true }
+    let limit = if top { lo - height / 8 } else { hi + height / 8 }
+    h.shift_rings(top, limit, by)
+    if second && tilde { h.shift_rings(top, if top { limit + height } else { limit - height }, center) }
+    true
+}

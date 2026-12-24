@@ -71,8 +71,9 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         let selected = args.len() == 3 && args[1] == "--variant"
-        if !selected && args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify" || args[2] == "route-all") {
-            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile", args[2] == "route-verify", args[2] == "route-all")
+        if !selected && (args.len() == 3 || args.len() == 4) && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify" || args[2] == "route-all") {
+            let layers = if args.len() == 4 { std.num.parse_u64(args[3]) ?? return 2 } else { 0u64 }
+            return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile", args[2] == "route-verify", args[2] == "route-all", layers)
         }
         if args.len() == 4 && args[2] == "repeat-job" {
             return drc_probe.dirty.repeat_job(args[0], args[1], args[3])
@@ -580,9 +581,13 @@ test "route snapshot detects movement of arc geometry without moving its item" {
 /// complete check uses independently rebuilt indexes and connectivity.
 /// With route-verify, replay each accepted move on a separately parsed board
 /// and compare the cumulative report before the next move can hide an error.
+/// An optional fourth argument precomputes zone markers for a decimal
+/// layer mask (1 front, 5 both faces, 6148914691236517205 all copper).
+/// The #warm time is separate from the edit samples. Independent reference
+/// checks always triangulate on demand.
 /// route-all includes rejected moves via full preparation. Reparse to
 /// restore authored nets before propagating the new contact graph.
-pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fallback: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fallback: bool, layers: u64 = 0) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 10
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -591,6 +596,12 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fa
     let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
     if !drc_probe.check.settings(mut b, project, base, text) { return 5 }
     let s = pcbnew.drc.prepare(mut b, project, dru)
+    if layers != 0 {
+        let start = std.sys.Clock.now()
+        let n = pcbnew.drc.warm_zone_markers(mut s,b,layers)
+        let elapsed = std.sys.Clock.now() - start
+        std.sys.Stdio.write_out("#warm layers $layers fills $n ns $elapsed\n") catch { std.sys.IoError { .. } => { return 3 } }
+    }
     let old = pcbnew.drc.check(s, b, .None).found
     let zero = std.sys.Clock.now()
     let slow = zero - zero
@@ -636,6 +647,7 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fa
             if !drc_probe.check.settings(mut b, project, base, text) { return 5 }
             for edit in history { nudge(mut b,edit.0,edit.1) }
             s = pcbnew.drc.prepare(mut b,project,dru)
+            if layers != 0 { let _ = pcbnew.drc.warm_zone_markers(mut s,b,layers) }
             old = pcbnew.drc.check(s,b,.None).found
             let cost = std.sys.Clock.now() - rebuild
             detail.push_str("#fallback item $i rebuild_ns $cost")
@@ -648,6 +660,11 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fa
             let partial = pcbnew.drc.check(s, b, change).found
             let total = std.sys.Clock.now() - start
             if profile {
+                for v in partial {
+                    if v.items.len() == 2 && b.items[v.items[1]].kind == .Zone {
+                        detail.push_str("#zone $moves ${v.kind} ${v.items[1]} ${v.layer}\n")
+                    }
+                }
                 // Replay serially outside the measured update and parallel check.
                 let begin = std.sys.Clock.now()
                 let plan = pcbnew.drc.schedule(s, b, change)

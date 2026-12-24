@@ -992,6 +992,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Sheet { .. } => "Draw sheet",
         Edit::SheetPin { .. } => "Add sheet pin",
         Edit::SheetPins { .. } => "Add sheet pins",
+        Edit::DropPins { .. } => "Clean up sheet pins",
         Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
@@ -1118,6 +1119,12 @@ impl Session for Doc {
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)
+    }
+    fn class_net(&mut self, id: u64) -> R<Option<String>> {
+        Doc::class_net(self, id)
+    }
+    fn all_nets(&mut self) -> R<Vec<String>> {
+        Doc::all_nets(self)
     }
     fn bus_nets(&mut self, id: u64, near: XY) -> R<(XY, Vec<String>)> {
         Doc::bus_nets(self, id, near)
