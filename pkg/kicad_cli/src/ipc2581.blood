@@ -12,6 +12,13 @@ pub struct Ipc2581Options {
     pub include_refdes: bool = true
 }
 
+pub struct Ipc2581Config {
+    pub precision: u64 = 6
+    pub include_nets: bool = true
+    pub include_refdes: bool = true
+    pub bom_rev: str = ""
+}
+
 @derive(Copy)
 priv struct Seg2 { x1: i64, y1: i64, x2: i64, y2: i64 }
 
@@ -45,8 +52,12 @@ priv fn fmt_mm(nm: i64, prec: u64) -> str {
 }
 
 priv fn xform(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_cli.model.Pt {
-    if angle_mdeg == 0 { return kicad_cli.model.Pt { x: ox + lx, y: oy + ly } }
-    let rad = (angle_mdeg.to_f64() / 1000.0) * 3.141592653589793 / 180.0
+    let m = norm_deg_mdeg(angle_mdeg)
+    if m == 0 { return kicad_cli.model.Pt { x: ox + lx, y: oy + ly } }
+    if m == 90000 { return kicad_cli.model.Pt { x: ox + ly, y: oy - lx } }
+    if m == 180000 { return kicad_cli.model.Pt { x: ox - lx, y: oy - ly } }
+    if m == 270000 { return kicad_cli.model.Pt { x: ox - ly, y: oy + lx } }
+    let rad = (m.to_f64() / 1000.0) * 3.141592653589793 / 180.0
     let c = std.f64.cos(rad)
     let s = std.f64.sin(rad)
     let nx = lx.to_f64() * c + ly.to_f64() * s
@@ -59,8 +70,12 @@ priv fn xform(ox: i64, oy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> kicad_cli.
 priv fn xform_inv(ox: i64, oy: i64, angle_mdeg: i64, wx: i64, wy: i64) -> kicad_cli.model.Pt {
     let dx = wx - ox
     let dy = wy - oy
-    if angle_mdeg == 0 { return kicad_cli.model.Pt { x: dx, y: dy } }
-    let rad = (-angle_mdeg.to_f64() / 1000.0) * 3.141592653589793 / 180.0
+    let m = norm_deg_mdeg(angle_mdeg)
+    if m == 0 { return kicad_cli.model.Pt { x: dx, y: dy } }
+    if m == 90000 { return kicad_cli.model.Pt { x: -dy, y: dx } }
+    if m == 180000 { return kicad_cli.model.Pt { x: -dx, y: -dy } }
+    if m == 270000 { return kicad_cli.model.Pt { x: dy, y: -dx } }
+    let rad = (-m.to_f64() / 1000.0) * 3.141592653589793 / 180.0
     let c = std.f64.cos(rad)
     let s = std.f64.sin(rad)
     let nx = dx.to_f64() * c + dy.to_f64() * s
@@ -151,21 +166,41 @@ priv fn fp_part_name(fp: kicad_cli.model.Footprint) -> str {
     if fp.value.is_empty() { base } else { "${base}_${fp.value}" }
 }
 
-priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (bool, i64, i64, bool) {
+priv fn snap_arc_center(cx: f64, cy: f64, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (f64, f64) {
     let ax = x1.to_f64(); let ay = y1.to_f64()
     let bx = mx.to_f64(); let by = my.to_f64()
-    let cx = x2.to_f64(); let cy = y2.to_f64()
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    let ex = x2.to_f64(); let ey = y2.to_f64()
+    for grid in [100.0f64, 10.0] {
+        let gx = std.f64.floor(cx / grid + 0.5) * grid
+        let gy = std.f64.floor(cy / grid + 0.5) * grid
+        let rs = std.f64.sqrt((gx - ax) * (gx - ax) + (gy - ay) * (gy - ay))
+        let rm = std.f64.sqrt((gx - bx) * (gx - bx) + (gy - by) * (gy - by))
+        let re = std.f64.sqrt((gx - ex) * (gx - ex) + (gy - ey) * (gy - ey))
+        let mn = if rs < rm { if rs < re { rs } else { re } } else { if rm < re { rm } else { re } }
+        let mxr = if rs > rm { if rs > re { rs } else { re } } else { if rm > re { rm } else { re } }
+        if mxr - mn <= 2.0 {
+            return (gx, gy)
+        }
+    }
+    (cx, cy)
+}
+
+priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (bool, i64, i64, bool) {
+    // Shift origin to (x1, y1) so intermediate squares stay well within f64 53-bit precision.
+    let bx = (mx - x1).to_f64(); let by = (my - y1).to_f64()
+    let cx = (x2 - x1).to_f64(); let cy = (y2 - y1).to_f64()
+    let d = 2.0 * (bx * cy - by * cx)
     if d > -1.0 && d < 1.0 { return (false, 0, 0, false) }
-    let a2 = ax * ax + ay * ay
     let b2 = bx * bx + by * by
     let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let ux = (cy * b2 - by * c2) / d
+    let uy = (bx * c2 - cx * b2) / d
+    let (scx, scy) = snap_arc_center(x1.to_f64() + ux, y1.to_f64() + uy, x1, y1, mx, my, x2, y2)
+    let sux = scx - x1.to_f64(); let suy = scy - y1.to_f64()
     let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
+    let a_s = std.f64.atan2(-suy, -sux)
+    let a_m = std.f64.atan2(by - suy, bx - sux)
+    let a_e = std.f64.atan2(cy - suy, cx - sux)
     let d_e = a_e - a_s
     while d_e < 0.0 { d_e += two_pi }
     while d_e >= two_pi { d_e -= two_pi }
@@ -174,46 +209,92 @@ priv fn arc_center_cw(x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) -> (
     while d_m >= two_pi { d_m -= two_pi }
     // In Y-up coords, d_m <= d_e means CCW sweep; otherwise CW.
     let cw = !(d_m <= d_e)
-    let rx = if ux >= 0.0 { (ux + 0.5).to_i64() } else { (ux - 0.5).to_i64() }
-    let ry = if uy >= 0.0 { (uy + 0.5).to_i64() } else { (uy - 0.5).to_i64() }
+    let rx = round_i64(scx)
+    let ry = round_i64(scy)
     (true, rx, ry, cw)
 }
 
-priv fn sample_arc(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, steps: u64) {
-    let ax = x1.to_f64(); let ay = y1.to_f64()
-    let bx = mx.to_f64(); let by = my.to_f64()
-    let cx = x2.to_f64(); let cy = y2.to_f64()
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if d > -1.0 && d < 1.0 {
+priv fn round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+/// Exact KiCad SHAPE_ARC::ConvertToPolyline(aMaxError) in Y-up coordinates.
+priv fn sample_arc_kicad(mut segs: Vec<Seg2>, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, max_error_nm: i64) {
+    let (ok, cx_i, cy_i, cw) = arc_center_cw(x1, y1, mx, my, x2, y2)
+    if !ok {
         if !pts_near(x1, y1, x2, y2) { segs.push(Seg2 { x1, y1, x2, y2 }) }
         return
     }
-    let a2 = ax * ax + ay * ay
-    let b2 = bx * bx + by * by
-    let c2 = cx * cx + cy * cy
-    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    let r = std.f64.sqrt((ax - ux) * (ax - ux) + (ay - uy) * (ay - uy))
+    let cx = cx_i.to_f64(); let cy = cy_i.to_f64()
+    let r = std.f64.sqrt((x1 - cx_i).to_f64() * (x1 - cx_i).to_f64() + (y1 - cy_i).to_f64() * (y1 - cy_i).to_f64())
     let two_pi = 6.283185307179586
-    let a_s = std.f64.atan2(ay - uy, ax - ux)
-    let a_m = std.f64.atan2(by - uy, bx - ux)
-    let a_e = std.f64.atan2(cy - uy, cx - ux)
+    let pi = 3.141592653589793
+    let a_s = std.f64.atan2((y1 - cy_i).to_f64(), (x1 - cx_i).to_f64())
+    let a_e = std.f64.atan2((y2 - cy_i).to_f64(), (x2 - cx_i).to_f64())
     let d_e = a_e - a_s
     while d_e < 0.0 { d_e += two_pi }
     while d_e >= two_pi { d_e -= two_pi }
-    let d_m = a_m - a_s
-    while d_m < 0.0 { d_m += two_pi }
-    while d_m >= two_pi { d_m -= two_pi }
-    let sweep = if d_m <= d_e { d_e } else { d_e - two_pi }
+    let sweep = if !cw { d_e } else { d_e - two_pi }
+    let sweep_deg = std.f64.abs(sweep) * (180.0 / pi)
+    let r_i = std.num.max(1, round_i64(r))
+    let err_i = std.num.max(1, max_error_nm)
+    let rel_err = err_i.to_f64() / r_i.to_f64()
+    let arc_inc = if rel_err >= 2.0 { 45.0 } else { (180.0 / pi) * std.f64.acos(1.0 - rel_err) * 2.0 }
+    if arc_inc > 45.0 { arc_inc = 45.0 }
+    let seg_cnt = std.num.max(2, round_i64(sweep_deg / arc_inc))
+    let seg360 = if sweep_deg > 1e-9 { (seg_cnt.to_f64() * 360.0 / sweep_deg).to_i64() } else { 8 }
+    let s360 = if seg360 <= 2 { 3 } else { seg360 }
+    let alpha = pi / s360.to_f64()
+    let eff_err = round_i64(std.f64.abs(r_i.to_f64() * (1.0 - 1.0 / std.f64.cos(alpha))))
+    let r_adj = r + eff_err.to_f64() / 2.0
+    let n2 = seg_cnt * 2
     let px = x1; let py = y1
-    for k in 1u64..steps + 1 {
-        let nx = if k == steps { x2 } else { (ux + r * std.f64.cos(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
-        let ny = if k == steps { y2 } else { (uy + r * std.f64.sin(a_s + sweep * (k.to_f64() / steps.to_f64()))).to_i64() }
-        if !pts_near(px, py, nx, ny) {
-            segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
-            px = nx; py = ny
+    let k: i64 = 1
+    while k < n2 {
+        let ang = a_s + sweep * (k.to_f64() / n2.to_f64())
+        let nx = round_i64(cx + r_adj * std.f64.cos(ang))
+        let ny = round_i64(cy + r_adj * std.f64.sin(ang))
+        segs.push(Seg2 { x1: px, y1: py, x2: nx, y2: ny })
+        px = nx; py = ny
+        k += 2
+    }
+    segs.push(Seg2 { x1: px, y1: py, x2: x2, y2: y2 })
+}
+
+priv fn push_rounded_rect_loop(mut loops: Vec<Vec<kicad_cli.model.Pt>>, x0: i64, y0: i64, x1: i64, y1: i64, rad: i64, max_error_nm: i64) {
+    if rad <= 0 {
+        loops.push([
+            kicad_cli.model.Pt { x: x0, y: y0 }, kicad_cli.model.Pt { x: x1, y: y0 },
+            kicad_cli.model.Pt { x: x1, y: y1 }, kicad_cli.model.Pt { x: x0, y: y1 },
+        ])
+        return
+    }
+    let r = std.num.min(rad, std.num.min((x1 - x0) / 2, (y1 - y0) / 2))
+    let d45 = round_i64(r.to_f64() * 0.7071067811865476)
+    let ring: Vec<kicad_cli.model.Pt> = []
+    // 4 corners in CCW order (Y-up): BL -> BR -> TR -> TL
+    let corners: [(i64, i64, i64, i64, i64, i64)] = [
+        (x0, y0 + r, x0 + r - d45, y0 + r - d45, x0 + r, y0),
+        (x1 - r, y0, x1 - r + d45, y0 + r - d45, x1, y0 + r),
+        (x1, y1 - r, x1 - r + d45, y1 - r + d45, x1 - r, y1),
+        (x0 + r, y1, x0 + r - d45, y1 - r + d45, x0, y1 - r),
+    ]
+    for c in corners {
+        if ring.is_empty() || ring[ring.len() - 1].x != c.0 || ring[ring.len() - 1].y != c.1 {
+            ring.push(kicad_cli.model.Pt { x: c.0, y: c.1 })
+        }
+        let segs: Vec<Seg2> = []
+        sample_arc_kicad(mut segs, c.0, c.1, c.2, c.3, c.4, c.5, max_error_nm)
+        for s in segs {
+            if ring[ring.len() - 1].x != s.x2 || ring[ring.len() - 1].y != s.y2 {
+                ring.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 })
+            }
         }
     }
+    if ring.len() >= 3 && ring[0].x == ring[ring.len() - 1].x && ring[0].y == ring[ring.len() - 1].y {
+        let _ = ring.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
+    }
+    loops.push(move ring)
 }
 
 priv fn poly_area2(pts: [kicad_cli.model.Pt]) -> f64 {
@@ -239,17 +320,14 @@ priv fn extract_edge_loops(board: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_c
     }
     for a in board.gr_arcs {
         if a.layer == "Edge.Cuts" {
-            sample_arc(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 16)
+            sample_arc_kicad(mut segs, a.x1, -a.y1, a.mx, -a.my, a.x2, -a.y2, 5000)
         }
     }
     for r in board.gr_rects {
         if r.layer == "Edge.Cuts" {
             let x0 = std.num.min(r.x1, r.x2); let x1 = std.num.max(r.x1, r.x2)
             let y0 = std.num.min(-r.y1, -r.y2); let y1 = std.num.max(-r.y1, -r.y2)
-            loops.push([
-                kicad_cli.model.Pt { x: x0, y: y0 }, kicad_cli.model.Pt { x: x1, y: y0 },
-                kicad_cli.model.Pt { x: x1, y: y1 }, kicad_cli.model.Pt { x: x0, y: y1 },
-            ])
+            push_rounded_rect_loop(mut loops, x0, y0, x1, y1, r.radius_nm, 1000)
         }
     }
     for c in board.gr_circles {
@@ -422,8 +500,11 @@ priv fn push_polygon_xml_styled(mut out: std.bytes.Bytes, pts: [kicad_cli.model.
     push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
     push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
     if !fill {
-        out.push_str("<LineDesc lineWidth=\""); push_mm(mut out, width_nm, prec)
-        out.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/>")
+        if width_nm > 0 {
+            out.push_str("<LineDesc lineWidth=\""); push_mm(mut out, width_nm, prec)
+            out.push_str("\" lineEnd=\"ROUND\"/>")
+        }
+        out.push_str("<FillDesc fillProperty=\"HOLLOW\"/>")
     }
     out.push_str("</Polygon>")
 }
@@ -445,13 +526,26 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
     let mx = (r.x1 + r.x2) / 2
     let my = (r.y1 + r.y2) / 2
     let b = std.bytes.Bytes.new()
-    b.push_str("<UserSpecial><RectCenter width=\""); push_mm(mut b, w, prec)
-    b.push_str("\" height=\""); push_mm(mut b, h, prec); b.push_str("\"")
-    if r.fill {
-        b.push_str("/></UserSpecial>")
+    if r.radius_nm > 0 {
+        b.push_str("<UserSpecial><RectRound width=\""); push_mm(mut b, w, prec)
+        b.push_str("\" height=\""); push_mm(mut b, h, prec)
+        b.push_str("\" radius=\""); push_mm(mut b, r.radius_nm, prec)
+        b.push_str("\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"")
+        if r.fill {
+            b.push_str("/></UserSpecial>")
+        } else {
+            b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, r.width_nm, prec)
+            b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectRound></UserSpecial>")
+        }
     } else {
-        b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, r.width_nm, prec)
-        b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectCenter></UserSpecial>")
+        b.push_str("<UserSpecial><RectCenter width=\""); push_mm(mut b, w, prec)
+        b.push_str("\" height=\""); push_mm(mut b, h, prec); b.push_str("\"")
+        if r.fill {
+            b.push_str("/></UserSpecial>")
+        } else {
+            b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, r.width_nm, prec)
+            b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectCenter></UserSpecial>")
+        }
     }
     let body = b.to_str() ?? ""
     let uid = intern_usr(mut d, "URECT", body, body)
@@ -483,12 +577,120 @@ priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c:
     out.push_str("\"/><UserPrimitiveRef id=\""); out.push_str(uid); out.push_str("\"/></Features></Set>\n")
 }
 
+priv fn upper_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { b.push_byte(c - 32) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn surface_finish_ipc(finish: str) -> (bool, str) {
+    let u = upper_ascii(finish)
+    if u.is_empty() || u == "NONE" || u == "NOT SPECIFIED" || u == "USER DEFINED" { return (false, "") }
+    if u == "ENIG" { return (true, "ENIG-N") }
+    if u == "ENEPIG" { return (true, "ENEPIG-N") }
+    if u == "HAL SNPB" || u == "HAL LEAD-FREE" { return (true, "S") }
+    if u == "HARD GOLD" { return (true, "G") }
+    if u == "IMMERSION TIN" { return (true, "ISn") }
+    if u == "IMMERSION NICKEL" { return (true, "N") }
+    if u == "IMMERSION SILVER" { return (true, "IAg") }
+    if u == "IMMERSION GOLD" { return (true, "DIG") }
+    if u == "HT_OSP" { return (true, "HT_OSP") }
+    if u == "OSP" { return (true, "OSP") }
+    (true, "OTHER")
+}
+
+priv fn parse_f64_loose(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    let neg = false
+    let i: u64 = 0
+    if s.byte(0) == '-' { neg = true; i = 1 }
+    else if s.byte(0) == '+' { i = 1 }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_div: f64 = 1.0
+    let in_frac = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let d: f64 = (c - '0').to_f64()
+            if in_frac { frac_div = frac_div * 10.0; frac_part = frac_part + d / frac_div }
+            else { int_part = int_part * 10.0 + d }
+        } else if c == '.' && !in_frac {
+            in_frac = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    let v = int_part + frac_part
+    if neg { -v } else { v }
+}
+
+priv fn stackup_layer_ref(raw: str, diel_idx: u64) -> str {
+    if raw.starts_with("dielectric ") { return "DIELECTRIC_$diel_idx" }
+    canon_layer(raw)
+}
+
+priv fn is_mandatory_non_value_prop(k: str) -> bool {
+    k == "Reference" || k == "Footprint" || k == "Datasheet" || k == "Description" || k.starts_with("ki_")
+}
+
+priv fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
+    if p.arcs.is_empty() { return p.pts.clone() }
+    let out: Vec<kicad_cli.model.Pt> = []
+    let n = p.pts.len()
+    for i in 0..n {
+        let cur = p.pts[i]
+        // Check if edge from previous vertex to i is an arc
+        let arc_mid: Option<kicad_cli.model.Pt> = .None
+        for a in p.arcs {
+            if a.0 == i { arc_mid = .Some(a.1); break }
+        }
+        if arc_mid is .Some(mid) && i > 0 {
+            let prev = p.pts[i - 1]
+            let segs: Vec<Seg2> = []
+            sample_arc_kicad(mut segs, prev.x, -prev.y, mid.x, -mid.y, cur.x, -cur.y, 1000)
+            for s in segs {
+                out.push(kicad_cli.model.Pt { x: s.x2, y: -s.y2 })
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+    move out
+}
+
+priv fn push_poly_steps(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: u64, flip_y: bool) {
+    if pts.len() < 3 { return }
+    out.push_str("<PolyBegin x=\"")
+    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    for i in 1..pts.len() {
+        out.push_str("<PolyStepSegment x=\"")
+        push_mm(mut out, pts[i].x, prec); out.push_str("\" y=\"")
+        push_mm(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
+    }
+    out.push_str("<PolyStepSegment x=\"")
+    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+}
+
 priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: u64) {
     if p.pts.len() < 3 { return }
+    let pts = expand_poly_pts(p)
     let b = std.bytes.Bytes.new()
     b.push_str("<UserSpecial><Contour>")
-    push_polygon_xml_styled(mut b, p.pts, p.width_nm, p.fill, prec, true)
-    b.push_str("</Contour></UserSpecial>")
+    push_polygon_xml_styled(mut b, pts, p.width_nm, p.fill, prec, true)
+    b.push_str("</Contour>")
+    if p.fill {
+        b.push_str("<Contour>")
+        push_polygon_xml_styled(mut b, pts, p.width_nm, false, prec, true)
+        b.push_str("</Contour>")
+    }
+    b.push_str("</UserSpecial>")
     let body = b.to_str() ?? ""
     let uid = intern_usr(mut d, "UPOLY", body, body)
     emit_gr_set_open(mut out, fp_ref)
@@ -634,6 +836,87 @@ priv fn push_polygon_xml(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], pr
     push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/></Polygon>")
 }
 
+priv fn to_poly_ring(pts: [kicad_cli.model.Pt]) -> Vec<pcbnew.polygon.Point> {
+    let r: Vec<pcbnew.polygon.Point> = []
+    for p in pts { r.push(pcbnew.polygon.point(p.x, p.y)) }
+    if pcbnew.polygon.area2([r.clone()]) < 0 {
+        let rev: Vec<pcbnew.polygon.Point> = []
+        let n = r.len()
+        for i in 0..n { rev.push(r[n - 1 - i]) }
+        return move rev
+    }
+    move r
+}
+
+priv fn custom_circle_poly(cx: i64, cy: i64, r: i64, max_error: i64) -> Vec<pcbnew.polygon.Point> {
+    let pi = 3.141592653589793
+    let r_i = std.num.max(1, r)
+    let err_i = std.num.max(1, max_error)
+    let rel = err_i.to_f64() / r_i.to_f64()
+    let inc = if rel >= 2.0 { 45.0 } else { (180.0 / pi) * std.f64.acos(1.0 - rel) * 2.0 }
+    if inc > 45.0 { inc = 45.0 }
+    let raw_n = round_i64(360.0 / inc)
+    let n = std.num.max(8, ((raw_n + 3) / 4) * 4)
+    let ring: Vec<pcbnew.polygon.Point> = []
+    let step = (2.0 * pi) / n.to_f64()
+    let half = step / 2.0
+    for k in 0i64..n {
+        let ang = half + step * k.to_f64()
+        let x = cx + round_i64(r_i.to_f64() * std.f64.cos(ang))
+        let y = cy + round_i64(r_i.to_f64() * std.f64.sin(ang))
+        ring.push(pcbnew.polygon.point(x, y))
+    }
+    move ring
+}
+
+priv fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let acc: Vec<Vec<pcbnew.polygon.Point>> = []
+    // Anchor shape
+    if pad.sx > 0 && pad.sy > 0 {
+        if pad.circle_anchor {
+            let r = std.num.min(pad.sx, pad.sy) / 2
+            if r > 0 { acc.push(custom_circle_poly(0, 0, r, 5000)) }
+        } else {
+            let hx = pad.sx / 2; let hy = pad.sy / 2
+            acc.push(pcbnew.polygon.rectangle(-hx, -hy, hx, hy))
+        }
+    }
+    // Custom polygons (inflate by width/2 when width > 0)
+    for cp in pad.custom_polys {
+        if cp.pts.len() < 3 { continue }
+        let local_pts: Vec<kicad_cli.model.Pt> = []
+        for pt in cp.pts {
+            local_pts.push(xform_inv(pad.x, pad.y, pad.angle_mdeg, pt.x, pt.y))
+        }
+        let ring = to_poly_ring(local_pts)
+        let piece: Vec<Vec<pcbnew.polygon.Point>> = if cp.width_nm > 0 {
+            let r = cp.width_nm / 2
+            let hs = std.num.max(4u64, pcbnew.polygon.arc_steps(r, 5000))
+            pcbnew.polygon.offset_with_mode([ring], r, hs, .Round, true, false)
+        } else {
+            [ring]
+        }
+        if acc.is_empty() { acc = move piece }
+        else { acc = pcbnew.polygon.boolean(acc, piece, .Union) }
+    }
+    // Custom circles
+    for cc in pad.custom_circles {
+        let lc = xform_inv(pad.x, pad.y, pad.angle_mdeg, cc.cx, cc.cy)
+        let le = xform_inv(pad.x, pad.y, pad.angle_mdeg, cc.ex, cc.ey)
+        let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
+        let rad = round_i64(std.f64.sqrt(dx * dx + dy * dy))
+        if rad <= 0 { continue }
+        let ring = custom_circle_poly(lc.x, lc.y, rad, 5000)
+        if acc.is_empty() { acc = [ring] }
+        else { acc = pcbnew.polygon.boolean(acc, [ring], .Union) }
+    }
+    if exp != 0 && !acc.is_empty() {
+        let hs = std.num.max(4u64, pcbnew.polygon.arc_steps(abs_i64(exp), 5000))
+        acc = pcbnew.polygon.offset_with_mode(acc, exp, hs, .Round, true, false)
+    }
+    move acc
+}
+
 /// Returns (is_user, prim_id) for a pad on a given layer.
 priv fn pad_prim_for_layer(mut d: Dicts, pad: kicad_cli.model.Pad, lay: str, prec: u64) -> (bool, str) {
     if pad.kind == "np_thru_hole" && lay.ends_with(".Cu") {
@@ -641,17 +924,18 @@ priv fn pad_prim_for_layer(mut d: Dicts, pad: kicad_cli.model.Pad, lay: str, pre
         return (true, intern_hollow_circle(mut d, diam, prec))
     }
     let exp = if lay.ends_with(".Mask") { pad.mask_margin } else if lay.ends_with(".Paste") { pad.paste_margin } else { 0 }
-    if pad.shape == "custom" && !pad.custom_polys.is_empty() {
-        let local_pts: Vec<kicad_cli.model.Pt> = []
-        for pt in pad.custom_polys[0].pts {
-            local_pts.push(xform_inv(pad.x, pad.y, pad.angle_mdeg, pt.x, pt.y))
+    if pad.shape == "custom" && (!pad.custom_polys.is_empty() || !pad.custom_circles.is_empty()) {
+        let paths = custom_pad_paths(pad, exp)
+        if !paths.is_empty() {
+            let b = std.bytes.Bytes.new()
+            let outer_pts: Vec<kicad_cli.model.Pt> = []
+            for p in paths[0] { outer_pts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+            b.push_str("<Contour>")
+            push_polygon_xml(mut b, outer_pts, prec, true)
+            b.push_str("</Contour>")
+            let body = b.to_str() ?? ""
+            return (true, intern_usr(mut d, "UPOLY", body, body))
         }
-        let b = std.bytes.Bytes.new()
-        b.push_str("<UserSpecial><Contour>")
-        push_polygon_xml(mut b, local_pts, prec, true)
-        b.push_str("</Contour></UserSpecial>")
-        let body = b.to_str() ?? ""
-        return (true, intern_usr(mut d, "UPOLY", body, body))
     }
     let sx = std.num.max(pad.sx + exp * 2, 1000)
     let sy = std.num.max(pad.sy + exp * 2, 1000)
@@ -792,7 +1076,500 @@ priv fn emit_pad_instance(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.
     out.push_str("</Pad>")
 }
 
+priv fn swap_fb_layer(lay: str) -> str {
+    if lay.starts_with("F.") { return "B.${lay[2..lay.len()]}" }
+    if lay.starts_with("B.") { return "F.${lay[2..lay.len()]}" }
+    lay.clone()
+}
+
+priv fn fp_local_pt(fp: kicad_cli.model.Footprint, wx: i64, wy: i64, unflip: bool) -> kicad_cli.model.Pt {
+    let p = xform_inv(fp.x, fp.y, fp.angle_mdeg, wx, wy)
+    if unflip { kicad_cli.model.Pt { x: p.x, y: -p.y } } else { p }
+}
+
+priv fn sort_str_pairs(mut arr: Vec<(str, str)>) {
+    let n = arr.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let j = i
+        while j > 0 && arr[j].0 < arr[j - 1].0 {
+            let tmp = arr[j].clone()
+            arr[j] = arr[j - 1].clone()
+            arr[j - 1] = move tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, unflip: bool) -> (Vec<kicad_cli.model.Pt>, i64) {
+    let segs: Vec<Seg2> = []
+    let width: i64 = 50000
+    for r in fp.rects {
+        let rl = if unflip { swap_fb_layer(canon_layer(r.layer)) } else { canon_layer(r.layer) }
+        if rl != target_lay { continue }
+        width = r.width_nm
+        let p1 = fp_local_pt(fp, r.x1, r.y1, unflip)
+        let p2 = fp_local_pt(fp, r.x2, r.y2, unflip)
+        let x0 = std.num.min(p1.x, p2.x); let x1 = std.num.max(p1.x, p2.x)
+        let y0 = std.num.min(-p1.y, -p2.y); let y1 = std.num.max(-p1.y, -p2.y)
+        let loops: Vec<Vec<kicad_cli.model.Pt>> = []
+        push_rounded_rect_loop(mut loops, x0, y0, x1, y1, r.radius_nm, 5000)
+        if !loops.is_empty() { return (loops[0].clone(), width) }
+    }
+    for p in fp.polys {
+        let pl = if unflip { swap_fb_layer(canon_layer(p.layer)) } else { canon_layer(p.layer) }
+        if pl != target_lay || p.pts.len() < 3 { continue }
+        width = p.width_nm
+        let exp = expand_poly_pts(p)
+        let ring: Vec<kicad_cli.model.Pt> = []
+        for pt in exp {
+            let lp = fp_local_pt(fp, pt.x, pt.y, unflip)
+            ring.push(kicad_cli.model.Pt { x: lp.x, y: -lp.y })
+        }
+        return (move ring, width)
+    }
+    for c in fp.circles {
+        let cl = if unflip { swap_fb_layer(canon_layer(c.layer)) } else { canon_layer(c.layer) }
+        if cl != target_lay { continue }
+        width = c.width_nm
+        let lc = fp_local_pt(fp, c.cx, c.cy, unflip)
+        let le = fp_local_pt(fp, c.ex, c.ey, unflip)
+        let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
+        let rad = round_i64(std.f64.sqrt(dx * dx + dy * dy))
+        if rad > 0 {
+            let poly = custom_circle_poly(lc.x, -lc.y, rad, 5000)
+            let ring: Vec<kicad_cli.model.Pt> = []
+            for pt in poly { ring.push(kicad_cli.model.Pt { x: pt.x, y: pt.y }) }
+            return (move ring, width)
+        }
+    }
+    for l in fp.lines {
+        let ll = if unflip { swap_fb_layer(canon_layer(l.layer)) } else { canon_layer(l.layer) }
+        if ll != target_lay { continue }
+        width = l.width_nm
+        let p1 = fp_local_pt(fp, l.x1, l.y1, unflip)
+        let p2 = fp_local_pt(fp, l.x2, l.y2, unflip)
+        if !pts_near(p1.x, -p1.y, p2.x, -p2.y) {
+            segs.push(Seg2 { x1: p1.x, y1: -p1.y, x2: p2.x, y2: -p2.y })
+        }
+    }
+    for a in fp.arcs {
+        let al = if unflip { swap_fb_layer(canon_layer(a.layer)) } else { canon_layer(a.layer) }
+        if al != target_lay { continue }
+        width = a.width_nm
+        let p1 = fp_local_pt(fp, a.x1, a.y1, unflip)
+        let pm = fp_local_pt(fp, a.mx, a.my, unflip)
+        let p2 = fp_local_pt(fp, a.x2, a.y2, unflip)
+        sample_arc_kicad(mut segs, p1.x, -p1.y, pm.x, -pm.y, p2.x, -p2.y, 5000)
+    }
+    if segs.is_empty() { return ([], width) }
+    let used: Vec<bool> = []
+    for _ in 0..segs.len() { used.push(false) }
+    used[0] = true
+    let chain: Vec<kicad_cli.model.Pt> = [
+        kicad_cli.model.Pt { x: segs[0].x1, y: segs[0].y1 },
+        kicad_cli.model.Pt { x: segs[0].x2, y: segs[0].y2 },
+    ]
+    loop {
+        let tail = chain[chain.len() - 1]
+        if chain.len() >= 3 && pts_near(tail.x, tail.y, chain[0].x, chain[0].y) {
+            let _ = chain.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
+            break
+        }
+        let found = false
+        for j in 0..segs.len() {
+            if used[j] { continue }
+            let s = segs[j]
+            if pts_near(tail.x, tail.y, s.x1, s.y1) {
+                used[j] = true
+                chain.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 })
+                found = true
+                break
+            } else if pts_near(tail.x, tail.y, s.x2, s.y2) {
+                used[j] = true
+                chain.push(kicad_cli.model.Pt { x: s.x1, y: s.y1 })
+                found = true
+                break
+            }
+        }
+        if !found { break }
+    }
+    (move chain, width)
+}
+
+priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
+                            target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: u64, dedup_mode: bool) {
+    let abs_buf = std.bytes.Bytes.new()
+    let rel_buf = std.bytes.Bytes.new()
+    let bb = kicad_cli.model.bbox_empty()
+
+    for l in fp.lines {
+        let ll = if unflip { swap_fb_layer(canon_layer(l.layer)) } else { canon_layer(l.layer) }
+        if ll != target_lay { continue }
+        let p1 = fp_local_pt(fp, l.x1, l.y1, unflip)
+        let p2 = fp_local_pt(fp, l.x2, l.y2, unflip)
+        let hw = l.width_nm / 2
+        bb = kicad_cli.model.bbox_include(bb, p1.x - hw, p1.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p1.x + hw, p1.y + hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x - hw, p2.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x + hw, p2.y + hw)
+        push_line_xml(mut abs_buf, p1.x, p1.y, p2.x, p2.y, l.width_nm, prec)
+    }
+    for a in fp.arcs {
+        let al = if unflip { swap_fb_layer(canon_layer(a.layer)) } else { canon_layer(a.layer) }
+        if al != target_lay { continue }
+        let p1 = fp_local_pt(fp, a.x1, a.y1, unflip)
+        let pm = fp_local_pt(fp, a.mx, a.my, unflip)
+        let p2 = fp_local_pt(fp, a.x2, a.y2, unflip)
+        let hw = a.width_nm / 2
+        bb = kicad_cli.model.bbox_include(bb, p1.x - hw, p1.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p1.x + hw, p1.y + hw)
+        bb = kicad_cli.model.bbox_include(bb, pm.x - hw, pm.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, pm.x + hw, pm.y + hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x - hw, p2.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x + hw, p2.y + hw)
+        push_arc_xml(mut abs_buf, p1.x, p1.y, pm.x, pm.y, p2.x, p2.y, a.width_nm, prec)
+    }
+    for p in fp.polys {
+        let pl = if unflip { swap_fb_layer(canon_layer(p.layer)) } else { canon_layer(p.layer) }
+        if pl != target_lay || p.pts.len() < 3 { continue }
+        let exp = expand_poly_pts(p)
+        let lpts: Vec<kicad_cli.model.Pt> = []
+        let hw = p.width_nm / 2
+        for pt in exp {
+            let lp = fp_local_pt(fp, pt.x, pt.y, unflip)
+            bb = kicad_cli.model.bbox_include(bb, lp.x - hw, lp.y - hw)
+            bb = kicad_cli.model.bbox_include(bb, lp.x + hw, lp.y + hw)
+            lpts.push(lp)
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("<UserSpecial><Contour>")
+        push_polygon_xml_styled(mut b, lpts, p.width_nm, p.fill, prec, true)
+        b.push_str("</Contour>")
+        if p.fill {
+            b.push_str("<Contour>")
+            push_polygon_xml_styled(mut b, lpts, p.width_nm, false, prec, true)
+            b.push_str("</Contour>")
+        }
+        b.push_str("</UserSpecial>")
+        let body = b.to_str() ?? ""
+        let uid = intern_usr(mut d, "UPOLY", body, body)
+        abs_buf.push_str("<UserPrimitiveRef id=\""); abs_buf.push_str(uid); abs_buf.push_str("\"/>")
+    }
+    for r in fp.rects {
+        let rl = if unflip { swap_fb_layer(canon_layer(r.layer)) } else { canon_layer(r.layer) }
+        if rl != target_lay { continue }
+        let p1 = fp_local_pt(fp, r.x1, r.y1, unflip)
+        let p2 = fp_local_pt(fp, r.x2, r.y2, unflip)
+        let w = abs_i64(p2.x - p1.x); let h = abs_i64(p2.y - p1.y)
+        if w <= 0 || h <= 0 { continue }
+        let hw = r.width_nm / 2
+        bb = kicad_cli.model.bbox_include(bb, p1.x - hw, p1.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p1.x + hw, p1.y + hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x - hw, p2.y - hw)
+        bb = kicad_cli.model.bbox_include(bb, p2.x + hw, p2.y + hw)
+        let mx = (p1.x + p2.x) / 2; let my = (p1.y + p2.y) / 2
+        if !r.fill && r.radius_nm <= 0 {
+            let x0 = std.num.min(p1.x, p2.x); let x1 = std.num.max(p1.x, p2.x)
+            let y0 = std.num.min(-p1.y, -p2.y); let y1 = std.num.max(-p1.y, -p2.y)
+            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\"0.0\" y=\"0.0\"/><Polyline><PolyBegin x=\"")
+            push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<LineDesc lineWidth=\""); push_mm(mut rel_buf, r.width_nm, prec); rel_buf.push_str("\" lineEnd=\"ROUND\"/></Polyline></Marking>")
+        } else {
+            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_mm(mut rel_buf, mx, prec)
+            rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -my, prec); rel_buf.push_str("\"/>")
+            if r.radius_nm > 0 {
+                rel_buf.push_str("<RectRound width=\""); push_mm(mut rel_buf, w, prec)
+                rel_buf.push_str("\" height=\""); push_mm(mut rel_buf, h, prec)
+                rel_buf.push_str("\" radius=\""); push_mm(mut rel_buf, r.radius_nm, prec)
+                rel_buf.push_str("\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"")
+                if r.fill { rel_buf.push_str("/>") }
+                else {
+                    rel_buf.push_str("><LineDesc lineWidth=\""); push_mm(mut rel_buf, r.width_nm, prec)
+                    rel_buf.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectRound>")
+                }
+            } else {
+                rel_buf.push_str("<RectCenter width=\""); push_mm(mut rel_buf, w, prec)
+                rel_buf.push_str("\" height=\""); push_mm(mut rel_buf, h, prec); rel_buf.push_str("\"")
+                rel_buf.push_str("/>")
+            }
+            rel_buf.push_str("</Marking>")
+        }
+    }
+    for c in fp.circles {
+        let cl = if unflip { swap_fb_layer(canon_layer(c.layer)) } else { canon_layer(c.layer) }
+        if cl != target_lay { continue }
+        let lc = fp_local_pt(fp, c.cx, c.cy, unflip)
+        let le = fp_local_pt(fp, c.ex, c.ey, unflip)
+        let dx = (le.x - lc.x).to_f64(); let dy = (le.y - lc.y).to_f64()
+        let rad = round_i64(std.f64.sqrt(dx * dx + dy * dy))
+        let diam = rad * 2
+        if diam <= 0 { continue }
+        let hw = c.width_nm / 2
+        bb = kicad_cli.model.bbox_include(bb, lc.x - rad - hw, lc.y - rad - hw)
+        bb = kicad_cli.model.bbox_include(bb, lc.x + rad + hw, lc.y + rad + hw)
+        rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_mm(mut rel_buf, lc.x, prec)
+        rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -lc.y, prec)
+        rel_buf.push_str("\"/><Circle diameter=\""); push_mm(mut rel_buf, diam, prec); rel_buf.push_str("\"")
+        if c.fill { rel_buf.push_str("/>") }
+        else {
+            rel_buf.push_str("><LineDesc lineWidth=\""); push_mm(mut rel_buf, c.width_nm, prec)
+            rel_buf.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle>")
+        }
+        rel_buf.push_str("</Marking>")
+    }
+    for t in fp.texts {
+        if t.is_field { continue }
+        let tl = if unflip { swap_fb_layer(canon_layer(t.layer)) } else { canon_layer(t.layer) }
+        if tl != target_lay { continue }
+        let txt = if dedup_mode { t.text.clone() } else { t.text.replace(r#"${REFERENCE}"#, fp.refdes).replace(r#"${VALUE}"#, fp.value) }
+        if txt.is_empty() { continue }
+        let lp = fp_local_pt(fp, t.x, t.y, unflip)
+        let tang = norm_deg_mdeg(t.angle_mdeg - fp.angle_mdeg)
+        if unflip && tang != 0 { tang = norm_deg_mdeg(-tang) }
+        // Keep upright in footprint-local coords (-90..90)
+        while tang > 90000 { tang -= 180000 }
+        while tang <= -90000 { tang += 180000 }
+        let lid = intern_line_desc(mut d, t.thickness_nm, prec)
+        let at = kicad_scene.Pt { x: lp.x, y: lp.y }
+        let style = kicad_scene.TextStyle {
+            width: t.size_x_nm, height: t.size_y_nm, thick: t.thickness_nm,
+            angle: tang * 1000, spacing: 1000000, flags: t.flags,
+        }
+        let strokes = kicad_scene.stroke_text(txt, at, style)
+        let tbuf = std.bytes.Bytes.new()
+        for run in strokes.runs {
+            let start = run.first.to_u64()
+            let cnt = run.count.to_u64()
+            if cnt == 2 {
+                let a = strokes.points[start]
+                let b = strokes.points[start + 1]
+                bb = kicad_cli.model.bbox_include(bb, a.x, a.y)
+                bb = kicad_cli.model.bbox_include(bb, b.x, b.y)
+                tbuf.push_str("<Line startX=\""); push_mm(mut tbuf, a.x, prec)
+                tbuf.push_str("\" startY=\""); push_mm(mut tbuf, -a.y, prec)
+                tbuf.push_str("\" endX=\""); push_mm(mut tbuf, b.x, prec)
+                tbuf.push_str("\" endY=\""); push_mm(mut tbuf, -b.y, prec)
+                tbuf.push_str("\"><LineDescRef id=\""); tbuf.push_str(lid); tbuf.push_str("\"/></Line>")
+            } else if cnt > 2 {
+                let p0 = strokes.points[start]
+                bb = kicad_cli.model.bbox_include(bb, p0.x, p0.y)
+                tbuf.push_str("<Polyline><PolyBegin x=\"")
+                push_mm(mut tbuf, p0.x, prec); tbuf.push_str("\" y=\""); push_mm(mut tbuf, -p0.y, prec); tbuf.push_str("\"/>")
+                for i in (start + 1)..(start + cnt) {
+                    let pt = strokes.points[i]
+                    bb = kicad_cli.model.bbox_include(bb, pt.x, pt.y)
+                    tbuf.push_str("<PolyStepSegment x=\"")
+                    push_mm(mut tbuf, pt.x, prec); tbuf.push_str("\" y=\""); push_mm(mut tbuf, -pt.y, prec); tbuf.push_str("\"/>")
+                }
+                tbuf.push_str("<LineDescRef id=\""); tbuf.push_str(lid); tbuf.push_str("\"/></Polyline>")
+            }
+        }
+        if !tbuf.is_empty() {
+            abs_buf.push_str("<UserSpecial>")
+            abs_buf.push_bytes(tbuf.view_of())
+            abs_buf.push_str("</UserSpecial>")
+        }
+    }
+    if abs_buf.is_empty() && rel_buf.is_empty() { return }
+    out.push_str("          <"); out.push_str(node_name); out.push_str(">\n")
+    if is_fab && bb.valid && bb.max_x > bb.min_x {
+        let lid0 = intern_line_desc(mut d, 0, prec)
+        let bpts: Vec<kicad_cli.model.Pt> = [
+            kicad_cli.model.Pt { x: bb.min_x, y: -bb.min_y },
+            kicad_cli.model.Pt { x: bb.min_x, y: -bb.max_y },
+            kicad_cli.model.Pt { x: bb.max_x, y: -bb.max_y },
+            kicad_cli.model.Pt { x: bb.max_x, y: -bb.min_y },
+        ]
+        out.push_str("            <Outline>")
+        push_polygon_xml_styled(mut out, bpts, 0, false, prec, false)
+        out.push_str("<LineDescRef id=\""); out.push_str(lid0); out.push_str("\"/></Outline>\n")
+    }
+    if !abs_buf.is_empty() {
+        out.push_str("            <Marking markingUsage=\"NONE\"><UserSpecial>")
+        out.push_bytes(abs_buf.view_of())
+        out.push_str("</UserSpecial></Marking>\n")
+    }
+    if !rel_buf.is_empty() {
+        out.push_str("            "); out.push_bytes(rel_buf.view_of()); out.push_str("\n")
+    }
+    out.push_str("          </"); out.push_str(node_name); out.push_str(">\n")
+}
+
+priv fn deflate_courtyard(ring: Vec<kicad_cli.model.Pt>) -> Vec<kicad_cli.model.Pt> {
+    if ring.len() < 3 { return ring.clone() }
+    let pr = to_poly_ring(ring)
+    let defl = pcbnew.polygon.offset_with_mode([pr], -5000, 4, .Miter, true, false)
+    if defl.is_empty() || defl[0].len() < 3 { return ring.clone() }
+    let rev: Vec<kicad_cli.model.Pt> = []
+    let n = defl[0].len()
+    for i in 0..n {
+        let p = defl[0][n - 1 - i]
+        rev.push(kicad_cli.model.Pt { x: p.x, y: p.y })
+    }
+    // Remove collinear vertices produced by miter offset at concave corners
+    let out: Vec<kicad_cli.model.Pt> = []
+    let m = rev.len()
+    for i in 0..m {
+        let a = rev[(i + m - 1) % m]
+        let b = rev[i]
+        let c = rev[(i + 1) % m]
+        let dx1 = (b.x - a.x).to_f64(); let dy1 = (b.y - a.y).to_f64()
+        let dx2 = (c.x - b.x).to_f64(); let dy2 = (c.y - b.y).to_f64()
+        let cross = dx1 * dy2 - dy1 * dx2
+        let dot = dx1 * dx2 + dy1 * dy2
+        let span = std.f64.sqrt((dx1 + dx2) * (dx1 + dx2) + (dy1 + dy2) * (dy1 + dy2))
+        if std.f64.abs(cross) > 2.0 * span || dot < 0.0 {
+            out.push(b)
+        }
+    }
+    if out.len() >= 3 { move out } else { move rev }
+}
+
+priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: u64, dedup_mode: bool) -> str {
+    let unflip = fp.layer == "B.Cu"
+    let out = std.bytes.Bytes.with_capacity(2048)
+
+    // Primary courtyard Outline (KiCad BuildCourtyardCaches deflates by 5000 nm)
+    let (cy_raw, cy_w) = extract_courtyard_loop(fp, "F.Courtyard", unflip)
+    let cy_ring = deflate_courtyard(cy_raw)
+    if cy_ring.len() >= 3 {
+        let lid = intern_line_desc(mut d, cy_w, prec)
+        out.push_str("          <Outline>")
+        push_polygon_xml(mut out, cy_ring, prec, false)
+        out.push_str("<LineDescRef id=\""); out.push_str(lid); out.push_str("\"/></Outline>\n")
+    }
+    out.push_str("          <PickupPoint x=\"0.0\" y=\"0.0\"/>\n")
+
+    emit_pkg_layer_node(mut out, mut d, fp, "F.Silkscreen", "SilkScreen", false, unflip, prec, dedup_mode)
+    emit_pkg_layer_node(mut out, mut d, fp, "F.Fab", "AssemblyDrawing", true, unflip, prec, dedup_mode)
+
+    // Pins sorted by pin_name
+    let pin_seen: Map<str, bool> = Map.new()
+    let pin_rows: Vec<(str, str)> = []
+    for pi in 0..fp.pads.len() {
+        let pad = fp.pads[pi]
+        let pname = pin_names[pi]
+        // Also intern unflipped padstack for flipped footprints so PadStackDef count matches KiCad
+        if !dedup_mode && unflip {
+            let npad = pad.clone()
+            let nlays: Vec<str> = []
+            for l in pad.layers { nlays.push(swap_fb_layer(l)) }
+            npad.layers = move nlays
+            let _ = intern_pad_padstack(mut d, npad, ps_layers, prec)
+        }
+        if pin_seen.lookup(pname) is .Some(_) { continue }
+        pin_seen.insert(pname.clone(), true)
+        let lp = fp_local_pt(fp, pad.x, pad.y, unflip)
+        let rel_ang = norm_deg_mdeg(pad.angle_mdeg - fp.angle_mdeg)
+        if unflip && rel_ang != 0 { rel_ang = norm_deg_mdeg(-rel_ang) }
+        let (is_usr, pid) = if pad.kind == "np_thru_hole" {
+            let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
+            (false, intern_pad_std_prim(mut d, "circle", diam, diam, 0, prec))
+        } else {
+            let primary_lay = if pad_on_layer(pad, "F.Cu") || pad_on_layer(pad, "B.Cu") { "F.Cu" } else { "F.Mask" }
+            pad_prim_for_layer(mut d, pad, primary_lay, prec)
+        }
+        let pb = std.bytes.Bytes.new()
+        pb.push_str("          <Pin number=\""); push_xml_esc(mut pb, pname)
+        pb.push_str("\" electricalType=\"")
+        pb.push_str(if pad.kind == "np_thru_hole" { "MECHANICAL" } else if pad.num.is_empty() { "UNDEFINED" } else { "ELECTRICAL" })
+        pb.push_str("\" type=\"")
+        pb.push_str(if pad.drill_nm > 0 { "THRU" } else { "SURFACE" })
+        pb.push_str("\">")
+        if rel_ang != 0 {
+            pb.push_str("<Xform rotation=\""); push_mm(mut pb, rel_ang * 1000, 3); pb.push_str("\"/>")
+        }
+        pb.push_str("<Location x=\""); push_mm(mut pb, lp.x, prec)
+        pb.push_str("\" y=\""); push_mm(mut pb, -lp.y, prec); pb.push_str("\"/>")
+        if is_usr {
+            pb.push_str("<UserPrimitiveRef id=\""); pb.push_str(pid); pb.push_str("\"/>")
+        } else {
+            pb.push_str("<StandardPrimitiveRef id=\""); pb.push_str(pid); pb.push_str("\"/>")
+        }
+        pb.push_str("</Pin>\n")
+        pin_rows.push((pname.clone(), pb.to_str() ?? ""))
+    }
+    for pr in pin_rows { out.push_str(pr.1) }
+
+    // OtherSideView (opposite-side courtyard/silk/fab)
+    let osv = std.bytes.Bytes.new()
+    let (ocy_raw, ocy_w) = extract_courtyard_loop(fp, "B.Courtyard", unflip)
+    let ocy_ring = deflate_courtyard(ocy_raw)
+    if ocy_ring.len() >= 3 {
+        let lid = intern_line_desc(mut d, ocy_w, prec)
+        osv.push_str("            <Outline>")
+        push_polygon_xml(mut osv, ocy_ring, prec, false)
+        osv.push_str("<LineDescRef id=\""); osv.push_str(lid); osv.push_str("\"/></Outline>\n")
+    }
+    emit_pkg_layer_node(mut osv, mut d, fp, "B.Silkscreen", "SilkScreen", false, unflip, prec, dedup_mode)
+    emit_pkg_layer_node(mut osv, mut d, fp, "B.Fab", "AssemblyDrawing", true, unflip, prec, dedup_mode)
+    if !osv.is_empty() {
+        out.push_str("          <OtherSideView>\n")
+        out.push_bytes(osv.view_of())
+        out.push_str("          </OtherSideView>\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_json_str_field(src: str, start: u64, end: u64, key: str) -> str {
+    let needle = "\"${key}\""
+    let pos = start
+    while pos + needle.len() < end {
+        let rest = src[pos..end]
+        let rel = rest.find(needle) ?? rest.len()
+        if rel >= rest.len() { return "" }
+        let p = pos + rel + needle.len()
+        while p < end && (src.byte(p) == ' ' || src.byte(p) == '\t' || src.byte(p) == '\r' || src.byte(p) == '\n') { p += 1 }
+        if p < end && src.byte(p) == ':' {
+            p += 1
+            while p < end && (src.byte(p) == ' ' || src.byte(p) == '\t' || src.byte(p) == '\r' || src.byte(p) == '\n') { p += 1 }
+            if p < end && src.byte(p) == '"' {
+                p += 1
+                let b = std.bytes.Bytes.new()
+                while p < end && src.byte(p) != '"' {
+                    if src.byte(p) == '\\' && p + 1 < end {
+                        p += 1
+                        b.push_byte(src.byte(p))
+                    } else {
+                        b.push_byte(src.byte(p))
+                    }
+                    p += 1
+                }
+                return b.to_str() ?? ""
+            }
+        }
+        pos = p
+    }
+    ""
+}
+
+pub fn read_pro_bom_rev(pcb_path: str) -> str needs { std.sys.Fs } {
+    if !pcb_path.ends_with(".kicad_pcb") { return "" }
+    let pro_path = "${pcb_path[0..pcb_path.len() - 10]}.kicad_pro"
+    let text = std.sys.Fs.read_text(pro_path) catch { _ => return "" }
+    let idx = text.find("\"ipc2581\"") ?? text.len()
+    if idx >= text.len() { return "" }
+    let end = std.num.min(text.len(), idx + 2048)
+    let bom_rev = find_json_str_field(text, idx, end, "bom_rev")
+    if !bom_rev.is_empty() { return move bom_rev }
+    find_json_str_field(text, idx, end, "sch_revision")
+}
+
 pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -> str {
+    export_ipc2581_with_config(board, Ipc2581Config {
+        precision: opts.precision,
+        include_nets: opts.include_nets,
+        include_refdes: opts.include_refdes,
+        bom_rev: "",
+    })
+}
+
+pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
     let prec = opts.precision
     let dicts = dicts_new()
 
@@ -804,29 +1581,70 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     if cu_layers.is_empty() { cu_layers.push("F.Cu"); cu_layers.push("B.Cu") }
     let ps_layers = padstack_layers_order(cu_layers)
 
-    // Pre-intern all footprint padstacks first (matches KiCad PADSTACK_1..K ordering), then vias!
+    // Pre-intern all footprint padstacks & packages first, then vias!
     let fp_pad_ps: Vec<Vec<str>> = []
     let fp_pin_names: Vec<Vec<str>> = []
+    let fp_pkg_refs: Vec<str> = []
+    let pkg_map: Map<str, str> = Map.new()
+    let pkg_entries: Vec<(str, str)> = [] // (pkg_name, body)
     let has_slots = false
     let has_round_holes = false
     for fp in board.footprints {
+        let pnames = pad_pin_names(fp)
         let row: Vec<str> = []
         for pad in fp.pads {
             if is_drill_slot(pad) { has_slots = true }
             else if pad.drill_nm > 0 { has_round_holes = true }
             row.push(intern_pad_padstack(mut dicts, pad, ps_layers, prec))
         }
+        let sname = fp_short_name(fp.lib_id)
+        let dkey_body = build_package_body(mut dicts, fp, pnames, ps_layers, prec, true)
+        let pkey = "${sname}\n${dkey_body}"
+        if pkg_map.lookup(pkey) is .Some(pname) {
+            fp_pkg_refs.push(move pname)
+        } else {
+            let body = build_package_body(mut dicts, fp, pnames, ps_layers, prec, false)
+            let pname = "${sname}_${pkg_entries.len() + 1}"
+            pkg_entries.push((pname.clone(), move body))
+            pkg_map.insert(pkey, pname.clone())
+            fp_pkg_refs.push(move pname)
+        }
         fp_pad_ps.push(move row)
-        fp_pin_names.push(pad_pin_names(fp))
+        fp_pin_names.push(move pnames)
     }
+    // Intern via padstacks in sorted net-name order (matching KiCad's std::map<wxString, ...> in generateLayerSetNet)
     let via_ps: Vec<(str, str)> = []
+    for _ in 0..board.vias.len() { via_ps.push(("", "")) }
     let any_tent_front = false
     let any_tent_back = false
+    let via_nets: Vec<str> = []
+    let via_net_seen: Map<str, bool> = Map.new()
     for via in board.vias {
-        has_round_holes = true
-        if via.tent_front { any_tent_front = true }
-        if via.tent_back { any_tent_back = true }
-        via_ps.push(intern_via_padstack(mut dicts, via, cu_layers, prec))
+        if via_net_seen.lookup(via.net) is .None {
+            via_net_seen.insert(via.net.clone(), true)
+            via_nets.push(via.net.clone())
+        }
+    }
+    if via_nets.len() >= 2 {
+        for i in 1..via_nets.len() {
+            let j = i
+            while j > 0 && via_nets[j] < via_nets[j - 1] {
+                let tmp = via_nets[j].clone()
+                via_nets[j] = via_nets[j - 1].clone()
+                via_nets[j - 1] = move tmp
+                j -= 1
+            }
+        }
+    }
+    for vn in via_nets {
+        for vi in 0..board.vias.len() {
+            if board.vias[vi].net != vn { continue }
+            let via = board.vias[vi]
+            has_round_holes = true
+            if via.tent_front { any_tent_front = true }
+            if via.tent_back { any_tent_back = true }
+            via_ps[vi] = intern_via_padstack(mut dicts, via, cu_layers, prec)
+        }
     }
 
     // Build LayerFeatures buffer
@@ -995,20 +1813,48 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
         lf_buf.push_str("</Set>\n        </LayerFeature>\n")
     }
 
-    // 4) Edge.Cuts LayerFeature
+    // 4) Edge.Cuts LayerFeature (emit arcs and lines in exact board file order)
     let edge_buf = std.bytes.Bytes.new()
-    for a in board.gr_arcs {
-        if a.layer != "Edge.Cuts" { continue }
-        push_arc_xml(mut edge_buf, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, std.num.max(a.width_nm, 50000), prec)
+    let ai: u64 = 0
+    let li: u64 = 0
+    while ai < board.gr_arcs.len() || li < board.gr_lines.len() {
+        while ai < board.gr_arcs.len() && board.gr_arcs[ai].layer != "Edge.Cuts" { ai += 1 }
+        while li < board.gr_lines.len() && board.gr_lines[li].layer != "Edge.Cuts" { li += 1 }
+        let have_a = ai < board.gr_arcs.len()
+        let have_l = li < board.gr_lines.len()
+        if !have_a && !have_l { break }
+        if have_a && (!have_l || board.gr_arcs[ai].seq <= board.gr_lines[li].seq) {
+            let a = board.gr_arcs[ai]
+            push_arc_xml(mut edge_buf, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, std.num.max(a.width_nm, 50000), prec)
+            ai += 1
+        } else {
+            let l = board.gr_lines[li]
+            push_line_xml(mut edge_buf, l.x1, l.y1, l.x2, l.y2, std.num.max(l.width_nm, 50000), prec)
+            li += 1
+        }
     }
-    for l in board.gr_lines {
-        if l.layer != "Edge.Cuts" { continue }
-        push_line_xml(mut edge_buf, l.x1, l.y1, l.x2, l.y2, std.num.max(l.width_nm, 50000), prec)
+    let edge_extra = std.bytes.Bytes.new()
+    for r in board.gr_rects {
+        if r.layer != "Edge.Cuts" { continue }
+        emit_rect_feat(mut edge_extra, mut dicts, "", r, prec)
     }
-    if !edge_buf.is_empty() {
-        lf_buf.push_str("        <LayerFeature layerRef=\"Edge.Cuts\">\n          <Set><Features><UserSpecial>")
-        lf_buf.push_bytes(edge_buf.view_of())
-        lf_buf.push_str("</UserSpecial></Features></Set>\n        </LayerFeature>\n")
+    for c in board.gr_circles {
+        if c.layer != "Edge.Cuts" { continue }
+        emit_circle_feat(mut edge_extra, mut dicts, "", c, prec)
+    }
+    for p in board.gr_polys {
+        if p.layer != "Edge.Cuts" { continue }
+        emit_poly_feat(mut edge_extra, mut dicts, "", p, prec)
+    }
+    if !edge_buf.is_empty() || !edge_extra.is_empty() {
+        lf_buf.push_str("        <LayerFeature layerRef=\"Edge.Cuts\">\n")
+        if !edge_buf.is_empty() {
+            lf_buf.push_str("          <Set><Features><UserSpecial>")
+            lf_buf.push_bytes(edge_buf.view_of())
+            lf_buf.push_str("</UserSpecial></Features></Set>\n")
+        }
+        lf_buf.push_bytes(edge_extra.view_of())
+        lf_buf.push_str("        </LayerFeature>\n")
     }
 
     // 5) Graphic non-copper LayerFeatures (Silkscreen, Courtyard, Fab, User.*)
@@ -1100,23 +1946,39 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
         lf_buf.push_str("        </LayerFeature>\n")
     }
 
+    let (has_coating, finish_ipc) = surface_finish_ipc(board.finish)
+
     // Build canonical layer list (stackup layers + non-stackup enabled layers + drill/rout/tenting)
     let declared_layers: Vec<(str, str, str, str)> = [] // (name, func, side, extra_child)
-    declared_layers.push(("F.Silkscreen", "SILKSCREEN", "TOP", ""))
-    declared_layers.push(("F.Paste", "SOLDERPASTE", "TOP", ""))
-    declared_layers.push(("F.Mask", "SOLDERMASK", "TOP", ""))
-    for i in 0..cu_layers.len() {
-        let cn = cu_layers[i]
-        let cside = if cn == "F.Cu" { "TOP" } else if cn == "B.Cu" { "BOTTOM" } else { "INTERNAL" }
-        declared_layers.push((cn.clone(), "CONDUCTOR", cside, ""))
-        if i + 1 < cu_layers.len() {
-            let dfunc = if i % 2 == 0 { "DIELPREG" } else { "DIELCORE" }
-            declared_layers.push(("DIELECTRIC_${i + 1}", dfunc, "INTERNAL", ""))
+    if !board.stack.is_empty() {
+        let diel_n: u64 = 0
+        for sm in board.stack {
+            if sm.layer.starts_with("dielectric ") {
+                diel_n += 1
+                let dfunc = if sm.kind == "core" { "DIELCORE" } else { "DIELPREG" }
+                declared_layers.push(("DIELECTRIC_$diel_n", dfunc, "INTERNAL", ""))
+            } else {
+                let cn = canon_layer(sm.layer)
+                declared_layers.push((cn.clone(), ipc_layer_func(cn), ipc_layer_side(cn), ""))
+            }
         }
+    } else {
+        declared_layers.push(("F.Silkscreen", "SILKSCREEN", "TOP", ""))
+        declared_layers.push(("F.Paste", "SOLDERPASTE", "TOP", ""))
+        declared_layers.push(("F.Mask", "SOLDERMASK", "TOP", ""))
+        for i in 0..cu_layers.len() {
+            let cn = cu_layers[i]
+            let cside = if cn == "F.Cu" { "TOP" } else if cn == "B.Cu" { "BOTTOM" } else { "INTERNAL" }
+            declared_layers.push((cn.clone(), "CONDUCTOR", cside, ""))
+            if i + 1 < cu_layers.len() {
+                let dfunc = if i % 2 == 0 { "DIELPREG" } else { "DIELCORE" }
+                declared_layers.push(("DIELECTRIC_${i + 1}", dfunc, "INTERNAL", ""))
+            }
+        }
+        declared_layers.push(("B.Mask", "SOLDERMASK", "BOTTOM", ""))
+        declared_layers.push(("B.Paste", "SOLDERPASTE", "BOTTOM", ""))
+        declared_layers.push(("B.Silkscreen", "SILKSCREEN", "BOTTOM", ""))
     }
-    declared_layers.push(("B.Mask", "SOLDERMASK", "BOTTOM", ""))
-    declared_layers.push(("B.Paste", "SOLDERPASTE", "BOTTOM", ""))
-    declared_layers.push(("B.Silkscreen", "SILKSCREEN", "BOTTOM", ""))
     let seen_decl: Map<str, bool> = Map.new()
     for dl in declared_layers { seen_decl.insert(dl.0.clone(), true) }
     for l in board.layers {
@@ -1124,6 +1986,10 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
         if seen_decl.lookup(cn) is .Some(_) { continue }
         seen_decl.insert(cn.clone(), true)
         declared_layers.push((cn.clone(), ipc_layer_func(cn), ipc_layer_side(cn), ""))
+    }
+    if has_coating {
+        declared_layers.push(("COATING_TOP", "COATINGCOND", "TOP", ""))
+        declared_layers.push(("COATING_BOTTOM", "COATINGCOND", "BOTTOM", ""))
     }
     if has_round_holes {
         declared_layers.push(("F.Cu_B.Cu", "DRILL", "ALL", "<Span fromLayer=\"F.Cu\" toLayer=\"B.Cu\"/>"))
@@ -1180,10 +2046,11 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     out.push_str("  </HistoryRecord>\n")
 
     // BOM (grouped by OEMDesignNumberRef = fp_part_name)
+    let rev_str = if !opts.bom_rev.is_empty() { opts.bom_rev } else if !board.revision.is_empty() { board.revision } else { "1.0" }
     out.push_str("  <Bom name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\">\n")
     out.push_str("    <BomHeader assembly=\""); push_xml_esc(mut out, board.name)
-    out.push_str("_2\" revision=\""); push_xml_esc(mut out, if board.revision.is_empty() { "1" } else { board.revision })
-    out.push_str("\"/>\n")
+    out.push_str("_2\" revision=\""); push_xml_esc(mut out, rev_str)
+    out.push_str("\">\n      <StepRef name=\""); push_xml_esc(mut out, board.name); out.push_str("\"/>\n    </BomHeader>\n")
     let bom_groups: Map<str, Vec<u64>> = Map.new()
     let bom_order: Vec<str> = []
     for fi in 0..board.footprints.len() {
@@ -1200,17 +2067,41 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     for key in bom_order {
         if bom_groups.get_view(key) is .Some(idxs) {
             let first = board.footprints[idxs[0]]
+            let cat = if first.pads.is_empty() || first.exclude_from_bom { "DOCUMENT" } else { "ELECTRICAL" }
             out.push_str("    <BomItem OEMDesignNumberRef=\""); push_xml_esc(mut out, key)
             out.push_str("\" quantity=\""); out.push_u64(idxs.len())
             out.push_str("\" pinCount=\""); out.push_u64(first.pads.len())
-            out.push_str("\" category=\"ELECTRICAL\">\n")
+            out.push_str("\" category=\""); out.push_str(cat); out.push_str("\"")
+            if !first.descr.is_empty() {
+                out.push_str(" description=\""); push_xml_esc(mut out, first.descr); out.push_str("\"")
+            }
+            out.push_str(">\n")
+            let props_map: Map<str, str> = Map.new()
+            let props_keys: Vec<str> = []
             for k in 0..idxs.len() {
                 let fp = board.footprints[idxs[k]]
                 out.push_str("      <RefDes name=\""); push_xml_esc(mut out, if opts.include_refdes { fp.refdes } else { "REF" })
                 out.push_str("\" packageRef=\""); push_xml_esc(mut out, "${fp_short_name(fp.lib_id)}_1")
                 out.push_str("\" populate=\""); out.push_str(if fp.dnp || fp.exclude_from_bom { "false" } else { "true" })
                 out.push_str("\" layerRef=\""); push_xml_esc(mut out, fp.layer); out.push_str("\"/>\n")
+                for pr in fp.props {
+                    if is_mandatory_non_value_prop(pr.key) { continue }
+                    if props_map.lookup(pr.key) is .None {
+                        props_map.insert(pr.key.clone(), pr.val.clone())
+                        props_keys.push(pr.key.clone())
+                    }
+                }
             }
+            out.push_str("      <Characteristics category=\""); out.push_str(cat); out.push_str("\">\n")
+            for pk in props_keys {
+                let pv = props_map.lookup(pk) ?? ""
+                out.push_str("        <Textual definitionSource=\"KICAD\" textualCharacteristicName=\"")
+                push_xml_esc(mut out, pk)
+                out.push_str("\" textualCharacteristicValue=\"")
+                push_xml_esc(mut out, pv)
+                out.push_str("\"/>\n")
+            }
+            out.push_str("      </Characteristics>\n")
             out.push_str("    </BomItem>\n")
         }
     }
@@ -1218,7 +2109,60 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
 
     // Ecad
     out.push_str("  <Ecad name=\"Design\">\n")
-    out.push_str("    <CadHeader units=\"MILLIMETER\"/>\n")
+    out.push_str("    <CadHeader units=\"MILLIMETER\">\n")
+    if !board.stack.is_empty() {
+        let diel_n: u64 = 0
+        for si in 0..board.stack.len() {
+            let sm = board.stack[si]
+            let sref = if sm.layer.starts_with("dielectric ") {
+                diel_n += 1
+                "DIELECTRIC_$diel_n"
+            } else {
+                canon_layer(sm.layer)
+            }
+            out.push_str("      <Spec name=\"SPEC_"); push_xml_esc(mut out, sref); out.push_str("\">\n")
+            if sm.layer.ends_with(".Cu") || sm.kind == "copper" {
+                out.push_str("        <General type=\"MATERIAL\"><Property text=\"COPPER\"/></General>\n")
+                out.push_str("        <Conductor type=\"CONDUCTIVITY\"><Property unit=\"SIEMENS/M\" value=\"5.959E7\"/></Conductor>\n")
+            } else if sm.layer.starts_with("dielectric ") {
+                out.push_str("        <General type=\"MATERIAL\"><Property text=\""); push_xml_esc(mut out, sm.material)
+                out.push_str("\"/><Property text=\"Type : "); push_xml_esc(mut out, sm.kind); out.push_str("\"/></General>\n")
+                let eps = if sm.epsilon.is_empty() { "0.0" } else { sm.epsilon }
+                let loss = if sm.loss.is_empty() { "0.0" } else { sm.loss }
+                out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_xml_esc(mut out, eps); out.push_str("\"/></Dielectric>\n")
+                out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_xml_esc(mut out, loss); out.push_str("\"/></Dielectric>\n")
+            } else if sref == "F.Silkscreen" || sref == "B.Silkscreen" {
+                let col = if sm.color.is_empty() { "Not specified" } else { sm.color }
+                let typ = if sm.kind.is_empty() { if sref == "F.Silkscreen" { "Top Silk Screen" } else { "Bottom Silk Screen" } } else { sm.kind }
+                out.push_str("        <General type=\"MATERIAL\"><Property text=\""); push_xml_esc(mut out, typ)
+                out.push_str("\"/><Property text=\"Color : "); push_xml_esc(mut out, col)
+                out.push_str("\"/><Property text=\"Type : "); push_xml_esc(mut out, typ); out.push_str("\"/></General>\n")
+            } else if sref == "F.Mask" || sref == "B.Mask" {
+                let col = if sm.color.is_empty() { "Not specified" } else { sm.color }
+                let typ = if sm.kind.is_empty() { if sref == "F.Mask" { "Top Solder Mask" } else { "Bottom Solder Mask" } } else { sm.kind }
+                out.push_str("        <General type=\"MATERIAL\"><Property text=\"SOLDERMASK\"/><Property text=\"Color : ")
+                push_xml_esc(mut out, col)
+                out.push_str("\"/><Property text=\"Type : "); push_xml_esc(mut out, typ); out.push_str("\"/></General>\n")
+                if parse_f64_loose(sm.epsilon) > 1.0 {
+                    out.push_str("        <Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); push_xml_esc(mut out, sm.epsilon); out.push_str("\"/></Dielectric>\n")
+                }
+                if parse_f64_loose(sm.loss) > 0.0 {
+                    out.push_str("        <Dielectric type=\"LOSS_TANGENT\"><Property value=\""); push_xml_esc(mut out, sm.loss); out.push_str("\"/></Dielectric>\n")
+                }
+            } else {
+                out.push_str("        <General type=\"MATERIAL\"><Property/></General>\n")
+            }
+            out.push_str("      </Spec>\n")
+        }
+    }
+    if has_coating {
+        out.push_str("      <Spec name=\"SURFACE_FINISH\"><SurfaceFinish type=\""); out.push_str(finish_ipc); out.push_str("\"")
+        if finish_ipc == "OTHER" {
+            out.push_str(" comment=\""); push_xml_esc(mut out, board.finish); out.push_str("\"")
+        }
+        out.push_str("/></Spec>\n")
+    }
+    out.push_str("    </CadHeader>\n")
     out.push_str("    <CadData>\n")
     for dl in declared_layers {
         out.push_str("      <Layer name=\""); push_xml_esc(mut out, dl.0)
@@ -1232,42 +2176,77 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     }
 
     // Stackup
-    let thick_nm = if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }
-    let outer_cu_nm: i64 = 35000
-    let inner_cu_nm: i64 = if cu_layers.len() > 2 { 17500 } else { 35000 }
-    let total_cu_nm = outer_cu_nm * 2 + inner_cu_nm * (if cu_layers.len() > 2 { (cu_layers.len() - 2).to_i64() } else { 0 })
-    let n_diel = if cu_layers.len() > 1 { (cu_layers.len() - 1).to_i64() } else { 1 }
-    let diel_nm = std.num.max((thick_nm - total_cu_nm) / n_diel, 50000)
+    let thick_nm: i64 = 0
+    if !board.stack.is_empty() {
+        for sm in board.stack {
+            thick_nm += sm.thickness
+        }
+    }
+    if thick_nm <= 0 {
+        thick_nm = if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }
+    }
 
     out.push_str("      <Stackup name=\"Primary_Stackup\" overallThickness=\""); push_mm(mut out, thick_nm, prec)
     out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" whereMeasured=\"MASK\" stackupStatus=\"PROPOSED\">\n")
     out.push_str("        <StackupGroup name=\"Primary_Stackup_Group\" thickness=\""); push_mm(mut out, thick_nm, prec)
     out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\">\n")
     let seq: u64 = 0
-    for sl in [("F.Silkscreen", 0i64), ("F.Paste", 0i64), ("F.Mask", 10000i64)] {
-        out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
-        out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
-        out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
-        seq += 1
-    }
-    for i in 0..cu_layers.len() {
-        let ct = if i == 0 || i + 1 == cu_layers.len() { outer_cu_nm } else { inner_cu_nm }
-        out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, cu_layers[i])
-        out.push_str("\" thickness=\""); push_mm(mut out, ct, prec)
-        out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
-        seq += 1
-        if i + 1 < cu_layers.len() {
-            out.push_str("          <StackupLayer layerOrGroupRef=\"DIELECTRIC_"); out.push_u64(i + 1)
-            out.push_str("\" thickness=\""); push_mm(mut out, diel_nm, prec)
+    if !board.stack.is_empty() {
+        let diel_n: u64 = 0
+        for sm in board.stack {
+            let sref = if sm.layer.starts_with("dielectric ") {
+                diel_n += 1
+                "DIELECTRIC_$diel_n"
+            } else {
+                canon_layer(sm.layer)
+            }
+            if has_coating && sref == "F.Cu" {
+                out.push_str("          <StackupLayer layerOrGroupRef=\"COATING_TOP\" thickness=\"0.0\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\"")
+                out.push_u64(seq); out.push_str("\"><SpecRef id=\"SURFACE_FINISH\"/></StackupLayer>\n")
+                seq += 1
+            }
+            out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, sref)
+            out.push_str("\" thickness=\""); push_mm(mut out, sm.thickness, prec)
+            out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq)
+            out.push_str("\"><SpecRef id=\"SPEC_"); push_xml_esc(mut out, sref); out.push_str("\"/></StackupLayer>\n")
+            seq += 1
+            if has_coating && sref == "B.Cu" {
+                out.push_str("          <StackupLayer layerOrGroupRef=\"COATING_BOTTOM\" thickness=\"0.0\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\"")
+                out.push_u64(seq); out.push_str("\"><SpecRef id=\"SURFACE_FINISH\"/></StackupLayer>\n")
+                seq += 1
+            }
+        }
+    } else {
+        let outer_cu_nm: i64 = 35000
+        let inner_cu_nm: i64 = if cu_layers.len() > 2 { 17500 } else { 35000 }
+        let total_cu_nm = outer_cu_nm * 2 + inner_cu_nm * (if cu_layers.len() > 2 { (cu_layers.len() - 2).to_i64() } else { 0 })
+        let n_diel = if cu_layers.len() > 1 { (cu_layers.len() - 1).to_i64() } else { 1 }
+        let diel_nm = std.num.max((thick_nm - total_cu_nm) / n_diel, 50000)
+        for sl in [("F.Silkscreen", 0i64), ("F.Paste", 0i64), ("F.Mask", 10000i64)] {
+            out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
+            out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
             seq += 1
         }
-    }
-    for sl in [("B.Mask", 10000i64), ("B.Paste", 0i64), ("B.Silkscreen", 0i64)] {
-        out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
-        out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
-        out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
-        seq += 1
+        for i in 0..cu_layers.len() {
+            let ct = if i == 0 || i + 1 == cu_layers.len() { outer_cu_nm } else { inner_cu_nm }
+            out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, cu_layers[i])
+            out.push_str("\" thickness=\""); push_mm(mut out, ct, prec)
+            out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
+            seq += 1
+            if i + 1 < cu_layers.len() {
+                out.push_str("          <StackupLayer layerOrGroupRef=\"DIELECTRIC_"); out.push_u64(i + 1)
+                out.push_str("\" thickness=\""); push_mm(mut out, diel_nm, prec)
+                out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
+                seq += 1
+            }
+        }
+        for sl in [("B.Mask", 10000i64), ("B.Paste", 0i64), ("B.Silkscreen", 0i64)] {
+            out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
+            out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
+            out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
+            seq += 1
+        }
     }
     out.push_str("        </StackupGroup>\n")
     out.push_str("      </Stackup>\n")
@@ -1278,14 +2257,28 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
     out.push_str("        <NonstandardAttribute name=\"FOOTPRINT_COUNT\" type=\"INTEGER\" value=\"")
     out.push_u64(board.footprints.len()); out.push_str("\"/>\n")
 
-    // Profile (Polygon + Cutouts directly inside Profile)
+    // Profile (Polygon CW in Y-up, Cutouts CCW in Y-up, directly inside Profile)
     let loops = extract_edge_loops(board)
     if !loops.is_empty() {
         out.push_str("        <Profile>")
-        push_polygon_xml(mut out, loops[0], prec, false)
+        let outer = loops[0].clone()
+        if poly_area2(outer) > 0.0 {
+            let rev: Vec<kicad_cli.model.Pt> = []
+            let n = outer.len()
+            for i in 0..n { rev.push(outer[n - 1 - i]) }
+            outer = move rev
+        }
+        push_polygon_xml(mut out, outer, prec, false)
         for li in 1..loops.len() {
+            let hole = loops[li].clone()
+            if poly_area2(hole) < 0.0 {
+                let rev: Vec<kicad_cli.model.Pt> = []
+                let n = hole.len()
+                for i in 0..n { rev.push(hole[n - 1 - i]) }
+                hole = move rev
+            }
             out.push_str("<Cutout>")
-            push_polygon_xml(mut out, loops[li], prec, false)
+            push_poly_steps(mut out, hole, prec, false)
             out.push_str("</Cutout>")
         }
         out.push_str("</Profile>\n")
@@ -1298,13 +2291,22 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
         out.push_str("        </PadStackDef>\n")
     }
 
+    // Packages
+    for i in 0..pkg_entries.len() {
+        out.push_str("        <Package name=\""); push_xml_esc(mut out, pkg_entries[i].0)
+        out.push_str("\" type=\"OTHER\">\n")
+        out.push_str(pkg_entries[i].1)
+        out.push_str("        </Package>\n")
+    }
+
     // Components
-    for fp in board.footprints {
+    for fi in 0..board.footprints.len() {
+        let fp = board.footprints[fi]
         let mount = if fp.through_hole { "THMT" } else if fp.smd { "SMT" } else { "OTHER" }
         let rot = norm_deg_mdeg(fp.angle_mdeg)
         out.push_str("        <Component refDes=\"")
         push_xml_esc(mut out, if opts.include_refdes { fp.refdes } else { "REF" })
-        out.push_str("\" packageRef=\""); push_xml_esc(mut out, "${fp_short_name(fp.lib_id)}_1")
+        out.push_str("\" packageRef=\""); push_xml_esc(mut out, fp_pkg_refs[fi])
         out.push_str("\" part=\""); push_xml_esc(mut out, fp_part_name(fp))
         out.push_str("\" layerRef=\""); push_xml_esc(mut out, fp.layer)
         out.push_str("\" mountType=\""); out.push_str(mount); out.push_str("\">")
@@ -1361,4 +2363,49 @@ test "ipc2581 emits PadStackDefs, rotation Xform, SlotCavity, and real Edge.Cuts
     assert(xml.contains("<LayerFeature layerRef=\"F.Mask\">"))
     assert(xml.contains("<LayerFeature layerRef=\"F.Paste\">"))
     assert(xml.contains("<LayerFeature layerRef=\"F.Cu_B.Cu_1\">"))
+    assert(xml.contains("<Package name=\"FP_1\""))
+    assert(xml.contains("<PickupPoint x=\"0.0\" y=\"0.0\"/>"))
+    assert(xml.contains("<Characteristics category=\"ELECTRICAL\">"))
+}
+
+test "ipc2581 emits stackup Specs, COATING_TOP/BOTTOM, BOM description/fields, and bom_rev override" {
+    let pcb = r#"(kicad_pcb
+        (version 20261031)
+        (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (setup
+            (stackup
+                (layer "F.SilkS" (type "Top Silk Screen") (color "White"))
+                (layer "F.Mask" (type "Top Solder Mask") (color "Green") (thickness 0.01) (epsilon_r 3.8))
+                (layer "F.Cu" (type "copper") (thickness 0.035))
+                (layer "dielectric 1" (type "core") (thickness 1.51) (material "FR4") (epsilon_r 4.5) (loss_tangent 0.02))
+                (layer "B.Cu" (type "copper") (thickness 0.035))
+                (layer "B.Mask" (type "Bottom Solder Mask") (color "Green") (thickness 0.01))
+                (layer "B.SilkS" (type "Bottom Silk Screen") (color "White"))
+                (copper_finish "ENIG")
+            )
+        )
+        (gr_rect (start 0 0) (end 20 10) (radius 1) (stroke (width 0.1)) (layer "Edge.Cuts"))
+        (footprint "Lib:R_0402"
+            (layer "F.Cu")
+            (at 10 5 0)
+            (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+            (property "Value" "10k" (at 0 1) (layer "F.Fab"))
+            (property "Description" "Resistor 10k" (at 0 0) (layer "F.Fab") (hide yes))
+            (property "LCSC" "C12345" (at 0 0) (layer "F.Fab") (hide yes))
+            (property "ki_fp_filters" "R_*" (at 0 0) (layer "F.Fab") (hide yes))
+            (pad "1" smd roundrect (at -0.5 0) (size 0.6 0.5) (roundrect_rratio 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "A"))
+            (pad "2" smd roundrect (at 0.5 0) (size 0.6 0.5) (roundrect_rratio 0.25) (layers "F.Cu" "F.Mask" "F.Paste") (net "B"))
+        )
+    )"#
+    let b = kicad_cli.model.parse_board(pcb, "t")
+    let xml = export_ipc2581_with_config(b, Ipc2581Config { bom_rev: "Rev-C" })
+    assert(xml.contains("revision=\"Rev-C\""))
+    assert(xml.contains("description=\"Resistor 10k\""))
+    assert(xml.contains("textualCharacteristicName=\"LCSC\" textualCharacteristicValue=\"C12345\""))
+    assert(!xml.contains("ki_fp_filters"))
+    assert(xml.contains("<Spec name=\"SURFACE_FINISH\"><SurfaceFinish type=\"ENIG-N\"/>"))
+    assert(xml.contains("layerOrGroupRef=\"COATING_TOP\""))
+    assert(xml.contains("layerOrGroupRef=\"COATING_BOTTOM\""))
+    assert(xml.contains("overallThickness=\"1.600000\""))
 }
