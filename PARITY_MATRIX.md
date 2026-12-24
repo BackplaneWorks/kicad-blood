@@ -359,7 +359,9 @@ At `552b483`, adding `--positions` for each of the six types below to both stric
 | `starved_thermal` | 95/95 | 0 |
 | `connection_width` | 18/18 | 0 |
 
-After the solder mask, silkscreen and triangulation work, every marker type in the corpus was compared with `--positions`: 28,264 of 28,266 published coordinates are exact. The two others are a track against a keepout on `issue24772__fw16_MCIO8i` and a short against knockout text on `test_copper_graphics` (5 nm).
+On **original files** at `d2a48c1`, both strict flags matched 374/374 readable QA boards. Adding exact positions with `--positions all` matched 28,172/28,197 reported markers on 371/374 boards and all three project reports. The 25 position differences were 18 clearances and two mask bridges on `bb-ch340t`, four silk overlaps on `issue5093` and one short on `test_copper_graphics`. The 61 capped board/type combinations leave findings beyond the cap unverified. The malformed `fakeboard` supplied no report. Fresh 17.4 checks confirmed the 1 nm corrections for the rigid-flex crossing on `rigid_flex_fixture` and the footprint library marker on `issue25580`.
+
+On **upgraded files**, every marker type in the corpus was compared with `--positions`: 28,264 of 28,266 published coordinates are exact. The two others are a track against a keepout on `issue24772__fw16_MCIO8i` and a short against knockout text on `test_copper_graphics` (5 nm).
 
 | Marker type | Exact QA coordinates | Capped QA boards |
 | --- | ---: | ---: |
@@ -452,6 +454,19 @@ At `89aafd0`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispa
 For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. For a changed document, `prepare_reusing` retains fill tips and unchanged layer/net width candidates (`6cd4ffb`). Small edits can retain packed spatial order (`678571c`). Equal-size indexes refit changed pages. A size change rebuilds the page hierarchy. Single-item edits can also retain contact edges after checking copper, drill shapes and layer policies (`a3d0dd1`). The engine recomputes connected components because removing a bridge can split an island. Parsing and scanning the new board still take time.
 
 At `35ea969`, the probe compared marker coordinates, measured value, limit, rule, description, layer, severity, exclusion and unordered item identities. All 4,426 sampled moves on 370 boards matched a full Blood check. Seven boards had no eligible sample. The same comparison passed for all 1,429 deletions and 1,429 restorations on 244 routed boards using `PROBE BOARD 8 splice`. Another 133 boards had no routes to sample. Since `918d525`, the splice probe releases each independent reference state before the next edit. The eight-pair run included VCU118 and peaked at 1.69 GiB of resident memory per process.
+
+At `d2a48c1`, `PROBE BOARD 16` matched full Blood reports on all 4,287 sampled moves across 370 boards. Seven more boards had no eligible items. This mode prepares a new state before each partial check. Nineteen boards exceeded 10 ms for at least one partial check, with QPP highest at 321.54 ms. The combined PCB and probe suite passed 716 tests, including 268 cached results.
+
+For interactive routes, call `pcbnew.drc.warm_zone_markers(mut state, board, layers)` after preparation to index triangulated fills on the selected copper layers. It returns the number of newly indexed spans. Keep the state across route translations. Prepare a new state after refilling zones or replacing the board.
+
+At `25cac68`, the release probe ran `PROBE BOARD 128 route-refit 6148914691236517205` on CPUs 16–19. The mask selects all copper layers. Each board accepted 128 consecutive translations and the final merged report matched a fresh full Blood check. The last column covers the retained update and partial check. It excludes preparation, warmup, report merging and serialization.
+
+| Board | Indexed fill spans | Warmup (ms) | Worst update and check (ms) |
+| --- | ---: | ---: | ---: |
+| VCU118 | 0 | 0.005 | 3.837 |
+| QPP | 110 | 200.027 | 0.801 |
+| FM1 | 5 | 34.855 | 4.132 |
+| FCC | 13 | 10.195 | 5.644 |
 
 At `90226ab`, `PROBE BOARD N route-verify` replays each accepted track, arc or via translation on a separately parsed board. It compares the merged report with a fresh full Blood check after **every** accepted edit. The release run requested six edits per readable QA board and 32 per project. All 1,178 accepted edits matched. Both this mode and the ordinary move comparison exit with status 1 on a mismatch. Separately, strict KiCad comparisons on the original boards matched all 374 readable QA boards and all three projects, subject to report caps. `fakeboard` failed to parse.
 
