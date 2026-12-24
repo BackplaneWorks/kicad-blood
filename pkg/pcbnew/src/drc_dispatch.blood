@@ -126,8 +126,8 @@ priv fn number(v: std.json.Value, name: str) -> i64 {
     if v.get_view(name) is .Some(x) { (x.as_f64() ?? 0.0).to_i64() } else { 0 }
 }
 
-// Each document session owns one prepared snapshot and its most recent
-// check scope. No process-wide state, and no mutable library or companion
+// Each document session owns one prepared snapshot with one full report
+// and the most recent dirty report. No process-wide state, and no mutable library or companion
 // data in the snapshot. Exact input comparison avoids hash collisions.
 priv struct PreparedDrc {
     path: str
@@ -136,8 +136,14 @@ priv struct PreparedDrc {
     rules: str
     board: pcbnew.board.Board
     state: State
+    reports: Vec<ScopeRows>
+}
+
+priv struct ScopeRows {
     area: Option<pcbnew.geom.Box2>
     core: Vec<Sent>
+    wire: str = ""
+    wire_op: str = ""
     skipped: Vec<str>
 }
 
@@ -208,17 +214,7 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     if !cache.entries.is_empty() {
         let prior = cache.entries[0]
         if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules {
-            cache.state_hits += 1
-            if same_scope(prior.area, area) {
-                cache.report_hits += 1
-            } else {
-                let report = scoped_check(prior.state, prior.board, area)
-                let core = rows(prior.board, prior.state, report)
-                cache.entries[0].core = move core
-                cache.entries[0].skipped = report.skipped.clone()
-                cache.entries[0].area = area
-            }
-            return reply(name, v, cache.entries[0])
+            return reuse_scope(mut cache, name, v, area)
         }
     }
     // Keep the preceding good snapshot intact if a partial edit fails to parse.
@@ -237,22 +233,62 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let core = rows(b, s, report)
     cache.entries.clear()
     cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, rules: move rules,
-        board: move b, state: move s, area, core: move core, skipped: report.skipped.clone() })
+        board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
     cache.preparations += 1
-    reply(name, v, cache.entries[0])
+    reply(name, v, mut cache.entries[0], 0)
+}
+
+/// Query a specific successful preparation of this open document. The owner
+/// must discard its token when the document changes. A stale token, a changed
+/// project or rules, or supplied replacement text requires dispatch_live.
+pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cache.entries.is_empty() || token != cache.preparations || v.get_view("text").is_some() { return .None }
+    let name = op.replace("kiapi.backplane.v2.", "")
+    if name != "PcbRunDrc" && name != "StreamIncrementalDrc" { return .None }
+    let path = field(v, "path") ?? ""
+    let prior = cache.entries[0]
+    if prior.path != path { return .None }
+    let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
+    let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
+    if prior.project != project { return .None }
+    let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
+    if prior.rules != rules { return .None }
+    reuse_scope(mut cache, name, v, drc_scope(v))
+}
+
+priv fn reuse_scope(mut cache: DrcCache, name: str, v: std.json.Value, area: Option<pcbnew.geom.Box2>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    cache.state_hits += 1
+    let prior = cache.entries[0]
+    let slot = prior.reports.len()
+    for i in 0..prior.reports.len() {
+        if same_scope(prior.reports[i].area, area) {
+            cache.report_hits += 1
+            return reply(name, v, mut cache.entries[0], i)
+        }
+        if area.is_some() && prior.reports[i].area.is_some() { slot = i }
+    }
+    let report = scoped_check(prior.state, prior.board, area)
+    let result = ScopeRows { area, core: rows(prior.board, prior.state, report), skipped: report.skipped.clone() }
+    if slot == prior.reports.len() {
+        cache.entries[0].reports.push(move result)
+    } else {
+        cache.entries[0].reports[slot] = move result
+    }
+    reply(name, v, mut cache.entries[0], slot)
 }
 
 // The file system and request-specific options may change between calls.
-priv fn reply(name: str, v: std.json.Value, entry: PreparedDrc) -> Option<str> needs { std.sys.Fs } {
+priv fn reply(name: str, v: std.json.Value, mut entry: PreparedDrc, slot: u64) -> Option<str> needs { std.sys.Fs } {
+    let scope = entry.reports[slot]
     let b = entry.board
     let s = entry.state
-    let path = entry.path
-    let text = entry.text
-    let report = Report { found: [], skipped: entry.skipped.clone() }
+    let path: view str = entry.path
+    let text: view str = entry.text
+    let report = Report { found: [], skipped: scope.skipped.clone() }
     let structure: Option<std.json.Value> = .None
     if v.get_view("board_structure") is .Some(data) { structure = .Some(data.to_owned()) }
     check_structure(mut report, b, text, path, structure)
-    if entry.area is .None {
+    if scope.area is .None {
         let root = field(v, "library_root") ?? ""
         let global = field(v, "global_table") ?? ""
         if !root.is_empty() || !global.is_empty() {
@@ -265,10 +301,24 @@ priv fn reply(name: str, v: std.json.Value, entry: PreparedDrc) -> Option<str> n
             library_check(mut report, b, s, path, root, global, vars)
         }
     }
-    if report.found.is_empty() { return encode_drc(name, v, entry.core, report.skipped) }
+    if report.found.is_empty() {
+        // Only the initial subscriber view is identical across requests.
+        // Never retain subscriber revisions or companion-specific results.
+        let common = report.skipped == scope.skipped
+        if v.get_view("known") is .Some(known) && known.len() > 0 { common = false }
+        if common && scope.wire_op == name { return .Some(scope.wire.clone()) }
+        let encoded = encode_drc(name, v, scope.core, report.skipped)
+        // A full uncapped VCU118 response exceeds 200 MB. Bound duplicate
+        // storage to 8 MiB per scope and still return every finding.
+        if common && encoded is .Some(data) && data.len() <= 8388608 {
+            entry.reports[slot].wire_op = name.clone()
+            entry.reports[slot].wire = data.clone()
+        }
+        return encoded
+    }
     // Library and rigid-flex providers have distinct violation codes.
     // Materialize a combined list only when they append findings.
-    let all = entry.core.clone()
+    let all = scope.core.clone()
     for r in rows(b, s, report) { all.push(r.clone()) }
     all.sort_by { x, y => x.key.cmp(y.key) }
     encode_drc(name, v, all, report.skipped)

@@ -226,8 +226,26 @@ priv fn note_net(mut d: Open, name: str) {
 
 priv fn last_at(s: str, sep: str) -> Option<u64> { (try s.rfind(sep)).ok() }
 
+/// True for POSIX `/...`, Windows drive-absolute `C:\...` / `C:/...`, and UNC `\\...` / `//...` paths.
+pub fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    if p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\') {
+        let c = p.byte(0)
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    }
+    false
+}
+
 priv fn cut(path: str) -> (str, str) {
-    if last_at(path, "/") is .Some(i) { (path[0..i + 1].clone(), path[i + 1..path.len()].clone()) } else { ("", path.clone()) }
+    let f = last_at(path, "/")
+    let b = last_at(path, "\\")
+    let sep: Option<u64> = match (f, b) {
+        (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+    if sep is .Some(i) { (path[0..i + 1].clone(), path[i + 1..path.len()].clone()) } else { ("", path.clone()) }
 }
 
 priv fn stem(file: str) -> str { if last_at(file, ".") is .Some(i) { file[0..i].clone() } else { file.clone() } }
@@ -420,9 +438,29 @@ pub fn preload(mut s: Server, path: str) -> Option<str> needs { std.sys.Fs, std.
     if paths.is_empty() { return .Some("$path has neither a board nor a schematic beside it") }
     for p in paths {
         let kind = if p.ends_with(".kicad_pcb") { DOC_PCB } else if p.ends_with(".kicad_sch") { DOC_SCH } else { return .Some("$p is no board, schematic or project") }
-        if !p.starts_with("/") { return .Some("the path must be absolute: $p") }
+        if !is_abs_path(p) { return .Some("the path must be absolute: $p") }
         let d = open_doc(kind, p) catch { Failed { why } => return .Some(why) }
         s.docs.push(move d)
     }
     .None
+}
+
+test "is_abs_path, cut, and preload accept Windows drive and UNC paths" {
+    assert is_abs_path("/tmp/a.kicad_pcb")
+    assert is_abs_path("C:\\Users\\dev\\Test board.kicad_pcb")
+    assert is_abs_path("d:/work/board.kicad_pcb")
+    assert is_abs_path("\\\\server\\share\\board.kicad_pcb")
+    assert !is_abs_path("relative/board.kicad_pcb")
+    assert !is_abs_path("C:relative.kicad_pcb")
+    let (d, f) = cut("C:\\Users\\dev\\Test board.kicad_pcb")
+    assert d == "C:\\Users\\dev\\" && f == "Test board.kicad_pcb"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#
+        let win_path = "C:/Users/dev/Test board.kicad_pcb"
+        std.sys.Fs.make_dir_all("C:/Users/dev") ?? ()
+        std.sys.Fs.write(win_path, std.bytes.of_str(pcb)) ?? ()
+        let s = server("")
+        assert preload(mut s, win_path).is_none()
+        assert s.docs.len() == 1 && s.docs[0].file == "Test board.kicad_pcb" && s.docs[0].dir == "C:/Users/dev/"
+    }
 }

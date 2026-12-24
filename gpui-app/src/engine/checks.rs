@@ -360,7 +360,11 @@ impl Document {
         revision != self.engine.revision()
     }
     pub fn markers(&mut self, report: &Report) -> Result<Vec<Marker>, String> {
-        markers(self, report)
+        markers_filtered(self, report, false)
+    }
+    /// Violations from `report` suppressed by `.kicad_pro` DRC/ERC exclusions.
+    pub fn excluded_markers(&mut self, report: &Report) -> Result<Vec<Marker>, String> {
+        markers_filtered(self, report, true)
     }
 }
 
@@ -418,9 +422,6 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
     }
     let mut sheets = vec![json!({ "path": "/", "violations": [] })];
     for v in reply["violations"].as_array()? {
-        if v["excluded"] == true {
-            continue;
-        }
         let mut items = Vec::new();
         for i in v["items"].as_array()? {
             let mm = |axis: usize| Some(i["at_nm"][axis].as_f64()? / 1e6);
@@ -527,7 +528,7 @@ fn run(check: Check) -> Result<Report, String> {
     let cli = std::env::var_os("KICAD_CLI").unwrap_or_else(|| "kicad-cli".into());
     let output = Command::new(cli)
         .args(args)
-        .args(["--format", "json", "--units", "mm", "--output"])
+        .args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
         .arg(&report)
         .arg(&input)
         .output()
@@ -556,12 +557,13 @@ fn run(check: Check) -> Result<Report, String> {
     })
 }
 
-fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
+fn markers_filtered(doc: &mut Document, report: &Report, want_excluded: bool) -> Result<Vec<Marker>, String> {
     let data = &report.data;
     let mut markers = Vec::new();
     let mut append = |list: &Value, group: &str| -> Result<(), String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
-            if report.exclusions.is_excluded(v, report.schematic) {
+            let is_excl = report.exclusions.is_excluded(v, report.schematic);
+            if is_excl != want_excluded {
                 continue;
             }
             let mut ids = Vec::new();
@@ -582,7 +584,9 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
                     }
                 }
             }
-            let severity = if group == "unconnected" {
+            let severity = if want_excluded {
+                "excluded"
+            } else if group == "unconnected" {
                 "unconnected"
             } else {
                 v["severity"].as_str().unwrap_or("warning")
@@ -665,7 +669,12 @@ fn editor_erc_equals_the_cli() {
     assert_eq!(report.root, live == root);
     assert_eq!(markers.len(), compare_erc(&root, &report.data));
     let mut rows = report.data["sheets"].as_array().unwrap().iter().flat_map(|s| {
-        s["violations"].as_array().unwrap().iter().map(move |v| (s, v))
+        s["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| !report.exclusions.is_excluded(v, true))
+            .map(move |v| (s, v))
     });
     for marker in markers {
         let (sheet, violation) = rows.next().unwrap();
@@ -693,6 +702,9 @@ fn compare_erc(root: &Path, ours: &Value) -> usize {
         let mut all = Vec::new();
         for s in report["sheets"].as_array().unwrap() {
             for v in s["violations"].as_array().unwrap() {
+                if v["excluded"] == true || v["severity"].as_str() == Some("exclusion") {
+                    continue;
+                }
                 let items: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| (&i["uuid"], &i["pos"])).collect();
                 all.push(format!("{} {} {} {items:?}", s["path"], v["severity"], v["description"]));
             }
