@@ -557,7 +557,8 @@ impl Doc {
         // the two small sections. Older engines expose them only in the snapshot.
         if let Ok(paper) = self.section("paper") {
             let block = self.section("title_block").ok().map(|n| n.compact()).unwrap_or_default();
-            self.page = parse_page_settings(&format!("(doc {} {block})", paper.compact())).ok();
+            let root = if schematic { "kicad_sch" } else { "kicad_pcb" };
+            self.page = parse_page_settings(&format!("({root} {} {block})", paper.compact())).ok();
         } else if self.page.is_none() {
             self.page = self.render().ok().and_then(|raw| {
                 parse_page_settings(std::str::from_utf8(&raw).ok()?).ok()

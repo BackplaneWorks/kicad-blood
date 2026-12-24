@@ -327,6 +327,26 @@ mod tests {
     use super::*;
     use crate::editors::sexpr::parse;
     #[test]
+    #[ignore = "KB_TEST_BOARD and page-aware engine"]
+    fn worksheet_follows_header_edit_and_undo() {
+        use crate::engine::Document;
+        let path = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.scene().unwrap().worksheet;
+        assert!(!before.is_empty());
+        let header = parse(r#"(title_block (title "Changed Ω"))"#).unwrap();
+        doc.put_sections("Page settings", &[header]).unwrap();
+        let after = doc.scene().unwrap().worksheet;
+        assert!(
+            after
+                .iter()
+                .any(|i| matches!(&i.shape, Shape::Text(_,s,_,_) if s.contains("Changed Ω")))
+        );
+        doc.undo().unwrap();
+        assert!(doc.scene().unwrap().worksheet == before);
+    }
+
+    #[test]
     fn title_only_update_keeps_document_items_and_changes_paper() {
         let mut scene = Scene::default();
         let mut settings = PageSettings::default();

@@ -390,15 +390,62 @@ priv fn push_arc_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i
     }
 }
 
+priv fn split_lines_nonempty(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10 {
+            let line = s[start..i].trim()
+            if !line.is_empty() { out.push(line.clone()) }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let line = s[start..s.len()].trim()
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
 priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
                         fp_ref: str, fp_val: str, t: kicad_cli.model.GrText) {
     let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
     if txt.is_empty() { return }
-    let sidx = sym_intern(mut strings, sanitize_odb_str(txt))
-    let attr = ";0=$sidx"
+    let lines = split_lines_nonempty(txt)
+    if lines.is_empty() { return }
     if !t.outlines.is_empty() {
-        for ring in t.outlines {
+        let line_idxs: Vec<u64> = []
+        for ln in lines { line_idxs.push(sym_intern(mut strings, sanitize_odb_str(ln))) }
+        let ring_ys: Vec<i64> = []
+        let min_y: i64 = 9223372036854775807
+        let max_y: i64 = -9223372036854775807
+        if line_idxs.len() > 1 {
+            for ring in t.outlines {
+                let sum: i64 = 0
+                for pt in ring {
+                    let lp = xform_rot(0, 0, -t.angle_mdeg, pt.x - t.x, pt.y - t.y)
+                    sum += lp.y
+                }
+                let cy = if ring.is_empty() { 0 } else { sum / ring.len().to_i64() }
+                ring_ys.push(cy)
+                if !ring.is_empty() {
+                    if cy < min_y { min_y = cy }
+                    if cy > max_y { max_y = cy }
+                }
+            }
+        }
+        let span: i64 = if line_idxs.len() > 1 && max_y >= min_y { std.num.max(max_y - min_y + 1, 1) } else { 1 }
+        for ri in 0..t.outlines.len() {
+            let ring = t.outlines[ri]
             if ring.len() < 3 { continue }
+            let sidx = if line_idxs.len() == 1 {
+                line_idxs[0]
+            } else {
+                let band = ((ring_ys[ri] - min_y) * line_idxs.len().to_i64()) / span
+                let bi = std.num.min(std.num.max(band, 0).to_u64(), line_idxs.len() - 1)
+                line_idxs[bi]
+            }
+            let attr = ";0=$sidx"
             // KiCad ODB++ emits outlined text surfaces CW in Y-up (area2 < 0 in Y-up <=> area2 > 0 in KiCad Y-down).
             if poly_area2(ring) < 0.0 {
                 let rev: Vec<kicad_cli.model.Pt> = []
@@ -415,6 +462,8 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
         }
         return
     }
+    let sidx = sym_intern(mut strings, sanitize_odb_str(lines[0]))
+    let attr = ";0=$sidx"
     let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(t.thickness_nm, 10000))}")
     let at = kicad_scene.Pt { x: t.x, y: t.y }
     let style = kicad_scene.TextStyle {
@@ -999,14 +1048,28 @@ priv fn fmt_decimal_min(s: str, min_dec: u64) -> str {
     b.to_str() ?? s.clone()
 }
 
-/// Format mm thickness matching KiCad ODB++ attrlist / stackup.xml (`0.10`, `0.010`, `0.0350`, `0.5350`).
-priv fn fmt_mm_odb(nm: i64) -> str {
-    let raw = fmt_mm_fixed(nm, 4)
-    // If ends in "00" (e.g. "0.1000"), trim last two zeros -> "0.10"
-    if raw.ends_with("00") && raw.len() > 4 {
-        return raw[0..(raw.len() - 2)].clone()
+/// KiCad FormatTrimmedDecimal(value, 6): keep one trailing '0' after the last
+/// significant digit and at least one fractional digit.
+priv fn trim_decimal_odb(s: str) -> str {
+    let dot: i64 = -1
+    for i in 0..s.len() { if s.byte(i) == '.' { dot = i.to_i64(); break } }
+    if dot < 0 { return s.clone() }
+    let end = s.len()
+    let min_end = dot.to_u64() + 2
+    while end > min_end && end >= 2 && s.byte(end - 1) == '0' && s.byte(end - 2) == '0' {
+        end -= 1
     }
-    raw
+    s[0..end].clone()
+}
+
+/// Format mm thickness matching KiCad ODB++ FormatTrimmedDecimal(..., 6).
+priv fn fmt_mm_odb(nm: i64) -> str {
+    trim_decimal_odb(fmt_mm_fixed(nm, 6))
+}
+
+/// Format um copper weight matching KiCad ODB++ FormatTrimmedDecimal(..., 6).
+priv fn fmt_um_odb(nm: i64) -> str {
+    trim_decimal_odb(fmt_mm_fixed(nm * 1000, 6))
 }
 
 priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, is_cu: bool, is_mask: bool, is_silk: bool, is_diel: bool) -> str {
@@ -1015,16 +1078,17 @@ priv fn build_layer_attrlist(board: kicad_cli.model.BoardModel, odb_name: str, i
     if is_cu {
         let th: i64 = match stack_entry(board, odb_name) { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
         b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(th))
-        b.push_str("\n.copper_weight="); b.push_str(fmt_um(th)); b.push_str("\n")
+        b.push_str("\n.copper_weight="); b.push_str(fmt_um_odb(th)); b.push_str("\n")
     } else if is_mask {
         if stack_entry(board, odb_name) is .Some(sm) {
-            if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\n") }
+            if sm.thickness > 0 { b.push_str(".layer_dielectric="); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\n") }
             if !sm.epsilon.is_empty() { b.push_str(".dielectric_constant="); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\n") }
             if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
         }
     } else if is_silk {
         if stack_entry(board, odb_name) is .Some(sm) {
-            if !sm.material.is_empty() { b.push_str("material="); b.push_str(to_lower_ascii(sm.material)); b.push_str("\n") }
+            let mat = if !sm.material.is_empty() { to_lower_ascii(sm.material) } else { "not_specified" }
+            b.push_str("material="); b.push_str(mat); b.push_str("\n")
         }
     } else if is_diel {
         if stack_entry(board, odb_name) is .Some(sm) {
@@ -1049,12 +1113,19 @@ priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: 
     let cu_count: u64 = 0
     for l in board.layers { if l.name.ends_with(".Cu") { cu_count += 1 } }
     let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
-    let top_mask = match stack_entry(board, "F.Mask") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "green" }, .None => "green" }
-    let bot_mask = match stack_entry(board, "B.Mask") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "green" }, .None => "green" }
-    let top_silk = match stack_entry(board, "F.Silkscreen") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "white" }, .None => "white" }
-    let bot_silk = match stack_entry(board, "B.Silkscreen") { .Some(sm) => if !sm.color.is_empty() { to_lower_ascii(sm.color) } else { "white" }, .None => "white" }
-    let legend_sides = if has_top_silk && has_bot_silk { "Both" } else if has_top_silk { "Top" } else if has_bot_silk { "Bottom" } else { "None" }
-    let finish = if !board.finish.is_empty() && board.finish != "None" { board.finish.clone() } else { "Bare Cu" }
+    let top_mask = match stack_entry(board, "F.Mask") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
+    let bot_mask = match stack_entry(board, "B.Mask") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
+    let top_silk = match stack_entry(board, "F.Silkscreen") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
+    let bot_silk = match stack_entry(board, "B.Silkscreen") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
+    let legend_sides = if has_top_silk && has_bot_silk { "Both" } else if has_top_silk { "Top" } else if has_bot_silk { "Bottom" } else { "none" }
+    let finish = if board.finish == "HAL SnPb" { "HASL" }
+        else if board.finish == "HAL lead-free" { "Lead-Free HASL" }
+        else if board.finish == "Immersion silver" { "Immersion Silver" }
+        else if board.finish == "Immersion tin" { "White Tin" }
+        else if board.finish == "OSP" { "OSP (Entek)" }
+        else if board.finish == "None" { "Bare Cu" }
+        else if board.finish == "Not specified" || board.finish == "User defined" { "" }
+        else { board.finish.clone() }
     let plated_edge = if board.edge_plating { "yes" } else { "no" }
     let plated_slots = if has_plated_slots { "yes" } else { "no" }
     let b = std.bytes.Bytes.new()
@@ -1065,20 +1136,33 @@ priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: 
     b.push_str("    <node name=\"layer_count\" display=\"Layer Count\" value=\""); b.push_u64(cu_count); b.push_str("\"/>\n  </Header>\n")
     b.push_str("  <Requirements description=\"Board Requirements\">\n")
     b.push_str("    <node name=\"board_thickness\" display=\"Board Thickness\" value=\""); b.push_str(th_mm); b.push_str("\" units=\"MM\"/>\n")
-    b.push_str("    <node name=\"bottom_legend_color\" display=\"Bottom Legend Color\" value=\""); b.push_str(bot_silk); b.push_str("\"/>\n")
-    b.push_str("    <node name=\"bottom_soldermask_color\" display=\"Bottom Soldermask Color\" value=\""); b.push_str(bot_mask); b.push_str("\"/>\n")
+    if !bot_silk.is_empty() { b.push_str("    <node name=\"bottom_legend_color\" display=\"Bottom Legend Color\" value=\""); b.push_str(bot_silk); b.push_str("\"/>\n") }
+    if !bot_mask.is_empty() { b.push_str("    <node name=\"bottom_soldermask_color\" display=\"Bottom Soldermask Color\" value=\""); b.push_str(bot_mask); b.push_str("\"/>\n") }
     b.push_str("    <node name=\"legend_sides\" display=\"Legend Sides\" value=\""); b.push_str(legend_sides); b.push_str("\"/>\n")
     b.push_str("    <node name=\"plated_edge\" display=\"Plated Edge\" value=\""); b.push_str(plated_edge); b.push_str("\"/>\n")
     b.push_str("    <node name=\"plated_slots\" display=\"Plated Slots\" value=\""); b.push_str(plated_slots); b.push_str("\"/>\n")
     b.push_str("    <node name=\"soldermask_sides\" display=\"Soldermask Sides\" value=\"Both\"/>\n")
-    b.push_str("    <node name=\"top_legend_color\" display=\"Top Legend Color\" value=\""); b.push_str(top_silk); b.push_str("\"/>\n")
-    b.push_str("    <node name=\"top_soldermask_color\" display=\"Top Soldermask Color\" value=\""); b.push_str(top_mask); b.push_str("\"/>\n  </Requirements>\n")
+    if !top_silk.is_empty() { b.push_str("    <node name=\"top_legend_color\" display=\"Top Legend Color\" value=\""); b.push_str(top_silk); b.push_str("\"/>\n") }
+    if !top_mask.is_empty() { b.push_str("    <node name=\"top_soldermask_color\" display=\"Top Soldermask Color\" value=\""); b.push_str(top_mask); b.push_str("\"/>\n") }
+    b.push_str("  </Requirements>\n")
     b.push_str("  <Steps description=\"Steps\">\n    <Step name=\"pcb\">\n      <Manufacturing description=\"Manufacturing Process\">\n")
-    b.push_str("        <node name=\"surface_finish_pads\" display=\"Surface Finish Pads\" value=\""); b.push_str(finish); b.push_str("\"/>\n")
+    if !finish.is_empty() {
+        b.push_str("        <node name=\"surface_finish_pads\" display=\"Surface Finish Pads\" value=\""); b.push_str(finish); b.push_str("\"/>\n")
+    }
     b.push_str("      </Manufacturing>\n      <Assembly description=\"Assembly\">\n")
     b.push_str("        <node name=\"pressfit_technology\" display=\"Pressfit Technology\" value=\"no\"/>\n")
     b.push_str("      </Assembly>\n    </Step>\n  </Steps>\n</metadata>\n")
     b.to_str() ?? ""
+}
+
+/// KiCad ODB::GenLegalNetName: keep printable ASCII 33..=126 except ';', replace others with '_'.
+priv fn legal_net_name(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 33 && c <= 126 && c != ';' { o.push_byte(c) } else { o.push_byte('_') }
+    }
+    o.to_str() ?? "_"
 }
 
 priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<str, u64>) {
@@ -1090,7 +1174,7 @@ priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<st
         if net_id.lookup(n.name) is .None {
             let id = net_names.len()
             net_id.insert(n.name.clone(), id)
-            net_names.push(n.name.clone())
+            net_names.push(legal_net_name(n.name))
         }
     }
     for fp in board.footprints {
@@ -1099,7 +1183,7 @@ priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<st
             if net_id.lookup(pad.net) is .None {
                 let id = net_names.len()
                 net_id.insert(pad.net.clone(), id)
-                net_names.push(pad.net.clone())
+                net_names.push(legal_net_name(pad.net))
             }
         }
     }
@@ -1108,7 +1192,7 @@ priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<st
         if net_id.lookup(v.net) is .None {
             let id = net_names.len()
             net_id.insert(v.net.clone(), id)
-            net_names.push(v.net.clone())
+            net_names.push(legal_net_name(v.net))
         }
     }
     for s in board.segments {
@@ -1116,7 +1200,7 @@ priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<st
         if net_id.lookup(s.net) is .None {
             let id = net_names.len()
             net_id.insert(s.net.clone(), id)
-            net_names.push(s.net.clone())
+            net_names.push(legal_net_name(s.net))
         }
     }
     for z in board.zones {
@@ -1124,7 +1208,7 @@ priv fn collect_all_nets(board: kicad_cli.model.BoardModel) -> (Vec<str>, Map<st
         if net_id.lookup(z.net) is .None {
             let id = net_names.len()
             net_id.insert(z.net.clone(), id)
-            net_names.push(z.net.clone())
+            net_names.push(legal_net_name(z.net))
         }
     }
     (move net_names, move net_id)
@@ -1244,7 +1328,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         }
         b.push_str("          </Dielectric>\n")
         if sm.thickness > 0 {
-            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\" Units=\"MM\"/>\n")
+            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\" Units=\"MM\"/>\n")
         }
         b.push_str("        </Material>\n")
     }
@@ -1252,7 +1336,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     for ci in 0..cu_layers.len() {
         let lname = odb_layer_name(cu_layers[ci])
         let th: i64 = match stack_entry(board, lname) { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
-        let oz = fmt_mm_fixed((th * 1000000) / 35000, 1)
+        let oz = trim_decimal_odb(fmt_mm_fixed((th * 1000000 + 17500) / 35000, 6))
         b.push_str("        <Material MaterialName=\""); b.push_str(lname); b.push_str("\">\n")
         b.push_str("          <Conductor ConductorType=\"COPPER\" CopperWeight_oz_ft2=\""); b.push_str(oz); b.push_str("\"/>\n")
         b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n")
@@ -1265,7 +1349,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
                 b.push_str("        <Material MaterialName=\""); b.push_str(dname); b.push_str("\">\n")
                 b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\""); b.push_str(dmat); b.push_str("\">\n")
                 if !sm.epsilon.is_empty() || !sm.loss.is_empty() {
-                    b.push_str("            <Properties PropertyName=\"default\">\n              <Property FrequencyVal=\"1.0\" Units=\"GHz\"")
+                    b.push_str("            <Properties PropertyName=\"default\">\n              <Property")
                     if !sm.epsilon.is_empty() { b.push_str(" DielectricConstant_Dk=\""); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"") }
                     if !sm.loss.is_empty() { b.push_str(" LossTangent_Df=\""); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\"") }
                     b.push_str("/>\n            </Properties>\n")
@@ -1290,7 +1374,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
         }
         b.push_str("          </Dielectric>\n")
         if sm.thickness > 0 {
-            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_fixed(sm.thickness, 3)); b.push_str("\" Units=\"MM\"/>\n")
+            b.push_str("          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(sm.thickness)); b.push_str("\" Units=\"MM\"/>\n")
         }
         b.push_str("        </Material>\n")
     }
@@ -1339,6 +1423,163 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     }
     b.push_str("      </Group>\n    </Stackup>\n  </EdaData>\n</StackupFile>\n")
     b.to_str() ?? ""
+}
+
+priv fn fp_lib_item_name(lib_id: str) -> str {
+    let start: u64 = 0
+    for i in 0..lib_id.len() {
+        if lib_id.byte(i) == ':' { start = i + 1; break }
+    }
+    let raw = if start < lib_id.len() { lib_id[start..lib_id.len()].trim() } else { "" }
+    if raw.is_empty() { return "__" }
+    let o = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { o.push_byte('_') } else { o.push_byte(c) }
+    }
+    o.to_str() ?? "__"
+}
+
+priv fn fp_local_pt(fp: kicad_cli.model.Footprint, wx: i64, wy: i64) -> kicad_cli.model.Pt {
+    let p = xform_rot(0, 0, -fp.angle_mdeg, wx - fp.x, wy - fp.y)
+    if fp.layer == "B.Cu" { kicad_cli.model.Pt { x: -p.x, y: -p.y } } else { p }
+}
+
+priv fn push_ct_rect(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64) {
+    // Emit rectangle in ODB++ Y-up coordinates (x0..x1, y0..y1 already in Y-up)
+    b.push_str("CT\nOB "); b.push_str(fmt_mm_odb(x0)); b.push_str(" "); b.push_str(fmt_mm_odb(y1)); b.push_str(" I\n")
+    b.push_str("OS "); b.push_str(fmt_mm_odb(x0)); b.push_str(" "); b.push_str(fmt_mm_odb(y1)); b.push_str("\n")
+    b.push_str("OS "); b.push_str(fmt_mm_odb(x1)); b.push_str(" "); b.push_str(fmt_mm_odb(y1)); b.push_str("\n")
+    b.push_str("OS "); b.push_str(fmt_mm_odb(x1)); b.push_str(" "); b.push_str(fmt_mm_odb(y0)); b.push_str("\n")
+    b.push_str("OS "); b.push_str(fmt_mm_odb(x0)); b.push_str(" "); b.push_str(fmt_mm_odb(y0)); b.push_str("\n")
+    b.push_str("OS "); b.push_str(fmt_mm_odb(x0)); b.push_str(" "); b.push_str(fmt_mm_odb(y1)); b.push_str("\n")
+    b.push_str("OE\nCE\n")
+}
+
+priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel) {
+    let seen: Map<str, bool> = Map.new()
+    for fp in board.footprints {
+        let pname = fp_lib_item_name(fp.lib_id)
+        // Key by package name + pad count + first/last local pad positions
+        let kbuf = std.bytes.Bytes.new()
+        kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
+        for pad in fp.pads {
+            let lp = fp_local_pt(fp, pad.x, pad.y)
+            kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
+            kbuf.push_i64(lp.x / 1000); kbuf.push_str(","); kbuf.push_i64(lp.y / 1000)
+            kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
+        }
+        let key = kbuf.to_str() ?? pname.clone()
+        if seen.lookup(key) is .Some(_) { continue }
+        seen.insert(move key, true)
+
+        // Compute pitch (min Euclidean distance between any 2 pads; 1 mm if < 2 pads)
+        let pitch: i64 = if fp.pads.len() < 2 { 1000000 } else { 9223372036854775807 }
+        for i in 0..fp.pads.len() {
+            let p1 = fp_local_pt(fp, fp.pads[i].x, fp.pads[i].y)
+            for j in (i + 1)..fp.pads.len() {
+                let p2 = fp_local_pt(fp, fp.pads[j].x, fp.pads[j].y)
+                let dx = (p1.x - p2.x).to_f64()
+                let dy = (p1.y - p2.y).to_f64()
+                let d = (std.f64.sqrt(dx * dx + dy * dy) + 0.5).to_i64()
+                if d < pitch { pitch = d }
+            }
+        }
+        if pitch == 9223372036854775807 { pitch = 1000000 }
+
+        // Compute bounding box in local Y-down, then convert to Y-up
+        let min_x: i64 = 9223372036854775807
+        let max_x: i64 = -9223372036854775807
+        let min_y: i64 = 9223372036854775807
+        let max_y: i64 = -9223372036854775807
+        let crtyd_min_x: i64 = 9223372036854775807
+        let crtyd_max_x: i64 = -9223372036854775807
+        let crtyd_min_y: i64 = 9223372036854775807
+        let crtyd_max_y: i64 = -9223372036854775807
+        let has_crtyd = false
+        for pad in fp.pads {
+            let lp = fp_local_pt(fp, pad.x, pad.y)
+            let hx = pad.sx / 2
+            let hy = pad.sy / 2
+            if lp.x - hx < min_x { min_x = lp.x - hx }
+            if lp.x + hx > max_x { max_x = lp.x + hx }
+            if lp.y - hy < min_y { min_y = lp.y - hy }
+            if lp.y + hy > max_y { max_y = lp.y + hy }
+        }
+        for l in fp.lines {
+            let p1 = fp_local_pt(fp, l.x1, l.y1)
+            let p2 = fp_local_pt(fp, l.x2, l.y2)
+            let hw = l.width_nm / 2
+            for pt in [p1, p2] {
+                if pt.x - hw < min_x { min_x = pt.x - hw }
+                if pt.x + hw > max_x { max_x = pt.x + hw }
+                if pt.y - hw < min_y { min_y = pt.y - hw }
+                if pt.y + hw > max_y { max_y = pt.y + hw }
+                let cl = canon_layer(l.layer)
+                if cl == "F.Courtyard" || cl == "B.Courtyard" {
+                    has_crtyd = true
+                    if pt.x < crtyd_min_x { crtyd_min_x = pt.x }
+                    if pt.x > crtyd_max_x { crtyd_max_x = pt.x }
+                    if pt.y < crtyd_min_y { crtyd_min_y = pt.y }
+                    if pt.y > crtyd_max_y { crtyd_max_y = pt.y }
+                }
+            }
+        }
+        for r in fp.rects {
+            let p1 = fp_local_pt(fp, r.x1, r.y1)
+            let p2 = fp_local_pt(fp, r.x2, r.y2)
+            let hw = r.width_nm / 2
+            for pt in [p1, p2] {
+                if pt.x - hw < min_x { min_x = pt.x - hw }
+                if pt.x + hw > max_x { max_x = pt.x + hw }
+                if pt.y - hw < min_y { min_y = pt.y - hw }
+                if pt.y + hw > max_y { max_y = pt.y + hw }
+                let cl = canon_layer(r.layer)
+                if cl == "F.Courtyard" || cl == "B.Courtyard" {
+                    has_crtyd = true
+                    if pt.x < crtyd_min_x { crtyd_min_x = pt.x }
+                    if pt.x > crtyd_max_x { crtyd_max_x = pt.x }
+                    if pt.y < crtyd_min_y { crtyd_min_y = pt.y }
+                    if pt.y > crtyd_max_y { crtyd_max_y = pt.y }
+                }
+            }
+        }
+        if min_x > max_x { min_x = 0; max_x = 0; min_y = 0; max_y = 0 }
+        let ymin_up = -max_y
+        let ymax_up = -min_y
+        b.push_str("PKG "); b.push_str(pname)
+        b.push_str(" "); b.push_str(fmt_mm_odb(pitch))
+        b.push_str(" "); b.push_str(fmt_mm_odb(min_x))
+        b.push_str(" "); b.push_str(fmt_mm_odb(ymin_up))
+        b.push_str(" "); b.push_str(fmt_mm_odb(max_x))
+        b.push_str(" "); b.push_str(fmt_mm_odb(ymax_up))
+        b.push_str(" ;;\n")
+        if has_crtyd && crtyd_min_x <= crtyd_max_x {
+            push_ct_rect(mut b, crtyd_min_x, -crtyd_max_y, crtyd_max_x, -crtyd_min_y)
+        } else if min_x < max_x && min_y < max_y {
+            push_ct_rect(mut b, min_x, ymin_up, max_x, ymax_up)
+        }
+        for pi in 0..fp.pads.len() {
+            let pad = fp.pads[pi]
+            let pin_name = if pad.num.trim().is_empty() { "PAD$pi" } else { pad.num.trim().replace(" ", "_") }
+            let ptype = if pad.drill_nm > 0 { "T" } else { "S" }
+            let etype = if pad.kind == "np_thru_hole" { "M" } else { "E" }
+            let mtype = if pad.kind == "np_thru_hole" { "H" }
+                else if pad.kind == "thru_hole" { "T" }
+                else if is_smd_like(pad) { "S" }
+                else { "U" }
+            let lp = fp_local_pt(fp, pad.x, pad.y)
+            b.push_str("PIN "); b.push_str(pin_name)
+            b.push_str(" "); b.push_str(ptype)
+            b.push_str(" "); b.push_str(fmt_mm_odb(lp.x))
+            b.push_str(" "); b.push_str(fmt_mm_odb(-lp.y))
+            b.push_str(" 0 "); b.push_str(etype)
+            b.push_str(" "); b.push_str(mtype); b.push_str("\n")
+            let hx = pad.sx / 2
+            let hy = pad.sy / 2
+            push_ct_rect(mut b, lp.x - hx, -lp.y - hy, lp.x + hx, -lp.y + hy)
+        }
+    }
 }
 
 priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie]) -> (str,str) {
@@ -1452,6 +1693,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }
     }
+    emit_eda_packages(mut b, board)
     let shorts = std.bytes.Bytes.new()
     let uid = n_nets
     if !ties.is_empty() {
