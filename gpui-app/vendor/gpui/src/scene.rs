@@ -865,6 +865,29 @@ impl Path<Pixels> {
         self.current = to;
     }
 
+    /// Backplane (PATCH.md): the triangles of `other` behind this path's own.
+    pub fn append(&mut self, other: &Path<Pixels>) {
+        if other.vertices.is_empty() {
+            return;
+        }
+        self.bounds = self.bounds.union(&other.bounds);
+        #[cfg(target_os = "linux")]
+        let vertices = std::sync::Arc::make_mut(&mut self.vertices);
+        #[cfg(not(target_os = "linux"))]
+        let vertices = &mut self.vertices;
+        vertices.extend(other.vertices.iter().cloned());
+    }
+
+    /// The vertices of this path, three to a triangle.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// What this path takes up.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     /// Push a triangle to the Path.
     pub fn push_triangle(
         &mut self,

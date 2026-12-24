@@ -54,10 +54,24 @@ pub(super) struct Batch {
     path: Option<Path<Pixels>>,
 }
 
+/// Vertices from which on a path takes no more: 4 MB.
+const FULL: usize = 1 << 18;
+
 impl Batch {
     fn flush(&mut self) {
         if let Some(path) = self.path.take() {
             self.paths.push((path, self.color));
+        }
+    }
+    /// Adds triangles made elsewhere. Every path costs time in every frame, so those of one colour share theirs.
+    fn join(&mut self, path: Path<Pixels>, color: u32) {
+        if color != self.color || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL) {
+            self.flush();
+            self.color = color;
+        }
+        match &mut self.path {
+            Some(last) => last.append(&path),
+            None => self.path = Some(path),
         }
     }
     fn convex(&mut self, color: u32, vertices: &[XY]) {
@@ -65,7 +79,7 @@ impl Batch {
             raster_polygon(surface, vertices, color);
             return;
         }
-        if color != self.color {
+        if color != self.color || self.path.as_ref().is_some_and(|path| path.vertex_count() >= FULL) {
             self.flush();
             self.color = color;
         }
@@ -299,11 +313,12 @@ impl Parts {
             return None;
         }
         self.batches.sort_unstable_by_key(|p| p.0);
-        let paths = self.batches.drain(..).flat_map(|(_, b)| b.paths).collect();
-        Some(Batch {
-            paths,
-            ..Batch::default()
-        })
+        let mut whole = Batch::default();
+        for (path, color) in self.batches.drain(..).flat_map(|(_, b)| b.paths) {
+            whole.join(path, color);
+        }
+        whole.flush();
+        Some(whole)
     }
 }
 
@@ -777,7 +792,6 @@ fn segments(r: f64) -> usize {
 impl Batch {
     /// Fills any contour, even-odd.
     pub(super) fn area(&mut self, color: u32, pts: &[XY]) {
-        self.flush();
         if pts.len() < 2 {
             return;
         }
@@ -790,8 +804,9 @@ impl Batch {
             pb.line_to(screen(p));
         }
         pb.close();
+        // Triangles, not outlines, are joined: outlines that overlap would cut each other out.
         if let Ok(path) = pb.build() {
-            self.paths.push((path, color));
+            self.join(path, color);
         }
     }
     pub(super) fn disk(&mut self, color: u32, [x, y]: XY, r: f64) {
@@ -1472,4 +1487,42 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     scene.apply_delta(&[], vec![line(2, [100., 0.], [101., 0.])]);
     assert!(mesh.covers(at(20., 0.), frame, &scene));
     assert!(!mesh.covers(at(20., -900.), frame, &scene));
+}
+
+#[test]
+fn areas_of_one_colour_share_a_path_and_lose_nothing() {
+    let square = |x: f64| [[x, 0.], [x + 10., 0.], [x + 10., 10.], [x, 10.]];
+    // A frame round a hole, its outline cut open once as pours are saved.
+    let holed = [[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 0.], [10., 10.], [10., 20.], [20., 20.], [20., 10.], [10., 10.]];
+    let size = |shapes: &[(u32, &[XY])]| {
+        let mut batch = Batch::default();
+        for (color, points) in shapes {
+            batch.area(*color, points);
+        }
+        batch.flush();
+        batch.paths.iter().map(|(path, color)| (*color, path.vertex_count())).collect::<Vec<_>>()
+    };
+    let (a, b) = (square(0.), square(5.));
+    // They overlap, and still each keeps its triangles.
+    assert_eq!(size(&[(1, &a), (1, &b)]), [(1, 12)]);
+    let one = size(&[(1, &holed)])[0].1;
+    assert_eq!(size(&[(1, &holed), (1, &a), (1, &holed)]), [(1, 2 * one + 6)]);
+    // Another colour between them keeps its place.
+    assert_eq!(size(&[(1, &a), (2, &b), (1, &a)]), [(1, 6), (2, 6), (1, 6)]);
+    // Bounds take in what was added, or it would be clipped.
+    let mut batch = Batch::default();
+    batch.rect(1, [0., 0., 1., 1.]);
+    batch.area(1, &square(50.));
+    batch.flush();
+    let mut whole = Batch::default();
+    whole.area(1, &[[0., 0.], [60., 0.], [60., 10.], [0., 10.]]);
+    whole.flush();
+    assert_eq!(batch.paths[0].0.bounds(), whole.paths[0].0.bounds());
+    // A full path takes no more.
+    let mut batch = Batch::default();
+    for _ in 0..FULL / 6 + 2 {
+        batch.area(1, &a);
+    }
+    batch.flush();
+    assert_eq!(batch.paths.len(), 2);
 }
