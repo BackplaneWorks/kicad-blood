@@ -1,5 +1,5 @@
-//! Pouring every zone. Clipping a dense plane takes seconds, so it runs on copies of the board,
-//! one per copper layer, and the result comes back to the document as one undoable step.
+//! Pour every layer on one detached board. Install all layers of each zone together
+//! in a single undoable edit after checking the live revision.
 use super::board_edits::{Batch, fracture};
 use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
@@ -19,7 +19,30 @@ pub struct Fill {
     project: Option<String>,
     dru: Option<String>,
 }
-type Pour = Vec<Vec<[i64; 2]>>;
+#[derive(serde::Deserialize)]
+struct BoardFill {
+    rules: bool,
+    base_seq: u64,
+    replacements: Vec<Replacement>,
+}
+#[derive(serde::Deserialize)]
+struct Replacement {
+    uuid: String,
+    layer: String,
+    pours: Vec<Contour>,
+}
+#[derive(serde::Deserialize)]
+struct Contour {
+    points: Vec<PointNm>,
+    #[serde(default)]
+    island: bool,
+}
+#[derive(serde::Deserialize)]
+struct PointNm {
+    x: i64,
+    y: i64,
+}
+type Pour = Vec<Contour>;
 /// Every zone's copper, by UUID and layer.
 pub struct Filled {
     revision: u64,
@@ -39,18 +62,27 @@ impl Copy {
     }
     /// `room` spares a second computation when the answer fits.
     fn ask(&self, op: &str, input: &Value, room: u64) -> R<Value> {
+        self.query(op, input, room)?.ok_or_else(|| format!("Blood does not support {op}"))
+    }
+
+    fn query<T: serde::de::DeserializeOwned>(&self, op: &str, input: &Value, room: u64) -> R<Option<T>> {
+        let mut unsupported = false;
         let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
         let reply = read(room, |p, n, r| loop {
             let code = unsafe {
                 api().kb_doc_engine_dispatch(self.0, op.as_ptr(), op.len(), bytes.as_ptr(), bytes.len(), p, n, r)
             };
+            unsupported = code == KB_E_NOT_FOUND;
             if code != KB_E_BUSY {
                 break code;
             }
             // Another worker is reading the same copy.
             std::thread::sleep(std::time::Duration::from_micros(200));
-        })?;
-        serde_json::from_slice(&reply).map_err(|e| format!("Invalid Blood zone data: {e}"))
+        });
+        if unsupported {
+            return Ok(None);
+        }
+        serde_json::from_slice(&reply?).map(Some).map_err(|e| format!("Invalid Blood zone data: {e}"))
     }
 }
 impl Drop for Copy {
@@ -62,6 +94,51 @@ impl Drop for Copy {
 impl Fill {
     pub fn run(self) -> R<Filled> {
         library()?;
+        if let Some(filled) = self.parallel()? {
+            return Ok(filled);
+        }
+        self.legacy()
+    }
+
+    fn parallel(&self) -> R<Option<Filled>> {
+        let copy = Copy::open(&self.text)?;
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { api().kb_doc_info(copy.0, &mut info) })?;
+        let input = json!({
+            "base_seq": info.revision,
+            "project": self.project.as_deref().unwrap_or_default(),
+            "dru": self.dru.as_deref().unwrap_or_default(),
+        });
+        let Some(reply) = copy.query::<BoardFill>("RefillBoard", &input, 8 << 20)? else {
+            return Ok(None);
+        };
+        if reply.base_seq != info.revision {
+            return Err(STALE.into());
+        }
+        self.collect_board(reply).map(Some)
+    }
+
+    fn collect_board(&self, reply: BoardFill) -> R<Filled> {
+        let mut zones = BTreeMap::<String, BTreeMap<usize, Pour>>::new();
+        for Replacement { uuid, layer, pours } in reply.replacements {
+            let i = self.layers.iter().position(|l| *l == layer)
+                .ok_or_else(|| format!("Unknown zone layer {layer}"))?;
+            if uuid_words(&uuid).is_none() || pours.iter().any(|p| p.points.len() < 3) {
+                return Err(format!("Invalid zone geometry for {uuid} on {layer}"));
+            }
+            // RefillBoard has already fractured the polygons, including hole bridges.
+            if zones.entry(uuid.clone()).or_default().insert(i, pours).is_some() {
+                return Err(format!("Repeated fill for {uuid} on {layer}"));
+            }
+        }
+        if zones.is_empty() {
+            return Err("The board has no copper zones".into());
+        }
+        Ok(Filled { revision: self.revision, zones, layers: self.layers.clone(), ruled: reply.rules })
+    }
+
+    /// Older libraries only expose per-zone rings.
+    fn legacy(self) -> R<Filled> {
         let text = &self.text;
         let copies = std::thread::scope(|s| {
             let all: Vec<_> = self
@@ -111,13 +188,16 @@ impl Fill {
                             if reply["rules"] != true {
                                 ruled.store(false, Ordering::Relaxed);
                             }
-                            let rings: Pour = reply["rings"][0]
+                            let rings: Vec<Vec<[i64; 2]>> = reply["rings"][0]
                                 .as_array()
                                 .into_iter()
                                 .flatten()
                                 .map(|r| r.as_array().into_iter().flatten().filter_map(|p| Some([p["x"].as_i64()?, p["y"].as_i64()?])).collect())
                                 .collect();
-                            let pour = fracture(rings);
+                            let pour = fracture(rings).into_iter().map(|ring| Contour {
+                                points: ring.into_iter().map(|[x, y]| PointNm { x, y }).collect(),
+                                island: false,
+                            }).collect();
                             zones.lock().unwrap().entry(zone.to_owned()).or_default().insert(l, pour);
                         }
                         Ok(())
@@ -162,8 +242,13 @@ impl Doc {
             // The outline comes first, then the copper, then any custom properties.
             let at = n.items().iter().rposition(|c| c.key() == "polygon").map_or(n.items().len(), |i| i + 1);
             let copper = layers.iter().flat_map(|(l, pour)| pour.iter().map(move |ring| (l, ring))).map(|(l, ring)| {
-                let points = ring.iter().map(|p| list("xy", [num(mm(p[0])), num(mm(p[1]))]));
-                list("filled_polygon", [list("layer", [quote(&filled.layers[*l])]), list("pts", points)])
+                let points = ring.points.iter().map(|p| list("xy", [num(mm(p.x)), num(mm(p.y))]));
+                let mut fields = vec![list("layer", [quote(&filled.layers[*l])])];
+                if ring.island {
+                    fields.push(list("island", [atom("yes")]));
+                }
+                fields.push(list("pts", points));
+                list("filled_polygon", fields)
             });
             n.items_mut().splice(at..at, copper.collect::<Vec<Sexpr>>());
             if n != old {
@@ -191,4 +276,47 @@ impl Document {
         let who = Actor::from_optional(actor)?;
         self.mutate(who, Step::Edit, |engine, id| engine.install_fill(id, &filled))
     }
+}
+
+#[test]
+fn board_fill_groups_layers_but_rejects_duplicate_layer() {
+    let fill = Fill {
+        text: vec![], layers: vec!["F.Cu".into(), "B.Cu".into()],
+        revision: 42, project: None, dru: None,
+    };
+    let reply = |second: &str| {
+        let row = |layer: &str| json!({
+            "uuid": "00000000-0000-4000-8000-000000000001", "layer": layer,
+            "pours": [{"points": [{"x":1,"y":2},{"x":0,"y":0},{"x":3,"y":1}], "island":true}]
+        });
+        serde_json::from_value(json!({
+            "base_seq":0, "rules":true, "replacements":[row("B.Cu"), row(second)]
+        })).unwrap()
+    };
+    let done = fill.collect_board(reply("F.Cu")).unwrap();
+    assert_eq!(done.revision, 42);
+    assert_eq!(done.zones.len(), 1);
+    let layers = done.zones.values().next().unwrap();
+    assert_eq!(layers.len(), 2);
+    assert!(layers[&1][0].island);
+    assert!(fill.collect_board(reply("B.Cu")).is_err());
+    assert!(fill.collect_board(reply("In1.Cu")).is_err());
+}
+
+#[test]
+#[ignore = "real Blood library and KB_TEST_BOARD with zones"]
+fn refill_board_undo() {
+    let path = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.text().unwrap();
+    let start = std::time::Instant::now();
+    let fill = doc.start_fill().unwrap();
+    let result = fill.parallel().unwrap().expect("RefillBoard support");
+    eprintln!("{} zones, {} layers in {:?}", result.zones.len(),
+        result.zones.values().map(|layers| layers.len()).sum::<usize>(), start.elapsed());
+    assert_eq!(result.ruled, fill.project.is_some() || fill.dru.is_some());
+    assert!(!doc.finish_fill(None, result).unwrap().is_empty());
+    eprintln!("including install {:?}", start.elapsed());
+    doc.undo().unwrap();
+    assert!(before == doc.text().unwrap());
 }
