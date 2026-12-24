@@ -99,7 +99,65 @@ def main():
 
             assert nng_call(s, "kiapi.common.commands.CloseDocument", root_doc)[0]
             assert nng_call(s, "kiapi.common.commands.OpenDocument", ufield(1, 1) + ld(2, str(root_sch)))[0]
-            print(f"ok: schematic-sheets live test passed ({len(power_items)} wires in power.kicad_sch, root untouched)")
+
+            # 7) Symbol UpdateItems regression on QPP subsheet (using returned SymbolInstance.sheet_path)
+            # KOT_SCH_SYMBOL = 35
+            st_sym, _, gi_sym = nng_call(s, "kiapi.common.commands.GetItems", ld(1, hdr_power) + ufield(2, 35))
+            assert st_sym == 1, f"GetItems(SYMBOL) on power.kicad_sch failed: {st_sym}"
+            sym_anys = [v for fn, _, v in fields(gi_sym) if fn == 3]
+            assert len(sym_anys) > 0, "expected symbols in power.kicad_sch"
+            first_any = sym_anys[0]
+            sym_url = next(v.decode() for fn, _, v in fields(first_any) if fn == 1)
+            sym_pb = next(v for fn, _, v in fields(first_any) if fn == 2)
+            sym_id = next(v for fn, _, v in fields(sym_pb) if fn == 1)
+            sym_sp = next((v for fn, _, v in fields(sym_pb) if fn == 2), b"")
+            assert sym_sp, "returned SymbolInstance missing sheet_path"
+            sp_uuids = [v for fn, _, v in fields(sym_sp) if fn == 1]
+            assert len(sp_uuids) == 2, f"expected 2-segment SheetPath for subsheet, got {len(sp_uuids)}"
+            # Round-trip the exact returned sheet_path in header.document.sheet_path for UpdateItems
+            doc_from_sym = ufield(1, 1) + ld(3, sym_sp)
+            hdr_from_sym = ld(1, doc_from_sym)
+            # Update position (field 3) and Value field (field 8 -> Field { text=3(Text { value=5 }) })
+            new_pos = ufield(1, 127000000) + ufield(2, 76200000)
+            new_val = ld(3, ld(5, "UPDATED_SUBSHEET_VAL"))
+            upd_sym_pb = ld(1, sym_id) + ld(2, sym_sp) + ld(3, new_pos) + ld(8, new_val)
+            upd_sym_any = ld(1, sym_url) + ld(2, upd_sym_pb)
+            st_u, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, hdr_from_sym) + ld(2, upd_sym_any))
+            assert st_u == 1, f"UpdateItems(SYMBOL) on power.kicad_sch with returned sheet_path failed: {st_u}"
+            st_sv3, _, _ = nng_call(s, "kiapi.common.commands.SaveDocument", ld(1, doc_from_sym))
+            assert st_sv3 == 1, f"SaveDocument after symbol UpdateItems failed: {st_sv3}"
+            assert b"UPDATED_SUBSHEET_VAL" in power_sch.read_bytes(), "updated symbol Value missing on disk"
+            assert root_sch.read_bytes() == root_before, "ROOT schematic mutated by subsheet symbol UpdateItems!"
+
+            # 8) Symbol UpdateItems regression on a root schematic (FM1 root FID1 case)
+            assert nng_call(s, "kiapi.common.commands.CloseDocument", root_doc)[0]
+            root_only = Path(td) / "root_fid.kicad_sch"
+            root_uuid = "11111111-1111-4111-8111-111111111111"
+            fid_uuid = "22222222-2222-4222-8222-222222222222"
+            root_only.write_text(
+                f'(kicad_sch (version 20250114) (generator "eeschema") (uuid "{root_uuid}") '
+                f'(symbol (lib_id "Mechanical:Fiducial") (at 50.8 25.4 0) (unit 1) (uuid "{fid_uuid}") '
+                f'(property "Reference" "FID1" (at 50.8 22.86 0) (effects (font (size 1.27 1.27)))) '
+                f'(property "Value" "Fiducial" (at 50.8 27.94 0) (effects (font (size 1.27 1.27))))))\n'
+            )
+            assert nng_call(s, "kiapi.common.commands.OpenDocument", ufield(1, 1) + ld(2, str(root_only)))[0]
+            st_rgi, _, gi_root = nng_call(s, "kiapi.common.commands.GetItems", ld(1, ld(1, ufield(1, 1))) + ufield(2, 35))
+            assert st_rgi == 1, f"GetItems(SYMBOL) on root failed: {st_rgi}"
+            r_any = next(v for fn, _, v in fields(gi_root) if fn == 3)
+            r_url = next(v.decode() for fn, _, v in fields(r_any) if fn == 1)
+            r_pb = next(v for fn, _, v in fields(r_any) if fn == 2)
+            r_sp = next(v for fn, _, v in fields(r_pb) if fn == 2)
+            r_sp_id = next(v for fn, _, v in fields(next(v for fn, _, v in fields(r_sp) if fn == 1)) if fn == 1).decode()
+            assert r_sp_id == root_uuid, f"root symbol sheet_path UUID must be schematic uuid {root_uuid}, got {r_sp_id}"
+            doc_from_root = ufield(1, 1) + ld(3, r_sp)
+            upd_root_pb = ld(1, ld(1, fid_uuid)) + ld(2, r_sp) + ld(3, ufield(1, 60000000) + ufield(2, 30000000)) + ld(8, ld(3, ld(5, "FID_MOVED")))
+            st_ru, _, _ = nng_call(s, "kiapi.common.commands.UpdateItems", ld(1, ld(1, doc_from_root)) + ld(2, ld(1, r_url) + ld(2, upd_root_pb)))
+            assert st_ru == 1, f"UpdateItems(SYMBOL) on root with returned sheet_path failed: {st_ru}"
+            assert nng_call(s, "kiapi.common.commands.SaveDocument", ld(1, doc_from_root))[0]
+            saved_root = root_only.read_text()
+            assert "FID_MOVED" in saved_root and "(at 60 30 0)" in saved_root, "root symbol UpdateItems not persisted"
+
+            print(f"ok: schematic-sheets live test passed ({len(power_items)} wires, {len(sym_anys)} symbols in power.kicad_sch, root+subsheet symbol UpdateItems verified)")
             s.s.close()
         finally:
             proc.terminate()

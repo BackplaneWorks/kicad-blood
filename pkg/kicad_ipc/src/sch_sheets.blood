@@ -82,12 +82,13 @@ priv fn list_hierarchy_sheets(d: Open) -> Vec<SheetEntry> needs { std.sys.Fs } f
     move out
 }
 
-/// Resolve `DocumentSpecifier.sheet_path` (field 3) to the normalized absolute `.kicad_sch` path.
-/// Returns `std.path.normalize(root.path)` when `sheet_path` is absent or refers to the root sheet.
-/// Fails with `Failed` when `sheet_path` is non-empty and does not match any sheet in the hierarchy.
-pub fn resolve_sheet_file(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs } fails { Failed } {
+priv fn resolve_sheet_entry(root: Open, doc_spec: [u8]) -> SheetEntry needs { std.sys.Fs } fails { Failed } {
     let norm_root = std.path.normalize(root.path)
-    if root.kind != DOC_SCH || !has(doc_spec, 3) { return norm_root }
+    let sheets = list_hierarchy_sheets(root)?
+    if root.kind != DOC_SCH || !has(doc_spec, 3) {
+        if !sheets.is_empty() { return sheets[0].clone() }
+        return SheetEntry { uuid_path: "/${sch_doc_uuid(root)}", human_path: "/", file_path: norm_root, rel_file: root.file.clone() }
+    }
     let sp = part(doc_spec, 3)
     let uuid_parts: Vec<str> = []
     for f in every(sp, 1) {
@@ -95,22 +96,23 @@ pub fn resolve_sheet_file(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs 
         if !id.is_empty() { uuid_parts.push(id) }
     }
     let human = text(sp, 2)
-    if uuid_parts.is_empty() && (human.is_empty() || human == "/") { return norm_root }
-
-    let sheets = list_hierarchy_sheets(root)?
+    if uuid_parts.is_empty() && (human.is_empty() || human == "/") {
+        if !sheets.is_empty() { return sheets[0].clone() }
+        return SheetEntry { uuid_path: "/${sch_doc_uuid(root)}", human_path: "/", file_path: norm_root, rel_file: root.file.clone() }
+    }
 
     // 1) Match by canonical UUID path ("/<root>/<child>/...")
     if !uuid_parts.is_empty() {
         let wanted = ""
         for id in uuid_parts { wanted.push("/$id") }
         for e in sheets {
-            if e.uuid_path == wanted { return e.file_path.clone() }
+            if e.uuid_path == wanted { return e.clone() }
         }
         // Also allow matching relative UUID path without leading root UUID (e.g. ["<child_uuid>"])
         if uuid_parts.len() == 1 {
             let suffix = "/${uuid_parts[0]}"
             for e in sheets {
-                if e.uuid_path.ends_with(suffix) { return e.file_path.clone() }
+                if e.uuid_path.ends_with(suffix) { return e.clone() }
             }
         }
         fail Failed { why: "the requested sheet path $wanted is not valid for this schematic" }
@@ -118,15 +120,34 @@ pub fn resolve_sheet_file(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs 
 
     // 2) Match by human-readable path ("/Power/", "/Power", or sheet filename "power.kicad_sch")
     let want_h = norm_human(human)
-    if want_h.is_empty() { return norm_root }
+    if want_h.is_empty() {
+        if !sheets.is_empty() { return sheets[0].clone() }
+        return SheetEntry { uuid_path: "/${sch_doc_uuid(root)}", human_path: "/", file_path: norm_root, rel_file: root.file.clone() }
+    }
     for e in sheets {
-        if norm_human(e.human_path) == want_h { return e.file_path.clone() }
+        if norm_human(e.human_path) == want_h { return e.clone() }
     }
     for e in sheets {
         let rf = to_lower_ascii(e.rel_file)
-        if rf == want_h || stem(cut(rf).1) == want_h { return e.file_path.clone() }
+        if rf == want_h || stem(cut(rf).1) == want_h { return e.clone() }
     }
     fail Failed { why: "the requested sheet path $human is not valid for this schematic" }
+}
+
+/// Resolve `DocumentSpecifier.sheet_path` (field 3) to the normalized absolute `.kicad_sch` path.
+/// Returns `std.path.normalize(root.path)` when `sheet_path` is absent or refers to the root sheet.
+/// Fails with `Failed` when `sheet_path` is non-empty and does not match any sheet in the hierarchy.
+pub fn resolve_sheet_file(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs } fails { Failed } {
+    if root.kind != DOC_SCH || !has(doc_spec, 3) { return std.path.normalize(root.path) }
+    resolve_sheet_entry(root, doc_spec)?.file_path
+}
+
+/// Return `"<uuid_path>|<human_path>"` for the target sheet addressed by `doc_spec`
+/// (using the schematic's own `(uuid)` and hierarchy, never `Open.id`).
+pub fn resolved_sheet_path(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs } {
+    if root.kind != DOC_SCH { return "" }
+    let entry = resolve_sheet_entry(root, doc_spec) catch { _ => return sch_doc_uuid(root) }
+    "${entry.uuid_path}|${entry.human_path}"
 }
 
 /// Resolve the target document index in `s.docs` for a `DocumentSpecifier`.
