@@ -1,0 +1,119 @@
+/// Unit tests for hierarchical schematic sub-sheet resolution (`sch_sheets.blood`).
+namespace kicad_ipc
+
+priv fn make_doc_spec_with_uuids(uuids: [str]) -> std.bytes.Bytes {
+    let sp = std.bytes.Bytes.new()
+    for u in uuids { put_id(mut sp, 1, u) }
+    let spec = std.bytes.Bytes.new()
+    put_uint(mut spec, 1, DOC_SCH)
+    put_message(mut spec, 3, sp)
+    spec
+}
+
+priv fn make_doc_spec_with_human(human: str) -> std.bytes.Bytes {
+    let sp = std.bytes.Bytes.new()
+    put_text(mut sp, 2, human)
+    let spec = std.bytes.Bytes.new()
+    put_uint(mut spec, 1, DOC_SCH)
+    put_message(mut spec, 3, sp)
+    spec
+}
+
+test "resolve_sheet_file resolves sub-sheets by UUID path, human path, and filename, and rejects unknown paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/mem/sch-sheets"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let root_path = "$dir/top.kicad_sch"
+        let sub_path = "$dir/power.kicad_sch"
+        let root_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "11111111-1111-1111-1111-111111111111")
+  (sheet
+    (at 10 10)
+    (size 20 20)
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Sheetname" "Power" (at 10 9 0))
+    (property "Sheetfile" "power.kicad_sch" (at 10 31 0))
+  )
+)"#
+        let sub_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "33333333-3333-3333-3333-333333333333")
+  (wire (pts (xy 0 0) (xy 10 0)) (uuid "44444444-4444-4444-4444-444444444444"))
+)"#
+        let _ = try { std.sys.write_text(root_path, root_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(sub_path, sub_src)? } catch { std.sys.IoError { .. } => assert(false) }
+
+        let d = open_doc(DOC_SCH, root_path) catch { _ => { assert(false); return } }
+        let norm_root = std.path.normalize(root_path)
+        let norm_sub = std.path.normalize(sub_path)
+
+        // 1) Root UUID path -> root file
+        let r1 = resolve_sheet_file(d, make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111"]).view_of()) catch { _ => "" }
+        assert(r1 == norm_root)
+
+        // 2) Full hierarchical UUID path -> power.kicad_sch
+        let r2 = resolve_sheet_file(d, make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"]).view_of()) catch { _ => "" }
+        assert(r2 == norm_sub)
+
+        // 3) Human-readable path "/Power/" -> power.kicad_sch
+        let r3 = resolve_sheet_file(d, make_doc_spec_with_human("/Power/").view_of()) catch { _ => "" }
+        assert(r3 == norm_sub)
+
+        // 4) Sheet filename "power.kicad_sch" -> power.kicad_sch
+        let r4 = resolve_sheet_file(d, make_doc_spec_with_human("power.kicad_sch").view_of()) catch { _ => "" }
+        assert(r4 == norm_sub)
+
+        // 5) Unknown UUID path -> fails (never falls back to root!)
+        let bad_ok = try {
+            let _ = resolve_sheet_file(d, make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111", "99999999-9999-9999-9999-999999999999"]).view_of())?
+            true
+        } catch {
+            Failed { .. } => false,
+        }
+        assert(!bad_ok)
+    }
+}
+
+test "resolve_target_doc lazy-opens sub-sheet and leaves root doc untouched" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = "/mem/sch-sheets-2"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+        let root_path = "$dir/top.kicad_sch"
+        let sub_path = "$dir/power.kicad_sch"
+        let root_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "11111111-1111-1111-1111-111111111111")
+  (sheet
+    (at 10 10)
+    (size 20 20)
+    (uuid "22222222-2222-2222-2222-222222222222")
+    (property "Sheetname" "Power" (at 10 9 0))
+    (property "Sheetfile" "power.kicad_sch" (at 10 31 0))
+  )
+)"#
+        let sub_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "33333333-3333-3333-3333-333333333333")
+  (wire (pts (xy 0 0) (xy 10 0)) (uuid "44444444-4444-4444-4444-444444444444"))
+)"#
+        let _ = try { std.sys.write_text(root_path, root_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(sub_path, sub_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let d = open_doc(DOC_SCH, root_path) catch { _ => { assert(false); return } }
+        let s = embedded("")
+        s.docs.push(move d)
+        let spec = make_doc_spec_with_uuids(["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"])
+        let idx = resolve_target_doc(mut s, 0, spec.view_of()) catch { _ => 999 }
+        assert(idx == 1)
+        assert(s.docs.len() == 2)
+        assert(std.path.normalize(s.docs[1].path) == std.path.normalize(sub_path))
+        // Second lookup reuses the same open sub-sheet doc (no duplicate)
+        let idx2 = resolve_target_doc(mut s, 0, spec.view_of()) catch { _ => 999 }
+        assert(idx2 == 1)
+        assert(s.docs.len() == 2)
+    }
+}

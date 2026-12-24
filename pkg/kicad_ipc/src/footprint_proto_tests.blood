@@ -1,0 +1,80 @@
+/// Unit tests for `FootprintInstance` protobuf encode & lossless S-expr update.
+namespace kicad_ipc
+
+priv const SAMPLE_FP_SEXPR: str = r#"(footprint "Resistor_SMD:R_0603"
+	(layer "F.Cu")
+	(uuid "00000000-0000-4000-8000-000000007777")
+	(at 10 20 90)
+	(property "Reference" "R1" (at 0 -1.2) (layer "F.SilkS"))
+	(property "Value" "10k" (at 0 1.2) (layer "F.Fab"))
+	(property "MPN" "RC0603FR-0710KL" (at 0 0) (layer "F.Fab") (hide yes))
+	(attr smd)
+	(pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Mask" "F.Paste") (net "SIG1"))
+)"#
+
+test "FootprintInstance encodes position, orientation, layer, mandatory and custom fields" {
+    let .Some(b) = fp_to_proto(SAMPLE_FP_SEXPR, "board-id-1") else { assert(false); return }
+    let v = b.view_of()
+    assert(text(part(v, 1), 1) == "00000000-0000-4000-8000-000000007777")
+    assert(int(part(v, 2), 1) == 10000000)
+    assert(int(part(v, 2), 2) == 20000000)
+    assert(double(part(v, 3), 1) == 90.0)
+    assert(uint(v, 4) == F_CU)
+    assert(uint(v, 5) == 1)
+    assert(text(part(part(part(v, 7), 3), 2), 5) == "R1")
+    assert(text(part(part(part(v, 8), 3), 2), 5) == "10k")
+    let def = part(v, 6)
+    assert(text(part(def, 1), 1) == "Resistor_SMD")
+    assert(text(part(def, 1), 2) == "R_0603")
+    assert(every(def, 11).len() == 1)
+}
+
+test "FootprintInstance UpdateItems moves, rotates, flips layer, locks and updates fields losslessly" {
+    let upd = std.bytes.Bytes.new()
+    put_id(mut upd, 1, "00000000-0000-4000-8000-000000007777")
+    put_vec2(mut upd, 2, 25000000, 35000000)
+    put_angle(mut upd, 3, 180.0)
+    put_uint(mut upd, 4, B_CU)
+    put_uint(mut upd, 5, 2) // locked
+    let val_f = FpProp { name: "Value", value: "4.7k", uuid: "", at_x: 0, at_y: 0, layer: 0, visible: true }
+    put_field_msg(mut upd, 8, 1, val_f, "")
+
+    let .Some(res) = fp_apply_proto(SAMPLE_FP_SEXPR, upd.view_of()) else { assert(false); return }
+    assert(res.contains("(layer \"B.Cu\")"))
+    assert(res.contains("(layer \"B.SilkS\")"))
+    assert(res.contains("(layers \"B.Cu\" \"B.Mask\" \"B.Paste\")"))
+    assert(res.contains("(locked yes)"))
+    assert(res.contains("\"4.7k\""))
+    assert(res.contains("RC0603FR-0710KL"))
+    // Round-trip re-encode to verify exact nm position, angle, layer, lock, value
+    let .Some(rt) = fp_to_proto(res, "board-id-1") else { assert(false); return }
+    let rv = rt.view_of()
+    assert(int(part(rv, 2), 1) == 25000000)
+    assert(int(part(rv, 2), 2) == 35000000)
+    assert(double(part(rv, 3), 1) == 180.0)
+    assert(uint(rv, 4) == B_CU)
+    assert(uint(rv, 5) == 2)
+    assert(text(part(part(part(rv, 8), 3), 2), 5) == "4.7k")
+}
+
+test "flip reflects pad offsets and chamfer corners and preserves non-side-specific text" {
+    let sample = r#"(footprint "X" (layer "F.Cu") (at 10 20)
+      (fp_text user "note" (at 4 1 30) (layer "F.SilkS") (effects (justify left top)))
+      (fp_text user "datum" (at 3 4 30) (layer "Dwgs.User") (effects (justify left)))
+      (pad "1" smd roundrect (at 1 2) (layers "F.Cu") (rect_delta 1 2)
+        (offset 0.1 0.2) (chamfer top_left bottom_right))
+      (model "part.step" (offset (xyz 1 2 3))))"#
+    let .Some(flipped) = fp_flip_sexpr(sample,1) else { assert(false); return }
+    assert flipped.contains("(at 1 -2 180.000000)")
+    assert flipped.contains("(offset 0.1 -0.2)")
+    assert flipped.contains("(rect_delta 1 -2)")
+    assert flipped.contains("(chamfer bottom_left top_right)")
+    assert flipped.contains("(justify right bottom mirror)")
+    assert flipped.contains("(effects (justify right))")
+    assert flipped.contains("(offset (xyz 1 2 3))")
+    let .Some(again) = fp_flip_sexpr(flipped,1) else { assert(false); return }
+    assert again.contains("(chamfer top_left bottom_right)")
+    assert again.contains("(offset 0.1 0.2)")
+    assert again.contains("(justify left top)")
+    assert !again.contains("mirror")
+}

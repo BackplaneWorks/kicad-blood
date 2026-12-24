@@ -4,7 +4,7 @@
 //! - Update PCB from Schematic (`F8`) & Back-Annotation dialog (live schematic↔PCB diff preview)
 //! - SPICE Simulation Runner & GPUI Waveform Viewer (`ngspice -b` integration)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -16,6 +16,7 @@ use gpui::{
 
 use super::schematic_hierarchy::HierarchyTree;
 use super::sexpr::{self, Sexpr};
+use crate::engine::{Annotation, Numbering};
 use crate::theme::Theme;
 use crate::ui::icons::{Icon, icon};
 
@@ -68,19 +69,9 @@ impl AnnotateNumbering {
         match self {
             Self::KeepExisting => "Keep existing annotations",
             Self::ResetAll => "Reset existing annotations",
-            Self::SheetBased100 => "Start at sheet × 100",
+            Self::SheetBased100 => "Reset, start at sheet × 100",
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnnotationPreviewRow {
-    pub old_ref: String,
-    pub new_ref: String,
-    pub value: String,
-    pub sheet: String,
-    pub x_mm: f64,
-    pub y_mm: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +81,10 @@ pub struct AnnotateDialogState {
     pub order: AnnotateOrder,
     pub numbering: AnnotateNumbering,
     pub start_index: u32,
-    pub preview: Vec<AnnotationPreviewRow>,
+    /// What the engine would do with these choices.
+    pub plan: Annotation,
+    /// Other sheets that Annotate writes to disk, by file name.
+    pub elsewhere: Vec<String>,
     pub status_message: Option<String>,
 }
 
@@ -102,9 +96,42 @@ impl Default for AnnotateDialogState {
             order: AnnotateOrder::LeftToRight,
             numbering: AnnotateNumbering::KeepExisting,
             start_index: 1,
-            preview: Vec::new(),
+            plan: Annotation::default(),
+            elsewhere: Vec::new(),
             status_message: None,
         }
+    }
+}
+
+/// The list shows this many changes; the count under it tells of all.
+const SHOWN: usize = 400;
+
+impl AnnotateDialogState {
+    /// The choices as the engine takes them. `sheet` is the path of uuids of the sheet on screen.
+    pub fn numbering(&self, sheet: Option<String>) -> Numbering {
+        Numbering {
+            sheet: if self.scope == AnnotateScope::CurrentSheetOnly { sheet } else { None },
+            by_y: self.order == AnnotateOrder::TopToBottom,
+            reset: self.numbering != AnnotateNumbering::KeepExisting,
+            by_page: self.numbering == AnnotateNumbering::SheetBased100,
+            start: self.start_index,
+        }
+    }
+
+    /// What Annotate will do, for the line beside its button.
+    pub fn summary(&self) -> String {
+        let n = self.plan.changes.len();
+        let mut out = format!("{n} of {} references change.", self.plan.checked);
+        if n > SHOWN {
+            out += &format!(" The first {SHOWN} are listed.");
+        }
+        if !self.elsewhere.is_empty() {
+            out += &format!(" Saves now, and Undo does not cover: {}.", self.elsewhere.join(", "));
+        }
+        for w in &self.plan.warnings {
+            out += &format!(" {w}.");
+        }
+        out
     }
 }
 
@@ -123,130 +150,6 @@ fn split_ref_prefix(reference: &str) -> (&str, Option<u32>) {
     let suffix = &reference[split_at..];
     let num = suffix.parse::<u32>().ok();
     (prefix, num)
-}
-
-/// Compute a deterministic annotation preview across a schematic hierarchy.
-pub fn preview_annotations(
-    root_sch: &Path,
-    scope: AnnotateScope,
-    order: AnnotateOrder,
-    numbering: AnnotateNumbering,
-    start_index: u32,
-) -> Result<Vec<AnnotationPreviewRow>, String> {
-    let files: Vec<(String, u32, PathBuf)> = match scope {
-        AnnotateScope::CurrentSheetOnly => vec![(
-            root_sch
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            1,
-            root_sch.to_path_buf(),
-        )],
-        AnnotateScope::EntireSchematic => {
-            let tree = HierarchyTree::from_root(root_sch)?;
-            tree.nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| !n.missing)
-                .map(|(idx, n)| (n.name.clone(), n.page.unwrap_or((idx + 1) as u32), n.file.clone()))
-                .collect()
-        }
-    };
-
-    struct RawComp {
-        old_ref: String,
-        prefix: String,
-        existing_num: Option<u32>,
-        value: String,
-        sheet: String,
-        page: u32,
-        x_mm: f64,
-        y_mm: f64,
-    }
-
-    let mut comps = Vec::new();
-    let mut used: HashMap<String, std::collections::BTreeSet<u32>> = HashMap::new();
-
-    for (sheet_name, page, file) in &files {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        let Ok(root) = sexpr::parse(&text) else {
-            continue;
-        };
-        for sym in root.all("symbol") {
-            let reference = sym_prop(sym, "Reference");
-            if reference.is_empty() || reference.starts_with('#') {
-                continue;
-            }
-            let (prefix, existing_num) = split_ref_prefix(&reference);
-            if prefix.is_empty() {
-                continue;
-            }
-            let [x_mm, y_mm] = sym.xy("at").unwrap_or([0.0, 0.0]);
-            if numbering == AnnotateNumbering::KeepExisting {
-                if let Some(n) = existing_num {
-                    used.entry(prefix.to_string()).or_default().insert(n);
-                }
-            }
-            comps.push(RawComp {
-                old_ref: reference.clone(),
-                prefix: prefix.to_string(),
-                existing_num,
-                value: sym_prop(sym, "Value"),
-                sheet: sheet_name.clone(),
-                page: *page,
-                x_mm,
-                y_mm,
-            });
-        }
-    }
-
-    comps.sort_by(|a, b| {
-        let ord_page = a.page.cmp(&b.page);
-        let ord_pos = match order {
-            AnnotateOrder::LeftToRight => a
-                .x_mm
-                .total_cmp(&b.x_mm)
-                .then_with(|| a.y_mm.total_cmp(&b.y_mm)),
-            AnnotateOrder::TopToBottom => a
-                .y_mm
-                .total_cmp(&b.y_mm)
-                .then_with(|| a.x_mm.total_cmp(&b.x_mm)),
-        };
-        ord_page.then(ord_pos)
-    });
-
-    let mut rows = Vec::new();
-    for c in comps {
-        if numbering == AnnotateNumbering::KeepExisting && c.existing_num.is_some() {
-            continue;
-        }
-        let base = match numbering {
-            AnnotateNumbering::SheetBased100 => c.page * 100 + start_index.saturating_sub(1),
-            _ => start_index.max(1),
-        };
-        let taken = used.entry(c.prefix.clone()).or_default();
-        let mut next = base;
-        while taken.contains(&next) {
-            next += 1;
-        }
-        taken.insert(next);
-        let new_ref = format!("{}{}", c.prefix, next);
-        if new_ref != c.old_ref {
-            rows.push(AnnotationPreviewRow {
-                old_ref: c.old_ref,
-                new_ref,
-                value: c.value,
-                sheet: c.sheet,
-                x_mm: c.x_mm,
-                y_mm: c.y_mm,
-            });
-        }
-    }
-
-    Ok(rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,17 +199,21 @@ pub fn render_annotate_dialog(
         .border_1()
         .border_color(theme.line());
 
-    if state.preview.is_empty() {
+    if state.plan.changes.is_empty() {
         preview_list = preview_list.child(
             div()
                 .px_3()
                 .py_3()
                 .text_size(px(11.0))
-                .text_color(theme.ok())
-                .child("All symbols already annotated for selected options."),
+                .text_color(if state.status_message.is_some() { theme.warn() } else { theme.ok() })
+                .child(if state.status_message.is_some() {
+                    "Nothing to show."
+                } else {
+                    "Every symbol already has the number these choices give it."
+                }),
         );
     } else {
-        for row in state.preview.iter().take(120) {
+        for row in state.plan.changes.iter().take(SHOWN) {
             preview_list = preview_list.child(
                 div()
                     .flex()
@@ -328,7 +235,7 @@ pub fn render_annotate_dialog(
                                     .text_color(theme.warn())
                                     .child(SharedString::from(format!(
                                         "{} → {}",
-                                        row.old_ref, row.new_ref
+                                        row.old, row.new
                                     ))),
                             )
                             .child(
@@ -352,6 +259,7 @@ pub fn render_annotate_dialog(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .child(
             div()
@@ -463,6 +371,7 @@ pub fn render_annotate_dialog(
                         .flex()
                         .flex_row()
                         .items_center()
+                        .gap_3()
                         .justify_between()
                         .px_3()
                         .py_2()
@@ -471,6 +380,8 @@ pub fn render_annotate_dialog(
                         .border_color(theme.line())
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(10.0))
                                 .text_color(theme.dim())
                                 .child(SharedString::from(
@@ -478,12 +389,13 @@ pub fn render_annotate_dialog(
                                         .status_message
                                         .clone()
                                         .unwrap_or_else(|| {
-                                            format!("{} changes planned", state.preview.len())
+                                            state.summary()
                                         }),
                                 )),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px_3()
                                 .py_1()
                                 .bg(theme.accent())
@@ -776,6 +688,7 @@ pub fn render_bom_editor(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .child(
             div()
@@ -1140,6 +1053,7 @@ pub fn render_update_pcb_dialog(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .child(
             div()
@@ -1606,6 +1520,7 @@ pub fn render_spice_sim_dialog(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .child(
             div()
@@ -1786,18 +1701,6 @@ mod tests {
         )
         .unwrap();
 
-        let plan = preview_annotations(
-            &sch,
-            AnnotateScope::EntireSchematic,
-            AnnotateOrder::LeftToRight,
-            AnnotateNumbering::KeepExisting,
-            1,
-        )
-        .unwrap();
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].old_ref, "R?");
-        assert_eq!(plan[0].new_ref, "R2");
-
         let mut bom = BomEditorState::default();
         bom.load_from_schematic(&sch).unwrap();
         assert_eq!(bom.rows.len(), 1);
@@ -1811,6 +1714,19 @@ mod tests {
         assert!(diffs.iter().any(|d| d.reference == "R?" && d.kind == SyncChangeKind::AddFootprint));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotation_choices_reach_the_engine() {
+        let mut d = AnnotateDialogState::default();
+        let page = || Some("/root/child".to_string());
+        assert_eq!(d.numbering(page()), Numbering { start: 1, ..Default::default() });
+        d.scope = AnnotateScope::CurrentSheetOnly;
+        d.order = AnnotateOrder::TopToBottom;
+        d.numbering = AnnotateNumbering::SheetBased100;
+        assert_eq!(d.numbering(page()), Numbering { sheet: page(), by_y: true, reset: true, by_page: true, start: 1 });
+        d.elsewhere = vec!["power.kicad_sch".into()];
+        assert!(d.summary().contains("Undo does not cover: power.kicad_sch"));
     }
 
     #[test]

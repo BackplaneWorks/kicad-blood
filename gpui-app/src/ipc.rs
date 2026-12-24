@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(crate) mod review;
+
 type WakerSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 fn fire_waker(slot: &WakerSlot) {
@@ -221,6 +223,9 @@ impl WireRequest {
 impl IpcCommand {
     /// Parse a command name + JSON params (supporting both KiCad legacy names and 10× dot-names).
     pub fn from_wire(cmd: &str, params: Value) -> Result<Self, String> {
+        if let Some(name) = review::command(cmd) {
+            return Ok(Self::Raw { cmd: name.into(), params });
+        }
         let norm = cmd.rsplit('.').next().unwrap_or(cmd);
         match cmd {
             "ping" | "Ping" => Ok(Self::Ping),
@@ -522,6 +527,13 @@ pub struct IpcClient {
 }
 
 impl IpcClient {
+    /// Fallible equivalent of set_trusted_hub_pid for the connected desktop.
+    /// All editor panes share a single document desk and trusted local hub.
+    #[cfg(unix)]
+    pub fn set_takeover_hub(&self, pid: Option<u32>) -> std::io::Result<()> {
+        TRUSTED_HUB.set(pid)
+    }
+
     /// Send a command to the GPUI editor and wait up to `timeout` for its response.
     pub fn call(&self, command: IpcCommand, timeout: Duration) -> Result<Value, String> {
         self.call_with(command, IpcContext::default(), timeout)
@@ -621,6 +633,7 @@ impl IpcBridge {
                     while !stop_bg.load(Ordering::Relaxed) {
                         match listener.accept() {
                             Ok((stream, _)) => {
+                                let peer = TRUSTED_HUB.peer(&stream);
                                 let tx_conn = tx_bg.clone();
                                 let count_conn = Arc::clone(&count_bg);
                                 let waker_conn = Arc::clone(&waker_bg);
@@ -634,6 +647,7 @@ impl IpcBridge {
                                             count_conn,
                                             waker_conn,
                                             stop_conn,
+                                            peer,
                                         );
                                     });
                             }
@@ -718,6 +732,7 @@ fn handle_unix_stream(
     tx_count: Arc<AtomicU64>,
     waker: WakerSlot,
     stop: Arc<AtomicBool>,
+    peer: takeover::Peer,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -732,7 +747,8 @@ fn handle_unix_stream(
             tx_count.fetch_add(1, Ordering::Relaxed);
             fire_waker(&waker);
         };
-        if let Err(e) = crate::nng::converse(reader, writer, &stop, changed) {
+        let client = IpcClient { tx, tx_count: tx_count.clone(), waker: waker.clone() };
+        if let Err(e) = crate::nng::converse(reader, writer, &stop, changed, peer, client) {
             eprintln!("KiCad API client dropped: {e}");
         }
         return;
@@ -956,4 +972,228 @@ mod tests {
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Register the PID from the authenticated local hub session. Clear on
+/// disconnect. Only applies to new Unix connections. Unsupported systems
+/// and failed process lookups leave person requests disabled.
+pub fn set_trusted_hub_pid(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Err(err) = TRUSTED_HUB.set(pid) {
+        log::warn!("Could not register the local editor hub: {err}");
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+#[cfg(unix)]
+static TRUSTED_HUB: std::sync::LazyLock<takeover::Slot> = std::sync::LazyLock::new(Default::default);
+
+/// In-process registration for the shared document desk. An old connection
+/// cannot gain authority when a new hub starts, even with the same PID.
+#[cfg(unix)]
+pub(crate) mod takeover {
+    use std::io;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Clone)]
+    pub(super) struct Slot(Arc<Mutex<Option<Arc<Hub>>>>);
+    struct Hub {
+        pid: u32,
+        #[cfg(target_os = "linux")]
+        fd: std::os::fd::OwnedFd,
+        #[cfg(target_os = "macos")]
+        start: (u64, u64),
+    }
+
+    impl Slot {
+        pub(super) fn set(&self, pid: Option<u32>) -> io::Result<()> {
+            let mut slot = self
+                .0
+                .lock()
+                .map_err(|_| io::Error::other("hub lock unavailable"))?;
+            if slot.as_ref().is_some_and(|h| Some(h.pid) == pid && h.alive()) {
+                return Ok(());
+            }
+            *slot = None;
+            if let Some(pid) = pid {
+                if pid == 0 || pid > i32::MAX as u32 {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                *slot = Some(Arc::new(Hub::pin(pid)?));
+            }
+            Ok(())
+        }
+
+        pub(super) fn peer(&self, stream: &UnixStream) -> Peer {
+            let hub = self
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .filter(|h| peer_pid(stream) == Some(h.pid));
+            Peer(self.clone(), hub)
+        }
+    }
+
+    pub(crate) struct Peer(Slot, Option<Arc<Hub>>);
+    impl Peer {
+        pub(crate) fn active_pid(&self) -> Option<u32> {
+            let hub = self.1.as_ref()?;
+            let slot = self.0.0.lock().ok()?;
+            (Arc::ptr_eq(slot.as_ref()?, hub) && hub.alive()).then_some(hub.pid)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Hub {
+        fn pin(pid: u32) -> io::Result<Self> {
+            use std::os::fd::FromRawFd;
+            // SAFETY: pidfd_open returns a new owned descriptor on success.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                pid,
+                fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) },
+            })
+        }
+
+        fn alive(&self) -> bool {
+            let mut fd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd. Exit, errors and interrupts all deny.
+            unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peer_pid(stream: &UnixStream) -> Option<u32> {
+        let mut c = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut n = size_of_val(&c) as libc::socklen_t;
+        // SAFETY: c and n are live writable storage of the requested size.
+        unsafe {
+            (libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut c).cast(),
+                &mut n,
+            ) == 0
+                && n as usize == size_of_val(&c)
+                && c.uid == libc::geteuid()
+                && c.pid > 0)
+                .then_some(c.pid as u32)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Hub {
+        fn pin(pid: u32) -> io::Result<Self> {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            let len = size_of_val(&info) as i32;
+            // SAFETY: read the structure only when the kernel filled all bytes.
+            let info = unsafe {
+                if libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    len,
+                ) != len
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                info.assume_init()
+            };
+            Ok(Self {
+                pid,
+                start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            })
+        }
+        fn alive(&self) -> bool {
+            Self::pin(self.pid).is_ok_and(|h| h.start == self.start)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn peer_pid(stream: &UnixStream) -> Option<u32> {
+        let (mut pid, mut uid, mut gid) = (0i32, 0, 0);
+        let mut n = size_of_val(&pid) as libc::socklen_t;
+        let fd = stream.as_raw_fd();
+        // SAFETY: PID, UID and GID outputs match the corresponding socket APIs.
+        unsafe {
+            (libc::getpeereid(fd, &mut uid, &mut gid) == 0
+                && uid == libc::geteuid()
+                && libc::getsockopt(
+                    fd,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&raw mut pid).cast(),
+                    &mut n,
+                ) == 0
+                && n as usize == size_of_val(&pid)
+                && pid > 0)
+                .then_some(pid as u32)
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    impl Hub {
+        fn pin(_: u32) -> io::Result<Self> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn alive(&self) -> bool {
+            false
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn peer_pid(_: &UnixStream) -> Option<u32> {
+        None
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn takeover_authority_follows_one_registered_peer() {
+    let slot = takeover::Slot::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("peer.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let pid = std::process::id();
+    assert_eq!(slot.peer(&stream).active_pid(), None);
+    // Same OS account, different process. A name in the payload cannot
+    // make our connection belong to the registered hub.
+    let mut other = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    slot.set(Some(other.id())).unwrap();
+    assert_eq!(slot.peer(&stream).active_pid(), None);
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    slot.set(Some(pid)).unwrap();
+    let old = slot.peer(&stream);
+    assert_eq!(old.active_pid(), Some(pid));
+    slot.set(Some(pid)).unwrap();
+    assert_eq!(old.active_pid(), Some(pid));
+    slot.set(None).unwrap();
+    slot.set(Some(pid)).unwrap();
+    assert_eq!(old.active_pid(), None);
+    assert_eq!(slot.peer(&stream).active_pid(), Some(pid));
+    assert!(slot.set(Some(0)).is_err());
+    assert_eq!(slot.peer(&stream).active_pid(), None);
 }

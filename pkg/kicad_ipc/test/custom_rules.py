@@ -29,7 +29,7 @@ def run(server, board):
                          "ListAssemblyComponents", "assembly.GetMultiBoard"):
                 answer = local.ask("kiapi.backplane." + name, doc)
                 assert answer[0] == "AS_OK" and answer[2].endswith("Response"), (name, answer[:3])
-            assert local.ask("kiapi.backplane.ExportAssemblyStep", b"")[0] == "AS_UNIMPLEMENTED"
+            assert local.ask("kiapi.backplane.plan.RoutePlan", doc)[0] == "AS_UNIMPLEMENTED"
             assert local.ask("kiapi.backplane.openems.RunOpenEmsSim", doc)[0] == "AS_UNIMPLEMENTED"
             for name in ("SaveFootprintToLibrary", "ReplicateLayout"):
                 assert local.ask("kiapi.backplane." + name, doc)[0] != "AS_UNHANDLED"

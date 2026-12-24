@@ -105,6 +105,7 @@ struct Entry {
     state: State,
     claims: Vec<Claim>,
     merges: Vec<MergeNotice>,
+    pending_review: Option<Value>,
 }
 
 struct Desk {
@@ -122,7 +123,7 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
-    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![] };
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![], pending_review: None };
     lock(&DESK).docs.push(entry);
 }
 pub(super) fn withdraw(doc: u64) {
@@ -193,20 +194,106 @@ pub enum Answer {
 /// Answer one `kiapi.common.ApiRequest` that first came `waited` ago. Blocks; never call it on the
 /// UI thread.
 pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
+    answer_from(request, waited, || None)
+}
+
+// The authenticated hub also multiplexes agents. Only the exact person
+// alias on its registered connection gets the private desk identity.
+fn person_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
+    let header = part(request, 1)?;
+    if part(header, 2)? != format!("person:backplane-{pid}").as_bytes() {
+        return None;
+    }
+    let rpc = kind(request)?;
+    let any = part(request, 2)?;
+    if matches!(
+        rpc,
+        "kiapi.backplane.v2.ClaimRegion" | "kiapi.backplane.v2.ClaimItems"
+    ) {
+        let args: Value = serde_json::from_slice(part(part(any, 2)?, 1)?).ok()?;
+        if args["is_human"] != true || !Path::new(args["doc_id"].as_str()?).is_absolute() {
+            return None;
+        }
+    }
+    // SetAgentActivity records the client name as a public activity label.
+    if rpc == "kiapi.backplane.coedit.SetAgentActivity" {
+        return Some(request.to_vec());
+    }
+    let mut h = field(2, person.as_bytes());
+    if let Some(token) = part(header, 1) {
+        h.extend(field(1, token));
+    }
+    Some([field(1, &h), field(2, any)].concat())
+}
+
+pub(crate) fn rejected(reason: &str) -> Answer {
+    let mut status = vec![8, 3]; // ApiStatusCode.AS_BAD_REQUEST
+    status.extend(field(2, reason.as_bytes()));
+    Answer::Reply(field(2, &status))
+}
+
+pub(crate) fn answer_from(
+    request: &[u8],
+    waited: Duration,
+    active_hub: impl Fn() -> Option<u32>,
+) -> Result<Answer, String> {
+    let client = part(request, 1)
+        .and_then(|h| part(h, 2))
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    let human = client.starts_with("person:backplane-");
     let a = library()?;
     // A preview works on what it carries and may take long, so it takes no turn.
     let apart = kind(request).is_some_and(|k| k.starts_with("kiapi.backplane.v2.Run"));
     loop {
         let turn = (!apart).then(|| take(false));
         let done = match prepare(a, apart) {
-            Ok(true) => dispatch(a, lock(&DESK).server, request, waited)?,
+            Ok(true) => {
+                let server = {
+                    let desk = lock(&DESK);
+                    if client == desk.person {
+                        return Ok(rejected("Reserved editor client"));
+                    }
+                    desk.server
+                };
+                if human {
+                    let person = lock(&DESK).person.clone();
+                    let Some(translated) =
+                        active_hub().and_then(|pid| person_request(request, pid, &person))
+                    else {
+                        return Ok(rejected("Human requests require the registered local hub"));
+                    };
+                    let result = dispatch(a, server, &translated, waited)?;
+                    // Some v1 and v2 errors echo the client name. Never publish it.
+                    if let Some(Answer::Reply(bytes)) = &result {
+                        if part(bytes, 2).is_some_and(|status| {
+                            status.windows(person.len()).any(|w| w == person.as_bytes())
+                        }) {
+                            return Ok(rejected("Invalid human transaction or actor"));
+                        }
+                    }
+                    result
+                } else {
+                    dispatch(a, server, request, waited)?
+                }
+            }
             Ok(false) => None,
             Err(e) => return Err(e),
         };
         if let Some(answer) = done {
             if !apart {
-                let client = part(request, 1).and_then(|h| part(h, 2))
-                    .and_then(|b| std::str::from_utf8(b).ok()).filter(|s| !s.is_empty()).unwrap_or("agent");
+                if matches!(kind(request), Some("kiapi.backplane.v2.SetReviewFocus" | "kiapi.backplane.v2.ClearReviewFocus"))
+                    && let Answer::Reply(bytes) = &answer
+                    && let Ok(state) = review_reply(bytes)
+                    && state["ok"] == true
+                    && let Some(path) = state["doc_id"].as_str()
+                    && let Some(d) = lock(&DESK).docs.iter_mut().find(|d| d.path == Path::new(path))
+                {
+                    // This runs inside the turn. Two concurrent callers cannot
+                    // install an older revision over a newer one.
+                    d.pending_review = Some(state);
+                }
                 list_claims(a, client);
             }
             drop(turn);
@@ -424,7 +511,7 @@ fn varint(mut n: u64, out: &mut Vec<u8>) {
     }
     out.push(n as u8);
 }
-fn field(number: u64, data: &[u8]) -> Vec<u8> {
+pub(crate) fn field(number: u64, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 12);
     varint(number << 3 | 2, &mut out);
     varint(data.len() as u64, &mut out);
@@ -436,7 +523,7 @@ fn call(client: &str, kind: &str, body: &[u8]) -> Vec<u8> {
     [field(1, &field(2, client.as_bytes())), field(2, &any)].concat()
 }
 /// The last length-delimited field with this number.
-fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
+pub(crate) fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
     fn int(b: &mut &[u8]) -> Option<u64> {
         let mut n = 0;
         for shift in (0..64).step_by(7) {
@@ -470,7 +557,7 @@ fn part(mut b: &[u8], number: u64) -> Option<&[u8]> {
     }
     found
 }
-fn kind(request: &[u8]) -> Option<&str> {
+pub(crate) fn kind(request: &[u8]) -> Option<&str> {
     let url = std::str::from_utf8(part(part(request, 2)?, 1)?).ok()?;
     Some(url.rsplit('/').next().unwrap_or(url))
 }
@@ -547,4 +634,166 @@ pub(crate) fn test_delete_held(uuid: &str) {
     let body = part(part(&reply, 3).unwrap(), 2).unwrap();
     let row = part(body, 3).unwrap();
     assert!(row.ends_with(&[16, 100]), "expected IDS_DEFERRED: {reply:?}");
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod takeover_tests {
+    use super::*;
+
+    #[test]
+    fn only_registered_person_alias_is_translated() {
+        let args = field(1, br#"{"doc_id":"/board","is_human":true}"#);
+        let client = "person:backplane-123";
+        for rpc in [
+            "kiapi.backplane.v2.ClaimRegion",
+            "kiapi.backplane.v2.ClaimItems",
+        ] {
+            let request = call(client, rpc, &args);
+            let trusted = person_request(&request, 123, "private").unwrap();
+            assert_eq!(part(part(&trusted, 1).unwrap(), 2), Some(&b"private"[..]));
+            assert!(person_request(&request, 124, "private").is_none());
+            assert!(person_request(&call("agent:x", rpc, &args), 123, "private").is_none());
+            let agent = field(1, br#"{"doc_id":"/board"}"#);
+            assert!(person_request(&call(client, rpc, &agent), 123, "private").is_none());
+        }
+        for rpc in [
+            "kiapi.common.commands.SaveDocument",
+            "kiapi.common.commands.UpdateItems",
+            "kiapi.backplane.v2.UndoActor",
+            "kiapi.backplane.v2.RedoActor",
+        ] {
+            let request = call(client, rpc, &args);
+            assert_eq!(
+                person_request(&request, 123, "private").unwrap(),
+                call("private", rpc, &args)
+            );
+            assert!(person_request(&request, 321, "private").is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated process with KB_TEST_BOARD and Blood library"]
+    fn registered_hub_preempts_over_nng() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let original = doc.text().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("editor.sock");
+        let bridge = crate::ipc::IpcBridge::start(Some(sock.clone())).unwrap();
+        let connect = || {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.write_all(b"\0SP\0\0\x30\0\0").unwrap();
+            let mut reply = [0; 8];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"\0SP\0\0\x31\0\0");
+            stream
+        };
+        let claim = |stream: &mut UnixStream, client: &str, human: bool| {
+            let input = json!({"doc_id":path,"is_human":human,
+                "bbox_nm":{"x1":0,"y1":0,"x2":50000,"y2":50000}});
+            let req = call(
+                client,
+                "kiapi.backplane.v2.ClaimRegion",
+                &field(1, input.to_string().as_bytes()),
+            );
+            stream.write_all(&[1]).unwrap();
+            stream
+                .write_all(&((req.len() + 4) as u64).to_be_bytes())
+                .unwrap();
+            stream.write_all(&[128, 0, 0, 1]).unwrap();
+            stream.write_all(&req).unwrap();
+            let mut header = [0; 9];
+            stream.read_exact(&mut header).unwrap();
+            let n = u64::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut bytes = vec![0; n];
+            stream.read_exact(&mut bytes).unwrap();
+            let result = part(&bytes[4..], 3)
+                .and_then(|any| part(any, 2))
+                .and_then(|v| part(v, 1));
+            result.map(|data| serde_json::from_slice::<Value>(data).unwrap())
+        };
+        let pid = std::process::id();
+        let who = format!("person:backplane-{pid}");
+        let mut untrusted = connect();
+        let token = claim(&mut untrusted, "agent:test", false).unwrap()["token"].clone();
+        assert!(token.is_number());
+        let private = lock(&DESK).person.clone();
+        assert!(claim(&mut untrusted, &private, true).is_none());
+        bridge
+            .in_process_client()
+            .set_takeover_hub(Some(pid))
+            .unwrap();
+        assert!(claim(&mut untrusted, &who, true).is_none());
+        let mut trusted = connect();
+        assert!(claim(&mut trusted, "agent:test", true).is_none());
+        crate::ipc::set_trusted_hub_pid(Some(pid));
+        let result = claim(&mut trusted, &who, true).unwrap();
+        assert_eq!(result["preempted"], json!([token]));
+        assert!(doc.claims().iter().any(|c| c.human));
+        crate::ipc::set_trusted_hub_pid(None);
+        assert!(claim(&mut trusted, &who, true).is_none());
+        assert!(claim(&mut trusted, &who, false).is_none());
+        assert_eq!(doc.text().unwrap(), original);
+    }
+}
+
+pub(crate) fn take_review(path: &Path) -> Option<Value> {
+    let mut desk = lock(&DESK);
+    if desk.docs.iter().all(|d| d.pending_review.is_none()) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    desk.docs.iter_mut().find(|d| d.path == canonical)?.pending_review.take()
+}
+
+fn review_reply(bytes: &[u8]) -> Result<Value, String> {
+    if let Some(json) = part(bytes, 3).and_then(|b| part(b, 2)).and_then(|b| part(b, 1)) {
+        return serde_json::from_slice(json).map_err(|e| e.to_string());
+    }
+    Err(part(bytes, 2).and_then(|status| part(status, 2))
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .unwrap_or_else(|| "The engine did not return review state".into()))
+}
+
+/// Use the same revision, actor and subscription state as KiCad API clients.
+/// As with answer(), call on a worker only.
+pub(crate) fn review_state(cmd: &str, actor: &str, params: Value) -> Result<Value, String> {
+    let request = call(actor, &format!("kiapi.backplane.v2.{cmd}"), &field(1, params.to_string().as_bytes()));
+    let start = Instant::now();
+    loop {
+        let seen = bell();
+        match answer(&request, start.elapsed())? {
+            Answer::Reply(bytes) => return review_reply(&bytes),
+            Answer::Later(limit) => wait(seen, limit),
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated process with KB_TEST_BOARD and Blood library with review support"]
+fn review_revision_and_pending_focus() {
+    use crate::ipc::review::{SET,GET,CLEAR};
+    let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let mut doc = crate::engine::Document::open(&path).unwrap();
+    let original = doc.text().unwrap();
+    let actor = "agent:review";
+    let spec = json!({"nets":["GND*"],"refs":["U1"],"dim_others":0.18});
+    let set = review_state(SET,actor,json!({"doc_id":"pcb","spec":spec,"if_revision":0})).unwrap();
+    assert_eq!(set["revision"],1);
+    assert_eq!(set["spec"],spec);
+    assert_eq!(take_review(&path),Some(set.clone()));
+    assert_eq!(review_state(GET,actor,json!({"doc_id":path})).unwrap(),set);
+    assert_eq!(review_state(CLEAR,actor,json!({"if_revision":0})).unwrap()["ok"],false);
+    assert!(take_review(&path).is_none());
+    let cleared=review_state(CLEAR,actor,json!({"if_revision":1})).unwrap();
+    assert_eq!(cleared["revision"],2);
+    assert!(cleared["spec"].is_null());
+    assert_eq!(take_review(&path),Some(cleared));
+    assert_eq!(original,doc.text().unwrap());
+    assert!(!doc.dirty());
 }

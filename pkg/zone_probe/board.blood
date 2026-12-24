@@ -1,6 +1,7 @@
 namespace zone_probe.board
 
 /// Pass board path, project settings path and F.Cu zone UUIDs on the CLI.
+/// Automatically loads sibling .kicad_dru if present.
 /// One JSON result per UUID in argument order.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -10,12 +11,91 @@ pub fn main() -> u8 {
         let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
         let project = std.sys.Fs.read_text(args[1]) ?? ""
         let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return 4 }
+        let dru_path = if args[0].ends_with(".kicad_pcb") {
+            "${args[0][0..args[0].len() - 10]}.kicad_dru"
+        } else { "" }
+        let dru = if !dru_path.is_empty() { std.sys.Fs.read_text(dru_path) ?? "" } else { "" }
+        let rules = pcbnew.rules.prepare(mut b, project, dru)
         let idx = pcbnew.zone_board.index(b, pcbnew.board.F_CU)
         for i in 2..args.len() {
-            let .Some(job) = pcbnew.zone_board.prepare(b,idx,args[i]) else { return 5 }
+            let .Some(job) = pcbnew.zone_board.prepare_with_rules(b, rules, idx, args[i]) else { return 5 }
             let json = std.json.encode(job)
             std.sys.Stdio.write_out("$json\n") catch { std.sys.IoError { .. } => return 6 }
         }
+        0
+    }
+}
+
+namespace zone_probe.bench
+
+/// In-process benchmark: parse -> rules -> index -> prepare -> fill, printing ms per stage.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let t0 = std.sys.Clock.now()
+        let text = std.sys.Fs.read_text(args[0]) ?? ""
+        let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let project = std.sys.Fs.read_text(args[1]) ?? ""
+        let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return 4 }
+        let dru_path = if args[0].ends_with(".kicad_pcb") {
+            "${args[0][0..args[0].len() - 10]}.kicad_dru"
+        } else { "" }
+        let dru = if !dru_path.is_empty() { std.sys.Fs.read_text(dru_path) ?? "" } else { "" }
+        let rules = pcbnew.rules.prepare(mut b, project, dru)
+        let t1 = std.sys.Clock.now()
+        let idx = pcbnew.zone_board.index(b, pcbnew.board.F_CU)
+        let t2 = std.sys.Clock.now()
+        let total_rings: u64 = 0
+        for i in 2..args.len() {
+            let .Some(job) = pcbnew.zone_board.prepare_with_rules(b, rules, idx, args[i]) else { return 5 }
+            let t3 = std.sys.Clock.now()
+            let rings = pcbnew.polygon.fill(job)
+            let t4 = std.sys.Clock.now()
+            total_rings += rings.len()
+            let msg = "uid=${args[i]} obs=${job.obstacles.len()} therm=${job.thermals.len()} rings=${rings.len()} parse_ms=${(t1-t0)/1000000} idx_ms=${(t2-t1)/1000000} prep_ms=${(t3-t2)/1000000} fill_ms=${(t4-t3)/1000000}\n"
+            std.sys.Stdio.write_out(msg) catch { std.sys.IoError { .. } => return 6 }
+        }
+        0
+    }
+}
+
+namespace zone_probe.refill
+
+/// Refill selected F.Cu zones on a real board, fracture holes, commit through
+/// kicad_doc + zone_delta, and print the modified .kicad_pcb to stdout for
+/// independent kicad-cli reopen & DRC/Gerber verification.
+/// Usage: refill BOARD PROJECT UUID [UUID...]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let text = std.sys.Fs.read_text(args[0]) ?? ""
+        let .Ok(b) = try pcbnew.board.parse(text) else { return 3 }
+        let project = std.sys.Fs.read_text(args[1]) ?? ""
+        let .Ok(_) = try pcbnew.board.read_project(mut b, project) else { return 4 }
+        let dru_path = if args[0].ends_with(".kicad_pcb") {
+            "${args[0][0..args[0].len() - 10]}.kicad_dru"
+        } else { "" }
+        let dru = if !dru_path.is_empty() { std.sys.Fs.read_text(dru_path) ?? "" } else { "" }
+        let rules = pcbnew.rules.prepare(mut b, project, dru)
+        let idx = pcbnew.zone_board.index(b, pcbnew.board.F_CU)
+        let .Ok(src) = try kicad_doc.open(text) else { return 5 }
+        let reqs: Vec<pcbnew.zone_delta.Replacement> = []
+        for i in 2..args.len() {
+            let uid = args[i]
+            let .Some(job) = pcbnew.zone_board.prepare_with_rules(b, rules, idx, uid) else { return 6 }
+            let rings = pcbnew.polygon.fill(job)
+            let pours = pcbnew.zone_io.fracture(rings)
+            reqs.push(pcbnew.zone_delta.Replacement { uuid: uid.clone(), layer: "F.Cu", pours: move pours })
+        }
+        let .Some(delta) = pcbnew.zone_delta.prepare(src.doc, "agent:zone-refill", 0, reqs) else { return 7 }
+        let log = pcbnew.zone_delta.journal()
+        let res = pcbnew.zone_delta.apply(mut src.doc, mut log, 1, delta)
+        if res.status != "OK" { return 8 }
+        let saved = kicad_doc.render(src) ?? ""
+        if saved.is_empty() { return 9 }
+        std.sys.Stdio.write_out(saved) catch { std.sys.IoError { .. } => return 10 }
         0
     }
 }

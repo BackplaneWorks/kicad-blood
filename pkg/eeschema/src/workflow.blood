@@ -1,0 +1,572 @@
+namespace eeschema.workflow
+
+// Whole-schematic commands: KiCad's workflow commands over the files of a project.
+// Nothing here writes a file. A command answers with the new text of every file it
+// changes, and the caller commits them together.
+
+/// A file a command changed.
+@derive(std.Json)
+pub struct FileText { pub path: str, pub text: str }
+
+priv enum Refused { Because { why: str } }
+
+fn no(why: str) -> Refused { Refused.Because { why: why.clone() } }
+fn why(r: Refused) -> str { match r { Refused.Because { why } => why.clone() } }
+
+/// A stretch of the source and what takes its place.
+struct Edit { from: u64, to: u64, text: str }
+
+/// What the workflow needs to know of a symbol in a sheet's `lib_symbols`.
+struct Part { units: i64 = 1, power: bool = false, names: Map<i64, str>, node: u64 }
+
+struct File {
+    path: str, text: str, nodes: Vec<kicad_sexpr.Node>, version: i64, id: str,
+    parts: Map<str, Part>, edits: Vec<Edit> = [],
+}
+
+/// A sheet as it is reached from the root.
+struct Place { file: u64, path: str, page: str, number: i64 = 0, human: str, turn: u64 }
+
+struct Symbol {
+    file: u64, node: u64, id: str, lib_id: str, copy: str, reference: str, value: str, x: i64, y: i64, unit: i64,
+    /// Reference and unit by sheet path.
+    at: Map<str, (str, i64)>,
+    /// The paths in the file's order with their projects, and those it lacked.
+    order: Vec<(str, str)> = [], filled: Vec<str> = [],
+}
+
+struct Book {
+    root: str, project: str, files: Vec<File>, places: Vec<Place>, symbols: Vec<Symbol>, settings: eeschema.erc.Settings,
+    pro: str = "", pro_text: str = "",
+}
+
+// ---- Reading ----
+
+fn File.kids(f: File, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = at + 1
+    while i < f.nodes[at].after {
+        out.push(i)
+        i = f.nodes[i].after
+    }
+    out
+}
+
+fn File.raw(f: File, at: u64) -> str { f.text[f.nodes[at].start..f.nodes[at].end].clone() }
+
+fn File.head(f: File, at: u64) -> str {
+    if !f.nodes[at].list || f.nodes[at].after == at + 1 { return "" }
+    f.raw(at + 1)
+}
+
+/// Value number `i` of a list, after its name.
+fn File.arg(f: File, at: u64, i: u64) -> str {
+    let k = f.kids(at)
+    if i + 1 < k.len() && !f.nodes[k[i + 1]].list { kicad_sexpr.unquote(f.raw(k[i + 1])) } else { "" }
+}
+
+fn File.child(f: File, at: u64, name: str) -> Option<u64> { kicad_sexpr.child(f.text, f.nodes, at, name) }
+
+fn File.value(f: File, at: u64, name: str) -> str {
+    match f.child(at, name) { .Some(k) => f.arg(k, 0), .None => "" }
+}
+
+fn File.tree(f: File, at: u64) -> kicad_sexpr.Tree { kicad_sexpr.build(f.text, f.nodes, at) }
+
+/// A top-level item takes the place of the one at `at`.
+fn File.put(mut f: File, at: u64, t: kicad_sexpr.Tree) { f.put_at(at, t, 1) }
+
+fn File.put_at(mut f: File, at: u64, t: kicad_sexpr.Tree, depth: u64) {
+    f.edits.push(Edit { from: f.line_start(at), to: f.nodes[at].end, text: t.pretty_at(depth) })
+}
+
+/// Adds a list on a line of its own right after the byte `at`.
+fn File.insert(mut f: File, at: u64, t: kicad_sexpr.Tree, depth: u64) {
+    let text = "\n${t.pretty_at(depth)}"
+    for i in 0..f.edits.len() {
+        if f.edits[i].from == at && f.edits[i].to == at {
+            f.edits[i].text.push(text)
+            return
+        }
+    }
+    f.edits.push(Edit { from: at, to: at, text })
+}
+
+/// Removes an item with its line.
+fn File.drop(mut f: File, at: u64) {
+    let from = f.line_start(at)
+    if from > 0 && f.text.byte(from - 1) == '\n' { from -= 1 }
+    f.edits.push(Edit { from, to: f.nodes[at].end, text: "" })
+}
+
+/// The end of the last top-level item before those called one of `names`.
+fn File.end_before(f: File, names: Vec<str>) -> u64 {
+    let end = f.nodes[1].end
+    for k in f.kids(0) {
+        if names.contains(f.head(k)) { break }
+        end = f.nodes[k].end
+    }
+    end
+}
+
+/// Where the item's line begins, when nothing but blanks stands before it.
+fn File.line_start(f: File, at: u64) -> u64 {
+    let i = f.nodes[at].start
+    while i > 0 && (f.text.byte(i - 1) == '\t' || f.text.byte(i - 1) == ' ') { i -= 1 }
+    if i > 0 && f.text.byte(i - 1) == '\n' { i } else { f.nodes[at].start }
+}
+
+/// The file with its edits.
+fn File.after(f: File) -> str {
+    let edits = f.edits.clone()
+    edits.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    let out = std.bytes.Bytes.with_capacity(f.text.len() + 4096)
+    let at: u64 = 0
+    for e in edits {
+        out.push_str(f.text[at..e.from])
+        out.push_str(e.text)
+        at = e.to
+    }
+    out.push_str(f.text[at..f.text.len()])
+    out.to_str() ?? ""
+}
+
+fn Book.changed(b: Book) -> Vec<FileText> {
+    let out: Vec<FileText> = []
+    for f in b.files {
+        if f.edits.is_empty() { continue }
+        let text = f.after()
+        if text != f.text { out.push(FileText { path: f.path.clone(), text }) }
+    }
+    out
+}
+
+fn whole(s: str) -> Option<i64> { (try std.text.parse_i64(s.trim())).ok() }
+
+fn read_part(f: File, at: u64) -> Part {
+    let out = Part { names: Map.new(), node: at }
+    for k in f.kids(at) {
+        let h = f.head(k)
+        if h == "power" { out.power = true }
+        if h != "symbol" { continue }
+        let words = f.arg(k, 0).split("_")
+        if words.len() < 3 { continue }
+        let unit = whole(words[words.len() - 2]) ?? 0
+        if unit > out.units { out.units = unit }
+        let name = f.value(k, "unit_name")
+        if !name.is_empty() { out.names.insert(unit, name) }
+    }
+    out
+}
+
+fn read_file(path: str, move text: str) -> File fails { Refused } {
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => { fail no("'$path' has a syntax error at byte $at") } }
+    let f = File { path: path.clone(), text: move text, nodes, version: 0, id: "", parts: Map.new() }
+    if f.nodes.is_empty() || f.head(0) != "kicad_sch" { fail no("'$path' is not a KiCad schematic") }
+    f.version = whole(f.value(0, "version")) ?? 0
+    f.id = f.value(0, "uuid")
+    if f.child(0, "lib_symbols") is .Some(all) {
+        for k in f.kids(all) {
+            if f.head(k) == "symbol" { f.parts.insert(f.arg(k, 0).replace("{slash}", "/"), read_part(f, k)) }
+        }
+    }
+    f
+}
+
+fn nm(s: str) -> i64 { kicad_sexpr.fixed(s, 6) ?? 0 }
+
+fn File.property(f: File, at: u64, name: str) -> str {
+    for k in f.kids(at) {
+        if f.head(k) != "property" { continue }
+        let words = f.kids(k)
+        let i: u64 = if words.len() > 3 && f.raw(words[1]) == "private" { 1 } else { 0 }
+        if f.arg(k, i) == name { return f.arg(k, i + 1) }
+    }
+    ""
+}
+
+fn read_symbol(f: File, file: u64, at: u64) -> Symbol {
+    let lib_id = f.value(at, "lib_id").replace("{slash}", "/")
+    let copy = f.value(at, "lib_name").replace("{slash}", "/")
+    let out = Symbol {
+        file, node: at, id: f.value(at, "uuid"), copy: if copy.is_empty() { lib_id.clone() } else { copy }, lib_id,
+        reference: f.property(at, "Reference"), value: f.property(at, "Value"), x: 0, y: 0,
+        unit: whole(f.value(at, "unit")) ?? 1, at: Map.new(),
+    }
+    if out.value == "~" && f.version < 20250318 { out.value = "" }
+    if f.child(at, "at") is .Some(p) {
+        out.x = nm(f.arg(p, 0))
+        out.y = nm(f.arg(p, 1))
+    }
+    if f.child(at, "instances") is .Some(all) {
+        for project in f.kids(all) {
+            if f.head(project) != "project" { continue }
+            for p in f.kids(project) {
+                if f.head(p) != "path" { continue }
+                out.at.insert(f.arg(p, 0), (f.value(p, "reference"), whole(f.value(p, "unit")) ?? 1))
+                out.order.push((f.arg(p, 0), f.arg(project, 0)))
+            }
+        }
+    }
+    out
+}
+
+fn page_cmp(a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    if whole(a) is .Some(m) {
+        if whole(b) is .Some(n) { return if m < n { .Less } else { .Greater } }
+        return .Less
+    }
+    if whole(b).is_some() { return .Greater }
+    eeschema.erc.natural_cmp(a, b)
+}
+
+fn stem(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound { .. } => { return cut_ending(path) } }
+    cut_ending(path[slash + 1..path.len()].clone())
+}
+
+fn cut_ending(name: str) -> str {
+    let dot = name.rfind(".") catch { NotFound { .. } => { return name.clone() } }
+    if dot == 0 { name.clone() } else { name[0..dot].clone() }
+}
+
+/// Reads the project of a root sheet. `texts` are unsaved files by path.
+fn open(root: str, texts: Map<str, str>) -> Book needs { std.sys.Fs } fails { Refused } {
+    let top = std.path.normalize(root)
+    let dir = std.path.parent(top) catch { _ => "." }
+    let pro = "$dir/${stem(top)}.kicad_pro"
+    let settings = eeschema.erc.Settings.new()
+    if text_of(pro, texts) is .Some(text) {
+        settings = eeschema.erc.Settings.parse(text) catch { std.json.Bad { .. } => { fail no("'$pro' is not valid JSON") } }
+    }
+    let pro_text = text_of(pro, texts) ?? ""
+    let book = Book { pro, pro_text, root: top.clone(), project: stem(top), files: [], places: [], symbols: [], settings: settings.clone() }
+    let known: Map<str, u64> = Map.new()
+    // The project names its top sheets and, over their files, the uuids paths begin with.
+    let listed: Vec<str> = []
+    let named: Map<str, str> = Map.new()
+    for t in settings.top_level_sheets {
+        let file = eeschema.erc.child_file(top, t.filename)
+        listed.push(file.clone())
+        if !t.uuid.is_empty() && !t.uuid.starts_with("00000000-0000-0000-0000-000000000000") { named.insert(file, t.uuid.clone()) }
+    }
+    let tops: Vec<str> = if listed.len() > 1 && listed.contains(top) {
+        listed.filter { f => text_of(f, texts).is_some() }
+    } else { [top.clone()] }
+    for i in 0..tops.len() {
+        let at = book.add_file(tops[i], texts, mut known)?
+        let page = if tops.len() > 1 { "${i + 1}" } else { "" }
+        let f = book.files[at]
+        if f.child(0, "sheet_instances") is .Some(all) {
+            for p in f.kids(all) { if f.arg(p, 0) == "/" && !f.value(p, "page").is_empty() { page = page_text(f.value(p, "page")) } }
+        }
+        if at == 0 && f.version < 20221002 {
+            fail no("'$top' was saved by KiCad 6 or older, which keeps references elsewhere; save it in the current format first")
+        }
+        let path = "/${named.lookup(tops[i]) ?? f.id}"
+        book.reach(at, path, page, stem(tops[i]), [at], texts, mut known)?
+    }
+    book.sort_places()
+    book.repair_pages()
+    book.sort_places()
+    for i in 0..book.places.len() { book.places[i].number = whole(book.places[i].page) ?? (i.to_i64() + 1) }
+    for i in 0..book.files.len() {
+        for k in book.files[i].kids(0) {
+            if book.files[i].head(k) == "symbol" { book.symbols.push(read_symbol(book.files[i], i, k)) }
+        }
+    }
+    for p in book.places {
+        for i in 0..book.symbols.len() { if book.symbols[i].file == p.file { book.symbols[i].fill(p.path, book.project) } }
+    }
+    book
+}
+
+fn below_root(path: str) -> str {
+    let at = std.text.find_from(path, "/", 1) catch { NotFound { .. } => { return "" } }
+    path[at..path.len()].clone()
+}
+
+/// A sheet the symbol says nothing about takes over what it says about another: the same
+/// place under another root first, then any of this project's, then any.
+fn Symbol.fill(mut s: Symbol, path: str, project: str) {
+    if s.at.contains(path) { return }
+    let from: Option<str> = .None
+    let rank: u64 = 4
+    let tail = below_root(path)
+    for o in s.order {
+        let own = o.1 == project
+        let placed = below_root(o.0) == tail
+        let r: u64 = if own && placed { 0 } else if placed { 1 } else if own { 2 } else { 3 }
+        if r < rank {
+            rank = r
+            from = .Some(o.0.clone())
+        }
+    }
+    let what = (s.reference.clone(), s.unit)
+    if from is .Some(k) { what = s.at.lookup(k) ?? what }
+    s.at.insert(path.clone(), what)
+    s.order.push((path.clone(), project.clone()))
+    s.filled.push(path.clone())
+}
+
+fn Book.sort_places(mut b: Book) {
+    let order: Vec<u64> = []
+    for i in 0..b.places.len() { order.push(i) }
+    order.sort_by { p, q =>
+        let o = page_cmp(b.places[p].page, b.places[q].page)
+        if o == Ordering.Equal { p.cmp(q) } else { o }
+    }
+    let sorted: Vec<Place> = []
+    for i in order { sorted.push(b.places[i].clone()) }
+    b.places = sorted
+}
+
+/// A page number an earlier sheet has gives way to the lowest free one.
+fn Book.repair_pages(mut b: Book) {
+    let kept: Set<str> = Set.new()
+    for p in b.places { if !p.page.is_empty() { kept.insert(p.page.clone()) } }
+    let given: Set<str> = Set.new()
+    let next: u64 = 1
+    for i in 0..b.places.len() {
+        let page = b.places[i].page.clone()
+        if !page.is_empty() && given.insert(page) { continue }
+        while kept.contains("$next") || given.contains("$next") { next += 1 }
+        b.places[i].page = "$next"
+        given.insert("$next")
+        next += 1
+    }
+}
+
+/// A page number has no blanks in it, and one that would be empty is `#`.
+fn page_text(s: str) -> str {
+    let t = s.replace("\r", "").replace("\n", "").replace("\t", "").replace(" ", "")
+    if t.is_empty() { "#" } else { t }
+}
+
+fn text_of(path: str, texts: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    if texts.lookup(path) is .Some(t) { return .Some(t) }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+fn Book.add_file(mut b: Book, path: str, texts: Map<str, str>, mut known: Map<str, u64>) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if known.lookup(path) is .Some(i) { return i }
+    let .Some(text) = text_of(path, texts) else { fail no("cannot read '$path'") }
+    b.files.push(read_file(path, text)?)
+    known.insert(path.clone(), b.files.len() - 1)
+    b.files.len() - 1
+}
+
+/// Adds the sheet and all below it, in the order KiCad walks them.
+fn Book.reach(mut b: Book, at: u64, path: str, page: str, human: str, above: Vec<u64>, texts: Map<str, str>, mut known: Map<str, u64>)
+    needs { std.sys.Fs } fails { Refused }
+{
+    b.places.push(Place { file: at, path: path.clone(), page: page.clone(), human: human.clone(), turn: b.places.len() })
+    let sheets: Vec<(i64, i64, str, u64)> = []
+    let f = b.files[at].clone()
+    for k in f.kids(0) {
+        if f.head(k) != "sheet" { continue }
+        let .Some(p) = f.child(k, "at") else { continue }
+        sheets.push((nm(f.arg(p, 0)), nm(f.arg(p, 1)), f.value(k, "uuid"), k))
+    }
+    sheets.sort_by { p, q =>
+        if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) }
+    }
+    for s in sheets {
+        let file = eeschema.erc.child_file(f.path, sheet_file(f, s.3))
+        let to = b.add_file(file, texts, mut known) catch { Refused.Because { .. } => { continue } }
+        if above.contains(to) { continue }
+        let number = ""
+        if f.child(s.3, "instances") is .Some(all) {
+            for project in f.kids(all) {
+                if f.head(project) != "project" { continue }
+                for p in f.kids(project) { if f.arg(p, 0) == path { number = page_text(f.value(p, "page")) } }
+            }
+        }
+        let line = above.clone()
+        line.push(to)
+        b.reach(to, "$path/${s.2}", number, "$human/${sheet_name(f, s.3)}", line, texts, mut known)?
+    }
+}
+
+fn sheet_file(f: File, at: u64) -> str {
+    let s = f.property(at, "Sheetfile")
+    if s.is_empty() { f.property(at, "Sheet file") } else { s }
+}
+
+fn sheet_name(f: File, at: u64) -> str {
+    let s = f.property(at, "Sheetname")
+    if s.is_empty() { f.property(at, "Sheet name") } else { s }
+}
+
+fn Book.part(b: Book, s: Symbol) -> Option<Part> { b.files[s.file].parts.lookup(s.copy) }
+
+/// The base reference and unit of a symbol on a sheet, as KiCad falls back when the sheet has none.
+fn Symbol.on(s: Symbol, path: str) -> (str, i64) {
+    let here = s.at.lookup(path) ?? ("", s.unit)
+    if here.0.is_empty() { here.0 = s.reference.clone() }
+    if here.0.is_empty() { here.0 = "DefRef?" }
+    here
+}
+
+/// The reference with its unit's letter or name.
+fn Book.shown(b: Book, s: Symbol, reference: str, unit: i64) -> str {
+    let .Some(p) = b.part(s) else { return reference.clone() }
+    if p.units < 2 || unit < 1 { return reference.clone() }
+    let own = p.names.lookup(unit)
+    if own is .Some(name) {
+        let gap = if b.settings.unit_separator != 0 { std.text.from_scalar(b.settings.unit_separator.to_u32()) } else { "" }
+        return "$reference$gap$name"
+    }
+    "$reference${b.settings.unit_text(unit.to_u64())}"
+}
+
+/// Power symbols and all others whose reference starts with `#`.
+fn Book.is_pseudo(b: Book, s: Symbol, path: str) -> bool {
+    let p = b.part(s)
+    (if p is .Some(x) { x.power } else { false }) || s.on(path).0.starts_with("#")
+}
+
+/// Sets the symbol's reference on sheets, by path. The property and the unit outside the
+/// instances always repeat the first sheet's.
+fn Book.set_references(mut b: Book, s: Symbol, given: Map<str, (str, i64)>) {
+    let f = b.files[s.file]
+    let items: Vec<kicad_sexpr.Tree> = []
+    let left = given.clone()
+    for p in s.filled { if !left.contains(p) { left.insert(p.clone(), s.on(p)) } }
+    let ordinal: Option<(str, i64)> = .None
+    for p in b.places {
+        if p.file == s.file {
+            ordinal = .Some(if given.lookup(p.path) is .Some(g) { g } else { s.on(p.path) })
+            break
+        }
+    }
+    let seen = false
+    for x in f.tree(s.node).items() {
+        let h = x.head()
+        if h == "property" && eeschema.symbol_format.property_name(x) == "Reference" {
+            items.push(if ordinal is .Some(o) { eeschema.symbol_format.with_text(x, o.0) } else { x.clone() })
+        } else if h == "unit" && ordinal.is_some() {
+            items.push(kicad_sexpr.atoms("unit", ["${(ordinal ?? ("", 1)).1}"]))
+        } else if h == "instances" {
+            seen = true
+            items.push(with_instances(b.pruned(x, s.file), mut left, b.project))
+        } else { items.push(x.clone()) }
+    }
+    if !seen { items.push(with_instances(.List([kicad_sexpr.atom("instances")]), mut left, b.project)) }
+    b.files[s.file].put(s.node, .List(move items))
+}
+
+/// Without this project's paths that no longer lead to the file.
+fn Book.pruned(b: Book, all: kicad_sexpr.Tree, file: u64) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for p in all.items() {
+        if p.head() != "project" || p.arg(0) != b.project {
+            out.push(p.clone())
+            continue
+        }
+        out.push(.List(p.items().filter { x => x.head() != "path" || b.leads(x.arg(0), file) }))
+    }
+    .List(move out)
+}
+
+fn Book.leads(b: Book, path: str, file: u64) -> bool {
+    for p in b.places { if p.file == file && p.path == path { return true } }
+    false
+}
+
+fn instance(path: str, reference: str, unit: i64) -> kicad_sexpr.Tree {
+    let out = kicad_sexpr.strings("path", [path.clone()]).items()
+    out.push(kicad_sexpr.strings("reference", [reference.clone()]))
+    out.push(kicad_sexpr.atoms("unit", ["$unit"]))
+    .List(move out)
+}
+
+fn with_instances(all: kicad_sexpr.Tree, mut left: Map<str, (str, i64)>, project: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for p in all.items() {
+        if p.head() != "project" {
+            out.push(p.clone())
+            continue
+        }
+        let paths: Vec<kicad_sexpr.Tree> = []
+        for x in p.items() {
+            if x.head() == "path" && left.lookup(x.arg(0)) is .Some(g) {
+                left.remove(x.arg(0))
+                paths.push(x.with("reference", kicad_sexpr.strings("reference", [g.0.clone()]))
+                    .with("unit", kicad_sexpr.atoms("unit", ["${g.1}"])))
+            } else { paths.push(x.clone()) }
+        }
+        out.push(.List(move paths))
+    }
+    let more: Vec<str> = []
+    for k in left.keys() { more.push(k.clone()) }
+    if more.is_empty() { return .List(move out) }
+    more.sort_by { a, b => a.cmp(b) }
+    let at = out.len()
+    for i in 0..out.len() { if out[i].head() == "project" && out[i].arg(0) == project { at = i } }
+    if at == out.len() { out.push(kicad_sexpr.strings("project", [project.clone()])) }
+    let own = out[at].items()
+    for k in more {
+        let g = left.lookup(k) ?? ("", 1)
+        own.push(instance(k, g.0, g.1))
+    }
+    out[at] = .List(move own)
+    .List(move out)
+}
+
+// ---- Text variables ----
+
+/// The symbol's text as KiCad shows it on a sheet. A name nothing defines stays as written.
+fn Book.text_on(b: Book, s: Symbol, place: u64, text: str) -> str { eeschema.erc.unescape(b.expand(text, s, place, 0)) }
+
+fn Book.expand(b: Book, text: str, s: Symbol, place: u64, depth: u64) -> str {
+    if depth > 10 { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(text, r"${", from) catch { NotFound { .. } => { break } }
+        let end = at + 2
+        let nest: u64 = 1
+        while end < text.len() {
+            if text.byte(end) == '{' { nest += 1 }
+            if text.byte(end) == '}' { nest -= 1 }
+            if nest == 0 { break }
+            end += 1
+        }
+        if nest != 0 { break }
+        out.push(text[from..at])
+        let token = b.expand(text[at + 2..end].clone(), s, place, depth + 1)
+        if b.variable(token, s, place, depth) is .Some(v) { out.push(v) }
+        else { out.push(r"${"); out.push(token); out.push("}") }
+        from = end + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn Book.variable(b: Book, token: str, s: Symbol, place: u64, depth: u64) -> Option<str> {
+    let f = b.files[s.file]
+    let key = eeschema.erc.upper(token)
+    let here = b.places[place]
+    if key == "REFERENCE" { return .Some(b.shown(s, s.on(here.path).0, s.on(here.path).1)) }
+    for k in f.kids(s.node) {
+        if f.head(k) != "property" { continue }
+        let words = f.kids(k)
+        let i: u64 = if words.len() > 3 && f.raw(words[1]) == "private" { 1 } else { 0 }
+        if eeschema.erc.upper(f.arg(k, i)) == key { return .Some(b.expand(f.arg(k, i + 1), s, place, depth + 1)) }
+    }
+    // Simulation fields a symbol lacks are empty.
+    for sim in ["SIM.DEVICE", "SIM.TYPE", "SIM.PINS", "SIM.PARAMS", "SIM.LIBRARY", "SIM.NAME"] { if token == sim { return .Some("") } }
+    if token == "#" { return .Some(here.page.clone()) }
+    if token == "##" { return .Some("${b.places.len()}") }
+    if token == "SHEETPATH" { return .Some(here.human.clone()) }
+    if token == "PROJECTNAME" { return .Some(b.project.clone()) }
+    if token == "FILENAME" { return .Some("${stem(f.path)}.kicad_sch") }
+    if token == "PAPER" { return .Some(f.value(0, "paper")) }
+    let title = f.child(0, "title_block")
+    for w in [("TITLE", "title"), ("ISSUE_DATE", "date"), ("REVISION", "rev"), ("COMPANY", "company")] {
+        if token == w.0 { return .Some(if title is .Some(t) { b.expand(f.value(t, w.1), s, place, depth + 1) } else { "" }) }
+    }
+    b.settings.text_vars.lookup(token)
+}

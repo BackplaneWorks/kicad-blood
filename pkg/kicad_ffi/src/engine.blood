@@ -29,6 +29,24 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
     if pcbnew.polygon.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
     }
+    if eeschema.workflow.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if eeschema.library.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.footprint_library.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.structure.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.rules_merge.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.rigid_flex.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
     .None
 }
 
@@ -57,8 +75,8 @@ priv fn engine_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i
 }
 
 /// QueryNetPoursAndIslands accepts {layer, net?} and returns zone records.
-/// RefillZones accepts {base_seq, layer, uuids} for a read-only solid pour
-/// preview using board-local rules. Returned rings include unbridged holes.
+/// RefillZones accepts {base_seq, layer, uuids, project?, dru?} for a read-only solid pour
+/// preview. Pass project and custom rules as text. Returned rings include unbridged holes.
 /// zone.patch takes {uuid, layer, pours} and returns one preview expression.
 /// zone.commit takes {tx, base_seq, replacements: [{uuid, layer, pours}]}
 /// for a dedicated empty kb_tx_begin transaction at the current revision.
@@ -157,6 +175,8 @@ priv fn zone_command(mut s: Session, op: str, input: str, mut out: [u8], mut nee
 
 @derive(std.Json)
 priv struct RefillRequest {
+    project: str = ""
+    dru: str = ""
     base_seq: u64
     layer: str
     uuids: Vec<str>
@@ -164,10 +184,49 @@ priv struct RefillRequest {
 
 @derive(std.Json)
 priv struct RefillResult {
+    rules: bool
     base_seq: u64
     layer: str
     uuids: Vec<str>
     rings: Vec<Vec<Vec<pcbnew.polygon.Point>>>
+}
+
+// Rule preparation mutates board settings and item netclasses. Keep one
+// isolated board per routing revision so ordinary board queries and legacy
+// previews never inherit a previous caller's project.
+priv struct RefillRules {
+    project: str
+    dru: str
+    board: pcbnew.board.Board
+    rules: pcbnew.rules.Rules
+}
+
+priv fn configure_refill(mut route: RouteSnapshot, req: RefillRequest) -> i32 {
+    if req.project.is_empty() && req.dru.is_empty() {
+        if route.refill_rules.is_empty() { return OK }
+        route.refill_rules.clear()
+    } else {
+        if !route.refill_rules.is_empty() && route.refill_rules[0].project == req.project &&
+            route.refill_rules[0].dru == req.dru { return OK }
+        let b = pcbnew.router.board_view(route.snapshot).to_owned()
+        if !req.project.is_empty() {
+            let .Ok(_) = try pcbnew.board.read_project(mut b, req.project) else { return E_PARSE }
+        }
+        let rules = pcbnew.rules.prepare(mut b, req.project, req.dru)
+        route.refill_rules.clear()
+        route.refill_rules.push(RefillRules { project: req.project.clone(), dru: req.dru.clone(),
+            board: move b, rules: move rules })
+    }
+    route.zone_layer = pcbnew.board.NO_LAYER
+    OK
+}
+
+priv fn refill_job(route: RouteSnapshot, uuid: str) -> Option<pcbnew.polygon.Zone> {
+    if route.refill_rules.is_empty() {
+        return pcbnew.zone_board.prepare(pcbnew.router.board_view(route.snapshot), route.zone_indices[0], uuid)
+    }
+    pcbnew.zone_board.prepare_with_rules(route.refill_rules[0].board, route.refill_rules[0].rules,
+        route.zone_indices[0], uuid)
 }
 
 priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zone>,
@@ -182,8 +241,14 @@ priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zo
     if s.routing[0].refill_key == input {
         return copy_bytes(s.routing[0].refill_payload, mut out, mut needed)
     }
+    let status = configure_refill(mut s.routing[0], req)
+    if status != OK { return status }
     if s.routing[0].zone_layer != layer {
-        let idx = pcbnew.zone_board.index(pcbnew.router.board_view(s.routing[0].snapshot), layer)
+        let idx = if s.routing[0].refill_rules.is_empty() {
+            pcbnew.zone_board.index(pcbnew.router.board_view(s.routing[0].snapshot), layer)
+        } else {
+            pcbnew.zone_board.index(s.routing[0].refill_rules[0].board, layer)
+        }
         s.routing[0].zone_indices.clear()
         s.routing[0].zone_indices.push(move idx)
         s.routing[0].zone_layer = layer
@@ -191,8 +256,7 @@ priv fn stage_refill(mut s: Session, input: str, mut jobs: Vec<pcbnew.polygon.Zo
     let seen: Set<str> = Set.new()
     for uuid in req.uuids {
         if !kicad_doc.valid_uuid(uuid) || !seen.insert(uuid.clone()) { return E_INVALID }
-        let .Some(job) = pcbnew.zone_board.prepare(pcbnew.router.board_view(s.routing[0].snapshot),
-            s.routing[0].zone_indices[0],uuid) else { return E_NOT_FOUND }
+        let .Some(job) = refill_job(s.routing[0], uuid) else { return E_NOT_FOUND }
         jobs.push(move job)
     }
     OK
@@ -203,7 +267,7 @@ priv fn finish_refill(doc: u64, input: str, jobs: Vec<pcbnew.polygon.Zone>,
     let req = std.json.decode<RefillRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
     let rings: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
     for job in jobs { rings.push(pcbnew.polygon.fill(job)) }
-    let payload = std.json.encode(RefillResult { base_seq: req.base_seq, layer: move req.layer,
+    let payload = std.json.encode(RefillResult { rules: !req.project.is_empty() || !req.dru.is_empty(), base_seq: req.base_seq, layer: move req.layer,
         uuids: move req.uuids, rings: move rings })
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
         .Claimed(p) => move p,
@@ -223,4 +287,43 @@ priv fn finish_refill(doc: u64, input: str, jobs: Vec<pcbnew.polygon.Zone>,
     }
     std.hot.box_restore(move lease, move s)
     code
+}
+
+test "kb_engine_dispatch routes workflow_annotate, library, structure, rules_merge, rigid_flex" {
+    provide { std.sys.MemFs(), std.tasks.Tasks.Deterministic } {
+        let needed: u64 = 0
+        let buf = [0u8; 4096]
+
+        // 1. eeschema.workflow: AnnotateSchematic
+        let sch = r#"(kicad_sch (version 20250114) (uuid "00000000-0000-4000-8000-000000000001") (symbol (lib_id "Device:R") (at 10 10 0) (uuid "00000000-0000-4000-8000-000000000002") (property "Reference" "R?" (at 10 10 0)) (property "Value" "10k" (at 10 12 0))))"#
+        std.sys.Fs.write("/ann.kicad_sch", std.bytes.of_str(sch)) ?? ()
+        let ann_in = r#"{"path":"/ann.kicad_sch","texts":{}}"#
+        let rc = engine_bytes(std.bytes.of_str("AnnotateSchematic").view_of(), std.bytes.of_str(ann_in).view_of(), mut buf, mut needed)
+        assert rc == OK && needed > 0
+
+        // 2. eeschema.library: GetLibraryPluginTypes
+        let lib_in = r#"{"kind":"symbol"}"#
+        let rc2 = engine_bytes(std.bytes.of_str("GetLibraryPluginTypes").view_of(), std.bytes.of_str(lib_in).view_of(), mut buf, mut needed)
+        assert rc2 == OK && needed > 0
+
+        // 3. pcbnew.rules_merge: rules.split
+        let rules_in = r#"{"text":"(version 1)\n(rule \"A\" (constraint clearance (min 0.2mm)))\n"}"#
+        let rc3 = engine_bytes(std.bytes.of_str("rules.split").view_of(), std.bytes.of_str(rules_in).view_of(), mut buf, mut needed)
+        assert rc3 == OK && needed > 0
+
+        // 4. pcbnew.structure: structure.normalize
+        let st_in = r#"{"json":{}}"#
+        let rc4 = engine_bytes(std.bytes.of_str("structure.normalize").view_of(), std.bytes.of_str(st_in).view_of(), mut buf, mut needed)
+        assert rc4 == OK && needed > 0
+
+        // 5. pcbnew.rigid_flex: rigid_flex.edit (state)
+        let rf_in = r#"{"do":"state","json":null,"fold":{}}"#
+        let rc5 = engine_bytes(std.bytes.of_str("rigid_flex.edit").view_of(), std.bytes.of_str(rf_in).view_of(), mut buf, mut needed)
+        assert rc5 == OK && needed > 0
+
+        // 6. pcbnew.footprint_library: SaveFootprintToLibrary (returns JSON error on missing board, not E_NOT_FOUND)
+        let fp_in = r#"{"board":"/missing.kicad_pcb","footprint_id":"00000000-0000-4000-8000-000000000001","library":"Local","env":{}}"#
+        let rc6 = engine_bytes(std.bytes.of_str("SaveFootprintToLibrary").view_of(), std.bytes.of_str(fp_in).view_of(), mut buf, mut needed)
+        assert rc6 == OK && needed > 0
+    }
 }

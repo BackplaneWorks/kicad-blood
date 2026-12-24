@@ -62,6 +62,8 @@ use std::{
     path::Path,
 };
 
+use crate::{canvas::Review, review_focus::ReviewFocus};
+
 /// Told when an agent holds what the person is changing; the person then takes it over.
 const CLAIMED: &str = "item or region claimed by another actor";
 
@@ -175,7 +177,7 @@ fn writer_preserves_existing_bytes_on_invalid_output() {
 
 use crate::{
     canvas::{Scene, XY},
-    editors::tools::Edit,
+    editors::tools::{Edit, Lead, Start, Way},
 };
 use std::path::PathBuf;
 
@@ -193,6 +195,8 @@ pub struct Document {
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
+    /// How many of the person's own steps can be undone and redone.
+    steps: (u32, u32),
 }
 
 // Blood revisions increase even on undo. A clean document requires every
@@ -308,7 +312,17 @@ impl<'a> Actor<'a> {
 }
 
 trait Session {
+    fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<Start, String>;
+    #[allow(clippy::too_many_arguments)]
+    fn route_lead(
+        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+    ) -> Result<Lead, String>;
+    fn via_fits(&mut self, net: &str, at: XY, sizes: blood::Sizes) -> Result<bool, String>;
+    fn start_fill(&mut self) -> Result<Fill, String>;
+    fn install_fill(&mut self, actor: &str, filled: &Filled) -> Result<Vec<u64>, String>;
     fn find(&mut self, address: &str) -> Result<u64, String>;
+    fn child(&mut self, address: &str) -> Result<Child, String>;
+    fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
     fn claim(
         &mut self,
@@ -344,6 +358,10 @@ trait Session {
         base_seq: u64,
         replacements: &[Value],
     ) -> Result<(), String>;
+    fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
+    fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
+    /// Write these items over the ones with the same uuids, in one step.
+    fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
     fn scene(&mut self) -> Result<Scene, String>;
@@ -368,7 +386,12 @@ impl Document {
             engine,
             news: vec![],
             displaced: vec![],
+            steps: (0, 0),
         })
+    }
+    /// Whether the person has something to undo, and to redo.
+    pub fn steps(&self) -> (bool, bool) {
+        (self.steps.0 > 0, self.steps.1 > 0)
     }
     /// Resolve an editable top-level UUID or an unambiguous reference.
     pub fn find(&mut self, address: &str) -> Result<u64, String> {
@@ -380,6 +403,16 @@ impl Document {
             return self.engine.find(address);
         }
         found
+    }
+    /// What the canvas draws for a review. Ask again after an edit.
+    pub fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String> {
+        let _turn = agents::person();
+        self.engine.review(focus)
+    }
+    /// A pad or pin, by UUID or as `U3.5`.
+    pub fn child(&mut self, address: &str) -> Result<Child, String> {
+        let _turn = self.turn()?;
+        self.engine.child(address)
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)
@@ -650,6 +683,14 @@ impl Document {
             self.news.extend(theirs);
         }
         self.saved.record(id, step, revision);
+        if actor == Actor::Person && revision != before {
+            let (undo, redo) = self.steps;
+            self.steps = match step {
+                Step::Edit => (undo + 1, 0),
+                Step::Undo => (undo.saturating_sub(1), redo + 1),
+                Step::Redo => (undo + 1, redo.saturating_sub(1)),
+            };
+        }
         agents::ring();
         Ok(result)
     }
@@ -696,9 +737,11 @@ impl Document {
 }
 
 pub mod agents;
+mod annotate;
 mod blood;
-pub use blood::Reader;
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length};
 mod checks;
+pub use annotate::{Annotation, Numbering};
 use blood::open_session;
 pub use checks::{Check, Report};
 

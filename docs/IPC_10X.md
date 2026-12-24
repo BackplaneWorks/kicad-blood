@@ -170,8 +170,8 @@ The following interface is proposed for GPUI and Backplane. Use the actual heade
 
 | Metric | Hard Budget | Verification Script |
 | --- | --- | --- |
-| CLI startup | `< 1 ms` | `scripts/bench-compare.sh` (`blood-kicad-cli --version`: `0.32 ms` vs `kicad-cli` `131.17 ms`, 416×) |
-| IPC-ready startup | `< 2 ms` | `scripts/bench-compare.sh` (`kicad-blood-ipc` start → `GetVersion` reply: `1.09 ms` vs `kicad-cli api-server` `129.64 ms`, 118×; `--describe`: `0.39 ms`) |
+| CLI startup | `< 1 ms` | `scripts/test-parity.sh` (`60051b6`, 105-launch median `0.277 ms`, p95 `0.677 ms`; `bench-compare.sh`: `0.32 ms` vs `kicad-cli` `131.17 ms`, 416×) |
+| IPC-ready startup | `< 2 ms` | `scripts/bench-compare.sh` / `scripts/test-ipc.sh` (`kicad-blood-ipc` start → `GetVersion` reply: `1.09–1.3 ms` median vs `kicad-cli api-server` `129.64 ms`, 118×; `--describe`: `0.39 ms`) |
 | Typical board parse + syntax index (`usb-test-board`, `MVAVE_FM1`) | `< 50 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`3.25–9.20 ms`) |
 | Dense 6-layer board parse + index (`Quad_Power_Profiler`, 13,458 UUIDs) | `< 200 ms` | `scripts/bench-parse.sh`, `scripts/bench-doc.sh` (`44.41–65.12 ms`) |
 | Library startup scans | `0` eager scans (lazy indexed lookup only) | Architectural invariant |

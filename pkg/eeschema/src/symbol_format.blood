@@ -1,0 +1,497 @@
+namespace eeschema.symbol_format
+
+// Library symbols as text: read from any format since KiCad 6, brought to the
+// current one, freed of the symbols they derive from, and written in the order
+// KiCad writes them.
+
+pub const VERSION: i64 = 20261130
+
+/// A symbol of a library. `parent` is the name it derives from, or empty.
+pub struct Entry { pub name: str, pub parent: str, pub body: kicad_sexpr.Tree }
+
+pub enum Bad { Syntax { at: u64 }, NotALibrary, Newer { version: i64 } }
+
+/// The symbols of a `(kicad_symbol_lib ...)`, in the current format.
+pub fn read(text: str) -> Vec<Entry> fails { Bad } {
+    let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => { fail Bad.Syntax { at } } }
+    if nodes.is_empty() || !nodes[0].list || nodes.len() < 2 { fail Bad.NotALibrary }
+    if text[nodes[1].start..nodes[1].end] != "kicad_symbol_lib" { fail Bad.NotALibrary }
+    let version: i64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(v) {
+        version = std.num.parse_i64(kicad_sexpr.build(text, nodes, v).arg(0)) ?? 0
+    }
+    if version > VERSION { fail Bad.Newer { version } }
+    let out: Vec<Entry> = []
+    let j: u64 = 1
+    while j < nodes[0].after {
+        if nodes[j].list && text[nodes[j + 1].start..nodes[j + 1].end] == "symbol" {
+            out.push(entry(current(kicad_sexpr.build(text, nodes, j), version)))
+        }
+        j = nodes[j].after
+    }
+    out
+}
+
+/// A symbol in the current format as a library entry, without the library's nickname.
+pub fn entry(t: kicad_sexpr.Tree) -> Entry {
+    let written = t.arg(0)
+    let name = item_name(written)
+    let parent = t.value("extends", 0).replace("{slash}", "/")
+    let body = if name == written { t.clone() } else { renamed(t, name) }
+    if body.find("extends").is_some() { body = body.with("extends", kicad_sexpr.strings("extends", [parent.clone()])) }
+    Entry { name, parent, body }
+}
+
+fn item_name(id: str) -> str {
+    let plain = id.replace("{slash}", "/")
+    let at = plain.find(":") catch { NotFound { .. } => { return plain } }
+    plain[at + 1..plain.len()].clone()
+}
+
+/// What KiCad makes of a name before it stores a symbol under it.
+pub fn stored_name(name: str) -> str {
+    name.replace("\\", "{backslash}").replace("<", "{lt}").replace(">", "{gt}").replace(":", "{colon}")
+        .replace("\"", "{dblquote}").replace("\n", "").replace("\r", "")
+}
+
+/// The symbol under another name. Its units carry the name too; `id` is what the
+/// symbol itself is called, with a nickname on a sheet.
+pub fn named(t: kicad_sexpr.Tree, id: str, name: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let i: u64 = 0
+    for x in t.items() {
+        if i == 1 { out.push(kicad_sexpr.quoted(id)) }
+        else if x.head() == "symbol" {
+            let unit = x.items()
+            unit[1] = kicad_sexpr.quoted("$name${unit_suffix(x.arg(0))}")
+            out.push(.List(move unit))
+        } else { out.push(x.clone()) }
+        i += 1
+    }
+    .List(move out)
+}
+
+pub fn renamed(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree { named(t, name, name) }
+
+// `_1_2` of `NAME_1_2`.
+fn unit_suffix(s: str) -> str {
+    let i = s.len()
+    let seen: u64 = 0
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '_' {
+            seen += 1
+            if seen == 2 { return s[i..s.len()].clone() }
+        }
+    }
+    "_1_1"
+}
+
+// ---- Properties ----
+
+/// Place of a property's name in its list: after `private` when it has that.
+fn name_at(items: [kicad_sexpr.Tree]) -> u64 {
+    if items.len() > 3 && items[1].raw() == "private" { 2 } else { 1 }
+}
+
+pub fn property_name(t: kicad_sexpr.Tree) -> str {
+    let items = t.items()
+    let at = name_at(items)
+    if at < items.len() { items[at].text() } else { "" }
+}
+
+pub fn property_text(t: kicad_sexpr.Tree) -> str {
+    let items = t.items()
+    let at = name_at(items) + 1
+    if at < items.len() { items[at].text() } else { "" }
+}
+
+pub fn with_text(t: kicad_sexpr.Tree, text: str) -> kicad_sexpr.Tree {
+    let items = t.items()
+    let at = name_at(items) + 1
+    if at < items.len() { items[at] = kicad_sexpr.quoted(text) }
+    .List(move items)
+}
+
+/// KiCad's own name of a mandatory field, however it is spelled; else empty.
+pub fn mandatory(name: str) -> str {
+    for m in ["Reference", "Value", "Footprint", "Datasheet", "Description"] {
+        if m.len() != name.len() { continue }
+        let same = true
+        for i in 0..m.len() { if (m.byte(i) | 32) != (name.byte(i) | 32) { same = false } }
+        if same { return m.clone() }
+    }
+    ""
+}
+
+/// A property's text, or empty.
+pub fn field(t: kicad_sexpr.Tree, name: str) -> str {
+    for x in t.items() { if x.head() == "property" && property_name(x) == name { return property_text(x) } }
+    ""
+}
+
+/// Replaces the property of the same name, or adds it after the last one.
+pub fn put_property(t: kicad_sexpr.Tree, p: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let items = t.items()
+    let name = property_name(p)
+    let last: u64 = 1
+    for i in 0..items.len() {
+        if items[i].head() != "property" { continue }
+        if property_name(items[i]) == name {
+            items[i] = p.clone()
+            return .List(move items)
+        }
+        last = i
+    }
+    if last == 1 {
+        for i in 2..items.len() { if items[i].head() != "symbol" && items[i].head() != "embedded_fonts" { last = i } }
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+        if i == last { out.push(p.clone()) }
+    }
+    .List(move out)
+}
+
+fn drop_property(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { if x.head() != "property" || property_name(x) != name { out.push(x.clone()) } }
+    .List(move out)
+}
+
+// ---- Older formats ----
+
+/// The meaning of `version` in the words of the current format. Only what KiCad reads
+/// differently is touched; spellings it still accepts stay.
+pub fn current(t: kicad_sexpr.Tree, version: i64) -> kicad_sexpr.Tree {
+    if version >= BASE_WIDTH { return t.clone() }
+    let out = upgraded(t, version)
+    if version < NO_KI_DESCRIPTION {
+        let told = field(out, "ki_description")
+        if !told.is_empty() {
+            let at = "(property \"Description\" ${kicad_sexpr.quote(told)} (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))"
+            out = drop_property(out, "ki_description")
+            let p = kicad_sexpr.tree(at) ?? out.clone()
+            out = put_property(out, p)
+        }
+    }
+    if version < BODY_STYLES && out.find("body_styles").is_none() && second_body(out) {
+        let items = out.items()
+        let more: Vec<kicad_sexpr.Tree> = []
+        let i: u64 = 0
+        for x in items {
+            more.push(x.clone())
+            i += 1
+            if i == 2 { more.push(kicad_sexpr.atoms("body_styles", ["demorgan"])) }
+        }
+        out = .List(move more)
+    }
+    out
+}
+
+const BASE_WIDTH: i64 = 20260826       // bold is a factor on the pen width
+const BODY_STYLES: i64 = 20250827      // body styles are declared
+const TILDE: i64 = 20250318            // `~` is a tilde, no longer an empty text
+const NO_KI_DESCRIPTION: i64 = 20230620
+const SHORT_ARCS: i64 = 20230121       // last version whose arcs never pass 180 degrees
+const OVERBARS: i64 = 20210606         // `~{X}` instead of `~X~`
+
+fn second_body(t: kicad_sexpr.Tree) -> bool {
+    for x in t.items() {
+        if x.head() != "symbol" { continue }
+        let s = unit_suffix(x.arg(0))
+        let at = s.find_from("_", 1) catch { NotFound { .. } => { continue } }
+        if (std.num.parse_i64(s[at + 1..s.len()]) ?? 1) > 1 { return true }
+    }
+    false
+}
+
+fn upgraded(t: kicad_sexpr.Tree, version: i64) -> kicad_sexpr.Tree {
+    let kind = t.head()
+    if kind.is_empty() { return t.clone() }
+    let items: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { items.push(if x is .List(_) { upgraded(x, version) } else { x.clone() }) }
+    if kind == "property" {
+        let at = name_at(items) + 1
+        if at < items.len() {
+            let bars = mandatory(items[at - 1].text()) == "Value" && t.find("effects").is_some()
+            items[at] = legacy_text(items[at], version, bars)
+        }
+    } else if (kind == "name" || kind == "number") && items.len() > 1 {
+        items[1] = legacy_text(items[1], version, true)
+    } else if kind == "text" && items.len() > 1 && version < OVERBARS {
+        items[1] = kicad_sexpr.quoted(overbars(items[1].text()))
+    } else if kind == "font" && t.find("face").is_none() && is_bold(t) {
+        for i in 0..items.len() {
+            if items[i].head() != "thickness" { continue }
+            // KiCad counts text widths in 100 nm.
+            let width = kicad_sexpr.fixed(items[i].arg(0), 4) ?? 0
+            if width > 1 {
+                let base = std.f64.round(width.to_f64() / 1.6).to_i64()
+                if base < 2 { base = 2 }
+                items[i] = kicad_sexpr.atoms("thickness", [kicad_sexpr.unfixed(base, 4)])
+            }
+        }
+    } else if kind == "arc" && version <= SHORT_ARCS {
+        return short_arc(.List(move items))
+    }
+    .List(move items)
+}
+
+fn is_bold(t: kicad_sexpr.Tree) -> bool {
+    for x in t.items() {
+        if x.raw() == "bold" { return true }
+        if x.head() == "bold" { return x.arg(0) != "no" }
+    }
+    false
+}
+
+fn legacy_text(t: kicad_sexpr.Tree, version: i64, bars: bool) -> kicad_sexpr.Tree {
+    let s = t.text()
+    if version < TILDE && s == "~" { return kicad_sexpr.quoted("") }
+    if version < OVERBARS && bars { return kicad_sexpr.quoted(overbars(s)) }
+    t.clone()
+}
+
+/// `~RST~` to `~{RST}`, as KiCad converts it.
+pub fn overbars(s: str) -> str {
+    if s == "~" { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    let open = false
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        if c == '~' {
+            if next == '~' {
+                if i + 2 < n && s.byte(i + 2) == '{' {
+                    // KiCad steps over one tilde only here.
+                    out.push_str("~~{}")
+                    i += 1
+                } else {
+                    out.push_byte('~')
+                    i += 2
+                }
+                continue
+            }
+            if next == '{' { return s.clone() }
+            out.push_str(if open { "}" } else { "~{" })
+            open = !open
+            i += 1
+            continue
+        }
+        if open && (c == ' ' || c == '}' || c == ')') {
+            out.push_byte('}')
+            open = false
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if open { out.push_byte('}') }
+    out.to_str() ?? ""
+}
+
+fn xy(t: kicad_sexpr.Tree, name: str) -> (f64, f64) {
+    ((kicad_sexpr.fixed(t.value(name, 0), 4) ?? 0).to_f64(), -(kicad_sexpr.fixed(t.value(name, 1), 4) ?? 0).to_f64())
+}
+
+// KiCad 6 could write an arc of half a turn or more where a shorter one was meant.
+// KiCad keeps its ends and flattens it: to the bulge of the rest of the circle, or
+// for exactly half a turn to 179.5 degrees.
+fn short_arc(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find("mid").is_none() || t.find("start").is_none() || t.find("end").is_none() { return t.clone() }
+    // KiCad's own steps, in its units and with y down: its centre is a whole
+    // number of units, so the result depends on them.
+    let s = xy(t, "start")
+    let m = xy(t, "mid")
+    let e = xy(t, "end")
+    let u = (m.0 - s.0, m.1 - s.1)
+    let v = (e.0 - s.0, e.1 - s.1)
+    let cross = u.0 * v.1 - u.1 * v.0
+    if cross == 0.0 || (v.0 == 0.0 && v.1 == 0.0) { return t.clone() }
+    let against = cross < 0.0
+    if against {
+        let other = s
+        s = e
+        e = other
+        v = (-v.0, -v.1)
+        u = (m.0 - s.0, m.1 - s.1)
+        cross = u.0 * v.1 - u.1 * v.0
+    }
+    let uu = u.0 * u.0 + u.1 * u.1
+    let vv = v.0 * v.0 + v.1 * v.1
+    let c = (std.f64.round(s.0 + (v.1 * uu - u.1 * vv) / (2.0 * cross)), std.f64.round(s.1 + (u.0 * vv - v.0 * uu) / (2.0 * cross)))
+    let turn = degrees(e.0 - c.0, e.1 - c.1) - degrees(s.0 - c.0, s.1 - c.1)
+    if turn < 0.0 { turn += 360.0 }
+    if turn < 180.0 { return t.clone() }
+    let half = vv.sqrt() / 2.0
+    // Along the chord, then square to it. More than half a turn runs from the end the
+    // file names second, which turns the arc over when the file goes the positive way.
+    let over = turn > 180.0 && !against
+    let along = if over { (-v.0, -v.1) } else { v }
+    let from = if over { e } else { s }
+    let angle = (if turn > 180.0 { 360.0 - turn } else { 179.5 }) / 2.0 * (PI / 180.0)
+    let back = half * std.f64.cos(angle) / std.f64.sin(angle)
+    let a = resize(along, half)
+    let q = resize(along, back)
+    c = ((from.0 + a.0 - q.1).to_i64().to_f64(), (from.1 + a.1 + q.0).to_i64().to_f64())
+    let r = ((s.0 - c.0) * (s.0 - c.0) + (s.1 - c.1) * (s.1 - c.1)).sqrt()
+    let n = resize((q.1, -q.0), r)
+    let x = std.f64.round(c.0 + n.0).to_i64()
+    let y = std.f64.round(c.1 + n.1).to_i64()
+    t.with("mid", kicad_sexpr.atoms("mid", [kicad_sexpr.unfixed(x, 4), kicad_sexpr.unfixed(-y, 4)]))
+}
+
+const PI: f64 = 3.141592653589793
+
+fn degrees(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return if x >= 0.0 { 0.0 } else { -180.0 } }
+    if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
+    if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y, x) / (PI / 180.0)
+}
+
+fn resize(v: (f64, f64), length: f64) -> (f64, f64) {
+    let all = v.0 * v.0 + v.1 * v.1
+    if all == 0.0 { return (0.0, 0.0) }
+    let x = (length * length * (v.0 * v.0) / all).sqrt()
+    let y = (length * length * (v.1 * v.1) / all).sqrt()
+    (if v.0 < 0.0 { -x } else { x }, if v.1 < 0.0 { -y } else { y })
+}
+
+// ---- Derived symbols ----
+
+pub fn find(all: [Entry], name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Places in `all` from the symbol up to the one it is based on. None when a parent is missing.
+pub fn chain(all: [Entry], at: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = [at]
+    let i = at
+    while !all[i].parent.is_empty() {
+        let .Some(up) = find(all, all[i].parent) else { return .None }
+        if out.contains(up) { break }
+        out.push(up)
+        i = up
+    }
+    .Some(out)
+}
+
+/// The symbol with all that it takes from its parents, as KiCad flattens it.
+pub fn flat(all: [Entry], at: u64) -> Option<kicad_sexpr.Tree> {
+    let up = chain(all, at)?
+    let out = all[up[up.len() - 1]].body.without(["extends", "embedded_files"])
+    let files: Vec<kicad_sexpr.Tree> = []
+    for k in up {
+        if all[k].body.find("embedded_files") is .Some(own) {
+            for f in own.items() {
+                if f.head() != "file" { continue }
+                let taken = false
+                for g in files { if g.value("name", 0) == f.value("name", 0) { taken = true } }
+                if !taken { files.push(f.clone()) }
+            }
+        }
+    }
+    let i = up.len() - 1
+    while i > 0 {
+        i -= 1
+        out = over(out, all[up[i]].body)
+    }
+    if !files.is_empty() {
+        let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("embedded_files")]
+        for f in files { items.push(f.clone()) }
+        let more = out.items()
+        more.push(.List(move items))
+        out = .List(move more)
+    }
+    .Some(renamed(out, all[at].name))
+}
+
+fn over(base: kicad_sexpr.Tree, own: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out = base.clone()
+    for p in own.items() {
+        if p.head() != "property" { continue }
+        let name = property_name(p)
+        if name == "ki_locked" { continue }
+        if !mandatory(name).is_empty() || name == "ki_keywords" || name == "ki_fp_filters" {
+            if !property_text(p).is_empty() { out = put_property(out, p) }
+        } else {
+            out = put_property(drop_property(out, name), p)
+        }
+    }
+    if own.find("associated_footprints").is_some() || own.find("pin_maps").is_some() {
+        out = out.without(["associated_footprints", "pin_maps"])
+        let items: Vec<kicad_sexpr.Tree> = []
+        let put = false
+        for x in out.items() {
+            if !put && (x.head() == "symbol" || x.head() == "embedded_fonts") {
+                for m in ["associated_footprints", "pin_maps"] { if own.find(m) is .Some(y) { items.push(y) } }
+                put = true
+            }
+            items.push(x.clone())
+        }
+        out = .List(move items)
+    }
+    out
+}
+
+/// Names of the symbols that derive from `name`, however far down.
+pub fn descendants(all: [Entry], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        if all[i].name == name { continue }
+        if chain(all, i) is .Some(up) {
+            for k in up { if all[k].name == name { out.push(all[i].name.clone()); break } }
+        }
+    }
+    out
+}
+
+/// The library file: symbols by how deep they derive, then by name.
+pub fn write(all: [Entry]) -> str {
+    let order: Vec<(u64, str, u64)> = []
+    for i in 0..all.len() {
+        let depth = if chain(all, i) is .Some(up) { up.len() } else { 2 }
+        order.push((depth, all[i].name.clone(), i))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_symbol_lib"), kicad_sexpr.atoms("version", ["$VERSION"]),
+        kicad_sexpr.strings("generator", ["kicad_symbol_editor"]), kicad_sexpr.strings("generator_version", ["10.99"])]
+    for o in order { items.push(all[o.2].body.clone()) }
+    let file: kicad_sexpr.Tree = .List(move items)
+    file.pretty()
+}
+
+test "old overbars convert as KiCad converts them" {
+    let cases = [("~", "~"), ("~RST~", "~{RST}"), ("~A~B", "~{A}B"), ("~CS A", "~{CS} A"), ("a~~b", "a~b"), ("~{X}", "~{X}"), ("~OE", "~{OE}")]
+    for c in cases { assert overbars(c.0) == c.1 }
+}
+
+test "arcs of half a turn and more are flattened as KiCad does" {
+    let cases = [("(arc (start -5.08 3.81) (mid -6.985 5.715) (end -8.89 3.81))", "-6.985", "5.7066"),
+        ("(arc (start -8.89 -3.81) (mid -6.985 -5.715) (end -5.08 -3.81))", "-6.985", "-5.7066"),
+        ("(arc (start -2.03 -0.01) (mid -3.04 1.02) (end -4.06 0.01))", "-3.035", "1.0102")]
+    for c in cases {
+        let t = short_arc(kicad_sexpr.tree(c.0)?)
+        assert t.value("mid", 0) == c.1
+        assert t.value("mid", 1) == c.2
+    }
+}
+
+test "a derived symbol becomes one that stands alone" {
+    let lib = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"A{slash}1\" (property \"Reference\" \"U\" (id 0) (at 0 0 0)) (property \"Value\" \"~\" (id 1) (at 0 0 0)) (property \"MPN\" \"1\" (at 0 0 0)) (symbol \"A{slash}1_1_2\" (pin input line (at 0 0 0) (length 1) (name \"~\") (number \"1\")))) (symbol \"B\" (extends \"A{slash}1\") (property \"Reference\" \"\" (at 0 0 0)) (property \"Value\" \"b\" (at 0 0 0)) (property \"MPN\" \"\" (at 0 0 0))))"
+    let all = read(lib)?
+    assert all[0].name == "A/1" && all[1].parent == "A/1" && field(all[0].body, "Value").is_empty()
+    assert all[0].body.value("body_styles", 0) == "demorgan"
+    let b = flat(all, 1).get()?
+    assert field(b, "Reference") == "U" && field(b, "Value") == "b" && field(b, "MPN").is_empty()
+    assert b.value("symbol", 0) == "B_1_2" && b.find("extends").is_none()
+    assert descendants(all, "A/1").len() == 1 && descendants(all, "B").is_empty()
+    let again = read(write(all))?
+    assert again.len() == 2 && again[1].parent == "A/1"
+}

@@ -1,0 +1,1157 @@
+/// First-class native "Intermediate Review Views" (`pcb render-view` / `sch render-view`
+/// and IPC v2 `RenderReviewView`) for fast LLM-to-human layout/routing review.
+namespace kicad_cli.review_view;
+
+@derive(std.Json)
+pub struct ReviewCallout {
+    pub kind: str = "xy" // "xy" | "ref" | "net"
+    pub x_mm: f64 = 0.0
+    pub y_mm: f64 = 0.0
+    pub target: str = ""
+    pub label: str = ""
+}
+
+@derive(std.Json)
+pub struct ReviewSpec {
+    pub nets: Vec<str> = []           // globs or "pattern=#RRGGBB"
+    pub refs: Vec<str> = []           // globs
+    pub layers: Vec<str> = []         // empty = auto-pick
+    pub dim_others: f64 = 0.18
+    pub ratsnest: bool = true
+    pub drc: bool = false
+    pub pad_nets: bool = true
+    pub courtyards: bool = true
+    pub legend: bool = true
+    pub focus: str = "auto"           // "auto" | "board" | "x1,y1,x2,y2"
+    pub callouts: Vec<ReviewCallout> = []
+    pub width: u64 = 1400
+    pub height: u64 = 960
+    pub format: str = "svg"           // "svg" | "png"
+}
+
+@derive(std.Json)
+pub struct ReviewOutput {
+    pub ok: bool = true
+    pub error: str = ""
+    pub format: str = "svg"
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub svg: str = ""
+    pub png_base64: str = ""
+    pub matched_nets: Vec<str> = []
+    pub matched_refs: Vec<str> = []
+    pub layers: Vec<str> = []
+    pub bbox_mm: Vec<f64> = []        // [min_x, min_y, max_x, max_y]
+    pub airwires: u64 = 0
+    pub drc_markers: u64 = 0
+}
+
+priv const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity((n + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u64()
+        let b1: u64 = if i + 1 < n { data[i + 1].to_u64() } else { 0 }
+        let b2: u64 = if i + 2 < n { data[i + 2].to_u64() } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(B64.byte((triple >> 18) & 63))
+        out.push_byte(B64.byte((triple >> 12) & 63))
+        if i + 1 < n { out.push_byte(B64.byte((triple >> 6) & 63)) } else { out.push_byte('=') }
+        if i + 2 < n { out.push_byte(B64.byte(triple & 63)) } else { out.push_byte('=') }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_nib(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_u32() }
+    0
+}
+
+priv fn hex_rgba(hex: str, alpha: u32) -> u32 {
+    let off: u64 = if hex.starts_with("#") { 1 } else { 0 }
+    if hex.len() < off + 6 { return 0x94a3b800 | (alpha & 255) }
+    let r = (hex_nib(hex.byte(off)) << 4) | hex_nib(hex.byte(off + 1))
+    let g = (hex_nib(hex.byte(off + 2)) << 4) | hex_nib(hex.byte(off + 3))
+    let b = (hex_nib(hex.byte(off + 4)) << 4) | hex_nib(hex.byte(off + 5))
+    (r << 24) | (g << 16) | (b << 8) | (alpha & 255)
+}
+
+priv fn dashed_line_px(mut c: kicad_scene.review_canvas.Canvas, x1: f64, y1: f64, x2: f64, y2: f64, w: f64, col: u32, dash: f64, gap: f64) {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 0.5 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let pos: f64 = 0.0
+    while pos < len {
+        let end = std.f64.min(pos + dash, len)
+        kicad_scene.review_canvas.line(mut c, x1 + ux * pos, y1 + uy * pos, x1 + ux * end, y1 + uy * end, w, col)
+        pos += dash + gap
+    }
+}
+
+priv fn rect_outline_px(mut c: kicad_scene.review_canvas.Canvas, x: f64, y: f64, w: f64, h: f64, sw: f64, col: u32) {
+    kicad_scene.review_canvas.line(mut c, x, y, x + w, y, sw, col)
+    kicad_scene.review_canvas.line(mut c, x + w, y, x + w, y + h, sw, col)
+    kicad_scene.review_canvas.line(mut c, x + w, y + h, x, y + h, sw, col)
+    kicad_scene.review_canvas.line(mut c, x, y + h, x, y, sw, col)
+}
+
+priv const NET_PALETTE: [str; 12] = [
+    "#ff4d6d", "#00e5ff", "#ffd166", "#06d6a0",
+    "#a78bfa", "#fb923c", "#f472b6", "#38bdf8",
+    "#a3e635", "#facc15", "#2dd4bf", "#e879f9",
+]
+
+priv fn layer_color(layer: str) -> str {
+    if layer == "F.Cu" { return "#ef4444" }
+    if layer == "B.Cu" { return "#3b82f6" }
+    if layer == "In1.Cu" { return "#22c55e" }
+    if layer == "In2.Cu" { return "#eab308" }
+    if layer == "In3.Cu" { return "#ec4899" }
+    if layer == "In4.Cu" { return "#06b6d4" }
+    if layer == "Edge.Cuts" { return "#e2e8f0" }
+    if layer == "F.SilkS" || layer == "F.Silkscreen" { return "#cbd5e1" }
+    if layer == "B.SilkS" || layer == "B.Silkscreen" { return "#94a3b8" }
+    if layer == "F.CrtYd" || layer == "F.Courtyard" { return "#f59e0b" }
+    if layer == "B.CrtYd" || layer == "B.Courtyard" { return "#60a5fa" }
+    "#94a3b8"
+}
+
+priv fn xml_esc(s: str) -> str {
+    // Copy valid UTF-8 runs unchanged. str.push_byte only accepts ASCII.
+    s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+}
+
+priv fn next_char(s: str, index: u64) -> u64 {
+    let i = index + 1
+    while i < s.len() && (s.byte(i) & 192) == 128 { i += 1 }
+    i
+}
+
+/// Glob matcher supporting `*` and `?`.
+pub fn glob_match(pat: str, txt: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star: u64 = 0xFFFF_FFFF
+    let match_ti: u64 = 0
+    while ti < txt.len() {
+        if pi < pat.len() && pat.byte(pi) == '?' {
+            pi += 1; ti = next_char(txt, ti)
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            star = pi; match_ti = ti; pi += 1
+        } else if pi < pat.len() && pat.byte(pi) == txt.byte(ti) {
+            pi += 1; ti += 1
+        } else if star != 0xFFFF_FFFF {
+            pi = star + 1; match_ti = next_char(txt, match_ti); ti = match_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' { pi += 1 }
+    pi == pat.len()
+}
+
+priv fn split_net_pattern(spec: str) -> (str, str) {
+    let eq = spec.find("=") catch { NotFound { .. } => spec.len() }
+    if eq < spec.len() {
+        let color = spec[eq+1..spec.len()].trim().clone()
+        if color.len() != 7 || !color.starts_with("#") { return (spec.clone(), "") }
+        for i in 1..7 {
+            if hex_nib(color.byte(i)) == 0 && color.byte(i) != '0' { return (spec.clone(), "") }
+        }
+        (spec[0..eq].trim().clone(), color)
+    } else {
+        (spec.trim().clone(), "")
+    }
+}
+
+priv fn nm_mm(nm: i64) -> f64 { nm.to_f64() / 1_000_000.0 }
+
+priv fn fmt2(v: f64) -> str {
+    let nm = (v * 1_000_000.0).to_i64()
+    kicad_cli.model.nm_to_mm_fixed(nm, 3)
+}
+
+// Pad centers and angles in BoardModel are already in board coordinates.
+priv fn pad_width(p: kicad_cli.model.Pad) -> i64 {
+    if p.angle_mdeg.abs() % 180000 == 90000 { p.sy } else { p.sx }
+}
+
+priv fn pad_height(p: kicad_cli.model.Pad) -> i64 {
+    if p.angle_mdeg.abs() % 180000 == 90000 { p.sx } else { p.sy }
+}
+
+priv struct Dsu { parent: Vec<u64> }
+
+priv fn dsu_new(n: u64) -> Dsu {
+    let p: Vec<u64> = []
+    for i in 0..n { p.push(i) }
+    Dsu { parent: move p }
+}
+
+priv fn dsu_find(mut d: Dsu, x: u64) -> u64 {
+    let r = x
+    while d.parent[r] != r { r = d.parent[r] }
+    let c = x
+    while d.parent[c] != r {
+        let nxt = d.parent[c]
+        d.parent[c] = r
+        c = nxt
+    }
+    r
+}
+
+priv fn dsu_union(mut d: Dsu, a: u64, b: u64) {
+    let ra = dsu_find(mut d, a)
+    let rb = dsu_find(mut d, b)
+    if ra != rb { d.parent[ra] = rb }
+}
+
+priv struct NetNode { x: i64, y: i64 }
+
+/// Compute unrouted MST airwires for one net from pads, tracks, and vias.
+priv fn compute_net_airwires(board: kicad_cli.model.BoardModel, net_name: str) -> Vec<(i64, i64, i64, i64)> {
+    let nodes: Vec<NetNode> = []
+    let pad_count: u64 = 0
+    for fp in board.footprints {
+        for p in fp.pads {
+            if p.net == net_name {
+                let wx = p.x; let wy = p.y
+                nodes.push(NetNode { x: wx, y: wy })
+                pad_count += 1
+            }
+        }
+    }
+    if pad_count < 2 { return [] }
+    let seg_starts: Vec<u64> = []
+    for seg in board.segments {
+        if seg.net == net_name {
+            let idx = nodes.len()
+            nodes.push(NetNode { x: seg.x1, y: seg.y1 })
+            nodes.push(NetNode { x: seg.x2, y: seg.y2 })
+            seg_starts.push(idx)
+        }
+    }
+    for v in board.vias {
+        if v.net == net_name { nodes.push(NetNode { x: v.x, y: v.y }) }
+    }
+    let n = nodes.len()
+    let dsu = dsu_new(n)
+    for idx in seg_starts { dsu_union(mut dsu, idx, idx + 1) }
+    // Connect coincident nodes (within 50 um)
+    let tol: i64 = 50_000
+    let order: Vec<(i64,u64)> = []
+    for i in 0..n { order.push((nodes[i].x,i)) }
+    order.sort_by { a,b => a.0.cmp(b.0) }
+    for left in 0..n {
+        let i = order[left].1
+        for right in left + 1..n {
+            let j = order[right].1
+            if nodes[j].x - nodes[i].x > tol { break }
+            let dx = (nodes[i].x - nodes[j].x).abs()
+            let dy = (nodes[i].y - nodes[j].y).abs()
+            if dx <= tol && dy <= tol { dsu_union(mut dsu, i, j) }
+        }
+    }
+    // Collect distinct component representatives among pads
+    let reps: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..pad_count {
+        let r = dsu_find(mut dsu, i)
+        if seen.insert(r) { reps.push(i) }
+    }
+    if reps.len() < 2 { return [] }
+    // Prim MST over disconnected pad components
+    let m = reps.len()
+    let in_tree: Vec<bool> = []
+    let costs: Vec<f64> = []
+    let parents: Vec<u64> = []
+    for _ in 0..m { in_tree.push(false); costs.push(1.0e38); parents.push(0) }
+    let newest: u64 = 0
+    let out: Vec<(i64, i64, i64, i64)> = []
+    for _ in 1..m {
+        in_tree[newest] = true
+        let best_d: f64 = 1.0e38
+        let bj: u64 = 0
+        for j in 0..m {
+            if in_tree[j] { continue }
+            let a = nodes[reps[newest]]
+            let b = nodes[reps[j]]
+            let dx = (a.x - b.x).to_f64()
+            let dy = (a.y - b.y).to_f64()
+            let d = dx * dx + dy * dy
+            if d < costs[j] { costs[j] = d; parents[j] = newest }
+            if costs[j] < best_d { best_d = costs[j]; bj = j }
+        }
+        let bi = parents[bj]
+        newest = bj
+        let a = nodes[reps[bi]]
+        let b = nodes[reps[bj]]
+        out.push((a.x, a.y, b.x, b.y))
+    }
+    move out
+}
+
+priv fn nice_scale_bar_mm(span_mm: f64) -> f64 {
+    let target = span_mm * 0.16
+    for v in [0.5f64, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0] {
+        if v >= target { return v }
+    }
+    100.0
+}
+
+/// Render a focused PCB review view natively to SVG (plus structured metadata).
+pub fn render_pcb_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput needs { std.sys.Fs } {
+    let board = kicad_cli.model.checked_board(src, "review") catch {
+        kicad_sexpr.Bad { at } => return ReviewOutput { ok: false, error: "invalid board at byte $at" }
+    }
+    let w_px = if spec.width >= 320 { spec.width } else { 1400 }
+    let h_px = if spec.height >= 240 { spec.height } else { 960 }
+    if w_px > 16384 || h_px > 16384 || w_px*h_px > 33554432 {
+        return ReviewOutput { ok: false, error: "review dimensions exceed canvas capacity" }
+    }
+    let dim = if spec.dim_others < 0.02 { 0.02 } else if spec.dim_others > 1.0 { 1.0 } else { spec.dim_others }
+
+    // 1. Resolve matched nets & colors
+    let net_colors: Map<str, str> = Map.new()
+    let matched_nets: Vec<str> = []
+    let color_idx: u64 = 0
+    // KiCad 10 also carries net names directly on copper and pads.
+    let names: Vec<str> = []
+    let seen_names: Set<str> = Set.new()
+    if !spec.nets.is_empty() {
+        for n in board.nets { if seen_names.insert(n.name.clone()) { names.push(n.name.clone()) } }
+        for fp in board.footprints {
+            for p in fp.pads { if seen_names.insert(p.net.clone()) { names.push(p.net.clone()) } }
+        }
+        for n in board.segments { if seen_names.insert(n.net.clone()) { names.push(n.net.clone()) } }
+        for n in board.arcs { if seen_names.insert(n.net.clone()) { names.push(n.net.clone()) } }
+        for n in board.vias { if seen_names.insert(n.net.clone()) { names.push(n.net.clone()) } }
+        for n in board.zones { if seen_names.insert(n.net.clone()) { names.push(n.net.clone()) } }
+    }
+    for name in names {
+        if name.is_empty() { continue }
+        for raw_pat in spec.nets {
+            let (pat, explicit_col) = split_net_pattern(raw_pat)
+            if glob_match(pat, name) {
+                if !net_colors.contains(name) {
+                    let col = if !explicit_col.is_empty() { explicit_col } else { NET_PALETTE[color_idx % 12].clone() }
+                    color_idx += 1
+                    net_colors.insert(name.clone(), col)
+                    matched_nets.push(name.clone())
+                }
+                break
+            }
+        }
+    }
+
+    // 2. Resolve matched footprints
+    let matched_ref_set: Set<str> = Set.new()
+    let matched_refs: Vec<str> = []
+    for fp in board.footprints {
+        if fp.refdes.is_empty() { continue }
+        for pat in spec.refs {
+            if glob_match(pat, fp.refdes) {
+                if matched_ref_set.insert(fp.refdes.clone()) { matched_refs.push(fp.refdes.clone()) }
+                break
+            }
+        }
+    }
+    let has_focus = !matched_nets.is_empty() || !matched_refs.is_empty()
+
+    // 3. Auto-pick layers if spec.layers is empty
+    let active_layers: Set<str> = Set.new()
+    let layer_list: Vec<str> = []
+    if !spec.layers.is_empty() {
+        for l in spec.layers {
+            let norm = l.replace(".Silkscreen", ".SilkS").replace(".Courtyard", ".CrtYd")
+            if active_layers.insert(norm.clone()) { layer_list.push(norm) }
+        }
+    } else {
+        if active_layers.insert("Edge.Cuts") { layer_list.push("Edge.Cuts") }
+        if has_focus {
+            for seg in board.segments {
+                if net_colors.contains(seg.net) && active_layers.insert(seg.layer.clone()) { layer_list.push(seg.layer.clone()) }
+            }
+            for fp in board.footprints {
+                if matched_ref_set.contains(fp.refdes) && active_layers.insert(fp.layer.clone()) { layer_list.push(fp.layer.clone()) }
+            }
+        }
+        if layer_list.len() <= 1 {
+            for l in ["F.Cu", "B.Cu"] {
+                if active_layers.insert(l.clone()) { layer_list.push(l.clone()) }
+            }
+        }
+        for l in ["F.SilkS", "B.SilkS"] {
+            if active_layers.insert(l.clone()) { layer_list.push(l.clone()) }
+        }
+        if spec.courtyards {
+            for l in ["F.CrtYd", "B.CrtYd"] {
+                if active_layers.insert(l.clone()) { layer_list.push(l.clone()) }
+            }
+        }
+    }
+
+    // 4. Compute board bbox and focus bbox
+    let board_bb = kicad_cli.model.bbox_empty()
+    for l in board.gr_lines {
+        if l.layer == "Edge.Cuts" {
+            board_bb = kicad_cli.model.bbox_include(board_bb, l.x1, l.y1)
+            board_bb = kicad_cli.model.bbox_include(board_bb, l.x2, l.y2)
+        }
+    }
+    for r in board.gr_rects {
+        if r.layer == "Edge.Cuts" {
+            board_bb = kicad_cli.model.bbox_include(board_bb, r.x1, r.y1)
+            board_bb = kicad_cli.model.bbox_include(board_bb, r.x2, r.y2)
+        }
+    }
+    if !board_bb.valid {
+        for fp in board.footprints { board_bb = kicad_cli.model.bbox_include(board_bb, fp.x, fp.y) }
+        for seg in board.segments {
+            board_bb = kicad_cli.model.bbox_include(board_bb, seg.x1, seg.y1)
+            board_bb = kicad_cli.model.bbox_include(board_bb, seg.x2, seg.y2)
+        }
+    }
+
+    let focus_bb = kicad_cli.model.bbox_empty()
+    let net_anchor: Map<str, (i64, i64)> = Map.new()
+    let ref_anchor: Map<str, (i64, i64)> = Map.new()
+    for fp in board.footprints {
+        ref_anchor.insert(fp.refdes.clone(), (fp.x, fp.y))
+        let fp_hot = matched_ref_set.contains(fp.refdes)
+        if fp_hot { focus_bb = kicad_cli.model.bbox_include(focus_bb, fp.x, fp.y) }
+        for p in fp.pads {
+            let wx = p.x; let wy = p.y
+            if !p.net.is_empty() && !net_anchor.contains(p.net) { net_anchor.insert(p.net.clone(), (wx, wy)) }
+            if fp_hot || net_colors.contains(p.net) {
+                focus_bb = kicad_cli.model.bbox_include(focus_bb, wx - pad_width(p) / 2, wy - pad_height(p) / 2)
+                focus_bb = kicad_cli.model.bbox_include(focus_bb, wx + pad_width(p) / 2, wy + pad_height(p) / 2)
+            }
+        }
+    }
+    for seg in board.segments {
+        if !seg.net.is_empty() && !net_anchor.contains(seg.net) {
+            net_anchor.insert(seg.net.clone(), ((seg.x1 + seg.x2) / 2, (seg.y1 + seg.y2) / 2))
+        }
+        if net_colors.contains(seg.net) {
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, seg.x1, seg.y1)
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, seg.x2, seg.y2)
+        }
+    }
+
+    let (vx0, vy0, vx1, vy1): (f64, f64, f64, f64) = (0.0, 0.0, 50.0, 50.0)
+    if spec.focus != "auto" && spec.focus != "board" && spec.focus.contains(",") {
+        let pts: Vec<f64> = []
+        for s in spec.focus.split(",") { pts.push(std.num.parse_f64(s.trim()) ?? 0.0) }
+        if pts.len() == 4 && pts[2] > pts[0] && pts[3] > pts[1] {
+            vx0 = pts[0]; vy0 = pts[1]; vx1 = pts[2]; vy1 = pts[3]
+        }
+    } else if spec.focus == "auto" && focus_bb.valid {
+        vx0 = nm_mm(focus_bb.min_x); vy0 = nm_mm(focus_bb.min_y)
+        vx1 = nm_mm(focus_bb.max_x); vy1 = nm_mm(focus_bb.max_y)
+        let pad_x = std.f64.max((vx1 - vx0) * 0.14, 3.5)
+        let pad_y = std.f64.max((vy1 - vy0) * 0.14, 3.5)
+        vx0 -= pad_x; vy0 -= pad_y; vx1 += pad_x; vy1 += pad_y
+    } else if board_bb.valid {
+        vx0 = nm_mm(board_bb.min_x) - 2.0; vy0 = nm_mm(board_bb.min_y) - 2.0
+        vx1 = nm_mm(board_bb.max_x) + 2.0; vy1 = nm_mm(board_bb.max_y) + 2.0
+    }
+    let vw = std.f64.max(vx1 - vx0, 1.0)
+    let vh = std.f64.max(vy1 - vy0, 1.0)
+    let legend_h: f64 = if spec.legend { vh * 0.095 } else { 0.0 }
+    let total_vh = vh + legend_h
+    let stroke_unit = std.f64.max(vw, vh) / w_px.to_f64()
+
+    let airwire_count: u64 = 0
+    let svg = std.bytes.Bytes.with_capacity(65536)
+    if spec.format != "png" {
+        svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w_px\" height=\"$h_px\" viewBox=\"${fmt2(vx0)} ${fmt2(vy0)} ${fmt2(vw)} ${fmt2(total_vh)}\">\n")
+        svg.push_str("<rect x=\"${fmt2(vx0)}\" y=\"${fmt2(vy0)}\" width=\"${fmt2(vw)}\" height=\"${fmt2(total_vh)}\" fill=\"#0f141d\"/>\n")
+
+        // 5. Edge.Cuts outline
+        svg.push_str("<g id=\"edge-cuts\" stroke=\"#e2e8f0\" stroke-width=\"${fmt2(std.f64.max(0.15, stroke_unit * 1.4))}\" fill=\"none\" stroke-linecap=\"round\">\n")
+        for l in board.gr_lines {
+            if l.layer == "Edge.Cuts" {
+                svg.push_str("<line x1=\"${fmt2(nm_mm(l.x1))}\" y1=\"${fmt2(nm_mm(l.y1))}\" x2=\"${fmt2(nm_mm(l.x2))}\" y2=\"${fmt2(nm_mm(l.y2))}\"/>\n")
+            }
+        }
+        for r in board.gr_rects {
+            if r.layer == "Edge.Cuts" {
+                let rx = std.f64.min(nm_mm(r.x1), nm_mm(r.x2))
+                let ry = std.f64.min(nm_mm(r.y1), nm_mm(r.y2))
+                let rw = (nm_mm(r.x2) - nm_mm(r.x1)).abs()
+                let rh = (nm_mm(r.y2) - nm_mm(r.y1)).abs()
+                svg.push_str("<rect x=\"${fmt2(rx)}\" y=\"${fmt2(ry)}\" width=\"${fmt2(rw)}\" height=\"${fmt2(rh)}\"/>\n")
+            }
+        }
+        svg.push_str("</g>\n")
+
+        // 6. Dimmed context copper/pads/courtyards
+        svg.push_str("<g id=\"context\" opacity=\"${fmt2(dim)}\">\n")
+        for z in board.zones {
+            if !active_layers.contains(z.layer) { continue }
+            if has_focus && net_colors.contains(z.net) { continue }
+            let col = layer_color(z.layer)
+            for poly in z.polys {
+                if poly.len() < 3 { continue }
+                svg.push_str("<polygon fill=\"$col\" fill-opacity=\"0.35\" stroke=\"$col\" stroke-width=\"${fmt2(stroke_unit * 0.7)}\" points=\"")
+                for pt in poly { svg.push_str("${fmt2(nm_mm(pt.x))},${fmt2(nm_mm(pt.y))} ") }
+                svg.push_str("\"/>\n")
+            }
+        }
+        for seg in board.segments {
+            if !active_layers.contains(seg.layer) { continue }
+            if has_focus && net_colors.contains(seg.net) { continue }
+            let col = layer_color(seg.layer)
+            let w = std.f64.max(nm_mm(seg.width_nm), stroke_unit * 0.9)
+            svg.push_str("<line x1=\"${fmt2(nm_mm(seg.x1))}\" y1=\"${fmt2(nm_mm(seg.y1))}\" x2=\"${fmt2(nm_mm(seg.x2))}\" y2=\"${fmt2(nm_mm(seg.y2))}\" stroke=\"$col\" stroke-width=\"${fmt2(w)}\" stroke-linecap=\"round\"/>\n")
+        }
+        for fp in board.footprints {
+            let fp_hot = matched_ref_set.contains(fp.refdes)
+            if !fp_hot {
+                for p in fp.pads {
+                    if has_focus && net_colors.contains(p.net) { continue }
+                    let wx = p.x; let wy = p.y
+                    let sx = std.f64.max(nm_mm(pad_width(p)), 0.1)
+                    let sy = std.f64.max(nm_mm(pad_height(p)), 0.1)
+                    let col = layer_color(fp.layer)
+                    svg.push_str("<rect x=\"${fmt2(nm_mm(wx) - sx * 0.5)}\" y=\"${fmt2(nm_mm(wy) - sy * 0.5)}\" width=\"${fmt2(sx)}\" height=\"${fmt2(sy)}\" fill=\"$col\"/>\n")
+                }
+            }
+        }
+        svg.push_str("</g>\n")
+
+        // 7. Focused zones, tracks, vias, and footprints (full contrast)
+        svg.push_str("<g id=\"focused\">\n")
+        for z in board.zones {
+            if !net_colors.contains(z.net) { continue }
+            let col = net_colors.lookup(z.net) ?? "#00e5ff"
+            for poly in z.polys {
+                if poly.len() < 3 { continue }
+                svg.push_str("<polygon fill=\"$col\" fill-opacity=\"0.22\" stroke=\"$col\" stroke-width=\"${fmt2(stroke_unit * 1.1)}\" points=\"")
+                for pt in poly { svg.push_str("${fmt2(nm_mm(pt.x))},${fmt2(nm_mm(pt.y))} ") }
+                svg.push_str("\"/>\n")
+            }
+        }
+        for seg in board.segments {
+            if !net_colors.contains(seg.net) { continue }
+            let col = net_colors.lookup(seg.net) ?? "#00e5ff"
+            let w = std.f64.max(nm_mm(seg.width_nm), stroke_unit * 1.8)
+            svg.push_str("<line x1=\"${fmt2(nm_mm(seg.x1))}\" y1=\"${fmt2(nm_mm(seg.y1))}\" x2=\"${fmt2(nm_mm(seg.x2))}\" y2=\"${fmt2(nm_mm(seg.y2))}\" stroke=\"$col\" stroke-width=\"${fmt2(w)}\" stroke-linecap=\"round\"/>\n")
+        }
+        for v in board.vias {
+            let hot = net_colors.contains(v.net)
+            if has_focus && !hot { continue }
+            let col = net_colors.lookup(v.net) ?? "#e2e8f0"
+            let r = std.f64.max(nm_mm(v.size_nm) * 0.5, stroke_unit * 1.6)
+            let dr = nm_mm(v.drill_nm) * 0.5
+            svg.push_str("<circle cx=\"${fmt2(nm_mm(v.x))}\" cy=\"${fmt2(nm_mm(v.y))}\" r=\"${fmt2(r)}\" fill=\"$col\"/>\n")
+            if dr > 0.01 { svg.push_str("<circle cx=\"${fmt2(nm_mm(v.x))}\" cy=\"${fmt2(nm_mm(v.y))}\" r=\"${fmt2(dr)}\" fill=\"#0f141d\"/>\n") }
+        }
+        for fp in board.footprints {
+            let fp_hot = matched_ref_set.contains(fp.refdes)
+            let any_pad_hot = fp_hot
+            if !any_pad_hot {
+                for p in fp.pads { if net_colors.contains(p.net) { any_pad_hot = true; break } }
+            }
+            if has_focus && !any_pad_hot { continue }
+            // Courtyard box for focused footprints
+            if fp_hot && spec.courtyards {
+                let fbb = kicad_cli.model.bbox_empty()
+                for p in fp.pads {
+                    let wx = p.x; let wy = p.y
+                    fbb = kicad_cli.model.bbox_include(fbb, wx - pad_width(p) / 2, wy - pad_height(p) / 2)
+                    fbb = kicad_cli.model.bbox_include(fbb, wx + pad_width(p) / 2, wy + pad_height(p) / 2)
+                }
+                if fbb.valid {
+                    let cx = nm_mm(fbb.min_x) - 0.3
+                    let cy = nm_mm(fbb.min_y) - 0.3
+                    let cw = nm_mm(fbb.max_x - fbb.min_x) + 0.6
+                    let ch = nm_mm(fbb.max_y - fbb.min_y) + 0.6
+                    svg.push_str("<rect x=\"${fmt2(cx)}\" y=\"${fmt2(cy)}\" width=\"${fmt2(cw)}\" height=\"${fmt2(ch)}\" fill=\"#f59e0b\" fill-opacity=\"0.07\" stroke=\"#fbbf24\" stroke-width=\"${fmt2(stroke_unit * 1.3)}\" stroke-dasharray=\"${fmt2(stroke_unit * 4.0)},${fmt2(stroke_unit * 2.5)}\"/>\n")
+                }
+            }
+            for p in fp.pads {
+                let pad_hot = net_colors.contains(p.net)
+                if !fp_hot && !pad_hot { continue }
+                let wx = p.x; let wy = p.y
+                let sx = std.f64.max(nm_mm(pad_width(p)), 0.15)
+                let sy = std.f64.max(nm_mm(pad_height(p)), 0.15)
+                let col = if pad_hot { net_colors.lookup(p.net) ?? "#00e5ff" } else { "#f8fafc" }
+                let x = nm_mm(wx)
+                let y = nm_mm(wy)
+                if p.shape == "circle" {
+                    svg.push_str("<circle cx=\"${fmt2(x)}\" cy=\"${fmt2(y)}\" r=\"${fmt2(sx * 0.5)}\" fill=\"$col\" stroke=\"#0f141d\" stroke-width=\"${fmt2(stroke_unit * 0.6)}\"/>\n")
+                } else {
+                    svg.push_str("<rect x=\"${fmt2(x - sx * 0.5)}\" y=\"${fmt2(y - sy * 0.5)}\" width=\"${fmt2(sx)}\" height=\"${fmt2(sy)}\" rx=\"${fmt2(std.f64.min(sx, sy) * 0.15)}\" fill=\"$col\" stroke=\"#0f141d\" stroke-width=\"${fmt2(stroke_unit * 0.6)}\"/>\n")
+                }
+                if p.drill_nm > 0 {
+                    svg.push_str("<circle cx=\"${fmt2(x)}\" cy=\"${fmt2(y)}\" r=\"${fmt2(nm_mm(p.drill_nm) * 0.5)}\" fill=\"#0f141d\"/>\n")
+                }
+                // Pin-1 marker on focused footprints
+                if fp_hot && (p.num == "1" || p.num == "A1") {
+                    svg.push_str("<circle cx=\"${fmt2(x)}\" cy=\"${fmt2(y)}\" r=\"${fmt2(std.f64.max(sx, sy) * 0.65)}\" fill=\"none\" stroke=\"#fde047\" stroke-width=\"${fmt2(stroke_unit * 1.5)}\"/>\n")
+                }
+                if spec.pad_nets && !p.net.is_empty() && (fp_hot || pad_hot) {
+                    let fs = std.f64.max(std.f64.min(sx, sy) * 0.38, stroke_unit * 8.5)
+                    svg.push_str("<text x=\"${fmt2(x)}\" y=\"${fmt2(y + fs * 0.32)}\" fill=\"#0f141d\" font-family=\"monospace\" font-weight=\"bold\" font-size=\"${fmt2(fs)}\" text-anchor=\"middle\">${xml_esc(p.net)}</text>\n")
+                }
+            }
+            if fp_hot {
+                let fs = std.f64.max(stroke_unit * 13.0, 0.7)
+                svg.push_str("<text x=\"${fmt2(nm_mm(fp.x))}\" y=\"${fmt2(nm_mm(fp.y) - fs * 0.4)}\" fill=\"#fde047\" font-family=\"monospace\" font-weight=\"bold\" font-size=\"${fmt2(fs)}\" text-anchor=\"middle\">${xml_esc(fp.refdes)}</text>\n")
+            }
+        }
+        svg.push_str("</g>\n")
+
+        // 8. Live ratsnest airwires for focused nets
+        if spec.ratsnest && !matched_nets.is_empty() {
+            svg.push_str("<g id=\"ratsnest\">\n")
+            for nname in matched_nets {
+                let col = net_colors.lookup(nname) ?? "#00e5ff"
+                let wires = compute_net_airwires(board, nname)
+                for aw in wires {
+                    airwire_count += 1
+                    let x1 = nm_mm(aw.0); let y1 = nm_mm(aw.1)
+                    let x2 = nm_mm(aw.2); let y2 = nm_mm(aw.3)
+                    svg.push_str("<line x1=\"${fmt2(x1)}\" y1=\"${fmt2(y1)}\" x2=\"${fmt2(x2)}\" y2=\"${fmt2(y2)}\" stroke=\"$col\" stroke-width=\"${fmt2(stroke_unit * 1.6)}\" stroke-dasharray=\"${fmt2(stroke_unit * 5.0)},${fmt2(stroke_unit * 3.0)}\"/>\n")
+                    svg.push_str("<circle cx=\"${fmt2(x1)}\" cy=\"${fmt2(y1)}\" r=\"${fmt2(stroke_unit * 3.0)}\" fill=\"none\" stroke=\"$col\" stroke-width=\"${fmt2(stroke_unit * 1.2)}\"/>\n")
+                    svg.push_str("<circle cx=\"${fmt2(x2)}\" cy=\"${fmt2(y2)}\" r=\"${fmt2(stroke_unit * 3.0)}\" fill=\"none\" stroke=\"$col\" stroke-width=\"${fmt2(stroke_unit * 1.2)}\"/>\n")
+                }
+            }
+            svg.push_str("</g>\n")
+        }
+
+    }
+    let markers: Vec<(f64,f64)> = []
+    // 9. Optional real DRC violation markers
+    let drc_count: u64 = 0
+    if spec.drc {
+        let drc_req = "{\"path\":${std.json.encode(path)},\"text\":${std.json.encode(src)}}"
+        let drc_opt: Option<str> = .None
+        provide { std.tasks.Tasks.Deterministic } {
+            drc_opt = pcbnew.drc.dispatch("PcbRunDrc", drc_req) catch { _ => .None }
+        }
+        if drc_opt is .Some(djson) {
+            let dv = std.json.Value.parse(djson) catch { _ => std.json.Value.Null }
+            if dv.get_view("violations") is .Some(varr) {
+                if varr.is_array() {
+                    svg.push_str("<g id=\"drc\">\n")
+                    for vi in 0..varr.len() {
+                        let .Some(el) = varr.at_view(vi) else { continue }
+                        let ax: i64 = 0; let ay: i64 = 0
+                        if el.get_view("at_nm") is .Some(pt) {
+                            if pt.get_view("x") is .Some(x) { ax = x.as_i64() ?? 0 }
+                            if pt.get_view("y") is .Some(y) { ay = y.as_i64() ?? 0 }
+                        }
+                        let x = nm_mm(ax); let y = nm_mm(ay)
+                        let r = stroke_unit * 6.0
+                        markers.push((x,y))
+                        drc_count += 1
+                        svg.push_str("<polygon points=\"${fmt2(x)},${fmt2(y - r)} ${fmt2(x + r)},${fmt2(y)} ${fmt2(x)},${fmt2(y + r)} ${fmt2(x - r)},${fmt2(y)}\" fill=\"#ef4444\" fill-opacity=\"0.85\" stroke=\"#ffffff\" stroke-width=\"${fmt2(stroke_unit * 1.0)}\"/>\n")
+                    }
+                    svg.push_str("</g>\n")
+                }
+            }
+        }
+    }
+
+    if spec.format != "png" {
+        // 10. LLM Review Callouts
+        if !spec.callouts.is_empty() {
+            svg.push_str("<g id=\"callouts\">\n")
+            let fs = stroke_unit * 12.0
+            for ci in 0..spec.callouts.len() {
+                let co = spec.callouts[ci]
+                let tx = co.x_mm
+                let ty = co.y_mm
+                if co.kind == "ref" {
+                    if ref_anchor.lookup(co.target) is .Some(p) { tx = nm_mm(p.0); ty = nm_mm(p.1) }
+                } else if co.kind == "net" {
+                    if net_anchor.lookup(co.target) is .Some(p) { tx = nm_mm(p.0); ty = nm_mm(p.1) }
+                }
+                let lx = tx + stroke_unit * 26.0
+                let ly = ty - stroke_unit * 22.0 - (ci.to_f64() * stroke_unit * 16.0)
+                let bw = std.f64.max((co.label.len().to_f64() * fs * 0.64) + fs * 1.2, fs * 3.0)
+                let bh = fs * 1.7
+                svg.push_str("<line x1=\"${fmt2(tx)}\" y1=\"${fmt2(ty)}\" x2=\"${fmt2(lx)}\" y2=\"${fmt2(ly)}\" stroke=\"#facc15\" stroke-width=\"${fmt2(stroke_unit * 1.5)}\"/>\n")
+                svg.push_str("<circle cx=\"${fmt2(tx)}\" cy=\"${fmt2(ty)}\" r=\"${fmt2(stroke_unit * 3.8)}\" fill=\"#facc15\" stroke=\"#0f141d\" stroke-width=\"${fmt2(stroke_unit * 1.0)}\"/>\n")
+                svg.push_str("<rect x=\"${fmt2(lx)}\" y=\"${fmt2(ly - bh * 0.65)}\" width=\"${fmt2(bw)}\" height=\"${fmt2(bh)}\" rx=\"${fmt2(fs * 0.3)}\" fill=\"#1e293b\" stroke=\"#facc15\" stroke-width=\"${fmt2(stroke_unit * 1.2)}\"/>\n")
+                svg.push_str("<text x=\"${fmt2(lx + fs * 0.6)}\" y=\"${fmt2(ly + fs * 0.32)}\" fill=\"#fef08a\" font-family=\"monospace\" font-weight=\"bold\" font-size=\"${fmt2(fs)}\">${xml_esc(co.label)}</text>\n")
+            }
+            svg.push_str("</g>\n")
+        }
+
+        // 11. Legend + Scale Bar HUD
+        if spec.legend {
+            let ly = vy0 + vh
+            let fs = stroke_unit * 11.5
+            svg.push_str("<g id=\"legend\">\n")
+            svg.push_str("<rect x=\"${fmt2(vx0)}\" y=\"${fmt2(ly)}\" width=\"${fmt2(vw)}\" height=\"${fmt2(legend_h)}\" fill=\"#161e2e\" stroke=\"#334155\" stroke-width=\"${fmt2(stroke_unit)}\"/>\n")
+            let cx = vx0 + stroke_unit * 14.0
+            let cy = ly + legend_h * 0.55
+            for nname in matched_nets {
+                let col = net_colors.lookup(nname) ?? "#00e5ff"
+                svg.push_str("<rect x=\"${fmt2(cx)}\" y=\"${fmt2(cy - fs * 0.75)}\" width=\"${fmt2(fs * 0.9)}\" height=\"${fmt2(fs * 0.9)}\" fill=\"$col\"/>\n")
+                cx += fs * 1.3
+                svg.push_str("<text x=\"${fmt2(cx)}\" y=\"${fmt2(cy)}\" fill=\"#f1f5f9\" font-family=\"monospace\" font-size=\"${fmt2(fs)}\">${xml_esc(nname)}</text>\n")
+                cx += (nname.len().to_f64() * fs * 0.64) + fs * 1.4
+            }
+            // Scale bar on right side of HUD
+            let sb_mm = nice_scale_bar_mm(vw)
+            let sx1 = vx0 + vw - stroke_unit * 18.0
+            let sx0 = sx1 - sb_mm
+            let sy = ly + legend_h * 0.62
+            svg.push_str("<line x1=\"${fmt2(sx0)}\" y1=\"${fmt2(sy)}\" x2=\"${fmt2(sx1)}\" y2=\"${fmt2(sy)}\" stroke=\"#e2e8f0\" stroke-width=\"${fmt2(stroke_unit * 2.0)}\"/>\n")
+            svg.push_str("<text x=\"${fmt2((sx0 + sx1) * 0.5)}\" y=\"${fmt2(sy - fs * 0.45)}\" fill=\"#cbd5e1\" font-family=\"monospace\" font-size=\"${fmt2(fs * 0.9)}\" text-anchor=\"middle\">${fmt2(sb_mm)} mm | airwires:$airwire_count drc:$drc_count</text>\n")
+            svg.push_str("</g>\n")
+        }
+
+        svg.push_str("</svg>\n")
+    }
+    let out_svg = svg.to_str() ?? ""
+    if spec.format == "png" {
+        let png = render_pcb_png_bytes(board, spec, net_colors, matched_nets, matched_ref_set, active_layers,
+            ref_anchor, net_anchor, vx0, vy0, vw, vh, dim, has_focus, w_px, h_px, mut airwire_count, drc_count, markers)
+        return ReviewOutput {
+            ok: true, format: "png", width: w_px, height: h_px, svg: "", png_base64: base64_encode(png.view_of()),
+            matched_nets, matched_refs, layers: layer_list,
+            bbox_mm: [vx0, vy0, vx1, vy1], airwires: airwire_count, drc_markers: drc_count
+        }
+    }
+    ReviewOutput {
+        ok: true, format: "svg", width: w_px, height: h_px, svg: out_svg,
+        matched_nets, matched_refs, layers: layer_list,
+        bbox_mm: [vx0, vy0, vx1, vy1], airwires: airwire_count, drc_markers: drc_count
+    }
+}
+
+priv fn render_pcb_png_bytes(
+    board: kicad_cli.model.BoardModel, spec: ReviewSpec,
+    net_colors: Map<str, str>, matched_nets: [str], matched_ref_set: Set<str>, active_layers: Set<str>,
+    ref_anchor: Map<str, (i64, i64)>, net_anchor: Map<str, (i64, i64)>,
+    vx0: f64, vy0: f64, vw: f64, vh: f64, dim: f64, has_focus: bool,
+    w_px: u64, h_px: u64, mut airwire_count: u64, drc_count: u64, markers: Vec<(f64,f64)>
+) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let hud_h: f64 = if spec.legend { 48.0 } else { 0.0 }
+    let draw_h = std.f64.max(h_px.to_f64() - hud_h, 64.0)
+    let scale = std.f64.min(w_px.to_f64() / vw, draw_h / vh)
+    let ox = (w_px.to_f64() - vw * scale) * 0.5
+    let oy = (draw_h - vh * scale) * 0.5
+    let c = kicad_scene.review_canvas.new(w_px, h_px, 0x0f141dff, false)
+    let dim_a = (dim * 255.0).to_u32()
+
+    // Edge.Cuts
+    for l in board.gr_lines {
+        if l.layer == "Edge.Cuts" {
+            kicad_scene.review_canvas.line(mut c, ox + (nm_mm(l.x1) - vx0) * scale, oy + (nm_mm(l.y1) - vy0) * scale,
+                ox + (nm_mm(l.x2) - vx0) * scale, oy + (nm_mm(l.y2) - vy0) * scale, std.f64.max(1.5, 0.15 * scale), 0xe2e8f0ff)
+        }
+    }
+    for r in board.gr_rects {
+        if r.layer == "Edge.Cuts" {
+            let rx = ox + (std.f64.min(nm_mm(r.x1), nm_mm(r.x2)) - vx0) * scale
+            let ry = oy + (std.f64.min(nm_mm(r.y1), nm_mm(r.y2)) - vy0) * scale
+            let rw = (nm_mm(r.x2) - nm_mm(r.x1)).abs() * scale
+            let rh = (nm_mm(r.y2) - nm_mm(r.y1)).abs() * scale
+            rect_outline_px(mut c, rx, ry, rw, rh, std.f64.max(1.5, 0.15 * scale), 0xe2e8f0ff)
+        }
+    }
+
+    // Dimmed context
+    for z in board.zones {
+        if !active_layers.contains(z.layer) || (has_focus && net_colors.contains(z.net)) { continue }
+        let col = hex_rgba(layer_color(z.layer), (dim_a * 35) / 100)
+        for poly in z.polys {
+            if poly.len() < 3 { continue }
+            let pts: Vec<(f64, f64)> = []
+            for pt in poly { pts.push((ox + (nm_mm(pt.x) - vx0) * scale, oy + (nm_mm(pt.y) - vy0) * scale)) }
+            kicad_scene.review_canvas.polygon(mut c, pts, col)
+        }
+    }
+    for seg in board.segments {
+        if !active_layers.contains(seg.layer) || (has_focus && net_colors.contains(seg.net)) { continue }
+        let col = hex_rgba(layer_color(seg.layer), dim_a)
+        kicad_scene.review_canvas.line(mut c, ox + (nm_mm(seg.x1) - vx0) * scale, oy + (nm_mm(seg.y1) - vy0) * scale,
+            ox + (nm_mm(seg.x2) - vx0) * scale, oy + (nm_mm(seg.y2) - vy0) * scale, std.f64.max(1.0, nm_mm(seg.width_nm) * scale), col)
+    }
+    for fp in board.footprints {
+        if matched_ref_set.contains(fp.refdes) { continue }
+        let col = hex_rgba(layer_color(fp.layer), dim_a)
+        for p in fp.pads {
+            if has_focus && net_colors.contains(p.net) { continue }
+            let wx = p.x; let wy = p.y
+            let sx = std.f64.max(nm_mm(pad_width(p)) * scale, 1.5)
+            let sy = std.f64.max(nm_mm(pad_height(p)) * scale, 1.5)
+            kicad_scene.review_canvas.rect(mut c, ox + (nm_mm(wx) - vx0) * scale - sx * 0.5, oy + (nm_mm(wy) - vy0) * scale - sy * 0.5, sx, sy, col)
+        }
+    }
+
+    // Focused zones, tracks, vias, footprints
+    for z in board.zones {
+        if !net_colors.contains(z.net) { continue }
+        let col = hex_rgba(net_colors.lookup(z.net) ?? "#00e5ff", 64)
+        for poly in z.polys {
+            if poly.len() < 3 { continue }
+            let pts: Vec<(f64, f64)> = []
+            for pt in poly { pts.push((ox + (nm_mm(pt.x) - vx0) * scale, oy + (nm_mm(pt.y) - vy0) * scale)) }
+            kicad_scene.review_canvas.polygon(mut c, pts, col)
+        }
+    }
+    for seg in board.segments {
+        if !net_colors.contains(seg.net) { continue }
+        let col = hex_rgba(net_colors.lookup(seg.net) ?? "#00e5ff", 255)
+        kicad_scene.review_canvas.line(mut c, ox + (nm_mm(seg.x1) - vx0) * scale, oy + (nm_mm(seg.y1) - vy0) * scale,
+            ox + (nm_mm(seg.x2) - vx0) * scale, oy + (nm_mm(seg.y2) - vy0) * scale, std.f64.max(2.0, nm_mm(seg.width_nm) * scale), col)
+    }
+    for v in board.vias {
+        if has_focus && !net_colors.contains(v.net) { continue }
+        let col = hex_rgba(net_colors.lookup(v.net) ?? "#e2e8f0", 255)
+        let cx = ox + (nm_mm(v.x) - vx0) * scale
+        let cy = oy + (nm_mm(v.y) - vy0) * scale
+        let r = std.f64.max(nm_mm(v.size_nm) * 0.5 * scale, 2.5)
+        kicad_scene.review_canvas.circle(mut c, cx, cy, r, col)
+        if v.drill_nm > 0 { kicad_scene.review_canvas.circle(mut c, cx, cy, std.f64.max(nm_mm(v.drill_nm) * 0.5 * scale, 1.0), 0x0f141dff) }
+    }
+    for fp in board.footprints {
+        let fp_hot = matched_ref_set.contains(fp.refdes)
+        let any_pad_hot = fp_hot
+        if !any_pad_hot { for p in fp.pads { if net_colors.contains(p.net) { any_pad_hot = true; break } } }
+        if has_focus && !any_pad_hot { continue }
+        if fp_hot && spec.courtyards {
+            let fbb = kicad_cli.model.bbox_empty()
+            for p in fp.pads {
+                let wx = p.x; let wy = p.y
+                fbb = kicad_cli.model.bbox_include(fbb, wx - pad_width(p) / 2, wy - pad_height(p) / 2)
+                fbb = kicad_cli.model.bbox_include(fbb, wx + pad_width(p) / 2, wy + pad_height(p) / 2)
+            }
+            if fbb.valid {
+                let rx = ox + (nm_mm(fbb.min_x) - 0.3 - vx0) * scale
+                let ry = oy + (nm_mm(fbb.min_y) - 0.3 - vy0) * scale
+                let rw = (nm_mm(fbb.max_x - fbb.min_x) + 0.6) * scale
+                let rh = (nm_mm(fbb.max_y - fbb.min_y) + 0.6) * scale
+                rect_outline_px(mut c, rx, ry, rw, rh, 1.5, 0xfbbf24ff)
+            }
+        }
+        for p in fp.pads {
+            let pad_hot = net_colors.contains(p.net)
+            if !fp_hot && !pad_hot { continue }
+            let wx = p.x; let wy = p.y
+            let px = ox + (nm_mm(wx) - vx0) * scale
+            let py = oy + (nm_mm(wy) - vy0) * scale
+            let sx = std.f64.max(nm_mm(pad_width(p)) * scale, 3.0)
+            let sy = std.f64.max(nm_mm(pad_height(p)) * scale, 3.0)
+            let col = if pad_hot { hex_rgba(net_colors.lookup(p.net) ?? "#00e5ff", 255) } else { 0xf8fafcff }
+            if p.shape == "circle" { kicad_scene.review_canvas.circle(mut c, px, py, sx * 0.5, col) }
+            else { kicad_scene.review_canvas.rect(mut c, px - sx * 0.5, py - sy * 0.5, sx, sy, col) }
+            if p.drill_nm > 0 { kicad_scene.review_canvas.circle(mut c, px, py, std.f64.max(nm_mm(p.drill_nm) * 0.5 * scale, 1.0), 0x0f141dff) }
+            if fp_hot && (p.num == "1" || p.num == "A1") {
+                let r = std.f64.max(sx, sy) * 0.65
+                rect_outline_px(mut c, px - r, py - r, r * 2.0, r * 2.0, 1.6, 0xfde047ff)
+            }
+        }
+        if fp_hot {
+            let px = ox + (nm_mm(fp.x) - vx0) * scale
+            let py = oy + (nm_mm(fp.y) - vy0) * scale
+            let tw = kicad_scene.review_canvas.text_width(13.0, fp.refdes)
+            kicad_scene.review_canvas.text(mut c, px - tw * 0.5, py - 16.0, 13.0, fp.refdes, 0xfde047ff)
+        }
+    }
+
+    // Ratsnest airwires
+    if spec.ratsnest && !matched_nets.is_empty() {
+        for nname in matched_nets {
+            let col = hex_rgba(net_colors.lookup(nname) ?? "#00e5ff", 255)
+            for aw in compute_net_airwires(board, nname) {
+                airwire_count += 1
+                let x1 = ox + (nm_mm(aw.0) - vx0) * scale; let y1 = oy + (nm_mm(aw.1) - vy0) * scale
+                let x2 = ox + (nm_mm(aw.2) - vx0) * scale; let y2 = oy + (nm_mm(aw.3) - vy0) * scale
+                dashed_line_px(mut c, x1, y1, x2, y2, 1.8, col, 7.0, 4.0)
+                kicad_scene.review_canvas.circle(mut c, x1, y1, 3.0, col)
+                kicad_scene.review_canvas.circle(mut c, x2, y2, 3.0, col)
+            }
+        }
+    }
+
+    for pt in markers {
+        kicad_scene.review_canvas.circle(mut c, ox + (pt.0-vx0)*scale, oy + (pt.1-vy0)*scale, 6.0, 0xef4444ff)
+    }
+    // Callouts
+    for ci in 0..spec.callouts.len() {
+        let co = spec.callouts[ci]
+        let tx = co.x_mm; let ty = co.y_mm
+        if co.kind == "ref" { if ref_anchor.lookup(co.target) is .Some(p) { tx = nm_mm(p.0); ty = nm_mm(p.1) } }
+        else if co.kind == "net" { if net_anchor.lookup(co.target) is .Some(p) { tx = nm_mm(p.0); ty = nm_mm(p.1) } }
+        let px = ox + (tx - vx0) * scale
+        let py = oy + (ty - vy0) * scale
+        let lx = px + 28.0
+        let ly = py - 24.0 - ci.to_f64() * 22.0
+        let tw = kicad_scene.review_canvas.text_width(12.0, co.label)
+        kicad_scene.review_canvas.line(mut c, px, py, lx, ly, 1.8, 0xfacc15ff)
+        kicad_scene.review_canvas.circle(mut c, px, py, 4.0, 0xfacc15ff)
+        kicad_scene.review_canvas.rect(mut c, lx, ly - 10.0, tw + 14.0, 20.0, 0x1e293bee)
+        rect_outline_px(mut c, lx, ly - 10.0, tw + 14.0, 20.0, 1.2, 0xfacc15ff)
+        kicad_scene.review_canvas.text(mut c, lx + 7.0, ly - 6.0, 12.0, co.label, 0xfef08aff)
+    }
+
+    // Legend HUD
+    if spec.legend {
+        let hy = h_px.to_f64() - hud_h
+        kicad_scene.review_canvas.rect(mut c, 0.0, hy, w_px.to_f64(), hud_h, 0x161e2eff)
+        kicad_scene.review_canvas.line(mut c, 0.0, hy, w_px.to_f64(), hy, 1.0, 0x334155ff)
+        let cx: f64 = 16.0
+        for nname in matched_nets {
+            let col = hex_rgba(net_colors.lookup(nname) ?? "#00e5ff", 255)
+            kicad_scene.review_canvas.rect(mut c, cx, hy + 18.0, 12.0, 12.0, col)
+            cx += 18.0
+            kicad_scene.review_canvas.text(mut c, cx, hy + 18.0, 12.0, nname, 0xf1f5f9ff)
+            cx += kicad_scene.review_canvas.text_width(12.0, nname) + 18.0
+        }
+        let sb_mm = nice_scale_bar_mm(vw)
+        let sb_px = sb_mm * scale
+        let sx1 = w_px.to_f64() - 20.0
+        let sx0 = sx1 - sb_px
+        kicad_scene.review_canvas.line(mut c, sx0, hy + 34.0, sx1, hy + 34.0, 2.0, 0xe2e8f0ff)
+        let info = "${fmt2(sb_mm)} mm  airwires:$airwire_count  drc:$drc_count"
+        let iw = kicad_scene.review_canvas.text_width(11.0, info)
+        kicad_scene.review_canvas.text(mut c, sx1 - iw, hy + 12.0, 11.0, info, 0xcbd5e1ff)
+    }
+    kicad_scene.review_canvas.finish(mut c)
+}
+
+/// Render a focused schematic review as SVG or PNG.
+pub fn render_sch_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput {
+    let sch = kicad_cli.model.checked_schematic(src, "review") catch {
+        kicad_sexpr.Bad { at } => return ReviewOutput { ok: false, error: "invalid schematic at byte $at" }
+    }
+    let w_px = if spec.width >= 320 { spec.width } else { 1400 }
+    let h_px = if spec.height >= 240 { spec.height } else { 960 }
+    if w_px > 16384 || h_px > 16384 || w_px*h_px > 33554432 {
+        return ReviewOutput { ok: false, error: "review dimensions exceed canvas capacity" }
+    }
+    let dim = if spec.dim_others < 0.0 { 0.0 } else if spec.dim_others > 1.0 { 1.0 } else { spec.dim_others }
+
+    let net_colors: Map<str, str> = Map.new()
+    let matched_nets: Vec<str> = []
+    let color_idx: u64 = 0
+    for lb in sch.labels {
+        for raw_pat in spec.nets {
+            let (pat, explicit_col) = split_net_pattern(raw_pat)
+            if glob_match(pat, lb.text) {
+                if !net_colors.contains(lb.text) {
+                    let col = if !explicit_col.is_empty() { explicit_col } else { NET_PALETTE[color_idx % 12].clone() }
+                    color_idx += 1
+                    net_colors.insert(lb.text.clone(), col)
+                    matched_nets.push(lb.text.clone())
+                }
+                break
+            }
+        }
+    }
+    let matched_ref_set: Set<str> = Set.new()
+    let matched_refs: Vec<str> = []
+    for sym in sch.symbols {
+        for pat in spec.refs {
+            if glob_match(pat, sym.refdes) {
+                if matched_ref_set.insert(sym.refdes.clone()) { matched_refs.push(sym.refdes.clone()) }
+                break
+            }
+        }
+    }
+    let bb = kicad_cli.model.bbox_empty()
+    let focus_bb = kicad_cli.model.bbox_empty()
+    for w in sch.wires {
+        bb = kicad_cli.model.bbox_include(bb, w.x1, w.y1)
+        bb = kicad_cli.model.bbox_include(bb, w.x2, w.y2)
+    }
+    for sym in sch.symbols {
+        bb = kicad_cli.model.bbox_include(bb, sym.x, sym.y)
+        if matched_ref_set.contains(sym.refdes) {
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, sym.x - 5_000_000, sym.y - 5_000_000)
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, sym.x + 5_000_000, sym.y + 5_000_000)
+        }
+    }
+    for lb in sch.labels {
+        bb = kicad_cli.model.bbox_include(bb, lb.x, lb.y)
+        if net_colors.contains(lb.text) {
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, lb.x - 4_000_000, lb.y - 4_000_000)
+            focus_bb = kicad_cli.model.bbox_include(focus_bb, lb.x + 4_000_000, lb.y + 4_000_000)
+        }
+    }
+    let use_bb = if spec.focus == "auto" && focus_bb.valid { focus_bb } else { bb }
+    let vx0 = if use_bb.valid { nm_mm(use_bb.min_x) - 6.0 } else { 0.0 }
+    let vy0 = if use_bb.valid { nm_mm(use_bb.min_y) - 6.0 } else { 0.0 }
+    let vx1 = if use_bb.valid { nm_mm(use_bb.max_x) + 6.0 } else { 100.0 }
+    let vy1 = if use_bb.valid { nm_mm(use_bb.max_y) + 6.0 } else { 80.0 }
+    if spec.focus.contains(",") {
+        let pts: Vec<f64> = []
+        for val in spec.focus.split(",") {
+            pts.push(std.num.parse_f64(val.trim()) catch { _ => return ReviewOutput { ok:false, error:"invalid focus coordinate" } })
+        }
+        if pts.len() != 4 || pts[0] >= pts[2] || pts[1] >= pts[3] {
+            return ReviewOutput { ok:false, error:"invalid focus rectangle" }
+        }
+        vx0 = pts[0]; vy0 = pts[1]; vx1 = pts[2]; vy1 = pts[3]
+    }
+    let bounds: Vec<f64> = [vx0,vy0,vx1,vy1]
+    let png = spec.format == "png"
+    let data = kicad_cli.review_png.schematic(src,sch,net_colors,matched_ref_set,w_px,h_px,dim,
+        mut bounds,!spec.focus.contains(","),!png)
+    if data.len() == 0 { return ReviewOutput { ok:false,error:"could not render schematic scene" } }
+    ReviewOutput {
+        ok:true, format:if png { "png" } else { "svg" }, width:w_px, height:h_px,
+        svg:if png { "" } else { data.to_str() ?? "" },
+        png_base64:if png { base64_encode(data.view_of()) } else { "" },
+        matched_nets,matched_refs,layers:["Schematic"],bbox_mm:move bounds
+    }
+}
+
+/// Shared JSON entrypoint for IPC v2 `RenderReviewView` on live in-memory docs.
+pub fn render_review_json(spec_json: str, doc_text: str, doc_path: str, is_sch: bool) -> str needs { std.sys.Fs } {
+    let spec = if spec_json.trim().is_empty() {
+        ReviewSpec {}
+    } else {
+        std.json.decode<ReviewSpec>(spec_json) catch {
+            std.json.Bad { at, .. } => return std.json.encode(ReviewOutput { ok: false, error: "invalid ReviewSpec JSON at byte $at" })
+        }
+    }
+    let res = if is_sch { render_sch_review(doc_text, doc_path, spec) } else { render_pcb_review(doc_text, doc_path, spec) }
+    std.json.encode(res)
+}
+
+priv fn parse_cli_args(args: [str]) -> Result<(str, str, ReviewSpec), str> {
+    let input = ""
+    let out = ""
+    let spec = ReviewSpec {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--ratsnest" { spec.ratsnest = true }
+        else if a == "--no-ratsnest" { spec.ratsnest = false }
+        else if a == "--drc" { spec.drc = true }
+        else if a == "--pad-nets" { spec.pad_nets = true }
+        else if a == "--no-pad-nets" { spec.pad_nets = false }
+        else if a == "--courtyards" { spec.courtyards = true }
+        else if a == "--no-courtyards" { spec.courtyards = false }
+        else if a == "--legend" { spec.legend = true }
+        else if a == "--no-legend" { spec.legend = false }
+        else if (a == "-o" || a == "--output" || a == "--nets" || a == "--refs" || a == "--layers"
+            || a == "--dim-others" || a == "--focus" || a == "--width" || a == "--height"
+            || a == "--callout" || a == "--callout-ref" || a == "--callout-net") && i < args.len() {
+            let v = args[i]
+            i += 1
+            if a == "-o" || a == "--output" { out = v.clone() }
+            else if a == "--nets" { for p in v.split(",") { if !p.trim().is_empty() { spec.nets.push(p.trim().clone()) } } }
+            else if a == "--refs" { for p in v.split(",") { if !p.trim().is_empty() { spec.refs.push(p.trim().clone()) } } }
+            else if a == "--layers" { for p in v.split(",") { if !p.trim().is_empty() { spec.layers.push(p.trim().clone()) } } }
+            else if a == "--dim-others" { spec.dim_others = std.num.parse_f64(v) ?? 0.18 }
+            else if a == "--focus" { spec.focus = v.clone() }
+            else if a == "--width" { spec.width = std.num.parse_u64(v) ?? 1400 }
+            else if a == "--height" { spec.height = std.num.parse_u64(v) ?? 960 }
+            else if a == "--callout" {
+                let ps = v.split(",")
+                if ps.len() >= 3 {
+                    spec.callouts.push(ReviewCallout { kind: "xy", x_mm: std.num.parse_f64(ps[0]) ?? 0.0, y_mm: std.num.parse_f64(ps[1]) ?? 0.0, label: ps[2].clone() })
+                }
+            } else if a == "--callout-ref" {
+                let c = v.find(",") catch { NotFound { .. } => v.len() }
+                if c < v.len() { spec.callouts.push(ReviewCallout { kind: "ref", target: v[0..c].clone(), label: v[c + 1..v.len()].clone() }) }
+            } else if a == "--callout-net" {
+                let c = v.find(",") catch { NotFound { .. } => v.len() }
+                if c < v.len() { spec.callouts.push(ReviewCallout { kind: "net", target: v[0..c].clone(), label: v[c + 1..v.len()].clone() }) }
+            }
+        } else if !a.starts_with("-") && input.is_empty() {
+            input = a.clone()
+        } else {
+            return .Err("unexpected argument: $a")
+        }
+    }
+    if input.is_empty() { return .Err("missing input file") }
+    if out.is_empty() { out = "review-view.svg" }
+    if out.ends_with(".png") { spec.format = "png" }
+    .Ok((input, out, move spec))
+}
+
+priv fn b64_val(b: u8) -> u64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26).to_u64() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52).to_u64() }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    0
+}
+
+priv fn decode_b64_to_bytes(b64: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b64.len() * 3 / 4)
+    let i: u64 = 0
+    let n = b64.len()
+    while i + 3 < n {
+        let v0 = b64_val(b64.byte(i))
+        let v1 = b64_val(b64.byte(i + 1))
+        let c2 = b64.byte(i + 2)
+        let c3 = b64.byte(i + 3)
+        let v2 = if c2 == '=' { 0 } else { b64_val(c2) }
+        let v3 = if c3 == '=' { 0 } else { b64_val(c3) }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push_byte(((triple >> 16) & 255).to_u8())
+        if c2 != '=' { out.push_byte(((triple >> 8) & 255).to_u8()) }
+        if c3 != '=' { out.push_byte((triple & 255).to_u8()) }
+        i += 4
+    }
+    move out
+}
+
+pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (input, dest, spec) = match parse_cli_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 2 }
+    }
+    let src = std.sys.Fs.read_text(input) catch { _ => { std.sys.Stdio.eprintln("error: failed to read $input"); return 1 } }
+    let res = render_pcb_review(src, input, spec)
+    if !res.ok { std.sys.Stdio.eprintln("error: ${res.error}"); return 1 }
+    if res.format == "png" {
+        let raw = decode_b64_to_bytes(res.png_base64)
+        std.sys.Fs.write(dest, raw.into_vec()) catch { _ => { std.sys.Stdio.eprintln("error: failed to write $dest"); return 1 } }
+        return 0
+    }
+    std.sys.write_text(dest, res.svg) catch { _ => { std.sys.Stdio.eprintln("error: failed to write $dest"); return 1 } }
+    0
+}
+
+pub fn run_sch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (input, dest, spec) = match parse_cli_args(args) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("error: $e"); return 2 }
+    }
+    let src = std.sys.Fs.read_text(input) catch { _ => { std.sys.Stdio.eprintln("error: failed to read $input"); return 1 } }
+    let res = render_sch_review(src, input, spec)
+    if !res.ok { std.sys.Stdio.eprintln("error: ${res.error}"); return 1 }
+    if res.format == "png" {
+        let raw = decode_b64_to_bytes(res.png_base64)
+        std.sys.Fs.write(dest, raw.into_vec()) catch { _ => { std.sys.Stdio.eprintln("error: failed to write $dest"); return 1 } }
+        return 0
+    }
+    std.sys.write_text(dest, res.svg) catch { _ => { std.sys.Stdio.eprintln("error: failed to write $dest"); return 1 } }
+    0
+}
+
+test "sheet review honors wire color, viewport and encoding" {
+    let src = r#"(kicad_sch (wire (pts (xy 1 3) (xy 9 3))) (label "SCL" (at 1 3 0)))"#
+    let spec = ReviewSpec { nets:["SCL=#f942ce"],focus:"0,0,10,6",width:480,height:320 }
+    let vector = render_sch_review(src,"sheet",spec)
+    assert vector.ok && vector.svg.contains("#f942ce") && vector.png_base64.is_empty()
+    assert vector.bbox_mm[2] == 10.0
+    spec.format = "png"
+    let raster = render_sch_review(src,"sheet",spec)
+    assert raster.ok && raster.svg.is_empty() && raster.png_base64.starts_with("iVBORw0KGgo")
+}

@@ -1,0 +1,421 @@
+/// Live PCB board operations for KiCad 10 IPC v1:
+///   - `kiapi.board.commands.GetBoardStackup`
+///   - `kiapi.board.commands.RefillZones`
+///   - `kiapi.board.commands.PlaceFootprintFromLibrary`
+namespace kicad_ipc
+
+pub const BOARD_OPS_COMMANDS: [(str, str, bool); 3] = [
+    ("kiapi.board.commands.GetBoardStackup", "kiapi.board.commands.BoardStackupResponse", true),
+    ("kiapi.board.commands.RefillZones", "google.protobuf.Empty", true),
+    ("kiapi.board.commands.PlaceFootprintFromLibrary", "kiapi.common.commands.PlaceFromLibraryResponse", true),
+]
+
+priv fn stackup_layer_type(t: str) -> u64 {
+    match t {
+        "copper" => 1,
+        "core" | "prepreg" | "dielectric" => 2,
+        "Top Silk Screen" | "Bottom Silk Screen" | "silkscreen" => 3,
+        "Top Solder Mask" | "Bottom Solder Mask" | "soldermask" => 4,
+        "Top Solder Paste" | "Bottom Solder Paste" | "solderpaste" => 5,
+        _ => 7,
+    }
+}
+
+priv fn dielectric_type(t: str) -> u64 {
+    if t == "core" { return 2 }
+    if t == "prepreg" { return 3 }
+    1
+}
+
+/// Encode `kiapi.board.commands.BoardStackupResponse` from the open board's `(setup (stackup ...))`.
+pub fn get_board_stackup(d: Open) -> Reply {
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let nodes = kicad_sexpr.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board") }
+    let stackup = std.bytes.Bytes.new()
+    let found_stackup = false
+
+    for i in 0..nodes.len() {
+        if head(raw, nodes, i) != "stackup" { continue }
+        found_stackup = true
+        let j = i + 2
+        while j < nodes[i].after {
+            let h = head(raw, nodes, j)
+            if h == "copper_finish" && j + 2 < nodes[j].after {
+                let fin = std.bytes.Bytes.new()
+                put_text(mut fin, 1, kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone()))
+                put_message(mut stackup, 1, fin)
+            } else if h == "dielectric_constraints" && j + 2 < nodes[j].after {
+                let imp = std.bytes.Bytes.new()
+                put_bool(mut imp, 1, raw[nodes[j + 2].start..nodes[j + 2].end] == "yes")
+                put_message(mut stackup, 2, imp)
+            } else if h == "castellated_pads" || h == "edge_plating" {
+                // Handled in BoardEdgeSettings below if needed
+            } else if h == "layer" && j + 2 < nodes[j].after {
+                let lname = kicad_scene.unquote(raw[nodes[j + 2].start..nodes[j + 2].end].clone())
+                let ltype_str = ""
+                let thick_nm: i64 = 0
+                let mat = ""
+                let er: f64 = 0.0
+                let lt: f64 = 0.0
+                let k = j + 3
+                while k < nodes[j].after {
+                    let kh = head(raw, nodes, k)
+                    if kh == "type" && k + 2 < nodes[k].after {
+                        ltype_str = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                    } else if kh == "thickness" && k + 2 < nodes[k].after {
+                        thick_nm = kicad_scene.nano(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                    } else if kh == "material" && k + 2 < nodes[k].after {
+                        mat = kicad_scene.unquote(raw[nodes[k + 2].start..nodes[k + 2].end].clone())
+                    } else if kh == "epsilon_r" && k + 2 < nodes[k].after {
+                        er = std.num.parse_f64(raw[nodes[k + 2].start..nodes[k + 2].end]) ?? 0.0
+                    } else if kh == "loss_tangent" && k + 2 < nodes[k].after {
+                        lt = std.num.parse_f64(raw[nodes[k + 2].start..nodes[k + 2].end]) ?? 0.0
+                    }
+                    k = nodes[k].after
+                }
+                let lm = std.bytes.Bytes.new()
+                if thick_nm > 0 { put_distance(mut lm, 1, thick_nm) }
+                let lid = layer_number(lname)
+                if lid > 0 { put_uint(mut lm, 2, lid) }
+                put_bool(mut lm, 3, true)
+                let lt_enum = stackup_layer_type(ltype_str)
+                put_uint(mut lm, 4, lt_enum)
+                if lt_enum == 2 {
+                    let dp = std.bytes.Bytes.new()
+                    put_double(mut dp, 1, er)
+                    put_double(mut dp, 2, lt)
+                    put_text(mut dp, 3, mat)
+                    if thick_nm > 0 { put_distance(mut dp, 4, thick_nm) }
+                    let dl = std.bytes.Bytes.new()
+                    put_message(mut dl, 1, dp)
+                    put_uint(mut dl, 2, dielectric_type(ltype_str))
+                    put_message(mut lm, 5, dl)
+                } else if lt_enum == 4 {
+                    let sm = std.bytes.Bytes.new()
+                    put_double(mut sm, 1, er)
+                    put_double(mut sm, 2, lt)
+                    put_text(mut sm, 3, mat)
+                    if thick_nm > 0 { put_distance(mut sm, 4, thick_nm) }
+                    put_message(mut lm, 9, sm)
+                } else if lt_enum == 3 {
+                    let sk = std.bytes.Bytes.new()
+                    put_text(mut sk, 1, mat)
+                    put_message(mut lm, 10, sk)
+                }
+                put_text(mut lm, 7, mat)
+                if lid > 0 { put_text(mut lm, 8, lname) }
+                put_message(mut stackup, 4, lm)
+            }
+            j = nodes[j].after
+        }
+        break
+    }
+
+    if !found_stackup {
+        // Default 2-layer stackup (F.Cu 35um, FR4 1.51mm, B.Cu 35um)
+        for pair in [("F.Cu", 1u64, 35_000i64, ""), ("dielectric 1", 2u64, 1_510_000i64, "FR4"), ("B.Cu", 1u64, 35_000i64, "")] {
+            let lm = std.bytes.Bytes.new()
+            put_distance(mut lm, 1, pair.2)
+            let lid = layer_number(pair.0)
+            if lid > 0 { put_uint(mut lm, 2, lid) }
+            put_bool(mut lm, 3, true)
+            put_uint(mut lm, 4, pair.1)
+            put_text(mut lm, 7, pair.3)
+            if lid > 0 { put_text(mut lm, 8, pair.0) }
+            put_message(mut stackup, 4, lm)
+        }
+    }
+
+    let o = std.bytes.Bytes.new()
+    put_message(mut o, 1, stackup)
+    good("kiapi.board.commands.BoardStackupResponse", move o)
+}
+
+priv fn format_filled_polys(layer: str, rings: [Vec<pcbnew.polygon.Point>]) -> str {
+    let out = ""
+    for ring in rings {
+        if ring.len() < 3 { continue }
+        out.push("\n\t\t(filled_polygon\n\t\t\t(layer \"$layer\")\n\t\t\t(pts")
+        for pt in ring {
+            out.push(" (xy ${kicad_scene.millimetres(pt.x)} ${kicad_scene.millimetres(pt.y)})")
+        }
+        out.push(")\n\t\t)")
+    }
+    out
+}
+
+priv fn strip_filled_polygons(zone_text: str) -> str {
+    let nodes = kicad_sexpr.parse(zone_text) catch { _ => return zone_text.clone() }
+    if nodes.is_empty() { return zone_text.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if head(zone_text, nodes, j) == "filled_polygon" {
+            out.push(zone_text[cursor..nodes[j].start])
+            cursor = nodes[j].end
+        }
+        j = nodes[j].after
+    }
+    out.push(zone_text[cursor..zone_text.len()])
+    out
+}
+
+/// Refill all (or requested) copper zones on the open board using `pcbnew.zone_board.prepare_with_rules` + `pcbnew.polygon.fill`.
+pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
+    let filter: Set<str> = Set.new()
+    for f in every(body, 2) {
+        let zid = text(body[f.from..f.to], 1).lower()
+        if !zid.is_empty() { filter.insert(zid) }
+    }
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let b = pcbnew.board.parse(raw) catch { _ => return refuse(INTERNAL, "failed to parse board for zone refill") }
+    let proj_path = "${d.dir}${d.project}.kicad_pro"
+    let dru_path = "${d.dir}${d.project}.kicad_dru"
+    let project = std.sys.Fs.read_text(proj_path) ?? ""
+    let dru = std.sys.Fs.read_text(dru_path) ?? ""
+    if !project.is_empty() {
+        let _ = try pcbnew.board.read_project(mut b, project)
+    }
+    let rules = pcbnew.rules.prepare(mut b, project, dru)
+
+    let edits: Vec<kicad_doc.Edit> = []
+    for id in d.order {
+        if !filter.is_empty() && !filter.contains(id) { continue }
+        let .Some(ztext) = seen_by(d, c.actor, id) else { continue }
+        if opening(ztext) != "(zone" { continue }
+        // Determine copper layer(s) of this zone
+        let znodes = kicad_sexpr.parse(ztext) catch { _ => continue }
+        if znodes.is_empty() { continue }
+        let zlayers: Vec<str> = []
+        let j: u64 = 2
+        while j < znodes[0].after {
+            let h = head(ztext, znodes, j)
+            if h == "layer" && j + 2 < znodes[j].after {
+                zlayers.push(kicad_scene.unquote(ztext[znodes[j + 2].start..znodes[j + 2].end].clone()))
+            } else if h == "layers" {
+                let k = j + 2
+                while k < znodes[j].after {
+                    let ln = kicad_scene.unquote(ztext[znodes[k].start..znodes[k].end].clone())
+                    if ln == "*.Cu" {
+                        for cl in d.layers {
+                            let cn = layer_text(cl)
+                            if cn.ends_with(".Cu") { zlayers.push(cn) }
+                        }
+                    } else if ln.ends_with(".Cu") { zlayers.push(ln) }
+                    k = znodes[k].after
+                }
+            }
+            j = znodes[j].after
+        }
+        if zlayers.is_empty() { continue }
+        let filled_str = ""
+        for lname in zlayers {
+            let lid = pcbnew.board.layer_id(lname)
+            if lid >= 64 || lid % 2 != 0 { continue }
+            let idx = pcbnew.zone_board.index(b, lid)
+            if pcbnew.zone_board.prepare_with_rules(b, rules, idx, id) is .Some(job) {
+                let rings = pcbnew.polygon.fill(job)
+                filled_str.push(format_filled_polys(lname, rings))
+            }
+        }
+        let cleaned = strip_filled_polygons(ztext)
+        let updated = if cleaned.ends_with(")") {
+            "${cleaned[0..cleaned.len() - 1]}$filled_str\n)"
+        } else { cleaned }
+        edits.push(edit(d, id.clone(), .Some(updated)))
+    }
+
+    if !edits.is_empty() {
+        if apply_edits(mut d, c, "RefillZones", move edits) is .Some(err) { return err }
+    }
+    done()
+}
+
+priv fn resolve_pretty_dir(d: Open, nick: str) -> Option<str> needs { std.sys.Fs } {
+    if nick.ends_with(".pretty") { return .Some(nick.clone()) }
+    let table = std.sys.Fs.read_text("${d.dir}fp-lib-table") ?? ""
+    if table.is_empty() { return .None }
+    let nodes = kicad_sexpr.parse(table) catch { _ => return .None }
+    for i in 0..nodes.len() {
+        if head(table, nodes, i) != "lib" { continue }
+        let name = ""
+        let uri = ""
+        let j = i + 2
+        while j < nodes[i].after {
+            let h = head(table, nodes, j)
+            if h == "name" && j + 2 < nodes[j].after { name = kicad_scene.unquote(table[nodes[j + 2].start..nodes[j + 2].end].clone()) }
+            else if h == "uri" && j + 2 < nodes[j].after { uri = kicad_scene.unquote(table[nodes[j + 2].start..nodes[j + 2].end].clone()) }
+            j = nodes[j].after
+        }
+        if name == nick && !uri.is_empty() {
+            let proj_dir = if d.dir.ends_with("/") { d.dir[0..d.dir.len() - 1].clone() } else { d.dir.clone() }
+            let resolved = uri.replace("$${KIPRJMOD}", proj_dir)
+            if resolved.ends_with("/") { resolved = resolved[0..resolved.len() - 1].clone() }
+            return .Some(resolved)
+        }
+    }
+    .None
+}
+
+priv fn rotate_fp_children_angles(sexpr: str, delta_deg: f64) -> str {
+    if delta_deg == 0.0 { return sexpr.clone() }
+    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
+    if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
+    let spans: Vec<(u64, u64, str)> = []
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = head(sexpr, nodes, j)
+            if h == "pad" || h == "property" || h == "fp_text" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && head(sexpr, nodes, k) == "at" && k + 3 < nodes[k].after {
+                        let explicit = k + 4 < nodes[k].after && !nodes[k + 4].list
+                        let old_ang = if explicit { fp_f64(sexpr, nodes, k, 2) } else { 0.0 }
+                        let new_ang = norm180(old_ang + delta_deg)
+                        if new_ang < 0.0 { new_ang += 360.0 }
+                        if new_ang != old_ang {
+                            let token = kicad_scene.millimetres((new_ang * 1_000_000.0 + 0.5).to_i64())
+                            if explicit { spans.push((nodes[k + 4].start, nodes[k + 4].end, token)) }
+                            else { let at = nodes[k + 3].end; spans.push((at, at, " $token")) }
+                        }
+                        break
+                    }
+                    k = nodes[k].after
+                }
+            }
+        }
+        j = nodes[j].after
+    }
+    if spans.is_empty() { return sexpr.clone() }
+    let o = std.bytes.Bytes.with_capacity(sexpr.len() + 64)
+    let cur: u64 = 0
+    for sp in spans {
+        if sp.0 >= cur {
+            o.push_str(sexpr[cur..sp.0])
+            o.push_str(sp.2)
+            cur = sp.1
+        }
+    }
+    if cur < sexpr.len() { o.push_str(sexpr[cur..sexpr.len()]) }
+    o.to_str() ?? sexpr.clone()
+}
+
+priv fn prepare_placed_footprint(mod_text: str, lib_full: str, new_id: str, px: i64, py: i64, ang_deg: f64) -> Option<(str, str)> {
+    let trimmed = mod_text.trim()
+    let nodes = kicad_sexpr.parse(trimmed) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list || head(trimmed, nodes, 0) != "footprint" { return .None }
+
+    let cur_layer = "F.Cu"
+    let o = std.bytes.Bytes.with_capacity(trimmed.len() + 128)
+    o.push_str("(footprint \"")
+    o.push_str(lib_full)
+    o.push_str("\"")
+
+    let ang_scaled = if ang_deg >= 0.0 { (ang_deg * 1_000_000.0 + 0.5).to_i64() } else { (ang_deg * 1_000_000.0 - 0.5).to_i64() }
+    let ang_str = kicad_scene.millimetres(ang_scaled)
+    let j: u64 = if 2 < nodes[0].after && !nodes[2].list { 3 } else { 2 }
+    let has_layer = false
+    while j < nodes[0].after {
+        if nodes[j].list {
+            let h = head(trimmed, nodes, j)
+            if h == "version" || h == "generator" || h == "generator_version" || h == "at" || h == "uuid" {
+                j = nodes[j].after
+                continue
+            }
+            if h == "layer" && j + 2 < nodes[j].after {
+                cur_layer = atom(trimmed, nodes, j + 2)
+                has_layer = true
+            }
+        }
+        o.push_str("\n  ")
+        o.push_str(trimmed[nodes[j].start..nodes[j].end])
+        j = nodes[j].after
+    }
+    if !has_layer {
+        o.push_str("\n  (layer \"F.Cu\")")
+    }
+    o.push_str("\n  (uuid \"")
+    o.push_str(new_id)
+    o.push_str("\")\n  (at ")
+    o.push_str(kicad_scene.millimetres(px))
+    o.push_str(" ")
+    o.push_str(kicad_scene.millimetres(py))
+    o.push_str(" ")
+    o.push_str(ang_str)
+    o.push_str(")\n)")
+    let placed = o.to_str() ?? return .None
+    if ang_deg != 0.0 {
+        placed = rotate_fp_children_angles(placed, ang_deg)
+    }
+    .Some((move placed, move cur_layer))
+}
+
+/// Place a footprint from a `.pretty` library onto the open board at `(position, orientation, layer)`.
+pub fn place_footprint_from_library(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random } {
+    let lb = part(body, 2)
+    let nick = text(lb, 1)
+    let entry = text(lb, 2)
+    if nick.is_empty() || entry.is_empty() {
+        return refuse(BAD, "lib_id must specify both a library nickname and an entry name")
+    }
+    let layer_id = if has(body, 5) { uint(body, 5) } else { F_CU }
+    if layer_id == 0 { layer_id = F_CU }
+    if layer_id != F_CU && layer_id != B_CU {
+        return refuse(BAD, "layer must be F_Cu or B_Cu")
+    }
+    let want_layer = layer_text(layer_id)
+    let .Some(pretty_dir) = resolve_pretty_dir(d, nick) else {
+        return refuse(BAD, "footprint '$nick:$entry' not found")
+    }
+    let mod_path = "$pretty_dir/$entry.kicad_mod"
+    let mod_text = std.sys.Fs.read_text(mod_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return refuse(BAD, "footprint '$nick:$entry' not found at $mod_path")
+    }
+    let pb = part(body, 3)
+    let px = int(pb, 1)
+    let py = int(pb, 2)
+    let ang_deg: f64 = if has(body, 4) { double(part(body, 4), 1) } else { 0.0 }
+    let new_id = fresh_id()
+    let lib_full = "$nick:$entry"
+
+    let .Some(prep) = prepare_placed_footprint(mod_text, lib_full, new_id, px, py, ang_deg) else {
+        return refuse(BAD, "invalid .kicad_mod at $mod_path")
+    }
+    let placed = prep.0
+    let cur_layer = prep.1
+    if want_layer != cur_layer {
+        // KiCad FOOTPRINT::SetLayerAndFlip calls Flip(pos, FLIP_DIRECTION::LEFT_RIGHT) (direction = 1)
+        if fp_flip_sexpr(placed, 1) is .Some(flipped) {
+            placed = move flipped
+        }
+    }
+
+    if apply_edits(mut d, c, "PlaceFootprintFromLibrary", [edit(d, new_id.clone(), .Some(placed.clone()))]) is .Some(err) {
+        return err
+    }
+    if !d.known.contains(new_id) {
+        d.known.insert(new_id.clone())
+        d.order.push(new_id.clone())
+    }
+
+    let rep = std.bytes.Bytes.new()
+    let hdr = part(body, 1)
+    if hdr.len() > 0 { put_part(mut rep, 1, hdr) }
+    if fp_to_proto(placed, d.id) is .Some(fp_msg) {
+        put_any(mut rep, 2, FOOTPRINT_TYPE, fp_msg.view_of())
+    }
+    good("kiapi.common.commands.PlaceFromLibraryResponse", move rep)
+}
+
+/// Unified dispatcher for `GetBoardStackup`, `RefillZones`, and `PlaceFootprintFromLibrary`.
+pub fn dispatch_board_ops(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Random } {
+    if d.kind != DOC_PCB { return .None }
+    match c.kind {
+        "kiapi.board.commands.GetBoardStackup" => .Some(get_board_stackup(d)),
+        "kiapi.board.commands.RefillZones" => .Some(refill_zones(mut d, c, body)),
+        "kiapi.board.commands.PlaceFootprintFromLibrary" => .Some(place_footprint_from_library(mut d, c, body)),
+        _ => .None,
+    }
+}

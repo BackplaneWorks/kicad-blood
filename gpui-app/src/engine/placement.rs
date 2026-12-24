@@ -17,7 +17,7 @@ fn point(key: &str, p: XY) -> R<Sexpr> {
 fn fresh() -> Sexpr {
     list("uuid", [uuid()])
 }
-fn renew(node: &mut Sexpr) {
+pub(super) fn renew(node: &mut Sexpr) {
     if matches!(node.key(), "uuid" | "tstamp") {
         *node = fresh();
         return;
@@ -58,14 +58,15 @@ fn wire(points: &[XY], bus: bool) -> R<Vec<Sexpr>> {
 }
 
 impl Doc {
-    fn route(
+    pub(super) fn route(
         &mut self,
         legs: &[Leg],
         vias: &[XY],
         width: f64,
         size: f64,
         drill: f64,
-    ) -> R<Vec<Sexpr>> {
+        check: bool,
+    ) -> R<(String, Vec<Value>, Vec<Sexpr>)> {
         let start = match legs.first() {
             Some(first) => *first.points.first().ok_or("Missing route start")?,
             None if vias.len() == 1 => vias[0],
@@ -146,10 +147,14 @@ impl Doc {
         }
         // Reject direct foreign-copper intersections. A full project DRC is
         // still needed for clearance classes and manufacturing constraints.
-        let collisions = self.zone_read(
-            "route.board_hits",
-            &json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0}),
-        )?;
+        let collisions = if check {
+            self.zone_read(
+                "route.board_hits",
+                &json!({"net":net,"path":path,"copper":0,"edge":0,"hole":0,"cached_pours":false}),
+            )?
+        } else {
+            "[]".into()
+        };
         if !serde_json::from_str::<Vec<Value>>(&collisions)
             .map_err(|e| e.to_string())?
             .is_empty()
@@ -165,7 +170,7 @@ impl Doc {
             .as_array()
             .filter(|a| a.len() == ids.len())
             .ok_or("Blood rejected route additions")?;
-        records
+        let nodes = records
             .iter()
             .zip(ids)
             .map(|(r, id)| {
@@ -178,7 +183,8 @@ impl Doc {
                 }
                 Ok(s)
             })
-            .collect()
+            .collect::<R<Vec<_>>>()?;
+        Ok((net, path, nodes))
     }
 
     pub(super) fn insert(&mut self, actor: &str, edit: &Edit) -> R<Vec<u64>> {
@@ -197,15 +203,6 @@ impl Doc {
             }
             Edit::PlaceFootprint { lib_id, at, angle } if self.kind == KB_DOC_BOARD => {
                 vec![self.footprint(lib_id, *at, *angle)?]
-            }
-            Edit::Route {
-                legs,
-                vias,
-                width,
-                via_size,
-                via_drill,
-            } if self.kind == KB_DOC_BOARD => {
-                self.route(legs, vias, *width, *via_size, *via_drill)?
             }
             Edit::Wire { points, bus } if self.kind == KB_DOC_SCHEMATIC => wire(points, *bus)?,
             Edit::Junction { at } if self.kind == KB_DOC_SCHEMATIC => vec![list(
@@ -311,22 +308,56 @@ fn ref_placeholder(reference: &str) -> String {
     )
 }
 
+/// Take a symbol's number away, in its field and in every sheet it stands in.
+pub(super) fn unnumber(symbol: &mut Sexpr) {
+    for c in symbol.items_mut() {
+        match c.key() {
+            "property" if c.arg(0) == "Reference" && c.items().len() >= 3 => {
+                let text = ref_placeholder(&c.arg(1));
+                c.items_mut()[2] = quote(&text);
+            }
+            "instances" => {
+                for path in c.items_mut().iter_mut().filter(|p| p.key() == "project") {
+                    for path in path.items_mut().iter_mut().filter(|p| p.key() == "path") {
+                        if let Some(r) = path.get("reference").map(|r| ref_placeholder(&r.arg(0))) {
+                            path.set(list("reference", [quote(&r)]));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Doc {
-    fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
+    /// The file of a part in one of the project's own libraries.
+    fn own_footprint(&self, group: &str, part: &str) -> Option<PathBuf> {
+        crate::editors::project::table(&self.folder, "fp-lib-table")
+            .into_iter()
+            .find(|l| l.0 == group)
+            .map(|l| l.1.join(format!("{part}.kicad_mod")))
+            .filter(|p| p.is_file())
+    }
+    pub(super) fn footprint(&self, lib: &str, at: XY, angle: f64) -> R<Sexpr> {
         let file = if lib.ends_with(".kicad_mod") {
             Some(PathBuf::from(lib))
         } else {
             library_id(lib).and_then(|(group, part)| {
-                library_file(
+                self.own_footprint(group, part).or_else(|| library_file(
                     "FOOTPRINT",
                     PathBuf::from(format!("{group}.pretty")).join(format!("{part}.kicad_mod")),
-                )
+                ))
             })
         };
         let mut node = if let Some(path) = file {
             let path = path.as_path();
             let mut n = sexpr::parse(&fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
+            // The Backplane KiCad fork wraps the footprint in a library list.
+            if n.key() == "kicad_footprint_lib" {
+                n = n.get("footprint").ok_or("The file holds no footprint")?.clone();
+            }
             if n.key() != "footprint" || n.items().len() < 2 {
                 return Err("Expected KiCad footprint".into());
             }
@@ -414,6 +445,12 @@ impl Doc {
             }
         }
         renew(&mut node);
+        // Libraries may leave these out; on a board each is an item of its own.
+        for child in node.items_mut().iter_mut().filter(|c| matches!(c.key(), "pad" | "property" | "zone") || c.key().starts_with("fp_")) {
+            if child.get("uuid").is_none() && !child.arg(0).starts_with("ki_") {
+                child.items_mut().push(fresh());
+            }
+        }
         Ok(node)
     }
 
@@ -617,6 +654,7 @@ fn insert_and_reopen() {
                 width,
                 via_size: 0.6,
                 via_drill: 0.3,
+                shove: false,
             },
         ) {
             Ok(ids) => {

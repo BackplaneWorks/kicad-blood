@@ -21,6 +21,15 @@ pub fn is_empty(a: Area) -> bool { a.edges.len == 0 }
 /// Joins the graphics in `ids` end to end. Ends within `eps` count as touching.
 /// `open` lists where a chain stops short; the region is malformed when it is not empty.
 pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
+    join_shapes(b, ids, eps, false)
+}
+
+/// Courtyard markers count unique pairs of graphics bordering open gaps.
+pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
+    join_shapes(b, ids, 20000, true)
+}
+
+priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool) -> Rings {
     let out = Rings { rings: [], open: [] }
     let runs: Vec<Vec<pcbnew.geom.P>> = []
     for id in ids {
@@ -43,6 +52,12 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
             }
         }
     }
+    chain(mut out, runs, eps, markers)
+    out
+}
+
+priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, eps: i64, markers: bool) {
+    let gaps: Set<u64> = Set.new()
     let used: Vec<bool> = []
     for _ in 0..runs.len() { used.push(false) }
     let limit = eps.to_f64()
@@ -51,17 +66,24 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
         used[s] = true
         let ring = runs[s].clone()
         let closed = false
+        let backward = false
+        let current = s
         loop {
             let tail = ring[ring.len() - 1]
             // The nearest free end wins, as in KiCad.
             let best = pcbnew.geom.NONE
             let flip = false
             let d = limit
+            let consumed = false
             for i in 0..runs.len() {
-                if used[i] { continue }
+                if i == current || (used[i] && !markers) { continue }
                 let n = runs[i].len()
                 let da = pcbnew.geom.norm(tail, runs[i][0])
                 let db = pcbnew.geom.norm(tail, runs[i][n - 1])
+                if used[i] {
+                    if da < limit || db < limit { consumed = true }
+                    continue
+                }
                 if da <= d && (best == pcbnew.geom.NONE || da < d) {
                     best = i
                     flip = false
@@ -73,22 +95,111 @@ pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
                     d = db
                 }
             }
-            if ring.len() > 2 && pcbnew.geom.norm(tail, ring[0]) <= d {
+            if (best == pcbnew.geom.NONE || !markers) && ring.len() > 2 && pcbnew.geom.norm(tail, ring[0]) <= d {
                 closed = true
                 break
             }
-            if best == pcbnew.geom.NONE { break }
+            if best == pcbnew.geom.NONE {
+                if markers && consumed { out.open.push(tail) }
+                if !markers || backward { break }
+                // The seed may sit in the middle of an open chain.
+                ring.reverse()
+                current = s
+                backward = true
+                continue
+            }
+            current = best
             used[best] = true
             let n = runs[best].len()
             for i in 1..n { ring.push(runs[best][if flip { n - 1 - i } else { i }]) }
         }
         if closed {
             out.rings.push(move ring)
+        } else if markers {
+            for p in [ring[0], ring[ring.len()-1]] {
+                let ends: Vec<End> = []
+                for i in 0..runs.len() {
+                    ends.push(End { p:runs[i][0],owner:i })
+                    ends.push(End { p:runs[i][runs[i].len()-1],owner:i })
+                }
+                let pair = Nearest {}
+                let size = ends.len()
+                closest(mut pair,mut ends,p,0,size)
+                let first = pair.a
+                let second = pair.b
+                if second == pcbnew.geom.NONE { second = first }
+                let key = std.num.min(first,second)*runs.len()+std.num.max(first,second)
+                if gaps.insert(key) { out.open.push(p) }
+            }
         } else {
             out.open.push(ring[ring.len() - 1])
         }
     }
-    out
+}
+
+@derive(Copy)
+priv struct End { p: pcbnew.geom.P, owner: u64 }
+
+priv struct Nearest {
+    a: u64 = pcbnew.geom.NONE
+    b: u64 = pcbnew.geom.NONE
+    da: f64 = pcbnew.geom.FAR
+    db: f64 = pcbnew.geom.FAR
+}
+
+priv fn axis(p: pcbnew.geom.P, vertical: bool) -> i64 {
+    if vertical { p.y } else { p.x }
+}
+
+// Equal-distance endpoints are common at a branch. Visit the nearer
+// spatial partition first, with the same ten-endpoint leaves as KiCad.
+priv fn closest(mut pair: Nearest, mut ends: Vec<End>, p: pcbnew.geom.P, lo: u64, hi: u64) {
+    if hi-lo <= 10 {
+        for j in lo..hi {
+            let i = ends[j].owner
+            let d = pcbnew.geom.norm(p,ends[j].p)
+            if d < pair.da {
+                if i != pair.a {
+                    pair.b = pair.a
+                    pair.db = pair.da
+                }
+                pair.a = i
+                pair.da = d
+            } else if i != pair.a && d < pair.db {
+                pair.b = i
+                pair.db = d
+            }
+        }
+        return
+    }
+    let bb = pcbnew.geom.box_empty()
+    for j in lo..hi { bb = pcbnew.geom.box_add(bb,ends[j].p,0) }
+    let vertical = bb.y1-bb.y0 > bb.x1-bb.x0
+    let sum = if vertical { bb.y1+bb.y0 } else { bb.x1+bb.x0 }
+    let left = lo
+    let split = (lo+hi)/2
+    for equal in [false,true] {
+        let right = hi
+        while left < right {
+            let v = 2*axis(ends[left].p,vertical)
+            if v < sum || (equal && v == sum) { left += 1
+                continue }
+            right -= 1
+            let other = 2*axis(ends[right].p,vertical)
+            if other > sum || (!equal && other == sum) { continue }
+            let tmp = ends[right]
+            ends[right] = ends[left]
+            ends[left] = tmp
+        }
+        split = if equal { std.num.min(split,left) } else { std.num.max(split,left) }
+    }
+    if 2*axis(p,vertical) < sum {
+        closest(mut pair,mut ends,p,lo,split)
+        closest(mut pair,mut ends,p,split,hi)
+    } else {
+        closest(mut pair,mut ends,p,split,hi)
+        closest(mut pair,mut ends,p,lo,split)
+    }
 }
 
 priv fn circle(c: pcbnew.geom.P, r: i64) -> Vec<pcbnew.geom.P> {

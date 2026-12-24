@@ -93,3 +93,117 @@ test "filled polygon point pool preserves nanometres and consecutive layer spans
     assert b.geo.pts[a.first].x == -1234567
     assert b.geo.pts[z.first].x == 3000000
 }
+
+test "footprint zones switched from board to local coordinates at 20260616" {
+    let src = r#"(kicad_pcb (version 20260615)
+        (footprint "L:A" (layer F.Cu) (at 10 20 90)
+            (zone (layer F.Cu) (polygon (pts (xy 1 0) (xy 2 0) (xy 1 1))))))"#
+    let .Ok(old) = try pcbnew.board.parse(src) else { assert false
+        return }
+    let updated = src.replace("20260615", "20260616").replace("(at 10 20 90)", "(transform (translate 10 20) (rotate 90) (scale 1 1))")
+    let .Ok(current) = try pcbnew.board.parse(updated) else { assert false
+        return }
+    assert old.zones[0].outline[0][0] == pcbnew.geom.pt(1000000, 0)
+    assert current.zones[0].outline[0][0] == pcbnew.geom.pt(10000000, 19000000)
+}
+
+test "placement zones inherit restrictions unless explicitly overridden" {
+    let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20240706)
+      (zone (layer "F.Cu") (placement (enabled yes) (sheetname "/bank/"))
+        (polygon (pts (xy 0 0) (xy 2 0) (xy 2 2))))
+      (zone (layer "B.Cu") (keepout (tracks allowed) (vias allowed) (copperpour not_allowed))
+        (placement (enabled yes) (sheetname "/bank/"))
+        (polygon (pts (xy 0 0) (xy 2 0) (xy 2 2)))))"#) else {
+        assert false
+        return
+    }
+    let a = b.zones[0]
+    assert a.rule_area && a.no_tracks && a.no_vias && a.no_pads
+    assert !a.no_pour && !a.no_footprints
+    let z = b.zones[1]
+    assert z.rule_area && z.no_pour
+    assert !z.no_tracks && !z.no_vias && !z.no_pads && !z.no_footprints
+}
+
+test "curved pour keepout shares the KiCad half-step arc boundary" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+      (zone (layer "F.Cu") (keepout (copperpour not_allowed))
+        (polygon (pts (xy 3.7 -3.7) (xy -3.7 -3.7) (xy -3.7 3.7)
+          (arc (start 0 3.7) (mid 2.616295 2.616295) (end 3.7 0))))))"#)?
+    let p = b.zones[0].outline[0]
+    assert p.len() == 39
+    assert p[3] == pcbnew.geom.pt(0, 3700000)
+    assert p[4] == pcbnew.geom.pt(85474, 3699506)
+    assert p[37] == pcbnew.geom.pt(3699506, 85474)
+    assert p[38] == pcbnew.geom.pt(3700000, 0)
+}
+
+test "machining blocks only copper layers inside each drill span" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+      (via (at 1 2) (size 1) (drill 0.4) (layers "F.Cu" "B.Cu")
+        (backdrill (size 0.6) (layers "B.Cu" "In2.Cu"))
+        (tertiary_drill (size 0.6) (layers "F.Cu" "In6.Cu")))
+      (footprint "Test" (layer "F.Cu")
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8)
+          (front_post_machining countersink (size 1.2) (angle 90))
+          (back_post_machining counterbore (size 1.4) (depth 0.3))
+          (layers "*.Cu") (keep_end_layers yes))))"#)?
+    assert b.vias[0].machined == pcbnew.board.bit(2) | pcbnew.board.bit(6)
+    assert b.pads[0].machined == pcbnew.board.bit(0) | pcbnew.board.bit(4) | pcbnew.board.bit(2)
+}
+
+test "board text reserves absent title fields before project variables" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (property "REVISION" "cached")
+        (gr_text "${REVISION}:${COMMENT9}:${PART}" (at 0 0) (layer "F.Cu")))"#)?
+    pcbnew.board.read_project(mut b,r#"{"text_variables":{"REVISION":"69","COMMENT9":"project","PART":"A"}}"#)?
+    assert pcbnew.board.shown(b,0) == "::A"
+    let c = pcbnew.board.parse(r#"(kicad_pcb (title_block (rev "R${PART}"))
+        (gr_text "${REVISION}" (at 0 0) (layer "F.Cu")))"#)?
+    pcbnew.board.read_project(mut c,r#"{"text_variables":{"REVISION":"69","PART":"A"}}"#)?
+    assert pcbnew.board.shown(c,0) == "RA"
+}
+
+test "rotated barcode visual clearance reaches through edge cuts" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_poly (pts (xy 187.85 168.1) (xy 258.75 96.9) (xy 222 79.2))
+          (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "p"))
+        (barcode (at 258.5 141.5 90) (layer "F.Cu") (size 42 44)
+          (text "acode") (type qr) (ecc_level M) (uuid "b")))"#)?
+    let r = pcbnew.rules.prepare(mut b,"","")
+    let clearance = pcbnew.rules.find(r,b,.Physical,1,0,0)
+    assert clearance.min == .Some(1000000)
+    let h = pcbnew.geom.gap(b.geo,b.items[0].shapes[0].span,b.items[1].visual,1000000)
+    assert pcbnew.geom.round(h.d) == 861146
+    assert h.at == pcbnew.geom.pt(236500000,120500000)
+}
+
+test "mask-only mounting hole imposes local clearance in either order" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "Mount" (layer "F.Cu")
+          (pad "" np_thru_hole circle (at 0 0) (size 6 6) (drill 3.2)
+            (layers "*.Mask") (clearance 1.4)))
+        (segment (start 1 2) (end 1 3) (width 0.6) (layer "F.Cu")))"#)?
+    let r = pcbnew.rules.prepare(mut b,"","")
+    assert pcbnew.rules.find(r,b,.HoleClearance,1,2,0).min == .Some(1400000)
+    assert pcbnew.rules.find(r,b,.HoleClearance,2,1,0).min == .Some(1400000)
+}
+
+test "line endings keep open legs distinct and trim the shaft for solid heads" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (gr_line (start 0 0) (end 0 10) (stroke (width 0.6))
+          (end_shape arrow_open (length 3) (width 3)) (layer "F.Cu"))
+        (gr_line (start 0 0) (end 10 0) (stroke (width 0.4))
+          (start_shape square (width 2)) (end_shape arrow (length 3) (width 2)) (layer "B.Cu")))"#)?
+    let open = b.items[0].shapes[0].span
+    assert open.len == 3
+    let leg = b.geo.prims[open.first+1]
+    assert leg.r == 300000 && !leg.fill
+    assert b.geo.pts[leg.first] == pcbnew.geom.pt(1500000,7000000)
+    let solid = b.items[1].shapes[0].span
+    assert solid.len == 3
+    let shaft = b.geo.prims[solid.first+2]
+    assert b.geo.pts[shaft.first] == pcbnew.geom.pt(1000000,0)
+    assert b.geo.pts[shaft.first+1] == pcbnew.geom.pt(7000000,0)
+}

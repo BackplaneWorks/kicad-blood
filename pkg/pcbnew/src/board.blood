@@ -52,6 +52,7 @@ pub struct Item {
     pub deg: f64 = 0.0
     pub width: i64 = 0
     pub bb: pcbnew.geom.Box2
+    pub visual: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub shapes: Vec<LayerShape>
     pub locked: bool = false
     /// Drilled hole as a stadium: axis `ha`-`hb`, radius `hr`. No hole when `hr` is 0.
@@ -81,9 +82,11 @@ pub struct Pad {
     pub forced: u64 = 0
     /// Layers where zones never connect.
     pub no_zone: u64 = 0
+    pub machined: u64 = 0
     pub zone_connect: i64 = -1
     pub thermal_gap: i64 = 0
     pub thermal_width: i64 = 0
+    pub thermal_angle: f64 = -1.0
     pub normal: bool = true
     pub paste_margin: i64 = 0
     pub paste_ratio: f64 = 0.0
@@ -98,6 +101,7 @@ pub struct Via {
     pub keep_ends: bool = false
     pub forced: u64 = 0
     pub no_zone: u64 = 0
+    pub machined: u64 = 0
     pub normal: bool = true
     pub free: bool = false
     pub filled: bool = false
@@ -106,6 +110,7 @@ pub struct Via {
 }
 
 pub struct Zone {
+    pub stroked_fill: bool = false
     pub name: str = ""
     pub priority: i64 = 0
     pub outline: Vec<Vec<pcbnew.geom.P>>
@@ -168,9 +173,16 @@ pub struct Footprint {
     pub count: u64 = 0
 }
 
-pub struct Net { pub name: str, pub class: u64 = 0 }
+pub struct Net { pub name: str, pub chain: str = "", pub class: u64 = 0 }
 
-pub struct Group { pub name: str, pub tuning: bool = false, pub members: Vec<str> }
+pub struct Group {
+    pub name: str
+    pub tuning: bool = false
+    pub members: Vec<str>
+    pub stack_item: u64 = NONE
+    pub start_layer: u64 = NO_LAYER
+    pub end_layer: u64 = NO_LAYER
+}
 
 /// Values of `board.design_settings` in the project file, in nanometres.
 pub struct Setup {
@@ -211,6 +223,11 @@ pub struct Board {
     pub net_ids: Map<str, u64>
     pub groups: Vec<Group>
     /// Text variables: title block, board properties and project.
+    pub paper_width: i64 = 297002200
+    pub paper_height: i64 = 210007200
+    pub has_barcodes: bool = false
+    pub custom_sheet: bool = false
+    sheet_vars: Map<str, str>
     pub vars: Map<str, str>
     pub copper: u64 = 0
     pub enabled: u64 = 0
@@ -505,6 +522,7 @@ priv fn put(mut b: Board, move it: Item) -> u64 {
         it.hole = pcbnew.geom.Span { first: h, len: 1 }
         bb = pcbnew.geom.box_union(bb, b.geo.prims[h].bb)
     }
+    if it.visual.len > 0 { bb = pcbnew.geom.span_box(b.geo, it.visual) }
     if bb.x1 < bb.x0 { bb = pcbnew.geom.box_add(bb, it.at, 0) }
     it.bb = bb
     b.items.push(move it)
@@ -551,6 +569,53 @@ priv fn tented(d: Doc, i: u64, open: u64) -> u64 {
     out
 }
 
+// Stack order matters for bottom-entering drills because B.Cu has ID 2.
+// A partial knockout prevents zone connectivity even if some rim remains.
+priv fn machined_layers(b: Board, d: Doc, i: u64) -> u64 {
+    let mask: u64 = 0
+    let j = i + 2
+    while j < d.n[i].after {
+        let child = j
+        j = d.n[j].after
+        if !d.n[child].list { continue }
+        let tag = head(d, child)
+        if tag == "backdrill" || tag == "tertiary_drill" {
+            let ends = kid(d, child, "layers")
+            if ends == NONE || length(d, child, "size") <= 0 { continue }
+            let a = layer_id(word(d, ends, 0))
+            let z = layer_id(word(d, ends, 1))
+            let copper = copper_mask(b.copper)
+            if !has(copper, a) || !has(copper, z) { continue }
+            let x = stack_order(b, a)
+            let y = stack_order(b, z)
+            for k in std.num.min(x,y)..std.num.max(x,y)+1 { mask |= bit(stack_layer(b, k)) }
+        } else if tag == "front_post_machining" || tag == "back_post_machining" {
+            let mode = word(d, child, 0)
+            let size = length(d, child, "size")
+            if size <= 0 || (mode != "countersink" && mode != "counterbore") { continue }
+            let angle = num_at(d, kid_arg(d, child, "angle"))
+            let slope = if mode == "countersink" && angle > 0.0 {
+                let half = angle * 3.141592653589793 / 360.0
+                half.sin() / half.cos()
+            } else { 0.0 }
+            let depth = length(d, child, "depth")
+            if depth <= 0 && slope > 0.0 { depth = (size.to_f64() / (2.0 * slope)).to_i64() }
+            if depth <= 0 { continue }
+            let back = tag == "back_post_machining"
+            for k in 0..b.copper {
+                let dist = if b.copper_z.len() == b.copper {
+                    (b.copper_z[k] - b.copper_z[if back { b.copper-1 } else { 0 }]).abs()
+                } else {
+                    let order = if back { b.copper-1-k } else { k }
+                    b.thickness * order.to_i64() / std.num.max(1, b.copper-1).to_i64()
+                }
+                if dist < depth && 2.0 * dist.to_f64() * slope < size.to_f64() { mask |= bit(stack_layer(b,k)) }
+            }
+        }
+    }
+    mask
+}
+
 priv fn read_via(mut b: Board, d: Doc, i: u64) {
     let it = blank(.Via, uuid(d, i))
     it.at = point(d, kid(d, i, "at"))
@@ -574,7 +639,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     for k in 0..b.copper {
         if k >= lo && k <= hi { it.layers |= bit(stack_layer(b, k)) }
     }
-    let v = Via { kind, drill, free: flag(d, i, "free"), open: b.vias_open }
+    let v = Via { kind, drill, machined: machined_layers(b, d, i), free: flag(d, i, "free"), open: b.vias_open }
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
@@ -795,6 +860,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let size = pad_size(d, i)
     let off = if dr == NONE { pcbnew.geom.pt(0, 0) } else { point(d, kid(d, dr, "offset")) }
     let p = Pad { number: word(d, i, 0), kind, shape: form, size, offset: off, drill }
+    if dr != NONE { p.machined = machined_layers(b, d, i) }
     if kid(d, i, "chamfer") != NONE { p.shape = .Chamfered }
     p.die_length = length(d, i, "die_length")
     p.pin_function = string(d, i, "pinfunction")
@@ -804,6 +870,8 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     p.keep_ends = flag(d, i, "keep_end_layers")
     p.thermal_gap = length(d, i, "thermal_gap")
     p.thermal_width = length(d, i, "thermal_bridge_width")
+    let tba = kid_arg(d, i, "thermal_bridge_angle")
+    if tba != NONE { p.thermal_angle = std.num.parse_f64(raw(d, tba)) ?? -1.0 }
     let zc = kid_arg(d, i, "zone_connect")
     if zc != NONE { p.zone_connect = std.num.parse_i64(raw(d, zc)) ?? -1 }
     let zl = kid(d, i, "zone_layer_connections")
@@ -852,6 +920,36 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     let _ = put(mut b, move it)
 }
 
+// SHAPE_LINE_CHAIN::Append uses a 1 um error budget for polygon arcs.
+// Keep both endpoints exact, then split the chord error equally across
+// the curve with half-length steps at the ends. Track arcs stay separate.
+priv fn polygon_arc(mut out: Vec<pcbnew.geom.P>, a: pcbnew.geom.P, mid: pcbnew.geom.P, end: pcbnew.geom.P) {
+    let .Some(center) = pcbnew.geom.arc_center(a, mid, end) else {
+        out.push(end)
+        return
+    }
+    let c = center.0
+    let radius = pcbnew.geom.norm(a, c)
+    let sweep = pcbnew.geom.arc_sweep(a, mid, end, c)
+    let span = sweep.abs()
+    if radius >= 500.0 && span > 0.0 && radius * (1.0 - (span / 2.0).cos()) >= 500.0 {
+        let pi = 3.141592653589793
+        let r = radius.to_i64().to_f64()
+        let step = std.f64.min(pi / 4.0, 2.0 * std.f64.acos(1.0 - 1000.0 / r))
+        let n = std.num.max(2, pcbnew.geom.round(span / step)).to_u64()
+        let full = (n.to_f64() * 2.0 * pi / span).to_u64()
+        let delta = pcbnew.geom.round(r * (1.0 / (pi / full.to_f64()).cos() - 1.0))
+        let outer = radius + delta.to_f64() / 2.0
+        let start = pcbnew.geom.angle_of(c, a)
+        for i in 0..n {
+            let angle = start + sweep * (i.to_f64() + 0.5) / n.to_f64()
+            out.push(pcbnew.geom.pt(pcbnew.geom.round(c.x.to_f64() + outer * angle.cos()),
+                                    pcbnew.geom.round(c.y.to_f64() + outer * angle.sin())))
+        }
+    }
+    out.push(end)
+}
+
 priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
     let out: Vec<pcbnew.geom.P> = []
     append_points(mut out,d,i)
@@ -870,7 +968,7 @@ priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
         } else if head(d, j) == "arc" {
             let a = point(d, kid(d, j, "start"))
             out.push(a)
-            pcbnew.geom.arc_points(mut out, a, point(d, kid(d, j, "mid")), point(d, kid(d, j, "end")))
+            polygon_arc(mut out, a, point(d, kid(d, j, "mid")), point(d, kid(d, j, "end")))
         } else {
             out.push(point(d, j))
         }
@@ -972,6 +1070,112 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64) -> (Shape, pcbn
 
 priv fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
 
+// Orient an ending outwards. Arcs use the exact endpoint tangent. For a
+// Bezier, sample back along the flattened curve by the depth of the head.
+priv fn ending_angle(g: pcbnew.geom.Geo, first: u64, it: Item, form: Form, start: bool, depth: i64) -> f64 {
+    let tip = if start { it.at } else { it.end }
+    let back = if start { it.end } else { it.at }
+    if form == .Arc {
+        if pcbnew.geom.arc_center(it.at,it.mid,it.end) is .Some(c) {
+            let positive = pcbnew.geom.arc_sweep(it.at,it.mid,it.end,c.0) > 0.0
+            return -pcbnew.geom.angle_of(c.0,tip)*57.29577951308232 + (if positive == start { 90.0 } else { -90.0 })
+        }
+    }
+    if form == .Curve {
+        let path = g.prims[first]
+        let left = depth.to_f64()
+        let a = tip
+        for k in 1..path.len {
+            let idx = if start { k } else { path.len-1-k }
+            let z = g.pts[path.first+idx]
+            let dist = pcbnew.geom.norm(a,z)
+            if dist > 0.0 && left <= dist {
+                let t = left/dist
+                back = pcbnew.geom.add(a,pcbnew.geom.pt(pcbnew.geom.round((z.x-a.x).to_f64()*t),
+                                                       pcbnew.geom.round((z.y-a.y).to_f64()*t)))
+                break
+            }
+            left -= dist
+            a = z
+        }
+    }
+    -pcbnew.geom.angle_of(back,tip)*57.29577951308232
+}
+
+priv fn line_ending(mut g: pcbnew.geom.Geo, first: u64, it: Item, form: Form, d: Doc, node: u64, start: bool) -> i64 {
+    if node == NONE { return 0 }
+    let style = word(d,node,0)
+    if style != "arrow_open" && style != "arrow" && style != "square" && style != "circle" { return 0 }
+    let len = length(d,node,"length")
+    let width = length(d,node,"width")
+    if len <= 0 { len = if width > 0 { width } else { 5*it.width } }
+    if width <= 0 { width = len }
+    if len <= 0 { return 0 }
+    let stroke = kid(d,node,"stroke")
+    let pen: i64 = if stroke == NONE { 0 } else { length(d,stroke,"width") }
+    let tip = if start { it.at } else { it.end }
+    let deg = ending_angle(g,first,it,form,start,len)
+    let half = width/2
+    let r = std.num.max(0,pen/2)
+    if style == "square" {
+        let _ = g.rect(tip,len/2,half,deg,r)
+    } else if style == "circle" {
+        let from = g.pts.len()
+        for k in 0..32 {
+            let t = k.to_f64()*0.19634954084936207
+            let p = pcbnew.geom.pt(pcbnew.geom.round((len/2).to_f64()*t.cos()),pcbnew.geom.round(half.to_f64()*t.sin()))
+            g.pts.push(pcbnew.geom.add(tip,pcbnew.geom.rotate(p,deg)))
+        }
+        let _ = g.seal(from,r,true,true)
+    } else {
+        let a = pcbnew.geom.add(tip,pcbnew.geom.rotate(pcbnew.geom.pt(-len,-half),deg))
+        let z = pcbnew.geom.add(tip,pcbnew.geom.rotate(pcbnew.geom.pt(-len,half),deg))
+        if style == "arrow_open" {
+            let radius = if pen > 0 { r } else { it.width/2 }
+            let _ = g.seg(a,tip,radius)
+            let _ = g.seg(tip,z,radius)
+        } else {
+            let from = g.pts.len()
+            g.pts.push(a)
+            g.pts.push(tip)
+            g.pts.push(z)
+            let _ = g.seal(from,r,true,true)
+        }
+    }
+    if style == "arrow_open" { return 0 }
+    let depth = if style == "arrow" { len } else { len/2 }
+    std.num.max(0,depth-r)
+}
+
+// Trim along the same chord chain used for collision testing. When the
+// heads cover the whole body only their geometry remains in the span.
+priv fn trim_body(mut g: pcbnew.geom.Geo, body: u64, front: i64, rear: i64) {
+    let p = g.prims[body]
+    let total = 0.0
+    for k in 1..p.len { total += pcbnew.geom.norm(g.pts[p.first+k-1],g.pts[p.first+k]) }
+    let lo = front.to_f64()
+    let hi = total-rear.to_f64()
+    if hi <= lo { return }
+    let from = g.pts.len()
+    let along = 0.0
+    for k in 1..p.len {
+        let a = g.pts[p.first+k-1]
+        let b = g.pts[p.first+k]
+        let distance = pcbnew.geom.norm(a,b)
+        let end = along+distance
+        if distance > 0.0 && end > lo && along < hi {
+            for cut in [std.f64.max(lo,along),std.f64.min(hi,end)] {
+                let t = (cut-along)/distance
+                let q = pcbnew.geom.pt(a.x+pcbnew.geom.round((b.x-a.x).to_f64()*t),
+                                       a.y+pcbnew.geom.round((b.y-a.y).to_f64()*t))
+                if g.pts.len() == from || g.pts[g.pts.len()-1] != q { g.pts.push(q) }
+            }
+        }
+        along = end
+    }
+    if g.pts.len() > from { let _ = g.seal(from,p.r,false,false) }
+}
+
 priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = blank(.Shape, uuid(d, i))
     let s = kid(d, i, "stroke")
@@ -986,6 +1190,14 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.at = got.1
     it.end = got.2
     it.mid = got.3
+    if got.0.form is .Line | .Arc | .Curve {
+        let front = line_ending(mut b.geo,first,it,got.0.form,d,kid(d,i,"start_shape"),true)
+        let rear = line_ending(mut b.geo,first,it,got.0.form,d,kid(d,i,"end_shape"),false)
+        if front > 0 || rear > 0 {
+            trim_body(mut b.geo,first,front,rear)
+            first += 1
+        }
+    }
     it.shapes.push(LayerShape { mask: it.layers, span: pcbnew.geom.Span { first, len: b.geo.prims.len() - first }, size: it.width })
     it.sub = b.shapes.len()
     b.shapes.push(got.0)
@@ -1087,7 +1299,16 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let at = kid(d, i, "attr")
     if at != NONE { z.teardrop = kid(d, at, "teardrop") != NONE }
     z.min_thickness = length(d, i, "min_thickness")
+    z.stroked_fill = b.version < 20250210 && string(d, i, "filled_areas_thickness") != "no"
     let ko = kid(d, i, "keepout")
+    // KiCad's placement token implies a rule area even when disabled.
+    // Without a keepout block the ZONE_SETTINGS defaults survive.
+    if ko == NONE && kid(d, i, "placement") != NONE {
+        z.rule_area = true
+        z.no_tracks = true
+        z.no_vias = true
+        z.no_pads = true
+    }
     if ko != NONE {
         z.rule_area = true
         z.no_tracks = string(d, ko, "tracks") == "not_allowed"
@@ -1112,7 +1333,9 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             let ring: Vec<pcbnew.geom.P> = []
             let from = b.geo.pts.len()
             for p in poly_points(d, j) {
-                let q = place(f, p)
+                // Before FIRST_FP_AFFINE_TRANSFORM footprint zone vertices
+                // were stored in board coordinates, unlike pads and lines.
+                let q = if f.fp != NONE && b.version < 20260616 { p } else { place(f, p) }
                 ring.push(q)
                 b.geo.pts.push(q)
             }
@@ -1286,7 +1509,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     if head(d, 0) != "kicad_pcb" { fail Bad { why: "not a KiCad board" } }
     let b = Board {
         geo: pcbnew.geom.Geo.new(), items: [], pads: [], vias: [], zones: [], texts: [], shapes: [], fps: []
-        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], vars: Map.new(), names: [], stack: [], copper_z: []
+        nets: [Net { name: "" }], net_ids: Map.new(), groups: [], sheet_vars: Map.new(), vars: Map.new(), names: [], stack: [], copper_z: []
         setup: Setup { severities: Map.new(), exclusions: [] }
     }
     // A plain (xy x y) tuple occupies four nodes. Reserve for large
@@ -1370,10 +1593,32 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                 it.at = point(d, kid(d, j, "at"))
                 it.layers = mask_of(d, j, copper_mask(b.copper))
                 it.end = it.at
+                // Keep the oriented symbol envelope out of the copper index.
+                // This approximates the ink at gaps between barcode modules.
+                if h == "barcode" && string(d,j,"text") != "" {
+                    let size = point(d,kid(d,j,"size"))
+                    it.deg = num_at(d,arg(d,kid(d,j,"at"),2))
+                    if size.x > 0 && size.y > 0 {
+                        it.visual = one(b.geo.prims.len())
+                        let _ = b.geo.rect(it.at,size.x/2,size.y/2,it.deg,0)
+                        b.has_barcodes = true
+                    }
+                }
                 let _ = put(mut b, move it)
-            } else if h == "group" || (h == "generated" && string(d, j, "type") == "tuning_pattern") {
-                let tuning = h == "generated"
-                let g = Group { name: if tuning { string(d, j, "name") } else { word(d, j, 0) }, tuning, members: [] }
+            } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack")) {
+                let generated = h == "generated"
+                let tuning = generated && string(d, j, "type") == "tuning_pattern"
+                let g = Group { name: if generated { string(d, j, "name") } else { word(d, j, 0) }, tuning, members: [] }
+                if generated && !tuning {
+                    let it = blank(.Other, uuid(d, j))
+                    let origin = kid(d, j, "origin")
+                    if origin != NONE { it.at = point(d, kid(d, origin, "xy")) }
+                    it.end = it.at
+                    it.layers = mask_of(d, j, copper_mask(b.copper))
+                    g.stack_item = put(mut b, move it)
+                    g.start_layer = layer_id(string(d, j, "start_layer"))
+                    g.end_layer = layer_id(string(d, j, "end_layer"))
+                }
                 let m = kid(d, j, "members")
                 if m != NONE {
                     let k = m + 2
@@ -1389,6 +1634,13 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
         }
         j = d.n[j].after
     }
+    let paper = kid(d, 0, "paper")
+    if paper != NONE {
+        let size = page_size(d, paper)
+        let portrait = flag(d, paper, "portrait")
+        b.paper_width = if portrait { size.1 } else { size.0 }
+        b.paper_height = if portrait { size.0 } else { size.1 }
+    }
     let tb = kid(d, 0, "title_block")
     if tb != NONE {
         b.vars.insert("TITLE", string(d, tb, "title"))
@@ -1401,14 +1653,65 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
             c = d.n[c].after
         }
     }
+    // The drawing sheet sees the title block and project variables,
+    // but not board properties used by PCB text.
+    b.sheet_vars = b.vars.clone()
     let pj: u64 = 2
     while pj < d.n[0].after {
         // The project's own variables are read later and win over these.
-        if d.n[pj].list && head(d, pj) == "property" { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
+        if d.n[pj].list && head(d, pj) == "property" && !title_field(word(d, pj, 0)) { b.vars.insert(word(d, pj, 0), word(d, pj, 1)) }
         pj = d.n[pj].after
     }
     letter(mut b, false)
+    // Preserve the net numbering of routed items. Chains can also name
+    // members without any local copper.
+    let chains = kid(d, 0, "net_chains")
+    if chains != NONE {
+        let c = chains + 2
+        while c < d.n[chains].after {
+            if d.n[c].list && head(d, c) == "net_chain" {
+                let name = string(d, c, "name")
+                let members = kid(d, c, "members")
+                if members != NONE && !name.is_empty() {
+                    let m = members + 2
+                    while m < d.n[members].after {
+                        if d.n[m].list && head(d, m) == "net" {
+                            let id = net_id(mut b, word(d, m, 0))
+                            if id != 0 { b.nets[id].chain = name.clone() }
+                        }
+                        m = d.n[m].after
+                    }
+                }
+            }
+            c = d.n[c].after
+        }
+    }
     Built { board:move b,src:move d.src,nodes:move d.n }
+}
+
+// Drawing sheet coordinates use page dimensions rounded to whole mils.
+priv fn page_size(d: Doc, p: u64) -> (i64, i64) {
+    let size: (i64, i64) = match word(d, p, 0) {
+        "A5" => (210000000, 148000000)
+        "A3" => (420000000, 297000000)
+        "A2" => (594000000, 420000000)
+        "A1" => (841000000, 594000000)
+        "A0" => (1189000000, 841000000)
+        "A" | "USLetter" => (279400000, 215900000)
+        "B" | "USLedger" => (431800000, 279400000)
+        "C" => (558800000, 431800000)
+        "D" => (863600000, 558800000)
+        "E" => (1117600000, 863600000)
+        "USLegal" => (355600000, 215900000)
+        "User" => (len_at(d, arg(d, p, 1)), len_at(d, arg(d, p, 2)))
+        _ => (297000000, 210000000)
+    }
+    ((size.0 + 12700) / 25400 * 25400, (size.1 + 12700) / 25400 * 25400)
+}
+
+pub fn sheet_field(b: Board, key: str) -> str {
+    let .Some(v) = b.sheet_vars.get_view(key) else { return "" }
+    expand_text(b, NONE, 0, v.to_owned(), 0, true)
 }
 
 // ---- text ----
@@ -1426,6 +1729,10 @@ pub fn shown(b: Board, i: u64) -> str {
 }
 
 priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
+    expand_text(b, fp, layers, text, depth, false)
+}
+
+priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet: bool) -> str {
     if !text.contains("{") || depth > 8 { return text.clone() }
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -1448,7 +1755,13 @@ priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
         let key: view str = text[open..e]
         let got: Option<str> = .None
         if open == i + 2 {
-            got = variable(b, fp, layers, key.to_owned(), depth)
+            if sheet {
+                if b.sheet_vars.get_view(key) is .Some(v) {
+                    got = .Some(expand_text(b, NONE, 0, v.to_owned(), depth + 1, true))
+                }
+            } else {
+                got = variable(b, fp, layers, key.to_owned(), depth)
+            }
         } else {
             for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } }
             if key == "return" { got = .Some("\n") }
@@ -1457,6 +1770,13 @@ priv fn expand(b: Board, fp: u64, layers: u64, text: str, depth: u64) -> str {
         i = e + 1
     }
     out.to_str() ?? ""
+}
+
+// BOARD::ResolveTextVar queries the title block before project and cached
+// variables, even when the board has no title_block section.
+priv fn title_field(key: str) -> bool {
+    key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" ||
+        (key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9')
 }
 
 priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option<str> {
@@ -1479,10 +1799,9 @@ priv fn variable(b: Board, fp: u64, layers: u64, key: str, depth: u64) -> Option
     if key == "VARIANT" || key == "VARIANT_DESC" { return .Some("") }
     // Title block fields that are not in the file are empty. The clock is not read here:
     // a drawn date changes from day to day in KiCad as well, so it stands in with its length.
-    if key == "TITLE" || key == "ISSUE_DATE" || key == "REVISION" || key == "COMPANY" { return .Some("") }
+    if title_field(key) { return .Some("") }
     if key == "CURRENT_DATE" { return .Some("2000-01-01") }
     if key == "CURRENT_TIME_HH_MM_SS" || key == "CURRENT_TIME_LOCALE" { return .Some("00:00:00") }
-    if key.len() == 8 && key.starts_with("COMMENT") && key.byte(7) >= '1' && key.byte(7) <= '9' { return .Some("") }
     .None
 }
 
@@ -1586,9 +1905,18 @@ priv fn mm_field(v: view std.json.Value, key: str, old: i64) -> i64 {
 /// Reads the design rules and severities out of a `.kicad_pro`.
 pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let root = std.json.Value.parse(json)?
+    if root.get_view("pcbnew") is .Some(pcb) {
+        if pcb.get_view("page_layout_descr_file") is .Some(file) {
+            b.custom_sheet = !(file.as_str() ?? "").is_empty()
+        }
+    }
     if root.get_view("text_variables") is .Some(v) {
         if v is .Object { keys, values } {
-            for i in 0..keys.len() { b.vars.insert(keys[i].clone(), values[i].as_str() ?? "") }
+            for i in 0..keys.len() {
+                let value = values[i].as_str() ?? ""
+                b.sheet_vars.insert(keys[i].clone(), value.clone())
+                if !title_field(keys[i]) { b.vars.insert(keys[i].clone(), move value) }
+            }
             letter(mut b, true)
         }
     }
@@ -1718,4 +2046,35 @@ priv fn marker_key(marker: view std.json.Value) -> Option<str> {
     }
     let layer = if marker.get_view("layer") is .Some(l) { (l.as_str() ?? "").replace("BL_", "").replace("_", ".") } else { "" }
     .Some(exclusion_key(exclusion_rule(code.as_str() ?? ""), x, y, ids, layer))
+}
+
+/// Import legacy .pro text variables when there is no modern project.
+/// KiCad reads consecutive numeric keys starting at 1, stopping at a gap.
+pub fn read_legacy_variables(mut b: Board, ini: str) {
+    let rows: Map<u64, str> = Map.new()
+    let active = false
+    for raw_line in ini.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("[") {
+            active = line == "[text_variables]"
+            continue
+        }
+        if !active { continue }
+        let eq: u64 = 0
+        while eq < line.len() && line.byte(eq) != '=' { eq += 1 }
+        if eq == line.len() { continue }
+        let n = std.num.parse_u64(line[0..eq].trim()) ?? 0
+        if n > 0 { rows.insert(n, "${line[eq + 1..line.len()]}") }
+    }
+    let i: u64 = 1
+    while rows.contains(i) {
+        let row = rows.get(i) ?? ""
+        let pair = row.split(":")
+        if pair.len() == 2 {
+            b.sheet_vars.insert(pair[0].clone(), pair[1].clone())
+            if !title_field(pair[0]) { b.vars.insert(pair[0].clone(), pair[1].clone()) }
+        }
+        i += 1
+    }
+    if i > 1 { letter(mut b, true) }
 }

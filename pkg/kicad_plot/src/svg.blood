@@ -1,0 +1,362 @@
+/// Writes a drawing list as KiCad's SVG plotter does.
+namespace kicad_plot
+
+pub struct SvgPage {
+    pub name: str
+    pub creator: str
+    pub date: str
+    /// View box in internal units.
+    pub view: Box
+}
+
+fn hex2(mut out: std.bytes.Bytes, v: f64) {
+    let digits = "0123456789ABCDEF"
+    let n = (255.0 * v).to_u64()
+    out.push_byte(digits.byte(n / 16 % 16))
+    out.push_byte(digits.byte(n % 16))
+}
+
+fn push_color(mut out: std.bytes.Bytes, c: Color) {
+    out.push_byte('#')
+    hex2(mut out, c.r)
+    hex2(mut out, c.g)
+    hex2(mut out, c.b)
+}
+
+fn push_xml(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '<' { out.push_str("&lt;") } else if c == '>' { out.push_str("&gt;") } else if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '\r' { out.push_str("&#xD;") } else { out.push_byte(c) }
+    }
+}
+
+struct Svg {
+    out: std.bytes.Bytes
+    unit: f64
+    style: Option<(Pen, bool)>
+    dash_ratio: f64
+    gap_ratio: f64
+}
+
+fn same_pen(a: Pen, b: Pen) -> bool {
+    a.width == b.width && a.dash == b.dash && a.color.r == b.color.r && a.color.g == b.color.g &&
+        a.color.b == b.color.b && a.color.a == b.color.a
+}
+
+fn Svg.num(mut s: Svg, v: f64) { push_fixed(mut s.out, v, 4) }
+
+fn Svg.xy(mut s: Svg, x: f64, y: f64, sep: str) {
+    s.num(x * s.unit)
+    s.out.push_str(sep)
+    s.num(y * s.unit)
+}
+
+fn Svg.pt(mut s: Svg, p: P, sep: str) { s.xy(p.x.to_f64(), p.y.to_f64(), sep) }
+
+fn Svg.dashes(mut s: Svg, pen: Pen) {
+    if pen.dash == SOLID || pen.dash > DASHDOTDOT {
+        s.out.push_str("stroke-dasharray:none;")
+        return
+    }
+    let w = pen.width.to_f64() * s.unit
+    let dash = std.f64.max(s.dash_ratio - 1.0, 1.0) * w
+    let dot = 0.2 * w
+    let gap = std.f64.max(s.gap_ratio + 1.0, 1.0) * w
+    let marks: Vec<f64> = if pen.dash == DASHED { [dash, gap] } else if pen.dash == DOTTED { [dot, gap] } else if pen.dash == DASHDOT {
+        [dash, gap, dot, gap]
+    } else { [dash, gap, dot, gap, dot, gap] }
+    s.out.push_str("stroke-dasharray:")
+    for i in 0..marks.len() {
+        if i > 0 { s.out.push_byte(',') }
+        push_fixed(mut s.out, marks[i], if pen.dash == DASHED { 4 } else { 6 })
+    }
+    s.out.push_byte(';')
+}
+
+fn Svg.body(mut s: Svg, pen: Pen, fill: bool, extra: str) {
+    s.out.push_str("style=\"")
+    if fill {
+        s.out.push_str("fill:")
+        push_color(mut s.out, pen.color)
+        s.out.push_str("; fill-opacity:")
+        s.num(pen.color.a)
+        s.out.push_str("; ")
+    } else {
+        s.out.push_str("fill:none; ")
+    }
+    if pen.width <= 0 {
+        s.out.push_str("stroke:none;")
+    } else {
+        s.out.push_str("\nstroke:")
+        push_color(mut s.out, pen.color)
+        s.out.push_str("; stroke-width:")
+        s.num(pen.width.to_f64() * s.unit)
+        s.out.push_str("; stroke-opacity:")
+        s.num(pen.color.a)
+        s.out.push_str("; \nstroke-linecap:round; stroke-linejoin:round;")
+        s.dashes(pen)
+    }
+    s.out.push_str(extra)
+    s.out.push_byte('"')
+}
+
+// Opens a new styled group when the style is not the current one.
+fn Svg.set(mut s: Svg, pen: Pen, fill: bool) {
+    if s.style is .Some(now) {
+        let (p, f) = now
+        if f == fill && same_pen(p, pen) { return }
+    }
+    s.out.push_str("</g>\n<g ")
+    s.body(pen, fill, "")
+    s.out.push_str(">\n")
+    s.style = .Some((pen, fill))
+}
+
+fn Svg.path(mut s: Svg, pts: [P]) {
+    for i in 0..pts.len() {
+        s.out.push_str(if i == 0 { "<path d=\"M" } else { "L" })
+        s.pt(pts[i], " ")
+        s.out.push_byte('\n')
+    }
+    s.out.push_str("\" />\n")
+}
+
+fn Svg.poly(mut s: Svg, pts: [P], pen: Pen, fill: bool) {
+    s.out.push_str("<path ")
+    s.body(pen, fill, if fill { "fill-rule:evenodd;" } else { "fill:none" })
+    s.out.push_str("\nd=\"M ")
+    let n = pts.len()
+    for i in 0..(n - 1) {
+        s.pt(pts[i], ",")
+        s.out.push_byte('\n')
+    }
+    let last = pts[n - 1]
+    if last.x == pts[0].x && last.y == pts[0].y {
+        s.out.push_str("Z\" /> \n")
+    } else {
+        s.pt(last, ",")
+        s.out.push_str("\n\" /> \n")
+    }
+}
+
+fn Svg.rect(mut s: Svg, a: P, b: P, pen: Pen, fill: bool) {
+    s.set(pen, fill)
+    let r = box_of(a, b)
+    let x0 = r.x.to_f64() * s.unit
+    let y0 = r.y.to_f64() * s.unit
+    let w = r.right().to_f64() * s.unit - x0
+    let h = r.bottom().to_f64() * s.unit - y0
+    if w == 0.0 || h == 0.0 {
+        let names = [" y1=\"", " x2=\"", " y2=\""]
+        let v = [y0, x0 + w, y0 + h]
+        s.out.push_str("<line x1=\"")
+        s.num(x0)
+        for i in 0..names.len() {
+            s.out.push_byte('"')
+            s.out.push_str(names[i])
+            s.num(v[i])
+        }
+        s.out.push_str("\" />\n")
+        return
+    }
+    s.out.push_str("<rect x=\"")
+    push_fixed(mut s.out, x0, 6)
+    s.out.push_str("\" y=\"")
+    push_fixed(mut s.out, y0, 6)
+    s.out.push_str("\" width=\"")
+    push_fixed(mut s.out, w, 6)
+    s.out.push_str("\" height=\"")
+    push_fixed(mut s.out, h, 6)
+    s.out.push_str("\" rx=\"0.000000\" />\n")
+}
+
+fn Svg.circle(mut s: Svg, at: P, d: i64, pen: Pen, fill: bool) {
+    let r = d.to_f64() / 2.0
+    s.set(pen, fill)
+    if !fill && d < pen.width { r += pen.width.to_f64() / 2.0 }
+    s.out.push_str("<circle cx=\"")
+    s.num(at.x.to_f64() * s.unit)
+    s.out.push_str("\" cy=\"")
+    s.num(at.y.to_f64() * s.unit)
+    s.out.push_str("\" r=\"")
+    s.num(r * s.unit)
+    s.out.push_str("\" /> \n")
+}
+
+priv const TAU: f64 = 6.283185307179586
+priv const HALF_TURN: f64 = 3.141592653589793
+
+fn Svg.arc(mut s: Svg, at: PF, radius: f64, start: f64, sweep: f64, pen: Pen, fill: bool) {
+    if radius <= 0.0 {
+        s.circle(P { x: at.x.to_i64(), y: at.y.to_i64() }, pen.width, Pen { width: 0, ..pen }, true)
+        return
+    }
+    let a = -start
+    let b = a - sweep
+    if b < a {
+        let t = a
+        a = b
+        b = t
+    }
+    let r = radius * s.unit
+    let cx = at.x * s.unit
+    let cy = at.y * s.unit
+    let p = spin(PF { x: r, y: 0.0 }, a)
+    let q = spin(PF { x: r, y: 0.0 }, b)
+    let t1 = a * HALF_TURN / 180.0
+    let t2 = b * HALF_TURN / 180.0
+    if t1 < 0.0 { t1 += TAU }
+    if t2 < 0.0 { t2 += TAU }
+    if t2 < t1 { t2 += TAU }
+    let large = std.f64.abs(t2 - t1) > HALF_TURN
+    for pass in 0..2 {
+        if pass == 0 && !fill { continue }
+        s.set(if pass == 0 { Pen { width: 0, ..pen } } else { pen }, pass == 0)
+        s.out.push_str("<path d=\"M")
+        s.num(p.x + cx)
+        s.out.push_byte(' ')
+        s.num(p.y + cy)
+        s.out.push_str(" A")
+        s.num(r)
+        s.out.push_byte(' ')
+        s.num(r)
+        s.out.push_str(if large { " 0.0 1 0 " } else { " 0.0 0 0 " })
+        s.num(q.x + cx)
+        s.out.push_byte(' ')
+        s.num(q.y + cy)
+        if pass == 0 {
+            s.out.push_str(" L ")
+            s.num(cx)
+            s.out.push_byte(' ')
+            s.num(cy)
+            s.out.push_str(" Z")
+        }
+        s.out.push_str("\" />\n")
+    }
+}
+
+fn Svg.text(mut s: Svg, t: Label, pen: Pen, mut font: Font) {
+    s.set(pen, false)
+    let y = t.at.y + (if t.vjust == MID { t.h / 2 } else if t.vjust == LOW { t.h } else { 0 })
+    let width = size_of(font.limits(t.text, if t.mirror { -t.w } else { t.w }, t.h, pen.width, t.italic).x)
+    if t.angle != 0.0 {
+        s.out.push_str("<g transform=\"rotate(")
+        push_fixed(mut s.out, -t.angle, 6)
+        s.out.push_byte(' ')
+        s.pt(t.at, " ")
+        s.out.push_str(")\">\n")
+    }
+    s.out.push_str("<text x=\"")
+    s.num(t.at.x.to_f64() * s.unit)
+    s.out.push_str("\" y=\"")
+    s.num(y.to_f64() * s.unit)
+    s.out.push_str("\"\n")
+    if t.mirror {
+        s.out.push_str("transform=\"scale(-1 1) translate(")
+        push_fixed(mut s.out, -2.0 * (t.at.x.to_f64() * s.unit), 6)
+        s.out.push_str(" 0)\"\n")
+    }
+    s.out.push_str("textLength=\"")
+    s.num(width.to_f64() * s.unit)
+    s.out.push_str("\" font-size=\"")
+    s.num((t.w * 4 / 3).to_f64() * s.unit)
+    s.out.push_str("\" lengthAdjust=\"spacingAndGlyphs\"\ntext-anchor=\"")
+    s.out.push_str(if t.hjust == LOW { "start" } else if t.hjust == MID { "middle" } else { "end" })
+    s.out.push_str("\" opacity=\"0\" stroke-opacity=\"0\">")
+    push_xml(mut s.out, t.text)
+    s.out.push_str("</text>\n")
+    if t.angle != 0.0 { s.out.push_str("</g>\n") }
+    s.out.push_str("<g class=\"stroked-text\"><desc>")
+    push_xml(mut s.out, t.text)
+    s.out.push_str("</desc>\n")
+    for q in font.strokes(t, pen.width) { s.path([q.a, q.b]) }
+    s.out.push_str("</g>")
+}
+
+fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    let set = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let a = data[i].to_u64()
+        let b = if i + 1 < data.len() { data[i + 1].to_u64() } else { 0 }
+        let c = if i + 2 < data.len() { data[i + 2].to_u64() } else { 0 }
+        let v = a * 65536 + b * 256 + c
+        for k in 0..4 {
+            let shift: u64 = if k == 0 { 262144 } else if k == 1 { 4096 } else if k == 2 { 64 } else { 1 }
+            out.push_byte(if k > data.len() - i { '=' } else { set.byte(v / shift % 64) })
+            n += 1
+            if n % 64 == 0 { out.push_byte('\n') }
+        }
+        i += 3
+    }
+}
+
+/// The whole SVG file for one page.
+pub fn write_svg(c: Canvas, page: SvgPage, mut font: Font) -> std.bytes.Bytes {
+    let s = Svg {
+        out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / c.per_mm, style: .None
+        dash_ratio: c.dash_ratio, gap_ratio: c.gap_ratio
+    }
+    s.out.push_str("<?xml version=\"1.0\" standalone=\"no\"?>\n <!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \n \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"> \n<svg\n  xmlns:svg=\"http://www.w3.org/2000/svg\"\n  xmlns=\"http://www.w3.org/2000/svg\"\n  xmlns:xlink=\"http://www.w3.org/1999/xlink\"\n  xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\"\n  version=\"1.1\"\n  width=\"")
+    let w = page.view.w.to_f64() * s.unit
+    let h = page.view.h.to_f64() * s.unit
+    s.num(w)
+    s.out.push_str("mm\" height=\"")
+    s.num(h)
+    s.out.push_str("mm\" viewBox=\"")
+    s.xy(page.view.x.to_f64(), page.view.y.to_f64(), " ")
+    s.out.push_byte(' ')
+    s.num(w)
+    s.out.push_byte(' ')
+    s.num(h)
+    s.out.push_str("\">\n<title>SVG Image created as ")
+    push_xml(mut s.out, page.name)
+    s.out.push_str(" date ")
+    s.out.push_str(page.date)
+    s.out.push_str(" </title>\n  <desc>Image generated by ")
+    push_xml(mut s.out, page.creator)
+    s.out.push_str(" </desc>\n<g style=\"fill:#000000; fill-opacity:1.0000;stroke:#000000; stroke-opacity:1.0000;\nstroke-linecap:round; stroke-linejoin:round;\"\n transform=\"translate(0 0) scale(1 1)\">\n")
+    for op in c.ops {
+        match op.shape {
+            .Path(pts) => {
+                s.set(op.pen, false)
+                s.path(pts)
+            }
+            .Poly(pts) => s.poly(pts, op.pen, op.fill),
+            .Rect(a, b) => s.rect(a, b, op.pen, op.fill),
+            .Circle(at, d) => s.circle(at, d, op.pen, op.fill),
+            .Arc(at, r, a, d) => s.arc(at, r, a, d, op.pen, op.fill),
+            .Bezier(a, b, e, d) => {
+                s.set(op.pen, false)
+                s.out.push_str("<path d=\"M")
+                s.pt(a, ",")
+                s.out.push_str(" C")
+                s.pt(b, ",")
+                s.out.push_byte(' ')
+                s.pt(e, ",")
+                s.out.push_byte(' ')
+                s.pt(d, ",")
+                s.out.push_str("\" />\n")
+            }
+            .Text(t) => s.text(t, op.pen, mut font),
+            .Image(at, size, png) => {
+                s.out.push_str("<image x=\"")
+                push_fixed(mut s.out, at.x.to_f64() * s.unit, 6)
+                s.out.push_str("\" y=\"")
+                push_fixed(mut s.out, at.y.to_f64() * s.unit, 6)
+                s.out.push_str("\" xlink:href=\"data:image/png;base64,")
+                push_base64(mut s.out, png)
+                s.out.push_str("\"\npreserveAspectRatio=\"none\" width=\"")
+                s.num(size.x * s.unit)
+                s.out.push_str("\" height=\"")
+                s.num(size.y * s.unit)
+                s.out.push_str("\" />")
+            }
+        }
+    }
+    s.out.push_str("</g> \n</svg>\n")
+    s.out
+}

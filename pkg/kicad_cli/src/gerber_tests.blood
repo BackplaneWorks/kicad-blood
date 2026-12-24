@@ -64,8 +64,10 @@ test "gerber x2 edge cuts and copper" {
 
     let layers = ["F.Cu", "Edge.Cuts"]
     let job = kicad_cli.gerber.export_gbrjob(b, layers, true)
-    assert job.contains("\"X\": 50.000")
-    assert job.contains("\"Y\": 30.000")
+    let edges = kicad_cli.model.board_edge_bbox(b)
+    assert edges.max_x - edges.min_x == 50000000
+    assert job.contains("\"X\": 50.1000")
+    assert job.contains("\"Y\": 30.1000")
     assert job.contains("\"LayerNumber\": 2")
 }
 
@@ -124,8 +126,11 @@ test "pad margins, fractional radii and rotated custom polygon" {
     let opts = kicad_cli.gerber.default_options()
     let g = kicad_cli.gerber.export_layer_gerber(b, "F.Cu", opts)
     assert g.contains("RoundRect,0.250000X")
-    assert g.contains("G36*\nX10000000Y-13000000D02*\nX10000000Y-11000000D01*\nX11000000Y-12000000D01*")
-    assert g.contains("C,0.120000*%")
+    assert g.contains("%AMFreePoly11*")
+    assert g.contains("%ADD11FreePoly11*%")
+    assert g.contains("D11*\nX10000000Y-12000000D03*")
+    assert !g.contains("G36*")
+    assert g.contains("1.060000,0.000000")
     assert kicad_cli.gerber.export_layer_gerber(b, "F.Mask", opts).contains("C,2.000000*%")
     assert kicad_cli.gerber.export_layer_gerber(b, "F.Paste", opts).contains("C,0.800000*%")
 }
@@ -179,4 +184,87 @@ test "via layer spans and per-side tenting override board defaults" {
     assert !back.contains("X5000000Y-6000000D03*")
     assert kicad_cli.gerber.x2_file_function("In15.Cu", 18) == "Copper,L16,Inr"
     assert kicad_cli.gerber.protel_extension("In15.Cu", 18) == "g15"
+}
+
+test "profile rounded rectangle and nanometre arc centre snapping" {
+    let b = kicad_cli.model.parse_board(r#"(kicad_pcb
+      (gr_rect (start 86 82) (end 92 85) (radius 1) (stroke (width 0.1)) (fill no) (layer "Edge.Cuts"))
+      (gr_arc (start 30 33) (mid 30.8787 30.8787) (end 33 30) (stroke (width 0.05)) (layer "Edge.Cuts")))"#, "profile")
+    let g = kicad_cli.gerber.export_layer_gerber(b, "Edge.Cuts", kicad_cli.gerber.default_options())
+    assert g.contains("X33000000Y-30000000I3000070J-70D01*")
+    assert g.contains("X87000000Y-82000000I1000000J0D01*")
+    assert g.contains("X92000000Y-83000000I0J-1000000D01*")
+    assert g.contains("X91000000Y-85000000I-1000000J0D01*")
+    assert g.contains("X86000000Y-84000000I0J1000000D01*")
+}
+
+test "curved mask contours stay continuous and pad fabrication properties set X2 functions" {
+    let b = kicad_cli.model.parse_board(r#"(kicad_pcb
+      (gr_poly (pts (xy 130.5 116.5)
+        (arc (start 130.5 113) (mid 129.474874 110.525126) (end 127 109.5))
+        (xy 123.5 109.5) (xy 123.5 116.5)) (fill yes) (layer "F.Mask"))
+      (footprint "Test" (at 1 2)
+        (pad "1" smd rect (at 1 2) (size 1 2) (layers "F.Cu") (property pad_prop_heatsink))
+        (pad "2" connect circle (at 3 2) (size 1 1) (layers "F.Cu"))))"#, "arc")
+    let opts = kicad_cli.gerber.default_options()
+    let mask = kicad_cli.gerber.export_layer_gerber(b, "F.Mask", opts)
+    assert mask.contains("X130500000Y-113000000D01*\nG75*\nG03*\nX127000000Y-109500000I-3500000J0D01*")
+    let copper = kicad_cli.gerber.export_layer_gerber(b, "F.Cu", opts)
+    assert copper.contains("%TA.AperFunction,ConnectorPad*%")
+    assert copper.contains("%TA.AperFunction,HeatsinkPad*%")
+}
+
+test "Gerber uses KiCad height-first fonts, upright fields and matching cached contours" {
+    let b = kicad_cli.model.parse_board(r#"(kicad_pcb
+      (gr_text "U202" (at 52.989 90.575 0) (layer "F.SilkS")
+        (effects (font (size 1 0.65) (thickness 0.15)))
+        (render_cache "old" 0 (polygon (pts (xy 9 1) (xy 9 2) (xy 8 1)))))
+      (gr_text "outline" (at 1 2 0) (layer "F.SilkS")
+        (render_cache "outline" 0 (polygon (pts (xy 1 2) (xy 1 3) (xy 2 3)))))
+      (footprint "Test" (at 1 2 90)
+        (property "Reference" "R1" (at 1 0 180) (layer "F.SilkS"))
+        (fp_text user "test" (at 2 0 180) (unlocked yes) (layer "F.SilkS"))))"#, "silk")
+    assert b.footprints[0].texts[0].angle_mdeg == 0
+    assert b.footprints[0].texts[1].angle_mdeg == 180000
+    let g = kicad_cli.gerber.export_layer_gerber(b, "F.SilkS", kicad_cli.gerber.default_options())
+    assert g.contains("X51874713Y-90029819D02*\nX51874713Y-90839342D01*")
+    assert g.contains("G36*\nX1000000Y-2000000D02*")
+    assert !g.contains("X9000000Y-1000000D02*")
+}
+
+test "X2 project and pad attributes distinguish copper sides, inner layers and mask" {
+    let b = kicad_cli.model.parse_board(r#"(kicad_pcb
+        (title_block (rev "A"))
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (footprint "Test" (at 0 0) (property "Reference" "H1")
+          (pad "1" thru_hole circle (at 1 1) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask"))
+          (pad "" smd circle (at 2 2) (size 1 1) (layers "F.Cu"))))"#, "fm1_main")
+    let opts = kicad_cli.gerber.default_options()
+    let front = kicad_cli.gerber.export_layer_gerber(b, "F.Cu", opts)
+    assert front.contains("%TF.ProjectId,fm1_main,666d315f-6d61-4696-9e2e-6b696361645f,A*%")
+    assert front.contains("%TO.P,H1,1*%\n%TO.N,N/C*%")
+    assert front.contains("%TO.P,H1,*%\n%TO.N,*%")
+    let inner = kicad_cli.gerber.export_layer_gerber(b, "In1.Cu", opts)
+    assert inner.contains("%TO.C,H1*%") && !inner.contains("%TO.P,")
+    let mask = kicad_cli.gerber.export_layer_gerber(b, "F.Mask", opts)
+    assert mask.contains("%TO.C,H1*%") && !mask.contains("%TO.N,")
+    opts.netlist = false
+    assert !kicad_cli.gerber.export_layer_gerber(b, "F.Mask", opts).contains("%TO.")
+}
+
+test "job uses project classes, stack colors, and controlled impedance data" {
+    let b = kicad_cli.model.parse_board(r##"(kicad_pcb
+      (setup (stackup
+        (layer "F.Mask" (type "Top Solder Mask") (color "#aB12FF80") (thickness 0.01524))
+        (layer "F.Cu" (type "copper") (thickness 0.035))
+        (layer "dielectric 1" (type "core") (material "FR4") (epsilon_r 4.3) (thickness 1.5))
+        (layer "B.Cu" (type "copper") (thickness 0.035))
+        (dielectric_constraints yes))))"##, "sample")
+    let project = r#"{"net_settings":{"classes":[{"name":"Default","clearance":0.31},{"name":"fine","clearance":0.12}]}}"#
+    let job = kicad_cli.gerber.job_with_project(b, ["F.Mask"], true, project)
+    assert job.contains("R171G18B255")
+    assert job.contains("\"DielectricConstant\":\"4.3\"")
+    assert job.contains("\"TrackToTrack\":0.1200")
+    assert job.contains("\"PadToPad\":0.3100")
+    assert job.contains("SolderMask,Top")
 }

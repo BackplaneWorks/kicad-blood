@@ -60,7 +60,7 @@ fn read(path: &Path) -> Result<Sexpr, String> {
 }
 
 /// The libraries in a project's own `sym-lib-table` or `fp-lib-table`: name and resolved path.
-fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
+pub fn table(dir: &Path, file: &str) -> Vec<(String, PathBuf)> {
     let Ok(root) = read(&dir.join(file)) else { return vec![] };
     let uri = |l: &Sexpr| {
         let raw = l.get("uri")?.arg(0);

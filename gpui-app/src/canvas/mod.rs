@@ -2,9 +2,12 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
+mod review;
 mod text;
 pub use paint::{Prepared, capture_png, prepare};
 pub use presence::Presence;
+pub(crate) use review::REVIEW_LAYER;
+pub use review::{Review, ReviewCallout, ReviewNet};
 /// Newstroke advance in multiples of the requested text height.
 pub use text::text_width;
 mod view;
@@ -41,6 +44,10 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+
+/// Generated footprint labels keep the pad ID for picking and selection.
+/// Their display layer lets the painter contrast them against the pad fill.
+pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise
 /// (KiCad rotation). A zero stroke on a closed contour requests solid fill.
@@ -134,6 +141,8 @@ pub struct Scene {
     pub markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
+    /// What someone is asked to look at. Everything else is dimmed.
+    pub review: Option<Arc<Review>>,
     pub colors: HashMap<i32, u32>,
 }
 impl Scene {

@@ -1,0 +1,115 @@
+namespace kicad_ipc
+
+/// Never forward protocol or caller identity fields as rendering options.
+priv fn review_options(v: std.json.Value) -> std.json.Value {
+    if v.get_view("spec").is_some() { return v.get("spec") ?? std.json.Value.Null }
+    let obj = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match keys[i] {
+                "actor" | "actor_id" | "is_human" | "doc_id" | "if_revision" | "since_revision" | "wait_ms" => {},
+                _ => obj.push(keys[i], values[i]),
+            }
+        }
+    }
+    obj.finish()
+}
+
+priv fn check_review(spec: std.json.Value) -> str {
+    if !spec.is_object() { return "spec must be a JSON object" }
+    for key in ["width", "height"] {
+        if spec.get_view(key).is_some() && (ju(spec,key) == 0 || ju(spec,key) > 8192) { return "$key must be 1..8192" }
+    }
+    if ju(spec,"width") * ju(spec,"height") > 33554432 { return "review view exceeds 32 megapixels" }
+    if spec.get_view("dim_others") is .Some(v) {
+        let dim = v.as_f64() ?? -1.0
+        if dim < 0.0 || dim > 1.0 { return "dim_others must be between 0 and 1" }
+    }
+    for key in ["nets", "refs", "layers"] {
+        if spec.get_view(key) is .Some(value) {
+            if value.as_str().is_some() { continue }
+            if !value.is_array() { return "$key must be a string or an array of strings" }
+            for i in 0..value.len() {
+                if value.at_view(i) is .Some(el) && el.as_str().is_none() { return "$key must contain strings" }
+            }
+        }
+    }
+    ""
+}
+
+priv fn review_state(d: Open, c: Call, ok: bool) -> Reply {
+    let seq = kicad_doc.sequence(d.src.doc)
+    let path = std.json.encode(d.path)
+    let actor = std.json.encode(d.review_actor)
+    answer(c, "{\"ok\":$ok,\"doc_id\":$path,\"seq\":$seq,\"revision\":${d.review_revision},\"actor\":$actor,\"spec\":${d.review_spec}}")
+}
+
+priv fn review_focus(mut d: Open, c: Call, rpc: str, v: std.json.Value, mut again: u64) -> Reply {
+    for key in ["if_revision", "since_revision", "wait_ms"] {
+        if v.get_view(key) is .Some(n) && n.as_u64().is_none() { return refuse(BAD, "$key must be a nonnegative integer") }
+    }
+    if rpc == "GetReviewFocus" {
+        let until = c.arrived + std.num.min(ju(v,"wait_ms"), MAX_WAIT)
+        if v.get_view("since_revision").is_some() && ju(v,"since_revision") == d.review_revision && until > c.now {
+            again = until
+        }
+        return review_state(d, c, true)
+    }
+    if v.get_view("if_revision").is_some() && ju(v,"if_revision") != d.review_revision {
+        return review_state(d, c, false)
+    }
+    let json = "null"
+    if rpc == "SetReviewFocus" {
+        let spec = review_options(v)
+        let err = check_review(spec)
+        if !err.is_empty() { return refuse(BAD, err) }
+        json = std.json.encode(spec)
+        if json.len() > 262144 { return refuse(BAD, "review spec exceeds 256 KiB") }
+    }
+    d.review_spec = move json
+    d.review_actor = c.client.clone()
+    d.review_revision += 1
+    review_state(d, c, true)
+}
+
+priv fn review_render(d: Open, c: Call, v: std.json.Value) -> Reply needs { std.sys.Fs } {
+    let spec = review_options(v)
+    if spec.is_object() && v.get_view("spec").is_none() && v.get_view("format").is_some() {
+        spec = without_key(spec,"format")
+    }
+    if spec.is_object() && spec.len() == 0 && v.get_view("spec").is_none() && d.review_spec != "null" {
+        spec = std.json.Value.parse(d.review_spec) ?? std.json.Value.Null
+    }
+    let err = check_review(spec)
+    if !err.is_empty() { return refuse(BAD, err) }
+    for key in ["nets", "refs", "layers"] {
+        let raw = js(spec,key)
+        if !raw.is_empty() {
+            let parts: Vec<str> = []
+            for name in raw.split(",") { parts.push(name.trim().clone()) }
+            spec = asm_with(spec,key,std.json.Value.parse(std.json.encode(parts)) ?? std.json.Value.Null)
+        }
+    }
+    let fmt = js(v,"format")
+    if !fmt.is_empty() { spec = asm_with(spec,"format",.Str { value: fmt.clone() }) }
+    let format = js(spec,"format")
+    if !format.is_empty() && format != "svg" && format != "png" { return refuse(BAD, "format must be svg or png") }
+    for request in jl(spec,"nets") {
+        let eq = request.find("=") catch { _ => continue }
+        {
+            let color = request[eq+1..request.len()].trim().lower()
+            if color.len() != 7 || !color.starts_with("#") { return refuse(BAD, "net color must be #RRGGBB") }
+            for i in 1..7 {
+                let b = color.byte(i)
+                if (b < '0' || b > '9') && (b < 'a' || b > 'f') { return refuse(BAD, "net color must be #RRGGBB") }
+            }
+        }
+    }
+    let src = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render live document") }
+    let rendered = kicad_cli.review_view.render_review_json(std.json.encode(spec),src,d.path,d.kind == DOC_SCH)
+    // Append the serialized renderer result without decoding the large SVG again.
+    let seq = kicad_doc.sequence(d.src.doc)
+    let prefix = "{\"doc_id\":${std.json.encode(d.path)},\"seq\":$seq,\"revision\":${d.review_revision},"
+    prefix.push(rendered[1..rendered.len()])
+    answer(c, prefix)
+}

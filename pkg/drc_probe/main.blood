@@ -24,6 +24,16 @@ pub fn main() -> u8 {
 
 namespace drc_probe.check
 
+pub fn settings(mut b: pcbnew.board.Board, project: str, base: str) -> bool needs { std.sys.Host } {
+    if !project.is_empty() {
+        pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return false } }
+    } else {
+        let legacy = std.sys.Fs.read_text("$base.pro") ?? ""
+        if !legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, legacy) }
+    }
+    true
+}
+
 /// Checks a board and prints one line per violation: type, severity, position, layer, uuids.
 /// With a second argument it moves that many items instead and tests the partial checks.
 pub fn main() -> u8 {
@@ -38,11 +48,14 @@ pub fn main() -> u8 {
         let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
         let t0 = std.sys.Clock.now()
         let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
-        if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return 5 } } }
+        if !drc_probe.check.settings(mut b, project, base) { return 5 }
         let t1 = std.sys.Clock.now()
         let s = pcbnew.drc.prepare(mut b, project, dru)
         let t2 = std.sys.Clock.now()
         let r = pcbnew.drc.check(s, b, .None)
+        let root = std.os.env("KICAD_SHARE") ?? "/usr/share/kicad"
+        let table = std.os.env("KICAD_FP_TABLE") ?? ""
+        pcbnew.drc.library_check(mut r, b, s, args[0], root, table, Map.new())
         let t3 = std.sys.Clock.now()
         let out = std.bytes.Bytes.new()
         for v in r.found {
@@ -105,7 +118,7 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
     let b = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
-    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return 5 } } }
+    if !drc_probe.check.settings(mut b, project, base) { return 5 }
     let s = pcbnew.drc.prepare(mut b, project, dru)
     let old = pcbnew.drc.check(s, b, .None).found
     let out = std.bytes.Bytes.new()
@@ -129,14 +142,14 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
         let t1 = std.sys.Clock.now()
         let full = pcbnew.drc.check(now, b, .None).found
         let t2 = std.sys.Clock.now()
-        let part = pcbnew.drc.check(now, b, .Some(pcbnew.drc.Change { items: [k], area })).found
+        let part = pcbnew.drc.check(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) })).found
         let d = std.sys.Clock.now() - t2
         prep_time = t1 - t0
         full_time = t2 - t1
         boxes += 1
         sum = sum + d
         if d > slow { slow = d }
-        let run = pcbnew.drc.affected(now, b, .Some(pcbnew.drc.Change { items: [k], area }))
+        let run = pcbnew.drc.affected(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) }))
         let want: Vec<str> = []
         for v in full { want.push(line(b, v)) }
         let got: Vec<str> = []
@@ -167,10 +180,12 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
 
 /// Compare a single insertion or deletion against a fresh full check.
 /// Shift surviving references before testing staleness, dropping removed ones.
-priv fn same(b: pcbnew.board.Board, s: pcbnew.drc.State, full: Vec<pcbnew.drc.Violation>, old: Vec<pcbnew.drc.Violation>, k: u64, area: pcbnew.geom.Box2, insert: bool) -> bool needs { std.tasks.Tasks } {
+priv fn same(b: pcbnew.board.Board, s: pcbnew.drc.State, full: Vec<pcbnew.drc.Violation>, old: Vec<pcbnew.drc.Violation>, k: u64, area: pcbnew.geom.Box2, insert: bool, prior: str) -> bool needs { std.tasks.Tasks } {
     let items: Vec<u64> = []
     if insert { items.push(k) }
-    let run = pcbnew.drc.affected(s, b, .Some(pcbnew.drc.Change { items: items.clone(), area }))
+    let old_nets: Vec<str> = []
+    if !insert { old_nets.push(prior.clone()) }
+    let run = pcbnew.drc.affected(s, b, .Some(pcbnew.drc.Change { items: items.clone(), area, prior_nets: .Some(old_nets.clone()) }))
     let want: Vec<str> = []
     let got: Vec<str> = []
     for v in full { want.push(line(b, v)) }
@@ -186,7 +201,7 @@ priv fn same(b: pcbnew.board.Board, s: pcbnew.drc.State, full: Vec<pcbnew.drc.Vi
         }
         if !removed && !pcbnew.drc.stale(run, s, b, next) { got.push(line(b, next)) }
     }
-    for v in pcbnew.drc.check(s, b, .Some(pcbnew.drc.Change { items, area })).found { got.push(line(b, v)) }
+    for v in pcbnew.drc.check(s, b, .Some(pcbnew.drc.Change { items, area, prior_nets: .Some(move old_nets) })).found { got.push(line(b, v)) }
     got.sort()
     want.sort()
     got == want
@@ -200,7 +215,7 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     let dru = std.sys.Fs.read_text("$base.kicad_dru") ?? ""
     let a = pcbnew.board.parse(text) catch { pcbnew.board.Bad { .. } => { return 4 } }
-    if !project.is_empty() { pcbnew.board.read_project(mut a, project) catch { std.json.Bad { .. } => { return 5 } } }
+    if !drc_probe.check.settings(mut a, project, base) { return 5 }
     let sa = pcbnew.drc.prepare(mut a, project, dru)
     let original = pcbnew.drc.check(sa, a, .None).found
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { at } => {
@@ -230,15 +245,15 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
         let idx = routes[slot]
         let edited = kicad_sexpr.replace(text, nodes[idx], "")
         let b = pcbnew.board.parse(edited) catch { pcbnew.board.Bad { .. } => { return 4 } }
-        if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { std.json.Bad { .. } => { return 5 } } }
+        if !drc_probe.check.settings(mut b, project, base) { return 5 }
         if b.items.len() + 1 != a.items.len() { return 6 }
         let k = loaded[slot]
         let area = a.items[k].bb
         let sb = pcbnew.drc.prepare(mut b, project, dru)
         let reduced = pcbnew.drc.check(sb, b, .None).found
-        if !same(b, sb, reduced, original, k, area, false) { errors += 1
+        if !same(b, sb, reduced, original, k, area, false, a.nets[a.items[k].net].name) { errors += 1
             out.push_str("delete ${a.items[k].uuid}\n") }
-        if !same(a, sa, original, reduced, k, area, true) { errors += 1
+        if !same(a, sa, original, reduced, k, area, true, "") { errors += 1
             out.push_str("add ${a.items[k].uuid}\n") }
     }
     out.push_str("#delete $n add $n differences $errors\n")

@@ -1,0 +1,344 @@
+/// Pixel-space immediate drawing for review views. Positive Y points down.
+/// Colors are straight-alpha RRGGBBAA composited onto an opaque background.
+namespace kicad_scene.review_canvas
+
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub svg: bool
+    pixels: Vec<u32>
+    xml: std.bytes.Bytes
+}
+
+pub fn new(width: u64, height: u64, bg: u32, svg: bool) -> Canvas {
+    let valid = width > 0 && height > 0 && width <= 16384 && height <= 16384 && width*height <= 33554432
+    let w = if valid { width } else { 0 }
+    let h = if valid { height } else { 0 }
+    let pixels = Vec.with_capacity<u32>(if svg { 0 } else { w*h })
+    let xml = std.bytes.Bytes.new()
+    if svg {
+        xml.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+        xml.push_str("<rect width=\"100%\" height=\"100%\" fill=\"")
+        paint(mut xml,bg | 255)
+        xml.push_str("/>\n")
+    } else {
+        for _ in 0..w*h { pixels.push(bg | 255) }
+    }
+    Canvas { width:w,height:h,svg,pixels:move pixels,xml:move xml }
+}
+
+priv fn number(mut b: std.bytes.Bytes, x: f64) {
+    let n = std.f64.round(x*100.0).to_i64()
+    if n < 0 { b.push_byte(45); n = -n }
+    b.push_i64(n/100)
+    if n%100 != 0 {
+        b.push_byte(46)
+        b.push_byte((48+n/10%10).to_u8())
+        if n%10 != 0 { b.push_byte((48+n%10).to_u8()) }
+    }
+}
+
+priv fn paint(mut b: std.bytes.Bytes, color: u32) {
+    let hex = "0123456789abcdef"
+    b.push_byte(35)
+    for i in 0..6 { b.push_byte(hex.byte(((color >> (28-4*i).to_u32()) & 15).to_u64())) }
+    b.push_byte(34)
+    if (color & 255) != 255 {
+        b.push_str(" opacity=\"")
+        number(mut b,(color & 255).to_f64()/255.0)
+        b.push_byte(34)
+    }
+}
+
+priv fn bound(x: f64, limit: u64) -> u64 {
+    if x <= 0.0 { return 0 }
+    if x >= limit.to_f64() { return limit }
+    x.to_u64()
+}
+
+priv fn blend(mut c: Canvas, pos: u64, color: u32, coverage: f64) {
+    if coverage <= 0.0 { return }
+    let a = if coverage >= 1.0 { color & 255 } else { ((color & 255).to_f64()*coverage+0.5).to_u32() }
+    if a == 255 { c.pixels[pos] = color; return }
+    if a == 0 { return }
+    let d = c.pixels[pos]
+    let z = 255-a
+    let red = ((color >> 24)*a+(d >> 24)*z+127)/255
+    let green = (((color >> 16)&255)*a+((d >> 16)&255)*z+127)/255
+    let blue = (((color >> 8)&255)*a+((d >> 8)&255)*z+127)/255
+    c.pixels[pos] = (red << 24) | (green << 16) | (blue << 8) | 255
+}
+
+priv fn run(mut c: Canvas, y: u64, x0: f64, x1: f64, color: u32, alpha: f64) {
+    let a = bound(x0,c.width)
+    let b = bound(x1+1.0,c.width)
+    for i in a..b {
+        let left = std.f64.max(x0,i.to_f64())
+        let right = std.f64.min(x1,i.to_f64()+1.0)
+        blend(mut c,y*c.width+i,color,(right-left)*alpha)
+    }
+}
+
+pub fn rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: u32) {
+    if w <= 0.0 || h <= 0.0 || x+w <= 0.0 || y+h <= 0.0 || x >= c.width.to_f64() || y >= c.height.to_f64() { return }
+    if c.svg {
+        c.xml.push_str("<rect x=\""); number(mut c.xml,x)
+        c.xml.push_str("\" y=\""); number(mut c.xml,y)
+        c.xml.push_str("\" width=\""); number(mut c.xml,w)
+        c.xml.push_str("\" height=\""); number(mut c.xml,h)
+        c.xml.push_str("\" fill=\""); paint(mut c.xml,color); c.xml.push_str("/>\n")
+        return
+    }
+    for j in bound(y,c.height)..bound(y+h+1.0,c.height) {
+        let alpha = std.f64.min(y+h,j.to_f64()+1.0)-std.f64.max(y,j.to_f64())
+        run(mut c,j,x,x+w,color,alpha)
+    }
+}
+
+pub fn line(mut c: Canvas, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, color: u32) {
+    if width <= 0.0 || (color & 255) == 0 { return }
+    let r = width*0.5+0.5
+    let l = std.f64.min(x1,x2)-r
+    let h = std.f64.max(x1,x2)+r
+    let top = std.f64.min(y1,y2)-r
+    let bot = std.f64.max(y1,y2)+r
+    if h <= 0.0 || bot <= 0.0 || l >= c.width.to_f64() || top >= c.height.to_f64() { return }
+    if c.svg {
+        c.xml.push_str("<path d=\"M"); number(mut c.xml,x1); c.xml.push_byte(32); number(mut c.xml,y1)
+        c.xml.push_byte(76); number(mut c.xml,x2); c.xml.push_byte(32); number(mut c.xml,y2)
+        c.xml.push_str("\" stroke-width=\""); number(mut c.xml,width)
+        c.xml.push_str("\" stroke=\""); paint(mut c.xml,color); c.xml.push_str("/>\n")
+        return
+    }
+    let dx = x2-x1
+    let dy = y2-y1
+    let len2 = dx*dx+dy*dy
+    let inv = if len2 > 0.0 { 1.0/len2 } else { 0.0 }
+    let span = if dy != 0.0 { r*std.f64.sqrt(len2)/std.f64.abs(dy) } else { 0.0 }
+    for j in bound(top,c.height)..bound(bot+1.0,c.height) {
+        let py = j.to_f64()+0.5-y1
+        let lo = l
+        let hi = h
+        if dy != 0.0 {
+            let mid = x1+py*dx/dy
+            lo = std.f64.max(lo,mid-span)
+            hi = std.f64.min(hi,mid+span)
+        }
+        if lo >= hi { continue }
+        for i in bound(lo,c.width)..bound(hi+1.0,c.width) {
+            let px = i.to_f64()+0.5-x1
+            let t = std.f64.min(1.0,std.f64.max(0.0,(px*dx+py*dy)*inv))
+            let u = px-t*dx
+            let v = py-t*dy
+            blend(mut c,j*c.width+i,color,std.f64.min(width,r-std.f64.sqrt(u*u+v*v)))
+        }
+    }
+}
+
+pub fn circle(mut c: Canvas, cx: f64, cy: f64, r: f64, color: u32) {
+    if r <= 0.0 { return }
+    if !c.svg { line(mut c,cx,cy,cx,cy,r*2.0,color); return }
+    if cx+r <= 0.0 || cy+r <= 0.0 || cx-r >= c.width.to_f64() || cy-r >= c.height.to_f64() { return }
+    c.xml.push_str("<circle cx=\""); number(mut c.xml,cx)
+    c.xml.push_str("\" cy=\""); number(mut c.xml,cy)
+    c.xml.push_str("\" r=\""); number(mut c.xml,r)
+    c.xml.push_str("\" fill=\""); paint(mut c.xml,color); c.xml.push_str("/>\n")
+}
+
+pub fn polygon(mut c: Canvas, points: [(f64,f64)], color: u32) {
+    if points.len() < 3 { return }
+    let l = points[0].0
+    let r = l
+    let t = points[0].1
+    let b = t
+    for p in points {
+        l = std.f64.min(l,p.0); r = std.f64.max(r,p.0)
+        t = std.f64.min(t,p.1); b = std.f64.max(b,p.1)
+    }
+    if r <= 0.0 || b <= 0.0 || l >= c.width.to_f64() || t >= c.height.to_f64() { return }
+    if c.svg {
+        c.xml.push_str("<polygon fill-rule=\"evenodd\" points=\"")
+        for p in points {
+            number(mut c.xml,p.0); c.xml.push_byte(44); number(mut c.xml,p.1); c.xml.push_byte(32)
+        }
+        c.xml.push_str("\" fill=\""); paint(mut c.xml,color); c.xml.push_str("/>\n")
+        return
+    }
+    let xs: Vec<f64> = []
+    for j in bound(t,c.height)..bound(b+1.0,c.height) {
+        let y = j.to_f64()+0.5
+        xs.clear()
+        let prev = points[points.len()-1]
+        for p in points {
+            if (p.1 > y) != (prev.1 > y) {
+                xs.push(p.0+(y-p.1)*(prev.0-p.0)/(prev.1-p.1))
+            }
+            prev = p
+        }
+        xs.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        for i in 0..xs.len()/2 { run(mut c,j,xs[i*2],xs[i*2+1],color,1.0) }
+    }
+}
+
+pub fn text_width(size: f64, label: str) -> f64 {
+    kicad_scene.text_line_width(label,(size*1024.0).to_i64()).to_f64()/1024.0
+}
+
+pub fn text(mut c: Canvas, x: f64, y: f64, size: f64, label: str, color: u32) {
+    if size <= 0.0 || x >= c.width.to_f64() || y >= c.height.to_f64() { return }
+    let h = (size*1024.0).to_i64()
+    let weight = std.f64.max(1.0,size*0.115)
+    let style = kicad_scene.TextStyle { width:h,height:h,thick:(weight*1024.0).to_i64(),
+        angle:0,spacing:1000000,flags:kicad_scene.LEFT | kicad_scene.TOP }
+    let strokes = kicad_scene.stroke_text(label,kicad_scene.Pt { x:0,y:0 },style)
+    for path in strokes.runs {
+        let start = path.first.to_u64()
+        let prev = strokes.points[start]
+        for i in start..start+path.count.to_u64() {
+            let p = strokes.points[i]
+            if i != start || path.count == 1 {
+                line(mut c,x+prev.x.to_f64()/1024.0,y+prev.y.to_f64()/1024.0,
+                    x+p.x.to_f64()/1024.0,y+p.y.to_f64()/1024.0,weight,color)
+            }
+            prev = p
+        }
+    }
+}
+
+// PNG chunks use CRC-32 over the chunk tag and payload.
+priv fn chunk(mut out: std.bytes.Bytes, name: str, data: [u8], table: [u32]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_str(name)
+    out.push_bytes(data)
+    let crc: u32 = 0xffffffff
+    for byte in out.view_of()[start..out.len()] {
+        crc = (crc >> 8) ^ table[((crc ^ byte.to_u32()) & 255).to_u64()]
+    }
+    out.push_u32_be(crc ^ 0xffffffff)
+}
+
+// Fixed Huffman DEFLATE with a three-byte window. Repeated RGB pixels
+// cost one length/distance pair per 86 pixels, with no dictionary allocation.
+priv struct Bits {
+    buf: std.bytes.Bytes
+    pending: u32 = 0
+    count: u32 = 0
+}
+
+priv fn put(mut stream: Bits, value: u32, size: u32) {
+    stream.pending |= value << stream.count
+    stream.count += size
+    while stream.count >= 8 {
+        stream.buf.push_byte((stream.pending & 255).to_u8())
+        stream.pending = stream.pending >> 8
+        stream.count -= 8
+    }
+}
+
+priv fn reverse_bits(value: u32, size: u32) -> u32 {
+    let result: u32 = 0
+    for i in 0..size.to_u64() { result = (result << 1) | ((value >> i.to_u32()) & 1) }
+    result
+}
+
+priv fn repeat_pixels(mut stream: Bits, pixels: u64) {
+    let remaining = pixels
+    while remaining >= 86 {
+        put(mut stream,163,8) // 285: length 258
+        put(mut stream,8,5)   // distance code 2: three bytes
+        remaining -= 86
+    }
+    if remaining == 0 { return }
+    let n = (remaining*3).to_u32()
+    let code = 254+n
+    let extra: u32 = 0
+    let base: u32 = 3
+    if n >= 11 {
+        extra = 1
+        base = 11
+        while n >= base+(4u32 << extra) {
+            base += 4u32 << extra
+            extra += 1
+        }
+        let slot = (n-base) >> extra
+        code = 261+4*extra+slot
+        base += slot << extra
+    }
+    if code < 280 { put(mut stream,reverse_bits(code-256,7),7) }
+    else { put(mut stream,reverse_bits(code-88,8),8) }
+    if extra > 0 { put(mut stream,n-base,extra) }
+    put(mut stream,8,5)
+}
+
+priv fn compress(c: Canvas) -> std.bytes.Bytes {
+    let literals: Vec<u32> = []
+    for i in 0..256 {
+        let v = i.to_u32()
+        literals.push(if v < 144 { reverse_bits(48+v,8) } else { reverse_bits(256+v,9) })
+    }
+    let s = Bits { buf:std.bytes.Bytes.with_capacity(4096) }
+    s.buf.push_bytes([120,1])
+    put(mut s,3,3) // final block, fixed codes
+    let a: u64 = 1
+    let b: u64 = 0
+    let i: u64 = 0
+    for y in 0..c.height {
+        put(mut s,literals[0],8) // unfiltered scanline
+        b += a
+        let end = (y+1)*c.width
+        while i < end {
+            let p = c.pixels[i]
+            let start = i
+            i += 1
+            while i < end && c.pixels[i] == p { i += 1 }
+            let n = i-start
+            let red = (p >> 24).to_u64()
+            let green = ((p >> 16)&255).to_u64()
+            let blue = ((p >> 8)&255).to_u64()
+            for channel in [red,green,blue] {
+                put(mut s,literals[channel],if channel < 144 { 8 } else { 9 })
+            }
+            if n > 1 { repeat_pixels(mut s,n-1) }
+            // Adler-32 of a constant RGB run, reduced at row boundaries.
+            let total = red+green+blue
+            b += n*(3*a+3*red+2*green+blue)+3*total*n*(n-1)/2
+            a += n*total
+        }
+        a = a%65521
+        b = b%65521
+    }
+    put(mut s,0,7) // end of block
+    if s.count != 0 { s.buf.push_byte(s.pending.to_u8()) }
+    s.buf.push_u32_be(((b << 16) | a).to_u32())
+    move s.buf
+}
+
+priv fn png(c: Canvas) -> std.bytes.Bytes {
+    let table: Vec<u32> = []
+    for i in 0..256 {
+        let v = i.to_u32()
+        for _ in 0..8 { v = if (v & 1) == 1 { (v >> 1) ^ 0xedb88320 } else { v >> 1 } }
+        table.push(v)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137,80,78,71,13,10,26,10])
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(c.width.to_u32())
+    header.push_u32_be(c.height.to_u32())
+    header.push_bytes([8,2,0,0,0])
+    chunk(mut out,"IHDR",header.view_of(),table)
+    let data = compress(c)
+    chunk(mut out,"IDAT",data.view_of(),table)
+    chunk(mut out,"IEND",[],table)
+    move out
+}
+
+pub fn finish(mut c: Canvas) -> std.bytes.Bytes {
+    if c.width == 0 || c.height == 0 { return std.bytes.Bytes.new() }
+    if !c.svg { return png(c) }
+    let out = std.bytes.Bytes.with_capacity(c.xml.len()+7)
+    out.push_bytes(c.xml.view_of())
+    out.push_str("</svg>\n")
+    move out
+}
