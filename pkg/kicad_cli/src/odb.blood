@@ -87,8 +87,9 @@ priv fn to_lower_ascii(s: str) -> str {
 /// all other characters (spaces, '/', arrows, etc.) become '_'.
 priv fn sanitize_odb_str(s: str) -> str {
     let o = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
+    let legal = legal_entity(s)
+    for i in 0..legal.len() {
+        let c = legal.byte(i)
         if c >= 'a' && c <= 'z' { o.push_byte(c - 32) }
         else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+' {
             o.push_byte(c)
@@ -439,7 +440,8 @@ priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut fea
     if p.fill {
         push_surface(mut body, p.pts, true)
         feat_count += 1
-    } else {
+    }
+    if !p.fill || p.width_nm > 0 {
         let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(p.width_nm, 10000))}")
         let n = p.pts.len()
         for i in 0..n {
@@ -493,8 +495,36 @@ priv fn emit_circle_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut f
     feat_count += 1
 }
 
+priv struct Tie { layer: str, index: u64, nets: Vec<str> }
+
+// Only report a short for a copper polygon overlapping pads belonging to
+// one declared tie group. Never infer a short from the footprint name.
+priv fn tie_nets(fp: kicad_cli.model.Footprint, poly: kicad_cli.model.GrPoly) -> Vec<str> {
+    let polygon: Vec<pcbnew.polygon.Point> = []
+    for pt in poly.pts { polygon.push(pcbnew.polygon.point(pt.x, pt.y)) }
+    let group = ""
+    let nets: Vec<str> = []
+    for pad in fp.pads {
+        if !pad_on_layer(pad,poly.layer) { continue }
+        let anchor: Vec<pcbnew.polygon.Point> = []
+        for p in pcbnew.polygon.rectangle(-pad.sx/2,-pad.sy/2,pad.sx/2,pad.sy/2) {
+            let q = xform_rot(pad.x,pad.y,pad.angle_mdeg,p.x,p.y)
+            anchor.push(pcbnew.polygon.point(q.x,q.y))
+        }
+        if pcbnew.polygon.boolean([polygon.clone()],[anchor],.Intersection).is_empty() { continue }
+        let current = ""
+        for g in fp.tie_groups {
+            for num in g.split(",") { if num.trim() == pad.num { current = g.clone() } }
+        }
+        if current.is_empty() || (!group.is_empty() && group != current) { return [] }
+        group = current
+        if !pad.net.is_empty() && !nets.contains(pad.net) { nets.push(pad.net.clone()) }
+    }
+    nets
+}
+
 priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut strings: SymTable, mut feat_count: u64,
-                            board: kicad_cli.model.BoardModel, lay: str) {
+                            board: kicad_cli.model.BoardModel, lay: str, mut ties: Vec<Tie>) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
         let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(l.width_nm, 10000))}")
@@ -546,6 +576,10 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
         }
         for p in fp.polys {
             if canon_layer(p.layer) != lay { continue }
+            if !fp.tie_groups.is_empty() && lay.ends_with(".Cu") && p.fill && p.pts.len() >= 3 {
+                let nets = tie_nets(fp,p)
+                if nets.len() > 1 { ties.push(Tie { layer: lay.clone(), index: feat_count, nets: move nets }) }
+            }
             emit_poly_graphic(mut body, mut syms, mut feat_count, p)
         }
         for t in fp.texts {
@@ -566,7 +600,7 @@ priv fn finalize_features(syms: SymTable, feat_count: u64, attr_header: str, bod
     f.to_str() ?? ""
 }
 
-priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str) -> str {
+priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, mut ties: Vec<Tie>) -> str {
     let syms = sym_new()
     let via_geoms = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
@@ -615,6 +649,10 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str) 
             feat_count += 1
         }
     }
+    // Copper graphics follow the net-bearing features. Their indices are
+    // recorded after the last zone in the shortf writer below.
+    let strings = sym_new()
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties)
     let ah = std.bytes.Bytes.new()
     ah.push_str("@0 .pad_usage\n@1 .smd\n@2 .geometry\n")
     for i in 0..via_geoms.list.len() {
@@ -646,7 +684,8 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
             }
         }
     }
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name)
+    let ties: Vec<Tie> = []
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties)
     finalize_features(syms, feat_count, "@0 .pad_usage\n@1 .smd\n", body)
 }
 
@@ -655,7 +694,8 @@ priv fn build_graphic_features(board: kicad_cli.model.BoardModel, lay_name: str)
     let strings = sym_new()
     let body = std.bytes.Bytes.with_capacity(16384)
     let feat_count: u64 = 0
-    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name)
+    let ties: Vec<Tie> = []
+    emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties)
     let ah = std.bytes.Bytes.new()
     if !strings.list.is_empty() {
         ah.push_str("@0 .string\n")
@@ -835,7 +875,8 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
     let body = std.bytes.Bytes.with_capacity(8192)
     let feat_count: u64 = 0
 
-    // Plated pads first (matches KiCad tool numbering), then vias
+    // KiCad numbers plated slots first, then vias, then round plated pads.
+    let round_tools: Vec<i64> = []
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.drill_nm <= 0 || pad.kind == "np_thru_hole" { continue }
@@ -856,7 +897,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
                 let d = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
                 let sym = sym_intern(mut syms, "r${fmt_um(d)}")
                 let tk = "P:$d"
-                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((d, false)) }
+                if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); round_tools.push(d) }
                 body.push_str("P "); push_mm(mut body, pad.x); body.push_str(" "); push_mm(mut body, -pad.y)
                 body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=0\n")
                 feat_count += 1
@@ -880,6 +921,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
         body.push_str("\n")
         feat_count += 1
     }
+    for d in round_tools { tool_sizes.push((d,false)) }
     let ah = std.bytes.Bytes.new()
     ah.push_str("@0 .drill\n@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n@3 .geometry\n")
     if any_vip { ah.push_str("@4 .via_in_pad\n") }
@@ -1188,7 +1230,8 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     let b = std.bytes.Bytes.with_capacity(8192)
     let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StackupFile Version=\"8.1\" DefaultUnits=\"MM\">\n")
-    b.push_str("  <EdaData CompanyName=\"\">\n    <Specs>\n      <Spec SpecName=\"pcb\">\n")
+    let company = board.company.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+    b.push_str("  <EdaData CompanyName=\"$company\">\n    <Specs>\n      <Spec SpecName=\"pcb\">\n")
     // F.Mask material
     if stack_entry(board, "F.Mask") is .Some(sm) {
         b.push_str("        <Material MaterialName=\"f.mask\">\n")
@@ -1298,7 +1341,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     b.to_str() ?? ""
 }
 
-priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> str {
+priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie]) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
     // Layer index table: copper layers + drill_plated_f.cu-b.cu
@@ -1321,6 +1364,42 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
     let net_lines: Vec<Vec<str>> = []
     for _ in 0..n_nets { net_lines.push([]) }
 
+    // The layer files enumerate tracks, arcs, vias, pads, then zone contours.
+    // Plated drill files instead enumerate pads before vias.
+    let next: Vec<u64> = []
+    for _ in cu_layers { next.push(0) }
+    let hole: u64 = 0
+    let via_hole: u64 = 0
+    for fp in board.footprints {
+        for pad in fp.pads {
+            if pad.kind != "np_thru_hole" && pad.drill_nm > 0 { via_hole += 1 }
+        }
+    }
+    // Segments & arcs
+    for seg in board.segments {
+        let nid = net_id.lookup(seg.net) ?? 0
+        let li = lyr_idx.lookup(seg.layer) ?? 0
+        net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
+        next[li] += 1
+    }
+    for arc in board.arcs {
+        let nid = net_id.lookup(arc.net) ?? 0
+        let li = lyr_idx.lookup(arc.layer) ?? 0
+        net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
+        next[li] += 1
+    }
+    // Vias
+    for v in board.vias {
+        let nid = net_id.lookup(v.net) ?? 0
+        net_lines[nid].push("SNT VIA\n")
+        for c in cu_layers {
+            let li = lyr_idx.lookup(c) ?? 0
+            net_lines[nid].push("FID C $li ${next[li]}\n")
+            next[li] += 1
+        }
+        net_lines[nid].push("FID H $drill_idx $via_hole\n")
+        via_hole += 1
+    }
     // Pads
     let top_cmp: u64 = 0
     let bot_cmp: u64 = 0
@@ -1341,35 +1420,16 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
             for c in cu_layers {
                 if pad_on_layer(pad, c) {
                     let li = lyr_idx.lookup(c) ?? 0
-                    net_lines[nid].push("FID C $li 0\n")
+                    net_lines[nid].push("FID C $li ${next[li]}\n")
+                    next[li] += 1
                 }
             }
             if pad.drill_nm > 0 {
-                net_lines[nid].push("FID H $drill_idx 0\n")
+                net_lines[nid].push("FID H $drill_idx $hole\n")
+                hole += 1
             }
             pin_i += 1
         }
-    }
-    // Segments & arcs
-    for seg in board.segments {
-        let nid = net_id.lookup(seg.net) ?? 0
-        let li = lyr_idx.lookup(seg.layer) ?? 0
-        net_lines[nid].push("SNT TRC\nFID C $li 0\n")
-    }
-    for arc in board.arcs {
-        let nid = net_id.lookup(arc.net) ?? 0
-        let li = lyr_idx.lookup(arc.layer) ?? 0
-        net_lines[nid].push("SNT TRC\nFID C $li 0\n")
-    }
-    // Vias
-    for v in board.vias {
-        let nid = net_id.lookup(v.net) ?? 0
-        net_lines[nid].push("SNT VIA\n")
-        for c in cu_layers {
-            let li = lyr_idx.lookup(c) ?? 0
-            net_lines[nid].push("FID C $li 0\n")
-        }
-        net_lines[nid].push("FID H $drill_idx 0\n")
     }
     // Filled zones: one SNT PLN S per ZoneFill, with one FID C per polygon
     for z in board.zones {
@@ -1383,7 +1443,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
             net_lines[nid].push("SNT PLN S\n")
             for poly in z.polys {
                 if poly.len() < 3 { continue }
-                net_lines[nid].push("FID C $li 0\n")
+                net_lines[nid].push("FID C $li ${next[li]}\n")
+                next[li] += 1
             }
         }
     }
@@ -1391,7 +1452,24 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }
     }
-    b.to_str() ?? ""
+    let shorts = std.bytes.Bytes.new()
+    let uid = n_nets
+    if !ties.is_empty() {
+        shorts.push_str("UNITS=MM\nLYR")
+        for name in lyr_names { shorts.push_str(" $name") }
+        shorts.push_byte(10)
+        for tie in ties {
+            let li = lyr_idx.lookup(tie.layer) ?? 0
+            uid += 1
+            shorts.push_str("SRTF")
+            for net in tie.nets {
+                shorts.push_byte(32)
+                shorts.push_u64(net_id.lookup(net) ?? 0)
+            }
+            shorts.push_str(";ID=$uid\nFID C $li ${tie.index}\n")
+        }
+    }
+    (b.to_str() ?? "", shorts.to_str() ?? "")
 }
 
 priv fn odb_part_name(lib_id: str) -> str {
@@ -1466,6 +1544,9 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
 
 pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool needs { std.sys.Fs } {
     mkdir_p(out_dir)
+    for name in ["input", "symbols", "user", "wheels"] {
+        std.sys.Fs.make_dir_all(std.path.join(out_dir, name)) catch { _ => return false }
+    }
     mkdir_p(std.path.join(out_dir, "matrix"))
     mkdir_p(std.path.join(out_dir, "misc"))
     let step_dir = std.path.join(std.path.join(out_dir, "steps"), "pcb")
@@ -1549,6 +1630,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
         let al = build_layer_attrlist(board, lname, false, spec.0 == "F.Mask", spec.0 == "F.Silkscreen", false)
         if !write_file(std.path.join(ldir, "attrlist"), al) { return false }
     }
+    let ties: Vec<Tie> = []
     // 3. Copper + interleaved dielectrics
     for ci in 0..cu_layers.len() {
         let cname = cu_layers[ci]
@@ -1557,7 +1639,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
         row += 1
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
-        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname)) { return false }
+        if !write_file(std.path.join(ldir, "features"), build_copper_features(board, cname, mut ties)) { return false }
         if !write_file(std.path.join(ldir, "attrlist"), build_layer_attrlist(board, lname, true, false, false, false)) { return false }
 
         if ci + 1 < cu_layers.len() {
@@ -1624,12 +1706,17 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     row += 1
 
     // 6. Misc document layers in KiCad's exact order
-    for lay in [
+    let docs: Vec<str> = [
         "F.Adhesive", "B.Adhesive",
         "User.Drawings", "User.Comments", "User.Eco1", "User.Eco2",
         "Margin", "B.Courtyard", "F.Courtyard", "B.Fab", "F.Fab",
-        "User.1", "User.2", "User.3", "User.4",
-    ] {
+    ]
+    for layer in board.layers {
+        if layer.name.starts_with("User.") && layer.name.len() > 5 && layer.name.byte(5) >= 48 && layer.name.byte(5) <= 57 {
+            docs.push(layer.name.clone())
+        }
+    }
+    for lay in docs {
         let lname = odb_layer_name(lay)
         let ldir = std.path.join(layers_dir, lname)
         mkdir_p(ldir)
@@ -1679,8 +1766,9 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
     // steps/pcb/eda/data & steps/pcb/eda/shortf
     let eda_dir = std.path.join(step_dir, "eda")
     mkdir_p(eda_dir)
-    if !write_file(std.path.join(eda_dir, "data"), build_eda_data(board, cu_layers)) { return false }
-    if !write_file(std.path.join(eda_dir, "shortf"), "") { return false }
+    let (eda, shorts) = build_eda_data(board, cu_layers, ties)
+    if !write_file(std.path.join(eda_dir, "data"), eda) { return false }
+    if !shorts.is_empty() && !write_file(std.path.join(eda_dir, "shortf"), shorts) { return false }
 
     // fonts/standard
     let fonts_dir = std.path.join(out_dir, "fonts")
@@ -1701,6 +1789,7 @@ test "odb emits fractional-um symbols, 8-deg orientation, sanitized strings, and
     assert(odb_layer_name("F.Cu") == "f.cu")
     assert(odb_layer_name("F.SilkS") == "f.silkscreen")
     assert(odb_layer_name("F.CrtYd") == "f.courtyard")
+    assert(sanitize_odb_str("-  Power Input") == "__POWER_INPUT")
     assert(sanitize_odb_str("USB-C / HOST") == "USB-C___HOST")
     assert(sanitize_odb_str(" - To Computer") == "_-_TO_COMPUTER")
 }
@@ -2345,4 +2434,58 @@ LINE -0.050000 0.200000 0.050000 0.100000 P R 0.012000
 LINE 0.050000 0.100000 0.100000 0.150000 P R 0.012000
 ECHAR
 "#
+}
+
+// ODB entity rules apply to the archive root, independently of the output filename.
+priv fn legal_entity(stem: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..stem.len() {
+        if bytes.len() >= 64 { break }
+        let c = stem.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if c >= 'A' && c <= 'Z' { bytes.push_byte(c + 32) }
+        else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' { bytes.push_byte(c) }
+        else { bytes.push_byte('_') }
+    }
+    let name = bytes.into_str_lossy()
+    let start: u64 = 0
+    let end = name.len()
+    while start < end && (name.byte(start) == '.' || name.byte(start) == '-' || name.byte(start) == '+') { start += 1 }
+    while end > start && name.byte(end-1) == '.' { end -= 1 }
+    name[start..end].clone()
+}
+
+priv fn product_name(stem: str) -> str {
+    let name = legal_entity(stem)
+    if name.is_empty() { "odb" } else { name }
+}
+
+pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str) -> bool needs { std.sys.Fs } {
+    let stage = kicad_cli.job_archive.stage(dest)
+    if stage.is_empty() { return false }
+    let root = kicad_cli.paths.join(stage, product_name(stem))
+    let success = export_odb_dir(board, root)
+    kicad_cli.job_archive.finish(stage, dest, success, true)
+}
+
+test "ODB product root is a single legal entity" {
+    assert product_name("..-+A board Ω.2.") == "a_board__.2"
+    assert product_name("..") == "odb"
+    assert product_name("../../dir") == "_.._dir"
+    assert product_name("012345678901234567890123456789012345678901234567890123456789012345").len() == 64
+}
+
+test "ODB ZIP contains empty directories and excludes unrelated output files" {
+    provide { std.sys.MemFs() } {
+        let board = kicad_cli.model.parse_board(r#"(kicad_pcb (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#, "Sample")
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/ignore.txt", "ignore me")?
+        assert export_odb_zip(board, "/out/export.zip", "Sample 1")
+        let bytes = std.sys.Fs.read("/out/export.zip")?
+        let data = std.text.from_utf8_lossy(bytes.view_of())
+        assert data.starts_with("PK")
+        assert data.contains("sample_1/matrix/matrix") && data.contains("sample_1/input/")
+        assert !data.contains("ignore.txt")
+        assert std.sys.Fs.list("/out")?.len() == 2
+    }
 }

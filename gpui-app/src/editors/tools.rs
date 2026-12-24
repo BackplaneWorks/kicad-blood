@@ -120,6 +120,8 @@ pub enum Edit {
     Delete { ids: Vec<u64> },
     Duplicate { ids: Vec<u64>, delta: XY },
     PlaceSymbol { lib_id: String, at: XY, angle: f64 },
+    /// Another library symbol for placed parts. Number, value and own fields stay.
+    ChangeSymbol { ids: Vec<u64>, lib_id: String },
     PlaceFootprint { lib_id: String, at: XY, angle: f64 },
     Wire { points: Vec<XY>, bus: bool },
     Junction { at: XY },

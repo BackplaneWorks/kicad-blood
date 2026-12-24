@@ -48,6 +48,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
+        | Edit::ChangeSymbol { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::SetProperty { id, .. } => (vec![*id], vec![]),
         Edit::PlaceSymbol { at, .. }

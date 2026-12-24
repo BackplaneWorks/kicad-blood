@@ -8,6 +8,8 @@ use crate::plan::{Change, Decision, Status, View, pick, problems_of};
 use crate::theme::Theme;
 use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
+pub const HEIGHT: f32 = 230.;
+
 #[derive(Debug, Clone, Default)]
 pub struct PlanPanelState {
     pub is_open: bool,
@@ -178,6 +180,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
                 .child(button("plan-narrower", "Narrower".into(), "Narrow the picked corridors (Shift+W in plan view)", false, shape(some, &|ids| Change::Widen { ids, by: 1. / 1.2 })))
                 .child(button("plan-layer", format!("Move to {layer}"), "Move the picked items to the active layer", false, shape(elsewhere, &|ids| Change::ToLayer { ids, layer: layer.clone() })))
                 .child(button("plan-merge", "Merge".into(), "Route the groups of the picked corridors as one bus", false, shape(corridors > 1, &Change::Merge)))
+                .child(button("plan-split", "Split".into(), "Move some nets of the picked corridor into a corridor of their own", false, (corridors == 1 && chosen.len() == 1).then_some(UiAction::SplitPlanGroup)))
                 .child(button("plan-delete", "Delete".into(), "Delete the picked items (Delete in plan view)", false, shape(true, &Change::Delete)))
                 .child(div().w(px(8.)))
                 .child(button("plan-undo", "Undo".into(), "Take back your last change of the plan (Ctrl+Z in plan view)", false, Some(UiAction::StepPlan { again: false })))
@@ -254,7 +257,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
     });
     div()
         .id("plan-panel")
-        .h(px(230.))
+        .h(px(HEIGHT))
         .flex_shrink_0()
         .flex()
         .flex_col()

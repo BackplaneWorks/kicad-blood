@@ -32,10 +32,13 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/change_symbol.rs"]
+mod change_symbol;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
 mod replace;
+mod page_settings;
 #[path = "pane/plan.rs"]
 mod plan;
 #[path = "pane/review_ipc.rs"]
@@ -590,6 +593,7 @@ enum Ask {
     PlanNets { layer: String, path: Vec<XY> },
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
+    PlanSplit { id: String },
 }
 struct Prompt {
     ask: Ask,
@@ -731,6 +735,7 @@ pub struct KicadBloodPane {
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    page_settings: Option<page_settings::Page>,
     board_setup: BoardSetup,
 }
 
@@ -798,6 +803,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Delete { .. } => "delete",
         Edit::Duplicate { .. } => "duplicate",
         Edit::PlaceSymbol { .. } => "place_symbol",
+        Edit::ChangeSymbol { .. } => "change_symbol",
         Edit::PlaceFootprint { .. } => "place_footprint",
         Edit::Wire { .. } => "wire",
         Edit::Junction { .. } => "junction",
@@ -920,6 +926,7 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             bom_editor: BomEditorState::default(),
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            page_settings: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
             options,
@@ -2019,6 +2026,7 @@ impl KicadBloodPane {
             Ask::Option(o) => self.choices(o.label()),
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
+            Ask::PlanSplit { id } => self.plan_nets(id),
             _ => vec![],
         };
         self.prompt = Some(Prompt { ask, value: value.into(), choices, typed: false, at: None });
@@ -2090,7 +2098,7 @@ impl KicadBloodPane {
                 let result = self.find(typed, value, cx);
                 return self.say(result);
             }
-            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } => return self.plan_answer(ask, value),
+            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2150,6 +2158,9 @@ impl KicadBloodPane {
         let typed = k.key_char.clone().filter(|c| !cmd && !m.alt && !c.chars().any(char::is_control));
         cx.stop_propagation();
         cx.notify();
+        if self.page_settings.is_some() {
+            return self.page_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
+        }
         if self.prompt.is_some() {
             return self.prompt_key(&k.key, typed, window, cx);
         }
@@ -2220,7 +2231,7 @@ impl KicadBloodPane {
                 return;
             }
             if !cmd && !m.alt && !m.shift && k.key == "p" {
-                self.open_symbol_browser(true);
+                self.open_symbol_browser(true, cx);
                 return;
             }
         }
@@ -2392,7 +2403,7 @@ impl KicadBloodPane {
             Place => {
                 self.sheet()?;
                 if self.mode() == EditorMode::Schematic {
-                    self.open_symbol_browser(false);
+                    self.open_symbol_browser(false, cx);
                 } else {
                     self.ask(Ask::Part, "");
                 }
@@ -2402,6 +2413,7 @@ impl KicadBloodPane {
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
             Replace => self.open_replace()?,
+            ChangeSymbol => self.open_change_symbol(cx)?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -2572,7 +2584,7 @@ impl KicadBloodPane {
                         return;
                     }
                     "sch.place_power" => {
-                        self.open_symbol_browser(true);
+                        self.open_symbol_browser(true, cx);
                         cx.notify();
                         return;
                     }
@@ -2584,6 +2596,7 @@ impl KicadBloodPane {
                     _ => {}
                 }
                 match palette(&id) {
+                    Some(Entry::PageSettings) => return self.open_page(cx),
                     Some(Entry::Run(command)) => return self.run(command, window, cx),
                     Some(Entry::Act(action)) => return self.act(action, window, cx),
                     None => self.message = Some(format!("{id} is not available")),
@@ -2676,7 +2689,7 @@ impl KicadBloodPane {
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
             UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) | UiAction::DrawPlan { .. } | UiAction::AddPlanNote
-            | UiAction::StepPlan { .. } => self.plan_action(action, cx),
+            | UiAction::SplitPlanGroup | UiAction::StepPlan { .. } => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -3375,6 +3388,7 @@ fn tool_command(tool: ToolKind) -> Command {
 }
 
 enum Entry {
+    PageSettings,
     Run(Command),
     Act(UiAction),
 }
@@ -3401,10 +3415,12 @@ fn palette(id: &str) -> Option<Entry> {
         "view.plan_view" => Command::PlanView,
         "plan.corridor" => Command::PlanCorridor,
         "plan.plane" => Command::PlanPlane,
+        "file.page_settings" => return Some(PageSettings),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
         "edit.replace" => Command::Replace,
+        "edit.change_symbol" => Command::ChangeSymbol,
         "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
@@ -3503,6 +3519,7 @@ impl Render for KicadBloodPane {
             || self.bom_editor.is_open
             || self.update_pcb_dialog.is_open
             || self.spice_sim.is_open
+            || self.page_settings.is_some()
             || self.board_setup.is_open;
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
@@ -3627,6 +3644,7 @@ impl Render for KicadBloodPane {
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
+                Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
             // A window of the list that keeps the chosen one in it.
@@ -3806,6 +3824,7 @@ impl Render for KicadBloodPane {
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
+            .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when(self.board_setup.is_open, |d| d.child(board_setup::render(&self.board_setup, theme, &cb_setup, window)))
             .when(self.spice_sim.is_open, |d| {
                 d.child(schematic_dialogs::render_spice_sim_dialog(&self.spice_sim, theme, &cb_spice))
@@ -3822,14 +3841,22 @@ impl KicadBloodPane {
             .or_else(|| self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_path_buf()))
     }
 
-    fn open_symbol_browser(&mut self, power_only: bool) {
-        if self.symbol_browser.symbols.is_empty() {
-            let proj_dir = self
-                .schematic_root_path()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            self.symbol_browser.load_libraries(proj_dir.as_deref(), 24);
-        }
+    fn open_symbol_browser(&mut self, power_only: bool, cx: &mut Context<Self>) {
+        let root = self.schematic_root_path();
+        let rest = self.symbol_browser.load_libraries(root.as_deref().and_then(Path::parent));
         self.symbol_browser.open(power_only);
+        if rest.is_empty() {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { crate::editors::symbol_browser::scan(&rest) });
+        cx.spawn(async move |this, cx| {
+            let symbols = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.symbol_browser.reading = false;
+                this.symbol_browser.add(symbols);
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn symbol_browser_key(
@@ -3847,12 +3874,7 @@ impl KicadBloodPane {
             }
             "enter" => {
                 if let Some(sym) = self.symbol_browser.selected_symbol().cloned() {
-                    self.symbol_browser.close();
-                    self.refocus = true;
-                    if let Ok(sheet) = self.sheet() {
-                        sheet.tools.set_mode(Mode::PlaceSymbol(sym.lib_id));
-                    }
-                    self.sync();
+                    self.use_symbol(sym.lib_id);
                 }
             }
             "down" if count > 0 => {
@@ -3956,20 +3978,10 @@ impl KicadBloodPane {
                 self.symbol_browser.refresh_preview();
             }
             SymbolBrowserAction::PlaceSymbol { lib_id, .. } => {
-                self.symbol_browser.close();
-                self.refocus = true;
-                if let Ok(sheet) = self.sheet() {
-                    sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
-                }
-                self.sync();
+                self.use_symbol(lib_id);
             }
             SymbolBrowserAction::QuickPower(rail) => {
-                self.symbol_browser.close();
-                self.refocus = true;
-                if let Ok(sheet) = self.sheet() {
-                    sheet.tools.set_mode(Mode::PlaceSymbol(format!("power:{rail}")));
-                }
-                self.sync();
+                self.use_symbol(format!("power:{rail}"));
             }
         }
         cx.notify();

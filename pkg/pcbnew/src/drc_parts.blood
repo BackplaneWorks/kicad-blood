@@ -440,6 +440,12 @@ priv fn radial(c: pcbnew.geom.P, radius: f64, angle: f64) -> pcbnew.geom.P {
     pcbnew.geom.pt(c.x + pcbnew.geom.round(radius * angle.cos()), c.y + pcbnew.geom.round(radius * angle.sin()))
 }
 
+priv fn clipped_arc(circle: (pcbnew.geom.P, f64), start: pcbnew.geom.P, end: pcbnew.geom.P, span: f64) -> pcbnew.geom.Bow {
+    let a = if span < 0.0 { end } else { start }
+    let z = if span < 0.0 { start } else { end }
+    pcbnew.geom.Bow { c: circle.0, r: circle.1, a, z, from: pcbnew.geom.angle_of(circle.0, a), span }
+}
+
 priv fn arcs(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
     let x = b.items[p]
     let y = b.items[n]
@@ -449,8 +455,10 @@ priv fn arcs(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Opti
     let d = pcbnew.geom.norm(a.0, c.0)
     let max_r = std.f64.max(a.1, c.1)
     if d >= x.width.to_f64() || d > max_r * 0.5 || (a.1 - c.1).abs() > max_r * 0.5 { return .None }
-    let span = overlap(pcbnew.geom.angle_of(a.0, x.at), pcbnew.geom.arc_sweep(x.at, x.mid, x.end, a.0),
-        pcbnew.geom.angle_of(c.0, y.at), pcbnew.geom.arc_sweep(y.at, y.mid, y.end, c.0))
+    let ps = pcbnew.geom.arc_sweep(x.at, x.mid, x.end, a.0)
+    let ns = pcbnew.geom.arc_sweep(y.at, y.mid, y.end, c.0)
+    if ps.abs() * a.1 <= 2.0 || ns.abs() * c.1 <= 2.0 { return .None }
+    let span = overlap(pcbnew.geom.angle_of(a.0, x.at), ps, pcbnew.geom.angle_of(c.0, y.at), ns)
     let angle = span.1 - span.0
     if angle <= 0.00001745329252 || angle * std.f64.min(a.1, c.1) < 1.0 { return .None }
     let pa = radial(a.0, a.1, span.0)
@@ -459,15 +467,12 @@ priv fn arcs(s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Opti
     let nb = radial(c.0, c.1, span.1)
     let mid = (span.0 + span.1) * 0.5
     if blocked(s, b, p, n, radial(a.0, a.1, mid), radial(c.0, c.1, mid), [pa, pb, na, nb]) { return .None }
-    let best = std.f64.min(pcbnew.geom.norm(pa, na), pcbnew.geom.norm(pb, nb))
-    // Interior extrema occur along the line joining the circle centres.
-    let axis = pcbnew.geom.angle_of(a.0, c.0)
-    for t in [axis, axis + 3.141592653589793] {
-        let u = t
-        while u < span.0 { u += 6.283185307179586 }
-        while u >= span.0 + 6.283185307179586 { u -= 6.283185307179586 }
-        if u <= span.1 { best = std.f64.min(best, pcbnew.geom.norm(radial(a.0, a.1, u), radial(c.0, c.1, u))) }
-    }
+    // KiCad projects both tracks onto the common angular interval, then
+    // measures the zero-width arcs in their original traversal directions.
+    // Equal-angle samples alone miss intersections of offset circles.
+    let pos = clipped_arc(a, pa, pb, if ps < 0.0 { -angle } else { angle })
+    let neg = clipped_arc(c, na, nb, if ns < 0.0 { -angle } else { angle })
+    let best = pcbnew.geom.bow_gap(pos, neg, 0).d
     .Some(Run2 { p, n, gap: best.to_i64() - (x.width + y.width) / 2, coupled: angle * c.1 })
 }
 
@@ -766,6 +771,12 @@ priv struct Connection {
     vias: i64 = 0
 }
 
+// KiCad walks connections in net-code order and retains the first longest
+// connection. A positive minimum skew exempts that single reference only.
+priv fn skew_reference(a: Connection, b: Connection) -> bool {
+    a.route > b.route || (a.route == b.route && a.net < b.net)
+}
+
 priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
     for kind in [pcbnew.rules.Ct.Length, pcbnew.rules.Ct.Skew, pcbnew.rules.Ct.ViaCount] {
         if !pcbnew.rules.has_rules(s.rules, kind) { continue }
@@ -798,7 +809,7 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
             if by_rule[rule].is_empty() { continue }
             let longest: u64 = 0
             for j in 0..by_rule[rule].len() {
-                if by_rule[rule][j].route > by_rule[rule][longest].route { longest = j }
+                if skew_reference(by_rule[rule][j], by_rule[rule][longest]) { longest = j }
                 by_rule[rule][j].members.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) }
             }
             for l in s.rules.rules[rule].limits {
@@ -809,7 +820,7 @@ priv fn matched(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbn
                     if kind == .Skew && l.flags & 1 != 0 {
                         let mate = s.rules.nets[group.net].mate
                         let .Some(other) = index[rule].get_view(mate) else { continue }
-                        ref_id = if group.route >= by_rule[rule][other.to_owned()].route { k } else { other.to_owned() }
+                        ref_id = if skew_reference(group, by_rule[rule][other.to_owned()]) { k } else { other.to_owned() }
                     }
                     let value = if kind == .ViaCount { group.vias } else if kind == .Skew {
                         pcbnew.geom.round(by_rule[rule][ref_id].route - group.route)

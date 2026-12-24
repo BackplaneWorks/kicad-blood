@@ -14,7 +14,7 @@ fn point(key: &str, p: XY) -> R<Sexpr> {
     }
     Ok(list(key, p.map(num)))
 }
-fn fresh() -> Sexpr {
+pub(super) fn fresh() -> Sexpr {
     list("uuid", [uuid()])
 }
 pub(super) fn renew(node: &mut Sexpr) {
@@ -454,6 +454,13 @@ impl Doc {
         Ok(node)
     }
 
+    /// From the project's own libraries or KiCad's. A sheet may be in a folder inside the project's.
+    pub(super) fn definition(&self, id: &str) -> R<Sexpr> {
+        let (lib, _) = library_id(id).ok_or("Expected Library:Symbol")?;
+        let project = self.folder.ancestors().take(3).find(|dir| dir.join("sym-lib-table").is_file()).unwrap_or(&self.folder);
+        let listed = crate::editors::symbol_browser::discover_libraries(Some(project));
+        load_definition(id, listed.into_iter().find(|l| l.nickname == lib).map(|l| l.path))
+    }
     fn symbol(&mut self, lib: &str, at: XY, angle: f64) -> R<(Sexpr, Option<Sexpr>)> {
         if angle % 90. != 0. {
             return Err("Symbols rotate in 90 degree steps".into());
@@ -463,7 +470,7 @@ impl Doc {
             .get("lib_symbols")
             .and_then(|n| n.all("symbol").find(|n| n.arg(0) == lib));
         let import = if existing.is_none() {
-            Some(load_definition(lib)?)
+            Some(self.definition(lib)?)
         } else {
             None
         };
@@ -573,9 +580,9 @@ fn library_file(kind: &str, relative: PathBuf) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn load_definition(id: &str) -> R<Sexpr> {
+fn load_definition(id: &str, listed: Option<PathBuf>) -> R<Sexpr> {
     let (lib, name) = library_id(id).ok_or("Expected Library:Symbol")?;
-    let file = library_file("SYMBOL", format!("{lib}.kicad_sym").into())
+    let file = listed.or_else(|| library_file("SYMBOL", format!("{lib}.kicad_sym").into()))
         .ok_or_else(|| format!("Cannot locate {lib}.kicad_sym. Set KICAD10_SYMBOL_DIR"))?;
     let library = sexpr::parse(&fs::read_to_string(file).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;

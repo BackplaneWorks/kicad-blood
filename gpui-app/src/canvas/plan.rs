@@ -1,6 +1,6 @@
 //! The routing plan over a board, looking as it does in KiCad: a band for each corridor of the
 //! active layer, a tinted area for each plane, and what is agreed about them in the labels.
-use super::{Rect, XY, paint::Batch, text_width, view::Transform};
+use super::{Rect, Shape, XY, paint::Batch, text_width, view::{Transform, Viewport}};
 use crate::plan::{Corridor, Plane, Problem, Status, View, pick, problems_of};
 
 const PLATE: u32 = 0x131717e6;
@@ -290,6 +290,9 @@ pub(super) fn draw(batch: &mut Batch, view: &View, t: Transform, frame: Rect) {
     let mut corridors: Vec<&Corridor> = view.plan.corridors.iter().filter(|c| on(&c.layer) && c.path.len() > 1).collect();
     corridors.sort_by_key(|c| c.order);
     for c in &corridors {
+        fan(batch, view, c, t, frame);
+    }
+    for c in &corridors {
         corridor(batch, view, c, t, frame);
     }
     for p in view.problems.iter().filter(|p| on(&p.layer)) {
@@ -323,6 +326,7 @@ pub(super) fn draw(batch: &mut Batch, view: &View, t: Transform, frame: Rect) {
         outline(batch, INK, &path, d.plane, 1.6, None, frame);
         handles(batch, DRAFT, &path, None);
     }
+    overview(batch, view, frame);
     head(batch, view, frame);
 }
 
@@ -437,6 +441,101 @@ fn corridor(batch: &mut Batch, view: &View, c: &Corridor, t: Transform, frame: R
         handles(batch, rgb, &path, picked_corner(view, &c.id));
     }
 }
+/// Thin lines from both ends of a corridor to the pads its nets have on the parts there.
+fn fan(batch: &mut Batch, view: &View, c: &Corridor, t: Transform, frame: Rect) {
+    let Some(group) = view.plan.group(&c.group) else { return };
+    let color = tint(if c.status == Status::Rejected { REJECTED } else { view.plan.corridor_color(c) }, 0.55);
+    for (parts, end) in [(&c.from, c.path[0]), (&c.to, c.path[c.path.len() - 1])] {
+        for pads in parts.iter().flat_map(|part| group.nets.iter().filter_map(|net| view.board.pads.get(&(part.clone(), net.clone())))) {
+            for &pad in pads {
+                outline(batch, color, &[t.project(end), t.project(pad)], false, 0.8, None, frame);
+            }
+        }
+    }
+}
+
+const COLUMN: f64 = 96.;
+/// All layers of the plan, small, in a column at the right: each one's name and place.
+fn panels(view: &View, frame: Rect) -> Vec<(&str, Rect)> {
+    let Some([l, u, r, d]) = view.board.bounds.filter(|b| view.alone && b[2] > b[0] && b[3] > b[1]) else { return vec![] };
+    let ([x, y, right, bottom], n) = (frame, view.plan.layers.len());
+    // In a narrow window the plan itself needs the room.
+    if n == 0 || right - x < 480. {
+        return vec![];
+    }
+    let (aspect, room) = ((d - u) / (r - l), bottom - y - 24.);
+    let (gap, name) = (10., 16.);
+    let wide = |cols: usize| (COLUMN - (cols - 1) as f64 * gap) / cols as f64;
+    let rows = |cols: usize| n.div_ceil(cols) as f64;
+    let fits = |cols: &usize| rows(*cols) * (wide(*cols) * aspect + name + gap) <= room;
+    let cols = (1..=4).find(fits).unwrap_or(4);
+    let w = wide(cols).min((room / rows(cols) - name - gap) / aspect);
+    if w < 8. {
+        return vec![];
+    }
+    let mut layers: Vec<&str> = view.plan.layers.iter().map(|l| l.name.as_str()).collect();
+    layers.sort_by_key(|l| view.board.stack.iter().position(|s| s == l).unwrap_or(usize::MAX));
+    let from = [right - COLUMN - 14., y + 12.];
+    let place = |i: usize| {
+        let at = [from[0] + (i % cols) as f64 * (w + gap), from[1] + (i / cols) as f64 * (w * aspect + name + gap)];
+        [at[0], at[1], at[0] + w, at[1] + name + w * aspect]
+    };
+    layers.into_iter().enumerate().map(|(i, l)| (l, place(i))).collect()
+}
+/// The board fills what the column and the line at the top leave of the canvas, which is about to
+/// become `lost` pixels lower.
+pub fn fit_beside(view: &View, port: &mut Viewport, lost: f64) {
+    let (Some([l, t, r, b]), Some([w, h])) = (view.board.bounds, port.size_px()) else { return };
+    let h = (h - lost).max(100.);
+    let (side, top) = if panels(view, [0., 0., w, h]).is_empty() { (0., 40.) } else { (COLUMN + 24., 40.) };
+    let scale = 0.9 * ((w - side) / (r - l).max(0.01)).min((h - top) / (b - t).max(0.01));
+    port.fit([l, t - top / scale, r + side / scale, b]);
+}
+/// The layer whose small picture is under the mouse.
+pub fn overview_at(view: &View, port: &Viewport, raw: XY) -> Option<String> {
+    let ([w, h], ([cx, cy], scale)) = (port.size_px()?, port.camera());
+    let [x, y] = [(raw[0] - cx) * scale + w * 0.5, (raw[1] - cy) * scale + h * 0.5];
+    let hit = |r: &Rect| (r[0] - 4. ..=r[2] + 4.).contains(&x) && (r[1]..=r[3] + 4.).contains(&y);
+    panels(view, [0., 0., w, h]).into_iter().find(|p| hit(&p.1)).map(|p| p.0.to_owned())
+}
+fn overview(batch: &mut Batch, view: &View, frame: Rect) {
+    let all = panels(view, frame);
+    let (Some([left, top, right, _]), false) = (view.board.bounds, all.is_empty()) else { return };
+    batch.rect(0x0d0f0fff, [frame[2] - COLUMN - 24., frame[1], frame[2], frame[3]]);
+    for (name, [x, y, r, b]) in all {
+        let (y, scale, active) = (y + 16., (r - x) / (right - left), name == view.layer);
+        let edge = if active { (INK, 1.6) } else { (tint(0x5a6464, 1.), 1.) };
+        batch.rect(edge.0, [x - 4. - edge.1, y - 4. - edge.1, r + 4. + edge.1, b + 4. + edge.1]);
+        batch.rect(PLATE | 0xff, [x - 4., y - 4., r + 4., b + 4.]);
+        let power = view.plan.layers.iter().any(|l| l.name == name && l.power);
+        let words = if r - x < 60. { name.to_owned() } else { format!("{name} {}", if power { "power" } else { "signal" }) };
+        batch.text(if active { INK } else { DIM }, [x + text_width(&words) * 4.5, y - 11.], &words, 9., 0.);
+        let t = Transform { scale, offset: [x - left * scale, y - top * scale] };
+        let inside = [x - 4., y - 4., r + 4., b + 4.];
+        let mut planes: Vec<&Plane> = view.plan.planes.iter().filter(|p| p.layer == name && p.outline.first().is_some_and(|o| o.len() > 2)).collect();
+        planes.sort_by_key(|p| p.priority);
+        for p in planes {
+            // A plane may reach past the edge of the board, but not of its panel.
+            let hold = |p: XY| [p[0].clamp(inside[0], inside[2]), p[1].clamp(inside[1], inside[3])];
+            let rings: Vec<Vec<XY>> = p.outline.iter().map(|o| o.iter().map(|&q| hold(t.project(q))).collect()).collect();
+            batch.area(tint(p.color.unwrap_or_else(|| pick(&p.net)), 0.85), &whole(&rings));
+        }
+        for c in view.plan.corridors.iter().filter(|c| c.layer == name) {
+            let path: Vec<XY> = c.path.iter().map(|&p| t.project(p)).collect();
+            outline(batch, tint(view.plan.corridor_color(c), 0.95), &path, false, (c.width * scale).max(3.), None, inside);
+        }
+        for s in &view.board.outline {
+            let color = 0xb4bebeff;
+            match s {
+                Shape::Line(a, b, _) => outline(batch, color, &[t.project(*a), t.project(*b)], false, 1., None, inside),
+                Shape::Arc(p, r, a, sweep, _) => batch.arc(color, t.project(*p), r * scale, *a, *sweep, 1.),
+                Shape::Circle(p, r, _) => batch.arc(color, t.project(*p), r * scale, 0., 360., 1.),
+                Shape::Polygon(v, _) => outline(batch, color, &v.iter().map(|&p| t.project(p)).collect::<Vec<_>>(), true, 1., None, inside),
+                _ => {}
+            }
+        }
+    }
+}
 fn named(batch: &mut Batch, view: &View, c: &Corridor, t: Transform) {
     let path: Vec<XY> = c.path.iter().map(|&p| t.project(p)).collect();
     let nets = view.plan.group(&c.group).map_or(0, |g| g.nets.len());
@@ -519,6 +618,31 @@ mod tests {
         let square = |a: f64, b: f64| vec![[a, a], [b, a], [b, b], [a, b]];
         let [x, y] = inner(&[square(0., 100.), square(30., 70.)]);
         assert!(!(30. ..70.).contains(&x) || !(30. ..70.).contains(&y), "{x} {y}");
+    }
+
+    #[test]
+    fn layers_are_shown_small_in_the_order_of_the_stack() {
+        let mut plan = crate::plan::Plan::parse(crate::plan::tests::SAMPLE).unwrap();
+        plan.layers.reverse();
+        let board = crate::plan::Board { bounds: Some([10., 10., 110., 60.]), stack: ["F.Cu", "In4.Cu", "B.Cu"].map(String::from).to_vec(), ..Default::default() };
+        let mut view = View { plan, board: board.into(), alone: true, ..View::default() };
+        let all = panels(&view, [0., 0., 800., 600.]);
+        assert_eq!(all, [("F.Cu", [690., 12., 786., 76.]), ("In4.Cu", [690., 86., 786., 150.])]);
+        let port = Viewport::default();
+        port.measure([44., 40., 800., 600.]);
+        let ([x, y], s) = port.camera();
+        let at = |px: XY| overview_at(&view, &port, [x + (px[0] - 400.) / s, y + (px[1] - 300.) / s]);
+        assert_eq!((at([700., 100.]).as_deref(), at([700., 200.]), at([100., 100.])), (Some("In4.Cu"), None, None));
+        // Beside the column, the board is all in view.
+        let mut port = port;
+        fit_beside(&view, &mut port, 0.);
+        let right = port.transform().project([110., 60.]);
+        assert!(right[0] < 44. + 680. && right[0] > 44. + 600., "{right:?}");
+        // Many layers get narrower columns; a low window still holds them.
+        view.plan.layers = (0..12).map(|i| crate::plan::Layer { name: format!("L{i}"), ..Default::default() }).collect();
+        let many = panels(&view, [0., 0., 800., 300.]);
+        assert!(many.len() == 12 && many.iter().all(|p| p.1[3] <= 300. && p.1[2] <= 800.), "{many:?}");
+        assert!(panels(&view, [0., 0., 400., 600.]).is_empty());
     }
 
     #[test]

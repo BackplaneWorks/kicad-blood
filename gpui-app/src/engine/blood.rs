@@ -4,7 +4,7 @@ use super::*;
 use crate::canvas::{Item, Shape, text_width};
 use kicad_blood_sys::*;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CStr,
     sync::OnceLock,
 };
@@ -29,6 +29,8 @@ mod pair;
 mod nets;
 #[path = "sections.rs"]
 mod sections;
+#[path = "change_symbol.rs"]
+mod change_symbol;
 #[path = "instances.rs"]
 mod instances;
 #[path = "sheet_nets.rs"]
@@ -251,14 +253,23 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     // From before the file is read, so that a change during the read is noticed.
     let stamp = Stamp::of(path);
     let mut h = 0;
+    let routable = path.extension().is_some_and(|e| e == "kicad_pcb");
     let code = if let Some(name) = path.to_str() {
         if name.contains('\0') {
             return Err("Invalid path".into());
         }
-        unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+        if routable {
+            unsafe { api().kb_doc_open_routable(name.as_ptr(), name.len(), &mut h) }
+        } else {
+            unsafe { api().kb_doc_open(name.as_ptr(), name.len(), &mut h) }
+        }
     } else {
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
+        if routable {
+            unsafe { api().kb_doc_open_bytes_routable(bytes.as_ptr(), bytes.len(), &mut h) }
+        } else {
+            unsafe { api().kb_doc_open_bytes(bytes.as_ptr(), bytes.len(), &mut h) }
+        }
     };
     status("open", code).map_err(|e| format!("{}: {e}", path.display()))?;
     profile.mark("blood_open");
@@ -1150,6 +1161,9 @@ impl Session for Doc {
         }
         Ok(counts.into_iter().collect())
     }
+    fn pads_of(&mut self, parts: &BTreeSet<String>) -> R<HashMap<(String, String), Vec<XY>>> {
+        Doc::pads_of(self, parts)
+    }
     fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
         if self.kind == KB_DOC_SCHEMATIC {
             return self.sheet_net_items(name);
@@ -1198,6 +1212,9 @@ impl Session for Doc {
                 | Edit::Label { .. }
         ) {
             return self.insert(actor, edit);
+        }
+        if let Edit::ChangeSymbol { ids, lib_id } = edit {
+            return self.change_symbols(actor, ids, lib_id);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;
