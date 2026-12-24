@@ -696,7 +696,7 @@ impl Doc {
     pub(super) fn pair_batch(&mut self, halves: &Two<Half>, sizes: Sizes, shove: bool) -> R<Batch> {
         let (mut paths, mut put) = (vec![], vec![]);
         for half in halves {
-            let (net, path, nodes) = self.route(&half.legs, &half.vias, sizes.width, sizes.via, sizes.drill, !shove)?;
+            let (net, path, nodes) = self.route(&half.legs, &half.vias, &[], sizes.width, sizes.via, sizes.drill, !shove)?;
             paths.push((net, path));
             put.extend(nodes);
         }
@@ -707,7 +707,7 @@ impl Doc {
             Batch { made: (0..put.len()).collect(), put, ..Batch::default() }
         };
         for (half, (net, _)) in halves.iter().zip(paths) {
-            self.split_at_joints(&net, &half.legs, &half.vias, &mut batch)?;
+            self.split_at_joints(&net, &half.legs, &half.vias, &[], &mut batch)?;
         }
         Ok(batch)
     }

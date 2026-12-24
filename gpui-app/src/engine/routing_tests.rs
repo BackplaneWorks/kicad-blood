@@ -66,6 +66,7 @@ fn routes(way: Way, name: &str) {
             let edit = Edit::Route {
                 legs: vec![leg],
                 vias: vec![],
+                spans: vec![],
                 width: sizes[0],
                 via_size: sizes[1],
                 via_drill: sizes[2],
@@ -142,7 +143,7 @@ fn neighbours_give_way() {
         tried += 1;
         let legs = vec![Leg { layer: layer.clone(), points: vec![a, p, q, b] }];
         let began = Instant::now();
-        let drawn = doc.apply(&Edit::Route { legs, vias: vec![], width, via_size: sizes[1], via_drill: sizes[2], shove: true });
+        let drawn = doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width, via_size: sizes[1], via_drill: sizes[2], shove: true });
         slow.push(began.elapsed().as_secs_f64() * 1e3);
         match drawn {
             Ok(_) => done += 1,
