@@ -419,33 +419,64 @@ pub fn prim_gap(g: Geo, a: Prim, b: Prim, limit: i64) -> Hit {
     if !box_hits(box_grow(a.bb, limit), b.bb) { return Hit { d: FAR, at: pt(0, 0) } }
     if inside(g, b, g.pts[a.first]) { return Hit { d: 0.0, at: g.pts[a.first] } }
     if inside(g, a, g.pts[b.first]) { return Hit { d: 0.0, at: g.pts[b.first] } }
-    if a.len == 1 && b.bow != NONE { if enclosed(g, a, b) is .Some(h) { return h } }
-    if b.len == 1 && a.bow != NONE { if enclosed(g, b, a) is .Some(h) { return h } }
+    if a.len == 1 && b.bow != NONE { return bow_disc(g.bows[b.bow], b.r, g.pts[a.first], a.r) }
+    if b.len == 1 && a.bow != NONE { return bow_disc(g.bows[a.bow], a.r, g.pts[b.first], b.r) }
     if a.bow != NONE && b.bow != NONE { return bow_gap(g.bows[a.bow], g.bows[b.bow], a.r + b.r) }
+    if a.bow != NONE { return bow_edges(g, a, b, limit) }
+    if b.bow != NONE { return bow_edges(g, b, a, limit) }
     // Walk the smaller prim and look up edges of the larger one.
     if a.len > b.len { return edges_gap(g, b, a, limit) }
     edges_gap(g, a, b, limit)
 }
 
-/// KiCad measures an arc against the rim of a disc, so an arc wholly inside it is as far away as its nearer end is from the rim.
-priv fn enclosed(g: Geo, disc: Prim, arc: Prim) -> Option<Hit> {
-    let c = g.pts[disc.first]
-    let r = disc.r.to_f64()
-    for i in arc.first..arc.first + arc.len { if norm(c, g.pts[i]) >= r { return .None } }
-    let q = g.bows[arc.bow]
-    let at = if norm(c, q.a) > norm(c, q.z) { q.a } else { q.z }
-    .Some(Hit { d: std.f64.max(0.0, r - norm(c, at) - arc.r.to_f64()), at })
+/// KiCad measures an arc against the rim of a disc, so an arc wholly inside it is as far away as its nearer end is
+/// from the rim. An end counts only when it lies within the sweep, which rounding can deny it.
+priv fn bow_disc(q: Bow, pen: i64, c: P, r: i64) -> Hit {
+    let rim = Bow { c, r: r.to_f64(), a: c, z: c, from: 0.0, span: 0.0 }
+    if q.c == c && round(q.r) == r { return Hit { d: 0.0, at: q.a } }
+    for x in crossings(q, rim) { if swept(q, x) { return Hit { d: 0.0, at: x } } }
+    let best = Hit { d: FAR, at: pt(0, 0) }
+    for p in [q.a, q.z, on_circle(q, c, false)] {
+        if !swept(q, p) { continue }
+        let o = on_circle(rim, p, false)
+        let d = norm(p, o)
+        if d < best.d { best = Hit { d, at: mid(p, o) } }
+    }
+    if best.d == FAR { return best }
+    Hit { d: std.f64.max(0.0, best.d - pen.to_f64()), at: best.at, rim: best.d >= pen.to_f64() }
 }
 
-/// Is the direction of `p` within the sweep?
+/// KiCad's angle of a direction, in degrees from 0 up to 360.
+priv fn bearing(c: P, p: P) -> f64 {
+    let t = signed_bearing(c, p)
+    if t < 0.0 { t + 360.0 } else { t }
+}
+
+/// Is the direction of `p` within the sweep? Reckoned as KiCad does, so that ends round the same way.
 priv fn swept(q: Bow, p: P) -> bool {
-    let tau = 6.28318530717958647692
     if q.a == q.z { return true }
-    let t = angle_of(q.c, p) - q.from
-    if q.span < 0.0 { t = -t }
-    while t < 0.0 { t += tau }
-    while t >= tau { t -= tau }
-    t <= std.f64.abs(q.span)
+    let from = bearing(q.c, q.a)
+    let turn = signed_bearing(q.c, q.z) - signed_bearing(q.c, q.a)
+    let t = bearing(q.c, p)
+    if q.span >= 0.0 {
+        if turn < 0.0 { turn += 360.0 }
+        while t < from { t += 360.0 }
+        return t <= from + turn
+    }
+    if turn > 0.0 { turn -= 360.0 }
+    while t > from { t -= 360.0 }
+    t >= from + turn
+}
+
+/// The same angle before it is brought into one turn.
+priv fn signed_bearing(c: P, p: P) -> f64 {
+    let x = p.x - c.x
+    let y = p.y - c.y
+    if y == 0 { return if x >= 0 { 0.0 } else { -180.0 } }
+    if x == 0 { return if y > 0 { 90.0 } else { -90.0 } }
+    if x == y { return if x > 0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x > 0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y.to_f64(), x.to_f64()) / (3.14159265358979323846 / 180.0)
 }
 
 /// The point of the whole circle nearest to `p`, or with `far` the one farthest from it.
@@ -475,6 +506,74 @@ priv fn crossings(p: Bow, q: Bow) -> Vec<P> {
 }
 
 priv fn slim(d: f64, widths: i64, x: P, y: P) -> Hit { Hit { d: std.f64.max(0.0, d - widths.to_f64()), at: mid(x, y) } }
+
+/// An arc against straight edges, measured from the arc itself rather than its chords.
+priv fn bow_edges(g: Geo, arc: Prim, o: Prim, limit: i64) -> Hit {
+    let q = g.bows[arc.bow]
+    let radii = arc.r + o.r
+    let reach = radii + limit
+    // KiCad takes a thin arc that all but closes for a disc, unless the edge keeps well inside it.
+    let least = limit + o.r
+    let shut = arc.r == 0 && o.len > 1 && std.f64.abs(q.span) > 3.14159265358979323846 && norm(q.a, q.z) < least.to_f64()
+    let best = Hit { d: reach.to_f64() + 1.0, at: pt(0, 0) }
+    let found = false
+    let zone = box_grow(arc.bb, reach)
+    let runs: Vec<u64> = [0]
+    let step = edge_count(o)
+    if o.grid != NONE {
+        runs.clear()
+        close_runs(g.grids[o.grid], zone, mut runs)
+        step = RUN
+    }
+    for k in runs { for j in k * step..std.num.min((k + 1) * step, edge_count(o)) {
+        let f = edge(g, o, j)
+        if !beside(zone, f) { continue }
+        let foot = point_seg(q.c, f.0, f.1).at
+        if shut {
+            let inner = q.r - least.to_f64()
+            if norm(f.0, q.c) < inner && norm(f.1, q.c) < inner { continue }
+            let d = std.f64.max(0.0, norm(foot, q.c) - q.r)
+            if d < best.d {
+                best = Hit { d, at: on_circle(q, foot, false) }
+                found = true
+            }
+            continue
+        }
+        for p in [foot, point_seg(q.a, f.0, f.1).at, point_seg(q.z, f.0, f.1).at, f.0, f.1] {
+            let h = on_bow(q, p)
+            if h.d < best.d {
+                best = h
+                found = true
+            }
+        }
+        // Where the edge crosses the circle.
+        let len = norm(f.0, f.1)
+        if len > 0.0 {
+            let ux = (f.1.x - f.0.x).to_f64() / len
+            let uy = (f.1.y - f.0.y).to_f64() / len
+            let vx = (q.c.x - f.0.x).to_f64()
+            let vy = (q.c.y - f.0.y).to_f64()
+            let along = vx * ux + vy * uy
+            let off = vx * uy - vy * ux
+            let half = q.r * q.r - off * off
+            if half >= 0.0 { for t in [along - half.sqrt(), along + half.sqrt()] {
+                if t < 0.0 || t > len { continue }
+                let p = pt(f.0.x + round(ux * t), f.0.y + round(uy * t))
+                if swept(q, p) { return Hit { d: 0.0, at: p } }
+            } }
+        }
+    } }
+    if !found { return Hit { d: FAR, at: pt(0, 0) } }
+    Hit { d: std.f64.max(0.0, best.d - radii.to_f64()), at: best.at, rim: best.d > 0.0 && radii > 0 && best.d >= radii.to_f64() }
+}
+
+/// Distance of a point from the middle of an arc's stroke, and the point there.
+priv fn on_bow(q: Bow, p: P) -> Hit {
+    if swept(q, p) { return Hit { d: std.f64.abs(norm(p, q.c) - q.r), at: on_circle(q, p, false) } }
+    let x = norm(p, q.a)
+    let y = norm(p, q.z)
+    if x < y { Hit { d: x, at: q.a } } else { Hit { d: y, at: q.z } }
+}
 
 /// KiCad's nearest points of two arcs, taken in its order. An end that lies within the other arc's sweep
 /// replaces a nearer pair found before it, and arcs about one centre keep their widths.
