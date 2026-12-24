@@ -52,6 +52,10 @@ priv fn visible(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P
         for k in 0..q.len {
             let u = b.geo.pts[q.first + k]
             let v = b.geo.pts[q.first + (k + 1) % q.len]
+            // The midpoint test admits a one-nanometre contact. Include
+            // that margin when rejecting individual outline chords.
+            if (u.x < box.x0 - 1 && v.x < box.x0 - 1) || (u.x > box.x1 + 1 && v.x > box.x1 + 1) ||
+               (u.y < box.y0 - 1 && v.y < box.y0 - 1) || (u.y > box.y1 + 1 && v.y > box.y1 + 1) { continue }
             if (a == u && z == v) || (a == v && z == u) { on_edge = true
                 continue }
             if pcbnew.geom.seg_cross(a, z, u, v) is .Some(p) {
@@ -114,7 +118,9 @@ priv fn before_end(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
 priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, p: pcbnew.geom.P, limit: f64) -> RouteEnd {
     let best = RouteEnd { at: p, dist: limit }
     for i in ids {
-        if !pcbnew.geom.box_hits(b.items[i].bb, pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, best.dist.to_i64() + 1)) { continue }
+        let bb = b.items[i].bb
+        let r = best.dist.to_i64() + 1
+        if p.x + r < bb.x0 || p.x - r > bb.x1 || p.y + r < bb.y0 || p.y - r > bb.y1 { continue }
         let span = on_layer(b, i, layer)
         let h = rim_point(b, span, p)
         let tie = h.d == best.dist && best.item != NONE && before_end(b, i, best.item)
@@ -141,13 +147,56 @@ priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], 
     best
 }
 
+// Outline visibility is independent of layer and net. Keep directed
+// results because collinear overlaps use the first shared endpoint.
+priv struct SurfaceCache {
+    sight: Vec<u8> = []
+    ends: Map<u64, RouteEnd> = Map.new()
+}
+
+priv fn sight_line(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, i: u64, j: u64) -> bool {
+    let n = face.points.len()
+    if n > 1024 { return visible(s, b, face, face.points[i], face.points[j]) }
+    if cache.sight.is_empty() { for _ in 0..n*n { cache.sight.push(0) } }
+    let k = i*n + j
+    if cache.sight[k] == 0 {
+        cache.sight[k] = if visible(s, b, face, face.points[i], face.points[j]) { 1 } else { 2 }
+    }
+    cache.sight[k] == 1
+}
+
+// A successful search gives the nearest exposed rim. An unsuccessful
+// search only rules out paths strictly shorter than its search radius.
+priv fn cached_end(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, i: u64, limit: f64) -> RouteEnd {
+    let key = ids[0] * face.points.len() + i
+    if cache.ends.get_view(key) is .Some(prev) {
+        if prev.dist >= limit { return RouteEnd { at: face.points[i], dist: limit } }
+        if prev.item != NONE { return prev.to_owned() }
+    }
+    let hit = closest_end(s, b, face, ids, layer, face.points[i], limit)
+    if cache.ends.len() < 131072 { cache.ends.insert(key, hit.clone()) }
+    hit
+}
+
 // Multi-source shortest path. Only expand edge vertices reachable within
 // the current best distance, stopping when no remaining route can improve it.
-priv fn detour(mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64) {
+priv fn detour(mut cache: SurfaceCache, mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64) {
+    // Every vertex of a shorter detour must lie within the current
+    // distance of both nets. Preserve order among the surviving vertices.
+    let reach = best.dist.to_i64() + 1
+    let a = pcbnew.geom.box_empty()
+    let z = pcbnew.geom.box_empty()
+    for i in left { a = pcbnew.geom.box_union(a, b.items[i].bb) }
+    for j in right { z = pcbnew.geom.box_union(z, b.items[j].bb) }
+    let points: Vec<u64> = []
     let nodes: Vec<RouteEnd> = []
     let done: Vec<bool> = []
-    for p in face.points {
-        nodes.push(closest_end(s, b, face, left, layer, p, best.dist))
+    for k in 0..face.points.len() {
+        let p = face.points[k]
+        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, reach)
+        if !pcbnew.geom.box_hits(a, box) || !pcbnew.geom.box_hits(z, box) { continue }
+        points.push(k)
+        nodes.push(cached_end(mut cache, s, b, face, left, layer, k, best.dist))
         done.push(false)
     }
     while true {
@@ -159,16 +208,16 @@ priv fn detour(mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Sur
         }
         if index == NONE { break }
         done[index] = true
-        let u = face.points[index]
-        let end = closest_end(s, b, face, right, layer, u, best.dist - d)
+        let u = face.points[points[index]]
+        let end = cached_end(mut cache, s, b, face, right, layer, points[index], best.dist - d)
         if end.item != NONE {
             best = SurfacePath { a: nodes[index].item, z: end.item, start: nodes[index].at, dist: d + end.dist }
         }
         for j in 0..nodes.len() {
             if done[j] { continue }
-            let v = face.points[j]
+            let v = face.points[points[j]]
             let alt = d + pcbnew.geom.norm(u, v)
-            if alt < nodes[j].dist && alt < best.dist && visible(s, b, face, u, v) {
+            if alt < nodes[j].dist && alt < best.dist && sight_line(mut cache, s, b, face, points[index], points[j]) {
                 nodes[j] = RouteEnd { item: nodes[index].item, at: nodes[index].at, dist: alt }
             }
         }
@@ -196,7 +245,7 @@ priv fn exposed_vertices(mut best: SurfacePath, s: State, b: pcbnew.board.Board,
     }
 }
 
-priv fn surface_path(s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64, limit: i64) -> SurfacePath {
+priv fn surface_path(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64, limit: i64) -> SurfacePath {
     let best = SurfacePath { start: pcbnew.geom.pt(0, 0), dist: limit.to_f64() }
     let blocked = best.dist
     for i in left {
@@ -228,7 +277,7 @@ priv fn surface_path(s: State, b: pcbnew.board.Board, face: Surface, left: [u64]
             if best.dist == 0.0 { return best }
         }
     }
-    if blocked < best.dist { detour(mut best, s, b, face, left, right, layer) }
+    if blocked < best.dist { detour(mut cache, mut best, s, b, face, left, right, layer) }
     best
 }
 
@@ -237,9 +286,11 @@ priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
     if limit <= 0 || severity(b,"creepage") == "ignore" { return }
     let net_only = pcbnew.rules.net_conditions_only(s.rules)
     let face = surface(s, b)
+    let cache = SurfaceCache {}
     let seen: Map<u64, bool> = Map.new()
     for l in 0..b.copper {
         let layer = pcbnew.board.stack_layer(b, l)
+        cache.ends = Map.new()
         let nets: Vec<Vec<u64>> = []
         let boxes: Vec<pcbnew.geom.Box2> = []
         for _ in b.nets { nets.push([])
@@ -265,7 +316,7 @@ priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
                     reach = pcbnew.rules.find(s.rules, b, .Creepage, nets[x][0], nets[y][0], layer).min ?? 0
                     if reach <= 0 { continue }
                 }
-                let path = surface_path(s, b, face, nets[x], nets[y], layer, reach)
+                let path = surface_path(mut cache, s, b, face, nets[x], nets[y], layer, reach)
                 if path.a == NONE { continue }
                 let key = path.a * b.items.len() + path.z
                 if seen.contains(key) { continue }

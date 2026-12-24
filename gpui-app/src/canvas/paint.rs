@@ -559,6 +559,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     batch.flush();
     batch.paint(w, [0.; 2]);
     batch.paths.clear();
+    for logo in scene.logos.iter() { logo.paint(w,t,frame); }
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
     let slot = view.cache.borrow();
     let cache = slot.as_ref().unwrap();
@@ -1082,6 +1083,9 @@ pub fn capture_png(
     base.highlighted.clear();
     base.lit_nets.clear();
     geometry(&mut batch, &base, t, frame, false, scene.worksheet.iter().map(|i| (i, i.bounds())));
+    if let Some(surface) = &mut batch.capture {
+        for logo in scene.logos.iter() { logo.raster(surface,t); }
+    }
     geometry(
         &mut batch,
         &base,

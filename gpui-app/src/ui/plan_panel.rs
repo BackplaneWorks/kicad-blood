@@ -173,6 +173,7 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
         (n, chosen.iter().any(|id| v.plan.layer_of(id).is_some_and(|l| l != layer)))
     });
     let some = corridors > 0;
+    let steps = view.as_ref().map_or((false, false), |v| v.steps);
     let tools = div()
         .flex()
         .flex_wrap()
@@ -197,8 +198,8 @@ pub fn render_plan_panel(state: &PlanPanelState, theme: &Theme, on_action: &UiCa
                 .child(button("plan-split", "Split".into(), "Move some nets of the picked corridor into a corridor of their own", false, (corridors == 1 && chosen.len() == 1).then_some(UiAction::SplitPlanGroup)))
                 .child(button("plan-delete", "Delete".into(), "Delete the picked items (Delete in plan view)", false, shape(true, &Change::Delete)))
                 .child(div().w(px(8.)))
-                .child(button("plan-undo", "Undo".into(), "Take back your last change of the plan (Ctrl+Z in plan view)", false, Some(UiAction::StepPlan { again: false })))
-                .child(button("plan-redo", "Redo".into(), "Make it again (Ctrl+Shift+Z in plan view)", false, Some(UiAction::StepPlan { again: true })))
+                .child(button("plan-undo", "Undo".into(), "Take back your last change of the plan (Ctrl+Z in plan view)", false, steps.0.then_some(UiAction::StepPlan { again: false })))
+                .child(button("plan-redo", "Redo".into(), "Make it again (Ctrl+Shift+Z in plan view)", false, steps.1.then_some(UiAction::StepPlan { again: true })))
         });
     let cell = |w: f32| div().w(px(w)).flex_shrink_0().overflow_hidden().whitespace_nowrap();
     let head = div()

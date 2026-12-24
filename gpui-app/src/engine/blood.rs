@@ -593,7 +593,7 @@ impl Doc {
         crate::canvas::worksheet::Layout {
             project,
             file: format!("{}.{ext}", self.project),
-            template,
+            template: template.map(crate::canvas::worksheet::Template::new),
             path: "/".into(),
             page: "1".into(),
             count: "1".into(),
