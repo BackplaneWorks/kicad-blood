@@ -97,6 +97,34 @@ pub(super) fn plain(text: &str) -> String {
     out + rest
 }
 
+/// Where a copy of a sheet is in its schematic, as its texts can say.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Place {
+    pub page: String,
+    pub count: String,
+    pub name: String,
+    /// `/` for the top sheet, else the names down to this one: `/Power/Input/`.
+    pub path: String,
+    /// The sheets drawn on it: id, page and name.
+    pub inner: Vec<(String, String, String)>,
+}
+impl Place {
+    /// What `name` says here, or for a text of the sheet symbol `inner`.
+    fn says(&self, name: &str, inner: Option<&str>) -> Option<String> {
+        let inner = match inner {
+            Some(id) => Some(self.inner.iter().find(|i| i.0 == id)?),
+            None => None,
+        };
+        Some(match name {
+            "#" => inner.map_or(&self.page, |i| &i.1).clone(),
+            "##" => self.count.clone(),
+            "SHEETNAME" => inner.map_or(&self.name, |i| &i.2).clone(),
+            "SHEETPATH" => inner.map_or(self.path.clone(), |i| format!("{}{}/", self.path, i.2)),
+            _ => return None,
+        })
+    }
+}
+
 /// What the names mean in one file.
 #[derive(Default)]
 pub(super) struct Vars {
@@ -216,11 +244,21 @@ impl Doc {
         Vars { names, parts }
     }
 
-    /// A text as it is shown. `layer` is the board's layer it is on.
-    pub(super) fn spelled(&self, text: &str, layer: &str, vars: &std::cell::OnceCell<Vars>) -> String {
+    /// The sheet symbol that an item is or belongs to.
+    pub(super) fn sheet_symbol(&self, item: u32) -> Option<String> {
+        let t = self.items[item as usize];
+        let up = if t.kind == KB_ITEM_SHEET { t } else { *self.items.get(t.parent as usize)? };
+        (up.kind == KB_ITEM_SHEET).then(|| uuid_text(up.uuid_hi, up.uuid_lo))
+    }
+    /// A text as it is shown. `layer` is the board's layer it is on, `sheet` the sheet symbol.
+    pub(super) fn spelled(&self, text: &str, layer: &str, sheet: Option<&str>, vars: &std::cell::OnceCell<Vars>) -> String {
         expand(text, &|name| {
             if name == "LAYER" && self.kind == KB_DOC_BOARD {
                 return Some(layer.to_owned());
+            }
+            if self.kind == KB_DOC_SCHEMATIC && matches!(name, "#" | "##" | "SHEETNAME" | "SHEETPATH") {
+                self.placed.set(true);
+                return self.place.says(name, sheet);
             }
             let vars = vars.get_or_init(|| self.vars());
             let Some((part, field)) = name.split_once(':') else { return vars.names.get(name).cloned() };
@@ -269,6 +307,14 @@ mod tests {
         assert_eq!(super::plain("1{dblquote} a{slash}b ~{RST{slash}X} ${A} {odd} {open"), "1\" a/b ~{RST/X} ${A} {odd} {open");
         let old = parse(r#"(module "A:B" (fp_text reference "U1") (fp_text value "V"))"#).unwrap();
         assert_eq!(of_part(&old, None, "REFERENCE").unwrap(), "U1");
+    }
+    #[test]
+    fn sheets_say_where_they_are() {
+        let place = super::Place { page: "3".into(), count: "5".into(), name: "In".into(), path: "/Power/In/".into(), inner: vec![("x".into(), "4".into(), "Fuse".into())] };
+        let says = |inner| ["#", "##", "SHEETNAME", "SHEETPATH"].map(|n| place.says(n, inner).unwrap());
+        assert_eq!(says(None), ["3", "5", "In", "/Power/In/"]);
+        assert_eq!(says(Some("x")), ["4", "5", "Fuse", "/Power/In/Fuse/"]);
+        assert_eq!(place.says("#", Some("y")), None);
     }
     #[test]
     fn days_are_dates() {

@@ -32,8 +32,8 @@ pub struct SheetNode {
     pub name: String,
     /// Absolute or project-relative path to the `.kicad_sch` file.
     pub file: PathBuf,
-    /// Optional KiCad page number from `(instances ...)`.
-    pub page: Option<u32>,
+    /// The page as KiCad has it, which need not be a number. Can be empty.
+    pub page: String,
     /// Nesting depth (`0` for root).
     pub depth: usize,
     /// Number of placed component symbols in this sheet file.
@@ -46,6 +46,13 @@ pub struct SheetNode {
     pub missing: bool,
     /// True when traversing this sheet would create a cycle.
     pub looped: bool,
+}
+
+impl SheetNode {
+    /// The page as KiCad prints it.
+    pub fn printed_page(&self) -> &str {
+        if self.page.is_empty() { "#" } else { &self.page }
+    }
 }
 
 /// Complete hierarchical tree of a KiCad schematic project.
@@ -91,10 +98,80 @@ fn sheet_prop(sheet: &Sexpr, a: &str, b: &str) -> String {
         .unwrap_or_default()
 }
 
-fn sheet_page(sheet: &Sexpr) -> Option<u32> {
+/// The page of a sheet block in the copy of its parent at `path`, KiCad's full path of it.
+fn sheet_page(sheet: &Sexpr, path: &str) -> Option<String> {
+    let projects = sheet.get("instances")?.all("project");
+    let page = projects.flat_map(|p| p.all("path")).find(|p| p.arg(0) == path)?.get("page")?.arg(0);
+    (!page.is_empty()).then_some(page)
+}
+
+/// The sheet block with this page in that copy of its parent.
+pub(crate) fn with_page(sheet: &Sexpr, project: &str, path: &str, page: &str) -> Sexpr {
+    use sexpr::{list, quote};
+    let mut sheet = sheet.clone();
+    let said = || list("page", [quote(page)]);
+    let new = || list("path", [quote(path), said()]);
+    let Some(all) = sheet.items_mut().iter_mut().find(|n| n.key() == "instances") else {
+        sheet.items_mut().push(list("instances", [list("project", [quote(project), new()])]));
+        return sheet;
+    };
+    for project in all.items_mut().iter_mut().filter(|n| n.key() == "project") {
+        if let Some(copy) = project.items_mut().iter_mut().find(|n| n.key() == "path" && n.arg(0) == path) {
+            match copy.items_mut().iter_mut().find(|n| n.key() == "page") {
+                Some(old) => *old = said(),
+                None => copy.items_mut().push(said()),
+            }
+            return sheet;
+        }
+    }
+    match all.items_mut().iter_mut().find(|n| n.key() == "project" && n.arg(0) == project) {
+        Some(own) => own.items_mut().push(new()),
+        None => all.items_mut().push(list("project", [quote(project), new()])),
+    }
     sheet
-        .at(&["instances", "project", "path", "page"])
-        .and_then(|p| p.arg(0).parse::<u32>().ok())
+}
+
+/// As KiCad does on opening: a page belongs to the first sheet that has it, parents first and then
+/// by place, and each later one gets the lowest number that is free, those of low pages first.
+fn repair_pages(nodes: &mut [SheetNode]) {
+    let reserved: BTreeSet<String> = nodes.iter().map(|n| n.page.clone()).filter(|p| !p.is_empty()).collect();
+    let (mut taken, mut next) = (BTreeSet::new(), 1u32);
+    let mut order: Vec<usize> = (0..nodes.len()).filter(|&i| !nodes[i].looped).collect();
+    order.sort_by(|&a, &b| page_order(&nodes[a].page, &nodes[b].page));
+    for i in order {
+        let node = &mut nodes[i];
+        if taken.insert(node.page.clone()) {
+            continue;
+        }
+        while reserved.contains(&next.to_string()) || taken.contains(&next.to_string()) {
+            next += 1;
+        }
+        node.page = next.to_string();
+        taken.insert(node.page.clone());
+    }
+}
+
+/// Pages in KiCad's order: numbers, then the others, those without one last.
+fn page_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |p: &str| (p.is_empty(), p.parse::<i64>().map_or((true, 0), |n| (false, n)), super::library::natural(p));
+    key(a).cmp(&key(b))
+}
+
+/// Each sheet followed by those inside it, siblings by page.
+fn by_page(nodes: Vec<SheetNode>) -> Vec<SheetNode> {
+    fn add(parent: usize, nodes: &[SheetNode], out: &mut Vec<SheetNode>) {
+        out.push(nodes[parent].clone());
+        let deep = nodes[parent].depth;
+        let inside = (parent + 1..nodes.len()).take_while(|&i| nodes[i].depth > deep);
+        let mut children: Vec<usize> = inside.filter(|&i| nodes[i].depth == deep + 1).collect();
+        children.sort_by(|&a, &b| page_order(&nodes[a].page, &nodes[b].page));
+        for child in children {
+            add(child, nodes, out);
+        }
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    add(0, &nodes, &mut out);
+    out
 }
 
 fn sheet_pins(sheet: &Sexpr) -> Vec<SheetPinSummary> {
@@ -113,71 +190,63 @@ fn count_symbols_and_wires(root: &Sexpr) -> (usize, usize) {
     (symbols, wires)
 }
 
-fn walk_children(
-    file: &Path,
-    parent_path: &str,
-    depth: usize,
-    trail: &mut Vec<PathBuf>,
-    out: &mut Vec<SheetNode>,
-) {
-    let Ok(root) = parse_sch_file(file) else {
-        return;
-    };
-    let dir = file.parent().unwrap_or(Path::new("."));
-    let mut children: Vec<&Sexpr> = root.all("sheet").collect();
-    children.sort_by_key(|s| sheet_page(s).unwrap_or(u32::MAX));
+/// What a walk down the sheets needs: each file once, and what the root says of all.
+struct Walk<'a> {
+    read: &'a mut dyn FnMut(&Path) -> Result<Sexpr, String>,
+    files: HashMap<PathBuf, Option<Rc<Sexpr>>>,
+    root_uuid: String,
+    /// Pages by path without the root, as KiCad 6 had them.
+    old: HashMap<String, String>,
+    out: Vec<SheetNode>,
+}
 
-    for (idx, sheet) in children.into_iter().enumerate() {
-        let name = {
-            let raw = sheet_prop(sheet, "Sheetname", "Sheet name");
-            if raw.is_empty() {
-                format!("Sheet {}", idx + 1)
-            } else {
-                raw
-            }
-        };
-        let file_rel = sheet_prop(sheet, "Sheetfile", "Sheet file");
-        let child_file = dir.join(&file_rel);
-        let uuid = sheet
-            .get("uuid")
-            .map(|u| u.arg(0))
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| format!("sheet-{}", idx + 1));
-
-        let instance_path = if parent_path == "/" {
-            format!("/{uuid}")
-        } else {
-            format!("{parent_path}/{uuid}")
-        };
-
-        let looped = trail.contains(&child_file);
-        let missing = !child_file.is_file();
-        let (symbol_count, wire_count) = if !missing && !looped {
-            parse_sch_file(&child_file)
-                .map(|s| count_symbols_and_wires(&s))
-                .unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-
-        out.push(SheetNode {
-            instance_path: instance_path.clone(),
-            sheet_uuid: uuid,
-            name,
-            file: child_file.clone(),
-            page: sheet_page(sheet),
-            depth,
-            symbol_count,
-            wire_count,
-            pins: sheet_pins(sheet),
-            missing,
-            looped,
+impl Walk<'_> {
+    fn file(&mut self, file: &Path) -> Option<Rc<Sexpr>> {
+        if !self.files.contains_key(file) {
+            let read = if file.is_file() { (self.read)(file).ok().map(Rc::new) } else { None };
+            self.files.insert(file.to_owned(), read);
+        }
+        self.files[file].clone()
+    }
+    fn children(&mut self, file: &Path, parent_path: &str, depth: usize, trail: &mut Vec<PathBuf>) {
+        let Some(root) = self.file(file) else { return };
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let mut children: Vec<&Sexpr> = root.all("sheet").collect();
+        let place = |s: &Sexpr, i| s.get("at").and_then(|a| a.num(i)).unwrap_or_default();
+        let uuid = |s: &Sexpr| s.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+        children.sort_by(|a, b| {
+            place(a, 0).total_cmp(&place(b, 0)).then(place(a, 1).total_cmp(&place(b, 1))).then_with(|| uuid(a).cmp(&uuid(b)))
         });
-
-        if !missing && !looped && depth < 32 {
-            trail.push(child_file.clone());
-            walk_children(&child_file, &instance_path, depth + 1, trail, out);
-            trail.pop();
+        let parent_path = parent_path.trim_end_matches('/');
+        let parent_full = format!("/{}{parent_path}", self.root_uuid);
+        for (idx, sheet) in children.into_iter().enumerate() {
+            let name = Some(sheet_prop(sheet, "Sheetname", "Sheet name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Sheet {}", idx + 1));
+            let child_file = dir.join(sheet_prop(sheet, "Sheetfile", "Sheet file"));
+            let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
+            let instance_path = format!("{parent_path}/{uuid}");
+            let looped = trail.contains(&child_file);
+            let missing = !child_file.is_file();
+            let inside = if missing || looped { None } else { self.file(&child_file) };
+            let (symbol_count, wire_count) = inside.map(|s| count_symbols_and_wires(&s)).unwrap_or_default();
+            let page = sheet_page(sheet, &parent_full).or_else(|| self.old.get(&instance_path).cloned()).unwrap_or_default();
+            self.out.push(SheetNode {
+                instance_path: instance_path.clone(),
+                sheet_uuid: uuid,
+                name,
+                file: child_file.clone(),
+                page,
+                depth,
+                symbol_count,
+                wire_count,
+                pins: sheet_pins(sheet),
+                missing,
+                looped,
+            });
+            if !missing && !looped && depth < 32 {
+                trail.push(child_file.clone());
+                self.children(&child_file, &instance_path, depth + 1, trail);
+                trail.pop();
+            }
         }
     }
 }
@@ -185,20 +254,27 @@ fn walk_children(
 impl HierarchyTree {
     /// Parse a root `.kicad_sch` file and build its complete multi-sheet hierarchy tree.
     pub fn from_root(root_sch: &Path) -> Result<Self, String> {
-        let root_sexpr = parse_sch_file(root_sch)?;
-        let root_uuid = root_sexpr
-            .get("uuid")
-            .map(|u| u.arg(0))
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "root".to_string());
-        let (symbol_count, wire_count) = count_symbols_and_wires(&root_sexpr);
+        Self::read(root_sch, &mut |file| parse_sch_file(file))
+    }
 
-        let mut nodes = vec![SheetNode {
+    /// The tree of files as `read` has them, which can be newer than on disk.
+    pub(crate) fn read(root_sch: &Path, read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
+        let root = Rc::new(read(root_sch)?);
+        let root_uuid = root.get("uuid").map(|u| u.arg(0)).filter(|u| !u.is_empty()).unwrap_or_else(|| "root".to_string());
+        let mut old: HashMap<String, String> = HashMap::new();
+        if let Some(all) = root.get("sheet_instances") {
+            old.extend(all.all("path").filter_map(|p| Some((p.arg(0), p.get("page")?.arg(0)))));
+        }
+        let (symbol_count, wire_count) = count_symbols_and_wires(&root);
+        let page = old.get("/").cloned().unwrap_or_else(|| "1".into());
+        let old = old.into_iter().map(|(path, page)| (path.trim_end_matches('/').to_owned(), page)).collect();
+        let files = HashMap::from([(root_sch.to_path_buf(), Some(root))]);
+        let out = vec![SheetNode {
             instance_path: "/".to_string(),
             sheet_uuid: root_uuid.clone(),
             name: stem(root_sch),
             file: root_sch.to_path_buf(),
-            page: Some(1),
+            page,
             depth: 0,
             symbol_count,
             wire_count,
@@ -206,15 +282,20 @@ impl HierarchyTree {
             missing: false,
             looped: false,
         }];
+        let mut walk = Walk { read, files, root_uuid, old, out };
+        walk.children(root_sch, "/", 1, &mut vec![root_sch.to_path_buf()]);
+        repair_pages(&mut walk.out);
+        Ok(Self { root_file: root_sch.to_path_buf(), root_uuid: walk.root_uuid, nodes: by_page(walk.out) })
+    }
 
-        let mut trail = vec![root_sch.to_path_buf()];
-        walk_children(root_sch, "/", 1, &mut trail, &mut nodes);
+    /// How many sheets the schematic has, each copy counted.
+    pub fn count(&self) -> usize {
+        self.nodes.iter().filter(|n| !n.looped).count()
+    }
 
-        Ok(Self {
-            root_file: root_sch.to_path_buf(),
-            root_uuid,
-            nodes,
-        })
+    /// Where a sheet is by the names of those around it: `/` for the root, else `/Power/Input/`.
+    pub fn name_path(&self, instance_path: &str) -> String {
+        self.breadcrumbs(instance_path).iter().skip(1).fold("/".to_owned(), |path, n| path + &n.name + "/")
     }
 
     pub fn find_by_path(&self, instance_path: &str) -> Option<&SheetNode> {
@@ -539,6 +620,10 @@ pub enum HierarchyAction {
         instance_path: String,
         file: PathBuf,
     },
+    /// Ask for the page of a sheet.
+    EditPage {
+        instance_path: String,
+    },
     LeaveSheet,
     GoBack,
     GoForward,
@@ -609,10 +694,7 @@ pub(crate) fn breadcrumb_bar(
             let instance_path = node.instance_path.clone();
             let file = node.file.clone();
             let cb = on_action.clone();
-            let label = match node.page {
-                Some(p) => format!("{} (p.{p})", node.name),
-                None => node.name.clone(),
-            };
+            let label = if node.page.is_empty() { node.name.clone() } else { format!("{} (p.{})", node.name, node.page) };
             crumbs = crumbs.child(
                 div()
                     .id(("sheet-crumb", idx))
@@ -826,11 +908,26 @@ pub fn render_hierarchy_sidebar(
                 "missing".to_string()
             } else if node.looped {
                 "loop".to_string()
-            } else if let Some(p) = node.page {
-                format!("p.{p} · {}sym", node.symbol_count)
             } else {
                 format!("{}sym", node.symbol_count)
             };
+            let page = (!node.missing && !node.looped).then(|| {
+                let cb = on_action.clone();
+                let instance_path = node.instance_path.clone();
+                div()
+                    .id(SharedString::from(format!("page-{instance_path}")))
+                    .px_1()
+                    .rounded_sm()
+                    .text_size(px(9.0))
+                    .text_color(theme.dim())
+                    .hover(|s| s.bg(theme.line()).text_color(theme.text()))
+                    .tooltip(crate::ui::tooltip("Change the page number", None, *theme))
+                    .child(if node.page.is_empty() { "p.–".to_owned() } else { format!("p.{}", node.page) })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        cb(HierarchyAction::EditPage { instance_path: instance_path.clone() }, window, cx);
+                    })
+            });
 
             list = list.child(
                 div()
@@ -889,7 +986,7 @@ pub fn render_hierarchy_sidebar(
                                     .child(SharedString::from(node.name.clone())),
                             ),
                     )
-                    .child(
+                    .child(div().flex().flex_none().items_center().children(page).child(
                         div()
                             .text_size(px(9.0))
                             .text_color(if node.missing || node.looped {
@@ -898,7 +995,7 @@ pub fn render_hierarchy_sidebar(
                                 theme.faint()
                             })
                             .child(SharedString::from(badge)),
-                    ),
+                    )),
             );
         }
     } else {
@@ -1063,5 +1160,58 @@ mod tests {
         assert_eq!(ch2_refs.get("sym-r-ch").map(String::as_str), Some("R301"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pages_follow_kicads_rule() {
+        let dir = std::env::temp_dir().join(format!("kicad_blood_pages_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two copies of a sheet that itself has one inside, which has a page in each copy.
+        write_tmp(&dir, "inner.kicad_sch", "(kicad_sch)");
+        write_tmp(
+            &dir,
+            "mid.kicad_sch",
+            r#"(kicad_sch (sheet (at 1 1) (uuid "i") (property "Sheetname" "In") (property "Sheetfile" "inner.kicad_sch")
+                (instances (project "t" (path "/r/b" (page "B2")) (path "/r/a" (page "4"))))))"#,
+        );
+        let sheet = |id: &str, x: f64, page: &str| {
+            let page = if page.is_empty() { String::new() } else { format!(r#"(instances (project "t" (path "/r" (page "{page}"))))"#) };
+            format!(r#"(sheet (at {x} 5) (uuid "{id}") (property "Sheetname" "{id}") (property "Sheetfile" "mid.kicad_sch") {page})"#)
+        };
+        let pages = |sheets: String, end: &str| {
+            let root = write_tmp(&dir, "t.kicad_sch", &format!(r#"(kicad_sch (uuid "r") {sheets} {end})"#));
+            let tree = HierarchyTree::from_root(&root).unwrap();
+            tree.nodes.iter().map(|n| format!("{}={}", n.instance_path, n.page)).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(pages(sheet("b", 9., "3") + &sheet("a", 1., "10"), ""), "/=1 /b=3 /b/i=B2 /a=10 /a/i=4");
+        // The left one keeps the number they share. One empty page stays, and comes last.
+        assert_eq!(pages(sheet("b", 9., "3") + &sheet("a", 1., "3"), ""), "/=1 /b=2 /b/i=B2 /a=3 /a/i=4");
+        assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 1., ""), ""), "/=1 /b=2 /b/i=B2 /a= /a/i=4");
+        // Of two pages that are there twice, the lower one is put right first.
+        let twice = r#"(sheet (at 5 5) (uuid "c") (property "Sheetname" "c") (property "Sheetfile" "x.kicad_sch") (instances (project "t" (path "/r" (page "4")))))"#;
+        assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 8., "2") + twice, ""), "/=1 /a=2 /a/i=5 /b=3 /b/i=B2 /c=4");
+        let old = r#"(sheet_instances (path "/" (page "7")) (path "/a/" (page "8")))"#;
+        assert_eq!(pages(sheet("b", 9., "2") + &sheet("a", 1., ""), old), "/=7 /b=2 /b/i=B2 /a=8 /a/i=4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_page_is_written_for_one_copy() {
+        let sheet = sexpr::parse(r#"(sheet (uuid "s") (instances (project "t" (path "/r/a" (page "2")) (path "/r/b" (page "3")))))"#).unwrap();
+        let next = with_page(&sheet, "t", "/r/b", "9");
+        assert_eq!([sheet_page(&next, "/r/a"), sheet_page(&next, "/r/b")].map(Option::unwrap), ["2", "9"]);
+        let next = with_page(&next, "u", "/q", "C");
+        assert_eq!([sheet_page(&next, "/r/b"), sheet_page(&next, "/q")].map(Option::unwrap), ["9", "C"]);
+        assert_eq!(sheet_page(&with_page(&sexpr::parse("(sheet)").unwrap(), "t", "/r", "5"), "/r").unwrap(), "5");
+    }
+
+    /// Prints where each sheet of KICAD_TEST_FILE is, and its page.
+    #[test]
+    #[ignore = "KICAD_TEST_FILE"]
+    fn pages_as_shown() {
+        let tree = HierarchyTree::from_root(std::env::var_os("KICAD_TEST_FILE").unwrap().as_ref()).unwrap();
+        for n in tree.nodes.iter().filter(|n| !n.looped) {
+            println!("PAGE {}|{}/{}", tree.name_path(&n.instance_path), n.page, tree.count());
+        }
     }
 }
