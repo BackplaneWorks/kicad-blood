@@ -696,13 +696,21 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
             out.push(box_body(bb, b.shapes[it.sub].radius, b.setup.max_error))
             continue
         }
+        if turned_round(b, i) {
+            // Corners that fall together once they are placed count once.
+            let kept: Vec<pcbnew.geom.P> = []
+            for p in pts { if kept.is_empty() || kept[kept.len() - 1] != p { kept.push(p) } }
+            pts = move kept
+        }
         // A mask opening is an outline of its own, even with four corners.
         let boxed = it.kind == .Pad && k == 0 && q.fill && q.len == 4 && (hole || it.shapes.any { x => x.span.first == span.first })
         // KiCad lists the corners of a pad from the bottom left, the other way round.
         if boxed && b.pads[it.sub].shape != .Trapezoid { pts.reverse() }
         if it.kind == .Shape && b.shapes[it.sub].form == .Rect && b.shapes[it.sub].radius > 0 && q.len >= 8 && q.len % 4 == 0
             && (it.fp == pcbnew.geom.NONE || pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)) {
-            rounded(mut out, pts, q, w, b.setup.max_error)
+            let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), it.at, 0), it.end, 0)
+            let r = std.num.min(b.shapes[it.sub].radius, std.num.min(bb.x1 - bb.x0, bb.y1 - bb.y0) / 2)
+            rounded(mut out, bb, r, q, w, b.setup.max_error)
             continue
         }
         if q.fill {
@@ -725,6 +733,7 @@ fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span, bore: bool) -> 
         if q.r > 0 || !q.fill {
             let n = if q.closed { pts.len() } else { pts.len() - 1 }
             for e in 0..n { out.push(stroke_body(pts[e], pts[(e + 1) % pts.len()], w)) }
+            if turned_round(b, i) && ends_twice(b, i, pts) { out.push(stroke_body(pts[0], pts[0], w)) }
         }
     }
     move out
@@ -808,13 +817,25 @@ priv fn box_body(bb: pcbnew.geom.Box2, r: i64, error: i64) -> Body {
     move out
 }
 
-/// A drawn rectangle with round corners. Its points come as four equal runs from the top left corner on,
-/// where KiCad starts with the top side, but for an outline that closes with an arc.
-priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim, w: i64, error: i64) {
-    let n = pts.len() / 4
-    let bb = pcbnew.geom.box_empty()
-    for p in pts { bb = pcbnew.geom.box_add(bb, p, 0) }
-    let r = (pts[n - 1].x - pts[0].x).abs()
+/// A round rectangle in a turned or lopsided footprint, which is a polygon from its left side on.
+priv fn turned_round(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    it.kind == .Shape && it.fp != pcbnew.geom.NONE && b.shapes[it.sub].form == .Rect && b.shapes[it.sub].radius > 0
+        && !pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)
+}
+
+/// If the round ends of a `turned_round` take up all of its left side, KiCad ends the polygon in the corner it began
+/// with, and has a side of no length there.
+priv fn ends_twice(b: pcbnew.board.Board, i: u64, pts: [pcbnew.geom.P]) -> bool {
+    if pts.len() < 8 { return false }
+    // The left side runs straight down in the footprint; the last step of a round end does not.
+    let d = pcbnew.geom.rotate(pcbnew.geom.sub(pts[pts.len() - 1], pts[0]), -b.items[b.fps[b.items[i].fp].item].deg)
+    d.x.abs() > 3
+}
+
+/// A drawn rectangle with round corners, from its own corners: the points of its shape lose a nanometre of an odd size.
+/// KiCad starts with the top side, but for an outline that closes with an arc.
+priv fn rounded(mut out: Vec<Body>, bb: pcbnew.geom.Box2, r: i64, q: pcbnew.geom.Prim, w: i64, error: i64) {
     let (at, arcs) = box_arcs(bb, r)
     let sides: Vec<Body> = []
     let from = at

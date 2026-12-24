@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Compare `pcb downgrade` / `sch downgrade` with KiCad: exit code, messages, report and file.
+
+usage: downgrade_diff.py OURS KICAD [--target 10.0,9.0] [--cache DIR] [--show N] [--options "--drop-approximations"] FILE|FOLDER|LIST.txt...
+
+Ids that are not in the source file are made up by either program and are not compared.
+A file the native command leaves to KiCad is counted as `bridged`. Exits 1 on any difference.
+"""
+import argparse, collections, difflib, hashlib, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ID = re.compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+
+
+def files(args):
+    for a in args:
+        if a.endswith(".txt"):
+            yield from files([x.strip() for x in open(a) if x.strip()])
+        elif os.path.isdir(a):
+            for root, _, names in os.walk(a):
+                yield from (os.path.join(root, n) for n in sorted(names) if n.endswith((".kicad_pcb", ".kicad_sch")))
+        else:
+            yield a
+
+
+def run(tool, src, target, options, folder, env):
+    os.makedirs(folder, exist_ok=True)
+    out, rep = (os.path.join(folder, n) for n in ("out" + os.path.splitext(src)[1], "report.txt"))
+    kind = "pcb" if src.endswith(".kicad_pcb") else "sch"
+    r = subprocess.run([tool, kind, "downgrade", "--force", "--target", target, "--report", rep, "-o", out, *options, src],
+                       capture_output=True, timeout=300, env=env)
+    text = (r.stdout + r.stderr).decode(errors="replace").replace(folder, "@")
+    read = lambda p: open(p, errors="replace").read() if os.path.exists(p) else ""
+    return r.returncode, text, read(rep), read(out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("ours"); p.add_argument("kicad"); p.add_argument("files", nargs="+")
+    p.add_argument("--target", default="10.0,9.0"); p.add_argument("--cache"); p.add_argument("--options", default="")
+    p.add_argument("--show", type=int, default=0); p.add_argument("--jobs", type=int, default=6)
+    a = p.parse_args()
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+    tmp = tempfile.mkdtemp(prefix="downgrade-")
+    options = a.options.split()
+
+    def one(job):
+        src, target = job
+        src = os.path.abspath(src)
+        old = open(src, errors="replace").read()
+        key = hashlib.sha1(f"{src}{target}{a.options}{os.path.getmtime(src)}".encode()).hexdigest()
+        ours_dir, theirs_dir = os.path.join(tmp, key), os.path.join(a.cache or tmp, key + "-kicad")
+        try:
+            mine = run(a.ours, src, target, options, ours_dir, env)
+            if "unsupported" in mine[1] and mine[0] == 2:
+                return job, "bridged", [mine[1].strip()]
+            kept = os.path.join(theirs_dir, "answer")
+            if os.path.exists(kept):
+                code, text = open(kept).read().split("\n", 1)
+                read = lambda n: open(os.path.join(theirs_dir, n), errors="replace").read() if os.path.exists(os.path.join(theirs_dir, n)) else ""
+                theirs = int(code), text, read("report.txt"), read("out" + os.path.splitext(src)[1])
+            else:
+                theirs = run(a.kicad, src, target, options, theirs_dir, os.environ)
+                open(kept, "w").write(f"{theirs[0]}\n{theirs[1]}")
+        except subprocess.TimeoutExpired:
+            return job, "timeout", []
+        finally:
+            shutil.rmtree(ours_dir, ignore_errors=True)
+        known = set(ID.findall(old))
+        same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else '"NEW"', t).splitlines()
+        rows, bad = [], []
+        for name, x, y in zip(("code", "messages", "report", "file"), theirs, mine):
+            x, y = same(str(x)), same(str(y))
+            if x == y:
+                continue
+            bad.append(name)
+            # difflib is too slow for a whole big board: the common ends go first.
+            n = 0
+            while n < min(len(x), len(y)) and x[n] == y[n]:
+                n += 1
+            m = 0
+            while m < min(len(x), len(y)) - n and x[-1 - m] == y[-1 - m]:
+                m += 1
+            x, y = x[max(n - 3, 0):len(x) - m][:4000], y[max(n - 3, 0):len(y) - m][:4000]
+            rows += [f"{name}@{n + 1}"] + list(difflib.unified_diff(x, y, "kicad", "ours", n=2, lineterm=""))[2:]
+        return job, "differ " + "+".join(bad) if bad else "same", rows
+
+    jobs = [(f, t) for f in files(a.files) for t in a.target.split(",")]
+    totals = collections.Counter()
+    with ThreadPoolExecutor(a.jobs) as pool:
+        for (src, target), verdict, rows in pool.map(one, jobs):
+            totals[verdict.split()[0]] += 1
+            if verdict != "same":
+                print(f"{verdict}: {target} {src}" + (f"  {rows[0]}" if verdict == "bridged" else ""))
+                if verdict != "bridged":
+                    for r in rows[:a.show]:
+                        print("    " + r[:160])
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(", ".join(f"{n} {k}" for k, n in sorted(totals.items())))
+    return 1 if set(totals) - {"same", "bridged"} else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -472,17 +472,32 @@ priv fn add_sheets(
 
 priv fn repair_page_numbers(mut sheets: Vec<Sheet>) {
     // KiCad runs BuildSheetListSortedByPageNumbers before RepairPageNumbers: duplicates are
-    // processed in page order (natural order, empty last; ties broken by traversal order).
-    // Every distinct existing page value is reserved up front; an empty page counts as a value too.
+    // process pages in natural order, empty last. Reserve all nonempty numbers first.
     let reserved: Set<str> = Set.new()
     for s in sheets {
         if !s.page.is_empty() { reserved.insert(s.page.clone()) }
     }
+    // Each top sheet counts its own sheets from one, so sheets of several top sheets can tie: then
+    // the hash of the path decides.
     let visit: Vec<u64> = []
-    for i in 0..sheets.len() { visit.push(i) }
+    let nth: Vec<u64> = []
+    let hashes: Vec<u64> = []
+    let top: u64 = 0
+    for i in 0..sheets.len() {
+        if sheets[i].parent == NONE { top = i }
+        visit.push(i)
+        nth.push(i - top)
+    }
+    // Within a single root each traversal position is already unique.
+    if top != 0 {
+        for sheet in sheets { hashes.push(path_hash(sheet.uuid_path)) }
+    }
     visit.sort_by { a, b =>
         let o = page_cmp(sheets[a].page, sheets[b].page)
-        if o == Ordering.Equal { num_cmp(a, b) } else { o }
+        if o != Ordering.Equal { o }
+        else if nth[a] != nth[b] { num_cmp(nth[a], nth[b]) }
+        else if hashes[a] != hashes[b] { num_cmp(hashes[a], hashes[b]) }
+        else { num_cmp(a, b) }
     }
     let assigned: Set<str> = Set.new()
     let next: u64 = 1
@@ -495,6 +510,30 @@ priv fn repair_page_numbers(mut sheets: Vec<Sheet>) {
         assigned.insert(chosen)
         next += 1
     }
+}
+
+// SCH_SHEET_PATH::Rehash: KiCad's hash_combine over Boost 1.90's hash of each uuid (its four words, low byte first).
+priv fn path_hash(uuid_path: str) -> u64 {
+    let seed: u64 = 0
+    for id in uuid_path.split("/") {
+        if id.is_empty() { continue }
+        // Old files name a sheet by a time stamp, the last bytes of its id.
+        let hex = std.text.replace(id, "-", "")
+        while hex.len() < 32 { hex = "0$hex" }
+        let bytes = std.text.from_hex(hex) catch { _ => [] }
+        if bytes.len() != 16 { bytes = Vec.filled(16, 0) }
+        let h: u64 = 0
+        for w in 0..4 {
+            let word: u64 = 0
+            for k in 0..4 { word = word * 256 + bytes[w * 4 + 3 - k].to_u64() }
+            h = h.wrapping_add(word).wrapping_mul(0xD96AAA55)
+            h = h ^ (h >> 16)
+        }
+        h = h.wrapping_mul(0x7DF954AB)
+        h = h ^ (h >> 16)
+        seed = seed ^ h.wrapping_add(0x9e3779b9).wrapping_add(seed.wrapping_mul(64)).wrapping_add(seed >> 2)
+    }
+    seed
 }
 
 priv fn page_cmp(a: str, b: str) -> Ordering {
@@ -1562,17 +1601,15 @@ pub fn Model.build(move screens: Vec<Screen>, settings: Settings, project: str) 
     let sheets: Vec<Sheet> = []
     let names: Vec<str> = []
     if settings.top_level_sheets.len() > 1 {
-        let added: u64 = 0
         for tls in settings.top_level_sheets {
             let f = child_file(screens[0].file, tls.filename)
             let .Some(sc) = by_file.lookup(f) else { continue }
-            let pg = "${added + 1}"
-            for p in screens[sc].old_pages { if p.0 == "/" && !p.1.is_empty() { pg = p.1.clone() } }
+            let pg = ""
+            for p in screens[sc].old_pages { if p.0 == "/" { pg = p.1.clone() } }
             let label = if tls.name.is_empty() { "" } else { tls.name.trim().clone() }
             let human = if label.is_empty() { "/" } else { "/${escape_net(label)}/" }
             let sid = if tls.uuid.is_empty() { screens[sc].id.clone() } else { tls.uuid.clone() }
             add_sheets(screens, by_file, sc, "/$sid", human, label, sid, NONE, pg, "", [], mut sheets, mut names)
-            added += 1
         }
     }
     if sheets.is_empty() {

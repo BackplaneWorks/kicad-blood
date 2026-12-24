@@ -1,0 +1,467 @@
+/// `--help`, and what KiCad says about arguments that are wrong. The arguments are read from the help texts themselves, by
+/// the rules of argparse, which KiCad reads its command line with.
+namespace kicad_cli.usage
+
+/// What to print and the exit code.
+pub struct Answer {
+    pub text: str
+    /// For stderr, without the end of the line.
+    pub err: str = ""
+    pub code: u8
+}
+
+struct Arg {
+    names: Vec<str>
+    /// As the usage line has it.
+    full: str
+    flag: bool = false
+    least: u64 = 0
+    required: bool = false
+    repeats: bool = false
+    /// The only values it takes, or none for any.
+    choices: Vec<str> = []
+    used: bool = false
+}
+
+struct Parser {
+    options: Vec<Arg> = []
+    /// The names of what comes without a dash, and whether the last can come more than once or not at all.
+    places: Vec<str> = []
+    many: bool = false
+    maybe: bool = false
+    commands: Vec<str> = []
+    /// What was given for some options that are looked at before the command starts.
+    defines: Vec<str> = []
+    variants: Vec<str> = []
+    out: str = ""
+}
+
+/// Options that take a whole number, with the commands that have them.
+const WHOLE: [str; 9] = [
+    "--gerber-precision|pcb export drill"
+    "--dpi|gerber diff|gerber convert png|pcb export png|sch export png"
+    "--tolerance|gerber diff"
+    "--width|pcb render|gerber convert png"
+    "--height|pcb render|gerber convert png"
+    "--light-side-elevation|pcb render"
+    "--drill-shape-opt|pcb export dxf|pcb export pdf|pcb export png|pcb export ps|pcb export svg"
+    "--precision|pcb export gerbers|pcb export ipc2581|pcb export odb"
+    "--page-size-mode|pcb export svg"
+]
+
+/// Options that take a number.
+const DECIMAL: [str; 15] = [
+    "--track-width-correction|pcb export ps"
+    "--x-scale-factor|pcb export ps"
+    "--y-scale-factor|pcb export ps"
+    "--user-origin-x|pcb export idf"
+    "--user-origin-y|pcb export idf"
+    "--margin-mm|pcb render"
+    "--zoom|pcb render"
+    "--origin-x|gerber convert png"
+    "--origin-y|gerber convert png"
+    "--window-width|gerber convert png"
+    "--window-height|gerber convert png"
+    "--fold-percent|pcb export 3dpdf|pcb export brep|pcb export glb|pcb export ply|pcb export step|pcb export stl|pcb export stpz|pcb export u3d|pcb export xao"
+    "--max-error-mm|pcb export copper-json"
+    "--scale|pcb export dxf|pcb export pdf|pcb export png|pcb export ps|pcb export svg"
+    "--pen-size|sch export hpgl"
+]
+
+/// Options that take one of a few words: the option, those words, and the commands that have them.
+const WORDS: [str; 12] = [
+    "--side=top,bottom,left,right,front,back|pcb render"
+    "--quality=basic,high,user,job_settings|pcb render"
+    "--compression=none,zip,tgz|pcb export odb"
+    "--filter-scope=reference,visible,all|pcb export bom|sch export bom"
+    "--units=mm,mils|pcb export idf"
+    "--origin=drill,grid,user,center|pcb export idf"
+    "--version=B,C|pcb export ipc2581"
+    "--ref-des=include,omit|pcb export ipc2581"
+    "--units=mm,in|pcb export ipc2581|pcb export odb"
+    "--net-names=include,anonymize|pcb export ipc2581|pcb export odb"
+    "--variant-packaging=separate,combined|pcb export odb"
+    "--origin=absolute,aux,grid|pcb export odb"
+]
+
+fn has_command(row: str, cmd: str) -> bool {
+    let parts = row.split("|")
+    for i in 1..parts.len() { if parts[i] == cmd { return true } }
+    false
+}
+
+fn parser_of(cmd: str) -> Parser {
+    let p = Parser {}
+    let lines = usage_text(cmd).split("\n")
+    let usage = lines[0].clone()
+    let part = ""
+    for i in 1..lines.len() {
+        let l = lines[i]
+        if l == "Positional arguments:" || l == "Optional arguments:" || l == "Subcommands:" {
+            part = l.clone()
+            continue
+        }
+        if l.is_empty() || part.is_empty() { continue }
+        // An option without a short name can stand a little further in.
+        let new = l.len() > 2 && l.starts_with("  ") && (l.byte(2) != ' ' || l.starts_with("   --"))
+        if part == "Subcommands:" {
+            if new { p.commands.push(first_word(l)) }
+            continue
+        }
+        if part == "Positional arguments:" {
+            if new {
+                let shown = first_word(l)
+                p.places.push(if shown == "PROJECT_OR_FILE" { "path" } else if shown.starts_with("INPUT") { "input" } else if shown.starts_with("DIR") { "library${shown[3..]}" } else { shown.lower() })
+                p.maybe = l.contains("[nargs=0..1]")
+                p.many = l.contains("[nargs: 1 or more]")
+            }
+            continue
+        }
+        if new {
+            let a = Arg { names: [], full: "", least: 1 }
+            for w in l.trim().split(" ") {
+                if !w.starts_with("-") { break }
+                a.names.push(if w.ends_with(",") { w[0..w.len() - 1].clone() } else { w.clone() })
+            }
+            let long = ""
+            for n in a.names { if n.len() > long.len() { long = n.clone() } }
+            a.flag = usage.contains("[$long]")
+            a.full = if a.flag { "[$long]" } else { piece_of(usage, long) }
+            for row in WORDS {
+                if !has_command(row, cmd) { continue }
+                let key = row.split("|")[0].split("=")
+                if key[0] == long { for w in key[1].split(",") { a.choices.push(w.clone()) } }
+            }
+            p.options.push(a)
+        }
+        // What an option is follows its description, which can go on for some lines.
+        if p.options.is_empty() { continue }
+        let k = p.options.len() - 1
+        if l.contains("[nargs=0..1]") { p.options[k].least = 0 }
+        if l.contains("[required]") { p.options[k].required = true }
+        if l.contains("[may be repeated]") { p.options[k].repeats = true }
+    }
+    p
+}
+
+fn first_word(line: str) -> str { line.trim().split(" ")[0].clone() }
+
+// `[--output OUTPUT_DIR]` from the usage line.
+fn piece_of(usage: str, name: str) -> str {
+    let i = usage.find("[$name ") catch { _ => return "$name " }
+    let e = i
+    while e < usage.len() && usage.byte(e) != ']' { e += 1 }
+    let out = usage[i..e + 1].clone()
+    if usage[e + 1..].starts_with("...") { "$out..." } else { out }
+}
+
+fn digit_at(s: str, i: u64) -> bool { i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' }
+
+fn past_digits(s: str, i: u64) -> u64 {
+    let k = i
+    while digit_at(s, k) { k += 1 }
+    k
+}
+
+// Whether `s` is a number without a sign, as argparse writes them.
+fn is_number(s: str) -> bool {
+    let i = past_digits(s, 0)
+    let any = i > 0
+    if i < s.len() && s.byte(i) == '.' {
+        let e = past_digits(s, i + 1)
+        if !any && e == i + 1 { return false }
+        any = true
+        i = e
+    }
+    if !any { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        if !digit_at(s, i) { return false }
+        i = past_digits(s, i)
+    }
+    i == s.len()
+}
+
+// Whether argparse takes `s` for an option.
+fn is_option(s: str) -> bool { s.len() > 1 && s.byte(0) == '-' && !is_number(s[1..]) }
+
+/// What is wrong with a whole number, or nothing.
+fn whole_trouble(s: str) -> str {
+    let (base, name, digits): (i64, str, str) = if s.starts_with("0x") || s.starts_with("0X") { (16, "hexadecimal", s[2..].clone()) } else if s.starts_with("0b") || s.starts_with("0B") {
+        (2, "binary", s[2..].clone())
+    } else if s.starts_with("0") { (8, "octal", s.clone()) } else { (10, "decimal integer", s.clone()) }
+    let i: u64 = if digits.starts_with("-") { 1 } else { 0 }
+    let from = i
+    let v: i64 = 0
+    let big = false
+    while i < digits.len() {
+        let c = digits.byte(i)
+        let d: i64 = if c >= '0' && c <= '9' { c.to_i64() - 48 } else if c >= 'a' && c <= 'f' { c.to_i64() - 87 } else if c >= 'A' && c <= 'F' { c.to_i64() - 55 } else { 99 }
+        if d >= base { break }
+        if !big { v = v * base + d }
+        if v > 0x80000000 || v == 0x80000000 && from == 0 { big = true }
+        i += 1
+    }
+    let why = if i == from { "pattern '$digits' not found" } else if big { "'$digits' not representable" } else if i < digits.len() { "pattern '$digits' does not match to the end" } else { return "" }
+    "Failed to parse '$s' as $name: $why"
+}
+
+/// What is wrong with a number, or nothing.
+fn decimal_trouble(s: str) -> str {
+    if s.starts_with("0x") || s.starts_with("0X") { return "chars_format::general does not parse hexfloat" }
+    if s.starts_with("0b") || s.starts_with("0B") { return "chars_format::general does not parse binfloat" }
+    if s.is_empty() { return "" }
+    let c = s.byte(0)
+    if c == ' ' || c >= 9 && c <= 13 || c == '+' { return "Failed to parse '$s' as number: pattern '$s' not found" }
+    let bare = (if c == '-' { s[1..] } else { s }).lower()
+    if bare == "inf" || bare == "infinity" || bare == "nan" { return "" }
+    if !is_number(bare) { return "Failed to parse '$s' as number: pattern '$s' does not match to the end" }
+    let v = std.num.parse_f64(bare) catch { _ => return "Failed to parse '$s' as number: '$s' not representable" }
+    if v > 1.7976931348623157e308 { "Failed to parse '$s' as number: '$s' not representable" } else { "" }
+}
+
+fn value_trouble(cmd: str, a: Arg, v: str) -> str {
+    for n in a.names {
+        for row in WHOLE { if row.split("|")[0] == n && has_command(row, cmd) { return whole_trouble(v) } }
+        for row in DECIMAL { if row.split("|")[0] == n && has_command(row, cmd) { return decimal_trouble(v) } }
+    }
+    if cmd == "sch export hpgl" && a.names.contains("--origin") {
+        let said = whole_trouble("1$v")
+        if !said.is_empty() { return "pattern '$v' ${if digit_at(v, 0) { "does not match to the end" } else { "not found" }}" }
+    }
+    ""
+}
+
+/// How far two words are from each other, in letters to change.
+fn letters_apart(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let before = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let above = row[j + 1]
+            row[j + 1] = if a.byte(i) == b.byte(j) { before } else {
+                let m = if above < row[j] { above } else { row[j] }
+                1 + (if before < m { before } else { m })
+            }
+            before = above
+        }
+    }
+    row[b.len()]
+}
+
+fn Parser.find(p: Parser, name: str) -> Option<u64> {
+    // Of two with one name the later has it.
+    let got: Option<u64> = .None
+    for i in 0..p.options.len() { if p.options[i].names.contains(name) { got = .Some(i) } }
+    got
+}
+
+// Gives the option `k` its values from `rest[i..]` and returns where it stops, or what is wrong.
+fn Parser.take(mut p: Parser, cmd: str, k: u64, name: str, rest: [str], i: u64) -> (u64, str) {
+    if p.options[k].used && !p.options[k].repeats { return (i, "Duplicate argument $name") }
+    p.options[k].used = true
+    if p.options[k].flag { return (i, "") }
+    let most: u64 = 1
+    if !p.options[k].choices.is_empty() {
+        most = 0
+        for j in i..rest.len() {
+            if p.options[k].choices.contains(rest[j]) {
+                most += 1
+                continue
+            }
+            if most <= 1 { break }
+            return (i, "Invalid argument \"${rest[j]}\" - allowed options: {${std.text.join(p.options[k].choices, ", ")}}")
+        }
+    }
+    let e = i
+    while e < rest.len() && e < i + most && !is_option(rest[e]) { e += 1 }
+    if e - i < p.options[k].least { return (i, "Too few arguments for '$name'.") }
+    for j in i..e {
+        let said = value_trouble(cmd, p.options[k], rest[j])
+        if !said.is_empty() { return (i, said) }
+        if p.options[k].names.contains("--define-var") { p.defines.push(rest[j].clone()) }
+        if p.options[k].names.contains("--variant") { p.variants.push(rest[j].clone()) }
+        if p.options[k].names.contains("--output") { p.out = rest[j].clone() }
+    }
+    (e, "")
+}
+
+// `--name=value` as two words where `--name` is an option.
+fn Parser.apart(p: Parser, args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        let i = a.find("=") catch { _ => 0 }
+        if i > 0 && a.starts_with("--") && p.find(a) is .None && p.find(a[0..i].clone()) is .Some(_) {
+            out.push(a[0..i].clone())
+            out.push(a[i + 1..].clone())
+        } else { out.push(a.clone()) }
+    }
+    out
+}
+
+/// What KiCad answers to `args` before it runs a command: how it is used, or what is wrong. Nothing when the command runs.
+pub fn answer(args: [str]) -> Option<Answer> {
+    let cmd = ""
+    let top_help = false
+    let version = false
+    let rest = signed_vectors(args)
+    let places: u64 = 0
+    let said = ""
+    loop {
+        let p = parser_of(cmd)
+        rest = p.apart(rest)
+        let i: u64 = 0
+        let next = ""
+        places = 0
+        while i < rest.len() && said.is_empty() {
+            let a = rest[i].clone()
+            if !is_option(a) {
+                if places < p.places.len() {
+                    places += 1
+                    i += 1
+                    if p.many { while i < rest.len() && !is_option(rest[i]) { i += 1 } }
+                } else if p.commands.contains(a) {
+                    next = a
+                    break
+                } else if !p.places.is_empty() { said = "Maximum number of positional arguments exceeded, failed to parse '$a'" } else if !p.commands.is_empty() {
+                    let best = ""
+                    let least: u64 = 0xffffffff
+                    for c in p.commands {
+                        let d = letters_apart(c, a)
+                        if d < least {
+                            least = d
+                            best = c.clone()
+                        }
+                    }
+                    said = "Failed to parse '$a', did you mean '$best'"
+                } else {
+                    said = "Zero positional arguments expected"
+                    for o in p.options {
+                        if !o.flag && !o.used {
+                            said = "$said, did you mean ${o.full[1..o.full.len() - 1]}"
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            i += 1
+            if p.find(a) is .Some(k) {
+                let (to, why) = p.take(cmd, k, a, rest, i)
+                i = to
+                said = why
+            } else if a.byte(1) != '-' {
+                for j in 1..a.len() {
+                    let one = "-${a[j..j + 1]}"
+                    let .Some(k) = p.find(one) else {
+                        said = "Unknown argument: $a"
+                        break
+                    }
+                    let (to, why) = p.take(cmd, k, one, rest, i)
+                    i = to
+                    said = why
+                    if !said.is_empty() { break }
+                }
+            } else { said = "Unknown argument: $a" }
+        }
+        let help = false
+        for o in p.options { if o.used && o.names.contains("--help") { help = true } }
+        if cmd.is_empty() {
+            top_help = help
+            for o in p.options { if o.used && o.names.contains("--version") { version = true } }
+        }
+        if !next.is_empty() && said.is_empty() {
+            cmd = if cmd.is_empty() { next } else { "$cmd $next" }
+            let after: Vec<str> = []
+            for k in i + 1..rest.len() { after.push(rest[k].clone()) }
+            rest = after
+            continue
+        }
+        if said.is_empty() { said = p.missing(places) }
+        if !said.is_empty() {
+            for a in args { if a == "-h" || a == "--help" { return .Some(Answer { text: usage_text(cmd), code: 0 }) } }
+            return .Some(Answer { text: "$said\n${usage_text(cmd)}", code: 1 })
+        }
+        if top_help { return .Some(Answer { text: usage_text(""), code: 0 }) }
+        if version { return .None }
+        if cmd.is_empty() { return .Some(Answer { text: usage_text(""), code: 1 }) }
+        if help || !p.commands.is_empty() { return .Some(Answer { text: usage_text(cmd), code: 0 }) }
+        for d in p.defines {
+            let parts = d.split("=")
+            if parts[parts.len() - 1].is_empty() { let _ = try parts.pop() }
+            if parts.len() != 2 { return .Some(Answer { text: "", code: 1 }) }
+        }
+        if cmd != "pcb export odb" && p.variants.len() > 1 && !p.out.is_empty() && !p.out.contains(r#"${VARIANT}"#) {
+            return .Some(Answer { text: "", err: r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#, code: 1 })
+        }
+        if cmd == "pcb export hpgl" || cmd == "sch export hpgl" { return .Some(Answer { text: "", err: "Plotting to HPGL is no longer supported as of KiCad 10.0.", code: 1 }) }
+        return .None
+    }
+}
+
+// What is still missing at the end, by name as argparse looks for it.
+fn Parser.missing(p: Parser, places: u64) -> str {
+    let first = ""
+    let out = ""
+    for o in p.options {
+        if !o.required || o.used { continue }
+        for n in o.names { if first.is_empty() || n < first {
+            first = n.clone()
+            out = "${o.names[0]}: required."
+        } }
+    }
+    if p.maybe { return out }
+    for k in places..p.places.len() {
+        if first.is_empty() || p.places[k] < first {
+            first = p.places[k].clone()
+            out = "$first: 1 ${if p.many { "or more " } else { "" }}argument(s) expected. 0 provided."
+        }
+    }
+    out
+}
+
+// KiCad puts quotes around a vector that starts with a minus, so that it isn't taken for an option.
+fn signed_vectors(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if (a == "--rotate" || a == "--pan" || a == "--pivot") && i < args.len() && args[i].starts_with("-") && args[i].contains(",") {
+            let plain = true
+            for k in 1..args[i].len() {
+                let c = args[i].byte(k)
+                if !(c >= '0' && c <= '9' || c == '.' || c == ',' || c == '-' || c == '+') { plain = false }
+            }
+            if plain {
+                out.push("$a='${args[i]}'")
+                i += 1
+                continue
+            }
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+fn first_said(args: [str]) -> str {
+    let .Some(a) = answer(args) else { return "runs" }
+    "${a.code} ${a.text.split("\n")[0]}"
+}
+
+test "arguments are read as KiCad reads them" {
+    assert first_said(["pcb", "export", "svg", "a.kicad_pcb"]) == "runs"
+    assert first_said(["pcb", "export", "svg", "--layers=F.Cu", "-mn", "a.kicad_pcb"]) == "runs"
+    assert first_said(["bogus"]) == "1 Failed to parse 'bogus', did you mean 'fp'"
+    assert first_said(["pcb", "export", "svg", "-o"]) == "1 input: 1 argument(s) expected. 0 provided."
+    assert first_said(["pcb", "export", "png", "--dpi", "5x", "a"]) == "1 Failed to parse '5x' as decimal integer: pattern '5x' does not match to the end"
+    assert first_said(["pcb", "export", "png", "--scale", "-1", "-m", "-m", "a"]) == "1 Duplicate argument -m"
+    assert first_said(["pcb", "export", "svg", "a", "b"]) == "1 Maximum number of positional arguments exceeded, failed to parse 'b'"
+    assert first_said(["mergetool"]) == "1 -o: required."
+    assert first_said(["pcb", "diff", "a"]) == "1 file2: 1 argument(s) expected. 0 provided."
+    assert first_said(["version", "x"]) == "1 Zero positional arguments expected, did you mean --format VAR"
+    assert first_said(["pcb", "render", "-h", "5", "a"]) == "runs"
+}
