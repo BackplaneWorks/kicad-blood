@@ -454,6 +454,7 @@ fn flip_item(n: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             }
         }
         "gr_text_box" | "table" | "barcode" => plates::flip(n),
+        "drill_chart" | "stackup_table" => return Err("Drill charts and stackup tables cannot be flipped yet".into()),
         "image" => pictures::mirror(n, Mirror::Horizontal)?,
         "gr_ellipse" | "gr_ellipse_arc" => ellipses::mirror(n, Mirror::Horizontal),
         "gr_arc" => swap_ends(n),
@@ -1080,7 +1081,7 @@ impl Doc {
         if key == "Layer" {
             self.known_layer(value)?;
         }
-        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? {
+        if plates::set(n, key, value)? || pictures::set(n, key, value)? || ellipses::set(n, key, value)? || drills::set(n, key, value)? {
             return Ok(());
         }
         match key {
@@ -1242,7 +1243,7 @@ impl Doc {
                 add(key, value);
             }
         }
-        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(ellipses::properties(n)) {
+        for (key, value) in plates::properties(n).into_iter().chain(pictures::properties(n)).chain(ellipses::properties(n)).chain(drills::properties(n)) {
             add(&key, value);
         }
         match kind {

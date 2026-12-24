@@ -132,7 +132,7 @@ priv fn with_layer_names(input: kicad_cli.model.BoardModel) -> kicad_cli.model.B
             if pad.layers.contains("F&B.Cu") { pad.layers.push("F.Cu"); pad.layers.push("B.Cu") }
         }
         // Old parts are through-hole unless they say otherwise.
-        if board.version < 20200826 && !fp.smd && !fp.through_hole && !fp.exclude_from_pos { fp.through_hole = !fp.pads.is_empty() }
+        if board.version < 20200826 && !fp.smd && !fp.through_hole && !fp.exclude_from_pos { fp.through_hole = true }
     }
     let names: Map<str, str> = Map.new()
     if board.version >= 20200922 { return move board }
@@ -621,7 +621,13 @@ priv fn add_redrills(mut d: Dicts, padstack: str, again: [(i64, str, str)], prec
 
 /// A hole's closing, with what else is done to it.
 priv fn close_hole(mut out: std.bytes.Bytes, mut d: Dicts, padstack: str, front: kicad_cli.model.Machining, back: kicad_cli.model.Machining, prec: Dimensions) {
-    let refs = d.hole_refs.lookup(padstack) ?? ""
+    let refs = "${d.hole_refs.lookup(padstack) ?? ""}${machining_refs(mut d, front, back, prec)}"
+    out.push_str(if refs.is_empty() { "\"/></Set>\n" } else { "\">$refs</Hole></Set>\n" })
+}
+
+/// The countersinks and counterbores of a hole or slot, by name.
+priv fn machining_refs(mut d: Dicts, front: kicad_cli.model.Machining, back: kicad_cli.model.Machining, prec: Dimensions) -> str {
+    let refs = ""
     for side in [("TOP", front), ("BOTTOM", back)] {
         let c = side.1
         if c.mode == 0 { continue }
@@ -644,7 +650,7 @@ priv fn close_hole(mut out: std.bytes.Bytes, mut d: Dicts, padstack: str, front:
         }
         refs = "$refs<SpecRef id=\"$name\"/>"
     }
-    out.push_str(if refs.is_empty() { "\"/></Set>\n" } else { "\">$refs</Hole></Set>\n" })
+    refs
 }
 
 priv fn dicts_new() -> Dicts {
@@ -1156,8 +1162,12 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
     // A line end that closes the text makes no further line.
     let drawn = if txt.ends_with("\n") { txt[0..txt.len() - 1].clone() } else { txt.clone() }
     // Fields are never knocked out.
+    let single = false
     if t.knockout && !t.is_field {
-        for poly in kicad_cli.odb.knockout_text(t, drawn, 5000).polys {
+        let left = kicad_cli.odb.knockout_text(t, drawn, 5000)
+        // One piece is written bare.
+        single = left.polys.len() == 1
+        for poly in left.polys {
             for path in poly {
                 let ring: Vec<kicad_cli.model.Pt> = []
                 for p in path { ring.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
@@ -1213,9 +1223,10 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, show
     }
     out.push_str("<NonstandardAttribute name=\"TEXT\" value=\"")
     push_xml_esc(mut out, txt)
-    out.push_str("\" type=\"STRING\"/><Features><Location x=\"0.0\" y=\"0.0\"/><UserSpecial>")
+    out.push_str("\" type=\"STRING\"/><Features><Location x=\"0.0\" y=\"0.0\"/>")
+    if !single { out.push_str("<UserSpecial>") }
     out.push_bytes(body.view_of())
-    out.push_str("</UserSpecial></Features>")
+    out.push_str(if single { "</Features>" } else { "</UserSpecial></Features>" })
     if t.border_nm is .Some(width) {
         out.push_str("<Features>")
         push_border(mut out, mut d, t, width, prec)
@@ -1880,6 +1891,9 @@ priv fn courtyard_pen(fp: kicad_cli.model.Footprint, layer: str) -> i64 {
     best
 }
 
+/// Ends of a courtyard no further apart than this meet.
+priv const COURTYARD_GAP: f64 = 20000.0
+
 priv fn courtyard_loops(fp: kicad_cli.model.Footprint, target_lay: str, unflip: bool) -> Vec<Vec<kicad_cli.model.Pt>> {
     let segs: Vec<Seg2> = []
     let all: Vec<Vec<kicad_cli.model.Pt>> = []
@@ -1939,6 +1953,33 @@ priv fn courtyard_loops(fp: kicad_cli.model.Footprint, target_lay: str, unflip: 
         sample_arc_kicad(mut segs, p1.x, -p1.y, pm.x, -pm.y, p2.x, -p2.y, 5000)
     }
     if segs.is_empty() { return move all }
+    // Where ends miss each other KiCad keeps the one it comes from, going round from the top left.
+    let gapped = false
+    let least = 0u64
+    let least_end = false
+    for i in 0..segs.len() {
+        let s = segs[i]
+        for q in [(s.x1, s.y1, s.x2, s.y2, false), (s.x2, s.y2, s.x1, s.y1, true)] {
+            let m = segs[least]
+            let best = if least_end { (m.x2, m.y2, m.x1, m.y1) } else { (m.x1, m.y1, m.x2, m.y2) }
+            // Up is positive here.
+            if (-q.1, q.0, -q.3, q.2) < (-best.1, best.0, -best.3, best.2) { least = i; least_end = q.4 }
+            let alone = true
+            let close = false
+            for j in 0..segs.len() {
+                if i == j { continue }
+                let t = segs[j]
+                if pts_near(q.0, q.1, t.x1, t.y1) || pts_near(q.0, q.1, t.x2, t.y2) { alone = false }
+                if std.f64.min(std.f64.hypot((q.0 - t.x1).to_f64(), (q.1 - t.y1).to_f64()), std.f64.hypot((q.0 - t.x2).to_f64(), (q.1 - t.y2).to_f64())) <= COURTYARD_GAP { close = true }
+            }
+            if alone && close { gapped = true }
+        }
+    }
+    if gapped {
+        let s = segs[least].clone()
+        segs[least] = segs[0].clone()
+        segs[0] = if least_end { Seg2 { x1: s.x2, y1: s.y2, x2: s.x1, y2: s.y1 } } else { s }
+    }
     let used: Vec<bool> = []
     for _ in 0..segs.len() { used.push(false) }
     for first in 0..segs.len() {
@@ -1954,21 +1995,31 @@ priv fn courtyard_loops(fp: kicad_cli.model.Footprint, target_lay: str, unflip: 
                 let _ = chain.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
                 break
             }
-            let found = false
+            // The nearest end within KiCad's 20 um goes on; a gap that wide keeps both its ends.
+            let reach = COURTYARD_GAP
+            let next = segs.len()
+            let turned = false
             for j in 0..segs.len() {
                 if used[j] { continue }
                 let s = segs[j]
-                if pts_near(tail.x, tail.y, s.x1, s.y1) {
-                    chain.push(kicad_cli.model.Pt { x: s.x2, y: s.y2 })
-                } else if pts_near(tail.x, tail.y, s.x2, s.y2) {
-                    chain.push(kicad_cli.model.Pt { x: s.x1, y: s.y1 })
-                } else { continue }
-                used[j] = true
-                found = true
+                let a = std.f64.hypot((s.x1 - tail.x).to_f64(), (s.y1 - tail.y).to_f64())
+                let b = std.f64.hypot((s.x2 - tail.x).to_f64(), (s.y2 - tail.y).to_f64())
+                if std.f64.min(a, b) > reach || next < segs.len() && std.f64.min(a, b) == reach { continue }
+                next = j
+                reach = std.f64.min(a, b)
+                turned = b < a
+            }
+            if next == segs.len() {
+                // A courtyard with a wider gap is none at all.
+                let gap = std.f64.hypot((chain[0].x - tail.x).to_f64(), (chain[0].y - tail.y).to_f64())
+                if chain.len() < 3 || gap > COURTYARD_GAP { return [] }
+                let _ = chain.pop() ?? kicad_cli.model.Pt { x: 0, y: 0 }
                 break
             }
-            // A courtyard with a gap is none at all.
-            if !found { return [] }
+            used[next] = true
+            let s = segs[next]
+            if reach == COURTYARD_GAP { let _ = chain.pop() ?? tail; chain.push(if turned { kicad_cli.model.Pt { x: s.x2, y: s.y2 } } else { kicad_cli.model.Pt { x: s.x1, y: s.y1 } }) }
+            chain.push(if turned { kicad_cli.model.Pt { x: s.x1, y: s.y1 } } else { kicad_cli.model.Pt { x: s.x2, y: s.y2 } })
         }
         all.push(move chain)
     }
@@ -2027,7 +2078,7 @@ priv fn around_circle(mut out: Vec<kicad_cli.model.Pt>, x: i64, y: i64, radius: 
     let inc = if rel >= 2.0 { 45.0 } else { std.f64.min(45.0, std.f64.acos(1.0 - rel) * 360.0 / pi) }
     let n = std.num.max((round_i64(360.0 / inc) + 7) / 8 * 8, least)
     let step = 2.0 * pi / n.to_f64()
-    let far = radius.to_f64() / std.f64.cos(step / 2.0)
+    let far = round_i64(radius.to_f64() / std.f64.cos(step / 2.0)).to_f64()
     for k in 0i64..n {
         let a = step * (k.to_f64() + 0.5) + turned
         out.push(kicad_cli.model.Pt { x: x + round_i64(far * std.f64.cos(a)), y: y + round_i64(far * std.f64.sin(a)) })
@@ -2359,7 +2410,7 @@ priv fn package_hull(fp: kicad_cli.model.Footprint, unflip: bool, dedup_mode: bo
         // Corners in the pad's frame, then turned into the part's.
         let own: Vec<kicad_cli.model.Pt> = []
         let x = pad.sx / 2; let y = pad.sy / 2
-        if pad.shape == "circle" { around_circle(mut own, 0, 0, x, 8) }
+        if pad.shape == "circle" { around_circle(mut own, 0, 0, x, 16) }
         else if pad.shape == "custom" { for ring in custom_pad_paths(pad, 20000) { for v in ring { own.push(kicad_cli.model.Pt { x: v.x, y: v.y }) } } }
         else if pad.shape == "roundrect" {
             outer_roundrect(mut own, x, y, kicad_cli.model.land_radius(pad, kicad_cli.model.Pt { x: 0, y: 0 }))
@@ -2873,7 +2924,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let parts_named: Map<str, bool> = Map.new()
     for fp in mut board.footprints {
         fp.shown_ref = fp.refdes.clone()
-        if fp.refdes.is_empty() { fp.refdes = "NOREF_${fp.uuid[0..std.num.min(fp.uuid.len(), 8)]}" }
+        if fp.refdes.is_empty() { fp.refdes = "NOREF_${if fp.uuid.len() < 8 { "00000000" } else { fp.uuid[0..8] }}" }
         let base = fp.refdes.clone()
         let n: u64 = 0
         while parts_named.lookup(fp.refdes) is .Some(_) { n += 1; fp.refdes = "${base}_$n" }
@@ -3411,7 +3462,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 }
                 lf_buf.push_str("<Oval width=\""); push_length(mut lf_buf, ow, prec)
                 lf_buf.push_str("\" height=\""); push_length(mut lf_buf, oh, prec)
-                lf_buf.push_str("\"/></SlotCavity></Set>\n")
+                lf_buf.push_str("\"/></SlotCavity>")
+                lf_buf.push_str(machining_refs(mut dicts, pad.front_cut, pad.back_cut, prec)); lf_buf.push_str("</Set>\n")
                 sid += 1
             }
         }

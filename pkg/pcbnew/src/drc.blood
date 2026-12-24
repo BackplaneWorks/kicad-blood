@@ -2373,23 +2373,31 @@ priv fn rounded_midpoint(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
 
 // SHAPE_POLY_SET::SquaredDistanceToPolygon chooses the integer midpoint
 // when both ends are inside, otherwise the first nearest outline edge.
-priv fn keepout_segment(g: pcbnew.geom.Geo, area: pcbnew.outline.Area, rings: [Vec<pcbnew.geom.P>], a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
-    if pcbnew.outline.holds(g,area,a) && pcbnew.outline.holds(g,area,b) { return rounded_midpoint(a,b) }
+priv fn keepout_segment(rings: [Vec<pcbnew.geom.P>], a: pcbnew.geom.P, b: pcbnew.geom.P, width: i64) -> Option<pcbnew.geom.P> {
+    if keepout_holds(rings, a) && keepout_holds(rings, b) { return .Some(rounded_midpoint(a,b)) }
     let best = (9223372036854775807i64,a)
     for ring in rings {
         for j in 0..ring.len() {
             if ring[j] == ring[(j+1)%ring.len()] { continue }
             let hit = pcbnew.parts.nearest(ring[j],ring[(j+1)%ring.len()],a,b)
-            if hit.0 == 0 { return hit.1 }
+            if hit.0 == 0 { return .Some(hit.1) }
             if hit.0 < best.0 { best = hit }
         }
     }
-    best.1
+    let half = width / 2
+    if best.0 < half * half { .Some(best.1) } else { .None }
+}
+
+/// Is a point in the outline and in none of its holes?
+priv fn keepout_holds(rings: [Vec<pcbnew.geom.P>], p: pcbnew.geom.P) -> bool {
+    for i in 0..rings.len() { if pcbnew.parts.within_ring(rings[i], p) != (i == 0) { return false } }
+    !rings.is_empty()
 }
 
 priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     let custom = pcbnew.rules.has_rules(r, .Disallow)
+    let reach = std.num.max(pcbnew.rules.worst(r, b, .Physical), pcbnew.rules.worst(r, b, .PhysicalHole))
     for i in on {
         let it = b.items[i]
         if ((it.kind is .Text | .Field | .TextBox | .Dimension) || it.plotted_annotation) && !pcbnew.board.is_cell(b, i) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
@@ -2407,14 +2415,16 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         for k in r.keepouts {
             let zi = b.items[k]
             let z = b.zones[zi.sub]
-            if !pcbnew.geom.box_hits(zi.bb, it.bb) { continue }
+            // The box of an arc is that of its chords, up to 5 um short of the arc.
+            if !pcbnew.geom.box_hits(zi.bb, pcbnew.geom.box_grow(it.bb, 5000)) { continue }
             if wire {
                 if !z.no_tracks || zi.layers & it.layers == 0 { continue }
-                let h = pcbnew.outline.gap(b.geo, r.areas[zi.sub], it.shapes[0].span, 0)
-                if h.d == 0.0 {
-                    let at = if it.kind == .Track { keepout_segment(b.geo,r.areas[zi.sub],z.outline,it.at,it.end) } else { arc_marker(b.geo,it,z.outline) ?? h.at }
-                    add(mut log, b, s, single("items_not_allowed", i, at, low(it.layers)))
-                }
+                // Every keepout counts by itself here, and an arc that only touches one counts too.
+                let at = if it.kind == .Track { keepout_segment(z.outline, it.at, it.end, it.width) } else { keepout_contact(b, i, it.shapes[0].span, z.outline) }
+                // KiCad finds the keepouts of a track by their triangles, which an outline that crosses itself does not
+                // fill in full.
+                if it.kind == .Track && at is .Some(_) && !keepout_near(b, i, it.shapes[0].span, z.outline, reach) { continue }
+                if at is .Some(p) { add(mut log, b, s, single("items_not_allowed", i, p, low(it.layers))) }
                 continue
             }
             let bars: u64 = 0
@@ -2436,11 +2446,11 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 }
             } else if pcbnew.rules.in_area(r, b, i, k, c, true) {
                 held = true
-                if it.kind == .Via { marker = keepout_segment(b.geo,r.areas[zi.sub],z.outline,it.at,it.at) }
+                if it.kind == .Via { marker = keepout_segment(z.outline, it.at, it.at, it.width) ?? it.at }
                 if it.kind == .Pad {
                     for sh in it.shapes {
                         if sh.mask & zi.layers == 0 { continue }
-                        marker = pad_keepout_location(b.geo,sh.span,z.outline,it.at)
+                        marker = keepout_contact(b, i, sh.span, z.outline) ?? it.at
                         break
                     }
                 }

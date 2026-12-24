@@ -432,6 +432,12 @@ trait Session {
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
+    fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn new_drills(&self, _layer: &str, _map: bool) -> Result<(String, String), String> {
+        Err("Only a board has drill charts and maps".into())
+    }
     fn has_redo(&self) -> bool;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
@@ -788,6 +794,8 @@ impl Document {
         } else {
             None
         };
+        // An agent may hold a chart. That must not keep the rest from being saved.
+        let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
         let text = self.text()?;
         let stamp = write_checked(path, text.as_bytes(), expected).map_err(|e| format!("Saving {}: {e}", path.display()))?;
         self.engine.mark_saved()?;
@@ -1055,6 +1063,11 @@ impl Document {
     pub fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String> {
         let _turn = agents::person();
         self.engine.section(name)
+    }
+    /// A clipboard with a new drill map or chart, and the layer it is for.
+    pub fn new_drills(&mut self, layer: &str, map: bool) -> Result<(String, String), String> {
+        let _turn = self.turn()?;
+        self.engine.new_drills(layer, map)
     }
     /// Replace some of those sections in one undo step.
     pub fn put_sections(&mut self, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String> {

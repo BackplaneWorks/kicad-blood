@@ -3,7 +3,7 @@ use super::*;
 use crate::editors::sexpr::Sexpr;
 
 /// The engine's fixed id of a section.
-fn section_id(name: &str) -> R<(u64, u64)> {
+pub(super) fn section_id(name: &str) -> R<(u64, u64)> {
     let (mut hi, mut lo) = (0, 0);
     status("section", unsafe { api().kb_section_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
     Ok((hi, lo))

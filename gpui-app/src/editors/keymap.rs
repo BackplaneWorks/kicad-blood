@@ -55,6 +55,8 @@ pub enum Command {
     Table,
     Barcode,
     Point,
+    DrillMap,
+    DrillChart,
     Picture,
     Route,
     RoutePair,

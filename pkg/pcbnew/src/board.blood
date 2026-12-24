@@ -2323,6 +2323,36 @@ priv fn library_point(f: Frame, p: pcbnew.geom.P) -> pcbnew.geom.P {
     )
 }
 
+// SHAPE_LINE_CHAIN::Simplify(0) before unfracturing old zone fills.
+// TestSegmentHit rounds the squared distance to a whole square nm.
+priv fn legacy_fill_path(points: [pcbnew.geom.P]) -> Vec<kicad_geom.clip.P> {
+    let n = points.len()
+    let out: Vec<kicad_geom.clip.P> = []
+    let start = 0u64
+    while start < n {
+        let a = points[start]
+        out.push(kicad_geom.clip.P { x:a.x, y:a.y })
+        let end = start + 2
+        while end < start + n {
+            let b = points[end % n]
+            let dx = (b.x-a.x).to_f64()
+            let dy = (b.y-a.y).to_f64()
+            let ok = true
+            for k in start+1..end {
+                let p = points[k % n]
+                if p.x < std.num.min(a.x,b.x) || p.x > std.num.max(a.x,b.x) ||
+                    p.y < std.num.min(a.y,b.y) || p.y > std.num.max(a.y,b.y) { ok = false; break }
+                let cross = dx*(p.y-a.y).to_f64() - dy*(p.x-a.x).to_f64()
+                if 2.0*cross*cross >= dx*dx + dy*dy { ok = false; break }
+            }
+            if !ok { break }
+            end += 1
+        }
+        start = end - 1
+    }
+    move out
+}
+
 priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = listed(.Zone, d, i)
     if it.uuid.is_empty() { it.uuid = pcbnew.zone_io.made_id(b.zones.len()) }
@@ -2451,7 +2481,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     z.area = pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
     let radius = if z.stroked_fill { z.min_thickness / 2 } else { 0 }
     let masks: Vec<u64> = []
-    let groups: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
+    let groups: Vec<kicad_geom.clip.PolySet> = []
     j = i + 2
     while j < d.n[i].after {
         if d.n[j].list && head(d, j) == "filled_polygon" {
@@ -2460,15 +2490,14 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             if radius > 0 {
                 let points: Vec<pcbnew.geom.P> = []
                 append_points(mut points, d, j)
-                let path: Vec<pcbnew.polygon.Point> = []
-                for p in points { path.push(pcbnew.polygon.point(p.x, p.y)) }
+                let path = legacy_fill_path(points)
                 let index: u64 = 0
                 while index < masks.len() && masks[index] != m { index += 1 }
                 if index == masks.len() {
                     masks.push(m)
-                    groups.push([])
+                    groups.push(kicad_geom.clip.PolySet.new())
                 }
-                groups[index].push(move path)
+                groups[index].add(path)
             } else {
                 let from = b.geo.pts.len()
                 append_points(mut b.geo.pts, d, j)
@@ -2480,10 +2509,11 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     // KiCad converts legacy stroked contours together per layer. Unlink
     // holes before the round offset, then bridge them again for storage.
     for k in 0..groups.len() {
-        let rings = pcbnew.polygon.inflate_linked(groups[k], radius, 2500)
-        for pour in pcbnew.zone_io.fracture(rings) {
+        let base = groups[k].with(.Union, kicad_geom.clip.PolySet.new())
+        let rings = base.grown(radius, .Round, 2500).fractured()
+        for poly in rings.polys {
             let from = b.geo.pts.len()
-            for p in pour.points { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+            for p in poly[0] { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
             seal_fill(mut b.geo, mut it, masks[k], from)
         }
     }

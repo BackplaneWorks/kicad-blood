@@ -45,6 +45,10 @@ pub(crate) mod cleanup;
 pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
+#[path = "drills.rs"]
+pub(crate) mod drills;
+#[path = "drill_charts.rs"]
+mod drill_charts;
 #[path = "pictures.rs"]
 pub(crate) mod pictures;
 #[path = "figures.rs"]
@@ -244,6 +248,7 @@ struct Doc {
     /// The dimensions on a board, for drawing them and telling what the mouse is on.
     dimensions: HashMap<u64, dimensions::Dimension>,
     pictures: pictures::Pictures,
+    drills: drills::Drills,
     rules: routing::Rules,
     fans: pair::Fans,
     measured: tune::Measured,
@@ -707,6 +712,14 @@ impl Doc {
             let dots = joints.dots(&self.items, &passes[1]);
             passes[5].extend(dots);
         }
+        if info.kind == KB_DOC_BOARD {
+            let cuts = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
+            let edges: Vec<Shape> = passes.iter().flatten().filter(|(i, _)| Some(i.layer) == cuts).map(|(i, _)| i.shape.clone()).collect();
+            let drills = self.read_drills(&edges)?;
+            passes[7].retain(|(_, i)| !self.redrawn(*i));
+            // Notes are above the holes, or a mark could not be seen in a large one.
+            passes[8].extend(drills);
+        }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());
         self.owners.clear();
         self.owners.reserve(out.capacity());
@@ -823,6 +836,7 @@ impl Doc {
             found.splice(0..0, on);
         }
         // What lies on a picture is easier to miss than the picture.
+        found.extend(self.drills_at([mm(x), mm(y)], mm(t)));
         found.extend(self.pictures_at([mm(x), mm(y)], mm(t)));
         Ok(found)
     }
@@ -961,6 +975,17 @@ impl Doc {
             pictures::turn(&mut n, *center, *degrees)?;
             let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&n) } else { n.compact() };
             return status("turn", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+        }
+        if t.kind == KB_ITEM_GRAPHIC && t.prim_count == 0 && matches!(edit, Edit::Move { .. } | Edit::Rotate { .. }) {
+            let mut n = self.expression(t)?;
+            if drills::is_map(&n) {
+                // Turning a map does nothing, as its marks are at the holes.
+                if let Edit::Move { delta, .. } = edit {
+                    drills::shift(&mut n, *delta);
+                }
+                let text = n.compact();
+                return status("move", unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) });
+            }
         }
         let code = match edit {
             Edit::Move { delta: [x, y], .. } => unsafe {
@@ -1383,6 +1408,7 @@ impl Session for Doc {
         doc.fonts = self.fonts.clone();
         doc.looks = self.looks.clone();
         doc.pictures = self.pictures.clone();
+        doc.drills = self.drills.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
@@ -1408,6 +1434,7 @@ impl Session for Doc {
         self.owners = std::mem::take(&mut doc.owners);
         self.dimensions = std::mem::take(&mut doc.dimensions);
         self.pictures = std::mem::take(&mut doc.pictures);
+        self.drills = std::mem::take(&mut doc.drills);
         self.fonts = std::mem::take(&mut doc.fonts);
         self.looks = std::mem::take(&mut doc.looks);
         self.sheet_nets = std::mem::take(&mut doc.sheet_nets);
@@ -1510,6 +1537,12 @@ impl Session for Doc {
     }
     fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> R<()> {
         Doc::put_sections(self, actor, label, sections)
+    }
+    fn write_charts(&mut self, actor: &str) -> R<()> {
+        Doc::write_charts(self, actor)
+    }
+    fn new_drills(&self, layer: &str, map: bool) -> R<(String, String)> {
+        if map { Doc::new_map(self, layer) } else { Doc::new_chart(self, layer) }
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())

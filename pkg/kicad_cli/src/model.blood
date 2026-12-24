@@ -1199,6 +1199,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                         let lname = nth_arg(src, nodes, lc, 0)
                         let lkind = nth_arg(src, nodes, lc, 1)
                         let label = nth_arg(src, nodes, lc, 2)
+                        // Old boards mark a layer that is not shown.
+                        if label == "hide" { label = "" }
                         // Legacy boards used the display name in every layer reference.
                         if board.version > 0 && board.version < 20200000 && lid >= 0 && lid <= 31 && !lname.ends_with(".Cu") {
                             label = lname.clone()
@@ -1367,6 +1369,9 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                 }
                 let teardrop = false
                 let filled = false
+                // Before KiCad 6 a fill was drawn with a pen around it.
+                let around = if board.version < 20250210 && child_arg(src, nodes, cur, "filled_areas_thickness", 0) != "no" { mm_to_nm(child_arg(src, nodes, cur, "min_thickness", 0)) } else { 0 }
+                let bare: Vec<(str, kicad_plot.PolySet)> = []
                 if find_child(src, nodes, cur, "attr") is .Some(a) { teardrop = find_child(src, nodes, a, "teardrop") is .Some(_) }
                 let zc = cur + 1
                 let zend = nodes[cur].after
@@ -1378,7 +1383,14 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                         if zlay.is_empty() { zlay = child_arg(src, nodes, cur, "layer", 0) }
                         if find_child(src, nodes, zc, "pts") is .Some(pidx) {
                             let pts = parse_pts_list(src, nodes, pidx)
-                            if !pts.is_empty() {
+                            if around > 0 && pts.len() > 2 {
+                                let ring: Vec<kicad_plot.P> = []
+                                for p in pts { ring.push(kicad_plot.P { x: p.x, y: p.y }) }
+                                let at = bare.len()
+                                for k in 0..bare.len() { if bare[k].0 == zlay { at = k } }
+                                if at == bare.len() { bare.push((zlay.clone(), kicad_plot.PolySet.new())) }
+                                bare[at].1.add(ring)
+                            } else if !pts.is_empty() {
                                 let polys = Vec.new<Vec<Pt>>()
                                 polys.push(move pts)
                                 board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: zlay, net: znet.clone(), polys: polys })
@@ -1386,6 +1398,37 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node], settled
                         }
                     }
                     zc = nodes[zc].after
+                }
+                if bare.is_empty() && around > 0 && find_child(src, nodes, cur, "fill_segments") is .Some(lines) {
+                    // Or as many lines, side by side.
+                    let whole = kicad_plot.PolySet.new()
+                    let j = lines + 2
+                    while j < nodes[lines].after {
+                        let run = parse_pts_list(src, nodes, j)
+                        if run.len() == 2 {
+                            let one = kicad_plot.PolySet.new()
+                            one.oval(kicad_plot.P { x: run[0].x, y: run[0].y }, kicad_plot.P { x: run[1].x, y: run[1].y }, around, 5000, 0, true)
+                            whole = whole.with(.Union, one)
+                        }
+                        j = nodes[j].after
+                    }
+                    for poly in whole.fractured().polys { for path in poly {
+                        let ring: Vec<Pt> = []
+                        for p in path { ring.push(Pt { x: p.x, y: p.y }) }
+                        filled = true
+                        board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: child_arg(src, nodes, cur, "layer", 0), net: znet.clone(), polys: [ring] })
+                    } }
+                }
+                for side in bare {
+                    for poly in side.1.unfractured().grown(around / 2, .Round, 2500).fractured().polys {
+                        let polys: Vec<Vec<Pt>> = []
+                        for path in poly {
+                            let ring: Vec<Pt> = []
+                            for p in path { ring.push(Pt { x: p.x, y: p.y }) }
+                            polys.push(move ring)
+                        }
+                        board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: side.0.clone(), net: znet.clone(), polys: polys })
+                    }
                 }
                 if teardrop && !filled { board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: child_arg(src, nodes, cur, "layer", 0), net: znet.clone(), polys: [] }) }
             }
@@ -1722,6 +1765,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                         if a == "smd" { fp.smd = true }
                         else if a == "through_hole" { fp.through_hole = true }
                         else if a == "dnp" { fp.dnp = true }
+                        // How boards before version 6 said both.
+                        else if a == "virtual" { fp.exclude_from_bom = true; fp.exclude_from_pos = true }
                         else if a == "exclude_from_bom" { fp.exclude_from_bom = true }
                         else if a == "exclude_from_pos_files" { fp.exclude_from_pos = true }
                     }
@@ -2228,4 +2273,22 @@ test "arcs given by centre, start and angle" {
 test "coordinates may have exponents" {
     assert mm_to_nm("4.8e-05") == 48 && mm_to_nm("-4.5E-05") == -45 && mm_to_nm("1.25e+1") == 12500000
     assert mm_to_nm("2e2") == 200000000 && mm_to_nm("1e-9") == 0 && mm_to_nm("12.5") == 12500000
+}
+
+test "a pour saved before version 6 has its pen around it, hidden layers keep their names and virtual parts are not placed" {
+    let old = "(kicad_pcb (version 20171114) (host pcbnew 5) (layers (0 F.Cu signal) (31 B.Cu signal) (36 B.SilkS user hide)) (net 0 \"\") (net 1 GND)
+        (module L:V (layer F.Cu) (at 0 0) (attr virtual))
+        (zone (net 1) (net_name GND) (layer F.Cu) (min_thickness 0.2) (fill yes (mode segment))
+            (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+            (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9)))))"
+    let b = checked_board(old, "old", false, Settled {})?
+    let bb = bbox_empty()
+    for z in b.zones { for ring in z.polys { for p in ring { bb = bbox_include(bb, p.x, p.y) } } }
+    assert(bb.min_x == 900000)
+    assert(bb.max_y == 9100000)
+    assert(b.layers[2].label.is_empty())
+    assert(b.footprints[0].exclude_from_bom && b.footprints[0].exclude_from_pos)
+    // Later boards store the pour as it is.
+    let now = checked_board(old.replace("(min_thickness 0.2)", "(min_thickness 0.2) (filled_areas_thickness no)"), "now", false, Settled {})?
+    assert(now.zones[0].polys[0][0].x == 1000000)
 }
