@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{PanelId, UiAction, UiCallback, tooltip};
+use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
 /// Active KiCad sub-editor view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -51,6 +51,17 @@ impl EditorMode {
         }
     }
 
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Project => Icon::Project,
+            Self::Schematic => Icon::Schematic,
+            Self::Pcb => Icon::Pcb,
+            Self::Symbol => Icon::SymbolEditor,
+            Self::Footprint => Icon::FootprintEditor,
+            Self::Viewer3D => Icon::View3d,
+        }
+    }
+
     pub fn all() -> &'static [Self] {
         &[
             Self::Project,
@@ -86,6 +97,27 @@ pub enum ToolKind {
 }
 
 impl ToolKind {
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Select => Icon::Select,
+            Self::Move => Icon::Move,
+            Self::Drag => Icon::Drag,
+            Self::Rotate => Icon::RotateCcw,
+            Self::Flip => Icon::Flip,
+            Self::Delete => Icon::Delete,
+            Self::PlaceSymbol => Icon::PlaceSymbol,
+            Self::PlaceFootprint => Icon::PlaceFootprint,
+            Self::Wire => Icon::Wire,
+            Self::Bus => Icon::Bus,
+            Self::Label => Icon::Label,
+            Self::RouteTrack => Icon::RouteTrack,
+            Self::PlaceVia => Icon::Via,
+            Self::DrawZone => Icon::Zone,
+            Self::DrawGraphic => Icon::Line,
+            Self::Measure => Icon::Measure,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Select => "Select",
@@ -246,6 +278,8 @@ pub fn render_top_bar(
     for (idx, &mode) in EditorMode::all().iter().enumerate() {
         let active = state.mode == mode;
         let cb = on_action.clone();
+        let fg = if active { theme.text() } else { theme.dim() };
+        let ic_color = if active { theme.accent() } else { theme.dim() };
         mode_tabs = mode_tabs.child(
             div()
                 .id(("mode-tab", idx))
@@ -254,7 +288,7 @@ pub fn render_top_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .gap(px(5.0))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .cursor_pointer()
@@ -262,32 +296,41 @@ pub fn render_top_bar(
                 .border_b_2()
                 .border_color(if active { theme.accent() } else { theme.panel() })
                 .text_size(px(11.0))
-                .text_color(if active { theme.text() } else { theme.dim() })
+                .text_color(fg)
                 .hover(|s| s.bg(theme.hover()))
                 .tooltip(tooltip(mode.tooltip_label(), Some(mode.shortcut()), t))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SwitchMode(mode), window, cx);
                 })
+                .child(icon(mode.icon()).size(px(14.0)).text_color(ic_color))
                 .child(mode.label()),
         );
     }
 
     let action_btn = |id: &'static str,
-                      label: &'static str,
+                      glyph: Icon,
+                      label: Option<&'static str>,
                       tip: &'static str,
                       shortcut: Option<&'static str>,
                       action: UiAction,
                       accent: bool,
                       enabled: bool| {
         let cb = on_action.clone();
+        let fg = if accent {
+            theme.on_accent()
+        } else if enabled {
+            theme.text()
+        } else {
+            theme.faint()
+        };
         div()
             .id(id)
-            .px_2()
-            .py(px(2.0))
+            .px(if label.is_some() { px(7.0) } else { px(5.0) })
+            .py(px(3.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap(px(4.0))
             .flex_shrink_0()
             .whitespace_nowrap()
             .cursor_pointer()
@@ -295,25 +338,20 @@ pub fn render_top_bar(
             .border_1()
             .border_color(if accent { theme.accent() } else { theme.line() })
             .text_size(px(11.0))
-            .text_color(if accent {
-                theme.on_accent()
-            } else if enabled {
-                theme.text()
-            } else {
-                theme.faint()
-            })
+            .text_color(fg)
             .hover(|s| s.bg(if accent { theme.accent() } else { theme.hover() }))
             .tooltip(tooltip(tip, shortcut, t))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb(action.clone(), window, cx);
             })
-            .child(label)
+            .child(icon(glyph).size(px(14.0)).text_color(fg))
+            .when_some(label, |el, text| el.child(text))
     };
 
-    let check_label = match state.mode {
-        EditorMode::Schematic => "ERC",
-        EditorMode::Pcb => "DRC",
-        _ => "ERC/DRC",
+    let (check_icon, check_label) = match state.mode {
+        EditorMode::Schematic => (Icon::Erc, "ERC"),
+        EditorMode::Pcb => (Icon::Drc, "DRC"),
+        _ => (Icon::Drc, "ERC/DRC"),
     };
 
     div()
@@ -370,7 +408,8 @@ pub fn render_top_bar(
                 .gap_1()
                 .child(action_btn(
                     "tb-save",
-                    "Save",
+                    Icon::Save,
+                    Some("Save"),
                     "Save Document",
                     Some("Ctrl+S"),
                     UiAction::Save,
@@ -379,7 +418,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-export",
-                    "Export",
+                    Icon::Export,
+                    Some("Export"),
                     "Export Manufacturing & Documentation Files",
                     Some("Ctrl+E"),
                     UiAction::OpenExportDialog,
@@ -389,7 +429,8 @@ pub fn render_top_bar(
                 .child(sep(theme))
                 .child(action_btn(
                     "tb-undo",
-                    "Undo",
+                    Icon::Undo,
+                    None,
                     "Undo Last Action",
                     Some("Ctrl+Z"),
                     UiAction::Undo,
@@ -398,7 +439,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-redo",
-                    "Redo",
+                    Icon::Redo,
+                    None,
                     "Redo Action",
                     Some("Ctrl+Shift+Z"),
                     UiAction::Redo,
@@ -409,7 +451,8 @@ pub fn render_top_bar(
                 .when(state.mode == EditorMode::Schematic, |el| {
                     el.child(action_btn(
                         "tb-annotate",
-                        "Annotate",
+                        Icon::Annotate,
+                        None,
                         "Annotate Schematic References",
                         None,
                         UiAction::Annotate,
@@ -419,7 +462,8 @@ pub fn render_top_bar(
                 })
                 .child(action_btn(
                     "tb-update-pcb",
-                    "F8 PCB",
+                    Icon::UpdatePcb,
+                    Some("PCB"),
                     "Update PCB from Schematic",
                     Some("F8"),
                     UiAction::UpdatePcbFromSchematic,
@@ -428,7 +472,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-erc-drc",
-                    check_label,
+                    check_icon,
+                    Some(check_label),
                     "Toggle ERC / DRC Violations Panel",
                     None,
                     UiAction::TogglePanel(PanelId::ErcDrc),
@@ -438,7 +483,8 @@ pub fn render_top_bar(
                 .child(sep(theme))
                 .child(action_btn(
                     "tb-zoom-out",
-                    "-",
+                    Icon::ZoomOut,
+                    None,
                     "Zoom Out",
                     Some("-"),
                     UiAction::ZoomOut,
@@ -447,7 +493,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-zoom-fit",
-                    "Fit",
+                    Icon::ZoomFit,
+                    None,
                     "Zoom to Fit Board / Sheet",
                     Some("Home"),
                     UiAction::ZoomFit,
@@ -456,7 +503,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-zoom-in",
-                    "+",
+                    Icon::ZoomIn,
+                    None,
                     "Zoom In",
                     Some("+"),
                     UiAction::ZoomIn,
@@ -465,7 +513,8 @@ pub fn render_top_bar(
                 ))
                 .child(action_btn(
                     "tb-cmd",
-                    "Cmd",
+                    Icon::Command,
+                    Some("Cmd"),
                     "Open Command Palette",
                     Some("Ctrl+K"),
                     UiAction::OpenCommandPalette,
@@ -485,7 +534,7 @@ pub fn render_tool_rail(
     let tools = ToolKind::tools_for_mode(state.mode);
     let mut rail = div()
         .id("tool-rail-scroll")
-        .w(px(46.0))
+        .w(px(44.0))
         .flex_shrink_0()
         .min_h_0()
         .overflow_y_scroll()
@@ -493,7 +542,7 @@ pub fn render_tool_rail(
         .flex_col()
         .items_center()
         .py_1()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .bg(theme.panel())
         .border_r_1()
         .border_color(theme.line());
@@ -501,15 +550,17 @@ pub fn render_tool_rail(
     for (idx, &tool) in tools.iter().enumerate() {
         let active = state.active_tool == tool;
         let cb = on_action.clone();
+        let ic_color = if active { theme.accent() } else { theme.text() };
         rail = rail.child(
             div()
                 .id(("tool-rail-btn", idx))
-                .w(px(38.0))
-                .py(px(4.0))
+                .w(px(36.0))
+                .py(px(5.0))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(2.0))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .bg(if active { theme.active() } else { theme.panel() })
@@ -521,12 +572,7 @@ pub fn render_tool_rail(
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SelectTool(tool), window, cx);
                 })
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(if active { theme.text() } else { theme.dim() })
-                        .child(tool.short_label()),
-                )
+                .child(icon(tool.icon()).size(px(16.0)).text_color(ic_color))
                 .child(
                     div()
                         .max_w_full()

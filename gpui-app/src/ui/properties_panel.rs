@@ -6,7 +6,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{UiAction, UiCallback, tooltip};
+use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Typed value for a property field in the inspector.
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +204,10 @@ pub fn render_properties_panel(
 
     panel = panel.child(
         div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
             .px_2()
             .py_1()
             .bg(theme.raise())
@@ -213,6 +217,7 @@ pub fn render_properties_panel(
             .whitespace_nowrap()
             .text_size(px(11.0))
             .text_color(theme.text())
+            .child(icon(Icon::Properties).size(px(13.0)).text_color(theme.accent()))
             .child(SharedString::from(header_title)),
     );
 

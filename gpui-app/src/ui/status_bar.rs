@@ -4,7 +4,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px, rgb};
 
 use crate::theme::{Theme, layer_color};
-use crate::ui::{UiAction, UiCallback, tooltip};
+use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Grid rendering style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -276,6 +276,10 @@ pub fn render_status_bar(
                     div()
                         .id("sb-ipc")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .flex_shrink_0()
                         .bg(theme.panel())
                         .border_1()
@@ -283,6 +287,11 @@ pub fn render_status_bar(
                         .text_size(px(10.0))
                         .text_color(if ipc_live { theme.ok() } else { theme.faint() })
                         .tooltip(tooltip(ipc_tip, None, t))
+                        .child(
+                            icon(if ipc_live { Icon::Plug } else { Icon::PlugOff })
+                                .size(px(11.0))
+                                .text_color(if ipc_live { theme.ok() } else { theme.faint() }),
+                        )
                         .child(SharedString::from(ipc_text)),
                 )
                 .children(state.active_actors.iter().take(4).map(|actor| {
@@ -303,12 +312,20 @@ pub fn render_status_bar(
                         .border_color(rgb(actor.color_rgb))
                         .text_size(px(10.0))
                         .text_color(theme.text())
-                        .child(div().w(px(6.0)).h(px(6.0)).bg(rgb(actor.color_rgb)))
+                        .child(
+                            icon(Icon::Agent)
+                                .size(px(11.0))
+                                .text_color(rgb(actor.color_rgb)),
+                        )
                         .child(SharedString::from(text))
                 }))
                 .when_some(state.takeover_banner.clone(), |el, banner| {
                     el.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .px_1()
                             .flex_shrink_0()
                             .bg(theme.active())
@@ -316,6 +333,7 @@ pub fn render_status_bar(
                             .border_color(theme.warn())
                             .text_size(px(10.0))
                             .text_color(theme.warn())
+                            .child(icon(Icon::Takeover).size(px(11.0)).text_color(theme.warn()))
                             .child(SharedString::from(banner)),
                     )
                 }),
@@ -333,6 +351,10 @@ pub fn render_status_bar(
                     div()
                         .id("sb-units")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
@@ -343,12 +365,25 @@ pub fn render_status_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_units(UiAction::ToggleUnits, window, cx);
                         })
+                        .child(
+                            icon(if state.use_mils {
+                                Icon::UnitsMil
+                            } else {
+                                Icon::UnitsMm
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.dim()),
+                        )
                         .child(unit_text),
                 )
                 .child(
                     div()
                         .id("sb-grid")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
@@ -359,12 +394,17 @@ pub fn render_status_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_grid(UiAction::CycleGrid, window, cx);
                         })
+                        .child(icon(Icon::Grid).size(px(11.0)).text_color(theme.dim()))
                         .child(SharedString::from(grid_text)),
                 )
                 .child(
                     div()
                         .id("sb-grid-style")
                         .px_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .bg(theme.panel())
                         .border_1()
                         .border_color(theme.line())
@@ -375,11 +415,23 @@ pub fn render_status_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_style(UiAction::ToggleGridStyle, window, cx);
                         })
+                        .child(
+                            icon(match state.grid_style {
+                                GridStyle::Dots => Icon::GridDots,
+                                GridStyle::Lines => Icon::Grid,
+                            })
+                            .size(px(11.0))
+                            .text_color(theme.dim()),
+                        )
                         .child(state.grid_style.label()),
                 ))
                 .child(
                     div()
                         .id("sb-fit")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
                         .cursor_pointer()
                         .text_color(theme.faint())
                         .hover(|s| s.text_color(theme.text()))
@@ -387,6 +439,7 @@ pub fn render_status_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_fit(UiAction::ZoomFit, window, cx);
                         })
+                        .child(icon(Icon::ZoomFit).size(px(11.0)).text_color(theme.faint()))
                         .child(SharedString::from(perf_text)),
                 ),
         )

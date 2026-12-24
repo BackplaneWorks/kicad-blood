@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{EditorMode, UiAction, UiCallback, tooltip};
+use crate::ui::{EditorMode, Icon, UiAction, UiCallback, icon, tooltip};
 
 /// Filterable EDA object categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -176,17 +176,17 @@ pub fn render_selection_filter(
                 })
                 .child(
                     div()
-                        .w(px(12.0))
-                        .h(px(12.0))
+                        .w(px(14.0))
+                        .h(px(14.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .bg(if on { theme.accent() } else { theme.bg() })
                         .border_1()
                         .border_color(if on { theme.accent() } else { theme.rule() })
-                        .text_size(px(9.0))
-                        .text_color(theme.on_accent())
-                        .child(if on { "x" } else { "" }),
+                        .when(on, |el| {
+                            el.child(icon(Icon::Check).size(px(11.0)).text_color(theme.on_accent()))
+                        }),
                 )
                 .child(
                     div()
@@ -225,7 +225,8 @@ pub fn render_selection_filter(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_1()
+                        .gap(px(5.0))
+                        .child(icon(Icon::Filter).size(px(13.0)).text_color(theme.accent()))
                         .child(
                             div()
                                 .text_size(px(11.0))

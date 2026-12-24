@@ -3,7 +3,7 @@
 use gpui::{MouseButton, SharedString, div, prelude::*, px};
 
 use crate::theme::Theme;
-use crate::ui::{PanelId, UiAction, UiCallback, tooltip};
+use crate::ui::{Icon, PanelId, UiAction, UiCallback, icon, tooltip};
 
 /// Whether the panel is showing Schematic ERC or PCB DRC results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,20 +162,20 @@ pub fn render_erc_drc_panel(
         div()
             .id("erc-drc-close")
             .ml_1()
-            .px(px(5.0))
-            .py(px(2.0))
+            .p(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
             .bg(theme.bg())
             .border_1()
             .border_color(theme.line())
-            .text_size(px(10.0))
-            .text_color(theme.dim())
-            .hover(|s| s.bg(theme.hover()).text_color(theme.text()))
+            .hover(|s| s.bg(theme.hover()))
             .tooltip(tooltip("Close Violations Panel", None, t))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cb_close(UiAction::TogglePanel(PanelId::ErcDrc), window, cx);
             })
-            .child("×"),
+            .child(icon(Icon::Close).size(px(12.0)).text_color(theme.dim())),
     );
 
     let visible = state.filtered();
@@ -191,19 +191,24 @@ pub fn render_erc_drc_panel(
     if visible.is_empty() {
         rows = rows.child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .px_3()
                 .py_3()
                 .text_size(px(11.0))
                 .text_color(theme.ok())
+                .child(icon(Icon::Success).size(px(14.0)).text_color(theme.ok()))
                 .child("0 violations matching current filter."),
         );
     } else {
         for v in visible.into_iter().take(500) {
             let selected = state.selected_id == Some(v.id);
-            let sev_color = match v.severity {
-                ViolationSeverity::Error => theme.danger(),
-                ViolationSeverity::Warning => theme.warn(),
-                ViolationSeverity::Unconnected => theme.info(),
+            let (sev_icon, sev_color) = match v.severity {
+                ViolationSeverity::Error => (Icon::Error, theme.danger()),
+                ViolationSeverity::Warning => (Icon::Warning, theme.warn()),
+                ViolationSeverity::Unconnected => (Icon::Unconnected, theme.info()),
             };
             let coord = if use_mils {
                 format!(
@@ -247,9 +252,10 @@ pub fn render_erc_drc_panel(
                             .items_center()
                             .min_w_0()
                             .gap_2()
+                            .child(icon(sev_icon).size(px(13.0)).text_color(sev_color))
                             .child(
                                 div()
-                                    .w(px(50.0))
+                                    .w(px(46.0))
                                     .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(sev_color)
@@ -349,6 +355,10 @@ pub fn render_erc_drc_panel(
                                 .id("erc-drc-run")
                                 .px_2()
                                 .py(px(2.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .bg(theme.accent())
                                 .cursor_pointer()
                                 .whitespace_nowrap()
@@ -358,28 +368,67 @@ pub fn render_erc_drc_panel(
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_run(run_action.clone(), window, cx);
                                 })
+                                .child(
+                                    icon(match state.kind {
+                                        ViolationKind::Erc => Icon::Erc,
+                                        ViolationKind::Drc => Icon::Drc,
+                                    })
+                                    .size(px(13.0))
+                                    .text_color(theme.on_accent()),
+                                )
                                 .child(run_label),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(if err_count > 0 {
                                     theme.danger()
                                 } else {
                                     theme.ok()
                                 })
+                                .child(
+                                    icon(if err_count > 0 {
+                                        Icon::Error
+                                    } else {
+                                        Icon::Success
+                                    })
+                                    .size(px(12.0))
+                                    .text_color(if err_count > 0 {
+                                        theme.danger()
+                                    } else {
+                                        theme.ok()
+                                    }),
+                                )
                                 .child(SharedString::from(format!("Errors: {}", err_count))),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(theme.warn())
+                                .child(icon(Icon::Warning).size(px(12.0)).text_color(theme.warn()))
                                 .child(SharedString::from(format!("Warnings: {}", warn_count))),
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .text_size(px(11.0))
                                 .text_color(theme.info())
+                                .child(
+                                    icon(Icon::Unconnected)
+                                        .size(px(12.0))
+                                        .text_color(theme.info()),
+                                )
                                 .child(SharedString::from(format!(
                                     "Unconnected: {}",
                                     unconn_count
