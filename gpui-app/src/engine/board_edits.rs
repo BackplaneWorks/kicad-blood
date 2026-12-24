@@ -719,6 +719,7 @@ impl Doc {
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
+            Edit::TidyDrawings { how, .. } if board => batch = self.tidy_drawings(*how)?,
             Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height } if board => {

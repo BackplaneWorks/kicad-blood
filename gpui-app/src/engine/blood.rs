@@ -39,6 +39,8 @@ pub(crate) mod arrange;
 pub(crate) mod bulk;
 #[path = "cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "tidy_drawings.rs"]
+pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
@@ -984,6 +986,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CutZone { .. } => "Add zone cutout",
         Edit::CopyZone { points, .. } => if points.is_some() { "Add zone" } else { "Duplicate zone" },
         Edit::CleanUp { .. } => "Clean up tracks and vias",
+        Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -1445,6 +1448,9 @@ impl Session for Doc {
     }
     fn revision(&self) -> u64 {
         self.rev
+    }
+    fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
+        Doc::drawings(self)
     }
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)

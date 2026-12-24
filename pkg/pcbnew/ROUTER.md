@@ -333,7 +333,12 @@ The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
 track/via keepouts. To enable rule evaluation, pass `project` as project
 JSON text or `rules` as design rule text. A positive `drill` in nm also
-enables this mode for proposed vias. Physical hole clearance applies even
+enables this mode for proposed vias. For `route.board_hits`, pass
+`"via_kind":"micro"`, `"blind"`, `"buried"` or `"through"` alongside
+`drill`. Omission defaults to through. Unknown values reject the query.
+The kind selects the project diameter and drill minima and applies to
+via predicates in custom rules. The caller supplies the layer mask and
+is responsible for choosing a valid span. Physical hole clearance applies even
 against same-net copper. Either kind of user physical rule activates the
 implicit 1 mm barcode separation unless a matching rule overrides it.
 
@@ -380,8 +385,8 @@ rule preparation included before the optimization below.
 For collision and walk previews, `snapshot_preview`
 can compile the rule index directly against the open board. Area,
 courtyard, stack and path predicates still use full preparation. The local
-index follows translations and track reshapes and is replaced when the project, limits,
-drill or rules change. The snapshot applies project settings during the
+index follows translations and track reshapes and is replaced when the project, limits
+or rules change. Changing only the drill or via kind reuses compiled rules. The snapshot applies project settings during the
 query and restores the board setup afterward. Project text variables,
 barcode relettering and component assignments use full preparation. Targets and barcodes can still require a syntax pass for width.
 
