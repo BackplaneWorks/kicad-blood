@@ -268,7 +268,7 @@ def pair_rings(x, y):
         u = loose(a)
         for b in (list((y - x).elements()) if u else []):
             v = loose(b)
-            if v and v[0] == u[0] and abs(len(v[1]) - len(u[1])) <= 4:
+            if v and v[0] == u[0] and abs(len(v[1]) - len(u[1])) <= 4 + len(u[1]) // 20:
                 k = keep(u[1], v[1])
                 if k and k == keep(v[1], u[1]):
                     y[b] -= 1
