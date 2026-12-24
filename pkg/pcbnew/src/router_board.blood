@@ -160,6 +160,10 @@ priv fn update_slots(mut idx: BoardIndex,b: pcbnew.board.Board,upserts: Vec<u64>
 // A query appends one temporary two-point stroke to the geometry pool.
 // It never seals a grid and removes its own points before returning.
 priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Option<Vec<(u64,i64)>> {
+    query_blockers(mut b,idx,s,false)
+}
+
+priv fn query_blockers(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,walking: bool) -> Option<Vec<(u64,i64)>> {
     let via = s.a == s.b
     let at = b.geo.pts.len()
     let id = b.geo.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
@@ -186,7 +190,16 @@ priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Opti
                 a:Point { x:other.at.x,y:other.at.y },b:Point { x:other.end.x,y:other.end.y },
                 trace:Trace { net:e.net,width:other.width,layers:e.layers }
             }
-            if segment_hit(s,track,gap) { found.push((i,gap)) }
+            if !segment_hit(s,track,gap) { continue }
+            if walking {
+                // PNS WALKAROUND::nearestObstacle allows 5 nm for a
+                // normal segment hull, 1 nm for the short hull. Keep
+                // the full resolved gap when constructing the detour.
+                let normal = sketch_distance(track.a,track.b).round() > (gap/10).to_f64()
+                let walk_gap = if normal { std.num.max(0,gap-4)-1 } else { gap-1 }
+                if !segment_hit(s,track,walk_gap) { continue }
+            }
+            found.push((i,gap))
             continue
         }
         let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], gap)
@@ -254,7 +267,27 @@ priv fn obstacle_proxy(b: pcbnew.board.Board,e: Obstacle,gap: i64,wide: bool) ->
 // Validate every final leg against the original board geometry.
 pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
                   leases: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
+    walk_posture(mut b,idx,c,leases,margin,budget,false)
+}
+
+priv fn walk_posture(mut b: pcbnew.board.Board,idx: BoardIndex,c: Connection,
+                     leases: Vec<Segment>,margin: i64,budget: u64,diagonal: bool) -> Option<Vec<Segment>> {
     if !valid_point(c.start) || !valid_point(c.finish) || !valid_trace(c.trace) || c.start == c.finish { return .None }
+    // PNS starts axially by default. Try the preferred posture before
+    // constructing a detour, without changing the A* expansion order.
+    if !diagonal && !aligned(c.start,c.finish) && budget > 0 && margin >= 0 {
+        let dx = c.finish.x-c.start.x
+        let dy = c.finish.y-c.start.y
+        let d = std.num.min(abs_nm(dx),abs_nm(dy))
+        let bend = shift(c.finish,if dx < 0 { d } else { -d },if dy < 0 { d } else { -d })
+        let first = Segment { a:c.start,b:bend,trace:c.trace }
+        let last = Segment { a:bend,b:c.finish,trace:c.trace }
+        if visible(first,leases) && visible(last,leases) &&
+            (query_blockers(mut b,idx,first,true) is .Some(h1) && h1.is_empty()) &&
+            (query_blockers(mut b,idx,last,true) is .Some(h2) && h2.is_empty()) {
+            return .Some([first,last])
+        }
+    }
     let proxies = leases.clone()
     let seen: Set<u64> = Set.new()
     let wide: Set<u64> = Set.new()
@@ -264,7 +297,7 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
         let blocked = false
         let added = false
         for s in path {
-            let .Some(found) = blockers(mut b,idx,s) else { return .None }
+            let .Some(found) = query_blockers(mut b,idx,s,true) else { return .None }
             for hit in found {
                 let i = hit.0
                 blocked = true
@@ -285,6 +318,7 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
 @derive(std.Json)
 priv struct BoardQuery {
     priv shove: bool = false,
+    priv start_diagonal: bool = false,
     priv mate_net: str = "",
     priv mate_path: Vec<Segment> = [],
     priv mate_gap: i64 = 0,
@@ -405,7 +439,7 @@ priv fn query_shape(mut b: pcbnew.board.Board, idx: BoardIndex, walk_mode: bool,
             let .Some(k) = fence(Guard { actor_id: "", area: box }) else { return .None }
             guards.push(k)
         }
-        return .Some(std.json.encode(board_walk(mut b,idx,c,guards,q.margin,q.budget)))
+        return .Some(std.json.encode(walk_posture(mut b,idx,c,guards,q.margin,q.budget,q.start_diagonal)))
     }
     let result: Vec<BoardHit> = []
     let .Some(hits) = checked_hits(mut b,idx,q.path) else { return .None }

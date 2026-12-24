@@ -31,10 +31,14 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "arrange.rs"]
+pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
 #[path = "connection.rs"]
 pub(crate) mod connection;
+#[path = "groups.rs"]
+mod groups;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
@@ -161,6 +165,7 @@ struct Doc {
     /// The handle belongs to another `Doc`.
     borrowed: bool,
     locked: HashMap<u64, bool>,
+    groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
     kind: u32,
@@ -358,6 +363,7 @@ impl Doc {
             };
             self.ids.push(id)
         }
+        self.groups = groups::Groups::read(self)?;
         let layers = read(info.layer_count, |p, n, r| unsafe {
             a.kb_scene_layers(h, p, n, r)
         })?;
@@ -760,6 +766,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_TRACK => "track",
         KB_ITEM_VIA => "via",
         KB_ITEM_ZONE => "zone",
+        KB_ITEM_GROUP => "group",
         KB_ITEM_SYMBOL => "symbol",
         KB_ITEM_WIRE => "wire",
         KB_ITEM_BUS => "bus",
@@ -1146,6 +1153,7 @@ impl Session for Doc {
         self.refs = None;
         self.rev = doc.rev;
         self.kind = doc.kind;
+        self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
@@ -1266,8 +1274,31 @@ impl Session for Doc {
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
     }
+    fn spots(&mut self, ids: &[u64], parts: bool) -> R<Vec<arrange::Spot>> {
+        Doc::spots(self, ids, parts)
+    }
+    fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::facing(self, ids)
+    }
     fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, bulk::NetSizes>> {
         Doc::net_sizes(self, path, nets)
+    }
+    fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> R<Option<u64>> {
+        if let Some(id) = self.hit_matching(at, tolerance, scene, |id| self.groups.contains_member(id))? {
+            return Ok(Some(id));
+        }
+        // The origin of a two-pad part can be in empty space between pads.
+        // Accept that anchor only if the footprint has a visible shape.
+        let nearby = self.items.iter().zip(&self.ids).filter_map(|(t, &id)| {
+            if t.kind != KB_ITEM_FOOTPRINT || !self.groups.contains_member(id) { return None; }
+            let distance = (mm(t.at_x) - at[0]).hypot(mm(t.at_y) - at[1]);
+            (distance <= tolerance).then_some((distance, id))
+        });
+        Ok(nearby.filter(|&(_, id)| scene.items().iter().enumerate().any(|(i, item)| item.id == id && scene.shows(i)))
+            .min_by(|a,b| a.0.total_cmp(&b.0)).map(|(_,id)| id))
+    }
+    fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
+        self.groups.enclosing(ids, expand)
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
@@ -1331,7 +1362,9 @@ impl Session for Doc {
     }
     fn kind(&mut self, id: u64) -> R<(String, bool)> {
         let t = self.get(id)?;
-        let locked = if t.uuid_hi == 0 && t.uuid_lo == 0 {
+        let locked = if t.flags & KB_FLAG_LOCKED != 0 || self.inherited_lock(id).is_some() {
+            true
+        } else if t.uuid_hi == 0 && t.uuid_lo == 0 {
             false
         } else if let Some(&value) = self.locked.get(&id) {
             value
@@ -1413,6 +1446,9 @@ impl Session for Doc {
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
         }
+        if let Edit::Arrange { moves, copies, renumber } = edit {
+            return self.arrange(actor, moves, copies, *renumber);
+        }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
         }
@@ -1446,9 +1482,14 @@ impl Session for Doc {
         if let Some(batch) = self.rewrite(edit)? {
             return self.commit_batch(actor, op_label(edit), batch);
         }
+        let deletion;
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
+            Edit::Delete { ids } if self.kind == KB_DOC_BOARD => {
+                deletion = self.groups.deletion(ids);
+                ("Delete", &deletion)
+            }
             Edit::Delete { ids } => ("Delete", ids),
             Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
             _ => {
@@ -1535,6 +1576,7 @@ impl Session for Doc {
                 let own = self.board_properties(&node);
                 fields.retain(|f| !own.iter().any(|o| o.0 == f.0));
                 fields.extend(own);
+                self.group_fields(id, &mut fields)?;
             }
             for f in node.all("property") {
                 if f.items().len() > 2 && f.items()[1].items().is_empty() {

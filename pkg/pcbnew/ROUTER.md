@@ -322,6 +322,14 @@ An unassigned pad with pin type `free` and a short net name starting with
 and physical constraints still apply. Once assigned a regular net name
 the pad follows the usual electrical rules.
 
+Walk-around tests a straight track against another straight track with
+KiCad's integer hull allowance. An obstacle longer than one tenth of the
+resolved clearance allows 5 nm of rounding, subject to the zero-clearance
+clamp. A shorter or equal obstacle allows 1 nm. Detour construction
+retains the full clearance. A direct walk preview can therefore succeed
+where a strict `route.board_hits` query still reports a near-tangent pair.
+The allowance does not apply to leases, shove checks or via obstacles.
+
 These checks do not establish board containment. Candidate detours enclose
 blocking shapes in capsules and may miss feasible paths. Each result is rechecked against
 the parsed shapes. Final DRC and commit-time lease checks remain necessary.

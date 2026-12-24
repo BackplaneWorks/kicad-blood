@@ -1,4 +1,6 @@
 //! GPUI owner of the interactive studio. Only one preparation runs per pane.
+#[path = "stream.rs"]
+pub(super) mod stream;
 use super::{
     bridge::*,
     camera::*,
@@ -20,6 +22,7 @@ pub struct Viewer3dView {
     inspector: bool,
     ortho: bool,
     layers: [bool; 4],
+    stream: stream::Panel,
 }
 
 impl Viewer3dView {
@@ -38,6 +41,7 @@ impl Viewer3dView {
             inspector: false,
             ortho: false,
             layers: [true, true, true, false],
+            stream: Default::default(),
         }
     }
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
@@ -49,6 +53,7 @@ impl Viewer3dView {
     }
     pub fn hide(&mut self) {
         self.focus = None;
+        self.stream.cancel_drag();
         self.hint = None;
         if let Some(s) = &mut self.studio {
             s.hide();
@@ -118,16 +123,45 @@ impl Viewer3dView {
         }
         let (studio, events) = Studio::start(scene)?;
         self.layers = [true, true, true, false];
+        self.stream = Default::default();
+        self.inspector = false;
+        if studio.stream {
+            cx.on_release(|this, cx| this.stream.release(cx)).detach();
+        }
         self.studio = Some(studio);
         self.status = "5 of 5 · Starting the 3D viewer…".into();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this
                     .update(cx, |this, cx| {
-                        if !matches!(event, Event::State(..) | Event::Escape) {
+                        let event = match event {
+                            Event::Png(data) => this.stream.png(data),
+                            other => other,
+                        };
+                        if !matches!(
+                            event,
+                            Event::State(..) | Event::Escape | Event::Loaded | Event::Frame(..)
+                        ) {
                             this.status.clear();
                         }
                         match event {
+                            Event::Loaded => {
+                                if let Some(studio) = &mut this.studio {
+                                    studio.loaded();
+                                }
+                            }
+                            Event::Png(_) => unreachable!(),
+                            Event::Frame(image, ortho, shot, samples) => {
+                                if !this.ready {
+                                    this.status.clear();
+                                }
+                                this.ready = true;
+                                this.ortho = ortho;
+                                this.shot = shot;
+                                this.stream.release(cx);
+                                this.stream.image = Some(image);
+                                this.stream.samples = samples;
+                            }
                             Event::Refresh => this.dirty = true,
                             Event::Escape => {
                                 if this.inspector {
@@ -143,6 +177,7 @@ impl Viewer3dView {
                             }
                             Event::Ready => this.ready = true,
                             Event::Closed => {
+                                this.stream.release(cx);
                                 this.studio = None;
                                 this.ready = false;
                                 this.status = "SexyRendr stopped".into();
@@ -227,7 +262,9 @@ impl Render for Viewer3dView {
                     cx.notify();
                     return;
                 }
-                let Some(studio) = &this.studio else { return };
+                if this.studio.is_none() {
+                    return;
+                }
                 let action = match k.key.as_str() {
                     "0" => "hero",
                     "1" => "top",
@@ -243,7 +280,7 @@ impl Render for Viewer3dView {
                     "escape" if this.inspector => "inspector",
                     _ => return,
                 };
-                studio.action(action);
+                this.run_action(action, cx);
                 cx.stop_propagation();
             }))
             .flex()
@@ -344,7 +381,12 @@ impl Render for Viewer3dView {
                 );
             }
         }
-        if self.ready && self.studio.as_ref().is_some_and(Studio::standalone) {
+        if self.ready && self.studio.as_ref().is_some_and(|s| s.stream) {
+            if self.inspector {
+                root = root.child(self.stream_controls(cx));
+            }
+            root = root.child(self.stream_canvas(cx));
+        } else if self.ready && self.studio.as_ref().is_some_and(Studio::standalone) {
             use crate::ui::icons::{Icon, icon};
             root = root.child(
                 div()
@@ -458,13 +500,7 @@ impl Viewer3dView {
                 .child(icon(symbol).text_color(fg))
                 .when(index >= 14, |b| b.px_2().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(studio) = &this.studio {
-                        studio.action(action);
-                        if (10..14).contains(&index) {
-                            this.layers[index - 10] ^= true;
-                        }
-                        cx.notify();
-                    }
+                    this.run_action(action, cx);
                 }));
             if matches!(index, 7 | 10 | 14 | 15) {
                 bar = bar.child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.line()));

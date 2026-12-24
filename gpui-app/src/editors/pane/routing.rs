@@ -91,6 +91,33 @@ impl KicadBloodPane {
         self.sheet().is_ok_and(|s| s.doc.kind(id).is_ok_and(|k| k.0 == "track" || k.0 == "via"))
     }
 
+    /// G expands from the item under the pointer or the current selection.
+    pub(super) fn select_group(&mut self) -> Result<(), String> {
+        let (sheet, filter) = self.board()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let mut ids: Vec<_> = sheet.tools.selection.iter().copied().collect();
+        if ids.is_empty() {
+            let prompt = "Point at a member of a group";
+            let at = sheet.view.cursor.ok_or(prompt)?;
+            ids.push(sheet.doc.group_member_at(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?.ok_or(prompt)?);
+        }
+        let (_, members) = sheet.doc.parent_group(&ids, true)?.ok_or("These items have no common group")?;
+        if members.is_empty() { return Err("The group is empty".into()); }
+        if !filter.is_enabled(ui::FilterCategory::LockedItems) {
+            for &id in &members {
+                if sheet.doc.kind(id)?.1 {
+                    return Err("The group contains locked items. Enable Locked Items to select it".into());
+                }
+            }
+        }
+        sheet.children.clear();
+        sheet.tools.selection = members.into_iter().collect();
+        self.message = Some(format!("Group selected · {}", many(sheet.tools.selection.len(), "item")));
+        Ok(())
+    }
+
     /// `U`: on to the next junction, then to the pads, then everything that hangs on it.
     pub(super) fn select_connection(&mut self) -> Result<(), String> {
         let ids = self.at_hand()?;
@@ -101,6 +128,22 @@ impl KicadBloodPane {
         if sheet.tools.selection.len() == before {
             self.message = Some("Nothing more is connected to it".into());
         }
+        Ok(())
+    }
+    /// `O`: also the footprints that the selected ones are still to be connected to.
+    pub(super) fn select_unconnected(&mut self) -> Result<(), String> {
+        let ids = self.at_hand()?;
+        let (sheet, filter) = self.board()?;
+        let mut found = vec![];
+        for id in sheet.doc.facing(&ids)? {
+            let (kind, locked) = sheet.doc.kind(id)?;
+            if filter.allows_kind(&kind, locked) {
+                found.push(id);
+            }
+        }
+        let n = found.len();
+        sheet.tools.selection.extend(found);
+        self.message = Some(if n == 0 { "No other part is at the end of its open connections".into() } else { format!("{} more to connect to", many(n, "part")) });
         Ok(())
     }
     /// All tracks and vias on the nets of the selection, in or out of it.
@@ -187,6 +230,12 @@ impl KicadBloodPane {
             // The selection filter may keep locked items out, which must not stop unlocking them.
             let at = sheet.view.cursor.ok_or("Select what to lock")?;
             ids.extend(sheet.doc.hit_seen(at, 5. / sheet.view.px_per_mm(), &sheet.scene)?);
+        }
+        // A complete group gets a single group lock. Leave individual member
+        // locks intact, including when the group itself is unlocked later.
+        if let Some((owner, members)) = sheet.doc.parent_group(&ids, false)?
+            && members.len() == ids.len() && members.iter().all(|id| sheet.tools.selection.contains(id)) {
+            ids = vec![owner];
         }
         let mut locked = vec![];
         for id in &ids {
