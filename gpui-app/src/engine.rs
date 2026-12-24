@@ -1031,7 +1031,7 @@ pub mod agents;
 mod annotate;
 pub mod steps;
 mod blood;
-pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
+pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};

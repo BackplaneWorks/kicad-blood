@@ -140,6 +140,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Tools",
             "F8",
         ),
+        CommandEntry::new("tools.update_schematic", "Update Schematic from PCB (Back-Annotate)", "Tools", ""),
         CommandEntry::new("file.page_settings", "Page Settings — Paper and Title Block", "File", ""),
         CommandEntry::new("file.board_setup", "Board Setup: Stackup, Net Classes, Constraints, Custom Rules", "File", ""),
         CommandEntry::new("edit.cut", "Cut", "Edit", "Ctrl+X"),
@@ -345,6 +346,7 @@ fn command_icon(id: &str) -> Icon {
         "tools.annotate" => Icon::Annotate,
         "tools.bom" => Icon::Table,
         "tools.update_pcb" => Icon::UpdatePcb,
+        "tools.update_schematic" => Icon::UpdateSchematic,
         "edit.replace" | "edit.change_symbol" | "tools.update_symbols" | "edit.change_footprint" | "tools.update_footprints" => Icon::Replace,
         "align.left"
         | "align.right"

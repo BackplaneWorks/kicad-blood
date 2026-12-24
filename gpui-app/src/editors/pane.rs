@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 mod notices;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
+#[path = "pane/back_annotate.rs"]
+mod back_annotate;
 #[path = "pane/change_symbol.rs"]
 mod change_symbol;
 #[path = "pane/clipboard.rs"]
@@ -784,6 +786,7 @@ pub struct KicadBloodPane {
     seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
+    back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
     page_settings: Option<page_settings::Page>,
@@ -996,6 +999,7 @@ impl KicadBloodPane {
             variables: None,
             seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
+            back_annotation: None,
             page_settings: None,
             placing: None,
             bulk: None,
@@ -2332,6 +2336,9 @@ impl KicadBloodPane {
         if self.fields.is_some() {
             return self.fields_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
+        if self.back_annotation.is_some() {
+            return self.back_annotation_key(&k.key, cx);
+        }
         if self.update_pcb_dialog.is_open {
             if k.key == "escape" {
                 self.update_pcb_dialog.is_open = false;
@@ -2585,6 +2592,7 @@ impl KicadBloodPane {
                 }
             }
             UpdatePcb => self.open_update_pcb_dialog(),
+            UpdateSchematic => self.open_back_annotation(),
             PlanView => self.plan_action(UiAction::TogglePlanView, cx),
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
@@ -3766,6 +3774,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
         "tools.update_pcb" => Command::UpdatePcb,
+        "tools.update_schematic" => Command::UpdateSchematic,
         "inspect.erc" => return Some(Act(UiAction::RunErc)),
         "inspect.drc" => return Some(Act(UiAction::RunDrc)),
         "review.clear_focus" => return Some(Act(UiAction::ClearReviewFocus)),
@@ -3828,6 +3837,7 @@ impl Render for KicadBloodPane {
             || self.annotate_dialog.is_open
             || self.fields.is_some()
             || self.update_pcb_dialog.is_open
+            || self.back_annotation.is_some()
             || self.spice_sim.is_open
             || self.page_settings.is_some()
             || self.bulk.is_some()
@@ -4132,6 +4142,7 @@ impl Render for KicadBloodPane {
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
+            .when_some(self.back_annotation.as_ref(), |d, b| d.child(back_annotate::render(b, theme, cx)))
             .when_some(self.page_settings.as_ref(), |d, page| d.child(page_settings::render(page, theme, cx)))
             .when_some(self.variables.as_ref(), |d, v| d.child(text_variables::render(v, theme, cx)))
             .when_some(self.bulk.as_ref(), |d, form| d.child(bulk::render(form, theme, cx)))
