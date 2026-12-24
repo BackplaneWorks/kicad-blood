@@ -928,7 +928,7 @@ priv fn render_pcb_png_bytes(
     kicad_scene.review_canvas.finish(mut c)
 }
 
-/// Render a focused Schematic review view natively to SVG.
+/// Render a focused schematic review as SVG or PNG.
 pub fn render_sch_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput {
     let sch = kicad_cli.model.checked_schematic(src, "review") catch {
         kicad_sexpr.Bad { at } => return ReviewOutput { ok: false, error: "invalid schematic at byte $at" }
@@ -938,7 +938,7 @@ pub fn render_sch_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput 
     if w_px > 16384 || h_px > 16384 || w_px*h_px > 33554432 {
         return ReviewOutput { ok: false, error: "review dimensions exceed canvas capacity" }
     }
-    let dim = if spec.dim_others < 0.05 { 0.05 } else if spec.dim_others > 1.0 { 1.0 } else { spec.dim_others }
+    let dim = if spec.dim_others < 0.0 { 0.0 } else if spec.dim_others > 1.0 { 1.0 } else { spec.dim_others }
 
     let net_colors: Map<str, str> = Map.new()
     let matched_nets: Vec<str> = []
@@ -967,8 +967,6 @@ pub fn render_sch_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput 
             }
         }
     }
-    let has_focus = !matched_nets.is_empty() || !matched_refs.is_empty()
-
     let bb = kicad_cli.model.bbox_empty()
     let focus_bb = kicad_cli.model.bbox_empty()
     for w in sch.wires {
@@ -1004,68 +1002,16 @@ pub fn render_sch_review(src: str, path: str, spec: ReviewSpec) -> ReviewOutput 
         }
         vx0 = pts[0]; vy0 = pts[1]; vx1 = pts[2]; vy1 = pts[3]
     }
-    let vw = std.f64.max(vx1 - vx0, 10.0)
-    let vh = std.f64.max(vy1 - vy0, 10.0)
-    let su = std.f64.max(vw, vh) / w_px.to_f64()
-
-    if spec.format == "png" {
-        let canvas = kicad_scene.review_canvas.new(w_px,h_px,0x0f141dff,false)
-        let scale = std.f64.min(w_px.to_f64()/vw,h_px.to_f64()/vh)
-        let ox = (w_px.to_f64()-vw*scale)*0.5 - vx0*scale
-        let oy = (h_px.to_f64()-vh*scale)*0.5 - vy0*scale
-        let muted = if has_focus { (dim*255.0).to_u32() } else { 255u32 }
-        for w in sch.wires {
-            kicad_scene.review_canvas.line(mut canvas, ox+nm_mm(w.x1)*scale,oy+nm_mm(w.y1)*scale,
-                ox+nm_mm(w.x2)*scale,oy+nm_mm(w.y2)*scale,std.f64.max(1.4,0.2*scale),0x22c55e00 | muted)
-        }
-        for sym in sch.symbols {
-            let hot = matched_ref_set.contains(sym.refdes)
-            let color = if hot { 0xfde047ffu32 } else { 0xcbd5e100 | muted }
-            let sx = ox+nm_mm(sym.x)*scale
-            let sy = oy+nm_mm(sym.y)*scale
-            let r = 2.5*scale
-            kicad_scene.review_canvas.rect(mut canvas,sx-r,sy-r,2.0*r,2.0*r,0x1e293bff)
-            rect_outline_px(mut canvas,sx-r,sy-r,2.0*r,2.0*r,1.6,color)
-            let label = "${sym.refdes} ${sym.value}"
-            let fs = std.f64.max(11.0,1.4*scale)
-            let x = sx-kicad_scene.review_canvas.text_width(fs,label)*0.5
-            kicad_scene.review_canvas.text(mut canvas,x,sy-3.2*scale-fs,fs,label,color)
-        }
-        for lb in sch.labels {
-            let color = hex_rgba(net_colors.lookup(lb.text) ?? "#38bdf8", if net_colors.contains(lb.text) { 255 } else { muted })
-            let fs = std.f64.max(11.0,1.5*scale)
-            kicad_scene.review_canvas.text(mut canvas,ox+nm_mm(lb.x)*scale,oy+nm_mm(lb.y)*scale-fs,fs,lb.text,color)
-        }
-        let png = kicad_scene.review_canvas.finish(mut canvas)
-        return ReviewOutput { format:"png", width:w_px, height:h_px, png_base64:base64_encode(png.view_of()),
-            matched_nets,matched_refs,layers:["Schematic"],bbox_mm:[vx0,vy0,vx1,vy1] }
-    }
-    let svg = std.bytes.Bytes.with_capacity(32768)
-    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w_px\" height=\"$h_px\" viewBox=\"${fmt2(vx0)} ${fmt2(vy0)} ${fmt2(vw)} ${fmt2(vh)}\">\n")
-    svg.push_str("<rect x=\"${fmt2(vx0)}\" y=\"${fmt2(vy0)}\" width=\"${fmt2(vw)}\" height=\"${fmt2(vh)}\" fill=\"#0f141d\"/>\n")
-    svg.push_str("<g opacity=\"${fmt2(if has_focus { dim } else { 1.0 })}\" stroke=\"#22c55e\" stroke-width=\"${fmt2(std.f64.max(0.2, su * 1.4))}\" stroke-linecap=\"round\">\n")
-    for w in sch.wires {
-        svg.push_str("<line x1=\"${fmt2(nm_mm(w.x1))}\" y1=\"${fmt2(nm_mm(w.y1))}\" x2=\"${fmt2(nm_mm(w.x2))}\" y2=\"${fmt2(nm_mm(w.y2))}\"/>\n")
-    }
-    svg.push_str("</g>\n")
-    for sym in sch.symbols {
-        let hot = matched_ref_set.contains(sym.refdes)
-        let op = if has_focus && !hot { dim } else { 1.0 }
-        let col = if hot { "#fde047" } else { "#cbd5e1" }
-        let sx = nm_mm(sym.x); let sy = nm_mm(sym.y)
-        svg.push_str("<g opacity=\"${fmt2(op)}\"><rect x=\"${fmt2(sx - 2.5)}\" y=\"${fmt2(sy - 2.5)}\" width=\"5\" height=\"5\" fill=\"#1e293b\" stroke=\"$col\" stroke-width=\"${fmt2(su * 1.6)}\"/>")
-        svg.push_str("<text x=\"${fmt2(sx)}\" y=\"${fmt2(sy - 3.2)}\" fill=\"$col\" font-family=\"monospace\" font-weight=\"bold\" font-size=\"${fmt2(std.f64.max(1.4, su * 12.0))}\" text-anchor=\"middle\">${xml_esc(sym.refdes)} ${xml_esc(sym.value)}</text></g>\n")
-    }
-    for lb in sch.labels {
-        let hot = net_colors.contains(lb.text)
-        let col = net_colors.lookup(lb.text) ?? "#38bdf8"
-        let op = if has_focus && !hot { dim } else { 1.0 }
-        svg.push_str("<text x=\"${fmt2(nm_mm(lb.x))}\" y=\"${fmt2(nm_mm(lb.y))}\" opacity=\"${fmt2(op)}\" fill=\"$col\" font-family=\"monospace\" font-weight=\"bold\" font-size=\"${fmt2(std.f64.max(1.5, su * 12.0))}\">${xml_esc(lb.text)}</text>\n")
-    }
-    svg.push_str("</svg>\n")
+    let bounds: Vec<f64> = [vx0,vy0,vx1,vy1]
+    let png = spec.format == "png"
+    let data = kicad_cli.review_png.schematic(src,sch,net_colors,matched_ref_set,w_px,h_px,dim,
+        mut bounds,!spec.focus.contains(","),!png)
+    if data.len() == 0 { return ReviewOutput { ok:false,error:"could not render schematic scene" } }
     ReviewOutput {
-        ok: true, format: "svg", width: w_px, height: h_px, svg: svg.to_str() ?? "",
-        matched_nets, matched_refs, layers: ["Schematic"], bbox_mm: [vx0, vy0, vx1, vy1]
+        ok:true, format:if png { "png" } else { "svg" }, width:w_px, height:h_px,
+        svg:if png { "" } else { data.to_str() ?? "" },
+        png_base64:if png { base64_encode(data.view_of()) } else { "" },
+        matched_nets,matched_refs,layers:["Schematic"],bbox_mm:move bounds
     }
 }
 
@@ -1197,4 +1143,15 @@ pub fn run_sch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     std.sys.write_text(dest, res.svg) catch { _ => { std.sys.Stdio.eprintln("error: failed to write $dest"); return 1 } }
     0
+}
+
+test "sheet review honors wire color, viewport and encoding" {
+    let src = r#"(kicad_sch (wire (pts (xy 1 3) (xy 9 3))) (label "SCL" (at 1 3 0)))"#
+    let spec = ReviewSpec { nets:["SCL=#f942ce"],focus:"0,0,10,6",width:480,height:320 }
+    let vector = render_sch_review(src,"sheet",spec)
+    assert vector.ok && vector.svg.contains("#f942ce") && vector.png_base64.is_empty()
+    assert vector.bbox_mm[2] == 10.0
+    spec.format = "png"
+    let raster = render_sch_review(src,"sheet",spec)
+    assert raster.ok && raster.svg.is_empty() && raster.png_base64.starts_with("iVBORw0KGgo")
 }
