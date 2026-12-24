@@ -87,6 +87,31 @@ def check(cli, board, legacy=False):
                     def fill(records):
                         return [row for row in records if row[0][1:3] == (172, -56.5)]
                     assert len(fill(want[key])) == 1 and fill(want[key]) == fill(got[key])
+        elif board.stem in ("custom_pad_mask_split", "padstacks", "time_calculations", "via_stacks"):
+            # A through layer first, then blind and buried spans in physical
+            # order. Back-side blind drills must carry the direction flag.
+            keys = ["matrix", "matrix/stackup.xml"]
+            keys.extend(sorted(k for k in want.keys() | got.keys()
+                               if k.startswith(("tenting_", "steps/pcb/layers/drill_plated_"))
+                               or k.startswith("drill_plated_")))
+            if board.stem in ("custom_pad_mask_split", "padstacks"):
+                for start in ("in3.cu", "in4.cu"):
+                    assert (".drill_layer_direction=bottom2top",) in want[
+                        f"steps/pcb/layers/drill_plated_{start}-b.cu/attrlist"]
+                assert len(want["tenting_front: pad"]) == 10
+                assert len(want["tenting_back: pad"]) == 11
+        elif board.stem in ("slot_machining", "pad_backdrill", "reverse_backdrill", "npth_pressfit",
+                            "npth_pressfit_slot", "backdrill"):
+            keys = ["matrix", "matrix/stackup.xml", "misc/metadata.xml"]
+            keys.extend(sorted(k for k in want.keys() | got.keys()
+                               if k.startswith(("drill", "steps/pcb/layers/drill", "rout: "))))
+            passes = {"slot_machining": 1, "pad_backdrill": 1, "reverse_backdrill": 2, "backdrill": 3}
+            for i in range(1, passes.get(board.stem, 0) + 1):
+                assert want[f"drill{i}: pad"] and want[f"drill{i} tools"]
+            if board.stem == "slot_machining":
+                slots = want["drill_plated_front-back: line"]
+                assert any("post_machining_bottom_depth" in dict(attrs) for _, attrs in slots)
+                assert any(".plated_type" in dict(attrs) for _, attrs in slots)
         elif board.stem == "soldermask_shape":
             # The same footprint polygon has a distinct rounded mask boundary.
             keys = sorted(k for k in want.keys() | got.keys() if k.startswith(("f.mask: ", "f.cu: ")))
@@ -149,6 +174,11 @@ if __name__ == "__main__":
     for name in ("issue24312/issue24312", "issue25089/odb_circles", "issue8909",
                  "issue24885/issue24885", "ipc2581/edgecuts-circles-only"):
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
+    for name in ("odbpp/custom_pad_mask_split", "padstacks", "time_calculations", "via_stacks"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
+    for name in ("slot_machining", "pad_backdrill", "reverse_backdrill", "npth_pressfit", "npth_pressfit_slot"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew/odbpp" / (name + ".kicad_pcb"))
+    check(sys.argv[1], demos.parent / "qa/data/pcbnew/issue25021/backdrill.kicad_pcb")
     jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
     if jetson.is_file():
         check(sys.argv[1], jetson)
