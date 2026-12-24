@@ -1,0 +1,387 @@
+/// `<board>.kicad_plan`, the routing plan, in the one format KiCad, the app and
+/// this server share: JSON, `"format": 1`, points as [x, y] in millimetres, keys
+/// sorted, two spaces, a newline at the end.
+///
+/// The arrays are kept as JSON values in the shape SHAPES gives them, so that what
+/// is read is written back the same. A file that does not fit is never written
+/// over: reading it fails.
+namespace kicad_ipc
+
+priv const PLAN_FORMAT: i64 = 1
+priv const PLAN_HISTORY: u64 = 500
+priv const PLAN_STATES: [str; 7] = ["proposed", "approved", "rejected", "routing", "routed", "verified", "failed"]
+priv const PLAN_ARRAYS: [str; 8] = ["constraints", "corridors", "groups", "history", "layers", "notes", "planes", "splits"]
+
+/// Array, key, kind of value, default; the keys of an array in order.
+/// S needed string, s string, t status, b flag, B flag written only when set, i whole number,
+/// f number, m millimetres, L strings, Q pairs of strings, P point, V points, W needed
+/// points (2 or more), O outline, E escapes, G progress.
+priv const SHAPES: [(str, str, str, str); 62] = [
+    ("constraints", "author", "s", ""), ("constraints", "id", "S", ""), ("constraints", "kind", "s", "free"),
+    ("constraints", "ref", "s", ""), ("constraints", "target", "s", ""), ("constraints", "text", "s", ""),
+    ("corridors", "author", "s", ""), ("corridors", "edited", "B", ""), ("corridors", "escapes", "E", ""),
+    ("corridors", "from", "L", ""), ("corridors", "group", "s", ""), ("corridors", "id", "S", ""),
+    ("corridors", "layer", "S", ""), ("corridors", "locked", "b", ""), ("corridors", "notes", "L", ""),
+    ("corridors", "order", "i", ""), ("corridors", "path", "W", ""), ("corridors", "progress", "G", ""),
+    ("corridors", "status", "t", ""), ("corridors", "to", "L", ""), ("corridors", "vias", "V", ""),
+    ("corridors", "width", "m", "1"),
+    ("groups", "color", "s", ""), ("groups", "diff_pairs", "Q", ""), ("groups", "id", "S", ""),
+    ("groups", "locked", "b", ""), ("groups", "max_length", "f", ""), ("groups", "max_skew", "f", ""),
+    ("groups", "name", "s", ""), ("groups", "netclass", "s", ""), ("groups", "nets", "L", ""), ("groups", "status", "t", ""),
+    ("history", "actor", "s", ""), ("history", "at", "s", ""), ("history", "items", "L", ""),
+    ("history", "op", "s", ""), ("history", "revision", "i", ""),
+    ("layers", "layer", "S", ""), ("layers", "note", "s", ""), ("layers", "role", "s", "signal"), ("layers", "status", "t", ""),
+    ("notes", "at", "P", ""), ("notes", "author", "s", ""), ("notes", "id", "S", ""), ("notes", "layer", "s", "*"),
+    ("notes", "target", "s", ""), ("notes", "text", "s", ""),
+    ("planes", "author", "s", ""), ("planes", "color", "s", ""), ("planes", "edited", "b", ""), ("planes", "id", "S", ""),
+    ("planes", "layer", "S", ""), ("planes", "locked", "b", ""), ("planes", "net", "s", ""), ("planes", "outline", "O", ""),
+    ("planes", "priority", "i", ""), ("planes", "reference", "s", ""), ("planes", "status", "t", ""),
+    ("splits", "gap", "m", "0.3"), ("splits", "id", "S", ""), ("splits", "layer", "S", ""), ("splits", "path", "V", ""),
+]
+
+priv struct Plan { revision: u64, rows: Map<str, Vec<std.json.Value>> }
+
+priv fn empty_plan() -> Plan {
+    let p = Plan { revision: 0, rows: Map.new() }
+    for name in PLAN_ARRAYS { p.rows.insert(name.clone(), []) }
+    p
+}
+
+priv fn plan_rows(p: Plan, array: str) -> Vec<std.json.Value> { p.rows.lookup(array) ?? [] }
+
+priv fn one_of(s: str, words: [str]) -> bool {
+    for w in words { if w == s { return true } }
+    false
+}
+
+/// The value under a key, null when there is none.
+priv fn json_at(v: std.json.Value, k: str) -> std.json.Value {
+    if v.get_view(k) is .Some(x) { x.to_owned() } else { std.json.Value.Null }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let rows = items.clone()
+    .List { items: move rows.items }
+}
+
+priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn plan_point(v: std.json.Value) -> std.json.Value fails { Failed } {
+    if !v.is_array() || v.len() != 2 { fail Failed { why: "a point is [x, y] in millimetres" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..2 {
+        let n: Option<f64> = .None
+        if v.at_view(i) is .Some(x) { n = x.as_f64() }
+        let .Some(mm) = n else { fail Failed { why: "a point is [x, y] in millimetres" } }
+        out.push(std.json.Value.from_f64(std.f64.round(mm * 1000000.0) / 1000000.0))
+    }
+    json_list(out)
+}
+
+priv fn plan_points(v: std.json.Value, least: u64, what: str) -> std.json.Value fails { Failed } {
+    if !v.is_array() { fail Failed { why: "$what is an array of points" } }
+    if v.len() < least { fail Failed { why: "$what needs $least points or more" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(p) { out.push(plan_point(p)?) } }
+    json_list(out)
+}
+
+priv fn plan_strings(v: std.json.Value, what: str) -> std.json.Value fails { Failed } {
+    if !v.is_array() { fail Failed { why: "$what is an array of strings" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(s) {
+            if !s.is_str() { fail Failed { why: "$what is an array of strings" } }
+            out.push(s.to_owned())
+        }
+    }
+    json_list(out)
+}
+
+/// One value in its written shape; None leaves the key out.
+priv fn plan_value(kind: str, fallback: str, v: std.json.Value, there: bool, what: str) -> Option<std.json.Value> fails { Failed } {
+    match kind {
+        "S" => {
+            if !there || !v.is_str() { fail Failed { why: "$what is missing or no string" } }
+            .Some(v.clone())
+        }
+        "s" => {
+            if !there { return .Some(string_value(fallback)) }
+            if !v.is_str() { fail Failed { why: "$what is no string" } }
+            .Some(v.clone())
+        }
+        "t" => {
+            let s = if there { v.as_str() ?? "?" } else { "" }
+            if s.is_empty() { s = "proposed" }
+            if !one_of(s, PLAN_STATES) { fail Failed { why: "$what: unknown status '$s'" } }
+            .Some(string_value(s))
+        }
+        "b" | "B" => {
+            if there && !v.is_bool() { fail Failed { why: "$what is true or false" } }
+            let set = there && (v.as_bool() ?? false)
+            if kind == "B" && !set { return .None }
+            .Some(std.json.Value.Bool { value: set })
+        }
+        "i" => {
+            if !there { return .Some(std.json.Value.from_i64(0)) }
+            let .Some(x) = v.as_f64() else { fail Failed { why: "$what is no number" } }
+            .Some(std.json.Value.from_i64(v.as_i64() ?? x.to_i64()))
+        }
+        "f" | "m" => {
+            let x = if there { v.as_f64() } else { Option.Some(std.num.parse_f64(fallback) ?? 0.0) }
+            let .Some(n) = x else { fail Failed { why: "$what is no number" } }
+            .Some(std.json.Value.from_f64(if kind == "m" { std.f64.round(n * 1000000.0) / 1000000.0 } else { n }))
+        }
+        "L" => .Some(if there { plan_strings(v, what)? } else { json_list([]) }),
+        "P" => .Some(plan_point(v) catch { Failed { why } => fail Failed { why: "$what: $why" } }),
+        "V" => .Some(if there { plan_points(v, 0, what)? } else { json_list([]) }),
+        "W" => .Some(plan_points(v, 2, what)?),
+        "O" => {
+            if !v.is_array() || v.len() == 0 { fail Failed { why: "$what needs an outline of 3 points or more" } }
+            let rings: Vec<std.json.Value> = []
+            for i in 0..v.len() { if v.at_view(i) is .Some(r) { rings.push(plan_points(r, if i == 0 { 3 } else { 0 }, what)?) } }
+            .Some(json_list(rings))
+        }
+        "Q" | "E" => {
+            let out: Vec<std.json.Value> = []
+            if there && !v.is_array() { fail Failed { why: "$what is an array" } }
+            if there {
+                for i in 0..v.len() {
+                    let .Some(e) = v.at_view(i) else { continue }
+                    if kind == "Q" {
+                        let pair = plan_strings(e, what)?
+                        if pair.len() != 2 { fail Failed { why: "$what holds pairs of nets" } }
+                        out.push(pair)
+                    } else {
+                        let o = std.json.object()
+                        o.push("at", plan_point(json_at(e, "at"))?)
+                        o.push("ref", string_value(js(e, "ref")))
+                        out.push(o.finish())
+                    }
+                }
+            }
+            .Some(json_list(out))
+        }
+        _ => {
+            if !there || !v.is_object() { return .None }
+            if ji(v, "routed") == 0 && ji(v, "total") == 0 && ji(v, "failed") == 0 { return .None }
+            let o = std.json.object()
+            for k in ["failed", "routed", "total"] { o.push(k, std.json.Value.from_i64(ji(v, k))) }
+            .Some(o.finish())
+        }
+    }
+}
+
+/// An item of `array` in its written shape. Unknown keys are dropped, as KiCad does.
+priv fn plan_item(array: str, v: std.json.Value) -> std.json.Value fails { Failed } {
+    if !v.is_object() { fail Failed { why: "$array holds objects" } }
+    let id = js(v, if array == "layers" { "layer" } else { "id" })
+    let o = std.json.object()
+    for row in SHAPES {
+        if row.0 != array || row.1.is_empty() { continue }
+        let given = json_at(v, row.1)
+        let fallback = if array == "groups" && row.1 == "name" { id.clone() } else { row.3.clone() }
+        if plan_value(row.2, fallback, given, !given.is_null(), "$array $id ${row.1}")? is .Some(out) { o.push(row.1, out) }
+    }
+    o.finish()
+}
+
+/// The plan in a JSON object, or why it is none.
+priv fn parse_plan(raw: str) -> Plan fails { Failed } {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { at, .. } => fail Failed { why: "no JSON at byte $at" } }
+    if !v.is_object() { fail Failed { why: "a plan is a JSON object" } }
+    if v.get_view("items").is_some() && v.get_view("format").is_none() { return old_plan(v)? }
+    if v.get_view("format") is .Some(f) {
+        let n = f.as_i64() ?? -1
+        if n > PLAN_FORMAT { fail Failed { why: "plan format $n is newer than this server ($PLAN_FORMAT)" } }
+    }
+    let p = empty_plan()
+    if v.get_view("revision") is .Some(r) { p.revision = r.as_u64() ?? 0 }
+    for name in PLAN_ARRAYS {
+        let .Some(list) = v.get_view(name) else { continue }
+        if list.is_null() { continue }
+        if !list.is_array() { fail Failed { why: "$name is an array" } }
+        let rows: Vec<std.json.Value> = []
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { rows.push(plan_item(name, x)?) } }
+        p.rows.insert(name.clone(), move rows)
+    }
+    p
+}
+
+/// What this server wrote before it used KiCad's format: {"items": [{kind, data_json, ...}]}.
+priv fn old_plan(v: std.json.Value) -> Plan fails { Failed } {
+    let p = empty_plan()
+    p.revision = ju(v, "revision")
+    let .Some(items) = v.get_view("items") else { return p }
+    for i in 0..items.len() {
+        let .Some(it) = items.at_view(i) else { continue }
+        let array = plan_array(js(it, "kind"))
+        if array.is_empty() { fail Failed { why: "unknown plan item '${js(it, "kind")}'" } }
+        let data = std.json.Value.parse(js(it, "data_json")) catch { _ => fail Failed { why: "plan item ${js(it, "id")} is damaged" } }
+        data = asm_with(data, "id", string_value(js(it, "id")))
+        if !js(it, "layer").is_empty() { data = asm_with(data, "layer", string_value(js(it, "layer"))) }
+        data = asm_with(data, "status", string_value(js(it, "status")))
+        if jb(it, "locked") { data = asm_with(data, "locked", std.json.Value.Bool { value: true }) }
+        if jb(it, "human_edited") {
+            data = asm_with(data, "edited", std.json.Value.Bool { value: true })
+            if js(data, "author").is_empty() { data = asm_with(data, "author", string_value("person")) }
+        }
+        let progress = std.json.object()
+        for k in ["routed", "total"] { progress.push(k, std.json.Value.from_i64(ji(it, k))) }
+        data = asm_with(data, "progress", progress.finish())
+        let rows = plan_rows(p, array)
+        rows.push(plan_item(array, data)?)
+        p.rows.insert(array, move rows)
+    }
+    p
+}
+
+priv fn plan_array(kind: str) -> str {
+    for name in PLAN_ARRAYS { if name != "history" && name != "layers" && name == "${kind}s" { return name.clone() } }
+    ""
+}
+
+/// `deep` < 0 writes one line without spaces. `real` numbers always show a decimal point.
+priv fn write_json(mut out: str, v: std.json.Value, deep: i64, real: bool) {
+    let next = if deep < 0 { deep } else { deep + 2 }
+    let gap = if deep < 0 { "" } else { "\n${" ".repeat(next.to_u64())}" }
+    let close = if deep < 0 { "" } else { "\n${" ".repeat(deep.to_u64())}" }
+    if v is .Object { keys, values } {
+        if keys.len() == 0 { out.push("{}"); return }
+        let order: Vec<u64> = []
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by { a, b => keys[a].cmp(keys[b]) }
+        out.push("{")
+        for n in 0..order.len() {
+            let k = keys[order[n]]
+            if n > 0 { out.push(",") }
+            out.push(gap)
+            out.push(std.json.encode(k))
+            out.push(if deep < 0 { ":" } else { ": " })
+            let mm = k == "width" || k == "gap" || k == "path" || k == "vias" || k == "at" || k == "outline" || k == "max_length" || k == "max_skew"
+            write_json(mut out, values[order[n]], next, mm)
+        }
+        out.push(close)
+        out.push("}")
+        return
+    }
+    if v.is_array() {
+        if v.len() == 0 { out.push("[]"); return }
+        out.push("[")
+        for i in 0..v.len() {
+            if i > 0 { out.push(",") }
+            out.push(gap)
+            if v.at_view(i) is .Some(x) { write_json(mut out, x, next, real) }
+        }
+        out.push(close)
+        out.push("]")
+        return
+    }
+    let text = v.encode()
+    out.push(text)
+    if real && v.is_number() && !text.contains(".") && !text.contains("e") { out.push(".0") }
+}
+
+/// The plan as one JSON object.
+priv fn plan_object(p: Plan, board: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("board", string_value(board))
+    o.push("format", std.json.Value.from_i64(PLAN_FORMAT))
+    o.push("revision", std.json.Value.from_u64(p.revision))
+    for name in PLAN_ARRAYS { o.push(name, json_list(plan_rows(p, name))) }
+    o.finish()
+}
+
+priv fn plan_text(p: Plan, board: str, deep: i64) -> str {
+    let out = ""
+    write_json(mut out, plan_object(p, board), deep, false)
+    out
+}
+
+/// No file is an empty plan. A file that cannot be read fails, so that no
+/// caller goes on to write an empty plan over it.
+priv fn load_plan(bpath: str) -> Plan needs { std.sys.Fs } fails { Failed } {
+    let path = plan_path(bpath)
+    let there = std.sys.Fs.exists(path) catch { _ => fail Failed { why: "cannot read $path; it was left alone" } }
+    if !there { return empty_plan() }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail Failed { why: "cannot read $path; it was left alone" } }
+    parse_plan(raw) catch { Failed { why } => fail Failed { why: "$path is not a plan this server can read ($why); it was left alone" } }
+}
+
+/// Written beside the file and moved over it, so a failure leaves the old plan.
+priv fn save_plan(bpath: str, p: Plan) needs { std.sys.Fs } fails { Failed } {
+    let path = plan_path(bpath)
+    let text = "${plan_text(p, cut(bpath).1, 0)}\n"
+    try {
+        std.sys.Fs.write("$path.tmp", std.bytes.of_str(text))?
+        std.sys.Fs.rename("$path.tmp", path)?
+    } catch { _ => fail Failed { why: "cannot write $path" } }
+}
+
+priv fn person_or(actor: str) -> str { if actor.is_empty() { "person" } else { actor.clone() } }
+
+/// Notes the change and saves it. A plan that did not change is not written.
+priv fn commit_plan(bpath: str, before: Plan, mut p: Plan, actor: str, op: str, items: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    if plan_text(p, "", -1) == plan_text(before, "", -1) { return }
+    p.revision += 1
+    let names: Vec<std.json.Value> = []
+    for i in items { names.push(string_value(i)) }
+    let h = std.json.object()
+    h.push("actor", string_value(person_or(actor)))
+    h.push("at", string_value("${std.time.format_rfc3339(std.sys.Clock.wall())[0..19]}Z"))
+    h.push("items", json_list(names))
+    h.push("op", string_value(op))
+    h.push("revision", std.json.Value.from_u64(p.revision))
+    let rows = plan_rows(p, "history")
+    rows.push(h.finish())
+    while rows.len() > PLAN_HISTORY { let _ = rows.try_remove(0) }
+    p.rows.insert("history", move rows)
+    save_plan(bpath, p)?
+}
+
+/// Where the item with this id is.
+priv fn find_plan_item(p: Plan, id: str) -> Option<(str, u64)> {
+    for name in PLAN_ARRAYS {
+        if name == "history" || name == "layers" { continue }
+        let rows = plan_rows(p, name)
+        for i in 0..rows.len() { if js(rows[i], "id") == id { return .Some((name.clone(), i)) } }
+    }
+    .None
+}
+
+priv fn set_plan_row(mut p: Plan, array: str, i: u64, move v: std.json.Value) {
+    let rows = plan_rows(p, array)
+    if i < rows.len() { rows[i] = move v } else { rows.push(move v) }
+    p.rows.insert(array.clone(), move rows)
+}
+
+priv fn new_plan_id(p: Plan, array: str) -> str {
+    let prefix = if array == "constraints" { "k" } else { array[0..1].clone() }
+    let n: u64 = 1
+    while find_plan_item(p, "$prefix-$n").is_some() { n += 1 }
+    "$prefix-$n"
+}
+
+/// Whether the person changed the item, or judged its layer, after `base`.
+priv fn person_changed(p: Plan, id: str, layer: str, base: u64) -> bool {
+    for h in plan_rows(p, "history") {
+        if ju(h, "revision") <= base || js(h, "actor").starts_with("agent:") { continue }
+        let items = jl(h, "items")
+        if items.contains(id) || (!layer.is_empty() && items.contains(layer)) { return true }
+    }
+    false
+}
+
+/// RFC 7396: a null removes the key, an object is merged, anything else replaces.
+priv fn merge_patch(old: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    if !patch.is_object() { return patch.clone() }
+    let out = if old.is_object() { old.clone() } else { std.json.object().finish() }
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let was = json_at(out, keys[i])
+            // A null is read as absent again, which gives the default.
+            out = asm_with(out, keys[i], merge_patch(was, values[i]))
+        }
+    }
+    out
+}

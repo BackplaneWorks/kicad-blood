@@ -1,47 +1,395 @@
 namespace kicad_ipc
 
-// The engine schedules work. Only the board commit can supply created KIIDs
-// or decide whether a connection actually routed.
-priv fn routing_model(doc: PlanDoc) -> pcbnew.plan.PlanDoc fails { Failed } {
-    let p = pcbnew.plan.PlanDoc { revision: doc.revision }
-    for it in doc.items {
-        let raw = std.json.Value.parse(it.data_json) catch { _ => fail Failed { why: "invalid plan item ${it.id}" } }
-        let data = std.json.encode(asm_with(raw, "id", .Str { value: it.id.clone() }))
-        if it.kind == "group" {
-            let group = std.json.decode<pcbnew.plan.PlanGroup>(data) catch { _ => fail Failed { why: "invalid group ${it.id}" } }
-            p.groups.push(move group)
-        } else if it.kind == "corridor" {
-            let corridor = std.json.decode<pcbnew.plan.PlanCorridor>(data) catch { _ => fail Failed { why: "invalid corridor ${it.id}" } }
-            corridor.status = it.status.clone()
-            if !it.layer.is_empty() { corridor.layer = it.layer.clone() }
-            corridor.routed = it.routed
-            corridor.total = 0
-            corridor.failed = 0
-            p.corridors.push(move corridor)
-        } else if it.kind == "plane" {
-            let plane = std.json.decode<pcbnew.plan.PlanPlane>(data) catch { _ => fail Failed { why: "invalid plane ${it.id}" } }
-            plane.status = it.status.clone()
-            if !it.layer.is_empty() { plane.layer = it.layer.clone() }
-            p.planes.push(move plane)
+priv fn is_agent_client(c: Call) -> bool { c.client.starts_with("agent:") || c.actor.starts_with("agent:") }
+
+/// Whose name the plan's history gets: "" is the person.
+priv fn plan_actor(c: Call) -> str { if c.actor.is_empty() { "" } else { c.client.clone() } }
+
+priv fn plan_reply(p: Plan, bpath: str, derived: bool, load_error: str) -> Reply {
+    let o = std.bytes.Bytes.new()
+    let v = plan_object(p, cut(bpath).1)
+    if !load_error.is_empty() { v = asm_with(v, "load_error", string_value(load_error)) }
+    if derived {
+        let (approved, routed, total_nets, routed_nets) = (0i64, 0i64, 0i64, 0i64)
+        for array in ["corridors", "planes"] {
+            for x in plan_rows(p, array) {
+                let st = js(x, "status")
+                if st == "approved" || st == "verified" { approved += 1 }
+                if st == "routed" || st == "verified" { routed += 1 }
+                if x.get_view("progress") is .Some(g) { total_nets += ji(g, "total"); routed_nets += ji(g, "routed") }
+            }
+        }
+        let d = std.json.object()
+        d.push("item_count", std.json.Value.from_u64(plan_rows(p, "corridors").len() + plan_rows(p, "planes").len()))
+        for (k, n) in [("approved", approved), ("routed", routed), ("routed_nets", routed_nets), ("total_nets", total_nets)] {
+            d.push(k, std.json.Value.from_i64(n))
+        }
+        v = asm_with(v, "derived", d.finish())
+    }
+    let out = ""
+    write_json(mut out, v, -1, false)
+    put_text(mut o, 1, out)
+    put_uint(mut o, 2, p.revision)
+    good("kiapi.backplane.plan.PlanResponse", move o)
+}
+
+priv fn plan_answer(kind: str, p: Plan, applied: Vec<str>, reasons: Map<str, str>) -> Reply {
+    let o = std.bytes.Bytes.new()
+    put_uint(mut o, 1, p.revision)
+    for a in applied { put_part(mut o, 2, std.bytes.of_str(a)) }
+    let refused: Vec<str> = []
+    for k in reasons.keys_view() { refused.push(k.clone()) }
+    refused.sort_by { a, b => a.cmp(b) }
+    let why = std.json.object()
+    for id in refused {
+        put_part(mut o, 3, std.bytes.of_str(id))
+        why.push(id, string_value(reasons.lookup(id) ?? ""))
+    }
+    let text = ""
+    write_json(mut text, why.finish(), -1, false)
+    put_text(mut o, 4, text)
+    good(kind, move o)
+}
+
+priv fn with_status(v: std.json.Value, status: str) -> std.json.Value { asm_with(v, "status", string_value(status)) }
+
+/// A proposal never replaces what the person locked, edited or wrote, and approves nothing.
+priv fn propose_plan(before: Plan, sent: Plan, replace: bool, client: str) -> (Plan, Vec<str>, Map<str, str>) {
+    let p = before.clone()
+    let applied: Vec<str> = []
+    let reasons: Map<str, str> = Map.new()
+    if replace {
+        for array in ["corridors", "planes"] {
+            let rows = plan_rows(p, array)
+            rows.retain { x => js(x, "status") != "proposed" || jb(x, "locked") || jb(x, "edited") || js(x, "author") == "person" }
+            p.rows.insert(array.clone(), move rows)
         }
     }
-    move p
+    for array in ["groups", "corridors", "planes", "splits", "notes"] {
+        for x in plan_rows(sent, array) {
+            let item = x.clone()
+            let id = js(item, "id")
+            if array == "corridors" || array == "planes" || array == "notes" {
+                if js(item, "author").is_empty() { item = plan_item(array, asm_with(item, "author", string_value(client))) ?? item }
+            }
+            let st = js(item, "status")
+            if (array == "corridors" || array == "planes") && (st == "approved" || st == "verified") { item = with_status(item, "proposed") }
+            let rows = plan_rows(p, array)
+            let at = rows.len()
+            for i in 0..rows.len() { if js(rows[i], "id") == id { at = i; break } }
+            if at < rows.len() {
+                if jb(rows[at], "locked") { reasons.insert(id, "locked by the person"); continue }
+                if jb(rows[at], "edited") || (array == "notes" && js(rows[at], "author") == "person") {
+                    reasons.insert(id, "edited by the person; their version stays")
+                    continue
+                }
+            }
+            set_plan_row(mut p, array, at, move item)
+            applied.push(id)
+        }
+    }
+    for x in plan_rows(sent, "layers") {
+        let rows = plan_rows(p, "layers")
+        let at = rows.len()
+        for i in 0..rows.len() { if js(rows[i], "layer") == js(x, "layer") { at = i; break } }
+        let status = if at < rows.len() { js(rows[at], "status") } else { "proposed" }
+        set_plan_row(mut p, "layers", at, with_status(x, status))
+    }
+    (p, applied, reasons)
+}
+
+/// One op on `p`: the id it applied to, or why it was refused.
+priv fn plan_op(mut p: Plan, before: Plan, op: std.json.Value, base: u64, agent: bool, client: str) -> str fails { Failed } {
+    let act = js(op, "op")
+    let id = js(op, "id")
+    if act == "add" {
+        let array = plan_array(js(op, "kind"))
+        let given = json_at(op, "item")
+        if array.is_empty() || !given.is_object() { fail Failed { why: "add needs kind and item" } }
+        let item = given.clone()
+        let name = js(item, "id")
+        if name.is_empty() || find_plan_item(p, name).is_some() {
+            name = new_plan_id(p, array)
+            item = asm_with(item, "id", string_value(name))
+        }
+        if agent {
+            item = asm_with(item, "author", string_value(client))
+            item = asm_with(item, "edited", std.json.Value.Bool { value: false })
+            let st = js(item, "status")
+            if st == "approved" || st == "verified" { item = with_status(item, "proposed") }
+        }
+        let n = plan_rows(p, array).len()
+        set_plan_row(mut p, array, n, move item)
+        return name
+    }
+    let .Some((array, i)) = find_plan_item(p, id) else { fail Failed { why: "no such item" } }
+    let rows = plan_rows(p, array)
+    let item = rows[i].clone()
+    if agent && jb(item, "locked") { fail Failed { why: "locked by the person" } }
+    if agent && person_changed(before, id, js(item, "layer"), base) {
+        fail Failed { why: "the person changed it after revision $base; get the plan again and keep their edit" }
+    }
+    let was = js(item, "status")
+    match act {
+        "set" => {
+            let fields = json_at(op, "fields")
+            if fields.is_null() { fields = std.json.object().finish() }
+            if !fields.is_object() { fail Failed { why: "set needs fields" } }
+            if agent {
+                let kept = std.json.object()
+                if fields is .Object { keys, values } {
+                    for n in 0..keys.len() {
+                        if !one_of(keys[n], ["status", "locked", "edited", "author", "id"]) { kept.push(keys[n], values[n].clone()) }
+                    }
+                }
+                fields = kept.finish()
+            }
+            let next = merge_patch(item, fields)
+            if agent && (was == "approved" || was == "verified") { next = with_status(next, "proposed") }
+            set_plan_row(mut p, array, i, move next)
+        }
+        "delete" => {
+            if agent && js(item, "author") == "person" { fail Failed { why: "the person made it" } }
+            let _ = rows.try_remove(i)
+            p.rows.insert(array, move rows)
+        }
+        "status" => {
+            let st = js(op, "status")
+            if agent && (st == "approved" || st == "verified") { fail Failed { why: "approval is the person's (ApprovePlan); verification is VerifyPlan's" } }
+            set_plan_row(mut p, array, i, with_status(item, st))
+        }
+        "progress" => {
+            let g = std.json.object()
+            for k in ["failed", "routed", "total"] { g.push(k, std.json.Value.from_i64(ji(op, k))) }
+            set_plan_row(mut p, array, i, asm_with(item, "progress", g.finish()))
+        }
+        _ => { fail Failed { why: "unknown op '$act'" } }
+    }
+    id
+}
+
+/// The person's verdict on a layer and on items; a group's goes to its open corridors too.
+priv fn judge_plan(before: Plan, layer: str, ids: Vec<str>, status: str) -> (Plan, Vec<str>) {
+    let p = before.clone()
+    let named: Vec<str> = []
+    if !layer.is_empty() {
+        let rows = plan_rows(p, "layers")
+        let at = rows.len()
+        for i in 0..rows.len() { if js(rows[i], "layer") == layer { at = i; break } }
+        let row = if at < rows.len() { rows[at].clone() } else { plan_item("layers", asm_with(std.json.object().finish(), "layer", string_value(layer))) ?? std.json.Value.Null }
+        set_plan_row(mut p, "layers", at, with_status(row, status))
+        for array in ["corridors", "planes"] {
+            let items = plan_rows(p, array)
+            for x in mut items {
+                if js(x, "layer") == layer && one_of(js(x, "status"), ["proposed", "approved", "rejected"]) { x = with_status(x, status) }
+            }
+            p.rows.insert(array.clone(), move items)
+        }
+        named.push(layer.clone())
+    }
+    for id in ids {
+        let .Some((array, i)) = find_plan_item(p, id) else { continue }
+        if array != "corridors" && array != "planes" && array != "groups" { continue }
+        set_plan_row(mut p, array, i, with_status(plan_rows(p, array)[i], status))
+        if array == "groups" {
+            let items = plan_rows(p, "corridors")
+            for x in mut items { if js(x, "group") == id && js(x, "status") == "proposed" { x = with_status(x, status) } }
+            p.rows.insert("corridors", move items)
+        }
+        named.push(id.clone())
+    }
+    (p, named)
+}
+
+priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let reading = c.kind == "kiapi.backplane.plan.GetPlan"
+    let before = load_plan(bpath) catch {
+        Failed { why } => return if reading { plan_reply(empty_plan(), bpath, uint(body, 2) != 0, why) } else { refuse(BAD, why) }
+    }
+    let agent = is_agent_client(c)
+    let actor = plan_actor(c)
+    match c.kind {
+        "kiapi.backplane.plan.GetPlan" => plan_reply(before, bpath, uint(body, 2) != 0, ""),
+        "kiapi.backplane.plan.ProposePlan" => {
+            let sent = parse_plan(text(body, 2)) catch { Failed { why } => return refuse(BAD, "invalid plan: $why") }
+            let (p, applied, reasons) = propose_plan(before, sent, uint(body, 3) == 1, c.client)
+            commit_plan(bpath, before, mut p, actor, "propose", applied) catch { Failed { why } => return refuse(INTERNAL, why) }
+            plan_answer("kiapi.backplane.plan.ProposePlanResponse", p, applied, reasons)
+        }
+        "kiapi.backplane.plan.UpdatePlan" => {
+            let ops = std.json.Value.parse(text(body, 3)) catch { std.json.Bad { at, .. } => return refuse(BAD, "ops are a JSON array: no JSON at byte $at") }
+            if !ops.is_array() { return refuse(BAD, "ops are a JSON array") }
+            let base = if uint(body, 2) > 0 { uint(body, 2) } else { before.revision }
+            let p = before.clone()
+            let applied: Vec<str> = []
+            let reasons: Map<str, str> = Map.new()
+            for i in 0..ops.len() {
+                let .Some(op) = ops.at_view(i) else { continue }
+                let id = plan_op(mut p, before, op, base, agent, c.client) catch {
+                    Failed { why } => {
+                        let name = js(op, "id")
+                        reasons.insert(if name.is_empty() { "add" } else { name }, why)
+                        continue
+                    }
+                }
+                applied.push(id)
+            }
+            // The ops wrote plain JSON; reading it back checks it and gives it its shape.
+            let next = parse_plan(plan_text(p, "", -1)) catch { Failed { why } => return refuse(BAD, "the ops make an invalid plan: $why") }
+            commit_plan(bpath, before, mut next, actor, "update", applied) catch { Failed { why } => return refuse(INTERNAL, why) }
+            plan_answer("kiapi.backplane.plan.UpdatePlanResponse", next, applied, reasons)
+        }
+        "kiapi.backplane.plan.ApprovePlan" => {
+            if agent { return refuse(BAD, "approval is the person's: ask them to approve it in KiCad or in Backplane") }
+            let ids: Vec<str> = []
+            for f in every(body, 3) { ids.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
+            let yes = uint(body, 4) != 0
+            let (p, named) = judge_plan(before, text(body, 2), ids, if yes { "approved" } else { "rejected" })
+            commit_plan(bpath, before, mut p, "", if yes { "approve" } else { "reject" }, named) catch { Failed { why } => return refuse(INTERNAL, why) }
+            plan_reply(p, bpath, false, "")
+        }
+        "kiapi.backplane.plan.RoutePlan" => {
+            refuse(UNIMPLEMENTED, "RoutePlan needs the open board; use kiapi.backplane.SketchRoute")
+        }
+        "kiapi.backplane.plan.StopPlanRouting" => {
+            let p = before.clone()
+            let rows = plan_rows(p, "corridors")
+            for x in mut rows { if one_of(js(x, "status"), ["routing", "approved"]) { x = with_status(x, "proposed") } }
+            p.rows.insert("corridors", move rows)
+            commit_plan(bpath, before, mut p, actor, "replan", []) catch { Failed { why } => return refuse(INTERNAL, why) }
+            plan_reply(p, bpath, false, "")
+        }
+        "kiapi.backplane.plan.VerifyPlan" => {
+            // Run real pcbnew.drc (which includes exact unconnected_items airwire detection) on the open board.
+            let btext = ""
+            for d in s.docs {
+                if d.path == bpath {
+                    btext = kicad_doc.render(d.src) catch { _ => "" }
+                    break
+                }
+            }
+            if btext.is_empty() { return refuse(INTERNAL, "open board text unavailable for VerifyPlan") }
+            let drc_errors: i64 = 0
+            let unrouted: i64 = 0
+            let drc_req = "{\"path\":${std.json.encode(bpath)},\"text\":${std.json.encode(btext)}}"
+            let drc_res = ""
+            provide { std.tasks.Tasks.Deterministic } {
+                let dr = pcbnew.drc.dispatch("PcbRunDrc", drc_req) catch { _ => .None }
+                if dr is .Some(r) { drc_res = r }
+            }
+            if drc_res.is_empty() { return refuse(INTERNAL, "DRC engine returned empty response") }
+            let dv = std.json.Value.parse(drc_res) catch { std.json.Bad { .. } => return refuse(INTERNAL, "DRC engine returned invalid JSON") }
+            if dv.get_view("error").is_some() { return refuse(INTERNAL, "DRC engine reported an error") }
+            if dv.get_view("ok") is .Some(okv) {
+                if okv.as_bool() == .Some(false) { return refuse(INTERNAL, "DRC engine reported ok=false") }
+            }
+            let .Some(err_v) = dv.get_view("errors") else { return refuse(INTERNAL, "DRC response missing errors count") }
+            drc_errors = err_v.as_i64() ?? -1
+            if drc_errors < 0 { return refuse(INTERNAL, "DRC response has invalid errors count") }
+            if dv.get_view("violations") is .Some(varr) {
+                if varr.is_array() {
+                    for vi in 0..varr.len() {
+                        let .Some(vel) = varr.at_view(vi) else { continue }
+                        if js(vel, "code") == "unconnected_items" { unrouted += 1 }
+                    }
+                }
+            }
+            let clean = drc_errors == 0 && unrouted == 0
+            let p = before.clone()
+            let verified: Vec<str> = []
+            let report = std.json.object()
+            for array in ["corridors", "planes"] {
+                let rows = plan_rows(p, array)
+                for x in mut rows {
+                    let st = js(x, "status")
+                    if st != "routed" && st != "verified" { continue }
+                    x = with_status(x, if clean { "verified" } else { "routed" })
+                    if clean { verified.push(js(x, "id")) }
+                    let r = std.json.object()
+                    r.push("drc", std.json.Value.from_i64(drc_errors))
+                    r.push("ok", std.json.Value.Bool { value: clean })
+                    r.push("unrouted", std.json.Value.from_i64(unrouted))
+                    report.push(js(x, "id"), r.finish())
+                }
+                p.rows.insert(array.clone(), move rows)
+            }
+            commit_plan(bpath, before, mut p, actor, "verify", verified) catch { Failed { why } => return refuse(INTERNAL, why) }
+            let o = std.bytes.Bytes.new()
+            for id in verified { put_part(mut o, 1, std.bytes.of_str(id)) }
+            let out = ""
+            write_json(mut out, report.finish(), -1, false)
+            put_text(mut o, 2, out)
+            good("kiapi.backplane.plan.VerifyPlanResponse", move o)
+        }
+        "kiapi.backplane.plan.SelectPlanItems" => {
+            refuse(UNIMPLEMENTED, "SelectPlanItems is GUI-only and not available in headless mode")
+        }
+        _ => unhandled(c.kind),
+    }
+}
+
+priv fn plan_pts(v: std.json.Value, k: str) -> Vec<pcbnew.plan.Pt> {
+    let out: Vec<pcbnew.plan.Pt> = []
+    let list = if k.is_empty() { v.clone() } else { json_at(v, k) }
+    for i in 0..list.len() {
+        let .Some(p) = list.at_view(i) else { continue }
+        let xy: Vec<f64> = []
+        for n in 0u64..2 { if p.at_view(n) is .Some(z) { xy.push(z.as_f64() ?? 0.0) } }
+        if xy.len() != 2 { continue }
+        out.push(pcbnew.plan.Pt { x: xy[0], y: xy[1] })
+    }
+    out
+}
+
+// The engine schedules work. Only the board commit can supply created KIIDs
+// or decide whether a connection actually routed.
+priv fn routing_model(doc: Plan) -> pcbnew.plan.PlanDoc {
+    let p = pcbnew.plan.PlanDoc { revision: doc.revision }
+    // What the person turned down as a layer or a group is not routed.
+    let rejected: Set<str> = Set.new()
+    for x in plan_rows(doc, "layers") { if js(x, "status") == "rejected" { let _ = rejected.insert(js(x, "layer")) } }
+    for x in plan_rows(doc, "groups") {
+        if js(x, "status") == "rejected" { let _ = rejected.insert(js(x, "id")) }
+        p.groups.push(pcbnew.plan.PlanGroup { id: js(x, "id"), name: js(x, "name"), nets: jl(x, "nets"), status: js(x, "status") })
+    }
+    for x in plan_rows(doc, "corridors") {
+        let st = js(x, "status")
+        if st == "approved" && (rejected.contains(js(x, "layer")) || rejected.contains(js(x, "group"))) { st = "rejected" }
+        let routed: i64 = 0
+        if x.get_view("progress") is .Some(g) { routed = ji(g, "routed") }
+        p.corridors.push(pcbnew.plan.PlanCorridor {
+            id: js(x, "id"), group: js(x, "group"), layer: js(x, "layer"), order: ji(x, "order"), path: plan_pts(x, "path"), status: st, routed
+        })
+    }
+    for x in plan_rows(doc, "planes") {
+        let st = js(x, "status")
+        if st == "approved" && rejected.contains(js(x, "layer")) { st = "rejected" }
+        let rings: Vec<Vec<pcbnew.plan.Pt>> = []
+        if x.get_view("outline") is .Some(o) { for i in 0..o.len() { if o.at_view(i) is .Some(r) { rings.push(plan_pts(r, "")) } } }
+        p.planes.push(pcbnew.plan.PlanPlane { id: js(x, "id"), net: js(x, "net"), layer: js(x, "layer"), outline: rings, priority: ji(x, "priority"), status: st })
+    }
+    p
 }
 
 priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if tx_of(d, c.actor).is_some() { return refuse(BUSY, "finish the active edit before routing a plan") }
-    let doc = load_plan(d.path) catch { Failed { why } => return refuse(BAD, why) }
+    let before = load_plan(d.path) catch { Failed { why } => return refuse(BAD, why) }
+    let doc = before.clone()
     let reply = std.bytes.Bytes.new()
-    if doc.stopped {
-        doc.stopped = false
-        doc.revision += 1
-        save_plan(d.path, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
-        put_bool(mut reply, 1, true)
-        put_bool(mut reply, 2, true)
-        put_text(mut reply, 8, "{}")
-        return good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+    // Back to planning: the corridor this routing worked on is a proposal again.
+    if !d.plan_routing.is_empty() {
+        let was = d.plan_routing.clone()
+        for x in plan_rows(doc, "corridors") {
+            if js(x, "id") != was || js(x, "status") != "proposed" { continue }
+            d.plan_routing = ""
+            put_bool(mut reply, 1, true)
+            put_bool(mut reply, 2, true)
+            put_text(mut reply, 8, "{}")
+            return good("kiapi.backplane.plan.RoutePlanResponse", move reply)
+        }
     }
-    let p = routing_model(doc) catch { Failed { why } => return refuse(BAD, why) }
+    let p = routing_model(doc)
     let only: Vec<str> = []
     for f in every(body, 2) { only.push(std.bytes.to_str(body[f.from..f.to]) ?? "") }
     let step = pcbnew.plan.route_plan_step(p, only, int(body, 3), c.client)
@@ -94,12 +442,15 @@ priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
             let failed = int(data, 3)
             let routed = if failed > 0 || uint(data, 6) != 0 { corridor.routed } else { step.routed }
             let state = if failed > 0 { "failed" } else if routed == step.total { "routed" } else { "routing" }
-            for it in mut doc.items {
-                if it.id != step.corridor { continue }
-                it.routed = routed
-                it.total = step.total
-                it.status = state.clone()
+            let rows = plan_rows(doc, "corridors")
+            for x in mut rows {
+                if js(x, "id") != step.corridor { continue }
+                let g = std.json.object()
+                for (k, n) in [("failed", failed), ("routed", routed), ("total", step.total)] { g.push(k, std.json.Value.from_i64(n)) }
+                x = with_status(asm_with(x, "progress", g.finish()), state)
             }
+            doc.rows.insert("corridors", move rows)
+            d.plan_routing = step.corridor.clone()
             for f in every(data, 8) { put_text(mut reply, 7, text(data[f.from..f.to], 1)) }
             put_text(mut reply, 3, step.corridor)
             put_int(mut reply, 4, routed)
@@ -121,7 +472,7 @@ priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
                 return refuse(BAD, "plane requires an outline and a board net")
             }
             let id = fresh_id()
-            let zone = "(zone (net ${quoted(plane.net)}) (layer ${quoted(plane.layer)}) (uuid \"$id\") (priority ${plane.priority}) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))"
+            let zone = "(zone (net ${quoted(plane.net)}) (layer ${quoted(plane.layer)}) (uuid \"$id\") (name ${quoted("plan:${plane.id}")}) (priority ${plane.priority}) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))"
             for ring in plane.outline {
                 if ring.len() < 3 { return refuse(BAD, "plane requires three vertices") }
                 zone.push(" (polygon (pts")
@@ -133,15 +484,20 @@ priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
             zone.push(")")
             edits.push(edit(d, id, .Some(zone)))
             put_text(mut reply, 7, id)
-            for it in mut doc.items { if it.id == plane.id { it.status = "routed" } }
+            let rows = plan_rows(doc, "planes")
+            for x in mut rows { if js(x, "id") == plane.id { x = with_status(x, "routed") } }
+            doc.rows.insert("planes", move rows)
             report.push(plane.id, std.json.Value.parse(r#"{"state":"routed","routed":1,"total":1}"#) ?? std.json.Value.Null)
             changed = true
         }
         if apply_edits(mut d, c, "Route plan planes", move edits) is .Some(err) { return err }
     }
+    if step.corridor.is_empty() { d.plan_routing = "" }
     if changed {
-        doc.revision += 1
-        save_plan(d.path, doc) catch { Failed { why } => return refuse(INTERNAL, why) }
+        let op = if step.corridor.is_empty() { "route" } else { "progress" }
+        let items: Vec<str> = []
+        if !step.corridor.is_empty() { items.push(step.corridor.clone()) }
+        commit_plan(d.path, before, mut doc, plan_actor(c), op, items) catch { Failed { why } => return refuse(INTERNAL, why) }
     }
     put_text(mut reply, 8, std.json.encode(report.finish()))
     good("kiapi.backplane.plan.RoutePlanResponse", move reply)

@@ -47,6 +47,7 @@ python3 pkg/kicad_ipc/test/sch_sheets_test.py "$BIN"
 python3 pkg/kicad_ipc/test/sch_place.py "$BIN"
 python3 pkg/kicad_ipc/test/board_ops_live.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/plan_live.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/plan_file_test.py "$BIN" "${BOARDS[@]}"
 RECTIFIER="${KICAD_SIM_RECTIFIER:-$ROOT/.ref/Backplane_KiCad/demos/simulation/rectifier/rectifier.kicad_sch}"
 if [[ -f "$RECTIFIER" ]] && command -v "${KICAD_NGSPICE:-ngspice}" >/dev/null; then
     python3 pkg/kicad_ipc/test/sim_live.py "$BIN" "$RECTIFIER"
