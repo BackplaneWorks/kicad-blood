@@ -17,6 +17,9 @@ def check(cli, board, legacy=False):
         if legacy:
             print(board.stem, feature_ids(tree), "resolved feature references")
             keys = ["eda layers"]
+        elif board.stem == "complex_hierarchy":
+            keys = ["bottom_copper: surface", "top_copper: surface"]
+            assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
         elif board.stem.startswith("issue24875"):
             # The trapezoid is on the back of a front-side footprint. Compare
             # board-space copper and expanded mask plus package-local geometry.
@@ -29,7 +32,8 @@ def check(cli, board, legacy=False):
             assert want["f.fab: line"]
             if board.stem == "StickHub":
                 keys.extend(sorted(k for k in want.keys() | got.keys() if k.startswith(("f.mask: ", "b.mask: "))))
-                keys.append("matrix")
+                keys.extend(["matrix", "eda packages"])
+                assert want["eda packages"]
                 assert want["f.mask: surface"] and want["f.mask: line"]
             if board.stem == "constraints":
                 keys.append("misc/metadata.xml")
@@ -42,6 +46,7 @@ def check(cli, board, legacy=False):
 if __name__ == "__main__":
     demos = Path(os.getenv("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
     check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
+    check(sys.argv[1], demos / "complex_hierarchy/complex_hierarchy.kicad_pcb")
     check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
