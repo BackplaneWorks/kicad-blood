@@ -363,6 +363,105 @@ pub(super) fn make(layer: &str, what: Plate, ends: [XY; 2], text: &str, height: 
     })
 }
 
+/// Schematic boxes and cells use a position and a size, with margins in sheet units.
+pub(super) fn sheet_plate(what: Plate, ends: [XY; 2], text: &str, height: f64, width: f64, cells: [usize; 2]) -> R<Sexpr> {
+    if what == Plate::Barcode {
+        return Err("Barcodes require a board".into());
+    }
+    let [a, b] = ends;
+    let origin = [a[0].min(b[0]), a[1].min(b[1])];
+    let size = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
+    for v in [a, b, size, [height, width]].concat() {
+        units(v)?;
+    }
+    if height <= 0. || width < 0. || size.iter().any(|s| *s < 1e-6) {
+        return Err("Choose distinct corners and a positive text height".into());
+    }
+    let line = || list("stroke", [list("width", [num(width)]), list("type", [atom("solid")])]);
+    let boxed = |at: XY, size: XY, cell: bool| {
+        let margin = (height * 0.75).min(size[0].min(size[1]) / 4.);
+        list(if cell { "table_cell" } else { "text_box" }, [
+            quote(if cell { "" } else { text }),
+            list("exclude_from_sim", [atom("no")]),
+            list("at", [num(at[0]), num(at[1]), num(0.)]),
+            list("size", size.map(num)),
+            list("margins", [margin; 4].map(num)),
+            if cell { list("span", [atom("1"), atom("1")]) } else { line() },
+            list("fill", [list("type", [atom("none")])]),
+            list("effects", [
+                list("font", [list("size", [num(height), num(height)])]),
+                list("justify", [atom("left"), atom("top")]),
+            ]),
+            fresh(),
+        ])
+    };
+    if what == Plate::TextBox {
+        if text.is_empty() {
+            return Err("The text is empty".into());
+        }
+        return Ok(boxed(origin, size, false));
+    }
+    let [cols, rows] = cells;
+    if cols == 0 || rows == 0 || cols.saturating_mul(rows) > 10_000 {
+        return Err("A table has from 1 to 10 000 cells".into());
+    }
+    let step = [size[0] / cols as f64, size[1] / rows as f64];
+    let cell = |i: usize| boxed([
+        origin[0] + (i % cols) as f64 * step[0],
+        origin[1] + (i / cols) as f64 * step[1],
+    ], step, true);
+    let on = |key: &str| list(key, [atom("yes")]);
+    Ok(list("table", [
+        list("column_count", [atom(&cols.to_string())]),
+        list("border", [on("external"), on("header"), line()]),
+        list("separators", [on("rows"), on("cols"), line()]),
+        list("column_widths", vec![num(step[0]); cols]),
+        list("row_heights", vec![num(step[1]); rows]),
+        list("cells", (0..cols * rows).map(cell)),
+        fresh(),
+    ]))
+}
+
+#[test]
+fn schematic_notes_and_cells() {
+    let ends = [[45., 32.], [5., 20.]];
+    let words = "Voltage µV\n±1%";
+    let note = sheet_plate(Plate::TextBox, ends, words, 1.27, 0., [1, 1]).unwrap();
+    assert_eq!(note.xy("at"), Some([5., 20.]));
+    assert_eq!(note.xy("size"), Some([40., 12.]));
+    assert_eq!(note.arg(0), words);
+    let mut t = sheet_plate(Plate::Table, ends, "", 1.27, 0., [2, 3]).unwrap();
+    assert!(set(&mut t, "B2", words).unwrap());
+    assert_eq!(cells(&t)[3].xy("at"), Some([25., 24.]));
+    assert_eq!(cells(&t)[3].arg(0), words);
+    assert!(!t.compact().contains("(layer "));
+    assert!(sheet_plate(Plate::Table, ends, "", 1.27, 0., [0, 2]).is_err());
+}
+
+#[test]
+#[ignore = "KICAD_TEST_SHEET and real Blood library"]
+fn schematic_notes_undo() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.text().unwrap();
+    for what in [Plate::Table, Plate::TextBox] {
+        let id = doc.apply(&Edit::Plate {
+            layer: String::new(), what, ends: [[10., 20.], [50., 32.]], text: "Notes".into(),
+            height: 1.27, pen: 0.15, width: 0.15, cells: [2, 3],
+        }).unwrap()[0];
+        assert!(doc.scene().unwrap().items().iter().any(|item| item.id == id));
+        let key = if what == Plate::Table { "B2" } else { "Text" };
+        let fields = doc.properties(id).unwrap();
+        assert!(fields.iter().any(|(k, v, _)| k == "X" && v == "10"));
+        assert!(fields.iter().any(|(k, _, editable)| k == key && *editable));
+        doc.apply(&Edit::SetProperty { id, key: key.into(), value: "Gain ±2%".into() }).unwrap();
+        assert!(doc.text().unwrap().contains("Gain ±2%"));
+        doc.undo().unwrap();
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+    }
+}
+
 /// The rest of a flip from left to right, after the points and the layers.
 pub(super) fn flip(n: &mut Sexpr) {
     let mirrored = |a: f64| num((-a).rem_euclid(360.));

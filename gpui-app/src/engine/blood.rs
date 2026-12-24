@@ -1820,6 +1820,17 @@ impl Session for Doc {
             let node = self.expression(t)?;
             let mut last = vec![];
             if self.kind == KB_DOC_SCHEMATIC {
+                if matches!(node.key(), "table" | "text_box") {
+                    let table = node.key() == "table";
+                    let first = if table { node.at(&["cells", "table_cell"]) } else { Some(&node) };
+                    fields.clear();
+                    fields.push(("Kind".into(), if table { "table" } else { "text box" }.into(), false));
+                    if let Some(at) = first.and_then(|n| n.get("at")) {
+                        fields.push(("X".into(), at.arg(0), false));
+                        fields.push(("Y".into(), at.arg(1), false));
+                        fields.push(("Angle".into(), at.num(2).unwrap_or(0.).to_string(), false));
+                    }
+                }
                 let (moves, turns) = sheet_settings::free(&node);
                 for f in &mut fields {
                     f.2 = moves && matches!(f.0.as_str(), "X" | "Y") || turns && f.0 == "Angle";
