@@ -2,7 +2,7 @@
 //! all sheets of a schematic. What is meant and what is written follow KiCad's dialogs.
 use super::*;
 use crate::editors::sexpr::{self, Sexpr, atom, list, num, quote};
-use crate::review_focus::glob;
+use crate::{canvas::Shape, review_focus::glob};
 
 /// The sorts of things in KiCad's order, by the names it has for them.
 const BOARD: [&str; 7] =
@@ -14,6 +14,9 @@ const SHEET: [&str; 13] = [
 
 const LAYER: &str = "On layer";
 const PART: &str = "Of part (R1*)";
+const NET: &str = "On net (/SDA*)";
+const POINTS: &str = "Labels point";
+const CENTRE: &str = "Centre on the footprint";
 const LIBRARY: &str = "From library (*:R_0603*)";
 const FIELD: &str = "Field named";
 const POWER: &str = "Parts";
@@ -43,6 +46,8 @@ struct About {
     power: bool,
     /// Its own and its owner's.
     uuids: [String; 2],
+    /// The wire, junction or label that it is or is on: what a net goes by.
+    wired: bool,
 }
 #[derive(Clone, Debug)]
 struct Thing {
@@ -94,9 +99,10 @@ fn is_shape(key: &str) -> bool {
 /// Shows every thing of a top-level item of a file, to look at it or to change it.
 fn visit(item: &mut Sexpr, board: bool, each: &mut dyn FnMut(About, &mut Sexpr)) {
     let own = uuid_of(item);
+    let wired = matches!(item.key(), "wire" | "bus" | "bus_entry" | "junction" | "label" | "global_label" | "hierarchical_label" | "netclass_flag" | "directive_label");
     let field = |n: &Sexpr, key: &str| n.all("property").find(|p| p.arg(0) == key).map(|p| p.arg(1));
     let key = item.key().to_owned();
-    let about = |sort: usize| About { sort, uuids: [own.clone(), String::new()], ..About::default() };
+    let about = |sort: usize| About { sort, uuids: [own.clone(), String::new()], wired, ..About::default() };
     if board {
         let part = match key.as_str() {
             "footprint" => About { reference: Some(field(item, "Reference").unwrap_or_default()), library: item.arg(0), ..about(0) },
@@ -197,6 +203,10 @@ struct Style {
     named: Option<bool>,
     upright: Option<bool>,
     upwards: Option<bool>,
+    /// The angle a label has and the side its words end on.
+    points: Option<(f64, &'static str)>,
+    /// Texts of a footprint go to its middle, by its uuid.
+    centres: Option<std::rc::Rc<HashMap<String, XY>>>,
     across: Option<&'static str>,
     along: Option<&'static str>,
     colour: Option<Sexpr>,
@@ -286,6 +296,23 @@ impl Style {
             if let Some(on) = self.named && n.flag("show_name") != on {
                 n.items_mut().retain(|c| c.key() != "show_name");
                 put(n, list("show_name", [atom(if on { "yes" } else { "no" })]), &IN_TEXT);
+            }
+        }
+        if let Some(centres) = &self.centres && matches!(n.key(), "property" | "fp_text")
+            && let (Some(&[x, y]), Some(at)) = (centres.get(&about.uuids[1]), n.get_mut("at"))
+            && !(at.num(0).is_some_and(|v| (v - x).abs() < 1.5e-6) && at.num(1).is_some_and(|v| (v - y).abs() < 1.5e-6))
+        {
+            at.items_mut()[1] = num(x);
+            at.items_mut()[2] = num(y);
+            n.items_mut().retain(|c| c.key() != "render_cache");
+        }
+        if let Some((angle, side)) = self.points && matches!(n.key(), "label" | "global_label" | "hierarchical_label") {
+            if let Some(at) = n.get_mut("at").filter(|at| at.items().len() > 3 && at.num(2) != Some(angle)) {
+                at.items_mut()[3] = num(angle);
+            }
+            if let Some(e) = n.get_mut("effects") {
+                let rest: Vec<Sexpr> = e.get("justify").into_iter().flat_map(|j| j.items().iter().skip(1)).filter(|w| !matches!(w.text().as_str(), "left" | "right")).cloned().collect();
+                put(e, list("justify", std::iter::once(atom(side)).chain(rest)), &["font", "justify"]);
             }
         }
         // Labels and sheet pins point where they stand; only fields and texts are free to turn.
@@ -423,6 +450,10 @@ pub(super) struct Ink {
     held: BTreeSet<String>,
     /// The file on the canvas.
     here: usize,
+    /// The names of the nets each wire and label is on, by file, once they are asked for.
+    nets: Option<Vec<HashMap<String, Vec<String>>>>,
+    /// The middle of each footprint as places of its texts are written.
+    centres: std::rc::Rc<HashMap<String, XY>>,
     /// Settings by layer from Board Setup.
     defaults: serde_json::Value,
     /// What pressing Apply does, in words, worked out when something changed.
@@ -478,6 +509,7 @@ impl Form {
             let names: BTreeSet<String> = self.ink.things.iter().map(|t| t.about.field.clone()).filter(|f| !f.is_empty()).collect();
             self.one(FIELD, "any", names);
             self.one(POWER, "any", ["no power symbols".into(), "only power symbols".into()]);
+            self.text(NET, "");
         }
         self.text(PART, "");
         self.text(LIBRARY, "");
@@ -502,10 +534,12 @@ impl Form {
         }
         if board {
             yes(self, "Keep upright (footprints)");
+            self.tick(CENTRE, false);
             self.text("Line width", "");
         } else {
             yes(self, "Show the field's name");
             self.one("Runs (fields and texts)", KEEP, ["across".into(), "upwards".into()]);
+            self.one(POINTS, KEEP, POINTING.map(|p| p.0.to_owned()));
             self.one("Aligned across", KEEP, ["left".into(), "centre".into(), "right".into()]);
             self.one("Aligned along", KEEP, ["top".into(), "centre".into(), "bottom".into()]);
             self.text(COLOUR, "");
@@ -546,6 +580,7 @@ impl Form {
                 height: size("Text height", 0.001)?,
                 pen: size(PEN, 0.)?,
                 upright: yes("Keep upright (footprints)"),
+                centres: self.is(CENTRE).then(|| self.ink.centres.clone()),
                 line: size("Line width", 0.)?,
                 ..common
             });
@@ -556,6 +591,7 @@ impl Form {
             height: text,
             named: yes("Show the field's name"),
             upwards: self.chosen("Runs (fields and texts)").map(|v| v == "upwards"),
+            points: self.chosen(POINTS).and_then(|v| POINTING.iter().find(|p| p.0 == v)).map(|p| p.1),
             across: word("Aligned across", ["left", "centre", "right"]),
             along: word("Aligned along", ["top", "centre", "bottom"]),
             colour: paint(COLOUR)?,
@@ -580,6 +616,10 @@ impl Form {
                 (Some(v), Some(_)) => a.power == (v == "only power symbols"),
                 _ => true,
             }
+            // Parts and sheets are on no net, as in KiCad.
+            && self.given(NET).is_none_or(|_| a.wired && self.ink.nets.as_ref().is_some_and(|n| {
+                n.get(file).and_then(|n| n.get(&a.uuids[0])).is_some_and(|names| names.iter().any(|name| like(NET, name)))
+            }))
             // As in KiCad, these say nothing about what belongs to no part.
             && a.reference.as_ref().is_none_or(|r| like(PART, r) && like(LIBRARY, &a.library))
     }
@@ -623,10 +663,131 @@ impl Form {
         Ok(out)
     }
 }
+/// Where a label's words go from its point, with the angle and the side that says so in a file.
+const POINTING: [(&str, (f64, &str)); 4] = [("right", (0., "left")), ("up", (90., "left")), ("left", (180., "right")), ("down", (270., "right"))];
 const LINES: [(&str, &str); 6] =
     [("by class", "default"), ("solid", "solid"), ("dashed", "dash"), ("dotted", "dot"), ("dash, dot", "dash_dot"), ("dash, dot, dot", "dash_dot_dot")];
 
+/// Around an arc from one angle over so many degrees, and not around its whole circle.
+fn around(shape: &Shape) -> Option<Rect> {
+    match shape {
+        Shape::Text(..) | Shape::Strokes(..) => None,
+        Shape::Arc(c, r, from, sweep, w) => {
+            let (a, b) = (from.min(from + sweep), from.max(from + sweep));
+            let quarters = (0..=8).map(|k| (a / 90.).ceil() * 90. + 90. * f64::from(k)).take_while(|q| *q < b);
+            let points = [a, b].into_iter().chain(quarters).map(|d| {
+                let (s, k) = (-d).to_radians().sin_cos();
+                [c[0] + r * k, c[1] + r * s]
+            });
+            let h = w / 2.;
+            points.map(|[x, y]| [x - h, y - h, x + h, y + h]).reduce(joined)
+        }
+        shape => Some(crate::canvas::Item { id: 0, layer: 0, color: 0, shape: shape.clone() }.bounds()),
+    }
+}
+fn joined(a: Rect, b: Rect) -> Rect {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The middle of what a footprint has beside its texts, where KiCad puts a text that is centred,
+/// as the footprint has it. `boxes` are around its drawings and pads, by layer.
+fn middle(fp: &Sexpr, boxes: &HashMap<String, Rect>) -> Option<XY> {
+    let turned = fp.get("transform");
+    let place = turned.and_then(|t| t.xy("translate")).or_else(|| fp.xy("at"))?;
+    let angle = turned.and_then(|t| t.get("rotate")?.num(0)).or_else(|| fp.get("at")?.num(2)).unwrap_or(0.);
+    let scale = turned.and_then(|t| t.xy("scale")).unwrap_or([1.; 2]);
+    let words = |n: &Sexpr| n.items().iter().skip(1).map(Sexpr::text).collect::<Vec<_>>();
+    let drawn = |n: &&Sexpr| matches!(n.key(), "pad" | "zone") || n.key().starts_with("fp_") && n.key() != "fp_text";
+    // What belongs to one side of a board has its notes left out.
+    let sided = fp.items().iter().filter(drawn).any(|n| {
+        ["layer", "layers"].iter().filter_map(|k| n.get(k)).flat_map(words).any(|l| ["F.", "B.", "*."].iter().any(|s| l.starts_with(s)))
+    });
+    let private = fp.get("private_layers").map(words).unwrap_or_default();
+    // Never less than a small box around its place.
+    let [x, y] = place;
+    let all = boxes.iter().filter(|(l, _)| !private.contains(l) && !(sided && NOTES.contains(&l.as_str()))).map(|(_, b)| *b);
+    let all = all.fold([x - 0.25, y - 0.25, x + 0.25, y + 0.25], joined);
+    let (dx, dy) = ((all[0] + all[2]) / 2. - x, (all[1] + all[3]) / 2. - y);
+    let (s, c) = angle.to_radians().sin_cos();
+    let fine = |v: f64| (v * 1e6).round() / 1e6 + 0.;
+    Some([fine((dx * c - dy * s) / scale[0]), fine((dx * s + dy * c) / scale[1])])
+}
+const NOTES: [&str; 4] = ["Cmts.User", "Dwgs.User", "Eco1.User", "Eco2.User"];
+
+fn middles(tree: &Sexpr, scene: &Scene, layers: &[LayerInfo], doc: &Document) -> HashMap<String, XY> {
+    let names: HashMap<i32, &str> = layers.iter().map(|l| (l.id, l.name.as_str())).collect();
+    let mut by_id: HashMap<u64, HashMap<String, Rect>> = HashMap::new();
+    for item in scene.items() {
+        if let Some(b) = around(&item.shape) {
+            let name = names.get(&item.layer).copied().unwrap_or_default();
+            let boxes = by_id.entry(item.id).or_default();
+            match boxes.get_mut(name) {
+                Some(a) => *a = joined(*a, b),
+                None => { boxes.insert(name.to_owned(), b); }
+            }
+        }
+    }
+    let boxes: HashMap<String, _> = by_id.into_iter().filter_map(|(id, b)| Some((doc.uuid(id).ok()?, b))).collect();
+    let none = HashMap::new();
+    tree.all("footprint").filter_map(|fp| {
+        let id = uuid_of(fp);
+        let middle = middle(fp, boxes.get(&id).unwrap_or(&none))?;
+        Some((id, middle))
+    }).collect()
+}
+
 impl KicadBloodPane {
+    fn footprint_middles(&mut self, tree: &Sexpr) -> Result<HashMap<String, XY>, String> {
+        let sheet = self.sheet()?;
+        Ok(middles(tree, &sheet.scene, &sheet.layers, &sheet.doc))
+    }
+    /// What changes for the form that is open. The nets are read the first time that one is typed.
+    pub(super) fn settle_bulk(&mut self) {
+        let wanted = self.bulk.as_ref().is_some_and(|f| f.kind == Kind::Ink && f.given(NET).is_some() && f.ink.nets.is_none());
+        if wanted {
+            let nets = self.ink_nets();
+            if let Some(form) = self.bulk.as_mut() {
+                match nets {
+                    Ok(nets) => form.ink.nets = Some(nets),
+                    Err(e) => form.error = e,
+                }
+            }
+        }
+        if let Some(form) = self.bulk.as_mut() {
+            form.settle();
+        }
+    }
+    /// The nets of every wire and label, in all the places where its sheet is.
+    fn ink_nets(&mut self) -> Result<Vec<HashMap<String, Vec<String>>>, String> {
+        let tree = self.hierarchy.tree.clone().ok_or("Open a schematic first")?;
+        let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        tree.unique_files().iter().map(|file| {
+            let mut other = None;
+            let doc = match self.open_schematics().find(|s| is_file(file, s.doc.path())) {
+                Some(sheet) => &mut sheet.doc,
+                None => other.insert(Document::open(file)?),
+            };
+            let shown = doc.shown_copy();
+            let mut all: HashMap<String, Vec<String>> = HashMap::new();
+            let mut read = || -> Result<(), String> {
+                for node in tree.find_by_file(file) {
+                    doc.show_copy(&project, &tree.kicad_instance_path(node))?;
+                    for (uuid, net) in doc.item_nets()? {
+                        let names = all.entry(uuid).or_default();
+                        if !names.contains(&net) {
+                            names.push(net);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let done = read();
+            if let Some((project, path)) = shown {
+                doc.show_copy(&project, &path)?;
+            }
+            done.map(|()| all)
+        }).collect()
+    }
     /// The board, or every sheet of the schematic, as they are now.
     fn ink_files(&mut self) -> Result<Vec<(PathBuf, Sexpr)>, String> {
         match self.mode() {
@@ -665,6 +826,9 @@ impl KicadBloodPane {
             let project = std::fs::read(path.with_extension("kicad_pro")).unwrap_or_default();
             let project: serde_json::Value = serde_json::from_slice(&project).unwrap_or_default();
             ink.defaults = project["board"]["design_settings"]["defaults"].clone();
+        }
+        if board && let Some((_, tree)) = files.first() {
+            ink.centres = std::rc::Rc::new(self.footprint_middles(tree)?);
         }
         let mut form = Form { ink, ..Form::new(Kind::Ink, path, revision) };
         form.lay_out_ink(&layers);

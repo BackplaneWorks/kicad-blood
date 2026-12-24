@@ -1018,6 +1018,12 @@ impl Session for Doc {
         }
         Ok(true)
     }
+    fn shown_copy(&self) -> Option<(String, String)> {
+        self.here.clone()
+    }
+    fn item_nets(&mut self) -> R<Vec<(String, String)>> {
+        self.sheet_item_nets()
+    }
     fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
         if self.kind != KB_DOC_SCHEMATIC || self.place == place {
             return Ok(false);

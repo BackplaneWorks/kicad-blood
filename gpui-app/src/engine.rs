@@ -408,6 +408,12 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn shown_copy(&self) -> Option<(String, String)> {
+        None
+    }
+    fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        Err("Only a schematic has these".into())
+    }
     fn show_place(&mut self, place: Place) -> Result<bool, String>;
     fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
@@ -746,6 +752,15 @@ impl Document {
     pub fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
+    }
+    /// The project and the path of the copy of the sheet that is shown.
+    pub fn shown_copy(&self) -> Option<(String, String)> {
+        self.engine.shown_copy()
+    }
+    /// The net of every wire, junction and label of the copy shown, by uuid. A bus goes by its own name.
+    pub fn item_nets(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.item_nets()
     }
     /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
     pub fn show_place(&mut self, place: Place) -> Result<bool, String> {

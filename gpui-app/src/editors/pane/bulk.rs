@@ -543,9 +543,7 @@ impl KicadBloodPane {
         } else if let Some(action) = form.key(key, shift, typed) {
             self.bulk_action(action, cx);
         }
-        if let Some(form) = self.bulk.as_mut() {
-            form.settle();
-        }
+        self.settle_bulk();
         cx.notify();
     }
     fn bulk_action(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -555,11 +553,11 @@ impl KicadBloodPane {
         match action {
             Action::Press(i) => {
                 form.press(i);
-                form.settle();
+                self.settle_bulk();
             }
             Action::Pick(to) => {
                 form.pick(to);
-                form.settle();
+                self.settle_bulk();
             }
             Action::Cancel => {
                 self.bulk = None;
