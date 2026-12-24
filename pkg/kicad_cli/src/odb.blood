@@ -434,7 +434,17 @@ priv fn push_arc_rec(mut body: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i
             body.push_str(if cw { "Y " } else { "N " })
             body.push_str(attrs); body.push_str("\n")
         }
-        .None => push_line_rec(mut body, x1, y1, x2, y2, sym, attrs),
+        .None => {
+            if x1 == x2 && y1 == y2 && x1 == mx && y1 == my {
+                body.push_str("A "); push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1)
+                body.push_str(" "); push_mm(mut body, x2); body.push_str(" "); push_mm(mut body, -y2)
+                body.push_str(" "); push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1)
+                body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 Y ")
+                body.push_str(attrs); body.push_str("\n")
+            } else {
+                push_line_rec(mut body, x1, y1, x2, y2, sym, attrs)
+            }
+        },
     }
 }
 
@@ -2639,6 +2649,46 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
     move hidden
 }
 
+/// When a footprint's courtyard consists of >= 2 pairwise-disjoint courtyard rectangles (e.g.
+/// dual-row header or mezzanine connector), return them in file order as Y-up `(x0, y0, x1, y1)`
+/// inset by KiCad's 5 µm courtyard tolerance so `emit_eda_packages` emits one CT..CE per island.
+priv fn multi_courtyard_rects(fp: kicad_cli.model.Footprint) -> Vec<(i64, i64, i64, i64)> {
+    let want_layer = ""
+    for r in fp.rects {
+        let lay = canon_layer(r.layer)
+        if lay == "B.Courtyard" { want_layer = "B.Courtyard" }
+        else if lay == "F.Courtyard" && want_layer.is_empty() { want_layer = "F.Courtyard" }
+    }
+    if want_layer.is_empty() { return [] }
+    let boxes: Vec<(i64, i64, i64, i64)> = []
+    for r in fp.rects {
+        if canon_layer(r.layer) != want_layer { continue }
+        let p1 = fp_local_pt(fp, r.x1, r.y1)
+        let p2 = fp_local_pt(fp, r.x2, r.y2)
+        let x0 = std.num.min(p1.x, p2.x) + 5000
+        let x1 = std.num.max(p1.x, p2.x) - 5000
+        let y0 = std.num.min(p1.y, p2.y) + 5000
+        let y1 = std.num.max(p1.y, p2.y) - 5000
+        if x1 <= x0 || y1 <= y0 { continue }
+        boxes.push((x0, -y1, x1, -y0))
+    }
+    if boxes.len() < 2 { return [] }
+    for l in fp.lines { if canon_layer(l.layer) == want_layer { return [] } }
+    for a in fp.arcs { if canon_layer(a.layer) == want_layer { return [] } }
+    for c in fp.circles { if canon_layer(c.layer) == want_layer { return [] } }
+    for p in fp.polys { if canon_layer(p.layer) == want_layer { return [] } }
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            let a = boxes[i]
+            let c = boxes[j]
+            if a.0 < c.2 && c.0 < a.2 && a.1 < c.3 && c.1 < a.3 { return [] }
+        }
+    }
+    // Match Clipper2 scanbeam output order: lowest Y-up bottom (largest Y-down y1) first, then largest x1.
+    boxes.sort_by { a, c => if a.1 != c.1 { a.1.cmp(c.1) } else { c.2.cmp(a.2) } }
+    move boxes
+}
+
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
     let font = kicad_plot.Font.new()
@@ -2808,17 +2858,24 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         b.push_str(" "); b.push_str(fmt_mm_odb(max_x))
         b.push_str(" "); b.push_str(fmt_mm_odb(ymax_up))
         b.push_str(" ;;\n")
-        let cy = if fp.layer == "B.Cu" && !fp.texts.is_empty() {
-            let turned = fp.clone()
-            for ti in 0..fp.texts.len() { turned.texts[ti].flags = package_flags(fp, fp.texts[ti]) }
-            kicad_cli.ipc2581.package_courtyard(turned, extra)
-        } else { kicad_cli.ipc2581.package_courtyard(fp, extra) }
-        if cy.len() >= 3 {
-            let ring: Vec<kicad_plot.P> = []
-            for pt in cy { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
-            contour(mut b, ring, courtyard_holes(fp))
-        } else if min_x < max_x && min_y < max_y {
-            push_ct_rect(mut b, min_x, ymin_up, max_x, ymax_up)
+        let multi_cy = multi_courtyard_rects(fp)
+        if !multi_cy.is_empty() {
+            for r in multi_cy {
+                push_ct_rect(mut b, r.0, r.1, r.2, r.3)
+            }
+        } else {
+            let cy = if fp.layer == "B.Cu" && !fp.texts.is_empty() {
+                let turned = fp.clone()
+                for ti in 0..fp.texts.len() { turned.texts[ti].flags = package_flags(fp, fp.texts[ti]) }
+                kicad_cli.ipc2581.package_courtyard(turned, extra)
+            } else { kicad_cli.ipc2581.package_courtyard(fp, extra) }
+            if cy.len() >= 3 {
+                let ring: Vec<kicad_plot.P> = []
+                for pt in cy { ring.push(kicad_plot.P { x: pt.x, y: pt.y }) }
+                contour(mut b, ring, courtyard_holes(fp))
+            } else if min_x < max_x && min_y < max_y {
+                push_ct_rect(mut b, min_x, ymin_up, max_x, ymax_up)
+            }
         }
         for pi in 0..fp.pads.len() {
             let pad = fp.pads[pi]
