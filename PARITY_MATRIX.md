@@ -295,7 +295,7 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 At `de9056f`, one probe matched 3/3 project reports and both KiCad 17.4 QA caches with strict edge and endpoint checks. The two sets started with identical SHA-256 hashes for all 375 board files. The invalid `fakeboard` text fixture has no report in either cache. Each cache covers the same 374 usable boards.
 
-| QA input | Reports matched | Reported findings matched | Capped board and rule combinations |
+| QA input | Reports matched | Reported findings matched | Board and rule combinations with at least 199 findings |
 | --- | ---: | ---: | ---: |
 | Original files, including legacy project inputs and board structure sidecars where present | 374/374 | 28,197/28,197 | 61 |
 | Boards upgraded with `kicad-cli pcb upgrade --force`, retaining only matching `.kicad_pro` and `.kicad_dru` companions | 374/374 | 28,266/28,266 | 61 |
@@ -304,7 +304,7 @@ The per-rule table below uses the upgraded cache. The original cache includes si
 
 On usb-test-board the oracle needs access to installed fonts. With an isolated home, retaining the installed XDG data directory restored the three outline-font findings.
 
-For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It checks anonymous board-level `invalid_outline` positions by default. Repeat `--positions TYPE` for exact marker coordinates on additional rules. Messages and measured distances are outside this comparison. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
+For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It checks anonymous board-level `invalid_outline` positions by default. Repeat `--positions TYPE` for exact marker coordinates on additional rules. Messages and measured distances are outside this comparison. KiCad 17.4 caps `clearance` and `unconnected_items` at 499 findings each and other types at 199. The comparator requires every reported finding and ignores additional findings only when the corresponding limit is reached. Use `-v` to see additional Blood counts by type. The historical upgraded tables count boards reaching 199 for every type. That threshold overstates the number of capped reports for rules with a 499 limit.
 
 At `cc2ff99`, the strict comparison matched all 374 readable QA boards with the 17.4 libraries. Omitting `KICAD_SHARE` selected this host's `/usr/share/kicad` and added six `lib_footprint_mismatch` warnings across `api_kitchen_sink`, `issue25101` and `KiCAD_Fiducial`. The invalid `fakeboard` fixture has no KiCad report. Across the 374 boards and three projects, incremental and full Blood checks agreed for 970 sampled moves (`PROBE BOARD 3`), 659 deletions and 659 restorations (`PROBE BOARD 3 splice`).
 
@@ -320,7 +320,7 @@ KiCad visits candidate edges in Hilbert order within each layer. Blood now uses 
 
 The default drawing sheet uses title-block fields, project variables and four printed comments. A separate live CLI comparison matched the coordinates of all nine unresolved-variable markers across four boards. The probe reads legacy `.pro` text variables when the modern project is absent, eliminating a false positive on issue4257. The engine also supports sheet error and warning assertions in unit tests.
 
-| Rule | KiCad | Matched | Missed | Extra | Capped boards | Grade or exclusion differences |
+| Rule | KiCad | Matched | Missed | Extra | Boards ≥199 | Grade or exclusion differences |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `clearance` | 4791 | 4791 | 0 | 0 | 7 | 0 |
 | `unconnected_items` | 2638 | 2638 | 0 | 0 | 4 | 0 |
@@ -350,7 +350,7 @@ The default drawing sheet uses title-block fields, project variables and four pr
 
 At `552b483`, adding `--positions` for each of the six types below to both strict flags matched 374/374 readable upgraded QA reports and 3/3 project reports. The invalid `fakeboard` fixture has no CLI report. The upgraded cache matched all 6,929 published coordinates in these six types. Extra findings above a report cap remain unverified.
 
-| Marker type | Exact QA coordinates | Capped QA boards |
+| Marker type | Exact QA coordinates | QA boards ≥199 |
 | --- | ---: | ---: |
 | `unconnected_items` | 2,638/2,638 | 4 |
 | `lib_footprint_issues` | 1,699/1,699 | 1 |
@@ -359,7 +359,7 @@ At `552b483`, adding `--positions` for each of the six types below to both stric
 | `starved_thermal` | 95/95 | 0 |
 | `connection_width` | 18/18 | 0 |
 
-On **original files** at `ed90308`, `--strict-ratsnest --strict-edges --positions all` matched all 28,197 published markers in the archived 17.4 reports for 374/374 readable QA boards, plus all three project reports. The malformed `fakeboard` supplied no report. The 61 capped board/type combinations leave findings beyond the cap unverified.
+On **original files** at `ed90308`, `--strict-ratsnest --strict-edges --positions all` matched all 28,197 published markers in the archived 17.4 reports for 374/374 readable QA boards, plus all three project reports. The malformed `fakeboard` supplied no report. A second pass with the 17.4 limits on `8e8b781` confirmed the same result. Of 61 board/type combinations with at least 199 findings, 59 reached their actual limit. The 548,236 additional Blood findings across those 59 combinations remain unverified. Fresh KiCad reports confirmed all 251 open connections on `issue24175` and 348 on `ultrasound`, both below the 499 limit.
 
 Four fresh 17.4 runs on `issue5093` agreed on all 31 silk overlap positions. Preserving the legacy `(at ... unlocked)` text angle restored the silk layer bounds used to order collisions. On `bb-ch340t`, sorting legacy timestamps before generated IDs corrected two 1 nm mask bridge offsets. All four bridge positions agreed across three runs. Fresh runs on that legacy board vary in how they classify the same 42 findings, with 38 to 42 clearances and 4 to 0 shorts. The archived report has 38 clearances and 4 shorts.
 
@@ -369,7 +369,7 @@ Knockout text is checked as KiCad has it, a box with the letters cut out, so som
 
 Keepout markers are also checked on generated boards: `python3 pkg/pcbnew/keepout_oracle.py KICAD_CLI PROBE 150 SEED` draws rule areas of any outline, with holes, crossing themselves or in turned footprints, under pads of every shape, vias, tracks and arcs. Seeds 1 to 8 gave 12,937 markers on 1,200 boards, all on the coordinate `kicad-cli` 17.4 reports, none missing or extra. Outlines that cross themselves are cleaned and cut as KiCad's `CacheTriangulation` does: every small set tried (10,500) and 799 of 800 large tangled ones gave the same triangles in the same order. The fractured rings differ on 6 of the 800 large ones.
 
-| Marker type | Exact QA coordinates | Capped QA boards |
+| Marker type | Exact QA coordinates | QA boards ≥199 |
 | --- | ---: | ---: |
 | `clearance` | 4,791/4,791 | 7 |
 | `unconnected_items` | 2,638/2,638 | 4 |
