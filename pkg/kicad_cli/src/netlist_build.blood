@@ -16,7 +16,7 @@ priv struct Extras {
     chained: Map<str, str>
     /// Library symbols that variants show instead, by library id.
     others: Map<str, LibCopy>
-    /// Numbered pads of each part's resolved footprint, by reference.
+    /// Numbered pads of the footprints found, by library id.
     fp_pads: Map<str, Set<str>>
 }
 
@@ -190,7 +190,7 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
     for i in 0..model.sheets.len() {
         let sh = model.sheets[i]
-        let s = doc("sheet", [("number", "${i + 1}"), ("name", sh.human_path.clone()), ("tstamps", sheet_tstamps(sh.uuid_path))])
+        let s = doc("sheet", [("number", "${i + 1}"), ("name", shown_path(sh)), ("tstamps", sheet_tstamps(sh.uuid_path))])
         let t = doc("title_block", [])
         t.kids.push(text_doc("title", [], kicad_sexpr.expand(sh.title_block.title, vars)))
         t.kids.push(text_doc("company", [], kicad_sexpr.expand(sh.title_block.company, vars)))
@@ -326,7 +326,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     }
 
     // The part's place is that of its first unit; its ids are those of all its units.
-    c.kids.push(doc("sheetpath", [("names", sh.human_path.clone()), ("tstamps", sheet_tstamps(sh.uuid_path))]))
+    c.kids.push(doc("sheetpath", [("names", shown_path(sh)), ("tstamps", sheet_tstamps(sh.uuid_path))]))
     let classes: Vec<str> = []
     let class_field = part_field(model, part, "Component Class")
     if !class_field.is_empty() { classes.push(class_field) }
@@ -441,13 +441,6 @@ priv fn directive_classes(model: eeschema.erc.Model, more: Extras) -> Map<u64, V
     out
 }
 
-/// References of parts that are not on the board. A netlist for the board leaves them out.
-priv fn off_board(model: eeschema.erc.Model, more: Extras) -> Set<str> {
-    let out: Set<str> = Set.new()
-    for p in parts_of(model) { if left_off(model, more, p) { let _ = out.insert(p.reference.clone()) } }
-    out
-}
-
 priv fn left_off(model: eeschema.erc.Model, more: Extras, part: Part) -> bool {
     let sym = model.symbols[part.symbols[0]]
     if !sym.on_board || above(model, more, part.sheet).flags[1] { return true }
@@ -455,36 +448,25 @@ priv fn left_off(model: eeschema.erc.Model, more: Extras, part: Part) -> bool {
     match facts.placed.lookup(sym.id) { .Some(p) => !p.on_board, .None => false }
 }
 
-priv fn mapped_node(more: Extras, ref_des: str, pin: str) -> bool {
-    match more.fp_pads.get_view(ref_des) {
-        .Some(pads) => pads.contains(pin)
-        .None => true
-    }
-}
-
 priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
     let d = doc("nets", [])
     let given = directive_classes(model, more)
-    let rows = collect_rows(model, true, true)
+    let rows = pad_rows(model, more, collect_rows(model, if sexpr { board_leaves_out(model, more) } else { Set.new() }, true))
     // Each format sorts by the name it writes.
     if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
     else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
-    let absent = if sexpr { off_board(model, more) } else { Set.new() }
     let code: u64 = 0
     for i in 0..rows.len() {
         let r = rows[i]
         let extra = given.lookup(r.component) ?? []
         if more.chained.lookup(r.name) is .Some(c) { extra.push(c) }
-        let left: u64 = 0
-        for p in r.nodes { if !absent.contains(p.ref_des) && mapped_node(more, p.ref_des, p.pin) { left += 1 } }
         // A net without pins is not listed, yet has its number.
         code += 1
-        if left == 0 { continue }
+        if r.nodes.is_empty() { continue }
         let shown = r.name.replace("{slash}", "/")
         let name = if sexpr { r.name.clone() } else { shown.clone() }
         let n = doc("net", [("code", "$code"), ("name", name), ("class", more.classes.class_names(shown, extra))])
         for p in r.nodes {
-            if absent.contains(p.ref_des) || !mapped_node(more, p.ref_des, p.pin) { continue }
             let node = doc("node", [("ref", p.ref_des.clone()), ("pin", p.pin.clone())])
             if p.pin_fn.is_empty() && p.stacked { node.attrs.push(("pinfunction", p.pin.clone())) }
             if !p.pin_fn.is_empty() { node.attrs.push(("pinfunction", "${p.pin_fn}_${p.pin}")) }
@@ -688,10 +670,9 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     if !fp_libs.is_empty() {
         let vars = h.vars.clone()
         vars.insert("KIPRJMOD", folder.clone())
-        let cache: Map<str, Set<str>> = Map.new()
         let checked: Set<str> = Set.new()
         for sym in model.symbols {
-            if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.footprint.is_empty() || more.fp_pads.contains(sym.reference) { continue }
+            if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.footprint.is_empty() { continue }
             if checked.insert(sym.footprint.clone()) {
                 let (lib, fp_name) = split_lib_id(sym.footprint)
                 if !lib.is_empty() && !fp_name.is_empty() {
@@ -700,25 +681,10 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
                         let mod_path = if dir.ends_with("/") { "$dir$fp_name.kicad_mod" } else { "$dir/$fp_name.kicad_mod" }
                         if (try std.sys.Fs.read_text(mod_path)).ok() is .Some(src) {
                             let pads = footprint_pads(src)
-                            if !pads.is_empty() { cache.insert(sym.footprint.clone(), move pads) }
+                            if !pads.is_empty() { more.fp_pads.insert(sym.footprint.clone(), move pads) }
                         }
                     }
                 }
-            }
-            if cache.lookup(sym.footprint) is .Some(pads) {
-                let allowed = pads.clone()
-                if more.facts.lookup(model.sheets[sym.sheet].file) is .Some(facts) {
-                    let lib_id = match facts.placed.lookup(sym.id) { .Some(pl) => pl.copy.clone(), .None => sym.lib_id.clone() }
-                    if facts.copies.lookup(lib_id) is .Some(copy) {
-                        for pin in copy.pins {
-                            let nums = pad_numbers(pin.number)
-                            if nums.len() > 1 && nums.any({ n => pads.contains(n) }) {
-                                for n in nums { let _ = allowed.insert(n.clone()) }
-                            }
-                        }
-                    }
-                }
-                more.fp_pads.insert(sym.reference.clone(), move allowed)
             }
         }
     }

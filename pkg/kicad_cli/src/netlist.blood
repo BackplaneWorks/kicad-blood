@@ -60,6 +60,8 @@ priv fn pin_type_net_str(t: eeschema.erc.PinType) -> str {
 }
 
 priv struct NetNode {
+    /// Its place in `Model.symbols`.
+    symbol: u64
     ref_des: str
     pin: str
     pin_fn: str
@@ -152,7 +154,10 @@ pub fn export_netlist(path: str, format: str, texts: Map<str, str>, home: Option
         return o.to_str() ?? ""
     }
     if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
-    if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
+    if format == "orcadpcb2" {
+        let more = read_extras(model, settings, home, path, pro, texts) catch { _ => fail eeschema.erc.BadSheet { file: proj_path, at: 0 } }
+        return orcad_text(model, more, excluded, timestamp())
+    }
     if format == "spice" {
         let (deck, _) = eeschema.sim.netlist(path, Map.new(), Map.new(), eeschema.sim.Options {})?
         return deck
@@ -188,13 +193,13 @@ fn bare_project(pro: str) -> bool {
     } catch { _ => false }
 }
 
-/// The pads a pin number stands for: `[A1-A3,B2]` has four. A malformed one stands for itself.
-priv fn pad_numbers(number: str) -> Vec<str> { eeschema.erc.expand_pins(number) ?? [number.clone()] }
+priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model, Set.new(), false) }
 
-priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model, true, false) }
-
+/// The nets with their pins by the numbers the symbols have, without the symbols in `gone` (`sheet id`).
 /// `bare` keeps the nets without a node, which KiCad's own netlist counts but leaves out.
-priv fn collect_rows(model: eeschema.erc.Model, expand: bool, bare: bool) -> Vec<NetRow> {
+priv fn collect_rows(model: eeschema.erc.Model, gone: Set<str>, bare: bool) -> Vec<NetRow> {
+    let symbols: Map<str, u64> = Map.new()
+    for i in 0..model.symbols.len() { symbols.insert("${model.symbols[i].sheet} ${model.symbols[i].id}", i) }
     // Escape slashes inside sheet titles without altering path separators
     let prefixes: Map<str, str> = Map.new()
     for sheet in model.sheets {
@@ -249,21 +254,11 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool, bare: bool) -> Vec
                 if fact.reference.is_empty() || fact.reference.starts_with("#") { continue }
                 let pt = pin_type_net_str(pin.etype)
                 if has_nc && pin.etype != .NoConnect { pt = "$pt+no_connect" }
-                let numbers = if expand { pad_numbers(pin.number) } else { let one: Vec<str> = [pin.number.clone()]; one }
-                for pnum in numbers {
-                    let key = "${fact.reference}\u{0}$pnum"
-                    if !node_seen.insert(key) { continue }
-                    if fallback_nc.is_empty() && !fact.nc_name.is_empty() {
-                        fallback_nc = fact.nc_name.clone()
-                    }
-                    nodes.push(NetNode {
-                        ref_des: fact.reference.clone(),
-                        pin: pnum.clone(),
-                        pin_fn: pin.name.clone(),
-                        pin_type: pt.clone(),
-                        stacked: pnum != pin.number,
-                    })
-                }
+                let place = "${fact.sheet} ${fact.owner}"
+                let .Some(symbol) = symbols.lookup(place) else { continue }
+                if gone.contains(place) || !node_seen.insert("${fact.reference}\u{0}${pin.number}") { continue }
+                if fallback_nc.is_empty() && !fact.nc_name.is_empty() { fallback_nc = fact.nc_name.clone() }
+                nodes.push(NetNode { symbol, ref_des: fact.reference.clone(), pin: pin.number.clone(), pin_fn: pin.name.clone(), pin_type: pt })
             }
         }
         if nodes.is_empty() {
@@ -278,7 +273,7 @@ priv fn collect_rows(model: eeschema.erc.Model, expand: bool, bare: bool) -> Vec
             if !fallback_nc.is_empty() {
                 published = fallback_nc
             } else {
-                published = "Net-(${nodes[0].ref_des}-Pad${nodes[0].pin})"
+                published = "Net-(${nodes[0].ref_des}-Pad${pad_numbers(nodes[0].pin)[0]})"
             }
         }
         nets.push(NetRow { name: move published, component: place, nodes: move nodes })
@@ -454,78 +449,6 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
     o.to_str() ?? ""
 }
 
-priv fn spice_net_name(raw: str) -> str {
-    let s = raw.replace("{slash}", "/")
-    let o = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == '(' || c == ')' || c == ' ' || c == '\t' { o.push_byte('_') }
-        else { o.push_byte(c) }
-    }
-    o.to_str() ?? s
-}
-
-priv fn spice_value(ref_des: str, raw_val: str) -> str {
-    let v = raw_val.trim()
-    if ref_des.starts_with("R") && v.len() >= 2 && (v.ends_with("R") || v.ends_with("Ω")) {
-        let prev = v.byte(v.len() - 2)
-        if prev == 'k' || prev == 'K' || prev == 'M' || prev == 'm' || (prev >= '0' && prev <= '9') {
-            return v[0..v.len() - 1].clone()
-        }
-    }
-    if ref_des.starts_with("C") && v.len() >= 2 && (v.ends_with("F") || v.ends_with("f")) {
-        return v[0..v.len() - 1].clone()
-    }
-    if ref_des.starts_with("L") && v.len() >= 2 && (v.ends_with("H") || v.ends_with("h")) {
-        return v[0..v.len() - 1].clone()
-    }
-    v.clone()
-}
-
-priv fn spice_text(model: eeschema.erc.Model, proj_name: str, is_model: bool) -> str {
-    let nets = net_rows(model)
-    let pin_net: Map<str, str> = Map.new()
-    for nr in nets {
-        let sn = spice_net_name(nr.name)
-        for nd in nr.nodes {
-            pin_net.insert("${nd.ref_des}\u{0}${nd.pin}", sn.clone())
-        }
-    }
-
-    let o = std.bytes.Bytes.with_capacity(16384)
-    if is_model {
-        o.push_str("*\n\n.subckt $proj_name\n\n")
-    } else {
-        o.push_str(".title KiCad schematic\n")
-    }
-
-    let seen_refs: Set<str> = Set.new()
-    for sym in model.symbols {
-        if sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
-        if !seen_refs.insert(sym.reference.clone()) { continue }
-        let r = sym.reference
-        let is_passive2 = (r.starts_with("R") || r.starts_with("C") || r.starts_with("L") || r.starts_with("D")) &&
-                          pin_net.contains("$r\u{0}1") && pin_net.contains("$r\u{0}2")
-        if is_passive2 {
-            let n1 = pin_net.lookup("$r\u{0}1") ?? "NC1"
-            let n2 = pin_net.lookup("$r\u{0}2") ?? "NC2"
-            let val = spice_value(r, sym.value)
-            o.push_str("$r $n1 $n2 $val\n")
-        } else {
-            o.push_str("$r __$r\n")
-        }
-    }
-
-    if is_model {
-        o.push_str("\n.ends\n")
-    } else {
-        o.push_str(".end\n")
-    }
-    o.to_str() ?? ""
-}
-
-/// CLI entrypoint for `blood-kicad-cli sch export netlist`.
-/// Returns 0 on success, 1 on error, 254 to delegate unsupported formats/variants to bridge.
 priv fn write_allegro(input: str, output: str, mut said: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     // KiCad names the file as it was asked for, also when it is a link.
     let source = input.clone()
