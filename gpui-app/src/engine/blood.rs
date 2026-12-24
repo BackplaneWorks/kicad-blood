@@ -950,6 +950,22 @@ fn uuid_words(address: &str) -> Option<(u64, u64)> {
     Some(((n >> 64) as u64, n as u64))
 }
 
+impl Doc {
+    fn history_result(&mut self, op: &str, actor: &str, code: i32) -> R<()> {
+        if code == KB_E_DEPENDENCY {
+            let conflict = self.conflict(actor).unwrap_or(Value::Null);
+            if conflict["status"] == "DEPENDENCY"
+                && let Some(who) = conflict["actor"].as_str().filter(|id| !id.is_empty())
+            {
+                return Err(format!("Cannot {op} until {who} undoes a dependent edit"));
+            }
+            return Err(format!("Cannot {op} while another edit depends on this item"));
+        }
+        status(op, code)?;
+        self.refresh()
+    }
+}
+
 impl Session for Doc {
     fn route_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<Start> {
         self.route_start(path, at, layer, reach)
@@ -1610,16 +1626,12 @@ impl Session for Doc {
         Ok(ids.to_vec())
     }
     fn undo(&mut self, actor: &str) -> R<()> {
-        status("undo", unsafe {
-            api().kb_undo(self.h, actor.as_ptr(), actor.len())
-        })?;
-        self.refresh()
+        let code = unsafe { api().kb_undo(self.h, actor.as_ptr(), actor.len()) };
+        self.history_result("undo", actor, code)
     }
     fn redo(&mut self, actor: &str) -> R<()> {
-        status("redo", unsafe {
-            api().kb_redo(self.h, actor.as_ptr(), actor.len())
-        })?;
-        self.refresh()
+        let code = unsafe { api().kb_redo(self.h, actor.as_ptr(), actor.len()) };
+        self.history_result("redo", actor, code)
     }
     fn layers(&mut self) -> R<Vec<LayerInfo>> {
         Ok(self.layers.clone())
