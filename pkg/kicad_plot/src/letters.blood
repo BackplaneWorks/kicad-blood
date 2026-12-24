@@ -1,0 +1,95 @@
+/// Letters for the texts of a board that has none stored for them.
+namespace kicad_plot
+
+fn count_of(text: str, key: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while (try std.text.find_from(text, key, at)).ok() is .Some(k) {
+        n += 1
+        at = k + key.len()
+    }
+    n
+}
+
+fn push_mm(mut out: std.bytes.Bytes, v: i64) {
+    let a = size_of(v)
+    let part = "${1000000 + a % 1000000}"
+    out.push_str("${if v < 0 { "-" } else { "" }}${a / 1000000}.${part[1..part.len()]}")
+}
+
+/// The board `text` with the letters of texts in outline fonts, where the file does not hold them:
+/// KiCad stores them when it saves, so they are missing for texts made or changed since. Nothing
+/// when none are missing or no font for them can be read. `project` is the text of the project file.
+pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces) -> Option<str> needs { std.sys.Fs } {
+    // Most boards have no such text, and saved ones have the letters of each.
+    let faces = count_of(text, "(face ")
+    if faces == 0 || count_of(text, "(render_cache ") >= faces { return .None }
+    let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
+    if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
+    let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
+    let font = Font.new()
+    let ready = false
+    let added: Vec<(u64, str)> = []
+    for i in 0..b.items.len() {
+        let .Some(q) = pcbnew.board.outline_request(b, i) else { continue }
+        let node = b.items[i].node
+        if node >= nodes.len() || !nodes[node].list { continue }
+        if !ready {
+            if text.contains("(type font)") {
+                if (try kicad_sexpr.tree(text)).ok() is .Some(t) { font.hold(held_fonts(t, 0)) }
+            }
+            ready = true
+        }
+        let st = q.style
+        let face = font.face_named(q.family, q.bold, st.italic, places)
+        if face == 0 { continue }
+        let l = FontLabel {
+            at: P { x: q.at.x, y: q.at.y }, angle: st.deg, w: st.width, h: st.height
+            hjust: if st.h == .Left { LOW } else if st.h == .Right { HIGH } else { MID }
+            vjust: if st.v == .Top { LOW } else if st.v == .Bottom { HIGH } else { MID }, mirror: st.mirrored, spacing: st.spacing
+        }
+        let shown = q.text.clone()
+        if b.texts[b.items[i].sub].column is .Some(w) { shown = font.broken(shown, w, st.width, st.height, st.thick, face) }
+        let parts = (try font.uses[face - 1].font.pieces(shown, l)).ok() ?? []
+        // A bar is drawn with a pen, which letters have no place for.
+        if parts.is_empty() || parts.any({ g => g.bar }) { continue }
+        let out = std.bytes.Bytes.new()
+        out.push_str(" (render_cache ${std.json.encode(q.text)} ${st.deg}")
+        for g in parts {
+            out.push_str(" (polygon (pts")
+            for p in g.pts {
+                out.push_str(" (xy ")
+                push_mm(mut out, p.x)
+                out.push_byte(' ')
+                push_mm(mut out, p.y)
+                out.push_byte(')')
+            }
+            out.push_str("))")
+        }
+        out.push_byte(')')
+        added.push((nodes[node].end - 1, out.into_str_lossy()))
+    }
+    if added.is_empty() { return .None }
+    added.sort_by() { x, y => x.0.cmp(y.0) }
+    let out = std.bytes.Bytes.with_capacity(text.len() * 5 / 4)
+    let from: u64 = 0
+    for one in added {
+        out.push_str(text[from..one.0])
+        out.push_str(one.1)
+        from = one.0
+    }
+    out.push_str(text[from..text.len()])
+    .Some(out.into_str_lossy())
+}
+
+test "saved letters and boards without fonts are left alone" {
+    provide { std.sys.MemFs() } {
+        let head = "(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal)) (gr_text \"A\" (at 1 2) (layer F.Cu) (effects (font "
+        assert with_letters("$head(size 1 1)))))", "", "", FontPlaces {}).is_none()
+        assert with_letters("$head(face \"X\") (size 1 1))) (render_cache \"A\" 0 (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))))", "", "", FontPlaces {}).is_none()
+    }
+    let out = std.bytes.Bytes.new()
+    push_mm(mut out, -1000001)
+    push_mm(mut out, 250000)
+    assert out.into_str_lossy() == "-1.0000010.250000"
+}
