@@ -8,8 +8,10 @@ sources' qa and demos. Files are read where they are and never written.
 
 Texts are compared line by line; only the date is left out. Where they differ,
 the elements are compared by content, each with its place: `components/comp C1/
-units ...`. A pair that differs only in the order of pins at one spot, of a
-group's members or of a part's unit ids, is counted as `order`: KiCad takes those from memory order.
+units ...`. A pair that differs only in the order of
+a group's members or of a part's unit ids is counted as `order`: KiCad takes those
+from memory order. Pins at one spot count there too: KiCad's order for them is
+that of its library's unstable sort, which the exporter follows.
 A layout difference is one where the content is the same and the text is not.
 --cache keeps KiCad's netlists between runs."""
 import argparse, difflib, hashlib, os, re, subprocess, sys, tempfile
@@ -134,6 +136,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--show", type=int, default=2, help="examples of each kind of difference")
     ap.add_argument("--cache", type=Path)
+    ap.add_argument("--allow", type=int, default=0, help="schematics per format that may be wrong; none may be refused")
     a = ap.parse_args()
     source = next((p / ".ref/Backplane_KiCad" for p in (ROOT, *ROOT.parents) if (p / ".ref/Backplane_KiCad").exists()), None)
     given = a.files or [source / "qa", source / "demos"]
@@ -154,7 +157,8 @@ def main():
         print(f"{n:6} in {boards[k]:3}  {k}")
         for e in shown[k]: print(f"          {e}")
     print(f"{len(files)} schematics: " + ", ".join(f"{k} {n}" for k, n in sorted(states.items())))
-    return 1 if any(k.split()[1] in ("wrong", "layout", "refused") for k in states) else 0
+    bad = lambda fmt: states[f"{fmt} wrong"] + states[f"{fmt} layout"]
+    return 1 if any(k.endswith("refused") for k in states) or max(map(bad, ("kicadsexpr", "kicadxml"))) > a.allow else 0
 
 
 if __name__ == "__main__":
