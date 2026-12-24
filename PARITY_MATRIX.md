@@ -223,16 +223,17 @@ Separate [engine measurements](pkg/pcbnew/ROUTER.md) on QPP timed the first quer
 | Collision with diameter rule | 44.89 | 6.07 |
 | Clear-path shove | 69.20 | 6.24 |
 
-The [retained routing API](pkg/pcbnew/ROUTER.md#retaining-a-preview-across-track-and-via-edits) also supports straight-track endpoint and width changes (`daedb66`, `3aedb43`), plain appends and undo of appended suffixes (`8128f2b`), and deletion of eligible original tracks (`fdd4885`). The [replay](pkg/router_probe/src/reshape.blood) matched **1,536/1,536** fresh-index collision responses after append and after removal plus reshape. Deleting 64 original tracks on each board matched every remaining item UUID and net number in a fresh parse and **384/384** collision responses.
+The [retained routing API](pkg/pcbnew/ROUTER.md#retaining-a-preview-across-track-and-via-edits) also supports straight-track endpoint and width changes (`daedb66`, `3aedb43`), plain appends and undo of appended suffixes (`8128f2b`), and deletion of eligible original tracks (`fdd4885`). The [replay](pkg/router_probe/src/reshape.blood) matched **1,536/1,536** fresh-index collision responses after append and after removal plus reshape. Deleting 64 original tracks on each board matched every remaining item UUID and net number in a fresh parse and **384/384** collision responses. After byte-exact document undo, `restore_tracks` restored all 192 tracks, matching the original item order, net numbers and **384/384** collision responses.
 
 | Engine update for 64 tracks | FCC (ms) | FM1 (ms) | QPP (ms) |
 | --- | ---: | ---: | ---: |
 | Append | 0.069 | 0.102 | 0.754 |
 | Remove appended suffix | 0.018 | 0.009 | 0.022 |
 | Reshape | 0.017 | 0.013 | 0.017 |
-| Delete original tracks | 0.141 | 0.217 | 4.809 |
+| Delete original tracks | 0.256 | 0.306 | 3.156 |
+| Restore original tracks | 0.122 | 0.315 | 0.637 |
 
-Single-run timings exclude document changes, initial index construction and subsequent queries. Original deletions retain the plain tree and invalidate configured rules. Reopen on rejection or undo of an original deletion. A deletion that could renumber nets requires a fresh parse.
+Single-run timings exclude document changes, initial index construction and subsequent queries. Original deletions retain the plain tree and invalidate configured rules. Restore complete batches in reverse deletion order. Reopen on rejection, partial undo or out-of-order undo. A deletion that could renumber nets requires a fresh parse.
 
 The FFI retains the snapshot across eligible single-track and via translations (`5856fd0`). Other edits, including insertion and deletion, can still force a reparse. IPC OptimizeTracks calls the whole-line optimizer for explicit UUIDs and passes the angle restriction (`fe7ca3c`). The IPC handler returns an empty response for an empty selection and refuses legacy numbered nets. Broader interactive routing and custom rule comparisons remain open.
 
