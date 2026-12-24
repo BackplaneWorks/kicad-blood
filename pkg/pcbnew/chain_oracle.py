@@ -158,8 +158,8 @@ def one(k):
     for v in theirs(d):
         c = re.search(r"rule '?(r\d+)'?.*actual ([-\d.]+)", v['description'])
         # Chains are not rounded, so KiCad finds a fraction of a nanometre over the limit.
-        v = got[c[1]] / scale; places = len(c[2].partition('.')[2])
-        if abs(float(c[2]) - v) < (.52e-6 if places > (2 if timed else 4) else .5000001 * 10 ** -places) and (places > (2 if timed else 4) or abs(v * 10 ** places % 1 - .5) < .02): continue
+        v = got[c[1]] / scale; places = len(c[2].partition('.')[2]); short = places == (2 if timed else 4)
+        if abs(float(c[2]) - v) < (.5000001 * 10 ** -places if short else .52e-6) and (not short or abs(v * 10 ** places % 1 - .5) < .02): continue
         off.add(c[1])
         bad.append(('length', c[1], 'ours', got.get(c[1], 0) / scale, 'KiCad', c[2]))
     same['length'] += len(got) - len(off); same['unmeasured'] += CHAINS - len(got)

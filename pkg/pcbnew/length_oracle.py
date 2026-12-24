@@ -141,7 +141,7 @@ def one(k):
     kicad = []
     for v in theirs(d):
         # A skew names its target's length after its own.
-        value = re.search(r'actual -?([\d.]+)', v['description'])[1]
+        value = re.search(r'actual -?([\d.]+(?:e[-+]\d+)?)', v['description'])[1]
         kicad.append((KINDS[v['type']], owner[v['items'][0]['uuid']], float(value)))
     kicad.sort()
     near = lambda x, y: x[:2] == y[:2] and abs(x[2] - y[2]) < (.0051 if timed else .000051)
