@@ -1652,6 +1652,7 @@ impl KicadBloodPane {
         let kind = check_kind(mode).ok_or("Only schematics and boards are checked")?;
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.markers(report)?;
+        let excluded = sheet.doc.excluded_markers(report)?;
         sheet.scene.markers = found
             .iter()
             .filter(|m| m.sheet.is_none())
@@ -1665,12 +1666,14 @@ impl KicadBloodPane {
         self.ui.erc_drc.selected_id = None;
         self.ui.erc_drc.violations = found
             .into_iter()
+            .chain(excluded)
             .enumerate()
             .map(|(i, m)| ui::ViolationEntry {
                 id: i as u64,
                 severity: match m.severity.as_str() {
                     "error" => ui::ViolationSeverity::Error,
                     "unconnected" => ui::ViolationSeverity::Unconnected,
+                    "excluded" => ui::ViolationSeverity::Excluded,
                     _ => ui::ViolationSeverity::Warning,
                 },
                 code: String::new(),

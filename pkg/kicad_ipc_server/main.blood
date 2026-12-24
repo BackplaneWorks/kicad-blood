@@ -19,6 +19,7 @@ priv struct Conn {
 
 priv struct Options {
     socket: str = ""
+    tcp_port: Option<u16> = .None
     file: str = ""
     human: str = ""
     parent: u64 = 0
@@ -27,7 +28,7 @@ priv struct Options {
 
 priv struct Usage { why: str }
 
-priv const HELP: str = "Usage: kicad-blood-ipc --socket PATH [--parent-pid PID] [--idle-exit SECONDS] [--human-client NAME] [PROJECT_OR_FILE]\n\nServes the KiCad IPC API on a Unix socket.\n  --socket PATH         where to listen\n  --parent-pid PID      exit when this process is gone\n  --idle-exit SECONDS   exit after this long without a request\n  --human-client NAME   the client whose edits are the person's own\n  --describe            print the native runtime manifest\n  --version             print the version"
+priv const HELP: str = "Usage: kicad-blood-ipc --socket PATH_OR_URL [--parent-pid PID] [--idle-exit SECONDS] [--human-client NAME] [PROJECT_OR_FILE]\n\nServes the KiCad IPC API on a Unix socket (`ipc://PATH` or `PATH`) or loopback TCP (`tcp://127.0.0.1:PORT`).\n  --socket PATH         where to listen (ipc://... or tcp://127.0.0.1:PORT)\n  --parent-pid PID      exit when this process is gone\n  --idle-exit SECONDS   exit after this long without a request\n  --human-client NAME   the client whose edits are the person's own\n  --describe            print the native runtime manifest\n  --version             print the version"
 
 priv fn value(args: [str], mut i: u64) -> str fails { Usage } {
     let flag = args[i].clone()
@@ -57,7 +58,28 @@ priv fn options(args: [str]) -> Options fails { Usage } {
         }
         i += 1
     }
-    if o.socket.starts_with("ipc://") { o.socket = o.socket[6..o.socket.len()].clone() }
+    if o.socket.starts_with("tcp://") {
+        let rest = o.socket[6..o.socket.len()].clone()
+        let host_port = rest.split(":")
+        if host_port.len() != 2 { fail Usage { why: "expected tcp://127.0.0.1:PORT, got ${o.socket}" } }
+        let host = host_port[0]
+        if host != "127.0.0.1" && host != "localhost" {
+            fail Usage { why: "tcp transport only binds loopback (127.0.0.1/localhost), got $host" }
+        }
+        let port_u64 = number("--socket", host_port[1])?
+        if port_u64 > 65535 { fail Usage { why: "tcp port out of range: $port_u64" } }
+        o.tcp_port = .Some(port_u64.to_u16())
+        return o
+    }
+    if o.socket.starts_with("ipc://") {
+        let p = o.socket[6..o.socket.len()].clone()
+        // Strip leading slash before Windows drive letter (e.g. ipc:///C:/foo.sock -> C:/foo.sock)
+        if p.len() >= 3 && p.byte(0) == '/' && p.byte(2) == ':' {
+            o.socket = p[1..p.len()].clone()
+        } else {
+            o.socket = move p
+        }
+    }
     if o.socket.is_empty() { fail Usage { why: "--socket is required" } }
     o
 }
@@ -66,6 +88,7 @@ priv fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 
 
 priv fn alive(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     if std.os.target() is .Linux { return std.sys.Fs.exists("/proc/$pid") ?? true }
+    if std.os.target() is .Windows { return true }
     // Signal 0 is only the question whether the process exists.
     try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code != std.os.ESRCH }
 }
@@ -167,10 +190,14 @@ priv fn settle(mut l: Loop, mut p: std.sys.Poller, fd: i32, move c: Conn, ok: bo
     } else { drop_client(mut l, mut p, fd) }
 }
 
-priv fn accept_all(mut l: Loop, mut p: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
+priv fn accept_all(mut l: Loop, mut p: std.sys.Poller, listener: i32, is_tcp: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
     loop {
         let f = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(f)?) } catch { _ => .None }
+        let next: Option<std.os.Fd> = if is_tcp {
+            try { .Some(std.sys.Net.accept(f)?) } catch { _ => .None }
+        } else {
+            try { .Some(std.sys.Unix.accept(f)?) } catch { _ => .None }
+        }
         let _ = std.os.into_raw(move f)
         let .Some(client) = next else { break }
         let quiet = try { std.sys.Net.set_nonblocking(client, true)?; true } catch { _ => false }
@@ -199,13 +226,15 @@ priv fn take(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.N
 priv fn descriptor() -> str needs { std.sys.Host } {
     let path = std.sys.Env.var("KICAD_API_DESCRIPTOR") ?? ""
     if path.is_empty() {
-        if std.sys.Env.var("KICAD_RUNTIME") is .Some(root) { path = "$root/share/backplane/api.desc" }
+        if std.sys.Env.var("KICAD_RUNTIME") is .Some(root) {
+            path = std.path.join(std.path.join(std.path.join(root, "share"), "backplane"), "api.desc")
+        }
     }
     if path.is_empty() && std.os.target() is .Linux {
         let exe = std.sys.Fs.read_link("/proc/self/exe") ?? ""
         if !exe.is_empty() {
             let bin = std.path.parent(exe) ?? "."
-            path = "$bin/../share/backplane/api.desc"
+            path = std.path.join(std.path.join(std.path.join(std.path.join(bin, ".."), "share"), "backplane"), "api.desc")
         }
     }
     if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) { path } else { "" }
@@ -217,16 +246,27 @@ priv fn run(o: Options) needs { std.sys.Host } fails { std.sys.IoError, Usage } 
     if !o.file.is_empty() {
         if kicad_ipc.preload(mut s, o.file) is .Some(problem) { fail Usage { why: problem.clone() } }
     }
-    let fd = take(o.socket)?
+    let is_tcp = o.tcp_port.is_some()
+    let listen_label = "ipc://${o.socket}"
+    let fd = match o.tcp_port {
+        .Some(port) => {
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: port }
+            let sock = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            let bound = std.sys.Net.local_port(sock) ?? port
+            listen_label = "tcp://127.0.0.1:$bound"
+            move sock
+        }
+        .None => take(o.socket)?
+    }
     let quiet = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
     let listener = std.os.into_raw(move fd)
     let p = std.sys.Poll.open() catch { e => { shut(listener); fail e } }
     if !quiet || !watch(mut p, listener, LISTENER, false, true) {
         shut(listener)
         std.sys.Poll.close(mut p) ?? ()
-        fail Usage { why: "cannot listen on ${o.socket}" }
+        fail Usage { why: "cannot listen on $listen_label" }
     }
-    say("KiCad API server listening at ipc://${o.socket}")
+    say("KiCad API server listening at $listen_label")
     let l = Loop { conns: Map.new() }
     let ready: Vec<std.sys.PollEvent> = []
     let last = millis()
@@ -245,7 +285,7 @@ priv fn run(o: Options) needs { std.sys.Host } fails { std.sys.IoError, Usage } 
         let busy = false
         for i in 0..ready.len() {
             let ev = ready[i]
-            if ev.token.raw == LISTENER { accept_all(mut l, mut p, listener); continue }
+            if ev.token.raw == LISTENER { accept_all(mut l, mut p, listener, is_tcp); continue }
             let fd1 = (ev.token.raw - 1).to_i32()
             if ev.error { drop_client(mut l, mut p, fd1); continue }
             let held = l.conns.remove(fd1)
@@ -281,7 +321,7 @@ priv fn run(o: Options) needs { std.sys.Host } fails { std.sys.IoError, Usage } 
     std.sys.Poll.deregister(mut p, listener) ?? ()
     shut(listener)
     std.sys.Poll.close(mut p) ?? ()
-    std.sys.Fs.remove(o.socket) ?? ()
+    if !is_tcp { std.sys.Fs.remove(o.socket) ?? () }
     say("Shutting down")
 }
 
