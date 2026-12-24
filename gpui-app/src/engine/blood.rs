@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "convert.rs"]
+mod convert;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
@@ -76,6 +78,11 @@ mod change_footprint;
 pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
 #[path = "update_pcb.rs"]
 mod update_pcb;
+#[path = "back_annotate.rs"]
+mod back_annotate;
+#[path = "back_nets.rs"]
+mod back_nets;
+pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub use board_edits::length;
 pub use routing::Sizes;
@@ -927,7 +934,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
-    use crate::editors::tools::{Corner, Together};
+    use crate::editors::tools::{Corner, Form, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -948,6 +955,14 @@ fn op_label(edit: &Edit) -> &'static str {
             Together::Merge => "Merge outlines",
             Together::Subtract => "Subtract outlines",
             Together::Intersect => "Intersect outlines",
+        },
+        Edit::Convert { to, .. } => match to {
+            Form::Polygon { .. } => "Convert to polygon",
+            Form::Zone { spec } if spec.keepout.is_some() => "Convert to rule area",
+            Form::Zone { .. } => "Convert to zone",
+            Form::Lines => "Convert to lines",
+            Form::Tracks => "Convert to tracks",
+            Form::Arc => "Create arc",
         },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",
@@ -1239,7 +1254,7 @@ impl Session for Doc {
         Ok(info.dirty != 0)
     }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
-        let log = self.changes(revision, 0)?;
+        let log = self.changes(revision, 4096)?;
         let mut changes = Vec::new();
         for c in log["changes"].as_array().into_iter().flatten() {
             let ids = ["created", "modified", "deleted"]
@@ -1253,6 +1268,9 @@ impl Session for Doc {
                 actor: c["actor"].as_str().unwrap_or_default().into(),
                 label: c["label"].as_str().unwrap_or_default().into(),
                 undo: c["undo"] == true,
+                replay_of: c["replay_of"].as_u64().unwrap_or(0),
+                redo: c["redo"] == true,
+                redo_cleared: c["redo_cleared"] == true,
                 ids,
                 area: (|| Some([side("x0")?, side("y0")?, side("x1")?, side("y1")?]))(),
             });

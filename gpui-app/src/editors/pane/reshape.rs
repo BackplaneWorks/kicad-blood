@@ -1,12 +1,26 @@
 //! Break Track, corners rounded, cut or drawn on until they meet, and drawn areas put together.
 use super::*;
-use crate::editors::tools::{Corner, Together};
+use crate::editors::tools::{Corner, Form, Keepout, Together, ZoneSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Break,
     Corner(Corner),
     Together(Together),
+    Convert(To),
+    /// What is converted stays, or no longer does.
+    Keep,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    Polygon,
+    /// With the line width of what it is made from, not filled.
+    Outline,
+    Zone,
+    RuleArea,
+    Lines,
+    Tracks,
+    Arc,
 }
 /// What it was last given, in mm.
 #[derive(Clone, Copy)]
@@ -14,10 +28,11 @@ pub struct Last {
     pub fillet: f64,
     pub chamfer: f64,
     pub dogbone: f64,
+    pub keep: bool,
 }
 impl Default for Last {
     fn default() -> Self {
-        Self { fillet: 1., chamfer: 1., dogbone: 1. }
+        Self { fillet: 1., chamfer: 1., dogbone: 1., keep: false }
     }
 }
 /// What the prompt line asks for.
@@ -36,12 +51,19 @@ impl KicadBloodPane {
         }
         let mils = self.ui.status_bar.use_mils;
         let last = self.corners;
+        if act == Act::Keep {
+            self.corners.keep = !last.keep;
+            self.message = Some(if last.keep { "Converting replaces the originals" } else { "Converting keeps the originals from now on" }.into());
+            return Ok(());
+        }
         let sheet = self.sheet()?;
         if act != Act::Break && sheet.tools.selection.is_empty() {
-            return Err(if matches!(act, Act::Together(_)) { "Select two or more outlines, rectangles or circles first" } else { "Select the lines or tracks first" }.into());
+            return Err(if matches!(act, Act::Together(_)) { "Select two or more outlines, rectangles or circles first" } else if matches!(act, Act::Convert(_)) { "Select what to convert first" } else { "Select the lines or tracks first" }.into());
         }
         match act {
+            Act::Keep => {}
             Act::Break => return self.break_track(),
+            Act::Convert(to) => return self.convert(to),
             Act::Corner(Corner::Extend) => return self.cut_corners(Corner::Extend),
             Act::Corner(corner) => {
                 let mm = match corner {
@@ -61,6 +83,34 @@ impl KicadBloodPane {
                 }.into());
             }
         }
+        Ok(())
+    }
+    /// The selection as something else, on the active layer.
+    fn convert(&mut self, to: To) -> Result<(), String> {
+        let keep = self.corners.keep;
+        let tools = &mut self.sheet()?.tools;
+        let (layer, ids) = (tools.layer.clone(), tools.selection.iter().copied().collect());
+        let form = match to {
+            To::Polygon => Form::Polygon { line: false },
+            To::Outline => Form::Polygon { line: true },
+            To::Zone => Form::Zone { spec: ZoneSpec { keepout: None, ..tools.zone.clone() } },
+            To::RuleArea => Form::Zone { spec: ZoneSpec { keepout: Some(tools.zone.keepout.clone().unwrap_or_else(Keepout::default)), ..tools.zone.clone() } },
+            To::Lines => Form::Lines,
+            To::Tracks => Form::Tracks,
+            To::Arc => Form::Arc,
+        };
+        let net = tools.zone.net.clone();
+        let n = self.apply(&[Edit::Convert { ids, to: form, layer: layer.clone(), keep }])?.len();
+        let s = if n == 1 { "" } else { "s" };
+        self.message = Some(match to {
+            To::Polygon | To::Outline => format!("{n} polygon{s} on {layer}"),
+            To::Zone if net.is_empty() => format!("{n} zone{s} without a net on {layer}. Choose the net in the properties, then B fills"),
+            To::Zone => format!("{n} zone{s} of {net} on {layer}. B fills"),
+            To::RuleArea => format!("{n} rule area{s} on {layer}"),
+            To::Lines => format!("{n} line{s} on {layer}"),
+            To::Tracks => format!("{n} track{s} on {layer}"),
+            To::Arc => "Arc added. Drag its middle to bend it".into(),
+        });
         Ok(())
     }
     /// The length typed for a corner.
