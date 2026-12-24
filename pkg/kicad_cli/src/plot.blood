@@ -210,6 +210,10 @@ struct BoardRequest {
     all_copper: bool = false
     /// The first is the one plotted.
     variants: Vec<str> = []
+    /// Fill the zones anew first.
+    check_zones: bool = false
+    /// The board's text, when it is not the file's.
+    given: str = ""
     /// Variables set for this plot.
     defines: Map<str, str> = Map.new()
     /// A drawing sheet instead of the project's.
@@ -278,7 +282,7 @@ priv fn read_board_request(args: [str], pdf: bool) -> Option<BoardRequest> {
             if a == "--bg-color" { i += 1 }
             let .Some(c) = kicad_plot.theme_color(said) else { return .None }
             if c.r != 0.0 || c.g != 0.0 || c.b != 0.0 || c.a != 0.0 { r.board.ground = .Some(c) }
-        } else if a == "--all-copper-layers" { r.all_copper = true } else if (a == "-m" || a == "--mirror") {
+        } else if a == "--check-zones" { r.check_zones = true } else if a == "--all-copper-layers" { r.all_copper = true } else if (a == "-m" || a == "--mirror") {
             r.board.mirror = true
         } else if a == "--sp" || a == "--sketch-pads-on-fab-layers" { r.board.sketch_pads = true } else if a == "--spn" || a == "--sketch-pad-numbers" {
             r.board.pad_numbers = true
@@ -493,8 +497,14 @@ priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
-    let text = std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "board file" } }
+priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+    let text = if r.given.is_empty() { std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "board file" } } } else { r.given.clone() }
+    if r.check_zones {
+        text = match kicad_cli.board_zones.refilled(r.input, text, if r.variants.is_empty() { "" } else { r.variants[0] }) {
+            .Ok(s) => move s
+            .Err(why) => fail kicad_plot.Unsupported { what: why }
+        }
+    }
     let stem = if r.input.ends_with(".kicad_pcb") { r.input[0..(r.input.len() - 10)].clone() } else { r.input.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     r.board.config = settings_folder()
@@ -512,9 +522,9 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
     kicad_plot.board_from(move text, r.input, r.board)?
 }
 
-/// The board at `path`, ready for Gerber files.
-pub fn gerber_board(path: str) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
-    let r = BoardRequest { input: path.clone() }
+/// The board at `path`, or `given` in its place, ready for Gerber files.
+pub fn gerber_board(path: str, given: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+    let r = BoardRequest { input: path.clone(), given: given.clone() }
     r.board.frame = false
     r.board.drill = 0
     r.board.gerber = true
@@ -553,7 +563,7 @@ fn outline_box(path: str) -> Option<kicad_plot.Box> needs { std.sys.Fs } {
     box
 }
 
-pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(r) = read_board_request(args, false) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
     if !r.many && r.out.ends_with("/") { return BRIDGE }
@@ -607,12 +617,12 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     0
 }
 
-pub fn board_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } { write_board_pdf(args, true) }
+pub fn board_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } { write_board_pdf(args, true) }
 
 /// A PDF that KiCad writes in place of a Gerber file has no sheet number in its frame.
-pub fn board_pdf_for_gerber(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } { write_board_pdf(args, false) }
+pub fn board_pdf_for_gerber(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } { write_board_pdf(args, false) }
 
-fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let .Some(r) = read_board_request(args, true) else { return give_up("this option") }
     if r.wrong is .Some(why) { return refuse(why) }
     // Here KiCad knows the variant, and no variable set for the plot.
