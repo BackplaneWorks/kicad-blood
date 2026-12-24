@@ -1371,6 +1371,24 @@ impl KicadBloodPane {
         Ok(())
     }
 
+    fn new_footprint(&mut self, cx: &mut Context<Self>) {
+        let dir = self.project.read(cx).project().and_then(|p| p.file.parent().map(Path::to_owned))
+            .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+        let prompt = LibraryEditor::choose_footprint(&dir, cx);
+        cx.spawn(async move |this, cx| {
+            let choice = prompt.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mode() != EditorMode::Footprint || this.libraries.contains_key(&EditorMode::Footprint) { return; }
+                match choice.and_then(|path| path.map(LibDoc::create_footprint).transpose()) {
+                    Ok(Some(doc)) => this.open(doc.path, None, cx),
+                    Ok(None) => return,
+                    Err(e) => this.message = Some(e),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -1432,6 +1450,10 @@ impl KicadBloodPane {
                 self.open_symbol_browser(true);
                 return;
             }
+        }
+        if self.mode() == EditorMode::Footprint && !self.libraries.contains_key(&EditorMode::Footprint)
+            && cmd && !m.shift && !m.alt && k.key == "n" {
+            return self.new_footprint(cx);
         }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
@@ -2442,7 +2464,18 @@ impl Render for KicadBloodPane {
                     .items_center()
                     .justify_center()
                     .text_color(theme.dim())
-                    .child(note),
+                    .flex_col()
+                    .gap_2()
+                    .child(note)
+                    .when(mode == EditorMode::Footprint && self.loading.is_none(), |d| {
+                        d.child(div().id("new-footprint").flex().items_center().gap_2().px_3().py_2()
+                            .bg(theme.raise()).text_color(theme.text()).cursor_pointer()
+                            .hover(|d| d.bg(theme.hover()))
+                            .tooltip(ui::icons::tooltip("New footprint", "Ctrl+N", theme))
+                            .child(ui::icons::icon(ui::icons::Icon::New).text_color(theme.accent()))
+                            .child("New footprint")
+                            .on_click(cx.listener(|this, _, _, cx| this.new_footprint(cx))))
+                    }),
             );
         }
         if let Some(message) = &self.message {

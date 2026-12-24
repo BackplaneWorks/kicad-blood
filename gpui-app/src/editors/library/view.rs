@@ -454,6 +454,40 @@ impl LibraryEditor {
         self.add(out, cx);
     }
 
+    pub(crate) fn choose_footprint(dir: &Path, cx: &App) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+        let prompt = cx.prompt_for_new_path(dir, Some("Footprint.kicad_mod"));
+        async move { prompt.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) }
+    }
+
+    fn new_footprint(&mut self, cx: &mut Context<Self>) {
+        if self.dirty() {
+            self.message = Some("Save the current footprint before creating another".into());
+            return cx.notify();
+        }
+        let prompt = Self::choose_footprint(self.doc.path.parent().unwrap_or(Path::new(".")), cx);
+        cx.spawn(async move |this, cx| {
+            let choice = prompt.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dirty() || this.editing.is_some() {
+                    this.message = Some("Finish saving the current footprint first".into());
+                } else {
+                    match choice.and_then(|path| path.map(LibDoc::create_footprint).transpose()) {
+                        Ok(Some(doc)) => {
+                            let mut editor = Self::new(doc, cx);
+                            editor.focus = this.focus.clone();
+                            editor.theme = this.theme;
+                            *this = editor;
+                            cx.emit(LibraryEvent::Changed);
+                        }
+                        Ok(None) => return,
+                        Err(e) => this.message = Some(e),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         self.commit_field(cx);
         let r = self.doc.save(self.conflict);
@@ -947,6 +981,7 @@ impl LibraryEditor {
         }
         let g = self.view.grid_mm;
         match (ctrl, k.key.as_str()) {
+            (true, "n") if !self.doc.symbols => self.new_footprint(cx),
             (true, "z") if shift => self.redo(cx),
             (true, "z") => self.undo(cx),
             (true, "y") => self.redo(cx),
@@ -1490,6 +1525,7 @@ impl LibraryEditor {
             .bg(t.panel())
             .border_b_1()
             .border_color(t.line())
+            .when(!symbols, |d| d.child(button("new-footprint", Icon::New, "New footprint", "Ctrl+N", true, |e, _, cx| e.new_footprint(cx))))
             .child(button("save", Icon::Save, "Save", "Ctrl+S", self.dirty(), |e, _, cx| { e.save(cx); }))
             .child(button("undo", Icon::Undo, "Undo", "Ctrl+Z", !self.doc.undo.is_empty(), |e, _, cx| e.undo(cx)))
             .child(button("redo", Icon::Redo, "Redo", "Ctrl+Y", !self.doc.redo.is_empty(), |e, _, cx| e.redo(cx)))

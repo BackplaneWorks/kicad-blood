@@ -320,6 +320,37 @@ fn digest(bytes: &[u8]) -> u64 {
 }
 
 impl LibDoc {
+    /// Create a library footprint without replacing an existing file, even if a
+    /// different editor has saved to the chosen path since the picker closed.
+    pub fn create_footprint(mut path: PathBuf) -> Result<Self, String> {
+        use std::io::Write;
+        if path.extension().and_then(|s| s.to_str()) != Some("kicad_mod") {
+            path.as_mut_os_string().push(".kicad_mod");
+        }
+        let name = path.file_stem().and_then(|s| s.to_str()).ok_or("Invalid footprint name")?;
+        if name.trim().is_empty() || name.starts_with('.') || name.contains([':', '/', '\\', '"', '<', '>', '|', '?', '*'])
+            || name.chars().any(char::is_control)
+        {
+            return Err("Choose a valid footprint name".into());
+        }
+        let property = |key: &str, value: &str, y: f64, layer: &str| list("property", [
+            quote(key), quote(value), list("at", [num(0.), num(y), num(0.)]),
+            list("layer", [quote(layer)]), list("uuid", [uuid()]), font(1.),
+        ]);
+        let text = list("footprint", [
+            quote(name), list("version", [atom("20241229")]), list("generator", [quote("kicad-blood")]),
+            list("layer", [quote("F.Cu")]),
+            property("Reference", "REF**", -2., "F.SilkS"),
+            property("Value", name, 2., "F.Fab"),
+        ]).to_file();
+        let doc = Self::from_text(&path, &text)?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        file.persist_noclobber(&path).map_err(|e| format!("Cannot create {}: {}", path.display(), e.error))?;
+        Ok(doc)
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         Self::from_text(path, &text)
@@ -894,4 +925,23 @@ pub fn within(items: &[Item], r: Rect, crossing: bool) -> BTreeSet<u64> {
         }
     }
     if crossing { inside } else { inside.difference(&out).copied().collect() }
+}
+
+
+#[cfg(test)]
+#[test]
+fn create_footprint_uses_filename_and_preserves_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Header_2.54");
+    let doc = LibDoc::create_footprint(path.clone()).unwrap();
+    assert!(!doc.dirty());
+    assert_eq!(doc.path, dir.path().join("Header_2.54.kicad_mod"));
+    let reopened = LibDoc::open(&doc.path).unwrap();
+    assert_eq!(reopened.parts(), [(0, "Header_2.54".into())]);
+    let fields: Vec<_> = reopened.cell(0).unwrap().all("property").map(|p| p.arg(1)).collect();
+    assert_eq!(fields, ["REF**", "Header_2.54"]);
+    let existing = std::fs::read(&doc.path).unwrap();
+    assert!(LibDoc::create_footprint(path).is_err());
+    assert_eq!(existing, std::fs::read(doc.path).unwrap());
+    assert!(LibDoc::create_footprint(dir.path().join("a:b")).is_err());
 }
