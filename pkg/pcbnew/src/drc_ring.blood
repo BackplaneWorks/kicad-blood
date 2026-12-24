@@ -62,7 +62,7 @@ priv fn united_ring(b: pcbnew.board.Board, i: u64, twins: [u64], layer: u64) -> 
     if !pcbnew.polygon.contains(rings, at) { return 0 }
     let best = 1.0e15
     if twins.is_empty() && rings.len() > 1 {
-        for cut in seams(rings, it.at, it.deg) {
+        for cut in seams(level_outline(b, i, layer, rings), it.at, it.deg) {
             let d = pcbnew.geom.seg_seg(cut.0, cut.1, it.ha, it.hb).d.sqrt()
             if d == 0.0 { return 0 }
             best = std.f64.min(best, std.f64.abs(d - it.hr.to_f64()))
@@ -80,35 +80,50 @@ priv fn united_ring(b: pcbnew.board.Board, i: u64, twins: [u64], layer: u64) -> 
     if best >= 1.0e15 { 0 } else { pcbnew.geom.round(best) }
 }
 
-/// The cuts by which KiCad joins the gaps in a custom pad to its outline: level in the pad, from the leftmost corner of
-/// each gap to the nearest edge on its left. They count as edges of the pad.
-priv fn seams(rings: Vec<Vec<pcbnew.polygon.Point>>, at: pcbnew.geom.P, deg: f64) -> Vec<(pcbnew.geom.P, pcbnew.geom.P)> {
-    let own: Vec<Vec<pcbnew.geom.P>> = []
+/// The outline of a pad before it is turned and put in its place. Turning it back would lose which corners are level.
+priv fn level_outline(b: pcbnew.board.Board, i: u64, layer: u64, rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = b.items[i]
+    let own = pcbnew.geom.Span {}
+    for part in it.shapes { if pcbnew.board.has(part.mask, layer) { own = part.unturned } }
+    if own.len > 0 { return outline_of(b, i, own, b.setup.max_error, false, true) }
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
     for ring in rings {
-        let ps: Vec<pcbnew.geom.P> = []
-        for p in ring { ps.push(pcbnew.geom.rotate(pcbnew.geom.pt(p.x - at.x, p.y - at.y), -deg)) }
-        own.push(move ps)
+        let ps: Vec<pcbnew.polygon.Point> = []
+        for p in ring {
+            let q = pcbnew.geom.rotate(pcbnew.geom.pt(p.x - it.at.x, p.y - it.at.y), -it.deg)
+            ps.push(pcbnew.polygon.point(q.x, q.y))
+        }
+        out.push(move ps)
+    }
+    out
+}
+
+/// The sides of a custom pad with gaps after KiCad's Fracture, which joins each gap to the outline by a cut level in the
+/// pad. The cuts count as edges of the pad.
+priv fn seams(rings: Vec<Vec<pcbnew.polygon.Point>>, at: pcbnew.geom.P, deg: f64) -> Vec<(pcbnew.geom.P, pcbnew.geom.P)> {
+    let polys: Vec<Vec<Vec<kicad_geom.clip.P>>> = []
+    let gaps: Vec<Vec<kicad_geom.clip.P>> = []
+    let around: Vec<Vec<pcbnew.polygon.Point>> = []
+    for ring in rings {
+        let ps: Vec<kicad_geom.clip.P> = []
+        for p in ring { ps.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        if pcbnew.shapes.twice(ring) < 0 { gaps.push(move ps) } else {
+            polys.push([move ps])
+            around.push(ring.clone())
+        }
+    }
+    for gap in gaps {
+        for k in 0..around.len() {
+            if !pcbnew.polygon.contains([around[k].clone()], pcbnew.polygon.point(gap[0].x, gap[0].y)) { continue }
+            polys[k].push(gap.clone())
+            break
+        }
     }
     let out: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
-    for i in 0..rings.len() {
-        if pcbnew.shapes.twice(rings[i]) >= 0 { continue }
-        let tip = own[i][0]
-        for p in own[i] { if p.x < tip.x || (p.x == tip.x && p.y > tip.y) { tip = p } }
-        let best: Option<i64> = .None
-        for j in 0..own.len() {
-            if j == i { continue }
-            for k in 0..own[j].len() {
-                let u = own[j][k]
-                let v = own[j][(k + 1) % own[j].len()]
-                if tip.y < std.num.min(u.y, v.y) || tip.y > std.num.max(u.y, v.y) { continue }
-                let x = std.num.max(u.x, v.x)
-                if u.y != v.y { x = u.x + pcbnew.geom.round((v.x - u.x).to_f64() * (tip.y - u.y).to_f64() / (v.y - u.y).to_f64()) }
-                if x <= tip.x && x > (best ?? x - 1) { best = .Some(x) }
-            }
-        }
-        if best is .Some(x) {
-            out.push((pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(x, tip.y), deg)), pcbnew.geom.add(at, pcbnew.geom.rotate(tip, deg))))
-        }
+    for poly in (kicad_geom.clip.PolySet { polys: move polys }).fractured().polys {
+        let ps: Vec<pcbnew.geom.P> = []
+        for p in poly[0] { ps.push(pcbnew.geom.add(at, pcbnew.geom.rotate(pcbnew.geom.pt(p.x, p.y), deg))) }
+        for k in 0..ps.len() { out.push((ps[k], ps[(k + 1) % ps.len()])) }
     }
     out
 }
@@ -145,8 +160,9 @@ priv fn about_disc(b: pcbnew.board.Board, face: pcbnew.geom.Prim, rim: pcbnew.ge
 }
 
 /// The same for the pad or drawing `i`, of which `sp` is the copper. With `apart` a drawing's face and strokes stay separate:
-/// where they overlap they count twice, and a polygon that crosses itself can only cancel one of them.
-priv fn outline_of(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i64, apart: bool = false) -> Vec<Vec<pcbnew.polygon.Point>> {
+/// where they overlap they count twice, and a polygon that crosses itself can only cancel one of them. `level` is for the copper of a
+/// custom pad that was not turned.
+priv fn outline_of(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i64, apart: bool = false, level: bool = false) -> Vec<Vec<pcbnew.polygon.Point>> {
     let it = b.items[i]
     if it.kind == .Shape && sp.len == 1 {
         let own = curved(b, i, b.geo.prims[sp.first].r, error)
@@ -155,7 +171,7 @@ priv fn outline_of(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i
     let pad = it.kind == .Pad
     let whole = pad && b.pads[it.sub].shape != .Custom
     // What a custom pad draws is laid out before the pad is turned.
-    let spin = if pad && !whole { it.deg } else { 0.0 }
+    let spin = if pad && !whole && !level { it.deg } else { 0.0 }
     // Plain pads take at least 16 corners for a circle.
     let least: i64 = if whole { 16 } else { 0 }
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
@@ -195,7 +211,7 @@ priv fn outline_of(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i
         if q.bow != pcbnew.geom.NONE {
             let w = b.geo.bows[q.bow]
             if w.a != w.z {
-                out.push(turned(stroked_arc(w.a, w.mid ?? w.a, w.z, q.r, error.to_f64())))
+                out.push(turned(stroked_arc(w.a, w.given ?? w.mid ?? w.a, w.z, q.r, error.to_f64())))
                 continue
             }
             let r = pcbnew.geom.round(w.r)
