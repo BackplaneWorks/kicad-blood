@@ -138,3 +138,93 @@ fn cut_and_pasted_sheets_are_as_before() {
         doc.save().unwrap();
     }
 }
+
+#[test]
+#[ignore = "KICAD_TEST_GROUP_BOARD with at least one PCB group and a real Blood library"]
+fn whole_group_cut_paste_and_undo() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_GROUP_BOARD").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let before = doc.text().unwrap();
+    let board = sexpr::parse(&before).unwrap();
+    let group = board.all("group").next().unwrap();
+    let uuid = group.get("uuid").unwrap().arg(0);
+    let m = group.get("members").unwrap();
+    let leaves: Vec<_> = (1..m.items().len()).map(|i| doc.find(&m.arg(i-1)).unwrap()).collect();
+    if leaves.len() > 1 {
+        let part = doc.copy_out(&leaves[..1], [0., 0.]).unwrap();
+        assert!(doc.cut_ids(&part, &leaves[..1]).is_err());
+    }
+    let copied = doc.copy_out(&leaves, [0., 0.]).unwrap();
+    let ids = doc.cut_ids(&copied, &leaves).unwrap();
+    let id = doc.find(&uuid).unwrap();
+    let text = doc.copy_out(&[id], [0., 0.]).unwrap();
+    let clip = Clip::parse(&text).unwrap();
+    assert_eq!(ids.len(), clip.items.len());
+    assert_eq!(ids.len(), leaves.len() + 1);
+    assert_eq!(Clip::parse(&copied).unwrap().items.len(), ids.len());
+    doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
+    let made = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [2., 3.], taken: None }).unwrap();
+    assert!(made.len() >= leaves.len());
+    let new: HashSet<_> = made.iter().map(|&i| doc.uuid(i).unwrap()).collect();
+    let after = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let assignments = |root: &Sexpr, keys: &HashSet<String>| {
+        let mut nets = Vec::new();
+        for item in root.items().iter().filter(|n| n.get("uuid").is_some_and(|u| keys.contains(&u.arg(0)))) {
+            for pin in item.all("pad").chain(std::iter::once(item)) {
+                if let Some(net) = pin.get("net") {
+                    nets.push((if pin.key() == "pad" { pin.arg(0) } else { pin.key().to_owned() }, net.compact()));
+                }
+            }
+        }
+        nets.sort();
+        nets
+    };
+    let old = (1..m.items().len()).map(|i| m.arg(i-1)).collect();
+    assert_eq!(assignments(&board, &old), assignments(&after, &new));
+    let pasted = after.all("group").find(|g| new.contains(&g.get("members").unwrap().arg(0))).unwrap();
+    let members = pasted.get("members").unwrap();
+    assert_eq!(members.items().len(), group.get("members").unwrap().items().len());
+    assert!((0..members.items().len()-1).all(|i| new.contains(&members.arg(i))));
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+}
+
+#[test]
+fn nested_groups_follow_a_complete_selection_only() {
+    let board = sexpr::parse(r#"(kicad_pcb
+        (segment (uuid "a")) (via (uuid "b")) (via (uuid "c"))
+        (group "parent" (uuid "p") (members "g" "c"))
+        (group "child" (uuid "g") (members "a" "b")))"#).unwrap();
+    let ids = |indexes: &[usize]| {
+        let mut items: Vec<_> = indexes.iter().map(|&i| board.items()[i].clone()).collect();
+        include_groups(&board, &mut items).unwrap();
+        let mut names: Vec<_> = items.iter().map(|i| i.get("uuid").unwrap().arg(0)).collect();
+        names.sort();
+        names.join("")
+    };
+    assert_eq!(ids(&[1, 3]), "ac");
+    assert_eq!(ids(&[1, 2]), "abg");
+    assert_eq!(ids(&[1, 2, 3]), "abcgp");
+    assert_eq!(ids(&[4, 2]), "abcgp");
+}
+
+#[test]
+fn net_codes_belong_to_the_destination() {
+    let mut items = Clip::parse(BOARD).unwrap().items;
+    assert!(number_nets(&mut items[1], &HashMap::new()).is_err());
+    let codes = HashMap::from([("GND".into(), 17)]);
+    for item in &mut items { number_nets(item, &codes).unwrap(); }
+    assert_eq!(items[0].at(&["pad","net"]).unwrap().compact(), r#"(net 17 "GND")"#);
+    assert_eq!(items[1].get("net").unwrap().compact(), "(net 17)");
+}
+
+#[test]
+fn footprint_internal_groups_reference_the_new_shapes() {
+    let mut items = vec![sexpr::parse(r#"(footprint "F" (uuid "a")
+        (fp_line (uuid "b")) (group "" (uuid "c") (members "b")))"#).unwrap()];
+    renew(&mut items);
+    let shape = items[0].at(&["fp_line", "uuid"]).unwrap().arg(0);
+    assert_ne!(shape, "b");
+    assert_eq!(items[0].at(&["group", "members"]).unwrap().arg(0), shape);
+}

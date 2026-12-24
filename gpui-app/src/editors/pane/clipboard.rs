@@ -10,6 +10,7 @@ impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
+        let _turn = sheet.doc.turn()?;
         let (tools, mut pick) = sheet.picking(filter);
         let ids = tools.chosen(&mut pick);
         if ids.is_empty() {
@@ -21,6 +22,7 @@ impl KicadBloodPane {
         let middle = [(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.];
         let from = sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle));
         let text = sheet.doc.copy_out(&ids, from)?;
+        let ids = if cut { sheet.doc.cut_ids(&text, &ids)? } else { ids };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         if cut {
             sheet.tools.selection.clear();
