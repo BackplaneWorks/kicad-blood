@@ -37,8 +37,9 @@ fn flipping_a_footprint_twice_gives_it_back() {
     assert_eq!(pad.get("chamfer").unwrap().compact(), "(chamfer top_right bottom_left)");
     assert_eq!(pad.get("layers").unwrap().compact(), r#"(layers "B.Cu" "B.Mask")"#);
     let field = once.get("property").unwrap();
-    assert_eq!(field.get("at").unwrap().compact(), "(at 1 2 330)");
-    assert_eq!(field.at(&["effects", "justify"]).unwrap().compact(), "(justify left mirror)");
+    // Not on its head at 330 degrees: upright, and aligned the other way. KiCad's file has the same.
+    assert_eq!(field.get("at").unwrap().compact(), "(at 1 2 150)");
+    assert_eq!(field.at(&["effects", "justify"]).unwrap().compact(), "(justify right mirror)");
     flip_footprint(&mut once, 20., 2).unwrap();
     assert_eq!(once.compact(), fp.compact());
 }

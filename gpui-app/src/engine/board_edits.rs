@@ -98,6 +98,31 @@ fn keeps_upright_flip(n: &Sexpr, angle: f64) -> bool {
     !(a > -90. && a <= 90.)
 }
 
+/// `PCB_TEXT::KeepUpright`, which `FOOTPRINT::Rotate` ends with: a text that would stand on its
+/// head is turned half round and aligned the other way, so that it stays where it is.
+fn settle_texts(fp: &mut Sexpr) {
+    for c in fp.items_mut().iter_mut().filter(|c| matches!(c.key(), "property" | "fp_text")) {
+        let angle = c.get("at").and_then(|a| a.num(2)).unwrap_or(0.).rem_euclid(360.);
+        if c.flag("unlocked") || angle < 180. {
+            continue;
+        }
+        map_angle(c, |_| angle - 180.);
+        if let Some(j) = c.get_mut("effects").and_then(|e| e.get_mut("justify")) {
+            for word in j.items_mut().iter_mut().skip(1) {
+                let other = match word.text().as_str() {
+                    "left" => "right",
+                    "right" => "left",
+                    "top" => "bottom",
+                    "bottom" => "top",
+                    _ => continue,
+                };
+                *word = atom(other);
+            }
+        }
+        c.items_mut().retain(|c| c.key() != "render_cache");
+    }
+}
+
 /// Rotate a board-space point CCW by `deg` degrees around `origin` (KiCad Y-down coordinates).
 fn rotate_ccw(origin: XY, deg: f64) -> impl Fn(XY) -> XY {
     let (s, c) = deg.to_radians().sin_cos();
@@ -387,6 +412,7 @@ pub(super) fn flip_footprint(fp: &mut Sexpr, x: f64, copper: usize) -> R<()> {
             _ => {}
         }
     }
+    settle_texts(fp);
     Ok(())
 }
 /// Hatching mirrors about an axis at `axis` degrees.
