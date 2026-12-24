@@ -1,0 +1,113 @@
+/// A board as one of its variants has it: the flags and field texts of its parts as the variant changes them.
+namespace kicad_cli.board_variant
+
+pub struct Varied {
+    pub text: str
+    /// The variant as the board writes it; nothing when the board has none of that name.
+    pub name: str = ""
+    pub about: str = ""
+}
+
+struct Words {
+    src: str
+    n: Vec<kicad_sexpr.Node>
+}
+
+fn Words.kids(w: Words, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = i + 2
+    while k < w.n[i].after {
+        out.push(k)
+        k = w.n[k].after
+    }
+    out
+}
+
+fn Words.raw(w: Words, i: u64) -> view str { w.src[w.n[i].start..w.n[i].end] }
+
+fn Words.is(w: Words, i: u64, name: str) -> bool { w.n[i].list && i + 1 < w.n[i].after && w.raw(i + 1) == name }
+
+fn Words.word(w: Words, i: u64, k: u64) -> str {
+    let all = w.kids(i)
+    if k < all.len() && !w.n[all[k]].list { kicad_sexpr.unquote(w.raw(all[k]).to_owned()) } else { "" }
+}
+
+fn Words.value(w: Words, i: u64, name: str) -> str {
+    match kicad_sexpr.child(w.src, w.n, i, name) { .Some(k) => w.word(k, 0), .None => "" }
+}
+
+// The variant called `name` in `list`; the case of letters does not count.
+fn Words.named(w: Words, list: u64, name: str) -> Option<u64> {
+    for k in w.kids(list) { if w.is(k, "variant") && w.value(k, "name").lower() == name.lower() { return .Some(k) } }
+    .None
+}
+
+/// `src` with the changes of the variant `name`. None when a change cannot be written down as KiCad reads it.
+pub fn applied(src: str, name: str) -> Option<Varied> {
+    let plain = Varied { text: src.clone() }
+    if name.is_empty() || name.lower() == "default" || !src.contains("(variants") { return .Some(plain) }
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    let w = Words { src: src.clone(), n: move nodes }
+    let .Some(list) = kicad_sexpr.child(w.src, w.n, 0, "variants") else { return .Some(plain) }
+    let .Some(own) = w.named(list, name) else { return .Some(plain) }
+    let v = Varied { text: "", name: w.value(own, "name"), about: w.value(own, "description") }
+    // From, to, and the text in place of it.
+    let edits: Vec<(u64, u64, str)> = []
+    for i in w.kids(0) {
+        if !w.is(i, "footprint") { continue }
+        let .Some(change) = w.named(i, v.name) else { continue }
+        let flags: Vec<str> = []
+        let attr = kicad_sexpr.child(w.src, w.n, i, "attr")
+        if attr is .Some(a) { for k in w.kids(a) { flags.push(w.raw(k).to_owned()) } }
+        let moved = false
+        for word in ["dnp", "exclude_from_bom", "exclude_from_pos_files"] {
+            let .Some(k) = kicad_sexpr.child(w.src, w.n, change, word) else { continue }
+            let said = w.word(k, 0)
+            let on = said.is_empty() || said == "yes" || said == "true"
+            if on == flags.contains(word) { continue }
+            moved = true
+            if on { flags.push(word.clone()) } else {
+                let left: Vec<str> = []
+                for f in flags { if f != word { left.push(f.clone()) } }
+                flags = left
+            }
+        }
+        if moved {
+            let text = if flags.is_empty() { "" } else { "(attr ${std.text.join(flags, " ")})" }
+            if attr is .Some(a) { edits.push((w.n[a].start, w.n[a].end, text)) } else { edits.push((w.n[i].end - 1, w.n[i].end - 1, text)) }
+        }
+        for f in w.kids(change) {
+            if !w.is(f, "field") { continue }
+            let field = w.value(f, "name")
+            let value = w.value(f, "value")
+            // KiCad fills in no variables here, and would in the text of the board.
+            if value.contains("$${") || value.contains("@{") { return .None }
+            for k in w.kids(i) {
+                if !w.is(k, "property") || w.word(k, 0) != field { continue }
+                let all = w.kids(k)
+                if all.len() > 1 { edits.push((w.n[all[1]].start, w.n[all[1]].end, kicad_sexpr.quote(value))) }
+            }
+        }
+    }
+    edits.sort_by { a, b => a.0.cmp(b.0) }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 256)
+    let from: u64 = 0
+    for e in edits {
+        if e.0 < from { continue }
+        out.push_str(src[from..e.0])
+        out.push_str(e.2)
+        from = e.1
+    }
+    out.push_str(src[from..src.len()])
+    v.text = out.into_str_lossy()
+    .Some(v)
+}
+
+test "a variant changes the flags and fields of its parts" {
+    let src = r#"(kicad_pcb (variants (variant (name "Lite") (description "Less"))) (footprint "R" (property "Value" "10k" (at 0 0)) (attr smd dnp) (variant (name "Lite") (dnp no) (exclude_from_bom yes) (field (name "Value") (value "1k")))) (footprint "C" (property "Value" "1u") (variant (name "Lite") (dnp yes))))"#
+    let v = applied(src, "lite") ?? Varied { text: "" }
+    assert v.name == "Lite" && v.about == "Less"
+    assert v.text.contains(r#""Value" "1k" (at 0 0)"#) && v.text.contains("(attr smd exclude_from_bom)") && v.text.contains("(dnp yes))(attr dnp))")
+    let other = applied(src, "None such") ?? Varied { text: "" }
+    assert other.name.is_empty() && other.text == src
+}

@@ -15,6 +15,9 @@ pub struct BoardOptions {
     /// Drawn for a PDF, which has its own way with arcs, with property menus and bookmarks.
     pub pdf: bool = false
     pub popups: bool = false
+    /// The menus of the parts on one side can be left out.
+    pub front_popups: bool = true
+    pub back_popups: bool = true
     pub version: str = ""
     pub theme: str = ""
     /// KiCad's settings folder.
@@ -24,6 +27,13 @@ pub struct BoardOptions {
     pub places: FontPlaces = FontPlaces {}
     /// What names in the path of the drawing sheet stand for.
     pub vars: Map<str, str> = Map.new()
+    /// Text variables set for this plot; they go before the project's.
+    pub defined: Map<str, str> = Map.new()
+    /// The drawing sheet in place of the project's, where that is not empty.
+    pub sheet: str = ""
+    /// The variant the board was read as, and what is said about it.
+    pub variant: str = ""
+    pub variant_about: str = ""
     /// What expressions in texts can ask.
     pub world: World = World {}
     /// On the fabrication layers: pads of that side as outlines, with their numbers.
@@ -36,6 +46,14 @@ pub struct BoardOptions {
     /// 0 fits the board to the page.
     pub scale: f64 = 1.0
     pub mirror: bool = false
+    /// Everything counts from the drill origin; a board that is centred does not.
+    pub from_drill_origin: bool = false
+    /// Light on dark, as for etching.
+    pub negative: bool = false
+    /// The colour of the paper, where it has one.
+    pub ground: Option<Color> = .None
+    /// All pages go to one document, which has one background to be light on.
+    pub one_file: bool = false
     /// Drawn for a Gerber file, with its pads as flashes.
     pub gerber: bool = false
 }
@@ -436,6 +454,8 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
             }
         }
     }
+    if !options.sheet.is_empty() { sheet = options.sheet.clone() }
+    for k in options.defined.keys() { vars.insert(k.clone(), options.defined.lookup(k.clone()) ?? "") }
     let (seen, values_seen, refs_seen) = shown_things((try std.sys.Fs.read_text("$stem.kicad_prl")).ok() ?? "")
     let rules = (try std.sys.Fs.read_text("$stem.kicad_dru")).ok() ?? ""
     let dir = std.path.parent(path) catch { _ => "." }
@@ -628,6 +648,34 @@ pub fn BoardPlot.layer_of(b: BoardPlot, name: str) -> Option<u64> {
 
 pub fn BoardPlot.title_of(b: BoardPlot, layer: u64) -> str { b.titles[layer].clone() }
 
+/// The layers of `picked` with every copper layer of the board, from the bottom up as KiCad puts them then.
+pub fn BoardPlot.with_copper(b: BoardPlot, picked: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = [2, 3, 15, 7, 11, 29, 33]
+    for i in 0..30 { order.push(62 - 2 * i) }
+    for i in [0u64, 1, 13, 5, 9, 31, 35, 17, 19, 21, 23] { order.push(i) }
+    for i in 0..45 { order.push(127 - 2 * i) }
+    order.push(27)
+    order.push(25)
+    let out: Vec<u64> = []
+    for i in order { if picked.contains(i) || is_copper(i) && b.enabled.has(i) { out.push(i) } }
+    out
+}
+
+/// Makes the page as large as a board of `w` by `h`; everything counts from the board's own origin then.
+pub fn BoardPlot.fit_page(mut b: BoardPlot, w: i64, h: i64) {
+    b.w = std.f64.max(w.to_f64() / 25400.0, 10.0)
+    b.h = std.f64.max(h.to_f64() / 25400.0, 10.0)
+    b.paper = "User"
+    b.o.from_drill_origin = false
+}
+
+/// How the frame lies on the page, which is neither scaled nor mirrored.
+pub fn BoardPlot.frame_view(b: BoardPlot) -> View {
+    let v = as_drawn()
+    if b.o.from_drill_origin { v.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
+    v
+}
+
 /// Whether a layer is one the board has; copper layers it lacks are not plotted.
 pub fn BoardPlot.keeps(b: BoardPlot, layer: u64) -> bool { !is_copper(layer) || b.enabled.has(layer) }
 
@@ -651,12 +699,14 @@ fn BoardPlot.variable(b: BoardPlot, key: str, part: u64, layer: u64, depth: u64)
         if key.starts_with("FOOTPRINT_") || key.ends_with(")") || key == "DNP" || key.starts_with("EXCLUDE_") { fail Unsupported { what: "variable $key" } }
         for f in p.fields { if f.0 == key { return .Some(b.fill(f.1, part, layer, depth + 1)?) } }
     }
+    if key == "VARIANT" { return .Some(b.o.variant.clone()) }
+    if key == "VARIANT_DESC" { return .Some(b.o.variant_about.clone()) }
     if key == "CURRENT_DATE" && b.o.world.now != 0 {
         let ahead: i64 = 0
         for z in b.o.world.zone { if b.o.world.now >= z.0 { ahead = z.1 } }
         return .Some(show_date((b.o.world.now + ahead) / 86400, "ISO"))
     }
-    if key.contains(":") || key.starts_with("CURRENT_") || key.starts_with("DRC_") || key.starts_with("ERC_") || key.starts_with("VARIANT") {
+    if key.contains(":") || key.starts_with("CURRENT_") || key.starts_with("DRC_") || key.starts_with("ERC_") {
         fail Unsupported { what: "variable $key" }
     }
     if b.title.lookup(key.clone()) is .Some(v) { return .Some(b.fill(v, part, layer, depth + 1)?) }
@@ -2072,7 +2122,10 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
 // How the drawing lies on the page: as it is, or centred when it has another size.
 fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
     let v = View { off: P { x: 0, y: 0 }, scale: b.o.scale, mirror: b.o.mirror }
-    if b.o.scale == 1.0 { return v }
+    if b.o.scale == 1.0 {
+        if b.o.from_drill_origin { v.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin") }
+        return v
+    }
     let area = b.area()?
     let w = near(b.w * 25400.0).to_f64()
     let h = near(b.h * 25400.0).to_f64()
@@ -2093,21 +2146,38 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
     let c = Canvas.new(1000000.0)
     c.dash_ratio = b.dash_ratio
     c.gap_ratio = b.gap_ratio
+    let first = number == 1 || !b.o.one_file
+    if b.o.ground is .Some(color) && !b.o.mono {
+        let at = b.frame_view().off
+        c.pen.color = color
+        c.rect(at, P { x: at.x + near(b.w * 25400.0), y: at.y + near(b.h * 25400.0) }, true, 1)
+        c.fixed = c.ops.len()
+    }
     if b.o.frame {
         let facts = PageFacts {
             number: if b.o.numbered { "$number" } else { "" }, count, name: name.clone(), path: "", file: b.file.clone(), paper: b.paper.clone(), w: b.w, h: b.h, first: number == 1
             layer: name.clone(), version: b.o.version.clone(), title: b.title.clone(), vars: b.vars.clone(), world: b.o.world.clone()
+            variant: b.o.variant.clone(), variant_about: b.o.variant_about.clone()
         }
         plot_sheet(mut c, mut b.font, b.frame, facts, b.theme.frame, 21200, 25400.0)?
         c.fixed = c.ops.len()
     }
     c.view = b.view()?
+    if b.o.negative && first {
+        let ground = b.area()?.grown(5000000)
+        c.pen.color = rgb(255, 255, 255)
+        c.rect(P { x: ground.x, y: ground.y }, P { x: ground.right(), y: ground.bottom() }, true, 0)
+    }
+    let white = false
     for run in runs {
         b.drew = []
         for _ in 0..b.parts.len() { b.drew.push(false) }
         let on = no_layers()
-        c.turns.push(c.ops.len())
+        // Black is picked for every layer, then its own colour. Without colours that is a new pen after white alone.
+        if b.o.mono && white { c.turns.push(c.ops.len()) }
+        white = false
         for layer in run {
+            if !b.o.mono { c.turns.push(c.ops.len()) }
             b.layer(mut c, layer)?
             on = on.with(only(layer))
         }
@@ -2121,14 +2191,22 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
         if !mapped {
             if b.o.drill != 0 { c.turns.push(c.ops.len()) }
             b.drill_marks(mut c, on)
+            white = b.o.drill != 0 && c.pen.color.r == 1.0
         }
-        if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] { b.menu(mut c, k)? } } }
+        if b.o.popups { for k in 0..b.parts.len() { if b.drew[k] && (if b.parts[k].back { b.o.back_popups } else { b.o.front_popups }) { b.menu(mut c, k)? } } }
     }
     if b.o.mono {
         for i in 0..c.ops.len() {
             let k = c.ops[i].pen.color
             let v = if k.r == 1.0 && k.g == 1.0 && k.b == 1.0 && k.a == 1.0 { 255 } else { 0 }
             c.ops[i].pen.color = rgb(v, v, v)
+        }
+    }
+    if b.o.negative {
+        // KiCad does not turn colours back for the frames of later pages.
+        for i in (if first { c.fixed } else { 0 })..c.ops.len() {
+            let k = c.ops[i].pen.color
+            c.ops[i].pen.color = Color { r: 1.0 - k.r, g: 1.0 - k.g, b: 1.0 - k.b, a: k.a }
         }
     }
     move c

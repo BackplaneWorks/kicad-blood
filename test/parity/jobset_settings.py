@@ -18,7 +18,9 @@ PLOT = [{"mirror": True}, {"black_and_white": True}, {"negative": True}, {"plot_
         {"hide_dnp_footprints_on_fab_layers": True}, {"sketch_dnp_footprints_on_fab_layers": False}, {"crossout_dnp_footprints_on_fab_layers": False},
         {"sketch_pads_on_fab_layers": True}, {"sketch_pads_on_fab_layers": True, "plot_pad_numbers": True}, {"plot_drawing_sheet": True},
         {"plot_drawing_sheet": False}, {"subtract_solder_mask_from_silk": True}, {"use_drill_origin": True}, {"drill_shape": "none"},
-        {"drill_shape": "small"}, {"check_zones": True}, {"all_copper_layers": True}, {"layers_to_include_on_all_layers": ["Edge.Cuts"]}]
+        {"drill_shape": "small"}, {"check_zones": True}, {"all_copper_layers": True}, {"layers_to_include_on_all_layers": ["Edge.Cuts"]},
+        {"variant": "Variant A"}, {"variant": "None such"}, {"variant": "Variant A", "output_filename": "${VARIANT}.out"}, {"drawing_sheet": "/none.kicad_wks"}]
+VARIANTS = [{"variant_names": ["Variant A"]}, {"variant_names": ["Variant A", "None such"]}, {"variant_names": ["None such", "Variant A"]}, {"variant_names": [""]}, {"variant_names": ["all"]}]
 L = {"layers": ["F.Cu", "B.Cu", "F.SilkS", "F.Mask", "F.Fab", "Edge.Cuts"]}
 NAMED = [{}, {"output_filename": "named.out"}, {"output_filename": "sub/named.out"}, {"output_filename": "${PROJECTNAME}-x.out"}]
 CASES = {
@@ -41,12 +43,14 @@ CASES = {
         {"report_all_track_errors": True}, {"refill_zones": True}]),
     "sch_erc": ({}, NAMED + [{"format": "json"}, {"units": "in"}, {"units": "mils"}, {"severity": 32}, {"severity": 16}, {"severity": 52}, {"fail_on_error": False}]),
     "sch_export_netlist": ({}, NAMED + [{"format": f} for f in ("kicad", "xml", "allegro", "pads", "cadstar", "orcadpcb2", "spice", "spicemodel")]
-        + [{"format": "spice", "spice.save_all_" + w: True} for w in ("voltages", "currents", "events", "dissipations")]),
+        + [{"format": "spice", "spice.save_all_" + w: True} for w in ("voltages", "currents", "events", "dissipations")]
+        + VARIANTS + [{**VARIANTS[0], "format": "xml"}]),
     "sch_export_bom": ({"field_delimiter": ",", "string_delimiter": '"', "ref_delimiter": ",", "fields_ordered": ["Reference", "Value", "Footprint", "${QUANTITY}"],
         "fields_labels": ["Refs", "Value", "Footprint", "Qty"], "fields_group_by": ["Value", "Footprint"], "sort_field": "Reference"}, NAMED + [{"field_delimiter": ";"}, {"string_delimiter": ""},
         {"ref_delimiter": " "}, {"ref_range_delimiter": "-"}, {"sort_asc": False}, {"sort_field": "Value"}, {"filter_string": "R*"}, {"exclude_dnp": True}, {"group_symbols": False},
         {"include_byte_order_mark": True}, {"keep_tabs": True}, {"fields_group_by": []}, {"fields_labels": []}, {"fields_ordered": [], "fields_labels": []},
-        {"fields_ordered": ["Reference", "__Value", "Footprint", "${QUANTITY}"]}, {"bom_preset_name": "Default Editing"}]),
+        {"fields_ordered": ["Reference", "__Value", "Footprint", "${QUANTITY}"]}, {"bom_preset_name": "Default Editing"}]
+        + VARIANTS + [{**VARIANTS[1], "output_filename": "${VARIANT}.csv"}]),
     "sch_export_pythonbom": ({}, NAMED),
 }
 SCH_PLOT = [{"plot_drawing_sheet": False}, {"black_and_white": True}, {"show_hop_over": True}, {"page_size": "A4"}, {"page_size": "A"}, {"use_background_color": False}, {"min_pen_width": 3000},
@@ -57,7 +61,7 @@ for kind in ("svg", "pdf", "dxf"):
 
 # Formats that differ from KiCad's with any settings, so that their files say nothing about the jobset.
 KNOWN = [("pcb_drc", None, "the wording and lengths of the report"), 
-         ("pcb_export_drill", "map_format", "the drawing of maps that are not PDF"), ("pcb_export_svg", "black_and_white", "drill marks are missing"),
+         ("pcb_export_drill", "map_format", "the drawing of maps that are not PDF"),
          ("pcb_export_dxf", "subtract_solder_mask_from_silk", "KiCad loses the silkscreen when it draws in outlines"),
          ("pcb_export_pos", "format", "the corner a Gerber courtyard starts from")]
 
@@ -161,4 +165,4 @@ def main():
     for k, v in count.items(): print(f"{k}: " + ", ".join(f"{n} {w}" for w, n in sorted(v.items())))
     sys.exit(any("DIFF" in v for v in count.values()))
 
-main()
+if __name__ == "__main__": main()

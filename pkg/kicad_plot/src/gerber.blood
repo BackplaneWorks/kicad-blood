@@ -7,6 +7,10 @@ namespace kicad_plot
 pub struct GerberStyle {
     pub x2: bool = true
     pub nets: bool = true
+    /// Pads of shapes that no plain aperture has are apertures of their own, and areas otherwise.
+    pub macros: bool = true
+    /// The board on a dark ground. Viewers see no difference between the two.
+    pub negative: bool = false
 }
 
 /// The aperture list and the drawing of a file. Coordinates are in nanometres with Y up.
@@ -338,7 +342,55 @@ fn GerberPen.curved(mut g: GerberPen, all: [Edge], fill: bool, width: i64, t: Ta
     g.shut_area(t)
 }
 
+// A pad as an area with round corners.
+fn GerberPen.soft_area(mut g: GerberPen, at: P, size: P, radius: i64, angle: f64, t: Tag) {
+    let (x, y) = (size.x / 2, size.y / 2)
+    let (u, v) = (x - radius, y - radius)
+    let ends = turned([P { x: -x, y: -v }, P { x: u, y: -y }, P { x, y: v }, P { x: -u, y }], at, angle)
+    let mids = turned([P { x: -u, y: -v }, P { x: u, y: -v }, P { x: u, y: v }, P { x: -u, y: v }], at, angle)
+    g.hold(t)
+    if !t.role.is_empty() { g.push_attr("TA.AperFunction,${t.role}") }
+    g.out.push_str("G36*\nG01*\n")
+    let r = radius.to_f64()
+    g.point(arc_spot(real(mids[3]), r, 180.0 - angle), "D02")
+    for k in 0..4 {
+        if radius == 0 { g.point(ends[k], "D01"); continue }
+        let from = 90.0 * k.to_f64() - 180.0 - angle
+        let a = arc_spot(real(mids[k]), r, from)
+        g.point(a, "D01")
+        g.turn_to(a, arc_spot(real(mids[k]), r, from + 90.0), mids[k], true)
+    }
+    g.out.push_str("G37*\n")
+    if !t.role.is_empty() { g.push_attr("TD.AperFunction") }
+}
+
+// A pad without a plain aperture, as an area. Says whether it was one.
+fn GerberPen.stamp_area(mut g: GerberPen, at: P, s: Stamp, t: Tag) -> bool {
+    let corners: Vec<P> = []
+    let by = 0.0
+    match s {
+        .Oval(size, angle) => {
+            let a = turn(angle)
+            if a == 0.0 || a == 90.0 || a == 180.0 || a == 270.0 { return false }
+            g.soft_area(at, size, low(size.x, size.y) / 2, a, t)
+            return true
+        }
+        .Soft(size, radius, angle) => { g.soft_area(at, size, radius, turn(angle), t); return true }
+        .Box(size, angle) => {
+            by = turn(angle)
+            if by == 0.0 || by == 90.0 || by == 180.0 || by == 270.0 { return false }
+            let (x, y) = (size.x / 2, size.y / 2)
+            corners = [P { x: -x, y }, P { x: -x, y: -y }, P { x, y: -y }, P { x, y }]
+        }
+        .Corners(pts, angle) | .Free(pts, angle) => { corners = pts.clone(); by = angle }
+        _ => return false,
+    }
+    g.outline(turned(corners, at, by), true, 0, t)
+    true
+}
+
 fn GerberPen.stamp(mut g: GerberPen, at: P, s: Stamp, t: Tag) {
+    if !g.o.macros && g.stamp_area(at, s, t) { return }
     match s {
         .Round(d) => {
             let sz = P { x: d, y: d }
@@ -536,6 +588,12 @@ pub fn BoardPlot.gerber(mut b: BoardPlot, layer: u64, common: [u64], subtract: b
     c.gerber = true
     b.drew = []
     for _ in 0..b.parts.len() { b.drew.push(false) }
+    if style.negative {
+        let a = b.area()?
+        let (l, t, r, d) = (a.x - 5_000_000, a.y - 5_000_000, a.x + a.w + 5_000_000, a.y + a.h + 5_000_000)
+        c.pen.width = 0
+        c.push(true, .Poly([P { x: l, y: t }, P { x: l, y: d }, P { x: r, y: d }, P { x: r, y: t }, P { x: l, y: t }]))
+    }
     let run: Vec<u64> = [layer]
     for k in common { if k != layer { run.push(k) } }
     for k in 0..run.len() {
@@ -602,6 +660,12 @@ fn net_note(name: str, outside: bool) -> str { "TO.N,${if name.is_empty() && !ou
 
 // The name of the net a thing is on.
 fn BoardPlot.net_of(b: BoardPlot, i: u64) -> str { b.barred(b.written_net(i)) }
+
+/// Which texts of footprints are drawn.
+pub fn BoardPlot.show_texts(mut b: BoardPlot, refs: bool, values: bool) {
+    b.o.refs = refs
+    b.o.values = values
+}
 
 /// How the fabrication layers show pads, and parts that are not placed.
 pub fn BoardPlot.show_on_fab(mut b: BoardPlot, pads: bool, numbers: bool, hide: bool, sketch: bool, cross: bool) {
