@@ -1,0 +1,75 @@
+namespace pcbnew.stitch
+
+// Via stitching areas that overlap, and tracks that end where a drill has taken the copper away.
+
+const NONE: u64 = 18446744073709551615
+
+/// Two stitching areas of one net must not overlap.
+pub fn overlaps(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    let areas: Vec<u64> = []
+    for k in 0..b.groups.len() {
+        let g = b.groups[k]
+        if g.stitch_item != NONE && g.outline.len() > 2 && !g.net.is_empty() && b.net_ids.get_view(g.net) is .Some(_) { areas.push(k) }
+    }
+    if areas.len() < 2 || pcbnew.drc.severity(b, "via_stitch_overlap") == "ignore" { return }
+    for x in 0..areas.len() {
+        for y in x + 1..areas.len() {
+            let p = b.groups[areas[x]]
+            let q = b.groups[areas[y]]
+            if p.net != q.net { continue }
+            let box = pcbnew.geom.box_empty()
+            for ring in pcbnew.polygon.boolean([path(p.outline)], [path(q.outline)], .Intersection) {
+                for v in ring { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(v.x, v.y), 0) }
+            }
+            if box.x1 < box.x0 { continue }
+            let at = pcbnew.geom.pt(box.x0 + (box.x1 - box.x0) / 2, box.y0 + (box.y1 - box.y0) / 2)
+            pcbnew.drc.add(mut log, b, s, pcbnew.drc.both("via_stitch_overlap", p.stitch_item, q.stitch_item, at, pcbnew.drc.low(b.items[p.stitch_item].layers)))
+        }
+    }
+}
+
+priv fn path(ring: [pcbnew.geom.P]) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in ring { out.push(pcbnew.polygon.point(p.x, p.y)) }
+    if pcbnew.shapes.twice(out) < 0 { out.reverse() }
+    out
+}
+
+/// A track joined to a pad or via on a layer that a backdrill or countersink has cleared. KiCad names one such pad or
+/// via for each track; this takes the one with the lowest UUID.
+pub fn machined(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    let n = b.items.len()
+    let tracks: Vec<u64> = on.to_vec()
+    if !r.whole {
+        for i in on {
+            if cleared(b, i) == 0 { continue }
+            for k in s.links.near[i] { if k < n && !tracks.contains(k) { tracks.push(k) } }
+        }
+    }
+    for i in tracks {
+        let t = b.items[i]
+        if !(t.kind is .Track | .Arc) { continue }
+        let owner = NONE
+        for j in s.links.near[i] {
+            if j >= n || cleared(b, j) & t.layers == 0 { continue }
+            if owner == NONE || b.items[j].uuid < b.items[owner].uuid { owner = j }
+        }
+        if owner == NONE { continue }
+        let at = pcbnew.geom.mid(t.at, t.end)
+        if hits(b, owner, t.at) { at = t.at } else if hits(b, owner, t.end) { at = t.end }
+        pcbnew.drc.add(mut log, b, s, pcbnew.drc.both("track_on_post_machined_layer", i, owner, at, pcbnew.drc.low(t.layers)))
+    }
+}
+
+/// The layers a pad or via has lost to drills from the outside.
+priv fn cleared(b: pcbnew.board.Board, i: u64) -> u64 {
+    let it = b.items[i]
+    if it.kind == .Via { return b.vias[it.sub].machined }
+    if it.kind == .Pad { return b.pads[it.sub].machined }
+    0
+}
+
+priv fn hits(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.P) -> bool {
+    for shape in b.items[i].shapes { if pcbnew.drc.near_point(b, shape.span, p, 0) { return true } }
+    false
+}

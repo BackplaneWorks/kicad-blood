@@ -17,6 +17,34 @@ fn projected_height(prims: [GlbPrim], m: [f64], sign: f64) -> f64 {
     highest * 1000.0
 }
 
+enum MeshStatus { Unstarted, Failed, Ready }
+struct HeightJob { indices: Vec<u64> = [] }
+
+// One frame owns each running process. Start the rest of a bounded batch
+// before waiting. Heights use triangle surfaces only, so omit loose edges.
+fn mesh_batch(program: str, paths: [str], prefix: str, i: u64, mut states: [MeshStatus]) needs { std.sys.Process } {
+    if i >= paths.len() { return }
+    let input = paths[i]
+    if input.is_empty() {
+        mesh_batch(program,paths,prefix,i+1,mut states)
+        return
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = [input.clone(), "$prefix-$i.glb", "--linear", "0.14", "--angular", "0.5235987755982988"]
+    let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })
+    mesh_batch(program,paths,prefix,i+1,mut states)
+    match move result {
+        .Ok(child) => {
+            let status = std.sys.IoChild.wait_within(mut child,60000000000) ?? .None
+            states[i] = if status is .Some(.Code { code: 0 }) { MeshStatus.Ready } else { MeshStatus.Failed }
+            std.sys.IoChild.abort(move child)
+        }
+        .Err(_) => {}
+    }
+}
+
 pub fn odb_heights(src: str, dir: str) -> Map<str,i64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let asm = pcbnew.models3d.resolve_board_3d(pcbnew.models3d.Resolve3DRequest {
         pcb: src.clone(), board_dir: dir.clone(), env: default_env(), include_dnp: true,
@@ -24,39 +52,86 @@ pub fn odb_heights(src: str, dir: str) -> Map<str,i64> needs { std.sys.Process, 
     })
     let embedded = embedded_index(src)
     let program = step_helper()
-    let cache: Map<str,f64> = Map.new()
-    let heights: Map<str,i64> = Map.new()
-    for p in asm.placements {
+    // Mesh each file once, even when placements project onto different axes.
+    let jobs: Vec<HeightJob> = []
+    let index: Map<str,u64> = Map.new()
+    for i in 0..asm.placements.len() {
+        let p = asm.placements[i]
         if !p.file_exists || p.footprint_uuid.is_empty() || p.matrix.len() != 16 { continue }
-        let path = p.resolved_path
-        let bottom = p.side == "bottom"
-        let sign = if bottom { -1.0 } else { 1.0 }
-        let m = p.matrix.view_of()
-        let key = "${sign*m[8]},${sign*m[9]},${sign*m[10]}:$path"
-        let high = cache.lookup(key) ?? -1.0e30
-        if high == -1.0e30 {
+        let id = index.lookup(p.resolved_path) ?? jobs.len()
+        if id == jobs.len() {
+            index.insert(p.resolved_path.clone(),id)
+            jobs.push(HeightJob {})
+        }
+        jobs[id].indices.push(i)
+    }
+    let heights: Map<str,i64> = Map.new()
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("height")
+    let folder = kicad_cli.paths.join(tmp,"blood-height-${seed.0}-${seed.1}")
+    let ready = (try std.sys.Fs.create_dir_mode(folder,448)).is_ok()
+    let base: u64 = 0
+    while base < jobs.len() {
+        let paths: Vec<str> = []
+        let states: Vec<MeshStatus> = []
+        while paths.len() < 4 && base+paths.len() < jobs.len() {
+            let j = paths.len()
+            let first = asm.placements[jobs[base+j].indices[0]]
+            let path = first.resolved_path
+            let suffix = path.lower()
+            let input = ""
+            if ready && (suffix.ends_with(".step") || suffix.ends_with(".stp")) {
+                if first.embedded {
+                    let (start,end) = embedded.lookup(path) ?? (0,0)
+                    let bytes = unpack_step(src[start..end])
+                    if !bytes.is_empty() && (try std.sys.Fs.write("$folder/$j.step",bytes)).is_ok() { input = "$folder/$j.step" }
+                } else { input = path.clone() }
+            }
+            paths.push(move input)
+            states.push(.Unstarted)
+        }
+        mesh_batch(program,paths.view_of(),"$folder/$base",0,mut states)
+        for j in 0..paths.len() {
+            let indices = jobs[base+j].indices.view_of()
+            let first = asm.placements[indices[0]]
+            let path = first.resolved_path
             let (start,end) = embedded.lookup(path) ?? (0,0)
             let suffix = path.lower()
             let prims: Vec<GlbPrim> = []
-            if suffix.ends_with(".step") || suffix.ends_with(".stp") {
+            if states[j] is .Ready {
+                if (try std.sys.Fs.read("$folder/$base-$j.glb")).ok() is .Some(bytes) { prims = step_prims(bytes.view_of()) }
+            } else if states[j] is .Unstarted && (suffix.ends_with(".step") || suffix.ends_with(".stp")) {
                 prims = mesh_step(program,path,src[start..end])
             } else if suffix.ends_with(".wrl") || suffix.ends_with(".vrml") {
-                let text = if p.embedded {
+                let text = if first.embedded {
                     let data = unpack_step(src[start..end])
                     std.text.from_utf8_lossy(data.view_of())
                 } else { std.sys.Fs.read_text(path) ?? "" }
                 prims = parse_wrl_prims(text)
             }
-            high = projected_height(prims,m,sign)
-            cache.insert(key,high)
+            let cache: Map<str,f64> = Map.new()
+            for i in indices {
+                let p = asm.placements[i]
+                let bottom = p.side == "bottom"
+                let sign = if bottom { -1.0 } else { 1.0 }
+                let m = p.matrix.view_of()
+                let key = "${sign*m[8]},${sign*m[9]},${sign*m[10]}"
+                let high = cache.lookup(key) ?? -1.0e30
+                if high == -1.0e30 {
+                    high = projected_height(prims,m,sign)
+                    cache.insert(key,high)
+                }
+                let surface = if bottom { asm.bottom_z_mm } else { asm.top_z_mm }
+                let height = high + sign*(m[11]-surface) - pcbnew.models3d.BOARD_OFFSET_MM
+                if height > 0.0 && height < 1000000.0 {
+                    let nm = std.f64.round(height*1000000.0).to_i64()
+                    if nm > (heights.lookup(p.footprint_uuid) ?? 0) { heights.insert(p.footprint_uuid.clone(),nm) }
+                }
+            }
         }
-        let surface = if bottom { asm.bottom_z_mm } else { asm.top_z_mm }
-        let height = high + sign*(m[11]-surface) - pcbnew.models3d.BOARD_OFFSET_MM
-        if height > 0.0 && height < 1000000.0 {
-            let nm = std.f64.round(height*1000000.0).to_i64()
-            if nm > (heights.lookup(p.footprint_uuid) ?? 0) { heights.insert(p.footprint_uuid.clone(),nm) }
-        }
+        base += paths.len()
     }
+    if ready { std.sys.Fs.remove_tree(folder) ?? () }
     heights
 }
 

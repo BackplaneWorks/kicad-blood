@@ -535,7 +535,7 @@ impl Doc {
     pub(super) fn copper(&self) -> usize {
         self.layers.iter().filter(|l| l.copper).count()
     }
-    fn known_layer(&self, name: &str) -> R<()> {
+    pub(super) fn known_layer(&self, name: &str) -> R<()> {
         self.layers.iter().any(|l| l.name == name).then_some(()).ok_or_else(|| format!("The board has no layer {name}"))
     }
     /// Boards from before KiCad 10 number their nets; writing names into one would mix the two.

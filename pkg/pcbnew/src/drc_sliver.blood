@@ -28,18 +28,20 @@ priv struct Acute { p: pcbnew.geom.P, before: pcbnew.geom.P, prior: pcbnew.geom.
 
 priv fn tips(points: [pcbnew.geom.P], mut out: Vec<pcbnew.geom.P>) {
     let found: Vec<Acute> = []
-    acute(points, mut found, false)
+    acute(points, mut found, false, false)
     for c in found { out.push(c.p) }
 }
 
 /// With `all`, notches count as well.
-priv fn acute(points: [pcbnew.geom.P], mut out: Vec<Acute>, all: bool) {
+priv fn acute(points: [pcbnew.geom.P], mut out: Vec<Acute>, all: bool, reduced: bool) {
     let n = points.len()
     if n > 1 && points[0] == points[n - 1] { n -= 1 }
-    if n <= 5 { return }
+    if n < 3 || (!reduced && n <= 5) { return }
     let area = 0.0
     for k in 2..n { area += sliver_turn(points[0], points[k - 1], points[k]) }
-    let step = if area < 0.0 { n - 1 } else { 1 }
+    // A local union already orients edges with copper on the same side
+    // for outer contours and cutouts. Keep that winding for inward().
+    let step = if !reduced && area < 0.0 { n - 1 } else { 1 }
     let k: u64 = 0
     while k < n {
         let i = (k * step) % n
@@ -392,7 +394,7 @@ priv fn settled(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.ge
     if !c.sliver { return false }
     // The corner may still lie in a pocket that copper farther off closes. KiCad looks at outer contours only.
     let whole = joined(s, b, i, l)
-    for o in corners_of(s, b, l, whole.0, whole.1) { if o.p == corner.p { return o.sliver } }
+    for o in corners_of(s, b, l, whole.0, whole.1, .None) { if o.p == corner.p { return o.sliver } }
     false
 }
 
@@ -400,7 +402,7 @@ priv fn settled(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.ge
 priv fn corners_within(s: State, b: pcbnew.board.Board, i: u64, l: u64, area: pcbnew.geom.Box2) -> Vec<Acute> {
     let ids: Vec<u64> = [i]
     for j in pcbnew.boxes.query(s.copper[l], area) { if j != i { ids.push(j) } }
-    corners_of(s, b, l, ids, pcbnew.boxes.query(s.pours[l], area))
+    corners_of(s, b, l, ids, pcbnew.boxes.query(s.pours[l], area), .Some(area))
 }
 
 /// All copper joined to an item on one layer: items and pours.
@@ -432,8 +434,39 @@ priv fn joined(s: State, b: pcbnew.board.Board, i: u64, l: u64) -> (Vec<u64>, Ve
     (move ids, move fills)
 }
 
+// Collapse only chains wholly in one exterior half-plane. Their chords
+// cannot enter the search box or change winding inside it. Preserve both
+// endpoints of every edge reaching the box, with no coordinate rounding.
+priv fn outside_faces(p: pcbnew.geom.P, box: pcbnew.geom.Box2) -> u64 {
+    let sides: u64 = 0
+    if p.x < box.x0 { sides |= 1 }
+    if p.x > box.x1 { sides |= 2 }
+    if p.y < box.y0 { sides |= 4 }
+    if p.y > box.y1 { sides |= 8 }
+    sides
+}
+
+priv fn local_ring(points: [pcbnew.geom.P], box: pcbnew.geom.Box2) -> Vec<pcbnew.polygon.Point> {
+    let ring: Vec<pcbnew.polygon.Point> = []
+    let common: u64 = 0
+    let prior: u64 = 0
+    for p in points {
+        let sides = outside_faces(p,box)
+        let v = pcbnew.polygon.point(p.x,p.y)
+        if common & sides != 0 {
+            ring[ring.len()-1] = v
+            common &= sides
+        } else {
+            ring.push(v)
+            common = prior & sides
+        }
+        prior = sides
+    }
+    ring
+}
+
 /// The acute corners of some copper once merged, along its outer contours only.
-priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [u64]) -> Vec<Acute> {
+priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [u64], local: Option<pcbnew.geom.Box2>) -> Vec<Acute> {
     let layer = pcbnew.board.stack_layer(b, l)
     let parts: Vec<Vec<pcbnew.polygon.Point>> = []
     for j in ids {
@@ -458,17 +491,27 @@ priv fn corners_of(s: State, b: pcbnew.board.Board, l: u64, ids: [u64], fills: [
         if pcbnew.shapes.twice(box) < 0 { box.reverse() }
         parts.push(move box)
     }
+    let reduced = false
     for h in fills {
         let q = b.geo.prims[s.fills[h].span.first]
         let ring: Vec<pcbnew.polygon.Point> = []
-        for j in q.first..q.first + q.len { ring.push(pcbnew.polygon.point(b.geo.pts[j].x, b.geo.pts[j].y)) }
-        if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+        if local is .Some(box) && q.len >= 256 {
+            reduced = true
+            ring = local_ring(b.geo.pts[q.first..q.first + q.len], pcbnew.geom.box_grow(box, 100000))
+            if ring.len() < 3 { continue }
+            if pcbnew.outline.area2(b.geo.pts[q.first..q.first + q.len]) < 0.0 { ring.reverse() }
+        } else {
+            for j in q.first..q.first + q.len { ring.push(pcbnew.polygon.point(b.geo.pts[j].x, b.geo.pts[j].y)) }
+            if pcbnew.shapes.twice(ring) < 0 { ring.reverse() }
+        }
         parts.push(move ring)
     }
     let out: Vec<Acute> = []
     for ring in pcbnew.polygon.boolean(parts,[],.Union) {
-        if pcbnew.shapes.twice(ring) <= 0 { continue }
-        acute(plain_contour(ring), mut out, true)
+        // Closing remote chains may turn an outer edge into a hole.
+        // Let settled() decide against the full connected copper.
+        if !reduced && pcbnew.shapes.twice(ring) <= 0 { continue }
+        acute(plain_contour(ring), mut out, true, reduced)
     }
     out
 }

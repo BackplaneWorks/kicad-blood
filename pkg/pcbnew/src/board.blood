@@ -217,6 +217,10 @@ pub struct Group {
     pub stack_item: u64 = NONE
     pub start_layer: u64 = NO_LAYER
     pub end_layer: u64 = NO_LAYER
+    /// The item of a via stitching area, with its net and outline.
+    pub stitch_item: u64 = NONE
+    pub net: str = ""
+    pub outline: Vec<pcbnew.geom.P> = []
 }
 
 /// Net class and member list embedded in older boards.
@@ -259,7 +263,8 @@ pub struct SheetText {
     pub at: pcbnew.geom.P
 }
 
-priv struct LinearSymbol {
+priv struct BarcodeSymbol {
+    ecc: u64
     kind: str
     text: str
     size: pcbnew.geom.P
@@ -270,7 +275,7 @@ priv struct LinearSymbol {
 }
 
 pub struct Board {
-    symbols: Vec<LinearSymbol> = []
+    symbols: Vec<BarcodeSymbol> = []
     pub hatch_defaults: Vec<(u64, pcbnew.geom.P)> = []
     /// Copper keeps the nets it was given, also where it touches another net.
     pub own_nets: bool = false
@@ -677,8 +682,8 @@ priv fn machined_layers(mut b: Board, d: Doc, i: u64, mut it: Item, primary: i64
                 let dist = if b.copper_z.len() == b.copper {
                     (b.copper_z[k] - b.copper_z[if back { b.copper-1 } else { 0 }]).abs()
                 } else {
-                    let order = if back { b.copper-1-k } else { k }
-                    b.thickness * order.to_i64() / std.num.max(1, b.copper-1).to_i64()
+                    // Without a stackup KiCad takes all layers to lie at the same depth.
+                    0
                 }
                 if dist < depth && 2.0 * dist.to_f64() * slope < size.to_f64() { mask |= bit(stack_layer(b,k)) }
             }
@@ -1755,18 +1760,20 @@ priv fn read_barcode(mut b: Board, d: Doc, j: u64, f: Frame) {
     it.end = it.at
     it.plotted_annotation = false
     // Keep the oriented symbol envelope out of the copper index.
-    // Matrix symbols still use their oriented envelope.
+    // Data Matrix still uses its oriented envelope.
     if string(d,j,"text") != "" {
         let size = point(d,kid(d,j,"size"))
         let angle = if at == NONE { NONE } else { arg(d,at,2) }
         it.deg = if angle == NONE { f.deg } else { num_at(d,angle) }
         if size.x > 0 && size.y > 0 {
             let kind = string(d,j,"type")
-            if kind == "code39" || kind == "code128" {
+            if kind == "code39" || kind == "code128" || kind == "qr" || kind == "microqr" || kind == "" {
+                let level = string(d,j,"ecc_level")
                 // Resolve after the title block, properties and footprints are loaded.
                 it.sub = b.symbols.len()
-                b.symbols.push(LinearSymbol {
-                    kind, text: string(d,j,"text"), size,
+                b.symbols.push(BarcodeSymbol {
+                    kind: if kind == "" { "qr" } else { kind }, text: string(d,j,"text"), size,
+                    ecc: if level == "H" { 3 } else if level == "Q" { 2 } else if level == "M" { 1 } else { 0 },
                     back: string(d,j,"layer").starts_with("B."), knockout: flag(d,j,"knockout"),
                     margins: point(d,kid(d,j,"margins")),
                     height: if flag(d,j,"hide") { 0 } else { length(d,j,"text_height") }
@@ -2029,7 +2036,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                 it.end = it.at
                 it.layers = mask_of(d,j,copper_mask(b.copper))
                 let _ = put(mut b,move it)
-            } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack")) {
+            } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack" || string(d, j, "type") == "via_stitch")) {
                 let generated = h == "generated"
                 let tuning = generated && string(d, j, "type") == "tuning_pattern"
                 let g = Group { uuid: uuid(d, j), name: if generated { string(d, j, "name") } else { word(d, j, 0) }, tuning, members: [] }
@@ -2039,7 +2046,12 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                     if origin != NONE { it.at = point(d, kid(d, origin, "xy")) }
                     it.end = it.at
                     it.layers = mask_of(d, j, copper_mask(b.copper))
-                    g.stack_item = put(mut b, move it)
+                    if string(d, j, "type") == "via_stitch" {
+                        g.stitch_item = put(mut b, move it)
+                        g.net = string(d, j, "net_name")
+                        let ring = kid(d, j, "outline")
+                        if ring != NONE { g.outline = poly_points(d, ring) }
+                    } else { g.stack_item = put(mut b, move it) }
                     g.start_layer = layer_id(string(d, j, "start_layer"))
                     g.end_layer = layer_id(string(d, j, "end_layer"))
                 }
@@ -2409,7 +2421,7 @@ pub fn letter(mut b: Board, again: bool) {
             let value = expand(b, parent, b.items[i].layers, b.symbols[sub].text, 0)
             let at = b.items[i].at
             let span = pcbnew.barcode_linear.draw(mut b.geo,b.symbols[sub].kind,value,at,b.symbols[sub].size,
-                b.items[i].deg,b.symbols[sub].back,b.symbols[sub].knockout,b.symbols[sub].margins,b.symbols[sub].height)
+                b.items[i].deg,b.symbols[sub].back,b.symbols[sub].knockout,b.symbols[sub].margins,b.symbols[sub].height,b.symbols[sub].ecc)
             b.items[i].visual = span
             b.items[i].plotted_annotation = span.len > 0
             b.items[i].bb = if span.len > 0 { pcbnew.geom.span_box(b.geo,span) }

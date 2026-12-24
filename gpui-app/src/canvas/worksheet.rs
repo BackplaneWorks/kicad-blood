@@ -429,7 +429,8 @@ impl Layout {
                         .at(&["font", "size"])
                         .and_then(|p| p.num(1))
                         .unwrap_or(size);
-                    let mut label = self.expand(&n.arg(0), s);
+                    let raw = n.arg(0);
+                    let mut label = self.expand(&raw, s);
                     let step =
                         i as i32 * val(n, "incrlabel").unwrap_or(1.).clamp(-1000., 1000.) as i32;
                     if let Ok(v) = label.parse::<i32>() {
@@ -444,14 +445,25 @@ impl Layout {
                         Some("center") => 0.,
                         _ => 0.5,
                     };
-                    d.label(
-                        at,
-                        &label,
-                        h,
-                        align,
-                        val(n, "rotate").unwrap_or(0.),
-                        val(n, "maxlen").filter(|v| *v > 0.).unwrap_or(w),
-                    );
+                    let angle = val(n, "rotate").unwrap_or(0.);
+                    // Expanded fields can outgrow a title block. Preserve explicit
+                    // widths and leave border indices and static artwork alone.
+                    let limit = val(n, "maxlen").filter(|v| *v > 0.).unwrap_or_else(|| {
+                        if angle == 0. && raw != label && (l + 3. ..r - 3.).contains(&at[0]) {
+                            let left = at[0] - l - 2.5;
+                            let right = r - at[0] - 2.5;
+                            if align > 0. {
+                                right
+                            } else if align < 0. {
+                                left
+                            } else {
+                                2. * left.min(right)
+                            }
+                        } else {
+                            w
+                        }
+                    });
+                    d.label(at, &label, h, align, angle, limit);
                 }
             }
         }
@@ -501,6 +513,60 @@ mod tests {
         );
         doc.undo().unwrap();
         assert!(doc.scene().unwrap().worksheet == before);
+    }
+
+    /// Exercise the same embedded-file decoder, template cache and capture
+    /// used by the editor. No unpacked worksheet is needed beside the project.
+    #[test]
+    #[ignore = "KB_TEST_FCC project stem and a Blood library with DecodeWorksheet"]
+    fn embedded_worksheet_on_board_and_schematic() {
+        use crate::engine::Document;
+        let stem = std::path::PathBuf::from(std::env::var_os("KB_TEST_FCC").unwrap());
+        for ext in ["kicad_pcb", "kicad_sch"] {
+            let mut doc = Document::open(&stem.with_extension(ext)).unwrap();
+            let scene = doc.scene().unwrap();
+            assert_eq!(scene.logos.len(), 1, "{ext} should have the embedded logo");
+            assert!(scene.worksheet.iter().any(|item| {
+                matches!(&item.shape, Shape::Text(_, text, _, _) if text.starts_with("FOR: ") && !text.contains("${COMMENT1}"))
+            }));
+            let camera = (scene.logos[0].center, 10.);
+            let capture = |scene| crate::canvas::capture_png(scene, camera, 256, 192).unwrap();
+            let mut without_logo = scene.clone();
+            without_logo.logos = Arc::default();
+            assert!(
+                capture(&scene) != capture(&without_logo),
+                "missing logo in {ext} capture"
+            );
+            let header = parse(r#"(title_block (title "Test"))"#).unwrap();
+            doc.put_sections("Page settings", &[header]).unwrap();
+            let changed = doc.scene().unwrap();
+            assert!(Arc::ptr_eq(&scene.logos[0].image, &changed.logos[0].image));
+            doc.undo().unwrap();
+            assert!(capture(&scene) == capture(&doc.scene().unwrap()));
+        }
+    }
+
+    #[test]
+    fn expanded_revision_fits_inside_the_frame() {
+        let layout = Layout {
+            template: Some(Template::new(
+                parse(r#"(kicad_wks (tbtext "Rev: %R" (pos 24 6)))"#).unwrap(),
+            )),
+            ..Layout::default()
+        };
+        let mut scene = Scene::default();
+        let settings = PageSettings {
+            rev: ">>REVISION<<".into(),
+            ..PageSettings::default()
+        };
+        layout.draw(&mut scene, &settings, true);
+        let Shape::Text([x, _], text, height, _) = &scene.worksheet[0].shape else {
+            panic!()
+        };
+        assert_eq!(text, "Rev: >>REVISION<<");
+        let half = text_width(text) * height / 2.;
+        assert!((x - half - 263.).abs() < 1e-6);
+        assert!(x + half <= 284.5 + 1e-6);
     }
 
     #[test]
