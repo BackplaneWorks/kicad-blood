@@ -334,6 +334,39 @@ the router snapshot and invalidate subscriber caches after publication.
 This opt-in operation can change fills away from the route and incurs
 full refill and DRC costs.
 
+A rule area's edge is the limit itself, as in KiCad: no clearance is
+added, a track may touch it, and `trace.clearance` does not apply. A
+detour follows the edges of the area, so its hollows stay usable.
+
+### Rigid-flex boards
+
+Call `pcbnew.router.add_regions_from(mut b, source)` on a freshly parsed
+board, before `snapshot(move b)`. `source` is the build as
+`pcbnew.drc.structure_source(path, supplied)` returns it. Regions and
+bends then become rule areas, and every operation on the snapshot
+respects them: queries, walking, shoving, drags and the optimizer.
+A copper layer is closed to tracks and vias wherever no region has it in
+its stack. The curved part of a bend is closed to vias on all copper
+layers, but tracks may cross it. The areas have an empty UUID and are not
+part of the document. Reading the board again drops them, so call it
+after each new parse, and again when the build changes. Without a closed
+outline or regions it adds nothing. A through via is refused where its
+region lacks one of the layers.
+
+`pcbnew.router.layer_change(b, input)` answers a layer command during
+routing. The input names the point (`at`), the current layer (`from`) and
+either a layer (`to`) or a direction (`step`, 1 or -1), as board layer
+numbers. Optional are `structure`, `project`, the shown layers (`visible`)
+and how to pick the via (`spans`: `through`, `smallest` or `board`).
+Stepping passes over layers the region lacks. Asking for one by name is
+refused with KiCad's message. The reply gives the layer, the start and end
+of the via, its kind and, for a microvia over several layers, the stack
+from the project to take it apart into.
+
+`python3 pkg/pcbnew/region_oracle.py PROBE --boards 60 --seed 100`
+compares with KiCad, where `PROBE` is `router_probe.selection.main`. It
+has both engines straighten detours round regions and rule areas.
+
 The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
 track/via keepouts. To enable rule evaluation, pass `project` as project

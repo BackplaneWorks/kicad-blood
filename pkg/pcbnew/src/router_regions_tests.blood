@@ -1,0 +1,188 @@
+namespace pcbnew.router
+
+// Four layers, 30 x 10 mm. The middle third is flex and has only the inner layers. The bend starts at x = 14
+// and curves over 1 mm * pi/2.
+const PLANK: str = r#"(kicad_pcb (version 20261031)
+    (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+    (gr_rect (start 0 0) (end 30 10) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "e"))
+    MORE)"#
+
+const BUILD: str = r#"{"schema_version":1,
+    "stacks":[{"id":"r","name":"R","kind":"rigid","copper_layers":[0,4,6,2],"materials":[{"id":"m","thickness_nm":1600000}]},
+              {"id":"f","name":"F","kind":"flex","copper_layers":[4,6],"materials":[{"id":"n","thickness_nm":100000}]}],
+    "regions":[{"id":"a","name":"Left","stack_id":"r","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]]}},
+               {"id":"b","name":"Mid","stack_id":"f","shape":{"outline":[[10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]]}},
+               {"id":"c","name":"Right","stack_id":"r","shape":{"outline":[[20000000,0],[30000000,0],[30000000,10000000],[20000000,10000000]]}}],
+    "bends":[{"id":"k","region_id":"b","start":[14000000,0],"end":[14000000,10000000],"angle_degrees":90,"inner_radius_mm":1,"neutral_axis_offset_mm":0,"moving_side_left":false}]}"#
+
+priv fn plank(more: str) -> pcbnew.board.Board fails { pcbnew.board.Bad } {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",more))?
+    let _ = add_regions_from(mut b,BUILD)
+    move b
+}
+
+priv fn build() -> pcbnew.structure.Structure fails { std.json.Bad, pcbnew.structure.Bad } {
+    pcbnew.structure.parse(std.json.Value.parse(BUILD)?)?
+}
+
+priv fn run(x0: i64,y0: i64,x1: i64,y1: i64,layers: u64) -> Segment {
+    Segment { a:pt(x0,y0),b:pt(x1,y1),trace:Trace { net:1,width:200000,layers,clearance:150000 } }
+}
+
+test "a region bars tracks from the copper layers its stack lacks" {
+    let b = plank("")?
+    let idx = board_index(b,BoardLimits { copper:0,edge:0,hole:0 })
+    for c in [(1u64,false),(16u64,true),(64u64,true),(4u64,false)] {
+        assert board_hits(mut b,idx,[run(5000000,5000000,25000000,5000000,c.0)]).is_empty() == c.1
+        assert board_hits(mut b,idx,[run(2000000,5000000,8000000,5000000,c.0)]).is_empty()
+        assert board_hits(mut b,idx,[run(12000000,5000000,13000000,5000000,c.0)]).is_empty() == c.1
+    }
+}
+
+test "no via stands in a bend or on a layer the region lacks" {
+    let b = plank("")?
+    let idx = board_index(b,BoardLimits { copper:0,edge:0,hole:0 })
+    // Inner layers only. The band runs from 14 to 15.570796 mm.
+    for c in [(12000000i64,true),(13900001i64,true),(14000000i64,false),(15000000i64,false),(15670797i64,true),(18000000i64,true)] {
+        assert board_hits(mut b,idx,[run(c.0,5000000,c.0,5000000,80)]).is_empty() == c.1
+    }
+    assert board_hits(mut b,idx,[run(12000000,5000000,12000000,5000000,85)]).len() == 2
+    assert board_hits(mut b,idx,[run(5000000,5000000,5000000,5000000,85)]).is_empty()
+    // Tracks cross the bend.
+    assert board_hits(mut b,idx,[run(13000000,5000000,17000000,5000000,16)]).is_empty()
+}
+
+test "the edge of a rule area is the limit itself, with and without compiled rules" {
+    for q in ["",r#","rules":"(version 1)""#] {
+        for slack in ["0","500"] {
+            // Half of 0.2 mm beside the region at x = 10 mm. KiCad lets 1 nm of overlap pass.
+            for c in [(9900000i64,true),(9900001i64,true),(9900002i64,false),(9950000i64,false)] {
+                let snap = snapshot(plank("")?)
+                let ask = r#"{"net":"","copper":150000,"edge":0,"hole":0,"slack":SLACK,"path":[{"a":{"x":XX,"y":2000000},"b":{"x":XX,"y":8000000},"trace":{"net":1,"width":200000,"layers":1,"clearance":150000}}]REST}"#
+                    .replace("SLACK",slack).replace("XX","${c.0}").replace("REST",q)
+                let got = snapshot_preview(mut snap,false,ask)? ?? "none"
+                assert got.starts_with("[")
+                assert (got == "[]") == c.1
+            }
+        }
+    }
+}
+
+test "a track finds its way round a hollow keepout into its middle" {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",r#"(zone (net "") (layer "F.Cu") (uuid "u")
+        (keepout (tracks not_allowed) (vias not_allowed))
+        (polygon (pts (xy 5 2) (xy 25 2) (xy 25 8) (xy 5 8) (xy 5 6) (xy 23 6) (xy 23 4) (xy 5 4))))"#))?
+    let idx = board_index(b,BoardLimits { copper:0,edge:0,hole:0 })
+    let s = run(27000000,5000000,20000000,5000000,1)
+    let c = Connection { start:s.a,finish:s.b,trace:s.trace,offset:pt(0,0) }
+    let path = board_walk(mut b,idx,c,[],40000000,64) ?? []
+    assert path.len() > 2
+    assert board_hits(mut b,idx,path).is_empty()
+}
+
+test "rule areas for vias alone do not stop a shoved track" {
+    let via = run(0,0,0,0,16)
+    let track = run(-1000000,0,1000000,0,16)
+    let only = run(0,-1000000,0,1000000,16 | VIAS_ONLY)
+    only.trace.net = 0
+    assert collision(via,only) && collision(only,via) && !collision(track,only) && !collision(only,track)
+    only.trace.layers = 16 | TRACKS_ONLY
+    assert !collision(via,only) && !collision(only,via) && collision(track,only) && collision(only,track)
+}
+
+test "nothing is added without an outline, regions or a readable build" {
+    let bare = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#)?
+    assert add_regions_from(mut bare,BUILD) == 0 && bare.items.is_empty()
+    let b = pcbnew.board.parse(PLANK.replace("MORE",""))?
+    assert add_regions_from(mut b,"") == 0 && add_regions_from(mut b,"[") == 0
+    assert add_regions_from(mut b,r#"{"schema_version":1}"#) == 0
+    // F.Cu and B.Cu over the flex third, and the bend.
+    assert add_regions_from(mut b,BUILD) == 3
+}
+
+test "copper layers at a point follow the region there" {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",""))?
+    let s = build()?
+    assert region_layers(b,s,pt(5000000,5000000)) == 85
+    assert region_layers(b,s,pt(15000000,5000000)) == 80
+    assert region_layers(b,s,pt(50000000,5000000)) == 85
+    s.stacks[1].copper = [40]
+    assert region_layers(b,s,pt(15000000,5000000)) == 85
+}
+
+test "a via between two layers is named by where it ends" {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",""))?
+    let cases: [(u64,u64,pcbnew.board.ViaType,pcbnew.board.ViaType,pcbnew.board.ViaType); 7] = [
+        (0,2,.Through,.Through,.Through),(2,0,.Through,.Through,.Through),(0,4,.Micro,.Blind,.Micro),
+        (4,6,.Micro,.Buried,.Micro),(6,0,.Blind,.Blind,.Micro),(4,2,.Blind,.Blind,.Micro),(4,4,.Through,.Blind,.Micro)]
+    for c in cases {
+        assert span_kind(b,c.0,c.1) == c.2 && asked_kind(b,.Blind,c.0,c.1) == (if c.0 == c.1 { .Blind } else { c.3 })
+        assert asked_kind(b,.Micro,c.0,c.1) == c.4 && asked_kind(b,.Through,c.0,c.1) == .Through
+    }
+    assert micro_target(b,0,0,2) == .Some(4u64) && micro_target(b,2,0,2) == .Some(6u64)
+    assert micro_target(b,6,0,2) == .Some(4u64) && micro_target(b,0,0,0) == .None
+}
+
+test "a layer change takes the shortest span the board already uses" {
+    let vias = r#"(via blind (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "In2.Cu") (net "A") (uuid "v1"))
+        (via buried (at 2 1) (size 0.6) (drill 0.3) (layers "In1.Cu" "In2.Cu") (net "A") (uuid "v2"))
+        (via micro (at 3 1) (size 0.3) (drill 0.1) (layers "In1.Cu" "B.Cu") (net "A") (uuid "v3"))"#
+    let b = pcbnew.board.parse(PLANK.replace("MORE",vias))?
+    let spans = board_spans(b,[])
+    assert spans == [ViaSpan { start:4,end:6,kind:.Buried },ViaSpan { start:0,end:6,kind:.Blind },ViaSpan { start:0,end:2,kind:.Through }]
+    let through = ViaSpan { start:0,end:2,kind:.Through }
+    assert span_for(b,.Board,spans,4,6,85) == spans[0] && span_for(b,.Board,spans,4,0,85) == spans[1]
+    assert span_for(b,.Board,spans,0,2,85) == through && span_for(b,.Board,spans,6,2,85) == through
+    // The blind via starts on a layer that is missing here.
+    assert span_for(b,.Board,spans,0,4,80) == through
+    assert span_for(b,.Through,spans,4,6,85) == through
+    assert span_for(b,.Smallest,spans,6,4,85) == ViaSpan { start:4,end:6,kind:.Micro }
+}
+
+test "the project's stacks give spans of one or more hops" {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",""))?
+    let text = r#"{"board":{"design_settings":{"via_stack_presets":[
+        {"name":"Two","start_layer":"F.Cu","end_layer":"In2.Cu","via_size":0.3,"via_drill":0.1},
+        {"name":"two","start_layer":"F.Cu","end_layer":"B.Cu"},{"start_layer":"F.Cu"},
+        {"name":"Step","start_layer":"In1.Cu","end_layer":"B.Cu","staggered":true,"pitch":99}]}}}"#
+    let got = stack_presets(std.json.Value.parse(text)?)
+    assert got.len() == 2 && got[0].size == 300000 && got[0].filled && got[1].pitch == 25000000
+    let micro: pcbnew.board.ViaType = .Micro
+    let spans = board_spans(b,got)
+    assert spans == [ViaSpan { start:0,end:4,kind:micro },ViaSpan { start:4,end:6,kind:micro },ViaSpan { start:6,end:2,kind:micro }
+                     ViaSpan { start:0,end:6,kind:micro },ViaSpan { start:0,end:2,kind:.Through }]
+    let .Some(run) = preset_for(b,got,spans[3]) else { assert false; return }
+    assert run.name == "Two" && run.start == 0 && run.end == 6
+    assert preset_for(b,got,spans[0]) is .None
+    assert preset_for(b,got,ViaSpan { start:4,end:2,kind:micro }) is .None
+}
+
+test "layer commands pass over layers the region lacks and refuse them by name" {
+    let b = pcbnew.board.parse(PLANK.replace("MORE",""))?
+    let ask = r#"{"structure":BUILD,"at":{"x":XX,"y":5000000},"from":FROM,REST}"#.replace("BUILD",BUILD)
+    let cases: [(str,str,str,str); 8] = [
+        ("5000000","0",r#""step":1"#,r#""ok":true,"layer":4"#),
+        ("5000000","0",r#""step":-1"#,r#""ok":true,"layer":2"#),
+        ("15000000","6",r#""step":1"#,r#""ok":true,"layer":4"#),
+        ("15000000","4",r#""step":-1"#,r#""ok":true,"layer":6"#),
+        ("5000000","0",r#""step":1,"visible":65"#,r#""ok":true,"layer":6"#),
+        ("15000000","4",r#""to":0"#,"F.Cu is not part of the stackup of the rigid-flex region here."),
+        ("15000000","4",r#""to":6,"spans":"smallest""#,r#""via_kind":"micro""#),
+        ("15000000","4",r#""to":4"#,r#""ok":false,"layer":4,"message":"""#)]
+    for c in cases {
+        let got = layer_change(b,ask.replace("XX",c.0).replace("FROM",c.1).replace("REST",c.2))? ?? "none"
+        assert got.contains(c.3)
+    }
+    assert layer_change(b,ask.replace("XX","1").replace("FROM","0").replace("REST",r#""spans":"long""#))? is .None
+}
+
+test "span names agree with KiCad's own table for six layers" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal)
+        (6 "In2.Cu" signal) (8 "In3.Cu" signal) (10 "In4.Cu" signal) (2 "B.Cu" signal)))"#)?
+    let named: [(u64,u64,pcbnew.board.ViaType); 11] = [(0,2,.Through),(2,0,.Through),(0,4,.Micro),(6,8,.Micro),(2,10,.Micro),
+        (0,6,.Blind),(6,2,.Blind),(4,10,.Buried),(8,4,.Buried),(0,0,.Through),(0,12,.Through)]
+    for c in named { assert span_kind(b,c.0,c.1) == c.2 }
+    let steps: [(u64,u64,u64,Option<u64>); 11] = [(0,0,2,.Some(4u64)),(2,0,2,.Some(10u64)),(2,2,0,.Some(10u64)),(0,2,0,.Some(4u64)),
+        (4,0,4,.Some(0u64)),(10,10,2,.Some(2u64)),(6,0,2,.Some(4u64)),(4,8,2,.Some(6u64)),(2,4,6,.Some(10u64)),(0,0,0,.None),(5,0,2,.None)]
+    for c in steps { assert micro_target(b,c.0,c.1,c.2) == c.3 }
+}

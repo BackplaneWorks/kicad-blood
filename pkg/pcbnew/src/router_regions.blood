@@ -1,0 +1,373 @@
+namespace pcbnew.router;
+
+// Rigid-flex boards for the router, after PNS_KICAD_IFACE_BASE::SyncWorld,
+// router/hdi_via_span.cpp and ROUTER_TOOL::handleLayerSwitch. A region
+// carries only the copper layers of its own stack, and no via may stand in
+// the curved part of a bend.
+
+priv fn keep_out(mut b: pcbnew.board.Board,shape: Vec<Vec<pcbnew.polygon.Point>>,layers: u64,tracks: bool) {
+    for piece in pcbnew.shapes.pieces(shape) {
+        let ring = if piece.holes.is_empty() { piece.outline.clone() }
+                   else { pcbnew.polygon.bridged(piece.outline,piece.holes) }
+        if ring.len() < 3 { continue }
+        let from = b.geo.pts.len()
+        let points: Vec<pcbnew.geom.P> = []
+        for p in ring {
+            let q = pcbnew.geom.pt(p.x,p.y)
+            points.push(q)
+            b.geo.pts.push(q)
+        }
+        let id = b.geo.seal(from,0,true,true)
+        let at = points[0]
+        let area = pcbnew.geom.Span { first:id,len:1 }
+        let sub = b.zones.len()
+        b.zones.push(pcbnew.board.Zone { outline:[move points],area,rule_area:true,
+            no_tracks:tracks,no_vias:true,no_pads:true })
+        b.items.push(pcbnew.board.Item { kind:.Zone,uuid:"",layers,at,end:at,mid:at,ha:at,hb:at,
+            sub,bb:b.geo.prims[id].bb,shapes:[],hole:pcbnew.geom.Span {} })
+    }
+}
+
+/// Turns the regions and bends of a rigid-flex board into rule areas, which every routing operation then respects.
+/// Call it once on a freshly read board, before `snapshot` or `board_index`. The areas have no UUID and are
+/// never part of the document. Gives how many were added: none without a closed outline or without regions.
+pub fn add_regions(mut b: pcbnew.board.Board,s: pcbnew.structure.Structure) -> u64 {
+    if s.regions.is_empty() { return 0 }
+    let outline: Vec<Vec<pcbnew.polygon.Point>> = []
+    for piece in pcbnew.structure.board_outline(b) {
+        for ring in pcbnew.shapes.rings(piece) { outline.push(ring.clone()) }
+    }
+    if outline.is_empty() { return 0 }
+    let first = b.items.len()
+    let copper = b.enabled & pcbnew.board.ALL_CU
+    for order in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b,order)
+        if !pcbnew.board.has(copper,layer) { continue }
+        let allowed: Vec<Vec<pcbnew.polygon.Point>> = []
+        for r in s.regions {
+            let .Some(k) = pcbnew.structure.stack_at(s,r) else { continue }
+            if s.stacks[k].copper.contains(layer.to_i64()) {
+                allowed = pcbnew.shapes.join(allowed,pcbnew.shapes.rings(r.shape))
+            }
+        }
+        let rest = if allowed.is_empty() { outline.clone() } else { pcbnew.shapes.less(outline,allowed) }
+        keep_out(mut b,rest,pcbnew.board.bit(layer),true)
+    }
+    for bend in s.bends {
+        if pcbnew.structure.strip(s,bend) is .Some(band) {
+            keep_out(mut b,pcbnew.shapes.rings(band),copper,false)
+        }
+    }
+    b.items.len()-first
+}
+
+/// The same from the JSON of the board's companion file. An unreadable or invalid build adds nothing.
+pub fn add_regions_from(mut b: pcbnew.board.Board,source: str) -> u64 {
+    if source.is_empty() { return 0 }
+    let .Ok(data) = try std.json.Value.parse(source) else { return 0 }
+    let .Ok(s) = try pcbnew.structure.parse(data) else { return 0 }
+    add_regions(mut b,s)
+}
+
+/// Copper layers of the board at a point. Where the build says nothing, all of them.
+pub fn region_layers(b: pcbnew.board.Board,s: pcbnew.structure.Structure,p: Point) -> u64 {
+    let all = pcbnew.board.copper_mask(b.copper)
+    if pcbnew.structure.is_empty(s) { return all }
+    let .Some(r) = pcbnew.structure.region_at(s,pcbnew.polygon.point(p.x,p.y)) else { return all }
+    let .Some(k) = pcbnew.structure.stack_at(s,s.regions[r]) else { return all }
+    let own: u64 = 0
+    for layer in s.stacks[k].copper {
+        if layer >= 0 && layer < 64 { own |= pcbnew.board.bit(layer.to_u64()) & all }
+    }
+    if own == 0 { all } else { own }
+}
+
+// ---- Via spans ----
+
+/// A named microvia stack of the project.
+@derive(std.Json)
+pub struct StackPreset {
+    pub name: str = ""
+    /// Board layer numbers.
+    pub start: u64 = 0
+    pub end: u64 = 4
+    pub staggered: bool = false
+    /// Zero takes the size of the net class.
+    pub size: i64 = 0
+    pub drill: i64 = 0
+    pub netclass: bool = false
+    pub filled: bool = true
+    pub capped: bool = false
+    pub pitch: i64 = 0
+}
+
+/// Layers a via runs between, the upper one first.
+@derive(Copy, Eq)
+pub struct ViaSpan { pub start: u64, pub end: u64, pub kind: pcbnew.board.ViaType }
+
+/// How a layer change picks its via: always a through via, the shortest one that joins both layers, or the shortest
+/// of those the board already uses.
+pub enum SpanMode { Through, Smallest, Board }
+
+const MOST_PITCH: f64 = 25.0
+
+priv fn flag_or(v: std.json.Value,key: str,or: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? or } else { or }
+}
+
+priv fn mm_or(v: std.json.Value,key: str,most: Option<f64>) -> i64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    let mm = x.as_f64() ?? return 0
+    if most is .Some(top) { mm = std.f64.max(0.0,std.f64.min(top,mm)) }
+    if mm < 0.0 || mm > 2147.483647 { return 0 }
+    pcbnew.geom.round(mm*1000000.0)
+}
+
+priv fn copper_or(v: std.json.Value,key: str,or: u64) -> u64 {
+    let .Some(x) = v.get_view(key) else { return or }
+    let id = pcbnew.board.layer_id(x.as_str() ?? return or)
+    if pcbnew.board.is_copper(id) { id } else { or }
+}
+
+/// The stacks of `board.design_settings.via_stack_presets`. Of two with one name the first counts.
+pub fn stack_presets(project: std.json.Value) -> Vec<StackPreset> {
+    let out: Vec<StackPreset> = []
+    let .Some(board) = project.get_view("board") else { return out }
+    let .Some(design) = board.get_view("design_settings") else { return out }
+    let .Some(list) = design.get_view("via_stack_presets") else { return out }
+    let rows: Vec<std.json.Value> = []
+    if list is .List { items } { for i in 0..items.len() { rows.push(items[i].clone()) } }
+    for v in rows {
+        let .Some(label) = v.get_view("name") else { continue }
+        let .Some(name) = label.as_str() else { continue }
+        if (out.any { p => p.name.lower() == name.lower() }) { continue }
+        out.push(StackPreset { name:name.clone(),
+            start:copper_or(v,"start_layer",0),end:copper_or(v,"end_layer",4),
+            staggered:flag_or(v,"staggered",false),netclass:flag_or(v,"use_netclass",false),
+            filled:flag_or(v,"filled",true),capped:flag_or(v,"capped",false),
+            size:mm_or(v,"via_size",.None),drill:mm_or(v,"via_drill",.None),pitch:mm_or(v,"pitch",.Some(MOST_PITCH)) })
+    }
+    out
+}
+
+// Place in the stack from the front, or -1 for a layer the board lacks.
+priv fn place_in(b: pcbnew.board.Board,layer: u64) -> i64 {
+    if layer >= 64 || !pcbnew.board.has(pcbnew.board.copper_mask(b.copper),layer) { return -1 }
+    pcbnew.board.stack_order(b,layer).to_i64()
+}
+
+// Both places in order, or nothing for one layer or a missing one.
+priv fn reach_of(b: pcbnew.board.Board,x: u64,y: u64) -> Option<(i64,i64)> {
+    let i = place_in(b,x)
+    let j = place_in(b,y)
+    if i < 0 || j < 0 || i == j { return .None }
+    .Some((std.num.min(i,j),std.num.max(i,j)))
+}
+
+/// What KiCad calls a via between two layers when nobody named its type.
+pub fn span_kind(b: pcbnew.board.Board,x: u64,y: u64) -> pcbnew.board.ViaType {
+    let .Some(r) = reach_of(b,x,y) else { return .Through }
+    let last = b.copper.to_i64()-1
+    if r.0 == 0 && r.1 == last { return .Through }
+    if r.1-r.0 == 1 { return .Micro }
+    if r.0 == 0 || r.1 == last { .Blind } else { .Buried }
+}
+
+/// A blind or buried via is typed by where it ends. Others keep the type asked for, but none over the whole
+/// stack is anything but a through via.
+pub fn asked_kind(b: pcbnew.board.Board,asked: pcbnew.board.ViaType,x: u64,y: u64) -> pcbnew.board.ViaType {
+    if asked == .Through { return asked }
+    let .Some(r) = reach_of(b,x,y) else { return asked }
+    let last = b.copper.to_i64()-1
+    if r.0 == 0 && r.1 == last { return .Through }
+    if asked == .Micro { return asked }
+    if r.0 > 0 && r.1 < last { .Buried } else { .Blind }
+}
+
+/// Where a microvia from `now` goes: one layer toward the other side of the layer pair.
+pub fn micro_target(b: pcbnew.board.Board,now: u64,top: u64,bottom: u64) -> Option<u64> {
+    let i = place_in(b,now)
+    let j = place_in(b,if now == top { bottom } else { top })
+    if i < 0 || j < 0 || i == j { return .None }
+    .Some(pcbnew.board.stack_layer(b,(if j > i { i+1 } else { i-1 }).to_u64()))
+}
+
+priv fn ordered(b: pcbnew.board.Board,x: u64,y: u64,kind: pcbnew.board.ViaType) -> ViaSpan {
+    if place_in(b,x) > place_in(b,y) { ViaSpan { start:y,end:x,kind } } else { ViaSpan { start:x,end:y,kind } }
+}
+
+priv fn note_span(mut out: Vec<ViaSpan>,b: pcbnew.board.Board,x: u64,y: u64,kind: pcbnew.board.ViaType) {
+    let .Some(r) = reach_of(b,x,y) else { return }
+    let s = ordered(b,x,y,if r.0 == 0 && r.1 == b.copper.to_i64()-1 { .Through } else { kind })
+    if !out.contains(s) { out.push(s) }
+}
+
+/// The spans the board's vias and the project's stacks use, shortest first, then from the front.
+pub fn board_spans(b: pcbnew.board.Board,presets: Vec<StackPreset>) -> Vec<ViaSpan> {
+    let out: Vec<ViaSpan> = []
+    note_span(mut out,b,0,2,.Through)
+    for p in presets {
+        let .Some(r) = reach_of(b,p.start,p.end) else { continue }
+        // Each hop is a microvia of its own. Several hops route as one,
+        // which is taken apart afterwards. A staggered stack cannot do that.
+        for x in r.0..r.1 {
+            for y in x+1..r.1+1 {
+                if y-x == 1 || !p.staggered {
+                    note_span(mut out,b,pcbnew.board.stack_layer(b,x.to_u64()),pcbnew.board.stack_layer(b,y.to_u64()),.Micro)
+                }
+            }
+        }
+    }
+    for it in b.items {
+        if it.kind != .Via { continue }
+        let lo: Option<u64> = .None
+        let hi: u64 = 0
+        for order in 0..b.copper {
+            let layer = pcbnew.board.stack_layer(b,order)
+            if !pcbnew.board.has(it.layers,layer) { continue }
+            if lo is .None { lo = .Some(layer) }
+            hi = layer
+        }
+        let .Some(top) = lo else { continue }
+        let .Some(r) = reach_of(b,top,hi) else { continue }
+        let kind = b.vias[it.sub].kind
+        // A microvia over several layers is a stack still to be taken apart.
+        if kind == .Micro && r.1-r.0 != 1 { continue }
+        note_span(mut out,b,top,hi,kind)
+    }
+    // Insertion keeps equal spans in the order they were found.
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && shorter(b,out[j],out[j-1]) {
+            out.swap(j,j-1)
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn shorter(b: pcbnew.board.Board,x: ViaSpan,y: ViaSpan) -> bool {
+    let xs = place_in(b,x.start)
+    let ys = place_in(b,y.start)
+    let xn = place_in(b,x.end)-xs
+    let yn = place_in(b,y.end)-ys
+    if xn != yn { xn < yn } else { xs < ys }
+}
+
+/// The via for a change from one layer to another. `available` are the copper layers at that point.
+pub fn span_for(b: pcbnew.board.Board,mode: SpanMode,spans: Vec<ViaSpan>,from: u64,to: u64,available: u64) -> ViaSpan {
+    let through = ViaSpan { start:0,end:2,kind:.Through }
+    let .Some(want) = reach_of(b,from,to) else { return through }
+    if mode is .Smallest { return ordered(b,from,to,span_kind(b,from,to)) }
+    if mode is .Through { return through }
+    let best = through
+    let length = std.i64.MAX
+    for s in spans {
+        if s.kind == .Through || !pcbnew.board.has(available,s.start) || !pcbnew.board.has(available,s.end) { continue }
+        let .Some(r) = reach_of(b,s.start,s.end) else { continue }
+        if r.0 > want.0 || r.1 < want.1 || r.1-r.0 >= length { continue }
+        best = s
+        length = r.1-r.0
+    }
+    best
+}
+
+/// The project's stack to build a microvia of several hops from, cut to that span.
+pub fn preset_for(b: pcbnew.board.Board,presets: Vec<StackPreset>,span: ViaSpan) -> Option<StackPreset> {
+    let .Some(want) = reach_of(b,span.start,span.end) else { return .None }
+    if span.kind != .Micro || want.1-want.0 < 2 { return .None }
+    for p in presets {
+        if p.staggered { continue }
+        let .Some(r) = reach_of(b,p.start,p.end) else { continue }
+        if r.0 > want.0 || r.1 < want.1 { continue }
+        let run = p.clone()
+        run.start = span.start
+        run.end = span.end
+        return .Some(move run)
+    }
+    .None
+}
+
+// ---- Changing layers while routing ----
+
+@derive(std.Json)
+priv struct ChangeQuery {
+    priv structure: Option<std.json.Value> = .None,
+    priv project: str = "",
+    /// Where the track ends now.
+    priv at: Point,
+    priv from: u64,
+    /// The layer asked for. Without it `step` goes forward (1) or back (-1).
+    priv to: Option<u64> = .None,
+    priv step: i64 = 1,
+    /// "through", "smallest" or "board".
+    priv spans: str = "through",
+    /// Layers shown on the screen. Stepping passes over the others.
+    priv visible: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct ChangeReply {
+    priv ok: bool = false,
+    priv layer: u64 = 0,
+    /// Why the change is refused, in KiCad's words. Empty when there is nothing to change.
+    priv message: str = "",
+    /// Copper layers at this point.
+    priv available: u64 = 0,
+    priv start: u64 = 0,
+    priv end: u64 = 2,
+    priv via_kind: str = "through",
+    /// Take the finished via apart into this stack.
+    priv stack: Option<StackPreset> = .None,
+}
+
+priv fn step_layer(b: pcbnew.board.Board,from: u64,back: bool,usable: u64) -> Option<u64> {
+    let n = b.copper
+    let now = place_in(b,from)
+    let i: u64 = if now < 0 { 0 } else { now.to_u64() }
+    for _ in 1..n {
+        i = if back { (i+n-1)%n } else { (i+1)%n }
+        let layer = pcbnew.board.stack_layer(b,i)
+        if pcbnew.board.has(usable,layer) { return .Some(layer) }
+    }
+    .None
+}
+
+/// `route.layer_change`: which layer a track in progress may go to and the via that takes it there. Nothing for a
+/// malformed request.
+pub fn layer_change(b: pcbnew.board.Board,input: str) -> Option<str> fails { std.json.Bad } {
+    let q = std.json.decode<ChangeQuery>(input)?
+    let mode: SpanMode = match q.spans {
+        "through" => .Through
+        "smallest" => .Smallest
+        "board" => .Board
+        _ => { return .None }
+    }
+    if place_in(b,q.from) < 0 || (q.step != 1 && q.step != -1) { return .None }
+    let project = std.json.Value.parse(if q.project.is_empty() { "{}" } else { q.project })?
+    let available = pcbnew.board.copper_mask(b.copper)
+    if q.structure is .Some(data) {
+        let .Ok(s) = try pcbnew.structure.parse(data) else { return .None }
+        available = region_layers(b,s,q.at)
+    }
+    let out = ChangeReply { layer:q.from,available }
+    let target = q.from
+    if q.to is .Some(layer) {
+        if place_in(b,layer) >= 0 { target = layer }
+    } else if step_layer(b,q.from,q.step < 0,available & (q.visible ?? std.u64.MAX)) is .Some(layer) { target = layer }
+    if target == q.from { return .Some(std.json.encode(out)) }
+    if !pcbnew.board.has(available,target) {
+        out.message = "${pcbnew.drc.layer_title(b,target)} is not part of the stackup of the rigid-flex region here."
+        return .Some(std.json.encode(out))
+    }
+    let presets = stack_presets(project)
+    let spans = if mode is .Board { board_spans(b,presets) } else { [] }
+    let span = span_for(b,mode,spans,q.from,target,available)
+    out.ok = true
+    out.layer = target
+    out.start = span.start
+    out.end = span.end
+    out.via_kind = match span.kind { .Through => "through", .Micro => "micro", .Blind => "blind", .Buried => "buried" }
+    out.stack = preset_for(b,presets,span)
+    .Some(std.json.encode(out))
+}
