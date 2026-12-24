@@ -492,3 +492,38 @@ fn refill_requires_teardrop_support_only_when_in_use() {
     }
     assert!(before == doc.text().unwrap());
 }
+
+#[test]
+#[ignore = "KB_TEST_BOARD with connected pads and vias (interf_u) and a teardrop-capable engine"]
+fn generated_teardrops_and_pours_share_one_undo_step() {
+    use super::teardrops::{Change, Style};
+    let path = std::path::PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let original = doc.text().unwrap();
+    let sites = doc.drop_sites().unwrap().into_iter().map(|s| (s.id, s.pad)).collect();
+    // Use a non-default length so boards already carrying standard drops change too.
+    let style = Style { length: 0.45, ..Style::default() };
+    doc.apply(&Edit::Teardrops { sites, change: Change::Usual(Box::new([style; 2])) }).unwrap();
+    let enabled = doc.text().unwrap();
+    assert!(enabled != original);
+
+    let fill = doc.start_fill().unwrap().run().unwrap();
+    let count = fill.drops.as_ref().expect("generated teardrops").len();
+    assert!(count > 0 && !fill.zones.is_empty());
+    doc.finish_fill(None, fill).unwrap();
+    let filled = doc.text().unwrap();
+    let board = sexpr::parse(&filled).unwrap();
+    let drops: Vec<_> = board.all("zone").filter(|z| z.get("attr").is_some_and(|a| a.get("teardrop").is_some())).collect();
+    assert_eq!(drops.len(), count);
+    assert!(drops.iter().any(|z|
+        z.get("layer").is_some_and(|l| l.arg(0).ends_with(".Cu"))
+        && z.get("filled_polygon").is_some()));
+    eprintln!("{count} generated teardrop zones");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == enabled);
+    doc.redo().unwrap();
+    assert!(doc.text().unwrap() == filled);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == original);
+}
