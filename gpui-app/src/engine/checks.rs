@@ -16,7 +16,7 @@ impl Drop for Scratch {
 // check, rather than quietly reducing the number of sheets checked.
 // KiCad 10.99 requires the hierarchy root. Resolve it from the sheet's
 // instance path and verify that a dependency actually uses this live sheet.
-fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
+pub(crate) fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     let Some(project) = tree
         .items()
