@@ -246,6 +246,16 @@ priv fn find_step_companion(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// KiCad BuildDefaultStackupList truncates each dielectric to whole nm.
+/// Inner foils remain in the body, outer foils and masks do not.
+pub fn default_body_nm(total_nm: i64, copper_layers: i64, masks: i64) -> i64 {
+    let cu = if copper_layers >= 2 { copper_layers } else { 2 }
+    let total = if total_nm > 0 { total_nm } else { 1600000 }
+    let dielectric = total - cu * 35000 - masks * 10000
+    if dielectric <= 0 { return total }
+    dielectric / (cu - 1) * (cu - 1) + (cu - 2) * 35000
+}
+
 /// Compute `(body_thickness_mm, top_outer_cu_z_mm, bottom_outer_cu_z_mm)` matching KiCad
 /// `STEP_PCB_MODEL::getCopperLayerZPlacement` + `getBoardBodyZPlacement`:
 /// - `B.Cu` inner surface is Z = 0; `B.Cu` extends downward to `bottom = -t(B.Cu)`.
@@ -258,7 +268,11 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
     let f_cu_thick = 0.0
     let b_cu_thick = 0.0
     let has_stack = false
-    if nodes.is_empty() || !nodes[0].list { return (1.6, 1.6, 0.0) }
+    let copper: i64 = 0
+    let masks: i64 = 0
+    let has_layers = false
+    let legacy = false
+    if nodes.is_empty() || !nodes[0].list { return (1.51, 1.545, -0.035) }
     let j: u64 = 2
     while j < nodes[0].after {
         if nodes[j].list {
@@ -268,6 +282,21 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
                 while k < nodes[j].after {
                     if nodes[k].list && node_head(src, nodes, k) == "thickness" && k + 2 < nodes[k].after {
                         general_thick = std.num.parse_f64(node_atom(src, nodes, k + 2)) ?? 1.6
+                    }
+                    k = nodes[k].after
+                }
+            } else if h == "version" && j + 2 < nodes[j].after {
+                let version = std.num.parse_i64(node_atom(src, nodes, j + 2)) ?? 0
+                legacy = version > 0 && version < 20200000
+            } else if h == "layers" {
+                let k = j + 2
+                while k < nodes[j].after {
+                    if nodes[k].list && k + 2 < nodes[k].after {
+                        has_layers = true
+                        let name = node_atom(src, nodes, k + 2)
+                        let id = std.num.parse_i64(node_head(src, nodes, k)) ?? -1
+                        if name.ends_with(".Cu") || (legacy && id >= 0 && id <= 31) { copper += 1 }
+                        if name == "F.Mask" || name == "B.Mask" { masks += 1 }
                     }
                     k = nodes[k].after
                 }
@@ -316,8 +345,11 @@ priv fn parse_board_z_extents(src: str, nodes: [kicad_sexpr.Node]) -> (f64, f64,
     if has_stack && body_thick > 0.0 {
         return (clean_f64(body_thick), clean_f64(body_thick + f_cu_thick), clean_f64(-b_cu_thick))
     }
-    let thick = clean_f64(general_thick)
-    (thick, thick, 0.0)
+    let total = if general_thick > 0.0 && general_thick <= 2147.483647 {
+        std.f64.round(general_thick * 1000000.0).to_i64()
+    } else { 1600000 }
+    let body = default_body_nm(total, copper, if has_layers { masks } else { 2 })
+    (body.to_f64() / 1000000.0, (body + 35000).to_f64() / 1000000.0, -0.035)
 }
 
 /// Index counts all top-level footprints and modules in file order, starting at zero.
