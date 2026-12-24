@@ -84,7 +84,7 @@ fn a_placed_symbol_keeps_its_fields_in_order() {
     let was = doc.text().unwrap();
     let root = "/11111111-1111-4111-8111-111111111111";
     let numbers = |taken: &[&str], after| Some(Numbers { taken: taken.iter().map(|t| t.to_string()).collect(), copies: vec![(root.into(), after)], ..Default::default() });
-    let place = |doc: &mut Document, lib: &str, numbers| doc.apply(&Edit::PlaceSymbol { lib_id: lib.into(), at: [101.6, 101.6], angle: 0., numbers }).unwrap()[0];
+    let place = |doc: &mut Document, lib: &str, numbers| doc.apply(&Edit::PlaceSymbol { lib_id: lib.into(), at: [101.6, 101.6], angle: 0., numbers, part: Default::default() }).unwrap()[0];
     let ground = place(&mut doc, "power:GND", numbers(&["#PWR01"], 0));
     assert!(doc.text().unwrap().contains(r##"(reference "#PWR02")"##));
     assert!(fields(&mut doc, ground).0);

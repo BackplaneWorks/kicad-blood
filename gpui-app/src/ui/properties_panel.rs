@@ -141,6 +141,8 @@ pub struct SelectedItemSummary {
     pub kind: String,
     pub title: String,
     pub selection_count: usize,
+    /// The items it was read from.
+    pub selection: Vec<u64>,
 }
 
 /// State of the Properties Inspector panel.
@@ -276,8 +278,8 @@ pub fn render_properties_panel(
                 .id(("prop-val", idx))
                 .px_1()
                 .py(px(1.0))
-                .flex_shrink_0()
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .text_size(px(11.0))
                 .text_color(if interactive {
                     theme.accent()
@@ -342,9 +344,9 @@ pub fn render_properties_panel(
                     .border_color(theme.bg())
                     .child(
                         div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .max_w(px(150.0))
+                            .truncate()
                             .text_size(px(11.0))
                             .text_color(theme.dim())
                             .child(SharedString::from(field.label.clone())),
@@ -401,6 +403,7 @@ mod tests {
                 kind: "Footprint".into(),
                 title: "R1".into(),
                 selection_count: 1,
+                selection: vec![7],
             },
             vec![
                 PropertyField::text("General", "ref", "Reference", "R1"),

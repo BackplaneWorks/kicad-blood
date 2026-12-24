@@ -258,13 +258,25 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone, protect: Vec<Vec<Point>>) ->
         guards.push(ring.clone())
     }
     let guard_tree = kicad_geom.pack(move guard_boxes)
+    let dropped: Vec<Vec<Point>> = []
+    let inner: Vec<Vec<Point>> = []
     for ring in clipped {
         let a2 = area2([ring.clone()])
-        if a2 >= 0 && a2 < min_area2 { continue }
-        // A hole around a whole relief, clearance or via would leave it
-        // without a bar to stand on.
-        if a2 >= 0 && !guards.is_empty() && encloses_any(ring, guards, guard_tree) { continue }
-        kept_holes.push(ring.clone())
+        if a2 < 0 {
+            inner.push(ring.clone())
+        } else if a2 < min_area2 || (!guards.is_empty() && encloses_any(ring, guards, guard_tree)) {
+            // A hole around a whole relief, clearance or via would leave it
+            // without a bar to stand on.
+            dropped.push(ring.clone())
+        } else {
+            kept_holes.push(ring.clone())
+        }
+    }
+    // The copper that stands within a hole goes with it.
+    for ring in inner {
+        let lost = false
+        for outer in dropped { if in_ring(outer, ring[0]) { lost = true; break } }
+        if !lost { kept_holes.push(ring.clone()) }
     }
     if kept_holes.is_empty() { return paths.clone() }
     boolean(paths, kept_holes, .Difference)
@@ -1251,6 +1263,8 @@ pub struct Stage {
     priv holes: Vec<Vec<Point>> = []
     priv max_apron: Vec<Vec<Point>> = []
     priv max_extents: Vec<Vec<Point>> = []
+    /// The strip over the zones of this net, which every pour takes again.
+    priv strip: Option<Vec<Vec<Point>>> = .None
     priv squares: Squares = Squares {}
 }
 
@@ -1474,7 +1488,8 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     let holes = cuts.clone()
     for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
     copper = boolean(copper, cuts, .Difference)
-    Stage { early: early_obstacles(z), thermals: z.thermals.clone(), bare: move bare, spokes: move spokes, kept: move kept, refused: move refused,
+    let strip: Option<Vec<Vec<Point>>> = if !pours.is_empty() || z.pruned_twice { .Some(boolean(max_apron, max_extents, .Difference)) } else { .None }
+    Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: move strip, bare: move bare, spokes: move spokes, kept: move kept, refused: move refused,
         copper: move copper, solid: move solid, cuts: move cuts, holes: move holes, max_apron: move max_apron, max_extents: move max_extents, squares }
 }
 
@@ -1486,10 +1501,20 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
     let landed = landings(s.refused, s.copper, pours, z)
     if !landed.is_empty() {
         landed = boolean(boolean(landed, s.max_extents, .Intersection), s.cuts, .Difference)
-        again = give_way(z, boolean(s.copper, landed, .Union), pours, s.holes, s.max_apron, s.max_extents, radius, Squares {})
-        if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
+        if !z.poured_twice && !z.remove_islands {
+            // Nobody asks for the second pour yet, only whether there is one.
+            again = move landed
+        } else {
+            again = give_way(z, boolean(s.copper, landed, .Union), pours, s, radius, Squares {})
+            if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
+            if z.poured_twice && z.hatch_width == 0 {
+                // It takes the place of the first.
+                again = without_specks(again, z.max_error)
+                if !again.is_empty() { return Poured { copper: [], again: move again } }
+            }
+        }
     }
-    let copper = give_way(z, s.copper, pours, s.holes, s.max_apron, s.max_extents, radius, s.squares)
+    let copper = give_way(z, s.copper, pours, s, radius, s.squares)
     if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
     if z.hatch_width > 0 && (!pours.is_empty() || !z.reservations.is_empty()) {
         // The second pour closes the bars that the higher zones cut open.
@@ -1637,13 +1662,13 @@ priv fn square_at(s: Squares, x: i64, y: i64, grow: i64) -> Vec<Point> {
 
 /// Takes the higher zones of other nets out of a finished fill and prunes
 /// what that leaves too narrow.
-priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, max_apron: Vec<Vec<Point>>, max_extents: Vec<Vec<Point>>, radius: i64, squares: Squares) -> Vec<Vec<Point>> {
+priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, s: Stage, radius: i64, squares: Squares) -> Vec<Vec<Point>> {
     let copper = whole_copper.clone()
     let pours = higher.clone()
     if (!pours.is_empty() || z.pruned_twice) && !copper.is_empty() {
         // The clearances are out of it already.
         if !pours.is_empty() { copper = boolean(copper, pours, .Difference) }
-        for path in cuts { pours.push(path.clone()) }
+        for path in s.holes { pours.push(path.clone()) }
         if radius > 1000 && !copper.is_empty() {
             let near: Vec<Vec<Point>> = []
             if squares.side > 0 {
@@ -1653,7 +1678,10 @@ priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>
             let untouched: Vec<Vec<Point>> = if near.is_empty() { [] } else { boolean(copper, near, .Difference) }
             let whole = copper.clone()
             // The strip over the zones of this net stands in for them again.
-            let strip = boolean(boolean(max_apron, max_extents, .Difference), pours, .Difference)
+            let strip = match s.strip {
+                .Some(band) => boolean(band, pours, .Difference)
+                .None => boolean(boolean(s.max_apron, s.max_extents, .Difference), pours, .Difference)
+            }
             if !near.is_empty() {
                 // Pruning looks no further than this around a square.
                 let around = boolean(grow(z, near, 3 * z.minimum, .Miter, false), [], .Union)

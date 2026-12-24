@@ -12,7 +12,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
-use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
+use super::tools::{Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
@@ -52,6 +52,12 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/chosen_footprint.rs"]
+mod chosen_footprint;
+#[path = "pane/placing.rs"]
+mod placing;
+#[path = "pane/several.rs"]
+mod several;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
 #[path = "pane/history.rs"]
@@ -122,6 +128,8 @@ struct Sheet {
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
     /// The revision and the item that the tools' figure was read from.
     figured: Option<(u64, u64)>,
+    /// What the tools' ghost was drawn from.
+    ghosted: Option<Edit>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
@@ -296,7 +304,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
         sheet
@@ -607,6 +615,7 @@ impl Sheet {
     }
     fn show_tools(&mut self) -> Result<(), String> {
         self.show_figure()?;
+        self.show_ghost();
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
@@ -795,6 +804,7 @@ pub struct KicadBloodPane {
     hierarchy: HierarchyNavState,
     /// Searchable Place Symbol / Place Power library browser modal.
     symbol_browser: SymbolBrowserState,
+    footprints: chosen_footprint::Footprints,
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
@@ -880,6 +890,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Duplicate { .. } => "duplicate",
         Edit::Paste { .. } => "paste",
         Edit::PlaceSymbol { .. } => "place_symbol",
+        Edit::PlaceUnit { .. } => "place_unit",
         Edit::ChangeSymbol { .. } => "change_symbol",
         Edit::UpdateSymbols { .. } => "update_symbols",
         Edit::ChangeFootprint { .. } => "change_footprint",
@@ -899,6 +910,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Zone { .. } => "zone",
         Edit::Graphic { .. } => "graphic",
         Edit::Text { .. } => "text",
+        Edit::Plate { .. } => "text_box",
         Edit::SetProperty { .. } => "set_property",
         Edit::SetProperties { .. } => "set_properties",
         Edit::SwapLayers { .. } => "swap_layers",
@@ -1026,6 +1038,7 @@ impl KicadBloodPane {
             compact_inspector: false,
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
+            footprints: Default::default(),
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             assign: None,
@@ -1648,9 +1661,13 @@ impl KicadBloodPane {
         Ok(())
     }
     fn commit(&mut self, edits: Vec<Edit>) {
-        let result = self.apply(&edits).map(|_| ());
+        let result = self.apply(&edits);
         let done = result.is_ok();
-        self.say(result);
+        let made = result.as_deref().map(<[u64]>::to_vec).unwrap_or_default();
+        self.say(result.map(|_| ()));
+        if let Err(e) = self.go_on(&edits, &made) {
+            self.message = Some(e);
+        }
         // Its copper is as before until it is filled again.
         if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
             if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
@@ -1765,6 +1782,8 @@ impl KicadBloodPane {
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
+        sheet.tools.grid = self.ui.status_bar.grid_mm;
+        sheet.tools.follow_layer();
         sheet.view.mil = self.ui.status_bar.use_mils;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
@@ -1845,10 +1864,10 @@ impl KicadBloodPane {
             Mode::Zone if sheet.tools.zone.keepout.is_some() => ToolKind::RuleArea,
             Mode::Zone | Mode::ZoneFrom { .. } => ToolKind::DrawZone,
             Mode::Graphic(_) => ToolKind::DrawGraphic,
-            Mode::Text(_) => ToolKind::PlaceText,
+            Mode::Text(_) | Mode::Plate(..) => ToolKind::PlaceText,
             Mode::Label { .. } => ToolKind::Label,
             Mode::Sheet { .. } | Mode::SheetPin { .. } => ToolKind::Sheet,
-            Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
+            Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
@@ -1894,12 +1913,12 @@ impl KicadBloodPane {
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
 
-        let shown = self.ui.properties.selected.as_ref().map(|s| (s.id, s.selection_count));
+        let shown = self.ui.properties.selected.as_ref().is_some_and(|s| s.selection.iter().eq(&sheet.tools.selection));
         let first = sheet.tools.selection.first().copied();
-        let changed = shown != first.map(|id| (id, sheet.tools.selection.len())) || sheet.stale;
+        let changed = !(shown || first.is_none() && self.ui.properties.selected.is_none()) || sheet.stale;
         if changed && turn.is_some() {
             let edited = std::mem::take(&mut sheet.stale);
-            match first.map(|id| (id, sheet.doc.properties(id))) {
+            match first.map(|id| (id, several::fields(sheet))) {
                 None => self.ui.properties.clear(),
                 Some((id, Ok(fields))) => {
                     let title = fields.iter().find(|f| f.0 == "Reference").map_or(String::new(), |f| f.1.clone());
@@ -1909,6 +1928,7 @@ impl KicadBloodPane {
                             kind: heading(&fields),
                             title,
                             selection_count: sheet.tools.selection.len(),
+                            selection: sheet.tools.selection.iter().copied().collect(),
                         },
                         fields
                             .into_iter()
@@ -2265,6 +2285,13 @@ impl KicadBloodPane {
         self.sync();
         cx.notify();
     }
+    /// The sizes in Board Setup for new texts and lines, as they are now.
+    fn board_sizes(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        sheet.tools.dimensions = dimensions::Style::of(sheet.doc.path());
+        sheet.tools.follow_layer();
+        Ok(())
+    }
     fn set_option(&mut self, option: &Opt, value: &str) {
         let result = self.sheet().and_then(|s| option.set(&mut s.tools, value));
         self.say(result);
@@ -2329,7 +2356,7 @@ impl KicadBloodPane {
             }
             Ask::Property { id, fields, index } => {
                 if fields[index].1 != value {
-                    self.commit(vec![Edit::SetProperty { id, key: fields[index].0.clone(), value }]);
+                    self.set_property(id, fields[index].0.clone(), value);
                 }
                 return;
             }
@@ -2522,11 +2549,7 @@ impl KicadBloodPane {
                     let value = prompt.answer();
                     let mut fields = fields;
                     if fields[index].1 != value {
-                        self.commit(vec![Edit::SetProperty {
-                            id,
-                            key: fields[index].0.clone(),
-                            value: value.clone(),
-                        }]);
+                        self.set_property(id, fields[index].0.clone(), value.clone());
                         fields[index].1 = value;
                     }
                     let index = (index + 1) % fields.len();
@@ -2675,7 +2698,22 @@ impl KicadBloodPane {
             Sheet => self.ask_sheet()?,
             SheetPin => self.ask_sheet_pin()?,
             AllSheetPins => self.all_sheet_pins()?,
-            Text => self.ask(Ask::Text, ""),
+            NextUnit => self.place_next_unit()?,
+            Text => {
+                self.board_sizes()?;
+                self.ask(Ask::Text, "");
+            }
+            TextBox | Table | Barcode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Open a board first".into());
+                }
+                self.board_sizes()?;
+                match command {
+                    Table => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Table, String::new())),
+                    TextBox => self.ask(Ask::Option(Opt::Written(Some(Plate::TextBox))), ""),
+                    _ => self.ask(Ask::Option(Opt::Written(Some(Plate::Barcode))), ""),
+                }
+            }
             Place => {
                 self.sheet()?;
                 if self.mode() == EditorMode::Schematic {
@@ -2778,7 +2816,7 @@ impl KicadBloodPane {
             None => None,
         };
         let cursor = sheet.view.cursor.unwrap_or_default();
-        let style = (command == Dimension).then(|| dimensions::Style::of(sheet.doc.path()));
+        let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -2826,7 +2864,11 @@ impl KicadBloodPane {
                 tools.zone.keepout = (command == RuleArea).then(|| tools.zone.keepout.take().unwrap_or_else(Keepout::default));
                 tools.set_mode(Mode::Zone);
             }
-            Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
+            Line => {
+                tools.dimensions = style.unwrap_or_default();
+                tools.follow_layer();
+                tools.set_mode(Mode::Graphic(GraphicKind::Line));
+            }
             Measure => tools.set_mode(Mode::Measure),
             Dimension => {
                 tools.dimensions = style.unwrap_or_default();
@@ -3005,7 +3047,7 @@ impl KicadBloodPane {
             }
             UiAction::SetProperty { item_id, key, value } => {
                 let value = value.display(false);
-                self.commit(vec![Edit::SetProperty { id: item_id, key, value }]);
+                self.set_property(item_id, key, value);
             }
             UiAction::HighlightNet(ref net) => {
                 let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
@@ -3015,6 +3057,7 @@ impl KicadBloodPane {
                 self.say(result);
             }
             UiAction::EditProperty { item_id, key, value } => {
+                let value = if value == several::DIFFERENT { String::new() } else { value };
                 let ask = Ask::Property { id: item_id, fields: vec![(key, value.clone())], index: 0 };
                 self.ask(ask, value);
             }
@@ -3894,6 +3937,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.sheet" => Command::Sheet,
         "tool.sheet_pin" => Command::SheetPin,
         "tool.sheet_pins" => Command::AllSheetPins,
+        "tool.next_unit" => Command::NextUnit,
         "tool.bus" => Command::Bus,
         "tool.route" => Command::Route,
         "tool.route_pair" => Command::RoutePair,
@@ -3906,6 +3950,9 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.fill_zones" => Command::FillZones,
         "tool.graphic" => Command::Line,
         "tool.text" => Command::Text,
+        "tool.text_box" => Command::TextBox,
+        "tool.table" => Command::Table,
+        "tool.barcode" => Command::Barcode,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,
@@ -4298,7 +4345,7 @@ impl Render for KicadBloodPane {
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
-                d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, theme, &cb_sym))
+                d.child(symbol_browser::render_symbol_browser(&self.symbol_browser, self.footprint_views(theme, cx), theme, &cb_sym))
             })
             .when(self.annotate_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
@@ -4332,6 +4379,7 @@ impl KicadBloodPane {
         let root = self.schematic_root_path();
         let rest = self.symbol_browser.load_libraries(root.as_deref().and_then(Path::parent));
         self.symbol_browser.open(power_only);
+        self.read_footprints(cx);
         if rest.is_empty() {
             return;
         }
@@ -4341,6 +4389,7 @@ impl KicadBloodPane {
             let _ = this.update(cx, |this, cx| {
                 this.symbol_browser.reading = false;
                 this.symbol_browser.add(symbols);
+                this.fit_footprints();
                 cx.notify();
             });
         }).detach();
@@ -4361,7 +4410,7 @@ impl KicadBloodPane {
             }
             "enter" => {
                 if let Some(sym) = self.symbol_browser.selected_symbol().cloned() {
-                    self.use_symbol(sym.lib_id);
+                    self.use_symbol(sym.lib_id, self.chosen_part());
                 }
             }
             "down" if count > 0 => {
@@ -4372,6 +4421,9 @@ impl KicadBloodPane {
                 let prev = (self.symbol_browser.selected_idx + count - 1) % count;
                 self.symbol_browser.select_index(prev);
             }
+            "left" => self.footprints.step(-1),
+            "right" => self.footprints.step(1),
+            "tab" => self.symbol_browser.next_unit(),
             "backspace" => {
                 let mut q = self.symbol_browser.query.clone();
                 q.pop();
@@ -4384,6 +4436,7 @@ impl KicadBloodPane {
                 }
             }
         }
+        self.fit_footprints();
         cx.notify();
     }
 
@@ -4472,13 +4525,15 @@ impl KicadBloodPane {
                 self.symbol_browser.preview_lib_id = None;
                 self.symbol_browser.refresh_preview();
             }
+            SymbolBrowserAction::AllUnits => self.symbol_browser.one_unit = !self.symbol_browser.one_unit,
             SymbolBrowserAction::PlaceSymbol { lib_id, .. } => {
-                self.use_symbol(lib_id);
+                self.use_symbol(lib_id, self.chosen_part());
             }
             SymbolBrowserAction::QuickPower(rail) => {
-                self.use_symbol(format!("power:{rail}"));
+                self.use_symbol(format!("power:{rail}"), Default::default());
             }
         }
+        self.fit_footprints();
         cx.notify();
     }
 

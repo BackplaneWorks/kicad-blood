@@ -1490,6 +1490,20 @@ priv fn collapsed(geo: pcbnew.geom.Geo, cache: pcbnew.geom.Span, width: i64) -> 
     false
 }
 
+// EDA_SHAPE::getPosition reports the centre of a drawn arc.
+// A dimension is anchored by the first measured point, independently
+// of the position of its label.
+priv fn drawing_anchor(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
+    let it = b.items[i]
+    if it.kind == .Shape {
+        let shape = b.shapes[it.sub]
+        if shape.oval != NONE { return it.mid }
+        if shape.form == .Arc && pcbnew.geom.arc_center(it.at,it.mid,it.end) is .Some(c) { return c.0 }
+    }
+    if it.kind == .Dimension && b.texts[it.sub].dimension is .Some(t) { return pcbnew.dimension.origin(t) }
+    it.at
+}
+
 priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     for i in on {
@@ -1498,7 +1512,7 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
             if b.shapes[it.sub].filled { continue }
             let l = low(it.layers)
             let f = pcbnew.rules.find(r, b, .LineWidth, i, NONE, l)
-            range(mut log, run, s, b, "line_width", i, f, it.width, it.width, it.at, l)
+            range(mut log, run, s, b, "line_width", i, f, it.width, it.width, drawing_anchor(b,i), l)
             continue
         }
         if !(it.kind is .Text | .Field | .TextBox | .Dimension) { continue }
@@ -1532,6 +1546,14 @@ priv fn drill_span(it: pcbnew.board.Item) -> pcbnew.geom.Span {
     pcbnew.geom.Span { first:it.machined_hole,len:1 }
 }
 
+// The drill provider queries mechanical vias in board order before
+// footprint pads. Laser vias are targets only. UUID ordering applies to
+// reported items, after the provider has picked the marker and rule A/B.
+priv fn drill_pass(b: pcbnew.board.Board, it: pcbnew.board.Item) -> u64 {
+    if it.kind != .Via { return 1 }
+    if b.vias[it.sub].kind == .Micro { 2 } else { 0 }
+}
+
 priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let worst = s.far.drill
     for seed in on {
@@ -1549,14 +1571,17 @@ priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
                 // KiCad only starts from vias that are not micro vias.
                 if b.vias[it.sub].kind == .Micro && b.vias[o.sub].kind == .Micro { continue }
             }
-            let c = pcbnew.geom.mid(it.ha, it.hb)
-            if pcbnew.geom.norm(c, pcbnew.geom.mid(o.ha, o.hb)) < EPS.to_f64() {
+            let x = drill_pass(b,it)
+            let y = drill_pass(b,o)
+            let (a,z) = if x < y || (x == y && i < j) { (i,j) } else { (j,i) }
+            let c = pcbnew.geom.mid(b.items[a].ha, b.items[a].hb)
+            if pcbnew.geom.norm(c, pcbnew.geom.mid(b.items[z].ha, b.items[z].hb)) < EPS.to_f64() {
                 add(mut log, b, s, both("holes_co_located", i, j, c, 64))
                 continue
             }
             let d = pcbnew.geom.gap(b.geo, drill_span(it), drill_span(o), worst).d
             if d == pcbnew.geom.FAR { continue }
-            let f = pcbnew.rules.find(s.rules, b, .HoleToHole, i, j, 64)
+            let f = pcbnew.rules.find(s.rules, b, .HoleToHole, a, z, 64)
             let m = f.min ?? 0
             if f.severity != .Ignore && d.to_i64() < std.num.max(0, m - EPS) {
                 let v = both("hole_to_hole", i, j, c, 64)
@@ -1573,6 +1598,11 @@ priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
 priv fn hit(h: pcbnew.geom.Hit, clearance: i64) -> bool {
     let least: i64 = std.num.max(0i64, clearance - EPS)
     h.d == 0.0 || h.d < least.to_f64()
+}
+
+/// The point KiCad marks where `i` and `j` come closer than `clearance`, given their copper or holes.
+priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit) -> pcbnew.geom.P {
+    pcbnew.parts.marker(b, i, x, j, y, std.num.max(0i64, clearance - EPS)) ?? h.at
 }
 
 /// Net tie pads let their own net run up to the pad.
@@ -1721,6 +1751,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
             }
             let h = wire_gap(b, i, j, sx, sy, c)
             if h.d < pcbnew.geom.FAR && hit(h, c) {
+                h.at = marked(b, i, sx, j, sy, c, h)
                 if (nx != NONE && nx != 0 && tied(b, nx, layer, h.at, j)) || (ny != NONE && ny != 0 && tied(b, ny, layer, h.at, i)) {
                     // Allowed by the net tie.
                 } else {
@@ -1746,9 +1777,10 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         let f = pcbnew.rules.find(r, b, .HoleClearance, q, p, layer)
         if f.severity == .Ignore { continue }
         let c = f.min ?? 0
-        let h = pcbnew.geom.gap(b.geo, if turn == 0 { sx } else { sy }, physical_bore(b,q,layer), c)
+        let own = if turn == 0 { sx } else { sy }
+        let h = pcbnew.geom.gap(b.geo, own, physical_bore(b,q,layer), c)
         if h.d < pcbnew.geom.FAR && hit(h, c) {
-            let v = both("hole_clearance", p, q, h.at, layer)
+            let v = both("hole_clearance", p, q, marked(b, p, own, q, physical_bore(b,q,layer), c, h), layer)
             v.actual = h.d.to_i64()
             v.limit = c
             v.rule = f.rule
@@ -1813,7 +1845,9 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
         let c = f.min ?? 0
         if f.severity != .Ignore && c > 0 {
             let h = pcbnew.geom.gap(b.geo, sx, sy, c)
-            if h.d < pcbnew.geom.FAR && hit(h, c) && !tied(b, x.net, layer, h.at, j) {
+            let close = h.d < pcbnew.geom.FAR && hit(h, c)
+            if close { h.at = marked(b, i, sx, j, sy, c, h) }
+            if close && !tied(b, x.net, layer, h.at, j) {
                 let short = h.d < 1.0 && x.net != 0 && ny != 0
                 let v = both(if short { "shorting_items" } else { "clearance" }, i, j, h.at, layer)
                 v.actual = h.d.to_i64()
@@ -1829,11 +1863,16 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let c = f.min ?? 0
     if f.severity == .Ignore || c <= 0 { return }
     let a = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: x.at }
+    let first = true
     if pads && y.hr > 0 && lit_x { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
-    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y { a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c) }
+    if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y {
+        a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c)
+        first = false
+    }
     if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
-        let v = both("hole_clearance", i, j, a.at, layer)
+        let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a) }
+        let v = both("hole_clearance", i, j, at, layer)
         v.actual = a.d.to_i64()
         v.limit = c
         v.rule = f.rule
@@ -1877,7 +1916,8 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                 let h = pcbnew.geom.gap(b.geo, shape(s, b, i, layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
                     let short = cut_out && h.d == 0.0 && net != NONE
-                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, h.at, layer)
+                    let at = marked(b, i, shape(s, b, i, layer), z, fill, c, h)
+                    let v = both(if short { "shorting_items" } else { "clearance" }, i, z, at, layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -1891,7 +1931,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             if f.severity != .Ignore && c > 0 {
                 let h = pcbnew.geom.gap(b.geo, physical_bore(b,i,layer), fill, c)
                 if h.d < pcbnew.geom.FAR && hit(h, c) {
-                    let v = both("hole_clearance", i, z, h.at, layer)
+                    let v = both("hole_clearance", i, z, marked(b, i, physical_bore(b,i,layer), z, fill, c, h), layer)
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = f.rule
@@ -2185,7 +2225,7 @@ priv fn courtyards(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
         if it.kind != .Footprint { continue }
         let f = it.fp
         if r.bad_courtyard[f] > 0 {
-            for _ in 0..r.bad_courtyard[f] { add(mut log, b, s, single("malformed_courtyard", i, it.at, 64)) }
+            for gap in courtyard_gaps(b,f) { add(mut log, b, s, single("malformed_courtyard", i, gap, 64)) }
         } else if pcbnew.outline.is_empty(r.front[f]) && pcbnew.outline.is_empty(r.back[f]) && !b.fps[f].allow_missing_courtyard {
             add(mut log, b, s, single("missing_courtyard", i, it.at, 64))
         }
@@ -2206,7 +2246,7 @@ priv fn courtyards(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.
                 if q.severity == .Ignore || c < 0 { continue }
                 let h = pcbnew.outline.between(b.geo, c1, c2, c)
                 if h.d == 0.0 || h.d < c.to_f64() {
-                    let v = both("courtyards_overlap", pair.0, pair.1, h.at, if side == 0 { 31 } else { 29 })
+                    let v = both("courtyards_overlap", pair.0, pair.1, yard_location(b.geo,c1,c2,h.at), if side == 0 { 31 } else { 29 })
                     v.actual = h.d.to_i64()
                     v.limit = c
                     v.rule = q.rule
@@ -2291,7 +2331,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     for i in on {
         let it = b.items[i]
         if ((it.kind is .Text | .Field | .TextBox | .Dimension) || it.plotted_annotation) && !pcbnew.board.is_cell(b, i) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
-            add(mut log, b, s, single("text_on_edge_cuts", i, it.at, pcbnew.board.EDGE))
+            add(mut log, b, s, single("text_on_edge_cuts", i, drawing_anchor(b,i), pcbnew.board.EDGE))
         }
         if it.kind == .Zone {
             let z = b.zones[it.sub]
@@ -2988,8 +3028,13 @@ priv fn tie_pair(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
 
 // ---- thermal reliefs ----
 
+// VECTOR2I division rounds halfway coordinates away from zero.
+priv fn spoke_marker(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    pcbnew.geom.pt(pcbnew.geom.round((a.x + b.x).to_f64() / 2.0), pcbnew.geom.round((a.y + b.y).to_f64() / 2.0))
+}
+
 /// Points where a fill outline crosses the ring.
-priv fn crossings(b: pcbnew.board.Board, f: pcbnew.geom.Prim, ring: [pcbnew.geom.P], bb: pcbnew.geom.Box2) -> u64 {
+priv fn crossings(b: pcbnew.board.Board, f: pcbnew.geom.Prim, ring: [pcbnew.geom.P], bb: pcbnew.geom.Box2) -> Vec<pcbnew.geom.P> {
     let seen: Vec<pcbnew.geom.P> = []
     for e in 0..f.len {
         let u = b.geo.pts[f.first + e]
@@ -3001,7 +3046,7 @@ priv fn crossings(b: pcbnew.board.Board, f: pcbnew.geom.Prim, ring: [pcbnew.geom
             if pcbnew.geom.seg_cross(u, v, c, d) is .Some(p) { if !seen.contains(p) { seen.push(p) } }
         }
     }
-    seen.len()
+    seen
 }
 
 priv fn in_ring(ring: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
@@ -3066,17 +3111,28 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                 for q in ring { bb = pcbnew.geom.box_add(bb, q, 0) }
                 let spokes: u64 = 0
                 let lone: u64 = 0
+                let marker = it.at
+                let last: u64 = 0
                 for f in hits {
                     if s.fills[f].item != z { continue }
                     // An island on a net with no pad in its cluster is orphaned, which KiCad lists apart.
-                    let k = crossings(b, b.geo.prims[s.fills[f].span.first], ring, bb)
+                    let points = crossings(b, b.geo.prims[s.fills[f].span.first], ring, bb)
+                    let k = points.len()
                     if k < 2 { continue }
-                    if s.links.near[n + f].len() == 1 && s.rooted[s.links.root[n + f]] { lone += k / 2 } else { spokes += k / 2 }
+                    if s.links.near[n + f].len() == 1 && s.rooted[s.links.root[n + f]] {
+                        // KiCad keeps the first crossing pair of the last isolated
+                        // outline in fill order, independent of spatial query order.
+                        if f >= last {
+                            last = f
+                            marker = spoke_marker(points[0], points[1])
+                        }
+                        lone += k / 2
+                    } else { spokes += k / 2 }
                 }
                 if spokes == 0 && lone == 0 { continue }
                 if p.spokes > 0 {
                     if spokes < p.spokes {
-                        let v = both("starved_thermal", z, i, it.at, layer)
+                        let v = both("starved_thermal", z, i, marker, layer)
                         v.actual = spokes.to_i64()
                         v.limit = p.spokes.to_i64()
                         v.rule = need.rule
@@ -3098,9 +3154,9 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
                         }
                     }
                 }
-                if spokes == 0 { spokes = lone }
+                if spokes == 0 { spokes = lone; marker = it.at }
                 if spokes >= least.to_u64() { continue }
-                let v = both("starved_thermal", z, i, it.at, layer)
+                let v = both("starved_thermal", z, i, marker, layer)
                 v.actual = spokes.to_i64()
                 v.limit = least
                 v.rule = need.rule

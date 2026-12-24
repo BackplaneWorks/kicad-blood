@@ -1012,19 +1012,20 @@ priv fn span_on(it: pcbnew.board.Item, mask: u64) -> pcbnew.geom.Span {
 priv fn traced(b: pcbnew.board.Board, idx: Index, i: u64) -> bool {
     let it = b.items[i]
     if it.kind == .Via && b.vias[it.sub].ends_only { return false }
-    let ring = span_on(it, idx.layer)
+    // Its own ring is what is in question, so KiCad asks for its hole alone (flashingFor).
+    if it.hole.len == 0 { return false }
     for j in kicad_geom.query(idx.tree, bounds(it.bb)) {
         let o = b.items[j]
         if j == i || o.net != it.net || (o.layers & idx.layer) == 0 { continue }
         if it.fp != pcbnew.board.NONE && it.fp == o.fp { continue }
         if o.kind == .Track || o.kind == .Arc {
-            if pcbnew.geom.gap(b.geo, ring, span_on(o, idx.layer), 0).d == 0.0 { return true }
+            if pcbnew.geom.gap(b.geo, it.hole, span_on(o, idx.layer), 0).d == 0.0 { return true }
             continue
         }
         if o.kind != .Pad && o.kind != .Via { continue }
         if it.kind == .Pad && o.kind == .Pad && b.pads[o.sub].remove_unused { continue }
         let theirs = if conditional(b, j, idx.layer_id) && !zone_reaches(b, idx, j) { o.hole } else { span_on(o, idx.layer) }
-        if it.hole.len > 0 && theirs.len > 0 && pcbnew.geom.gap(b.geo, it.hole, theirs, 0).d == 0.0 { return true }
+        if theirs.len > 0 && pcbnew.geom.gap(b.geo, it.hole, theirs, 0).d == 0.0 { return true }
     }
     false
 }
@@ -1437,11 +1438,12 @@ priv fn pourings(b: pcbnew.board.Board, done: Vec<RefillDone>) -> Vec<pcbnew.drc
     out
 }
 
-priv fn islands_to_drop(b: pcbnew.board.Board, one: RefillDone, lone: Vec<bool>) -> Set<u64> {
+/// `alone`: it was all islands when first poured.
+priv fn islands_to_drop(b: pcbnew.board.Board, one: RefillDone, lone: Vec<bool>, alone: bool) -> Set<u64> {
     let z = b.zones[one.task.zone_sub]
     let dropped: Set<u64> = Set.new()
-    // A layer that is all islands is an unconnected pour, and stays.
-    if b.items[one.task.item].net != 0 && (z.island_mode == 0 || z.island_mode == 2) && lone.contains(false) {
+    // A layer that is all islands from the start is an unconnected pour, and stays.
+    if b.items[one.task.item].net != 0 && (z.island_mode == 0 || z.island_mode == 2) && (!alone || lone.contains(false)) {
         for i in 0..one.pours.len() {
             if !lone[i] { continue }
             if z.island_mode == 2 {
@@ -1457,11 +1459,11 @@ priv fn islands_to_drop(b: pcbnew.board.Board, one: RefillDone, lone: Vec<bool>)
 /// Takes out the islands of this round and tells which fills to pour again:
 /// those that lost or regained some, and the lower zones next to them.
 /// `winners` is left with the copper that stands.
-priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, done: Vec<RefillDone>, lone: Vec<Vec<bool>>, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> Vec<u64> {
+priv fn settle(b: pcbnew.board.Board, r: pcbnew.rules.Rules, done: Vec<RefillDone>, lone: Vec<Vec<bool>>, alone: Vec<bool>, mut gone: Vec<Set<u64>>, mut winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>>) -> Vec<u64> {
     let changed: Vec<u64> = []
     for k in 0..done.len() {
         let one = done[k]
-        let dropped = islands_to_drop(b, one, lone[k])
+        let dropped = islands_to_drop(b, one, lone[k], alone[k])
         let rings = if dropped.is_empty() { one.rings.clone() } else { without(one, dropped) }
         gone[k] = move dropped
         let stands = match winners[one.task.layer_slot][one.task.zone_sub] {
@@ -1578,12 +1580,16 @@ pub fn refill_board_serial(
     let decided = ringed(b, plan.active_layers, layer_indices)
     let gone: Vec<Set<u64>> = []
     for _ in done { gone.push(Set.new()) }
-    for _ in 0..MOST_ROUNDS {
+    let alone: Vec<bool> = []
+    // What the last round pours loses its islands too.
+    for round in 0..MOST_ROUNDS + 1 {
         let search = pcbnew.drc.island_search(decided, r, pourings(b, done))
         let found: Vec<Vec<u64>> = []
         for node in search.nodes { found.push(pcbnew.drc.island_contacts(search, node)) }
-        let redo = settle(b, r, done, pcbnew.drc.islands_of(search, found), mut gone, mut layer_winners)
-        if redo.is_empty() { break }
+        let lone = pcbnew.drc.islands_of(search, found)
+        if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
+        let redo = settle(b, r, done, lone, alone, mut gone, mut layer_winners)
+        if redo.is_empty() || round == MOST_ROUNDS { break }
         for k in redo {
             let t = done[k].task.clone()
             done[k] = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true, done[k].stage)
@@ -1765,6 +1771,8 @@ priv struct Poured {
     gone: Vec<Set<u64>>
     /// The board with every unused ring decided.
     decided: Option<pcbnew.board.Board>
+    /// Which were all islands when first poured.
+    alone: Vec<bool> = []
 }
 
 priv fn pour_all(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>) -> Poured needs { std.tasks.Tasks } {
@@ -1782,37 +1790,55 @@ priv fn pour_all(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>)
         for _ in b.zones { w.push(.None) }
         layer_winners.push(move w)
     }
-    let done: Vec<RefillDone> = []
-    for prio in plan.priorities {
-        let tier_tasks: Vec<RefillTask> = []
-        for t in plan.tasks {
-            if t.priority == prio { tier_tasks.push(t.clone()) }
-        }
-        // Longest-Processing-Time-first (largest zone bbox area first) avoids tail stragglers.
-        tier_tasks.sort_by { a, b => b.bbox_area.cmp(a.bbox_area).then(a.order.cmp(b.order)) }
-        let tier_done = std.tasks.par_map_dynamic(tier_tasks, 1, |t: RefillTask| -> RefillDone {
-            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, false, .None)
-        })
-        for one in tier_done {
-            layer_winners[one.task.layer_slot][one.task.zone_sub] = .Some(one.rings.clone())
-            done.push(one.clone())
-        }
+    // Zones mind only others on their layer, so each layer goes through its priorities on its own, the longest first.
+    let slots: Vec<(u64, i64)> = []
+    for slot in 0..plan.active_layers.len() {
+        let work: i64 = 0
+        for t in plan.tasks { if t.layer_slot == slot { work += t.bbox_area / 1000000 } }
+        slots.push((slot, work))
     }
+    slots.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    let by_layer = std.tasks.par_map_dynamic(slots, 1, |one: (u64, i64)| -> Vec<RefillDone> {
+        let poured: Vec<RefillDone> = []
+        let winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+        for _ in b.zones { winners.push(.None) }
+        for prio in plan.priorities {
+            let tier: Vec<RefillTask> = []
+            for t in plan.tasks { if t.priority == prio && t.layer_slot == one.0 { tier.push(t.clone()) } }
+            if tier.is_empty() { continue }
+            tier.sort_by { a, b => b.bbox_area.cmp(a.bbox_area).then(a.order.cmp(b.order)) }
+            let made = std.tasks.par_map_dynamic(tier, 1, |t: RefillTask| -> RefillDone { run_refill_task(b, r, layer_indices[one.0], winners, t, false, .None) })
+            for each in made {
+                winners[each.task.zone_sub] = .Some(each.rings.clone())
+                poured.push(each.clone())
+            }
+        }
+        poured
+    })
+    let done: Vec<RefillDone> = []
+    for poured in by_layer { for one in poured {
+        layer_winners[one.task.layer_slot][one.task.zone_sub] = .Some(one.rings.clone())
+        done.push(one.clone())
+    } }
     let decided = ringed(b, plan.active_layers, layer_indices)
     let gone: Vec<Set<u64>> = []
     for _ in done { gone.push(Set.new()) }
-    for _ in 0..MOST_ROUNDS {
+    let alone: Vec<bool> = []
+    // What the last round pours loses its islands too.
+    for round in 0..MOST_ROUNDS + 1 {
         let search = pcbnew.drc.island_search(decided, r, pourings(b, done))
         let found = std.tasks.par_map_dynamic(search.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(search, node) })
-        let redo = settle(b, r, done, pcbnew.drc.islands_of(search, found), mut gone, mut layer_winners)
-        if redo.is_empty() { break }
+        let lone = pcbnew.drc.islands_of(search, found)
+        if round == 0 { for row in lone { alone.push(!row.contains(false)) } }
+        let redo = settle(b, r, done, lone, alone, mut gone, mut layer_winners)
+        if redo.is_empty() || round == MOST_ROUNDS { break }
         let fresh = std.tasks.par_map_dynamic(redo, 1, |k: u64| -> RefillDone {
             let t = done[k].task.clone()
             run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true, done[k].stage)
         })
         for i in 0..redo.len() { done[redo[i]] = fresh[i].clone() }
     }
-    Poured { done: move done, gone: move gone, decided: .Some(move decided) }
+    Poured { done: move done, gone: move gone, decided: .Some(move decided), alone: move alone }
 }
 
 /// A teardrop of a refilled board with its own copper.
@@ -1862,7 +1888,7 @@ pub fn refill_rebuilt(b: pcbnew.board.Board, project: str, dru: str) -> Option<R
             let found = std.tasks.par_map_dynamic(again.nodes, 64, |node: u64| -> Vec<u64> { pcbnew.drc.island_contacts(again, node) })
             let lone = pcbnew.drc.islands_of(again, found)
             for k in 0..done.len() {
-                let more = islands_to_drop(on, done[k], lone[k])
+                let more = islands_to_drop(on, done[k], lone[k], all.alone[k])
                 // `done` has lost the earlier islands; count the pieces of the full pour.
                 let at: u64 = 0
                 for i in 0..all.done[k].pours.len() {

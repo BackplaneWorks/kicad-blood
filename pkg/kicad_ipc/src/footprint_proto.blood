@@ -469,7 +469,8 @@ pub fn fp_apply_proto(old_sexpr: str, msg: [u8]) -> Option<str> {
             out = rotate_fp_children_angles(out, ndeg - cur_deg)
         }
         if nx != cur_x || ny != cur_y || ndeg != cur_deg {
-            out = transform_fp_render_caches(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg))
+            let .Some(updated) = transform_fp_world_children(out, cur_x, cur_y, nx, ny, norm180(ndeg - cur_deg)) else { return .None }
+            out = move updated
         }
     }
 
@@ -583,19 +584,28 @@ priv fn drop_fp_render_caches(sexpr: str) -> str {
     o.to_str() ?? sexpr.clone()
 }
 
-/// Rigidly transform every board-coordinate `(render_cache ...)` polygon inside footprint
-/// text/property children when the footprint moves from `(old_x, old_y)` to `(new_x, new_y)`
-/// and rotates CCW by `delta_deg` (in KiCad's y-down board frame).
-priv fn transform_fp_render_caches(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64) -> str {
-    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return sexpr.clone() }
-    if nodes.is_empty() || !nodes[0].list { return sexpr.clone() }
+/// Transform barcode poses and saved glyphs, both stored in board coordinates.
+/// Rotate about the old anchor before translating to the new one.
+priv fn transform_fp_world_children(sexpr: str, old_x: i64, old_y: i64, new_x: i64, new_y: i64, delta_deg: f64) -> Option<str> {
+    let nodes = kicad_sexpr.parse(sexpr) catch { _ => return .None }
+    if nodes.is_empty() || !nodes[0].list { return .None }
     let (c, s) = fp_cos_sin(delta_deg)
     let spans: Vec<(u64, u64, str)> = []
     let j: u64 = 2
     while j < nodes[0].after {
         if nodes[j].list {
             let h = head(sexpr, nodes, j)
-            if h == "property" || h == "fp_text" {
+            if h == "barcode" {
+                let raw = sexpr[nodes[j].start..nodes[j].end]
+                let code = raw.clone()
+                if delta_deg != 0.0 {
+                    code = kicad_scene.rotated(code, fp_round_i64(delta_deg * 1_000_000.0), old_x, old_y, false, false) catch { _ => return .None }
+                }
+                if new_x != old_x || new_y != old_y {
+                    code = kicad_scene.moved(code, new_x - old_x, new_y - old_y, false) catch { _ => return .None }
+                }
+                spans.push((nodes[j].start, nodes[j].end, move code))
+            } else if h == "property" || h == "fp_text" {
                 let k = j + 2
                 while k < nodes[j].after {
                     if nodes[k].list && head(sexpr, nodes, k) == "render_cache" {
@@ -626,7 +636,7 @@ priv fn transform_fp_render_caches(sexpr: str, old_x: i64, old_y: i64, new_x: i6
         }
         j = nodes[j].after
     }
-    if spans.is_empty() { return sexpr.clone() }
+    if spans.is_empty() { return .Some(sexpr.clone()) }
     let o = std.bytes.Bytes.with_capacity(sexpr.len() + 64)
     let cur: u64 = 0
     for sp in spans {
@@ -637,7 +647,7 @@ priv fn transform_fp_render_caches(sexpr: str, old_x: i64, old_y: i64, new_x: i6
         }
     }
     if cur < sexpr.len() { o.push_str(sexpr[cur..sexpr.len()]) }
-    o.to_str() ?? sexpr.clone()
+    (try o.to_str()).ok()
 }
 
 priv fn negate_num_str(s: str) -> str {

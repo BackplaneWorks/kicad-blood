@@ -148,3 +148,97 @@ pub fn points(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.ge
     for p in flatten(real(a), real(b), real(c), real(d), error) { out.push(pcbnew.geom.pt(pcbnew.geom.round(p.x), pcbnew.geom.round(p.y))) }
     out
 }
+
+const NODES: [f64; 8] = [0.0950125098376374, 0.2816035507792590, 0.4580167776572274, 0.6178762444026438
+    0.7554044083550030, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499]
+const WEIGHTS: [f64; 8] = [0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767
+    0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541]
+
+priv fn Cubic.speed(k: Cubic, t: f64) -> f64 {
+    let s = 1.0 - t
+    let u = less(k.b, k.a)
+    let v = less(k.c, k.b)
+    let w = less(k.d, k.c)
+    let x = 3.0 * s * s * u.x + 6.0 * s * t * v.x + 3.0 * t * t * w.x
+    let y = 3.0 * s * s * u.y + 6.0 * s * t * v.y + 3.0 * t * t * w.y
+    std.f64.hypot(x, y)
+}
+
+/// Length from the start as far as `t`, by KiCad's sixteen-point rule.
+priv fn Cubic.length(k: Cubic, t: f64) -> f64 {
+    let half = t / 2.0
+    let sum = 0.0
+    for i in 0..8 { sum += WEIGHTS[i] * (k.speed(half - half * NODES[i]) + k.speed(half + half * NODES[i])) }
+    half * sum
+}
+
+priv fn Cubic.at_length(k: Cubic, want: f64, total: f64) -> f64 {
+    if want <= 0.0 { return 0.0 }
+    if want >= total { return 1.0 }
+    let lo = 0.0
+    let hi = 1.0
+    for _ in 0..24 {
+        let t = (lo + hi) / 2.0
+        if k.length(t) < want { lo = t } else { hi = t }
+    }
+    (lo + hi) / 2.0
+}
+
+/// The curve between two points along it, by length, or none when nothing is left.
+priv fn Cubic.within(k: Cubic, front: i64, rear: i64) -> Option<Cubic> {
+    if front <= 0 && rear <= 0 { return .Some(k) }
+    let total = k.length(1.0)
+    if total <= 0.0 || (front + rear).to_f64() >= total { return .None }
+    let t0 = k.at_length(front.to_f64(), total)
+    let t1 = k.at_length(total - rear.to_f64(), total)
+    if t1 <= t0 { return .None }
+    let part = k
+    if t1 < 1.0 {
+        let (head, _) = k.split(t1)
+        part = head
+    }
+    if t0 > 0.0 {
+        let (_, tail) = part.split(t0 / t1)
+        part = tail
+    }
+    .Some(part)
+}
+
+/// The way an ending at the start or the end of a curve points, in degrees. It leans along the chord over the
+/// part cut off for it, or over `flex` nanometres for an open arrow.
+pub fn outward(q: [pcbnew.geom.P; 4], front: i64, rear: i64, start: bool, flex: i64) -> f64 {
+    let k = Cubic { a: real(q[0]), b: real(q[1]), c: real(q[2]), d: real(q[3]) }
+    let tip = if start { k.a } else { k.d }
+    let v = less(tip, if start { k.b } else { k.c })
+    if k.within(front, rear) is .Some(part) {
+        let u = less(tip, if start { part.a } else { part.d })
+        if u.x != 0.0 || u.y != 0.0 { v = u }
+    }
+    if flex > 0 {
+        let total = k.length(1.0)
+        if total > 0.0 {
+            let far = std.f64.min(flex.to_f64(), total)
+            let (l, _) = k.split(k.at_length(if start { far } else { total - far }, total))
+            let u = less(tip, l.d)
+            if u.x != 0.0 || u.y != 0.0 { v = u }
+        }
+    }
+    std.f64.atan2(v.y, v.x) * 57.29577951308232
+}
+
+/// What is left of a curve once `front` and `rear` nanometres of it are cut off, or nothing.
+pub fn shortened(q: [pcbnew.geom.P; 4], front: i64, rear: i64, error: f64 = 5000.0) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    let k = Cubic { a: real(q[0]), b: real(q[1]), c: real(q[2]), d: real(q[3]) }
+    let .Some(part) = k.within(front, rear) else { return out }
+    // KiCad drops the fractions here, where a whole curve is rounded.
+    for p in flatten(part.a, part.b, part.c, part.d, error) { out.push(pcbnew.geom.pt(p.x.to_i64(), p.y.to_i64())) }
+    out
+}
+
+test "a curve is cut by length from both ends" {
+    let q = [pcbnew.geom.pt(0, 0), pcbnew.geom.pt(1000000, 0), pcbnew.geom.pt(2000000, 0), pcbnew.geom.pt(3000000, 0)]
+    let p = shortened(q, 500000, 1000000)
+    assert (p[0].x - 500000).abs() <= 1 && (p[p.len() - 1].x - 2000000).abs() <= 1
+    assert shortened(q, 2000000, 1000000).is_empty()
+}

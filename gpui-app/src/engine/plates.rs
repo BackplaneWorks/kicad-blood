@@ -1,8 +1,9 @@
 //! What stands on a board as a whole made of text: text boxes, tables, barcodes and targets. Their
 //! properties, and how they are seen from the other side.
 
-use super::board_edits::{flip_text, length, positive, yes};
+use super::board_edits::{flip_text, fresh, length, positive, yes};
 use super::*;
+use crate::editors::tools::Plate;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 
 const SORTS: [(&str, &str); 5] = [("qr", "QR code"), ("microqr", "Micro QR code"), ("datamatrix", "Data Matrix"), ("code39", "Code 39"), ("code128", "Code 128")];
@@ -263,6 +264,103 @@ pub(super) fn flip_footprint_table(table: &mut Sexpr) {
             row.reverse();
         }
     }
+}
+
+/// A new text box, table or barcode, as KiCad writes them. `ends` are its corners, the last one
+/// counting from the first; a table is cut into `cells`, columns by rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make(layer: &str, what: Plate, ends: [XY; 2], text: &str, height: f64, pen: f64, width: f64, cells: [usize; 2]) -> R<Sexpr> {
+    let [a, b] = ends;
+    for v in [a, b].concat() {
+        units(v)?;
+    }
+    if !(height > 0. && height.is_finite() && pen > 0. && pen.is_finite() && width >= 0. && width.is_finite()) {
+        return Err("Invalid text or line size".into());
+    }
+    let size = [(b[0] - a[0]).abs(), (b[1] - a[1]).abs()];
+    if size.iter().any(|s| *s < 1e-6) {
+        return Err("It has no size".into());
+    }
+    let a = [a[0].min(b[0]), a[1].min(b[1])];
+    let back = layer.starts_with("B.");
+    let pair = |key: &str, p: XY| list(key, p.map(num));
+    let line = || list("stroke", [list("width", [num(width)]), list("type", [atom("solid")])]);
+    // `GetLegacyTextMargin` for a text and a line of KiCad's own size.
+    let margins = || list("margins", [1.0025; 4].map(num));
+    let just = |sides: &[&str]| list("justify", sides.iter().copied().chain(back.then_some("mirror")).map(atom));
+    Ok(match what {
+        Plate::Barcode if text.is_empty() => return Err("A barcode needs a text".into()),
+        Plate::TextBox if text.is_empty() => return Err("The text is empty".into()),
+        Plate::Barcode => list(
+            "barcode",
+            [
+                list("at", [num(a[0] + size[0] / 2.), num(a[1] + size[1] / 2.), num(0.)]),
+                list("layer", [quote(layer)]),
+                pair("size", size),
+                list("text", [quote(text)]),
+                list("text_height", [num(height)]),
+                list("type", [atom("qr")]),
+                list("ecc_level", [atom("L")]),
+                list("hide", [atom("no")]),
+                list("knockout", [atom("no")]),
+                fresh(),
+            ],
+        ),
+        Plate::TextBox => list(
+            "gr_text_box",
+            [
+                quote(text),
+                pair("start", a),
+                pair("end", [a[0] + size[0], a[1] + size[1]]),
+                margins(),
+                list("layer", [quote(layer)]),
+                fresh(),
+                list("effects", [list("font", [pair("size", [height; 2]), list("thickness", [num(pen)])]), just(&["left", "top"])]),
+                list("border", [atom("yes")]),
+                line(),
+                list("knockout", [atom("no")]),
+            ],
+        ),
+        Plate::Table => {
+            let [across, down] = cells;
+            if across == 0 || down == 0 || across.saturating_mul(down) > 10_000 {
+                return Err("A table has from 1 to 10 000 cells".into());
+            }
+            let cell = [size[0] / across as f64, size[1] / down as f64];
+            let one = |i: usize| {
+                let (col, row) = ((i % across) as f64, (i / across) as f64);
+                let from = [a[0] + col * cell[0], a[1] + row * cell[1]];
+                list(
+                    "table_cell",
+                    [
+                        quote(""),
+                        pair("start", from),
+                        pair("end", [from[0] + cell[0], from[1] + cell[1]]),
+                        margins(),
+                        list("span", [atom("1"), atom("1")]),
+                        list("layer", [quote(layer)]),
+                        fresh(),
+                        list("effects", [list("font", [pair("size", [1.27; 2])]), just(&["left"])]),
+                        list("knockout", [atom("no")]),
+                    ],
+                )
+            };
+            let on = |key: &str| list(key, [atom("yes")]);
+            list(
+                "table",
+                [
+                    fresh(),
+                    list("layer", [quote(layer)]),
+                    list("column_count", [atom(&across.to_string())]),
+                    list("border", [on("external"), on("header"), line()]),
+                    list("separators", [on("rows"), on("cols"), line()]),
+                    list("column_widths", vec![num(cell[0]); across]),
+                    list("row_heights", vec![num(cell[1]); down]),
+                    list("cells", (0..across * down).map(one)),
+                ],
+            )
+        }
+    })
 }
 
 /// The rest of a flip from left to right, after the points and the layers.

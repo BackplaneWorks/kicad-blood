@@ -1,0 +1,519 @@
+namespace pcbnew.parts
+
+// Where KiCad puts the marker of two shapes that come too close. Its SHAPE::Collide has a routine of its own
+// for every pair of shapes, each with its own choice of point, so the shapes are named here as KiCad names them.
+
+/// SHAPE_RECT, SHAPE_CIRCLE, SHAPE_SIMPLE, SHAPE_SEGMENT and SHAPE_ARC, in the order the pairs are looked up.
+@derive(Copy, Eq)
+enum Make { Box, Disc, Ring, Stroke, Bend }
+
+/// A box runs from `a` to `z`, a disc has its centre in `a`; `w` is a radius for a disc and a full width otherwise.
+struct Body {
+    make: Make
+    a: pcbnew.geom.P
+    z: pcbnew.geom.P
+    w: i64 = 0
+    pts: Vec<pcbnew.geom.P> = []
+    q: Curve
+}
+
+/// How far apart, in whole nanometres rounded down, and the point reported.
+@derive(Copy)
+struct Touch { d: i64, at: pcbnew.geom.P }
+
+const NEVER: i64 = 9223372036854775807
+
+priv fn no_curve(a: pcbnew.geom.P, z: pcbnew.geom.P) -> Curve { Curve { a, m: a, z, c: a, r: 0.0 } }
+priv fn disc_body(c: pcbnew.geom.P, r: i64) -> Body { Body { make: .Disc, a: c, z: c, w: r, q: no_curve(c, c) } }
+priv fn stroke_body(a: pcbnew.geom.P, z: pcbnew.geom.P, w: i64) -> Body { Body { make: .Stroke, a, z, w, q: no_curve(a, z) } }
+priv fn ring_body(move pts: Vec<pcbnew.geom.P>) -> Body {
+    let a = pts[0]
+    Body { make: .Ring, a, z: a, pts, q: no_curve(a, a) }
+}
+/// A straight arc takes part as a stroke, as KiCad has it.
+priv fn bend_body(q: Curve) -> Body {
+    if q.a != q.z && q.straight() { return stroke_body(q.a, q.z, q.width) }
+    Body { make: .Bend, a: q.a, z: q.z, w: q.width, q }
+}
+
+priv fn root(v: i64) -> i64 {
+    let r = v.to_f64().sqrt().to_i64()
+    while r * r > v { r -= 1 }
+    while (r + 1) * (r + 1) <= v { r += 1 }
+    r
+}
+
+/// Does a squared distance count as a collision?
+priv fn near_enough(sq: i64, reach: i64) -> bool { sq == 0 || sq < reach * reach }
+
+/// SHAPE_LINE_CHAIN_BASE::PointInside.
+priv fn within_ring(pts: [pcbnew.geom.P], p: pcbnew.geom.P) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let odd = false
+    for i in 0..n {
+        let u = pts[i]
+        let v = pts[if i + 1 == n { 0 } else { i + 1 }]
+        if (u.y >= p.y) == (v.y >= p.y) { continue }
+        if p.x - u.x < rescale(v.x - u.x, p.y - u.y, v.y - u.y) { odd = !odd }
+    }
+    odd
+}
+
+/// Can the edge come within `reach` of the box around `a` and `b`?
+priv fn passes(u: pcbnew.geom.P, v: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> bool {
+    let m = reach + 2
+    std.num.max(u.x, v.x) >= std.num.min(a.x, b.x) - m && std.num.min(u.x, v.x) <= std.num.max(a.x, b.x) + m
+        && std.num.max(u.y, v.y) >= std.num.min(a.y, b.y) - m && std.num.min(u.y, v.y) <= std.num.max(a.y, b.y) + m
+}
+
+fn Body.corners(s: Body) -> Vec<pcbnew.geom.P> { [s.a, pcbnew.geom.pt(s.z.x, s.a.y), s.z, pcbnew.geom.pt(s.a.x, s.z.y)] }
+fn Body.holds(s: Body, p: pcbnew.geom.P) -> bool { p.x >= s.a.x && p.x <= s.z.x && p.y >= s.a.y && p.y <= s.z.y }
+
+priv fn counted(best: Touch, reach: i64) -> Option<Touch> {
+    if best.d == 0 || best.d < reach { .Some(best) } else { .None }
+}
+
+priv fn thinner(t: Option<Touch>, half: i64) -> Option<Touch> {
+    let .Some(h) = t else { return .None }
+    .Some(Touch { d: std.num.max(0, h.d - half), at: h.at })
+}
+
+/// SHAPE_CIRCLE::Collide with a bare segment.
+priv fn disc_line(c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    let p = foot(a, b, c, false)
+    let sq = square(pcbnew.geom.sub(p, c))
+    if !near_enough(sq, reach + r) { return .None }
+    if sq == 0 {
+        for x in line_circle(c, r, a, b) { if away(a, b, x) <= 3 { return .Some(Touch { d: 0, at: x }) } }
+    }
+    .Some(Touch { d: std.num.max(0, root(sq) - r), at: p })
+}
+
+/// SHAPE_RECT::Collide with a bare segment.
+priv fn box_line(s: Body, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    for p in [a, b] { if s.holds(p) { return .Some(Touch { d: 0, at: p }) } }
+    let v = [s.a, pcbnew.geom.pt(s.a.x, s.z.y), s.z, pcbnew.geom.pt(s.z.x, s.a.y)]
+    let best = NEVER
+    let at = a
+    for i in 0..4 {
+        let h = nearest(v[i], v[(i + 1) % 4], a, b)
+        if h.0 < best || (h.0 == best && square(pcbnew.geom.sub(h.1, a)) < square(pcbnew.geom.sub(at, a))) {
+            best = h.0
+            at = h.1
+        }
+    }
+    if near_enough(best, reach) { .Some(Touch { d: root(best), at }) } else { .None }
+}
+
+/// SHAPE_LINE_CHAIN::Collide with a bare segment, for a closed outline.
+priv fn ring_line(pts: [pcbnew.geom.P], a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    if within_ring(pts, a) { return .Some(Touch { d: 0, at: a }) }
+    let best = NEVER
+    let at = a
+    for i in 0..pts.len() {
+        let u = pts[i]
+        let v = pts[if i + 1 == pts.len() { 0 } else { i + 1 }]
+        if !passes(u, v, a, b, reach) { continue }
+        let h = nearest(u, v, a, b)
+        if h.0 < best {
+            best = h.0
+            at = h.1
+            if best == 0 { break }
+        }
+    }
+    if near_enough(best, reach) { .Some(Touch { d: root(best), at }) } else { .None }
+}
+
+/// SHAPE_SEGMENT::Collide with a bare segment.
+priv fn stroke_line(s: Body, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    let half = (s.w + 1) / 2
+    let h = if a == b { (away(s.a, s.z, a), foot(s.a, s.z, a, false)) } else { nearest(s.a, s.z, a, b) }
+    if !near_enough(h.0, half + reach) { return .None }
+    .Some(Touch { d: std.num.max(0, root(h.0) - half), at: h.1 })
+}
+
+priv fn box_disc(s: Body, o: Body, reach: i64) -> Option<Touch> {
+    let v = [s.a, pcbnew.geom.pt(s.a.x, s.z.y), s.z, pcbnew.geom.pt(s.z.x, s.a.y)]
+    let best = NEVER
+    let at = o.a
+    for i in 0..4 {
+        let p = foot(v[i], v[(i + 1) % 4], o.a, false)
+        let sq = square(pcbnew.geom.sub(p, o.a))
+        if sq < best {
+            best = sq
+            at = p
+        }
+    }
+    if s.holds(o.a) || near_enough(best, reach + o.w) { .Some(Touch { d: std.num.max(0, root(best) - o.w), at }) } else { .None }
+}
+
+/// Outlines against each other: their sides are gone through from left to right.
+priv fn ring_ring(p: Vec<pcbnew.geom.P>, q: Vec<pcbnew.geom.P>, reach: i64) -> Option<Touch> {
+    if within_ring(q, p[0]) { return .Some(Touch { d: 0, at: p[0] }) }
+    if within_ring(p, q[0]) { return .Some(Touch { d: 0, at: q[0] }) }
+    let x = sorted_sides(p)
+    let y = sorted_sides(q)
+    let best = Touch { d: NEVER, at: p[0] }
+    for u in x { for v in y {
+        if best.d == 0 { break }
+        if !passes(u.0, u.1, v.0, v.1, reach) { continue }
+        let d = side_gap(u, v)
+        if (d == 0 || d < reach) && d < best.d { best = Touch { d, at: nearest(u.0, u.1, v.0, v.1).1 } }
+    } }
+    counted(best, reach)
+}
+
+priv fn sorted_sides(p: [pcbnew.geom.P]) -> Vec<(pcbnew.geom.P, pcbnew.geom.P)> {
+    let out: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    for i in 0..p.len() { out.push((p[i], p[(i + 1) % p.len()])) }
+    out.sort_by { a, b => a.0.x.cmp(b.0.x).then(a.0.y.cmp(b.0.y)) }
+    move out
+}
+
+/// The distance SEG::Collide gives.
+priv fn side_gap(u: (pcbnew.geom.P, pcbnew.geom.P), v: (pcbnew.geom.P, pcbnew.geom.P)) -> i64 {
+    if u.0 == u.1 { return root(away(v.0, v.1, u.0)) }
+    if v.0 == v.1 { return root(away(u.0, u.1, v.0)) }
+    if meet(u.0, u.1, v.0, v.1) is .Some(_) { return 0 }
+    root(std.num.min(std.num.min(away(u.0, u.1, v.0), away(u.0, u.1, v.1)), std.num.min(away(v.0, v.1, u.0), away(v.0, v.1, u.1))))
+}
+
+/// SHAPE_ARC::sliceContainsPoint.
+fn Curve.faces(q: Curve, p: pcbnew.geom.P) -> bool {
+    let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
+    let sweep = q.sweep()
+    let at = turn(degrees(pcbnew.geom.sub(p, q.c)))
+    if sweep >= 0.0 {
+        while at < from { at += 360.0 }
+        return at <= from + sweep
+    }
+    while at > from { at -= 360.0 }
+    at >= from + sweep
+}
+
+/// CIRCLE::NearestPoint, or the one across from it.
+priv fn rim_point(c: pcbnew.geom.P, r: i64, p: pcbnew.geom.P, far: bool = false) -> pcbnew.geom.P {
+    let v = if far { pcbnew.geom.sub(c, p) } else { pcbnew.geom.sub(p, c) }
+    if v.x == 0 && v.y == 0 { v = pcbnew.geom.pt(1, 0) }
+    pcbnew.geom.add(resized(v, r), c)
+}
+
+/// SHAPE_ARC::Collide with a point.
+priv fn bend_point(q: Curve, p: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    let most = reach + q.width / 2
+    let v = pcbnew.geom.sub(p, q.c)
+    let r = q.r.to_i64().to_f64()
+    let len = square(v).to_f64().sqrt()
+    let ux = if len > 0.0 { v.x.to_f64() / len } else { 1.0 }
+    let uy = if len > 0.0 { v.y.to_f64() / len } else { 0.0 }
+    let at = pcbnew.geom.pt((q.c.x.to_f64() + ux * r).to_i64(), (q.c.y.to_f64() + uy * r).to_i64())
+    let d = pcbnew.geom.round((len - r).abs())
+    if d == 0 { d = pcbnew.geom.round(q.r - len) }
+    if q.a != q.z {
+        let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
+        let here = turn(turn(degrees(v)) - from)
+        let last = turn(turn(degrees(pcbnew.geom.sub(q.z, q.c))) - from)
+        let ccw = q.sweep() > 0.0
+        if (ccw && here > last) || (!ccw && here < last) {
+            let x = whole_length(p, q.a)
+            let y = whole_length(p, q.z)
+            d = std.num.min(x, y)
+            at = if x < y { q.a } else { q.z }
+        }
+    }
+    if d <= most { .Some(Touch { d: std.num.max(0, d - q.width / 2), at }) } else { .None }
+}
+
+/// SHAPE_ARC::Collide with a bare segment.
+priv fn bend_line(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P, reach: i64) -> Option<Touch> {
+    let r = q.r.to_i64()
+    if q.width == 0 && q.sweep() > 180.0 && square(pcbnew.geom.sub(q.a, q.z)) < reach * reach {
+        let inner = q.r - reach.to_f64()
+        let sq = (inner * inner).to_i64()
+        if square(pcbnew.geom.sub(a, q.c)) < sq && square(pcbnew.geom.sub(b, q.c)) < sq { return .None }
+        return disc_line(q.c, r, a, b, reach)
+    }
+    let tries: Vec<pcbnew.geom.P> = []
+    for p in line_circle(q.c, r, a, b) { if away(a, b, p) <= 3 { tries.push(p) } }
+    for p in [foot(a, b, q.c, false), foot(a, b, q.a, false), foot(a, b, q.z, false), a, b] { tries.push(p) }
+    let best: Option<Touch> = .None
+    let least = NEVER
+    for p in tries {
+        if bend_point(q, p, reach) is .Some(h) {
+            if h.d < least {
+                least = h.d
+                best = .Some(h)
+            }
+            if least == 0 { break }
+        }
+    }
+    best
+}
+
+/// Points `x` on the arc and `y` on the other shape, and the square of their distance.
+@derive(Copy)
+struct Span2 { x: pcbnew.geom.P, y: pcbnew.geom.P, sq: i64 = NEVER }
+
+fn Span2.offer(mut s: Span2, x: pcbnew.geom.P, y: pcbnew.geom.P) {
+    let sq = square(pcbnew.geom.sub(x, y))
+    if sq < s.sq { s = Span2 { x, y, sq } }
+}
+
+fn Span2.touch(s: Span2, reach: i64) -> Option<Touch> {
+    if near_enough(s.sq, reach) { .Some(Touch { d: pcbnew.geom.round(s.sq.to_f64().sqrt()), at: pcbnew.geom.mid(s.x, s.y) }) } else { .None }
+}
+
+/// SHAPE_ARC::NearestPoints with a segment.
+priv fn bend_near_line(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Span2 {
+    let r = q.r.to_i64()
+    for p in line_circle(q.c, r, a, b) { if away(a, b, p) <= 3 && q.faces(p) { return Span2 { x: p, y: p, sq: 0 } } }
+    let s = Span2 { x: q.a, y: a }
+    for p in [a, b] { if q.faces(p) { s.offer(rim_point(q.c, r, p), p) } }
+    for p in [q.a, q.z] { s.offer(p, foot(a, b, p, false)) }
+    let p = foot(a, b, q.c, false)
+    if q.faces(p) { s.offer(rim_point(q.c, r, p), p) }
+    let half = q.width / 2
+    if s.sq < half * half { return Span2 { x: s.y, y: s.y, sq: 0 } }
+    s.x = pcbnew.geom.add(s.x, resized(pcbnew.geom.sub(s.y, s.x), half))
+    s.sq = square(pcbnew.geom.sub(s.x, s.y))
+    s
+}
+
+/// SHAPE_ARC::NearestPoints with a circle, which counts as its rim only.
+priv fn bend_near_disc(q: Curve, c: pcbnew.geom.P, r: i64) -> Span2 {
+    if q.c == c && q.r == r.to_f64() { return Span2 { x: q.a, y: q.a, sq: 0 } }
+    for p in pcbnew.geom.crossings(q.bow(), disc_bow(c, r)) { if q.faces(p) { return Span2 { x: p, y: p, sq: 0 } } }
+    let s = Span2 { x: q.a, y: q.a }
+    for p in [q.a, q.z, rim_point(q.c, q.r.to_i64(), c)] { if q.faces(p) { s.offer(p, rim_point(c, r, p)) } }
+    if s.sq == NEVER { return s }
+    let half = q.width / 2
+    s.x = pcbnew.geom.add(s.x, resized(pcbnew.geom.sub(s.y, s.x), half))
+    s.sq = if s.sq < half * half { 0 } else { square(pcbnew.geom.sub(s.x, s.y)) }
+    s
+}
+
+fn Curve.bow(q: Curve) -> pcbnew.geom.Bow { pcbnew.geom.Bow { c: q.c, r: q.r, a: q.a, z: q.z, from: 0.0, span: 0.0 } }
+priv fn disc_bow(c: pcbnew.geom.P, r: i64) -> pcbnew.geom.Bow { pcbnew.geom.Bow { c, r: r.to_f64(), a: c, z: c, from: 0.0, span: 0.0 } }
+
+/// SHAPE_ARC::NearestPoints with an arc. An end facing the other arc replaces nearer pairs found before it.
+priv fn bend_near_bend(p: Curve, q: Curve) -> Span2 {
+    let apart = square(pcbnew.geom.sub(p.c, q.c))
+    let slack = pcbnew.geom.round(std.f64.min(p.r, q.r) / 1000.0)
+    let same = apart < slack * slack
+    let pr = p.r.to_i64()
+    let qr = q.r.to_i64()
+    let s = Span2 { x: p.a, y: q.a }
+    for u in [p.a, p.z] { for v in [q.a, q.z] {
+        s.offer(u, v)
+        if s.sq == 0 { return s }
+    } }
+    for u in [p.a, p.z] { if q.faces(u) {
+        let y = rim_point(q.c, qr, u)
+        s = Span2 { x: u, y, sq: square(pcbnew.geom.sub(u, y)) }
+        if s.sq == 0 { return s }
+        if same { return s.slimmed(p.width, q.width) }
+    } }
+    for v in [q.a, q.z] { if p.faces(v) {
+        let x = rim_point(p.c, pr, v)
+        s = Span2 { x, y: v, sq: square(pcbnew.geom.sub(x, v)) }
+        if s.sq == 0 { return s }
+        if same { return s.slimmed(p.width, q.width) }
+    } }
+    if same { return s }
+    for c in pcbnew.geom.crossings(p.bow(), q.bow()) { if p.faces(c) && q.faces(c) { return Span2 { x: c, y: c, sq: 0 } } }
+    let inner = apart.to_f64() < (p.r - q.r) * (p.r - q.r)
+    let u = rim_point(p.c, pr, q.c, inner && p.r <= q.r)
+    let v = rim_point(q.c, qr, p.c, inner && p.r > q.r)
+    let left = p.faces(u)
+    let right = q.faces(v)
+    if left && right {
+        s.offer(u, v)
+    } else {
+        if right { for w in [p.a, p.z] { s.offer(w, v) } }
+        if left { for w in [q.a, q.z] { s.offer(u, w) } }
+    }
+    s.slimmed(p.width, q.width)
+}
+
+fn Span2.slimmed(s: Span2, w: i64, o: i64) -> Span2 {
+    let x = pcbnew.geom.add(s.x, resized(pcbnew.geom.sub(s.y, s.x), w / 2))
+    let y = pcbnew.geom.add(s.y, resized(pcbnew.geom.sub(x, s.y), o / 2))
+    let half = w / 2 + o / 2
+    Span2 { x, y, sq: if s.sq < half * half { 0 } else { square(pcbnew.geom.sub(x, y)) } }
+}
+
+/// collideSingleShapes.
+priv fn collide(p: Body, o: Body, reach: i64) -> Option<Touch> {
+    if p.make.rank() > o.make.rank() { return collide(o, p, reach) }
+    let half = o.w / 2
+    match (p.make, o.make) {
+        (.Box, .Box) => ring_ring(p.corners(), o.corners(), reach)
+        (.Box, .Disc) => box_disc(p, o, reach)
+        (.Box, .Ring) => {
+            let c = pcbnew.geom.pt(p.a.x + (p.z.x - p.a.x) / 2, p.a.y + (p.z.y - p.a.y) / 2)
+            if within_ring(o.pts, c) { return .Some(Touch { d: 0, at: c }) }
+            let best = Touch { d: NEVER, at: c }
+            for i in 0..o.pts.len() {
+                let u = o.pts[i]
+                let v = o.pts[(i + 1) % o.pts.len()]
+                if !passes(u, v, p.a, p.z, reach) { continue }
+                if box_line(p, u, v, reach) is .Some(h) { if h.d < best.d { best = h } }
+                if best.d == 0 { break }
+            }
+            counted(best, reach)
+        }
+        (.Box, .Stroke) => thinner(box_line(p, o.a, o.z, reach + half), half)
+        (.Box, _) => {
+            if p.holds(o.a) { return .Some(Touch { d: 0, at: o.a }) }
+            let v = p.corners()
+            let best = Span2 { x: o.a, y: o.a }
+            for i in 0..4 {
+                let s = bend_near_line(o.q, v[i], v[(i + 1) % 4])
+                if s.sq < best.sq { best = s }
+            }
+            best.touch(reach)
+        }
+        (.Disc, .Disc) => {
+            let sq = square(pcbnew.geom.sub(o.a, p.a))
+            if !near_enough(sq, reach + p.w + o.w) { return .None }
+            .Some(Touch { d: std.num.max(0, root(sq) - p.w - o.w), at: pcbnew.geom.mid(p.a, o.a) })
+        }
+        (.Disc, .Ring) => {
+            if within_ring(o.pts, p.a) { return .Some(Touch { d: 0, at: p.a }) }
+            let best = Touch { d: NEVER, at: p.a }
+            for i in 0..o.pts.len() {
+                let u = o.pts[i]
+                let v = o.pts[(i + 1) % o.pts.len()]
+                if !passes(u, v, p.a, p.a, reach + p.w) { continue }
+                if disc_line(p.a, p.w, u, v, reach) is .Some(h) { if h.d < best.d { best = h } }
+                if best.d == 0 { break }
+            }
+            counted(best, reach)
+        }
+        (.Disc, .Stroke) => thinner(disc_line(p.a, p.w, o.a, o.z, reach + half), half)
+        (.Disc, _) => bend_near_disc(o.q, p.a, p.w).touch(reach)
+        (.Ring, .Ring) => ring_ring(p.pts.clone(), o.pts.clone(), reach)
+        (.Ring, .Stroke) => thinner(ring_line(p.pts, o.a, o.z, reach + half), half)
+        (.Ring, _) => {
+            if within_ring(p.pts, o.a) { return .Some(Touch { d: 0, at: o.a }) }
+            let best = Touch { d: NEVER, at: o.a }
+            for i in 0..p.pts.len() {
+                if bend_line(o.q, p.pts[i], p.pts[(i + 1) % p.pts.len()], reach) is .Some(h) { if h.d < best.d { best = h } }
+                if best.d == 0 { break }
+            }
+            counted(best, reach)
+        }
+        (.Stroke, .Stroke) => thinner(stroke_line(p, o.a, o.z, reach + half), half)
+        (.Stroke, _) => thinner(bend_line(o.q, p.a, p.z, reach + p.w / 2), p.w / 2)
+        _ => bend_near_bend(p.q, o.q).touch(reach)
+    }
+}
+
+fn Make.rank(m: Make) -> u64 {
+    match m { .Box => 0, .Disc => 1, .Ring => 2, .Stroke => 3, .Bend => 4 }
+}
+
+/// The arc a prim stands for.
+priv fn curve_from(q: pcbnew.geom.Bow, width: i64) -> Curve {
+    let across_ = pcbnew.geom.pt(2 * q.c.x - q.a.x, 2 * q.c.y - q.a.y)
+    Curve { a: q.a, m: q.mid ?? across_, z: q.z, c: q.c, r: q.r, width }
+}
+
+/// The shapes KiCad makes of item `i`, whose copper or hole is `span`.
+priv fn bodies(b: pcbnew.board.Board, i: u64, span: pcbnew.geom.Span) -> Vec<Body> {
+    let out: Vec<Body> = []
+    let it = b.items[i]
+    let hole = span.first == it.hole.first && span.len == it.hole.len || (it.machined_hole != NONE && span.first == it.machined_hole)
+    if it.kind == .Track { return [stroke_body(it.at, it.end, it.width)] }
+    for k in 0..span.len {
+        let q = b.geo.prims[span.first + k]
+        if q.len == 0 { continue }
+        let a = b.geo.pts[q.first]
+        let w = 2 * q.r
+        if (it.kind is .Shape | .Arc) && it.width / 2 == q.r { w = it.width }
+        if q.bow != pcbnew.geom.NONE {
+            out.push(bend_body(curve_from(b.geo.bows[q.bow], w)))
+            continue
+        }
+        if q.len < 3 {
+            if q.len == 1 && !hole {
+                if it.kind == .Shape && b.shapes[it.sub].form == .Circle {
+                    let r = b.shapes[it.sub].radius
+                    out.push(disc_body(a, r))
+                    if q.r > r {
+                        let c = pcbnew.geom.pt(2 * a.x - it.end.x, 2 * a.y - it.end.y)
+                        out.push(bend_body(Curve { a: it.end, m: c, z: it.end, c: a, r: long(pcbnew.geom.sub(it.end, a)), width: it.width }))
+                    }
+                    continue
+                }
+                if it.kind is .Pad | .Via {
+                    out.push(disc_body(a, q.r))
+                    continue
+                }
+            }
+            out.push(stroke_body(a, b.geo.pts[q.first + q.len - 1], w))
+            continue
+        }
+        let pts: Vec<pcbnew.geom.P> = []
+        for e in 0..q.len { pts.push(b.geo.pts[q.first + e]) }
+        let boxed = it.kind == .Pad && k == 0 && q.fill && q.len == 4
+        // KiCad lists the corners of a pad from the bottom left, the other way round.
+        if boxed && b.pads[it.sub].shape != .Trapezoid { pts.reverse() }
+        if it.kind == .Shape && b.shapes[it.sub].form == .Rect && b.shapes[it.sub].radius > 0 && q.len >= 8 && q.len % 4 == 0 {
+            rounded(mut out, pts, q, w)
+            continue
+        }
+        if q.fill {
+            let level = pts.len() == 4 && ((pts[0].y == pts[1].y && pts[1].x == pts[2].x && pts[2].y == pts[3].y && pts[3].x == pts[0].x)
+                || (pts[0].x == pts[1].x && pts[1].y == pts[2].y && pts[2].x == pts[3].x && pts[3].y == pts[0].y))
+            if boxed && level {
+                let u = pcbnew.geom.pt(std.num.min(pts[0].x, pts[2].x), std.num.min(pts[0].y, pts[2].y))
+                let v = pcbnew.geom.pt(std.num.max(pts[0].x, pts[2].x), std.num.max(pts[0].y, pts[2].y))
+                out.push(Body { make: .Box, a: u, z: v, q: no_curve(u, v) })
+            } else { out.push(ring_body(pts.clone())) }
+        }
+        if q.r > 0 || !q.fill {
+            let n = if q.closed { pts.len() } else { pts.len() - 1 }
+            for e in 0..n { out.push(stroke_body(pts[e], pts[(e + 1) % pts.len()], w)) }
+        }
+    }
+    move out
+}
+
+/// A drawn rectangle with round corners. Its points come as four equal runs from the top left corner on,
+/// where KiCad starts with the top side.
+priv fn rounded(mut out: Vec<Body>, pts: Vec<pcbnew.geom.P>, q: pcbnew.geom.Prim, w: i64) {
+    let n = pts.len() / 4
+    let turned: Vec<pcbnew.geom.P> = []
+    for e in 0..pts.len() { turned.push(pts[(e + n - 1) % pts.len()]) }
+    if q.fill { out.push(ring_body(move turned)) }
+    if q.r == 0 && q.fill { return }
+    let hub = pcbnew.geom.mid(pts[0], pts[2 * n])
+    for k in 1..5 {
+        let a = pts[(k % 4) * n]
+        let z = pts[(k % 4) * n + n - 1]
+        let before = pts[(k - 1) * n + n - 1]
+        if before != a { out.push(stroke_body(before, a, w)) }
+        let c = pcbnew.geom.pt(a.x, z.y)
+        let d = pcbnew.geom.pt(z.x, a.y)
+        if square(pcbnew.geom.sub(d, hub)) < square(pcbnew.geom.sub(c, hub)) { c = d }
+        out.push(bend_body(Curve { a, m: pts[(k % 4) * n + n / 2], z, c, r: long(pcbnew.geom.sub(a, c)), width: w }))
+    }
+}
+
+/// Where SHAPE::Collide says items `i` and `j` meet, given their copper or holes and the clearance between them.
+/// The order of the two matters.
+pub fn marker(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, reach: i64) -> Option<pcbnew.geom.P> {
+    let best = NEVER
+    let at: Option<pcbnew.geom.P> = .None
+    let others = bodies(b, j, y)
+    for p in bodies(b, i, x) { for q in others {
+        if collide(p, q, reach) is .Some(h) { if h.d < best {
+            best = h.d
+            at = .Some(h.at)
+        } }
+        if best == 0 { return at }
+    } }
+    at
+}

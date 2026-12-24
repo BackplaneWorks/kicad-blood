@@ -247,9 +247,9 @@ impl KicadBloodPane {
         let last = self.last_made.clone().ok_or("Nothing has been drawn yet")?;
         let edit = crate::editors::tools::repeated(&last).ok_or("This cannot be repeated")?;
         let sheet = self.sheet()?;
-        if let Edit::PlaceSymbol { lib_id, angle, .. } = edit {
+        if let Edit::PlaceSymbol { lib_id, angle, part, .. } = edit {
             sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
-            sheet.tools.angle = angle;
+            (sheet.tools.angle, sheet.tools.part) = (angle, part);
             return Ok(());
         }
         let made = self.apply(&[edit])?;

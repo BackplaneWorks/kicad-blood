@@ -79,6 +79,9 @@ pub(crate) mod look;
 mod joints;
 #[path = "sheet_symbols.rs"]
 mod sheet_symbols;
+pub(crate) use back_annotate::letter as unit_letter;
+#[path = "units.rs"]
+pub mod units;
 #[path = "sheet_settings.rs"]
 mod sheet_settings;
 #[path = "autoplace.rs"]
@@ -938,20 +941,6 @@ impl Doc {
                 ..
             } => unsafe { a.kb_tx_rotate(h, tx, hi, lo, units(*degrees)?, units(*x)?, units(*y)?) },
             Edit::Delete { .. } => unsafe { a.kb_tx_delete(h, tx, hi, lo) },
-            Edit::SetProperty { key, value, .. } => {
-                let mut node = self.expression(t)?;
-                let field = node
-                    .items_mut()
-                    .iter_mut()
-                    .find(|n| n.key() == "property" && n.arg(0) == *key)
-                    .ok_or("Property missing")?;
-                *field
-                    .items_mut()
-                    .get_mut(2)
-                    .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
-                unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
-            }
             _ => return Err("Unsupported edit".into()),
         };
         status("stage", code)
@@ -1006,6 +995,11 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Text { .. } => "Add text",
+        Edit::Plate { what, .. } => match what {
+            crate::editors::tools::Plate::TextBox => "Draw text box",
+            crate::editors::tools::Plate::Table => "Draw table",
+            crate::editors::tools::Plate::Barcode => "Add barcode",
+        },
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
             Some(("Locked", _)) => "Unlock",
@@ -1090,6 +1084,12 @@ impl Session for Doc {
     }
     fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         Doc::install_fill(self, actor, filled)
+    }
+    fn ghost(&mut self, edit: &Edit) -> R<Vec<Item>> {
+        Doc::ghost(self, edit)
+    }
+    fn unit_of(&self, id: u64) -> R<units::Unit> {
+        Doc::unit_of(self, id)
     }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
@@ -1667,6 +1667,7 @@ impl Session for Doc {
                 | Edit::Junction { .. }
                 | Edit::NoConnect { .. }
                 | Edit::PlaceSymbol { .. }
+                | Edit::PlaceUnit { .. }
                 | Edit::PlaceFootprint { .. }
                 | Edit::Label { .. }
         ) {
@@ -1726,7 +1727,6 @@ impl Session for Doc {
                 ("Delete", &deletion)
             }
             Edit::Delete { ids } => ("Delete", ids),
-            Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
             _ => {
                 return Err(format!(
                     "Blood does not support {} yet",
@@ -1767,7 +1767,7 @@ impl Session for Doc {
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| {
                 self.stage(tx, item, edit)?;
-                if matches!(edit, Edit::Rotate { .. } | Edit::SetProperty { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
+                if matches!(edit, Edit::Rotate { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
             }) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
                 return Err(e);

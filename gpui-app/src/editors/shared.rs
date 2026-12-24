@@ -66,12 +66,14 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::Arrange { moves, copies, .. } => (moves.iter().chain(copies).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
         Edit::PlaceSymbol { at, .. }
+        | Edit::PlaceUnit { at, .. }
         | Edit::PlaceFootprint { at, .. }
         | Edit::Junction { at }
         | Edit::NoConnect { at }
         | Edit::Label { at, .. }
         | Edit::SheetPin { at, .. }
         | Edit::Text { at, .. } => (vec![], vec![*at]),
+        Edit::Plate { ends, .. } => (vec![], ends.to_vec()),
         Edit::Sheet { at, size, .. } => (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]]),
         Edit::SheetPins { id, .. } => (vec![*id], vec![]),
         Edit::Paste { to, .. } => (vec![], vec![*to]),
