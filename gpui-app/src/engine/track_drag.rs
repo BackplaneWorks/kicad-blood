@@ -57,6 +57,8 @@ pub struct Held {
     grip: Grip,
     /// The tracks and the via themselves, which are out of their own way.
     own: Vec<String>,
+    /// A via that moves with the others above and below it.
+    pub(super) stack: bool,
 }
 /// How things lie with the cursor somewhere.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,10 +66,12 @@ pub struct Dragged {
     pub to: XY,
     /// Layer, width and points of each run.
     pub runs: Vec<(String, f64, Vec<XY>)>,
-    /// The size of a via that is dragged.
-    pub via: Option<f64>,
+    /// Vias that move, and their sizes.
+    pub vias: Vec<(XY, f64)>,
     pub clear: bool,
     pub pushed: Vec<Pushed>,
+    /// Blood's router worked it out and is to write it.
+    pub routed: bool,
 }
 
 /// The run that `from` is on, and which of its segments that is.
@@ -105,6 +109,10 @@ fn run(pieces: &[Piece], stops: &HashSet<At>, from: usize) -> (Vec<XY>, Vec<usiz
 }
 
 impl Held {
+    /// What was taken hold of.
+    pub(super) fn seed(&self) -> &str {
+        self.own.last().map_or("", String::as_str)
+    }
     /// The runs with the cursor at `to`.
     fn laid(&self, to: XY) -> Vec<Vec<XY>> {
         let lay = |r: &Run| match &self.grip {
@@ -201,14 +209,16 @@ impl Doc {
                 };
                 let near = if away(at, run.points[i]) < away(at, run.points[i + 1]) { i } else { i + 1 };
                 let grip = if away(at, run.points[near]) < run.width / 2. && loose(near) { Grip::Corner(near) } else { Grip::Segment(i) };
-                Held { net, runs: vec![run], grip, own: vec![] }
+                Held { net, runs: vec![run], grip, own: vec![], stack: false }
             }
             (KB_ITEM_VIA, "via") => {
                 let (Some(here), Some(size), Some(drill)) = (n.xy("at"), n.get("size").and_then(|s| s.num(0)), n.get("drill").and_then(|s| s.num(0))) else { return Ok(None) };
                 let ends = n.get("layers").map(|l| [l.arg(0), l.arg(1)]).ok_or("A via without layers")?;
                 let through = !["blind", "buried", "micro"].iter().any(|w| n.flag(w));
                 let span = Span { ends, size, drill, micro: n.flag("micro") };
-                let layers: Vec<String> = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
+                let stack = self.in_stack(t)?;
+                // The router finds the tracks of a stack itself.
+                let layers: Vec<String> = self.layers.iter().filter(|l| l.copper && !stack).map(|l| l.name.clone()).collect();
                 let mut runs = vec![];
                 for layer in layers {
                     let (pieces, stops) = self.pieces(&net, &layer)?;
@@ -228,7 +238,7 @@ impl Doc {
                         runs.push(run);
                     }
                 }
-                Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![] }
+                Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![], stack }
             }
             _ => return Ok(None),
         };
@@ -277,12 +287,18 @@ impl Doc {
 
     /// How it would lie with the cursor at `to`.
     pub(super) fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> R<Dragged> {
+        if held.stack {
+            return self.router_lead(held, nm(to), way == Way::Shove);
+        }
         let lines = held.laid(nm(to));
         let via = if let Grip::Via { span, .. } = &held.grip { Some(span.size) } else { None };
-        let mut out = Dragged { to: nm(to), runs: vec![], via, clear: true, pushed: vec![] };
+        let mut out = Dragged { to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
-            if !out.clear && way == Way::Shove && via.is_none() {
+            if !out.clear && way == Way::Shove && via.is_some() {
+                return self.router_lead(held, out.to, true);
+            }
+            if !out.clear && way == Way::Shove {
                 let (path, drill) = self.dragged_copper(held, &lines, out.to)?;
                 if let Some(pushed) = self.push_aside(&[(&held.net, &path)], drill)? {
                     (out.clear, out.pushed) = (true, pushed);
@@ -293,11 +309,15 @@ impl Doc {
         Ok(out)
     }
 
-    pub(super) fn drag_track(&mut self, id: u64, from: XY, to: XY, way: Way) -> R<Batch> {
+    pub(super) fn drag_track(&mut self, actor: &str, id: u64, from: XY, to: XY, way: Way) -> R<Vec<u64>> {
         let held = self.hold_track(id, from)?.ok_or("Only tracks and vias are dragged this way")?;
         let lead = self.drag_lead(&held, to, way)?;
         if !lead.clear {
             return Err("There is no room for the track there".into());
+        }
+        if lead.routed {
+            self.router_drag(actor, &held, lead.to, way == Way::Shove)?;
+            return Ok(vec![id]);
         }
         let (mut put, mut gone) = (vec![], vec![]);
         for (run, (_, _, points)) in held.runs.iter().zip(&lead.runs) {
@@ -345,7 +365,7 @@ impl Doc {
         };
         batch.made = batch.put.iter().position(|n| board_edits::identity(n).is_some_and(|u| held.own.last() == Some(&u.arg(0)))).into_iter().collect();
         batch.gone.extend(gone);
-        Ok(batch)
+        self.commit_batch(actor, "Drag", batch)
     }
 }
 

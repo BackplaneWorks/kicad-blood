@@ -1983,7 +1983,7 @@ impl Tools {
             Phase::Carry { .. } if self.has_hold().is_some() => {
                 let Some(lead) = &self.dragged else { return vec![] };
                 let mut out: Vec<Item> = lead.runs.iter().flat_map(|(layer, width, points)| run(points, *width, color(layer))).collect();
-                out.extend(lead.via.map(|size| item(0xd0d0d0c0, Shape::Circle(lead.to, size / 2., 0.))));
+                out.extend(lead.vias.iter().map(|(at, size)| item(0xd0d0d0c0, Shape::Circle(*at, size / 2., 0.))));
                 out.extend(lead.pushed.iter().map(giving_way));
                 out
             }

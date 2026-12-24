@@ -580,13 +580,7 @@ impl Doc {
             return Err("The board is still being drawn".into());
         }
         // The vias and tracks of a via stack are made and replaced together.
-        let mut stacked = HashSet::new();
-        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_GROUP && (t.uuid_hi, t.uuid_lo) != (0, 0)) {
-            let n = self.expression(*t)?;
-            if n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "via_stack") {
-                stacked.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
-            }
-        }
+        let stacked = self.stacked()?;
         let mut nets: HashMap<String, u32> = HashMap::new();
         let mut place: HashMap<u32, usize> = HashMap::new();
         let mut nodes: Vec<Node> = vec![];

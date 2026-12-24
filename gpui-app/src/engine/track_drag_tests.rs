@@ -62,7 +62,10 @@ fn drags_on_a_real_board() {
             assert!(doc.apply(&edit).is_err());
             continue;
         }
-        say(if lead.pushed.is_empty() { "free" } else { "pushing" });
+        say(if lead.routed { "by the router" } else if lead.pushed.is_empty() { "free" } else { "pushing" });
+        if lead.routed && lead.vias.len() > 1 {
+            say("with other vias");
+        }
         if i % 5 == 0 {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();

@@ -1,0 +1,74 @@
+//! Dragging a via that has to push its neighbours, or a stack of vias as one. Blood's router works
+//! out what moves where, and writes it itself, from the same question.
+use super::track_drag::{Dragged, Held};
+use super::*;
+use serde_json::json;
+
+impl Doc {
+    /// The vias and tracks of generated via stacks, which are made and replaced together.
+    pub(super) fn stacked(&self) -> R<HashSet<(u64, u64)>> {
+        let mut out = HashSet::new();
+        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_GROUP && (t.uuid_hi, t.uuid_lo) != (0, 0)) {
+            let n = self.expression(*t)?;
+            if n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "via_stack") {
+                out.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
+            }
+        }
+        Ok(out)
+    }
+    /// Whether this via only moves with others: one of a generated stack, or one right above another.
+    pub(super) fn in_stack(&self, via: Raw) -> R<bool> {
+        let net = self.text_at(via.net_off, via.net_len)?;
+        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_VIA && (t.at_x, t.at_y) == (via.at_x, via.at_y)) {
+            if (t.uuid_hi, t.uuid_lo) != (via.uuid_hi, via.uuid_lo) && self.text_at(t.net_off, t.net_len)? == net {
+                return Ok(true);
+            }
+        }
+        Ok(self.stacked()?.contains(&(via.uuid_hi, via.uuid_lo)))
+    }
+    fn drag_question(&self, held: &Held, to: XY, shove: bool) -> R<Value> {
+        let (project, dru) = self.rules.texts();
+        Ok(json!({
+            "base_seq": self.rev, "seed": held.seed(), "x": units(to[0])?, "y": units(to[1])?,
+            "project": project, "dru": dru, "shove": shove, "stack": held.stack,
+        }))
+    }
+    /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
+    pub(super) fn router_lead(&mut self, held: &Held, to: XY, shove: bool) -> R<Dragged> {
+        let mut out = Dragged { to, routed: true, ..Dragged::default() };
+        let question = self.drag_question(held, to, shove)?;
+        let reply = match self.zone_read("route.drag.preview", &question) {
+            Ok(reply) => reply,
+            // How the router says that there is no way.
+            Err(e) if e.contains(NO_WAY) => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        let reply: Value = serde_json::from_str(&reply).map_err(|e| format!("Invalid Blood reply: {e}"))?;
+        let list = |k: &str| reply[k].as_array().ok_or(format!("Invalid Blood reply: no {k}"));
+        for s in list("segments")? {
+            let n = |k: &str| s[k].as_i64().ok_or("Invalid Blood reply: a track without a place");
+            let layer = self.layers.iter().find(|l| l.copper && Some(l.id as i64) == s["layer"].as_i64()).ok_or("Unknown copper layer")?;
+            out.runs.push((layer.name.clone(), mm(n("width")?), vec![xy(n("x1")?, n("y1")?), xy(n("x2")?, n("y2")?)]));
+        }
+        for v in list("vias")? {
+            let at = v["x"].as_i64().zip(v["y"].as_i64()).ok_or("Invalid Blood reply: a via without a place")?;
+            let id = v["uuid"].as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
+            let size = self.expression(self.get(*id)?)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
+            out.vias.push((xy(at.0, at.1), size));
+        }
+        out.clear = true;
+        Ok(out)
+    }
+    /// Write what `router_lead` showed, as one step.
+    pub(super) fn router_drag(&mut self, actor: &str, held: &Held, to: XY, shove: bool) -> R<()> {
+        let mut question = self.drag_question(held, to, shove)?;
+        let (label, mut tx) = ("Drag", 0);
+        status("begin", unsafe { api().kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx) })?;
+        question["tx"] = json!(tx);
+        if let Err(e) = self.zone_read("route.drag.commit", &question) {
+            unsafe { api().kb_tx_rollback(self.h, tx) };
+            return Err(e);
+        }
+        self.refresh()
+    }
+}

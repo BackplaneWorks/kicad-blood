@@ -25,6 +25,8 @@ mod fill;
 mod drag_shapes;
 #[path = "routing.rs"]
 mod routing;
+#[path = "router_drag.rs"]
+mod router_drag;
 #[path = "track_drag.rs"]
 pub(super) mod track_drag;
 #[path = "plates.rs"]
@@ -157,6 +159,8 @@ pub(super) fn api() -> Api {
     THREAD.with(|t| t.0)
 }
 
+/// What Blood calls a request that cannot be met.
+pub(super) const NO_WAY: &str = "invalid operation";
 pub(super) fn status(op: &str, code: i32) -> R<()> {
     if code == KB_OK as i32 {
         return Ok(());
@@ -177,7 +181,7 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
         KB_E_NOT_FOUND => "item or history entry not found".into(),
         KB_E_PARSE => "parse failed".into(),
         KB_E_REFUSED => "edit refused".into(),
-        KB_E_INVALID => "invalid operation".into(),
+        KB_E_INVALID => NO_WAY.into(),
         KB_E_IO => "file I/O error".into(),
         _ => format!("status {code}"),
     };
@@ -1780,8 +1784,7 @@ impl Session for Doc {
             return self.commit_batch(actor, "Route", batch);
         }
         if let (Edit::DragTrack { id, from, to, way }, KB_DOC_BOARD) = (edit, self.kind) {
-            let batch = self.drag_track(*id, *from, *to, *way)?;
-            return self.commit_batch(actor, "Drag", batch);
+            return self.drag_track(actor, *id, *from, *to, *way);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;
