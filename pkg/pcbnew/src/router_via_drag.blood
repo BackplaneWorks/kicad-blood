@@ -221,13 +221,18 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
 
 // A staggered generator owns its connecting traces. Reject taps along
 // those traces rather than silently detaching the rest of the board.
-priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point) -> Option<pcbnew.coedit.ItemDelta> {
+priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,rerouted: Vec<str>) -> Option<pcbnew.coedit.ItemDelta> {
     let it = state.board.items[i].clone()
     let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
     if !valid_trace(trace) || it.locked || it.uuid.is_empty() || !it.mask_margin.is_none() { return .None }
     for j in live_entries(state.index,rect_of(it.bb,1)) {
         let e = state.index.entries[j]
         if e.kind != .Clearance || (e.layers & trace.layers) == 0 || state.board.items[e.item].kind == .Zone { continue }
+        // A lead at a landing is safe only when its replacement is in
+        // this same transaction. An interior tap still anchors the bridge.
+        let lead = state.board.items[e.item]
+        if lead.kind == .Track && rerouted.contains(lead.uuid) &&
+            (lead.at == it.at || lead.at == it.end || lead.end == it.at || lead.end == it.end) { continue }
         for shape in it.shapes {
             if (shape.mask & e.layers) == 0 { continue }
             let other = state.board.geo.prims[e.prim]
@@ -307,13 +312,15 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
             snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
         owner = g.stack_item
     }
-    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,bridges.is_empty(),moving) else { return .None }
+    // The vias precede the bridges in moving. Resolve all external
+    // leads before checking which bridge contacts can move with them.
+    let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving) else { return .None }
     for i in moving {
         if i == seed { continue }
         if bridges.contains(i) {
             let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
             snap.configured[0].index.moving = moving.clone()
-            let result = bridge_edit(mut snap.configured[0],i,offset)
+            let result = bridge_edit(mut snap.configured[0],i,offset,plan.tracks.removed)
             snap.configured[0].index.moving.clear()
             let .Some(edit) = result else { return .None }
             plan.companions.push(move edit)
@@ -322,7 +329,7 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         if snap.board.items[i].net != net { return .None }
         let at = snap.board.items[i].at
         let target = shift(cursor,at.x-start.x,at.y-start.y)
-        let .Some(member) = preview_member(mut snap,i,target,project,rules,bridges.is_empty(),moving) else { return .None }
+        let .Some(member) = preview_member(mut snap,i,target,project,rules,true,moving) else { return .None }
         plan.companions.push(member.via.clone())
         for id in member.tracks.removed {
             // Refuse ambiguous ownership of a shared-layer trace.

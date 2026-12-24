@@ -5,6 +5,10 @@ namespace kicad_plot
 pub struct Plotted {
     /// The sheet's readable path, `/` for the root.
     pub path: str
+    /// The file of the root sheet it is under, without its folder and ending.
+    pub root: str
+    /// The sheet's path from there, `/` for the root.
+    pub below: str
     /// The sheet's own name.
     pub name: str
     /// Index of the sheet above, or this one for a top-level sheet.
@@ -46,6 +50,8 @@ struct Theme {
     notes: Color
     label: Color
     hier: Color
+    global: Color
+    class_flag: Color
     sheet: Color
     sheet_name: Color
     sheet_file: Color
@@ -60,7 +66,7 @@ struct Theme {
 fn theme() -> Theme {
     Theme {
         page: rgb(245, 244, 239), bus: rgb(0, 0, 132), wire: rgb(0, 150, 0), junction: rgb(0, 150, 0)
-        no_connect: rgb(0, 0, 132), notes: rgb(0, 0, 194), label: rgb(15, 15, 15), hier: rgb(114, 86, 0)
+        no_connect: rgb(0, 0, 132), notes: rgb(0, 0, 194), label: rgb(15, 15, 15), hier: rgb(114, 86, 0), global: rgb(132, 0, 0), class_flag: rgb(72, 72, 72)
         sheet: rgb(132, 0, 0), sheet_name: rgb(0, 100, 100), sheet_file: rgb(114, 86, 0), sheet_label: rgb(0, 100, 100)
         field: rgb(132, 0, 132), reference: rgb(0, 100, 100), value: rgb(0, 100, 100), frame: rgb(132, 0, 0)
         dnp: rgba(220, 9, 13, 0.85)
@@ -306,6 +312,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     if body is .Some(k) { if p.bodies[k].local_power { fail Unsupported { what: "local power symbol" } } }
     let .List(items) = x else { return s }
     let titles: Vec<str> = []
+    let described = false
     let n: u64 = 0
     for f in items {
         if f is .Atom(_) { continue }
@@ -313,6 +320,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         if f.head() != "property" { continue }
         if n >= info.fields.len() { fail Unsupported { what: "symbol fields" } }
         let name = info.fields[n].name.clone()
+        if eeschema.erc.lower(name) == "description" { described = true }
         let shown = if name == "Reference" { info.with_unit.clone() } else { info.fields[n].shown.clone() }
         n += 1
         if p.popups && shown.is_empty() { titles.push(name.clone()) }
@@ -343,7 +351,11 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
     }
     if body is .Some(k) {
         if p.bodies[k].box(mut p.font, s.unit, s.style, true, p.look) is .Some(b) { s.box = .Some(s.turn.box(b, s.at)) }
-        for f in s.fields {
+        let boxed: Vec<DrawnField> = []
+        for f in s.fields { boxed.push(f.clone()) }
+        // A symbol saved without a description gets an empty one that shows, in its middle.
+        if !described { boxed.push(DrawnField { text: "", at: s.at, angle: 0.0, fx: effects_of(kicad_sexpr.Tree.List([]), p.version)?, color: p.t.field }) }
+        for f in boxed {
             let b = p.field_box(f, s)
             if s.box is .Some(a) { s.box = .Some(a.join(b)) } else { s.box = .Some(b) }
         }
@@ -394,7 +406,7 @@ fn Plotter.net_facts(mut p: Plotter, id: str, model: eeschema.erc.Model) -> Vec<
 }
 
 /// GetBodyBoundingBox of a label.
-fn Plotter.label_box(mut p: Plotter, fx: Effects, drawn: Label, kind: str, at: P, way: u64) -> Box {
+fn Plotter.label_box(mut p: Plotter, fx: Effects, drawn: Label, kind: str, shape: str, at: P, way: u64) -> Box {
     let l = drawn.clone()
     l.at = at
     let pen = fx.pen(0)
@@ -406,6 +418,7 @@ fn Plotter.label_box(mut p: Plotter, fx: Effects, drawn: Label, kind: str, at: P
         let c = spin_about(P { x: b.right(), y: b.bottom() }, at, l.angle)
         return box_of(a, c).join(Box { x: at.x, y: at.y, w: 0, h: 0 })
     }
+    if kind == "global_label" { return box_around(p.banner(fx, drawn, shape, at, way)).grown(pen / 2) }
     let h = fx.h + pen + gap
     let w = text.w + h
     let back = 3048
@@ -414,7 +427,131 @@ fn Plotter.label_box(mut p: Plotter, fx: Effects, drawn: Label, kind: str, at: P
     } else if way == 2 { Box { x: at.x - back, y: at.y - h / 2, w, h } } else { Box { x: at.x - h / 2, y: at.y - back, w: h, h: w } }
 }
 
-/// A net label, hierarchical label or sheet pin.
+// Turns points drawn for a label that reads to the left.
+fn turned_way(pts: [P], way: u64, at: P) -> Vec<P> {
+    let zero = P { x: 0, y: 0 }
+    let angle = if way == 0 { 0.0 } else if way == 1 { -90.0 } else if way == 2 { 180.0 } else { 90.0 }
+    let out: Vec<P> = []
+    for q in pts { out.push(plus(spin_about(q, zero, angle), at)) }
+    out
+}
+
+// The outline of a global label.
+fn Plotter.banner(mut p: Plotter, fx: Effects, drawn: Label, shape: str, at: P, way: u64) -> Vec<P> {
+    let l = drawn.clone()
+    l.at = at
+    let pen = fx.pen(0)
+    let margin = near(p.d.label_ratio * fx.h.to_f64())
+    let half = fx.h / 2 + margin
+    let x = p.font.text_box(l, pen, false).w + 2 * margin + pen + 3
+    let y = half + pen + 3
+    let both = shape == "bidirectional" || shape == "tri_state"
+    let tip = if shape == "input" || both { half } else { 0 }
+    let tail = if shape == "output" || both { half } else { 0 }
+    turned_way([
+        P { x: 0, y: 0 }, P { x: -tip, y: -y }, P { x: -x - tip, y: -y }, P { x: -x - tip - tail, y: 0 }, P { x: -x - tip, y }, P { x: -tip, y }, P { x: 0, y: 0 }
+    ], way, at)
+}
+
+// A flag that puts a net in a class.
+fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
+    let id = eeschema.erc.lower(x.value("uuid", 0))
+    let (look, bundle) = p.net(id, model)?
+    let fx = effects_of(x, p.version)?
+    if !x.arg(0).is_empty() { fail Unsupported { what: "flag with a text" } }
+    let at = point(x, "at")
+    let way = way_of(x.value("at", 2))
+    let shape = x.value("shape", 0)
+    let long = if x.find("length") is .Some(_) { iu(x.value("length", 0)) } else { 25400 }
+    let wide: i64 = 5080
+    let size = if shape == "dot" { near(wide.to_f64() * 0.7) } else if shape == "rectangle" { near(wide.to_f64() * 0.8) } else { wide }
+    let top = long - size
+    let pts: Vec<P> = if shape == "diamond" {
+        [
+            P { x: 0, y: 0 }, P { x: 0, y: top }, P { x: -2 * wide, y: long }, P { x: 0, y: long + size }, P { x: 2 * wide, y: long }, P { x: 0, y: top }
+            P { x: 0, y: 0 }
+        ]
+    } else if shape == "rectangle" {
+        [
+            P { x: 0, y: 0 }, P { x: 0, y: top }, P { x: -2 * size, y: top }, P { x: -2 * size, y: long + size }, P { x: 2 * size, y: long + size }
+            P { x: 2 * size, y: top }, P { x: 0, y: top }, P { x: 0, y: 0 }
+        ]
+    } else {
+        // The last three only make its box larger.
+        [P { x: 0, y: 0 }, P { x: 0, y: top }, P { x: 0, y: long }, P { x: -wide, y: long }, P { x: 0, y: long }, P { x: wide, y: long + size }]
+    }
+    pts = turned_way(pts, way, at)
+    let pen = high(fx.pen(p.look.line), THIN)
+    // Its text is empty, and still in the file.
+    let gap = near(p.d.text_offset * fx.h.to_f64()) + fx.pen(p.d.line)
+    let l = fx.label("", if way == 0 || way == 2 { P { x: at.x, y: at.y - gap } } else { P { x: at.x - gap, y: at.y } }, if way == 0 || way == 2 { 0.0 } else { 90.0 })
+    if fx.hjust == MID { l.hjust = if way == 1 || way == 2 { LOW } else { HIGH } }
+    p.c.text(l, fx.color ?? (look.color ?? (if bundle { p.t.bus } else { p.t.class_flag })), pen)
+    p.c.pen.dash = SOLID
+    p.c.pen.color = fx.color ?? p.t.class_flag
+    if shape == "diamond" || shape == "rectangle" { p.c.poly(pts.clone(), false, pen) } else {
+        p.c.pen.width = pen
+        p.c.line(pts[0], pts[1])
+        p.c.circle(pts[2], 2 * size, shape == "dot", if shape == "dot" { 0 } else { pen })
+    }
+    let area = box_around(pts).grown(fx.pen(0) / 2)
+    p.label_menu(x, id, area, model)?
+    p.label_fields(x, look, zero_point())?
+}
+
+/// The pages that have a global label with the same text.
+fn Plotter.page_refs(p: Plotter, id: str, model: eeschema.erc.Model) -> str {
+    let .Some(own) = p.facts.lookup("${p.sheet}|$id") else { return "${p.d.refs_open}?${p.d.refs_close}" }
+    let on: Set<u64> = Set.new()
+    for f in model.facts {
+        if f.kind == model.facts[own].kind && f.shown == model.facts[own].shown { on.insert(f.sheet) }
+    }
+    let pages: Vec<str> = []
+    for i in 0..model.sheets.len() {
+        if on.contains(i) && (p.d.refs_own || i != p.sheet) { pages.push(model.sheets[i].page.clone()) }
+    }
+    let list = if p.d.refs_short && pages.len() > 2 { "${pages[0]}..${pages[pages.len() - 1]}" } else { std.text.join(pages, ",") }
+    "${p.d.refs_open}$list${p.d.refs_close}"
+}
+
+fn zero_point() -> P { P { x: 0, y: 0 } }
+
+fn Plotter.label_menu(mut p: Plotter, x: kicad_sexpr.Tree, id: str, area: Box, model: eeschema.erc.Model) fails { Unsupported } {
+    if !p.popups { return }
+    let props = p.net_facts(id, model)
+    let .List(all) = x else { return }
+    for f in all {
+        if f is .Atom(_) || f.head() != "property" { continue }
+        let value = f.arg(1)
+        if x.head() == "global_label" && value.contains("$${INTERSHEET_REFS}") {
+            value = value.replace("$${INTERSHEET_REFS}", p.page_refs(id, model))
+        }
+        check_text(value)?
+        let name = f.arg(0)
+        if name == "Intersheetrefs" { name = "Sheet References" } else if name == "Netclass" { name = "Net Class" } else if name.is_empty() { name = "Field" }
+        props.push("!$name = ${eeschema.erc.unescape(value)}")
+    }
+    if !props.is_empty() { p.c.notes.menus.push(Menu { area, items: props }) }
+}
+
+// The fields of a label that show, moved by `by`. A net's own color counts for those of a flag.
+fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: P) fails { Unsupported } {
+    let flagged = x.head() == "netclass_flag" || x.head() == "directive_label"
+    let .List(items) = x else { return }
+    for f in items {
+        if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
+        let e = effects_of(f, p.version)?
+        if e.hide || has_word(f, "hide") { continue }
+        // Shown or not by a project setting, whatever the file says.
+        if f.arg(0) == "Intersheetrefs" { continue }
+        if f.arg(1).contains("$${") { fail Unsupported { what: "visible label field" } }
+        let .Some(d) = p.read_field(f, eeschema.erc.unescape(f.arg(1)), p.t.field)? else { continue }
+        let color = if flagged { look.color ?? d.color } else { d.color }
+        p.c.text(d.fx.label(d.text.clone(), plus(d.at, by), d.angle), color, field_pen(d, p.look.line))
+    }
+}
+
+/// A net label, global label, hierarchical label or sheet pin.
 fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model: eeschema.erc.Model) fails { Unsupported } {
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let (look, bundle) = p.net(id, model)?
@@ -431,12 +568,18 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
         let .Some(i) = p.facts.lookup("${p.sheet}|$id") else { fail Unsupported { what: "variable in a label" } }
         shown = model.facts[i].shown.clone()
     }
-    let layer = if kind == "label" { p.t.label } else if kind == "pin" { p.t.sheet_label } else { p.t.hier }
+    let layer = if kind == "label" { p.t.label } else if kind == "pin" { p.t.sheet_label } else if kind == "global_label" { p.t.global } else { p.t.hier }
     let color = fx.color ?? (look.color ?? (if bundle { p.t.bus } else { layer }))
     let outline = fx.color ?? layer
     let gap = near(p.d.text_offset * fx.h.to_f64())
     let pos = at
-    if kind == "label" {
+    if kind == "global_label" {
+        gap = near(p.d.label_ratio * fx.h.to_f64())
+        if shape == "input" || shape == "bidirectional" || shape == "tri_state" { gap += fx.h * 3 / 4 }
+        // Lower by a little, to leave room for a bar over the text.
+        let down = (fx.h.to_f64() * 0.0715).to_i64()
+        pos = plus(at, if way == 0 { P { x: -gap, y: down } } else if way == 1 { P { x: down, y: -gap } } else if way == 2 { P { x: gap, y: down } } else { P { x: down, y: gap } })
+    } else if kind == "label" {
         gap += fx.pen(0)
         if way == 0 || way == 2 { pos.y -= gap } else { pos.x -= gap }
     } else {
@@ -447,36 +590,20 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     let l = fx.label(shown.clone(), pos, if way == 0 || way == 2 { 0.0 } else { 90.0 })
     l.hjust = if fx.hjust != MID { fx.hjust } else if way == 1 || way == 2 { LOW } else { HIGH }
     l.vjust = if kind == "label" { HIGH } else { MID }
-    let area = p.label_box(fx, l, kind, at, way)
-    p.c.text(l, color, pen)
+    let area = p.label_box(fx, l, kind, shape, at, way)
+    p.c.text(l.clone(), color, pen)
     if kind != "label" {
         let form = if kind != "pin" { shape.clone() } else if shape == "input" { "output" } else if shape == "output" { "input" } else { shape.clone() }
         p.c.pen.color = outline
-        p.c.poly(flag(form, way, fx.h / 2, at), false, pen)
+        p.c.poly(if kind == "global_label" { p.banner(fx, l, shape, at, way) } else { flag(form, way, fx.h / 2, at) }, false, pen)
     }
     if kind == "hierarchical_label" {
         p.c.notes.marks.push(Bookmark { area, title: shown.clone(), group: "Hierarchical Labels" })
     }
     if p.links && !up.is_empty() {
         p.c.notes.links.push(Link { area, url: "#$up" })
-    } else if p.popups {
-        let props = p.net_facts(id, model)
-        let .List(all) = x else { return }
-        for f in all {
-            if f is .Atom(_) || f.head() != "property" { continue }
-            check_text(f.arg(1))?
-            let name = f.arg(0)
-            if name == "Intersheetrefs" { name = "Sheet References" } else if name == "Netclass" { name = "Net Class" } else if name.is_empty() { name = "Field" }
-            props.push("!$name = ${eeschema.erc.unescape(f.arg(1))}")
-        }
-        if !props.is_empty() { p.c.notes.menus.push(Menu { area, items: props }) }
-    }
-    let .List(items) = x else { return }
-    for f in items {
-        if f is .Atom(_) || f.head() != "property" { continue }
-        let e = effects_of(f, p.version)?
-        if !e.hide && !has_word(f, "hide") && !f.arg(1).is_empty() { fail Unsupported { what: "visible label field" } }
-    }
+    } else { p.label_menu(x, id, area, model)? }
+    p.label_fields(x, look, if kind == "global_label" { minus(pos, at) } else { zero_point() })?
 }
 
 fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
@@ -536,7 +663,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
         let way = way_of(f.value("at", 2))
         way = if way == 0 { 2 } else if way == 2 { 0 } else if way == 1 { 3 } else { 1 }
         let pin = point(f, "at")
-        area = area.join(p.label_box(fx, fx.label(eeschema.erc.unescape(f.arg(0)), pin, 0.0), "pin", pin, way))
+        area = area.join(p.label_box(fx, fx.label(eeschema.erc.unescape(f.arg(0)), pin, 0.0), "pin", "", pin, way))
     }
     // KiCad adds these while it draws the fill and again with the outline.
     for _ in 0..2 {
@@ -619,7 +746,7 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
 }
 
 fn Plotter.dot(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
-    let (look, bundle) = p.net(eeschema.erc.lower(x.value("uuid", 0)), model)?
+    let (look, _) = p.net(eeschema.erc.lower(x.value("uuid", 0)), model)?
     let d = iu(x.value("diameter", 0))
     if d == 0 {
         let scale: f64 = if p.d.junction == 1 { 1.7 } else if p.d.junction == 2 { 4.0 } else if p.d.junction == 3 { 6.0 } else if p.d.junction == 4 { 9.0 } else {
@@ -629,17 +756,20 @@ fn Plotter.dot(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) f
         d = if p.d.junction == 0 { 1 } else { near(p.d.found[base].wire.to_f64() * scale) }
     }
     if d != 1 { d = high(d, (look.wire.to_f64() * 1.7).to_i64()) }
-    p.c.pen.color = color_of(x) ?? (look.color ?? (if bundle { p.t.bus } else { p.t.junction }))
+    p.c.pen.color = color_of(x) ?? (look.color ?? p.t.junction)
     p.c.circle(point(x, "at"), high(d / 2, 1) * 2, true, 0)
 }
 
 fn rank(kind: str) -> u64 {
     if kind == "sheet" { 0 } else if kind == "symbol" { 1 } else if kind == "hierarchical_label" { 2 } else if kind == "label" { 4 } else if kind == "text" {
         5
-    } else if kind == "shape" { 6 } else if kind == "polyline" { 7 } else if kind == "bus" { 8 } else if kind == "wire" { 9 } else if kind == "bus_entry" {
+    } else if kind == "global_label" { 3 } else if kind == "netclass_flag" || kind == "directive_label" { 13 } else if kind == "shape" { 6 } else if kind == "polyline" { 7 } else if kind == "bus" { 8 } else if kind == "wire" { 9 } else if kind == "bus_entry" {
         10
     } else if kind == "no_connect" { 11 } else if kind == "junction" { 12 } else { 99 }
 }
+
+/// The place of each rank in KiCad's drawing order.
+priv const DRAWN: [u64; 14] = [0, 1, 3, 4, 5, 11, 12, 6, 7, 8, 9, 10, 13, 2]
 
 /// Where every symbol pin of the sheet connects.
 fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.Model) -> Vec<P> fails { Unsupported } {
@@ -684,7 +814,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
         let r = rank(kind)
         if r < 99 { order.push((r, i)) } else if !known.contains(kind) { fail Unsupported { what: kind } }
     }
-    order.sort_by() { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    order.sort_by() { a, b => if a.0 != b.0 { DRAWN[a.0].cmp(DRAWN[b.0]) } else { a.1.cmp(b.1) } }
 
     let placed: Vec<Placed> = []
     let info: Map<str, u64> = Map.new()
@@ -709,7 +839,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
             let x = items[o.1]
             let kind = x.head()
             if o.0 == 6 {
-                let .Some(f) = read_figure(x, false)? else { continue }
+                let .Some(f) = read_figure(x, false, p.version)? else { continue }
                 draw_figure(mut p.c, f, back, flat, zero, layer, p.look, false, p.look.line)
                 continue
             }
@@ -717,7 +847,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
             if o.0 == 0 { p.sheet_symbol(x, model)? } else if o.0 == 1 {
                 p.symbol(placed[s])?
                 s += 1
-            } else if o.0 == 2 || o.0 == 4 { p.label(x, kind, if kind == "hierarchical_label" && p.links { above.clone() } else { "" }, model)? } else if o.0 == 5 { p.free_text(x)? } else if o.0 >= 7 && o.0 <= 10 {
+            } else if o.0 == 13 { p.class_flag(x, model)? } else if o.0 >= 2 && o.0 <= 4 { p.label(x, kind, if kind == "hierarchical_label" && p.links { above.clone() } else { "" }, model)? } else if o.0 == 5 { p.free_text(x)? } else if o.0 >= 7 && o.0 <= 10 {
                 p.wire(x, kind, model)?
             } else if o.0 == 11 {
                 let a = point(x, "at")
@@ -785,6 +915,29 @@ fn title_facts(b: eeschema.erc.TitleBlock) -> Map<str, str> {
     m
 }
 
+// The nets that the schematic's flags put in a net class. One on a bus speaks for the nets in it.
+fn flagged(model: eeschema.erc.Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if model.netclass_refs.is_empty() { return out }
+    let on: Map<str, u64> = Map.new()
+    for f in model.facts { if f.component < model.components.len() { on.insert("${f.sheet}|${f.id}", f.component) } }
+    for r in model.netclass_refs {
+        let .Some(k) = on.lookup("${r.sheet}|${r.item}") else { continue }
+        // Wires that nothing names are no net.
+        if model.components[k].name.is_empty() { continue }
+        out.push((model.components[k].name.clone(), r.name.clone()))
+        for m in model.components[k].members { if m < model.components.len() { out.push((model.components[m].name.clone(), r.name.clone())) } }
+    }
+    out
+}
+
+// The project file names the root sheet, if it means this file.
+fn root_name(settings: eeschema.erc.Settings, stem: str) -> str {
+    let own = base_name(stem)
+    for t in settings.top_level_sheets { if t.filename == "$own.kicad_sch" && !t.name.is_empty() { return t.name.clone() } }
+    own
+}
+
 /// Plots every sheet of the schematic at `path`, in page order.
 pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
@@ -797,7 +950,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     if drawing.intersheet { fail Unsupported { what: "intersheet references" } }
     let screens = eeschema.erc.load_screens_with_settings(path, Map.new(), settings) catch { _ => fail Unsupported { what: "schematic file" } }
     let model = eeschema.erc.Model.build(move screens, settings, base_name(stem))
-    if !model.netclass_refs.is_empty() { fail Unsupported { what: "net class label" } }
+    drawing.assign(flagged(model))
     let theme_now = theme()
     let look = Look {
         page: theme_now.page, device: rgb(132, 0, 0), body: rgb(255, 255, 194), pin: rgb(132, 0, 0), pin_name: rgb(0, 100, 100)
@@ -859,10 +1012,15 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
             title: model.sheets[0].title_block.title.clone(), author: settings.text_vars.lookup("AUTHOR") ?? ""
             subject: settings.text_vars.lookup("SUBJECT") ?? ""
         }
+        let top = i
+        while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
+        let below = model.sheets[i].human_path.clone()
+        // With several roots, the path starts with the name of one.
+        if model.sheets[top].human_path != "/" { below = "/${below[model.sheets[top].human_path.len()..below.len()]}" }
+        let root_file = base_name(model.sheets[top].file)
+        if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
         out.push(Plotted {
-            path: model.sheets[i].human_path.clone(), name: if last.len() > 2 { last[last.len() - 2].clone() } else if settings.top_level_sheets.len() == 1 && !settings.top_level_sheets[0].name.is_empty() {
-                settings.top_level_sheets[0].name.clone()
-            } else { base_name(stem) }
+            path: model.sheets[i].human_path.clone(), root: root_file, below, name: if last.len() > 2 { last[last.len() - 2].clone() } else { root_name(settings, stem) }
             parent: if up < model.sheets.len() { up } else { i }, number: model.sheets[i].page.clone()
             canvas: std.mem.replace(mut p.c, Canvas.new(10000.0)), w, h, line: drawing_line, title: heading
         })

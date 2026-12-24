@@ -975,7 +975,7 @@ pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
-pub(crate) use blood::{text_vars::of_project, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

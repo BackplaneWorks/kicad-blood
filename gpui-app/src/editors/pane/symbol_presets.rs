@@ -185,7 +185,7 @@ pub(super) fn filter(text: &str) -> Option<regex::Regex> {
 
 impl Table {
     pub(super) fn matches_view(&self, p: usize, shown: &[usize], pattern: &regex::Regex) -> bool {
-        let matches = |c| pattern.is_match(self.of_part(p, c));
+        let matches = |c| pattern.is_match(self.of_part(p, c)) || pattern.is_match(&self.resolved(p, c));
         match self.views.scope {
             Scope::Reference => {
                 let part = &self.parts[p];
