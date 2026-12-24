@@ -131,7 +131,6 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("tool.mirror_vertical", "Mirror Top to Bottom (Schematic)", "Tool", "Y"),
         CommandEntry::new("tool.properties", "Edit Item Properties", "Tool", "E"),
         CommandEntry::new("tools.annotate", "Annotate Schematic", "Tools", ""),
-        CommandEntry::new("tools.bom", "Symbol Fields Table — Edit Fields of Many Parts, Part List", "Tools", ""),
         CommandEntry::new(
             "tools.update_pcb",
             "Update PCB from Schematic",
@@ -311,7 +310,6 @@ fn command_icon(id: &str) -> Icon {
         "tool.mirror_vertical" => Icon::MirrorVertical,
         "tool.properties" => Icon::Properties,
         "tools.annotate" => Icon::Annotate,
-        "tools.bom" => Icon::Table,
         "tools.update_pcb" => Icon::UpdatePcb,
         "edit.replace" | "edit.change_symbol" | "tools.update_symbols" | "edit.change_footprint" | "tools.update_footprints" => Icon::Replace,
         "align.left"
