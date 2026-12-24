@@ -1135,12 +1135,15 @@ impl Session for Doc {
             return Err("Expected a UUID or reference".into());
         }
         if let Some(pair) = uuid_words(address) {
-            return self
-                .stable
-                .get(&pair)
-                .copied()
-                .filter(|id| self.index.contains_key(id))
-                .ok_or_else(|| format!("Unknown item UUID {address}"));
+            if let Some(&id) = self.stable.get(&pair).filter(|id| self.index.contains_key(id)) {
+                return Ok(id);
+            }
+            // Tuning patterns are not drawn, but can be cut with their tracks.
+            let own = Raw { uuid_hi: pair.0, uuid_lo: pair.1, ..Raw::default() };
+            if self.kind == KB_DOC_BOARD && self.expression(own).is_ok_and(|n| n.key() == "generated") {
+                return Ok(self.known(pair));
+            }
+            return Err(format!("Unknown item UUID {address}"));
         }
         // Fields may be hidden. Read the actual property, never infer an
         // address from a component's value or the visible text primitives.

@@ -21,7 +21,20 @@ pub(super) struct Batch {
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
 pub(super) fn identity(n: &Sexpr) -> Option<&Sexpr> {
-    n.get("uuid").or_else(|| n.get("tstamp")).or_else(|| n.get("id").filter(|_| n.key() == "group"))
+    n.get("uuid").or_else(|| n.get("tstamp")).or_else(|| n.get("id").filter(|_| matches!(n.key(), "group" | "generated")))
+}
+
+/// An item of an older board with all of its identities under their name of today.
+pub(super) fn by_uuid(n: &mut Sexpr) {
+    let group = matches!(n.key(), "group" | "generated") && n.get("uuid").is_none();
+    let Sexpr::List(children) = n else { return };
+    for c in children {
+        if c.key() == "tstamp" || group && c.key() == "id" {
+            *c = list("uuid", [quote(&c.arg(0))]);
+        } else {
+            by_uuid(c);
+        }
+    }
 }
 
 fn same(a: XY, b: XY) -> bool {

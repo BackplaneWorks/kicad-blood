@@ -431,7 +431,8 @@ impl Doc {
             if !chosen.is_empty() && !chosen.contains(&(t.uuid_hi, t.uuid_lo)) {
                 continue;
             }
-            let old = self.expression(*t)?;
+            let mut old = self.expression(*t)?;
+            board_edits::by_uuid(&mut old);
             let (lib, reference) = (old.arg(0), said(&old, "Reference"));
             out.parts += 1;
             let new = library.entry((lib.clone(), turn(&old).to_bits(), on_back(&old))).or_insert_with(|| self.stands(&lib, &old));
@@ -494,7 +495,8 @@ impl Doc {
                 continue;
             }
             parts += 1;
-            let old = self.expression(t)?;
+            let mut old = self.expression(t)?;
+            board_edits::by_uuid(&mut old);
             if old.arg(0) != lib {
                 put.push(self.changed_footprint(&old, lib)?);
             }
