@@ -1,0 +1,283 @@
+/// Draws a drawing list as KiCad's PNG plotter does, and writes the picture as cairo writes one: the same shapes in
+/// the same order, on `raster.blood`.
+namespace kicad_plot
+
+pub struct PngPage {
+    /// The size of the picture in pixels.
+    pub w: i64
+    pub h: i64
+    /// Pixels to an inch.
+    pub dpi: i64 = 300
+    /// Soft edges.
+    pub smooth: bool = true
+    /// How the frame lies on the page.
+    pub head: Option<View> = .None
+}
+
+/// The longest side of a picture that can be drawn.
+pub const PNG_MOST: i64 = 32767
+
+struct Pic {
+    r: Raster
+    unit: f64
+    view: View
+    pen: Option<Pen> = .None
+}
+
+fn Pic.x(p: Pic, x: i64) -> f64 {
+    let v = (x - p.view.off.x).to_f64() * p.view.scale / p.unit
+    if p.view.mirror { p.r.w.to_f64() - v } else { v }
+}
+
+fn Pic.y(p: Pic, y: i64) -> f64 { (y - p.view.off.y).to_f64() * p.view.scale / p.unit }
+
+fn Pic.long(p: Pic, v: f64) -> f64 { std.f64.abs(v * p.view.scale / p.unit) }
+
+fn Pic.width(mut p: Pic, w: i64) {
+    let d = p.long(w.to_f64())
+    p.r.width = if d > 0.0 { d } else { 1.0 }
+}
+
+fn Pic.style(mut p: Pic, pen: Pen) {
+    p.r.color(pen.color)
+    let base = std.f64.max(1.0, p.long(pen.width.to_f64()))
+    let marks: Vec<f64> = if pen.dash == DASHED { [4.0, 2.0] } else if pen.dash == DOTTED { [1.0, 2.0] } else if pen.dash == DASHDOT { [4.0, 2.0, 1.0, 2.0] } else if pen.dash == DASHDOTDOT {
+        [4.0, 2.0, 1.0, 2.0, 1.0, 2.0]
+    } else { [] }
+    p.r.dashes = []
+    for m in marks { p.r.dashes.push(m * base) }
+}
+
+fn Pic.points(mut p: Pic, pts: [P]) {
+    for i in 0..pts.len() {
+        let x = p.x(pts[i].x)
+        let y = p.y(pts[i].y)
+        if i == 0 { p.r.move_to(x, y) } else { p.r.line_to(x, y) }
+    }
+}
+
+fn Pic.path(mut p: Pic, pts: [P], width: i64) {
+    p.width(width)
+    p.points(pts)
+    p.r.stroke()
+}
+
+fn Pic.poly(mut p: Pic, pts: [P], width: i64, fill: bool) {
+    if pts.len() < 2 { return }
+    if !fill {
+        p.path(pts, width)
+        return
+    }
+    p.points(pts)
+    p.r.close()
+    p.r.fill()
+}
+
+// Fills what was drawn, or draws along it.
+fn Pic.end(mut p: Pic, width: i64, fill: bool) {
+    if fill {
+        p.r.fill()
+        return
+    }
+    p.width(width)
+    p.r.stroke()
+}
+
+fn Pic.text(mut p: Pic, t: Label, width: i64, mut font: Font) {
+    if t.face == 0 {
+        for q in font.strokes(t, width) { p.path([q.a, q.b], width) }
+        return
+    }
+    for q in font.face_pieces(t) {
+        if q.bar { p.path(q.pts, width) } else {
+            let pts = q.pts.clone()
+            if !pts.is_empty() && !is_at(pts[0], pts[pts.len() - 1]) { pts.push(pts[0]) }
+            p.poly(pts, 0, true)
+        }
+    }
+}
+
+/// The picture of one page.
+pub fn draw_png(c: Canvas, page: PngPage, mut font: Font) -> Raster fails { Unsupported } {
+    if page.w <= 0 || page.h <= 0 || page.w > PNG_MOST || page.h > PNG_MOST { fail Unsupported { what: "a picture of this size" } }
+    let per_mil = near(c.per_mm * 0.0254)
+    let p = Pic { r: Raster.new(page.w, page.h), unit: per_mil.to_f64() / 10.0 * 10000.0 / page.dpi.to_f64(), view: c.view }
+    p.r.smooth = page.smooth
+    let own = c.view
+    if page.head is .Some(v) { p.view = v } else if c.fixed > 0 { p.view = as_drawn() }
+    for i in 0..c.ops.len() {
+        if i == c.fixed { p.view = own }
+        let op = c.ops[i]
+        p.style(op.pen)
+        let w = op.pen.width
+        match op.shape {
+            .Path(pts) => p.path(pts, w),
+            .Poly(pts) | .Trace(pts) => p.poly(pts, w, op.fill),
+            .Chain(pts) => {
+                let all = pts.clone()
+                if !is_at(all[0], all[all.len() - 1]) { all.push(all[0]) }
+                p.poly(all, w, op.fill)
+            }
+            .Rect(a, b) => {
+                let (x1, x2) = (p.x(a.x), p.x(b.x))
+                let (y1, y2) = (p.y(a.y), p.y(b.y))
+                p.r.rect(std.f64.min(x1, x2), std.f64.min(y1, y2), std.f64.abs(x2 - x1), std.f64.abs(y2 - y1))
+                p.end(w, op.fill)
+            }
+            .Circle(at, d) => {
+                let (x, y, r) = (p.x(at.x), p.y(at.y), p.long(d.to_f64() / 2.0))
+                p.r.arc(x, y, r, 0.0, 2.0 * std.f64.PI, false)
+                p.end(w, op.fill)
+            }
+            .Arc(at, r, a, d) => {
+                let (x, y, size) = (p.x(at.x.to_i64()), p.y(at.y.to_i64()), p.long(r))
+                p.r.arc(x, y, size, a * RADIANS, (a + d) * RADIANS, d < 0.0)
+                p.end(w, op.fill)
+            }
+            .Bezier(_, _, _, _) => {
+                let known = false
+                for b in c.bends {
+                    if b.0 != i { continue }
+                    if c.strokes.contains(i) { p.path(b.1, w) } else { p.poly(b.1, w, op.fill) }
+                    known = true
+                }
+                if !known { fail Unsupported { what: "curve in a PNG file" } }
+            }
+            .Flash(_, _) | .Curved(_) | .Pick | .Rest | .Polarity(_) | .Said(_, _) | .Hush => {},
+            .Text(t) => p.text(t, w, mut font),
+            .Image(at, size, png) => {
+                let s = sprite_of(read_png(png)?)
+                let (wide, tall) = (p.long(size.x), p.long(size.y))
+                let (x, y) = (p.x(at.x) - wide / 2.0, p.y(at.y) - tall / 2.0)
+                p.r.image(s, x, y, wide / s.w.to_f64(), tall / s.h.to_f64())
+            }
+        }
+    }
+    std.mem.replace(mut p.r, Raster.new(1, 1))
+}
+
+// Writes the bytes of a row: red, green and blue, and how dense it is in a picture one can see through.
+@overflow(wrap)
+fn row_bytes(mut out: Vec<u8>, from: u64, px: [u32], clear: bool) {
+    let i = from
+    for v in px {
+        let a = v >> 24
+        let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255)
+        if clear {
+            if a != 255 {
+                let n = if a == 0 { 1 } else { a }
+                r = (r * 255 + a / 2) / n
+                g = (g * 255 + a / 2) / n
+                b = (b * 255 + a / 2) / n
+            }
+            out[i + 3] = a.to_u8()
+        }
+        out[i] = r.to_u8()
+        out[i + 1] = g.to_u8()
+        out[i + 2] = b.to_u8()
+        i += if clear { 4 } else { 3 }
+    }
+}
+
+@overflow(wrap)
+fn low_of(v: u8) -> u32 { if v < 128 { v.to_u32() } else { 256 - v.to_u32() } }
+
+@overflow(wrap)
+fn nearest_of(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (a.to_i32(), b.to_i32(), c.to_i32())
+    let p = if y > z { y - z } else { z - y }
+    let q = if x > z { x - z } else { z - x }
+    let s = x + y - 2 * z
+    let r = if s < 0 { -s } else { s }
+    if p <= q && p <= r { a } else if q <= r { b } else { c }
+}
+
+@overflow(wrap)
+fn mid_byte(a: u8, b: u8) -> u8 { ((a.to_u32() + b.to_u32()) >> 1).to_u8() }
+
+// Writes a row in the way of the five that leaves the smallest numbers, as libpng picks it. `row` and `prev` begin with a pixel
+// of nothing.
+@overflow(wrap)
+fn put_row(mut out: [u8], row: [u8], prev: [u8], step: u64, tall: bool) {
+    let n = row.len() - step
+    if row == prev && tall && n > step {
+        // As the one above.
+        let nothing = true
+        for v in row { if v != 0 { nothing = false; break } }
+        out[0] = if nothing { 0 } else { 2 }
+        for i in 1..n + 1 { out[i] = 0 }
+        return
+    }
+    // How large the numbers are, each way: as it is, less the one before, above, half of both, and the nearest.
+    let (s0, s1, s2, s3, s4): (u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0)
+    for i in step..row.len() {
+        let (v, a, b, c) = (row[i], row[i - step], prev[i], prev[i - step])
+        s0 += low_of(v)
+        s1 += low_of(v - a)
+        s2 += low_of(v - b)
+        s3 += low_of(v - mid_byte(a, b))
+        s4 += low_of(v - nearest_of(a, b, c))
+    }
+    let sums = [s0, s1, s2, s3, s4]
+    let best: u64 = 0
+    for f in 1..5 {
+        if !tall && f != 1 || n == step && f != 2 { continue }
+        if sums[f] < sums[best] { best = f }
+    }
+    out[0] = best.to_u8()
+    if best == 0 { for i in step..row.len() { out[i + 1 - step] = row[i] } } else if best == 1 {
+        for i in step..row.len() { out[i + 1 - step] = row[i] - row[i - step] }
+    } else if best == 2 { for i in step..row.len() { out[i + 1 - step] = row[i] - prev[i] } } else if best == 3 {
+        for i in step..row.len() { out[i + 1 - step] = row[i] - mid_byte(row[i - step], prev[i]) }
+    } else { for i in step..row.len() { out[i + 1 - step] = row[i] - nearest_of(row[i - step], prev[i], prev[i - step]) } }
+}
+
+// Rows worked on together, and about how many bytes of them are held.
+priv const ROWS: u64 = 16
+priv const PIECE: u64 = 25000000
+
+/// The picture as a PNG file, the bytes cairo writes.
+pub fn png_of(r: Raster) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let clear = false
+    for v in r.px { if v >> 24 != 255 { clear = true; break } }
+    let step: u64 = if clear { 4 } else { 3 }
+    let (w, h) = (r.w.to_u64(), r.h.to_u64())
+    let line = w * step + 1
+    let filtered = h > 1 || w > 1
+    let bits = window_bits(line * h)
+    let many = (PIECE / line / ROWS + 1) * ROWS
+    let wide = WidePacker.new(line, filtered)
+    let z: Vec<u8> = []
+    let top: u64 = 0
+    while top < h {
+        let n = if top + many < h { many } else { h - top }
+        let raw: Vec<u8> = Vec.filled(line * n, 0)
+        std.tasks.par_for_chunks_mut(mut raw, line * ROWS, |k: u64, mut part: [u8]| {
+            // Each begins with a pixel of nothing.
+            let prev: Vec<u8> = Vec.filled(line + step - 1, 0)
+            let row: Vec<u8> = Vec.filled(line + step - 1, 0)
+            let y = top + k * ROWS
+            if y > 0 { row_bytes(mut prev, step, r.px[(y - 1) * w..y * w], clear) }
+            for j in 0..part.len() / line {
+                row_bytes(mut row, step, r.px[(y + j) * w..(y + j + 1) * w], clear)
+                put_row(mut part[j * line..(j + 1) * line], row, prev, step, h > 1)
+                std.mem.swap(mut row, mut prev)
+            }
+        })
+        top += n
+        if top < h { wide.add(raw) } else {
+            z = if bits == 15 { wide.finish(raw).view_of().to_vec() } else { zlib_pack(raw, line, bits, filtered).view_of().to_vec() }
+        }
+    }
+    say_window(mut z, line * h)
+    let out = std.bytes.Bytes.with_capacity(z.len() + z.len() / 512 + 200)
+    for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
+    let head = std.bytes.Bytes.new()
+    push_be32(mut head, w)
+    push_be32(mut head, h)
+    for b in [8u64, if clear { 6 } else { 2 }, 0, 0, 0] { head.push_byte(b.to_u8()) }
+    push_chunk(mut out, "IHDR", head.view_of())
+    push_chunk(mut out, "bKGD", [0, 255, 0, 255, 0, 255])
+    push_rows(mut out, z)
+    out
+}

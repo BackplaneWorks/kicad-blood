@@ -2,6 +2,7 @@ namespace kicad_ffi
 
 priv struct RouteSnapshot {
     seq: u64,
+    regions: bool = false,
     snapshot: pcbnew.router.Snapshot,
     zone_layer: u64 = pcbnew.board.NO_LAYER,
     zone_indices: Vec<pcbnew.zone_board.Index> = [],
@@ -10,19 +11,66 @@ priv struct RouteSnapshot {
     refill_payload: str = "",
 }
 
+priv fn route_snapshot(move board: pcbnew.board.Board, seq: u64, structure: str) -> RouteSnapshot {
+    let _ = pcbnew.router.add_regions_from(mut board, structure)
+    RouteSnapshot { seq, regions: !structure.is_empty(), snapshot: pcbnew.router.snapshot(move board) }
+}
+
 // Session is exclusively leased during dispatch. Keep at most one
 // geometry snapshot and rebuild it lazily after a committed operation,
 // including undo/redo. Staging a tx changes no committed geometry.
-priv fn ensure_board(mut s: Session) -> i32 {
+priv fn ensure_board(mut s: Session, routing: bool = true) -> i32 {
     let seq = kicad_doc.sequence(s.source.doc)
-    if s.routing.is_empty() || s.routing[0].seq != seq {
+    // Refills must see the source board without the router's synthetic keepouts.
+    let regions = routing && !s.route_structure.is_empty()
+    if s.routing.is_empty() || s.routing[0].seq != seq || s.routing[0].regions != regions {
         s.routing.clear()
         let .Some(text) = text_of(s) else { return E_PARSE }
         if s.scene.kind == kicad_scene.BOARD && s.scene.version < 20200922 { text = kicad_cli.plot.known_layers(text) }
         let .Ok(board) = try pcbnew.board.parse(text) else { return E_PARSE }
-        s.routing.push(RouteSnapshot { seq, snapshot: pcbnew.router.snapshot(move board) })
+        s.routing.push(route_snapshot(move board, seq, if regions { s.route_structure } else { "" }))
     }
     OK
+}
+
+/// route.set_structure accepts the unsaved board_structure object, or null to clear.
+/// It changes only the session's routing context. A buffer probe is read-only.
+priv fn set_route_structure(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
+    if s.scene.kind != kicad_scene.BOARD { return E_INVALID }
+    let data = std.json.Value.parse(input) catch { _ => return E_PARSE }
+    let next = if data is .Null { "" } else {
+        let _ = pcbnew.structure.parse(data) catch { _ => return E_INVALID }
+        data.encode()
+    }
+    let code = copy_bytes(r#"{"ok":true}"#, mut out, mut needed)
+    if code == OK && next != s.route_structure {
+        s.routing.clear()
+        s.route_structure = move next
+    }
+    code
+}
+
+priv fn change_layer(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 {
+    if s.scene.kind != kicad_scene.BOARD { return E_INVALID }
+    let code = ensure_board(mut s)
+    if code != OK { return code }
+    let query = input.clone()
+    if !s.route_structure.is_empty() {
+        let j = std.json.Value.parse(input) catch { _ => return E_PARSE }
+        if j.get_view("structure") is .None {
+            let .Object { keys, values } = j else { return E_PARSE }
+            let data = std.json.Value.parse(s.route_structure) catch { _ => return E_PARSE }
+            let obj = std.json.object()
+            for i in 0..keys.len() { obj.push(keys[i], values[i]) }
+            obj.push("structure", data)
+            query = obj.finish().encode()
+        }
+    }
+    let result = pcbnew.router.layer_change(pcbnew.router.board_view(s.routing[0].snapshot), query) catch {
+        std.json.Bad { .. } => return E_PARSE
+    }
+    let .Some(payload) = result else { return E_INVALID }
+    copy_bytes(payload, mut out, mut needed)
 }
 
 priv fn board_command(mut s: Session, walk: bool, input: str, mut out: [u8], mut needed: u64) -> i32 {

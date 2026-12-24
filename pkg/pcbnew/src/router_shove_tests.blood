@@ -252,3 +252,122 @@ test "PNS defaults to refillable copper but never bypasses track keepouts" {
     assert snapshot_preview(mut blocked,false,input)?.is_none()
     assert snapshot_preview(mut blocked,false,refill)?.is_none()
 }
+
+// Lanes at y = 5, 6 and 7 mm across the one track in the way.
+priv fn trio() -> BoardQuery fails { std.json.Bad } {
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    let t = q.path[0].trace
+    q.mates = [Lane { net:"C",path:[Segment { a:pt(3000000,6000000),b:pt(7000000,6000000),trace:t }] }
+               Lane { net:"D",path:[Segment { a:pt(3000000,7000000),b:pt(7000000,7000000),trace:t }] }]
+    q
+}
+
+priv fn trio_fixture() -> str {
+    twin_fixture().replace("(layers",r#"(segment (start 1 7) (end 3 7) (width 0.25)
+        (layer "F.Cu") (net "D") (uuid "40000000-0000-4000-8000-000000000000"))
+        (layers"#)
+}
+
+test "three nets push one blocker aside together and undo as one" {
+    let source = trio_fixture()
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let q = trio()?
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert plan.path.len() == 3 && plan.replaced == ["10000000-0000-4000-8000-000000000000"]
+    assert plan.path[1].a == pt(3000000,6000000) && plan.path[2].a == pt(3000000,7000000)
+    assert plan.path[0].trace.net != plan.path[1].trace.net && plan.path[1].trace.net != plan.path[2].trace.net
+    assert !plan.displaced.is_empty() && highlight(plan.path,plan.displaced).is_empty()
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000000${10 + i}") }
+    let .Some(d) = plan_board_shove(mut snap,"trio",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false
+        return }
+    let doc = kicad_doc.open(source)?
+    assert commit_route(mut doc.doc,[],d,1) == "OK"
+    let after = kicad_doc.render(doc)?
+    assert after.contains("(net \"D\")") && !after.contains(plan.replaced[0])
+    assert kicad_doc.undo(mut doc.doc,"trio")
+    assert kicad_doc.render(doc)? == source
+}
+
+test "every lane keeps clear of every other, whichever two they are" {
+    for rules in ["","(version 1)"] {
+        let snap = snapshot(pcbnew.board.parse(trio_fixture())?)
+        // The second and third lane 0.19 mm apart, then 0.2 mm, then crossing.
+        for c in [(6440000i64,6440000i64,false),(6450000i64,6450000i64,true),(6450000i64,5500000i64,false)] {
+            let q = trio()?
+            q.rules = rules.clone()
+            for m in mut q.mates { m.path[0].trace.clearance = 200000 }
+            q.mates[1].path[0].a.y = c.0
+            q.mates[1].path[0].b.y = c.1
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some() == c.2
+        }
+        // The gap a lane asks for counts toward those before and after it.
+        for c in [(0u64,750000i64,true),(0u64,750001i64,false),(1u64,750000i64,true),(1u64,750001i64,false)] {
+            let q = trio()?
+            q.rules = rules.clone()
+            q.mates[c.0].gap = c.1
+            assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some() == c.2
+        }
+    }
+}
+
+test "two lanes of one net may touch and a pair may have more lanes beside it" {
+    // The stub of C is out of the way here, so lanes of any net can start anywhere.
+    let bare = snapshot(pcbnew.board.parse(twin_fixture().replace("(start 1 6) (end 3 6)","(start 1 20) (end 3 20)"))?)
+    for names in [("C","C"),("A","C"),("C","A")] {
+        let q = trio()?
+        q.mates[0].net = names.0.clone()
+        q.mates[1].net = names.1.clone()
+        assert snapshot_preview(mut bare,false,std.json.encode(q))?.is_some()
+        q.mates[1].path[0].a = pt(3000000,if names.0 == names.1 { 6000000 } else { 5000000 })
+        let fits = snapshot_preview(mut bare,false,std.json.encode(q))?.is_some()
+        // The third lane now starts on the lane of its own net or crosses the other one.
+        assert fits == (names.0 == names.1)
+    }
+    let snap = snapshot(pcbnew.board.parse(trio_fixture())?)
+    let q = trio()?
+    let mate = q.mates.remove(0)?
+    q.mate_net = mate.net.clone()
+    q.mate_path = mate.path.clone()
+    q.mate_gap = 750000
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+    q.mates[0].path[0].a.y = 6100000
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+}
+
+test "a locked blocker on the last lane alone refuses them all" {
+    let text = trio_fixture().replace("(start 5 2) (end 5 8)","(locked yes) (start 5 6.6) (end 5 8)")
+    let snap = snapshot(pcbnew.board.parse(text)?)
+    let q = trio()?
+    let items = snap.board.items.len()
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    assert plan_board_shove(mut snap,"trio",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()).is_none()
+    assert snap.board.items.len() == items
+    let _ = q.mates.pop()?
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+    q.mates[0].net = "nowhere"
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.mates[0].net = "C"
+    q.shove = false
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+}
+
+test "drills of one net keep their distance across lanes" {
+    let project = r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#
+    // Drills of 0.3 mm: overlapping, 0.2 mm apart, 0.25 mm apart, one and the same hole. 0.25 mm is also KiCad's own default.
+    for c in [(200000i64,false),(500000i64,false),(550000i64,true),(0i64,true)] {
+        for ruled in [false,true] {
+            let snap = snapshot(pcbnew.board.parse(twin_fixture().replace("(start 1 6) (end 3 6)","(start 1 20) (end 3 20)"))?)
+            let q = trio()?
+            let via = Trace { net:1,width:600000,layers:5 }
+            q.drill = 300000
+            if ruled { q.project = project.clone() }
+            for k in 0..2u64 {
+                let at = pt(8000000 + (if k == 1 { c.0 } else { 0 }),12000000)
+                q.mates[k].net = "C"
+                q.mates[k].path = [Segment { a:at,b:at,trace:via }]
+            }
+            let fits = snapshot_preview(mut snap,false,std.json.encode(q))?.is_some()
+            assert "${c.0} $ruled $fits" == "${c.0} $ruled ${c.1}"
+        }
+    }
+}

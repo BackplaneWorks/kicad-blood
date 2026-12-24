@@ -69,6 +69,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
         if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
+        if args.len() == 3 && args[1] == "edits" { return drc_probe.dirty.edits(args[0], args[2]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         let selected = args.len() == 3 && args[1] == "--variant"
         if !selected && (args.len() == 3 || args.len() == 4) && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile" || args[2] == "route-verify" || args[2] == "route-all") {
@@ -527,6 +528,36 @@ pub fn subscriber(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
 
 /// PROBE BOARD stream checks a cold snapshot, repeated stream and a
 /// changed scope against fresh dispatch. Durations include input reads.
+/// Lengthens COUNT tracks by 10 um in the text, one after another, and times the whole answer to each edit from an open
+/// document. The last one is compared with a fresh check.
+pub fn edits(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cache = pcbnew.drc.DrcCache.new()
+    let op = "StreamIncrementalDrc"
+    let text = std.sys.Fs.read_text(path) ?? return 4
+    let options = std.json.Value.parse("{\"path\":${std.json.encode(path)}}") catch { std.json.Bad { .. } => { return 4 } }
+    let last = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+    let out = std.bytes.Bytes.new()
+    let want = std.num.parse_u64(count) ?? 10
+    let from: u64 = 0
+    for _ in 0..want {
+        let seg = text[from..text.len()].find("(segment") ?? break
+        let at = from + seg
+        let pos = at + (text[at..text.len()].find("(start ") ?? break) + 7
+        let end = pos + (text[pos..text.len()].find(" ") ?? break)
+        let x = std.num.parse_f64(text[pos..end]) ?? break
+        text = "${text[0..pos]}${std.text.fmt_f64_fixed_ties_even(x + 0.01, 6)}${text[end..text.len()]}"
+        from = end
+        let start = std.sys.Clock.now()
+        last = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+        out.push_str("#edit ns ${std.sys.Clock.now() - start}\n")
+    }
+    let fresh = pcbnew.drc.DrcCache.new()
+    let same = pcbnew.drc.dispatch_live(mut fresh, op, options, text) == last
+    out.push_str("#edits match $same\n")
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    if same { 0 } else { 1 }
+}
+
 pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let cache = pcbnew.drc.DrcCache.new()
     let op = "StreamIncrementalDrc"
@@ -632,7 +663,9 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fa
         let elapsed = std.sys.Clock.now() - start
         std.sys.Stdio.write_out("#warm layers $layers fills $n ns $elapsed\n") catch { std.sys.IoError { .. } => { return 3 } }
     }
-    let old = pcbnew.drc.check(s, b, .None).found
+    let whole = pcbnew.drc.check(s, b, .None)
+    let _ = pcbnew.drc.keep_cuts(mut s, mut whole)
+    let old = move whole.found
     let zero = std.sys.Clock.now()
     let slow = zero - zero
     let update = slow
@@ -687,7 +720,9 @@ pub fn refit(path: str, count: str, route: bool, profile: bool, verify: bool, fa
         } else {
             let elapsed = std.sys.Clock.now() - start
             if elapsed > update { update = elapsed }
-            let partial = pcbnew.drc.check(s, b, change).found
+            let report = pcbnew.drc.check(s, b, change)
+            let _ = pcbnew.drc.keep_cuts(mut s, mut report)
+            let partial = move report.found
             let total = std.sys.Clock.now() - start
             if profile {
                 for v in partial {
