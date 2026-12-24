@@ -1,0 +1,246 @@
+/// KiCad 6 to 8 spellings as KiCad 9 writes them: flags that were bare words, ids called tstamp,
+/// the texts that became fields. `upgrade_board` takes it from there.
+namespace kicad_cli.upgrade;
+
+/// The first format in which every property of a footprint is a field with a place.
+const FIELDS_PLACED: str = "20230620"
+
+priv fn flag(name: str) -> kicad_sexpr.Tree { node(name, "yes") }
+
+priv fn quoted_atom(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t is .Atom(s) { if !s.starts_with("\"") { return kicad_sexpr.quoted(s) } }
+    t.clone()
+}
+
+priv fn is_shape(head: str) -> bool { (head.starts_with("gr_") || head.starts_with("fp_")) && !head.contains("text") }
+
+/// Whether a bare word in a `head` item is a flag that is a list of its own now.
+priv fn is_flag(head: str, word: str) -> bool {
+    match word {
+        "bold" | "italic" => head == "font",
+        "hide" => head == "property" || head == "fp_text" || head == "gr_text" || head == "effects" || head == "model",
+        "locked" => head != "layers" && head != "members" && head != "net" && head != "descr" && head != "tags",
+        "unlocked" => head == "at",
+        "keep_text_aligned" => head == "style",
+        "suppress_zeroes" => head == "format",
+        "placed" => head == "footprint",
+        _ => false,
+    }
+}
+
+/// A leader has one arrow, whose direction is not kept.
+priv fn without_arrows_out(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find("style") is .Some(s) { t.with("style", s.without(["arrow_direction"])) } else { t.clone() }
+}
+
+/// Text boxes say how far the text stays from the border, and that they have one.
+priv fn box(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let whole = t.clone()
+    let tall = 1.27
+    if t.find("effects") is .Some(e) { if e.find("font") is .Some(f) { tall = number(f.value("size", 0)) } }
+    if t.find("margins") is .None {
+        let line: f64 = 0.0
+        if t.find("stroke") is .Some(s) { line = number(s.value("width", 0)) }
+        let gap = length(line / 2.0 + tall * 0.75)
+        whole = missing(whole, ["start", "end", "pts", "angle"], [kicad_sexpr.atoms("margins", [gap.clone(), gap.clone(), gap.clone(), gap])])
+    }
+    if t.find("border") is .None && t.find("stroke") is .Some(_) {
+        whole = missing(whole, ["start", "end", "pts", "angle", "margins", "layer", "uuid", "effects"], [node("border", "yes")])
+    }
+    .List(arranged(whole.items(), ["start", "end", "pts", "angle", "margins", "layer", "uuid", "effects", "border", "stroke"], []))
+}
+
+priv fn modern_words(t: kicad_sexpr.Tree, in_dimension: bool) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let head = t.head()
+    if head == "primitives" || head == "render_cache" { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let items = t.items()
+    for i in 0..items.len() {
+        let x = items[i]
+        if x is .Atom(word) {
+            if i == 0 { out.push(kicad_sexpr.atom(match head { "tstamp" => "uuid", _ => head })) }
+            else if is_flag(head, word) { if head != "pad" { out.push(flag(word)) } }
+            else if head == "tstamp" || head == "uuid" || head == "layer" || head == "layers" || head == "net_name" { if word != "knockout" { out.push(quoted_atom(x)) } else { out.push(x.clone()) } }
+            else if head == "data" || (head == "net" && i == 2) { out.push(quoted_atom(x)) }
+            else if (word == "true" || word == "false") && items.len() == 2 { out.push(kicad_sexpr.atom(if word == "true" { "yes" } else { "no" })) }
+            else { out.push(x.clone()) }
+            continue
+        }
+        let name = x.head()
+        if name == "tedit" { continue }
+        if name == "width" && is_shape(head) { out.push(.List([kicad_sexpr.atom("stroke"), x.clone(), node("type", "solid")])); continue }
+        if name == "id" && (head == "group" || head == "generated") { out.push(kicad_sexpr.strings("uuid", [kicad_sexpr.unquote(x.arg(0))])); continue }
+        if (name == "free" || name == "remove_unused_layers" || name == "keep_end_layers") && x.items().len() == 1 { out.push(flag(name)); continue }
+        let y = modern_words(x, head == "dimension")
+        if name == "at" && y.find("unlocked") is .Some(_) { out.push(y.without(["unlocked"])); out.push(flag("unlocked")); continue }
+        if name == "effects" && y.find("hide") is .Some(h) {
+            out.push(y.without(["hide"]))
+            if head != "gr_text" && h.arg(0) == "yes" { out.push(flag("hide")) }
+            continue
+        }
+        out.push(move y)
+    }
+    let whole: kicad_sexpr.Tree = .List(move out)
+    match head {
+        "property" | "fp_text" | "gr_text" => {
+            if in_dimension && head == "gr_text" && whole.items().len() > 1 {
+                // A dimension's label has one space before its unit now.
+                let words = kicad_sexpr.unquote(whole.items()[1].raw())
+                for unit in ["mm", "in", "mils"] {
+                    if words.ends_with("  $unit") {
+                        let rows = whole.items().clone()
+                        rows[1] = kicad_sexpr.quoted("${words[0..words.len() - unit.len() - 2]} $unit")
+                        whole = .List(move rows)
+                        break
+                    }
+                }
+            }
+            let kept: Vec<kicad_sexpr.Tree> = []
+            for x in whole.items() { if !(head == "gr_text" && is_list(x, "hide")) { kept.push(x.clone()) } }
+            .List(arranged(kept, ["at", "unlocked", "locked", "layer", "hide", "uuid", "effects"], []))
+        }
+        "group" => .List(arranged(whole.items(), ["uuid", "locked"], ["members"])),
+        "segment" | "arc" => if whole.find("width") is .Some(_) { .List(arranged(whole.items(), ["start", "mid", "end", "width", "locked", "layer", "net", "uuid"], [])) } else { whole },
+        "via" => {
+            let v = whole
+            if v.find("remove_unused_layers") is .Some(_) { v = missing(v, ["at", "size", "drill", "layers", "remove_unused_layers"], [node("keep_end_layers", "no")]) }
+            if v.find("keep_end_layers") is .Some(_) { v = missing(v, ["at", "size", "drill", "layers", "remove_unused_layers", "keep_end_layers"], [.List([kicad_sexpr.atom("zone_layer_connections")])]) }
+            .List(arranged(v.items(), [], ["net", "uuid"]))
+        }
+        "zone" => .List(arranged(whole.items(), ["net", "net_name", "locked", "layer", "layers", "uuid", "name"], [])),
+        "pad" => {
+            let rows = arranged(whole.items(), [], ["uuid"])
+            // A mounting hole has no number.
+            if rows.len() > 2 && whole.arg(1) == "np_thru_hole" { rows[1] = kicad_sexpr.quoted("") }
+            .List(move rows)
+        }
+        "gr_text_box" | "fp_text_box" => box(whole),
+        "dimension" => .List(arranged(if whole.value("type", 0) == "leader" { without_arrows_out(whole).items() } else { whole.items() }, [], ["gr_text"])),
+        "format" => missing(whole, ["type"], [kicad_sexpr.strings("prefix", [""]), kicad_sexpr.strings("suffix", [""])]),
+        "style" => missing(whole, ["thickness", "arrow_length", "text_position_mode"], [node("arrow_direction", "outward")]),
+        "footprint" => fields(whole),
+        _ => whole,
+    }
+}
+
+/// A footprint whose reference, value and hidden texts are fields.
+priv fn fields(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let count: u64 = 4
+    for x in t.items() {
+        if is_list(x, "property") && x.find("at") is .Some(_) {
+            let name = x.arg(0)
+            if name != "Reference" && name != "Value" && name != "Datasheet" && name != "Description" && name != "Footprint" { count += 1 }
+        }
+    }
+    for x in t.items() {
+        if !is_list(x, "fp_text") { out.push(x.clone()); continue }
+        let kind = x.arg(0)
+        let name = match kind { "reference" => "Reference", "value" => "Value", _ => "" }
+        if name.is_empty() {
+            if x.value("hide", 0) != "yes" { out.push(x.clone()); continue }
+            name = "Field$count"
+            count += 1
+        }
+        let rows = x.items()
+        let field: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(name)]
+        for i in 2..rows.len() { field.push(rows[i].clone()) }
+        out.push(.List(move field))
+    }
+    .List(move out)
+}
+
+/// Footprint properties from before they had a place: the sheet's become the footprint's own, the library's its description, the rest hidden fields.
+priv fn placed_fields(t: kicad_sexpr.Tree, shown: bool) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    // KiCad puts such a field on the board's origin before it turns the footprint, and it stays off by that turn.
+    let turn = number(t.value("at", 2)) * 3.141592653589793 / 180.0
+    let x0 = number(t.value("at", 0))
+    let y0 = number(t.value("at", 1))
+    let spot = kicad_sexpr.atoms("at", [length(x0 - (x0 * turn.cos() - y0 * turn.sin())), length(y0 - (x0 * turn.sin() + y0 * turn.cos())), "0"])
+    let back = kicad_sexpr.unquote(t.value("layer", 0)) == "B.Cu"
+    for x in t.items() {
+        if !is_list(x, "property") || x.find("at") is .Some(_) { out.push(x.clone()); continue }
+        let name = x.arg(0)
+        if name == "ki_fp_filters" { out.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.atom("ki_fp_filters"), kicad_sexpr.quoted(x.arg(1))])); continue }
+        if !shown {
+            if (name == "Sheetname" || name == "Sheet name") && x.arg(1).is_empty() { continue }
+            if name == "Sheetfile" || name == "Sheet file" { out.push(kicad_sexpr.strings("sheetfile", [x.arg(1)])); continue }
+            if name == "Sheetname" || name == "Sheet name" { out.push(kicad_sexpr.strings("sheetname", [x.arg(1)])); continue }
+            if name == "ki_keywords" { continue }
+        }
+        let library = !shown && name == "ki_description"
+        let p: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("property"), kicad_sexpr.quoted(if library { "Description" } else { name }), kicad_sexpr.quoted(x.arg(1)),
+            if library { kicad_sexpr.atoms("at", ["0", "0", if t.value("at", 2).is_empty() { "0" } else { t.value("at", 2) }]) } else { spot.clone() }]
+        if !library { p.push(flag("unlocked")) }
+        p.push(kicad_sexpr.strings("layer", [if back && !library { "B.Fab" } else { "F.Fab" }]))
+        if !shown { p.push(flag("hide")) }
+        let font: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font"), if library { kicad_sexpr.atoms("size", ["1.27", "1.27"]) } else { kicad_sexpr.atoms("size", ["1", "1"]) }]
+        if !library { font.push(node("thickness", "0.15")) }
+        let style: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font)]
+        if back && !library { style.push(node("justify", "mirror")) }
+        p.push(.List(move style))
+        out.push(.List(move p))
+    }
+    .List(move out)
+}
+
+/// Whether an arc in it is given by its centre and angle, which KiCad rounds its own way.
+priv fn angled_arc(t: kicad_sexpr.Tree) -> bool {
+    if is_list(t, "gr_arc") || is_list(t, "fp_arc") { return t.find("angle") is .Some(_) }
+    if is_list(t, "footprint") { for x in t.items() { if angled_arc(x) { return true } } }
+    false
+}
+
+/// The whole board in KiCad 9's words.
+priv fn modern(t: kicad_sexpr.Tree, version: str) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let teardrops = false
+    for x in t.items() { if is_list(x, "zone") && x.value("name", 0).starts_with("$$teardrop") { teardrops = true } }
+    for x in t.items() {
+        let y = modern_words(x, false)
+        // Zones an earlier add-on drew as teardrops stay as they are.
+        if teardrops && is_list(y, "general") { y = missing(y, ["thickness"], [node("legacy_teardrops", "yes")]) }
+        if is_list(y, "module") { fail NoUpgrade { what: "footprints from KiCad 5" } }
+        if angled_arc(y) { fail NoUpgrade { what: "arcs given by their angle" } }
+        out.push(if is_list(y, "footprint") { placed_fields(y, version >= FIELDS_PLACED) } else { y })
+    }
+    .List(move out)
+}
+
+priv fn from_old(version: str, items: str) -> kicad_sexpr.Tree {
+    let board = "(kicad_pcb (version $version) (generator pcbnew) (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (37 \"F.SilkS\" user \"F.Silkscreen\") (44 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0)) (net 0 \"\") (net 1 \"GND\") $items)"
+    let text = upgrade_board(board) catch { e => { assert false; "" } }
+    kicad_sexpr.tree(text) catch { _ => .List([]) }
+}
+
+test "KiCad 6 words, ids and widths become lists" {
+    let t = from_old("20211014", "(gr_line (start 0 0) (end 1 0) (layer \"Edge.Cuts\") (width 0.1) (tstamp 00000000-0000-0000-0000-000000000001)) (segment locked (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net 1) (tstamp 00000000-0000-0000-0000-000000000002))")
+    let line = t.find("gr_line") ?? .List([])
+    let stroke = line.find("stroke") ?? .List([])
+    assert stroke.value("width", 0) == "0.1" && stroke.value("type", 0) == "solid"
+    assert line.value("uuid", 0) == "00000000-0000-0000-0000-000000000001"
+    let track = t.find("segment") ?? .List([])
+    assert track.value("locked", 0) == "yes" && track.value("net", 0) == "GND"
+    let table = t.find("layers") ?? .List([])
+    assert table.items()[1].head() == "0" && table.items()[2].head() == "2"
+}
+
+test "KiCad 6 reference and value texts become fields" {
+    let t = from_old("20211014", "(footprint \"a:b\" (layer \"F.Cu\") (tedit 5F68FEEF) (tstamp 00000000-0000-0000-0000-000000000001) (at 1 1) (fp_text reference \"R7\" (at 0 -2) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15))) (tstamp 00000000-0000-0000-0000-000000000002)) (fp_text value \"10k\" (at 0 2) (layer \"F.Fab\") hide (effects (font (size 1 1) (thickness 0.15))) (tstamp 00000000-0000-0000-0000-000000000003)))")
+    let f = t.find("footprint") ?? .List([])
+    let seen: u64 = 0
+    for p in f.items() {
+        if !is_list(p, "property") { continue }
+        if p.arg(0) == "Reference" { assert p.arg(1) == "R7" && p.value("uuid", 0) == "00000000-0000-0000-0000-000000000002"; seen += 1 }
+        if p.arg(0) == "Value" { assert p.arg(1) == "10k" && p.value("hide", 0) == "yes"; seen += 1 }
+    }
+    assert seen == 2 && f.find("tedit") is .None && f.find("fp_text") is .None
+}
+
+test "arcs given by an angle are refused" {
+    let refused = false
+    let _ = upgrade_board("(kicad_pcb (version 20210722) (gr_arc (start 0 0) (end 1 0) (angle 90) (layer \"Edge.Cuts\") (width 0.1)))") catch { _ => { refused = true; "" } }
+    assert refused
+}
