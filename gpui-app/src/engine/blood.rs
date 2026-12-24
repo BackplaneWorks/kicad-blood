@@ -196,6 +196,7 @@ pub(super) fn status(op: &str, code: i32) -> R<()> {
 
 // FFI writes to an exclusive allocation and reports element counts. Start
 // with doc_info's known length, or retry the size query for variable results.
+// Nothing is filled in beforehand, which would take as long as the read itself.
 pub(super) fn read<T: Default + Clone>(
     size: u64,
     mut call: impl FnMut(*mut T, usize, *mut u64) -> i32,
@@ -205,7 +206,6 @@ pub(super) fn read<T: Default + Clone>(
     for _ in 0..2 {
         let len = usize::try_from(n).map_err(|e| e.to_string())?;
         out.try_reserve(len).map_err(|e| e.to_string())?;
-        out.resize(len, T::default());
         let code = call(out.as_mut_ptr(), len, &mut n);
         if code == KB_E_SMALL {
             continue;
@@ -214,7 +214,8 @@ pub(super) fn read<T: Default + Clone>(
         if n > len as u64 {
             return Err("Blood returned invalid length".into());
         }
-        out.truncate(n as usize);
+        // SAFETY: there is room for `len`, `n` is no more, and the engine has written the first `n`.
+        unsafe { out.set_len(n as usize) };
         return Ok(out);
     }
     Err("Blood result grew during read".into())
@@ -493,7 +494,7 @@ impl Doc {
         let drills = std::mem::take(&mut self.drills);
         let plain = frames.is_empty() && drills.is_empty();
         self.drills = drills;
-        let carry = before.filter(|_| plain).and_then(|b| self.carry(b, &prims));
+        let carry = before.filter(|_| plain).and_then(|b| self.carry(b, prims.len()));
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -514,9 +515,15 @@ impl Doc {
         let mut joints = junctions::Contacts::default();
         let vars = std::cell::OnceCell::new();
         let mut drawn = HashMap::new();
-        for p in prims {
-            if carry.as_ref().is_some_and(|c| c.keeps(p.item)) {
-                continue;
+        let whole = [0..prims.len()];
+        let mut spelled = vec![];
+        for p in carry.as_ref().map_or(&whole[..], |c| &c.fresh).iter().flat_map(|r| &prims[r.clone()]).copied() {
+            if p.kind == KB_PRIM_TEXT && slice(&self.strings, p.first, p.count)?.windows(2).any(|w| w == b"${" || w == b"@{") {
+                let mut t = self.items[p.item as usize];
+                while t.parent != KB_NONE {
+                    t = self.items[t.parent as usize];
+                }
+                spelled.push((t.uuid_hi, t.uuid_lo));
             }
             let id = *self
                 .ids
@@ -802,7 +809,7 @@ impl Doc {
                 });
             }
             scene.nets = self.owners.iter().map(|&i| keys[i as usize]).collect();
-            self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys));
+            self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys, spelled));
         }
         profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
