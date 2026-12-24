@@ -4,7 +4,7 @@ use super::*;
 use crate::canvas::{Item, Shape, text_width};
 use kicad_blood_sys::*;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CStr,
     sync::OnceLock,
 };
@@ -157,6 +157,8 @@ struct Doc {
     strings: Vec<u8>,
     layers: Vec<LayerInfo>,
     scene: Option<Scene>,
+    layout: Option<std::sync::Arc<crate::canvas::worksheet::Layout>>,
+    page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
     rules: routing::Rules,
@@ -538,9 +540,67 @@ impl Doc {
                     .map(|layer| layer.id),
             );
         }
+        if matches!(self.kind, KB_DOC_BOARD | KB_DOC_SCHEMATIC) {
+            self.worksheet(&mut scene);
+        }
         self.scene = Some(scene);
         Ok(())
     }
+    fn worksheet(&mut self, scene: &mut Scene) {
+        use crate::editors::page_settings::parse_page_settings;
+        let schematic = self.kind == KB_DOC_SCHEMATIC;
+        let project = self.copy().0;
+        if self.layout.as_ref().is_none_or(|layout| layout.project != project) {
+            self.layout = Some(std::sync::Arc::new(self.load_layout(schematic)));
+        }
+        // Paper and title can change independently of every scene item. Read only
+        // the two small sections. Older engines expose them only in the snapshot.
+        if let Ok(paper) = self.section("paper") {
+            let block = self.section("title_block").ok().map(|n| n.compact()).unwrap_or_default();
+            let root = if schematic { "kicad_sch" } else { "kicad_pcb" };
+            self.page = parse_page_settings(&format!("({root} {} {block})", paper.compact())).ok();
+        } else if self.page.is_none() {
+            self.page = self.render().ok().and_then(|raw| {
+                parse_page_settings(std::str::from_utf8(&raw).ok()?).ok()
+            });
+        }
+        if let (Some(layout), Some(page)) = (&self.layout, &self.page) {
+            scene.draw_page(layout, page, schematic);
+        }
+    }
+
+    fn load_layout(&mut self, schematic: bool) -> crate::canvas::worksheet::Layout {
+        let project = self.copy().0.to_owned();
+        let config: Value = fs::read(self.folder.join(format!("{project}.kicad_pro"))).ok()
+            .and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        let key = if schematic { "schematic" } else { "pcbnew" };
+        let name = config[key]["page_layout_descr_file"].as_str().unwrap_or_default();
+        let source = if name.is_empty() {
+            None
+        } else if let Some(name) = name.strip_prefix("kicad-embed://") {
+            self.render().ok().and_then(|bytes| {
+                let text = std::str::from_utf8(&bytes).ok()?;
+                let reply = dispatch("DecodeWorksheet", &serde_json::json!({"text":text, "name":name})).ok()?;
+                Some(reply["worksheet"].as_str()?.to_string())
+            })
+        } else {
+            let path = self.folder.join(name.strip_prefix("${KIPRJMOD}/").unwrap_or(name));
+            path.extension().is_some_and(|x| x=="kicad_wks").then(||fs::read_to_string(path).ok()).flatten()
+        };
+        let template = source.and_then(|src| sexpr::parse(&src).ok())
+            .filter(|n| matches!(n.key(), "page_layout" | "kicad_wks"));
+        let ext = if schematic { "kicad_sch" } else { "kicad_pcb" };
+        crate::canvas::worksheet::Layout {
+            project,
+            file: format!("{}.{ext}", self.project),
+            template,
+            path: "/".into(),
+            page: "1".into(),
+            count: "1".into(),
+            variables: serde_json::from_value(config["text_variables"].clone()).unwrap_or_default(),
+        }
+    }
+
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
         read(16, |p, n, r| unsafe {
@@ -954,6 +1014,9 @@ impl Session for Doc {
         doc.rev = self.rev;
         doc.stable = self.stable.clone();
         doc.project = self.project.clone();
+        doc.folder = self.folder.clone();
+        doc.page = self.page.clone();
+        doc.layout = self.layout.clone();
         doc.here = self.here.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
     }
@@ -1160,6 +1223,9 @@ impl Session for Doc {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+    fn pads_of(&mut self, parts: &BTreeSet<String>) -> R<HashMap<(String, String), Vec<XY>>> {
+        Doc::pads_of(self, parts)
     }
     fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
         if self.kind == KB_DOC_SCHEMATIC {

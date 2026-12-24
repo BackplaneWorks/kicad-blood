@@ -137,6 +137,8 @@ pub enum UiAction {
     /// Begin to draw, or to write.
     DrawPlan { plane: bool },
     AddPlanNote,
+    /// Asks which nets of the picked corridor go into a group of their own.
+    SplitPlanGroup,
     /// Takes back the person's last change of the plan, or makes it again.
     StepPlan { again: bool },
 

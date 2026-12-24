@@ -552,11 +552,13 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     if scene.veiled & super::class::GRID == 0 {
         batch.grid(view, frame, light);
     }
+    let t = view.transform();
+    let [x, y, width, height] = frame;
+    geometry(&mut batch, scene, t, [x, y, x + width, y + height], false,
+        scene.worksheet.iter().map(|i| (i, i.bounds())));
     batch.flush();
     batch.paint(w, [0.; 2]);
     batch.paths.clear();
-    let t = view.transform();
-    let [x, y, width, height] = frame;
     ensure_mesh(Some(cx.background_executor()), view, &view.cache, scene, frame);
     let slot = view.cache.borrow();
     let cache = slot.as_ref().unwrap();
@@ -790,7 +792,7 @@ impl Batch {
             self.disk(color, b, width * 0.5);
         }
     }
-    fn arc(&mut self, color: u32, [x, y]: XY, r: f64, start: f64, sweep: f64, width: f64) {
+    pub(super) fn arc(&mut self, color: u32, [x, y]: XY, r: f64, start: f64, sweep: f64, width: f64) {
         let n = ((segments(r) as f64 * sweep.abs() / 360.).ceil() as usize).clamp(1, 2048);
         let inner = (r - width * 0.5).max(0.);
         let outer = r + width * 0.5;
@@ -1079,6 +1081,7 @@ pub fn capture_png(
     base.selected.clear();
     base.highlighted.clear();
     base.lit_nets.clear();
+    geometry(&mut batch, &base, t, frame, false, scene.worksheet.iter().map(|i| (i, i.bounds())));
     geometry(
         &mut batch,
         &base,

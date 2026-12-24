@@ -1,8 +1,8 @@
 //! The routing plan in the PCB editor: shown while its panel is open, and steered in plan view.
 //! Decisions come from the person's clicks and keys alone.
 use super::*;
-use crate::canvas::plan::note_at;
-use crate::plan::{Change, Decision, Draft, For, PlanFile, View, matching};
+use crate::canvas::plan::{fit_beside, note_at, overview_at};
+use crate::plan::{Board, Change, Decision, Draft, For, PlanFile, View, matching};
 use std::{
     collections::{BTreeSet, HashSet},
     sync::Arc,
@@ -13,6 +13,9 @@ pub(super) struct Planned {
     revision: u64,
     nets: HashSet<String>,
     pitch: f64,
+    /// The parts whose pads `board` has.
+    parts: BTreeSet<String>,
+    board: Arc<Board>,
 }
 /// What the mouse is doing to the plan.
 pub(super) enum Hand {
@@ -58,9 +61,20 @@ impl Sheet {
             Some(v) => v.problems.clone(),
             None => {
                 // Moving the mouse does not wait for an agent, so this is looked at again later.
+                let parts = plan.parts();
+                let known = known && self.planned.as_ref().is_some_and(|p| p.parts == parts);
                 if !known && self.doc.turn_now().is_some() {
                     let nets = self.doc.nets()?.into_iter().map(|n| n.0).collect();
-                    self.planned = Some(Planned { revision, nets, pitch: pitch(self.doc.path()) });
+                    let edge = self.layers.iter().find(|l| l.name == "Edge.Cuts").map(|l| l.id);
+                    let outline: Vec<_> = self.scene.items().iter().filter(|i| Some(i.layer) == edge).collect();
+                    let bounds = outline.iter().map(|i| i.bounds()).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+                    let board = Arc::new(Board {
+                        outline: outline.into_iter().map(|i| i.shape.clone()).collect(),
+                        bounds,
+                        stack: self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect(),
+                        pads: self.doc.pads_of(&parts)?,
+                    });
+                    self.planned = Some(Planned { revision, nets, pitch: pitch(self.doc.path()), parts, board });
                 }
                 self.planned.as_ref().map(|p| plan.problems(&p.nets, p.pitch)).unwrap_or_default()
             }
@@ -68,7 +82,9 @@ impl Sheet {
         let plan = plan.clone();
         let selected: BTreeSet<String> = shown.into_iter().flat_map(|v| &v.selected).filter(|id| plan.has(id)).cloned().collect();
         let corner = shown.and_then(|v| v.corner.clone()).filter(|c| selected.contains(&c.0) && c.1 < plan.corners(&c.0).len());
-        Ok(Some(Arc::new(View { plan, problems, layer: self.tools.layer.clone(), selected, corner, draft: None, alone, backdrop })))
+        let board = self.planned.as_ref().map(|p| p.board.clone()).unwrap_or_default();
+        let lengths = plan.lengths(&board.pads);
+        Ok(Some(Arc::new(View { plan, board, lengths, problems, layer: self.tools.layer.clone(), selected, corner, draft: None, alone, backdrop })))
     }
 }
 
@@ -157,8 +173,9 @@ impl KicadBloodPane {
             UiAction::TogglePlanView => {
                 let plan = &mut self.ui.plan;
                 plan.alone = !(plan.is_open && plan.alone);
-                plan.is_open = true;
+                let opened = !std::mem::replace(&mut plan.is_open, true);
                 self.show_plan();
+                self.fit_plan(opened);
                 if self.ui.plan.view.is_none() && self.ui.plan.error.is_none() {
                     self.message = Some("This board has no routing plan yet".into());
                 }
@@ -183,6 +200,13 @@ impl KicadBloodPane {
             UiAction::DecidePlan(decision) => self.decide_plan(&decision),
             UiAction::DrawPlan { plane } => self.draw_plan(plane),
             UiAction::AddPlanNote => self.note_plan(None),
+            UiAction::SplitPlanGroup => {
+                let one = self.ui.plan.view.as_ref().and_then(|v| v.selected.first().cloned());
+                match one.filter(|id| self.plan_nets(id).len() > 1) {
+                    Some(id) => self.ask(Ask::PlanSplit { id }, ""),
+                    None => self.message = Some("Its group has only one net".into()),
+                }
+            }
             UiAction::StepPlan { again } => self.step_plan(again),
             _ => {}
         }
@@ -209,7 +233,7 @@ impl KicadBloodPane {
         };
         // What was drawn is picked, so that it can be moved right away.
         let made = match (decision, &done, &sheet.plan.plan) {
-            (Decision::Shape(Change::Corridor { .. }), Ok(()), Some(p)) => p.corridors.last().map(|c| c.id.clone()),
+            (Decision::Shape(Change::Corridor { .. } | Change::Split { .. }), Ok(()), Some(p)) => p.corridors.last().map(|c| c.id.clone()),
             (Decision::Shape(Change::Plane { .. }), Ok(()), Some(p)) => p.planes.last().map(|c| c.id.clone()),
             _ => None,
         };
@@ -244,6 +268,12 @@ impl KicadBloodPane {
         let what = if plane { "plane" } else { "corridor" };
         self.message = Some(format!("Click the corners of the {what}. A double click or Enter ends it, Backspace takes a corner back"));
     }
+    fn fit_plan(&mut self, opened: bool) {
+        let Some(view) = self.ui.plan.view.as_ref().filter(|v| v.alone) else { return };
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
+            fit_beside(view, &mut sheet.view, if opened { ui::plan_panel::HEIGHT.into() } else { 0. });
+        }
+    }
     /// The corners are done: what are they for?
     fn finish_drawing(&mut self) {
         let Some(Hand::Draw { layer, mut draft }) = self.plan_hand.take() else { return };
@@ -264,9 +294,23 @@ impl KicadBloodPane {
         let groups = self.ui.plan.view.iter().flat_map(|v| &v.plan.groups);
         groups.map(|g| (format!("{}, {}", g.name, if g.nets.len() == 1 { "1 net".into() } else { format!("{} nets", g.nets.len()) }), g.id.clone())).collect()
     }
+    /// The nets a corridor is for.
+    pub(super) fn plan_nets(&self, id: &str) -> Vec<String> {
+        let plan = self.ui.plan.view.as_ref().map(|v| &v.plan);
+        let group = plan.and_then(|p| p.group(&p.corridors.iter().find(|c| c.id == id)?.group));
+        group.map(|g| g.nets.clone()).unwrap_or_default()
+    }
     pub(super) fn plan_answer(&mut self, ask: Ask, value: String) {
         let change = match ask {
             Ask::PlanNote { layer, at, target } => Change::Note { at, layer, text: value, target },
+            Ask::PlanSplit { id } => {
+                let nets = matching(&value, self.plan_nets(&id).iter());
+                if nets.is_empty() {
+                    self.message = Some(format!("No net of this group is called {value}"));
+                    return self.ask(Ask::PlanSplit { id }, value);
+                }
+                Change::Split { id, nets }
+            }
             Ask::PlanNet { layer, outline } => {
                 if !self.choices("Net").contains(&value) {
                     self.message = Some(format!("There is no net {value} on this board"));
@@ -366,6 +410,11 @@ impl KicadBloodPane {
             if clicks > 1 {
                 self.finish_drawing();
             }
+            return true;
+        }
+        if let Some(layer) = overview_at(&view, &sheet.view, raw) {
+            sheet.tools.layer = layer;
+            self.pick_plan(view.selected.clone(), None);
             return true;
         }
         let scale = sheet.view.px_per_mm();
@@ -496,6 +545,7 @@ fn shaped(change: &Change) -> String {
         Change::Order { later, .. } => if *later { "It is routed later" } else { "It is routed earlier" }.into(),
         Change::ToLayer { ids, layer } => format!("Moved {} to {layer}", counted(ids.len())),
         Change::Merge(_) => "Merged the groups. They are routed as one bus".into(),
+        Change::Split { nets, .. } => format!("{} of its nets go beside it now", nets.len()),
         Change::Note { .. } => "The agent sees this note with the plan".into(),
         Change::Delete(ids) => format!("Deleted {}. Ctrl+Z brings back what you delete here", counted(ids.len())),
         Change::Corridor { layer, .. } => format!("Added a corridor on {layer}. It is not approved yet"),
