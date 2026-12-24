@@ -6,7 +6,7 @@ namespace eeschema.sim
 
 const NO: u64 = 18446744073709551615
 
-struct Deck { text: str, bad: bool = false, at: u64 = 0, run_from: u64 = 0, run_to: u64 = 0 }
+struct Deck { text: str, bad: bool = false, at: u64 = 0, run_from: u64 = 0, run_to: u64 = 0, why: str = "" }
 
 /// One `.model` or `.subckt`, with the comments right above it.
 struct Unit { name: str, text: str }
@@ -306,8 +306,14 @@ fn Deck.sub_params(d: Deck, i: u64, mut out: Vec<(str, str)>) -> u64 {
     d.sub_pairs(d.maybe_sep(k), mut out)
 }
 
-fn Deck.must(mut d: Deck, got: u64, at: u64) -> u64 {
-    if got == NO && !d.bad { d.bad = true; d.at = at }
+const WANT_LINE: str = "expected newline"
+const WANT_SPACE: str = "expected token separator (one or more whitespace, parenthesis, '=', ',', or line continuation)"
+const WANT_NAME: str = "expected model name"
+const WANT_TYPE: str = "expected model type"
+
+/// What must follow here. `why` is KiCad's message when it doesn't.
+fn Deck.must(mut d: Deck, got: u64, at: u64, why: str) -> u64 {
+    if got == NO && !d.bad { d.bad = true; d.at = at; d.why = why.clone() }
     got
 }
 
@@ -323,7 +329,7 @@ fn Deck.model_unit(mut d: Deck, i: u64, mut card: Card) -> u64 {
         card.kind = "ako"
         card.name = d.text[k..name].clone()
         let a = d.maybe_sep(ako)
-        let e = d.must(d.name(a), a)
+        let e = d.must(d.name(a), a, WANT_NAME)
         if d.bad { return NO }
         card.of = d.text[a..e].clone()
         let t = d.sep(e)
@@ -340,10 +346,10 @@ fn Deck.model_unit(mut d: Deck, i: u64, mut card: Card) -> u64 {
     let m = d.word(start, ".model")
     if m != NO {
         card.kind = "model"
-        let _ = d.must(d.sep(m), m)
-        let _ = d.must(name, if k == NO { m } else { k })
-        let _ = d.must(next, if name == NO { m } else { name })
-        let te = d.must(d.type_name(next), if next == NO { m } else { next })
+        let _ = d.must(d.sep(m), m, WANT_SPACE)
+        let _ = d.must(name, if k == NO { m } else { k }, WANT_NAME)
+        let _ = d.must(next, if name == NO { m } else { name }, WANT_SPACE)
+        let te = d.must(d.type_name(next), if next == NO { m } else { next }, WANT_TYPE)
         if d.bad { return NO }
         card.name = d.text[k..name].clone()
         card.type_text = d.text[next..te].clone()
@@ -352,9 +358,9 @@ fn Deck.model_unit(mut d: Deck, i: u64, mut card: Card) -> u64 {
     let s = d.word(start, ".subckt")
     if s == NO { return NO }
     card.kind = "subckt"
-    let n = d.must(d.sep(s), s)
+    let n = d.must(d.sep(s), s, WANT_SPACE)
     if d.bad { return NO }
-    let e = d.must(d.name(n), n)
+    let e = d.must(d.name(n), n, WANT_NAME)
     if d.bad { return NO }
     card.name = d.text[n..e].clone()
     let p = d.sep(e)
@@ -375,15 +381,15 @@ fn Deck.model_unit(mut d: Deck, i: u64, mut card: Card) -> u64 {
         if pe != NO { e = pe; card.params = got }
     }
     e = d.maybe_sep(e)
-    e = d.must(d.newline(e), e)
+    e = d.must(d.newline(e), e, WANT_LINE)
     while !d.bad {
         let done = d.word(d.maybe_sep(e), ".ends")
-        if done != NO { return d.must(d.to_newline(done), done) }
+        if done != NO { return d.to_newline(done) }
         let inner = Card {}
         let _ = d.unit(e, mut inner, true)
         if d.bad { return NO }
         let after = d.at
-        if after == NO { let _ = d.must(NO, e); return NO }
+        if after == NO { let _ = d.must(NO, e, "expected (possibly empty) sequence of Spice lines followed by an .ends line"); return NO }
         e = after
     }
     NO
@@ -397,7 +403,7 @@ fn Deck.card_end(mut d: Deck, i: u64, many: bool, mut card: Card) -> u64 {
         if q != NO { e = q }
     }
     e = d.maybe_sep(e)
-    d.must(d.newline(e), e)
+    d.must(d.newline(e), e, WANT_LINE)
 }
 
 fn Deck.until_word(d: Deck, i: u64, word: str) -> u64 {
@@ -484,21 +490,31 @@ fn Deck.unit(mut d: Deck, i: u64, mut card: Card, nested: bool) -> Option<str> {
     .None
 }
 
-/// Every model, subcircuit and include of a library's text. `None` when the grammar refuses it.
-fn read_deck(text: str) -> Option<Vec<Piece>> {
+/// Where KiCad's parser gave up, as `line:column: message`.
+fn Deck.fault(d: Deck) -> str {
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..d.at { if d.c(i) == '\n' { line += 1; from = i + 1 } }
+    "$line:${d.at - from + 1}: ${d.why}"
+}
+
+struct Unreadable { why: str }
+
+/// Every model, subcircuit and include of a library's text.
+fn read_deck(text: str) -> Vec<Piece> fails { Unreadable } {
     let d = Deck.new(text)
     let out: Vec<Piece> = []
     let i: u64 = 0
     while i < d.text.len() {
         let card = Card {}
         let include = d.unit(i, mut card, false)
-        if d.bad { return .None }
+        if d.bad { fail Unreadable { why: d.fault() } }
         if d.at == NO || d.at == i { break }
         if include is .Some(path) { out.push(.Include { path }) }
         if !card.kind.is_empty() { out.push(.Model { unit: Unit { name: card.name.clone(), text: d.text[i..d.at].clone() } }) }
         i = d.at
     }
-    .Some(out)
+    out
 }
 
 /// Reads one unit's text again for its parts.
@@ -511,7 +527,7 @@ fn read_card(text: str) -> Option<Card> {
 
 test "library text" {
     let text = "* top\n* more\n.model D1 D(Is=1n ; c\n+ Rs=1 TT = {2*3})\n.inc \"other.lib\"\n.subckt amp in out params: g=2 k=3\nR1 in out 1k\n.model X NPN (bf=1)\n.ends amp\nR5 1 2 3\n.model y ako:D1 D(cjo=1p)\n"
-    let got = read_deck(text) ?? []
+    let got = (try read_deck(text)).ok() ?? []
     assert got.len() == 4
     let units: Vec<Unit> = []
     for p in got { if p is .Model { unit } { units.push(unit.clone()) } }
@@ -522,7 +538,10 @@ test "library text" {
     assert s.pins.len() == 2 && s.params.len() == 2 && s.params[1].1 == "3"
     let a = read_card(units[2].text) ?? Card {}
     assert a.of == "D1" && a.params.len() == 1
-    assert read_deck(".subckt x a b\nR1 a b 1\n").is_none()
+    let why = ""
+    let none: Vec<Piece> = []
+    let _ = read_deck("* c\n.model D1 D(Is={1*{2}} N=1)\n") catch { Unreadable { why: w } => { why = w; none } }
+    assert why == "2:22: expected newline"
     let v = read_card(".model q VDMOS Nchan (Rd=1)") ?? Card {}
     assert v.type_text == "VDMOS Nchan" && v.params.len() == 1
 }

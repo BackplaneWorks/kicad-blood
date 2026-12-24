@@ -1,0 +1,100 @@
+namespace eeschema.sim
+
+// ngspice's result files: a text header, then each point's values as little-endian doubles.
+
+struct RawVar { name: str, kind: str }
+
+struct RawPlot { title: str, complex: bool, vars: Vec<RawVar>, points: u64, from: u64 }
+
+fn RawPlot.width(p: RawPlot) -> u64 { p.vars.len() * (if p.complex { 16 } else { 8 }) }
+
+fn double_at(data: Vec<u8>, at: u64) -> f64 {
+    let n: u64 = 0
+    for k in 0u64..8 { n |= data[at + k].to_u64() << (8 * k) }
+    std.f64.from_bits(n)
+}
+
+/// A file's name for a vector is `v(/out)` or `i(r1)` where ngspice's own is `/out` or `r1#branch`.
+fn live_name(name: str, kind: str) -> str {
+    if name.len() < 4 || name.byte(1) != '(' || name.byte(name.len() - 1) != ')' { return name.clone() }
+    let inner = name[2..name.len() - 1].clone()
+    if kind == "current" && name.starts_with("i(") {
+        return if inner.starts_with("@") || inner.ends_with("-sweep") || inner.contains("#") { inner } else { "$inner#branch" }
+    }
+    if name.starts_with("v(") && (kind == "voltage" || inner.contains("(") || inner.ends_with("-sweep")) { return inner }
+    name.clone()
+}
+
+/// The plots in a file. The last may lack its end: its points are those that are whole.
+/// Answers with none when the header isn't complete yet.
+fn read_plots(data: Vec<u8>) -> Vec<RawPlot> {
+    let out: Vec<RawPlot> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let p = RawPlot { title: "", complex: false, vars: [], points: 0, from: 0 }
+        let said: u64 = 0
+        let listing = false
+        let found = false
+        while at < data.len() {
+            let e = at
+            while e < data.len() && data[e] != '\n' { e += 1 }
+            if e == data.len() { break }
+            let line = (try std.text.from_utf8(data[at..e].to_vec())).ok() ?? ""
+            at = e + 1
+            let low = eeschema.erc.lower(line).trim().clone()
+            if low == "binary:" { found = true; break }
+            if low.starts_with("plotname:") { p.title = line.trim()[9..line.trim().len()].trim().clone(); continue }
+            if low.starts_with("flags:") { p.complex = low.contains("complex"); continue }
+            if low.starts_with("no. points:") { said = leading_int(low[11..low.len()].clone()).to_u64(); continue }
+            if low.starts_with("variables:") { listing = true; continue }
+            if listing {
+                let w = words_of(line)
+                if w.len() >= 3 { p.vars.push(RawVar { name: w[1].clone(), kind: w[2].clone() }) }
+            }
+        }
+        if !found || p.vars.is_empty() { return out }
+        p.from = at
+        let whole = (data.len() - at) / p.width()
+        // A run that was stopped leaves 0 here.
+        p.points = if said > 0 && said <= whole { said } else { whole }
+        at += p.points * p.width()
+        out.push(p)
+    }
+    out
+}
+
+/// One vector's values, real or imaginary.
+fn column(data: Vec<u8>, p: RawPlot, i: u64, imaginary: bool) -> Vec<f64> {
+    let size: u64 = if p.complex { 16 } else { 8 }
+    let from = p.from + i * size + (if imaginary { 8 } else { 0 })
+    let step = p.width()
+    let out: Vec<f64> = []
+    for k in 0..p.points { out.push(double_at(data, from + k * step)) }
+    out
+}
+
+/// The plot as a file with ngspice's own names, so commands on it name vectors as they do in a live run.
+fn rewrite(data: Vec<u8>, p: RawPlot) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Title: KiCad schematic\nDate: today\nPlotname: ${p.title}\nFlags: ${if p.complex { "complex" } else { "real" }}\n")
+    out.push_str("No. Variables: ${p.vars.len()}\nNo. Points: ${p.points}\nVariables:\n")
+    for i in 0..p.vars.len() { out.push_str("\t$i\t${live_name(p.vars[i].name, p.vars[i].kind)}\t${p.vars[i].kind}\n") }
+    out.push_str("Binary:\n")
+    out.push_bytes(data[p.from..p.from + p.points * p.width()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "result files" {
+    let head = std.bytes.Bytes.new()
+    head.push_str("Title: t\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: 0       \nVariables:\n\t0\ttime\ttime\n\t1\tv(/out)\tvoltage\nBinary:\n")
+    let data = std.bytes.Bytes.into_vec(move head)
+    // 1.0 and 2.0, then a point that isn't whole.
+    for b in [0u8, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 64, 9, 9] { data.push(b) }
+    let p = read_plots(data)
+    assert p.len() == 1 && p[0].points == 1 && p[0].title == "Transient Analysis"
+    assert column(data, p[0], 0, false) == [1.0] && column(data, p[0], 1, false) == [2.0]
+    let again = rewrite(data, p[0])
+    let q = read_plots(again)
+    assert q.len() == 1 && q[0].points == 1 && q[0].vars[1].name == "/out"
+    assert live_name("i(r1)", "current") == "r1#branch" && live_name("v(pole(1))", "voltage") == "pole(1)" && live_name("time", "time") == "time"
+}
