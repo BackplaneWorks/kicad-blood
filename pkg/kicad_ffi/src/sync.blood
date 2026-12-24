@@ -1,0 +1,687 @@
+/// Schematic and board kept in step: annotation, Update PCB from Schematic,
+/// back annotation and cross-probing. Nothing here changes a document. Plans
+/// come back as `edits`: [{file, uuid, sexpr}], a null `sexpr` for a deletion,
+/// which the host puts through kb_tx_put and kb_tx_delete in one transaction
+/// per document, so each is one undo step and obeys claims like any edit.
+///
+///   SchAnnotate {root?, reset?, order?: "x"|"y", start_index?, sheet_multiplier?}
+///   PcbUpdateFromSchematic {schematic, relink_by_ref?, replace_footprints?,
+///       delete_extra_footprints?, override_locks?, tables?: [fp-lib-table], vars?: {name: folder}}
+///   CrossProbe {uuid, sheet_path?} -> {probe: {reference, pad, net, path}}
+///   CrossProbe {probe}            -> {items: [{uuid, kind, file, sheet_path}]}
+///       On a schematic give `root`; on a board only `path`.
+namespace kicad_ffi
+
+// ---- one item's text
+
+priv struct Tree { src: str, n: Vec<kicad_sexpr.Node> }
+priv struct Fix { from: u64, to: u64, text: str }
+
+priv fn tree(text: str) -> Tree fails { Refusal } {
+    let n = kicad_sexpr.parse(text) catch { _ => fail Refusal { why: "malformed item" } }
+    if n.is_empty() || !n[0].list { fail Refusal { why: "malformed item" } }
+    Tree { src: text.clone(), n: move n }
+}
+
+priv fn word_at(t: Tree, i: u64) -> str {
+    let raw: view str = t.src[t.n[i].start..t.n[i].end]
+    if !raw.starts_with("\"") { return raw.to_owned() }
+    let plain: view str = raw[1..raw.len() - 1]
+    if !plain.contains("\\") { return plain.to_owned() }
+    std.json.decode<str>(raw) ?? plain.to_owned()
+}
+
+priv fn heads(t: Tree, i: u64, name: str) -> bool { t.n[i].list && i + 1 < t.n[i].after && t.src[t.n[i + 1].start..t.n[i + 1].end] == name }
+
+priv fn child_of(t: Tree, i: u64, name: str) -> Option<u64> {
+    let k = i + 2
+    while k < t.n[i].after {
+        if heads(t, k, name) { return .Some(k) }
+        k = t.n[k].after
+    }
+    .None
+}
+
+/// First value of the child list called `name`, or empty.
+priv fn value_of(t: Tree, i: u64, name: str) -> str {
+    let .Some(k) = child_of(t, i, name) else { return "" }
+    if k + 2 < t.n[k].after { word_at(t, k + 2) } else { "" }
+}
+
+priv fn children(t: Tree, i: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = i + 2
+    while k < t.n[i].after {
+        if heads(t, k, name) { out.push(k) }
+        k = t.n[k].after
+    }
+    out
+}
+
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+priv fn swap(mut f: Vec<Fix>, t: Tree, i: u64, text: str) { f.push(Fix { from: t.n[i].start, to: t.n[i].end, text: text.clone() }) }
+
+/// Text before the closing bracket of list `i`.
+priv fn append(mut f: Vec<Fix>, t: Tree, i: u64, text: str) {
+    let at = t.n[i].end - 1
+    // Stay on the last child's line; KiCad lays the file out anew on saving.
+    while at > 0 && (t.src.byte(at - 1) == '\n' || t.src.byte(at - 1) == '\t' || t.src.byte(at - 1) == ' ' || t.src.byte(at - 1) == '\r') { at -= 1 }
+    f.push(Fix { from: at, to: at, text: " $text" })
+}
+
+priv fn mend(t: Tree, mut f: Vec<Fix>) -> str {
+    f.sort_by { a, b => a.from.cmp(b.from) }
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for x in f {
+        o.push_str(t.src[at..x.from])
+        o.push_str(x.text)
+        at = x.to
+    }
+    o.push_str(t.src[at..t.src.len()])
+    o.to_str() ?? ""
+}
+
+/// Sets `(name "value")` in list `i`; an empty value takes it out.
+priv fn assign(mut f: Vec<Fix>, t: Tree, i: u64, name: str, value: str) -> bool {
+    match child_of(t, i, name) {
+        .Some(k) => {
+            if k + 2 < t.n[k].after && word_at(t, k + 2) == value { return false }
+            swap(mut f, t, k, if value.is_empty() { "" } else { "($name ${quoted(value)})" })
+            true
+        },
+        .None => {
+            if value.is_empty() { return false }
+            append(mut f, t, i, "($name ${quoted(value)})")
+            true
+        },
+    }
+}
+
+/// `uuid4` text.
+priv fn fresh_id() -> str needs { std.sys.Random } fails { Refusal } {
+    let r = std.sys.Random.bytes(16) catch { _ => fail Refusal { why: "no random numbers" } }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | r[i].to_u64()
+        lo = (lo << 8) | r[i + 8].to_u64()
+    }
+    kicad_scene.uuid_text(hi & 0xffff_ffff_ffff_0fff | 0x4000, lo & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000)
+}
+
+// ---- the design, with nets named as KiCad names them
+
+priv struct Design { proj: eeschema.schematic.SchematicProject, model: eeschema.erc.Model, files: Vec<str> }
+
+priv fn design(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -> Design needs { std.sys.Fs } fails { Refusal } {
+    let proj = project(v, name, path, texts)?
+    let open: Map<str, str> = Map.new()
+    for k in texts.keys() { open.insert(std.path.normalize(k), texts.lookup(k) ?? "") }
+    let screens = eeschema.erc.load_screens_with(proj.root_path, open) catch { b => fail Refusal { why: "cannot read ${b.file}" } }
+    let files: Vec<str> = []
+    for s in screens { files.push(s.file.clone()) }
+    let root: view str = proj.root_path
+    let settings = eeschema.erc.Settings.new()
+    let pro = "${root[0..root.len() - 10]}.kicad_pro"
+    let text = open.lookup(pro) ?? (try std.sys.Fs.read_text(pro)).ok() ?? ""
+    if !text.is_empty() { settings = eeschema.erc.Settings.parse(text) catch { _ => fail Refusal { why: "malformed $pro" } } }
+    let model = eeschema.erc.Model.build(move screens, settings, proj.project_name)
+    Design { proj: move proj, model: move model, files: move files }
+}
+
+/// Published net name of an item, or empty.
+priv fn net_name(m: eeschema.erc.Model, i: u64) -> str {
+    let c = m.facts[i].component
+    if c >= m.components.len() { "" } else { m.components[c].name.clone() }
+}
+
+priv fn spot(reference: str, pin: str) -> str { "$reference\n$pin" }
+
+/// Net of every (reference, pin) pair, a stacked number under each of its parts.
+priv fn pin_nets(d: Design) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..d.model.facts.len() {
+        let f: view eeschema.erc.Fact = d.model.facts[i]
+        if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") { continue }
+        let .Some(p) = f.pin else { continue }
+        let net = net_name(d.model, i)
+        for n in eeschema.connectivity.expand_stacked_pin_numbers(p.number) { out.insert(spot(f.reference, n), net.clone()) }
+    }
+    out
+}
+
+/// Components and nets as `kicad-cli sch export netlist` gives them.
+priv fn listed(d: Design) -> eeschema.netlist.Netlist {
+    let nl = eeschema.netlist.extract_project_components(d.proj)
+    let at: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..d.model.facts.len() {
+        let f: view eeschema.erc.Fact = d.model.facts[i]
+        if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") { continue }
+        let .Some(p) = f.pin else { continue }
+        let net = net_name(d.model, i)
+        if net.is_empty() { continue }
+        let k = match at.get_view(net) {
+            .Some(x) => x.to_owned(),
+            .None => {
+                let n = nl.nets.len()
+                nl.nets.push(eeschema.netlist.NetlistNet { code: n + 1, name: net.clone(), nodes: [] })
+                at.insert(net.clone(), n)
+                n
+            },
+        }
+        for n in eeschema.connectivity.expand_stacked_pin_numbers(p.number) {
+            if !seen.insert(spot(f.reference, n)) { continue }
+            nl.nets[k].nodes.push(eeschema.netlist.NetlistNode {
+                ref_des: f.reference.clone(), pin: n.clone(), pinfunction: p.name.clone(), pintype: p.etype.text(),
+            })
+        }
+    }
+    nl
+}
+
+// ---- answers
+
+priv struct Work { edits: Vec<str>, changes: Vec<str>, problems: Vec<str> }
+
+priv fn edit_row(file: str, uuid: str, sexpr: Option<str>) -> str {
+    let body = match sexpr { .Some(t) => std.json.encode(t), .None => "null" }
+    "{\"file\":${std.json.encode(file)},\"uuid\":${std.json.encode(uuid)},\"sexpr\":$body}"
+}
+
+priv fn note(mut w: Work, kind: str, reference: str, uuid: str, detail: str) {
+    w.changes.push("{\"kind\":\"$kind\",\"reference\":${std.json.encode(reference)},\"uuid\":${std.json.encode(uuid)},\"detail\":${std.json.encode(detail)}}")
+}
+
+priv fn trouble(mut w: Work, reference: str, why: str) {
+    w.problems.push("{\"reference\":${std.json.encode(reference)},\"why\":${std.json.encode(why)}}")
+}
+
+priv fn settle_work(w: Work) -> str {
+    "{\"ok\":true,\"changes\":[${std.text.join(w.changes, ",")}],\"problems\":[${std.text.join(w.problems, ",")}],\"edits\":[${std.text.join(w.edits, ",")}]}"
+}
+
+// ---- annotation
+
+priv struct Rename { file: str, uuid: str, sheet: str, old: str, new: str }
+
+priv fn sheet_files(p: eeschema.schematic.SchematicProject, file: str, at: str, mut out: Map<str, str>) {
+    let .Some(sh) = p.sheets_by_file.get_view(file) else { return }
+    if out.contains(at) || out.len() > 100000 { return }
+    out.insert(at.clone(), file.clone())
+    let dir = std.path.parent(file) catch { _ => "." }
+    for s in sh.sheets { sheet_files(p, std.path.normalize(std.path.join(dir, s.file)), "$at/${s.uuid}", mut out) }
+}
+
+priv fn annotate(v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
+    let p = project(v, "root", path, texts)?
+    let r = eeschema.annotate.annotate_project(p, eeschema.annotate.AnnotateOptions {
+        order: if jtext(v, "order") == "y" { .ByY } else { .ByX }
+        scope: if jflag(v, "reset", false) { .ResetAll } else { .UnannotatedOnly }
+        start_index: std.num.max(1, jint(v, "start_index", 1)).to_u64()
+        sheet_multiplier: std.num.max(0, jint(v, "sheet_multiplier", 0)).to_u64()
+    })
+    let files: Map<str, str> = Map.new()
+    sheet_files(p, p.root_path, "/${p.root_uuid}", mut files)
+    let list: Vec<Rename> = []
+    let w = Work { edits: [], changes: [], problems: [] }
+    for a in r.assignments {
+        if a.old_ref == a.new_ref || a.full_path.len() < 37 { continue }
+        let cut = a.full_path.len() - 37
+        let sheet = a.full_path[0..cut].clone()
+        let id = a.full_path[cut + 1..a.full_path.len()].clone()
+        let .Some(file) = files.lookup(sheet) else { continue }
+        note(mut w, "annotate", a.new_ref, id, a.old_ref)
+        list.push(Rename { file: move file, uuid: move id, sheet: move sheet, old: a.old_ref.clone(), new: a.new_ref.clone() })
+    }
+    rename(mut w, list, texts)?
+    settle_work(w)
+}
+
+/// One edit per symbol, with every instance of it that changes.
+priv fn rename(mut w: Work, list: Vec<Rename>, texts: Map<str, str>) needs { std.sys.Fs } fails { Refusal } {
+    let sources: Map<str, str> = Map.new()
+    for k in texts.keys() { sources.insert(std.path.normalize(k), texts.lookup(k) ?? "") }
+    let order: Vec<u64> = []
+    for i in 0..list.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let c = list[a].file.cmp(list[b].file)
+        if c == .Equal { list[a].uuid.cmp(list[b].uuid) } else { c }
+    }
+    let doc = kicad_doc.vacant()
+    let now = ""
+    let k: u64 = 0
+    while k < order.len() {
+        let one: view Rename = list[order[k]]
+        if one.file != now {
+            now = one.file.clone()
+            let text = sources.lookup(now) ?? (try std.sys.Fs.read_text(now)).ok() ?? ""
+            doc = kicad_doc.open_owned(move text) catch { _ => fail Refusal { why: "cannot read $now" } }
+        }
+        let end = k
+        while end < order.len() && list[order[end]].file == one.file && list[order[end]].uuid == one.uuid { end += 1 }
+        let .Some(item) = kicad_doc.item(doc.doc, one.uuid) else {
+            trouble(mut w, one.new, "symbol ${one.uuid} is not an item of $now")
+            k = end
+            continue
+        }
+        let t = tree(item.fields.lookup("sexpr") ?? "")?
+        let f: Vec<Fix> = []
+        let shown = ""
+        let field: u64 = 0
+        for q in children(t, 0, "property") { if word_at(t, q + 2) == "Reference" { field = q } }
+        if field != 0 { shown = word_at(t, field + 3) }
+        for j in k..end {
+            let r: view Rename = list[order[j]]
+            let found = false
+            if child_of(t, 0, "instances") is .Some(q) {
+                for u in children(t, q, "project") {
+                    for x in children(t, u, "path") {
+                        if word_at(t, x + 2) != r.sheet { continue }
+                        found = true
+                        if child_of(t, x, "reference") is .Some(e) { swap(mut f, t, e + 2, quoted(r.new)) }
+                    }
+                }
+            }
+            // The field shows one instance's reference; follow that one.
+            if field != 0 && (shown == r.old || !found) {
+                swap(mut f, t, field + 3, quoted(r.new))
+                field = 0
+            }
+        }
+        if !f.is_empty() { w.edits.push(edit_row(now, one.uuid, .Some(mend(t, mut f)))) }
+        k = end
+    }
+}
+
+// ---- Update PCB from Schematic
+
+priv struct Part { reference: str, value: str, footprint: str, path: str, sheet: str, file: str, dnp: bool, fields: Vec<(str, str)> }
+
+/// The parts that belong on the board, and the path of every unit of each.
+priv fn parts_of(d: Design, mut units: Map<str, u64>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let by_ref: Map<str, u64> = Map.new()
+    for c in eeschema.netlist.extract_project_components(d.proj).components {
+        if !c.on_board { continue }
+        let fields: Vec<(str, str)> = [("Datasheet", c.datasheet.clone()), ("Description", c.description.clone())]
+        for p in c.properties { if !p.name.starts_with("ki_") && p.name != "private" { fields.push((p.name.clone(), p.value.clone())) } }
+        let dir = std.path.parent(d.proj.root_path) catch { _ => "." }
+        by_ref.insert(c.ref_des.clone(), out.len())
+        out.push(Part {
+            reference: c.ref_des.clone(), value: c.value.clone(), footprint: c.footprint.clone(), path: c.tstamps.clone(),
+            sheet: c.sheet_name.clone(), file: std.path.relative(dir, c.sheet_file), dnp: c.dnp, fields: move fields,
+        })
+    }
+    for s in d.model.symbols {
+        let up: view str = d.model.sheets[s.sheet].uuid_path
+        let tail = if up.len() > 37 { up[37..up.len()].clone() } else { "" }
+        if by_ref.get_view(s.reference) is .Some(k) { units.insert("$tail/${s.id}", k.to_owned()) }
+    }
+    out
+}
+
+/// Pads take this net when the part has it; a pad the schematic has no pin for loses its net.
+priv fn wanted_net(nets: Map<str, str>, reference: str, pad: str) -> str { if pad.is_empty() { "" } else { nets.lookup(spot(reference, pad)) ?? "" } }
+
+priv fn hidden_field(name: str, value: str, turn: str) -> str needs { std.sys.Random } fails { Refusal } {
+    "(property ${quoted(name)} ${quoted(value)} (at 0 0 $turn) (unlocked yes) (layer \"F.Fab\") (hide yes) (uuid \"${fresh_id()?}\") (effects (font (size 1 1) (thickness 0.15))))"
+}
+
+priv fn turn_of(t: Tree) -> str {
+    if child_of(t, 0, "transform") is .Some(k) { return value_of(t, k, "rotate") }
+    if child_of(t, 0, "at") is .Some(k) { if k + 4 < t.n[k].after { return word_at(t, k + 4) } }
+    "0"
+}
+
+/// Brings one footprint of the board in line with its part. None: it already is.
+priv fn follow(mut w: Work, t: Tree, id: str, p: Part, nets: Map<str, str>, linked: bool, mut moved: Vec<(str, str)>) -> Option<str> needs { std.sys.Random } fails { Refusal } {
+    let f: Vec<Fix> = []
+    let have: Map<str, u64> = Map.new()
+    for q in children(t, 0, "property") { if q + 3 < t.n[q].after && !t.n[q + 3].list { have.insert(word_at(t, q + 2), q) } }
+    let want: Vec<(str, str)> = [("Reference", p.reference.clone()), ("Value", p.value.clone())]
+    for x in p.fields { want.push((x.0.clone(), x.1.clone())) }
+    for x in want {
+        if have.get_view(x.0) is .Some(q) {
+            let old = word_at(t, q + 3)
+            if old == x.1 { continue }
+            swap(mut f, t, q + 3, quoted(x.1))
+            note(mut w, if x.0 == "Reference" { "reference" } else if x.0 == "Value" { "value" } else { "field" }, p.reference, id, "${x.0}: $old -> ${x.1}")
+        } else if !x.1.is_empty() {
+            append(mut f, t, 0, hidden_field(x.0, x.1, turn_of(t))?)
+            note(mut w, "field", p.reference, id, "${x.0}: added ${x.1}")
+        }
+    }
+    // Any unit of the part will do as the link.
+    if !linked && assign(mut f, t, 0, "path", p.path) { note(mut w, "link", p.reference, id, "${value_of(t, 0, "path")} -> ${p.path}") }
+    if assign(mut f, t, 0, "sheetname", p.sheet) || assign(mut f, t, 0, "sheetfile", p.file) { note(mut w, "sheet", p.reference, id, p.sheet) }
+    let marked = false
+    let attr = child_of(t, 0, "attr")
+    if attr is .Some(k) { for j in k + 2..t.n[k].after { if word_at(t, j) == "dnp" { marked = true; if !p.dnp { swap(mut f, t, j, "") } } } }
+    if p.dnp && !marked { match attr { .Some(k) => append(mut f, t, k, "dnp"), .None => append(mut f, t, 0, "(attr dnp)") } }
+    if p.dnp != marked { note(mut w, "dnp", p.reference, id, "${p.dnp}") }
+    for q in children(t, 0, "pad") {
+        let pad = word_at(t, q + 2)
+        let old = value_of(t, q, "net")
+        let new = wanted_net(nets, p.reference, pad)
+        if !old.is_empty() { moved.push((old.clone(), new.clone())) }
+        if old == new { continue }
+        let _ = assign(mut f, t, q, "net", new)
+        note(mut w, "net", p.reference, id, "pad $pad: $old -> $new")
+    }
+    if f.is_empty() { .None } else { .Some(mend(t, mut f)) }
+}
+
+/// Where a footprint sits: its (at) or (transform), with its side and lock.
+priv struct Seat { text: str, layer: str, locked: bool, turn: str }
+
+priv fn update_board(text: str, v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    if text.contains("\n\t(net 0 \"\")") || text.contains("\n  (net 0 \"\")") {
+        fail Refusal { why: "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 first" }
+    }
+    let d = design(v, "schematic", path, texts)?
+    let nets = pin_nets(d)
+    let units: Map<str, u64> = Map.new()
+    let parts = parts_of(d, mut units)
+    let refs: Map<str, u64> = Map.new()
+    for i in 0..parts.len() { refs.insert(parts[i].reference.clone(), i) }
+    let by_ref = jflag(v, "relink_by_ref", false)
+    let swap_out = jflag(v, "replace_footprints", false)
+    let drop = jflag(v, "delete_extra_footprints", false)
+    let force = jflag(v, "override_locks", false)
+    let doc = kicad_doc.open(text) catch { _ => fail Refusal { why: "malformed board" } }
+    let shelf = shelves(v, path)?
+    let w = Work { edits: [], changes: [], problems: [] }
+    let used: Vec<bool> = []
+    for _ in 0..parts.len() { used.push(false) }
+    let moved: Vec<(str, str)> = []
+    let rest: Vec<str> = []
+    let transform = false
+    let edge: i64 = 0
+    let top: i64 = 0
+    let any = false
+    for id in kicad_doc.ids(doc.doc) {
+        let .Some(item) = kicad_doc.item(doc.doc, id) else { continue }
+        let raw = item.fields.lookup("sexpr") ?? ""
+        if !raw.starts_with("(footprint") {
+            rest.push(id.clone())
+            continue
+        }
+        let t = tree(raw)?
+        if child_of(t, 0, "transform") is .Some(k) {
+            transform = true
+            if child_of(t, k, "translate") is .Some(q) { grow(mut any, mut edge, mut top, word_at(t, q + 2), word_at(t, q + 3)) }
+        } else if child_of(t, 0, "at") is .Some(q) { grow(mut any, mut edge, mut top, word_at(t, q + 2), word_at(t, q + 3)) }
+        let reference = ""
+        for q in children(t, 0, "property") { if word_at(t, q + 2) == "Reference" { reference = word_at(t, q + 3) } }
+        let hit = if by_ref { refs.lookup(reference) } else { units.lookup(value_of(t, 0, "path")) }
+        let locked = value_of(t, 0, "locked") == "yes"
+        let k = hit ?? kicad_doc_none()
+        if k == kicad_doc_none() || used[k] {
+            for q in children(t, 0, "pad") {
+                let net = value_of(t, q, "net")
+                if !net.is_empty() { moved.push((net.clone(), net.clone())) }
+            }
+            let own = false
+            if child_of(t, 0, "attr") is .Some(a) { for j in a + 2..t.n[a].after { if word_at(t, j) == "board_only" { own = true } } }
+            if own || !drop { if !own { trouble(mut w, reference, "not in the schematic") } }
+            else if locked && !force { trouble(mut w, reference, "not in the schematic, but locked") }
+            else {
+                note(mut w, "remove", reference, id, word_at(t, 2))
+                w.edits.push(edit_row(path, id, .None))
+            }
+            continue
+        }
+        used[k] = true
+        let p: view Part = parts[k]
+        let lib = word_at(t, 2)
+        if swap_out && !p.footprint.is_empty() && lib != p.footprint {
+            if locked && !force { trouble(mut w, p.reference, "footprint is ${p.footprint} in the schematic, but locked here") }
+            else {
+                match shelf_text(shelf, p.footprint) {
+                    .Err(why) => trouble(mut w, p.reference, why),
+                    .Ok(module) => {
+                        note(mut w, "footprint", p.reference, id, "$lib -> ${p.footprint}")
+                        let seat = Seat { text: seat_text(t), layer: value_of(t, 0, "layer"), locked, turn: turn_of(t) }
+                        if seat.layer == "B.Cu" { trouble(mut w, p.reference, "on the back: replace its footprint there by flipping it to the front first") }
+                        else { w.edits.push(edit_row(path, id, .Some(built(module, p, nets, id, seat)?))) }
+                        for q in children(t, 0, "pad") {
+                            let net = value_of(t, q, "net")
+                            if !net.is_empty() { moved.push((net.clone(), wanted_net(nets, p.reference, word_at(t, q + 2)))) }
+                        }
+                        continue
+                    },
+                }
+            }
+        } else if !p.footprint.is_empty() && lib != p.footprint { trouble(mut w, p.reference, "footprint is ${p.footprint} in the schematic and $lib here") }
+        if follow(mut w, t, id, p, nets, units.lookup(value_of(t, 0, "path")) == .Some(k), mut moved)? is .Some(next) { w.edits.push(edit_row(path, id, .Some(move next))) }
+    }
+    // New parts wait in a block right of what is there.
+    let count: i64 = 0
+    for i in 0..parts.len() {
+        if used[i] { continue }
+        let p: view Part = parts[i]
+        if p.footprint.is_empty() {
+            trouble(mut w, p.reference, "no footprint assigned")
+            continue
+        }
+        match shelf_text(shelf, p.footprint) {
+            .Err(why) => trouble(mut w, p.reference, why),
+            .Ok(module) => {
+                let id = fresh_id()?
+                let x = kicad_scene.millimetres(edge + 10_000_000 + (count % 12) * 10_000_000)
+                let y = kicad_scene.millimetres(top + (count / 12) * 10_000_000)
+                count += 1
+                let at = if transform { "(transform (translate $x $y) (rotate 0) (scale 1 1))" } else { "(at $x $y)" }
+                note(mut w, "add", p.reference, id, p.footprint)
+                w.edits.push(edit_row(path, id, .Some(built(module, p, nets, id, Seat { text: at, layer: "F.Cu", locked: false, turn: "0" })?)))
+            },
+        }
+    }
+    carry_nets(mut w, doc, rest, moved, path)?
+    settle_work(w)
+}
+
+priv fn kicad_doc_none() -> u64 { 0xffff_ffff_ffff_ffff }
+
+priv fn grow(mut any: bool, mut edge: i64, mut top: i64, x: str, y: str) {
+    let a = eeschema.schematic.parse_mm_to_nm(x)
+    let b = eeschema.schematic.parse_mm_to_nm(y)
+    if !any || a > edge { edge = a }
+    if !any || b < top { top = b }
+    any = true
+}
+
+/// Where every pad of a net went to one other net, its tracks, vias and zones
+/// go along. Where the pads part, the copper stays and is reported.
+priv fn carry_nets(mut w: Work, doc: kicad_doc.Source, rest: Vec<str>, moved: Vec<(str, str)>, path: str) fails { Refusal } {
+    let to: Map<str, str> = Map.new()
+    let split: Set<str> = Set.new()
+    for m in moved {
+        if m.1.is_empty() { continue }
+        if to.get_view(m.0) is .Some(x) { if x.to_owned() != m.1 { split.insert(m.0.clone()) } } else { to.insert(m.0.clone(), m.1.clone()) }
+    }
+    let told: Set<str> = Set.new()
+    for id in rest {
+        let .Some(item) = kicad_doc.item(doc.doc, id) else { continue }
+        let raw = item.fields.lookup("sexpr") ?? ""
+        if !raw.contains("(net ") { continue }
+        let t = tree(raw)?
+        let old = value_of(t, 0, "net")
+        let .Some(new) = to.lookup(old) else { continue }
+        if split.contains(old) {
+            if told.insert(old.clone()) { trouble(mut w, "", "pads of net $old now belong to several nets; its tracks and zones keep it") }
+            continue
+        }
+        if new == old { continue }
+        let f: Vec<Fix> = []
+        let _ = assign(mut f, t, 0, "net", new)
+        if told.insert(old.clone()) { note(mut w, "rename_net", "", id, "$old -> $new") }
+        w.edits.push(edit_row(path, id, .Some(mend(t, mut f))))
+    }
+}
+
+priv fn seat_text(t: Tree) -> str {
+    for name in ["transform", "at"] { if child_of(t, 0, name) is .Some(k) { return t.src[t.n[k].start..t.n[k].end].clone() } }
+    "(at 0 0)"
+}
+
+/// A library footprint as an item of the board.
+priv fn built(module: str, p: Part, nets: Map<str, str>, id: str, seat: Seat) -> str needs { std.sys.Random } fails { Refusal } {
+    let whole = tree(module)?
+    let root: u64 = 0
+    if heads(whole, 0, "kicad_footprint_lib") {
+        let .Some(k) = child_of(whole, 0, "footprint") else { fail Refusal { why: "${p.footprint} holds no footprint" } }
+        root = k
+    }
+    let inner = whole.src[whole.n[root].start..whole.n[root].end].clone()
+    let t = tree(inner)?
+    let f: Vec<Fix> = []
+    swap(mut f, t, 2, "${quoted(p.footprint)}${if seat.locked { " (locked yes)" } else { "" }} (uuid \"$id\") ${seat.text}")
+    for name in ["version", "generator", "generator_version", "uuid", "at", "transform", "path", "sheetname", "sheetfile", "tedit", "locked"] {
+        for k in children(t, 0, name) { swap(mut f, t, k, "") }
+    }
+    // Every id in it must be its own on this board.
+    for k in 0..t.n.len() { if k > 0 && heads(t, k, "uuid") && !top_uuid(t, k) { swap(mut f, t, k + 2, "\"${fresh_id()?}\"") } }
+    let have: Set<str> = Set.new()
+    for q in children(t, 0, "property") {
+        if q + 3 >= t.n[q].after || t.n[q + 3].list { continue }
+        let name = word_at(t, q + 2)
+        have.insert(name.clone())
+        if name == "Reference" { swap(mut f, t, q + 3, quoted(p.reference)) }
+        else if name == "Value" { swap(mut f, t, q + 3, quoted(p.value)) }
+        else { for x in p.fields { if x.0 == name { swap(mut f, t, q + 3, quoted(x.1)) } } }
+        // Text angles are absolute; the library's are for a part not turned.
+        if seat.turn != "0" && !seat.turn.is_empty() { if child_of(t, q, "at") is .Some(a) { turned(mut f, t, a, seat.turn) } }
+    }
+    let tail = "(path ${quoted(p.path)}) (sheetname ${quoted(p.sheet)}) (sheetfile ${quoted(p.file)})"
+    for x in p.fields { if !x.1.is_empty() && !have.contains(x.0) { tail.push(" ${hidden_field(x.0, x.1, seat.turn)?}") } }
+    if p.dnp { match child_of(t, 0, "attr") { .Some(k) => append(mut f, t, k, "dnp"), .None => tail.push(" (attr dnp)") } }
+    for q in children(t, 0, "pad") {
+        if seat.turn != "0" && !seat.turn.is_empty() { if child_of(t, q, "at") is .Some(a) { turned(mut f, t, a, seat.turn) } }
+        let _ = assign(mut f, t, q, "net", wanted_net(nets, p.reference, word_at(t, q + 2)))
+        if child_of(t, q, "uuid").is_none() { append(mut f, t, q, "(uuid \"${fresh_id()?}\")") }
+    }
+    append(mut f, t, 0, tail)
+    mend(t, mut f)
+}
+
+priv fn top_uuid(t: Tree, k: u64) -> bool {
+    let j: u64 = 2
+    while j < t.n[0].after {
+        if j == k { return true }
+        j = t.n[j].after
+    }
+    false
+}
+
+priv fn turned(mut f: Vec<Fix>, t: Tree, a: u64, by: str) {
+    let own = if a + 4 < t.n[a].after { word_at(t, a + 4) } else { "0" }
+    let sum = (std.num.parse_f64(own) ?? 0.0) + (std.num.parse_f64(by) ?? 0.0)
+    while sum >= 360.0 { sum -= 360.0 }
+    swap(mut f, t, a, "(at ${word_at(t, a + 2)} ${word_at(t, a + 3)} $sum)")
+}
+
+// ---- cross-probe
+
+priv fn cross_probe(text: str, kind: u32, v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
+    let id = jtext(v, "uuid")
+    let reference = ""
+    let pad = ""
+    let net = ""
+    let link = ""
+    if id.is_empty() {
+        let .Some(q) = v.get_view("probe") else { fail Refusal { why: "CrossProbe needs uuid or probe" } }
+        reference = jtext(q, "reference")
+        pad = jtext(q, "pad")
+        net = jtext(q, "net")
+        link = jtext(q, "path")
+    }
+    if kind == kicad_scene.BOARD {
+        let b = parsed(text)?
+        if !id.is_empty() {
+            for i in 0..b.items.len() {
+                let it: view pcbnew.board.Item = b.items[i]
+                if it.uuid != id { continue }
+                let fp = if it.kind == .Footprint { it.sub } else { it.fp }
+                if fp < b.fps.len() {
+                    reference = b.fps[fp].reference.clone()
+                    link = b.fps[fp].path.clone()
+                }
+                if it.kind == .Pad { pad = b.pads[it.sub].number.clone() }
+                if it.net != 0 { net = b.nets[it.net].name.clone() }
+                return probe_text(reference, pad, net, link)
+            }
+            fail Refusal { why: "no such item" }
+        }
+        let part = pcbnew.board.NONE
+        for i in 0..b.fps.len() { if !link.is_empty() && b.fps[i].path == link { part = i } }
+        // Another unit of the part may be the one linked.
+        if part == pcbnew.board.NONE && !reference.is_empty() { for i in 0..b.fps.len() { if b.fps[i].reference == reference { part = i } } }
+        let rows: Vec<str> = []
+        for i in 0..b.items.len() {
+            let it: view pcbnew.board.Item = b.items[i]
+            let mine = if part != pcbnew.board.NONE && pad.is_empty() { it.kind == .Footprint && b.fps[part].item == i }
+                else if part != pcbnew.board.NONE { it.kind == .Pad && it.fp == part && b.pads[it.sub].number == pad }
+                else { reference.is_empty() && link.is_empty() && it.net != 0 && b.nets[it.net].name == net }
+            if mine { rows.push("{\"uuid\":${std.json.encode(it.uuid)},\"kind\":\"${std.text.show(it.kind).lower()}\",\"file\":${std.json.encode(path)},\"sheet_path\":\"\"}") }
+        }
+        return "{\"ok\":true,\"items\":[${std.text.join(rows, ",")}]}"
+    }
+    let d = design(v, "root", path, texts)?
+    let m: view eeschema.erc.Model = d.model
+    let on = jtext(v, "sheet_path")
+    let here = std.path.normalize(path)
+    if !id.is_empty() {
+        for s in m.symbols {
+            if s.id != id || !on.is_empty() && m.sheets[s.sheet].uuid_path != on { continue }
+            return probe_text(s.reference, "", "", "${below(m.sheets[s.sheet].uuid_path)}/${s.id}")
+        }
+        for i in 0..m.facts.len() {
+            let f: view eeschema.erc.Fact = m.facts[i]
+            if f.id != id || !on.is_empty() && m.sheets[f.sheet].uuid_path != on { continue }
+            if f.pin is .Some(p) { return probe_text(f.reference, p.number, net_name(m, i), "${below(m.sheets[f.sheet].uuid_path)}/${f.owner}") }
+            return probe_text("", "", net_name(m, i), "")
+        }
+        fail Refusal { why: "no such item in $here" }
+    }
+    let rows: Vec<str> = []
+    if pad.is_empty() && !(reference.is_empty() && link.is_empty()) {
+        // The path names one unit; the reference finds the others too.
+        for s in m.symbols {
+            let own = "${below(m.sheets[s.sheet].uuid_path)}/${s.id}"
+            if own == link || !reference.is_empty() && s.reference == reference { rows.push(found(d, s.id, "symbol", s.sheet)) }
+        }
+    } else {
+        for i in 0..m.facts.len() {
+            let f: view eeschema.erc.Fact = m.facts[i]
+            if !pad.is_empty() {
+                let .Some(p) = f.pin else { continue }
+                if f.reference != reference || !eeschema.connectivity.expand_stacked_pin_numbers(p.number).contains(pad) { continue }
+                rows.push(found(d, f.id, "pin", f.sheet))
+            } else if !net.is_empty() && net_name(m, i) == net {
+                let kind_text = match f.kind {
+                    .Wire => "wire", .Bus => "bus", .Pin => "pin", .SheetPin => "sheet_pin", .Junction => "junction", .NoConnect => "no_connect",
+                    .Label | .GlobalLabel | .HierLabel => "label", .BusEntry | .BusBusEntry => "bus_entry", _ => "other",
+                }
+                rows.push(found(d, f.id, kind_text, f.sheet))
+            }
+        }
+    }
+    "{\"ok\":true,\"items\":[${std.text.join(rows, ",")}]}"
+}
+
+/// A sheet path without the root, as footprints write it.
+priv fn below(p: str) -> str { if p.len() > 37 { p[37..p.len()].clone() } else { "" } }
+
+priv fn found(d: Design, id: str, kind: str, sheet: u64) -> str {
+    let s: view eeschema.erc.Sheet = d.model.sheets[sheet]
+    let file = if s.screen < d.files.len() { d.files[s.screen].clone() } else { "" }
+    "{\"uuid\":${std.json.encode(id)},\"kind\":\"$kind\",\"file\":${std.json.encode(file)},\"sheet_path\":${std.json.encode(s.uuid_path)}}"
+}
+
+priv fn probe_text(reference: str, pad: str, net: str, link: str) -> str {
+    "{\"ok\":true,\"probe\":{\"reference\":${std.json.encode(reference)},\"pad\":${std.json.encode(pad)},\"net\":${std.json.encode(net)},\"path\":${std.json.encode(link)}}}"
+}

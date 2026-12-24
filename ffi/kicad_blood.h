@@ -96,6 +96,10 @@
 #define KB_PRIM_POLYGON 4u
 #define KB_PRIM_POLYLINE 7u
 #define KB_PRIM_TEXT 5u
+#define KB_SCENE_ALL UINT64_C(18446744073709551615)
+#define KB_SCENE_BINARY 1u
+#define KB_SCENE_CBOR 3u
+#define KB_SCENE_JSON 2u
 
 #ifdef __cplusplus
 extern "C" {
@@ -233,6 +237,49 @@ _Static_assert(sizeof(kicad_scene_Prim) == 80, "kicad_scene_Prim size mismatch")
 _Static_assert(_Alignof(kicad_scene_Prim) == 8, "kicad_scene_Prim alignment mismatch");
 #endif
 
+typedef struct kicad_ffi_TextStrokes {
+    uint32_t prim;
+    uint32_t first_run;
+    uint32_t run_count;
+    uint32_t reserved;
+} kicad_ffi_TextStrokes;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(kicad_ffi_TextStrokes) == 16, "kicad_ffi_TextStrokes size mismatch");
+static_assert(alignof(kicad_ffi_TextStrokes) == 4, "kicad_ffi_TextStrokes alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kicad_ffi_TextStrokes) == 16, "kicad_ffi_TextStrokes size mismatch");
+_Static_assert(_Alignof(kicad_ffi_TextStrokes) == 4, "kicad_ffi_TextStrokes alignment mismatch");
+#endif
+
+typedef struct kicad_scene_StrokeRun {
+    uint32_t first;
+    uint32_t count;
+} kicad_scene_StrokeRun;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(kicad_scene_StrokeRun) == 8, "kicad_scene_StrokeRun size mismatch");
+static_assert(alignof(kicad_scene_StrokeRun) == 4, "kicad_scene_StrokeRun alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kicad_scene_StrokeRun) == 8, "kicad_scene_StrokeRun size mismatch");
+_Static_assert(_Alignof(kicad_scene_StrokeRun) == 4, "kicad_scene_StrokeRun alignment mismatch");
+#endif
+
+typedef struct kicad_ffi_TextStyle {
+    int64_t width;
+    int64_t height;
+    int64_t thick;
+    int64_t angle;
+    int64_t spacing;
+    uint32_t flags;
+    uint32_t reserved;
+} kicad_ffi_TextStyle;
+#if defined(__cplusplus) && (__cplusplus >= 201103L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L))
+static_assert(sizeof(kicad_ffi_TextStyle) == 48, "kicad_ffi_TextStyle size mismatch");
+static_assert(alignof(kicad_ffi_TextStyle) == 8, "kicad_ffi_TextStyle alignment mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kicad_ffi_TextStyle) == 48, "kicad_ffi_TextStyle size mismatch");
+_Static_assert(_Alignof(kicad_ffi_TextStyle) == 8, "kicad_ffi_TextStyle alignment mismatch");
+#endif
+
 extern uint32_t kb_abi_version(void);
 extern int32_t kb_box_query(uint64_t doc, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t inside, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_changes(uint64_t doc, uint64_t since, uint32_t limit, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
@@ -263,11 +310,14 @@ extern int32_t kb_item_sexpr(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64
 extern int32_t kb_notices(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, uint32_t clear, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_redo(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len);
 extern int32_t kb_release_pending(uint64_t doc);
+extern int32_t kb_scene_export(uint64_t doc, uint32_t format, uint64_t since, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_items(uint64_t doc, kicad_scene_Item *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_layers(uint64_t doc, kicad_scene_Layer *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_points(uint64_t doc, kicad_scene_Pt *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_prims(uint64_t doc, kicad_scene_Prim *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_scene_strings(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
+extern int32_t kb_scene_strokes(uint64_t doc, kicad_ffi_TextStrokes *texts_ptr, size_t texts_len, kicad_scene_StrokeRun *runs_ptr, size_t runs_len, kicad_scene_Pt *points_ptr, size_t points_len, uint64_t *texts_needed, uint64_t *runs_needed, uint64_t *points_needed);
+extern int32_t kb_text_strokes(const uint8_t *text_ptr, size_t text_len, int64_t x, int64_t y, const kicad_ffi_TextStyle *style, kicad_scene_StrokeRun *runs_ptr, size_t runs_len, kicad_scene_Pt *points_ptr, size_t points_len, uint64_t *runs_needed, uint64_t *points_needed);
 extern int32_t kb_tx_begin(uint64_t doc, const uint8_t *actor_ptr, size_t actor_len, const uint8_t *label_ptr, size_t label_len, uint64_t *tx);
 extern int32_t kb_tx_commit(uint64_t doc, uint64_t tx, uint64_t *revision);
 extern int32_t kb_tx_delete(uint64_t doc, uint64_t tx, uint64_t uuid_hi, uint64_t uuid_lo);

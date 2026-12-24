@@ -1,0 +1,78 @@
+/// Text as the strokes KiCad draws it with, so hosts need no font for it.
+namespace kicad_ffi
+
+/// The strokes of one text primitive: runs[first_run .. first_run + run_count].
+@repr(C) @derive(Copy)
+pub struct TextStrokes { pub prim: u32, pub first_run: u32, pub run_count: u32, pub reserved: u32 }
+
+/// Strokes of every text of the scene, in primitive order. Each run is a
+/// polyline over `points`, drawn round at its primitive's width; one point is
+/// a dot. The three lengths are always set. KB_E_SMALL when any array is
+/// too short, and then nothing is written.
+@export("kb_scene_strokes")
+pub fn c_scene_strokes(doc: u64, mut texts: [TextStrokes], mut runs: [kicad_scene.StrokeRun], mut points: [kicad_scene.Pt],
+                       mut texts_needed: u64, mut runs_needed: u64, mut points_needed: u64) -> i32 {
+    texts_needed = 0
+    runs_needed = 0
+    points_needed = 0
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let list: Vec<TextStrokes> = []
+    let all: Vec<kicad_scene.StrokeRun> = []
+    let dots: Vec<kicad_scene.Pt> = []
+    let good = refresh(mut s)
+    if good {
+        for i in 0..s.scene.prims.len() {
+            let p = s.scene.prims[i]
+            if p.kind != kicad_scene.TEXT { continue }
+            let t = kicad_scene.stroke_prim(s.scene, p)
+            list.push(TextStrokes { prim: i.to_u32(), first_run: all.len().to_u32(), run_count: t.runs.len().to_u32(), reserved: 0 })
+            join_strokes(mut all, mut dots, t)
+        }
+    }
+    std.hot.box_restore(move lease, move s)
+    if !good { return E_PARSE }
+    texts_needed = list.len()
+    if texts.len() < list.len() || runs.len() < all.len() || points.len() < dots.len() {
+        runs_needed = all.len()
+        points_needed = dots.len()
+        return E_SMALL
+    }
+    let _ = copy_all(list, mut texts, mut texts_needed)
+    let _ = copy_all(all, mut runs, mut runs_needed)
+    copy_all(dots, mut points, mut points_needed)
+}
+
+priv fn join_strokes(mut runs: Vec<kicad_scene.StrokeRun>, mut points: Vec<kicad_scene.Pt>, t: kicad_scene.StrokedText) {
+    let base = points.len().to_u32()
+    for r in t.runs { runs.push(kicad_scene.StrokeRun { first: base + r.first, count: r.count }) }
+    for q in t.points { points.push(q) }
+}
+
+/// Letter size, pen width and line spacing (1000000 is one line) in nm and
+/// millionths, angle in microdegrees counterclockwise, KB_FLAG_* for the rest.
+@repr(C) @derive(Copy)
+pub struct TextStyle { pub width: i64, pub height: i64, pub thick: i64, pub angle: i64, pub spacing: i64, pub flags: u32, pub reserved: u32 }
+
+/// Strokes of any text, for one not in a document yet. Understands KiCad's
+/// markup: ~{over}, _{sub}, ^{super}.
+@export("kb_text_strokes")
+pub fn c_text_strokes(text: [u8], x: i64, y: i64, style: TextStyle, mut runs: [kicad_scene.StrokeRun], mut points: [kicad_scene.Pt],
+                      mut runs_needed: u64, mut points_needed: u64) -> i32 {
+    runs_needed = 0
+    points_needed = 0
+    let .Some(s) = utf8(text) else { return E_UTF8 }
+    if style.width <= 0 || style.height <= 0 { return E_INVALID }
+    let t = kicad_scene.stroke_text(s, kicad_scene.Pt { x, y }, kicad_scene.TextStyle {
+        width: style.width, height: style.height, thick: style.thick, angle: style.angle, spacing: style.spacing, flags: style.flags,
+    })
+    runs_needed = t.runs.len()
+    points_needed = t.points.len()
+    if runs.len() < t.runs.len() || points.len() < t.points.len() { return E_SMALL }
+    let _ = copy_all(t.runs, mut runs, mut runs_needed)
+    copy_all(t.points, mut points, mut points_needed)
+}

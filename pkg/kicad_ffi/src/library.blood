@@ -1,0 +1,138 @@
+/// Symbol and footprint libraries: which there are, and what is in them.
+/// Editing one is opening its file with kb_doc_open.
+///
+///   LibTable {table, vars?, project_dir?} -> {libraries: [{name, kind, uri, path, description, exists}]}
+///   LibSymbols {path, query?, limit?}     -> {symbols: [{name, extends, description, keywords, pins, units, footprint}]}
+///   LibFootprints {path, query?, limit?}  -> {footprints: [{name, path, description, tags, pads}]}
+///
+/// `query` words must all occur, whatever their case, in the name, description
+/// or keywords. `vars` holds KiCad's path variables, as KICAD10_FOOTPRINT_DIR.
+namespace kicad_ffi
+
+priv struct Shelf { name: str, kind: str, uri: str, path: str, note: str }
+
+priv fn filled(uri: str, vars: Map<str, str>) -> str {
+    let out = uri.clone()
+    for k in vars.keys() { out = out.replace("$${$k}", vars.lookup(k) ?? "") }
+    out
+}
+
+priv fn read_table(file: str, vars: Map<str, str>, deep: u64, mut out: Vec<Shelf>) needs { std.sys.Fs } fails { Refusal } {
+    let text = std.sys.Fs.read_text(file) catch { _ => fail Refusal { why: "cannot read $file" } }
+    let t = tree(text)?
+    for k in children(t, 0, "lib") {
+        let hidden = false
+        for q in children(t, k, "disabled") { if q + 2 >= t.n[q].after || word_at(t, q + 2) == "yes" { hidden = true } }
+        if hidden { continue }
+        let uri = value_of(t, k, "uri")
+        let s = Shelf { name: value_of(t, k, "name"), kind: value_of(t, k, "type"), path: filled(uri, vars), uri, note: value_of(t, k, "descr") }
+        // KiCad 10 tables may name another table instead of a library.
+        if s.kind == "Table" {
+            if deep < 8 { try { read_table(s.path, vars, deep + 1, mut out)? } catch { Refusal { .. } => () } }
+        } else { out.push(move s) }
+    }
+}
+
+priv fn vars_of(v: std.json.Value, dir: str) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    if v.get_view("vars") is .Some(x) { if x is .Object { keys, values } { for i in 0..keys.len() { vars.insert(keys[i].clone(), values[i].as_str() ?? "") } } }
+    if !dir.is_empty() { vars.insert("KIPRJMOD", dir.clone()) }
+    vars
+}
+
+/// Footprint libraries of the board's project first, then of `tables`.
+priv fn shelves(v: std.json.Value, board: str) -> Map<str, str> needs { std.sys.Fs } fails { Refusal } {
+    let dir = std.path.parent(board) catch { _ => "." }
+    let vars = vars_of(v, dir)
+    let list: Vec<Shelf> = []
+    let own = std.path.join(dir, "fp-lib-table")
+    if std.sys.Fs.exists(own) catch { _ => false } { read_table(own, vars, 0, mut list)? }
+    for f in jlist(v, "tables") { read_table(f, vars, 0, mut list)? }
+    let out: Map<str, str> = Map.new()
+    for s in list { if !out.contains(s.name) { out.insert(s.name.clone(), s.path.clone()) } }
+    out
+}
+
+priv fn shelf_text(shelf: Map<str, str>, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let parts = eeschema.symlib.split_lib_id(id)
+    let .Some(dir) = shelf.lookup(parts.0) else { return .Err("no footprint library called ${parts.0}") }
+    let text = std.sys.Fs.read_text(std.path.join(dir, "${parts.1}.kicad_mod")) catch { _ => return .Err("no footprint ${parts.1} in $dir") }
+    .Ok(move text)
+}
+
+priv fn asked(query: str, text: str) -> bool {
+    let low = text.lower()
+    for w in query.lower().split(" ") { if !w.is_empty() && !low.contains(w) { return false } }
+    true
+}
+
+/// None when `op` is not one of ours.
+priv fn library(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    if op != "LibTable" && op != "LibSymbols" && op != "LibFootprints" { return .None }
+    let v = std.json.Value.parse(input)?
+    .Some(try { browse(op, v)? } catch { Refusal { why } => "{\"ok\":false,\"error\":${std.json.encode(why)}}" })
+}
+
+priv fn browse(op: str, v: std.json.Value) -> str needs { std.sys.Fs } fails { Refusal } {
+    let rows: Vec<str> = []
+    if op == "LibTable" {
+        let list: Vec<Shelf> = []
+        read_table(jtext(v, "table"), vars_of(v, jtext(v, "project_dir")), 0, mut list)?
+        for s in list {
+            let there = std.sys.Fs.exists(s.path) catch { _ => false }
+            rows.push("{\"name\":${std.json.encode(s.name)},\"kind\":${std.json.encode(s.kind)},\"uri\":${std.json.encode(s.uri)},\"path\":${std.json.encode(s.path)},\"description\":${std.json.encode(s.note)},\"exists\":$there}")
+        }
+        return "{\"ok\":true,\"libraries\":[${std.text.join(rows, ",")}]}"
+    }
+    let path = jtext(v, "path")
+    let query = jtext(v, "query")
+    let limit = std.num.max(0, jint(v, "limit", 0)).to_u64()
+    let total: u64 = 0
+    if op == "LibSymbols" {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Refusal { why: "cannot read $path" } }
+        let t = tree(text)?
+        if !heads(t, 0, "kicad_symbol_lib") { fail Refusal { why: "$path is not a symbol library" } }
+        for k in children(t, 0, "symbol") {
+            let name = word_at(t, k + 2)
+            let about = ""
+            let words = ""
+            let print = ""
+            for q in children(t, k, "property") {
+                let key = word_at(t, q + 2)
+                if key == "Description" || key == "ki_description" { about = word_at(t, q + 3) }
+                else if key == "ki_keywords" { words = word_at(t, q + 3) }
+                else if key == "Footprint" { print = word_at(t, q + 3) }
+            }
+            if !asked(query, "$name $about $words") { continue }
+            total += 1
+            if limit != 0 && rows.len() >= limit { continue }
+            let pins: u64 = 0
+            let units: Set<str> = Set.new()
+            for u in children(t, k, "symbol") {
+                pins += children(t, u, "pin").len()
+                // `Name_2_1` is unit 2, drawing style 1; unit 0 is common to all.
+                let bits = word_at(t, u + 2).split("_")
+                if bits.len() >= 3 { if bits[bits.len() - 2] != "0" { units.insert(bits[bits.len() - 2].clone()) } }
+            }
+            rows.push("{\"name\":${std.json.encode(name)},\"extends\":${std.json.encode(value_of(t, k, "extends"))},\"description\":${std.json.encode(about)},\"keywords\":${std.json.encode(words)},\"pins\":$pins,\"units\":${std.num.max(1u64, units.len())},\"footprint\":${std.json.encode(print)}}")
+        }
+        return "{\"ok\":true,\"total\":$total,\"symbols\":[${std.text.join(rows, ",")}]}"
+    }
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(path) catch { _ => fail Refusal { why: "cannot read $path" } } { if e.name.ends_with(".kicad_mod") { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        let file = std.path.join(path, n)
+        let text = std.sys.Fs.read_text(file) catch { _ => continue }
+        let t = tree(text) catch { Refusal { .. } => continue }
+        let root: u64 = if heads(t, 0, "kicad_footprint_lib") { child_of(t, 0, "footprint") ?? 0 } else { 0 }
+        let name = n[0..n.len() - 10].clone()
+        let about = value_of(t, root, "descr")
+        let tags = value_of(t, root, "tags")
+        if !asked(query, "$name $about $tags") { continue }
+        total += 1
+        if limit != 0 && rows.len() >= limit { continue }
+        rows.push("{\"name\":${std.json.encode(name)},\"path\":${std.json.encode(file)},\"description\":${std.json.encode(about)},\"tags\":${std.json.encode(tags)},\"pads\":${children(t, root, "pad").len()}}")
+    }
+    "{\"ok\":true,\"total\":$total,\"footprints\":[${std.text.join(rows, ",")}]}"
+}
