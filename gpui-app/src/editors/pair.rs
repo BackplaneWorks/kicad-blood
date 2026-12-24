@@ -36,12 +36,27 @@ pub struct PairStart {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairLeg {
     pub layer: String,
-    /// The pads or vias it leaves.
+    /// The pads or vias it leaves, or where the traces came together on the way from them.
     pub from: Two,
+    /// The way each trace took alone from pads too far apart, up to `from`.
+    pub alone: Option<Two<Vec<XY>>>,
     /// Fixed corners of the line between the traces.
     pub corners: Vec<XY>,
     /// How many corners there were before each click.
     pub clicks: Vec<usize>,
+}
+impl PairLeg {
+    pub fn new(layer: String, from: Two) -> Self {
+        Self { layer, from, alone: None, corners: vec![], clicks: vec![] }
+    }
+    /// Both traces of the whole leg along `corners`, to `to` once they arrive.
+    pub fn traces(&self, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<Two<Vec<XY>>> {
+        match &self.alone {
+            None => traces(self.from, corners, to, pitch),
+            Some(alone) if corners.is_empty() => Some(alone.clone()),
+            Some(alone) => follow(alone, &traces(self.from, corners, to, pitch)?, pitch),
+        }
+    }
 }
 
 /// The way from a pair's last corner towards the cursor.
@@ -54,6 +69,8 @@ pub struct PairLead {
     pub clear: bool,
     /// Where it ended on both nets, or the vias asked for.
     pub end: Option<Two>,
+    /// Each trace went alone to here, where the pair starts.
+    pub gathered: Option<Two>,
 }
 
 pub fn plus(a: XY, d: XY, by: f64) -> XY {
@@ -171,6 +188,18 @@ pub fn traces(from: Two, corners: &[XY], to: Option<Two>, pitch: f64) -> Option<
     }
     let least = [Some(from), to].into_iter().flatten().map(|p| (p[0][0] - p[1][0]).hypot(p[0][1] - p[1][1])).fold(pitch, f64::min);
     (apart(&out[0], &out[1]) >= least - 2e-6).then_some(out)
+}
+
+/// `next` after `first` where that ends, unless a trace turns back or comes too close to the other.
+/// Both may start on pads nearer than the pitch.
+pub fn follow(first: &Two<Vec<XY>>, next: &Two<Vec<XY>>, pitch: f64) -> Option<Two<Vec<XY>>> {
+    let out = [0, 1].map(|i| simplify(&[&first[i][..], &next[i][1..]].concat()));
+    let sharp = |run: &Vec<XY>| {
+        run.windows(3).any(|w| matches!((toward(w[0], w[1]), toward(w[1], w[2])), (Some(a), Some(b)) if dot(a, b) < -1e-3))
+    };
+    let gap = |a: XY, b: XY| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let least = pitch.min(gap(out[0][0], out[1][0])).min(gap(*out[0].last()?, *out[1].last()?));
+    (!out.iter().any(sharp) && apart(&out[0], &out[1]) >= least - 2e-6).then_some(out)
 }
 
 /// The other half's name: `D+` and `D-`, `USB_P` and `USB_N`, with or without a number after it.

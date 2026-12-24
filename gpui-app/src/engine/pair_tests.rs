@@ -53,6 +53,21 @@ fn runs(board: &Sexpr, net: &str) -> Vec<(String, Vec<XY>)> {
 #[test]
 #[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
 fn pairs_are_drawn_again() {
+    draw("pair", 0., false);
+}
+/// The same without the corners near the pads, so that the ways off and onto them are not given.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn pairs_find_their_pads() {
+    draw("free", 4., false);
+}
+/// And from the other end.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn pairs_find_their_pads_backwards() {
+    draw("back", 4., true);
+}
+fn draw(name: &str, hidden: f64, backwards: bool) {
     let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
     let mut doc = Document::open(&board).unwrap();
     let whole = sexpr::parse(&doc.text().unwrap()).unwrap();
@@ -84,7 +99,7 @@ fn pairs_are_drawn_again() {
             let Some(mate) = mate.filter(|_| span(run) > 1.5) else { continue };
             // From the end that has pads.
             let mut way = None;
-            for turned in [false, true] {
+            for turned in [backwards, !backwards] {
                 let (mut r, mut m) = (run.clone(), mate.clone());
                 if turned {
                     r.reverse();
@@ -103,18 +118,21 @@ fn pairs_are_drawn_again() {
             let mut corners: Vec<XY> = vec![];
             for q in &run[1..run.len() - 1] {
                 let other = mate.iter().min_by(|a, b| far(**a, *q).total_cmp(&far(**b, *q))).unwrap();
-                if far(*other, *q) < 2.5 * z.pitch() {
+                let near = |p: XY| [run[0], run[run.len() - 1]].iter().any(|e| far(*e, p) < hidden);
+                if far(*other, *q) < 2.5 * z.pitch() && !near(*q) {
                     corners.push(snapped(middle([*q, *other])));
                 }
             }
             let ends = [run[run.len() - 1], mate[mate.len() - 1]];
-            let mut leg = PairLeg { layer: layer.clone(), from: s.at, corners: vec![], clicks: vec![] };
+            let mut leg = PairLeg::new(layer.clone(), s.at);
             for c in corners {
                 let began = Instant::now();
                 let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, Way::Walk, 0.01, false).unwrap();
                 slow.push(began.elapsed().as_secs_f64() * 1e3);
                 clicks += 1;
-                if lead.clear && lead.end.is_none() {
+                if let Some(at) = lead.gathered {
+                    (leg.from, leg.alone) = (at, Some(lead.traces));
+                } else if lead.clear && lead.end.is_none() {
                     leg.corners.extend(lead.corners);
                 } else {
                     refused += 1;
@@ -150,9 +168,9 @@ fn pairs_are_drawn_again() {
     }
     slow.sort_by(f64::total_cmp);
     let at = |k: f64| slow.get(((slow.len() as f64 * k) as usize).min(slow.len().saturating_sub(1))).copied().unwrap_or(0.);
-    println!("fill: pair: {done} of {tried} drawn, {refused} of {clicks} corners refused; ms {:.0} middle, {:.0} at 90%, {:.0} most", at(0.5), at(0.9), at(1.));
+    println!("fill: {name}: {done} of {tried} drawn, {refused} of {clicks} corners refused; ms {:.0} middle, {:.0} at 90%, {:.0} most", at(0.5), at(0.9), at(1.));
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
-        for (name, text) in [("pair", doc.text().unwrap()), ("stripped", before.clone())] {
+        for (name, text) in [(name, doc.text().unwrap()), ("stripped", before.clone())] {
             std::fs::write(PathBuf::from(&out).join(format!("{name}.kicad_pcb")), text).unwrap();
         }
     }
@@ -160,4 +178,48 @@ fn pairs_are_drawn_again() {
         doc.undo().unwrap();
     }
     assert!(doc.text().unwrap() == before);
+}
+
+/// Draws one pair through clicks given as `x,y x,y ...` on the board without its pairs, saying at
+/// each what the tool found.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_CLICKS and the real Blood library"]
+fn one_pair_is_drawn_through_these_places() {
+    let mut doc = Document::open(std::path::Path::new(&std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let clicks: Vec<XY> = std::env::var("KICAD_TEST_CLICKS").unwrap().split(' ').map(|p| {
+        let (x, y) = p.split_once(',').unwrap();
+        [x.parse().unwrap(), y.parse().unwrap()]
+    }).collect();
+    let s = doc.pair_start(clicks[0], "F.Cu", 0.3).unwrap();
+    let z = sizes(&s);
+    println!("note: {s:?}");
+    let mut leg = PairLeg::new(s.layer.clone(), s.at);
+    let mut k = 1;
+    while k < clicks.len() {
+        let c = clicks[k];
+        let began = Instant::now();
+        let lead = doc.pair_lead(&s.nets, &leg, z, c, c, true, Way::Walk, 0.1, false).unwrap();
+        println!(
+            "fill: {c:?}: {}{}{} {:.0} ms, {:.2} and {:.2} mm", if lead.clear { "clear" } else { "BLOCKED" },
+            if lead.gathered.is_some() { ", each alone so far" } else { "" }, if lead.end.is_some() { ", onto pads" } else { "" },
+            began.elapsed().as_secs_f64() * 1e3, span(&lead.traces[0]), span(&lead.traces[1])
+        );
+        if !lead.clear {
+            println!("note: {:.3?}", lead.traces);
+            break;
+        }
+        if lead.end.is_some() {
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![] });
+            doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill }).unwrap();
+            let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+            std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
+            println!("note: {:.3?}", lead.traces);
+            break;
+        }
+        match lead.gathered {
+            Some(at) => (leg.from, leg.alone) = (at, Some(lead.traces)),
+            None => leg.corners.extend(lead.corners),
+        }
+        k += 1;
+    }
 }
