@@ -1926,6 +1926,7 @@ impl KicadBloodPane {
                         Mode::Inside { left } if !left.is_empty() => format!("{} · Click where this label goes, R turns it ({} to place)", left[0].0.replace("{slash}", "/"), left.len()),
                         Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
                         Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
+                        Mode::Plate(Plate::Point, _) => "Point · Click where it goes".into(),
                         Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
@@ -2764,14 +2765,15 @@ impl KicadBloodPane {
                 self.ask(Ask::Text, "");
             }
             Picture => self.ask_picture(cx)?,
-            TextBox | Table | Barcode => {
+            TextBox | Table | Barcode | Point => {
                 match self.mode() {
                     EditorMode::Pcb => self.board_sizes()?,
-                    EditorMode::Schematic if !matches!(command, Barcode) => { self.sheet()?; }
+                    EditorMode::Schematic if !matches!(command, Barcode | Point) => { self.sheet()?; }
                     _ => return Err("Open a board first".into()),
                 }
                 match command {
                     Table => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Table, String::new())),
+                    Point => self.sheet()?.tools.set_mode(Mode::Plate(Plate::Point, String::new())),
                     TextBox => self.ask(Ask::Option(Opt::Written(Some(Plate::TextBox))), ""),
                     _ => self.ask(Ask::Option(Opt::Written(Some(Plate::Barcode))), ""),
                 }
@@ -4032,6 +4034,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.text_box" => Command::TextBox,
         "tool.table" => Command::Table,
         "tool.barcode" => Command::Barcode,
+        "tool.point" => Command::Point,
         "tool.picture" => Command::Picture,
         "tool.duplicate" => Command::Duplicate,
         "edit.cut" => Command::Cut,
