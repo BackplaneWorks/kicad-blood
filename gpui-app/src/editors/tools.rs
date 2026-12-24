@@ -165,6 +165,17 @@ pub enum Together {
     Intersect,
 }
 
+/// What a new symbol's number has to fit in with.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Numbers {
+    /// The references that the project has.
+    pub taken: Vec<String>,
+    /// The copies of the sheet by KiCad's paths, each with the number that new ones come after.
+    pub copies: Vec<(String, u64)>,
+    /// The copies tell their parts apart by a suffix, and share the number.
+    pub shared: bool,
+}
+
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
 /// Over IPC an edit is `{"op": "move", "ids": [7], "delta": [1, 0]}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -193,7 +204,16 @@ pub enum Edit {
         #[serde(default)]
         taken: Option<Vec<String>>,
     },
-    PlaceSymbol { lib_id: String, at: XY, angle: f64 },
+    PlaceSymbol {
+        lib_id: String,
+        at: XY,
+        angle: f64,
+        /// Without it the symbol is `R?`.
+        #[serde(default)]
+        numbers: Option<Numbers>,
+    },
+    /// The fields of these symbols where there is room for them.
+    Autoplace { ids: Vec<u64> },
     /// Another library symbol for placed parts. Number, value and own fields stay.
     ChangeSymbol { ids: Vec<u64>, lib_id: String },
     /// These library symbols as their library has them now, wherever they are on the sheet.
@@ -1276,7 +1296,7 @@ impl Tools {
                 vec![Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height }]
             }
             Mode::Label { text, kind } => vec![Edit::Label { at, text, kind }],
-            Mode::PlaceSymbol(lib_id) => vec![Edit::PlaceSymbol { lib_id, at, angle: self.angle }],
+            Mode::PlaceSymbol(lib_id) => vec![Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None }],
             Mode::PlaceFootprint(lib_id) => vec![Edit::PlaceFootprint { lib_id, at, angle: self.angle }],
         }
     }

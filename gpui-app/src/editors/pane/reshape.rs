@@ -256,6 +256,16 @@ impl KicadBloodPane {
         self.sheet()?.tools.selection = made.into_iter().collect();
         Ok(())
     }
+    /// The fields of the selected symbols, or of the one under the cursor, where there is room.
+    pub(super) fn autoplace_fields(&mut self) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        let ids = tools.chosen(&mut pick);
+        if ids.is_empty() {
+            return Err("Select a symbol, or point at one, to arrange its fields".into());
+        }
+        self.apply(&[Edit::Autoplace { ids }]).map(|_| ())
+    }
     /// The selected track, or the one under the cursor.
     fn break_track(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;

@@ -51,19 +51,38 @@ impl KicadBloodPane {
         };
         Ok(())
     }
-    /// A paste on a sheet with the references that the whole project has.
+    /// Pasted and new symbols on a sheet with the references that the whole project has.
     pub(super) fn numbered<'a>(&mut self, edits: &'a [Edit]) -> Result<Cow<'a, [Edit]>, String> {
-        let open = |e: &Edit| matches!(e, Edit::Paste { taken: None, .. });
+        let open = |e: &Edit| matches!(e, Edit::Paste { taken: None, .. } | Edit::PlaceSymbol { numbers: None, .. });
         if self.mode() != EditorMode::Schematic || !edits.iter().any(open) {
             return Ok(edits.into());
         }
         let all: Vec<String> = self.sheets_now()?.iter().flat_map(|(_, sheet)| crate::engine::references(sheet)).collect();
         let mut edits = edits.to_vec();
         for e in &mut edits {
-            if let Edit::Paste { taken: taken @ None, .. } = e {
-                *taken = Some(all.clone());
+            match e {
+                Edit::Paste { taken: taken @ None, .. } => *taken = Some(all.clone()),
+                Edit::PlaceSymbol { numbers: numbers @ None, .. } => *numbers = self.numbers(all.clone()),
+                _ => {}
             }
         }
         Ok(edits.into())
+    }
+    /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
+    fn numbers(&mut self, taken: Vec<String>) -> Option<crate::editors::tools::Numbers> {
+        let file = self.sheet().ok()?.doc.path().to_owned();
+        let tree = self.hierarchy.tree.as_ref()?;
+        let project = std::fs::read(tree.root_file.with_extension("kicad_pro")).ok();
+        let project: serde_json::Value = project.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let how = &project["schematic"];
+        let start = how["annotate_start_num"].as_u64().unwrap_or(0);
+        let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, &file));
+        let after = |i: usize| match how["annotation"]["method"].as_u64() {
+            Some(1) => (i as u64 + 1) * 100,
+            Some(2) => (i as u64 + 1) * 1000,
+            _ => start,
+        };
+        let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), after(i))).collect();
+        Some(crate::editors::tools::Numbers { taken, copies, shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true) })
     }
 }

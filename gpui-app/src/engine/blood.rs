@@ -71,6 +71,8 @@ mod board_text;
 pub(crate) mod look;
 #[path = "joints.rs"]
 mod joints;
+#[path = "autoplace.rs"]
+mod autoplace;
 use joints::Doing;
 #[path = "junctions.rs"]
 mod junctions;
@@ -950,6 +952,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
+        Edit::Autoplace { .. } => "Autoplace fields",
         Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
@@ -1704,6 +1707,7 @@ impl Session for Doc {
             _ => None,
         };
         let (dots, spare) = doing.map(|d| self.joints(d)).transpose()?.unwrap_or_default();
+        let mut symbols = None;
         let a = api();
         let mut tx = 0;
         status("begin", unsafe {
@@ -1721,7 +1725,10 @@ impl Session for Doc {
             return Err(e);
         }
         for &id in ids {
-            if let Err(e) = self.get(id).and_then(|item| self.stage(tx, item, edit)) {
+            if let Err(e) = self.get(id).and_then(|item| {
+                self.stage(tx, item, edit)?;
+                if matches!(edit, Edit::Rotate { .. } | Edit::SetProperty { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
+            }) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
                 return Err(e);
             }

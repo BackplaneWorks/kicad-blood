@@ -91,6 +91,8 @@ pub enum Command {
     SelectUnconnected,
     /// What was last drawn on a sheet, once more below it.
     RepeatLast,
+    /// The fields of symbols where there is room for them.
+    AutoplaceFields,
     GrabUnconnected,
     MoveEach,
     Skip,
@@ -193,6 +195,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "insert") if kind == Schematic => RepeatLast,
         (false, true, false, "insert") if kind == Pcb => RemoveCorner,
         (false, false, false, "o") if kind == Pcb => SelectUnconnected,
+        (false, false, false, "o") if kind == Schematic => AutoplaceFields,
         (false, true, false, "o") if kind == Pcb => GrabUnconnected,
         (true, false, false, "m") if kind == Pcb => MoveEach,
         (false, true, false, "m") if kind == Pcb => MoveExactly,

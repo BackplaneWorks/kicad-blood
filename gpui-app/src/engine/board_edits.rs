@@ -436,9 +436,10 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
     };
     match n.key().to_string().as_str() {
         "symbol" => {
-            let from = n.xy("at").ok_or("Missing symbol position")?;
-            let to = flip(at)(from);
-            shift(n, [to[0] - from[0], to[1] - from[1]]);
+            n.xy("at").ok_or("Missing symbol position")?;
+            // The fields are mirrored with it, and KiCad then no longer calls them its own.
+            move_to(n, &flip(at));
+            n.items_mut().retain(|c| c.key() != "fields_autoplaced");
             // Reversed twice about different axes is half a turn.
             let (this, other) = if how == Mirror::Horizontal { ("y", "x") } else { ("x", "y") };
             match n.get("mirror").map(|m| m.arg(0)) {
@@ -700,6 +701,7 @@ impl Doc {
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
+            Edit::Autoplace { ids } if !board => batch = self.autoplace(ids)?,
             Edit::BreakWires { ids, at, to, slice } if !board => batch = self.break_wires(ids, *at, *to, *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
@@ -755,6 +757,7 @@ impl Doc {
                 let mut n = self.expression(t)?;
                 let (project, here) = self.copy();
                 instances::rename(&mut n, project, here, value)?;
+                self.resettle(&mut n, &mut None)?;
                 batch.put.push(n);
             }
             _ => return Ok(None),

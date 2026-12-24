@@ -69,7 +69,7 @@ fn the_first_symbol_of_a_sheet() {
     let node = tree.nodes.iter().find(|n| n.instance_path != "/").unwrap();
     let mut doc = Document::open(&node.file).unwrap();
     doc.show_copy(&project, &tree.kicad_instance_path(node)).unwrap();
-    let id = doc.apply(&Edit::PlaceSymbol { lib_id: "Device:R".into(), at: [50.8, 50.8], angle: 0. }).unwrap()[0];
+    let id = doc.apply(&Edit::PlaceSymbol { lib_id: "Device:R".into(), at: [50.8, 50.8], angle: 0., numbers: None }).unwrap()[0];
     doc.apply(&Edit::SetProperty { id, key: "Reference".into(), value: "R5".into() }).unwrap();
     doc.save().unwrap();
 }
