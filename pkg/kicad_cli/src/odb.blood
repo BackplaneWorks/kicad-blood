@@ -1833,6 +1833,11 @@ priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
         }
         art.push(row.to_str() ?? "")
     }
+    for t in fp.texts {
+        if t.is_field { continue }
+        let at = fp_local_pt(fp, t.x, t.y)
+        art.push("T ${t.text.len()} ${t.text} ${at.x} ${at.y} ${t.size_x_nm} ${t.size_y_nm} ${t.flags}")
+    }
     art.sort()
     for item in art { kbuf.push_str("|"); kbuf.push_str(item) }
     kbuf.to_str() ?? pname.clone()
@@ -1862,22 +1867,22 @@ priv fn contour(mut b: std.bytes.Bytes, pts: [kicad_plot.P]) {
     b.push_str("OE\nCE\n")
 }
 
-priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64) -> Vec<kicad_plot.P> {
+priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64, error: i64) -> Vec<kicad_plot.P> {
     let poly = kicad_plot.PolySet.new()
     let at = kicad_plot.P { x: lp.x, y: lp.y }
     let size = kicad_plot.P { x: pad.sx, y: pad.sy }
     let deg = angle.to_f64()/1000.0
     let small = std.num.min(pad.sx, pad.sy)
-    if pad.shape == "circle" {
-        poly.circle(at, pad.sx/2, 5000, 8)
+    if pad.shape == "circle" || (pad.shape == "oval" && pad.sx == pad.sy) {
+        poly.circle(at, pad.sx/2, error, 8)
     } else if pad.shape == "oval" {
         let delta = xform_rot(0, 0, angle, (pad.sx-small)/2, (pad.sy-small)/2)
-        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, 5000, 8)
+        poly.oval(kicad_plot.P { x: lp.x-delta.x, y: lp.y-delta.y }, kicad_plot.P { x: lp.x+delta.x, y: lp.y+delta.y }, small, error, 8)
     } else if pad.shape == "roundrect" {
         let r = (small*pad.rratio_ppb+500000000)/1000000000
-        poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, 5000)
+        poly.soft(at, size, deg, r, 0.0, [false,false,false,false], 0, error)
     } else if pad.shape == "trapezoid" {
-        poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, 5000)
+        poly.slab(at, size, deg, pad.delta_x / 2, pad.delta_y / 2, 0, error)
     } else if pad.shape == "custom" {
         let paths = kicad_cli.ipc2581.custom_pad_paths(pad, 0)
         if !paths.is_empty() {
@@ -1895,7 +1900,7 @@ priv fn pin_outline(pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, angle: i64
             return move out
         }
     } else {
-        poly.slab(at, size, deg, 0, 0, 0, 5000)
+        poly.slab(at, size, deg, 0, 0, 0, error)
     }
     if poly.polys.is_empty() { return [] }
     let path = poly.polys[0][0]
@@ -1933,7 +1938,7 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
     move hidden
 }
 
-priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>) {
+priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel, hidden: Set<str>, error: i64) {
     let seen: Map<str, bool> = Map.new()
     for fp in board.footprints {
         let pname = fp_lib_item_name(fp.lib_id)
@@ -2055,7 +2060,10 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
             b.push_str(" "); b.push_str(fmt_mm_odb(-lp.y))
             b.push_str(" 0 "); b.push_str(etype)
             b.push_str(" "); b.push_str(mtype); b.push_str("\n")
-            let path = pin_outline(pad, lp, pad.angle_mdeg-fp.angle_mdeg)
+            // PIN names the drill datum. Its outline follows the offset land.
+            let angle = pad.angle_mdeg-fp.angle_mdeg
+            let center = xform_rot(lp.x, lp.y, angle, pad.offset_x, pad.offset_y)
+            let path = pin_outline(pad, center, angle, error)
             contour(mut b, path)
         }
     }
@@ -2071,7 +2079,7 @@ priv fn eda_layer(mut ids: Map<str, u64>, mut names: Vec<str>, board: kicad_cli.
     i
 }
 
-priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer]) -> (str,str) {
+priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer], error: i64) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
     let lyr_names: Vec<str> = []
@@ -2200,7 +2208,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }
     }
-    emit_eda_packages(mut b, board, hidden)
+    emit_eda_packages(mut b, board, hidden, error)
     let shorts = std.bytes.Bytes.new()
     let uid = n_nets
     if !ties.is_empty() {
@@ -2663,7 +2671,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     // steps/pcb/eda/data & steps/pcb/eda/shortf
     let eda_dir = std.path.join(step_dir, "eda")
     mkdir_p(eda_dir)
-    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, drills)
+    let (eda, shorts) = build_eda_data(board, cu_layers, ties, hidden, drills, error)
     if !write_file(std.path.join(eda_dir, "data"), eda) { return false }
     if !shorts.is_empty() && !write_file(std.path.join(eda_dir, "shortf"), shorts) { return false }
 

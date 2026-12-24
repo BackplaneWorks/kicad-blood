@@ -20,6 +20,8 @@ def check(cli, board, legacy=False):
         elif board.stem == "complex_hierarchy":
             keys = ["bottom_copper: surface", "top_copper: surface"]
             assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
+            keys.append("eda packages")
+            assert want["eda packages"]
         elif board.stem.startswith("issue24875"):
             # The trapezoid is on the back of a front-side footprint. Compare
             # board-space copper and expanded mask plus package-local geometry.
