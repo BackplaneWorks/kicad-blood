@@ -53,6 +53,8 @@ mod drill_charts;
 mod stackup_table;
 #[path = "statistics.rs"]
 pub mod statistics;
+#[path = "pads.rs"]
+pub mod pads;
 #[path = "teardrops.rs"]
 pub mod teardrops;
 #[path = "pictures.rs"]
@@ -1073,6 +1075,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::TidyDrawings { .. } => "Clean up graphics",
         Edit::Teardrops { .. } => "Edit teardrops",
+        Edit::Pad { .. } => "Edit pad",
         Edit::Text { .. } => "Add text",
         Edit::Plate { what, .. } => match what {
             crate::editors::tools::Plate::TextBox => "Draw text box",
@@ -1581,6 +1584,12 @@ impl Session for Doc {
     fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
         Doc::copper_pieces(self)
     }
+    fn looks(&mut self, id: u64) -> R<(Vec<pads::Look>, bool)> {
+        Doc::looks(self, id)
+    }
+    fn pad_at(&mut self, at: XY, t: f64, layer: &str) -> R<Option<(u64, usize)>> {
+        Doc::pad_at(self, at, t, layer)
+    }
     fn drop_sites(&mut self) -> R<Vec<teardrops::Site>> {
         Doc::drop_sites(self)
     }
@@ -1787,6 +1796,9 @@ impl Session for Doc {
         }
         if let Edit::SwapLayers { to } = edit {
             return self.swap_layers(actor, to);
+        }
+        if let Edit::Pad { id, pad, to, push } = edit {
+            return self.set_pad(actor, *id, *pad, to, *push);
         }
         if let Edit::Teardrops { sites, change } = edit {
             return self.set_teardrops(actor, sites, change);

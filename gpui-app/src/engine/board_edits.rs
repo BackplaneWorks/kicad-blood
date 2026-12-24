@@ -222,7 +222,7 @@ pub(super) fn depth(name: &str) -> usize {
         _ => name.trim_start_matches("In").trim_end_matches(".Cu").parse().unwrap_or(1),
     }
 }
-fn flip_layers(n: &mut Sexpr, copper: usize) {
+pub(super) fn flip_layers(n: &mut Sexpr, copper: usize) {
     let via = matches!(n.key(), "via" | "backdrill" | "tertiary_drill");
     let Sexpr::List(items) = n else { return };
     for c in items.iter_mut() {
@@ -298,7 +298,7 @@ fn swap_ends(n: &mut Sexpr) {
     }
 }
 /// A pad keeps its copper but is seen from below: everything in its own frame mirrors in y.
-fn flip_pad(pad: &mut Sexpr) {
+pub(super) fn flip_pad(pad: &mut Sexpr) {
     let up = |p: XY| [p[0], -p[1]];
     let mut stack = vec![pad];
     while let Some(n) = stack.pop() {
