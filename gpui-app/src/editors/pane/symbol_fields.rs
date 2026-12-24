@@ -67,8 +67,8 @@ struct Symbol {
 /// One part with a reference of its own. Its units are symbols that share all their fields.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
-    // Same source unit as of_part, with its specific copy of a repeated sheet.
-    instance: String,
+    // One sheet instance per symbol, in the same order as symbols.
+    instances: Vec<String>,
     inherited: variants::Inherited,
     reference: String,
     unit_refs: Vec<(String, variants::Inherited)>,
@@ -291,7 +291,7 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
         // A package can have units on different sheets. Only a mark
         // inherited by every placed unit is forced for the whole package.
         let inherited = units.iter().map(|u| u.3).reduce(variants::Inherited::common).unwrap_or_default();
-        Part { instance: std::mem::take(&mut units[0].4), inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
+        Part { instances: units.iter_mut().map(|u| std::mem::take(&mut u.4)).collect(), inherited, unit_refs, reference: key.split('\0').next().unwrap_or_default().into(), symbols: units.into_iter().map(|u| u.1).collect() }
     }).collect();
     parts.sort_by(|a, b| order(&a.reference, &b.reference));
     (symbols, parts)
