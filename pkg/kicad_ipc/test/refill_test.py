@@ -4,11 +4,15 @@ of every zone on every layer after both refill the same board.
 Fails on a lost or new pour, a total-area error above 0.5%, or any single
 connected missing or extra piece above 0.01 mm² in a zone on one layer.
 KiCad 17.4's tiled filler sometimes pours into another net's teardrop
-clearance. Only missing copper inside that clearance may be ignored.
+clearance. For missing pieces crossing a foreign teardrop clearance, only
+discount copper also absent from KiCad's untiled pour. Extra copper and
+all other missing pieces still use the normal reference.
 Requires Shapely to compare geometry, including holes.
 
   refill_test.py SERVER BOARD.kicad_pcb ...   boards are copied, never written"""
-import os, sys, time
+import os, sys, tempfile, time
+from functools import lru_cache
+from pathlib import Path
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 from concurrent.futures import ThreadPoolExecutor
@@ -50,13 +54,45 @@ def largest(shape):
     return max((largest(part) for part in getattr(shape, "geoms", ())), default=0.0)
 
 
-def piece_details(mine, ref, forbidden=None):
-    # Do not let a gain offset a loss or join them through a shared edge.
+def piece_details(mine, ref, forbidden=None, untiled=None):
+    # Never let a gain offset a loss, or discount a whole lost pour.
     missing = ref.difference(mine)
-    original = missing.area
-    if forbidden is not None and not mine.is_empty:
-        missing = missing.difference(forbidden)
-    return largest(missing), largest(mine.difference(ref)), original - missing.area
+    extra = largest(mine.difference(ref))
+    if forbidden is None or mine.is_empty or untiled is None:
+        return largest(missing), extra, 0.0, 0
+
+    peak = excused = 0.0
+    count = 0
+    for part in ([missing] if missing.geom_type == "Polygon" else missing.geoms):
+        # Require positive overlap with a real violation in the tiled pour.
+        # Minimum-width trimming can also remove its adjoining copper.
+        if part.intersection(forbidden).area > 0:
+            control = untiled()
+            if control is not None and not control.is_empty:
+                count += 1
+                retained = part.intersection(control)
+                excused += part.area - retained.area
+                part = retained
+        peak = max(peak, largest(part))
+    return peak, extra, excused, count
+
+
+def test_untiled_scope():
+    from shapely.geometry import box
+
+    base = box(0, 0, 4, 1)
+    near = box(0, 1, 1, 1.04)
+    remote = box(3, 1, 4, 1.03)
+    extra = box(2, 1, 2.5, 1.05)
+    tiled = base.union(near).union(remote)
+    mask = box(0, 1, 0.5, 1.04)
+    # Untiled also omits the remote tongue and includes extra copper.
+    # Neither can affect the comparison outside the qualifying piece.
+    m, e, allowed, n = piece_details(base.union(extra), tiled, mask, lambda: base.union(extra))
+    assert n == 1 and abs(allowed - near.area) < 1e-10
+    assert abs(m - remote.area) < 1e-10 and abs(e - extra.area) < 1e-10
+    assert piece_details(base, tiled, mask, lambda: tiled)[0] > MAX_PIECE_MM2
+    assert piece_details(Polygon(), tiled, mask, lambda: base)[3] == 0
 
 
 def pieces(mine, ref):
@@ -86,7 +122,7 @@ def clearances(zones, fills):
         if net and gap > 0:
             other = [shape for name, shape in drops[layer] if name != net]
             if other:
-                masks[uid, layer] = unary_union(other).buffer(gap / 1e6 + 0.001)
+                masks[uid, layer] = unary_union(other).buffer(gap / 1e6, resolution=32)
     return masks
 
 
@@ -131,6 +167,15 @@ def run(argv, board):
         return z, time.monotonic() - t, clearances(raw, z) if argv == ORACLE else {}
 
 
+def untiled_fills(board):
+    # Isolate the oracle setting from the user's profile and the other runs.
+    with tempfile.TemporaryDirectory(prefix="untiled-", dir=os.getenv("BP_TMP")) as root:
+        for folder in (Path(root), Path(root) / "10.99"):
+            folder.mkdir(exist_ok=True)
+            (folder / "kicad_advanced").write_text("ZoneFillTiled=0\n")
+        return run(["env", "KICAD_CONFIG_HOME=" + root, *ORACLE], board)[0]
+
+
 def main(server, boards):
     bad = 0
     with ThreadPoolExecutor(int(os.environ.get("REFILL_JOBS", "3"))) as pool:
@@ -141,6 +186,11 @@ def main(server, boards):
             (mine, t1, _), (ref, t2, masks) = x.result(), y.result()
         except AssertionError as e:
             print(name, "FAILED", e); bad += 1; continue
+        @lru_cache(maxsize=1)
+        def control():
+            return untiled_fills(b)
+
+        fallbacks = 0
         off, gone = [], []
         excused = 0.0
         worst = (0.0, None, 0.0, 0.0)
@@ -149,7 +199,9 @@ def main(server, boards):
             i, actual = mine.get(k, empty)
             j, expected = ref.get(k, empty)
             a, c = actual.area, expected.area
-            missing, extra, allowed = piece_details(actual, expected, masks.get(k))
+            missing, extra, allowed, count = piece_details(
+                actual, expected, masks.get(k), lambda: control().get(k, empty)[1])
+            fallbacks += count
             excused += allowed
             if min(a, c) < 0.01 < max(a, c) and max(a, c) > 0.1:
                 gone.append(k)
@@ -164,8 +216,7 @@ def main(server, boards):
         bad += wrong
         print(f"{name}: {len(ref)} fills, {len(off)} outside tolerance, "
               f"total {total[0]:.2f} / KiCad {total[1]:.2f} mm2, {t1:.2f} s / {t2:.2f} s")
-        if excused > 0.001:
-            print(f"   KiCad-only copper within foreign teardrop clearances: {excused:.6f} mm2")
+        print(f"   untiled KiCad fallback: {fallbacks} missing pieces, {excused:.6f} mm2 discounted")
         if worst[1] is not None and not off:
             print(f"   worst {worst[1][0]} layer {worst[1][1]}: missing {worst[2]:.8f}, extra {worst[3]:.8f} mm2")
         if wrong:

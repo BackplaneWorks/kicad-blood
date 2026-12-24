@@ -1,0 +1,448 @@
+/// Native `pcb diff` and `sch diff` (`--format json|text`, `--exit-code-only`).
+namespace kicad_cli.diff
+
+pub struct PropChange {
+    pub name: str
+    pub before: str
+    pub after: str
+}
+
+pub struct ItemChange {
+    pub kind: str // "added" | "removed" | "modified"
+    pub type_name: str
+    pub id: str
+    pub refdes: str
+    pub bbox: [i64; 4] = [0, 0, 0, 0]
+    pub properties: Vec<PropChange> = []
+    pub children: Vec<ItemChange> = []
+}
+
+priv struct SNode {
+    head: str
+    uuid: str
+    refdes: str
+    raw: str
+    props: Map<str, str>
+    child_uuids: Vec<str>
+    child_map: Map<str, (str, str, Map<str, str>)> // uuid -> (head, raw, props)
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        s[1..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn norm_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_str = false
+    let esc = false
+    let prev_sp = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+            prev_sp = false
+            out.push_byte(b)
+        } else if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !prev_sp {
+                out.push_byte(' ')
+                prev_sp = true
+            }
+        } else {
+            prev_sp = false
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn pcb_type_name(head: str) -> str {
+    match head {
+        "footprint" | "module" => "FOOTPRINT",
+        "segment" => "PCB_TRACK",
+        "arc" => "PCB_ARC",
+        "via" => "PCB_VIA",
+        "zone" => "ZONE",
+        "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve" => "PCB_SHAPE",
+        "gr_text" => "PCB_TEXT",
+        "gr_text_box" => "PCB_TEXTBOX",
+        "dimension" => "PCB_DIMENSION",
+        "group" => "PCB_GROUP",
+        "pad" => "PAD",
+        "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => "FP_SHAPE",
+        "fp_text" => "FP_TEXT",
+        _ => head.upper(),
+    }
+}
+
+priv fn sch_type_name(head: str) -> str {
+    match head {
+        "symbol" => "SCH_SYMBOL",
+        "wire" => "SCH_LINE",
+        "bus" => "SCH_BUS",
+        "bus_entry" => "SCH_BUS_ENTRY",
+        "junction" => "SCH_JUNCTION",
+        "no_connect" => "SCH_NO_CONNECT",
+        "label" => "SCH_LABEL",
+        "global_label" => "SCH_GLOBALLABEL",
+        "hierarchical_label" => "SCH_HIERLABEL",
+        "sheet" => "SCH_SHEET",
+        "text" => "SCH_TEXT",
+        "text_box" => "SCH_TEXTBOX",
+        "polyline" | "rectangle" | "circle" | "arc" => "SCH_SHAPE",
+        _ => head.upper(),
+    }
+}
+
+priv fn extract_props(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> (str, str, Map<str, str>) {
+    let uuid = ""
+    let refdes = ""
+    let props: Map<str, str> = Map.new()
+    let k = idx + 2
+    while k < nodes[idx].after {
+        let ck = k
+        k = nodes[k].after
+        if !nodes[ck].list || ck + 1 >= nodes[ck].after { continue }
+        let ch = src[nodes[ck + 1].start..nodes[ck + 1].end].clone()
+        if (ch == "uuid" || ch == "tstamp") && ck + 2 < nodes[ck].after {
+            uuid = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+        } else if ch == "property" && ck + 3 < nodes[ck].after {
+            let pname = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+            let pval = unquote(src[nodes[ck + 3].start..nodes[ck + 3].end].clone())
+            props.insert(pname.clone(), pval.clone())
+            if pname == "Reference" { refdes = pval }
+        } else if ch == "fp_text" && ck + 3 < nodes[ck].after {
+            let kind = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+            let pval = unquote(src[nodes[ck + 3].start..nodes[ck + 3].end].clone())
+            if kind == "reference" { refdes = pval.clone(); props.insert("Reference", pval) }
+            else if kind == "value" { props.insert("Value", pval) }
+        } else if ch == "at" && ck + 3 < nodes[ck].after {
+            let ax = src[nodes[ck + 2].start..nodes[ck + 2].end].clone()
+            let ay = src[nodes[ck + 3].start..nodes[ck + 3].end].clone()
+            let pos = if ck + 4 < nodes[ck].after && !nodes[ck + 4].list {
+                "$ax $ay ${src[nodes[ck + 4].start..nodes[ck + 4].end]}"
+            } else { "$ax $ay" }
+            props.insert("Position", pos)
+        } else if ch == "layer" && ck + 2 < nodes[ck].after {
+            props.insert("Layer", unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone()))
+        } else if ch == "net" && ck + 2 < nodes[ck].after {
+            let nval = if ck + 3 < nodes[ck].after && !nodes[ck + 3].list {
+                unquote(src[nodes[ck + 3].start..nodes[ck + 3].end].clone())
+            } else {
+                unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+            }
+            props.insert("Net", nval)
+        } else if ch == "width" && ck + 2 < nodes[ck].after {
+            props.insert("Width", unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone()))
+        } else if ch == "size" && ck + 2 < nodes[ck].after {
+            let s1 = src[nodes[ck + 2].start..nodes[ck + 2].end].clone()
+            let sv = if ck + 3 < nodes[ck].after && !nodes[ck + 3].list { "$s1 ${src[nodes[ck + 3].start..nodes[ck + 3].end]}" } else { s1 }
+            props.insert("Size", sv)
+        } else if ch == "drill" && ck + 2 < nodes[ck].after {
+            props.insert("Drill", unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone()))
+        } else if ch == "lib_id" && ck + 2 < nodes[ck].after {
+            props.insert("LibId", unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone()))
+        } else if ch == "start" && ck + 3 < nodes[ck].after {
+            props.insert("Start", "${src[nodes[ck + 2].start..nodes[ck + 2].end]} ${src[nodes[ck + 3].start..nodes[ck + 3].end]}")
+        } else if ch == "end" && ck + 3 < nodes[ck].after {
+            props.insert("End", "${src[nodes[ck + 2].start..nodes[ck + 2].end]} ${src[nodes[ck + 3].start..nodes[ck + 3].end]}")
+        }
+    }
+    (uuid, refdes, props)
+}
+
+priv fn parse_items(src: str, is_sch: bool) -> (Vec<str>, Map<str, SNode>) {
+    let order: Vec<str> = []
+    let by_id: Map<str, SNode> = Map.new()
+    let nodes = try { kicad_sexpr.parse(src)? } catch { _ => return (order, by_id) }
+    if nodes.len() < 2 || !nodes[0].list { return (order, by_id) }
+    let anon: u64 = 0
+    let j: u64 = 2
+    while j < nodes[0].after {
+        let now = j
+        j = nodes[j].after
+        if !nodes[now].list || now + 1 >= nodes.len() { continue }
+        let head = src[nodes[now + 1].start..nodes[now + 1].end].clone()
+        // Skip document header/metadata nodes that have no UUID.
+        if head == "version" || head == "generator" || head == "generator_version" || head == "paper" || head == "lib_symbols" || head == "sheet_instances" || head == "symbol_instances" || head == "embedded_fonts" || head == "uuid" {
+            continue
+        }
+        let (uuid, refdes, props) = extract_props(src, nodes, now)
+        if uuid.is_empty() {
+            // Only track non-UUID top-level items for boards if they are nets/setup/general/layers.
+            if head == "general" || head == "layers" || head == "setup" || head == "net" || head == "title_block" {
+                anon += 1
+                uuid = "$head#$anon"
+            } else {
+                continue
+            }
+        }
+        let child_uuids: Vec<str> = []
+        let child_map: Map<str, (str, str, Map<str, str>)> = Map.new()
+        let k = now + 2
+        while k < nodes[now].after {
+            let ck = k
+            k = nodes[k].after
+            if !nodes[ck].list || ck + 1 >= nodes[ck].after { continue }
+            let chead = src[nodes[ck + 1].start..nodes[ck + 1].end].clone()
+            if chead == "property" || chead == "pad" || chead.starts_with("fp_") || chead == "pin" {
+                let (cuuid, _, cprops) = extract_props(src, nodes, ck)
+                if !cuuid.is_empty() {
+                    let cname = if chead == "property" && ck + 2 < nodes[ck].after {
+                        let pn = unquote(src[nodes[ck + 2].start..nodes[ck + 2].end].clone())
+                        if ck + 3 < nodes[ck].after {
+                            cprops.insert("Text", unquote(src[nodes[ck + 3].start..nodes[ck + 3].end].clone()))
+                        }
+                        pn
+                    } else {
+                        if is_sch { sch_type_name(chead) } else { pcb_type_name(chead) }
+                    }
+                    let craw = norm_ws(src[nodes[ck].start..nodes[ck].end].clone())
+                    child_uuids.push(cuuid.clone())
+                    child_map.insert(cuuid, (cname, craw, cprops))
+                }
+            }
+        }
+        let raw = norm_ws(src[nodes[now].start..nodes[now].end].clone())
+        if by_id.lookup(uuid) is .None { order.push(uuid.clone()) }
+        by_id.insert(uuid.clone(), SNode { head, uuid, refdes, raw, props, child_uuids, child_map })
+    }
+    (order, by_id)
+}
+
+priv fn diff_props(a: Map<str, str>, b: Map<str, str>) -> Vec<PropChange> {
+    let out: Vec<PropChange> = []
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for k in a.keys() { if seen.insert(k.clone()) { keys.push(k.clone()) } }
+    for k in b.keys() { if seen.insert(k.clone()) { keys.push(k.clone()) } }
+    keys.sort()
+    for k in keys {
+        let va = a.lookup(k) ?? ""
+        let vb = b.lookup(k) ?? ""
+        if va != vb {
+            out.push(PropChange { name: k.clone(), before: va, after: vb })
+        }
+    }
+    out
+}
+
+pub fn diff_docs(src_a: str, src_b: str, is_sch: bool) -> Vec<ItemChange> {
+    let (ord_a, map_a) = parse_items(src_a, is_sch)
+    let (ord_b, map_b) = parse_items(src_b, is_sch)
+    let changes: Vec<ItemChange> = []
+    let seen: Set<str> = Set.new()
+
+    for id in ord_a {
+        seen.insert(id.clone())
+        let .Some(na) = map_a.lookup(id) else { continue }
+        let tname = if is_sch { sch_type_name(na.head) } else { pcb_type_name(na.head) }
+        if map_b.lookup(id) is .Some(nb) {
+            if na.raw == nb.raw { continue }
+            let pchanges = diff_props(na.props, nb.props)
+            let cchanges: Vec<ItemChange> = []
+            let cseen: Set<str> = Set.new()
+            for cid in na.child_uuids {
+                cseen.insert(cid.clone())
+                let .Some((cn, craw_a, cp_a)) = na.child_map.lookup(cid) else { continue }
+                if nb.child_map.lookup(cid) is .Some((_, craw_b, cp_b)) {
+                    if craw_a != craw_b {
+                        cchanges.push(ItemChange {
+                            kind: "modified", type_name: cn, id: "/$id/$cid", refdes: nb.refdes.clone(),
+                            properties: diff_props(cp_a, cp_b)
+                        })
+                    }
+                } else {
+                    cchanges.push(ItemChange { kind: "removed", type_name: cn, id: "/$id/$cid", refdes: na.refdes.clone() })
+                }
+            }
+            for cid in nb.child_uuids {
+                if cseen.contains(cid) { continue }
+                let .Some((cn, _, _)) = nb.child_map.lookup(cid) else { continue }
+                cchanges.push(ItemChange { kind: "added", type_name: cn, id: "/$id/$cid", refdes: nb.refdes.clone() })
+            }
+            changes.push(ItemChange {
+                kind: "modified", type_name: tname, id: "/$id", refdes: nb.refdes.clone(),
+                properties: pchanges, children: cchanges
+            })
+        } else {
+            changes.push(ItemChange { kind: "removed", type_name: tname, id: "/$id", refdes: na.refdes.clone() })
+        }
+    }
+    for id in ord_b {
+        if seen.contains(id) { continue }
+        let .Some(nb) = map_b.lookup(id) else { continue }
+        let tname = if is_sch { sch_type_name(nb.head) } else { pcb_type_name(nb.head) }
+        changes.push(ItemChange { kind: "added", type_name: tname, id: "/$id", refdes: nb.refdes.clone() })
+    }
+    changes
+}
+
+priv fn push_indent(mut o: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { o.push_str(" ") }
+}
+
+priv fn push_change_json(mut o: std.bytes.Bytes, c: ItemChange, ind: u64) {
+    push_indent(mut o, ind); o.push_str("{\n")
+    push_indent(mut o, ind + 2); o.push_str("\"bbox\": [\n")
+    push_indent(mut o, ind + 4); o.push_str("${c.bbox[0]},\n")
+    push_indent(mut o, ind + 4); o.push_str("${c.bbox[1]},\n")
+    push_indent(mut o, ind + 4); o.push_str("${c.bbox[2]},\n")
+    push_indent(mut o, ind + 4); o.push_str("${c.bbox[3]}\n")
+    push_indent(mut o, ind + 2); o.push_str("],\n")
+    push_indent(mut o, ind + 2); o.push_str("\"children\": [")
+    if !c.children.is_empty() {
+        o.push_str("\n")
+        for i in 0..c.children.len() {
+            if i > 0 { o.push_str(",\n") }
+            push_change_json(mut o, c.children[i], ind + 4)
+        }
+        o.push_str("\n")
+        push_indent(mut o, ind + 2)
+    }
+    o.push_str("],\n")
+    push_indent(mut o, ind + 2); o.push_str("\"id\": ${std.json.encode(c.id)},\n")
+    push_indent(mut o, ind + 2); o.push_str("\"kind\": ${std.json.encode(c.kind)},\n")
+    push_indent(mut o, ind + 2); o.push_str("\"properties\": [")
+    if !c.properties.is_empty() {
+        o.push_str("\n")
+        for i in 0..c.properties.len() {
+            let p = c.properties[i]
+            if i > 0 { o.push_str(",\n") }
+            push_indent(mut o, ind + 4); o.push_str("{\n")
+            push_indent(mut o, ind + 6); o.push_str("\"after\": {\n")
+            push_indent(mut o, ind + 8); o.push_str("\"type\": \"string\",\n")
+            push_indent(mut o, ind + 8); o.push_str("\"v\": ${std.json.encode(p.after)}\n")
+            push_indent(mut o, ind + 6); o.push_str("},\n")
+            push_indent(mut o, ind + 6); o.push_str("\"before\": {\n")
+            push_indent(mut o, ind + 8); o.push_str("\"type\": \"string\",\n")
+            push_indent(mut o, ind + 8); o.push_str("\"v\": ${std.json.encode(p.before)}\n")
+            push_indent(mut o, ind + 6); o.push_str("},\n")
+            push_indent(mut o, ind + 6); o.push_str("\"name\": ${std.json.encode(p.name)}\n")
+            push_indent(mut o, ind + 4); o.push_str("}")
+        }
+        o.push_str("\n")
+        push_indent(mut o, ind + 2)
+    }
+    o.push_str("],\n")
+    if !c.refdes.is_empty() {
+        push_indent(mut o, ind + 2); o.push_str("\"refdes\": ${std.json.encode(c.refdes)},\n")
+    }
+    push_indent(mut o, ind + 2); o.push_str("\"typeName\": ${std.json.encode(c.type_name)}\n")
+    push_indent(mut o, ind); o.push_str("}")
+}
+
+pub fn format_json(changes: [ItemChange], doc_type: str, path_b: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    o.push_str("{\n  \"changes\": [")
+    if !changes.is_empty() {
+        o.push_str("\n")
+        for i in 0..changes.len() {
+            if i > 0 { o.push_str(",\n") }
+            push_change_json(mut o, changes[i], 4)
+        }
+        o.push_str("\n  ")
+    }
+    o.push_str("],\n  \"docType\": ${std.json.encode(doc_type)},\n  \"path\": ${std.json.encode(path_b)}\n}")
+    o.into_str_lossy()
+}
+
+priv fn push_change_text(mut o: std.bytes.Bytes, c: ItemChange, ind: u64) {
+    push_indent(mut o, ind)
+    o.push_str("${c.kind} ${c.type_name} ${c.id}")
+    if !c.refdes.is_empty() { o.push_str(" [${c.refdes}]") }
+    o.push_str("\n")
+    for p in c.properties {
+        push_indent(mut o, ind + 2)
+        o.push_str("${p.name}: ${p.before} -> ${p.after}\n")
+    }
+    for ch in c.children {
+        push_change_text(mut o, ch, ind + 2)
+    }
+}
+
+pub fn format_text(changes: [ItemChange], path_a: str, path_b: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(2048)
+    o.push_str("diff $path_a $path_b\n${changes.len()} change(s)\n")
+    for c in changes {
+        push_change_text(mut o, c, 2)
+    }
+    o.into_str_lossy()
+}
+
+pub fn run(is_sch: bool, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fmt = "json"
+    let out_path = ""
+    let exit_only = false
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if a == "--format" && i + 1 < args.len() {
+            fmt = args[i + 1].lower()
+            i += 2
+        } else if a == "--exit-code-only" {
+            exit_only = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            return 254
+        } else if !a.starts_with("-") {
+            files.push(kicad_cli.paths.portable(a))
+            i += 1
+        } else {
+            return 254
+        }
+    }
+    if fmt == "png" || fmt == "svg" { return 254 }
+    if fmt != "json" && fmt != "text" {
+        std.sys.Stdio.eprintln("Invalid diff format: $fmt")
+        return 1
+    }
+    if files.len() != 2 {
+        std.sys.Stdio.eprintln("Expected two input files")
+        return 1
+    }
+    let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
+    let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+    let changes = diff_docs(raw_a, raw_b, is_sch)
+    let rc: u8 = if changes.is_empty() { 0 } else { 5 }
+    if exit_only { return rc }
+    let doc_type = if is_sch { "kicad_sch" } else { "kicad_pcb" }
+    let text = if fmt == "text" { format_text(changes, files[0], files[1]) } else { format_json(changes, doc_type, files[1]) }
+    if !out_path.is_empty() {
+        if !kicad_cli.paths.write_export(out_path, text) { return 1 }
+    } else {
+        std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    }
+    rc
+}
+
+test "pcb diff and sch diff detect modified, added, and removed items with exit code 5 vs 0" {
+    let a = r#"(kicad_pcb (version 20261031)
+      (footprint "R" (uuid "u1") (at 10 20) (property "Reference" "R1" (uuid "p1")) (property "Value" "10k" (uuid "p2")))
+      (segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (uuid "s1")))"#
+    let b = r#"(kicad_pcb (version 20261031)
+      (footprint "R" (uuid "u1") (at 10 20) (property "Reference" "R1" (uuid "p1")) (property "Value" "22k" (uuid "p2")))
+      (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (uuid "v1")))"#
+    assert diff_docs(a, a, false).is_empty()
+    let ch = diff_docs(a, b, false)
+    assert ch.len() == 3
+    assert ch[0].kind == "modified" && ch[0].type_name == "FOOTPRINT" && ch[0].refdes == "R1"
+    assert ch[1].kind == "removed" && ch[1].type_name == "PCB_TRACK"
+    assert ch[2].kind == "added" && ch[2].type_name == "PCB_VIA"
+    let j = format_json(ch, "kicad_pcb", "b.kicad_pcb")
+    assert j.contains("\"docType\": \"kicad_pcb\"") && j.contains("\"22k\"")
+    let t = format_text(ch, "a.kicad_pcb", "b.kicad_pcb")
+    assert t.contains("3 change(s)") && t.contains("Value: 10k -> 22k")
+}
