@@ -256,7 +256,7 @@ fn inner(rings: &[Vec<XY>]) -> XY {
 
 /// The lines of a note and how much room it takes on the screen, right and down of its place.
 fn note(text: &str) -> (Vec<String>, XY) {
-    let lines = super::review::wrap(text, 40);
+    let lines = super::review::wrap(text, 26);
     let wide = lines.iter().map(|l| text_width(l) * 10.5).fold(0., f64::max);
     let room = [wide + 12., lines.len() as f64 * 15. + 6.];
     (lines, room)
@@ -455,6 +455,8 @@ fn fan(batch: &mut Batch, view: &View, c: &Corridor, t: Transform, frame: Rect) 
 }
 
 const COLUMN: f64 = 96.;
+/// The room for a layer's name over its picture.
+const NAME: f64 = 20.;
 /// All layers of the plan, small, in a column at the right: each one's name and place.
 fn panels(view: &View, frame: Rect) -> Vec<(&str, Rect)> {
     let Some([l, u, r, d]) = view.board.bounds.filter(|b| view.alone && b[2] > b[0] && b[3] > b[1]) else { return vec![] };
@@ -464,7 +466,7 @@ fn panels(view: &View, frame: Rect) -> Vec<(&str, Rect)> {
         return vec![];
     }
     let (aspect, room) = ((d - u) / (r - l), bottom - y - 24.);
-    let (gap, name) = (10., 16.);
+    let (gap, name) = (10., NAME);
     let wide = |cols: usize| (COLUMN - (cols - 1) as f64 * gap) / cols as f64;
     let rows = |cols: usize| n.div_ceil(cols) as f64;
     let fits = |cols: &usize| rows(*cols) * (wide(*cols) * aspect + name + gap) <= room;
@@ -503,13 +505,13 @@ fn overview(batch: &mut Batch, view: &View, frame: Rect) {
     let (Some([left, top, right, _]), false) = (view.board.bounds, all.is_empty()) else { return };
     batch.rect(0x0d0f0fff, [frame[2] - COLUMN - 24., frame[1], frame[2], frame[3]]);
     for (name, [x, y, r, b]) in all {
-        let (y, scale, active) = (y + 16., (r - x) / (right - left), name == view.layer);
+        let (y, scale, active) = (y + NAME, (r - x) / (right - left), name == view.layer);
         let edge = if active { (INK, 1.6) } else { (tint(0x5a6464, 1.), 1.) };
         batch.rect(edge.0, [x - 4. - edge.1, y - 4. - edge.1, r + 4. + edge.1, b + 4. + edge.1]);
         batch.rect(PLATE | 0xff, [x - 4., y - 4., r + 4., b + 4.]);
         let power = view.plan.layers.iter().any(|l| l.name == name && l.power);
         let words = if r - x < 60. { name.to_owned() } else { format!("{name} {}", if power { "power" } else { "signal" }) };
-        batch.text(if active { INK } else { DIM }, [x + text_width(&words) * 4.5, y - 11.], &words, 9., 0.);
+        batch.text(if active { INK } else { DIM }, [x + text_width(&words) * 4.5, y - 13.5], &words, 9., 0.);
         let t = Transform { scale, offset: [x - left * scale, y - top * scale] };
         let inside = [x - 4., y - 4., r + 4., b + 4.];
         let mut planes: Vec<&Plane> = view.plan.planes.iter().filter(|p| p.layer == name && p.outline.first().is_some_and(|o| o.len() > 2)).collect();
@@ -627,7 +629,7 @@ mod tests {
         let board = crate::plan::Board { bounds: Some([10., 10., 110., 60.]), stack: ["F.Cu", "In4.Cu", "B.Cu"].map(String::from).to_vec(), ..Default::default() };
         let mut view = View { plan, board: board.into(), alone: true, ..View::default() };
         let all = panels(&view, [0., 0., 800., 600.]);
-        assert_eq!(all, [("F.Cu", [690., 12., 786., 76.]), ("In4.Cu", [690., 86., 786., 150.])]);
+        assert_eq!(all, [("F.Cu", [690., 12., 786., 80.]), ("In4.Cu", [690., 90., 786., 158.])]);
         let port = Viewport::default();
         port.measure([44., 40., 800., 600.]);
         let ([x, y], s) = port.camera();
