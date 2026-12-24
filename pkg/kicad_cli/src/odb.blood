@@ -398,7 +398,18 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
     if !t.outlines.is_empty() {
         for ring in t.outlines {
             if ring.len() < 3 { continue }
-            push_surface_attrs(mut body, ring, true, attr)
+            // KiCad ODB++ emits outlined text surfaces CW in Y-up (area2 < 0 in Y-up <=> area2 > 0 in KiCad Y-down).
+            if poly_area2(ring) < 0.0 {
+                let rev: Vec<kicad_cli.model.Pt> = []
+                let k = ring.len()
+                while k > 0 {
+                    k -= 1
+                    rev.push(ring[k])
+                }
+                push_surface_attrs(mut body, rev, true, attr)
+            } else {
+                push_surface_attrs(mut body, ring, true, attr)
+            }
             feat_count += 1
         }
         return
@@ -678,22 +689,110 @@ priv fn build_tenting_features(board: kicad_cli.model.BoardModel, front: bool) -
     finalize_features(syms, feat_count, ah.to_str() ?? "", body)
 }
 
+priv struct RoutElem {
+    is_arc: bool
+    x1: i64
+    y1: i64
+    mx: i64
+    my: i64
+    x2: i64
+    y2: i64
+}
+
 priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
     let syms = sym_new()
     let body = std.bytes.Bytes.with_capacity(4096)
     let feat_count: u64 = 0
     let zero_sym = sym_intern(mut syms, "r0.0")
-    for a in board.gr_arcs {
-        if a.layer != "Edge.Cuts" { continue }
-        push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, zero_sym, ";0=1")
-        feat_count += 1
-    }
+
+    // Collect Edge.Cuts lines & arcs and chain them into closed loops
+    let elems: Vec<RoutElem> = []
     for l in board.gr_lines {
-        if l.layer != "Edge.Cuts" { continue }
-        push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, zero_sym, ";0=1")
-        feat_count += 1
+        if l.layer == "Edge.Cuts" && !pts_near(l.x1, l.y1, l.x2, l.y2) {
+            elems.push(RoutElem { is_arc: false, x1: l.x1, y1: l.y1, mx: 0, my: 0, x2: l.x2, y2: l.y2 })
+        }
     }
-    // Plated oval slots also appear on rout with .rout_plated
+    for a in board.gr_arcs {
+        if a.layer == "Edge.Cuts" {
+            elems.push(RoutElem { is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
+        }
+    }
+    let used: Vec<bool> = []
+    for _ in 0..elems.len() { used.push(false) }
+    let chains: Vec<Vec<RoutElem>> = []
+    let chain_areas: Vec<f64> = []
+
+    for si in 0..elems.len() {
+        if used[si] { continue }
+        used[si] = true
+        let ch: Vec<RoutElem> = [elems[si].clone()]
+        let sx = elems[si].x1; let sy = elems[si].y1
+        let tx = elems[si].x2; let ty = elems[si].y2
+        loop {
+            if pts_near(tx, ty, sx, sy) { break }
+            let found = false
+            for j in 0..elems.len() {
+                if used[j] { continue }
+                let e = elems[j]
+                if pts_near(tx, ty, e.x1, e.y1) {
+                    used[j] = true; ch.push(e.clone()); tx = e.x2; ty = e.y2; found = true; break
+                } else if pts_near(tx, ty, e.x2, e.y2) {
+                    used[j] = true
+                    ch.push(RoutElem { is_arc: e.is_arc, x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
+                    tx = e.x1; ty = e.y1; found = true; break
+                }
+            }
+            if !found { break }
+        }
+        // Signed area in ODB++ Y-up (using element endpoints)
+        let area = 0.0
+        for e in ch {
+            area += e.x1.to_f64() * (-e.y2).to_f64() - e.x2.to_f64() * (-e.y1).to_f64()
+        }
+        chains.push(move ch)
+        chain_areas.push(area)
+    }
+
+    // Put largest-area loop first (outer board outline = chain 1, CW in Y-up => area < 0; cutouts = CCW => area > 0)
+    if chains.len() > 1 {
+        let best_i: u64 = 0
+        let best_a = std.f64.abs(chain_areas[0])
+        for i in 1..chains.len() {
+            let a = std.f64.abs(chain_areas[i])
+            if a > best_a { best_a = a; best_i = i }
+        }
+        if best_i != 0 {
+            let tc = chains[0].clone(); chains[0] = chains[best_i].clone(); chains[best_i] = move tc
+            let ta = chain_areas[0]; chain_areas[0] = chain_areas[best_i]; chain_areas[best_i] = ta
+        }
+    }
+
+    let chain_id: u64 = 1
+    for ci in 0..chains.len() {
+        let want_cw = ci == 0
+        let is_cw = chain_areas[ci] < 0.0
+        let need_rev = want_cw != is_cw
+        let attr = ";0=$chain_id"
+        if need_rev {
+            let k = chains[ci].len()
+            while k > 0 {
+                k -= 1
+                let e = chains[ci][k]
+                if e.is_arc { push_arc_rec(mut body, e.x2, e.y2, e.mx, e.my, e.x1, e.y1, zero_sym, attr) }
+                else { push_line_rec(mut body, e.x2, e.y2, e.x1, e.y1, zero_sym, attr) }
+                feat_count += 1
+            }
+        } else {
+            for e in chains[ci] {
+                if e.is_arc { push_arc_rec(mut body, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, zero_sym, attr) }
+                else { push_line_rec(mut body, e.x1, e.y1, e.x2, e.y2, zero_sym, attr) }
+                feat_count += 1
+            }
+        }
+        chain_id += 1
+    }
+
+    // Plated/non-plated oval slots each get their own incrementing .rout_chain ID
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.drill_nm <= 0 || !pad.drill_oval || pad.drill_y_nm <= 0 || pad.drill_y_nm == pad.drill_nm { continue }
@@ -705,9 +804,10 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
             let rot = norm_mdeg(pad.angle_mdeg + extra_rot)
             let p1 = xform_rot(pad.x, pad.y, rot, half, 0)
             let p2 = xform_rot(pad.x, pad.y, rot, -half, 0)
-            let attr = if pad.kind == "np_thru_hole" { ";0=1" } else { ";0=1,1" }
+            let attr = if pad.kind == "np_thru_hole" { ";0=$chain_id" } else { ";0=$chain_id,1" }
             push_line_rec(mut body, p1.x, p1.y, p2.x, p2.y, sym, attr)
             feat_count += 1
+            chain_id += 1
         }
     }
     finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body)
@@ -997,9 +1097,30 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
     }
     for via in board.vias {
         let nid = net_id.lookup(via.net) ?? 0
+        // Count track endpoints at this via on the same net: >= 2 => midpoint ('m'), else endpoint ('e')
+        let deg: u64 = 0
+        for seg in board.segments {
+            if seg.net != via.net { continue }
+            if (abs_i64(seg.x1 - via.x) <= 10000 && abs_i64(seg.y1 - via.y) <= 10000) ||
+               (abs_i64(seg.x2 - via.x) <= 10000 && abs_i64(seg.y2 - via.y) <= 10000) {
+                deg += 1
+                if deg >= 2 { break }
+            }
+        }
+        if deg < 2 {
+            for arc in board.arcs {
+                if arc.net != via.net { continue }
+                if (abs_i64(arc.x1 - via.x) <= 10000 && abs_i64(arc.y1 - via.y) <= 10000) ||
+                   (abs_i64(arc.x2 - via.x) <= 10000 && abs_i64(arc.y2 - via.y) <= 10000) {
+                    deg += 1
+                    if deg >= 2 { break }
+                }
+            }
+        }
+        let me = if deg >= 2 { "m" } else { "e" }
         b.push_u64(nid); b.push_str(" "); push_mm(mut b, via.drill_nm / 2); b.push_str(" ")
         push_mm(mut b, via.x); b.push_str(" "); push_mm(mut b, -via.y)
-        b.push_str(" B m c staggered 0 0 0 v\n")
+        b.push_str(" B "); b.push_str(me); b.push_str(" c staggered 0 0 0 v\n")
     }
     for fp in board.footprints {
         for pad in fp.pads {
@@ -1210,7 +1331,11 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
         let side_ch = if is_bot { "B" } else { "T" }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" { continue }
+            if pad.kind == "np_thru_hole" {
+                net_lines[0].push("SNT TOP $side_ch $cmp_i $pin_i\n")
+                pin_i += 1
+                continue
+            }
             let nid = net_id.lookup(pad.net) ?? 0
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
@@ -1246,13 +1371,20 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str]) -> s
         }
         net_lines[nid].push("FID H $drill_idx 0\n")
     }
-    // Filled zones
+    // Filled zones: one SNT PLN S per ZoneFill, with one FID C per polygon
     for z in board.zones {
         let nid = net_id.lookup(z.net) ?? 0
         let li = lyr_idx.lookup(z.layer) ?? 0
+        let any_poly = false
         for poly in z.polys {
-            if poly.len() < 3 { continue }
-            net_lines[nid].push("SNT PLN S\nFID C $li 0\n")
+            if poly.len() >= 3 { any_poly = true; break }
+        }
+        if any_poly {
+            net_lines[nid].push("SNT PLN S\n")
+            for poly in z.polys {
+                if poly.len() < 3 { continue }
+                net_lines[nid].push("FID C $li 0\n")
+            }
         }
     }
     for i in 0..n_nets {
