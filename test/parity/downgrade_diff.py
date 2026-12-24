@@ -23,6 +23,21 @@ def files(args):
             yield a
 
 
+def read(path):
+    """The text of a file, or of all files in a folder (a schematic goes to one, sheet by sheet)."""
+    if os.path.isdir(path):
+        names = sorted(os.path.relpath(os.path.join(r, n), path) for r, _, ns in os.walk(path) for n in ns)
+        return "".join(f"== {n}\n{read(os.path.join(path, n))}\n" for n in names)
+    return open(path, errors="replace").read() if os.path.exists(path) else ""
+
+
+def sources(src):
+    """What the file and, for a schematic, the sheets beside and below it say."""
+    if src.endswith(".kicad_pcb"):
+        return read(src)
+    return "".join(read(os.path.join(r, n)) for r, _, ns in os.walk(os.path.dirname(src)) for n in ns if n.endswith(".kicad_sch"))
+
+
 def run(tool, src, target, options, folder, env):
     os.makedirs(folder, exist_ok=True)
     out, rep = (os.path.join(folder, n) for n in ("out" + os.path.splitext(src)[1], "report.txt"))
@@ -30,7 +45,6 @@ def run(tool, src, target, options, folder, env):
     r = subprocess.run([tool, kind, "downgrade", "--force", "--target", target, "--report", rep, "-o", out, *options, src],
                        capture_output=True, timeout=300, env=env)
     text = (r.stdout + r.stderr).decode(errors="replace").replace(folder, "@")
-    read = lambda p: open(p, errors="replace").read() if os.path.exists(p) else ""
     return r.returncode, text, read(rep), read(out)
 
 
@@ -47,7 +61,7 @@ def main():
     def one(job):
         src, target = job
         src = os.path.abspath(src)
-        old = open(src, errors="replace").read()
+        old = sources(src)
         key = hashlib.sha1(f"{src}{target}{a.options}{os.path.getmtime(src)}".encode()).hexdigest()
         ours_dir, theirs_dir = os.path.join(tmp, key), os.path.join(a.cache or tmp, key + "-kicad")
         try:
@@ -57,8 +71,7 @@ def main():
             kept = os.path.join(theirs_dir, "answer")
             if os.path.exists(kept):
                 code, text = open(kept).read().split("\n", 1)
-                read = lambda n: open(os.path.join(theirs_dir, n), errors="replace").read() if os.path.exists(os.path.join(theirs_dir, n)) else ""
-                theirs = int(code), text, read("report.txt"), read("out" + os.path.splitext(src)[1])
+                theirs = int(code), text, read(os.path.join(theirs_dir, "report.txt")), read(os.path.join(theirs_dir, "out" + os.path.splitext(src)[1]))
             else:
                 theirs = run(a.kicad, src, target, options, theirs_dir, os.environ)
                 open(kept, "w").write(f"{theirs[0]}\n{theirs[1]}")
