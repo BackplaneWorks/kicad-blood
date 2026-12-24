@@ -1,7 +1,10 @@
-//! DXF as text: pairs of a number and a value. Places are kept as millimetres with y down.
+//! ASCII and binary DXF: pairs of a number and a value. Places are kept as millimetres with y down.
 use super::*;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
+
+#[path = "drawing_dxf_binary.rs"]
+mod binary;
 
 type Pair<'a> = (i32, &'a str);
 /// Blocks may hold blocks, and a small file may ask for a great many.
@@ -126,6 +129,10 @@ fn parse(text: &str) -> R<File<'_>> {
         // Spaces count in a text only.
         pairs.push((code, if matches!(code, 1 | 3) { value.trim_end_matches('\r') } else { value.trim() }));
     }
+    parse_pairs(&pairs)
+}
+
+fn parse_pairs<'a>(pairs: &[Pair<'a>]) -> R<File<'a>> {
     let mut file = File::default();
     let (mut section, mut table, mut i) = ("", "", 0);
     let mut block: Option<(&str, Block)> = None;
@@ -175,14 +182,19 @@ fn parse(text: &str) -> R<File<'_>> {
 
 pub(super) fn read(bytes: &[u8], unit: f64) -> R<Drawing> {
     if bytes.starts_with(b"AutoCAD Binary DXF") {
-        return Err("This is a binary DXF. Save it as text (ASCII) first".into());
+        let pairs = binary::decode(bytes)?;
+        let refs: Vec<Pair> = pairs.iter().map(|(code, value)| (*code, value.as_str())).collect();
+        return draw(parse_pairs(&refs)?, unit);
     }
     // Older files are in the code page of their computer.
     let text = match std::str::from_utf8(bytes) {
         Ok(t) => t.trim_start_matches('\u{feff}').to_owned(),
         Err(_) => bytes.iter().map(|b| *b as char).collect(),
     };
-    let file = parse(&text)?;
+    draw(parse(&text)?, unit)
+}
+
+fn draw(file: File, unit: f64) -> R<Drawing> {
     let known = file.unit.and_then(millimetres);
     let mut out = Drawing { sized: known.is_some(), dxf: true, ..Drawing::default() };
     let mm = known.unwrap_or(unit);
