@@ -991,6 +991,8 @@ impl KicadBloodPane {
                     match one {
                         Ok((mode, Loaded::Library(doc))) => {
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
+                            let theme = this.theme;
+                            editor.update(cx, |l, cx| l.set_theme(theme, cx));
                             cx.subscribe(&editor, |this, _, _: &LibraryEvent, cx| {
                                 this.title(cx);
                                 cx.notify();
@@ -2378,6 +2380,15 @@ impl KicadBloodPane {
                 cx.notify();
                 return;
             }
+            UiAction::NextTheme => {
+                let preset = self.theme.preset.next();
+                self.set_theme(Theme::from_preset(preset), cx);
+                self.message = Some(match preset.remember() {
+                    Ok(()) => format!("{} theme", preset.label()),
+                    Err(why) => format!("{} theme, for now only: {why}", preset.label()),
+                });
+                return;
+            }
             UiAction::OpenBoardSetup => {
                 self.open_board_setup();
                 cx.notify();
@@ -3052,6 +3063,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
         "mode.project" => return mode(EditorMode::Project),
@@ -3704,6 +3716,15 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    /// Dress the whole pane anew. A host calls this when its own theme changes.
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.project.update(cx, |p, cx| p.set_theme(theme, cx));
+        for library in self.libraries.values() {
+            library.update(cx, |l, cx| l.set_theme(theme, cx));
+        }
+        cx.notify();
+    }
     fn open_board_setup(&mut self) {
         let mils = self.ui.status_bar.use_mils;
         let opened = match self.sheets.get(&EditorMode::Pcb) {

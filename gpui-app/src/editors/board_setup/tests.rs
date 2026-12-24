@@ -150,10 +150,16 @@ fn a_stackup_is_made_and_grows_in_one_undo_step() {
     s.act(Action::Copper(true), &mut doc);
     s.act(Action::Copper(false), &mut doc);
     assert_eq!(s.copper().len(), 4);
+    // A name and a type for a layer, and the name taken back.
+    s.act(Action::Edit(Cell(Table::Name, 1, 1)), &mut doc);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 1, 2), "Ground"), None);
+    assert!(put(&mut s, &mut doc, Cell(Table::Name, 2, 2), "ground").is_some() && put(&mut s, &mut doc, Cell(Table::Name, 2, 2), "a/b").is_some());
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 0, 2), "Top"), None);
+    assert_eq!(put(&mut s, &mut doc, Cell(Table::Name, 0, 2), ""), None);
     assert!(s.act(Action::Save, &mut doc), "{:?}", s.error);
     assert_eq!(doc.layers().unwrap().iter().filter(|l| l.copper).count(), 4);
     let text = doc.text().unwrap();
-    assert!(text.contains("(4 \"In1.Cu\" signal)") && text.contains("dielectric 3"), "{text}");
+    assert!(text.contains("(0 \"F.Cu\" signal)") && text.contains("(4 \"In1.Cu\" power \"Ground\")") && text.contains("dielectric 3"), "{text}");
     doc.undo().unwrap();
     assert_eq!(doc.text().unwrap(), was);
     assert_eq!(doc.layers().unwrap().iter().filter(|l| l.copper).count(), 2);

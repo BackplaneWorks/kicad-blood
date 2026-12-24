@@ -3,6 +3,8 @@
 //! Surface tokens follow Backplane's square-corner desktop palette (`NIGHT` / `DAYLIGHT` / `style.css`),
 //! paired with standard KiCad 9/10 PCB copper, silkscreen, fab, courtyard, and schematic layer colors.
 
+use std::path::{Path, PathBuf};
+
 use gpui::{Rgba, rgb, rgba};
 
 /// Built-in UI + canvas theme presets.
@@ -21,6 +23,48 @@ impl ThemePreset {
             Self::KicadDefaultDark => "KiCad Dark",
             Self::BackplaneLight => "Backplane Light",
         }
+    }
+
+    pub const ALL: [Self; 3] = [Self::BackplaneDark, Self::BackplaneLight, Self::KicadDefaultDark];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::BackplaneDark => "dark",
+            Self::KicadDefaultDark => "kicad-dark",
+            Self::BackplaneLight => "light",
+        }
+    }
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key.trim())
+    }
+    /// The one after this, round and round.
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    /// Where the person's choice is kept.
+    fn file() -> Option<PathBuf> {
+        let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let base = if cfg!(target_os = "windows") {
+            var("APPDATA")
+        } else if cfg!(target_os = "macos") {
+            var("HOME").map(|h| h.join("Library/Application Support"))
+        } else {
+            var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))
+        };
+        Some(base?.join("kicad-blood").join("theme"))
+    }
+    fn read(file: &Path) -> Option<Self> {
+        Self::from_key(&std::fs::read_to_string(file).ok()?)
+    }
+    fn write(self, file: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
+        std::fs::write(file, self.key())
+    }
+    /// The next start begins with this one.
+    pub fn remember(self) -> Result<(), String> {
+        let file = Self::file().ok_or("There is no settings folder")?;
+        self.write(&file).map_err(|e| format!("{}: {e}", file.display()))
     }
 
     pub fn is_light(self) -> bool {
@@ -181,11 +225,10 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_preset(match std::env::var("KICAD_BLOOD_THEME").as_deref() {
-            Ok("light") => ThemePreset::BackplaneLight,
-            Ok("kicad-dark") => ThemePreset::KicadDefaultDark,
-            _ => ThemePreset::BackplaneDark,
-        })
+        // Tests look the same whatever the person at this machine prefers.
+        let kept = || if cfg!(test) { None } else { ThemePreset::read(&ThemePreset::file()?) };
+        let asked = std::env::var("KICAD_BLOOD_THEME").ok().and_then(|k| ThemePreset::from_key(&k));
+        Self::from_preset(asked.or_else(kept).unwrap_or_default())
     }
 }
 
@@ -239,6 +282,18 @@ pub fn layer_color(layer: &str) -> Rgba {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_theme_is_kept() {
+        let file = std::env::temp_dir().join(format!("blood-theme-{}", std::process::id())).join("deep/theme");
+        assert_eq!(ThemePreset::read(&file), None);
+        for preset in ThemePreset::ALL {
+            preset.write(&file).unwrap();
+            assert_eq!(ThemePreset::read(&file), Some(preset));
+        }
+        assert_eq!(ThemePreset::BackplaneDark.next().next().next(), ThemePreset::BackplaneDark);
+        std::fs::remove_dir_all(file.ancestors().nth(2).unwrap()).unwrap();
+    }
 
     fn rel_luminance(c: u32) -> f64 {
         let ch = |shift: u32| {
