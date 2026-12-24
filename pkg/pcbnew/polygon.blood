@@ -104,33 +104,11 @@ priv fn add_cut(mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, i: 
     head[i] = id
 }
 
-/// Route `e` through the ends of `f` that lie within a nanometre of it.
-priv fn snap_ends(e: Edge, u: Point, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, idx: u64) -> bool {
-    let long = u.x * u.x + u.y * u.y
-    let found = false
-    for p in [f.a, f.b] {
-        if p == e.a || p == e.b { continue }
-        let w = sub(p, e.a)
-        let along = w.x * u.x + w.y * u.y
-        if along <= 0 || along >= long { continue }
-        let off = cross(u, w).to_f64()
-        if off == 0.0 || off * off > long.to_f64() { continue }
-        add_cut(mut head, mut pts, mut next, idx, p)
-        found = true
-    }
-    found
-}
-
 /// Symmetric pairwise intersection test: records interior cut points on both `idx` and `j`.
 /// Returns true if a new snapped interior intersection point was created.
-priv fn split_pair(e: Edge, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, idx: u64, j: u64, near: bool) -> bool {
+priv fn split_pair(e: Edge, f: Edge, mut head: Vec<u64>, mut pts: Vec<Point>, mut next: Vec<u64>, idx: u64, j: u64) -> bool {
     let u = sub(e.b, e.a)
     let v = sub(f.b, f.a)
-    if near {
-        let at_e = snap_ends(e, u, f, mut head, mut pts, mut next, idx)
-        let at_f = snap_ends(f, v, e, mut head, mut pts, mut next, j)
-        if at_e || at_f { return true }
-    }
     let w = sub(f.a, e.a)
     let d = cross(u, v)
     let n = cross(w, v)
@@ -339,7 +317,7 @@ priv fn coord_sort(mut order: Vec<u64>, keys: [i64], mut scratch: Vec<u64>) {
 /// Y-sweep with X-bucketed active set for symmetric edge splitting.
 /// When `has_dirty` is true, only tests pairs where at least one edge is dirty.
 /// Returns (fragments, dirty_flags, had_interior_snap).
-priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool, near: bool) -> (Vec<Edge>, Vec<bool>, bool) {
+priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Vec<Edge>, Vec<bool>, bool) {
     let n = edges.len()
     if n == 0 { return ([], [], false) }
     let x_lo: Vec<i64> = Vec.with_capacity(n)
@@ -420,7 +398,7 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool, near: 
                 continue
             }
             if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] {
-                if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j, near) { snapped = true }
+                if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
             }
             k += 1
         }
@@ -439,7 +417,7 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool, near: 
                 // first shared bucket owns the pair.
                 if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] &&
                     (b == b0 || bucket_of(x_lo[j], min_x, shift) == b) {
-                    if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j, near) { snapped = true }
+                    if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
                 }
                 bk += 1
             }
@@ -612,6 +590,112 @@ priv fn ray_steps(f: Edge, mx: i64, my: i64, u: Point) -> (i64, i64) {
     (left, right)
 }
 
+/// Snap rounding (Hobby): every end and every rounded crossing marks the
+/// nanometre square around it, and each edge runs through the centres of all
+/// marked squares it passes. No edges cross afterwards. Only `dirty` edges may
+/// still cross others.
+priv fn snap_round(edges: Vec<Edge>, dirty: [bool]) -> Vec<Edge> {
+    let boxes: Vec<kicad_geom.Entry> = Vec.with_capacity(edges.len())
+    let marks: Vec<Point> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        boxes.push(kicad_geom.Entry { area: edge_box(e), id: i })
+        marks.push(e.a)
+        marks.push(e.b)
+    }
+    let tree = kicad_geom.pack(move boxes)
+    for i in 0..edges.len() {
+        if !dirty[i] { continue }
+        let e = edges[i]
+        let u = sub(e.b, e.a)
+        for j in kicad_geom.query(tree, edge_box(e)) {
+            let f = edges[j]
+            let v = sub(f.b, f.a)
+            let d = cross(u, v)
+            if d == 0 { continue }
+            let w = sub(f.a, e.a)
+            let n = cross(w, v)
+            let m = cross(w, u)
+            if !between(n, 0, d) || !between(m, 0, d) { continue }
+            let sign: i64 = if d < 0 { -1 } else { 1 }
+            marks.push(point(interpolate(e.a.x, e.b.x, n * sign, d * sign), interpolate(e.a.y, e.b.y, n * sign, d * sign)))
+        }
+    }
+    marks.sort_by { a, b => a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+    let cuts: Vec<Vec<Point>> = Vec.with_capacity(edges.len())
+    for _ in edges { cuts.push([]) }
+    for k in 0..marks.len() {
+        let p = marks[k]
+        if k > 0 && marks[k - 1] == p { continue }
+        let here = kicad_geom.Point { x: p.x, y: p.y }
+        for i in kicad_geom.query(tree, kicad_geom.bounds(here, here)) {
+            let e = edges[i]
+            if p == e.a || p == e.b { continue }
+            let u = sub(e.b, e.a)
+            let off = cross(u, sub(p, e.a))
+            let span = (if u.x < 0 { -u.x } else { u.x }) + (if u.y < 0 { -u.y } else { u.y })
+            if off <= span / 2 && off >= -(span / 2) { cuts[i].push(p) }
+        }
+    }
+    let out: Vec<Edge> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if cuts[i].is_empty() { out.push(e); continue }
+        let u = sub(e.b, e.a)
+        let through = cuts[i].clone()
+        through.sort_by { a, b => 0i64.cmp((b.x - a.x) * u.x + (b.y - a.y) * u.y) }
+        let from = e.a
+        for p in through {
+            if p != from { out.push(Edge { a: from, b: p, second: e.second }) }
+            from = p
+        }
+        if from != e.b { out.push(Edge { a: from, b: e.b, second: e.second }) }
+    }
+    out
+}
+
+/// Snap rounding around the `dirty` edges only. Edges it bends may meet others
+/// further along, so it returns which to test again.
+priv fn snap_round_near(edges: Vec<Edge>, dirty: [bool]) -> (Vec<Edge>, Vec<bool>) {
+    let spots: Vec<kicad_geom.Entry> = []
+    let lo = edges[0].a
+    let hi = lo
+    let first = true
+    for i in 0..edges.len() {
+        if !dirty[i] { continue }
+        let b = edge_box(edges[i])
+        spots.push(kicad_geom.Entry { area: b, id: i })
+        if first { lo = point(b.lo.x, b.lo.y); hi = point(b.hi.x, b.hi.y); first = false }
+        lo = point(std.num.min(lo.x, b.lo.x), std.num.min(lo.y, b.lo.y))
+        hi = point(std.num.max(hi.x, b.hi.x), std.num.max(hi.y, b.hi.y))
+    }
+    let tree = kicad_geom.pack(move spots)
+    let near: Vec<Edge> = []
+    let near_dirty: Vec<bool> = []
+    let out: Vec<Edge> = Vec.with_capacity(edges.len())
+    let bent: Vec<bool> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let b = edge_box(e)
+        if dirty[i] || (b.hi.x >= lo.x && b.lo.x <= hi.x && b.hi.y >= lo.y && b.lo.y <= hi.y && !kicad_geom.query(tree, b).is_empty()) {
+            near.push(e)
+            near_dirty.push(dirty[i])
+        } else {
+            out.push(e)
+            bent.push(false)
+        }
+    }
+    for e in snap_round(near, near_dirty) {
+        out.push(e)
+        bent.push(true)
+    }
+    (move out, move bent)
+}
+
+priv fn edge_box(e: Edge) -> kicad_geom.Box {
+    kicad_geom.bounds(kicad_geom.Point { x: e.a.x, y: e.a.y }, kicad_geom.Point { x: e.b.x, y: e.b.y })
+}
+
 priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, positive_only: bool) -> Vec<Vec<Point>> {
     if subject.is_empty() && (op == .Difference || op == .Intersection) { return [] }
     if clip.is_empty() && op == .Intersection { return [] }
@@ -622,27 +706,27 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
     collect_edges(subject, false, mut edges)
     collect_edges(clip, true, mut edges)
     if edges.is_empty() { return [] }
-    let (pieces, dirty, snapped) = fragments_sweep(edges, [], false, false)
+    let (pieces, dirty, snapped) = fragments_sweep(edges, [], false)
     // Snapping can place another vertex on a fragment. Only re-test dirty (newly split) edges.
     if snapped {
         for _ in 0..4 {
             let prev_len = pieces.len()
-            let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true, false)
+            let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true)
             pieces = move refined
             dirty = move next_dirty
             if !more || pieces.len() == prev_len { snapped = false; break }
         }
         // Two edges a nanometre apart can cross again just beyond every
-        // snapped crossing. Rounds would creep along them without end, so
-        // from here on they are drawn through each other's vertices.
-        if snapped {
-            for _ in 0..64 {
-                let (refined, next_dirty, more) = fragments_sweep(pieces, dirty, true, true)
-                pieces = move refined
-                dirty = move next_dirty
-                if !more { break }
-            }
+        // snapped crossing, and rounds would creep along them without end.
+        for _ in 0..8 {
+            if !snapped { break }
+            let (rounded, bent) = snap_round_near(pieces, dirty)
+            let (refined, next_dirty, more) = fragments_sweep(rounded, bent, true)
+            pieces = move refined
+            dirty = move next_dirty
+            snapped = more
         }
+        if snapped { pieces = snap_round(pieces, dirty) }
     }
     let m = pieces.len()
     let x2_lo: Vec<i64> = Vec.with_capacity(m)
