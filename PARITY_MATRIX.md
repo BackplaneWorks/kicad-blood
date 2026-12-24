@@ -232,7 +232,9 @@ With the placement-area fix in `00c17d0`, build with `blood build drc_probe.chec
 | FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched, including library checks and the three previously missing text strokes |
 | KiCad QA and plugin boards | 322/374 matched. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
 
-On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 unverified, so the two extras below come from other boards.
+On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 additional findings unverified.
+
+The keepout rerun at `24c2e78` normalized narrow polygon reversals before applying the 0.5 µm inset. Both false positives on issue23515 and issue24772 cleared. The rerun matched 326/374 QA reports and all three project reports. Its QA corpus had 4,791 clearance findings versus 4,754 in the earlier run, so only the `items_not_allowed` row below uses the rerun.
 
 | Rule | KiCad | Matched | Missed | Extra |
 | --- | ---: | ---: | ---: | ---: |
@@ -242,7 +244,7 @@ On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying de
 | `silk_over_copper` | 1412 | 1396 | 16 | 3 |
 | `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 |
 | `line_width` | 671 | 671 | 0 | 0 |
-| `items_not_allowed` | 265 | 265 | 0 | 2 |
+| `items_not_allowed` | 265 | 265 | 0 | 0 |
 | `diff_pair_gap_out_of_range` | 143 | 143 | 0 | 0 |
 | `creepage` | 86 | 79 | 7 | 12 |
 | `malformed_courtyard` | 36 | 35 | 1 | 23 |
