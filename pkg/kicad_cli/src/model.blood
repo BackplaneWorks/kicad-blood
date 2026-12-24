@@ -1004,8 +1004,12 @@ pub struct Settled {
 }
 
 pub fn settled(src: str, project: str) -> Settled needs { std.tasks.Tasks } {
+    settle_board(src, project, src, [])
+}
+
+priv fn settle_board(src: str, project: str, copper: str, skipped: [(u64, u64)]) -> Settled needs { std.tasks.Tasks } {
     let out = Settled {}
-    let all = pcbnew.board.parse(src) catch { _ => return move out }
+    let all = pcbnew.board.parse(copper) catch { _ => return move out }
     if !project.is_empty() { pcbnew.board.read_project(mut all, project) catch { _ => return move out } }
     let before: Vec<u64> = []
     let removable: Vec<u64> = []
@@ -1017,7 +1021,12 @@ pub fn settled(src: str, project: str) -> Settled needs { std.tasks.Tasks } {
             .Pad => all.pads[it.sub].remove_unused && all.pads[it.sub].kind == .Plated
             _ => false
         }
-        if sheds { removable.push(i) }
+        if sheds {
+            // Zone contacts decide whether these rings are present. Retry
+            // with the complete board before computing any flash masks.
+            if !skipped.is_empty() { return settled(src, project) }
+            removable.push(i)
+        }
     }
     // Only removable rings need the post-propagation flash masks. Other
     // boards need connectivity, but no DRC width, tip or surface indexes.
@@ -1037,7 +1046,7 @@ pub fn settled(src: str, project: str) -> Settled needs { std.tasks.Tasks } {
     }
     for i in 0..before.len() {
         let it = all.items[i]
-        if it.net != before[i] { out.nets.insert(it.node, all.nets[it.net].name.clone()) }
+        if it.net != before[i] { out.nets.insert(kicad_plot.restore_stripped_node(it.node, skipped), all.nets[it.net].name.clone()) }
     }
     move out
 }
@@ -1049,7 +1058,25 @@ pub fn checked_board(src: str, name: str, collect_nets: bool = false, settled: S
 
 pub fn checked_board_with_nodes(src: str, name: str, collect_nets: bool = false, settled: Settled = Settled {}, skip_zone_fills: bool = false) -> (BoardModel, Vec<kicad_sexpr.Node>) fails { kicad_sexpr.Bad } {
     let nodes = checked_root(src, "kicad_pcb")?
-    let board = board_from_nodes(src, name, nodes, settled, skip_zone_fills)
+    let board = export_model(src, name, nodes, settled, collect_nets, skip_zone_fills)
+    (move board, move nodes)
+}
+
+/// Net propagation ignores zone contacts. Only the connectivity pass can
+/// omit zones: the manufacturing model still needs the original node ids.
+pub fn checked_export_board(src: str, name: str, collect_nets: bool, project: Option<str>, skip_zone_fills: bool) -> (BoardModel, Vec<kicad_sexpr.Node>) needs { std.tasks.Tasks } fails { kicad_sexpr.Bad } {
+    let nodes = checked_root(src, "kicad_pcb")?
+    let known = Settled {}
+    if project is .Some(pro) {
+        let (short, skipped) = kicad_plot.without_top_zones_from(src, nodes)
+        known = if skipped.is_empty() { settled(src, pro) } else { settle_board(src, pro, short, skipped) }
+    }
+    let board = export_model(src, name, nodes, known, collect_nets, skip_zone_fills)
+    (move board, move nodes)
+}
+
+priv fn export_model(src: str, name: str, nodes: [kicad_sexpr.Node], known: Settled, collect_nets: bool, skip_zone_fills: bool) -> BoardModel {
+    let board = board_from_nodes(src, name, nodes, known, skip_zone_fills)
     // Named-net files have no top-level net table. KiCad allocates their
     // codes on first use, before the items are grouped by kind for plotting.
     if collect_nets && board.nets.is_empty() {
@@ -1064,7 +1091,7 @@ pub fn checked_board_with_nodes(src: str, name: str, collect_nets: bool = false,
             board.nets.push(NetDef { id, name: move net })
         }
     }
-    (move board, move nodes)
+    move board
 }
 
 priv fn substrate(src: str, nodes: [kicad_sexpr.Node], setup: u64) -> i64 {
@@ -2441,4 +2468,25 @@ test "a plated hole has copper on every layer unless its footprint has a stackup
     assert b.footprints[0].pads[0].layers == ["*.Cu", "*.Mask"]
     assert b.footprints[0].pads[1].layers == ["F&B.Cu"] && b.footprints[0].pads[2].layers == ["F.Cu"]
     assert b.footprints[1].pads[0].layers == ["F&B.Cu", "*.Mask"]
+}
+
+test "interchange net propagation maps tracks past omitted zones and keeps conditional rings" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let src = r#"(kicad_pcb (version 20260101)
+            (layers (0 "F.Cu" signal) (2 "In1.Cu" signal) (4 "B.Cu" signal))
+            (net 1 "A") (net 2 "B")
+            (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 1) (uuid "one"))
+            (zone (net 1) (layer "F.Cu") (polygon (pts (xy 5 5) (xy 6 5) (xy 6 6))))
+            (segment (start 1 0) (end 2 0) (width 0.2) (layer "F.Cu") (net 2) (uuid "two"))
+            (footprint "lib:N" (layer "F.Cu") (at 20 20)
+                (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu")
+                    (remove_unused_layers no) (keep_end_layers) (net 1))))"#
+        let (plain, _) = checked_export_board(src, "t", false, .Some(""), false)?
+        assert plain.segments[1].net == "A"
+        assert plain.footprints[0].pads[0].bare.is_empty()
+        let conditional = src.replace("(remove_unused_layers no)", "(remove_unused_layers)")
+        let (rings, _) = checked_export_board(conditional, "t", false, .Some(""), false)?
+        assert rings.segments[1].net == "A"
+        assert rings.footprints[0].pads[0].bare == ["In1.Cu"]
+    }
 }
