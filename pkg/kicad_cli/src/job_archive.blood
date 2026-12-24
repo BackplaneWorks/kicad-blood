@@ -1,0 +1,96 @@
+namespace kicad_cli.job_archive
+
+// Stage each destination separately. Never reuse a directory or include
+// unrelated files from the user's output folder in the archive.
+pub fn stage(dest: str) -> str needs { std.sys.Fs } {
+    if !kicad_cli.paths.ensure_parent(dest) { return "" }
+    let seed = std.sys.Fs.temp_seed(dest)
+    for i in 0..16 {
+        let dir = "$dest.stage-${seed.0}-${seed.1}-$i"
+        std.sys.Fs.create_dir(dir) catch { _ => continue }
+        return dir
+    }
+    ""
+}
+
+struct Zip {
+    data: std.bytes.Bytes
+    directory: std.bytes.Bytes
+    count: u64 = 0
+}
+
+// ZIP 2.0 method 0. Member bytes are the exact output of the native job.
+// UTF-8 names, DOS date 1980-01-01 and no extra fields or descriptors.
+fn header(mut b: std.bytes.Bytes, name: str, crc: u32, size: u32) {
+    b.push_u16_le(20)
+    b.push_u16_le(2048)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(33)
+    b.push_u32_le(crc)
+    b.push_u32_le(size)
+    b.push_u32_le(size)
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0)
+}
+
+fn append(mut z: Zip, name: str, content: [u8]) -> bool {
+    if z.count >= 65534 || name.len() > 65535 || z.data.len()+z.directory.len()+content.len()+name.len()*2+98 >= 4294967295 { return false }
+    let crc = std.hash.crc32(content)
+    let offset = z.data.len().to_u32()
+    let size = content.len().to_u32()
+    z.data.push_u32_le(0x04034b50)
+    header(mut z.data, name, crc, size)
+    z.data.push_str(name)
+    z.data.push_bytes(content)
+    z.directory.push_u32_le(0x02014b50)
+    z.directory.push_u16_le(20)
+    header(mut z.directory, name, crc, size)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u32_le(0)
+    z.directory.push_u32_le(offset)
+    z.directory.push_str(name)
+    z.count += 1
+    true
+}
+
+fn collect(mut z: Zip, root: str, prefix: str) -> bool needs { std.sys.Fs } {
+    let dir = kicad_cli.paths.join(root, prefix)
+    let entries = std.sys.Fs.list(dir) catch { _ => return false }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let name = kicad_cli.paths.join(prefix, entry.name)
+        let path = kicad_cli.paths.join(root, name)
+        if entry.kind == .Dir {
+            if !collect(mut z, root, name) { return false }
+        } else if entry.kind == .File {
+            let data = std.sys.Fs.read(path) catch { _ => return false }
+            if !append(mut z, name, data) { return false }
+        } else { return false }
+    }
+    true
+}
+
+fn save(dir: str, dest: str) -> bool needs { std.sys.Fs } {
+    let z = Zip { data: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new() }
+    if !collect(mut z, dir, "") || z.count == 0 { return false }
+    let offset = z.data.len().to_u32()
+    z.data.push_bytes(z.directory.view_of())
+    z.data.push_u32_le(0x06054b50)
+    z.data.push_u32_le(0)
+    z.data.push_u16_le(z.count.to_u16())
+    z.data.push_u16_le(z.count.to_u16())
+    z.data.push_u32_le(z.directory.len().to_u32())
+    z.data.push_u32_le(offset)
+    z.data.push_u16_le(0)
+    std.sys.Fs.write_atomic(dest, z.data.view_of()) catch { _ => return false }
+    true
+}
+
+pub fn finish(dir: str, dest: str, success: bool) -> bool needs { std.sys.Fs } {
+    let ok = success && save(dir, dest)
+    std.sys.Fs.remove_tree(dir) catch { _ => return false }
+    ok
+}
