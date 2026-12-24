@@ -74,6 +74,8 @@ pub struct State {
     /// Does the cluster of this node hold a pad?
     rooted: Vec<bool>
     members: Vec<Vec<u64>>
+    air_root: Vec<u64>
+    air_net: Vec<u64>
     /// Largest distance asked for by any rule.
     far: Far
     /// Do rules depend on where items lie relative to zones or courtyards?
@@ -174,7 +176,7 @@ priv fn geometry_state(mut b: pcbnew.board.Board, project: str, dru: str) -> Sta
     let s = State {
         rules: move rules, pour_limits: [], copper: [], pours: [], fills: [], fill_index: Map.new(), fill_tips: [], flash: [], outline: pcbnew.outline.none()
         all: pcbnew.boxes.pack([]), whole: pcbnew.boxes.pack([]), drills: pcbnew.boxes.pack([]), yards: pcbnew.boxes.pack([])
-        teeth: [], micro: [], paired: [], pair_sets: [], rooted: [], members: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], edge_problems: [], links: Links { near: [], root: [] }
+        teeth: [], micro: [], paired: [], pair_sets: [], rooted: [], members: [], air_root: [], air_net: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], edge_problems: [], links: Links { near: [], root: [] }
     }
     // Deflate copper keepouts before testing filled polygons. Narrow
     // reversals can fold a simple vertex inset across the original
@@ -296,12 +298,14 @@ priv fn roots(mut s: State, b: pcbnew.board.Board) {
         s.rooted.push(false)
     }
     s.pair_sets = pcbnew.parts.pair_sets(s, b)
+    s.air_net = air_nets(mut s, b)
     for _ in b.nets { s.members.push([]) }
     for i in 0..b.items.len() {
         let it = b.items[i]
         if it.kind == .Pad { s.rooted[s.links.root[i]] = true }
-        if it.net != 0 && it.layers & pcbnew.board.ALL_CU != 0 && conductive(b, i) {
-            s.members[it.net].push(i)
+        let net = air_net(s, b, i)
+        if net != 0 && it.layers & pcbnew.board.ALL_CU != 0 && conductive(b, i) {
+            s.members[net].push(i)
         }
     }
 }
@@ -359,6 +363,7 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
         }
     }
     s.has_edge = !ids.is_empty()
+    order_edges(mut s,mut es,b)
     s.edge_tree = pcbnew.boxes.pack(move es)
     let rings = pcbnew.outline.join(b, ids, 20000)
     s.edge_problems = pcbnew.outline.problems(b,ids,rings)
@@ -622,7 +627,7 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     // Clusters and via columns reach across the board.
     if k == "unconnected_items" {
         if run.all_air { return true }
-        for i in v.items { if run.air.contains(b.items[i].net) { return true } }
+        for i in v.items { if run.air.contains(air_net(s, b, i)) { return true } }
         return false
     }
     if k == "creepage" || k == "isolated_copper" || k == "malformed_microvia_stack_span" || k.starts_with("microvia_stack_") { return true }
@@ -688,6 +693,9 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     if drawing {
         run.area = pcbnew.geom.box_grow(area, far + EPS)
         return run
+    }
+    if !run.all_air {
+        refresh_air_nets(mut run, s, b, c, area)
     }
     let first = area
     for i in pcbnew.boxes.query(s.whole, pcbnew.geom.box_grow(first, far + EPS)) {
@@ -1745,12 +1753,6 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
         if !cu && !silk { continue }
         if it.kind == .Pad && (b.pads[it.sub].kind == .Edge || b.pads[it.sub].prop == "pad_prop_castellated") { continue }
         let near = pcbnew.boxes.query(s.edge_tree, pcbnew.geom.box_grow(it.bb, far))
-        // Which edge is named when several are close: the leftmost, as KiCad mostly does.
-        near.sort_by { x, y =>
-            let u = b.geo.prims[s.edges[x].span.first].bb
-            let v = b.geo.prims[s.edges[y].span.first].bb
-            u.x0.cmp(v.x0).then(u.y0.cmp(v.y0))
-        }
         // Copper and silk checks share KiCad's (item, edge, position) key.
         let seen: Vec<(u64, pcbnew.geom.P)> = []
         for pass in 0..2 {
@@ -2091,7 +2093,41 @@ priv fn mask_extra(b: pcbnew.board.Board, i: u64) -> i64 {
 /// Largest distance between an arc and the chords that stand in for it.
 const ARC_ERROR: i64 = 5000
 
+/// Shrink the union so adjoining primitives retain their shared interior,
+/// while narrow tracks disappear and the aperture may split into islands.
+priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i64) -> pcbnew.geom.Span {
+    let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in sp.first..sp.first + sp.len {
+        let q = b.geo.prims[k]
+        if q.len == 0 { continue }
+        let path: Vec<pcbnew.polygon.Point> = []
+        for e in q.first..q.first + q.len {
+            let p = b.geo.pts[e]
+            path.push(pcbnew.polygon.point(p.x,p.y))
+        }
+        if q.r > 0 {
+            let steps = pcbnew.polygon.arc_steps(q.r, ARC_ERROR)
+            let count = if q.closed || q.len == 1 { q.len } else { q.len - 1 }
+            for e in 0..count {
+                parts.push(pcbnew.polygon.capsule_outside(path[e], path[(e + 1) % q.len], q.r, steps))
+            }
+        }
+        if q.fill && q.len >= 3 {
+            for ring in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: move path }) { parts.push(ring.clone()) }
+        }
+    }
+    let shrunk = pcbnew.polygon.offset(parts, -inset, pcbnew.polygon.arc_steps(inset, ARC_ERROR))
+    let first = b.geo.prims.len()
+    for island in pcbnew.zone_io.fracture(shrunk) {
+        let f = b.geo.pts.len()
+        for p in island.points { b.geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
+        let _ = b.geo.seal(f,0,true,true)
+    }
+    pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
+}
+
 priv fn opened(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
+    if sp.len > 1 && extra < 0 { return inset_aperture(mut b, sp, -extra) }
     let first = b.geo.prims.len()
     for k in sp.first..sp.first + sp.len {
         let q = b.geo.prims[k]
@@ -2123,7 +2159,7 @@ priv fn face(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> pcbnew.geom
     if it.kind is .Track | .Arc { return it.shapes[0].span }
     if it.kind == .Pad && (layer is 1 | 3) {
         let m = if layer == 1 { s.mouths[i].0 } else { s.mouths[i].1 }
-        if m.len > 0 { return m }
+        if m.len > 0 || mask_extra(b, i) < 0 { return m }
     }
     if layer is 0 | 2 { return shape(s, b, i, layer) }
     on_layer(b, i, layer)
@@ -2194,6 +2230,11 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     if c < 0 { continue }
                     let extra = if is_mask { extra_of(s, b, j) } else { 0 }
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
+                    // KiCad indexes the physical drill as a second shape on
+                    // each pad layer. A small or offset land need not cover it.
+                    if o.kind == .Pad && o.hole.len > 0 && !hits(h, c) {
+                        h = pcbnew.geom.gap(b.geo, face(s, b, i, first), o.hole, c)
+                    }
                     if hits(h, c) {
                         // For capsule pairs the silk marker lies on the silk
                         // centreline, not the centreline of the mask aperture.
@@ -2263,7 +2304,6 @@ priv fn mask_pair_ok(s: State, b: pcbnew.board.Board, i: u64, j: u64) -> bool {
     let nx = net_of(b, i)
     let ny = net_of(b, j)
     if ny != NONE && ny > 0 && ny == nx { return true }
-    if (y.kind == .Pad && bare_hole(b, j)) || (x.kind == .Pad && bare_hole(b, i)) { return true }
     if x.fp != NONE && x.fp == y.fp {
         if b.mask_bridges_in_fp || b.fps[x.fp].allow_mask_bridges { return true }
     }
@@ -2308,6 +2348,7 @@ priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         for i in on {
             let it = b.items[i]
             if (it.kind is .Zone | .Footprint | .TextBox) || hidden_text(b, i) { continue }
+            // Bare NPTH pads still test their copper-layer shape against other openings.
             let open = pcbnew.board.has(on_mask(b, i), mask_l) && !(it.kind == .Pad && bare_hole(b, i))
             if !open && !pcbnew.board.has(it.layers, cu_l) { continue }
             if open && aperture(b, i) {

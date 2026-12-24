@@ -116,10 +116,10 @@ fn round_nm(v: f64) -> i64 {
 
 fn push_arc_3pt(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) {
     push_coord(mut out, x1, y1, "D02")
-    arc_to(mut out, x1, y1, mx, my, x2, y2)
+    arc_to(mut out, x1, y1, mx, my, x2, y2, false)
 }
 
-fn arc_to(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64) {
+fn arc_to(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, graphic: bool) {
     // Work in Gerber Y-up coordinates
     let ax = x1.to_f64()
     let ay = (-y1).to_f64()
@@ -168,9 +168,21 @@ fn arc_to(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64,
     out.push_str(g_dir)
     out.push_byte(10)
     out.push_byte(88) // X
-    out.push_i64(x2)
-    out.push_byte(89) // Y
-    out.push_i64(-y2)
+    // PlotShape uses the start radius at both angles. Region arcs and
+    // copper tracks instead retain their explicit integer endpoints.
+    let ox = round_nm(ux).to_f64()
+    let oy = round_nm(uy).to_f64()
+    let r = std.f64.hypot(cx-ox, cy-oy)
+    if graphic && r > 0.0 {
+        let k = std.f64.hypot(ax-ox, ay-oy) / r
+        out.push_i64(round_nm(ox + (cx-ox)*k))
+        out.push_byte(89)
+        out.push_i64(round_nm(oy + (cy-oy)*k))
+    } else {
+        out.push_i64(x2)
+        out.push_byte(89)
+        out.push_i64(-y2)
+    }
     out.push_byte(73) // I
     out.push_i64(i_off)
     out.push_byte(74) // J
@@ -197,7 +209,7 @@ fn polygon_path(mut out: std.bytes.Bytes, poly: kicad_cli.model.GrPoly) {
         let b = poly.pts[i]
         if k < poly.arcs.len() && poly.arcs[k].0 == i {
             let mid = poly.arcs[k].1
-            arc_to(mut out, a.x, a.y, mid.x, mid.y, b.x, b.y)
+            arc_to(mut out, a.x, a.y, mid.x, mid.y, b.x, b.y, false)
             k += 1
         } else { push_coord(mut out, b.x, b.y, "D01") }
     }
@@ -449,11 +461,34 @@ fn custom_outline(p: kicad_cli.model.Pad) -> str {
 }
 
 pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) -> str {
+    plot(board, layer, opts, "", "", true)
+}
+
+pub fn component_plot(board: kicad_cli.model.BoardModel, function: str, placements: str, edges: bool) -> str {
+    plot(board, "Edge.Cuts", default_options(), function, placements, edges)
+}
+
+fn plot(board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str, placements: str, draw_layer: bool) -> str {
     let tab = new_aperture_table()
     let body = std.bytes.Bytes.with_capacity(65536)
+    if !placements.is_empty() {
+        // Fixed D10 through D14 used by the placement stream.
+        let _ = intern_aperture(mut tab, "C", 300000, 0, "ComponentMain")
+        let _ = intern_aperture(mut tab, "C", 100000, 0, "ComponentOutline,Courtyard")
+        let _ = intern_aperture(mut tab, "P", 360000, 0, "ComponentPin")
+        let _ = intern_aperture(mut tab, "C", 100000, 0, "ComponentPin")
+        if placements.contains("\nD14*\n") {
+            let _ = intern_aperture(mut tab, "C", 100000, 0, "ComponentOutline,Footprint")
+        }
+        body.push_str(placements)
+    }
+    if draw_layer { draw(mut tab, mut body, board, layer, opts) }
+    finish(tab, body, board, layer, opts, function)
+}
+
+fn draw(mut tab: ApertureTable, mut body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions) {
     let active_d: u64 = 0
     let stroke_fn = default_stroke_func(layer)
-
     // 1. Copper tracks (segments)
     let i: u64 = 0
     while i < board.segments.len() {
@@ -630,7 +665,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
                 if opts.x2 && opts.netlist { body.push_str("%TO.C,${field(board.footprints[i].refdes)}*%\n") }
                 let code = intern_aperture(mut tab, "C", board.footprints[i].arcs[j].width_nm, 0, stroke_fn)
                 emit_dcode(mut body, mut active_d, code)
-                push_arc_3pt(mut body, board.footprints[i].arcs[j].x1, board.footprints[i].arcs[j].y1, board.footprints[i].arcs[j].mx, board.footprints[i].arcs[j].my, board.footprints[i].arcs[j].x2, board.footprints[i].arcs[j].y2)
+                let g = board.footprints[i].arcs[j]
+                push_coord(mut body, g.x1, g.y1, "D02")
+                arc_to(mut body, g.x1, g.y1, g.mx, g.my, g.x2, g.y2, true)
                 if opts.x2 && opts.netlist { body.push_str("%TD*%\n") }
             }
             j = j + 1
@@ -734,7 +771,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         if board.gr_arcs[i].layer == layer {
             let code = intern_aperture(mut tab, "C", board.gr_arcs[i].width_nm, 0, stroke_fn)
             emit_dcode(mut body, mut active_d, code)
-            push_arc_3pt(mut body, board.gr_arcs[i].x1, board.gr_arcs[i].y1, board.gr_arcs[i].mx, board.gr_arcs[i].my, board.gr_arcs[i].x2, board.gr_arcs[i].y2)
+            let g = board.gr_arcs[i]
+            push_coord(mut body, g.x1, g.y1, "D02")
+            arc_to(mut body, g.x1, g.y1, g.mx, g.my, g.x2, g.y2, true)
         }
         i = i + 1
     }
@@ -832,6 +871,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         i = i + 1
     }
 
+}
+
+fn finish(tab: ApertureTable, body: std.bytes.Bytes, board: kicad_cli.model.BoardModel, layer: str, opts: GerberOptions, function: str) -> str {
     // Assemble final Gerber document
     let out = std.bytes.Bytes.with_capacity(body.len() + 2048)
     if opts.x2 {
@@ -839,9 +881,9 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         let rev = if board.revision.is_empty() { "rev?" } else { project_field(board.revision) }
         out.push_str("%TF.ProjectId,${project_field(board.name)},${project_guid(board.name)},$rev*%\n")
         out.push_str("%TF.SameCoordinates,Original*%\n")
-        let ff = x2_file_function(layer, board.copper_layers)
+        let ff = if function.is_empty() { x2_file_function(layer, board.copper_layers) } else { function.clone() }
         out.push_str("%TF.FileFunction,${ff}*%\n")
-        if layer != "Edge.Cuts" {
+        if layer != "Edge.Cuts" || !function.is_empty() {
             let fp = x2_file_polarity(layer)
             out.push_str("%TF.FilePolarity,${fp}*%\n")
         }
@@ -892,7 +934,7 @@ pub fn export_layer_gerber(board: kicad_cli.model.BoardModel, layer: str, opts: 
         } else {
             out.push_byte(44) // ','
             kicad_cli.model.push_nm_mm(mut out, d.p1_nm, 6)
-            if d.kind != "C" {
+            if d.kind == "P" { out.push_str("X4X0.000000") } else if d.kind != "C" {
                 out.push_byte(88) // 'X'
                 kicad_cli.model.push_nm_mm(mut out, d.p2_nm, 6)
             }
