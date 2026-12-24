@@ -19,13 +19,13 @@ def check(server, cli, board):
         try:
             agent.ask("Export", format="drill", drill_format="invalid", want="AS_BAD_REQUEST")
             for kind in ("excellon", "gerber"):
-                result = agent.ask("Export", format="drill", drill_format=kind)
+                result = agent.ask("Export", format="drill", drill_format=kind, tenting=kind == "gerber")
                 files = {f["name"]: f["contents"] for f in result["files"]}
                 dest = Path(root) / kind
                 dest.mkdir()
                 env = os.environ.copy()
                 env.pop("BLOOD_KICAD_BRIDGE", None)
-                subprocess.run([cli, "pcb", "export", "drill", "--format", kind,
+                subprocess.run([cli, "pcb", "export", "drill", "--format", kind, "--generate-tenting",
                                 "-o", str(dest) + "/", path], check=True, env=env)
                 reference = {p.name: p.read_text() for p in dest.iterdir()}
                 assert reference and reference == files, (reference.keys(), files.keys())

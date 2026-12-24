@@ -16,7 +16,7 @@ def export(cli, board, options, dest):
     dest.mkdir()
     env = os.environ.copy()
     env.pop("BLOOD_KICAD_BRIDGE", None)
-    report = [] if Path(board).stem in SPAN_CASES else ["--generate-report"]
+    report = ["--generate-report"]
     if "--excellon-separate-th" in options:
         report += ["--report-path", dest/"custom.rpt"]
     subprocess.run([cli, "pcb", "export", "drill", *options, *report, "-o", str(dest) + "/", board],
@@ -67,7 +67,7 @@ if __name__ == "__main__":
         fixtures = Path(__file__).resolve().parents[4]/".ref/Backplane_KiCad/qa/data/pcbnew"
     for stem in SPAN_CASES:
         for fmt in ("excellon", "gerber"):
-            ok = check(sys.argv[1], fixtures/f"{stem}.kicad_pcb", ["--format", fmt])
+            ok = check(sys.argv[1], fixtures/f"{stem}.kicad_pcb", ["--format", fmt, "--generate-tenting"])
             print(stem, fmt, ok)
             failures += not ok
     sys.exit(bool(failures))

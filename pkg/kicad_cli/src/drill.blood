@@ -189,8 +189,7 @@ pub fn report(board:kicad_cli.model.BoardModel, split:bool, gerber:bool) -> str 
     let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
     let local = std.time.Timestamp { ns:now.ns+offset*1000000000 }
     let date = std.time.format_rfc3339(local)[0..19].clone()
-    let hits = collect_hits(board)
-    let tools = tool_list(hits)
+    let copper:Vec<str> = []
     let out = std.bytes.Bytes.new()
     let rule = "    =============================================================\n"
     out.push_str("Drill report for ${board.name}.kicad_pcb\nCreated on $date\n\nCopper Layer Stackup:\n")
@@ -198,26 +197,46 @@ pub fn report(board:kicad_cli.model.BoardModel, split:bool, gerber:bool) -> str 
     let layer:u64 = 0
     for l in board.layers {
         if !l.name.ends_with(".Cu") { continue }
+        let label = if l.label.is_empty() { l.name.clone() } else { l.label.clone() }
+        copper.push(label.clone())
         layer += 1
         let side = if l.name == "F.Cu" { "front" } else if l.name == "B.Cu" { "back" } else { "in${layer-1}" }
         out.push_str("    L$layer")
         if layer < 10 { out.push_byte(32) }
-        out.push_str(":  ${l.name}")
-        for _ in l.name.len()..26 { out.push_byte(32) }
+        out.push_str(":  $label")
+        for _ in label.len()..26 { out.push_byte(32) }
         out.push_str("$side\n")
     }
-    let number:u64 = 0
-    for npth in [false,true] {
-        if split { number = 0 }
+    let spans = drill_spans(board)
+    let through_count:u64 = 0
+    for index in 0..spans.len()+2 {
+        let npth = index == spans.len()+1
+        let partial = index > 0 && !npth
+        let opts = DrillOptions {}
+        let number:u64 = if npth && !split { through_count } else { 0 }
         let prefix = if npth { "unplated" } else { "plated" }
-        if npth && !split {
-            out.push_str("\n\nNot plated through holes are merged with plated holes\n")
+        let ext = if gerber { "-drl.gbr" } else { ".drl" }
+        if partial {
+            let span = spans[index-1]
+            opts.first = span.0
+            opts.last = span.1
+            let suffix = "${layer_name(span.0,board.copper_layers)}-${layer_name(span.1,board.copper_layers)}"
+            out.push_str("\n\nDrill file '${board.name}-$suffix$ext' contains\n")
+            let kind = if span.0 == 1 || span.1 == board.copper_layers { "blind" } else { "buried" }
+            let a = copper[span.0.to_u64()-1]
+            let b = copper[span.1.to_u64()-1]
+            out.push_str("    holes connecting layer pair: '$a and $b' ($kind vias):\n")
         } else {
-            let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
-            let ext = if gerber { "-drl.gbr" } else { ".drl" }
-            out.push_str("\n\nDrill file '${board.name}${suffix}${ext}' contains\n")
+            if npth && !split {
+                out.push_str("\n\nNot plated through holes are merged with plated holes\n")
+            } else {
+                let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
+                out.push_str("\n\nDrill file '${board.name}${suffix}${ext}' contains\n")
+            }
+            out.push_str("    $prefix through holes:\n")
         }
-        out.push_str("    $prefix through holes:\n")
+        let hits = ordered_hits(board,opts)
+        let tools = tool_list(hits)
         out.push_str(rule)
         let total:u64 = 0
         for tool in tools {
@@ -246,6 +265,7 @@ pub fn report(board:kicad_cli.model.BoardModel, split:bool, gerber:bool) -> str 
             }
             out.push_str(")\n")
         }
+        if index == 0 { through_count = number }
         out.push_str("\n    Total $prefix holes count $total\n")
     }
     out.into_str_lossy()
@@ -503,11 +523,13 @@ priv fn gerber_layer(board:kicad_cli.model.BoardModel,hits:[DrillHit],tools:[Dri
     for tool in tools {
         if (tool.kind == 2) != npth || (tent || protect) && tool.kind != 0 { continue }
         for h in hits {
-            if h.kind != tool.kind || h.diam_nm != tool.diam_nm { continue }
-            let diameter = tool.diam_nm
+            if h.kind != tool.kind || (!tent && h.diam_nm != tool.diam_nm) { continue }
+            let diameter = h.diam_nm
             if tent {
                 let via = board.vias[h.source]
-                if layer == "front" && !via.tent_front || layer == "back" && !via.tent_back { continue }
+                let span = kicad_cli.model.via_span(via,board.copper_layers)
+                if layer == "front" && (!via.tent_front || span.0 != 1) ||
+                   layer == "back" && (!via.tent_back || span.1 != board.copper_layers) { continue }
                 diameter = via.size_nm
             }
             if protect {
@@ -576,10 +598,30 @@ pub fn gerbers(board:kicad_cli.model.BoardModel,opts:DrillOptions) -> Vec<(str,s
     let tools = tool_list(hits)
     let files:Vec<(str,str)> = []
     protections(mut files,board,hits,tools,"front-back",opts)
+    let side_hits:Vec<DrillHit> = []
+    if opts.tenting {
+        let spans = drill_spans(board)
+        for i in 0..spans.len()+1 {
+            let scoped = opts
+            if i > 0 {
+                scoped.first = spans[i-1].0
+                scoped.last = spans[i-1].1
+            }
+            let group = ordered_hits(board,scoped)
+            for t in tool_list(group) {
+                if t.kind != 0 { continue }
+                for h in group {
+                    if h.kind == 0 && h.diam_nm == t.diam_nm { side_hits.push(h) }
+                }
+            }
+        }
+    }
     for layer in ["PTH","NPTH","front","back"] {
         let tent = layer == "front" || layer == "back"
         if tent && !opts.tenting { continue }
-        let content = gerber_layer(board,hits,tools,layer,opts)
+        let content = if tent {
+            gerber_layer(board,side_hits,[DrillTool { kind:0,diam_nm:0 }],layer,opts)
+        } else { gerber_layer(board,hits,tools,layer,opts) }
         if content.is_empty() { continue }
         let suffix = if tent { "tenting-$layer" } else { "$layer-drl" }
         files.push(("${board.name}-$suffix.gbr",content))
@@ -595,13 +637,23 @@ priv fn layer_name(n:i64,count:i64) -> str {
     if n == 1 { "front" } else if n == count { "back" } else { "in${n-1}" }
 }
 
-pub fn partial_files(board:kicad_cli.model.BoardModel,opts:DrillOptions) -> Vec<(str,str)> {
-    let files:Vec<(str,str)> = []
+priv fn drill_spans(board:kicad_cli.model.BoardModel) -> Vec<(i64,i64)> {
+    let spans:Vec<(i64,i64)> = []
     let seen:Set<(i64,i64)> = Set.new()
     let count = board.copper_layers
     for via in board.vias {
         let span = kicad_cli.model.via_span(via,count)
         if span.0 == 1 && span.1 == count || !seen.insert(span) { continue }
+        spans.push(span)
+    }
+    spans.sort_by { a,b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    move spans
+}
+
+pub fn partial_files(board:kicad_cli.model.BoardModel,opts:DrillOptions) -> Vec<(str,str)> {
+    let files:Vec<(str,str)> = []
+    let count = board.copper_layers
+    for span in drill_spans(board) {
         let scoped = opts
         scoped.first = span.0
         scoped.last = span.1
