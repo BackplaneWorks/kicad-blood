@@ -112,6 +112,15 @@ pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write(path, bytes).map(|_| ())
 }
 
+/// Replace an existing settings file only if it still matches the editor's snapshot.
+pub(crate) fn replace_unchanged(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
+    let stamp = Stamp::of(path).ok_or_else(|| io::Error::other("Cannot verify the project file"))?;
+    if fs::read(path)? != original {
+        return Err(io::Error::other("Project changed on disk. Reopen the table before saving."));
+    }
+    write_checked(path, next, Some(stamp)).map(|_| ())
+}
+
 /// Commit a complete Blood writer result in the destination directory. Do not
 /// truncate a live design on failed writes, or replace a user's symlink.
 /// Gives the written file's stamp, taken before anyone else could see the file.

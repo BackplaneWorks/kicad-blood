@@ -8,6 +8,8 @@ use crate::editors::{
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "symbol_presets.rs"]
+mod presets;
 #[path = "symbol_fields_view.rs"]
 mod view;
 pub(super) use view::render;
@@ -96,6 +98,7 @@ struct Row {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Typing {
     Cell,
+    Preset,
     Filter,
     NewField,
     Rename(usize),
@@ -119,6 +122,7 @@ pub(super) struct Table {
     listed: bool,
     sort: (usize, bool),
     filter: String,
+    views: presets::Views,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -136,6 +140,7 @@ pub(super) enum Action {
     Show(usize),
     Group(usize),
     Open(usize),
+    View(presets::Command),
     Grouped,
     Listed,
     Filter,
@@ -275,9 +280,10 @@ impl Table {
             rows: vec![],
             open: HashSet::new(),
             grouped: settings["group_symbols"].as_bool().unwrap_or(true),
-            listed: false,
+            listed: settings["include_excluded_from_bom"] == false,
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
-            filter: String::new(),
+            filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
+            views: presets::Views::new(settings),
             at: (0, 0),
             typing: None,
             leaving: false,
@@ -337,7 +343,8 @@ impl Table {
     }
     /// The rows from the start: what is let through, alike parts together, in order.
     fn arrange(&mut self) {
-        let words = self.filter.to_lowercase();
+        let pattern = presets::filter(&self.filter);
+        let dnp = self.columns.iter().position(|c| c.name == DNP);
         let bom = self.columns.iter().position(|c| c.name == BOM);
         let shown: Vec<usize> = self.shown().collect();
         let by: Vec<usize> = (0..self.columns.len()).filter(|&c| self.columns[c].group && !matches!(self.columns[c].name.as_str(), QUANTITY | NUMBER)).collect();
@@ -347,7 +354,10 @@ impl Table {
             if self.listed && bom.is_some_and(|c| !self.of_part(p, c).is_empty()) {
                 continue;
             }
-            if !words.is_empty() && !shown.iter().any(|&c| self.of_part(p, c).to_lowercase().contains(&words)) {
+            if self.views.exclude_dnp && dnp.is_some_and(|c| !self.of_part(p, c).is_empty()) {
+                continue;
+            }
+            if pattern.as_ref().is_some_and(|re| !self.matches_view(p, &shown, re)) {
                 continue;
             }
             if !self.grouped || by.is_empty() {
@@ -470,6 +480,7 @@ impl Table {
                     self.step(|t| t.put(row, c, &text.text));
                 }
             }
+            Typing::Preset => self.views.name = name,
             Typing::Filter => {}
             Typing::NewField | Typing::Rename(_) if name.is_empty() => {}
             Typing::NewField | Typing::Rename(_) if name.contains("${") || name.starts_with("ki_") => {
@@ -659,7 +670,9 @@ impl KicadBloodPane {
         }
         let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
         let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
-        Ok(Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]))
+        let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.views.load(file, &settings["schematic"]);
+        Ok(table)
     }
     fn write_fields(&mut self) -> Result<(), String> {
         let sheets = self.sheets_now()?;
@@ -687,6 +700,7 @@ impl KicadBloodPane {
             let find = |c: usize| new.columns.iter().position(|n| n.name == old.columns[c].name).unwrap_or(0);
             (new.sort, new.at) = ((find(old.sort.0), old.sort.1), (old.at.0, find(old.at.1)));
             (new.open, new.grouped, new.listed, new.filter, new.scroll) = (old.open, old.grouped, old.listed, old.filter, old.scroll);
+            new.views.keep_selection(&old.views);
             new.arrange();
         }
         let s = |n: usize| if n == 1 { "" } else { "s" };
@@ -726,7 +740,13 @@ impl KicadBloodPane {
             table.error = e;
             return;
         }
+        if action != Action::View(presets::Command::Delete) {
+            table.views.deleting = false;
+        }
         match action {
+            Action::View(command) => if let Err(e) = table.view_command(command) {
+                table.error = e;
+            },
             Action::Cell(row, c, clicks) => {
                 let again = table.at == (row, c);
                 table.at = (row, c);
