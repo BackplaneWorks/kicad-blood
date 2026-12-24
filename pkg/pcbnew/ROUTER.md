@@ -460,7 +460,8 @@ at drag start. Position rules see the proposed geometry. For backdrilled
 vias, hole-to-hole spacing uses the largest tool on each stack whenever
 the two holes share a layer. Copper clearance uses the enlarged bore only
 on layers reached by machining. A removed annulus cannot carry a trace.
-Staggered stacks with external connections or tapped bridges stay fixed.
+Straight tracks ending at staggered via centres reroute in the same edit.
+A tap in the interior of a connecting track still prevents the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
 Shoving other nets during this gesture remains open.
