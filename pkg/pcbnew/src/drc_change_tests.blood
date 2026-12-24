@@ -288,3 +288,67 @@ test "legacy net classes and zone boundary strokes survive load" {
     assert corner
     assert precedes(b, 0, 1) && !precedes(b, 1, 0)
 }
+
+test "a packed entry can cross columns and return without a stale hit" {
+    let es: Vec<pcbnew.boxes.Entry> = []
+    for i in 0..600 {
+        es.push(entry(pcbnew.geom.box_add(pcbnew.geom.box_empty(), pcbnew.geom.pt(i.to_i64() * 100, 0), 5), i))
+    }
+    let old = es[310].bb
+    let tree = pcbnew.boxes.pack(move es)
+    let far = pcbnew.geom.box_slide(old, pcbnew.geom.pt(-100000, 25000))
+    let slot = pcbnew.boxes.locate(tree, 310, old) ?? NONE
+    assert slot != NONE
+    pcbnew.boxes.refit(mut tree, slot, far)
+    assert pcbnew.boxes.query(tree, old).is_empty()
+    assert pcbnew.boxes.query(tree, far) == [310]
+    assert pcbnew.boxes.locate(tree, 310, old).is_none()
+    pcbnew.boxes.refit(mut tree, slot, old)
+    assert pcbnew.boxes.query(tree, far).is_empty()
+    assert pcbnew.boxes.query(tree, old) == [310]
+}
+
+test "moving a graphic refits footprint bounds and refuses courtyard changes" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926)
+        (footprint "P" (layer F.Cu) (at 0 0)
+          (fp_line (start 0 0) (end 1 0) (stroke (width 0.1)) (layer F.SilkS))
+          (fp_line (start 0 1) (end 1 1) (stroke (width 0.1)) (layer F.CrtYd))))"#)?
+    let s = geometry_state(mut b, "", "")
+    let f = b.fps[0]
+    let i = f.first
+    let delta = pcbnew.geom.pt(10000000, 0)
+    let before = b.items[i].bb
+    let next = pcbnew.geom.box_slide(before, delta)
+    let yard = b.items[i+1].at
+    assert translate_drawing(mut s, mut b, i+1, delta).is_none()
+    assert b.items[i+1].at == yard
+    assert translate_drawing(mut s, mut b, i, delta).is_some()
+    assert pcbnew.boxes.query(s.all, before).is_empty()
+    assert pcbnew.boxes.query(s.all, next) == [i]
+    assert pcbnew.boxes.query(s.whole, next) == [f.item, i]
+    assert pcbnew.boxes.query(s.yards, next) == [0]
+    assert translate_drawing(mut s, mut b, i, pcbnew.geom.pt(-10000000, 0)).is_some()
+    assert pcbnew.boxes.query(s.whole, next).is_empty()
+    assert pcbnew.boxes.query(s.yards, next).is_empty()
+}
+
+test "a silk translation removes and restores the mask collision at its original marker" {
+    let b = pcbnew.board.parse(sample("8", "5"))?
+    let s = geometry_state(mut b, "", "")
+    let i = NONE
+    for j in 0..b.items.len() { if b.items[j].uuid == "s1" { i = j } }
+    assert i != NONE
+    let original: Vec<Violation> = []
+    silk(mut original, affected(s, b, .None), s, b, [i])
+    assert original.len() == 1 && original[0].kind == "silk_over_copper"
+    let moved = translate_drawing(mut s, mut b, i, pcbnew.geom.pt(0, 5000000))
+    assert moved.is_some()
+    let run = affected(s, b, moved)
+    assert stale(run, s, b, original[0])
+    let current: Vec<Violation> = []
+    silk(mut current, run, s, b, [i])
+    assert current.is_empty()
+    let back = translate_drawing(mut s, mut b, i, pcbnew.geom.pt(0, -5000000))
+    silk(mut current, affected(s, b, back), s, b, [i])
+    assert current.len() == 1 && current[0].at == original[0].at
+}

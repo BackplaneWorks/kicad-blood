@@ -613,6 +613,7 @@ pub struct Run {
     pub whole: bool
     /// Changed items; empty for a whole run.
     hot: Vec<bool>
+    drawing_only: bool = false
     /// The change with the largest rule distance around it.
     area: pcbnew.geom.Box2
     /// Nets with a track or via in the area, and their pair mates.
@@ -635,6 +636,12 @@ pub fn paired(run: Run, b: pcbnew.board.Board, i: u64) -> bool { run.whole || ru
 /// Can the change behind this run make `v` appear, vanish or differ? Violations of the
 /// board before the change for which this holds are to be dropped; the run lists their successors.
 pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
+    if run.drawing_only {
+        // The check always appends these diagnostics independently of scope.
+        if v.kind == "missing_tuning_profile" || v.kind == "net_chain_tuning_profiles" { return true }
+        for i in v.items { if run.hot[i] { return true } }
+        return false
+    }
     if !run.whole && v.kind == "connection_width" {
         return pcbnew.geom.box_hits(run.area, pcbnew.geom.box_add(pcbnew.geom.box_empty(), v.at, v.limit))
     }
@@ -679,9 +686,8 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     // A moved silk or drawing primitive on a footprint changes neither
     // pad contacts nor courtyards. Keep spatial rule dependencies broad.
     let drawing = c.translation_only && !c.removed_area && !c.items.is_empty() && !s.spatial
-    let coupled = pcbnew.board.ALL_CU | EDGES | MASKS | pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD)
     for i in c.items {
-        if b.items[i].kind != .Shape || b.items[i].layers & coupled != 0 { drawing = false }
+        if !independent_drawing(b.items[i]) { drawing = false }
     }
     let broad = c.removed_area
     let poured = false
@@ -710,6 +716,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     far = std.num.max(far, s.swell * 2 + std.num.max(b.mask_min_width, b.setup.mask_to_copper))
     // Items that did not change themselves but whose rules or copper may have.
     if drawing {
+        run.drawing_only = true
         run.area = pcbnew.geom.box_grow(area, far + EPS)
         return run
     }
@@ -856,8 +863,11 @@ pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Sche
         pads.sort()
     }
     let jobs: Vec<Job> = []
-    let widths = width_limits(s, b)
+    let widths: Vec<i64> = if run.drawing_only { [] } else { width_limits(s, b) }
     for p in 0..PARTS {
+        // Art on a technical layer cannot change copper or board topology.
+        // Keep the whole-board barcode pass for same-layer graphic collisions.
+        if run.drawing_only && p >= ONCE && p != 21 { continue }
         if p == WIDTHS {
             if !widths.is_empty() {
                 for l in 0..b.copper { jobs.push(Job { part: p, from: l, end: l + 1 }) }
@@ -2622,4 +2632,46 @@ priv fn thermals(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
             }
         }
     }
+}
+
+priv fn independent_drawing(it: pcbnew.board.Item) -> bool {
+    let coupled = pcbnew.board.ALL_CU | EDGES | MASKS | pcbnew.board.bit(pcbnew.board.F_CRTYD) | pcbnew.board.bit(pcbnew.board.B_CRTYD)
+    it.kind == .Shape && it.layers & coupled == 0
+}
+
+/// Translate one independent graphic in a prepared board. Pass the returned
+/// change to check. Unsupported edits return None without modifying either input.
+pub fn translate_drawing(mut s: State, mut b: pcbnew.board.Board, i: u64, delta: pcbnew.geom.P) -> Option<Change> {
+    if i >= b.items.len() || s.spatial { return .None }
+    let it = b.items[i]
+    if !independent_drawing(it) || it.shapes.len() != 1 || it.visual.len > 0 || it.hr != 0 { return .None }
+    let span = it.shapes[0].span
+    if span.len == 0 { return .None }
+    let old = it.bb
+    let next = pcbnew.geom.box_slide(old, delta)
+    let all_slot = pcbnew.boxes.locate(s.all, i, old) ?? return .None
+    let whole_slot = pcbnew.boxes.locate(s.whole, i, old) ?? return .None
+    let f = it.fp
+    if f != NONE {
+        let fp = b.fps[f]
+        let before = b.items[fp.item].bb
+        let after = next
+        for k in fp.first..fp.first + fp.count {
+            if k != i && !(b.items[k].kind is .Field | .Text) { after = pcbnew.geom.box_union(after, b.items[k].bb) }
+        }
+        let yard = pcbnew.geom.box_union(s.rules.front[f].bb, s.rules.back[f].bb)
+        let owner = pcbnew.boxes.locate(s.whole, fp.item, before) ?? return .None
+        let courtyard = pcbnew.boxes.locate(s.yards, f, pcbnew.geom.box_union(before, yard)) ?? return .None
+        pcbnew.boxes.refit(mut s.whole, owner, after)
+        pcbnew.boxes.refit(mut s.yards, courtyard, pcbnew.geom.box_union(after, yard))
+        b.items[fp.item].bb = after
+    }
+    for k in span.first..span.first + span.len { b.geo.slide(k, delta) }
+    b.items[i].at = pcbnew.geom.add(b.items[i].at, delta)
+    b.items[i].mid = pcbnew.geom.add(b.items[i].mid, delta)
+    b.items[i].end = pcbnew.geom.add(b.items[i].end, delta)
+    b.items[i].bb = next
+    pcbnew.boxes.refit(mut s.all, all_slot, next)
+    pcbnew.boxes.refit(mut s.whole, whole_slot, next)
+    .Some(Change { items: [i], area: pcbnew.geom.box_union(old, next), translation_only: true, prior_nets: .Some([]) })
 }
