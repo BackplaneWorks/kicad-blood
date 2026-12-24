@@ -111,8 +111,17 @@ priv fn alpha(c: u64) -> u64 {
 // In a tie prefer staying in the same mode, as in the bundled encoder.
 priv fn payload(data: Vec<u64>, group: u64) -> Vec<u64> {
     let count: Vec<u64> = [10+2*group,9+2*group,if group == 0 { 8 } else { 16 }]
+    // Groups 0..2 are the Model 2 count-width bands, 3..6 are M1..M4.
+    let indicator = 4u64
+    if group >= 3 {
+        indicator = group-3
+        count = [group,group-1,group-1]
+    }
     let header = zeros(3)
-    for j in 0..3 { header[j] = 6*(4+count[j]) }
+    for j in 0..3 {
+        header[j] = 6*(indicator+count[j])
+        if group >= 3 && j > indicator { header[j] = 999999 }
+    }
     let cost = header.clone()
     let end_run = zeros(3)
     let rate: Vec<u64> = [0,0,48]
@@ -157,7 +166,7 @@ priv fn payload(data: Vec<u64>, group: u64) -> Vec<u64> {
         let m = mode[i]
         let end = i+1
         while end < data.len() && mode[end] == m { end += 1 }
-        append(mut out,1u64 << m,4)
+        append(mut out,if group >= 3 { m } else { 1u64 << m },indicator)
         append(mut out,end-i,count[m])
         while i < end {
             if m == 2 { append(mut out,data[i],8)
@@ -375,31 +384,148 @@ priv fn arrange(words: Vec<u64>, version: u64, level: u64) -> Grid {
     move result
 }
 
-/// Model 2 QR, ISO-8859-1 input. Level 0..3 selects L, M, Q or H.
-pub fn encode(text: str, level: u64) -> Grid {
-    if text.is_empty() || text.len() > 7089 || level > 3 { return Grid {} }
+priv fn latin(text: str) -> Vec<u64> {
     let data: Vec<u64> = []
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i).to_u64()
         i += 1
         if c >= 128 {
-            if (c != 194 && c != 195) || i >= text.len() { return Grid {} }
+            if (c != 194 && c != 195) || i >= text.len() { return [] }
             c = (c-192)*64+text.byte(i).to_u64()-128
             i += 1
         }
         data.push(c)
     }
+    move data
+}
+
+/// Model 2 QR, UTF-8 ECI for non-ASCII text as in PCB_BARCODE. Level 0..3 selects L, M, Q or H.
+pub fn encode(text: str, level: u64) -> Grid {
+    if text.is_empty() || text.len() > 7089 || level > 3 { return Grid {} }
+    let data: Vec<u64> = []
+    let utf8 = false
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u64()
+        if c >= 128 { utf8 = true }
+        data.push(c)
+    }
     let bits: Vec<u64> = []
     for v in 1..41 {
         if v == 1 || v == 10 || v == 27 {
-            bits = payload(data,if v == 1 { 0 } else if v == 10 { 1 } else { 2 })
+            let packed = payload(data,if v == 1 { 0 } else if v == 10 { 1 } else { 2 })
+            if utf8 {
+                bits = []
+                append(mut bits,7,4)
+                append(mut bits,26,8)
+                for bit in packed { bits.push(bit) }
+            } else { bits = move packed }
         }
         let idx = level*40+v-1
         let n = data_codewords(idx)
         if bits.len() <= n*8 {
             let bytes = stream(move bits,n,total_codewords(v-1),blocks(idx))
             return arrange(bytes,v,level)
+        }
+    }
+    Grid {}
+}
+
+// M1 and M3 end in four data bits. Reed-Solomon sees a zero-padded
+// byte, but the symbol carries just its high nibble before the parity.
+priv fn micro_bits(move bits: Vec<u64>, capacity: u64, parity: u64, v: u64) -> Vec<u64> {
+    append(mut bits,0,std.num.min(capacity-bits.len(),3+2*v))
+    while bits.len()%8 != 0 { bits.push(0) }
+    let pad = 236u64
+    while bits.len()+8 <= capacity {
+        append(mut bits,pad,8)
+        pad = pad ^ 253
+    }
+    let n = (capacity+7)/8
+    while bits.len() < n*8 { bits.push(0) }
+    let words = stream(move bits,n,n+parity,1)
+    let out: Vec<u64> = []
+    for i in 0..n+parity {
+        if i+1 == n && capacity%8 == 4 { append(mut out,words[i]>>4,4) }
+        else { append(mut out,words[i],8) }
+    }
+    move out
+}
+
+priv fn micro_grid(bits: Vec<u64>, v: u64, level: u64) -> Grid {
+    let n = 11+2*v
+    let base = zeros(n*n)
+    for j in 0..n {
+        base[j] = 3-j%2
+        base[j*n] = 3-j%2
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            let r = std.num.max(distance(x,3),distance(y,3))
+            base[y*n+x] = if r == 2 || r == 4 { 2 } else { 3 }
+        }
+    }
+    let pos: u64 = 0
+    for stripe in 0..n/2 {
+        for j in 1..n {
+            let y = if stripe%2 == 0 { n-j } else { j }
+            for side in 0..2 {
+                let x = n-1-2*stripe-side
+                if x <= 8 && y <= 8 { continue }
+                base[y*n+x] = bits[pos]
+                pos += 1
+            }
+        }
+    }
+    // Score only the edges opposite the single finder. The smaller
+    // dark count is most significant and the first mask wins ties.
+    let masks: Vec<u64> = [1,4,6,7]
+    let result = Grid { size: n }
+    let best: u64 = 0
+    for m in 0..4 {
+        let cells = base.clone()
+        for i in 0..n*n {
+            if cells[i] < 2 && invert(masks[m],i%n,i/n) { cells[i] = 1-cells[i] }
+            else { cells[i] = cells[i] & 1 }
+        }
+        let a: u64 = 0
+        let b: u64 = 0
+        for i in 1..n {
+            a += cells[i*n+n-1]
+            b += cells[(n-1)*n+i]
+        }
+        let rank = 16*std.num.min(a,b)+std.num.max(a,b)
+        if m > 0 && rank <= best { continue }
+        best = rank
+        let id = if v == 0 { 0u64 } else { 2*v-1+level }
+        let word = bch(id*4+m,10,1335) ^ 17477
+        for i in 1..9 { cells[8*n+i] = (word >> (15-i)) & 1 }
+        for i in 1..8 { cells[i*n+8] = (word >> (i-1)) & 1 }
+        result.cells = move cells
+    }
+    move result
+}
+
+/// Micro QR M1 to M4. H is unavailable and only M4 permits Q.
+pub fn micro(text: str, level: u64) -> Grid {
+    if text.is_empty() || text.len() > 35 || level > 2 { return Grid {} }
+    let data = latin(text)
+    if data.is_empty() { return Grid {} }
+    let first: u64 = 0
+    for c in data {
+        let a = alpha(c)
+        if a == 45 { first = 2
+            break }
+        if a >= 10 { first = 1 }
+    }
+    let capacity: Vec<u64> = [20,40,84,128,0,32,68,112,0,0,0,80]
+    let parity: Vec<u64> = [2,5,6,8,0,6,8,10,0,0,0,14]
+    for v in first..4 {
+        let slot = 4*level+v
+        if capacity[slot] == 0 { continue }
+        let bits = payload(data,3+v)
+        if bits.len() <= capacity[slot] {
+            return micro_grid(micro_bits(move bits,capacity[slot],parity[slot],v),v,level)
         }
     }
     Grid {}
