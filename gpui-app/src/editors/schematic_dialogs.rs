@@ -16,7 +16,7 @@ use gpui::{
 
 use super::schematic_hierarchy::HierarchyTree;
 use super::sexpr::{self, Sexpr};
-use crate::engine::{Annotation, Numbering};
+use crate::engine::{Annotation, Numbering, UpdateKind, UpdateLine, UpdateOptions};
 use crate::theme::Theme;
 use crate::ui::icons::{Icon, icon};
 
@@ -803,137 +803,52 @@ pub fn render_bom_editor(
 // 3. Update PCB from Schematic (F8) & Back-Annotation Dialog
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncChangeKind {
-    AddFootprint,
-    UpdateFootprint,
-    RemoveFootprint,
-    Unchanged,
-}
-
-impl SyncChangeKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AddFootprint => "ADD",
-            Self::UpdateFootprint => "UPD",
-            Self::RemoveFootprint => "DEL",
-            Self::Unchanged => "OK",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncDiffRow {
-    pub reference: String,
-    pub value: String,
-    pub footprint: String,
-    pub kind: SyncChangeKind,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdatePcbOptions {
-    pub relink_by_reference: bool,
-    pub delete_extra_footprints: bool,
-    pub replace_footprints: bool,
-    pub update_local_nets: bool,
-}
-
-impl Default for UpdatePcbOptions {
-    fn default() -> Self {
-        Self {
-            relink_by_reference: false,
-            delete_extra_footprints: false,
-            replace_footprints: true,
-            update_local_nets: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UpdatePcbDialogState {
     pub is_open: bool,
-    pub options: UpdatePcbOptions,
-    pub diffs: Vec<SyncDiffRow>,
+    pub options: UpdateOptions,
+    /// What the engine would do with these choices.
+    pub lines: Vec<UpdateLine>,
+    pub warnings: Vec<String>,
+    /// Why there is no list, or why it was not carried out.
     pub status: Option<String>,
 }
 
-/// Compare schematic components against `.kicad_pcb` footprints to preview F8 Update PCB changes.
-pub fn compute_sync_preview(root_sch: &Path, pcb_path: &Path) -> Result<Vec<SyncDiffRow>, String> {
-    let bom = extract_bom_from_hierarchy(root_sch)?;
-    let mut sch_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for row in bom {
-        for r in row.refs {
-            sch_map.insert(r, (row.value.clone(), row.footprint.clone()));
-        }
+impl Default for UpdatePcbDialogState {
+    fn default() -> Self {
+        let options = UpdateOptions { replace: true, ..Default::default() };
+        Self { is_open: false, options, lines: vec![], warnings: vec![], status: None }
     }
+}
 
-    let mut pcb_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    if let Ok(pcb_text) = std::fs::read_to_string(pcb_path) {
-        if let Ok(pcb_root) = sexpr::parse(&pcb_text) {
-            for fp in pcb_root.all("footprint") {
-                let fp_lib = fp.arg(0);
-                let mut ref_name = String::new();
-                let mut val = String::new();
-                for prop in fp.all("property") {
-                    match prop.arg(0).as_str() {
-                        "Reference" => ref_name = prop.arg(1),
-                        "Value" => val = prop.arg(1),
-                        _ => {}
-                    }
-                }
-                if ref_name.is_empty() {
-                    for ft in fp.all("fp_text") {
-                        match ft.arg(0).as_str() {
-                            "reference" => ref_name = ft.arg(1),
-                            "value" => val = ft.arg(1),
-                            _ => {}
-                        }
-                    }
-                }
-                if !ref_name.is_empty() {
-                    pcb_map.insert(ref_name, (val, fp_lib));
-                }
-            }
-        }
+impl UpdatePcbDialogState {
+    /// The outcome in one line, for beside the button.
+    pub fn summary(&self) -> String {
+        let count = |kind| self.lines.iter().filter(|l| l.kind == kind).count();
+        let said: Vec<String> = [
+            (UpdateKind::Add, "added"),
+            (UpdateKind::Remove, "removed"),
+            (UpdateKind::Replace, "exchanged"),
+            (UpdateKind::Change, "changed"),
+            (UpdateKind::Net, "nets renamed"),
+        ]
+        .into_iter()
+        .map(|(kind, word)| (count(kind), word))
+        .filter(|c| c.0 > 0)
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+        if said.is_empty() { "Nothing to change.".into() } else { format!("{}. One step to undo.", said.join(", ")) }
     }
+}
 
-    let mut diffs = Vec::new();
-    for (r, (val, fp)) in &sch_map {
-        match pcb_map.get(r) {
-            None => diffs.push(SyncDiffRow {
-                reference: r.clone(),
-                value: val.clone(),
-                footprint: fp.clone(),
-                kind: SyncChangeKind::AddFootprint,
-                detail: "Add footprint to PCB".into(),
-            }),
-            Some((pcb_val, pcb_fp)) if pcb_val != val || (!fp.is_empty() && pcb_fp != fp) => {
-                diffs.push(SyncDiffRow {
-                    reference: r.clone(),
-                    value: val.clone(),
-                    footprint: fp.clone(),
-                    kind: SyncChangeKind::UpdateFootprint,
-                    detail: format!("Value/footprint changed ({pcb_val} → {val})"),
-                });
-            }
-            Some(_) => {}
-        }
+fn kind_label(kind: UpdateKind) -> &'static str {
+    match kind {
+        UpdateKind::Add => "ADD",
+        UpdateKind::Remove => "DEL",
+        UpdateKind::Replace => "SWAP",
+        UpdateKind::Change => "UPD",
+        UpdateKind::Net => "NET",
     }
-    for (r, (val, fp)) in &pcb_map {
-        if !sch_map.contains_key(r) {
-            diffs.push(SyncDiffRow {
-                reference: r.clone(),
-                value: val.clone(),
-                footprint: fp.clone(),
-                kind: SyncChangeKind::RemoveFootprint,
-                detail: "Present on PCB only".into(),
-            });
-        }
-    }
-
-    diffs.sort_by_key(|d| natural_ref_key(&d.reference));
-    Ok(diffs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -943,7 +858,6 @@ pub enum UpdatePcbAction {
     ToggleDeleteExtra,
     ToggleReplaceFootprints,
     RunUpdatePcb,
-    RunBackAnnotate,
 }
 
 pub type UpdatePcbCallback = Rc<dyn Fn(UpdatePcbAction, &mut Window, &mut App)>;
@@ -955,7 +869,6 @@ pub fn render_update_pcb_dialog(
 ) -> impl IntoElement {
     let cb_close = on_action.clone();
     let cb_update = on_action.clone();
-    let cb_back = on_action.clone();
 
     let toggle = |label: &'static str, checked: bool, action: UpdatePcbAction| {
         let cb = on_action.clone();
@@ -992,22 +905,43 @@ pub fn render_update_pcb_dialog(
         .border_1()
         .border_color(theme.line());
 
-    if state.diffs.is_empty() {
+    for warning in &state.warnings {
         list = list.child(
             div()
-                .px_3()
-                .py_3()
-                .text_size(px(11.0))
-                .text_color(theme.ok())
-                .child("Schematic and PCB are in sync (0 footprint diffs)."),
+                .px_2()
+                .py(px(3.0))
+                .border_b_1()
+                .border_color(theme.panel())
+                .text_size(px(10.0))
+                .text_color(theme.warn())
+                .child(SharedString::from(warning.clone())),
+        );
+    }
+    if state.lines.is_empty() {
+        let (color, words) = match &state.status {
+            Some(why) => (theme.warn(), why.clone()),
+            None => (theme.ok(), "The board already matches the schematic.".into()),
+        };
+        list = list.child(
+            div().px_3().py_3().text_size(px(11.0)).text_color(color).child(SharedString::from(words)),
         );
     } else {
-        for row in state.diffs.iter().take(120) {
+        if state.lines.len() > SHOWN {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py(px(3.0))
+                    .text_size(px(10.0))
+                    .text_color(theme.faint())
+                    .child(SharedString::from(format!("The first {SHOWN} of {} changes", state.lines.len()))),
+            );
+        }
+        for row in state.lines.iter().take(SHOWN) {
             let color = match row.kind {
-                SyncChangeKind::AddFootprint => theme.ok(),
-                SyncChangeKind::UpdateFootprint => theme.warn(),
-                SyncChangeKind::RemoveFootprint => theme.danger(),
-                SyncChangeKind::Unchanged => theme.faint(),
+                UpdateKind::Add => theme.ok(),
+                UpdateKind::Remove => theme.danger(),
+                UpdateKind::Replace | UpdateKind::Change => theme.warn(),
+                UpdateKind::Net => theme.accent(),
             };
             list = list.child(
                 div()
@@ -1024,16 +958,21 @@ pub fn render_update_pcb_dialog(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_1()
+                            .min_w_0()
                             .gap_2()
-                            .child(div().w(px(32.0)).text_color(color).child(row.kind.label()))
+                            .child(div().w(px(32.0)).text_color(color).flex_none().child(kind_label(row.kind)))
                             .child(
                                 div()
-                                    .w(px(56.0))
+                                    .w(px(if row.kind == UpdateKind::Net { 150.0 } else { 56.0 }))
+                                    .flex_none()
                                     .text_color(theme.text())
                                     .child(SharedString::from(row.reference.clone())),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_color(theme.dim())
                                     .child(SharedString::from(row.detail.clone())),
                             ),
@@ -1107,17 +1046,17 @@ pub fn render_update_pcb_dialog(
                         .gap_2()
                         .child(toggle(
                             "Re-link footprints to schematic symbols based on reference designator",
-                            state.options.relink_by_reference,
+                            state.options.relink,
                             UpdatePcbAction::ToggleRelinkByRef,
                         ))
                         .child(toggle(
                             "Delete footprints with no symbols",
-                            state.options.delete_extra_footprints,
+                            state.options.delete_extra,
                             UpdatePcbAction::ToggleDeleteExtra,
                         ))
                         .child(toggle(
                             "Replace footprints with those specified in schematic",
-                            state.options.replace_footprints,
+                            state.options.replace,
                             UpdatePcbAction::ToggleReplaceFootprints,
                         ))
                         .child(list),
@@ -1133,38 +1072,24 @@ pub fn render_update_pcb_dialog(
                         .bg(theme.raise())
                         .border_t_1()
                         .border_color(theme.line())
+                        .gap_3()
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_1()
-                                .bg(theme.panel())
-                                .border_1()
-                                .border_color(theme.line())
-                                .cursor_pointer()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(10.0))
-                                .text_color(theme.text())
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cb_back(UpdatePcbAction::RunBackAnnotate, window, cx);
-                                })
-                                .child(
-                                    icon(Icon::UpdateSchematic)
-                                        .size(px(13.0))
-                                        .text_color(theme.dim()),
-                                )
-                                .child("Back-Annotate from PCB"),
+                                .text_color(if state.status.is_some() { theme.warn() } else { theme.dim() })
+                                .child(SharedString::from(state.status.clone().unwrap_or_else(|| state.summary()))),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px_3()
                                 .py_1()
-                                .bg(theme.accent())
-                                .cursor_pointer()
+                                .bg(if state.lines.is_empty() { theme.line() } else { theme.accent() })
+                                .when(!state.lines.is_empty(), |d| d.cursor_pointer())
                                 .text_size(px(11.0))
-                                .text_color(theme.on_accent())
+                                .text_color(if state.lines.is_empty() { theme.dim() } else { theme.on_accent() })
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_update(UpdatePcbAction::RunUpdatePcb, window, cx);
                                 })
@@ -1689,18 +1614,6 @@ mod tests {
         )
         .unwrap();
 
-        let pcb = dir.join("demo.kicad_pcb");
-        std::fs::write(
-            &pcb,
-            r#"(kicad_pcb (version 20261031)
-  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 10)
-    (property "Reference" "R1")
-    (property "Value" "4.7k")
-  )
-)"#,
-        )
-        .unwrap();
-
         let mut bom = BomEditorState::default();
         bom.load_from_schematic(&sch).unwrap();
         assert_eq!(bom.rows.len(), 1);
@@ -1708,10 +1621,6 @@ mod tests {
         assert_eq!(bom.rows[0].mpn, "RC0603FR-0710KL");
         let csv = bom.to_csv();
         assert!(csv.contains("RC0603FR-0710KL"));
-
-        let diffs = compute_sync_preview(&sch, &pcb).unwrap();
-        assert!(diffs.iter().any(|d| d.reference == "R1" && d.kind == SyncChangeKind::UpdateFootprint));
-        assert!(diffs.iter().any(|d| d.reference == "R?" && d.kind == SyncChangeKind::AddFootprint));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
