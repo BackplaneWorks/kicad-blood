@@ -1,6 +1,6 @@
 namespace zone_probe.board
 
-/// Pass board path, project settings path and F.Cu zone UUIDs on the CLI.
+/// Pass board path, project settings path, optional copper layer (default F.Cu) and zone UUIDs on the CLI.
 /// Automatically loads sibling .kicad_dru if present.
 /// One JSON result per UUID in argument order.
 pub fn main() -> u8 {
@@ -16,8 +16,12 @@ pub fn main() -> u8 {
         } else { "" }
         let dru = if !dru_path.is_empty() { std.sys.Fs.read_text(dru_path) ?? "" } else { "" }
         let rules = pcbnew.rules.prepare(mut b, project, dru)
-        let idx = pcbnew.zone_board.index(b, pcbnew.board.F_CU)
-        for i in 2..args.len() {
+        let named = args[2].ends_with(".Cu")
+        let layer = if named { pcbnew.board.layer_id(args[2]) } else { pcbnew.board.F_CU }
+        if !pcbnew.board.is_copper(layer) || (named && args.len() < 4) { return 2 }
+        let first = if named { 3u64 } else { 2u64 }
+        let idx = pcbnew.zone_board.index(b, layer)
+        for i in first..args.len() {
             let .Some(job) = pcbnew.zone_board.prepare_with_rules(b, rules, idx, args[i]) else { return 5 }
             let json = std.json.encode(job)
             std.sys.Stdio.write_out("$json\n") catch { std.sys.IoError { .. } => return 6 }
@@ -28,7 +32,9 @@ pub fn main() -> u8 {
 
 namespace zone_probe.bench
 
-/// In-process benchmark: parse -> rules -> index -> prepare -> fill, printing ms per stage.
+/// Usage: bench BOARD PROJECT [LAYER] UUID [UUID...]
+/// Times parse, index, preparation and fill. Fracture and area measurement
+/// run outside the timed sections. The default layer is F.Cu.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -44,16 +50,21 @@ pub fn main() -> u8 {
         let dru = if !dru_path.is_empty() { std.sys.Fs.read_text(dru_path) ?? "" } else { "" }
         let rules = pcbnew.rules.prepare(mut b, project, dru)
         let t1 = std.sys.Clock.now()
-        let idx = pcbnew.zone_board.index(b, pcbnew.board.F_CU)
+        let named = args[2].ends_with(".Cu")
+        let layer = if named { pcbnew.board.layer_id(args[2]) } else { pcbnew.board.F_CU }
+        if !pcbnew.board.is_copper(layer) || (named && args.len() < 4) { return 2 }
+        let first = if named { 3u64 } else { 2u64 }
+        let idx = pcbnew.zone_board.index(b, layer)
         let t2 = std.sys.Clock.now()
-        let total_rings: u64 = 0
-        for i in 2..args.len() {
+        for i in first..args.len() {
+            let start = std.sys.Clock.now()
             let .Some(job) = pcbnew.zone_board.prepare_with_rules(b, rules, idx, args[i]) else { return 5 }
             let t3 = std.sys.Clock.now()
             let rings = pcbnew.polygon.fill(job)
             let t4 = std.sys.Clock.now()
-            total_rings += rings.len()
-            let msg = "uid=${args[i]} obs=${job.obstacles.len()} therm=${job.thermals.len()} rings=${rings.len()} parse_ms=${(t1-t0)/1000000} idx_ms=${(t2-t1)/1000000} prep_ms=${(t3-t2)/1000000} fill_ms=${(t4-t3)/1000000}\n"
+            let pours = pcbnew.zone_io.fracture(rings)
+            let area = pcbnew.polygon.area2(rings).to_f64() / 2000000000000.0
+            let msg = "uid=${args[i]} obs=${job.obstacles.len()} therm=${job.thermals.len()} rings=${rings.len()} pours=${pours.len()} area_mm2=$area parse_ms=${(t1-t0)/1000000} idx_ms=${(t2-t1)/1000000} prep_ms=${(t3-start)/1000000} fill_ms=${(t4-t3)/1000000}\n"
             std.sys.Stdio.write_out(msg) catch { std.sys.IoError { .. } => return 6 }
         }
         0
