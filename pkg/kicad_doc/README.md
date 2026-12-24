@@ -31,12 +31,24 @@ drop the queued edit with a notice. The editor collision prompt and full
 protobuf field merge remain separate integration work.
 
 `undo` and `redo` select the newest group for an actor. Use
-`undo_actor` and `redo_actor` for structured outcomes. A later dependent
+`undo_actor` and `redo_actor` for structured outcomes. By default a later dependent
 edit returns `DEPENDENCY` with the blocking UUID, actor and sequence.
 Inverse operations restore per-item version IDs so a later write of identical
 bytes still blocks undo, while undoing that write releases the dependency. `changes(doc, since)` returns up
 to 4096 recent change summaries. If `lost(doc, since)` is true, refresh the
 snapshot. History and queued edits live in memory only.
+
+To follow KiCad's co-edit history rules, call `set_coedit_undo(mut doc, true)`
+or `kb_set_coedit_undo(handle, 1)` once per open document. Use false or 0
+to switch back. On either stack, replay includes newer groups sharing an
+item with the selected group or any of its dependents. The entire chain
+must pass version, lease, hold and symbol checks before anything changes.
+Groups move newest first, each with its own actor and change event. Agents
+whose dependent edits move get an `undo_took_back` notice via `kb_notices`.
+It includes the moved group's `seq` and `description`, the selected group's
+description in `because`, and the initiating actor in `by` (`person` for
+the empty actor). A new personal edit clears redo. An agent edit clears
+all redo only if it touches an item on that stack.
 
 Run `scripts/test-core.sh` with board and schematic paths, or omit them to
 exercise the local three-project corpus. The probe changes only memory.
