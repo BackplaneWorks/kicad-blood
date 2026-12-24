@@ -555,6 +555,16 @@ pub fn render_breadcrumb_bar(
     theme: &Theme,
     on_action: &HierarchyCallback,
 ) -> impl IntoElement {
+    breadcrumb_bar(state, theme, on_action, f32::INFINITY)
+}
+
+pub(crate) fn breadcrumb_bar(
+    state: &HierarchyNavState,
+    theme: &Theme,
+    on_action: &HierarchyCallback,
+    width: f32,
+) -> impl IntoElement {
+    let compact = width < 600.;
     let nav_btn = |img: Icon, label: &'static str, enabled: bool, action: HierarchyAction| {
         let cb = on_action.clone();
         let tint = if enabled { theme.text() } else { theme.faint() };
@@ -577,15 +587,17 @@ pub fn render_breadcrumb_bar(
                         cb(action.clone(), window, cx);
                     })
             })
+            .flex_shrink_0()
             .child(icon(img).size(px(12.0)).text_color(tint))
             .when(!label.is_empty(), |el| el.child(label))
     };
 
-    let mut crumbs = div().flex().flex_row().items_center().gap_1();
+    let mut crumbs = div().min_w_0().overflow_hidden().flex().flex_row().items_center().gap_1();
     if let Some(tree) = &state.tree {
         let chain = tree.breadcrumbs(&state.active_path);
         for (idx, node) in chain.iter().enumerate() {
-            if idx > 0 {
+            if compact && idx + 1 < chain.len() { continue; }
+            if idx > 0 && !compact {
                 crumbs = crumbs.child(
                     div()
                         .text_size(px(10.0))
@@ -603,6 +615,10 @@ pub fn render_breadcrumb_bar(
             };
             crumbs = crumbs.child(
                 div()
+                    .id(("sheet-crumb", idx))
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(crate::ui::tooltip(label.clone(), None, *theme))
                     .px(px(5.0))
                     .py(px(1.0))
                     .cursor_pointer()
@@ -653,6 +669,7 @@ pub fn render_breadcrumb_bar(
 
     div()
         .h(px(26.0))
+        .flex_shrink_0()
         .w_full()
         .flex()
         .flex_row()
@@ -667,6 +684,7 @@ pub fn render_breadcrumb_bar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .min_w_0()
                 .gap_1()
                 .child(nav_btn(
                     Icon::Hierarchy,
@@ -700,8 +718,9 @@ pub fn render_breadcrumb_bar(
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap_2()
-                .child(
+                .when(width >= 720., |row| row.child(
                     div()
                         .text_size(px(10.0))
                         .text_color(theme.faint())
@@ -709,8 +728,8 @@ pub fn render_breadcrumb_bar(
                             "{sheet_count} sheet{}",
                             if sheet_count == 1 { "" } else { "s" }
                         ))),
-                )
-                .when(pin_count > 0, |el| {
+                ))
+                .when(width >= 720. && pin_count > 0, |el| {
                     el.child(
                         div()
                             .text_size(px(10.0))
@@ -736,8 +755,10 @@ pub fn render_breadcrumb_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_sheet(HierarchyAction::PlaceSheet, window, cx);
                         })
+                        .id("hier-place-Sheet")
+                        .tooltip(crate::ui::tooltip("Place Sheet", Some("S"), *theme))
                         .child(icon(Icon::Sheet).size(px(12.0)).text_color(theme.dim()))
-                        .child("Sheet (S)"),
+                        .when(!compact, |d| d.child("Sheet (S)")),
                 )
                 .child(
                     div()
@@ -757,8 +778,10 @@ pub fn render_breadcrumb_bar(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cb_pin(HierarchyAction::PlaceSheetPin, window, cx);
                         })
+                        .id("hier-place-SheetPin")
+                        .tooltip(crate::ui::tooltip("Place Sheet Pin", None, *theme))
                         .child(icon(Icon::SheetPin).size(px(12.0)).text_color(theme.dim()))
-                        .child("Sheet Pin"),
+                        .when(!compact, |d| d.child("Sheet Pin")),
                 ),
         )
 }

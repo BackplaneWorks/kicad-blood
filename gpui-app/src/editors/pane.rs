@@ -3675,9 +3675,9 @@ impl Render for KicadBloodPane {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(ui::toolbar::render_top_bar(&self.ui.toolbar, theme, &cb))
+            .child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width))
             .when(mode == EditorMode::Schematic, |d| {
-                d.child(schematic_hierarchy::render_breadcrumb_bar(&self.hierarchy, theme, &cb_hier))
+                d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
             })
             .child(
                 div()
@@ -3709,7 +3709,7 @@ impl Render for KicadBloodPane {
             .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
-            .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
+            .child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
