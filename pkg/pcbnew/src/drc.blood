@@ -1250,7 +1250,7 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
             range(mut log, run, s, b, "line_width", i, f, it.width, it.width, it.at, l)
             continue
         }
-        if !(it.kind is .Text | .Field | .TextBox) { continue }
+        if !(it.kind is .Text | .Field | .TextBox | .Dimension) { continue }
         let t = b.texts[it.sub]
         if !t.visible { continue }
         let l = low(it.layers)
@@ -1656,7 +1656,7 @@ priv fn copper_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
                 continue
             }
             if it.kind == .Zone && !b.zones[it.sub].teardrop { continue }
-            if it.kind is .Zone | .Track | .Arc | .Via | .Pad | .Shape | .Text | .Field { pour_meet(mut log, run, s, b, i, l, far) }
+            if !pcbnew.board.is_cell(b, i) { pour_meet(mut log, run, s, b, i, l, far) }
             if it.kind == .Zone || !live(run, b, i) { continue }
             for j in pcbnew.boxes.query(s.copper[l], pcbnew.geom.box_grow(it.bb, far)) {
                 if i == j { continue }
@@ -1676,7 +1676,7 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
     let wire = it.kind is .Track | .Arc | .Via
     if !wire && it.kind != .Pad && it.kind != .Shape { return }
     let other_wire = o.kind is .Track | .Arc | .Via
-    if !(other_wire || o.kind is .Pad | .Shape | .Text | .Field) { return }
+    if o.kind is .Zone | .Footprint { return }
     if wire {
         if pcbnew.rules.connected(b, j) && o.net == it.net { return }
         if other_wire && !mine(run, b, i, j) { return }
@@ -1691,6 +1691,8 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         let ni = net_of(b, i)
         if ni != NONE && ni != 0 && ni == net_of(b, j) { return }
         if o.kind == .Shape && !mine(run, b, i, j) { return }
+        // KiCad drops half of these pairs: it leaves them to the text box, which never leads.
+        if o.kind == .TextBox && !pcbnew.board.is_cell(b, j) && it.uuid > o.uuid { return }
         meet(mut log, run, s, b, i, j, layer)
     }
 }
@@ -1835,7 +1837,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                 }
             }
         }
-        if silk && seen.is_empty() && (it.kind is .Field | .Text | .TextBox | .Shape) {
+        if silk && seen.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
             split_silk(mut log,s,b,i,near)
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
@@ -1918,7 +1920,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     let custom = pcbnew.rules.has_rules(r, .Disallow)
     for i in on {
         let it = b.items[i]
-        if ((it.kind is .Text | .Field | .TextBox | .Dimension) || it.plotted_annotation) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
+        if ((it.kind is .Text | .Field | .TextBox | .Dimension) || it.plotted_annotation) && !pcbnew.board.is_cell(b, i) && it.layers == pcbnew.board.bit(pcbnew.board.EDGE) {
             add(mut log, b, s, single("text_on_edge_cuts", i, it.at, pcbnew.board.EDGE))
         }
         if it.kind == .Zone {
@@ -2121,7 +2123,7 @@ priv fn via_ends(b: pcbnew.board.Board, i: u64) -> u64 {
 /// How far the mask opening reaches beyond the drawn shape.
 priv fn mask_extra(b: pcbnew.board.Board, i: u64) -> i64 {
     let it = b.items[i]
-    if it.kind is .Text | .Field | .TextBox | .Zone { return 0 }
+    if it.kind is .Text | .Field | .TextBox | .Dimension | .Other | .Zone { return 0 }
     if it.kind == .Pad && it.layers & pcbnew.board.ALL_CU == 0 { return 0 }
     let m = it.mask_margin
     if m.is_none() && it.kind == .Pad && it.fp != NONE { m = b.fps[it.fp].mask_margin }
@@ -2238,7 +2240,7 @@ const FRONT_SIDE: [u64; 9] = [5, 1, 9, 13, 31, 35, 0, 25, 27]
 const BACK_SIDE: [u64; 9] = [7, 3, 11, 15, 29, 33, 2, 25, 27]
 
 priv fn hidden_text(b: pcbnew.board.Board, i: u64) -> bool {
-    (b.items[i].kind is .Text | .Field | .TextBox) && !b.texts[b.items[i].sub].visible
+    (b.items[i].kind is .Text | .Field | .TextBox | .Dimension) && !b.texts[b.items[i].sub].visible
 }
 
 priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
@@ -2397,7 +2399,7 @@ priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
         let cu_l: u64 = if side == 0 { 0 } else { 2 }
         for i in on {
             let it = b.items[i]
-            if (it.kind is .Zone | .Footprint | .TextBox) || hidden_text(b, i) { continue }
+            if (it.kind is .Zone | .Footprint) || hidden_text(b, i) { continue }
             // Bare NPTH pads still test their copper-layer shape against other openings.
             let open = pcbnew.board.has(on_mask(b, i), mask_l) && !(it.kind == .Pad && bare_hole(b, i))
             if !open && !pcbnew.board.has(it.layers, cu_l) { continue }
@@ -2409,7 +2411,7 @@ priv fn masks(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
             if live(run, b, i) { around = pcbnew.boxes.query(s.all, pcbnew.geom.box_grow(it.bb, far)) }
             for j in around {
                 let o = b.items[j]
-                if i == j || (o.kind is .Zone | .TextBox) || hidden_text(b, j) { continue }
+                if i == j || o.kind == .Zone || hidden_text(b, j) { continue }
                 let other_open = pcbnew.board.has(on_mask(b, j), mask_l) && !(o.kind == .Pad && bare_hole(b, j))
                 if !other_open && !(open && pcbnew.board.has(o.layers, cu_l)) { continue }
                 // Openings gather everything they expose, on their own turn.
