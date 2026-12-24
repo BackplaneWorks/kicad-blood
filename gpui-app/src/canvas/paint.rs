@@ -218,6 +218,7 @@ fn chunk(scene: &Scene, t: Transform, size: XY, range: std::ops::Range<usize>) -
         scene,
         t,
         [-MARGIN, -MARGIN, size[0] + MARGIN, size[1] + MARGIN],
+        false,
         (start..end).filter(|&i| !scene.veils(i)).map(|i| (&scene.items[i], scene.boxes[i])),
     );
     paths.flush();
@@ -470,6 +471,7 @@ fn ensure_mesh(
             bounds: scene.bounds,
             hidden: scene.hidden.clone(),
             classes: scene.classes.clone(),
+            nets: scene.nets.clone(),
             veiled: scene.veiled,
             colors: scene.colors.clone(),
             ..Scene::default()
@@ -622,22 +624,13 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         }
     }
     // Selection and highlight changes must not invalidate board geometry.
-    if !scene.selected.is_empty() || !scene.highlighted.is_empty() {
-        geometry(
-            batch,
-            scene,
-            t,
-            [x, y, x + width, y + height],
-            scene
-                .items
-                .iter()
-                .zip(scene.boxes.iter().copied())
-                .enumerate()
-                .filter(|(i, (item, _))| {
-                    (scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id)) && !scene.veils(*i)
-                })
-                .map(|(_, it)| it),
-        );
+    if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
+        for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
+            let lit = scene.stands_out(i);
+            if (lit || scene.selected.contains(&item.id)) && !scene.veils(i) {
+                geometry(batch, scene, t, [x, y, x + width, y + height], lit, std::iter::once((item, area)));
+            }
+        }
     }
     if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
         let across = width;
@@ -655,6 +648,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         scene,
         t,
         [x, y, x + width, y + height],
+        false,
         scene.overlay.iter().map(|i| (i, i.bounds())),
     );
     for badge in badges {
@@ -800,6 +794,7 @@ fn geometry<'a>(
     scene: &Scene,
     t: Transform,
     [x, y, r, b]: Rect,
+    lit: bool,
     items: impl Iterator<Item = (&'a super::Item, Rect)>,
 ) {
     let s = t.scale;
@@ -814,13 +809,15 @@ fn geometry<'a>(
             continue;
         }
         let color = if item.layer == super::PAD_NUMBER_LAYER
-            && (scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
+            && (lit || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
         {
             0x10161eff
         } else if scene.selected.contains(&item.id) {
             0xffe26aff
-        } else if scene.highlighted.contains(&item.id) {
-            0x48fff3ff
+        } else if lit || scene.highlighted.contains(&item.id) {
+            // Pours lie over each other, and what is on them has to stay readable.
+            let alpha = scene.colors.get(&item.layer).copied().unwrap_or(item.color) & 0xff;
+            0x48fff300 | if matches!(item.shape, Shape::Polygon(..)) && alpha < 0xff { alpha / 8 } else { alpha }
         } else {
             scene.colors.get(&item.layer).copied().unwrap_or(item.color)
         };
@@ -946,6 +943,7 @@ fn geometry_culls_and_batches_while_preserving_layer_order() {
             scale: 10.,
         },
         [-10., -10., 50., 50.],
+        false,
         scene.items.iter().zip(scene.boxes.iter().copied()),
     );
     batch.flush();
@@ -994,17 +992,19 @@ pub fn capture_png(
     let mut base = scene.clone();
     base.selected.clear();
     base.highlighted.clear();
+    base.lit_nets.clear();
     geometry(
         &mut batch,
         &base,
         t,
         frame,
+        false,
         scene.items.iter().zip(scene.boxes.iter().copied()),
     );
     if let Some(review) = &scene.review {
         batch.rect(review.veil(), frame);
         let shown = review.visible(scene);
-        geometry(&mut batch, &shown, t, frame, shown.items.iter().zip(shown.boxes.iter().copied()));
+        geometry(&mut batch, &shown, t, frame, false, shown.items.iter().zip(shown.boxes.iter().copied()));
     }
     overlays(&mut batch, scene, t, frame, true);
     let mut data = Vec::new();
@@ -1311,4 +1311,19 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
             .collect::<Vec<_>>(),
         (0..5 * CHUNK).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_lit_net_leaves_the_other_pads_of_its_footprint() {
+    let pad = |x: f64| super::Item { id: 7, layer: 0, color: 0xc83434ff, shape: Shape::Rect([x, 5.], [2., 2.], 0., 0.) };
+    let mut scene = Scene::new(vec![pad(2.), pad(6.)]);
+    scene.nets = [super::net_key("VBUS"), super::net_key("GND")].into();
+    scene.lit_nets.insert(super::net_key("GND"));
+    let at = |scene: &Scene| {
+        let shot = image::load_from_memory(&capture_png(scene, ([4., 5.], 10.), 80, 40).unwrap()).unwrap().to_rgb8();
+        [20, 60].map(|x| shot.get_pixel(x, 20).0)
+    };
+    assert_eq!(at(&scene), [[200, 52, 52], [72, 255, 243]]);
+    scene.lit_nets.clear();
+    assert_eq!(at(&scene), [[200, 52, 52]; 2]);
 }

@@ -483,6 +483,21 @@ impl Doc {
         if !classes.is_empty() {
             scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
         }
+        if info.kind == KB_DOC_BOARD {
+            let mut known: HashMap<(u32, u32), u64> = HashMap::new();
+            let mut keys = Vec::with_capacity(self.items.len());
+            for t in &self.items {
+                keys.push(match known.get(&(t.net_off as u32, t.net_len as u32)) {
+                    Some(&key) => key,
+                    None => {
+                        let key = if t.net_len == 0 { 0 } else { crate::canvas::net_key(self.text_at(t.net_off, t.net_len)?) };
+                        known.insert((t.net_off as u32, t.net_len as u32), key);
+                        key
+                    }
+                });
+            }
+            scene.nets = self.owners.iter().map(|&i| keys[i as usize]).collect();
+        }
         profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
             scene.hidden.extend(

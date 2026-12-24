@@ -49,6 +49,9 @@ pub struct Options {
     pub timings: bool,
 }
 
+/// What stands out: items by id, and nets by `canvas::net_key`.
+type Lit = (HashSet<u64>, HashSet<u64>);
+
 /// One open document and everything the person has set on it.
 struct Sheet {
     review: notices::Review,
@@ -81,6 +84,8 @@ struct Sheet {
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
+    /// The nets being drawn, and what stood out before.
+    lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
 }
@@ -246,7 +251,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
+        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -453,11 +458,32 @@ impl Sheet {
     }
     /// Highlight a net; its name again, or `None`, clears it.
     fn highlight(&mut self, net: Option<&str>) -> Result<(), String> {
-        self.scene.highlighted = match net {
-            Some(net) => self.doc.net_items(net)?.into_iter().collect(),
-            None => Default::default(),
-        };
+        match net {
+            Some(net) => {
+                let lit = self.lit_by(&[net.to_owned()])?;
+                self.light(lit);
+            }
+            None => self.light(Default::default()),
+        }
         Ok(())
+    }
+    /// While a track is drawn its own net stands out, and this waits.
+    fn light(&mut self, lit: Lit) {
+        match &mut self.lit {
+            Some((_, after)) => *after = lit,
+            None => (self.scene.highlighted, self.scene.lit_nets) = lit,
+        }
+    }
+    /// What stands out for `nets`. On a board a pad does so alone, not with its whole footprint.
+    fn lit_by(&mut self, nets: &[String]) -> Result<Lit, String> {
+        if self.scene.nets.is_empty() {
+            let mut ids = HashSet::new();
+            for net in nets {
+                ids.extend(self.doc.net_items(net)?);
+            }
+            return Ok((ids, HashSet::new()));
+        }
+        Ok((HashSet::new(), nets.iter().map(|n| canvas::net_key(n)).collect()))
     }
     fn color(layers: &[LayerInfo], name: &str) -> u32 {
         layers
@@ -470,9 +496,25 @@ impl Sheet {
         let still = |line: &&[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
         self.scene.airwires = self.unrouted.iter().flat_map(|u| u.lines.iter().filter(still).copied()).collect();
     }
+    /// The nets being drawn stand out until they are done. Then what stood out before does again.
+    fn light_drawn_nets(&mut self) -> Result<(), String> {
+        let nets: Vec<String> = self.tools.drawing().into_iter().map(str::to_owned).collect();
+        if self.lit.as_ref().map_or(nets.is_empty(), |l| l.0 == nets) {
+            return Ok(());
+        }
+        let before = self.lit.take().map_or_else(|| (self.scene.highlighted.clone(), self.scene.lit_nets.clone()), |l| l.1);
+        if nets.is_empty() {
+            (self.scene.highlighted, self.scene.lit_nets) = before;
+            return Ok(());
+        }
+        (self.scene.highlighted, self.scene.lit_nets) = self.lit_by(&nets)?;
+        self.lit = Some((nets, before));
+        Ok(())
+    }
     /// Where the carried items connect, and what the drawn track still has to reach.
     fn show_guides(&mut self) -> Result<(), String> {
         self.scene.guides.clear();
+        self.light_drawn_nets()?;
         let (revision, far) = (self.doc.revision(), |a: XY, b: XY| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2));
         if let Some([dx, dy]) = self.tools.carried() {
             if !self.carried.as_ref().is_some_and(|c| c.0 == revision && c.1.iter().eq(&self.tools.selection)) {
@@ -2835,7 +2877,8 @@ impl KicadBloodPane {
             }
             HighlightSet { ids, net: None } => {
                 let sheet = sheet!();
-                sheet.scene.highlighted = sheet.resolve(ids)?.into_iter().collect();
+                let ids = sheet.resolve(ids)?.into_iter().collect();
+                sheet.light((ids, Default::default()));
                 done()
             }
             HighlightClear => {

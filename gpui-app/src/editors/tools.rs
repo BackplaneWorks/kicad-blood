@@ -578,6 +578,14 @@ impl Tools {
             _ => None,
         }
     }
+    /// The nets being drawn.
+    pub fn drawing(&self) -> Vec<&str> {
+        match &self.phase {
+            Phase::Routing { .. } => vec![&self.net],
+            Phase::Pairing { nets, .. } => nets.iter().map(String::as_str).collect(),
+            _ => vec![],
+        }
+    }
     /// While a track is drawn: its net, where it began and where it now ends.
     pub fn heading(&self) -> Option<(&str, XY, XY)> {
         let Phase::Routing { legs, .. } = &self.phase else { return None };

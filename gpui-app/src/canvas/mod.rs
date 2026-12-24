@@ -156,6 +156,8 @@ pub struct Scene {
     pub hidden: HashSet<i32>,
     /// One set of `class` bits for each item, or empty when nothing can be told apart.
     pub(crate) classes: Arc<[u16]>,
+    /// The net of each item as `net_key` has it, 0 without one, on a board.
+    pub(crate) nets: Arc<[u64]>,
     /// The classes that are not shown.
     pub veiled: u16,
     /// Connections still to be made.
@@ -164,12 +166,21 @@ pub struct Scene {
     pub guides: Vec<[XY; 2]>,
     pub selected: HashSet<u64>,
     pub highlighted: HashSet<u64>,
+    /// Nets that stand out, by `net_key`: a pad does without the rest of its footprint.
+    pub lit_nets: HashSet<u64>,
     pub markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,
     pub colors: HashMap<i32, u32>,
+}
+/// How a scene tells nets apart.
+pub fn net_key(name: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    name.hash(&mut h);
+    h.finish().max(1)
 }
 impl Scene {
     pub fn new(items: Vec<Item>) -> Self {
@@ -186,6 +197,10 @@ impl Scene {
     fn veils(&self, i: usize) -> bool {
         self.veiled != 0 && self.classes.get(i).is_some_and(|c| c & self.veiled != 0)
     }
+    fn stands_out(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|item| self.highlighted.contains(&item.id))
+            || !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
+    }
     /// Whether item `i` is on a visible layer and of a visible class.
     pub(crate) fn shows(&self, i: usize) -> bool {
         !self.veils(i) && self.items.get(i).is_some_and(|item| !self.hidden.contains(&item.layer))
@@ -195,6 +210,7 @@ impl Scene {
     /// Matching full slices guards against stale or incomplete dirty bounds.
     pub fn refresh_from(&mut self, next: Scene) {
         self.classes = next.classes.clone();
+        self.nets = next.nets.clone();
         if self.items == next.items {
             return;
         }
