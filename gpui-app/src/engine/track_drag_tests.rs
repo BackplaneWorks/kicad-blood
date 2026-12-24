@@ -75,6 +75,10 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false };
     assert_eq!(held.laid([1.5, 3.]), [[[1., 1.], [1., 2.5], [1.5, 3.]]]);
     assert_eq!(held.laid([3., 1.5]), [[[1., 1.], [1.5, 1.5], [3., 1.5]]]);
+    // One that lies on the via as a whole goes along.
+    let mut tiny = held.clone();
+    (tiny.runs[0].points, tiny.runs[0].from) = (vec![[1., 1.], [1.1, 1.1]], vec![7]);
+    assert_eq!(tiny.laid([2., 3.]), [[[2., 3.], [2.1, 3.1]]]);
 }
 
 #[test]

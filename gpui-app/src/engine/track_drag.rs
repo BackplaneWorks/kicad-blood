@@ -83,6 +83,7 @@ struct Run {
     from: Vec<u64>,
     rest: Vec<(u64, [XY; 2])>,
     /// A curved track that stays, and which way its end points. New straight ones lead on from there.
+    /// One that is itself in `from` lies on the via as a whole and moves with it.
     curve: Option<(u64, XY)>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +243,12 @@ fn run(pieces: &[Piece], stops: &HashSet<At>, from: usize) -> (Vec<XY>, Vec<usiz
     (points, all, place)
 }
 
+impl Run {
+    /// The curved track that moves with the via it lies on.
+    fn along(&self) -> Option<u64> {
+        self.curve.map(|c| c.0).filter(|id| self.from.contains(id))
+    }
+}
 impl Held {
     /// What was taken hold of.
     pub(super) fn seed(&self) -> &str {
@@ -286,7 +293,7 @@ impl Held {
             // A track that ends beside the middle of the via still does so after.
             Grip::Via { at, span: Span { size, .. }, .. } | Grip::Joint { at, size } => {
                 let along = |p: XY| nm([to[0] + p[0] - at[0], to[1] + p[1] - at[1]]);
-                if r.curve.is_none() && r.points.iter().all(|p| on_via(*p, *at, *size)) {
+                if (r.curve.is_none() || r.along().is_some()) && r.points.iter().all(|p| on_via(*p, *at, *size)) {
                     return r.points.iter().map(|p| along(*p)).collect();
                 }
                 let last = r.points.len() - 1;
@@ -376,6 +383,9 @@ impl Doc {
                 [line] => {
                     let p = line[2];
                     runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![p, p], from: vec![], rest: vec![], curve: Some((t.id, onward(line))) });
+                }
+                [line, _] if lands(m) => {
+                    runs.push(Run { net: net.into(), layer: layer.into(), width: t.width, points: vec![a, b], from: vec![t.id], rest: vec![], curve: Some((t.id, onward(line))) });
                 }
                 _ => return Err("A curved track leaves this place and comes back to it".into()),
             }
@@ -619,7 +629,7 @@ impl Doc {
             }
         }
         let mut out = lines.to_vec();
-        for (run, line) in held.runs.iter().zip(&mut out) {
+        for (run, line) in held.runs.iter().zip(&mut out).filter(|(r, _)| r.along().is_none()) {
             let mask = self.mask(&run.layer)?;
             let mut hit = vec![];
             for (i, leg) in line.windows(2).enumerate() {
@@ -804,7 +814,20 @@ impl Doc {
         if let Grip::Arc { bend, id, on } = &held.grip {
             self.bend_track(bend, *id, on, bend.through(lead.to), &mut put, &mut gone)?;
         }
+        for (run, line) in held.runs.iter().zip(&lead.runs) {
+            let Some(id) = run.along() else { continue };
+            let mut n = self.expression(self.get(id)?)?;
+            let by = [0, 1].map(|k| line.2[0][k] - run.points[0][k]);
+            for end in ["start", "mid", "end"] {
+                let p = n.xy(end).ok_or("A curved track without ends")?;
+                n.set(place(end, nm([p[0] + by[0], p[1] + by[1]])));
+            }
+            put.push(n);
+        }
         for set in if matches!(held.grip, Grip::Arc { .. }) { vec![] } else { shared(&held.runs) } {
+            if held.runs[set[0]].along().is_some() {
+                continue;
+            }
             let mut from: Vec<u64> = set.iter().flat_map(|k| &held.runs[*k].from).copied().collect();
             from.sort_unstable();
             from.dedup();
