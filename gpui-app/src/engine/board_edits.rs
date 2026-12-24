@@ -506,7 +506,7 @@ fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
 }
 
 /// A number the person typed, in mm unless it says otherwise.
-fn length(value: &str) -> R<f64> {
+pub fn length(value: &str) -> R<f64> {
     let v = value.trim();
     let (n, unit) = v.split_at(v.find(|c: char| c.is_ascii_alphabetic() || c == '"').unwrap_or(v.len()));
     let n: f64 = n.trim().parse().map_err(|_| format!("{value} is not a length"))?;

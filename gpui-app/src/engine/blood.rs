@@ -18,7 +18,8 @@ mod placement;
 mod board_edits;
 #[path = "fill.rs"]
 mod fill;
-pub use fill::{Fill, Filled};
+pub use board_edits::length;
+pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
 pub(super) type R<T> = Result<T, String>;
 type Raw = kicad_scene_Item;
@@ -426,6 +427,21 @@ impl Doc {
                     }
                 }
                 k => return Err(format!("Unsupported Blood primitive {k}")),
+            }
+        }
+        if info.kind == KB_DOC_BOARD {
+            // Planes and inner tracks lie as they do in the board, seen from the front.
+            let depth: HashMap<i32, usize> = self.layers.iter().filter(|l| l.copper).map(|l| {
+                let name = l.name.as_str();
+                let inner = name.strip_prefix("In").and_then(|n| n.strip_suffix(".Cu")).and_then(|n| n.parse().ok());
+                (l.id, match name {
+                    "F.Cu" => 0,
+                    "B.Cu" => usize::MAX,
+                    _ => inner.unwrap_or(usize::MAX - 1),
+                })
+            }).collect();
+            for pass in &mut passes[..3] {
+                pass.sort_by_key(|i| std::cmp::Reverse(depth.get(&i.layer).copied().unwrap_or(0)));
             }
         }
         let mut out = Vec::with_capacity(passes.iter().map(Vec::len).sum());

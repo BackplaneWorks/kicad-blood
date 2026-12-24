@@ -92,7 +92,12 @@ pub enum ToolKind {
     RouteTrack,
     PlaceVia,
     DrawZone,
+    RuleArea,
+    FillZones,
     DrawGraphic,
+    PlaceText,
+    Duplicate,
+    Properties,
     Measure,
 }
 
@@ -113,6 +118,11 @@ impl ToolKind {
             Self::RouteTrack => Icon::RouteTrack,
             Self::PlaceVia => Icon::Via,
             Self::DrawZone => Icon::Zone,
+            Self::RuleArea => Icon::Keepout,
+            Self::FillZones => Icon::ZoneFill,
+            Self::PlaceText => Icon::Text,
+            Self::Duplicate => Icon::Duplicate,
+            Self::Properties => Icon::Properties,
             Self::DrawGraphic => Icon::Line,
             Self::Measure => Icon::Measure,
         }
@@ -134,6 +144,11 @@ impl ToolKind {
             Self::RouteTrack => "Route Track",
             Self::PlaceVia => "Place Via",
             Self::DrawZone => "Add Copper Zone",
+            Self::RuleArea => "Add Rule Area (Keepout)",
+            Self::FillZones => "Fill All Zones",
+            Self::PlaceText => "Place Text",
+            Self::Duplicate => "Duplicate",
+            Self::Properties => "Edit Properties",
             Self::DrawGraphic => "Draw Graphic",
             Self::Measure => "Measure Ruler",
         }
@@ -155,17 +170,26 @@ impl ToolKind {
             Self::RouteTrack => "Rte",
             Self::PlaceVia => "Via",
             Self::DrawZone => "Zne",
+            Self::RuleArea => "Kpt",
+            Self::FillZones => "Fil",
+            Self::PlaceText => "Txt",
+            Self::Duplicate => "Dup",
+            Self::Properties => "Prp",
             Self::DrawGraphic => "Gfx",
             Self::Measure => "Msr",
         }
     }
 
-    pub fn hotkey(self) -> &'static str {
+    /// Its key in `mode`; the schematic and board editors differ as KiCad's do.
+    pub fn hotkey(self, mode: EditorMode) -> &'static str {
+        let sheet = matches!(mode, EditorMode::Schematic | EditorMode::Symbol);
         match self {
             Self::Select => "Esc",
             Self::Move => "M",
+            Self::Drag if sheet => "G",
             Self::Drag => "D",
             Self::Rotate => "R",
+            Self::Flip if sheet => "X",
             Self::Flip => "F",
             Self::Delete => "Del",
             Self::PlaceSymbol | Self::PlaceFootprint => "A",
@@ -175,8 +199,14 @@ impl ToolKind {
             Self::RouteTrack => "X",
             Self::PlaceVia => "V",
             Self::DrawZone => "Shift+Z",
-            Self::DrawGraphic => "G",
-            Self::Measure => "C+S+M",
+            Self::RuleArea => "Ctrl+Shift+K",
+            Self::FillZones => "B",
+            Self::DrawGraphic => "Ctrl+Shift+L",
+            Self::PlaceText if sheet => "T",
+            Self::PlaceText => "Ctrl+Shift+T",
+            Self::Duplicate => "Ctrl+D",
+            Self::Properties => "E",
+            Self::Measure => "Ctrl+Shift+M",
         }
     }
 
@@ -184,9 +214,9 @@ impl ToolKind {
         match self {
             Self::Select => "Select (Esc) · Click or drag marquee",
             Self::Move => "Move (M) · Click to place",
-            Self::Drag => "Drag (D) · Keep connected wires/tracks attached",
+            Self::Drag => "Drag · Keep connected wires/tracks attached",
             Self::Rotate => "Rotate (R) · 90° CCW",
-            Self::Flip => "Flip (F) · Swap front/back layer",
+            Self::Flip => "Flip · Other side of the board, or mirror a symbol",
             Self::Delete => "Delete (Del) · Click item to remove",
             Self::PlaceSymbol => "Place Symbol (A) · Click to place",
             Self::PlaceFootprint => "Place Footprint (A) · Click to place",
@@ -196,7 +226,12 @@ impl ToolKind {
             Self::RouteTrack => "Route Track (X) · Click pad, V for via, Esc to cancel",
             Self::PlaceVia => "Place Via (V) · Click to drop through-via",
             Self::DrawZone => "Copper Zone (Shift+Z) · Click outline vertices",
-            Self::DrawGraphic => "Graphic (G) · Draw line/rect on active layer",
+            Self::RuleArea => "Rule Area (Ctrl+Shift+K) · Click outline vertices",
+            Self::FillZones => "Fill Zones (B)",
+            Self::PlaceText => "Text · Click to place",
+            Self::Duplicate => "Duplicate (Ctrl+D) · Click to place the copy",
+            Self::Properties => "Properties (E)",
+            Self::DrawGraphic => "Graphic (Ctrl+Shift+L) · Choose a shape above, then click",
             Self::Measure => "Measure · Click two points",
         }
     }
@@ -209,11 +244,15 @@ impl ToolKind {
                 Self::Wire,
                 Self::Bus,
                 Self::Label,
+                Self::DrawGraphic,
+                Self::PlaceText,
                 Self::Move,
                 Self::Drag,
+                Self::Duplicate,
                 Self::Rotate,
+                Self::Flip,
                 Self::Delete,
-                Self::DrawGraphic,
+                Self::Properties,
             ],
             EditorMode::Pcb | EditorMode::Footprint => &[
                 Self::Select,
@@ -221,12 +260,17 @@ impl ToolKind {
                 Self::PlaceVia,
                 Self::PlaceFootprint,
                 Self::DrawZone,
+                Self::RuleArea,
+                Self::FillZones,
+                Self::DrawGraphic,
+                Self::PlaceText,
                 Self::Move,
                 Self::Drag,
+                Self::Duplicate,
                 Self::Rotate,
                 Self::Flip,
                 Self::Delete,
-                Self::DrawGraphic,
+                Self::Properties,
                 Self::Measure,
             ],
             EditorMode::Project | EditorMode::Viewer3D => &[Self::Select],
@@ -590,7 +634,7 @@ pub fn render_tool_rail(
                 .border_l_2()
                 .border_color(if active { theme.accent() } else { theme.panel() })
                 .hover(|s| s.bg(theme.hover()))
-                .tooltip(tooltip(tool.label(), Some(tool.hotkey()), t))
+                .tooltip(tooltip(tool.label(), Some(tool.hotkey(state.mode)), t))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SelectTool(tool), window, cx);
                 })
@@ -606,7 +650,7 @@ pub fn render_tool_rail(
                         } else {
                             theme.faint()
                         })
-                        .child(tool.hotkey()),
+                        .child(tool.hotkey(state.mode).replace("Ctrl+", "^").replace("Shift+", "⇧")),
                 ),
         );
     }

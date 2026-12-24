@@ -5,13 +5,19 @@ use super::*;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
+
+/// The refusal when the board is no longer the one that was poured.
+pub const STALE: &str = "The board changed while its zones were being filled. Fill them again";
 
 /// A board to be poured, detached from the document it came from.
 pub struct Fill {
     text: Vec<u8>,
     layers: Vec<String>,
     revision: u64,
+    /// The project's settings and custom rules, which set the clearances.
+    project: Option<String>,
+    dru: Option<String>,
 }
 type Pour = Vec<Vec<[i64; 2]>>;
 /// Every zone's copper, by UUID and layer.
@@ -19,6 +25,8 @@ pub struct Filled {
     revision: u64,
     zones: BTreeMap<String, BTreeMap<usize, Pour>>,
     layers: Vec<String>,
+    /// The project's rules were applied to every zone.
+    pub ruled: bool,
 }
 
 /// A private copy of the board.
@@ -79,6 +87,7 @@ impl Fill {
             return Err("The board has no copper zones".into());
         }
         let next = AtomicUsize::new(0);
+        let ruled = AtomicBool::new(self.project.is_some());
         let zones = Mutex::new(BTreeMap::<String, BTreeMap<usize, Pour>>::new());
         // Leave the person's machine some room.
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 12).min(jobs.len());
@@ -88,11 +97,20 @@ impl Fill {
                     s.spawn(|| -> R<()> {
                         while let Some(&(l, zone)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let (copy, revision, _) = &copies[l];
-                            let request = json!({ "base_seq": revision, "layer": self.layers[l], "uuids": [zone] });
+                            let mut request = json!({ "base_seq": revision, "layer": self.layers[l], "uuids": [zone] });
+                            if let Some(project) = &self.project {
+                                request["project"] = json!(project);
+                            }
+                            if let Some(dru) = &self.dru {
+                                request["dru"] = json!(dru);
+                            }
                             let reply = copy.ask("RefillZones", &request, 8 << 20).map_err(|e| {
                                 next.store(jobs.len(), Ordering::Relaxed);
                                 format!("{} on {}: {e}", zone, self.layers[l])
                             })?;
+                            if reply["rules"] != true {
+                                ruled.store(false, Ordering::Relaxed);
+                            }
                             let rings: Pour = reply["rings"][0]
                                 .as_array()
                                 .into_iter()
@@ -108,7 +126,7 @@ impl Fill {
                 .collect();
             all.into_iter().try_for_each(|t| t.join().map_err(|_| "Filling failed unexpectedly".to_string())?)
         })?;
-        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers })
+        Ok(Filled { revision: self.revision, zones: zones.into_inner().unwrap(), layers: self.layers, ruled: ruled.into_inner() })
     }
 }
 
@@ -118,11 +136,11 @@ impl Doc {
             return Err("Only a board has zones".into());
         }
         let layers = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
-        Ok(Fill { text: self.render()?, layers, revision: self.rev })
+        Ok(Fill { text: self.render()?, layers, revision: self.rev, project: None, dru: None })
     }
     pub(super) fn install_fill(&mut self, actor: &str, filled: &Filled) -> R<Vec<u64>> {
         if filled.revision != self.rev {
-            return Err("The board changed while its zones were being filled. Fill them again".into());
+            return Err(STALE.into());
         }
         let mut batch = Batch::default();
         for (uuid, layers) in &filled.zones {
@@ -163,7 +181,10 @@ impl Document {
     /// Pour the zones away from the document: `run` the result on another thread, then `finish_fill`.
     pub fn start_fill(&mut self) -> Result<Fill, String> {
         let _turn = self.turn()?;
-        self.engine.start_fill()
+        let mut fill = self.engine.start_fill()?;
+        let beside = |e| std::fs::read_to_string(self.path.with_extension(e)).ok();
+        (fill.project, fill.dru) = (beside("kicad_pro"), beside("kicad_dru"));
+        Ok(fill)
     }
     pub fn finish_fill(&mut self, actor: Option<&str>, filled: Filled) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
