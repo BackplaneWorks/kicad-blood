@@ -42,7 +42,7 @@ priv fn ring_of_pad(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
 priv fn united_ring(b: pcbnew.board.Board, i: u64, twins: [u64], layer: u64) -> i64 {
     let it = b.items[i]
     let error = b.setup.max_error
-    let rings = pad_outline(b, i, layer)
+    let rings = pad_outline(b, i, layer, b.setup.max_error)
     if !twins.is_empty() {
         let holes: Vec<Vec<pcbnew.polygon.Point>> = []
         for t in twins {
@@ -52,7 +52,7 @@ priv fn united_ring(b: pcbnew.board.Board, i: u64, twins: [u64], layer: u64) -> 
             if sp.len == 1 && b.geo.prims[sp.first].fill || sp.len == 1 && b.geo.prims[sp.first].len < 3 {
                 rings.push(turned(points_of(pcbnew.outgrow.ring(b.geo, b.geo.prims[sp.first], 0, error))))
             } else {
-                for ring in pcbnew.polygon.inflate(pad_outline(b, t, layer), error, error, .Round, true) { rings.push(ring.clone()) }
+                for ring in pcbnew.polygon.inflate(pad_outline(b, t, layer, b.setup.max_error), error, error, .Round, true) { rings.push(ring.clone()) }
             }
             if o.hr > 0 { holes.push(turned(sliver_stroke(o.ha, o.hb, o.hr, error))) }
         }
@@ -133,11 +133,21 @@ priv fn turned(move ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point
 }
 
 /// The polygon KiCad draws for a pad, curves inside the true shape.
-priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew.polygon.Point>> {
+priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    outline_of(b, i, copper_of(b, i, layer), error)
+}
+
+/// The same for the pad or drawing `i`, of which `sp` is the copper.
+priv fn outline_of(b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
     let it = b.items[i]
-    let sp = copper_of(b, i, layer)
-    let error = b.setup.max_error
-    let whole = b.pads[it.sub].shape != .Custom
+    if it.kind == .Shape && sp.len == 1 {
+        let own = curved(b, i, b.geo.prims[sp.first].r, error)
+        if !own.is_empty() { return own }
+    }
+    let pad = it.kind == .Pad
+    let whole = pad && b.pads[it.sub].shape != .Custom
+    // What a custom pad draws is laid out before the pad is turned.
+    let spin = if pad && !whole { it.deg } else { 0.0 }
     // Plain pads take at least 16 corners for a circle.
     let least: i64 = if whole { 16 } else { 0 }
     let out: Vec<Vec<pcbnew.polygon.Point>> = []
@@ -168,7 +178,7 @@ priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew
             continue
         }
         if q.len == 1 {
-            out.push(turned(spun_disc(ps[0], q.r, error, least, if whole { 0.0 } else { it.deg })))
+            out.push(turned(spun_disc(ps[0], q.r, error, least, spin)))
             continue
         }
         if q.bow != pcbnew.geom.NONE {
@@ -178,16 +188,16 @@ priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew
                 continue
             }
             let r = pcbnew.geom.round(w.r)
-            out.push(turned(spun_disc(w.c, r + q.r, error, 0, it.deg)))
+            out.push(turned(spun_disc(w.c, r + q.r, error, 0, spin)))
             if r > q.r {
                 let n = (pcbnew.outgrow.chords(r - q.r, error) + 7) / 8 * 8
-                cuts.push(turned(spun_disc(w.c, r - q.r + pcbnew.outgrow.lift(r - q.r, n), error, n, it.deg)))
+                cuts.push(turned(spun_disc(w.c, r - q.r + pcbnew.outgrow.lift(r - q.r, n), error, n, spin)))
             }
             continue
         }
         if q.closed && q.fill {
             if q.r > 0 && !square(ps) {
-                for ring in pcbnew.polygon.inflate([turned(points_of(ps))], q.r, error, .Round, false) { out.push(ring.clone()) }
+                for ring in pcbnew.polygon.inflate([turned(points_of(ps))], q.r, error, .Round, true) { out.push(ring.clone()) }
                 continue
             }
             out.push(turned(points_of(ps)))
@@ -198,6 +208,63 @@ priv fn pad_outline(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<Vec<pcbnew
     }
     if out.len() == 1 && cuts.is_empty() { return out }
     pcbnew.polygon.boolean(out, cuts, .Difference)
+}
+
+/// Curves, ellipses and rounded boxes, which KiCad lays out anew for the error asked for. Nothing for other drawings.
+priv fn curved(b: pcbnew.board.Board, i: u64, r: i64, error: i64) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = b.items[i]
+    let sh = b.shapes[it.sub]
+    let out: Vec<Vec<pcbnew.polygon.Point>> = []
+    if sh.form == .Rect && sh.radius > 0 {
+        // Off the axes or scaled askew it is a polygon already.
+        if it.fp != NONE {
+            let f = b.fps[it.fp]
+            let quarter = b.items[f.item].deg / 90.0
+            if f.sx != 1.0 || f.sy != 1.0 || quarter != std.f64.floor(quarter) { return out }
+        }
+        let w = it.end.x - it.at.x
+        let h = it.end.y - it.at.y
+        let c = pcbnew.geom.mid(it.at, it.end)
+        if sh.filled {
+            let ring = pcbnew.board.soft_box(w + 2 * r, h + 2 * r, sh.radius + r, 0, [false, false, false, false], error)
+            let path: Vec<pcbnew.geom.P> = []
+            for p in ring { path.push(pcbnew.geom.add(c, p)) }
+            out.push(turned(points_of(path)))
+            return out
+        }
+        let q = sh.radius
+        let hubs = [pcbnew.geom.pt(it.at.x + q, it.at.y + q), pcbnew.geom.pt(it.end.x - q, it.at.y + q), pcbnew.geom.pt(it.end.x - q, it.end.y - q), pcbnew.geom.pt(it.at.x + q, it.end.y - q)]
+        let arms = [pcbnew.geom.pt(-q, 0), pcbnew.geom.pt(0, -q), pcbnew.geom.pt(q, 0), pcbnew.geom.pt(0, q)]
+        for k in 0..4 {
+            let from = pcbnew.geom.add(hubs[k], arms[k])
+            let to = pcbnew.geom.add(hubs[k], arms[(k + 1) % 4])
+            let mid = pcbnew.geom.add(hubs[k], pcbnew.geom.rotate(arms[k], -45.0))
+            out.push(turned(stroked_arc(from, mid, to, r, error.to_f64())))
+            let next = pcbnew.geom.add(hubs[(k + 1) % 4], arms[(k + 1) % 4])
+            if next != to { out.push(turned(sliver_stroke(to, next, r, error))) }
+        }
+        return out
+    }
+    if sh.stored_mid is .Some(m) {
+        out.push(turned(stroked_arc(it.at, m, it.end, r, error.to_f64())))
+        return out
+    }
+    let path: Vec<pcbnew.geom.P> = []
+    if sh.oval != NONE {
+        path = b.ovals[sh.oval].points(error.to_f64())
+    } else if sh.bezier != NONE {
+        let q = b.beziers[sh.bezier]
+        path = pcbnew.bezier.points(q[0], q[1], q[2], q[3], error.to_f64())
+    } else { return out }
+    if sh.filled {
+        let ring = turned(points_of(path))
+        if r == 0 { out.push(move ring) } else {
+            for p in pcbnew.polygon.inflate([move ring], r, error, .Round, true) { out.push(p.clone()) }
+        }
+        return out
+    }
+    for k in 1..path.len() { out.push(turned(sliver_stroke(path[k - 1], path[k], r, error))) }
+    out
 }
 
 /// A disc whose corners were laid down before the pad was turned.

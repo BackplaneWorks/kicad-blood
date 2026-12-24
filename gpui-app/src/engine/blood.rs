@@ -1863,3 +1863,20 @@ fn real_sheets() {
     }
     assert!(count > 0);
 }
+
+impl Document {
+    /// Render a transient sheet without registering a second live editor or
+    /// changing the selection, revision or history of the editable document.
+    pub(crate) fn preview_sheet(text: &str, folder: &Path, project: &str, path: &str) -> R<Scene> {
+        let a = library()?;
+        let mut h = 0;
+        status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
+        let mut doc = Doc::default();
+        doc.h = h;
+        doc.folder = folder.into();
+        doc.project = project.into();
+        doc.here = Some((project.into(), path.into()));
+        doc.refresh()?;
+        doc.scene()
+    }
+}

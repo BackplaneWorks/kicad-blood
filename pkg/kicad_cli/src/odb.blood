@@ -1981,22 +1981,23 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
     }
 }
 
+// The EDA layer table indexes referenced features only. Unused copper
+// and empty through-drill placeholders still belong in the matrix.
+priv fn eda_layer(mut ids: Map<str, u64>, mut names: Vec<str>, board: kicad_cli.model.BoardModel, key: str) -> u64 {
+    if ids.lookup(key) is .Some(i) { return i }
+    let i = names.len()
+    ids.insert(key.clone(), i)
+    names.push(if key.ends_with(".Cu") { copper_name(board, key) } else { key.clone() })
+    i
+}
+
 priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties: [Tie], hidden: Set<str>, drills: [DrillLayer]) -> (str,str) {
     let b = std.bytes.Bytes.with_capacity(65536)
     b.push_str("HDR KiCad EDA 10.99.0-bp.17.4\nUNITS=MM\nLYR")
     let lyr_names: Vec<str> = []
     let lyr_idx: Map<str, u64> = Map.new()
-    for c in cu_layers {
-        let oname = copper_name(board, c)
-        let id = lyr_names.len()
-        lyr_idx.insert(c.clone(), id)
-        lyr_names.push(oname)
-    }
-    let drill_idx = lyr_names.len()
     let holes: Vec<u64> = []
-    for layer in drills { lyr_names.push(layer.name.clone()); holes.push(0) }
-    for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
-    b.push_str("\n")
+    for _ in drills { holes.push(0) }
 
     let (net_names, net_id) = collect_all_nets(board)
     let n_nets = net_names.len()
@@ -2008,6 +2009,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // Plated drill files instead enumerate pads before vias.
     let next: Vec<u64> = []
     for _ in cu_layers { next.push(0) }
+    // Drill IDs can precede copper IDs in the shared EDA layer table.
+    for _ in drills { next.push(0) }
     let hole: u64 = 0
     for fp in board.footprints {
         for pad in fp.pads {
@@ -2017,13 +2020,13 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // Segments & arcs
     for seg in board.segments {
         let nid = net_id.lookup(seg.net) ?? 0
-        let li = lyr_idx.lookup(seg.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, seg.layer)
         net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
         next[li] += 1
     }
     for arc in board.arcs {
         let nid = net_id.lookup(arc.net) ?? 0
-        let li = lyr_idx.lookup(arc.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, arc.layer)
         net_lines[nid].push("SNT TRC\nFID C $li ${next[li]}\n")
         next[li] += 1
     }
@@ -2033,7 +2036,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
         net_lines[nid].push("SNT VIA\n")
         for c in cu_layers {
             if !via_ring(board, v, c) { continue }
-            let li = lyr_idx.lookup(c) ?? 0
+            let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
             net_lines[nid].push("FID C $li ${next[li]}\n")
             next[li] += 1
         }
@@ -2042,7 +2045,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             if drills[i].first == lo && drills[i].last == hi {
                 if drills[i].treatment == "filling" && !v.filling { continue }
                 if drills[i].treatment == "capping" && !v.capping { continue }
-                net_lines[nid].push("FID H ${drill_idx + i} ${holes[i]}\n")
+                let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[i].name)
+                net_lines[nid].push("FID H $li ${holes[i]}\n")
                 holes[i] += 1
             }
         }
@@ -2066,7 +2070,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             net_lines[nid].push("SNT TOP $side_ch $cmp_i $pin_i\n")
             for c in cu_layers {
                 if pad_on_layer(pad, c) {
-                    let li = lyr_idx.lookup(c) ?? 0
+                    let li = eda_layer(mut lyr_idx, mut lyr_names, board, c)
                     let n_feats: u64 = if pad.shape == "custom" {
                         let cnt: u64 = 0
                         for ring in kicad_cli.ipc2581.custom_pad_paths(pad, 0) {
@@ -2081,7 +2085,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
                 }
             }
             if pad.drill_nm > 0 {
-                net_lines[nid].push("FID H $drill_idx $hole\n")
+                let li = eda_layer(mut lyr_idx, mut lyr_names, board, drills[0].name)
+                net_lines[nid].push("FID H $li $hole\n")
                 hole += 1
             }
             pin_i += 1
@@ -2091,7 +2096,7 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // First compute each ZoneFill polygon's feature index in order of board.zones (matching build_copper_features).
     let zf_fids: Vec<(u64, str, u64, u64)> = []
     for z in board.zones {
-        let li = lyr_idx.lookup(z.layer) ?? 0
+        let li = eda_layer(mut lyr_idx, mut lyr_names, board, z.layer)
         for poly in z.polys {
             if poly.len() < 3 { continue }
             zf_fids.push((z.zone_idx, z.layer.clone(), li, next[li]))
@@ -2107,6 +2112,9 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
             }
         }
     }
+    for tie in ties { let _ = eda_layer(mut lyr_idx, mut lyr_names, board, tie.layer) }
+    for ln in lyr_names { b.push_str(" "); b.push_str(ln) }
+    b.push_str("\n")
     for i in 0..n_nets {
         b.push_str("NET "); b.push_str(net_names[i]); b.push_str(" ;;;;ID="); b.push_u64(i + 1); b.push_str("\n")
         for line in net_lines[i] { b.push_str(line) }

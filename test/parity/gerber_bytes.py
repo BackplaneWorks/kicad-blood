@@ -20,7 +20,8 @@ DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos
 OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
 MOST = 20_000_000
 QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_via', 'stonehenge',
-      '../eeschema/spice_netlists/parallel_caps/parallel_caps')
+      '../eeschema/spice_netlists/parallel_caps/parallel_caps',
+      '../eeschema/netlists/legacy_power4/legacy_power4')
 OPTIONS = [
     ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
     ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],

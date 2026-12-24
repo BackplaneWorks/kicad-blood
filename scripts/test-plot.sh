@@ -14,6 +14,12 @@ fi
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" "${CASES[@]}"
 # The assembly drawings: sketched pads, crossed-out parts, fitted to the page and mirrored.
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom pcb-pdf-numbers
+# KiCad's own boards: fully round boxes, an empty board, and parts to cross out that have no courtyard.
+ref=$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")/.ref/Backplane_KiCad
+if [ -d "$ref" ]; then
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-bottom "$ref/qa/data/pcbnew/issue24875_fullround/issue24875_fullround"
+    python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom "$ref/qa/data/eeschema/spice_netlists/cmos_not/cmos_not" "$ref/demos/openair-max/One-Air-Max"
+fi
 # A board whose font is not installed: the letters it stores, with a warning, same as with the font.
 # Only the font is hidden; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

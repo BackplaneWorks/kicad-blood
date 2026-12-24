@@ -158,6 +158,13 @@ pub struct Zone {
     pub hatch_smoothing_value: f64 = 0.0
     pub hatch_border_min: bool = false
     pub hatch_min_hole_area: f64 = 0.3
+    /// Copper thieving: 1 dots, 2 squares, 3 hatch.
+    pub thieving_pattern: i64 = 1
+    pub thieving_size: i64 = 500000
+    pub thieving_gap: i64 = 1000000
+    pub thieving_width: i64 = 300000
+    pub thieving_stagger: bool = false
+    pub thieving_orientation: f64 = 0.0
 }
 
 pub struct Text {
@@ -203,6 +210,10 @@ pub struct Shape {
     pub radius: i64 = 0
     /// Index into `Board.ovals` for ellipses and parts of them, or `NONE`. Their middle is in `mid`.
     pub oval: u64 = NONE
+    /// Index into `Board.beziers`, or `NONE`.
+    pub bezier: u64 = NONE
+    /// The middle of an arc as the file has it. KiCad outlines the arc through it, whichever way it sweeps.
+    pub stored_mid: Option<pcbnew.geom.P> = .None
 }
 
 pub struct Footprint {
@@ -237,6 +248,7 @@ pub struct Group {
     pub tuning: bool = false
     pub members: Vec<str>
     pub stack_item: u64 = NONE
+    pub stack_origin_only: bool = false
     pub start_layer: u64 = NO_LAYER
     pub end_layer: u64 = NO_LAYER
     /// The item of a via stitching area, with its net and outline.
@@ -322,6 +334,7 @@ pub struct Board {
     pub texts: Vec<Text>
     pub shapes: Vec<Shape>
     pub ovals: Vec<pcbnew.ellipse.Ellipse> = []
+    pub beziers: Vec<[pcbnew.geom.P; 4]> = []
     pub fps: Vec<Footprint>
     pub chain_ends: Map<str, Vec<str>> = Map.new()
     pub nets: Vec<Net>
@@ -1386,11 +1399,12 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             let _ = b.geo.arc(q[0], q[1], q[2], r)
             return (Shape { form: .Arc }, a, e, q[1])
         }
-        let m = drawn_mid(a, place(f, point(d, kid(d, i, "mid"))), e)
+        let stored = place(f, point(d, kid(d, i, "mid")))
+        let m = drawn_mid(a, stored, e)
         // KiCad turns its ends round when it sweeps the other way, and measures from the ends in that order.
         let back = if pcbnew.geom.arc_center(a, m, e) is .Some(c) { pcbnew.geom.arc_sweep(a, m, e, c.0) < 0.0 } else { false }
         let _ = if back { b.geo.drawn_arc(e, m, a, r) } else { b.geo.drawn_arc(a, m, e, r) }
-        return (Shape { form: .Arc }, a, e, m)
+        return (Shape { form: .Arc, stored_mid: .Some(stored) }, a, e, m)
     }
     if h.ends_with("_circle") {
         let c = place(f, point(d, kid(d, i, "center")))
@@ -1464,15 +1478,19 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
     }
     let pts = poly_points(d, i)
     let first = b.geo.pts.len()
+    let id = NONE
     if pts.len() == 4 {
-        for p in pcbnew.bezier.points(place(f, pts[0]), place(f, pts[1]), place(f, pts[2]), place(f, pts[3])) { b.geo.pts.push(p) }
+        let q = [place(f, pts[0]), place(f, pts[1]), place(f, pts[2]), place(f, pts[3])]
+        for p in pcbnew.bezier.points(q[0], q[1], q[2], q[3]) { b.geo.pts.push(p) }
+        id = b.beziers.len()
+        b.beziers.push(q)
     } else {
         b.geo.pts.push(f.at)
     }
     let s = b.geo.pts[first]
     let z = b.geo.pts[b.geo.pts.len() - 1]
     let _ = b.geo.seal(first, r, false, false)
-    (Shape { form: .Curve }, s, z, s)
+    (Shape { form: .Curve, bezier: id }, s, z, s)
 }
 
 priv fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
@@ -1943,6 +1961,13 @@ priv fn hatch_offsets(d: Doc, i: u64) -> Vec<(u64, pcbnew.geom.P)> {
     offsets
 }
 
+/// The one layer that a copper thieving zone keeps: the first from the top.
+priv fn topmost(mask: u64) -> u64 {
+    if has(mask, F_CU) { return bit(F_CU) }
+    for i in B_CU + 1..64 { if has(mask & ALL_CU, i) { return bit(i) } }
+    if has(mask, B_CU) { bit(B_CU) } else { mask }
+}
+
 priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = listed(.Zone, d, i)
     it.fp = f.fp
@@ -1999,6 +2024,27 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         if iam != NONE {
             let mm2 = std.num.parse_f64(raw(d, iam)) ?? 0.0
             if mm2 > 0.0 { z.island_area_min = pcbnew.geom.round(mm2 * 1.0e12) }
+        }
+        if z.thieving {
+            // Dummy copper: no net, and one layer only.
+            it.net = 0
+            it.layers = topmost(it.layers)
+            z.hatch_offsets = hatch_offsets(d, i)
+            z.thieving_width = std.num.max(z.thieving_width, z.min_thickness)
+            let th = kid(d, fl, "thieving")
+            if th != NONE {
+                let kind = string(d, th, "type")
+                z.thieving_pattern = if kind == "squares" { 2 } else if kind == "hatch" { 3 } else { 1 }
+                let size = length(d, th, "size")
+                let gap = length(d, th, "gap")
+                let width = length(d, th, "width")
+                if size > 0 { z.thieving_size = size }
+                if gap > 0 { z.thieving_gap = gap }
+                if width > 0 { z.thieving_width = width }
+                z.thieving_stagger = string(d, th, "stagger") == "yes"
+                let turn = kid_arg(d, th, "orientation")
+                if turn != NONE { z.thieving_orientation = std.num.parse_f64(raw(d, turn)) ?? 0.0 }
+            }
         }
         if z.hatch_mode {
             z.hatch_offsets = hatch_offsets(d, i)
@@ -2391,7 +2437,11 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                         g.net = string(d, j, "net_name")
                         let ring = kid(d, j, "outline")
                         if ring != NONE { g.outline = poly_points(d, ring) }
-                    } else { g.stack_item = put(mut b, move it) }
+                    } else {
+                        it.locked = flag(d,j,"locked")
+                        g.stack_origin_only = origin != NONE && kid(d,origin,"xy") != NONE && kid(d,j,"hops") == NONE
+                        g.stack_item = put(mut b, move it)
+                    }
                     g.start_layer = layer_id(string(d, j, "start_layer"))
                     g.end_layer = layer_id(string(d, j, "end_layer"))
                 }
