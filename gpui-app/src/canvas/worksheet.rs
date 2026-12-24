@@ -180,19 +180,19 @@ impl Scene {
         ) else {
             return;
         };
-        if source.instance == node.instance_path {
+        let (count, path) = (tree.count().to_string(), tree.name_path(&node.instance_path));
+        let shown = &source.layout;
+        if source.instance == node.instance_path && (&shown.page, &shown.count, &shown.path) == (&node.page, &count, &path) {
             return;
         }
         let source = std::sync::Arc::make_mut(source);
         source.instance.clone_from(&node.instance_path);
         let mut layout = (*source.layout).clone();
-        layout.page = node.page.map(|n| n.to_string()).unwrap_or_default();
-        layout.count = tree.nodes.len().to_string();
-        layout.path = "/".to_owned();
-        for part in tree.breadcrumbs(&node.instance_path).into_iter().skip(1) {
-            layout.path.push_str(&part.name);
-            layout.path.push('/');
-        }
+        layout.page.clone_from(&node.page);
+        layout.count = count;
+        layout.path = path;
+        layout.variables.insert("SHEETNAME".into(), node.name.clone());
+        source.layout = std::sync::Arc::new(layout.clone());
         let settings = source.settings.clone();
         layout.draw(self, &settings, true);
     }
