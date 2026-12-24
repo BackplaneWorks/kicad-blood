@@ -57,7 +57,7 @@ impl Review {
 }
 
 /// Words on lines of at most `max` characters.
-fn wrap(text: &str, max: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, max: usize) -> Vec<String> {
     let mut lines: Vec<String> = vec![];
     for word in text.split_whitespace() {
         let mut word: String = word.chars().filter(|c| !c.is_control()).collect();

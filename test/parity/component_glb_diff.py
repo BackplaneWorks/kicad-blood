@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare component-only GLBs by reference, placement, world bounds and triangle count.
+"""Compare components in GLBs by reference, placement, world bounds and triangle count.
 With --surfaces, check oriented triangles and coplanar retriangulation within 0.1 µm (SciPy).
 
 With --materials, group by material, allowing one float32 ULP per PBR channel.
-Usage: component_glb_diff.py BLOOD_CLI [--surfaces|--materials] [FCC|FM1|QPP ...]
+With --combined, also compare the substrate bounds and signed volume in world space.
+Usage: component_glb_diff.py BLOOD_CLI [--combined] [--drill-origin] [--surfaces|--materials] [FCC|FM1|QPP ...]
 The KiCad bridge is disabled. A match is necessary but insufficient for surface
 parity. Box detection recognizes the current Blood fallback vertex layout.
 """
@@ -60,7 +61,12 @@ def appearance(material):
             material.get("alphaMode", "OPAQUE"), material.get("doubleSided", False))
 
 
-def parts(path, surfaces=False, materials=False):
+def board_label(name):
+    # OCCT emits an unnamed assembly label, Blood emits a named mesh.
+    return name == "PCB" or name.startswith("=>[")
+
+
+def parts(path, surfaces=False, materials=False, combined=False):
     data = path.read_bytes()
     magic, version, size, n, kind = struct.unpack_from("<4sIII4s", data)
     assert (magic, version, size, kind) == (b"glTF", 2, len(data), b"JSON")
@@ -116,7 +122,7 @@ def parts(path, surfaces=False, materials=False):
             bounds = np.stack([points.min(axis=0), points.max(axis=0)])
             other = sum(len(p) for p, n, _, _, _ in primitives if not n)
             surface = lines = None
-            if surfaces:
+            if surfaces or (combined and board_label(node["name"])):
                 groups = defaultdict(list)
                 for p, _, _, mode, key in primitives:
                     groups[mode, key].append(p)
@@ -299,21 +305,44 @@ def compare(board, ref, got):
     return total == actual == matched
 
 
-def run(board, cli, surfaces=False, materials=False):
+def substrate(scene):
+    keys = [key for key in scene if board_label(key)]
+    assert len(keys) == 1, ("expected one substrate", keys)
+    body, = scene.pop(keys[0])
+    faces = np.concatenate(list(body.surface.values()))
+    a, b, c = faces.transpose(1, 0, 2)
+    volume = np.einsum("ij,ij->", a, np.cross(b-a, c-a)) / 6
+    assert volume > 0 and np.isfinite(volume)
+    return body.bounds, volume
+
+
+def run(board, cli, surfaces=False, materials=False, combined=False, drill_origin=False):
     env = dict(os.environ)
     env.pop("BLOOD_KICAD_BRIDGE", None)
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
     env.setdefault("KICAD10_3DMODEL_DIR", str(ORACLE.parent.parent / "share/kicad/3dmodels"))
     with tempfile.TemporaryDirectory() as tmp:
         files = []
+        bodies = []
+        options = [] if combined else ["--no-board-body"]
+        if drill_origin:
+            options.append("--drill-origin")
         for tool, name in ((ORACLE, "oracle"), (cli, "native")):
             path = Path(tmp) / (name + ".glb")
-            args = [tool, "pcb", "export", "glb", "--subst-models", "--no-board-body",
+            args = [tool, "pcb", "export", "glb", "--subst-models", *options,
                     "--force", "--no-dnp", "-o", path, ROOT / (BOARDS[board] + ".kicad_pcb")]
             p = subprocess.run(args, env=env, capture_output=True)
             if p.returncode:
                 raise RuntimeError((tool, p.returncode, p.stderr[-500:]))
-            files.append(parts(path, surfaces, materials))
+            scene = parts(path, surfaces, materials, combined)
+            if combined:
+                bodies.append(substrate(scene))
+            files.append(scene)
+        if combined:
+            (bounds, volume), (actual, measured) = bodies
+            error = np.max(abs(bounds-actual))
+            print(board, f"substrate bounds delta {error:.6f} mm, volume {measured:.6f} vs {volume:.6f} mm³")
+            assert error < 0.01 and abs(measured-volume) <= volume * 0.001
         return compare(board, *files)
 
 
@@ -325,6 +354,7 @@ if __name__ == "__main__":
         check_surface_match()
     if materials:
         check_materials()
-    boards = [arg for arg in args if arg not in ("--surfaces", "--materials")]
-    results = [run(b, sys.argv[1], surfaces, materials) for b in boards or BOARDS]
+    boards = [arg for arg in args if arg not in ("--surfaces", "--materials", "--combined", "--drill-origin")]
+    results = [run(b, sys.argv[1], surfaces, materials, "--combined" in args, "--drill-origin" in args)
+               for b in boards or BOARDS]
     sys.exit(0 if all(results) else 1)

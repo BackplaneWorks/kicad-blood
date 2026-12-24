@@ -2,6 +2,7 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
+mod plan;
 mod review;
 mod text;
 pub use paint::{Prepared, capture_png, prepare};
@@ -182,6 +183,8 @@ pub struct Scene {
     pub overlay: Vec<Item>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,
+    /// The routing plan, over the board and under what is selected.
+    pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
 }
 /// How a scene tells nets apart.

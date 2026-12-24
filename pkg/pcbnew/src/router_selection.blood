@@ -53,7 +53,7 @@ priv fn follow_line(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,back: bool,m
 priv fn turns(line: Vec<Segment>) -> Vec<Point> {
     let points: Vec<Point> = []
     for i in 1..line.len() {
-        if corner_score(line[i-1],line[i]) != 5 { points.push(line[i].a) }
+        if !straight_seam(line[i-1],line[i]) { points.push(line[i].a) }
     }
     move points
 }
@@ -125,28 +125,51 @@ priv fn fanout_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
     .None
 }
 
-priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
-                 occupied: Vec<Segment>,strict: bool) -> Option<Vec<Segment>> {
-    let blocked: Set<Leg> = Set.new()
-    for _ in 0..64 {
-        let .Some(simple) = optimize_avoiding(path,occupied,strict,blocked) else { return .None }
-        let exit = pad_exit(b,idx,simple,occupied)
-        let preferred = if rejected(exit,blocked) { move simple } else { move exit }
-        let proposal = fanout_exit(b,idx,preferred,occupied,blocked) ?? move preferred
-        let clear = true
-        let added = false
-        for s in proposal {
-            let .Some(hits) = blockers(mut b,idx,s) else { return .None }
+priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
+                   mut blocked: Set<Leg>,mut checked: Set<Leg>) -> bool {
+    for s in path {
+        let key = Leg { a:s.a,b:s.b }
+        if checked.contains(key) { continue }
+        let allowed = false
+        if blockers(mut b,idx,s) is .Some(hits) {
+            allowed = true
             for hit in hits {
                 let e = idx.entries[hit.0]
                 if e.net > 0 && e.net == s.trace.net { continue }
-                clear = false
-                if blocked.insert(Leg { a:s.a,b:s.b }) { added = true }
+                allowed = false
                 break
             }
         }
-        if clear { return .Some(move proposal) }
-        if !added { return .None }
+        if !allowed {
+            blocked.insert(key)
+            return false
+        }
+        checked.insert(key)
+    }
+    true
+}
+
+priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
+                 occupied: Vec<Segment>,strict: bool) -> Option<Vec<Segment>> {
+    let .Some(q) = begin_search(path,occupied) else { return .None }
+    let checked: Set<Leg> = Set.new()
+    // PNS mergeFull leaves one original segment outside a bypass.
+    // Strict corner repair also permits replacing a whole dogleg.
+    if !strict && q.span > 0 { q.span -= 1 }
+    while next_merge(mut q,occupied,strict) is .Some(step) {
+        if clear_path(mut b,idx,step.legs,mut q.blocked,mut checked) {
+            accept_merge(mut q,step,occupied)
+            if !strict && q.span == q.line.len() { q.span -= 1 }
+        }
+    }
+    if !highlight(q.line,occupied).is_empty() { return .None }
+    let exit = pad_exit(b,idx,q.line,occupied)
+    // Try both fanout postures, the pad exit and the simplified path.
+    for _ in 0..4 {
+        let preferred = if rejected(exit,q.blocked) { q.line.clone() } else { exit.clone() }
+        let proposal = fanout_exit(b,idx,preferred,occupied,q.blocked) ?? move preferred
+        if rejected(proposal,q.blocked) { return .None }
+        if clear_path(mut b,idx,proposal,mut q.blocked,mut checked) { return .Some(move proposal) }
     }
     .None
 }

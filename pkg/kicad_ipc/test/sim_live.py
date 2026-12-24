@@ -1,11 +1,13 @@
 """Compare schematic simulation reads and run an actual divider on disposable copies.
 
 Usage: sim_live.py SERVER path/to/demos/simulation/rectifier/rectifier.kicad_sch
+       sim_live.py SERVER path/to/demos/simulation   (compare all demo sheets)
 """
 from contextlib import contextmanager
 import difflib
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -29,8 +31,10 @@ def session(binary, sheet):
         project = Path(root) / "project"
         shutil.copytree(sheet.parent, project)
         sock = root + "/s"
+        cache = Path(root) / "cache"
+        env = dict(os.environ, XDG_CACHE_HOME=str(cache), KICAD_SHARE=str(Path(RUNTIME) / "share/kicad"))
         p = subprocess.Popen(binary + ["--socket", sock, "--parent-pid", str(os.getpid())],
-                             stdout=subprocess.DEVNULL)
+                             env=env, stdout=subprocess.DEVNULL)
         try:
             client = Client(sock)
             end = time.monotonic() + 10
@@ -54,6 +58,8 @@ def session(binary, sheet):
             def call(op, args=b"", expect="AS_OK"):
                 st, msg, ty, data = client.send(SIM + op, doc + args)
                 assert st == expect, (op, st, msg)
+                if op == "GetSimulationNetlist" and st == "AS_OK" and len(binary) > 1:
+                    data = expand_ibis_cache(data, cache)
                 return ty, data
 
             yield call, str(project)
@@ -63,6 +69,45 @@ def session(binary, sheet):
             if p.poll() is None:
                 p.kill()
                 p.wait(10)
+
+
+def expand_ibis_cache(data, cache):
+    """KiCad writes transient IBIS subcircuits, Blood sends their text inline."""
+    deck = one(data, 1)
+    if b".cache" not in deck:
+        return data
+    expanded = []
+    positions = {}
+    line_count = 0
+    for i, line in enumerate(deck.splitlines(keepends=True), 1):
+        positions[i] = line_count + 1
+        match = re.fullmatch(rb'\.include "([^"]+/ibis/[^"/]+\.cache)"', line.strip())
+        if match:
+            source = Path(os.fsdecode(match[1])).resolve()
+            assert source.is_relative_to(cache.resolve()), source
+            line = source.read_bytes()
+        expanded.append(line)
+        line_count += line.count(b"\n")
+
+    def pack(message, rewrite):
+        out = bytearray()
+        for n, wire, value in fields(message):
+            value = rewrite(n, value)
+            if wire == 2:
+                out.extend(ld(n, value))
+            else:
+                assert wire == 0
+                out.extend(number(n, value))
+        return bytes(out)
+
+    def rewrite(n, value):
+        if n == 1:
+            return b"".join(expanded)
+        if n == 8:
+            return pack(value, lambda k, v: positions[v] if k == 4 and v else v)
+        return value
+
+    return pack(data, rewrite)
 
 
 def read(call, project):
@@ -122,13 +167,25 @@ def simulate(call):
     print("Rectifier, 4 V divider, AC, async transient, thinning, cap, invalid run and cancellation passed")
 
 
-if __name__ == "__main__":
-    sheet = Path(sys.argv[2]).resolve()
+def compare(server, sheet, run_solver):
     with session([RUNTIME + "/bin/kicad-cli", "api-server"], sheet) as oracle:
         expected = read(*oracle)
-    with session([sys.argv[1]], sheet) as blood:
+    with session([server], sheet) as blood:
         actual = read(*blood)
-        for a, b in zip(expected, actual):
-            assert a == b, "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines()))[:800]
-        print("All five simulation queries match kicad-cli")
-        simulate(blood[0])
+        for i, (a, b) in enumerate(zip(expected, actual), 1):
+            diff = "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines())) if a != b else ""
+            assert a == b, f"{sheet.name} query {i}\n{diff[:800]}"
+        print(sheet.name, "all five simulation queries match kicad-cli")
+        if run_solver:
+            simulate(blood[0])
+
+
+if __name__ == "__main__":
+    source = Path(sys.argv[2]).resolve()
+    if source.is_dir():
+        sheets = sorted(source.rglob("*.kicad_sch"))
+        assert sheets, source
+        for sheet in sheets:
+            compare(sys.argv[1], sheet, sheet.name == "rectifier.kicad_sch")
+    else:
+        compare(sys.argv[1], source, True)
