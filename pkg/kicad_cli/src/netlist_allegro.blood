@@ -1,0 +1,338 @@
+/// Allegro's netlist (Telesis): the packages, their rooms and the nets, and a device file for every kind of part.
+namespace kicad_cli.netlist
+
+pub struct AllegroFiles {
+    pub text: str
+    /// (name without its ending, text) of the files in the `devices` folder, in the order KiCad writes them.
+    pub devices: Vec<(str, str)>
+    /// What Allegro will not take, as KiCad says it.
+    pub warnings: Vec<str>
+}
+
+/// A symbol on a sheet, with what its file says of it.
+priv struct AllegroPart { symbol: u64, prefix: str, value: str, footprint: str, copy: LibCopy, named: Vec<str> }
+
+/// `StrNumCmp` that takes small and capital letters as one.
+priv fn str_num_cmp_any_case(a: str, b: str) -> std.Ordering { str_num_cmp(a.upper(), b.upper()) }
+
+/// `[^a-z0-9_-]` becomes `_`, byte by byte.
+priv fn device_name(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { o.push_byte(c) }
+        else if c >= 'A' && c <= 'Z' { o.push_byte(c + 32) }
+        else { o.push_byte('_') }
+    }
+    o.to_str() ?? ""
+}
+
+priv fn device_type(value: str, footprint: str) -> str {
+    let s = "${value}_$footprint"
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '_' { end -= 1 }
+    device_name(s[0..end])
+}
+
+/// A sheet's path with a dash between sheets. The root goes by its file.
+priv fn room_name(human_path: str, root_stem: str) -> str {
+    let p = if human_path == "/" || human_path.is_empty() { root_stem.clone() } else { human_path.clone() }
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let o = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { o.push_byte(c) }
+        else if c == '/' { o.push_byte('-') }
+        // One mark for a character of several bytes.
+        else if c < 128 || c >= 192 { o.push_byte('_') }
+    }
+    o.to_str() ?? ""
+}
+
+/// Plain ASCII, in quotes when it holds more than letters, digits, `_` and `/`.
+priv fn allegro_word(raw: str) -> str {
+    let s = raw.replace("\u{00b5}", "u").replace("\u{03bc}", "u")
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let quoted = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '!' || c == '\'' || c < 32 || c > 126 { c = '?' }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '/') { quoted = true }
+        o.push_byte(c)
+    }
+    let clean = o.to_str() ?? ""
+    if quoted { "'$clean'" } else { clean }
+}
+
+priv fn pin_word_of(p: CopyPin) -> str {
+    let s = "${p.name}__${p.number}"
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '+' || c == '?' || c == '/' || c == '-'
+        o.push_byte(if good { c } else { '?' })
+    }
+    o.to_str() ?? ""
+}
+
+/// The first of `names` that a part of the group has a text for, else the same in their library symbols.
+priv fn group_text(model: eeschema.erc.Model, group: [AllegroPart], names: [str]) -> str {
+    for p in group {
+        for name in names {
+            for f in model.symbols[p.symbol].fields {
+                if f.name.upper() != name { continue }
+                // A field that shows its name brings it along.
+                let t = if p.named.contains(f.name) { "${f.name}: ${f.shown}" } else { f.shown.clone() }
+                if !t.is_empty() { return allegro_word(t) }
+                break
+            }
+        }
+    }
+    for p in group {
+        for name in names {
+            for f in p.copy.fields {
+                if f.0.upper() != name { continue }
+                if !f.1.is_empty() { return allegro_word(f.1) }
+                break
+            }
+        }
+    }
+    ""
+}
+
+/// Every pin number of the library symbol once, in order.
+priv fn device_pins(copy: LibCopy) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for i in 0..copy.pins.len() { at.push(i) }
+    at.sort_by { a, b =>
+        let c = str_num_cmp_any_case(copy.pins[a].number, copy.pins[b].number)
+        if c is .Equal { a.cmp(b) } else { c }
+    }
+    let rank: Vec<u64> = []
+    for _ in at { rank.push(0) }
+    let r: u64 = 0
+    for k in 1..at.len() {
+        if !(str_num_cmp_any_case(copy.pins[at[k - 1]].number, copy.pins[at[k]].number) is .Equal) { r += 1 }
+        rank[at[k]] = r
+    }
+    let out: Vec<u64> = []
+    for i in kicad_geom.order.library(rank) {
+        if !out.is_empty() && copy.pins[out[out.len() - 1]].number == copy.pins[i].number { continue }
+        out.push(i)
+    }
+    out
+}
+
+priv fn after_colon(s: str) -> str {
+    let k = s.rfind(":") catch { _ => return s.clone() }
+    s[k + 1..s.len()].clone()
+}
+
+priv fn characters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) < 128 || s.byte(i) >= 192 { n += 1 } }
+    n
+}
+
+priv fn device_text(model: eeschema.erc.Model, group: [AllegroPart], device: str, value: str, tolerance: str) -> str {
+    let first = group[0]
+    let others: Vec<str> = []
+    for f in first.copy.filters.replace("\n", " ").replace("\t", " ").split(" ") {
+        if !f.is_empty() && !f.contains("*") && !f.contains("?") { others.push(after_colon(f)) }
+    }
+    let package = after_colon(first.footprint)
+    if package.is_empty() {
+        if others.is_empty() { package = device.clone() }
+        else {
+            package = others[0].clone()
+            others = others[1..others.len()].to_vec()
+        }
+    }
+    let pins = device_pins(first.copy)
+    let o = std.bytes.Bytes.with_capacity(1024)
+    o.push_str("PACKAGE '${device_name(package)}'\nCLASS IC\nPINCOUNT ${pins.len()}\n")
+    if !pins.is_empty() {
+        o.push_str("PINORDER MAIN ")
+        for i in pins { o.push_str(",\n\t${pin_word_of(first.copy.pins[i])}") }
+        o.push_str("\nFUNCTION MAIN MAIN ")
+        for i in pins { o.push_str(",\n\t${first.copy.pins[i].number}") }
+        o.push_str("\n")
+    }
+    if !value.is_empty() { o.push_str("PACKAGEPROP VALUE $value\n") }
+    if !tolerance.is_empty() { o.push_str("PACKAGEPROP TOL $tolerance\n") }
+    if !others.is_empty() { o.push_str("PACKAGEPROP ALT_SYMBOLS '(${std.text.join(others, ",")})'\n") }
+    let number = group_text(model, group, ["PART_NUMBER", "MPN", "MFR_PN"])
+    if !number.is_empty() { o.push_str("PACKAGEPROP PART_NUMBER $number\n") }
+    let height = group_text(model, group, ["HEIGHT"])
+    if !height.is_empty() { o.push_str("PACKAGEPROP HEIGHT $height\n") }
+    o.push_str("END\n")
+    o.to_str() ?? ""
+}
+
+/// The symbol or the sheet it is on is not for the board.
+priv fn board_leaves_out(model: eeschema.erc.Model, more: Extras) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let sheets: Vec<bool> = []
+    for k in 0..model.sheets.len() { sheets.push(above(model, more, k).flags[1]) }
+    for sym in model.symbols {
+        let gone = !sym.on_board || sheets[sym.sheet]
+        if more.facts.lookup(model.sheets[sym.sheet].file) is .Some(facts) {
+            if facts.placed.lookup(sym.id) is .Some(p) && !p.on_board { gone = true }
+        }
+        if gone { let _ = out.insert("${sym.sheet} ${sym.id}") }
+    }
+    out
+}
+
+/// The symbols that stand for a package, sheet by sheet and by reference within each.
+priv fn allegro_parts(model: eeschema.erc.Model, more: Extras, gone: Set<str>) -> Vec<AllegroPart> {
+    let sheets: Vec<Vec<u64>> = []
+    for _ in model.sheets { sheets.push([]) }
+    for i in 0..model.symbols.len() {
+        let sym = model.symbols[i]
+        if !gone.contains("${sym.sheet} ${sym.id}") { sheets[sym.sheet].push(i) }
+    }
+    let out: Vec<AllegroPart> = []
+    let whole: Set<str> = Set.new()
+    for k in 0..sheets.len() {
+        let list = sheets[k].clone()
+        // One symbol speaks for a reference on a sheet: the one with the smallest id.
+        list.sort_by { a, b =>
+            let c = str_num_cmp_any_case(model.symbols[a].reference, model.symbols[b].reference)
+            if c is .Equal { model.symbols[a].id.cmp(model.symbols[b].id) } else { c }
+        }
+        let .Some(facts) = more.facts.lookup(model.sheets[k].file) else { continue }
+        let last: Option<u64> = .None
+        for i in list {
+            let sym = model.symbols[i]
+            if last is .Some(l) && str_num_cmp_any_case(model.symbols[l].reference, sym.reference) is .Equal { continue }
+            last = .Some(i)
+            if sym.reference.is_empty() || sym.reference.starts_with("#") { continue }
+            let .Some(placed) = facts.placed.lookup(sym.id) else { continue }
+            let .Some(copy) = facts.copies.lookup(placed.copy) else { continue }
+            if copy.units > 1 && !whole.insert(sym.reference.clone()) { continue }
+            let drawn = false
+            for p in copy.pins { if p.unit == 0 || p.unit == sym.unit { drawn = true } }
+            if !drawn { continue }
+            let value = ""
+            let footprint = ""
+            for f in sym.fields { if f.name == "Value" { value = f.text.clone() } else if f.name == "Footprint" { footprint = f.text.clone() } }
+            out.push(AllegroPart { symbol: i, prefix: ref_prefix(sym.reference), value, footprint, copy, named: placed.named_fields.clone() })
+        }
+    }
+    out
+}
+
+priv fn allegro_files(model: eeschema.erc.Model, more: Extras, path: str, now: str) -> AllegroFiles {
+    let gone = board_leaves_out(model, more)
+    let parts = allegro_parts(model, more, gone)
+    let warnings: Vec<str> = []
+    for p in parts {
+        let r = model.symbols[p.symbol].reference
+        if characters(r) > 31 { warnings.push("Reference $r is longer than the 31 characters Allegro accepts by default.") }
+        for c in ["(", ")", "'", "!", "@"] {
+            if r.contains(c) { warnings.push("Reference $r contains a character Allegro rejects (()'!@)."); break }
+        }
+    }
+
+    // A package has one prefix, value and footprint.
+    let groups: Vec<Vec<AllegroPart>> = []
+    let known: Map<str, u64> = Map.new()
+    for p in parts {
+        let key = "${p.prefix}\u{0}${p.value}\u{0}${p.footprint}"
+        if known.lookup(key) is .Some(g) { groups[g].push(p.clone()) }
+        else {
+            known.insert(key, groups.len())
+            groups.push([p.clone()])
+        }
+    }
+    let devices: Vec<(str, str)> = []
+    let lines: Map<str, str> = Map.new()
+    for g in groups {
+        let device = device_type(g[0].value, g[0].footprint)
+        let value = group_text(model, g, ["SPICE_MODEL", "VALUE"])
+        let tolerance = group_text(model, g, ["TOLERANCE", "TOL"])
+        devices.push((device.clone(), device_text(model, g, device, value, tolerance)))
+        // Of two groups with one device name KiCad lists the first and keeps the file of the last.
+        if lines.contains(device) { continue }
+        let list: Vec<u64> = []
+        for p in g { list.push(p.symbol) }
+        list.sort_by { a, b =>
+            let x = model.symbols[a]
+            let y = model.symbols[b]
+            if x.reference == y.reference { model.sheets[x.sheet].human_path.cmp(model.sheets[y.sheet].human_path) } else { str_num_cmp(x.reference, y.reference) }
+        }
+        let refs: Vec<str> = []
+        for i in list { refs.push(model.symbols[i].reference.clone()) }
+        if value.len() > 1 && value.starts_with("'") && value.ends_with("'") { value = value[1..value.len() - 1].clone() }
+        let head = if !tolerance.is_empty() { "! '$device' ! '$value' ! $tolerance ; " } else if !value.is_empty() { "! '$device' ! '$value' ; " } else { "! '$device' ; " }
+        lines.insert(device, "$head${std.text.join(refs, ",\n\t")}\n")
+    }
+
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("(NETLIST)\n(Source: $path)\n(Date: $now)\n$$PACKAGES\n")
+    let names = lines.keys()
+    names.sort_by { a, b => a.cmp(b) }
+    for n in names { o.push_str(lines.lookup(n) ?? "") }
+
+    o.push_str("$$A_PROPERTIES\n")
+    let rooms: Map<str, Vec<str>> = Map.new()
+    let stem = file_stem(path)
+    for p in parts {
+        let sym = model.symbols[p.symbol]
+        let room = room_name(eeschema.erc.unescape(model.sheets[sym.sheet].human_path), stem)
+        if room.is_empty() { continue }
+        let list = rooms.lookup(room) ?? []
+        list.push(sym.reference.clone())
+        rooms.insert(room, list)
+    }
+    let order = rooms.keys()
+    order.sort_by { a, b => a.cmp(b) }
+    for r in order {
+        let refs = rooms.lookup(r) ?? []
+        refs.sort_by { a, b => str_num_cmp(a, b) }
+        o.push_str("'ROOM' '$r' ; ${std.text.join(refs, ",\n\t")}\n")
+    }
+
+    o.push_str("$$NETS\n")
+    // Nets of one name are one, and names go by their characters.
+    let nets: Map<str, Vec<(str, str)>> = Map.new()
+    for row in collect_rows(model, true, true) {
+        let nodes: Vec<(str, str)> = []
+        for k in model.components[row.component].islands {
+            for i in model.islands[k].items {
+                let f = model.facts[i]
+                if f.kind != .Pin || f.reference.is_empty() || f.reference.starts_with("#") || gone.contains("${f.sheet} ${f.owner}") { continue }
+                if f.pin is .Some(pin) { nodes.push((f.reference.clone(), pin.number.clone())) }
+            }
+        }
+        nodes.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        let once: Vec<(str, str)> = nets.lookup(row.name) ?? []
+        let from = once.len()
+        for n in nodes {
+            if once.len() > from && once[once.len() - 1].0 == n.0 && once[once.len() - 1].1 == n.1 { continue }
+            once.push(n.clone())
+        }
+        if !once.is_empty() { nets.insert(row.name.clone(), once) }
+    }
+    let named = nets.keys()
+    named.sort_by { a, b => a.cmp(b) }
+    for n in named {
+        let nodes = nets.lookup(n) ?? []
+        nodes.sort_by { a, b =>
+            if a.0 != b.0 { str_num_cmp(a.0, b.0) }
+            else if (try std.text.parse_u64(a.1)).ok() is .Some(x) && (try std.text.parse_u64(b.1)).ok() is .Some(y) { x.cmp(y) }
+            else { a.1.cmp(b.1) }
+        }
+        let shown: Vec<str> = []
+        for p in nodes {
+            for pad in pad_numbers(p.1) {
+                if mapped_node(more, p.0, pad) { shown.push("${p.0}.$pad") }
+            }
+        }
+        o.push_str("${to_upper_ascii(allegro_word(n))}; ${std.text.join(shown, ",\n\t")}\n")
+    }
+    o.push_str("$$END\n")
+    AllegroFiles { text: o.to_str() ?? "", devices, warnings }
+}
