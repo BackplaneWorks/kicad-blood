@@ -49,6 +49,8 @@ pub(crate) mod dimensions;
 pub(crate) mod drills;
 #[path = "drill_charts.rs"]
 mod drill_charts;
+#[path = "stackup_table.rs"]
+mod stackup_table;
 #[path = "pictures.rs"]
 pub(crate) mod pictures;
 #[path = "figures.rs"]
@@ -1541,8 +1543,8 @@ impl Session for Doc {
     fn write_charts(&mut self, actor: &str) -> R<()> {
         Doc::write_charts(self, actor)
     }
-    fn new_drills(&self, layer: &str, map: bool) -> R<(String, String)> {
-        if map { Doc::new_map(self, layer) } else { Doc::new_chart(self, layer) }
+    fn new_drawing(&self, kind: &str, layer: &str) -> R<(String, String)> {
+        Doc::new_drawing(self, kind, layer)
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())

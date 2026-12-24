@@ -435,8 +435,8 @@ trait Session {
     fn write_charts(&mut self, _actor: &str) -> Result<(), String> {
         Ok(())
     }
-    fn new_drills(&self, _layer: &str, _map: bool) -> Result<(String, String), String> {
-        Err("Only a board has drill charts and maps".into())
+    fn new_drawing(&self, _kind: &str, _layer: &str) -> Result<(String, String), String> {
+        Err("Only a board has these".into())
     }
     fn has_redo(&self) -> bool;
     fn revision(&self) -> u64;
@@ -1064,10 +1064,10 @@ impl Document {
         let _turn = agents::person();
         self.engine.section(name)
     }
-    /// A clipboard with a new drill map or chart, and the layer it is for.
-    pub fn new_drills(&mut self, layer: &str, map: bool) -> Result<(String, String), String> {
+    /// A clipboard with a new `drill_map`, `drill_chart` or `stackup_table`, and the layer it is for.
+    pub fn new_drawing(&mut self, kind: &str, layer: &str) -> Result<(String, String), String> {
         let _turn = self.turn()?;
-        self.engine.new_drills(layer, map)
+        self.engine.new_drawing(kind, layer)
     }
     /// Replace some of those sections in one undo step.
     pub fn put_sections(&mut self, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String> {

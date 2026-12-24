@@ -679,7 +679,10 @@ Each chain avoids the others' old sites and previously accepted
 destinations. Each stack retains its own generator. If a later
 branch is blocked, the router tries an alternative site on an earlier
 branch, allowing eight extra branch searches across the whole shove.
-A shared lead between blockers can still prevent the move. The search
+Direct blockers joined by a straight centre-to-centre track move
+together. The track keeps its UUID and each generator moves by the
+same offset. Locked tracks, unsupported taps and connections that
+require different offsets can still prevent the move. The search
 can miss valid positions between samples. With custom rules the pair check
 uses the full search radius as a clearance floor.
 

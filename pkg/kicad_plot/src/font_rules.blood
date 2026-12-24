@@ -21,6 +21,17 @@ struct RuleStep {
 
 struct FontRule { steps: Vec<RuleStep> }
 
+/// The kinds of typefaces fontconfig 2.18 tells apart, from 1 up.
+const KINDS: [str; 13] = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong"]
+
+fn kind_of(s: str) -> Option<f64> {
+    for i in 0..KINDS.len() { if s.lower() == KINDS[i] { return .Some((i + 1).to_f64()) } }
+    .None
+}
+
+// What stands for nothing at all in a test.
+const NO_VALUE: str = "\u{1}"
+
 struct FontRules {
     dirs: Vec<str>
     /// For requests, and for fonts as they are found.
@@ -35,8 +46,11 @@ struct FontRules {
     data: str
     config: str
     data_dirs: str
-    /// The folder to look for rule files in before the system's, and the font folders of the computer.
-    folder: str
+    /// The folders to look for rule files in, and the font folders of the computer.
+    folders: Vec<str>
+    /// The rules are for a fontconfig that knows the kinds of typefaces, and what they say of fonts for that.
+    kinds: bool
+    kind_scans: Vec<FontRule>
     system: Vec<str>
 }
 
@@ -47,6 +61,9 @@ const KICAD_RULES: str = r#"<fontconfig><dir>WINDOWSFONTDIR</dir><dir prefix="xd
 <match target="pattern"><test qual="any" name="family"><string>sans</string></test><edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit></match>
 <match target="pattern"><test qual="any" name="family"><string>system ui</string></test><edit name="family" mode="assign" binding="same"><string>system-ui</string></edit></match>
 </fontconfig>"#
+
+/// What fontconfig goes by on macOS without a file of rules.
+const MAC_RULES: str = r#"<fontconfig><dir>/System/Library/Fonts</dir><dir>/Library/Fonts</dir><dir>~/Library/Fonts</dir><dir prefix="xdg">fonts</dir></fontconfig>"#
 
 fn a_word(s: str, strong: bool) -> FontValue { FontValue { word: s.clone(), low: 0.0, high: 0.0, is_word: true, strong } }
 
@@ -152,7 +169,9 @@ fn values_in(all: [RuleNode], n: u64, name: str, strong: bool) -> (Vec<FontValue
         else if tag == "bool" { out.push(a_number(truth_of(t), strong)) }
         else if tag == "const" {
             // `normal` is a weight and a width.
-            if t == "normal" { out.push(a_number(if name == "width" { 100.0 } else { 80.0 }, strong)) } else if named_number(t) is .Some(v) { out.push(a_number(v, strong)) } else { hard = true }
+            if truth_of(all[k].attr("xsi:nil")) == 1.0 { out.push(a_word(NO_VALUE, strong)) } else if name == "genericfamily" {
+                if kind_of(t) is .Some(v) { out.push(a_number(v, strong)) } else if t == "unknown" { out.push(a_number(0.0, strong)) }
+            } else if t == "normal" { out.push(a_number(if name == "width" { 100.0 } else { 80.0 }, strong)) } else if named_number(t) is .Some(v) { out.push(a_number(v, strong)) } else { hard = true }
         } else { hard = true }
     }
     (out, hard)
@@ -192,6 +211,25 @@ fn alias_of(all: [RuleNode], n: u64) -> Option<FontRule> {
     steps.push(RuleStep { asks: true, name: "family", qual: "any", how: "eq", blanks: true, bind: "", values: family, hard: false })
     for e in edits { steps.push(e.clone()) }
     .Some(FontRule { steps })
+}
+
+// Families that an alias gives for a kind of typeface are of that kind.
+fn FontRules.note_kinds(mut r: FontRules, all: [RuleNode], n: u64) {
+    let kind: Option<f64> = .None
+    for k in all[n].kids { if all[k].tag == "family" { kind = kind_of(all[k].text) } }
+    let .Some(v) = kind else { return }
+    for (tag, how) in [("prefer", "prepend"), ("accept", "append"), ("default", "append_last")] {
+        for k in all[n].kids {
+            if all[k].tag != tag { continue }
+            for f in values_in(all, k, "family", true).0 {
+                let named = RuleStep { asks: true, name: "family", qual: "any", how: "eq", blanks: true, bind: "", values: [f.clone()], hard: false }
+                for was in [0.0f64, v] {
+                    r.kind_scans.push(FontRule { steps: [named.clone(), RuleStep { asks: true, name: "genericfamily", values: [a_number(was, true)], ..named.clone() }, RuleStep { asks: false, name: "genericfamily", how: "delete", values: [], ..named.clone() }] })
+                }
+                r.kind_scans.push(FontRule { steps: [named.clone(), RuleStep { asks: false, name: "genericfamily", how: "append", values: [a_number(v, true)], ..named.clone() }] })
+            }
+        }
+    }
 }
 
 fn FontRules.add_dir(mut r: FontRules, path: str) {
@@ -236,6 +274,12 @@ fn FontRules.read(mut r: FontRules, path: str, depth: u64) -> bool needs { std.s
     true
 }
 
+// Where a file named without its folder is.
+fn FontRules.found(r: FontRules, name: str) -> str needs { std.sys.Fs } {
+    for f in r.folders { if std.sys.Fs.exists("$f/$name") ?? false { return "$f/$name" } }
+    "/etc/fonts/$name"
+}
+
 /// Follows the rules in the text of a file.
 fn FontRules.take(mut r: FontRules, text: str, depth: u64) needs { std.sys.Fs } {
     let all = read_rules(text)
@@ -255,15 +299,19 @@ fn FontRules.take(mut r: FontRules, text: str, depth: u64) needs { std.sys.Fs } 
         }
         if tag == "reset-dirs" { r.dirs = [] }
         if tag == "include" {
-            let at = if prefix == "xdg" { "${r.config}/$t" } else if t.starts_with("~") { "${r.home}${t[1..t.len()]}" } else if t.starts_with("/") { t } else if !r.folder.is_empty() && (std.sys.Fs.exists("${r.folder}/$t") ?? false) { "${r.folder}/$t" } else { "/etc/fonts/$t" }
+            let at = if prefix == "xdg" { "${r.config}/$t" } else if t.starts_with("~") { "${r.home}${t[1..t.len()]}" } else if t.starts_with("/") { t } else { r.found(t) }
             let _ = r.read(at, depth + 1)
         }
         if tag == "selectfont" { r.choose(all, k) }
-        if tag == "alias" { if alias_of(all, k) is .Some(a) { r.asks.push(a) } }
+        if tag == "alias" {
+            if alias_of(all, k) is .Some(a) { r.asks.push(a) }
+            r.note_kinds(all, k)
+        }
         if tag == "match" {
             let steps: Vec<RuleStep> = []
             for m in all[k].kids { if all[m].tag == "test" || all[m].tag == "edit" { steps.push(step_of(all, m)) } }
             let target = all[k].attr("target")
+            for s in steps { if s.name == "genericfamily" { r.kinds = true } }
             if target == "scan" { r.scans.push(FontRule { steps }) } else if target != "font" { r.asks.push(FontRule { steps }) }
         }
     }
