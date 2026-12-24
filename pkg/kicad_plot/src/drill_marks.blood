@@ -234,14 +234,15 @@ fn Canvas.marker(mut c: Canvas, at: P, across: i64, shape: i64, width: i64) {
 }
 
 /// The marks in the symbol column of a drill chart.
-fn BoardPlot.chart_marks(mut b: BoardPlot, mut c: Canvas, i: u64, part: u64, layer: u64) fails { Unsupported } {
+fn BoardPlot.chart_marks(mut b: BoardPlot, mut c: Canvas, i: u64) fails { Unsupported } {
     let list = b.d.kid(i, "row_shapes")
     let column = b.d.kid(list, "column")
     if column == NO_ITEM || b.d.real(column, 0) < 0.0 { return }
+    c.unmark()
     let rules = b.mark_rules()?
     let cells = b.table_cells(i)
     let across = near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64()
-    c.pen.color = b.theme.of(layer)
+    c.pen.color = b.theme.of(layer_number(b.d.word(b.d.kid(i, "layer"), 0)))
     let j = list + 2
     while j < b.d.n[list].after {
         let now = j
@@ -249,10 +250,18 @@ fn BoardPlot.chart_marks(mut b: BoardPlot, mut c: Canvas, i: u64, part: u64, lay
         if !b.d.n[now].list || b.d.name(now) != "shape" { continue }
         let k = near(b.d.real(now, 0)).to_u64() * across + near(b.d.real(column, 0)).to_u64()
         if k >= cells.len() { continue }
-        let r = box_around(b.frame_of(cells[k], part)?.corners)
+        let r = box_around(b.frame_of(cells[k], NO_ITEM)?.corners)
         let size = low(rules.size, low(r.w, r.h) * 2 / 3)
         if size > 0 { c.marker(r.center(), size, near(b.d.real(now, 1)), rules.width) }
     }
+    c.back_to_default(rules.width)
+}
+
+// KiCad picks its default pen after the marks, so an SVG begins a new group even where the next
+// thing has the pen of the marks.
+fn Canvas.back_to_default(mut c: Canvas, width: i64) {
+    c.pick(100000)
+    if !c.gerber && width != 100000 { c.turns.push(c.ops.len()) }
 }
 
 /// The drill maps on a layer: the board's outline and a mark on every hole.
@@ -261,7 +270,9 @@ fn BoardPlot.drill_maps(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Uns
     let holes = b.holes()?
     let groups = rules.groups(holes, all_holes())
     rules.assign(mut groups)
+    c.unmark()
     c.pen.color = b.theme.of(layer)
+    c.pick(rules.width)
     for x in 0..b.maps.len() {
         let t = b.maps[x]
         if !t.on.has(layer) { continue }
@@ -294,6 +305,7 @@ fn BoardPlot.drill_maps(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Uns
             if slots && h.slot { c.ring_slot(at, h.size, h.angle, rules.width) }
         }
     }
+    c.back_to_default(rules.width)
 }
 
 // PLOTTER::ThickOval.
@@ -320,18 +332,32 @@ fn BoardPlot.edge_rings(b: BoardPlot) -> Vec<Vec<P>> fails { Unsupported } {
         if board.items[i].kind == .Shape && pcbnew.board.has(board.items[i].layers, pcbnew.board.EDGE) { ids.push(i) }
     }
     let out: Vec<Vec<P>> = []
-    let whole = PolySet.new()
-    if pcbnew.outline.sound(board, ids) is .Some(rings) {
-        for ring in rings {
-            let pts: Vec<P> = []
-            for p in ring { pts.push(spot_of(p)) }
-            let one = PolySet.new()
-            one.add(pts)
-            // Outlines side by side stay apart, and what lies inside one is a hole.
-            whole = if whole.polys.is_empty() { one } else if whole.inside(pts[0]) { whole.with(.Subtract, one) } else { whole.with(.Union, one) }
-        }
+    let .Some(rings) = pcbnew.outline.sound(board, ids) else { return out }
+    // Each outline and then the holes in it.
+    let all: Vec<PolySet> = []
+    for ring in rings {
+        let pts: Vec<P> = []
+        for p in ring { pts.push(spot_of(p)) }
+        let one = PolySet.new()
+        one.add(pts)
+        all.push(one)
     }
-    for poly in (move whole).simplified().polys { for ring in poly { out.push(ring.clone()) } }
+    let above: Vec<Vec<u64>> = []
+    for i in 0..all.len() {
+        let over: Vec<u64> = []
+        for j in 0..all.len() { if j != i && all[j].inside(all[i].polys[0][0][0]) { over.push(j) } }
+        above.push(over)
+    }
+    let whole = PolySet.new()
+    for i in 0..all.len() {
+        if above[i].len() % 2 == 1 { continue }
+        let one: Vec<Vec<P>> = [all[i].polys[0][0].clone()]
+        for j in 0..all.len() { if above[j].len() == above[i].len() + 1 && above[j].any({ k => k == i }) { one.push(all[j].polys[0][0].clone()) } }
+        whole.polys.push(move one)
+    }
+    // KiCad takes the holes of footprints away, which puts the rings in Clipper's order even
+    // where there are none.
+    for poly in whole.with(.Subtract, PolySet.new()).polys { for ring in poly { out.push(ring.clone()) } }
     out
 }
 
