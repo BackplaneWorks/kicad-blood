@@ -1,0 +1,491 @@
+namespace eeschema.workflow
+
+// AnnotateSchematic, step by step as KiCad numbers a reference list.
+
+@derive(std.Json)
+pub struct AnnotateRequest {
+    pub path: str, pub texts: Map<str, str>,
+    /// "all", "sheet" or "selection".
+    pub scope: str = "all",
+    /// "x", "y" or "none", which KiCad sorts by x too.
+    pub order: str = "x",
+    /// "incremental", "sheet_x100" or "sheet_x1000".
+    pub algo: str = "incremental",
+    pub reset_existing: bool = false, pub start_number: i64 = 0, pub regroup_units: bool = false,
+    pub recursive: bool = false, pub repair_timestamps: bool = false,
+    /// The current sheet's path of uuids; the first page when empty.
+    pub sheet: str = "",
+    /// Uuids of selected symbols, sheets and groups on the current sheet.
+    pub selection: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Change {
+    pub symbol_id: str, pub sheet_path: str, pub value: str, pub unit: i64, pub old_reference: str, pub new_reference: str,
+}
+
+@derive(std.Json)
+pub struct AnnotateReply {
+    pub changes: Vec<Change> = [], pub total_symbols_checked: u64 = 0, pub annotated_count: u64 = 0,
+    pub warnings: Vec<str> = [], pub files: Vec<FileText> = [], pub error: str = "",
+}
+
+/// A symbol on a sheet, with its reference split: KiCad's SCH_REFERENCE.
+struct Ref {
+    symbol: u64, place: u64, id: str, lib_id: str, value: str, x: i64, y: i64, unit: i64, page: i64,
+    prefix: str, number: i64 = -1, digits: str = "", fresh: bool = false, done: bool = false,
+    units: i64, power: bool,
+}
+
+fn Ref.split(mut r: Ref) {
+    r.number = -1
+    r.digits = ""
+    let s = r.prefix.clone()
+    if s.is_empty() { return }
+    let last = s.byte(s.len() - 1)
+    if last == '?' {
+        r.fresh = true
+        r.prefix = s[0..s.len() - 1].clone()
+        return
+    }
+    if last < '0' || last > '9' {
+        r.fresh = true
+        return
+    }
+    let i = s.len()
+    while i > 0 {
+        let c = s.byte(i - 1)
+        if (c >= '0' && c <= '9') || c <= ' ' || c > 126 { i -= 1 } else { break }
+    }
+    if i == 0 { return }
+    // A character of several bytes stays whole.
+    while i < s.len() && s.byte(i) > 126 { i += 1 }
+    if s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let end = i
+        while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+        r.number = whole(s[i..end]) ?? 0
+    }
+    r.digits = s[i..s.len()].clone()
+    r.prefix = s[0..i].clone()
+}
+
+fn Ref.name(r: Ref) -> str { if r.number < 0 { "${r.prefix}?" } else { "${r.prefix}${r.digits}" } }
+
+fn Ref.set(mut r: Ref, number: i64) {
+    r.number = number
+    r.digits = if r.power { "0$number" } else { "$number" }
+    r.fresh = false
+    r.done = true
+}
+
+fn Ref.with_unit(r: Ref, unit: i64) -> str { "${r.name()}..$unit" }
+
+fn Ref.same_part(r: Ref, o: Ref) -> bool { r.lib_id == o.lib_id && r.value == o.value }
+
+fn Ref.same(r: Ref, o: Ref) -> bool { r.symbol == o.symbol && r.place == o.place }
+
+fn num(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn before(a: Ref, b: Ref, by_y: bool) -> Ordering {
+    let o = eeschema.erc.natural_cmp(eeschema.erc.upper(a.prefix), eeschema.erc.upper(b.prefix))
+    if o != Ordering.Equal { return o }
+    o = a.prefix.cmp(b.prefix)
+    if o != Ordering.Equal { return o }
+    o = num(a.page, b.page)
+    if o != Ordering.Equal { return o }
+    o = if by_y { num(a.y, b.y) } else { num(a.x, b.x) }
+    if o != Ordering.Equal { return o }
+    o = if by_y { num(a.x, b.x) } else { num(a.y, b.y) }
+    if o != Ordering.Equal { return o }
+    o = a.id.cmp(b.id)
+    if o != Ordering.Equal { o } else { a.place.cmp(b.place) }
+}
+
+fn Book.ref_of(b: Book, symbol: u64, place: u64) -> Option<Ref> {
+    let s = b.symbols[symbol]
+    let p = b.part(s)?
+    let here = s.on(b.places[place].path)
+    .Some(Ref {
+        symbol, place, id: s.id.clone(), lib_id: s.lib_id.clone(), value: if s.value.is_empty() { "~" } else { s.value.clone() },
+        x: s.x, y: s.y, unit: here.1, page: b.places[place].number, prefix: here.0, units: p.units, power: p.power,
+    })
+}
+
+/// The ordinary symbols of a sheet.
+fn Book.refs_on(b: Book, place: u64) -> Vec<Ref> {
+    let out: Vec<Ref> = []
+    for i in 0..b.symbols.len() {
+        if b.symbols[i].file != b.places[place].file || b.is_pseudo(b.symbols[i], b.places[place].path) { continue }
+        if b.ref_of(i, place) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+/// Sheets at or below a path, in page order.
+fn Book.within(b: Book, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.places.len() { if b.places[i].path == path || b.places[i].path.starts_with("$path/") { out.push(i) } }
+    out
+}
+
+/// Sheets below one, a child at a time in the order they lie on it, each with its own in page order.
+fn Book.below(b: Book, place: u64) -> Vec<u64> {
+    let kids: Vec<u64> = []
+    let path = b.places[place].path.clone()
+    for i in 0..b.places.len() {
+        let p = b.places[i].path.clone()
+        if p.starts_with("$path/") && !p[path.len() + 1..p.len()].contains("/") { kids.push(i) }
+    }
+    kids.sort_by { p, q => b.places[p].turn.cmp(b.places[q].turn) }
+    let out: Vec<u64> = []
+    for k in kids { for i in b.within(b.places[k].path) { out.push(i) } }
+    out
+}
+
+struct Scope { symbols: Vec<u64>, sheets: Vec<u64> }
+
+/// What a selection covers: its symbols, those in its groups, and the sheets it names.
+fn Book.selected(b: Book, place: u64, selection: Vec<str>) -> Scope {
+    let out = Scope { symbols: [], sheets: [] }
+    let f = b.files[b.places[place].file]
+    let queue = selection.clone()
+    let seen: Set<str> = Set.new()
+    let picked: Set<str> = Set.new()
+    let groups: Map<str, u64> = Map.new()
+    let sheets: Set<str> = Set.new()
+    for k in f.kids(0) {
+        if f.head(k) == "group" { groups.insert(f.value(k, "uuid"), k) }
+        if f.head(k) == "sheet" { sheets.insert(f.value(k, "uuid")) }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        let id = queue[i].clone()
+        let direct = i < selection.len()
+        i += 1
+        if !seen.insert(id.clone()) { continue }
+        if groups.lookup(id) is .Some(k) {
+            if f.child(k, "members") is .Some(m) { for j in 0..f.kids(m).len() - 1 { queue.push(f.arg(m, j)) } }
+        } else if sheets.contains(id) {
+            if direct { for s in b.within("${b.places[place].path}/$id") { out.sheets.push(s) } }
+        } else { picked.insert(id) }
+    }
+    for s in 0..b.symbols.len() {
+        if b.symbols[s].file == b.places[place].file && picked.contains(b.symbols[s].id) { out.symbols.push(s) }
+    }
+    out
+}
+
+/// Units that keep one package between them, by the reference they share.
+fn Book.packages(b: Book, refs: Vec<Ref>, drop_doubles: bool) -> Vec<Vec<Ref>> {
+    let by: Map<str, Vec<u64>> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..refs.len() {
+        if refs[i].units < 2 || refs[i].prefix.ends_with("?") { continue }
+        if !by.contains(refs[i].prefix) { names.push(refs[i].prefix.clone()) }
+        let list = by.lookup(refs[i].prefix) ?? []
+        list.push(i)
+        by.insert(refs[i].prefix.clone(), list)
+    }
+    let out: Vec<Vec<Ref>> = []
+    for n in names {
+        let group: Vec<Ref> = []
+        let units: Set<i64> = Set.new()
+        let double = false
+        for i in by.lookup(n) ?? [] {
+            if !units.insert(refs[i].unit) { double = true }
+            group.push(refs[i].clone())
+        }
+        if !(double && drop_doubles) { out.push(group) }
+    }
+    out
+}
+
+/// The numbers a project has given out, which it may not want to use again.
+struct Tracker { reuse: bool = true, used: Set<str> }
+
+/// The project's `reuse_designators` and `used_designators`, such as `R1-6,U2`.
+fn Book.tracker(b: Book) -> Tracker fails { Refused } {
+    let out = Tracker { used: Set.new() }
+    if b.pro_text.is_empty() { return out }
+    try {
+        if std.json.Cursor.new(b.pro_text).opt_field("schematic")? is .Some(s) {
+            out.reuse = s.bool_or("reuse_designators", true)?
+            for part in unescaped_parts(s.opt_str("used_designators")? ?? "") { add_used(part, mut out.used) }
+        }
+    } catch { std.json.Bad { .. } => { fail no("'${b.pro}' is not valid JSON") } }
+    out
+}
+
+/// Parts between commas. `\\` keeps the character after it.
+fn unescaped_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == ',' {
+            out.push(part.to_str() ?? "")
+            part = std.bytes.Bytes.new()
+            continue
+        }
+        if c == '\\' && i < s.len() {
+            part.push_byte(s.byte(i))
+            i += 1
+        } else { part.push_byte(c) }
+    }
+    if !part.is_empty() { out.push(part.to_str() ?? "") }
+    out
+}
+
+/// Where the digits at the end of `s[0..end]` begin.
+fn digits_from(s: str, end: u64) -> u64 {
+    let i = end
+    while i > 0 && s.byte(i - 1) >= '0' && s.byte(i - 1) <= '9' { i -= 1 }
+    i
+}
+
+fn add_used(part: str, mut used: Set<str>) {
+    let to = digits_from(part, part.len())
+    if to < part.len() && to > 1 && part.byte(to - 1) == '-' {
+        let from = digits_from(part, to - 1)
+        if from > 0 && from < to - 1 {
+            let last = whole(part[to..part.len()]) ?? 0
+            let n = whole(part[from..to - 1]) ?? 1
+            while n <= last {
+                used.insert("${part[0..from]}$n")
+                n += 1
+            }
+            return
+        }
+    }
+    let _ = used.insert(part.clone())
+}
+
+/// Numbers `refs`, whose first `own` are to be annotated and sorted; the rest only take up numbers.
+fn number(mut refs: Vec<Ref>, own: u64, packages: Vec<Vec<Ref>>, start: i64, step: i64, mut tracker: Tracker) {
+    if own == 0 { return }
+    let taken: Set<str> = Set.new()
+    for i in own..refs.len() { if refs[i].number >= 0 { taken.insert(refs[i].with_unit(refs[i].unit)) } }
+    // Who has a number, by prefix and number.
+    let holders: Map<str, Vec<u64>> = Map.new()
+    let places: Map<str, u64> = Map.new()
+    for i in 0..refs.len() {
+        places.insert("${refs[i].symbol}/${refs[i].place}", i)
+        if !refs[i].fresh { hold(mut holders, refs[i], i) }
+    }
+    let package_of: Map<str, u64> = Map.new()
+    for g in 0..packages.len() { for r in packages[g] { package_of.insert("${r.symbol}/${r.place}", g) } }
+
+    let first: u64 = 0
+    let least = if step > 0 { refs[0].page * step + 1 } else { start + 1 }
+    for i in 0..refs.len() {
+        if refs[i].done { continue }
+        if refs[first].prefix != refs[i].prefix || (step > 0 && refs[first].page != refs[i].page) {
+            first = i
+            least = if step > 0 { refs[i].page * step + 1 } else { start + 1 }
+        }
+        let group = package_of.lookup("${refs[i].symbol}/${refs[i].place}")
+        if refs[i].units < 2 || group.is_none() {
+            if refs[i].fresh {
+                let units: Vec<i64> = []
+                if refs[i].units > 1 { units.push(refs[i].unit) }
+                refs[i].set(free(refs, holders, refs[i], units, least, mut tracker))
+                hold(mut holders, refs[i], i)
+            }
+            if refs[i].units < 2 { refs[i].done = true }
+            continue
+        }
+        let all = packages[group ?? 0]
+        if refs[i].fresh {
+            let units: Vec<i64> = [refs[i].unit]
+            for r in all { if r.same_part(refs[i]) && !units.contains(r.unit) { units.push(r.unit) } }
+            refs[i].set(free(refs, holders, refs[i], units, least, mut tracker))
+            hold(mut holders, refs[i], i)
+        }
+        for r in all {
+            if r.same(refs[i]) { taken.insert(refs[i].with_unit(r.unit)) }
+            if !r.same_part(refs[i]) { continue }
+            let .Some(j) = places.lookup("${r.symbol}/${r.place}") else { continue }
+            if j <= i || refs[j].prefix != refs[i].prefix { continue }
+            if !taken.insert(refs[i].with_unit(r.unit)) { continue }
+            let was = refs[j].fresh
+            refs[j].number = refs[i].number
+            refs[j].digits = refs[i].digits.clone()
+            refs[j].fresh = false
+            refs[j].done = true
+            if was { hold(mut holders, refs[j], j) }
+        }
+    }
+}
+
+fn hold(mut holders: Map<str, Vec<u64>>, r: Ref, i: u64) {
+    let key = "${r.prefix}\n${r.number}"
+    let list = holders.lookup(key) ?? []
+    list.push(i)
+    holders.insert(key, list)
+}
+
+/// The first number from `least` on that nobody has, or whose package has all `units` free.
+fn free(refs: Vec<Ref>, holders: Map<str, Vec<u64>>, r: Ref, units: Vec<i64>, least: i64, mut tracker: Tracker) -> i64 {
+    let wanted = units.filter { u => u >= 0 }
+    let n = least
+    loop {
+        let who = holders.lookup("${r.prefix}\n$n")
+        if who is .Some(list) {
+            let fits = !wanted.is_empty()
+            for i in list { if !refs[i].same_part(r) || wanted.contains(refs[i].unit) { fits = false } }
+            if fits { return n }
+        } else if tracker.reuse || !tracker.used.contains("${r.prefix}$n") {
+            tracker.used.insert("${r.prefix}$n")
+            return n
+        }
+        n += 1
+    }
+    n
+}
+
+pub fn annotate(r: AnnotateRequest) -> AnnotateReply needs { std.sys.Fs } {
+    try { annotated(r)? } catch { Refused.Because { why } => AnnotateReply { error: why } }
+}
+
+fn annotated(r: AnnotateRequest) -> AnnotateReply needs { std.sys.Fs } fails { Refused } {
+    let out = AnnotateReply {}
+    let book = open(r.path, r.texts)?
+    if book.settings.reused_sheet_suffixes { fail no("annotating with reused sheet suffixes is not supported yet") }
+    if r.repair_timestamps {
+        let n = book.repair_ids()
+        if n > 0 { out.warnings.push("$n duplicate timestamp(s) were found and replaced") }
+        if !book.changed().is_empty() {
+            let texts = r.texts.clone()
+            for f in book.changed() { texts.insert(f.path.clone(), f.text.clone()) }
+            let rest = AnnotateRequest { path: r.path.clone(), texts, scope: r.scope.clone(), order: r.order.clone(), algo: r.algo.clone(),
+                reset_existing: r.reset_existing, start_number: r.start_number, regroup_units: r.regroup_units,
+                recursive: r.recursive, sheet: r.sheet.clone(), selection: r.selection.clone() }
+            let next = annotated(rest)?
+            for f in book.changed() {
+                let again = false
+                for g in next.files { if g.path == f.path { again = true } }
+                if !again { next.files.push(f.clone()) }
+            }
+            for w in next.warnings { out.warnings.push(w.clone()) }
+            next.warnings = out.warnings.clone()
+            return next
+        }
+    }
+    let current: u64 = 0
+    if !r.sheet.is_empty() {
+        let found = false
+        for i in 0..book.places.len() { if book.places[i].path == r.sheet { current = i; found = true } }
+        if !found { fail no("the requested sheet path ${r.sheet} is not valid for this schematic") }
+    }
+    let refs: Vec<Ref> = []
+    if r.scope == "sheet" {
+        for x in book.refs_on(current) { refs.push(x.clone()) }
+        if r.recursive { for p in book.below(current) { for x in book.refs_on(p) { refs.push(x.clone()) } } }
+    } else if r.scope == "selection" {
+        let part = book.selected(current, r.selection)
+        for s in part.symbols {
+            if book.is_pseudo(book.symbols[s], book.places[current].path) { continue }
+            if book.ref_of(s, current) is .Some(x) { refs.push(x) }
+        }
+        if r.recursive { for p in part.sheets { for x in book.refs_on(p) { refs.push(x.clone()) } } }
+    } else {
+        for p in 0..book.places.len() { for x in book.refs_on(p) { refs.push(x.clone()) } }
+    }
+    out.total_symbols_checked = refs.len()
+
+    let packages: Vec<Vec<Ref>> = if r.regroup_units { [] } else { book.packages(refs, r.reset_existing) }
+    let old: Map<str, str> = Map.new()
+    for i in 0..refs.len() {
+        old.insert("${refs[i].symbol}/${refs[i].place}", refs[i].prefix.clone())
+        if r.reset_existing { refs[i].fresh = true }
+        refs[i].split()
+    }
+    let by_y = r.order == "y"
+    refs.sort_by { a, b => before(a, b, by_y) }
+    let own = refs.len()
+    if r.scope == "sheet" || r.scope == "selection" {
+        for p in 0..book.places.len() {
+            for x in book.refs_on(p) {
+                if old.contains("${x.symbol}/${x.place}") { continue }
+                let other = x.clone()
+                other.split()
+                if other.fresh { other.number = -1 }
+                other.fresh = false
+                refs.push(other)
+            }
+        }
+    }
+    let start = if r.start_number > 0 { r.start_number } else { 1 }
+    let step: i64 = if r.algo == "sheet_x100" { 100 } else if r.algo == "sheet_x1000" { 1000 } else { 0 }
+    let tracker = book.tracker()?
+    number(mut refs, own, packages, start, step, mut tracker)
+
+    let new: Map<u64, Map<str, (str, i64)>> = Map.new()
+    let changed: Vec<u64> = []
+    let units: Map<u64, i64> = Map.new()
+    for i in 0..own { units.insert(refs[i].symbol, refs[i].unit) }
+    for i in 0..own {
+        let x = refs[i]
+        let name = x.name()
+        let was = old.lookup("${x.symbol}/${x.place}") ?? ""
+        if name == was { continue }
+        let s = book.symbols[x.symbol]
+        let path = book.places[x.place].path.clone()
+        out.changes.push(Change {
+            symbol_id: s.id.clone(), sheet_path: book.places[x.place].human.clone(), value: book.text_on(s, x.place, s.value),
+            unit: units.lookup(x.symbol) ?? 1, old_reference: book.shown(s, was, x.unit), new_reference: book.shown(s, name, x.unit),
+        })
+        let given = new.lookup(x.symbol) ?? Map.new<str, (str, i64)>()
+        if given.is_empty() { changed.push(x.symbol) }
+        given.insert(path, (name, x.unit))
+        new.insert(x.symbol, given)
+    }
+    out.annotated_count = out.changes.len()
+    for k in changed {
+        let s = book.symbols[k].clone()
+        book.set_references(s, new.lookup(k) ?? Map.new<str, (str, i64)>())
+    }
+    out.files = book.changed()
+    out
+}
+
+/// Gives every item after the first with the same uuid a new one. Sheets keep theirs: paths are made of them.
+/// Answers how many repeat one of another file: KiCad mends those within a file as it reads it, and doesn't tell.
+fn Book.repair_ids(mut b: Book) -> u64 {
+    let seen: Set<str> = Set.new()
+    for f in b.files { for k in f.kids(0) { if f.head(k) == "sheet" { seen.insert(f.value(k, "uuid")) } } }
+    let n: u64 = 0
+    for i in 0..b.files.len() {
+        let own: Set<str> = Set.new()
+        for k in b.files[i].kids(0) {
+            let h = b.files[i].head(k)
+            if !b.files[i].nodes[k].list || h == "uuid" || h == "sheet" { continue }
+            let .Some(u) = b.files[i].child(k, "uuid") else { continue }
+            let id = b.files[i].arg(u, 0)
+            let first = own.insert(id.clone())
+            if seen.insert(id.clone()) { continue }
+            if first { n += 1 }
+            let turn: u64 = 0
+            let new = ""
+            loop {
+                new = eeschema.erc.id_from_name("$id/${b.files[i].id}/$turn")
+                turn += 1
+                if seen.insert(new.clone()) { break }
+            }
+            let at = b.files[i].nodes[u]
+            b.files[i].edits.push(Edit { from: at.start, to: at.end, text: "(uuid \"$new\")" })
+        }
+    }
+    n
+}
+
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
+    match op {
+        "AnnotateSchematic" => .Some(std.json.encode(annotate(std.json.decode<AnnotateRequest>(input)?))),
+        "PlaceSymbolFromLibrary" => .Some(std.json.encode(place(std.json.decode<PlaceRequest>(input)?))),
+        "UpdateSymbolsFromLibrary" => .Some(std.json.encode(update(std.json.decode<UpdateRequest>(input)?))),
+        _ => .None,
+    }
+}

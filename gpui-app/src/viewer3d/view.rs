@@ -210,6 +210,12 @@ impl Render for Viewer3dView {
                 {
                     return;
                 }
+                if k.key == "enter" && !this.preparing && this.studio.is_none() {
+                    this.dirty = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let Some(studio) = &this.studio else { return };
                 let action = match k.key.as_str() {
                     "0" => "hero",
@@ -239,24 +245,93 @@ impl Render for Viewer3dView {
             root = root.child(self.controls(cx));
         }
         if !self.status.is_empty() {
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .child(format!("SexyRendr   {}", self.status))
-                    .when(!self.preparing && self.studio.is_none(), |d| {
-                        d.child(
+            use crate::ui::icons::{Icon, icon, tooltip};
+            let t = self.theme;
+            if self.ready {
+                root = root.child(div().px_3().py_2().child(self.status.clone()));
+            } else {
+                let retry = !self.preparing && self.studio.is_none();
+                let title = if retry {
+                    "SexyRendr unavailable"
+                } else {
+                    "SexyRendr"
+                };
+                let panel =
+                    div()
+                        .w_full()
+                        .max_w(px(460.))
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .bg(t.panel())
+                        .border_1()
+                        .border_color(t.line())
+                        .child(
                             div()
-                                .id("retry-studio")
-                                .cursor_pointer()
-                                .child("Retry")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dirty = true;
-                                    cx.notify();
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_lg()
+                                .child(icon(Icon::View3d).size(px(24.)).text_color(t.accent()))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap_x(px(4.))
+                                .text_color(t.text())
+                                .children(self.status.split_whitespace().map(|word| {
+                                    div().max_w_full().truncate().child(word.to_owned())
                                 })),
                         )
-                    }),
-            );
+                        .when(retry, |d| {
+                            d.child(
+                                div().flex().child(
+                                    div()
+                                        .id("retry-studio")
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(t.active())
+                                        .text_color(t.accent())
+                                        .cursor_pointer()
+                                        .hover(move |d| d.bg(t.hover()))
+                                        .child(icon(Icon::Refresh).text_color(t.accent()))
+                                        .child("Retry")
+                                        .tooltip(tooltip("Start SexyRendr again", "Enter", &t))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dirty = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        });
+                root = root.child(
+                    div()
+                        .id("studio-status")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .p_3()
+                        .child(
+                            div()
+                                .my_auto()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .flex_none()
+                                .child(panel),
+                        ),
+                );
+            }
         }
         if self.ready {
             root = root.child(

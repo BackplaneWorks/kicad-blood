@@ -3,9 +3,11 @@
 
 This checks primitive equivalence, stricter than raster equivalence. A custom
 aperture replaced by several overlapping flashes is reported as a difference.
-Layer polarity and file function are checked separately from geometry.
+Track active X2 object attributes on each primitive, including regions.
+Compare file function, polarity, project ID and coordinate origin separately.
 """
 import argparse
+import json
 from collections import Counter
 from decimal import Decimal
 import os
@@ -55,16 +57,24 @@ def parse(path):
     text = re.sub(r'%AM(\w+)\*(.*?)\*%', collect, text, flags=re.S)
     result = {name: Counter() for name in ("attributes", "flashes", "strokes", "regions")}
     definitions = {}
+    objects = {}
     tool = point = region = function = None
     mode = "G01*"
     for line in text.splitlines():
-        if line.startswith(("%TF.FileFunction,", "%TF.FilePolarity,")):
+        if line.startswith(("%TF.FileFunction,", "%TF.FilePolarity,", "%TF.ProjectId,", "%TF.SameCoordinates,")):
             result["attributes"][line] += 1
         elif m := ADD.fullmatch(line):
             definitions[m[1]] = (function, aperture(m[2], m[3], macros))
         elif line.startswith("%TA.AperFunction,"):
             function = line
+        elif line.startswith("%TO."):
+            key, value = line[4:-2].split(",", 1)
+            objects[key] = value
+        elif line.startswith("%TD.") and line != "%TD.AperFunction*%":
+            objects.pop(line[4:-2], None)
         elif line in ("%TD*%", "%TD.AperFunction*%"):
+            if line == "%TD*%":
+                objects.clear()
             function = None
         elif line.startswith("D") and line.endswith("*"):
             tool = definitions[line[1:-1]]
@@ -75,13 +85,13 @@ def parse(path):
             region = []
         elif line == "G37*":
             assert region and len(region) >= 3
-            result["regions"][function, tuple(sorted(region))] += 1
+            result["regions"][tuple(sorted(objects.items())), function, tuple(sorted(region))] += 1
             region = None
         elif m := COORD.fullmatch(line):
             dest = int(m[1]), int(m[2])
             if m[5] == "3":
                 assert region is None and tool
-                result["flashes"][dest, tool] += 1
+                result["flashes"][tuple(sorted(objects.items())), dest, tool] += 1
             elif m[5] == "1":
                 assert point is not None
                 if mode == "G01*":
@@ -93,7 +103,7 @@ def parse(path):
                     edge = ("arc", a, b, center)
                 if region is None:
                     assert tool
-                    result["strokes"][edge, tool] += 1
+                    result["strokes"][tuple(sorted(objects.items())), edge, tool] += 1
                 elif point != dest or mode != "G01*":
                     region.append(edge)
             point = dest
@@ -145,6 +155,10 @@ def main():
                 subprocess.run([exe, "pcb", "export", "gerbers", "--no-protel-ext",
                                 "-l", layers, "-o", str(out)+"/", board],
                                env=env, check=True, stdout=subprocess.DEVNULL)
+            job = board.stem + "-job.gbrjob"
+            projects = [json.loads((out/job).read_text())["GeneralSpecs"]["ProjectId"]
+                        for out in (ref, got)]
+            assert projects[0] == projects[1], (job, projects)
             plots = sorted(p.name for p in ref.glob("*.gbr"))
             assert plots and plots == sorted(p.name for p in got.glob("*.gbr"))
             for name in plots:
