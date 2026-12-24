@@ -875,9 +875,9 @@ impl Path<Pixels> {
             return;
         }
         self.bounds = self.bounds.union(&other.bounds);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         let vertices = std::sync::Arc::make_mut(&mut self.vertices);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let vertices = &mut self.vertices;
         vertices.extend(other.vertices.iter().cloned());
     }

@@ -52,8 +52,9 @@ pub(super) struct KeptVertices {
     places: Vec<Option<(usize, u64)>>,
     /// The numbers from 0 on: a draw's first instance names its path.
     numbers: Option<(ID3D11Buffer, usize)>,
-    /// The vertices that are not kept, a part at a time.
+    /// The vertices that are not kept, a part at a time, and how many it has had since it was last emptied.
     part: Option<ID3D11Buffer>,
+    filled: usize,
 }
 
 impl KeptVertices {
@@ -83,6 +84,7 @@ impl KeptVertices {
             places: Vec::new(),
             numbers: None,
             part: None,
+            filled: 0,
         })
     }
 
@@ -111,9 +113,9 @@ impl KeptVertices {
             )
         };
         unsafe { context.IASetInputLayout(&self.layout) };
-        // (the page bound now)
+        // (the page bound now, `PART` for the buffer of those not kept)
         let mut bound = None;
-        let mut sent = 0;
+        let (mut sent, mut emptied) = (0, 0);
         for (i, path) in paths.iter().enumerate() {
             if let Some((page, start)) = self.places.get(first + i).copied().flatten()
                 && let Some(kept) = &self.pages[page]
@@ -131,17 +133,26 @@ impl KeptVertices {
                     self.part = Some(vertex_buffer::<u32>(device, PART as u64 * VERTEX, None)?);
                 }
                 let Some(part) = &self.part else { continue };
+                // Behind what earlier draws read. A new buffer has to be emptied before that is allowed.
+                let empty = self.filled == 0 || self.filled + vertices.len() > PART;
+                let start = if empty { 0 } else { self.filled };
+                let how = if empty { D3D11_MAP_WRITE_DISCARD } else { D3D11_MAP_WRITE_NO_OVERWRITE };
                 // SAFETY: the buffer has room for `PART` vertices, and a vertex is four `f32` in a `repr(C)` struct.
                 unsafe {
                     let mut to = D3D11_MAPPED_SUBRESOURCE::default();
-                    context.Map(part, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut to))?;
-                    std::ptr::copy_nonoverlapping(vertices.as_ptr(), to.pData as _, vertices.len());
+                    context.Map(part, 0, how, 0, Some(&mut to))?;
+                    let to = (to.pData as *mut PathVertex<Pixels>).add(start);
+                    std::ptr::copy_nonoverlapping(vertices.as_ptr(), to, vertices.len());
                     context.Unmap(part, 0);
                 }
-                bind(part);
-                bound = None;
+                self.filled = start + vertices.len();
+                if bound != Some(PART) {
+                    bind(part);
+                    bound = Some(PART);
+                }
                 sent += vertices.len();
-                unsafe { context.DrawInstanced(vertices.len() as u32, 1, 0, i as u32) };
+                emptied += empty as usize;
+                unsafe { context.DrawInstanced(vertices.len() as u32, 1, start as u32, i as u32) };
             }
         }
         unsafe { context.IASetInputLayout(None) };
@@ -150,7 +161,7 @@ impl KeptVertices {
         if *PROFILE {
             let kept: u64 = self.pages.iter().flatten().map(|page| page.live).sum();
             eprintln!(
-                "path vertices: {sent} sent for this batch, {kept} kept, {} paths",
+                "path vertices: {sent} sent for this batch, the buffer emptied {emptied} times, {kept} kept, {} paths",
                 paths.len()
             );
         }

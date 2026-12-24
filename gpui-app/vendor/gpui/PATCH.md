@@ -99,6 +99,6 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - `src/platform/windows/kept_vertices.rs`, `directx_renderer.rs`, `shaders.hlsl`: the same for Direct3D 11. Upstream sent 104 bytes a path
   vertex every frame in one buffer, whose size Direct3D 11 promises only up to 128 MB. Vertices now come through an input layout; a second
   buffer of numbers, read per instance, names the path, since `SV_InstanceID` leaves out a draw's first instance. What is not kept goes
-  through one 16 MB buffer in parts of whole triangles. The path fragment shader had the test for a straight edge the wrong way round
+  through one 16 MB buffer, each path behind the last, in parts of whole triangles. The path fragment shader had the test for a straight edge the wrong way round
   (`length(..)` without `< 0.001`, which the other two have), so curves were filled to their corners. After a change of `shaders.hlsl` a
   release build needs new bytes from `scripts/windows-shaders.sh`.
