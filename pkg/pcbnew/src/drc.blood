@@ -43,6 +43,7 @@ pub struct State {
     fills: Vec<Slot>
     fill_index: Map<u64, u64>
     width_index: Vec<WidthLayer> = []
+    surface_rows: Vec<Vec<Violation>> = []
     fill_tips: Vec<Vec<pcbnew.geom.P>>
     /// Layers on which a pad or via has its copper.
     pub flash: Vec<u64>
@@ -180,6 +181,7 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs
     }
     s.fill_tips = index_tips(s, b, [], [], b)
     s.width_index = index_widths(s, b)
+    refresh_surface(mut s,b,pcbnew.board.ALL_CU)
     s
 }
 
@@ -203,6 +205,7 @@ pub fn prepare_reusing(mut b: pcbnew.board.Board, project: str, dru: str, prior:
     }
     s.fill_tips = index_tips(s, b, prior.fills, prior.fill_tips, before)
     s.width_index = reuse_widths(s, b, prior, before)
+    refresh_surface(mut s,b,pcbnew.board.ALL_CU)
     s
 }
 
@@ -1223,7 +1226,8 @@ pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<V
 priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job, split: bool) -> Vec<Violation> {
     let rows: Vec<Violation> = []
     if j.part == CREEPAGE_JOB && split {
-        creepage_layers(mut rows, s, b, j.from, j.end, j.slice_id, j.slices)
+        if !s.surface_rows.is_empty() { rows = s.surface_rows[j.from].clone() }
+        else { creepage_layers(mut rows, s, b, j.from, j.end, j.slice_id, j.slices) }
     } else { rows = execute(plan, s, b, j) }
     // Clusters emits all isolated fills and only affected air nets.
     // Both are already scoped exactly as stale() requires.
@@ -1250,7 +1254,7 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
     if start > 0 && plan.jobs[start-1].part == CREEPAGE_JOB && b.copper > 1 &&
        pcbnew.rules.worst(s.rules,b,.Creepage) > 0 && severity(b,"creepage") != "ignore" {
         start -= 1
-        let slices: u64 = if b.nets.len() >= 8 && b.copper <= 8 && b.items.len() >= 1000 { 4 } else { 1 }
+        let slices: u64 = if s.surface_rows.is_empty() { surface_slices(b) } else { 1 }
         plan.jobs[start].slices = slices
         for l in 0..b.copper {
             for k in 0..slices {
@@ -3017,6 +3021,8 @@ pub fn translate_route(mut s: State, mut b: pcbnew.board.Board, i: u64, d: pcbne
         let widths = width_limits(s, b)
         refresh_widths(mut s.width_index, b, s.flash, widths, i, d)
     }
+    // The serial caller has no task pool for refreshing layer searches.
+    s.surface_rows.clear()
     .Some(move change)
 }
 
@@ -3036,6 +3042,11 @@ pub fn translate_route_parallel(mut s: State, mut b: pcbnew.board.Board, i: u64,
             let updates = layer_updates(s, b, widths, layers, net)
             for k in 0..layers.len() { s.width_index[layers[k]].nets[net].hits = updates[k].clone() }
         }
+    }
+    if !s.surface_rows.is_empty() {
+        // Moving a via can also change a neighbour's conditional rings.
+        let layers = if b.items[i].kind == .Via { pcbnew.board.ALL_CU } else { b.items[i].layers }
+        refresh_surface(mut s,b,layers)
     }
     .Some(move change)
 }
