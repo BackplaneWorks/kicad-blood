@@ -162,6 +162,21 @@ def pdf_fonts(objects):
         chars = dict(re.findall(r"<(\w\w)> <(\w+)>", objects[int(re.search(r"/ToUnicode (\d+)", text)[1])][1].decode()))
         out[name[1]] = [(chars.get(f"{k:02X}"), widths[k], objects[int(procs[g[1:]])][1].decode())
                         for k, g in enumerate(names)]
+    # Fonts put in whole: each code is a letter of the font file.
+    names = {k: int(n) for t, _ in objects.values() for k, n in re.findall(r"/(KiCadOutline\d+) (\d+) 0 R", t)}
+    for name, n in names.items():
+        part = lambda key, text: objects[int(re.search(rf"/{key} (?:\[ )?(\d+)", text)[1])]
+        top = objects[n][0]
+        kid = part("DescendantFonts", top)[0]
+        about = part("FontDescriptor", kid)[0]
+        # The six letters before the name count the fonts, in no fixed order.
+        plain = re.sub(r"[A-Z]{6}\+", "", re.sub(r"/FontFile2 \d+ 0 R", "", about))
+        font = hashlib.sha1((plain + re.sub(r"[A-Z]{6}\+|\d+ 0 R|/W .*", "", top + kid)).encode() + part("FontFile2", about)[1]).hexdigest()
+        gids = part("CIDToGIDMap", kid)[1]
+        widths = re.search(r"/W \[ 1 \[(.*?)\]", kid)[1].split()
+        chars = dict(re.findall(r"<(\w{4})> <(\w+)>", part("ToUnicode", top)[1].decode()))
+        out[name] = [("", "0", font)] + [(chars.get(f"{k:04X}"), w, f"{int.from_bytes(gids[2 * k:2 * k + 2], 'big')} {font}")
+                                         for k, w in enumerate(widths, 1)]
     return out
 
 
@@ -180,6 +195,10 @@ def pdf_words(line, fonts):
         raw = re.sub(rb"\\([0-7]{3}|.)", lambda e: bytes([int(e[1], 8)]) if len(e[1]) == 3 else e[1], m[3].encode("latin1"))
         glyphs = [fonts[m[1]][k] for k in raw]
         return f"{m[2]} Tf {''.join(chr(int(g[0], 16)) for g in glyphs)!r} {hashlib.sha1(repr(glyphs).encode()).hexdigest()[:12]}"
+    def whole(m):
+        glyphs = [fonts[m[1]][int(m[3][k:k + 4], 16)] for k in range(0, len(m[3]), 4)]
+        return f"{m[2]} Tf {[g[0] for g in glyphs]} {hashlib.sha1(repr(glyphs).encode()).hexdigest()[:12]}"
+    line = re.sub(r"/(KiCadOutline\d+) (\S+) Tf <(\w+)> Tj", whole, line)
     return re.sub(r"/(KiCadStroke\d+) (\S+) Tf \(((?:\\.|[^\\)])*)\) Tj", shown, line)
 
 
@@ -212,7 +231,7 @@ def pdf_shapes(path):
                 if op == "RG" and " rg " in line:
                     state["rg"], line = line.split(" rg ")[0] + " rg", line.split(" rg ")[1]
                 state[op] = line
-            elif op:
+            elif op and not line.startswith("% "):
                 points.append(images[line] if op == "Do" else pdf_words(line, fonts))
             if op in ("S", "s", "f", "f*", "B", "b", "B*", "b*", "n", "ET", "Do", "Q", "h"):
                 out[f"{n} {sorted(state.items())}\n" + "\n".join(pdf_ring(l) if op == "f" else l for l in points)] += 1

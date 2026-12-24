@@ -151,6 +151,7 @@ struct Pdf {
     dash_width: i64
     alphas: Vec<(f64, u64)>
     faces: Vec<Face>
+    files: Vec<FileFace>
     entries: Vec<Chapter>
     numbers: Vec<str>
     pages: Vec<u64>
@@ -467,6 +468,10 @@ fn Pdf.glyph(mut p: Pdf, mut font: Font, c: u32, t: Label, w: i64, h: i64, pen: 
 
 /// The step from the start of a word to its end, on the page.
 fn advance(mut font: Font, word: str, w: i64, h: i64, t: Label) -> P {
+    if t.face != 0 {
+        let x = font.face_advance(t.face, word, w, h, 0)
+        return spin_about(P { x: if t.mirror { -x } else { x }, y: 0 }, P { x: 0, y: 0 }, t.angle)
+    }
     let skip = blank()
     let end = font.run(word, P { x: 0, y: 0 }, plain(w, h, t.italic), false, false, mut skip)
     spin_about(P { x: if t.mirror { -end.x } else { end.x }, y: 0 }, P { x: 0, y: 0 }, t.angle)
@@ -474,6 +479,10 @@ fn advance(mut font: Font, word: str, w: i64, h: i64, t: Label) -> P {
 
 // Text without spaces or tabs.
 fn Pdf.word(mut p: Pdf, mut font: Font, word: str, at: P, w: i64, h: i64, t: Label, pen: i64, sub: bool, sup: bool) {
+    if t.face != 0 {
+        p.file_word(mut font, word, at, w, h, t, if sub { -1 } else if sup { 1 } else { 0 })
+        return
+    }
     let ink = at
     if sub || sup {
         ink = plus(ink, spin_about(P { x: 0, y: near(h.to_f64() * (if sup { -0.35 } else { 0.15 })) }, P { x: 0, y: 0 }, t.angle))
@@ -544,8 +553,9 @@ fn Pdf.nodes(mut p: Pdf, mut font: Font, all: [Node], at: P, w: i64, h: i64, t: 
             pos = p.words(mut font, n.text, pos, w, h, t, pen, sub, sup)
         } else {
             let small = n.kind != '~'
-            let kw = if small { near(w.to_f64() * 0.8) } else { w }
-            let kh = if small { near(h.to_f64() * 0.8) } else { h }
+            let part = if t.face != 0 { SMALL_PART } else { 0.8 }
+            let kw = if small { near(w.to_f64() * part) } else { w }
+            let kh = if small { near(h.to_f64() * part) } else { h }
             pos = p.nodes(mut font, n.kids, pos, kw, kh, t, pen, sub || n.kind == '_', sup || n.kind == '^', n.kind == '~', mut bars)
         }
         if bar { bars.push(Bar { a: start, b: pos, w, h }) }
@@ -556,12 +566,14 @@ fn Pdf.nodes(mut p: Pdf, mut font: Font, all: [Node], at: P, w: i64, h: i64, t: 
 fn Pdf.text(mut p: Pdf, mut font: Font, t: Label, pen: i64) {
     if t.w == 0 || t.h == 0 { return }
     p.pen(pen)
-    let flat = t.clone()
-    flat.at = P { x: 0, y: 0 }
-    let lines = font.lines(flat, pen)
-    let first = lines[0].at
-    if t.mirror { first.x = -first.x }
-    let at = plus(t.at, spin_about(first, P { x: 0, y: 0 }, t.angle))
+    let at = if t.face != 0 { file_start(mut font, t) } else {
+        let flat = t.clone()
+        flat.at = P { x: 0, y: 0 }
+        let lines = font.lines(flat, pen)
+        let first = lines[0].at
+        if t.mirror { first.x = -first.x }
+        plus(t.at, spin_about(first, P { x: 0, y: 0 }, t.angle))
+    }
     let bars: Vec<Bar> = []
     p.nodes(mut font, markup(t.text), at, t.w, t.h, t, pen, false, false, false, mut bars)
     for b in bars {
@@ -577,6 +589,8 @@ fn Pdf.text(mut p: Pdf, mut font: Font, t: Label, pen: i64) {
         dx /= len
         dy /= len
         let up = b.h.to_f64() * 1.23
+        // Letters of a font file sit higher than their place, and the bar with them.
+        if t.face != 0 { up += b.h.to_f64() * 0.25 + (raised_by(t.vjust) - 1.0) * (0.17 * b.h.to_f64()) }
         let trim = b.w.to_f64() * 0.1
         p.path([
             P { x: near(b.a.x.to_f64() + dx * trim + up * dy), y: near(b.a.y.to_f64() + dy * trim - up * dx) }
@@ -599,11 +613,10 @@ fn Pdf.picture(mut p: Pdf, at: P, size: PF, png: [u8]) {
     p.page.push_str(" 0 0 ")
     p.num(p.long(size.y))
     p.page.push_byte(' ')
-    p.num(p.x(at.x))
+    p.num(p.x((at.x.to_f64() - size.x / 2.0).to_i64()))
     p.page.push_byte(' ')
-    // KiCad cuts off the middle less and the middle plus half the height, each by itself.
-    let half = size.y / 2.0
-    p.num(p.y(at.y + std.f64.floor(half + 0.000001).to_i64() + std.f64.ceil(half - 0.000001).to_i64()))
+    // KiCad rounds this corner from the middle, not from the other corner.
+    p.num(p.y((at.y.to_f64() + size.y / 2.0).to_i64()))
     p.page.push_str(" cm\n/Im$handle Do\nQ\n")
 }
 
@@ -854,7 +867,7 @@ fn Pdf.write_entries(mut p: Pdf) -> u64 {
 pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.Bytes fails { Unsupported } {
     let p = Pdf {
         out: std.bytes.Bytes.with_capacity(1048576), offsets: [0], page: std.bytes.Bytes.with_capacity(1048576), unit: 1.0, paper: 0, across: 0, view: as_drawn()
-        width: 0, color: .None, alpha: 1.0, dash: SOLID, dash_width: 0, alphas: [], faces: [], entries: [], pictures: [], numbers: [], pages: []
+        width: 0, color: .None, alpha: 1.0, dash: SOLID, dash_width: 0, alphas: [], faces: [], files: [], entries: [], pictures: [], numbers: [], pages: []
     }
     p.entries.push(Chapter { title: "", handle: 0, action: 0, parent: 0, kids: [] })
     p.out.push_str("%PDF-1.5\n%")
@@ -921,8 +934,11 @@ pub fn write_pdf(pages: [PdfPage], info: PdfInfo, mut font: Font) -> std.bytes.B
             p.entries[g].kids = kids
         }
     }
+    if !font.trouble.is_empty() { fail Unsupported { what: font.trouble.clone() } }
+    for i in 0..p.files.len() { p.write_file(i, font) }
     for i in 0..p.faces.len() { p.write_face(i) }
     let table = "<<\n"
+    for i in 0..p.files.len() { if p.files[i].handle != 0 { table = "$table    /KiCadOutline$i ${p.files[i].handle} 0 R\n" } }
     for i in 0..p.faces.len() { table = "$table    /KiCadStroke$i ${p.faces[i].handle} 0 R\n" }
     p.object(fonts, "$table>>\n")
     let listed = "<<\n\n"

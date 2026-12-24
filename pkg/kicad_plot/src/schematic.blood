@@ -39,6 +39,8 @@ pub struct SchematicOptions {
     pub popups: bool = false
     /// Draw things without a width of their own with a zero pen, as DXF does.
     pub zero_pen: bool = false
+    /// Where outline fonts are; without it texts in them are refused.
+    pub places: Option<FontPlaces> = .None
 }
 
 struct Theme {
@@ -192,7 +194,7 @@ fn Plotter.net(mut p: Plotter, id: str, model: eeschema.erc.Model) -> (NetLook, 
 fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color) -> Option<DrawnField> fails { Unsupported } {
     let shift: u64 = if x.arg(0) == "private" { 1 } else { 0 }
     let name = x.arg(shift)
-    let fx = effects_of(x, p.version)?
+    let fx = effects_of(x, p.version, p.font)?
     if fx.hide || has_word(x, "hide") { return .None }
     check_text(x.arg(shift + 1))?
     if shown.contains("@{") { fail Unsupported { what: "text expression" } }
@@ -275,7 +277,7 @@ fn Plotter.symbol(mut p: Plotter, s: Placed) fails { Unsupported } {
     for back in [true, false] {
         for f in p.bodies[k].figures {
             if applies(f.unit, f.style, s.unit, s.style) {
-                draw_figure(mut p.c, f, back, s.turn, s.at, p.look.device, p.look, s.dnp, 1524)
+                draw_figure(mut p.c, f, back, s.turn, s.at, p.look.device, p.look, s.dnp, SYMBOL_LINE)
             }
         }
         if back { continue }
@@ -365,7 +367,7 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         let boxed: Vec<DrawnField> = []
         for f in s.fields { boxed.push(f.clone()) }
         // A symbol saved without a description gets an empty one that shows, in its middle.
-        if !described { boxed.push(DrawnField { text: "", at: s.at, angle: 0.0, fx: effects_of(kicad_sexpr.Tree.List([]), p.version)?, color: p.t.field }) }
+        if !described { boxed.push(DrawnField { text: "", at: s.at, angle: 0.0, fx: effects_of(kicad_sexpr.Tree.List([]), p.version, p.font)?, color: p.t.field }) }
         for f in boxed {
             let b = p.field_box(f, s)
             if s.box is .Some(a) { s.box = .Some(a.join(b)) } else { s.box = .Some(b) }
@@ -468,7 +470,7 @@ fn Plotter.banner(mut p: Plotter, fx: Effects, drawn: Label, shape: str, at: P, 
 fn Plotter.class_flag(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let (look, bundle) = p.net(id, model)?
-    let fx = effects_of(x, p.version)?
+    let fx = effects_of(x, p.version, p.font)?
     if !x.arg(0).is_empty() { fail Unsupported { what: "flag with a text" } }
     let at = point(x, "at")
     let way = way_of(x.value("at", 2))
@@ -575,7 +577,7 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
     let .List(items) = x else { return }
     for f in items {
         if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
-        let e = effects_of(f, p.version)?
+        let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
         // Shown or not by a project setting, whatever the file says.
         if f.arg(0) == "Intersheetrefs" { continue }
@@ -591,7 +593,7 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
 fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model: eeschema.erc.Model) fails { Unsupported } {
     let id = eeschema.erc.lower(x.value("uuid", 0))
     let (look, bundle) = p.net(id, model)?
-    let fx = effects_of(x, p.version)?
+    let fx = effects_of(x, p.version, p.font)?
     let at = point(x, "at")
     let way = way_of(x.value("at", 2))
     let shape = if kind == "pin" { x.arg(1) } else { x.value("shape", 0) }
@@ -699,7 +701,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     }
     for f in items {
         if f is .Atom(_) || f.head() != "pin" { continue }
-        let fx = effects_of(f, p.version)?
+        let fx = effects_of(f, p.version, p.font)?
         let way = way_of(f.value("at", 2))
         way = if way == 0 { 2 } else if way == 2 { 0 } else if way == 1 { 3 } else { 1 }
         let pin = point(f, "at")
@@ -780,7 +782,7 @@ fn Plotter.wire(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: eeschema.
 }
 
 fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
-    let fx = effects_of(x, p.version)?
+    let fx = effects_of(x, p.version, p.font)?
     let raw = x.arg(0)
     check_text(raw)?
     let shown = eeschema.erc.unescape(raw)
@@ -802,13 +804,20 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
         }
     }
     spread(mut p.c, l, color, high(fx.pen(p.look.line), THIN))
-    // KiCad places the lines first and lowers them all by the same step.
+    // KiCad places the lines first and lowers them all by the same step. Outline fonts are moved
+    // to where a field would have them.
+    let raise = P { x: 0, y: 0 }
+    if fx.face != 0 {
+        let one = l.clone()
+        one.text = l.text.split("\n")[0].clone()
+        raise = spin_about(P { x: 0, y: -near((p.font.text_box(one, fx.pen(0), false).h - fx.h).to_f64() * 0.4) }, raise, l.angle)
+    }
     for i in first..p.c.ops.len() {
         let moved: Option<Label> = .None
         if p.c.ops[i].shape is .Text(t) { moved = .Some(t.clone()) }
         if moved is .Some(t) {
             let n = t.clone()
-            n.at.y -= 2500
+            n.at = plus(P { x: n.at.x, y: n.at.y - 2500 }, raise)
             p.c.ops[i].shape = .Text(n)
         }
     }
@@ -829,7 +838,7 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
     if back { return }
     let angle = number(x.value("at", 2))
     if angle != 0.0 && angle != 90.0 { fail Unsupported { what: "text box angle" } }
-    let fx = effects_of(x, p.version)?
+    let fx = effects_of(x, p.version, p.font)?
     if fx.mirror { fail Unsupported { what: "mirrored text box" } }
     let raw = x.arg(0)
     check_text(raw)?
@@ -859,7 +868,7 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool)
             y: if fx.vjust == LOW { b.y + edge[1] } else if fx.vjust == MID { (b.y + b.bottom()) / 2 } else { b.bottom() - edge[3] }
         }
     }
-    let l = fx.label(p.font.broken(shown, long, fx.w, fx.h, fx.pen(0)), at, angle)
+    let l = fx.label(p.font.broken(shown, long, fx.w, fx.h, fx.pen(0), fx.face), at, angle)
     spread(mut p.c, l, fx.color ?? p.t.notes, high(fx.pen(p.look.line), THIN))
     if x.find("effects") is .Some(e) {
         if !e.value("href", 0).is_empty() { p.c.notes.links.push(Link { area: b.grown(high(f.stroke.width, 0) / 2), url: e.value("href", 0) }) }
@@ -877,15 +886,16 @@ fn Plotter.image(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
     let .Some(size) = png_facts(file) else { fail Unsupported { what: "image that is not a PNG" } }
     let scale = number(x.value("scale", 0))
     if scale <= 0.0 { scale = 1.0 }
+    // Files keep the scale that suited the dots per inch of their day.
+    if p.version <= 20230121 { scale *= size.2.to_f64() / 300.0 } else if p.version < 20260623 { scale *= size.2.to_f64() / size.3.to_f64() }
     let each = 254000.0 / size.2.to_f64() * scale
     let w = each * size.0.to_f64()
     let h = each * size.1.to_f64()
     let at = point(x, "at")
-    let start = P { x: (at.x.to_f64() - w / 2.0).to_i64(), y: (at.y.to_f64() - h / 2.0).to_i64() }
     p.c.pen.color = p.t.notes
     p.c.pen.width = p.look.line
     p.c.pen.dash = SOLID
-    p.c.ops.push(Op { pen: p.c.pen, fill: false, shape: .Image(start, PF { x: w, y: h }, file) })
+    p.c.ops.push(Op { pen: p.c.pen, fill: false, shape: .Image(at, PF { x: w, y: h }, file) })
 }
 
 /// SCH_TABLE::Plot.
@@ -1175,7 +1185,9 @@ fn frame_sheet(name: str, root: kicad_sexpr.Tree, dir: str) -> kicad_sexpr.Tree 
         text = std.bytes.Bytes.from_vec(plain).into_str_lossy()
     } else if !name.is_empty() {
         if name.contains("$${") { fail Unsupported { what: "drawing sheet path" } }
-        text = std.sys.Fs.read_text(std.path.join(dir, name)) catch { _ => fail Unsupported { what: "drawing sheet file" } }
+        let place = std.path.join(dir, name)
+        // KiCad draws its own sheet in place of a file that is not there.
+        if std.sys.Fs.exists(place) ?? true { text = std.sys.Fs.read_text(place) catch { _ => fail Unsupported { what: "drawing sheet file" } } }
     }
     kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "drawing sheet" } }
 }
@@ -1293,6 +1305,12 @@ fn root_name(settings: eeschema.erc.Settings, stem: str) -> str {
 
 /// Plots every sheet of the schematic at `path`, in page order.
 pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
+    let font = Font.new()
+    plot_schematic_in(path, options, mut font)?
+}
+
+/// The same with outline fonts, which `font` keeps for whoever writes the pages down.
+pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     let settings = eeschema.erc.Settings.new()
@@ -1336,7 +1354,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     let gap_ratio = drawing.gap_ratio
     let drawing_line = drawing.line
     let p = Plotter {
-        c: Canvas.new(10000.0), font: Font.new(), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), texts: Map.new()
+        c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), links: options.links, popups: options.popups
     }
     for i in 0..model.facts.len() { p.facts.insert("${model.facts[i].sheet}|${model.facts[i].id}", i) }
@@ -1354,6 +1372,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     for i in order {
         let text = std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } }
         let t = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
+        if options.places is .Some(places) { if text.contains("(face ") { p.font.learn(t, places) } }
         let (paper, w, h) = paper_size(t)?
         p.version = number(t.value("version", 0)).to_u64()
         p.sheet = i
@@ -1364,7 +1383,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
             for x in libs {
                 if x is .Atom(_) { continue }
                 p.body_at.insert(x.arg(0), p.bodies.len())
-                p.bodies.push(read_body(x, p.version)?)
+                p.bodies.push(read_body(x, p.version, p.font)?)
             }
         }
         p.c = Canvas.new(10000.0)
@@ -1410,5 +1429,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
             canvas: std.mem.replace(mut p.c, Canvas.new(10000.0)), w, h, line: drawing_line, title: heading
         })
     }
+    if !p.font.trouble.is_empty() { fail Unsupported { what: p.font.trouble.clone() } }
+    font = move p.font
     out
 }
