@@ -375,7 +375,7 @@ impl Check {
 }
 
 /// KiCad's settings and data folders, which hold the library tables.
-fn home() -> Option<(PathBuf, PathBuf)> {
+pub(super) fn home() -> Option<(PathBuf, PathBuf)> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let settings = var("KICAD_CONFIG_HOME").or_else(|| {
         let base = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?;

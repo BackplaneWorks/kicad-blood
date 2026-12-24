@@ -50,6 +50,8 @@ pub enum Command {
     Replace,
     ChangeSymbol,
     UpdateSymbols,
+    ChangeFootprint,
+    UpdateFootprints,
     SelectAll,
     Undo,
     Redo,

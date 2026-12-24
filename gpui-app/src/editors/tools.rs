@@ -124,6 +124,10 @@ pub enum Edit {
     ChangeSymbol { ids: Vec<u64>, lib_id: String },
     /// These library symbols as their library has them now, wherever they are on the sheet.
     UpdateSymbols { lib_ids: Vec<String> },
+    /// Another footprint for these parts, on the nets their pads have.
+    ChangeFootprint { ids: Vec<u64>, lib_id: String },
+    /// Pads, drawing and models of these parts, or of all, as in their libraries now.
+    UpdateFootprints { ids: Vec<u64> },
     PlaceFootprint { lib_id: String, at: XY, angle: f64 },
     Wire { points: Vec<XY>, bus: bool },
     Junction { at: XY },

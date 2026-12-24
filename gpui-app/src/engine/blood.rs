@@ -41,6 +41,11 @@ mod tune;
 #[path = "ratsnest.rs"]
 mod ratsnest;
 pub use ratsnest::{Loose, Unrouted};
+#[path = "old_footprint.rs"]
+mod old_footprint;
+#[path = "change_footprint.rs"]
+mod change_footprint;
+pub use change_footprint::{FootprintLine, FootprintPlan, PadChanges};
 #[path = "update_pcb.rs"]
 mod update_pcb;
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
@@ -1123,6 +1128,9 @@ impl Session for Doc {
     fn plan_update(&mut self, parts: &sexpr::Sexpr, sheets: update_pcb::Sheets, options: UpdateOptions) -> R<BoardUpdate> {
         self.plan_board_update(parts, sheets, options)
     }
+    fn plan_footprints(&mut self, ids: &[u64]) -> R<FootprintPlan> {
+        Doc::plan_footprints(self, ids)
+    }
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> R<Vec<u64>> {
         if update.revision != self.rev {
             return Err("The board changed since this list was made. Look at the new one".into());
@@ -1281,6 +1289,12 @@ impl Session for Doc {
         }
         if let Edit::UpdateSymbols { lib_ids } = edit {
             return self.update_symbols(actor, lib_ids);
+        }
+        if let Edit::ChangeFootprint { ids, lib_id } = edit {
+            return self.change_footprints(actor, ids, lib_id);
+        }
+        if let Edit::UpdateFootprints { ids } = edit {
+            return self.update_footprints(actor, ids);
         }
         if matches!(edit, Edit::FillZones) {
             let filled = self.start_fill()?.run()?;

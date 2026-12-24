@@ -1,0 +1,157 @@
+//! Parts brought up to their libraries. KiCad's own library check judges the real boards.
+use super::*;
+use crate::editors::sexpr::parse;
+
+const LIB: &str = r#"(footprint "R:R_0402" (layer "F.Cu") (descr "new") (attr smd) (property "Reference" "R**") (property "Value" "R_0402") (property "Height" "1")
+    (fp_line (start 1 0) (end 0 0) (stroke (width 0.12) (type default)) (layer "F.SilkS") (uuid "n1"))
+    (fp_rect (start -1 -1) (end 1 1) (width 0.05) (fill none) (layer "F.CrtYd") (uuid "n2"))
+    (pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Mask" "F.Cu" "F.Paste") (uuid "n3"))
+    (pad "2" smd rect (at 0.5 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (uuid "n4")) (model "a.step"))"#;
+
+fn part(pads: &str, more: &str) -> Sexpr {
+    parse(&format!(
+        r#"(footprint "R:R_0402" (layer "F.Cu") (uuid "p") (transform (translate 10 20) (rotate 90) (scale 1 1)) (descr "old") (attr smd dnp)
+    (property "Reference" "R7" (at 0 1 90)) (property "Value" "10k" (at 0 -1 90)) (path "/s/u") {more} {pads})"#
+    ))
+    .unwrap()
+}
+const SAME: &str = r#"(fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer "F.SilkS") (uuid "o1"))"#;
+
+#[test]
+fn an_update_keeps_what_the_board_says() {
+    let old = part(
+        r#"(pad "1" smd rect (at -0.5 0 270) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "o3"))
+           (pad "2" smd rect (at 0.5 0 90) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (pintype "passive") (clearance 0.3) (uuid "o4"))"#,
+        SAME,
+    );
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    assert_eq!(pads, PadChanges::default());
+    assert_eq!((said(&new, "Reference"), said(&new, "Value")), ("R7".into(), "10k".into()));
+    assert!(property(&new, "Height").is_none(), "fields come from the schematic");
+    assert_eq!((word(&new, "descr"), word(&new, "path")), ("new".into(), "/s/u".into()));
+    assert!(super::update_pcb::has(&new, "dnp"));
+    // The line runs the other way round but is the same one. The outline is new.
+    assert_eq!(new.all("fp_line").map(|l| word(l, "uuid")).collect::<Vec<_>>(), ["o1"]);
+    assert_eq!(new.all("fp_rect").count(), 1);
+    // Half a turn does not change a rectangle, so pad 1 stays as it was. Pad 2 grows on its net.
+    let pads: Vec<_> = new.all("pad").collect();
+    assert_eq!(pads.iter().map(|p| (word(p, "uuid"), word(p, "net"))).collect::<Vec<_>>(), [("o3".into(), "A".into()), ("o4".into(), "B".into())]);
+    assert_eq!((pads[1].xy("size"), word(pads[1], "clearance"), word(pads[1], "pintype")), (Some([0.5, 0.5]), "0.3".into(), "passive".into()));
+    assert!(updated(&new, &parse(LIB).unwrap(), false).unwrap().part.is_none(), "a second update finds nothing");
+}
+
+#[test]
+fn copper_stays_when_the_library_moves_its_origin() {
+    let old = part(
+        r#"(pad "1" smd rect (at 0 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "o3"))
+           (pad "2" smd rect (at 1 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#,
+        "",
+    );
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    // Along the part's own x, which at 90 degrees points up on the board.
+    let at = new.at(&["transform", "translate"]).unwrap();
+    assert!((at.num(0).unwrap() - 10.).abs() < 1e-9 && (at.num(1).unwrap() - 19.5).abs() < 1e-9, "{}", at.compact());
+    assert_eq!(property(&new, "Reference").unwrap().xy("at"), Some([-0.5, 1.]));
+    assert_eq!(new.all("pad").map(|p| word(p, "net")).collect::<Vec<_>>(), ["A", "B"]);
+    assert_eq!(pads, PadChanges::default());
+}
+
+#[test]
+fn pads_come_and_go() {
+    let old = part(
+        r#"(pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "o3"))
+           (pad "3" smd rect (at 0.5 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "o4"))"#,
+        SAME,
+    );
+    let Updated { part: Some(new), pads, .. } = updated(&old, &parse(LIB).unwrap(), false).unwrap() else { panic!() };
+    assert_eq!(pads, PadChanges { moved: 0, added: 1, removed: 1 });
+    assert_eq!(new.all("pad").map(|p| (p.arg(0), word(p, "net"))).collect::<Vec<_>>(), [("1".into(), "A".into()), ("2".into(), String::new())]);
+}
+
+#[test]
+fn a_turned_rectangle_is_still_one_and_a_model_is_only_changed_when_asked() {
+    let corners = "(xy -1 -1) (xy -1 1) (xy 1 1) (xy 1 -1)";
+    let old = part(
+        r#"(pad "1" smd rect (at -0.5 0 90) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (uuid "o3"))
+           (pad "2" smd rect (at 0.5 0 90) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste") (uuid "o4")) (model "red.step")"#,
+        &format!(r#"{SAME} (fp_poly (pts {corners}) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd") (uuid "o2"))"#),
+    );
+    let lib = parse(LIB).unwrap();
+    let all = updated(&old, &lib, false).unwrap();
+    assert!(all.part.is_none() && all.own_model, "{all:?}");
+    let chosen = updated(&old, &lib, true).unwrap();
+    assert_eq!((chosen.what, word(&chosen.part.unwrap(), "model")), (vec!["3D model"], "a.step".into()));
+}
+
+/// `edits:` lines for what KiCad would call out of date. With KICAD_TEST_OUT the updated board is saved.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD beside its libraries, and the real Blood library"]
+fn a_board_follows_its_libraries() {
+    let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let mut doc = Document::open(&board).unwrap();
+    let before = doc.text().unwrap();
+    let began = std::time::Instant::now();
+    let plan = doc.plan_footprints(&[]).unwrap();
+    println!("note: {} of {} parts in {:?}", plan.lines.len(), plan.parts, began.elapsed());
+    println!("note: {} keep their own 3D model", plan.own_models);
+    for l in &plan.lines {
+        println!("edits: {} {} {:?} {:?}", l.reference, l.footprint, l.what, l.pads);
+    }
+    for (why, who) in &plan.skipped {
+        println!("note: {why}: {}", who.join(" "));
+    }
+    if plan.lines.is_empty() {
+        return;
+    }
+    doc.apply(&Edit::UpdateFootprints { ids: vec![] }).unwrap();
+    let after = doc.text().unwrap();
+    let again = doc.plan_footprints(&[]).unwrap().lines;
+    assert!(again.is_empty(), "a second update finds nothing, not {again:?}");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before, "undo gives the board back");
+    doc.redo().unwrap();
+    assert!(doc.text().unwrap() == after);
+    doc.save().unwrap();
+}
+
+/// Four chip parts take the next size, one of them on the back. KiCad reads the saved board afterwards.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD beside its libraries, and the real Blood library"]
+fn parts_take_another_footprint() {
+    let board = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap());
+    let mut doc = Document::open(&board).unwrap();
+    let before = doc.text().unwrap();
+    let parts = parse(&before).unwrap();
+    let mut ids = vec![];
+    for back in [true, false] {
+        for fp in parts.all("footprint").filter(|f| f.arg(0).contains("_0402_1005") && on_back(f) == back).take(2 + 2 * usize::from(!back) - ids.len()) {
+            ids.push(doc.find(&word(fp, "uuid")).unwrap());
+        }
+    }
+    let lib = "Resistor_SMD:R_0603_1608Metric";
+    doc.apply(&Edit::ChangeFootprint { ids: ids.clone(), lib_id: lib.into() }).unwrap();
+    let after = doc.text().unwrap();
+    let now = parse(&after).unwrap();
+    let ties = |f: &Sexpr| {
+        let mut nets: Vec<_> = f.all("pad").map(|p| (p.arg(0), word(p, "net"), word(p, "uuid"))).collect();
+        nets.sort();
+        let field = |k: &str| said(f, k);
+        (nets, field("Reference"), field("Value"), field("MPN"), word(f, "path"), word(f, "sheetname"), on_back(f), turn(f).to_bits(), f.at(&["transform", "translate"]).map(Sexpr::compact))
+    };
+    let mut seen = 0;
+    for new in now.all("footprint").filter(|f| f.arg(0) == lib) {
+        let old = parts.all("footprint").find(|f| word(f, "uuid") == word(new, "uuid")).unwrap();
+        if old.arg(0) != lib {
+            assert_eq!(ties(old), ties(new));
+            println!("edits: {} back={}", said(new, "Reference"), on_back(new));
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, ids.len());
+    assert!(doc.apply(&Edit::ChangeFootprint { ids, lib_id: lib.into() }).unwrap_err().starts_with("Already"));
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+    doc.redo().unwrap();
+    assert!(doc.text().unwrap() == after);
+    doc.save().unwrap();
+}

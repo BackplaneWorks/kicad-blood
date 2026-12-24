@@ -413,6 +413,7 @@ trait Session {
         replacements: &[Value],
     ) -> Result<(), String>;
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
+    fn plan_footprints(&mut self, ids: &[u64]) -> Result<FootprintPlan, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
     fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
@@ -862,11 +863,11 @@ impl Document {
 pub mod agents;
 mod annotate;
 mod blood;
-pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
+pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
-pub(crate) use blood::{change_symbol::{outdated, used}, placement::library_symbols, sheet_nets::members};
+pub(crate) use blood::{change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

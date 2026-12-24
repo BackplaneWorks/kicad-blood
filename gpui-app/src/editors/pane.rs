@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/change_footprint.rs"]
+mod change_footprint;
 #[path = "pane/change_symbol.rs"]
 mod change_symbol;
 #[path = "pane/cross_probe.rs"]
@@ -581,6 +583,8 @@ enum Ask {
     Label(LabelKind),
     Text,
     Part,
+    /// Another footprint for these parts, which go by `names`.
+    Footprint { ids: Vec<u64>, names: String },
     SaveAs,
     Find,
     /// All the text there is to replace in.
@@ -610,6 +614,7 @@ impl Prompt {
     fn matches(&self) -> Vec<&String> {
         match &self.ask {
             Ask::Find if self.typed => return find::ranked(&self.choices, &self.value),
+            Ask::Part | Ask::Footprint { .. } if self.typed => return change_footprint::named(&self.choices, &self.value),
             Ask::Replace(lines) => {
                 let old = self.value.trim();
                 return lines.iter().zip(&self.choices).filter(|(l, _)| l.text.contains(old)).map(|(_, c)| c).collect();
@@ -806,6 +811,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::PlaceSymbol { .. } => "place_symbol",
         Edit::ChangeSymbol { .. } => "change_symbol",
         Edit::UpdateSymbols { .. } => "update_symbols",
+        Edit::ChangeFootprint { .. } => "change_footprint",
+        Edit::UpdateFootprints { .. } => "update_footprints",
         Edit::PlaceFootprint { .. } => "place_footprint",
         Edit::Wire { .. } => "wire",
         Edit::Junction { .. } => "junction",
@@ -2065,6 +2072,7 @@ impl KicadBloodPane {
             Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
             Ask::PlanNet { .. } => self.choices("Net"),
             Ask::PlanSplit { id } => self.plan_nets(id),
+            Ask::Part | Ask::Footprint { .. } => self.footprints(),
             _ => vec![],
         };
         self.prompt = Some(Prompt { ask, value: value.into(), choices, typed: false, at: None });
@@ -2123,6 +2131,10 @@ impl KicadBloodPane {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
             Ask::Part => place(value),
+            Ask::Footprint { ids, .. } => {
+                let result = self.change_footprints(ids, value);
+                return self.say(result);
+            }
             Ask::Option(option) => return self.set_option(&option, &value),
             Ask::Replace(lines) => {
                 let result = self.ask_with(value, lines);
@@ -2453,6 +2465,8 @@ impl KicadBloodPane {
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
             UpdateSymbols => self.update_symbols()?,
+            ChangeFootprint => self.open_change_footprint()?,
+            UpdateFootprints => self.update_footprints()?,
             PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
             PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
@@ -3470,6 +3484,8 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,
+        "edit.change_footprint" => Command::ChangeFootprint,
+        "tools.update_footprints" => Command::UpdateFootprints,
         "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
@@ -3683,7 +3699,8 @@ impl Render for KicadBloodPane {
                 Ask::Label(LabelKind::Hier) => "Hierarchical label".to_string(),
                 Ask::Text => "Text".to_string(),
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
-                Ask::Part => "Footprint (library:name)".to_string(),
+                Ask::Part => "Footprint".to_string(),
+                Ask::Footprint { names, .. } => format!("Another footprint for {names}"),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),
                 Ask::Replace(_) => "Replace (capitals count)".to_string(),
