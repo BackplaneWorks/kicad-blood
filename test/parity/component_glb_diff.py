@@ -35,6 +35,7 @@ class Part:
     box: bool
     surface: np.ndarray | None
     other_vertices: int
+    lines: np.ndarray | None
 
 
 def transform(node):
@@ -87,7 +88,7 @@ def parts(path, surfaces=False):
                        np.array_equal(ids.reshape(6, 6), np.arange(6)[:, None]*4 + [0, 1, 2, 0, 2, 3]))
                 points = xyz[ids] @ world[:3, :3].T + world[:3, 3]
                 assert np.isfinite(points).all()
-                yield points, len(ids)//3 if mode == 4 else 0, box
+                yield points, len(ids)//3 if mode == 4 else 0, box, mode
         for child in node.get("children", []):
             yield from visit(child, world)
 
@@ -99,15 +100,17 @@ def parts(path, surfaces=False):
             node = doc["nodes"][index]
             origin = (parent @ transform(node))[:3, 3] * 1000
             primitives = list(visit(index, parent))
-            points = np.concatenate([p for p, _, _ in primitives]) * 1000
+            points = np.concatenate([p for p, _, _, _ in primitives]) * 1000
             bounds = np.stack([points.min(axis=0), points.max(axis=0)])
-            other = sum(len(p) for p, n, _ in primitives if not n)
-            surface = None
+            other = sum(len(p) for p, n, _, _ in primitives if not n)
+            surface = lines = None
             if surfaces:
-                faces = [p for p, n, _ in primitives if n]
+                segments = [p for p, _, _, mode in primitives if mode == 1]
+                lines = np.concatenate(segments).reshape(-1, 2, 3)*1000 if segments else np.empty((0, 2, 3))
+                faces = [p for p, n, _, _ in primitives if n]
                 surface = np.concatenate(faces).reshape(-1, 3, 3) * 1000 if faces else np.empty((0, 3, 3))
-            result[node["name"]].append(Part(origin, bounds, sum(t for _, t, _ in primitives),
-                                             len(primitives) == 1 and primitives[0][2], surface, other))
+            result[node["name"]].append(Part(origin, bounds, sum(t for _, t, _, _ in primitives),
+                                             len(primitives) == 1 and primitives[0][2], surface, other, lines))
     assert result, "no component geometry"
     return result
 
@@ -157,11 +160,35 @@ def surface_match(a, b, tolerance=0.0001):
     return "coplanar" if (maximum_bipartite_matching(edges) >= 0).all() else "different"
 
 
+def same_lines(a, b, tolerance=0.0001):
+    """Ignore direction and order but preserve endpoint pairs and duplicates."""
+    if a.shape != b.shape:
+        return False
+    if not len(a):
+        return True
+    from scipy.spatial import cKDTree
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_bipartite_matching
+
+    left, right = cKDTree(a.mean(axis=1)), cKDTree(b.mean(axis=1))
+    pairs = left.sparse_distance_matrix(right, tolerance+1e-12, output_type="coo_matrix")
+    x, y = a[pairs.row], b[pairs.col]
+    valid = np.zeros(len(x), dtype=bool)
+    for candidate in (y, y[:, ::-1]):
+        valid |= (np.linalg.norm(x-candidate, axis=2) <= tolerance).all(axis=1)
+    edges = csr_matrix((np.ones(valid.sum()), (pairs.row[valid], pairs.col[valid])), shape=pairs.shape)
+    return bool((maximum_bipartite_matching(edges) >= 0).all())
+
+
 def check_surface_match():
     # Two diagonals of the same square, then a raised corner. The latter
     # has the same vertices and bounds but the diagonals no longer agree.
     points = np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]])
     a, b = [[0, 1, 2], [0, 2, 3]], [[0, 1, 3], [1, 2, 3]]
+    lines = points.reshape(2, 2, 3)
+    assert same_lines(lines, lines[::-1, ::-1])
+    assert not same_lines(lines, lines[[0, 0]])
+    assert not same_lines(lines, lines.transpose(1, 0, 2))
     mesh = points[a]
     assert surface_match(mesh, np.roll(mesh[::-1], 1, axis=1)) == "identical"
     assert surface_match(mesh, points[b]) == "coplanar"
@@ -194,9 +221,10 @@ def compare(board, ref, got):
             surface = status != "different"
             if not surface:
                 differences.append(name)
-            if a.other_vertices != b.other_vertices:
+            lines = a.other_vertices == b.other_vertices and (a.lines is None or same_lines(a.lines, b.lines))
+            if not lines:
                 other.append(name)
-            matched += int(pos and bbox and faces and surface)
+            matched += int(pos and bbox and faces and surface and lines)
     print(board, f"expected={total} actual={actual} matched_refs={shared} origins_1um={placed}",
           f"bounds_10um={bounded} triangle_counts={counts} box_layout={boxes} all={matched}")
     for label, names in (("missing", ref.keys()-got.keys()), ("extra", got.keys()-ref.keys())):
@@ -207,7 +235,7 @@ def compare(board, ref, got):
     if differences:
         print("different oriented triangles", len(differences), differences[:12])
     if other:
-        print("non-triangle vertex counts differ (reported separately)", len(other), other[:12])
+        print("line geometry or non-triangle counts differ", len(other), other[:12])
     return total == actual == matched
 
 
