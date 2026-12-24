@@ -54,12 +54,12 @@ def parse_hyp(text: str):
             else:
                 sections["nets"].setdefault(cur_key, [])
         elif line.startswith("{POLYGON ") or line.startswith("{POLYVOID "):
-            # Normalize ID=N away since polygon ID ordering may vary across zones
-            norm = re.sub(r"\bID=\d+", "ID=*", line)
-            cur_poly = [norm]
+            if cur_poly is not None or cur_sec not in ("net", "empty_net"):
+                raise ValueError(f"unexpected polygon: {line}")
+            cur_poly = [line]
         elif line == "}":
             if cur_poly is not None:
-                entry = ("POLY", cur_poly[0], len(cur_poly) - 1)
+                entry = tuple(cur_poly)
                 if cur_sec == "net":
                     sections["nets"][cur_key].append(entry)
                 elif cur_sec == "empty_net":
@@ -83,6 +83,8 @@ def parse_hyp(text: str):
                 sections["nets"][cur_key].append(line)
             elif cur_sec == "empty_net":
                 sections["empty_nets"][-1].append(line)
+    if cur_poly is not None:
+        raise ValueError("unterminated polygon")
     return sections
 
 
@@ -108,6 +110,60 @@ def norm_item(line: str) -> str:
     if line.startswith("(ARC "):
         return re.sub(r"(-?\d+\.\d+)", lambda m: f"{float(m.group(1)):.4f}", line)
     return line
+
+
+def ring(lines):
+    # Recover KiCad integer nanometres from ten-decimal inch coordinates.
+    points = []
+    for line in lines:
+        match = re.search(r' X=([^ ]+) Y=([^ )]+)\)?$', line)
+        if not match or (points and not line.startswith("(LINE ")):
+            raise ValueError(f"unsupported polygon record: {line}")
+        xy = tuple(round(float(v) * 25_400_000) for v in match.groups())
+        if not points or points[-1] != xy:
+            points.append(xy)
+    if points[-1] != points[0]:
+        raise ValueError("unclosed polygon")
+    points.pop()
+
+    # Drop only intermediate vertices on straight segments, including at
+    # the wraparound. Keep endpoints of reversals and all actual corners.
+    def redundant(a, b, c):
+        return ((b[0]-a[0])*(c[1]-b[1]) == (b[1]-a[1])*(c[0]-b[0])
+                and min(a, c) < b < max(a, c))
+
+    corners = tuple(b for i, b in enumerate(points)
+                    if not redundant(points[i-1], b, points[(i+1) % len(points)]))
+    if len(corners) < 3:
+        raise ValueError("degenerate polygon")
+    start = min(corners)
+    return min(seq[i:] + seq[:i] for seq in (corners, corners[::-1])
+               for i, point in enumerate(seq) if point == start)
+
+
+def pours(sections):
+    """Compare polygons with their own voids, independent of generated IDs."""
+    result = Counter()
+    groups = list(sections["nets"].items()) + [(None, records) for records in sections["empty_nets"]]
+    for net, records in groups:
+        polygons = {}
+        for item in records:
+            if not isinstance(item, tuple):
+                continue
+            head = item[0]
+            attrs, ident = head.rsplit(" ID=", 1)
+            ident = ident.split()[0]
+            if attrs == "{POLYVOID":
+                if ident not in polygons:
+                    raise ValueError(f"orphan void {ident} on {net}")
+                polygons[ident][2].append(ring(item))
+            else:
+                if ident in polygons:
+                    raise ValueError(f"duplicate polygon ID {ident} on {net}")
+                polygons[ident] = (attrs, ring(item), [])
+        for attrs, outline, holes in polygons.values():
+            result[net, attrs, outline, tuple(sorted(holes))] += 1
+    return result
 
 
 def poly_area_stats(text: str):
@@ -180,6 +236,12 @@ def compare_hyp(k_text: str, b_text: str):
     bp_a = poly_area_stats(b_text)
     if kp_a[0] != bp_a[0] or kp_a[1] != bp_a[1] or abs(kp_a[2] - bp_a[2]) > 1e-6:
         diffs.append(f"poly_area: k={kp_a} b={bp_a}")
+    left, right = pours(ks), pours(bs)
+    for label, delta in [("only_k", left - right), ("only_b", right - left)]:
+        if delta:
+            net, attrs, outline, holes = next(iter(delta))
+            diffs.append(f"polygons {label}={sum(delta.values())}, first: {net} {attrs} "
+                         f"start_nm={outline[0]} holes={len(holes)}")
     return diffs
 
 
@@ -213,7 +275,10 @@ def main():
                 k_txt = f.read()
             with open(b_out) as f:
                 b_txt = f.read()
-            diffs = compare_hyp(k_txt, b_txt)
+            try:
+                diffs = compare_hyp(k_txt, b_txt)
+            except ValueError as err:
+                diffs = [str(err)]
             if not diffs:
                 ok += 1
                 print(f"PASS {os.path.basename(board)} (blood {bt:.0f}ms vs kicad {kt:.0f}ms)")
