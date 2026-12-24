@@ -1030,6 +1030,7 @@ fn op_label(edit: &Edit) -> &'static str {
             crate::editors::tools::Plate::TextBox => "Draw text box",
             crate::editors::tools::Plate::Table => "Draw table",
             crate::editors::tools::Plate::Barcode => "Add barcode",
+            crate::editors::tools::Plate::Point => "Add point",
         },
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",

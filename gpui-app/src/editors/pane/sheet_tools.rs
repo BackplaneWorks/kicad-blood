@@ -155,6 +155,8 @@ impl KicadBloodPane {
                 sheet.tools.set_mode(Mode::Select);
                 sheet.tools.selection = made.iter().copied().collect();
             }
+            // Points go on, one for each click.
+            Edit::Plate { what: Plate::Point, .. } => {}
             Edit::Plate { .. } => {
                 // Its cells and the rest are filled in under Properties.
                 sheet.tools.set_mode(Mode::Select);

@@ -60,6 +60,7 @@ icons! {
     Arc = "arc",
     Array = "array",
     Barcode = "barcode",
+    Point = "point",
     Bezier = "bezier",
     BoardOutline = "board-outline",
     Bom = "bom",

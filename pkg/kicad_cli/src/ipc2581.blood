@@ -483,14 +483,12 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
             let dx = (c.ex - c.cx).to_f64(); let dy = (c.ey - c.cy).to_f64()
             let rad = std.f64.sqrt(dx * dx + dy * dy)
             if rad > 100.0 {
+                // KiCad walks a circle as one arc from its rightmost point.
+                let reach = round_i64(rad)
+                let around: Vec<Seg2> = []
+                sample_arc_kicad(mut around, c.cx + reach, -c.cy, c.cx - reach, -c.cy, c.cx + reach, -c.cy, 5000)
                 let ring: Vec<kicad_cli.model.Pt> = []
-                for k in 0u64..32 {
-                    let ang = 6.283185307179586 * (k.to_f64() / 32.0)
-                    ring.push(kicad_cli.model.Pt {
-                        x: c.cx + (rad * std.f64.cos(ang)).to_i64(),
-                        y: -c.cy + (rad * std.f64.sin(ang)).to_i64(),
-                    })
-                }
+                for s in around { ring.push(kicad_cli.model.Pt { x: s.x1, y: s.y1 }) }
                 loops.push(move ring)
             }
         }
@@ -767,6 +765,80 @@ priv fn intern_usr(mut d: Dicts, prefix: str, key: str, xml_body: str) -> str {
     move id
 }
 
+/// The mask opening of a filled shape whose pen, widened by the margin, is less than nothing:
+/// KiCad draws the shape itself smaller and leaves a rectangle's first corner in place.
+priv fn shrunk_poly(g: kicad_cli.model.GrPoly, by: i64) -> Option<kicad_cli.model.GrPoly> {
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for p in expand_poly_pts(g) { ring.push(pcbnew.polygon.point(p.x, p.y)) }
+    let left = grown([ring], by)
+    if left.is_empty() { return .None }
+    let out = g.clone()
+    out.arcs = []
+    out.pts = []
+    for p in left[0] { out.pts.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    .Some(out)
+}
+
+/// Shapes on copper and mask become one shape on each, the opening with a wider pen.
+priv fn split_masked(
+    mut lines: Vec<kicad_cli.model.GrLine>, mut arcs: Vec<kicad_cli.model.GrArc>, mut rects: Vec<kicad_cli.model.GrRect>
+    mut circles: Vec<kicad_cli.model.GrCircle>, mut polys: Vec<kicad_cli.model.GrPoly>, mut curves: Vec<kicad_cli.model.GrCurve>
+) {
+    for i in 0..lines.len() {
+        if lines[i].mask.is_empty() { continue }
+        let g = lines[i].clone()
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = g.width_nm + 2 * g.mask_margin
+        if g.width_nm <= 0 { g.width_nm = NO_PEN }
+        lines.push(g)
+    }
+    for i in 0..arcs.len() {
+        if arcs[i].mask.is_empty() { continue }
+        let g = arcs[i].clone()
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = g.width_nm + 2 * g.mask_margin
+        if g.width_nm <= 0 { g.width_nm = NO_PEN }
+        arcs.push(g)
+    }
+    for i in 0..curves.len() {
+        if curves[i].mask.is_empty() { continue }
+        let g = curves[i].clone()
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = g.width_nm + 2 * g.mask_margin
+        if g.width_nm <= 0 { g.width_nm = NO_PEN }
+        curves.push(g)
+    }
+    for i in 0..rects.len() {
+        if rects[i].mask.is_empty() { continue }
+        let g = rects[i].clone()
+        let pen = g.width_nm + 2 * g.mask_margin
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = if pen > 0 { pen } else if g.fill || g.hatch { 0 } else { NO_PEN }
+        if g.fill && pen < 0 {
+            let wide = abs_i64(g.x2 - g.x1) + 2 * pen
+            let high = abs_i64(g.y2 - g.y1) + 2 * pen
+            let x = std.num.min(g.x1, g.x2)
+            let y = std.num.min(g.y1, g.y2)
+            g.x1 = x; g.y1 = y; g.x2 = x + wide; g.y2 = y + high
+        }
+        rects.push(g)
+    }
+    for i in 0..circles.len() {
+        if circles[i].mask.is_empty() { continue }
+        let g = circles[i].clone()
+        let pen = g.width_nm + 2 * g.mask_margin
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = if pen > 0 { pen } else if g.fill || g.hatch { 0 } else { NO_PEN }
+        if g.fill && pen < 0 {
+            let radius = round_i64(std.f64.hypot((g.ex - g.cx).to_f64(), (g.ey - g.cy).to_f64()))
+            g.ex = g.cx + std.num.max(radius + pen, 0); g.ey = g.cy
+        }
+        circles.push(g)
+    }
+    for i in 0..polys.len() {
+        if polys[i].mask.is_empty() { continue }
+        let g = polys[i].clone()
+        let pen = g.width_nm + 2 * g.mask_margin
+        g.layer = g.mask.clone(); g.mask = ""; g.width_nm = if pen > 0 { pen } else if g.fill || g.hatch { 0 } else { NO_PEN }
+        if g.fill && pen < 0 { if shrunk_poly(g, pen) is .Some(small) { polys.push(small) } } else { polys.push(g) }
+    }
+}
+
 priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions) -> str {
     let w = std.num.max(diam_nm, 2)
     let key = "UC_$w"
@@ -775,10 +847,9 @@ priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions) -> st
 }
 
 priv fn intern_pad_std_prim(mut d: Dicts, shape: str, sx: i64, sy: i64, radius: i64, prec: Dimensions) -> str {
-    let w = std.num.max(sx, 1000)
-    let h = std.num.max(sy, 1000)
+    let w = std.num.max(sx, 0)
+    let h = std.num.max(sy, 0)
     if shape == "circle" {
-        w = sx
         let key = "C_$w"
         let body = "<Circle diameter=\"${fmt_length(w, prec)}\"/>"
         return intern_std(mut d, "CIRCLE", key, body)
@@ -836,7 +907,10 @@ priv fn emit_gr_set_open(mut out: std.bytes.Bytes, fp_ref: str, refs: bool) {
 }
 
 /// Lines without a width are written with a tenth of a millimetre.
-priv fn drawn_width(nm: i64) -> i64 { if nm <= 0 { 100000 } else { nm } }
+/// The pen of a mask opening that its margin took away. It stays zero, no default steps in.
+const NO_PEN: i64 = -1
+
+priv fn drawn_width(nm: i64) -> i64 { if nm == NO_PEN { 0 } else if nm <= 0 { 100000 } else { nm } }
 
 priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: kicad_cli.model.GrRect, prec: Dimensions) {
     let w = abs_i64(r.x2 - r.x1)
@@ -1447,7 +1521,7 @@ pub fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.po
     let drawn = kicad_plot.PolySet.new()
     for cp in pad.custom_polys {
         let ring: Vec<kicad_plot.P> = []
-        for pt in cp.pts { ring.push(pad_point(pad, pt.x, pt.y)) }
+        for pt in expand_poly_pts(cp) { ring.push(pad_point(pad, pt.x, pt.y)) }
         if ring.len() < 2 { continue }
         if cp.fill {
             let one = kicad_plot.PolySet.new()
@@ -1625,7 +1699,48 @@ priv fn via_copper(board: kicad_cli.model.BoardModel, via: kicad_cli.model.Via, 
     move out
 }
 
-priv fn sheet_name(n: u64, sheet: u64) -> str { if sheet == 0 { "DIELECTRIC_$n" } else { "DIELECTRIC_${n}_$sheet" } }
+/// A colour written for the first sheet has already taken the name the second would get.
+priv fn sheet_name(n: u64, sheet: u64, coloured: bool) -> str {
+    if sheet == 0 { "DIELECTRIC_$n" } else if sheet == 1 && coloured { "DIELECTRIC_${n}_1_1" } else { "DIELECTRIC_${n}_$sheet" }
+}
+
+priv fn has_color(m: kicad_cli.model.StackMaterial) -> bool { !m.color.is_empty() && m.color != "Not specified" }
+
+/// KiCad's fixed colours for a stackup's named ones; dielectrics have a set of their own.
+priv fn stack_rgb(name: str, dielectric: bool) -> Option<(u64, u64, u64)> {
+    if name.starts_with("#") && (name.len() == 7 || name.len() == 9) {
+        let part: Vec<u64> = []
+        for i in [1u64, 3, 5] {
+            let v: u64 = 0
+            for k in i..i + 2 {
+                let b = name.byte(k).to_u64()
+                v = v * 16 + if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { return .None }
+            }
+            part.push(v)
+        }
+        return .Some((part[0], part[1], part[2]))
+    }
+    if dielectric {
+        return match name {
+            "FR4 natural" => .Some((109, 116, 75))
+            "PTFE natural" => .Some((252, 252, 250))
+            "Polyimide" => .Some((205, 130, 0))
+            "Phenolic natural" => .Some((92, 17, 6))
+            "Aluminum" => .Some((213, 213, 213))
+            _ => .None
+        }
+    }
+    match name {
+        "Green" => .Some((60, 150, 80))
+        "Red" => .Some((128, 0, 0))
+        "Blue" => .Some((0, 0, 128))
+        "Black" => .Some((20, 20, 20))
+        "White" => .Some((200, 200, 200))
+        "Purple" => .Some((80, 0, 80))
+        "Yellow" => .Some((128, 128, 0))
+        _ => .None
+    }
+}
 
 /// Layers for what is done to a drilled hole, by the span they belong to.
 priv struct HoleLayers {
@@ -1963,6 +2078,38 @@ priv fn ring_reaches(via: kicad_cli.model.Via, count: i64, layer: str) -> bool {
 /// Whether a via has a ring on a layer.
 priv fn has_ring(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, layer: str) -> bool {
     ring_reaches(v, board.copper_layers, layer) && !v.bare.contains(layer)
+}
+
+/// A part's first pin, and where it lies in the part's box: anything within 5% of the
+/// middle is central. Texts and shown fields count by their boxes.
+priv fn pin_one(fp: kicad_cli.model.Footprint) -> (str, str) {
+    let first = fp.pads.len()
+    for i in 0..fp.pads.len() {
+        if fp.pads[i].kind == "np_thru_hole" { continue }
+        match fp.pads[i].num { "1" | "A1" | "A" | "a1" | "a" => { first = i; break }, _ => {} }
+    }
+    if first == fp.pads.len() { return ("UNKNOWN", "OTHER") }
+    let name = fp.pads[first].num.clone()
+    // KiCad places only these two.
+    if fp.pads.len() < 2 || name != "1" && name != "A1" { return (name, "OTHER") }
+    let over = fp.layer == "B.Cu"
+    let bare = fp.clone()
+    bare.texts = []
+    let bb = kicad_cli.model.bbox_empty()
+    for p in package_hull(bare, over, false, false) { bb = kicad_cli.model.bbox_include(bb, p.x, -p.y) }
+    for t in fp.texts {
+        let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
+        bb = package_text_bounds(bb, t, txt, fp_local_pt(fp, t.x, t.y, over), text_turn(fp, t, over))
+    }
+    let at = fp_local_pt(fp, fp.pads[first].x, fp.pads[first].y, over)
+    let dx = (at.x - (bb.min_x + bb.max_x) / 2).to_f64()
+    let dy = (at.y - (bb.min_y + bb.max_y) / 2).to_f64()
+    let wide = (bb.max_x - bb.min_x).to_f64() * 0.05
+    let high = (bb.max_y - bb.min_y).to_f64() * 0.05
+    let side = if dx < -wide { "LEFT" } else if dx > wide { "RIGHT" } else { "CENTER" }
+    if dy < -high { return (name, "UPPER_$side") }
+    if dy > high { return (name, "LOWER_$side") }
+    (name, side)
 }
 
 /// Whether a package's body shows drawings of this layer.
@@ -2714,6 +2861,14 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         if first > 1 { via.tent_front = false }
         if last < board.copper_layers { via.tent_back = false }
     }
+    split_masked(mut board.gr_lines, mut board.gr_arcs, mut board.gr_rects, mut board.gr_circles, mut board.gr_polys, mut board.gr_curves)
+    for fp in mut board.footprints {
+        let (lines, arcs, rects) = (fp.lines.clone(), fp.arcs.clone(), fp.rects.clone())
+        let (circles, polys, curves) = (fp.circles.clone(), fp.polys.clone(), fp.curves.clone())
+        split_masked(mut lines, mut arcs, mut rects, mut circles, mut polys, mut curves)
+        fp.lines = move lines; fp.arcs = move arcs; fp.rects = move rects
+        fp.circles = move circles; fp.polys = move polys; fp.curves = move curves
+    }
     // A reference used twice, or none, still names one part only.
     let parts_named: Map<str, bool> = Map.new()
     for fp in mut board.footprints {
@@ -2769,6 +2924,14 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         stack.push(sm.clone())
         sheet_of.push(0)
         for i in 0..sm.sheets.len() { stack.push(sm.sheets[i].clone()); sheet_of.push(i + 1) }
+    }
+    let sheet_names: Vec<str> = []
+    let sheets: u64 = 0
+    let coloured = false
+    for si in 0..stack.len() {
+        if !stack[si].layer.starts_with("dielectric ") { sheet_names.push(""); continue }
+        if sheet_of[si] == 0 { sheets += 1; coloured = has_color(stack[si]) }
+        sheet_names.push(sheet_name(sheets, sheet_of[si], coloured))
     }
     dicts.copper = cu_layers.clone()
     let between: i64 = 0
@@ -2844,6 +3007,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let fp_pkg_refs: Vec<str> = []
     let pkg_map: Map<str, str> = Map.new()
     let pkg_entries: Vec<(str, str)> = [] // (pkg_name, body)
+    let pkg_first: Vec<(str, str)> = [] // first pin and its place
     for fp in board.footprints {
         let pnames = pad_pin_names(fp)
         let row: Vec<str> = []
@@ -2894,6 +3058,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             let body = build_package_body(mut dicts, fp, pnames, ps_layers, prec, false)
             let pname = "${sname}_${pkg_entries.len() + 1}"
             pkg_entries.push((pname.clone(), move body))
+            pkg_first.push(pin_one(fp))
             dicts.names.insert(pname.clone(), true)
             pkg_map.insert(pkey.to_str() ?? "", pname.clone())
             fp_pkg_refs.push(move pname)
@@ -2948,7 +3113,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
 
     // 1) Copper LayerFeatures
     for cu_name in cu_layers {
+        let before_layer = lf_buf.len()
         lf_buf.push_str("        <LayerFeature layerRef=\""); push_xml_esc(mut lf_buf, label_of(dicts, cu_name)); lf_buf.push_str("\">\n")
+        let empty_layer = lf_buf.len()
 
         // Footprint pads on this copper layer, grouped by net (empty net -> empty-attr Set)
         let fp_pad_nets: Map<str, std.bytes.Bytes> = Map.new()
@@ -3078,6 +3245,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
             lf_buf.push_str("</Set>\n")
         }
 
+        if lf_buf.len() == empty_layer { lf_buf.truncate(before_layer); continue }
         lf_buf.push_str("        </LayerFeature>\n")
     }
 
@@ -3273,13 +3441,11 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
 
     // Build canonical layer list (stackup layers + non-stackup enabled layers + drill/rout/tenting)
     let declared_layers: Vec<(str, str, str, str)> = [] // (name, func, side, extra_child)
-    let diel_n: u64 = 0
     for si in 0..stack.len() {
         let sm = stack[si]
         if sm.layer.starts_with("dielectric ") {
-            if sheet_of[si] == 0 { diel_n += 1 }
             let dfunc = if sm.kind == "core" { "DIELCORE" } else { "DIELPREG" }
-            declared_layers.push((sheet_name(diel_n, sheet_of[si]), dfunc, "INTERNAL", ""))
+            declared_layers.push((sheet_names[si].clone(), dfunc, "INTERNAL", ""))
         } else {
             let cn = canon_layer(sm.layer)
             declared_layers.push((cn.clone(), ipc_layer_func(cn), ipc_layer_side(cn), ""))
@@ -3338,15 +3504,23 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     // Assemble final IPC-2581C XML document
     let out = std.bytes.Bytes.with_capacity(lf_buf.len() + 32768)
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    out.push_str("<IPC-2581 revision=\"C\" xmlns=\"http://webstds.ipc.org/2581\">\n")
+    out.push_str("<IPC-2581 revision=\"C\" xmlns=\"http://webstds.ipc.org/2581\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xsi:schemaLocation=\"http://webstds.ipc.org/2581 http://webstds.ipc.org/2581/IPC-2581C.xsd\">\n")
 
     out.push_str("  <Content roleRef=\"Owner\">\n")
-    out.push_str("    <FunctionMode mode=\"USERDEF\" sectionKey=\"KBCASUMPLRDOIEF\"/>\n")
+    out.push_str("    <FunctionMode mode=\"USERDEF\" sectionKey=\"KBCASUMPLRDOEF\"/>\n")
     out.push_str("    <StepRef name=\""); push_xml_esc(mut out, board.name); out.push_str("\"/>\n")
     for dl in declared_layers {
         out.push_str("    <LayerRef name=\""); push_xml_esc(mut out, dl.0); out.push_str("\"/>\n")
     }
-    if !board.footprints.is_empty() { out.push_str("    <BomRef name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\"/>\n") }
+    if !board.footprints.is_empty() { out.push_str("    <BomRef name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\"/>\n    <AvlRef name=\"Primary_Vendor_List\"/>\n") }
+    out.push_str("    <DictionaryColor>\n")
+    for si in 0..stack.len() {
+        let sheet = stack[si].layer.starts_with("dielectric ")
+        let .Some((red, green, blue)) = stack_rgb(stack[si].color, sheet) else { continue }
+        out.push_str("      <EntryColor id=\""); push_xml_esc(mut out, if sheet { sheet_names[si].clone() } else { label_of(dicts, canon_layer(stack[si].layer)) })
+        out.push_str("_1\"><Color r=\"$red\" g=\"$green\" b=\"$blue\"/></EntryColor>\n")
+    }
+    out.push_str("    </DictionaryColor>\n")
     out.push_str("    <DictionaryStandard units=\"$unit\">\n")
     for i in 0..dicts.std_entries.len() {
         out.push_str("      <EntryStandard id=\""); out.push_str(dicts.std_entries[i].0)
@@ -3365,6 +3539,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         out.push_str("\">"); out.push_str(dicts.line_entries[i].1); out.push_str("</EntryLineDesc>\n")
     }
     out.push_str("    </DictionaryLineDesc>\n")
+    out.push_str("    <DictionaryFillDesc units=\"$unit\"/>\n")
     out.push_str("  </Content>\n")
 
     out.push_str("  <LogisticHeader>\n")
@@ -3373,7 +3548,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("    <Person name=\"kicad-blood\" enterpriseRef=\"Backplane\" roleRef=\"Owner\"/>\n")
     out.push_str("  </LogisticHeader>\n")
     out.push_str("  <HistoryRecord number=\"1\" origination=\"2026-01-01T00:00:00\" software=\"KiCad EDA\" lastChange=\"2026-01-01T00:00:00\">\n")
-    out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"Exported by kicad-blood\"/>\n")
+    out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"NO COMMENT\" label=\"NO LABEL\">\n")
+    out.push_str("      <SoftwarePackage name=\"kicad-blood\" revision=\"10.99.0\" vendor=\"Backplane\"><Certification certificationStatus=\"SELFTEST\"/></SoftwarePackage>\n")
+    out.push_str("    </FileRevision>\n")
     out.push_str("  </HistoryRecord>\n")
 
     // BOM (grouped by OEMDesignNumberRef = fp_part_name)
@@ -3465,12 +3642,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("  <Ecad name=\"Design\">\n")
     out.push_str("    <CadHeader units=\"$unit\">\n")
     if !stack.is_empty() {
-        let diel_n: u64 = 0
         for si in 0..stack.len() {
             let sm = stack[si]
             let sref = if sm.layer.starts_with("dielectric ") {
-                if sheet_of[si] == 0 { diel_n += 1 }
-                sheet_name(diel_n, sheet_of[si])
+                sheet_names[si].clone()
             } else {
                 canon_layer(sm.layer)
             }
@@ -3548,12 +3723,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\">\n")
     let seq: u64 = 0
     if !stack.is_empty() {
-        let diel_n: u64 = 0
         for si in 0..stack.len() {
             let sm = stack[si]
             let sref = if sm.layer.starts_with("dielectric ") {
-                if sheet_of[si] == 0 { diel_n += 1 }
-                sheet_name(diel_n, sheet_of[si])
+                sheet_names[si].clone()
             } else {
                 canon_layer(sm.layer)
             }
@@ -3643,7 +3816,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     // Packages
     for i in 0..pkg_entries.len() {
         out.push_str("        <Package name=\""); push_xml_esc(mut out, pkg_entries[i].0)
-        out.push_str("\" type=\"OTHER\">\n")
+        out.push_str("\" type=\"OTHER\" pinOne=\""); push_xml_esc(mut out, pkg_first[i].0)
+        out.push_str("\" pinOneOrientation=\""); out.push_str(pkg_first[i].1)
+        if pkg_first[i].1 == "OTHER" { out.push_str("\" comment=\"Pin 1 orientation could not be determined") }
+        out.push_str("\">\n")
         out.push_str(pkg_entries[i].1)
         out.push_str("        </Package>\n")
     }

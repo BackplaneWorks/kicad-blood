@@ -478,10 +478,13 @@ pub fn preview_stack_shove(mut snap: Snapshot,seed: u64,cursor: Point,project: s
     stack_preview(mut snap,seed,cursor,project,rules,true)
 }
 
-priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,shove: bool) -> Option<ViaDrag> {
-    if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
-    let start = snap.board.items[seed].at
-    if snap.board.items[seed].kind != .Via || start == plane(cursor) { return .None }
+priv struct StackMembers {
+    moving: Vec<u64>,
+    bridges: Vec<u64>,
+    owner: u64,
+}
+
+priv fn stack_members(snap: Snapshot,seed: u64) -> Option<StackMembers> {
     let net = snap.board.items[seed].net
     let vias: Vec<u64> = []
     for i in 0..snap.board.items.len() {
@@ -524,15 +527,26 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
             snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
         owner = g.stack_item
     }
-    let plain = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,moving)
+    .Some(StackMembers { moving:move moving,bridges:move bridges,owner })
+}
+
+priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,shove: bool) -> Option<ViaDrag> {
+    if seed >= snap.board.items.len() || !valid_point(cursor) { return .None }
+    let start = snap.board.items[seed].at
+    if snap.board.items[seed].kind != .Via || start == plane(cursor) { return .None }
+    let net = snap.board.items[seed].net
+    let .Some(members) = stack_members(snap,seed) else { return .None }
+    let plain = stack_plan(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,members.moving)
     if !shove || net == 0 { return move plain }
     let limit = if plain is .Some(plan) { plan.tracks.changed.len() } else { std.u64.MAX }
     if limit > 1 {
-        let direct = push_stack(mut snap,seed,cursor,project,rules,moving,bridges,owner,limit)
+        let direct = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,limit)
         if direct.is_some() { return move direct }
     }
     if plain.is_some() { return move plain }
-    push_stack(mut snap,seed,cursor,project,rules,moving,bridges,owner,0)
+    let pushed = push_stack(mut snap,seed,cursor,project,rules,members.moving,members.bridges,members.owner,0)
+    if pushed.is_some() || snap.configured.is_empty() { return move pushed }
+    push_column(mut snap,seed,cursor,project,rules,members)
 }
 
 // Build direct paths for the displacement search only. Once blockers
@@ -574,11 +588,7 @@ priv struct RequestLeads {
     hidden: Vec<u64> = [],
 }
 
-priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
-                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,limit: u64) -> Option<ViaDrag> {
-    let start = snap.board.items[seed].at
-    let net = snap.board.items[seed].net
-    let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
+priv fn stack_heads(snap: Snapshot,moving: Vec<u64>,offset: Point,net: u64) -> Option<Vec<(Segment,u64)>> {
     let heads: Vec<(Segment,u64)> = []
     for i in moving {
         let it = snap.board.items[i]
@@ -592,6 +602,196 @@ priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules
         }
         heads.push((Segment { a,b,trace },i))
     }
+    .Some(move heads)
+}
+
+// Find the first foreign microvia on the proposed landing or bridge.
+priv fn column_hit(mut state: RuleBoard,heads: Vec<(Segment,u64)>) -> Option<u64> {
+    for h in heads {
+        let .Some(hits) = query_blockers_for(mut state.board,state.index,h.0,false,h.1) else { return .None }
+        for hit in hits {
+            let i = state.index.entries[hit.0].item
+            let it = state.board.items[i]
+            if it.kind == .Via && it.net > 0 && it.net.to_i64() != h.0.trace.net &&
+               state.board.vias[it.sub].kind == .Micro { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn column_copper(b: pcbnew.board.Board,heads: Vec<(Segment,u64)>,tracks: Vec<Segment>) -> Vec<(Segment,i64)> {
+    let spans: Vec<(Segment,i64)> = []
+    for h in heads {
+        let it = b.items[h.1]
+        let drill = if it.kind == .Via { b.vias[it.sub].drill } else { 0 }
+        spans.push((h.0,drill))
+    }
+    for leg in tracks { spans.push((leg,0)) }
+    move spans
+}
+
+priv fn columns_clear(mut state: RuleBoard,left: Vec<(Segment,i64)>,right: Vec<(Segment,i64)>) -> bool {
+    // A scratch pair lacks column membership. Bound custom clearance
+    // predicates conservatively by the compiled rule search radius.
+    let gap = if state.rules.is_empty() { 0 } else { state.index.reach }
+    for (a,d) in left {
+        for (z,e) in right {
+            if !lanes_clear_kinds(mut state.board,state.index,a,z,gap,d,e,.Micro,.Micro) { return false }
+        }
+    }
+    true
+}
+
+priv fn push_column(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                    first: StackMembers) -> Option<ViaDrag> {
+    let start = snap.board.items[seed].at
+    let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
+    let .Some(left) = stack_heads(snap,first.moving,offset,snap.board.items[seed].net) else { return .None }
+    snap.configured[0].index.moving = first.moving.clone()
+    let hit = column_hit(mut snap.configured[0],left)
+    snap.configured[0].index.moving.clear()
+    let .Some(id) = hit else { return .None }
+    let .Some(second) = stack_members(snap,id) else { return .None }
+    for i in second.moving {
+        if snap.board.items[i].locked || snap.board.items[i].net != snap.board.items[id].net { return .None }
+    }
+    let hidden = first.moving.clone()
+    for i in second.moving { hidden.push(i) }
+    // The foreign column's incident tracks leave their original sites
+    // too. Only accept a plan that actually replaces every hidden lead.
+    let incident: Vec<u64> = []
+    snap.configured[0].index.moving = second.moving.clone()
+    for i in second.moving {
+        if second.bridges.contains(i) { continue }
+        if via_spokes(snap.configured[0],i) is .Some(ids) {
+            for j in ids { incident.push(j); hidden.push(j) }
+        }
+    }
+    snap.configured[0].index.moving.clear()
+    let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,first.moving,first.bridges,first.owner,hidden) else { return .None }
+    // The ordering of hidden items decides who owns a shared landing.
+    let reverse = second.moving.clone()
+    for i in first.moving { reverse.push(i) }
+    let origin = snap.board.items[id].at
+    let net = snap.board.items[id].net
+    // Sample cardinal and diagonal translations in increasing steps.
+    // Bound displacement to 2 mm and limit expensive fanout retries.
+    let fixed = column_copper(snap.board,left,plan.tracks.changed)
+    let chained: Vec<Point> = []
+    let retries: u64 = 0
+    for k in 1..21i64 {
+        let d = k*100000
+        for (x,y) in [(d,0i64),(-d,0i64),(0i64,d),(0i64,-d),(d,d),(d,-d),(-d,d),(-d,-d)] {
+            if x*x+y*y > 4000000000000 { continue }
+            let shift_by = Point { x,y }
+            let .Some(right) = stack_heads(snap,second.moving,shift_by,net) else { continue }
+            let moved = column_copper(snap.board,right,[])
+            if !columns_clear(mut snap.configured[0],fixed,moved) { continue }
+            if retries >= 32 { break }
+            retries += 1
+            let target = shift(shift_by,origin.x,origin.y)
+            let .Some(other) = stack_plan(mut snap,id,target,project,rules,second.moving,second.bridges,second.owner,reverse) else {
+                // A keepout, invalid drill or fixed track alone cannot
+                // be resolved by moving another column.
+                snap.configured[0].index.moving = reverse.clone()
+                let next = column_hit(mut snap.configured[0],right)
+                snap.configured[0].index.moving.clear()
+                if next.is_some() { chained.push(shift_by) }
+                continue
+            }
+            for i in incident {
+                if !other.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
+            }
+            let leads = column_copper(snap.board,[],other.tracks.changed)
+            if !columns_clear(mut snap.configured[0],fixed,leads) { continue }
+            merge_column(mut plan,other)
+            return .Some(move plan)
+        }
+        if retries >= 32 { break }
+    }
+    // Prefer a free site before moving additional stacks. Every stack
+    // downstream travels by the same offset, preserving the row pitch.
+    for delta in chained {
+        if column_chain(mut snap,id,delta,project,rules,first.moving,second,fixed,incident) is .Some(extra) {
+            merge_column(mut plan,extra)
+            return .Some(move plan)
+        }
+    }
+    .None
+}
+
+priv fn merge_column(mut plan: ViaDrag,other: ViaDrag) {
+    plan.companions.push(other.via.clone())
+    for edit in other.companions { plan.companions.push(edit.clone()) }
+    if other.generator is .Some(g) { plan.companions.push(g.clone()) }
+    for uuid in other.tracks.removed { plan.tracks.removed.push(uuid.clone()) }
+    for leg in other.tracks.original { plan.tracks.original.push(leg) }
+    for leg in other.tracks.changed { plan.tracks.changed.push(leg) }
+    plan.tracks.considered += other.tracks.considered
+    plan.tracks.optimized += other.tracks.optimized
+}
+
+priv struct ColumnMove {
+    seed: u64,
+    members: StackMembers,
+    heads: Vec<(Segment,u64)>,
+    target: Point,
+}
+
+// Discover the complete row before planning leads. The moving set
+// excludes previous sites from the spatial query and prevents cycles.
+priv fn column_chain(mut snap: Snapshot,id: u64,delta: Point,project: str,rules: str,
+                     primary: Vec<u64>,second: StackMembers,fixed: Vec<(Segment,i64)>,incident: Vec<u64>) -> Option<ViaDrag> {
+    let row: Vec<ColumnMove> = []
+    let hidden = primary.clone()
+    let seed = id
+    loop {
+        if row.len() >= 8 { return .None }
+        let members = if seed == id { second.clone() } else {
+            let .Some(group) = stack_members(snap,seed) else { return .None }
+            move group
+        }
+        for i in members.moving {
+            if hidden.contains(i) { return .None }
+            hidden.push(i)
+        }
+        let origin = snap.board.items[seed].at
+        let .Some(heads) = stack_heads(snap,members.moving,delta,snap.board.items[seed].net) else { return .None }
+        snap.configured[0].index.moving = hidden.clone()
+        let next = column_hit(mut snap.configured[0],heads)
+        snap.configured[0].index.moving.clear()
+        row.push(ColumnMove { seed,members:move members,heads:move heads,target:shift(delta,origin.x,origin.y) })
+        let .Some(hit) = next else { break }
+        seed = hit
+    }
+    if row.len() < 2 { return .None }
+    let copper = fixed.clone()
+    let combined: Vec<ViaDrag> = []
+    for entry in row {
+        let m = entry.members
+        let order = m.moving.clone()
+        for i in hidden { if !m.moving.contains(i) { order.push(i) } }
+        let .Some(part) = stack_plan(mut snap,entry.seed,entry.target,project,rules,m.moving,m.bridges,m.owner,order) else { return .None }
+        if entry.seed == id {
+            for i in incident {
+                if !part.tracks.removed.contains(snap.board.items[i].uuid) { return .None }
+            }
+        }
+        let spans = column_copper(snap.board,entry.heads,part.tracks.changed)
+        if !columns_clear(mut snap.configured[0],copper,spans) { return .None }
+        for span in spans { copper.push(span) }
+        if combined.is_empty() { combined.push(move part) }
+        else { merge_column(mut combined[0],part) }
+    }
+    .Some(combined.pop() ?? return .None)
+}
+
+priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,limit: u64) -> Option<ViaDrag> {
+    let start = snap.board.items[seed].at
+    let net = snap.board.items[seed].net
+    let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
+    let .Some(heads) = stack_heads(snap,moving,offset,net) else { return .None }
     // Each landing has its own source slot, layer pair and drill. The
     // bridge is a fixed part of the translated generator during shove.
     let q = BoardQuery { net:snap.board.nets[net].name.clone(),path:[],project:project.clone(),

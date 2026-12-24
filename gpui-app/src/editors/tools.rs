@@ -455,6 +455,8 @@ pub fn bus_entry(turn: f64) -> XY {
         _ => [2.54, 2.54],
     }
 }
+/// How large a new point is, in mm, as in KiCad.
+pub const POINT: f64 = 1.;
 
 /// What holds text on a board, besides a text by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +465,8 @@ pub enum Plate {
     TextBox,
     Table,
     Barcode,
+    /// A mark to snap to, which is never made.
+    Point,
 }
 /// The columns and rows of a table drawn between two points and its far corner, by KiCad's rule:
 /// room for fifteen letters in a column and three lines in a row, on the grid.
@@ -1488,6 +1492,7 @@ impl Tools {
                 vec![Edit::Sheet { at: corner, size: [(from[0] - at[0]).abs(), (from[1] - at[1]).abs()], name, file, pages: vec![] }]
             }
             Mode::SheetPin { left } => left.into_iter().take(1).map(|(name, shape)| Edit::SheetPin { at, name, shape }).collect(),
+            Mode::Plate(Plate::Point, _) => vec![self.plate(Plate::Point, String::new(), [at; 2])],
             Mode::Plate(Plate::Barcode, text) => {
                 let half = BARCODE / 2.;
                 vec![self.plate(Plate::Barcode, text, [[at[0] - half, at[1] - half], [at[0] + half, at[1] + half]])]
@@ -1857,6 +1862,14 @@ impl Tools {
             }
             Phase::Idle if self.seen && !self.ghost.is_empty() && self.placing(self.cursor).is_some() => {
                 self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, self.cursor), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
+            }
+            Phase::Idle if self.seen && matches!(self.mode, Mode::Plate(Plate::Point, _)) => {
+                let ([x, y], r, shade) = (self.cursor, POINT / 2., color(&self.layer));
+                vec![
+                    item(shade, Shape::Line([x - r, y - r], [x + r, y + r], hair)),
+                    item(shade, Shape::Line([x + r, y - r], [x - r, y + r], hair)),
+                    item(shade, Shape::Circle([x, y], r / 2., hair)),
+                ]
             }
             Phase::Idle if self.seen && matches!(self.mode, Mode::Plate(Plate::Barcode, _)) => {
                 let ([x, y], half) = (self.cursor, BARCODE / 2.);

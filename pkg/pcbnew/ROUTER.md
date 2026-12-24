@@ -669,7 +669,15 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Stack drags cannot displace other stacks.
+When a landing hits another net's microvia column, the router can move
+a blocking stack with its own generator and attached leads. It samples
+eight directions in 0.1 mm coordinate steps within 2 mm. It tries up to
+32 candidate positions for the first blocker. If none work, it retries
+positions blocked by another microvia column with up to eight blocking
+stacks moving by the same offset. Each stack retains its own generator.
+The search can miss valid positions between samples and cannot move
+branches independently. With custom rules the pair check uses the full
+search radius as a clearance floor.
 
 ## Replaying router fixtures
 
