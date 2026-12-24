@@ -1,0 +1,200 @@
+namespace pcbnew.drc
+
+// Circumscribed end caps with a flat tangent on the centreline. Rounding
+// the segment count to an octant aligns diagonal track ends with KiCad.
+priv fn width_capsule(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64) -> Vec<pcbnew.polygon.Point> {
+    let steps = (pcbnew.polygon.arc_steps(radius, 5000) + 3) / 4 * 4
+    let r = pcbnew.polygon.outer_radius(radius, steps).to_f64()
+    let dir = std.f64.atan2((b.y - a.y).to_f64(), (b.x - a.x).to_f64())
+    let ring: Vec<pcbnew.polygon.Point> = []
+    for i in 0..2 * steps {
+        let angle = dir + 3.141592653589793 * ((i.to_f64() + 0.5) / steps.to_f64() - 0.5)
+        let c = if i < steps { b } else { a }
+        ring.push(pcbnew.polygon.point(c.x + pcbnew.geom.round(r * angle.cos()), c.y + pcbnew.geom.round(r * angle.sin())))
+    }
+    ring
+}
+
+priv fn width_paths(mut paths: Vec<Vec<pcbnew.polygon.Point>>, b: pcbnew.board.Board, i: u64, layer: u64) {
+    let span = on_layer(b, i, layer)
+    for k in span.first..span.first + span.len {
+        let q = b.geo.prims[k]
+        if q.len == 0 { continue }
+        if q.len <= 2 || !q.closed {
+            if q.r <= 0 { continue }
+            for j in 0..std.num.max(1u64, q.len - 1) {
+                paths.push(width_capsule(b.geo.pts[q.first + j], b.geo.pts[q.first + (j + 1) % q.len], q.r))
+            }
+        } else {
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for t in q.first..q.first + q.len {
+                let p = b.geo.pts[t]
+                ring.push(pcbnew.polygon.point(p.x, p.y))
+            }
+            if pcbnew.polygon.area2([ring.clone()]) < 0 { ring.reverse() }
+            if q.r == 0 { paths.push(move ring) } else {
+                for path in pcbnew.polygon.offset([move ring], q.r, 8) { paths.push(path.clone()) }
+            }
+        }
+    }
+}
+
+priv fn substantial(pts: [pcbnew.geom.P], prev: [u64], next: [u64], i: u64, j: u64, limit: i64) -> bool {
+    for forward in [true, false] {
+        let x = false
+        let y = false
+        let k = if forward { next[i] } else { prev[i] }
+        while pts[k] != pts[i] && pts[k] != pts[j] && !(x && y) {
+            if (pts[k].x - pts[i].x).abs() > limit { x = true }
+            if (pts[k].y - pts[i].y).abs() > limit { y = true }
+            k = if forward { next[k] } else { prev[k] }
+        }
+        if pts[k] != pts[i] && !(x && y) { return false }
+    }
+    true
+}
+
+priv fn width_hit(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, layer: u64, minimum: i64, point: pcbnew.geom.P, actual: i64) {
+    let l = pcbnew.board.stack_order(b, layer)
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), point, minimum)
+    let ids: Vec<u64> = []
+    for i in pcbnew.boxes.query(s.copper[l], box) {
+        if near_point(b, on_layer(b, i, layer), point, minimum) { ids.push(i) }
+    }
+    for h in pcbnew.boxes.query(s.pours[l], box) {
+        let z = s.fills[h]
+        if !ids.contains(z.item) && near_point(b, z.span, point, minimum) { ids.push(z.item) }
+    }
+    if ids.is_empty() { return }
+    ids.sort_by { a, c => b.items[a].uuid.cmp(b.items[c].uuid) }
+    let other = if ids.len() > 1 { ids[1] } else { NONE }
+    let f = pcbnew.rules.find(s.rules, b, .Connection, ids[0], other, layer)
+    if f.min != .Some(minimum) || f.severity == .Ignore { return }
+    add(mut log, b, s, Violation { kind: "connection_width", severity: "", items: move ids, at: point, layer, limit: minimum, actual, rule: f.rule })
+}
+
+// Search for the nearest non-adjacent vertex across the copper at
+// each concave corner. Ignore cuts that only separate a tiny protrusion.
+priv fn necks(limit: i64, pts: [pcbnew.geom.P], prev: [u64], next: [u64]) -> Vec<(pcbnew.geom.P, i64)> {
+    let hits: Vec<(pcbnew.geom.P, i64)> = []
+    let n = pts.len()
+    if n < 4 { return hits }
+    let entries: Vec<pcbnew.boxes.Entry> = []
+    let used: Vec<bool> = []
+    for i in 0..n {
+        entries.push(entry(pcbnew.geom.box_add(pcbnew.geom.box_empty(), pts[i], 0), i))
+        used.push(false)
+    }
+    let tree = pcbnew.boxes.pack(move entries)
+    for i in 0..n {
+        if used[i] || inward(pts[prev[prev[i]]], pts[prev[i]], pts[i], pts[next[i]]) { continue }
+        let best = limit.to_f64()
+        let match_at = NONE
+        for j in pcbnew.boxes.query(tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), pts[i], limit)) {
+            if i == j || next[i] == j || next[j] == i { continue }
+            let dist = pcbnew.geom.norm(pts[i], pts[j])
+            if dist <= 0.0 || dist >= best { continue }
+            if !inward(pts[prev[j]], pts[j], pts[next[j]], pts[i]) { continue }
+            if !substantial(pts, prev, next, i, j, limit) || !substantial(pts, prev, next, j, i, limit) { continue }
+            match_at = j
+            best = dist
+        }
+        if match_at == NONE || used[match_at] { continue }
+        for k in [i, match_at] {
+            used[k] = true
+            used[next[k]] = true
+            used[prev[k]] = true
+        }
+        hits.push((pcbnew.geom.mid(pts[i], pts[match_at]), best.to_i64()))
+    }
+    hits
+}
+
+priv fn connection_width(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board) {
+    // Account for the chord error and clearance padding on both edges.
+    let epsilon = 2 * (EPS + b.setup.max_error + 500)
+    let widths: Vec<i64> = []
+    if b.setup.connection > epsilon { widths.push(b.setup.connection) }
+    for rule in s.rules.rules {
+        for lim in rule.limits {
+            let w = lim.min ?? 0
+            if lim.kind == .Connection && w > epsilon && !widths.contains(w) { widths.push(w) }
+        }
+    }
+    if widths.is_empty() || severity(b,"connection_width") == "ignore" { return }
+    let reach: i64 = 0
+    for w in widths { reach = std.num.max(reach, w) }
+    for l in 0..b.copper {
+        let layer = pcbnew.board.stack_layer(b, l)
+        // A distant part of an affected net can determine whether either
+        // side of a cut is substantial. Keep the entire net on this layer.
+        let affected_nets: Map<u64, bool> = Map.new()
+        if !run.whole {
+            let area = pcbnew.geom.box_grow(run.area, 2 * reach)
+            for i in pcbnew.boxes.query(s.copper[l], area) { affected_nets.insert(b.items[i].net, true) }
+            for h in pcbnew.boxes.query(s.pours[l], area) { affected_nets.insert(b.items[s.fills[h].item].net, true) }
+            if affected_nets.is_empty() { continue }
+        }
+        let by_net: Vec<Vec<u64>> = []
+        for _ in b.nets { by_net.push([]) }
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if !run.whole && !affected_nets.contains(it.net) { continue }
+            if !(it.kind is .Zone | .Track | .Arc | .Via | .Pad) || !pcbnew.board.has(it.layers, layer) { continue }
+            if (it.kind is .Via | .Pad) && !pcbnew.board.has(s.flash[i], layer) { continue }
+            if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+            by_net[it.net].push(i)
+        }
+        for ids in by_net {
+            if ids.is_empty() { continue }
+            let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+            for i in ids { width_paths(mut paths, b, i, layer) }
+            let merged = pcbnew.polygon.boolean(paths,[], .Union)
+            // Keep vertices on the same island searchable together but
+            // follow each outline separately, without synthetic cut edges.
+            let areas: Vec<i64> = []
+            let boxes: Vec<pcbnew.geom.Box2> = []
+            let children: Vec<Vec<u64>> = []
+            for k in 0..merged.len() {
+                areas.push(pcbnew.polygon.area2([merged[k].clone()]))
+                let box = pcbnew.geom.box_empty()
+                for v in merged[k] { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(v.x, v.y), 0) }
+                boxes.push(box)
+                children.push([k])
+            }
+            for k in 0..merged.len() {
+                if areas[k] >= 0 { continue }
+                let owner = NONE
+                let pt = merged[k][0]
+                let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), pcbnew.geom.pt(pt.x, pt.y), 0)
+                for j in 0..merged.len() {
+                    if areas[j] <= -areas[k] || (owner != NONE && areas[j] >= areas[owner]) { continue }
+                    if !pcbnew.geom.box_hits(boxes[j], box) { continue }
+                    if pcbnew.polygon.contains([merged[j].clone()], pt) { owner = j }
+                }
+                if owner != NONE { children[owner].push(k) }
+            }
+            for k in 0..merged.len() {
+                if areas[k] <= 0 { continue }
+                let pts: Vec<pcbnew.geom.P> = []
+                let prev: Vec<u64> = []
+                let next: Vec<u64> = []
+                for j in children[k] {
+                    let base = pts.len()
+                    let n = merged[j].len()
+                    for t in 0..n {
+                        let p = merged[j][t]
+                        pts.push(pcbnew.geom.pt(p.x, p.y))
+                        prev.push(base + (t + n - 1) % n)
+                        next.push(base + (t + 1) % n)
+                    }
+                }
+                for w in widths {
+                    for hit in necks(w - epsilon, pts, prev, next) {
+                        width_hit(mut log, s, b, layer, w, hit.0, hit.1)
+                    }
+                }
+            }
+        }
+    }
+}
