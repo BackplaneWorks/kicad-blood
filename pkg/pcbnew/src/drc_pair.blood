@@ -1,0 +1,502 @@
+namespace pcbnew.parts
+
+// How differential pairs are coupled, as KiCad's coupling check works it out: every piece of one side is laid beside every
+// piece of the other, their common stretch is cut out in whole nanometres, and the gap is measured across it.
+
+/// Two parallel tracks of a pair where they run side by side.
+struct Run2 { p: u64, n: u64, gap: i64, coupled: i64 }
+
+/// How far a gap may stray before KiCad looks at it.
+const GAP_SLACK: i64 = 500
+
+/// Where KiCad keeps the centre of an arc that is all but straight.
+const FARTHEST: i64 = 2147483547
+
+priv fn cosine(deg: f64) -> f64 {
+    let a = turn(deg)
+    if a == 0.0 { return 1.0 }
+    if a == 180.0 { return -1.0 }
+    if a == 90.0 || a == 270.0 { return 0.0 }
+    if a == 45.0 || a == 315.0 { return 0.7071067811865476 }
+    if a == 135.0 || a == 225.0 { return -0.7071067811865476 }
+    kicad_geom.exact.cos(a * RADIANS)
+}
+
+priv fn sine(deg: f64) -> f64 {
+    let a = turn(deg)
+    if a == 0.0 || a == 180.0 { return 0.0 }
+    if a == 45.0 || a == 135.0 { return 0.7071067811865476 }
+    if a == 225.0 || a == 315.0 { return -0.7071067811865476 }
+    if a == 90.0 { return 1.0 }
+    if a == 270.0 { return -1.0 }
+    kicad_geom.exact.sin(a * RADIANS)
+}
+
+/// RotatePoint, which rounds the arm rather than the place when `whole`.
+priv fn spun(p: pcbnew.geom.P, c: pcbnew.geom.P, deg: f64, whole: bool) -> pcbnew.geom.P {
+    let v = pcbnew.geom.sub(p, c)
+    let s = sine(deg)
+    let k = cosine(deg)
+    let x = v.y.to_f64() * s + v.x.to_f64() * k
+    let y = v.y.to_f64() * k - v.x.to_f64() * s
+    if whole { return pcbnew.geom.pt(c.x + pcbnew.geom.round(x), c.y + pcbnew.geom.round(y)) }
+    pcbnew.geom.pt(pcbnew.geom.round(x + c.x.to_f64()), pcbnew.geom.round(y + c.y.to_f64()))
+}
+
+/// The square of a distance in 64 bits. Between the centres of straight arcs it runs over, and KiCad goes on with what is left.
+priv fn wrapped_square(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 {
+    let v = pcbnew.geom.sub(a, b)
+    std.i64.wrapping_add(std.i64.wrapping_mul(v.x, v.x), std.i64.wrapping_mul(v.y, v.y))
+}
+
+priv fn kept(v: i64) -> i64 { std.num.max(-FARTHEST - 1, std.num.min(FARTHEST, v)) }
+
+priv fn outward(v: i64, at: i64) -> i64 { if v == 0 { at } else if v > 0 { FARTHEST } else { -FARTHEST - 1 } }
+
+/// SHAPE_ARC through three places, with the bounded centre KiCad gives a straight one.
+priv fn hoop(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P) -> Curve {
+    let c = if pcbnew.geom.arc_center(a, m, z) is .Some(circle) { pcbnew.geom.pt(kept(circle.0.x), kept(circle.0.y)) } else {
+        let d = pcbnew.geom.sub(z, a)
+        let o = pcbnew.geom.mid(a, z)
+        pcbnew.geom.pt(outward(d.y, o.x), outward(-d.x, o.y))
+    }
+    Curve { a, m, z, c, r: long(pcbnew.geom.sub(a, c)) }
+}
+
+/// SHAPE_ARC from its centre, start and turn.
+priv fn swung(c: pcbnew.geom.P, a: pcbnew.geom.P, deg: f64) -> Curve { hoop(a, spun(a, c, 0.0 - deg / 2.0, false), spun(a, c, 0.0 - deg, false)) }
+
+/// SHAPE_ARC::sliceContainsPoint.
+fn Curve.holds(q: Curve, p: pcbnew.geom.P) -> bool {
+    let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
+    let sweep = q.sweep()
+    let at = turn(degrees(pcbnew.geom.sub(p, q.c)))
+    if sweep >= 0.0 {
+        while at < from { at += 360.0 }
+        return at <= from + sweep
+    }
+    while at > from { at -= 360.0 }
+    at >= from + sweep
+}
+
+/// The place of the whole circle nearest to `p`, or with `far` the one farthest from it.
+fn Curve.rim(q: Curve, p: pcbnew.geom.P, far: bool) -> pcbnew.geom.P {
+    if q.r >= 2147483648.0 { return p }
+    let v = if far { pcbnew.geom.sub(q.c, p) } else { pcbnew.geom.sub(p, q.c) }
+    if v.x == 0 && v.y == 0 { v = pcbnew.geom.pt(1, 0) }
+    pcbnew.geom.add(resized(v, q.r.to_i64()), q.c)
+}
+
+/// CIRCLE::Intersect.
+fn Curve.meets(p: Curve, q: Curve) -> Vec<pcbnew.geom.P> {
+    let v = pcbnew.geom.sub(q.c, p.c)
+    let d = whole_length(p.c, q.c)
+    if p.r >= 2147483648.0 || q.r >= 2147483648.0 { return [] }
+    let r = p.r.to_i64()
+    let s = q.r.to_i64()
+    if d == 0 || d > r + s || d < (r - s).abs() { return [] }
+    let x = (d * d + r * r - s * s) / (2 * d)
+    let rest = r * r - x * x
+    if rest < 0 { return [] }
+    let y = pcbnew.geom.round(rest.to_f64().sqrt())
+    let at = 0.0 - degrees(v)
+    let o = pcbnew.geom.pt(0, 0)
+    let out = [pcbnew.geom.add(spun(pcbnew.geom.pt(x, y), o, at, true), p.c)]
+    if y != 0 { out.push(pcbnew.geom.add(spun(pcbnew.geom.pt(x, -y), o, at, true), p.c)) }
+    out
+}
+
+/// SHAPE_ARC::NearestPoints of two thin arcs: the square of their distance. The order of its steps matters, for an end
+/// within the other's sweep replaces a nearer pair found before it.
+fn Curve.square_gap(p: Curve, q: Curve) -> i64 {
+    let apart = wrapped_square(p.c, q.c)
+    let eps = pcbnew.geom.round(std.f64.min(p.r, q.r) / 1000.0)
+    let same = apart < eps * eps
+    let best = std.i64.MAX
+    for u in [p.a, p.z] { for v in [q.a, q.z] { best = std.num.min(best, square(pcbnew.geom.sub(u, v))) } }
+    if best == 0 { return 0 }
+    for u in [p.a, p.z] {
+        if !q.holds(u) { continue }
+        best = square(pcbnew.geom.sub(u, q.rim(u, false)))
+        if same || best == 0 { return best }
+    }
+    for v in [q.a, q.z] {
+        if !p.holds(v) { continue }
+        best = square(pcbnew.geom.sub(v, p.rim(v, false)))
+        if same || best == 0 { return best }
+    }
+    if same { return best }
+    for x in p.meets(q) { if p.holds(x) && q.holds(x) { return 0 } }
+    let inner = apart.to_f64() < (p.r - q.r) * (p.r - q.r)
+    let u = p.rim(q.c, inner && p.r <= q.r)
+    let v = q.rim(p.c, inner && p.r > q.r)
+    let left = p.holds(u)
+    let right = q.holds(v)
+    if left && right { return std.num.min(best, square(pcbnew.geom.sub(u, v))) }
+    if right { for w in [p.a, p.z] { best = std.num.min(best, square(pcbnew.geom.sub(w, v))) } }
+    if left { for w in [q.a, q.z] { best = std.num.min(best, square(pcbnew.geom.sub(w, u))) } }
+    best
+}
+
+fn Curve.level(q: Curve, o: pcbnew.geom.P, deg: f64) -> Curve { hoop(spun(q.a, o, deg, true), spun(q.m, o, deg, true), spun(q.z, o, deg, true)) }
+
+priv fn ray(o: pcbnew.geom.P, r: f64, deg: f64) -> pcbnew.geom.P {
+    pcbnew.geom.pt(o.x + pcbnew.geom.round(r * cosine(deg)), o.y + pcbnew.geom.round(r * sine(deg)))
+}
+
+/// The stretch two arcs have in common. KiCad reckons angles from the start of the first, so a second arc that starts just
+/// before it reads as starting a whole turn later and is not coupled.
+priv fn common_arcs(x: pcbnew.board.Item, y: pcbnew.board.Item) -> Option<(Curve, Curve)> {
+    let p = hoop(x.at, x.mid, x.end)
+    let n = hoop(y.at, y.mid, y.end)
+    let rp = std.f64.min(p.r, 1073741823.5)
+    let rn = std.f64.min(n.r, 1073741823.5)
+    let most = std.f64.max(rp, rn)
+    if (rp - rn).abs() / most > 0.5 || whole_length(p.c, n.c).to_f64() > most * 0.5 { return .None }
+    let lp = p.leftward()
+    let ln = n.leftward()
+    let a = if lp { p } else { hoop(p.z, p.m, p.a) }
+    let c = if ln { n } else { hoop(n.z, n.m, n.a) }
+    let zero = turn(degrees(pcbnew.geom.sub(a.a, a.c)))
+    let u = a.level(p.c, zero)
+    let v = c.level(n.c, zero)
+    let end = turn(degrees(pcbnew.geom.sub(u.z, u.c)))
+    let from = turn(degrees(pcbnew.geom.sub(v.a, v.c)))
+    let to = turn(degrees(pcbnew.geom.sub(v.z, v.c)))
+    if from >= end || to <= 0.0 { return .None }
+    let lo = std.f64.max(0.0, from)
+    let hi = std.f64.min(end, to)
+    let span = hi - lo
+    if span <= 0.001 { return .None }
+    let first = turn(lo + zero)
+    let last = turn(hi + zero)
+    let g = if lp { swung(p.c, ray(p.c, rp, first), span) } else { swung(p.c, ray(p.c, rp, last), -span) }
+    let h = if ln { swung(n.c, ray(n.c, rn, first), span) } else { swung(n.c, ray(n.c, rn, last), -span) }
+    if g.length() < 1.0 || h.length() < 1.0 { return .None }
+    .Some((g, h))
+}
+
+priv fn arcs(q: Bundle, s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
+    let x = b.items[p]
+    let y = b.items[n]
+    if x.layers & y.layers == 0 || length(b, p) <= 2.0 || length(b, n) <= 2.0 { return .None }
+    let a = hoop(x.at, x.mid, x.end)
+    let c = hoop(y.at, y.mid, y.end)
+    if wrapped_square(a.c, c.c) >= x.width * x.width { return .None }
+    let .Some(cut) = common_arcs(x, y) else { return .None }
+    let gap = cut.0.square_gap(cut.1).to_f64().sqrt().to_i64() - (x.width + y.width) / 2
+    if !measure_length(q) && !outside_gap(q, gap) { return .None }
+    if blocked(s, b, p, n, cut.1.m, cut.0.m, []) { return .None }
+    .Some(Run2 { p, n, gap, coupled: cut.1.length().to_i64() })
+}
+
+/// Do the infinite lines through two tracks meet? Only parallel tracks are coupled.
+priv fn lines_meet(a: pcbnew.board.Item, c: pcbnew.board.Item) -> bool {
+    let e = pcbnew.geom.sub(a.end, a.at)
+    let f = pcbnew.geom.sub(c.end, c.at)
+    let det = across(f, e)
+    let q = across(e, pcbnew.geom.sub(c.at, a.at))
+    if det == 0 { return q == 0 }
+    // A crossing too far away for whole coordinates is none.
+    let fx = c.at.x.to_f64() + q.to_f64() * f.x.to_f64() / det.to_f64()
+    let fy = c.at.y.to_f64() + q.to_f64() * f.y.to_f64() / det.to_f64()
+    if fx.abs() > 3000000000.0 || fy.abs() > 3000000000.0 { return false }
+    let x = c.at.x + rescale(q, f.x, det)
+    let y = c.at.y + rescale(q, f.y, det)
+    x >= -2147483648 && x <= 2147483647 && y >= -2147483648 && y <= 2147483647
+}
+
+priv fn abreast(q: Bundle, s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64) -> Option<Run2> {
+    let x = b.items[p]
+    let y = b.items[n]
+    if x.layers & y.layers == 0 { return .None }
+    let d = pcbnew.geom.sub(x.end, x.at)
+    let l = square(d)
+    if l <= 2 || square(pcbnew.geom.sub(y.end, y.at)) <= 2 || lines_meet(x, y) { return .None }
+    let t0 = times(d, pcbnew.geom.sub(foot(x.at, x.end, y.at, true), x.at))
+    let t1 = times(d, pcbnew.geom.sub(foot(x.at, x.end, y.end, true), x.at))
+    if l <= std.num.min(t0, t1) || 0 >= std.num.max(t0, t1) { return .None }
+    let ts: Vec<i64> = [0, l, t0, t1]
+    ts.sort()
+    let pa = pcbnew.geom.pt(x.at.x + rescale(ts[1], d.x, l), x.at.y + rescale(ts[1], d.y, l))
+    let pb = pcbnew.geom.pt(x.at.x + rescale(ts[2], d.x, l), x.at.y + rescale(ts[2], d.y, l))
+    let na = foot(y.at, y.end, pa, true)
+    let nb = foot(y.at, y.end, pb, true)
+    // SEG::NearestPoints. Tie order matters because the winning connector is checked for obstacles.
+    let from = pa
+    let to = foot(na, nb, pa, false)
+    let best = square(pcbnew.geom.sub(to, pa))
+    for pair in [(pb, foot(na, nb, pb, false)), (foot(pa, pb, na, false), na), (foot(pa, pb, nb, false), nb)] {
+        let d0 = square(pcbnew.geom.sub(pair.0, pair.1))
+        if d0 < best {
+            best = d0
+            from = pair.0
+            to = pair.1
+        }
+    }
+    if meet(pa, pb, na, nb) is .Some(c) {
+        best = 0
+        from = c
+        to = c
+    }
+    let gap = best.to_f64().sqrt().to_i64() - (x.width + y.width) / 2
+    // In-range gaps contribute only to an active uncoupled length limit.
+    // Avoid querying all intervening copper for an unused projection.
+    if !measure_length(q) && !outside_gap(q, gap) { return .None }
+    if blocked(s, b, p, n, from, to, [pa, pb, na, nb]) { return .None }
+    .Some(Run2 { p, n, gap, coupled: whole_length(na, nb) })
+}
+
+priv fn positive(name: str) -> bool {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        let c = name.byte(i)
+        if (c >= '0' && c <= '9') || c == '_' { continue }
+        return c == '+' || c == 'P'
+    }
+    false
+}
+
+/// Does the straight line `from`-`to` reach the stroke of this piece?
+priv fn strikes(b: pcbnew.board.Board, q: pcbnew.geom.Prim, from: pcbnew.geom.P, to: pcbnew.geom.P) -> bool {
+    if q.bow == NONE {
+        if pcbnew.geom.inside(b.geo, q, from) { return true }
+        let m = if q.closed || q.len < 2 { q.len } else { q.len - 1 }
+        for e in 0..m {
+            let h = pcbnew.geom.seg_seg(from, to, b.geo.pts[q.first + e], b.geo.pts[q.first + (e + 1) % q.len])
+            if h.d == 0.0 || h.d < q.r.to_f64() * q.r.to_f64() { return true }
+        }
+        return false
+    }
+    // An arc is measured on itself, not on the chords drawn for it.
+    let arc = b.geo.bows[q.bow]
+    let r = q.r.to_f64()
+    for p in [from, to, foot(from, to, arc.c, false)] { if pcbnew.geom.reach(b.geo, q, p) < r { return true } }
+    for p in [arc.a, arc.z] { if pcbnew.geom.point_seg(p, from, to).d < r * r { return true } }
+    for p in line_circle(arc.c, arc.r.to_i64(), from, to) {
+        if away(from, to, p) <= 4 && pcbnew.geom.reach(b.geo, q, p) < std.f64.max(r, 2.0) { return true }
+    }
+    false
+}
+
+/// PCB_TRACK::HitTest and its kind for vias and arcs.
+priv fn track_hit(b: pcbnew.board.Board, o: pcbnew.board.Item, sp: pcbnew.geom.Span, layer: u64, p: pcbnew.geom.P) -> bool {
+    if o.kind == .Via { return in_circle(o.at, via_radius(o, layer), p) }
+    let r = o.width / 2
+    if o.kind == .Arc {
+        for k in sp.first..sp.first + sp.len { if pcbnew.geom.reach(b.geo, b.geo.prims[k], p) <= r.to_f64() { return true } }
+        return false
+    }
+    if p.x < std.num.min(o.at.x, o.end.x) - r || p.x > std.num.max(o.at.x, o.end.x) + r
+        || p.y < std.num.min(o.at.y, o.end.y) - r || p.y > std.num.max(o.at.y, o.end.y) + r { return false }
+    away(o.at, o.end, p) < (r + 1) * (r + 1)
+}
+
+/// PAD::HitTest: within the polygon that stands for the pad, which keeps inside its round parts, or in its hole.
+priv fn pad_hit(b: pcbnew.board.Board, j: u64, layer: u64, p: pcbnew.geom.P) -> bool {
+    let o = b.items[j]
+    if p.x < o.bb.x0 || p.x > o.bb.x1 || p.y < o.bb.y0 || p.y > o.bb.y1 { return false }
+    if in_rings(pcbnew.teardrops.pad_outline(b, j, layer), p) { return true }
+    for s in o.shapes {
+        if s.mask & pcbnew.board.ALL_CU == 0 || pcbnew.board.has(s.mask, layer) { continue }
+        if in_rings(pcbnew.teardrops.pad_outline(b, j, pcbnew.drc.low(s.mask)), p) { return true }
+    }
+    o.hr > 0 && away(o.ha, o.hb, p) < o.hr * o.hr
+}
+
+/// Is there other copper between the two tracks?
+priv fn blocked(
+    s: pcbnew.drc.State, b: pcbnew.board.Board, p: u64, n: u64, from: pcbnew.geom.P, to: pcbnew.geom.P, tips: [pcbnew.geom.P]
+) -> bool {
+    let layer = pcbnew.drc.low(b.items[p].layers)
+    let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), from, 0), to, 0)
+    for j in pcbnew.boxes.query(s.copper[pcbnew.board.stack_order(b, layer)], bb) {
+        if j == p || j == n || b.items[j].kind == .Zone { continue }
+        let o = b.items[j]
+        let sp = pcbnew.drc.shape(s, b, j, layer)
+        let near = false
+        for k in sp.first..sp.first + sp.len { if strikes(b, b.geo.prims[k], from, to) { near = true; break } }
+        if !near { continue }
+        if o.kind is .Track | .Arc | .Via {
+            if b.items[p].kind == .Arc {
+                if o.net == b.items[p].net || o.net == b.items[n].net { continue }
+            } else {
+                let touches = false
+                for t in tips { if track_hit(b, o, sp, layer, t) { touches = true } }
+                if touches { continue }
+            }
+        } else if o.kind == .Pad {
+            let leaves = false
+            for t in [p, n] {
+                if pad_hit(b, j, layer, b.items[t].at) != pad_hit(b, j, layer, b.items[t].end) { leaves = true }
+            }
+            if leaves { continue }
+        }
+        return true
+    }
+    false
+}
+
+/// Items of one pair that KiCad checks together, under the rules of the first of them. A group with a limit on the gap
+/// alone lists gaps outright; one with a limit on the uncoupled length lists them only when that is broken.
+struct Bundle { gap: pcbnew.rules.Found = pcbnew.rules.Found {}, loose: pcbnew.rules.Found = pcbnew.rules.Found {} }
+
+// Keep both polarities together, including when several names resolve
+// to one positive net. Preserve the source order within each pair.
+pub fn pair_sets(s: pcbnew.drc.State, b: pcbnew.board.Board) -> Vec<Vec<u64>> {
+    let sets: Vec<Vec<u64>> = []
+    let index: Map<u64, u64> = Map.new()
+    for i in s.paired {
+        let net = b.items[i].net
+        let key = if positive(b.nets[net].name) { net } else { s.rules.nets[net].mate }
+        let at = index.get(key) ?? sets.len()
+        if at == sets.len() {
+            index.insert(key, at)
+            sets.push([])
+        }
+        sets[at].push(i)
+    }
+    sets
+}
+
+/// Items within tuning patterns, which count neither as coupled nor towards a length.
+pub fn tuned_items(s: pcbnew.drc.State, b: pcbnew.board.Board) -> Map<u64, bool> {
+    let out: Map<u64, bool> = Map.new()
+    let ids: Map<str, bool> = Map.new()
+    for g in b.groups { if g.tuning { for id in g.members { ids.insert(id.clone(), true) } } }
+    if ids.is_empty() { return out }
+    for i in s.paired { if ids.contains(b.items[i].uuid) { out.insert(i, true) } }
+    out
+}
+
+priv fn measure_length(q: Bundle) -> bool {
+    q.loose.any && q.loose.severity != .Ignore && (q.loose.max ?? -1) >= 0
+}
+
+priv fn outside_gap(q: Bundle, gap: i64) -> bool {
+    let lo = q.gap.min ?? -1
+    let hi = q.gap.max ?? -1
+    (lo >= 0 && gap < lo - GAP_SLACK) || (hi >= 0 && gap > hi + GAP_SLACK)
+}
+
+pub fn pairs(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board) {
+    for group in pair_sets(s, b) { check_pair(mut log, r, s, b, group) }
+}
+
+pub fn check_pair(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
+    let sets: Vec<Bundle> = []
+    let ps: Vec<Vec<u64>> = []
+    let ns: Vec<Vec<u64>> = []
+    let known: Map<str, u64> = Map.new()
+    for i in on {
+        if !pcbnew.drc.paired(r, b, i) { continue }
+        let it = b.items[i]
+        let plus = positive(b.nets[it.net].name)
+        let l = pcbnew.drc.low(it.layers)
+        let gap = pcbnew.rules.find(s.rules, b, .PairGap, i, NONE, l)
+        let loose = pcbnew.rules.find(s.rules, b, .Uncoupled, i, NONE, l)
+        let limited = gap.any && gap.severity != .Ignore
+        // Whatever rules limit their gaps, KiCad takes all of a pair together, for its order of groups
+        // compares the names of the rules for the uncoupled length alone.
+        for part in 0..2 {
+            let key = ""
+            if part == 0 {
+                if !limited { continue }
+            } else {
+                if !loose.any || loose.severity == .Ignore { continue }
+                key = "${if limited { "+" } else { "-" }}${if loose.rule == NONE { "" } else { s.rules.rules[loose.rule].name.clone() }}"
+            }
+            let at = sets.len()
+            if known.get_view(key) is .Some(k) { at = k.to_owned() }
+            if at == sets.len() {
+                known.insert(key, at)
+                let q = Bundle {}
+                if limited { q.gap = gap }
+                if part == 1 { q.loose = loose }
+                sets.push(q)
+                ps.push([])
+                ns.push([])
+            }
+            if plus {
+                ps[at].push(i)
+            } else {
+                ns[at].push(i)
+            }
+        }
+    }
+    for k in 0..sets.len() { bundle(mut log, s, b, sets[k], ps[k], ns[k]) }
+}
+
+/// The item of `on` that comes first by its identifier.
+priv fn foremost(b: pcbnew.board.Board, on: [u64]) -> u64 {
+    let first = NONE
+    for i in on { if first == NONE || b.items[i].uuid < b.items[first].uuid { first = i } }
+    first
+}
+
+/// The length of one side, cut to whole nanometres after every piece.
+priv fn side_length(s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) -> i64 {
+    let sum: i64 = 0
+    for i in on { if !s.tuned.contains(i) { sum = (sum.to_f64() + length(b, i)).to_i64() } }
+    sum
+}
+
+priv fn bundle(mut log: Vec<pcbnew.drc.Violation>, s: pcbnew.drc.State, b: pcbnew.board.Board, q: Bundle, ps: [u64], ns: [u64]) {
+    if !measure_length(q) && (q.loose.any || ((q.gap.min ?? -1) < 0 && (q.gap.max ?? -1) < 0)) { return }
+    let bad: Vec<Run2> = []
+    let joined: i64 = 0
+    for p in ps {
+        if s.tuned.contains(p) { continue }
+        for n in ns {
+            if s.tuned.contains(n) { continue }
+            let got: Option<Run2> = if b.items[p].kind == .Track && b.items[n].kind == .Track {
+                abreast(q, s, b, p, n)
+            } else if b.items[p].kind == .Arc && b.items[n].kind == .Arc {
+                arcs(q, s, b, p, n)
+            } else { .None }
+            if got is .Some(c) {
+                if outside_gap(q, c.gap) { bad.push(c) } else { joined += c.coupled }
+            }
+        }
+    }
+    if q.loose.any {
+        let m = q.loose.max ?? -1
+        let free = std.num.max(side_length(s, b, ps), side_length(s, b, ns)) - joined
+        if free <= m { return }
+        let p = foremost(b, ps)
+        let n = foremost(b, ns)
+        let v = pcbnew.drc.single("diff_pair_uncoupled_length_too_long", if p == NONE { n } else { p }, pcbnew.geom.pt(0, 0), 64)
+        let rest: Vec<u64> = []
+        for i in (if p == NONE { ns } else { ps }) { if i != v.items[0] { rest.push(i) } }
+        let second = if p != NONE && n != NONE { n } else { foremost(b, rest) }
+        if second != NONE { v.items.push(second) }
+        // The marker stands at the first of the negative side, if there is one.
+        let it = b.items[if n == NONE { p } else { n }]
+        v.at = marker_place(it)
+        v.layer = pcbnew.drc.low(it.layers)
+        v.actual = free
+        v.limit = m
+        v.rule = q.loose.rule
+        pcbnew.drc.add(mut log, b, s, move v)
+    }
+    for c in bad {
+        let l = pcbnew.drc.low(b.items[c.p].layers)
+        // Another rule may hold for the two together.
+        let f = pcbnew.rules.find(s.rules, b, .PairGap, c.p, c.n, l)
+        let least = f.min ?? -1
+        let most = f.max ?? -1
+        let near = (q.gap.min ?? -1) >= 0 && c.gap < (q.gap.min ?? -1) - GAP_SLACK && least >= 0 && c.gap < least
+        let far = (q.gap.max ?? -1) >= 0 && c.gap > (q.gap.max ?? -1) + GAP_SLACK && most >= 0 && c.gap > most
+        if !near && !far { continue }
+        let it = b.items[c.n]
+        let at = if it.kind == .Arc { it.mid } else {
+            pcbnew.geom.pt(halved(it.at.x + it.end.x), halved(it.at.y + it.end.y))
+        }
+        let v = pcbnew.drc.both("diff_pair_gap_out_of_range", c.p, c.n, at, l)
+        v.actual = c.gap
+        v.limit = if near { least } else { most }
+        v.rule = q.gap.rule
+        pcbnew.drc.add(mut log, b, s, move v)
+    }
+}
