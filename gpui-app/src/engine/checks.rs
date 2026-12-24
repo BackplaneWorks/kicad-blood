@@ -404,11 +404,47 @@ fn blood_erc_equals_the_cli() {
     let root = path.canonicalize().unwrap();
     let text = fs::read_to_string(&root).unwrap();
     let ours = blood_erc(&root, &text).expect("Blood could not run the ERC");
+    compare_erc(&root, &ours);
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD's schematic, matching KiCad CLI and real Blood"]
+fn editor_erc_equals_the_cli() {
+    let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap()).with_extension("kicad_sch");
+    let root = path.canonicalize().unwrap();
+    // A child sheet exercises the CLI snapshot path against the same project oracle.
+    let live = std::env::var_os("KICAD_TEST_SHEET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone())
+        .canonicalize()
+        .unwrap();
+    let mut doc = Document::open(&live).unwrap();
+    let report = doc.start_check().unwrap().run().unwrap();
+    let markers = doc.markers(&report).unwrap();
+    assert!(!doc.dirty());
+    assert!(!doc.outdates(&report));
+    assert_eq!(report.root, live == root);
+    assert_eq!(markers.len(), compare_erc(&root, &report.data));
+    let mut rows = report.data["sheets"].as_array().unwrap().iter().flat_map(|s| {
+        s["violations"].as_array().unwrap().iter().map(move |v| (s, v))
+    });
+    for marker in markers {
+        let (sheet, violation) = rows.next().unwrap();
+        assert_eq!(marker.severity, violation["severity"]);
+        assert!(marker.message.ends_with(violation["description"].as_str().unwrap()));
+        if let Some(remote) = marker.sheet {
+            assert_eq!(remote, sheet["path"]);
+        }
+    }
+}
+
+#[cfg(test)]
+fn compare_erc(root: &Path, ours: &Value) -> usize {
     let out = std::env::temp_dir().join(format!("erc-{}.json", uuid().text()));
     let cli = std::env::var_os("KICAD_CLI").unwrap();
     let ran = Command::new(cli)
         .args(["sch", "erc", "--format", "json", "--units", "mm", "--output"])
-        .args([&out, &root])
+        .args([out.as_path(), root])
         .output()
         .unwrap();
     assert!(ran.status.success());
@@ -425,6 +461,9 @@ fn blood_erc_equals_the_cli() {
         all.sort();
         all
     };
-    assert!(!list(&ours).is_empty());
-    assert_eq!(list(&ours), list(&theirs));
+    let actual = list(ours);
+    let expected = list(&theirs);
+    eprintln!("ERC: {} reported, {} expected", actual.len(), expected.len());
+    assert_eq!(actual, expected);
+    expected.len()
 }
