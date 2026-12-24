@@ -46,6 +46,7 @@ struct Class {
 #[derive(Clone, Default)]
 pub(super) struct Looks {
     own: HashMap<(u64, u64), Look>,
+    cells: HashMap<(u64, u64), Vec<CellStyle>>,
     /// In the order that counts: the first that says something is followed. `Default` is last.
     classes: Vec<(String, Class)>,
     /// Which class nets of such a name are in, and which net by itself.
@@ -88,15 +89,80 @@ fn pattern(text: &str) -> Option<regex::Regex> {
     }
 }
 
+fn light(c: u32) -> f64 {
+    let part = |shift: u32| {
+        let v = f64::from(c >> shift & 0xff) / 255.;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) + 0.05
+}
+
+/// A table has one scene item. Match its text anchors and filled rectangles to
+/// cells spatially, since empty cells and covered spans may emit no primitives.
+#[derive(Clone)]
+struct CellStyle {
+    min: XY,
+    max: XY,
+    look: Look,
+}
+
+impl CellStyle {
+    fn read(cell: &Sexpr) -> Option<Self> {
+        if cell.get("span").is_some_and(|s| s.num(0) == Some(0.) || s.num(1) == Some(0.)) {
+            return None;
+        }
+        let at = cell.get("at")?;
+        let size = cell.get("size")?;
+        let axis = |i| -> Option<_> {
+            let a = at.num(i)?;
+            let b = a + size.num(i)?;
+            Some((a.min(b), a.max(b)))
+        };
+        let ((x, r), (y, b)) = (axis(0)?, axis(1)?);
+        let mut look = Look::read(cell);
+        // An explicit fill replaces the canvas as the background. Keep the
+        // saved colours whenever the text has enough contrast against it.
+        if look.fill.is_some() {
+            look.fill = cell.get("fill").and_then(raw_color);
+            look.words = cell.at(&["effects", "font"]).and_then(raw_color);
+        }
+        (x < r && y < b && look != Look::default()).then_some(Self {
+            min: [x, y], max: [r, b], look,
+        })
+    }
+
+    fn contains(&self, [x, y]: XY) -> bool {
+        self.min[0] <= x && x <= self.max[0] && self.min[1] <= y && y <= self.max[1]
+    }
+}
+
+fn raw_color(n: &Sexpr) -> Option<u32> {
+    let c = n.get("color")?;
+    let byte = |v: f64| v.round().clamp(0., 255.) as u32;
+    let alpha = byte(c.num(3)? * 255.);
+    (alpha != 0).then_some(byte(c.num(0)?) << 24 | byte(c.num(1)?) << 16 | byte(c.num(2)?) << 8 | alpha)
+}
+
+fn cell_ink(ink: u32, fill: u32) -> u32 {
+    let alpha = f64::from(fill & 255) / 255.;
+    let mix = |a: u32, b: u32, t: f64| [16, 8, 0].into_iter().fold(0, |rgb, shift| {
+        let channel = |c: u32| f64::from(c >> shift & 255);
+        rgb | ((channel(a) * (1. - t) + channel(b) * t).round() as u32) << shift
+    });
+    let bg = light(mix(PAPER, fill >> 8, alpha));
+    let target = if bg > 0.225 { 0 } else { 0xffffff };
+    for step in 0..=20 {
+        let rgb = mix(ink >> 8, target, f64::from(step) / 20.);
+        let fg = light(rgb);
+        if fg.max(bg) >= 4.5 * fg.min(bg) {
+            return rgb << 8 | (ink & 255);
+        }
+    }
+    ink
+}
+
 /// A colour picked for white paper, lightened as far as it takes to be seen on the dark canvas.
 fn legible(rgb: u32) -> u32 {
-    let light = |c: u32| {
-        let part = |shift: u32| {
-            let v = f64::from(c >> shift & 0xff) / 255.;
-            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0) + 0.05
-    };
     let mix = |t: f64| [16, 8, 0].iter().fold(0, |all, &s| {
         let v = f64::from(rgb >> s & 0xff);
         all | ((v + (255. - v) * t).round() as u32) << s
@@ -343,6 +409,10 @@ impl Doc {
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
         let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
         self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
+        self.looks.cells = tree.all("table").filter_map(|table| {
+            let cells: Vec<_> = table.get("cells")?.all("table_cell").filter_map(CellStyle::read).collect();
+            (!cells.is_empty()).then_some((uuid_words(&table.get("uuid")?.arg(0))?, cells))
+        }).collect();
         self.looks.read_bodies(&tree);
         let mut mark = std::hash::DefaultHasher::new();
         for n in tree.items().iter().filter(|n| matches!(n.key(), "sheet" | "sheet_instances")) {
@@ -480,6 +550,23 @@ impl Doc {
             let style = if filled { 0 } else { style };
             return dashed(shape, style, self.looks.dash, self.looks.gap).into_iter().map(|s| (s, color)).collect();
         }
+        if t.kind == KB_ITEM_TEXT && !self.looks.cells.is_empty() && let Some(cells) = self.looks.cells.get(&(t.uuid_hi, t.uuid_lo)) {
+            let anchor = match &shape {
+                Shape::Polygon(v, _) if v.len() >= 4 && p.flags & KB_FLAG_FILLED != 0 =>
+                    Some([(v[0][0] + v[2][0]) / 2., (v[0][1] + v[2][1]) / 2.]),
+                _ if shape.is_text() => Some(xy(p.x0, p.y0)),
+                _ => None,
+            };
+            if let Some(cell) = anchor.and_then(|at| cells.iter().find(|c| c.contains(at))) {
+                let ink = cell.look.words.unwrap_or(layer);
+                let color = match (shape.is_text(), cell.look.fill) {
+                    (true, Some(fill)) => cell_ink(ink, fill),
+                    (true, None) => ink,
+                    (false, fill) => fill.unwrap_or(layer),
+                };
+                return vec![(shape, color)];
+            }
+        }
         let own = body.or_else(|| self.looks.own.get(&(t.uuid_hi, t.uuid_lo)).copied()).unwrap_or_default();
         let wired = matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_BUS | KB_ITEM_JUNCTION | KB_ITEM_LABEL);
         let class = if wired { self.looks.nets.get(&id).copied().unwrap_or_default() } else { Class::default() };
@@ -534,3 +621,29 @@ fn dashed(shape: Shape, style: u8, dash: f64, gap: f64) -> Vec<Shape> {
 #[cfg(test)]
 #[path = "look_tests.rs"]
 mod tests;
+
+#[test]
+fn table_cell_contrast_uses_its_own_background() {
+    let cell = sexpr::parse(r#"(table_cell "BL" (at 167.64 80.01 0) (size 12.7 5.08)
+        (fill (type color) (color 205 208 255 1))
+        (effects (font (color 65 215 255 1))))"#).unwrap();
+    let style = CellStyle::read(&cell).unwrap();
+    assert!(style.contains([179.3875, 82.55]));
+    assert!(!style.contains([181., 82.55]));
+    let fill = style.look.fill.unwrap();
+    let ink = style.look.words.unwrap();
+    assert_eq!((fill, ink), (0xcdd0ffff, 0x41d7ffff));
+    let adjusted = cell_ink(ink, fill);
+    assert!(light(fill >> 8) >= 4.5 * light(adjusted >> 8));
+    assert_eq!(cell_ink(ink, 0x10161eff), ink);
+    assert_eq!(cell_ink(0x000000ff, fill), 0x000000ff);
+    assert_eq!(cell_ink(ink, 0xffffff00), ink);
+}
+
+#[test]
+fn table_cell_ignores_hidden_spans_and_unstyled_cells() {
+    for fields in ["(span 0 0) (fill (type color) (color 10 20 30 1))", "(fill (type none))"] {
+        let cell = sexpr::parse(&format!(r#"(table_cell "" (at 0 0) (size 10 10) {fields})"#)).unwrap();
+        assert!(CellStyle::read(&cell).is_none());
+    }
+}
