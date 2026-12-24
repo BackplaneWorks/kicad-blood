@@ -379,19 +379,21 @@ At `90226ab`, `PROBE BOARD N route-verify` replays each accepted track, arc or v
 
 These short samples exclude the merge and reference check. They miss some costly via edits. For example, at `4dfeb55` a longer FCC run of `PROBE BOARD 512 route-refit` peaked at 7.114 ms with one rejection. Only its final report was compared with a full check.
 
-For direct edits to a prepared board, `translate_route` and `translate_route_parallel` refit tracks, arcs and vias. Since `68e4f1a`, a single redundant same-net track contact can change if another path preserves connectivity. Since `92ec021`, a track can split or join small components through another track or a pad with fixed copper. The search allows up to 64 items per side and declines splits through pours. Fixed area and courtyard predicates use the current geometry (`fcb727c`). With path or stack rules, only straight track translations with unchanged contacts qualify (`abac094`). `translate_drawing` handles eligible graphics. On `.None` the model remains unchanged and the caller must apply the edit through normal preparation.
+For direct edits to a prepared board, `translate_route` and `translate_route_parallel` refit tracks, arcs and vias. Since `68e4f1a`, a single redundant same-net track contact can change if another path preserves connectivity. Since `92ec021`, a track can split or join small components through another track or a pad with fixed copper. A redundant edge search visits up to 64 nodes per side. Multiple changes can split or join up to 128 items in total (`41f899e`). Redundant pour edges, unassigned tracks and straight tracks controlling conditional via rings without a width index can also update in place (`7317ad4`). Splits through pours still require preparation. Fixed area and courtyard predicates use the current geometry (`fcb727c`). With path or stack rules, only straight track translations with unchanged contacts qualify (`abac094`). `translate_drawing` handles eligible graphics. On `.None` the model remains unchanged and the caller must apply the edit through normal preparation.
 
-`PROBE BOARD N route-all` checks rollback after a refused translation, then applies the edit by replaying all moves on the original source and rebuilding the state. Every step compares the merged report with a fresh parse and full Blood check. The same 1,681 translations required 62 rebuilds at `642670a`, 55 at `68e4f1a`, seven at `fcb727c` and zero at `ea97ede`. All reports matched. Of 377 readable boards, 244 had routes to sample. The release run on CPUs 16–19 requested eight moves per QA board except VCU118 and used the counts below for VCU118 and the three projects. It measured only the retained update and partial check.
+`PROBE BOARD N route-all` checks rollback after a refused translation, then applies the edit by replaying all moves on the original source and rebuilding the state. Every step compares the merged report with a fresh parse and full Blood check. The same 1,681 translations required 62 rebuilds at `642670a`, 55 at `68e4f1a`, seven at `fcb727c` and zero at `ea97ede`. All reports matched. Of 377 readable boards, 244 had routes to sample. At `7317ad4`, the release run on CPUs 16–19 requested 64 moves per QA board except VCU118 (6) and test_proj (128), plus the project counts below. All 6,495 translations matched fresh Blood checks at every step without a rebuild. The separate splice run requested four deletions and restores per board and matched all 829 pairs. Times cover the retained update and partial check only.
 
 | Board | Moves | Worst retained time (ms) |
 | --- | ---: | ---: |
-| VCU118 | 4 | 1.527 |
-| QPP | 40 | 2.593 |
-| FM1 | 160 | 6.032 |
-| FCC | 80 | 14.296 |
-| issue21482 | 8 | 24.060 |
+| VCU118 | 6 | 0.950 |
+| QPP | 64 | 1.133 |
+| FM1 | 160 | 6.917 |
+| FCC | 96 | 6.508 |
+| issue21482 | 64 | 28.861 |
+| ultrasound | 64 | 20.486 |
+| issue24875_capstraight | 15 | 13.730 |
 
-FCC and `issue21482` exceeded 10 ms. These small translations do not cover arbitrary graph changes. The separate KiCad 17.4 comparison at `ea97ede` matched 374 readable QA originals and three projects under both strict flags, subject to report caps. The malformed `fakeboard` remained unreadable.
+The last three boards exceeded 10 ms. These small translations do not cover arbitrary graph changes. The separate KiCad 17.4 comparison at `7317ad4` matched 374 readable QA originals and three projects under both strict flags, subject to report caps. The malformed `fakeboard` remained unreadable.
 
 At `dbf4343`, the release build of `PROBE BOARD 512 route-profile` ran on CPUs 4–7. It used `translate_route_parallel` on successive routes in board order, moving each by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh full Blood check. The timings combine the retained update and partial check. They exclude initial preparation, merging prior findings, serialization, rejected attempts and the serial replay used to time individual jobs. P95 is the 487th sorted time out of 512.
 
