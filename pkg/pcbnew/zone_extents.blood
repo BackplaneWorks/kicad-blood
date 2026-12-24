@@ -1,0 +1,64 @@
+namespace pcbnew.polygon
+
+// ZONE::BuildSmoothedPoly for an outline that crosses itself. KiCad grows the outline as drawn, and in that the parts
+// that turn against the whole are lost, so they get no copper. Tidied up first, as `extents` has it, they would stay.
+
+priv const MAX_TIDY: u64 = 4096
+
+/// Does a side of the outline cross another one?
+pub fn twisted(outline: Vec<Vec<Point>>) -> bool {
+    let rings: Vec<Vec<pcbnew.geom.P>> = []
+    for ring in outline {
+        // Outlines of thousands of corners come from programs, which do not cross their lines.
+        if ring.len() > MAX_TIDY { return false }
+        let path: Vec<pcbnew.geom.P> = []
+        for p in ring { path.push(pcbnew.geom.pt(p.x, p.y)) }
+        rings.push(move path)
+    }
+    pcbnew.outline.tangled(rings)
+}
+
+/// Rings as polygons: one that turns right starts a polygon, the others are its holes.
+priv fn nest(rings: Vec<Vec<Point>>) -> kicad_geom.clip.PolySet {
+    let out = kicad_geom.clip.PolySet.new()
+    for ring in rings {
+        let path: Vec<kicad_geom.clip.P> = []
+        for p in ring { path.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+        if out.polys.is_empty() || area2([ring.clone()]) > 0 { out.polys.push([move path]) } else { out.polys[out.polys.len() - 1].push(move path) }
+    }
+    out
+}
+
+priv fn unnest(s: kicad_geom.clip.PolySet) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for poly in s.polys { for k in 0..poly.len() {
+        let ring: Vec<Point> = []
+        for p in poly[k] { ring.push(point(p.x, p.y)) }
+        if (area2([ring.clone()]) > 0) != (k == 0) { ring.reverse() }
+        out.push(move ring)
+    } }
+    out
+}
+
+/// SHAPE_POLY_SET::Inflate of an outline as it was drawn.
+pub fn grown_as_drawn(outline: Vec<Vec<Point>>, by: i64, max_error: i64) -> Vec<Vec<Point>> { unnest(nest(outline).grown(by, .Round, max_error)) }
+
+fn twisted_extents(z: Zone) -> (Vec<Vec<Point>>, Vec<Vec<Point>>) {
+    let drawn = nest(z.outline)
+    let none = kicad_geom.clip.PolySet.new()
+    let round = z.smoothing > 0 && z.smooth_radius > 0
+    let widest = nest(z.outline)
+    if z.outer_fillets && round { widest = nest(smooth_corners(z.outline, z.smoothing == 2, z.smooth_radius, z.max_error)).with(.Union, drawn) }
+    let whole = nest(z.outline)
+    for poly in nest(z.neighbor_outlines).polys { whole = whole.with(.Union, kicad_geom.clip.PolySet { polys: [poly.clone()] }) }
+    if !z.board_clip.is_empty() { whole = whole.with(.Intersect, nest(z.board_clip)) }
+    let smooth = if round { nest(smooth_corners(unnest(whole), z.smoothing == 2, z.smooth_radius, z.max_error)) } else { whole.with(.Union, none) }
+    let reach = widest.grown(z.minimum, .Round, z.max_error)
+    if !z.outer_fillets { reach = reach.with(.Intersect, whole) }
+    (unnest(smooth.with(.Intersect, reach)), unnest(smooth.with(.Intersect, widest)))
+}
+
+/// The same outlines with every part of one that crosses itself turning the same way, as KiCad has them in a boolean.
+pub fn all_lobes(outline: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    if twisted(outline) { unnest(nest(outline).simplified()) } else { outline.clone() }
+}

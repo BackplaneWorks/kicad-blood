@@ -613,7 +613,7 @@ pub fn render_layers_panel(
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(theme.text())
-                                            .child(SharedString::from(net.name.clone())),
+                                            .child(SharedString::from(crate::engine::net_shown(&net.name))),
                                     ),
                             )
                             .child(

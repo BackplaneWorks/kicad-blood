@@ -161,12 +161,12 @@ pub fn render_review_banner(
         .gap_1();
 
     for (idx, net) in state.nets.iter().enumerate().take(MOST_NETS) {
-        let name = net.name.clone();
+        let (name, shown) = (net.name.clone(), crate::engine::net_shown(&net.name));
         let cb = on_action.clone();
         let tip = if net.visible {
-            format!("Hide net {} in review focus", net.name)
+            format!("Hide net {shown} in review focus")
         } else {
-            format!("Show net {} in review focus", net.name)
+            format!("Show net {shown} in review focus")
         };
         chips = chips.child(
             div()
@@ -213,7 +213,7 @@ pub fn render_review_banner(
                             theme.faint()
                         }),
                 )
-                .child(SharedString::from(net.name.clone()))
+                .child(SharedString::from(shown))
                 .when(net.unrouted > 0, |d| {
                     d.child(div().text_color(theme.warn()).child(SharedString::from(format!("{} unrouted", net.unrouted))))
                 }),

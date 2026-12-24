@@ -8,8 +8,62 @@ namespace pcbnew.board
 @derive(Copy)
 struct Stand { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64 }
 
+/// A point of an outline. `arc` is the arc it belongs to, `next` the one that starts there where another ends.
 @derive(Copy)
-struct Corner { p: pcbnew.geom.P, arc: bool = false }
+struct Corner { p: pcbnew.geom.P, arc: u64 = NONE, next: u64 = NONE }
+
+@derive(Copy)
+struct Bend { from: pcbnew.geom.P, mid: pcbnew.geom.P, to: pcbnew.geom.P }
+
+/// An outline of points. It remembers its arcs, which move as arcs and are cut into sides anew.
+struct Ring { at: Vec<Corner> = [], bends: Vec<Bend> = [] }
+
+priv fn Corner.on(c: Corner) -> u64 { if c.next != NONE { c.next } else { c.arc } }
+
+priv fn Ring.add(mut r: Ring, p: pcbnew.geom.P) {
+    // Adding a point twice in a row keeps one.
+    if r.at.is_empty() || r.at[r.at.len() - 1].p != p { r.at.push(Corner { p }) }
+}
+
+priv fn Ring.bend(mut r: Ring, b: Bend, closed: bool) {
+    let path: Vec<pcbnew.geom.P> = [b.from]
+    polygon_arc(mut path, b.from, b.mid, b.to, 1000)
+    // An arc too flat to bend is a plain side.
+    let k = if path.len() > 2 { r.bends.len() } else { NONE }
+    if k != NONE { r.bends.push(b) }
+    let n = r.at.len()
+    if n == 0 || r.at[n - 1].p != b.from { r.at.push(Corner { p: b.from, arc: k })
+    } else if k != NONE {
+        if r.at[n - 1].arc == NONE { r.at[n - 1].arc = k } else { r.at[n - 1].next = k }
+    }
+    for j in 1..path.len() { r.at.push(Corner { p: path[j], arc: k }) }
+    if closed { r.close() }
+}
+
+/// Joins the last point with the first when both are the same.
+fn Ring.close(mut r: Ring) {
+    let n = r.at.len()
+    if n < 2 || r.at[0].p != r.at[n - 1].p { return }
+    let last = r.at[n - 1].on()
+    if last != NONE {
+        r.at[0].next = r.at[0].arc
+        r.at[0].arc = last
+    }
+    r.at.truncate(n - 1)
+    // An arc that ends at the first point starts the outline.
+    let turns: u64 = 0
+    while turns <= r.at.len() && r.at[0].on() != NONE && !r.starts_bend() {
+        let c = r.at[r.at.len() - 1]
+        for j in 1..r.at.len() { r.at[r.at.len() - j] = r.at[r.at.len() - j - 1] }
+        r.at[0] = c
+        turns += 1
+    }
+}
+
+priv fn Ring.starts_bend(r: Ring) -> bool {
+    if r.at.len() < 2 || r.at[0].on() != r.at[1].arc { return false }
+    r.at[0].next != NONE || r.bends[r.at[0].on()].from == r.at[0].p
+}
 
 /// A graphic, on a footprint or in a custom pad. `form` numbers go up in KiCad's order.
 struct Drawn {
@@ -20,7 +74,7 @@ struct Drawn {
     mid: pcbnew.geom.P
     c1: pcbnew.geom.P
     c2: pcbnew.geom.P
-    ring: Vec<Corner> = []
+    ring: Ring = Ring {}
     radius: i64 = 0
     major: i64 = 0
     minor: i64 = 0
@@ -99,7 +153,7 @@ struct Area {
     hatch_level: i64 = 0
     hatch_value: f64 = 0.1
     hatch_hole: f64 = 0.15
-    rings: Vec<Vec<Corner>> = []
+    rings: Vec<Ring> = []
     uuid: str = ""
 }
 
@@ -262,23 +316,16 @@ priv fn layer_number(name: str) -> u64 {
 
 priv fn mirrored(p: pcbnew.geom.P, flip: bool) -> pcbnew.geom.P { pcbnew.geom.pt(p.x, if flip { -p.y } else { p.y }) }
 
-priv fn corners_in(d: Doc, i: u64, flip: bool) -> Vec<Corner> {
-    let out: Vec<Corner> = []
+fn corners_in(d: Doc, i: u64, flip: bool, closed: bool) -> Ring {
+    let out = Ring {}
     let k = kid(d, i, "pts")
     if k == NONE { return move out }
     let j = k + 2
     while j < d.n[k].after {
         if head(d, j) == "arc" {
-            let path: Vec<pcbnew.geom.P> = []
-            let a = mirrored(point(d, kid(d, j, "start")), flip)
-            path.push(a)
-            polygon_arc(mut path, a, mirrored(point(d, kid(d, j, "mid")), flip), mirrored(point(d, kid(d, j, "end")), flip), 1000)
-            for p in path { out.push(Corner { p, arc: true }) }
-        } else {
-            let p = mirrored(point(d, j), flip)
-            // Appending a point twice in a row keeps one.
-            if out.is_empty() || out[out.len() - 1].p != p { out.push(Corner { p }) }
-        }
+            out.bend(Bend { from: mirrored(point(d, kid(d, j, "start")), flip), mid: mirrored(point(d, kid(d, j, "mid")), flip)
+                to: mirrored(point(d, kid(d, j, "end")), flip) }, closed)
+        } else { out.add(mirrored(point(d, j), flip)) }
         j = d.n[j].after
     }
     out
@@ -339,7 +386,7 @@ priv fn read_drawn(d: Doc, i: u64, flip: bool, legacy_arcs: bool) -> Drawn {
         x.q = mirrored(to, flip)
     } else if h.ends_with("_poly") {
         x.form = POLYGON
-        x.ring = corners_in(d, i, flip)
+        x.ring = corners_in(d, i, flip, true)
     } else if h.ends_with("_curve") {
         x.form = BEZIER
         let pts = poly_points(d, i)
@@ -400,14 +447,14 @@ priv fn settle(mut x: Drawn, s: Stand, error: i64) {
             level_box_of(mut x, s, s.put(x.p), s.put(x.q))
             x.radius = ((x.radius.to_f64() * s.sx).to_i64().to_f64() / s.sx).to_i64()
         } else {
-            let ring: Vec<Corner> = []
+            let ring = Ring {}
             if x.radius > 0 {
                 let hub = pcbnew.geom.pt(half_of(x.p.x + x.q.x), half_of(x.p.y + x.q.y))
                 for v in soft_box(abs(x.q.x - x.p.x), abs(x.q.y - x.p.y), x.radius, 0, [false, false, false, false], error) {
-                    ring.push(Corner { p: pcbnew.geom.add(hub, v) })
+                    ring.at.push(Corner { p: pcbnew.geom.add(hub, v) })
                 }
             } else {
-                for v in [x.p, pcbnew.geom.pt(x.q.x, x.p.y), x.q, pcbnew.geom.pt(x.p.x, x.q.y)] { ring.push(Corner { p: v }) }
+                for v in [x.p, pcbnew.geom.pt(x.q.x, x.p.y), x.q, pcbnew.geom.pt(x.p.x, x.q.y)] { ring.at.push(Corner { p: v }) }
             }
             x.form = POLYGON
             x.ring = move ring
@@ -421,8 +468,8 @@ priv fn settle(mut x: Drawn, s: Stand, error: i64) {
     } else if x.form >= OVAL && s.uneven() && sine(x.turn * 2.0) != 0.0 {
         // Squeezed across its axes it is no ellipse any more.
         let e = pcbnew.ellipse.Ellipse { at: x.mid, a: x.major.to_f64(), b: x.minor.to_f64(), turn: x.turn, from: x.from, to: x.to, arc: x.form == OVAL_ARC }
-        for p in e.points(error.to_f64()) { x.ring.push(Corner { p }) }
-        if !e.arc && x.ring.len() > 1 && x.ring[0].p == x.ring[x.ring.len() - 1].p { x.ring.truncate(x.ring.len() - 1) }
+        for p in e.points(error.to_f64()) { x.ring.at.push(Corner { p }) }
+        if !e.arc { x.ring.close() }
         x.form = POLYGON
         settle_ring(mut x, s)
     } else if x.form == OVAL || x.form == OVAL_ARC {
@@ -463,25 +510,42 @@ priv fn level_box_of(mut x: Drawn, s: Stand, a: pcbnew.geom.P, b: pcbnew.geom.P)
     x.q = s.back(pcbnew.geom.pt(std.num.max(a.x, b.x), std.num.max(a.y, b.y)))
 }
 
+priv fn Stand.go(s: Stand, out_of: bool, p: pcbnew.geom.P) -> pcbnew.geom.P { if out_of { s.back(p) } else { s.put(p) } }
+
 /// Moves an outline. Even growth builds it anew, which leaves out points that fall on the one before.
-priv fn moved(ring: Vec<Corner>, s: Stand, out_of: bool) -> Vec<Corner> {
-    let out: Vec<Corner> = []
-    let even = !s.uneven()
-    for c in ring {
-        let p = if out_of { s.back(c.p) } else { s.put(c.p) }
-        if !even || out.is_empty() || out[out.len() - 1].p != p { out.push(Corner { p, arc: c.arc }) }
+/// Uneven growth leaves no arcs.
+fn moved(ring: Ring, s: Stand, out_of: bool) -> Ring {
+    let out = Ring {}
+    if s.uneven() {
+        for c in ring.at { out.at.push(Corner { p: s.go(out_of, c.p) }) }
+        return move out
     }
-    if even && out.len() > 1 && out[0].p == out[out.len() - 1].p { out.truncate(out.len() - 1) }
+    let k: u64 = 0
+    while k < ring.at.len() {
+        let on = ring.at[k].on()
+        if on == NONE { out.add(s.go(out_of, ring.at[k].p))
+        } else {
+            let b = ring.bends[on]
+            let from = s.go(out_of, b.from)
+            if b.from == b.to {
+                let c = s.go(out_of, pcbnew.geom.pt(half_of(b.from.x + b.mid.x), half_of(b.from.y + b.mid.y)))
+                out.bend(Bend { from, mid: pcbnew.geom.pt(2 * c.x - from.x, 2 * c.y - from.y), to: from }, false)
+            } else { out.bend(Bend { from, mid: s.go(out_of, b.mid), to: s.go(out_of, b.to) }, false) }
+            while k + 1 < ring.at.len() && ring.at[k + 1].on() == on { k += 1 }
+        }
+        k += 1
+    }
+    out.close()
     out
 }
 
 priv fn settle_ring(mut x: Drawn, s: Stand) {
     let on = moved(x.ring, s, false)
-    if on.len() == 4 {
-        let flat = on[0].p.y == on[1].p.y && on[1].p.x == on[2].p.x && on[2].p.y == on[3].p.y && on[3].p.x == on[0].p.x
-        let tall = on[0].p.x == on[1].p.x && on[1].p.y == on[2].p.y && on[2].p.x == on[3].p.x && on[3].p.y == on[0].p.y
+    if on.at.len() == 4 {
+        let flat = on.at[0].p.y == on.at[1].p.y && on.at[1].p.x == on.at[2].p.x && on.at[2].p.y == on.at[3].p.y && on.at[3].p.x == on.at[0].p.x
+        let tall = on.at[0].p.x == on.at[1].p.x && on.at[1].p.y == on.at[2].p.y && on.at[2].p.x == on.at[3].p.x && on.at[3].p.y == on.at[0].p.y
         if flat || tall {
-            level_box_of(mut x, s, on[0].p, on[2].p)
+            level_box_of(mut x, s, on.at[0].p, on.at[2].p)
             x.radius = 0
             return
         }
@@ -542,7 +606,7 @@ priv fn read_part(d: Doc, i: u64, grow: (f64, f64), flip: bool, legacy_arcs: boo
     x.mid = s.put(x.mid)
     x.c1 = s.put(x.c1)
     x.c2 = s.put(x.c2)
-    for k in 0..x.ring.len() { x.ring[k].p = s.put(x.ring[k].p) }
+    x.ring = moved(x.ring, s, false)
     x
 }
 
@@ -692,9 +756,10 @@ priv fn read_area(d: Doc, i: u64, s: Stand, flip: bool, absolute: bool, copper: 
                 if !v.is_empty() { a.bans[k] = v == "not_allowed" }
             }
         } else if h == "polygon" {
-            let ring = corners_in(d, j, flip && !absolute)
-            if absolute { for k in 0..ring.len() { ring[k] = Corner { p: mirrored(s.back(ring[k].p), flip) } } }
-            if !ring.is_empty() { a.rings.push(move ring) }
+            let ring = corners_in(d, j, flip && !absolute, false)
+            ring.close()
+            if absolute { for k in 0..ring.at.len() { ring.at[k] = Corner { p: mirrored(s.back(ring.at[k].p), flip) } } }
+            if !ring.at.is_empty() { a.rings.push(move ring) }
         } else if h == "fill" {
             let k = j + 2
             while k < d.n[j].after {
@@ -811,7 +876,7 @@ priv fn tenths(a: f64) -> i64 { pcbnew.geom.round(a * 10.0) }
 priv fn by_drawn(a: Drawn, b: Drawn) -> std.Ordering {
     let c = a.layer.cmp(b.layer).then(a.form.cmp(b.form))
     if c != .Equal { return c }
-    if a.form == POLYGON { c = by_ring(a.ring, b.ring)
+    if a.form == POLYGON { c = by_ring(a.ring.at, b.ring.at)
     } else if a.form >= OVAL {
         c = by_point(a.p, b.p).then(by_point(a.q, b.q)).then(by_point(a.mid, b.mid)).then(a.major.cmp(b.major)).then(a.minor.cmp(b.minor))
             .then(tenths(a.turn).cmp(tenths(b.turn)))
@@ -888,8 +953,8 @@ priv fn by_area(a: Area, b: Area) -> std.Ordering {
     if c != .Equal { return c }
     let x: Vec<Corner> = []
     let y: Vec<Corner> = []
-    for r in a.rings { for p in r { x.push(p) } }
-    for r in b.rings { for p in r { y.push(p) } }
+    for r in a.rings { for p in r.at { x.push(p) } }
+    for r in b.rings { for p in r.at { y.push(p) } }
     by_ring(x, y).then(a.uuid.cmp(b.uuid))
 }
 
@@ -928,7 +993,7 @@ priv fn plain_ring(ring: Vec<Corner>) -> Vec<pcbnew.geom.P> {
         while good && end != start {
             let k = (start + 1) % n
             while k != end {
-                if ring[k].arc || !on_line(ring[k].p, ring[start].p, ring[end].p) {
+                if ring[k].arc != NONE || !on_line(ring[k].p, ring[start].p, ring[end].p) {
                     good = false
                     break
                 }
@@ -982,7 +1047,7 @@ priv fn drawn_differs(a: Drawn, b: Drawn, stroke: bool, corner: bool) -> bool {
         if apart(q, pcbnew.geom.pt(std.num.max(b.p.x, b.q.x), std.num.max(b.p.y, b.q.y))) { return true }
         if corner && a.radius != b.radius { return true }
     } else if a.form == POLYGON {
-        if a.ring.len() != b.ring.len() || a.ring.is_empty() || rings_differ(a.ring, b.ring) { return true }
+        if a.ring.at.len() != b.ring.at.len() || a.ring.at.is_empty() || rings_differ(a.ring.at, b.ring.at) { return true }
     } else if a.form >= OVAL {
         if apart(a.mid, b.mid) || a.major != b.major || a.minor != b.minor || a.turn != b.turn { return true }
         if a.form == OVAL_ARC && (a.from != b.from || a.to != b.to) { return true }
@@ -1054,8 +1119,8 @@ priv fn areas_differ(b: Board, x: Area, y: Area) -> bool {
     if x.thickness != y.thickness || x.islands != y.islands || x.island_area != y.island_area || x.mode != y.mode { return true }
     if x.hatch_thickness != y.hatch_thickness || x.hatch_gap != y.hatch_gap || std.f64.abs(x.hatch_turn - y.hatch_turn) > 0.00001 { return true }
     if x.hatch_level != y.hatch_level || x.hatch_value != y.hatch_value || x.hatch_hole != y.hatch_hole || x.rings.len() != y.rings.len() { return true }
-    for k in 0..x.rings.len() { if x.rings[k].len() != y.rings[k].len() && k + 1 == x.rings.len() { return true } }
-    for k in 0..x.rings.len() { if rings_differ(x.rings[k], y.rings[k]) { return true } }
+    for k in 0..x.rings.len() { if x.rings[k].at.len() != y.rings[k].at.len() && k + 1 == x.rings.len() { return true } }
+    for k in 0..x.rings.len() { if rings_differ(x.rings[k].at, y.rings[k].at) { return true } }
     false
 }
 

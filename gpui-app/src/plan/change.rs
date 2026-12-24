@@ -86,11 +86,12 @@ pub fn matching<'a>(pattern: &str, nets: impl Iterator<Item = &'a String>) -> Ve
     }
     let mut pattern: Vec<char> = pattern.trim().chars().collect();
     pattern.dedup_by(|a, b| *a == '*' && *b == '*');
-    let deep: Vec<char> = "*/".chars().chain(pattern.iter().copied()).collect();
     let mut out: Vec<String> = nets
         .filter(|n| {
-            let n: Vec<char> = n.chars().collect();
-            fits(&pattern, &n) || fits(&deep, &n)
+            // The whole name or what comes after a sheet, as the file has it or as it is read. The
+            // slash that is read for {slash} parts no sheets.
+            let ends = std::iter::once(n.as_str()).chain(n.match_indices('/').map(|(i, _)| &n[i + 1..]));
+            ends.flat_map(|n| [n.to_owned(), crate::engine::net_shown(n)]).any(|n| fits(&pattern, &n.chars().collect::<Vec<_>>()))
         })
         .cloned()
         .collect();
@@ -469,6 +470,9 @@ mod tests {
         let nets: Vec<String> = ["/DDR/DQ1", "/DDR/DQ0", "DQ2", "/DQS", "GND"].map(String::from).to_vec();
         assert_eq!(matching("DQ?", nets.iter()), ["/DDR/DQ0", "/DDR/DQ1", "/DQS", "DQ2"]);
         assert_eq!(matching("GND", nets.iter()), ["GND"]);
+        let own = ["/VPP{slash}MCLR".to_string()];
+        assert!(["VPP/*", "/VPP/MCLR", "/VPP{slash}*"].iter().all(|p| matching(p, own.iter()) == own));
+        assert!(matching("MCLR", own.iter()).is_empty());
         assert!(matching("**Q**9", nets.iter()).is_empty());
     }
 }

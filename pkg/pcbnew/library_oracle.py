@@ -1,14 +1,14 @@
 """Compares which placed footprints differ from their library with KiCad.
 library_oracle.py KICAD_CLI PROBE BOARDS SEED [stock|made]. PROBE is drc_probe.check. Each board places 30 footprints, from KiCad's own
 libraries (KICAD_SHARE) and made up here, turned and flipped, and changes one thing in most of them. DUMP=dir keeps the boards.
-SINGLE=1 gives made up footprints one part each. NEW=1 writes the format of footprints with a scale, with padstacks and scaled copies."""
+SINGLE=1 gives made up footprints one part each. NEW=1 writes the format of footprints with a scale, with padstacks and scaled copies. STRAIGHT=1 leaves the sides of polygons straight."""
 import collections, copy, json, math, os, random, re, shutil, subprocess, sys, tempfile, uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 K, P, N, S = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); ONLY = sys.argv[5] if len(sys.argv) > 5 else ''
 SHARE = Path(os.environ['KICAD_SHARE'])
 ROOT = Path(os.environ.get('DUMP') or tempfile.mkdtemp())
-NEW = 'NEW' in os.environ; VERSION = 20261031 if NEW else 20260513
+ARCS = 'STRAIGHT' not in os.environ; NEW = 'NEW' in os.environ; VERSION = 20261031 if NEW else 20260513
 STOCK = sorted(SHARE.glob('footprints/*.pretty/*.kicad_mod'))
 
 def read(text):
@@ -71,6 +71,17 @@ def stack(r, v, same):
     if r.random() < .5: return '(padstack (mode front_inner_back) (layer "Inner" %s) (layer "B.Cu" %s))' % (face(), face())
     return '(padstack (mode custom) %s)' % ' '.join('(layer "%s" %s)' % (q, face()) for q in ['In1.Cu', 'In2.Cu', 'B.Cu'] if r.random() < .8)
 
+def outline(r, reach, corners):
+    """The points of a polygon, some of its sides bent into arcs."""
+    p = [(round(r.uniform(-reach, reach), 3), round(r.uniform(-reach, reach), 3)) for _ in range(corners)]; out = []; k = 0
+    while k < corners:
+        a, b = p[k], p[(k + 1) % corners]
+        if ARCS and k + 1 < corners and a != b and r.random() < .5:
+            bow = r.choice([.02, .2, .5, .8]) * r.choice([-1, 1]); m = ((a[0] + b[0]) / 2 - (b[1] - a[1]) * bow, (a[1] + b[1]) / 2 + (b[0] - a[0]) * bow)
+            out.append('(arc (start %s %s) (mid %s %s) (end %s %s))' % tuple(num(q) for q in (*a, *m, *b))); k += r.choice([1, 2])
+        else: out.append('(xy %s %s)' % (num(a[0]), num(a[1]))); k += 1
+    return ' '.join(out)
+
 def made(r, name):
     """A footprint with the parts that KiCad's own libraries rarely have."""
     v = lambda a, b: num(round(r.uniform(a, b), 3)); one = r.choice; out = []
@@ -85,7 +96,7 @@ def made(r, name):
             out.append('(fp_arc %s %s %s' % (' '.join('(%s %.4f %.4f)' % (z, cx + q * math.cos(math.radians(a + b * w)), cy + q * math.sin(math.radians(a + b * w))) for z, w in (('start', 0), ('mid', .5), ('end', 1))), pen(), e))
         if f == 'circle': out.append('(fp_circle (center %s) (end %s) %s (fill %s) %s' % (pt(), pt(), pen(), one(['yes', 'no']), e))
         if f in ('rect', 'round'): out.append('(fp_rect (start -%s -%s) (end %s %s) %s %s (fill %s) %s' % (v(1, 3), v(1, 3), v(1, 3), v(1, 3), '(radius %s)' % v(.1, .5) if f == 'round' else '', pen(), one(['yes', 'no']), e))
-        if f == 'poly': out.append('(fp_poly (pts %s) %s (fill %s) %s' % (' '.join('(xy %s)' % pt() for _ in range(r.randint(3, 5))), pen(), one(['yes', 'no']), e))
+        if f == 'poly': out.append('(fp_poly (pts %s) %s (fill %s) %s' % (outline(r, 4, r.randint(3, 5)), pen(), one(['yes', 'no']), e))
         if f == 'curve': out.append('(fp_curve (pts %s) %s %s' % (' '.join('(xy %s)' % pt() for _ in range(4)), pen(), e))
         if f.startswith('ellipse'): out.append('(fp_%s (center %s) (major_radius %s) (minor_radius %s) (rotation_angle %s) %s %s %s %s' % (f, pt(), v(2, 3), v(.5, 1.5), one(['0', v(0, 180)]), '(start_angle %s) (end_angle %s)' % (v(0, 90), v(120, 300)) if f == 'ellipse_arc' else '', pen(), '(fill no)' if f == 'ellipse' else '', e))
     for k in range(r.randint(1, 4)):
@@ -106,7 +117,7 @@ def made(r, name):
             t += '(options (clearance %s) (anchor %s)) (primitives' % (one(['outline', 'convexhull']), one(['circle', 'rect']))
             for _ in range(r.randint(1, 3)):
                 p2 = lambda: '%s %s' % (v(-1.5, 1.5), v(-1.5, 1.5)); g = one(['poly', 'line', 'circle', 'rect', 'arc', 'curve'])
-                if g == 'poly': t += '(gr_poly (pts %s) (width %s) (fill yes))' % (' '.join('(xy %s)' % p2() for _ in range(3)), one(['0', '0.1']))
+                if g == 'poly': t += '(gr_poly (pts %s) (width %s) (fill yes))' % (outline(r, 1.5, 3), one(['0', '0.1']))
                 if g == 'line': t += '(gr_line (start %s) (end %s) (width 0.2))' % (p2(), p2())
                 if g == 'circle': t += '(gr_circle (center %s) (end %s) (width 0.1) (fill %s))' % (p2(), p2(), one(['yes', 'no']))
                 if g == 'rect': t += '(gr_rect (start %s) (end %s) (width 0.1) (fill %s))' % (p2(), p2(), one(['yes', 'no']))
@@ -123,7 +134,7 @@ def made(r, name):
         if not rule:
             t += one(['', '(smoothing chamfer) (radius 0.3)', '(smoothing fillet) (radius 0.2)']) + one(['', '(island_removal_mode 1)', '(island_removal_mode 2) (island_area_min 3)'])
             if '(mode hatch)' in t: t += '(hatch_thickness %s) (hatch_gap %s) (hatch_orientation %s) %s (hatch_border_algorithm hatch_thickness) (hatch_min_hole_area %s)' % (v(.3, 1), v(.5, 1.5), one(['0', '45']), one(['', '(hatch_smoothing_level 2) (hatch_smoothing_value 0.3)']), v(.1, .9))
-        t += ') (polygon (pts %s))' % ' '.join('(xy %s)' % q for q in ('-%s -%s' % (v(1, 4), v(1, 4)), '%s -%s' % (v(1, 4), v(1, 4)), '%s %s' % (v(1, 4), v(1, 4)), '-%s %s' % (v(1, 4), v(1, 4))))
+        t += ') (polygon (pts %s))' % (outline(r, 4, 4) if ARCS and r.random() < .7 else ' '.join('(xy %s)' % q for q in ('-%s -%s' % (v(1, 4), v(1, 4)), '%s -%s' % (v(1, 4), v(1, 4)), '%s %s' % (v(1, 4), v(1, 4)), '-%s %s' % (v(1, 4), v(1, 4)))))
         out.append(t + ')')
     if r.random() < .3:
         out.append('(barcode (at %s %s) (layer "%s") (size 5 5) (text "%s") (text_height 1) (type %s) (ecc_level %s) (hide yes) (knockout no))' % (pt(), one(['0', '90']), one(['F.SilkS', 'F.Fab']), one(['AB', 'X1']), one(['qr', 'code39']), one('LM')))
@@ -192,6 +203,7 @@ def one(k):
     layers = '(layers (0 "F.Cu" signal) %s (2 "B.Cu" signal) (9 "F.Adhes" user) (11 "B.Adhes" user) (13 "F.Paste" user) (15 "B.Paste" user) (5 "F.SilkS" user) (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (17 "Dwgs.User" user) (19 "Cmts.User" user) (21 "Eco1.User" user) (23 "Eco2.User" user) (25 "Edge.Cuts" user) (27 "Margin" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user) (35 "F.Fab" user) (33 "B.Fab" user))' % ('(4 "In1.Cu" signal) (6 "In2.Cu" signal)' if inner else '')
     (d / 'x.kicad_pro').write_text('{}'); (d / 'fp-lib-table').write_text('(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/L.pretty")(options "")(descr "")))')
     for _ in range(31):
+        (d / 'd.json').unlink(missing_ok=True)
         (d / 'x.kicad_pcb').write_text('(kicad_pcb (version %d) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A2") %s (setup)\n%s)' % (VERSION, layers, '\n'.join(out)))
         p = subprocess.run([K, 'pcb', 'drc', '--severity-all', '--format', 'json', '-o', str(d / 'd.json'), str(d / 'x.kicad_pcb')], capture_output=True, text=True)
         # A change that KiCad cannot read is taken back.

@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui::{MouseButton, SharedString, div, prelude::*, px, uniform_list};
 
-use crate::engine::NetRow;
+use crate::engine::{NetRow, net_shown};
 use crate::theme::Theme;
 use crate::ui::{Icon, PanelId, UiAction, UiCallback, format_coord, icon, tooltip};
 
@@ -96,11 +96,13 @@ impl NetInspectorState {
         self.shown.iter().map(|&i| &self.rows[i])
     }
     fn arrange(&mut self) {
-        let wanted = self.filter.to_lowercase();
+        let wanted = net_shown(&self.filter).to_lowercase();
         let rows = &self.rows;
-        let fits = |r: &NetRow| r.name.to_lowercase().contains(&wanted) || r.class.to_lowercase().contains(&wanted);
-        let mut shown: Vec<usize> = (0..rows.len()).filter(|&i| fits(&rows[i])).collect();
+        let names: Vec<String> = rows.iter().map(|r| net_shown(&r.name)).collect();
+        let fits = |i: usize| names[i].to_lowercase().contains(&wanted) || rows[i].class.to_lowercase().contains(&wanted);
+        let mut shown: Vec<usize> = (0..rows.len()).filter(|&i| fits(i)).collect();
         shown.sort_by(|&a, &b| {
+            let by_name = by_name(&names[a], &names[b]);
             let (a, b) = (&rows[a], &rows[b]);
             let order = match self.sort {
                 Name => std::cmp::Ordering::Equal,
@@ -114,7 +116,7 @@ impl NetInspectorState {
             };
             let turned = |o: std::cmp::Ordering| if self.down { o.reverse() } else { o };
             // Equals by name, from the top either way.
-            turned(order).then_with(|| if self.sort == Name { turned(by_name(&a.name, &b.name)) } else { by_name(&a.name, &b.name) })
+            turned(order).then_with(|| if self.sort == Name { turned(by_name) } else { by_name })
         });
         self.shown = Rc::new(shown);
     }
@@ -232,7 +234,7 @@ pub fn render_net_inspector(
                     .children(NetColumn::ALL.map(|c| {
                         let mm = |v: f64| if v > 0. { format_coord(v, mils) } else { "-".into() };
                         let (text, color) = match c {
-                            Name => (r.name.clone(), t.text()),
+                            Name => (net_shown(&r.name), t.text()),
                             Class => (r.class.clone(), t.dim()),
                             Pads => (r.pads.to_string(), t.dim()),
                             Vias => (r.vias.to_string(), t.dim()),
@@ -353,6 +355,14 @@ mod tests {
         s.set_rows(s.rows.to_vec());
         assert_eq!(names(&s).len(), 2);
         s.key("escape", None);
+        // A slash of the net's own name is found as it is read, and as the file has it.
+        s.set_rows([s.rows.to_vec(), vec![NetRow { name: "/VPP{slash}MCLR".into(), ..NetRow::default() }]].concat());
+        for typed in ["vpp/mc", "VPP{slash}M"] {
+            s.set_filter(typed.into());
+            assert_eq!(names(&s), ["/VPP{slash}MCLR"], "{typed}");
+        }
+        s.set_filter(String::new());
+        s.set_rows(s.rows[..4].to_vec());
         assert!(s.typing && s.filter.is_empty() && names(&s).len() == 4);
         s.key("escape", None);
         assert!(!s.typing);

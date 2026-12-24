@@ -1,0 +1,96 @@
+namespace pcbnew.zone_board
+
+// The areas are those that kicad-cli 10.99.0-bp.17.4 pours.
+
+/// How far the copper of a full refill is from KiCad's area, in square micrometres.
+priv fn refill_error(given: pcbnew.board.Board, zone: str, layer: str, square_nm: i64) -> i64 {
+    let b = given.clone()
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let twice: i64 = 0
+    for f in refill_board_serial(b, rules, Set.new()) {
+        if f.uuid != "00000000-0000-4000-8000-0000000000$zone" || f.layer_name != layer { continue }
+        for pour in f.pours { twice += pcbnew.polygon.area2([pour.points.clone()]) }
+    }
+    let off = std.num.max(twice, -twice) / 2 - square_nm
+    std.num.max(off, -off) / 1000000
+}
+
+test "a hatch is bordered again on a layer where all of it is an island" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 0) (hatch_thickness 0.5) (hatch_gap 1) (hatch_orientation 0))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12))))
+  (zone (net "B") (layers "F.Cu" "B.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 2) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 4.4 4.4) (xy 8.1 4.4) (xy 8.1 8.1) (xy 4.4 8.1))))
+  (segment (start 1 1) (end 1 11) (width 0.3) (layer "F.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000003"))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 77392456048871) < 10
+    assert refill_error(b, "01", "B.Cu", 77392456048871) < 10
+    assert refill_error(b, "02", "F.Cu", 13674522120362) < 10
+    assert refill_error(b, "02", "B.Cu", 13674522120362) < 10
+}
+
+test "a pad that a hatch does not join keeps its net class and hole clearance" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads no (clearance 0.1)) (min_thickness 0.25)
+    (fill yes (mode hatch) (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1) (hatch_thickness 0.5) (hatch_gap 1) (hatch_orientation 0))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12))))
+  (footprint "p" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 6 6)
+    (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1.5) (layers "*.Cu") (net "A") (uuid "00000000-0000-4000-8000-000000000005")))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 87929144018517) < 10
+}
+
+test "a zone below one that lies under its own net is poured with it" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12))))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000002") (hatch edge 0.5) (priority 3) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 6 6) (xy 20 6) (xy 20 18) (xy 6 18))))
+  (zone (net "C") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000003") (hatch edge 0.5) (priority 5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 9 3) (xy 16 3) (xy 16 8) (xy 9 8))))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 97732405419608) < 10
+    assert refill_error(b, "02", "F.Cu", 151687774852741) < 10
+    assert refill_error(b, "03", "F.Cu", 34984522120362) < 10
+}
+
+test "a rule area that crosses itself keeps copper out of all its parts" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12))))
+  (zone (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000006") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+    (polygon (pts (xy 3 3) (xy 9 9) (xy 9 7) (xy 3 10))))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 126313945694382) < 10
+}
+
+test "a zone that crosses itself is poured only where it turns with the whole" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 3 3) (xy 9 9) (xy 9 7) (xy 3 10))))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 16295907699195) < 10
+}
+
+test "a copper polygon that crosses itself is kept clear of as KiCad grows it" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (zone (net "A") (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1))
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12))))
+  (gr_poly (pts (xy 3 3) (xy 9 9) (xy 9 7) (xy 3 10)) (stroke (width 0.1) (type solid)) (fill yes) (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000007"))
+)"#)?
+    assert refill_error(b, "01", "F.Cu", 122349887266042) < 10
+}

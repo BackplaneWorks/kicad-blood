@@ -1451,35 +1451,67 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame, expand_plated: bool) {
 pub fn polygon_arc(mut out: Vec<pcbnew.geom.P>, a: pcbnew.geom.P, mid: pcbnew.geom.P, end: pcbnew.geom.P, err: i64) {
     let half = err.to_f64() / 2.0
     let .Some(center) = pcbnew.geom.arc_center(a, mid, end) else {
-        out.push(end)
+        push_new(mut out, end)
         return
     }
     let c = center.0
     let radius = pcbnew.geom.norm(a, c)
-    let sweep = pcbnew.geom.arc_sweep(a, mid, end, c)
-    let span = sweep.abs()
-    if radius >= half && span > 0.0 && radius * (1.0 - (span / 2.0).cos()) >= half {
+    // Angles are in degrees, as KiCad counts: the sides of a quarter circle go into a whole turn exactly.
+    let start = pcbnew.parts.degrees(pcbnew.geom.sub(a, c))
+    let sweep = pcbnew.parts.degrees(pcbnew.geom.sub(end, c)) - start
+    if a == end { sweep = 360.0 }
+    else if pcbnew.geom.arc_sweep(a, mid, end, c) > 0.0 { if sweep < 0.0 { sweep += 360.0 } }
+    else if sweep > 0.0 { sweep -= 360.0 }
+    let slack = std.f64.max(1.0, half)
+    if radius >= slack && sweep != 0.0 && pcbnew.geom.point_seg(mid, a, end).d.sqrt() >= slack {
         let pi = 3.141592653589793
-        let r = radius.to_i64().to_f64()
-        let step = std.f64.min(pi / 4.0, 2.0 * std.f64.acos(1.0 - err.to_f64() / r))
-        let n = std.num.max(2, pcbnew.geom.round(span / step)).to_u64()
-        let full = (n.to_f64() * 2.0 * pi / span).to_u64()
+        let r = std.num.max(1, radius.to_i64()).to_f64()
+        let step = std.f64.min(45.0, 180.0 / pi * std.f64.acos(1.0 - err.to_f64() / r) * 2.0)
+        let n = std.num.max(2, pcbnew.geom.round(sweep.abs() / step)).to_u64()
+        let full = (n.to_f64() * 360.0 / sweep.abs()).to_u64()
         let delta = pcbnew.geom.round(r * (1.0 / (pi / full.to_f64()).cos() - 1.0))
         let outer = radius + delta.to_f64() / 2.0
-        let start = pcbnew.geom.angle_of(c, a)
         for i in 0..n {
-            let angle = start + sweep * (i.to_f64() + 0.5) / n.to_f64()
-            out.push(pcbnew.geom.pt(pcbnew.geom.round(c.x.to_f64() + outer * angle.cos()),
-                                    pcbnew.geom.round(c.y.to_f64() + outer * angle.sin())))
+            let angle = (start + sweep * (2 * i + 1).to_f64() / (2 * n).to_f64()) * pi / 180.0
+            push_new(mut out, pcbnew.geom.pt(pcbnew.geom.round(c.x.to_f64() + outer * angle.cos()),
+                                             pcbnew.geom.round(c.y.to_f64() + outer * angle.sin())))
         }
     }
-    out.push(end)
+    push_new(mut out, end)
 }
 
+/// The same point twice in a row is one.
+priv fn push_new(mut out: Vec<pcbnew.geom.P>, p: pcbnew.geom.P) { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+
+/// All points as they stand in the file. Two control points of a curve may lie in one place.
 priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
     let out: Vec<pcbnew.geom.P> = []
-    append_points(mut out,d,i)
+    let k = kid(d, i, "pts")
+    if k != NONE { append_contour(mut out, d, k, true) }
     move out
+}
+
+/// The corners of a filled drawing where it lies. A footprint moves the arcs among its sides as arcs, which are then
+/// cut into sides anew; a pad moves the sides.
+priv fn poly_corners(d: Doc, i: u64, f: Frame) -> Vec<pcbnew.geom.P> {
+    let ring = corners_in(d, i, false, true)
+    let way = f
+    if f.fp != NONE && !ring.bends.is_empty() && (!f.pad || f.sx != 1.0 || f.sy != 1.0) {
+        let s = Stand { at: f.at, deg: f.deg, sx: f.sx, sy: f.sy }
+        if f.pad { s = Stand { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: f.sx, sy: f.sy } }
+        ring = moved(ring, s, false)
+        if f.pad {
+            way.sx = 1.0
+            way.sy = 1.0
+        } else { way.fp = NONE }
+    }
+    let out: Vec<pcbnew.geom.P> = []
+    for c in ring.at {
+        let p = place(way, c.p)
+        if out.is_empty() || f.pad || f.bent() || out[out.len() - 1] != p { out.push(p) }
+    }
+    if way.fp != NONE && !f.pad && !f.bent() && out.len() > 1 && out[0] == out[out.len() - 1] { out.truncate(out.len() - 1) }
+    out
 }
 
 // Filled pours often account for most of the coordinates on a dense
@@ -1487,20 +1519,24 @@ priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
 priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
     let k = kid(d, i, "pts")
     if k == NONE { return }
-    append_contour(mut out,d,k)
+    append_contour(mut out,d,k,false)
 }
 
-priv fn append_contour(mut out: Vec<pcbnew.geom.P>, d: Doc, k: u64) {
+/// `every`: also a point in the same place as the one before.
+priv fn append_contour(mut out: Vec<pcbnew.geom.P>, d: Doc, k: u64, every: bool) {
+    let from = out.len()
     let j = k + 2
     while j < d.n[k].after {
         if d.n[j].after == j+4 && !d.n[j+2].list && !d.n[j+3].list && head(d,j) == "xy" {
-            out.push(pcbnew.geom.pt(nm(raw(d,j+2)),nm(raw(d,j+3))))
+            let p = pcbnew.geom.pt(nm(raw(d,j+2)),nm(raw(d,j+3)))
+            if every || out.len() == from || out[out.len() - 1] != p { out.push(p) }
         } else if head(d, j) == "arc" {
             let a = point(d, kid(d, j, "start"))
-            out.push(a)
+            if every || out.len() == from || out[out.len() - 1] != a { out.push(a) }
             polygon_arc(mut out, a, point(d, kid(d, j, "mid")), point(d, kid(d, j, "end")), 1000)
         } else {
-            out.push(point(d, j))
+            let p = point(d, j)
+            if every || out.len() == from || out[out.len() - 1] != p { out.push(p) }
         }
         j = d.n[j].after
     }
@@ -1514,7 +1550,7 @@ priv fn cached_polygon(mut geo: pcbnew.geom.Geo, d: Doc, node: u64) {
     if k == NONE { return }
     if d.n[k].after == d.n[node].after {
         let from = geo.pts.len()
-        append_contour(mut geo.pts,d,k)
+        append_contour(mut geo.pts,d,k,false)
         if geo.pts.len() > from + 2 { let _ = geo.seal(from,0,true,true) }
         return
     }
@@ -1522,7 +1558,7 @@ priv fn cached_polygon(mut geo: pcbnew.geom.Geo, d: Doc, node: u64) {
     while k < d.n[node].after {
         if head(d,k) == "pts" {
             let pts: Vec<pcbnew.geom.P> = []
-            append_contour(mut pts,d,k)
+            append_contour(mut pts,d,k,false)
             let ring: Vec<pcbnew.polygon.Point> = []
             for p in pts { ring.push(pcbnew.polygon.point(p.x,p.y)) }
             if (pcbnew.shapes.twice(ring) < 0) == rings.is_empty() { ring.reverse() }
@@ -1802,9 +1838,9 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
         return (Shape { form: .Poly, filled: fill && !q.arc }, s, s, s)
     }
     if h.ends_with("_poly") {
-        let pts = poly_points(d, i)
+        let pts = poly_corners(d, i, f)
         let first = b.geo.pts.len()
-        for p in pts { b.geo.pts.push(place(f, p)) }
+        for p in pts { b.geo.pts.push(p) }
         if pts.is_empty() { b.geo.pts.push(f.at) }
         let s = b.geo.pts[first]
         let _ = b.geo.seal(first, r, true, fill)
@@ -2505,7 +2541,10 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         if d.n[j].list && head(d, j) == "polygon" {
             let ring: Vec<pcbnew.geom.P> = []
             let from = b.geo.pts.len()
-            for p in poly_points(d, j) {
+            let drawn = corners_in(d, j, false, false)
+            drawn.close()
+            for c in drawn.at {
+                let p = c.p
                 // Before FIRST_FP_AFFINE_TRANSFORM KiCad stored board points.
                 // It rounds each into the library frame on load, then applies
                 // the transform again for the board outline and bounds.

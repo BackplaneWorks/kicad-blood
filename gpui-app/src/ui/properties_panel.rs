@@ -261,7 +261,10 @@ pub fn render_properties_panel(
         for field in fields {
             let idx = field_idx;
             field_idx += 1;
-            let value_str = field.value.display(use_mils);
+            let mut value_str = field.value.display(use_mils);
+            if field.label == "Net" {
+                value_str = crate::engine::net_shown(&value_str);
+            }
             let next = if field.read_only {
                 None
             } else {

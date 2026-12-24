@@ -83,7 +83,7 @@ fn rows(view: &View, hide_done: bool) -> Vec<Row> {
             id: p.id.clone(),
             order: String::new(),
             color: p.color.unwrap_or_else(|| pick(&p.net)),
-            name: format!("{} plane", p.net),
+            name: format!("{} plane", crate::engine::net_shown(&p.net)),
             layer: p.layer.clone(),
             state: state(p.status, p.edited),
             status: p.status,
