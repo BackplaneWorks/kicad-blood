@@ -38,7 +38,6 @@ impl Clip {
             "version" => clip.version = Some(n.clone()),
             "layers" => clip.layers = Some(n.clone()),
             "lib_symbols" => clip.definitions.extend(n.all("symbol").cloned()),
-            "sheet" => clip.left_out += 1,
             "net" => {
                 nets.insert(n.arg(0), n.arg(1));
             }
@@ -191,6 +190,79 @@ pub(crate) fn references(sheet: &Sexpr) -> Vec<String> {
     out
 }
 
+/// A unique hierarchical sheet name: keeps `name` if unused, increments a trailing number
+/// (e.g. `Channel 1` -> `Channel 2`), or appends `_1`, `_2`, ... when there is no trailing number.
+fn unique_sheet_name(name: &str, used: &HashSet<String>) -> String {
+    if !used.contains(name) {
+        return name.to_owned();
+    }
+    let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if prefix != name {
+        return numbered(name, used);
+    }
+    (1u64..)
+        .map(|n| format!("{name}_{n}"))
+        .find(|cand| !used.contains(cand))
+        .expect("endless numbers")
+}
+
+/// Fit pasted hierarchical `(sheet ...)` items to the destination schematic:
+/// deduplicate `Sheetname` against existing sheets (preserving `Sheetname` on cut+paste-in-place),
+/// keep `Sheetfile`, and rewrite `(instances ...)` to the destination's sheet copy paths.
+fn fit_pasted_sheets(items: &mut [Sexpr], target: &Sexpr, paths: &Sexpr) {
+    let mut used_names: HashSet<String> = target
+        .all("sheet")
+        .filter_map(|s| s.all("property").find(|p| p.arg(0) == "Sheetname").map(|p| p.arg(1)))
+        .collect();
+    let mut used_pages: HashSet<String> = target
+        .all("sheet")
+        .flat_map(|s| s.get("instances").into_iter())
+        .flat_map(|i| i.all("project"))
+        .flat_map(|p| p.all("path"))
+        .filter_map(|p| p.get("page"))
+        .map(|p| p.arg(0))
+        .filter(|p| !p.is_empty())
+        .collect();
+    used_pages.insert("1".into());
+
+    for n in items.iter_mut().filter(|n| n.key() == "sheet") {
+        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Sheetname") {
+            let old = p.arg(1);
+            let new = unique_sheet_name(&old, &used_names);
+            used_names.insert(new.clone());
+            p.items_mut()[2] = quote(&new);
+        }
+        let orig_page = n
+            .get("instances")
+            .and_then(|i| i.all("project").next())
+            .and_then(|p| p.all("path").next())
+            .and_then(|p| p.get("page"))
+            .map(|p| p.arg(0))
+            .unwrap_or_default();
+        let mut own = paths.clone();
+        for path in own
+            .items_mut()
+            .iter_mut()
+            .filter(|p| p.key() == "project")
+            .flat_map(|p| p.items_mut())
+            .filter(|p| p.key() == "path")
+        {
+            let page = if !orig_page.is_empty() && !used_pages.contains(&orig_page) {
+                orig_page.clone()
+            } else {
+                (2u64..)
+                    .map(|k| k.to_string())
+                    .find(|p| !used_pages.contains(p))
+                    .expect("endless pages")
+            };
+            used_pages.insert(page.clone());
+            *path = list("path", [quote(&path.arg(0)), list("page", [quote(&page)])]);
+        }
+        n.items_mut().retain(|c| c.key() != "instances");
+        n.items_mut().push(own);
+    }
+}
+
 /// The definition under another name, with the drawings inside that repeat it.
 fn renamed(def: &Sexpr, name: &str) -> Sexpr {
     let mut out = def.clone();
@@ -286,7 +358,6 @@ impl Doc {
             let mut n = self.expression(self.get(id)?)?;
             match n.key() {
                 "group" if self.kind != KB_DOC_BOARD => return Err("Only board groups can be copied".into()),
-                "sheet" => return Err("Sheets cannot be copied yet".into()),
                 _ => {}
             }
             if let Some(name) = self.reference(&n) {
@@ -451,6 +522,7 @@ impl Doc {
             n.items_mut().retain(|c| c.key() != "instances");
             n.items_mut().push(own);
         }
+        fit_pasted_sheets(&mut clip.items, &sheet, &paths);
         Ok(added)
     }
     /// The copies of this sheet, as its symbols list them.

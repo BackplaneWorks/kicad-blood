@@ -60,7 +60,73 @@ fn other_text_is_refused() {
     for text in ["", "hello", "(hello", "(a) (b)", "(kicad_pcb (version 1))"] {
         assert!(Clip::parse(text).unwrap_err().starts_with("There is nothing"), "{text}");
     }
-    assert_eq!(Clip::parse(r#"(lib_symbols) (sheet (uuid "a"))"#).unwrap_err(), "Sheets cannot be pasted yet");
+}
+
+#[test]
+fn hierarchical_sheet_clipboard_renews_uuids_shifts_and_deduplicates() {
+    let text = r#"(lib_symbols)
+    (sheet (at 20 20) (size 30 20) (uuid "sh-1")
+      (property "Sheetname" "Channel 1" (at 20 19 0))
+      (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
+      (pin "VIN" input (at 20 25 180) (uuid "pin-1"))
+      (instances (project "old" (path "/old-root" (page "2")))))"#;
+    let mut clip = Clip::parse(text).unwrap();
+    assert!(!clip.board && clip.left_out == 0 && clip.items.len() == 1);
+
+    renew(&mut clip.items);
+    board_edits::shift(&mut clip.items[0], [10.0, 5.0]);
+    let target = sexpr::parse(r#"(kicad_sch (uuid "root-1")
+      (sheet (at 20 20) (size 30 20) (uuid "existing")
+        (property "Sheetname" "Channel 1" (at 20 19 0))
+        (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
+        (instances (project "demo" (path "/root-1" (page "2"))))))"#).unwrap();
+    let paths = sexpr::parse(r#"(instances (project "demo" (path "/root-1")))"#).unwrap();
+    fit_pasted_sheets(&mut clip.items, &target, &paths);
+
+    let sh = &clip.items[0];
+    assert_ne!(sh.get("uuid").unwrap().arg(0), "sh-1");
+    assert_ne!(sh.get("pin").unwrap().get("uuid").unwrap().arg(0), "pin-1");
+    assert_eq!(sh.get("at").unwrap().compact(), "(at 30 25)");
+    assert_eq!(sh.get("size").unwrap().compact(), "(size 30 20)");
+    assert_eq!(sh.get("pin").unwrap().get("at").unwrap().compact(), "(at 30 30 180)");
+    let name = sh.all("property").find(|p| p.arg(0) == "Sheetname").unwrap().arg(1);
+    let file = sh.all("property").find(|p| p.arg(0) == "Sheetfile").unwrap().arg(1);
+    assert_eq!(name, "Channel 2");
+    assert_eq!(file, "channel.kicad_sch");
+    assert_eq!(sh.at(&["instances", "project", "path"]).unwrap().arg(0), "/root-1");
+    assert_eq!(sh.at(&["instances", "project", "path", "page"]).unwrap().arg(0), "3");
+}
+
+#[test]
+#[ignore = "requires KICAD_TEST_ROOT (with at least one hierarchical sheet) and the real Blood library"]
+fn hierarchical_sheet_cut_copy_paste_and_undo() {
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_ROOT").unwrap());
+    let mut doc = Document::open(&root).unwrap();
+    let before = doc.text().unwrap();
+    let sheet_id = top(&mut doc)
+        .into_iter()
+        .find(|&id| doc.kind(id).is_ok_and(|k| k.0 == "sheet"))
+        .expect("root schematic has at least one hierarchical sheet");
+    let text = doc.copy_out(&[sheet_id], [0., 0.]).unwrap();
+    let seen = glimpse(&text, false).unwrap();
+    assert!(!seen.board && seen.left_out == 0 && !seen.shapes.is_empty());
+
+    // Paste a second copy beside the first: gets unique Sheetname and fresh UUIDs.
+    let made = doc.apply(&Edit::Paste { text: text.clone(), from: [0., 0.], to: [40., 0.], taken: None }).unwrap();
+    assert_eq!(made.len(), 1);
+    let after_dup = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let before_sheets = sexpr::parse(&before).unwrap().all("sheet").count();
+    assert_eq!(after_dup.all("sheet").count(), before_sheets + 1);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before, "undo duplicate sheet restores exact bytes");
+
+    // Cut and paste back in place: preserves Sheetname and restores count; undo restores exact bytes.
+    doc.apply(&Edit::Delete { ids: vec![sheet_id] }).unwrap();
+    let made_back = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [0., 0.], taken: None }).unwrap();
+    assert_eq!(made_back.len(), 1);
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before, "undo cut+paste sheet restores exact bytes");
 }
 
 fn top(doc: &mut Document) -> Vec<u64> {
