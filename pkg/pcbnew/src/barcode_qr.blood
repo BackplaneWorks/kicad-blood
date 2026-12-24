@@ -117,15 +117,18 @@ priv fn payload(data: Vec<u64>, group: u64) -> Vec<u64> {
         indicator = group-3
         count = [group,group-1,group-1]
     }
-    let header = zeros(3)
-    for j in 0..3 {
+    // M3 and M4 can pack a Shift JIS pair into 13 bits.
+    let states = if group >= 5 { 4u64 } else { 3u64 }
+    if states == 4 { count.push(group-2) }
+    let header = zeros(states)
+    for j in 0..states {
         header[j] = 6*(indicator+count[j])
-        if group >= 3 && j > indicator { header[j] = 999999 }
+        if group >= 3 && j > indicator && indicator < 2 { header[j] = 999999 }
     }
     let cost = header.clone()
-    let end_run = zeros(3)
-    let rate: Vec<u64> = [0,0,48]
-    let trace = zeros(data.len()*3)
+    let end_run = zeros(states)
+    let rate: Vec<u64> = [0,0,48,78]
+    let trace = zeros(data.len()*states)
     for i in 0..data.len() {
         for m in 0..2 {
             if end_run[m] <= i {
@@ -138,26 +141,30 @@ priv fn payload(data: Vec<u64>, group: u64) -> Vec<u64> {
         }
         // Zint charges the last alphanumeric character as a singleton.
         if i+1 == data.len() && end_run[1] > i { rate[1] = 36 }
+        if states == 4 {
+            rate[2] = if data[i] > 255 { 96 } else { 48 }
+            rate[3] = if data[i] > 255 { 78 } else { 9999999 }
+        }
         let cheapest: u64 = 0
-        for m in 0..3 {
+        for m in 0..states {
             cost[m] += rate[m]
             if cost[m] < cost[cheapest] { cheapest = m }
         }
-        for m in 0..3 {
+        for m in 0..states {
             let change = cost[cheapest]+header[m]
-            trace[i*3+m] = m
+            trace[i*states+m] = m
             if change < cost[m] {
                 cost[m] = change
-                trace[i*3+m] = cheapest
+                trace[i*states+m] = cheapest
             }
         }
     }
     let mode = zeros(data.len())
     let state: u64 = 0
-    for m in 1..3 { if cost[m] < cost[state] { state = m } }
+    for m in 1..states { if cost[m] < cost[state] { state = m } }
     for j in 0..data.len() {
         let k = data.len()-1-j
-        state = trace[k*3+state]
+        state = trace[k*states+state]
         mode[k] = state
     }
     let out: Vec<u64> = []
@@ -167,9 +174,20 @@ priv fn payload(data: Vec<u64>, group: u64) -> Vec<u64> {
         let end = i+1
         while end < data.len() && mode[end] == m { end += 1 }
         append(mut out,if group >= 3 { m } else { 1u64 << m },indicator)
-        append(mut out,end-i,count[m])
+        let length = end-i
+        if m == 2 && states == 4 {
+            for j in i..end { if data[j] > 255 { length += 1 } }
+        }
+        append(mut out,length,count[m])
         while i < end {
-            if m == 2 { append(mut out,data[i],8)
+            if m == 3 {
+                let jis = data[i]
+                if jis >= 33088 && jis <= 40956 { jis -= 33088 }
+                else if jis >= 57408 && jis <= 60351 { jis -= 49472 }
+                append(mut out,(jis/256)*192+jis%256,13)
+                i += 1
+            } else if m == 2 {
+                append(mut out,data[i],if data[i] > 255 { 16 } else { 8 })
                 i += 1
             } else {
                 let width = std.num.min(3u64-m,end-i)
@@ -384,22 +402,6 @@ priv fn arrange(words: Vec<u64>, version: u64, level: u64) -> Grid {
     move result
 }
 
-priv fn latin(text: str) -> Vec<u64> {
-    let data: Vec<u64> = []
-    let i: u64 = 0
-    while i < text.len() {
-        let c = text.byte(i).to_u64()
-        i += 1
-        if c >= 128 {
-            if (c != 194 && c != 195) || i >= text.len() { return [] }
-            c = (c-192)*64+text.byte(i).to_u64()-128
-            i += 1
-        }
-        data.push(c)
-    }
-    move data
-}
-
 /// Model 2 QR, UTF-8 ECI for non-ASCII text as in PCB_BARCODE. Level 0..3 selects L, M, Q or H.
 pub fn encode(text: str, level: u64) -> Grid {
     if text.is_empty() || text.len() > 7089 || level > 3 { return Grid {} }
@@ -509,7 +511,7 @@ priv fn micro_grid(bits: Vec<u64>, v: u64, level: u64) -> Grid {
 /// Micro QR M1 to M4. H is unavailable and only M4 permits Q.
 pub fn micro(text: str, level: u64) -> Grid {
     if text.is_empty() || text.len() > 35 || level > 2 { return Grid {} }
-    let data = latin(text)
+    let data = pcbnew.barcode_sjis.convert(text)
     if data.is_empty() { return Grid {} }
     let first: u64 = 0
     for c in data {
