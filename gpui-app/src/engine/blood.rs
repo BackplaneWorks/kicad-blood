@@ -1283,6 +1283,23 @@ impl Session for Doc {
     fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, bulk::NetSizes>> {
         Doc::net_sizes(self, path, nets)
     }
+    fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> R<Option<u64>> {
+        if let Some(id) = self.hit_matching(at, tolerance, scene, |id| self.groups.contains_member(id))? {
+            return Ok(Some(id));
+        }
+        // The origin of a two-pad part can be in empty space between pads.
+        // Accept that anchor only if the footprint has a visible shape.
+        let nearby = self.items.iter().zip(&self.ids).filter_map(|(t, &id)| {
+            if t.kind != KB_ITEM_FOOTPRINT || !self.groups.contains_member(id) { return None; }
+            let distance = (mm(t.at_x) - at[0]).hypot(mm(t.at_y) - at[1]);
+            (distance <= tolerance).then_some((distance, id))
+        });
+        Ok(nearby.filter(|&(_, id)| scene.items().iter().enumerate().any(|(i, item)| item.id == id && scene.shows(i)))
+            .min_by(|a,b| a.0.total_cmp(&b.0)).map(|(_,id)| id))
+    }
+    fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
+        self.groups.enclosing(ids, expand)
+    }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)
     }
@@ -1465,9 +1482,14 @@ impl Session for Doc {
         if let Some(batch) = self.rewrite(edit)? {
             return self.commit_batch(actor, op_label(edit), batch);
         }
+        let deletion;
         let (label, ids): (&str, &[u64]) = match edit {
             Edit::Move { ids, .. } => ("Move", ids),
             Edit::Rotate { ids, .. } => ("Rotate", ids),
+            Edit::Delete { ids } if self.kind == KB_DOC_BOARD => {
+                deletion = self.groups.deletion(ids);
+                ("Delete", &deletion)
+            }
             Edit::Delete { ids } => ("Delete", ids),
             Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
             _ => {

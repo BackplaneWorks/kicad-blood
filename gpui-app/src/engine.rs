@@ -445,6 +445,8 @@ trait Session {
     fn apply(&mut self, actor: &str, edit: &Edit) -> Result<Vec<u64>, String>;
     /// The items as text for the clipboard, held by `from`.
     fn copy_out(&mut self, ids: &[u64], from: XY) -> Result<String, String>;
+    fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
+    fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
@@ -859,6 +861,17 @@ impl Document {
     pub fn net_sizes(&mut self, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String> {
         let _turn = self.turn()?;
         self.engine.net_sizes(&self.path, nets)
+    }
+    /// Skip hits that belong to no group, such as a track over a pad.
+    pub(crate) fn group_member_at(&mut self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.group_member_at(at, tolerance, scene)
+    }
+    /// The smallest enclosing PCB group and all its non-group members.
+    /// With expand set, selecting all members steps out to the next parent.
+    pub fn parent_group(&mut self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String> {
+        let _turn = self.turn()?;
+        self.engine.parent_group(ids, expand)
     }
     /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
     /// something, or exactly `reach` far.

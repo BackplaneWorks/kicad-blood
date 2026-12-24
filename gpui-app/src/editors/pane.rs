@@ -2468,6 +2468,7 @@ impl KicadBloodPane {
                 }
                 self.copy(command == Cut, cx)?;
             }
+            SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
@@ -3585,6 +3586,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.cut" => Command::Cut,
         "edit.copy" => Command::Copy,
         "edit.paste" => Command::Paste,
+        "select.group" => Command::SelectGroup,
         "select.connection" => Command::SelectConnection,
         "select.net" => Command::SelectNet,
         "select.not_net" => Command::DeselectNet,

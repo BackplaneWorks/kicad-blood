@@ -176,9 +176,14 @@ impl Doc {
 
     /// Like `hit`, among what `scene` shows.
     pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
-        let hits = self.hits(at, t)?;
+        self.hit_matching(at, t, scene, |_| true)
+    }
+
+    pub(super) fn hit_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Option<u64>> {
+        let mut hits = self.hits(at, t)?;
+        hits.retain(|&i| self.ids.get(i as usize).is_some_and(|&id| accept(id)));
         if self.owners.len() != scene.items().len() || hits.is_empty() {
-            return self.hit(at, t);
+            return Ok(hits.first().map(|&i| self.ids[i as usize]));
         }
         let ids: Vec<u64> = hits.iter().map(|&i| self.ids.get(i as usize).copied().unwrap_or_default()).collect();
         // A piece of a footprint must itself be visible, the footprint only some of it.
