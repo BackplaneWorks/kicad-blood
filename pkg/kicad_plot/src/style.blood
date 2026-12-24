@@ -1,0 +1,125 @@
+/// Text effects, strokes and fills of a schematic, in KiCad's 100 nm units.
+namespace kicad_plot
+
+/// Millimetres in the file as internal units.
+fn iu(s: str) -> i64 { kicad_sexpr.fixed(s, 4) ?? near(number(s) * 10000.0) }
+
+fn point(t: kicad_sexpr.Tree, name: str) -> P { P { x: iu(t.value(name, 0)), y: iu(t.value(name, 1)) } }
+
+/// A `(color r g b a)`, or nothing when it is left unset.
+fn color_of(t: kicad_sexpr.Tree) -> Option<Color> {
+    let .Some(c) = t.find("color") else { return .None }
+    let k = Color {
+        r: number(c.arg(0)) / 255.0, g: number(c.arg(1)) / 255.0, b: number(c.arg(2)) / 255.0, a: number(c.arg(3))
+    }
+    if k.r == 0.0 && k.g == 0.0 && k.b == 0.0 && k.a == 0.0 { .None } else { .Some(k) }
+}
+
+@derive(Copy)
+struct Stroke {
+    width: i64
+    /// The line style, or nothing for the default one.
+    dash: Option<u64>
+    color: Option<Color>
+}
+
+fn stroke_of(t: kicad_sexpr.Tree) -> Stroke {
+    let .Some(s) = t.find("stroke") else { return Stroke { width: 0, dash: .None, color: .None } }
+    let kind = s.value("type", 0)
+    let dash: Option<u64> = if kind == "solid" { .Some(SOLID) } else if kind == "dash" { .Some(DASHED) } else if kind == "dot" {
+        .Some(DOTTED)
+    } else if kind == "dash_dot" { .Some(DASHDOT) } else if kind == "dash_dot_dot" { .Some(DASHDOTDOT) } else { .None }
+    Stroke { width: iu(s.value("width", 0)), dash, color: color_of(s) }
+}
+
+@derive(Copy)
+struct Effects {
+    w: i64
+    h: i64
+    thick: i64
+    bold: bool
+    italic: bool
+    mirror: bool
+    hide: bool
+    hjust: i64
+    vjust: i64
+    color: Option<Color>
+}
+
+fn effects_of(t: kicad_sexpr.Tree, version: u64) -> Effects fails { Unsupported } {
+    let e = Effects {
+        w: 12700, h: 12700, thick: 0, bold: false, italic: false, mirror: false, hide: false, hjust: MID, vjust: MID
+        color: .None
+    }
+    let .Some(fx) = t.find("effects") else { return e }
+    if fx.find("href").is_some() { fail Unsupported { what: "text link" } }
+    e.hide = has_word(fx, "hide")
+    if fx.find("font") is .Some(f) {
+        if f.find("face").is_some() { fail Unsupported { what: "outline font" } }
+        if f.find("line_spacing").is_some() { fail Unsupported { what: "line spacing" } }
+        e.h = iu(f.value("size", 0))
+        e.w = iu(f.value("size", 1))
+        e.thick = iu(f.value("thickness", 0))
+        e.bold = has_word(f, "bold")
+        e.italic = has_word(f, "italic")
+        if e.bold && version < 20260826 { e.thick = near(e.thick.to_f64() / 1.6) }
+        e.color = color_of(f)
+    }
+    if fx.find("justify") is .Some(j) {
+        if has_word(j, "left") { e.hjust = LOW }
+        if has_word(j, "right") { e.hjust = HIGH }
+        if has_word(j, "top") { e.vjust = LOW }
+        if has_word(j, "bottom") { e.vjust = HIGH }
+        e.mirror = has_word(j, "mirror")
+    }
+    e
+}
+
+fn Effects.label(e: Effects, move text: str, at: P, angle: f64) -> Label {
+    Label { text, at, angle, w: e.w, h: e.h, hjust: e.hjust, vjust: e.vjust, italic: e.italic, bold: e.bold, mirror: e.mirror }
+}
+
+fn Effects.pen(e: Effects, fallback: i64) -> i64 { text_pen(e.thick, e.w, e.h, e.bold, fallback) }
+
+/// A symbol's rotation and mirroring.
+@derive(Copy)
+struct Turn {
+    x1: i64
+    y1: i64
+    x2: i64
+    y2: i64
+}
+
+fn Turn.at(t: Turn, p: P) -> P { P { x: t.x1 * p.x + t.y1 * p.y, y: t.x2 * p.x + t.y2 * p.y } }
+
+fn Turn.back(t: Turn, p: P) -> P { P { x: t.x1 * p.x + t.x2 * p.y, y: t.y1 * p.x + t.y2 * p.y } }
+
+fn Turn.then(t: Turn, k: Turn) -> Turn {
+    Turn {
+        x1: t.x1 * k.x1 + t.x2 * k.y1, y1: t.y1 * k.x1 + t.y2 * k.y1
+        x2: t.x1 * k.x2 + t.x2 * k.y2, y2: t.y1 * k.x2 + t.y2 * k.y2
+    }
+}
+
+fn turn_of(angle: str, mirror: kicad_sexpr.Tree) -> Turn {
+    let t = Turn { x1: 1, y1: 0, x2: 0, y2: 1 }
+    let quarter = Turn { x1: 0, y1: 1, x2: -1, y2: 0 }
+    let n: u64 = if angle == "90" { 1 } else if angle == "180" { 2 } else if angle == "270" { 3 } else { 0 }
+    for _ in 0..n { t = t.then(quarter) }
+    if mirror.find("mirror") is .Some(m) {
+        if has_word(m, "x") { t = t.then(Turn { x1: 1, y1: 0, x2: 0, y2: -1 }) }
+        if has_word(m, "y") { t = t.then(Turn { x1: -1, y1: 0, x2: 0, y2: 1 }) }
+    }
+    t
+}
+
+fn plus(a: P, b: P) -> P { P { x: a.x + b.x, y: a.y + b.y } }
+fn minus(a: P, b: P) -> P { P { x: a.x - b.x, y: a.y - b.y } }
+
+/// The grey, half-faded colour of an item that is not populated.
+fn faded(c: Color, page: Color) -> Color {
+    let high = std.f64.max(c.r, std.f64.max(c.g, c.b))
+    let low = std.f64.min(c.r, std.f64.min(c.g, c.b))
+    let v = (high + low) / 2.0
+    Color { r: page.r * 0.5 + v * 0.5, g: page.g * 0.5 + v * 0.5, b: page.b * 0.5 + v * 0.5, a: c.a }
+}
