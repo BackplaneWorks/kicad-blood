@@ -161,10 +161,12 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
         return provide { std.tasks.PoolTasks } { finish_refill_board(doc, in_s, board_opt[0], rules_opt, mut out, mut needed) }
     }
     // Board previews read the same document revision as the transaction handlers.
-    let code = provide { std.sys.Clock.Live } { if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
+    let code = provide { std.sys.Clock.Live } { if op_s == "StageTeardrops" {
+        provide { std.tasks.PoolTasks } { stage_teardrops(mut s, in_s, mut out, mut needed) }
+    } else if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
         route_command(mut s, op_s == "route.optimize.commit", in_s, mut out, mut needed)
     } else if op_s == "route.drag.preview" || op_s == "route.drag.commit" {
-        provide { std.sys.Random.Live } { drag_command(mut s, op_s == "route.drag.commit", in_s, mut out, mut needed) }
+        provide { std.sys.Random.Live, std.tasks.PoolTasks } { drag_command(mut s, op_s == "route.drag.commit", in_s, mut out, mut needed) }
     } else if op_s == "route.stage" {
         provide { std.sys.Random.Live } { stage_route(mut s, in_s, mut out, mut needed) }
     } else if op_s == "route.board_hits" || op_s == "route.board_walk" {
@@ -174,6 +176,160 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
     } }
     std.hot.box_restore(move lease, move s)
     code
+}
+
+@derive(std.Json)
+priv struct StageTeardropsRequest {
+    tx: u64
+    base_seq: u64
+    project: str = ""
+    dru: str = ""
+}
+
+@derive(std.Json)
+priv struct StageTeardropsReply {
+    base_seq: u64
+    changed: bool
+}
+
+priv fn board_net_codes(raw: str) -> Map<str, str> {
+    let codes: Map<str, str> = Map.new()
+    let ns = kicad_sexpr.parse(raw) ?? return codes
+    if ns.is_empty() || !ns[0].list { return codes }
+    let j: u64 = 2
+    while j < ns[0].after {
+        if ns[j].list && j + 3 < ns[j].after && !ns[j + 1].list && !ns[j + 2].list && !ns[j + 3].list {
+            if raw[ns[j + 1].start..ns[j + 1].end] == "net" {
+                let num = kicad_sexpr.unquote(raw[ns[j + 2].start..ns[j + 2].end].clone())
+                let name = kicad_sexpr.unquote(raw[ns[j + 3].start..ns[j + 3].end].clone())
+                if !num.is_empty() { codes.insert(name, num) }
+            }
+        }
+        j = ns[j].after
+    }
+    codes
+}
+
+priv fn drop_with_code(zone: str, codes: Map<str, str>) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(zone)?
+    let .Some(n) = kicad_sexpr.child(zone, ns, 0, "net") else {
+        return "${zone[0..ns[1].end]} (net 0) (net_name \"\")${zone[ns[1].end..zone.len()]}"
+    }
+    let name = kicad_sexpr.unquote(zone[ns[n + 2].start..ns[n + 2].end].clone())
+    let .Some(code) = codes.lookup(name) else { fail kicad_sexpr.Bad { at: ns[n].start } }
+    "${zone[0..ns[n].start]}(net $code) (net_name ${kicad_sexpr.quote(name)})${zone[ns[n].end..zone.len()]}"
+}
+
+priv fn teardrop_node_at(s: str, ns: [kicad_sexpr.Node], i: u64) -> bool {
+    let .Some(a) = kicad_sexpr.child(s, ns, i, "attr") else { return false }
+    kicad_sexpr.child(s, ns, a, "teardrop").is_some()
+}
+
+priv fn drop_section_edit(before: str, doc: kicad_doc.Document, drops: [str], codes: Map<str, str>) -> Option<kicad_doc.Edit> fails { kicad_sexpr.Bad } {
+    let id = kicad_doc.section_id("teardrops")
+    let before_anon: u64 = 0
+    let ns = kicad_sexpr.parse(before)?
+    if !ns.is_empty() && ns[0].list {
+        let i: u64 = 2
+        while i < ns[0].after {
+            if ns[i].list && i + 1 < ns[i].after && !ns[i + 1].list && before[ns[i + 1].start..ns[i + 1].end] == "zone" {
+                if teardrop_node_at(before, ns, i) && kicad_sexpr.child(before, ns, i, "uuid").is_none() && kicad_sexpr.child(before, ns, i, "tstamp").is_none() {
+                    before_anon += 1
+                }
+            }
+            i = ns[i].after
+        }
+    }
+    let text = "(teardrops"
+    for one in drops {
+        let zone = if codes.is_empty() { one.clone() } else { drop_with_code(one, codes)? }
+        text.push(" ")
+        text.push(zone)
+    }
+    text.push(")")
+    if before_anon == 0 && drops.is_empty() { return .None }
+    if kicad_doc.item(doc, id) is .Some(cur) && cur.fields.get_view("sexpr") == .Some(text) { return .None }
+    .Some(kicad_doc.raw(id, text))
+}
+
+priv fn append_drop_result(before: str, staged: kicad_doc.Document, version: i64, change: pcbnew.zone_io.DropEdit, mut out: Vec<kicad_doc.Edit>) -> bool {
+    let codes = if version < 20251028 { board_net_codes(before) } else { Map.new() }
+    for n in change.nets {
+        let ne = kicad_doc.route_net_edit(staged, n.uuid.lower(), n.net, codes) catch { _ => return false }
+        out.push(move ne)
+    }
+    if change.drops_changed {
+        for id in change.gone { out.push(kicad_doc.Edit { id: id.lower(), value: .None, regions: [] }) }
+        let sec = drop_section_edit(before, staged, change.section, codes) catch { _ => return false }
+        if sec is .Some(e) { out.push(move e) }
+    }
+    true
+}
+
+priv fn project_enables_drops(project: str) -> bool {
+    if !project.contains("td_enabled") { return false }
+    let root = std.json.Value.parse(project) ?? return false
+    let .Some(b) = root.get_view("board") else { return false }
+    let .Some(ds) = b.get_view("design_settings") else { return false }
+    let .Some(list) = ds.get_view("teardrop_parameters") else { return false }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let kind = match e.get_view("td_target_name") { .Some(n) => n.as_str() ?? "", .None => "" }
+        if kind != "td_track_end" && kind != "td_t_junction" { continue }
+        if e.get_view("td_enabled") is .Some(v) && (v.as_bool() ?? false) { return true }
+    }
+    false
+}
+
+priv fn stage_teardrops(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.tasks.Tasks } {
+    let req = std.json.decode<StageTeardropsRequest>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    if s.scene.kind != kicad_scene.BOARD { return E_FORMAT }
+    let cur = kicad_doc.sequence(s.source.doc)
+    if req.base_seq != cur { return E_STALE }
+    let .Some(ti) = find_tx(s, req.tx) else { return E_NO_TX }
+    if s.txs[ti].base != req.base_seq { return E_STALE }
+
+    let edits = s.txs[ti].edits.clone()
+    let section = kicad_doc.section_id("teardrops")
+    let first: u64 = 0
+    for i in 0..edits.len() { if edits[i].id == section { first = i + 1 } }
+    let tail = edits[first..edits.len()]
+    let extra: Vec<kicad_doc.Edit> = []
+    let saw_drop = false
+    let pro_enabled = false
+
+    if kicad_doc.changes_drop_inputs(s.source.doc, tail) {
+        let touched: Vec<str> = []
+        for e in tail {
+            touched.push(e.id.clone())
+            if e.value is .Some(v) && v.fields.get_view("sexpr") is .Some(t) && t.contains("teardrop") {
+                saw_drop = true
+            }
+        }
+        pro_enabled = project_enables_drops(req.project)
+        if s.may_have_drops || saw_drop || pro_enabled {
+            let before = kicad_doc.render(s.source) catch { _ => return E_PARSE }
+            let staged = s.source.clone()
+            let base = kicad_doc.sequence(staged.doc)
+            let trial = kicad_doc.atomic_at(mut staged.doc, base, s.txs[ti].actor, "preview", edits, [], millis())
+            if trial.status == "OK" {
+                let after = kicad_doc.render_for_drop_update(staged, s.source) catch { _ => return E_PARSE }
+                let made = pcbnew.zone_io.drops_after_edit(before, after, req.project, req.dru, touched) catch { _ => return E_PARSE }
+                if made is .Some(change) {
+                    if !append_drop_result(before, staged.doc, s.scene.version, change, mut extra) { return E_PARSE }
+                }
+            }
+        }
+    }
+
+    let payload = std.json.encode(StageTeardropsReply { base_seq: req.base_seq, changed: !extra.is_empty() })
+    if out.len() < payload.len() {
+        return copy_bytes(payload, mut out, mut needed)
+    }
+    s.source.drops_settled = true
+    if saw_drop || !extra.is_empty() || pro_enabled { s.may_have_drops = true }
+    for e in extra { s.txs[ti].edits.push(e.clone()) }
+    copy_bytes(payload, mut out, mut needed)
 }
 
 @derive(std.Json)
@@ -572,5 +728,76 @@ test "RefillBoard includes kept and cleared via rings only for a whole board" {
             else { assert r.uuid.ends_with("2") && r.layers.is_empty() }
         }
     }
+    assert c_close(doc) == OK
+}
+
+test "StageTeardrops stages redraws into open tx and route.drag.commit teardrops updates in one undo step" {
+    let pro_off = r#"{"board":{"design_settings":{"teardrop_parameters":[{"td_target_name":"td_track_end","td_enabled":false}]}}}"#
+    let pro = r#"{"board":{"design_settings":{"teardrop_parameters":[{"td_target_name":"td_track_end","td_enabled":true,"td_allow_use_two_tracks":true,"td_curve_segcount":0,"td_on_pad_in_zone":false,"td_width_to_size_filter_ratio":0.9,"td_height_ratio":1.0,"td_length_ratio":0.5,"td_maxheight":2.0,"td_maxlen":1.0}]}}}"#
+    let board = r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (via (at 2 3) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net "A") (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes)) (uuid "10000000-0000-4000-8000-000000000004"))
+        (segment (start 3 4) (end 2 3) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        (segment (start 3 4) (end 5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 6 3) (end 5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003")))"#
+    let doc: u64 = 0
+    assert c_open_bytes(board, mut doc) == OK
+    // Fast path when board has no teardrops and project has td_enabled: false
+    let plain_doc: u64 = 0
+    let plain_board = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal)) (segment (start 0 0) (end 5 0) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002")))"#
+    assert c_open_bytes(plain_board, mut plain_doc) == OK
+    let ptx: u64 = 0
+    let actor: [u8] = "a"
+    let label_edit: [u8] = "Edit"
+    let label_drag: [u8] = "Drag"
+    let op: [u8] = "StageTeardrops"
+    let buf = [0u8; 4096]
+    let small = [0u8; 1]
+    let size: u64 = 0
+    assert c_begin(plain_doc, actor, label_edit, mut ptx) == OK
+    let hi: u64 = 0x1000000000004000
+    let lo: u64 = 0x8000000000000002
+    assert c_put(plain_doc, ptx, hi, lo, r#"(segment (start 0 0) (end 6 0) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#) == OK
+    let fast_in = std.json.encode(StageTeardropsRequest { tx: ptx, base_seq: 0, project: pro_off })
+    assert c_doc_engine_dispatch(plain_doc, op, fast_in, mut buf, mut size) == OK
+    let fast_rep = std.json.decode<StageTeardropsReply>(utf8(buf[0..size]) ?? "")?
+    assert !fast_rep.changed && fast_rep.base_seq == 0
+    assert c_close(plain_doc) == OK
+
+    // Size probe leaves tx untouched; real call stages teardrops on teardrop board
+    let tx: u64 = 0
+    assert c_begin(doc, actor, label_edit, mut tx) == OK
+    let moved_seg = r#"(segment (start 3 4) (end 5 4) (width 0.35) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#
+    assert c_put(doc, tx, hi, lo, moved_seg) == OK
+
+    // Size probe leaves tx untouched; real call with td_enabled stages teardrops
+    let td_in = std.json.encode(StageTeardropsRequest { tx, base_seq: 0, project: pro.clone() })
+    assert c_doc_engine_dispatch(doc, op, td_in, mut small, mut size) == E_SMALL && size > 1
+    assert c_doc_engine_dispatch(doc, op, td_in, mut buf, mut size) == OK
+    let td_rep = std.json.decode<StageTeardropsReply>(utf8(buf[0..size]) ?? "")?
+    assert td_rep.changed && td_rep.base_seq == 0
+    let rev: u64 = 0
+    assert c_commit(doc, tx, mut rev) == OK && rev == 1
+    // Single undo restores pre-edit state (no teardrops)
+    assert c_undo(doc, actor) == OK
+    let rendered = [0u8; 16384]
+    let rlen: u64 = 0
+    assert c_serialize(doc, mut rendered, mut rlen) == OK
+    assert !(utf8(rendered[0..rlen]) ?? "").contains("(attr (teardrop")
+
+    // route.drag.commit with teardrops: true updates teardrops in one undo step
+    let tx2: u64 = 0
+    assert c_begin(doc, actor, label_drag, mut tx2) == OK
+    let drag_in = std.json.encode(DragRequest {
+        base_seq: 2, seed: "10000000-0000-4000-8000-000000000002", x: 4_000_000, y: 4_400_000,
+        project: pro, tx: tx2, teardrops: true,
+    })
+    let dop: [u8] = "route.drag.commit"
+    assert c_doc_engine_dispatch(doc, dop, drag_in, mut buf, mut size) == OK
+    assert c_serialize(doc, mut rendered, mut rlen) == OK
+    assert (utf8(rendered[0..rlen]) ?? "").contains("(attr (teardrop")
+    assert c_undo(doc, actor) == OK
+    assert c_serialize(doc, mut rendered, mut rlen) == OK
+    assert !(utf8(rendered[0..rlen]) ?? "").contains("(attr (teardrop")
     assert c_close(doc) == OK
 }
