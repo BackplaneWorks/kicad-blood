@@ -1,0 +1,308 @@
+/// The rigid-flex construction in IPC-2581: dielectrics of each sub-stack, coverlays,
+/// stiffeners with their adhesive, films, one stackup per zone, bend areas and the zones
+/// themselves. All of it comes from `<board>.kicad_pcb.backplane.json`.
+namespace kicad_cli.ipc2581
+
+/// One layer besides the board's own: its name, function, side and spec.
+priv struct Sheet {
+    name: str
+    func: str
+    side: str
+    spec: str
+    material: str
+    kind: str
+    er: f64 = 0.0
+    loss: f64 = 0.0
+}
+
+/// One row of a zone's stackup. `spec` is empty for copper.
+priv struct Row { layer: str, spec: str = "", thickness: i64 = 0, plus: i64 = 0, minus: i64 = 0 }
+
+priv fn face_word(top: bool) -> str { if top { "TOP" } else { "BOTTOM" } }
+
+priv fn sheet_func(m: pcbnew.structure.Material, flex: bool) -> str {
+    match m.category {
+        "adhesive" | "bondply" => return "DIELADHV"
+        "prepreg" => return "DIELPREG"
+        "coverlay" => return "DIELCOVERLAY"
+        _ => {}
+    }
+    let low = m.material.lower()
+    if flex || low.contains("polyimide") || low.contains("kapton") { "DIELBASE" } else { "DIELCORE" }
+}
+
+priv fn material_of(k: pcbnew.structure.Stack, id: str) -> pcbnew.structure.Material {
+    for m in k.materials { if m.id == id { return m.clone() } }
+    pcbnew.structure.Material {}
+}
+
+/// Dielectrics are numbered from one in each stack, in stored order.
+priv fn sheet_label(k: pcbnew.structure.Stack, i: u64) -> str {
+    let n: u64 = 0
+    for j in 0..i + 1 { if k.layers[j].copper < 0 { n += 1 } }
+    "${k.name}_${material_of(k, k.layers[i].material).material}_$n"
+}
+
+priv fn film_word(shield: bool) -> str { if shield { "EMI_SHIELD" } else { "PSA" } }
+
+priv fn flex_sheets(s: pcbnew.structure.Structure) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    for k in s.stacks {
+        for i in 0..k.layers.len() {
+            if k.layers[i].copper >= 0 { continue }
+            let m = material_of(k, k.layers[i].material)
+            out.push(Sheet {
+                name: sheet_label(k, i), func: sheet_func(m, k.flex), side: "INTERNAL", spec: "${k.id}/${m.id}"
+                material: if m.material.is_empty() { m.category.clone() } else { m.material.clone() }
+                kind: m.category.clone(), er: m.er, loss: m.loss
+            })
+        }
+    }
+    for c in s.coverlays {
+        let side = face_word(c.top)
+        out.push(Sheet {
+            name: "COVERLAY_${side}_${c.id}", func: "DIELCOVERLAY", side: side, spec: "coverlay/${c.id}"
+            material: c.material.clone(), kind: "Coverlay"
+        })
+    }
+    for t in s.stiffeners {
+        let side = face_word(t.top)
+        if t.adhesive_thickness > 0 {
+            out.push(Sheet {
+                name: "STIFFENER_ADHESIVE_${side}_${t.id}", func: "DIELADHV", side: side.clone(), spec: "stiffener-adhesive/${t.id}"
+                material: t.adhesive.clone(), kind: "Adhesive"
+            })
+        }
+        out.push(Sheet {
+            name: "STIFFENER_${side}_${t.id}", func: "STIFFENER", side: side, spec: "stiffener/${t.id}"
+            material: t.material.clone(), kind: "Stiffener"
+        })
+    }
+    for f in s.films {
+        let side = face_word(f.top)
+        out.push(Sheet {
+            name: "${film_word(f.shield)}_${side}_${f.id}", func: if f.shield { "CONDFILM" } else { "DIELADHV" }, side: side
+            spec: "film/${f.id}", material: f.material.clone()
+            kind: if f.shield { "EMI shielding film" } else { "Pressure sensitive adhesive" }
+        })
+    }
+    out
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(" "); out.push_str(key); out.push_str("=\""); push_xml_esc(mut out, value); out.push_str("\"")
+}
+
+/// Specs are shared by layers made of the same material of a stack.
+priv fn flex_specs(s: pcbnew.structure.Structure) -> str {
+    let out = std.bytes.Bytes.new()
+    let done: Map<str, bool> = Map.new()
+    for x in flex_sheets(s) {
+        if done.lookup(x.spec) is .Some(_) { continue }
+        done.insert(x.spec.clone(), true)
+        out.push_str("      <Spec"); push_attr(mut out, "name", x.spec)
+        out.push_str("><General type=\"MATERIAL\"><Property"); push_attr(mut out, "text", x.material)
+        out.push_str("/><Property"); push_attr(mut out, "text", "Type : ${x.kind}"); out.push_str("/></General>")
+        if x.er > 0.0 {
+            out.push_str("<Dielectric type=\"DIELECTRIC_CONSTANT\"><Property value=\""); kicad_plot.push_fixed(mut out, x.er, 6)
+            out.push_str("\"/></Dielectric>")
+        }
+        if x.loss > 0.0 {
+            out.push_str("<Dielectric type=\"LOSS_TANGENT\"><Property value=\""); kicad_plot.push_fixed(mut out, x.loss, 6)
+            out.push_str("\"/></Dielectric>")
+        }
+        out.push_str("</Spec>\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Zero or absent limits mean no tolerance on that side.
+priv fn row_of(layer: str, spec: str, thick: i64, lo: i64, hi: i64) -> Row {
+    Row {
+        layer: layer.clone(), spec: spec.clone(), thickness: thick
+        plus: if hi > 0 { std.num.max(hi - thick, 0) } else { 0 }
+        minus: if lo > 0 { std.num.max(thick - lo, 0) } else { 0 }
+    }
+}
+
+/// A zone from its top face down.
+priv fn zone_rows(s: pcbnew.structure.Structure, r: pcbnew.structure.Region, k: pcbnew.structure.Stack, d: Dicts) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for c in s.coverlays {
+        if c.top && c.owner == r.id { out.push(Row { layer: "COVERLAY_TOP_${c.id}", spec: "coverlay/${c.id}", thickness: c.thickness + c.adhesive_thickness }) }
+    }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..k.layers.len() { order.push((-k.layers[i].z, i)) }
+    order.sort()
+    for o in order {
+        let l = k.layers[o.1]
+        let m = material_of(k, l.material)
+        if l.copper >= 0 {
+            out.push(row_of(label_of(d, canon_layer(pcbnew.board.layer_name(l.copper.to_u64()))), "", m.thickness, m.thinnest, m.thickest))
+        } else {
+            out.push(row_of(sheet_label(k, o.1), "${k.id}/${m.id}", m.thickness, m.thinnest, m.thickest))
+        }
+    }
+    for c in s.coverlays {
+        if !c.top && c.owner == r.id { out.push(Row { layer: "COVERLAY_BOTTOM_${c.id}", spec: "coverlay/${c.id}", thickness: c.thickness + c.adhesive_thickness }) }
+    }
+    out
+}
+
+priv fn push_tolerances(mut out: std.bytes.Bytes, plus: i64, minus: i64, prec: Dimensions) {
+    out.push_str("\" tolPlus=\""); push_length(mut out, plus, prec)
+    out.push_str("\" tolMinus=\""); push_length(mut out, minus, prec); out.push_str("\"")
+}
+
+priv fn push_zone_stackup(mut out: std.bytes.Bytes, name: str, note: str, rows: [Row], prec: Dimensions) {
+    let thick: i64 = 0
+    let plus: i64 = 0
+    let minus: i64 = 0
+    for r in rows { thick += r.thickness; plus += r.plus; minus += r.minus }
+    out.push_str("      <Stackup"); push_attr(mut out, "name", name)
+    out.push_str(" overallThickness=\""); push_length(mut out, thick, prec); push_tolerances(mut out, plus, minus, prec)
+    out.push_str(" whereMeasured=\"LAMINATE\" stackupStatus=\"PROPOSED\""); push_attr(mut out, "comment", note)
+    out.push_str(">\n        <StackupGroup"); push_attr(mut out, "name", "${name}_1")
+    out.push_str(" thickness=\""); push_length(mut out, thick, prec); push_tolerances(mut out, plus, minus, prec); out.push_str(">\n")
+    for i in 0..rows.len() {
+        out.push_str("          <StackupLayer"); push_attr(mut out, "layerOrGroupRef", rows[i].layer)
+        out.push_str(" thickness=\""); push_length(mut out, rows[i].thickness, prec); push_tolerances(mut out, rows[i].plus, rows[i].minus, prec)
+        out.push_str(" sequence=\""); out.push_u64(i); out.push_str("\"")
+        if rows[i].spec.is_empty() { out.push_str("/>\n"); continue }
+        out.push_str("><SpecRef"); push_attr(mut out, "id", rows[i].spec); out.push_str("/></StackupLayer>\n")
+    }
+    out.push_str("        </StackupGroup>\n      </Stackup>\n")
+}
+
+priv fn flex_stackups(s: pcbnew.structure.Structure, d: Dicts, prec: Dimensions) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in s.regions {
+        for k in s.stacks {
+            if k.id != r.stack { continue }
+            let kind = if k.flex { "Flex" } else { "Rigid" }
+            let rows = zone_rows(s, r, k, d)
+            push_zone_stackup(mut out, "ZONE_${r.name}", "$kind sub-stack ${k.name} for zone ${r.name}", rows, prec)
+            for t in s.stiffeners {
+                if t.owner != r.id { continue }
+                let side = face_word(t.top)
+                let plate = row_of("STIFFENER_${side}_${t.id}", "stiffener/${t.id}", t.thickness, t.thinnest, t.thickest)
+                let glue: Vec<Row> = []
+                if t.adhesive_thickness > 0 {
+                    glue.push(Row { layer: "STIFFENER_ADHESIVE_${side}_${t.id}", spec: "stiffener-adhesive/${t.id}", thickness: t.adhesive_thickness })
+                }
+                let all: Vec<Row> = []
+                if t.top { all.push(plate.clone()); for g in glue { all.push(g.clone()) } }
+                for x in rows { all.push(x.clone()) }
+                if !t.top { for g in glue { all.push(g.clone()) }; all.push(plate.clone()) }
+                let mm = kicad_plot.fixed_text(t.thickness.to_f64() / 1000000.0, 3)
+                push_zone_stackup(mut out, "ZONE_${r.name}_STIFFENED_${t.id}"
+                    "Stiffened zone: ${t.material} $mm mm ${if t.top { "top" } else { "bottom" }} stiffener over ${k.name}", all, prec)
+            }
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ring_pts(ring: [pcbnew.polygon.Point]) -> Vec<kicad_cli.model.Pt> {
+    let out: Vec<kicad_cli.model.Pt> = []
+    for p in ring { out.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+    out
+}
+
+priv fn push_area(mut out: std.bytes.Bytes, p: pcbnew.shapes.Poly, prec: Dimensions) {
+    push_polygon_xml(mut out, ring_pts(p.outline), prec, true)
+    for h in p.holes {
+        out.push_str("<Cutout>"); push_poly_steps(mut out, ring_pts(h), prec, true); out.push_str("</Cutout>")
+    }
+}
+
+priv fn push_flex_feature(mut out: std.bytes.Bytes, layer: str, areas: [pcbnew.shapes.Poly], prec: Dimensions) {
+    out.push_str("        <LayerFeature"); push_attr(mut out, "layerRef", layer); out.push_str("><Set><Features>")
+    for a in areas { out.push_str("<Contour>"); push_area(mut out, a, prec); out.push_str("</Contour>") }
+    out.push_str("</Features></Set></LayerFeature>\n")
+}
+
+/// Three significant digits, like KiCad.
+priv fn push_angle(mut out: std.bytes.Bytes, deg: f64) {
+    kicad_plot.push_fixed(mut out, deg, if deg >= 100.0 { 0 } else if deg >= 10.0 { 1 } else { 2 })
+}
+
+/// What a step has after its layer features: construction shapes, bends and zones.
+priv fn flex_step(s: pcbnew.structure.Structure, bend_line: str, strip_line: str, prec: Dimensions) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.coverlays {
+        let areas: Vec<pcbnew.shapes.Poly> = [c.coverage.clone()]
+        if !c.openings.is_empty() {
+            let left = pcbnew.shapes.rings(c.coverage)
+            for o in c.openings { left = pcbnew.shapes.less(left, pcbnew.shapes.rings(o)) }
+            areas = pcbnew.shapes.pieces(left)
+        }
+        push_flex_feature(mut out, "COVERLAY_${face_word(c.top)}_${c.id}", areas, prec)
+    }
+    for t in s.stiffeners {
+        push_flex_feature(mut out, "STIFFENER_${face_word(t.top)}_${t.id}", [t.shape.clone()], prec)
+        if t.adhesive_thickness > 0 {
+            push_flex_feature(mut out, "STIFFENER_ADHESIVE_${face_word(t.top)}_${t.id}", [t.shape.clone()], prec)
+        }
+    }
+    for f in s.films { push_flex_feature(mut out, "${film_word(f.shield)}_${face_word(f.top)}_${f.id}", [f.shape.clone()], prec) }
+
+    let order: Vec<(i64, u64)> = []
+    for i in 0..s.bends.len() { order.push((s.bends[i].order, i)) }
+    order.sort()
+    for o in order {
+        let b = s.bends[o.1]
+        let length = pcbnew.structure.strip_mm(b, pcbnew.structure.bend_mm(s, b))
+        out.push_str("        <BendArea"); push_attr(mut out, "name", b.id)
+        out.push_str(" sequenceNumber=\"${b.order}\" comment=\"signed angle ${kicad_plot.fixed_text(b.angle, 2)} deg; neutral-axis bend allowance ")
+        out.push_str("${kicad_plot.fixed_text(length, 4)} mm; moving side ${if b.left { "left" } else { "right" }}\">")
+        out.push_str("<CircularBend innerSide=\""); out.push_str(if b.angle < 0.0 { "BOTTOM" } else { "TOP" })
+        out.push_str("\" innerRadius=\""); push_length(mut out, pcbnew.geom.round(b.radius * 1000000.0), prec)
+        out.push_str("\" innerAngle=\""); push_angle(mut out, std.f64.abs(b.angle))
+        out.push_str("\"><BendLine startX=\""); push_length(mut out, b.start.x, prec)
+        out.push_str("\" startY=\""); push_length(mut out, -b.start.y, prec)
+        out.push_str("\" endX=\""); push_length(mut out, b.end.x, prec)
+        out.push_str("\" endY=\""); push_length(mut out, -b.end.y, prec)
+        out.push_str("\"><LineDescRef id=\"$bend_line\"/></BendLine></CircularBend>")
+        if pcbnew.structure.strip(s, b) is .Some(area) {
+            out.push_str("<Outline><Polygon>"); push_poly_steps(mut out, ring_pts(area.outline), prec, true)
+            out.push_str("<FillDesc fillProperty=\"HOLLOW\"/></Polygon><LineDescRef id=\"$strip_line\"/></Outline>")
+        }
+        out.push_str("</BendArea>\n")
+    }
+
+    for r in s.regions {
+        let flex = false
+        for k in s.stacks { if k.id == r.stack { flex = k.flex } }
+        out.push_str("        <StackupZone"); push_attr(mut out, "name", if r.name.is_empty() { r.id } else { r.name })
+        push_attr(mut out, "stackupRef", "ZONE_${r.name}"); push_attr(mut out, "comment", if flex { "Flex region" } else { "Rigid region" })
+        out.push_str("><Profile>"); push_area(mut out, r.shape, prec); out.push_str("</Profile></StackupZone>\n")
+    }
+    for t in s.stiffeners {
+        let zone = ""
+        for r in s.regions { if r.id == t.owner { zone = r.name.clone() } }
+        out.push_str("        <StackupZone"); push_attr(mut out, "name", "STIFFENED_${t.id}")
+        push_attr(mut out, "stackupRef", "ZONE_${zone}_STIFFENED_${t.id}"); push_attr(mut out, "comment", "Stiffener ${t.id} (${t.role})")
+        out.push_str("><Profile>"); push_area(mut out, t.shape, prec); out.push_str("</Profile></StackupZone>\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "a stiffened flex zone is written from top to bottom" {
+    let raw = """
+{"schema_version":1,"stacks":[{"id":"f","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[{"id":"b","category":"copper","material":"Copper","thickness_nm":18000,"min_thickness_nm":0,"max_thickness_nm":0},{"id":"p","category":"dielectric","material":"Polyimide","thickness_nm":114000,"min_thickness_nm":100000,"max_thickness_nm":120000},{"id":"t","category":"copper","material":"Copper","thickness_nm":18000,"min_thickness_nm":0,"max_thickness_nm":0}],"layers":[{"material_id":"b","global_copper_layer":2,"z_offset_nm":-75000},{"material_id":"p","global_copper_layer":-1,"z_offset_nm":-57000},{"material_id":"t","global_copper_layer":0,"z_offset_nm":57000}]}],"regions":[{"id":"r","name":"Tail","stack_id":"f","shape":{"outline":[[0,0],[80000000,0],[80000000,20000000],[0,20000000]],"holes":[]}}],"stiffeners":[{"id":"s","region_id":"r","shape":{"outline":[[60000000,0],[80000000,0],[80000000,20000000],[60000000,20000000]],"holes":[]},"material":"FR4","adhesive":"Thermoset","thickness_nm":300000,"min_thickness_nm":280000,"max_thickness_nm":320000,"adhesive_thickness_nm":25000,"top":false,"role":"Tip"}],"bends":[{"id":"fold","region_id":"r","start":[30000000,20000000],"end":[30000000,0],"angle_degrees":-45,"inner_radius_mm":2,"neutral_axis_offset_mm":-1,"moving_side_left":true,"sequence":0}]}
+"""
+    let s = pcbnew.structure.parse(std.json.Value.parse(raw) ?? .Null) catch { _ => { assert false; return } }
+    let prec = Dimensions {}
+    let zones = flex_stackups(s, dicts_new(), prec)
+    let top = zones.find("layerOrGroupRef=\"F.Cu\"") ?? 0
+    let core = zones.find("layerOrGroupRef=\"flex_Polyimide_1\"") ?? 0
+    let low = zones.find("layerOrGroupRef=\"B.Cu\"") ?? 0
+    assert top > 0 && top < core && core < low
+    assert zones.contains("name=\"ZONE_Tail_STIFFENED_s\" overallThickness=\"0.475000\" tolPlus=\"0.026000\" tolMinus=\"0.034000\"")
+    let step = flex_step(s, "LINE_1", "LINE_2", prec)
+    assert step.contains("signed angle -45.00 deg; neutral-axis bend allowance 1.6297 mm; moving side left")
+    assert step.contains("innerSide=\"BOTTOM\"") && step.contains("comment=\"Stiffener s (Tip)\"")
+    assert flex_step(pcbnew.structure.Structure {}, "", "", prec).is_empty()
+}
