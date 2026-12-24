@@ -1733,10 +1733,28 @@ priv fn odb_prop_key(k: str) -> str {
     o.to_str() ?? k.clone()
 }
 
-priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str, is_bot: bool) -> (u64, str) {
+priv fn height_field_nm(value: str) -> i64 {
+    let text = value.trim().lower()
+    let units: Vec<(str,f64)> = [("mm",1000000.0),("mil",25400.0),("in",25400000.0),("inch",25400000.0)]
+    for unit in units {
+        if text.ends_with(unit.0) {
+            let nm = kicad_cli.model.mm_to_nm(text[0..text.len()-unit.0.len()].trim())
+            return std.f64.round(nm.to_f64()*unit.1/1000000.0).to_i64()
+        }
+    }
+    kicad_cli.model.mm_to_nm(text)
+}
+
+test "ODB height field fallback honors metric and imperial units" {
+    assert height_field_nm("1.55 mm") == 1550000
+    assert height_field_nm("100 mil") == 2540000
+    assert height_field_nm("0.1 in") == 2540000
+}
+
+priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str, is_bot: bool, heights: Map<str,i64>) -> (u64, str) {
     let (_, net_id) = collect_all_nets(board)
     let cbuf = std.bytes.Bytes.with_capacity(16384)
-    cbuf.push_str("UNITS=MM\n@0 .comp_mount_type\n@1 .no_pop\n")
+    cbuf.push_str("UNITS=MM\n@0 .comp_mount_type\n@1 .no_pop\n@2 .comp_height\n")
     let pkg_tbl = sym_new()
     let count: u64 = 0
     let mir = if is_bot { "M" } else { "N" }
@@ -1753,6 +1771,13 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         cbuf.push_str(fp.refdes); cbuf.push_str(" "); cbuf.push_str(pname)
         cbuf.push_str(" ;0="); cbuf.push_u64(mtype)
         if fp.dnp { cbuf.push_str(",1") }
+        let height = heights.lookup(fp.uuid) ?? 0
+        if height == 0 {
+            for prop in fp.props {
+                if prop.key == "Height" { height = height_field_nm(prop.val) }
+            }
+        }
+        if height > 0 { cbuf.push_str(",2="); push_mm(mut cbuf, height) }
         cbuf.push_str("\n")
         let has_val_prop = false
         for pr in fp.props {
@@ -1784,7 +1809,7 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
     (count, cbuf.to_str() ?? "")
 }
 
-pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool needs { std.sys.Fs } {
+pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: Map<str,i64> = Map.new()) -> bool needs { std.sys.Fs } {
     mkdir_p(out_dir)
     for name in ["input", "symbols", "user", "wheels"] {
         std.sys.Fs.make_dir_all(std.path.join(out_dir, name)) catch { _ => return false }
@@ -1994,7 +2019,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str) -> bool n
 
     // Top & Bottom components
     for side in [("comp_+_top", "F.Cu", false), ("comp_+_bot", "B.Cu", true)] {
-        let (cnt, content) = build_components_file(board, side.1, side.2)
+        let (cnt, content) = build_components_file(board, side.1, side.2, heights)
         if cnt > 0 {
             let cdir = std.path.join(layers_dir, side.0)
             mkdir_p(cdir)
@@ -2702,11 +2727,11 @@ priv fn product_name(stem: str) -> str {
     if name.is_empty() { "odb" } else { name }
 }
 
-pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str) -> bool needs { std.sys.Fs } {
+pub fn export_odb_zip(board: kicad_cli.model.BoardModel, dest: str, stem: str, heights: Map<str,i64> = Map.new()) -> bool needs { std.sys.Fs } {
     let stage = kicad_cli.job_archive.stage(dest)
     if stage.is_empty() { return false }
     let root = kicad_cli.paths.join(stage, product_name(stem))
-    let success = export_odb_dir(board, root)
+    let success = export_odb_dir(board, root, heights)
     kicad_cli.job_archive.finish(stage, dest, success, true)
 }
 
