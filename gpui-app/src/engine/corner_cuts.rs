@@ -21,13 +21,13 @@ pub struct Tally {
 }
 
 // Everything here is in whole nanometres, as KiCad reckons.
-fn nm(p: XY) -> XY {
+pub(super) fn nm(p: XY) -> XY {
     p.map(|v| (v * 1e6).round())
 }
-fn mm_of(p: XY) -> XY {
+pub(super) fn mm_of(p: XY) -> XY {
     p.map(|v| v / 1e6)
 }
-fn sub(a: XY, b: XY) -> XY {
+pub(super) fn sub(a: XY, b: XY) -> XY {
     [a[0] - b[0], a[1] - b[1]]
 }
 fn dot(a: XY, b: XY) -> f64 {
@@ -36,7 +36,7 @@ fn dot(a: XY, b: XY) -> f64 {
 fn cross(a: XY, b: XY) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
-fn len(a: XY) -> f64 {
+pub(super) fn len(a: XY) -> f64 {
     a[0].hypot(a[1])
 }
 /// From `a`, `by` along `v`, on a whole nanometre.
@@ -63,7 +63,7 @@ fn turned(p: XY, about: XY, by: f64) -> XY {
     let ([x, y], (s, c)) = (sub(p, about), by.sin_cos());
     [(about[0] + x * c - y * s).round(), (about[1] + x * s + y * c).round()]
 }
-fn center([a, m, b]: [XY; 3]) -> Option<XY> {
+pub(super) fn center([a, m, b]: [XY; 3]) -> Option<XY> {
     let (p, q) = (sub(m, a), sub(b, a));
     let d = 2. * cross(p, q);
     if d == 0. {
@@ -193,7 +193,7 @@ fn drawn(n: &Sexpr) -> R<Option<Vec<XY>>> {
 }
 
 /// A hole becomes part of the outline by a cut from it, since a drawing has one outline only.
-fn joined(mut area: Area) -> Vec<XY> {
+pub(super) fn joined(mut area: Area) -> Vec<XY> {
     let whole = |v: &[_]| v.iter().map(|p| nm(at_mm(*p))).collect::<Vec<XY>>();
     let mut out = whole(&area.remove(0));
     let mut holes: Vec<Vec<XY>> = area.iter().map(|h| whole(h)).collect();

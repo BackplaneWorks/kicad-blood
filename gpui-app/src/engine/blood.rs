@@ -41,6 +41,8 @@ pub(crate) mod cleanup;
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "convert.rs"]
+mod convert;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_shapes.rs"]
@@ -932,7 +934,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
-    use crate::editors::tools::{Corner, Together};
+    use crate::editors::tools::{Corner, Form, Together};
     match edit {
         Edit::Flip { .. } => "Flip",
         Edit::Duplicate { .. } => "Duplicate",
@@ -953,6 +955,14 @@ fn op_label(edit: &Edit) -> &'static str {
             Together::Merge => "Merge outlines",
             Together::Subtract => "Subtract outlines",
             Together::Intersect => "Intersect outlines",
+        },
+        Edit::Convert { to, .. } => match to {
+            Form::Polygon { .. } => "Convert to polygon",
+            Form::Zone { spec } if spec.keepout.is_some() => "Convert to rule area",
+            Form::Zone { .. } => "Convert to zone",
+            Form::Lines => "Convert to lines",
+            Form::Tracks => "Convert to tracks",
+            Form::Arc => "Create arc",
         },
         Edit::MergeZones { .. } => "Merge zones",
         Edit::CutZone { .. } => "Add zone cutout",

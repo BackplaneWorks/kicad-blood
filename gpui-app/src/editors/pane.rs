@@ -891,6 +891,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::BreakTrack { .. } => "break_track",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
+        Edit::Convert { .. } => "convert",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -1533,7 +1534,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
@@ -3716,6 +3717,14 @@ fn palette(id: &str) -> Option<Entry> {
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
         "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "shape.to_polygon" => return Some(Reshape(reshape::Act::Convert(reshape::To::Polygon))),
+        "shape.to_outline" => return Some(Reshape(reshape::Act::Convert(reshape::To::Outline))),
+        "shape.to_zone" => return Some(Reshape(reshape::Act::Convert(reshape::To::Zone))),
+        "shape.to_rule_area" => return Some(Reshape(reshape::Act::Convert(reshape::To::RuleArea))),
+        "shape.to_lines" => return Some(Reshape(reshape::Act::Convert(reshape::To::Lines))),
+        "shape.to_tracks" => return Some(Reshape(reshape::Act::Convert(reshape::To::Tracks))),
+        "shape.to_arc" => return Some(Reshape(reshape::Act::Convert(reshape::To::Arc))),
+        "shape.keep" => return Some(Reshape(reshape::Act::Keep)),
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
         "shape.dogbone" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Dogbone { radius: 1. }))),

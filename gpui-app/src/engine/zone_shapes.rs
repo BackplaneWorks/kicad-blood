@@ -152,7 +152,7 @@ pub(super) fn combine(a: &[Area], b: &[Area], rule: OverlayRule) -> Vec<Area> {
     Overlay::from_subj_and_clip(a, b).overlay(rule, FillRule::NonZero)
 }
 /// What a zone covers, whichever way round its outline and its holes are written.
-fn covered(n: &Sexpr) -> R<Vec<Area>> {
+pub(super) fn covered(n: &Sexpr) -> R<Vec<Area>> {
     let mut all = n.all("polygon").map(outline).collect::<R<Vec<_>>>()?;
     if all.is_empty() {
         return Err("The zone has no outline".into());

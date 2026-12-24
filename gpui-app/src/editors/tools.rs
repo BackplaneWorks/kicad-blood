@@ -112,6 +112,25 @@ pub struct Place {
     pub about: Option<XY>,
 }
 
+/// What drawings, tracks and zones are made into.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Form {
+    /// Filled, or with `line` drawn as wide as the original.
+    Polygon {
+        #[serde(default)]
+        line: bool,
+    },
+    Zone {
+        #[serde(default)]
+        spec: ZoneSpec,
+    },
+    Lines,
+    Tracks,
+    /// One line, track or arc: a bent one, or the other kind of arc.
+    Arc,
+}
+
 /// What becomes of the corners of lines, in mm.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +219,15 @@ pub enum Edit {
     CutCorners { ids: Vec<u64>, how: Corner },
     /// Drawn outlines, rectangles and circles as one. Boards only.
     PutTogether { ids: Vec<u64>, how: Together },
+    /// What is drawn as something else, on this layer, instead of the originals unless `keep`.
+    /// Boards only.
+    Convert {
+        ids: Vec<u64>,
+        to: Form,
+        layer: String,
+        #[serde(default)]
+        keep: bool,
+    },
     /// Zones that touch, as one in the place of the first. Boards only.
     MergeZones { ids: Vec<u64> },
     /// A zone without what is inside these points. It may fall in pieces. Boards only.

@@ -538,7 +538,7 @@ fn text(layer: &str, at: XY, text: &str, height: f64) -> R<Sexpr> {
         [quote(text), list("at", [num(x), num(y), num(0.)]), list("layer", [quote(layer)]), fresh(), effects],
     ))
 }
-fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
+pub(super) fn zone(layer: &str, outline: &[XY], spec: &ZoneSpec) -> R<Sexpr> {
     if outline.len() < 3 {
         return Err("A zone needs three corners".into());
     }
@@ -700,6 +700,7 @@ impl Doc {
             Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
+            Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
