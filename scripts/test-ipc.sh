@@ -44,6 +44,7 @@ printf '%s\0' "${BOARDS[@]}" | xargs -0 -P4 -I{} python3 pkg/kicad_ipc/test/orac
 echo "==> API discovery and descriptor closure"
 python3 pkg/kicad_ipc/test/describe.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/hierarchy.py "$BIN" "${BOARDS[@]}"
 echo "==> A person and agents on one board"
 python3 pkg/kicad_ipc/test/coedit_test.py "$BIN" "$COEDIT"
