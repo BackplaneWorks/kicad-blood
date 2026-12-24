@@ -6,12 +6,16 @@ namespace pcbnew.router;
 priv struct Obstacle {
     item: u64, prim: u64, layers: u64, net: i64, gap: i64,
     tracks: bool, vias: bool,
+    kind: pcbnew.rules.Ct = .Clearance,
 }
 
 pub struct BoardIndex {
     priv entries: Vec<Obstacle>,
     priv tree: kicad_geom.RTree,
     priv base: u64 = 0,
+    priv compiled: Vec<pcbnew.rules.Rules> = [],
+    priv reach: i64 = 0,
+    priv drill: i64 = 0,
     priv shadowed: Set<u64> = Set.new(),
     priv delta: kicad_geom.RTree = kicad_geom.pack([]),
     priv limits: BoardLimits = BoardLimits { copper:-1,edge:-1,hole:-1 },
@@ -58,6 +62,7 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
         let .Some(z) = b.zones.get_view(item.sub) else { return }
         if z.rule_area {
             if z.no_tracks || z.no_vias {
+                base.kind = .Disallow
                 base.gap = 0
                 base.net = 0
                 base.tracks = z.no_tracks
@@ -74,11 +79,13 @@ priv fn obstacles_for(mut entries: Vec<Obstacle>, b: pcbnew.board.Board, i: u64,
         if (shape.mask & edge) != 0 {
             o.layers = pcbnew.board.ALL_CU
             o.net = 0
+            o.kind = .Edge
             o.gap = limits.edge
         }
         insert_span(mut entries, shape.span, o)
     }
     if item.hr > 0 {
+        base.kind = .HoleClearance
         base.gap = limits.hole
         if item.kind == .Pad {
             base.layers = pcbnew.board.ALL_CU
@@ -102,6 +109,7 @@ priv fn pack_range(b: pcbnew.board.Board, entries: Vec<Obstacle>, first: u64) ->
 // can be upserted again. Repack only the live tail, never the original tree.
 pub fn update_board_index(mut idx: BoardIndex, b: pcbnew.board.Board,
                           upserts: Vec<u64>, deletes: Vec<u64>) -> bool {
+    if !idx.compiled.is_empty() { return false }
     let dirty: Set<u64> = Set.new()
     for i in upserts {
         if i >= b.items.len() || !dirty.insert(i) { return false }
@@ -130,13 +138,19 @@ pub fn update_board_index(mut idx: BoardIndex, b: pcbnew.board.Board,
 
 // A query appends one temporary two-point stroke to the geometry pool.
 // It never seals a grid and removes its own points before returning.
-priv fn blockers(mut g: pcbnew.geom.Geo, idx: BoardIndex, s: Segment) -> Vec<u64> {
+priv fn blockers(mut b: pcbnew.board.Board, idx: BoardIndex, s: Segment) -> Option<Vec<(u64,i64)>> {
     let via = s.a == s.b
-    let at = g.pts.len()
-    let id = g.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
-    let test_prim = g.prims[id]
-    let found: Vec<u64> = []
-    let target = rect_of(test_prim.bb, s.trace.clearance)
+    let at = b.geo.pts.len()
+    let id = b.geo.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
+    let test_prim = b.geo.prims[id]
+    let found: Vec<(u64,i64)> = []
+    let slot = b.items.len()
+    let valid = true
+    if !idx.compiled.is_empty() {
+        push_candidate(mut b,s,id,idx.drill)
+        valid = candidate_allowed(b,idx.compiled[0],slot)
+    }
+    let target = rect_of(test_prim.bb, std.num.max(idx.reach,s.trace.clearance))
     let candidates = kicad_geom.query(idx.tree,target)
     if idx.entries.len() > idx.base {
         for i in kicad_geom.query(idx.delta,target) { candidates.push(i) }
@@ -144,28 +158,43 @@ priv fn blockers(mut g: pcbnew.geom.Geo, idx: BoardIndex, s: Segment) -> Vec<u64
     for i in candidates {
         if i < idx.base && idx.shadowed.contains(idx.entries[i].item) { continue }
         let e = idx.entries[i]
-        if (e.layers & s.trace.layers) == 0 || (e.net > 0 && e.net == s.trace.net) { continue }
+        if (e.layers & s.trace.layers) == 0 { continue }
+        if idx.compiled.is_empty() && e.net > 0 && e.net == s.trace.net { continue }
         if (via && !e.vias) || (!via && !e.tracks) { continue }
-        let gap = std.num.max(s.trace.clearance, e.gap)
-        let hit = pcbnew.geom.prim_gap(g, test_prim, g.prims[e.prim], gap)
-        if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push(i) }
+        let gap = if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
+                  else { candidate_gap(b,idx.compiled[0],slot,e,s.trace.clearance) }
+        if gap < 0 { continue }
+        let hit = pcbnew.geom.prim_gap(b.geo, test_prim, b.geo.prims[e.prim], gap)
+        if hit.d <= 0.0 || hit.d < gap.to_f64() { found.push((i,gap)) }
     }
-    let _discard = g.prims.pop() ?? test_prim
-    while g.pts.len() > at { let _ = g.pts.pop() ?? pcbnew.geom.pt(0,0) }
-    move found
+    if !idx.compiled.is_empty() {
+        let _ = try b.items.pop()
+        if via {
+            let _ = try b.vias.pop()
+            if idx.drill > 0 { let _ = try b.geo.prims.pop() }
+        }
+    }
+    let _discard = b.geo.prims.pop() ?? test_prim
+    while b.geo.pts.len() > at { let _ = b.geo.pts.pop() ?? pcbnew.geom.pt(0,0) }
+    if valid { .Some(move found) } else { .None }
 }
 
 pub fn board_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>) -> Vec<u64> {
+    checked_hits(mut b,idx,path) ?? []
+}
+
+priv fn checked_hits(mut b: pcbnew.board.Board, idx: BoardIndex, path: Vec<Segment>) -> Option<Vec<u64>> {
     let seen: Set<u64> = Set.new()
     let hits: Vec<u64> = []
     for s in path {
-        for i in blockers(mut b.geo, idx, s) {
-            let owner = idx.entries[i].item
+        let .Some(found) = blockers(mut b,idx,s) else { return .None }
+        for hit in found {
+            let owner = idx.entries[hit.0].item
             if seen.insert(owner) { hits.push(owner) }
         }
     }
     hits.sort()
-    move hits
+    .Some(move hits)
 }
 
 // Refine only around actual hits. A filled shape supplies a conservative
@@ -181,7 +210,9 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
         let blocked = false
         let added = false
         for s in path {
-            for i in blockers(mut b.geo, idx, s) {
+            let .Some(found) = blockers(mut b,idx,s) else { return .None }
+            for hit in found {
+                let i = hit.0
                 blocked = true
                 if !seen.insert(i) { continue }
                 added = true
@@ -191,7 +222,7 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
                 let guard = Guard { actor_id: "", layers: e.layers,
                     area: Area { min_x: box.x0, min_y: box.y0, max_x: box.x1, max_y: box.y1 } }
                 let .Some(proxy) = fence(guard) else { return .None }
-                proxy.trace.clearance = e.gap
+                proxy.trace.clearance = hit.1
                 proxies.push(proxy)
             }
         }
@@ -204,6 +235,9 @@ pub fn board_walk(mut b: pcbnew.board.Board, idx: BoardIndex, c: Connection,
 @derive(std.Json)
 priv struct BoardQuery {
     priv net: str,
+    priv rules: str = "",
+    priv project: str = "",
+    priv drill: i64 = 0,
     priv path: Vec<Segment>,
     priv copper: i64,
     priv edge: i64,
@@ -226,6 +260,7 @@ pub struct Snapshot {
     priv board: pcbnew.board.Board,
     priv index: BoardIndex,
     priv limits: BoardLimits,
+    priv configured: Vec<RuleBoard> = [],
 }
 
 pub fn snapshot(move board: pcbnew.board.Board) -> Snapshot {
@@ -238,6 +273,14 @@ pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Opti
     let q = std.json.decode<BoardQuery>(input)?
     if !valid_query(q) { return .None }
     let limits = limits_of(q)
+    if !q.rules.is_empty() || !q.project.is_empty() || q.drill > 0 {
+        if snap.configured.is_empty() || snap.configured[0].rules != q.rules ||
+           snap.configured[0].project != q.project || snap.configured[0].index.drill != q.drill || snap.configured[0].index.limits != limits {
+            let .Some(state) = configure(snap.board,q) else { return .None }
+            snap.configured = [move state]
+        }
+        return configured_preview(mut snap.configured[0],walk_mode,move q)
+    }
     if snap.limits != limits {
         snap.index = board_index(snap.board, limits)
         snap.limits = limits
@@ -254,13 +297,17 @@ priv fn limits_of(q: BoardQuery) -> BoardLimits {
 pub fn board_preview(mut b: pcbnew.board.Board, walk_mode: bool, input: str) -> Option<str> fails { std.json.Bad } {
     let q = std.json.decode<BoardQuery>(input)?
     if !valid_query(q) { return .None }
+    if !q.rules.is_empty() || !q.project.is_empty() || q.drill > 0 {
+        let .Some(state) = configure(b,q) else { return .None }
+        return configured_preview(mut state,walk_mode,move q)
+    }
     let idx = board_index(b, limits_of(q))
     query_shape(mut b, idx, walk_mode, move q)
 }
 
 priv fn valid_query(q: BoardQuery) -> bool {
     if q.path.is_empty() || !valid_segments(q.path) { return false }
-    for n in [q.copper, q.edge, q.hole, q.margin] {
+    for n in [q.copper, q.edge, q.hole, q.margin, q.drill] {
         if n < 0 || n > 1000000000 { return false }
     }
     if q.budget > 512 { return false }
@@ -289,7 +336,8 @@ priv fn query_shape(mut b: pcbnew.board.Board, idx: BoardIndex, walk_mode: bool,
         return .Some(std.json.encode(board_walk(mut b,idx,c,guards,q.margin,q.budget)))
     }
     let result: Vec<BoardHit> = []
-    for i in board_hits(mut b,idx,q.path) {
+    let .Some(hits) = checked_hits(mut b,idx,q.path) else { return .None }
+    for i in hits {
         result.push(BoardHit { item: i, uuid: b.items[i].uuid.clone() })
     }
     .Some(std.json.encode(result))
