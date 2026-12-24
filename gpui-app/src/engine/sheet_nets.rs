@@ -16,6 +16,8 @@ pub(super) struct SheetNets {
     pins: HashMap<String, usize>,
     /// Each bus and its labels, with the nets in it.
     pub(super) buses: Vec<(Vec<u64>, Vec<String>)>,
+    /// The nets in each of those as the sheet's labels have them.
+    inside: Vec<Vec<String>>,
     /// What each of those is called, on its sheet and in the project.
     bus_names: Vec<[String; 2]>,
     /// Each bus entry with its net.
@@ -24,6 +26,13 @@ pub(super) struct SheetNets {
     pub(super) sheet_pins: HashMap<(u64, u64), (Vec<String>, bool)>,
     /// The classes that labels on this sheet give to nets.
     pub(super) flags: Vec<(String, String)>,
+}
+
+impl SheetNets {
+    /// The nets in a bus, as a label on this sheet would name them.
+    pub(super) fn inside(&self, bus: u64) -> Vec<String> {
+        self.buses.iter().position(|b| b.0.contains(&bus)).map_or(vec![], |i| self.inside[i].clone())
+    }
 }
 
 /// Every symbol as it is in one copy only, so that a wire has one net and not one for each copy.
@@ -219,7 +228,7 @@ fn one_each<'a>(sheet: &'a SheetConnectivity, project: Option<&Project>) -> Hash
 }
 
 impl Doc {
-    fn sheet_nets(&mut self) -> R<&SheetNets> {
+    pub(super) fn sheet_nets(&mut self) -> R<&SheetNets> {
         let file = self.folder.join(format!("{}.kicad_sch", self.project));
         let stamps = |dir: Option<&Path>| -> Vec<Option<Stamp>> {
             let files = dir.and_then(|d| d.read_dir().ok()).into_iter().flatten().flatten().map(|f| f.path());
@@ -276,7 +285,9 @@ impl Doc {
         };
         for (uuids, name) in buses.named {
             let ids = uuids.iter().filter_map(|u| id(u)).collect();
-            let inside: Vec<String> = members(&name, &aliases).into_iter().map(net).collect();
+            let own = members(&name, &aliases);
+            found.inside.push(own.clone());
+            let inside: Vec<String> = own.into_iter().map(net).collect();
             // Pins are the ones that are not known as items.
             let pins = uuids.iter().filter(|u| id(u).is_none()).filter_map(|u| uuid_words(u));
             found.sheet_pins.extend(pins.map(|p| (p, (inside.clone(), true))));

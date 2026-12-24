@@ -130,8 +130,8 @@ impl Doc {
                 if shaped {
                     outline(&mut n).ok_or("A rectangle has no corners")?;
                 }
-                if !quarter && matches!(n.key(), "gr_text_box" | "image" | "dimension" | "table") {
-                    return Err("Text boxes, pictures, dimensions and tables only turn by 90 degrees".into());
+                if !quarter && matches!(n.key(), "gr_text_box" | "dimension" | "table") {
+                    return Err("Text boxes, dimensions and tables only turn by 90 degrees".into());
                 }
                 if copy {
                     placement::renew(&mut n);
@@ -146,8 +146,14 @@ impl Doc {
                     }
                 }
                 let key = uuid_words(&super::board_edits::identity(&n).ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
-                places.push((key, at, place));
-                if copy || shaped {
+                // The engine leaves a picture's own angle alone.
+                let pictured = pictures::is(&n) && place.degrees != 0.;
+                if pictured {
+                    let about = place.about.map_or(at, |c| [c[0] - place.delta[0], c[1] - place.delta[1]]);
+                    pictures::turn(&mut n, about, place.degrees)?;
+                }
+                places.push((key, at, place, pictured));
+                if copy || shaped || pictured {
                     batch.put.push(n);
                 }
             }
@@ -162,13 +168,13 @@ impl Doc {
                 let text = n.compact();
                 status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
             }
-            for &((hi, lo), at, place) in &places {
+            for &((hi, lo), at, place, turned) in &places {
                 let [dx, dy] = [units(place.delta[0])?, units(place.delta[1])?];
                 if (dx, dy) != (0, 0) {
                     status("move", unsafe { a.kb_tx_move(self.h, tx, hi, lo, dx, dy) })?;
                 }
                 let turn = units(place.degrees)? % 360_000_000;
-                if turn != 0 {
+                if turn != 0 && !turned {
                     let [x, y] = place.about.unwrap_or([at[0] + place.delta[0], at[1] + place.delta[1]]);
                     status("turn", unsafe { a.kb_tx_rotate(self.h, tx, hi, lo, turn, units(x)?, units(y)?) })?;
                 }

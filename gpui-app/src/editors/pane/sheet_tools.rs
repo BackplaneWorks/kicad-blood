@@ -27,7 +27,7 @@ impl KicadBloodPane {
         self.ask(Ask::SheetName, "");
         Ok(())
     }
-    fn schematic_only(&mut self) -> Result<(), String> {
+    pub(super) fn schematic_only(&mut self) -> Result<(), String> {
         self.sheet()?;
         if self.mode() == EditorMode::Schematic { Ok(()) } else { Err("Open a schematic first".into()) }
     }

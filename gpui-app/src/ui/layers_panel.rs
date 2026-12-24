@@ -238,6 +238,7 @@ pub fn objects(board: bool, veiled: u16) -> Vec<ObjectVisibility> {
         ("References", class::REFERENCES),
         ("Values", class::VALUES),
         ("Footprint text", class::TEXT),
+        ("Pictures", class::IMAGES),
         ("Ratsnest", class::RATSNEST),
         ("DRC markers", class::MARKERS),
     ];

@@ -59,6 +59,8 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::CutCorners { ids, .. }
         | Edit::BreakWires { ids, .. }
         | Edit::Autoplace { ids }
+        | Edit::ChangeText { ids, .. }
+        | Edit::SwapPlaces { ids }
         | Edit::PutTogether { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
@@ -71,12 +73,14 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Junction { at }
         | Edit::NoConnect { at }
         | Edit::Label { at, .. }
+        | Edit::BusEntry { at, .. }
         | Edit::SheetPin { at, .. }
         | Edit::Text { at, .. } => (vec![], vec![*at]),
         Edit::Plate { ends, .. } => (vec![], ends.to_vec()),
         Edit::Sheet { at, size, .. } => (vec![], vec![*at, [at[0] + size[0], at[1] + size[1]]]),
         Edit::SheetPins { id, .. } => (vec![*id], vec![]),
         Edit::Paste { to, .. } => (vec![], vec![*to]),
+        Edit::Unfold { at, label, points, .. } => (vec![], [*at, *label].into_iter().chain(points.iter().copied()).collect()),
         Edit::Wire { points, .. } | Edit::Zone { points, .. } => (vec![], points.clone()),
         Edit::Route { legs, vias, .. } => {
             (vec![], legs.iter().flat_map(|l| l.points.iter().copied()).chain(vias.iter().copied()).collect())

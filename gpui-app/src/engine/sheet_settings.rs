@@ -321,6 +321,9 @@ impl Doc {
         if n.key() == "table" {
             return plates::properties(n).into_iter().map(|(k, v)| (k, v, true)).collect();
         }
+        if pictures::is(n) {
+            return pictures::properties(n).into_iter().map(|(k, v)| (k, v, true)).collect();
+        }
         let mut all = settings(n, units, styles);
         if n.key() == "rule_area" && let Some(line) = n.get("polyline") {
             all.extend(settings(line, units, styles));
@@ -368,7 +371,7 @@ impl Doc {
             && change(line, key, value, 1, 1)? {
             return Ok(());
         }
-        if n.key() == "table" && plates::set(n, key, value)? {
+        if pictures::set(n, key, value)? || n.key() == "table" && plates::set(n, key, value)? {
             return Ok(());
         }
         if n.key() == "symbol" && key == "Reference" {
@@ -399,7 +402,7 @@ impl Doc {
         }
         let t = self.get(id)?;
         let n = self.expression(t)?;
-        if n.all("property").any(|p| p.arg(0) == key) {
+        if n.all("property").any(|p| p.arg(0) == key) || key == "Angle" && pictures::is(&n) {
             return Ok(None);
         }
         let at = [mm(t.at_x) as f64, mm(t.at_y) as f64];
@@ -429,7 +432,7 @@ impl Doc {
 /// Whether the item has a place to set, and an angle.
 pub(super) fn free(n: &Sexpr) -> (bool, bool) {
     let turns = matches!(n.key(), "symbol" | "label" | "global_label" | "hierarchical_label" | "text" | "netclass_flag" | "directive_label");
-    (turns || matches!(n.key(), "sheet" | "junction" | "no_connect"), turns)
+    (turns || matches!(n.key(), "sheet" | "junction" | "no_connect" | "image"), turns)
 }
 
 #[cfg(test)]

@@ -615,7 +615,19 @@ for each preview in a drag. Discard a refused preview.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.
-  The nearest stationary junction stays fixed. For a loose microvia column or a generated stack,
+  The nearest stationary junction stays fixed.
+- **Shove during a via drag.** Use
+  `preview_via_shove(mut snap, seed, cursor, project, rules)` for a
+  single via with optional straight leads. It tries the ordinary drag
+  first. A blocked through via without post-machining can push movable
+  tracks on other nets away from the landing. It can also displace one
+  unmachined through via with a uniform diameter and the same drill,
+  including its attached straight tracks. The displaced via keeps its
+  UUID and appears in `plan.companions`. The preview includes all
+  replacement segments in the same `ViaDrag`. It rejects an overlap
+  between displaced copper and the new leads. A conflict along a lead
+  alone cannot trigger a shove.
+- **Drag a stack.** For a loose microvia column or a generated stack,
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
   trace moves once. Generated stacks also translate their origin. For a
@@ -624,7 +636,7 @@ for each preview in a drag. Discard a refused preview.
   extend at the saved pitch along the last direction, or along positive X
   from the origin when fewer than two points are stored. The edit preserves
   implicit points and the UUID of each connecting track. Select
-  the stack by any member via. Both functions return `Option<ViaDrag>`.
+  the stack by any member via. All three functions return `Option<ViaDrag>`.
 - **Commit the via preview.** Supply one fresh UUID per segment in
   `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
   Existing via UUIDs and attributes survive the position edits.
@@ -647,7 +659,7 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Shoving other nets during this gesture remains open.
+Stack drags cannot shove. Moving several blocking vias remains open.
 
 ## Replaying router fixtures
 
@@ -709,7 +721,9 @@ Append `--stdout` to either fanout invocation to emit the refilled
 board bytes after the error and undo checks succeed. The Linux helper
 passes that stream through an anonymous seekable buffer to the native
 KiCad board loader. Supply the optional shove JSON as one more argument
-after the base path.
+after the base path. Pass `via-shove` there to require a via drag that
+displaces at least one track on another net. Use `via-push-via` to require
+a displaced via.
 
 ```sh
 blood build router_probe.fanout.main -o "$TMPDIR/fanout"

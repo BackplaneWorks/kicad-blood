@@ -1,0 +1,134 @@
+namespace pcbnew.drc
+
+/// The middles of a search tree's boxes lie within these.
+priv fn tree_bounds(s: State, b: pcbnew.board.Board, layer: u64) -> pcbnew.geom.Box2 {
+    let out = pcbnew.geom.box_empty()
+    let seen = false
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.shapes.is_empty() || !pcbnew.board.has(it.layers | on_mask(b, i), layer) { continue }
+        if (it.kind == .Zone && b.zones[it.sub].rule_area) || (it.kind == .Field && hidden_text(b, i)) { continue }
+        // Middles lie inside the item's box, so most items cannot widen the bounds.
+        if seen && it.bb.x0 >= out.x0 && it.bb.x1 <= out.x1 && it.bb.y0 >= out.y0 && it.bb.y1 <= out.y1 { continue }
+        for leaf in item_leaves(s, b, i, layer) {
+            out = pcbnew.geom.box_add(out, middle(leaf.bb), 0)
+            seen = true
+        }
+    }
+    out
+}
+
+priv fn middle(bb: pcbnew.geom.Box2) -> pcbnew.geom.P { pcbnew.geom.pt(bb.x0 / 2 + bb.x1 / 2, bb.y0 / 2 + bb.y1 / 2) }
+
+/// The pieces of an item in the tree of a layer. The hole of a pad is one more on each.
+priv fn item_leaves(s: State, b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<pcbnew.parts.Leaf> {
+    let out = pcbnew.parts.leaves(b, i, face(s, b, i, layer), false, if layer is 1 | 3 { extra_of(s, b, i) } else { 0 })
+    if b.items[i].kind == .Pad && b.items[i].hole.len > 0 {
+        let more = pcbnew.parts.leaves(b, i, b.items[i].hole, true)
+        for leaf in move more { out.push(move leaf) }
+    }
+    move out
+}
+
+priv fn curve_order(leaves: [pcbnew.parts.Leaf], bounds: pcbnew.geom.Box2) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..leaves.len() {
+        let p = middle(leaves[k].bb)
+        out.push((hilbert_distance(edge_axis(p.x, bounds.x0, bounds.x1), edge_axis(p.y, bounds.y0, bounds.y1)), k))
+    }
+    out.sort_by { a, z => a.0.cmp(z.0).then(a.1.cmp(z.1)) }
+    move out
+}
+
+/// Where KiCad reports silkscreen item `i` on layer `first` against item `j` on layer `l`.
+priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l: u64, reach: i64, silk_box: pcbnew.geom.Box2, other_box: pcbnew.geom.Box2) -> Option<pcbnew.geom.P> {
+    let left = item_leaves(s, b, i, first)
+    let right = item_leaves(s, b, j, l)
+    let o = b.items[j]
+    let drilled = o.kind == .Via && !pcbnew.board.has(b.vias[o.sub].open, if first == 5 { 1 } else { 3 })
+    let bore = if drilled { pcbnew.parts.leaves(b, j, o.hole, true) } else { [] }
+    let near = std.num.max(s.far.silk, reach)
+    let x = curve_order(left, silk_box)
+    let y = curve_order(right, other_box)
+    if first != l {
+        for p in x { for q in y {
+            if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(left[p.1].bb, near), right[q.1].bb) { continue }
+            let hit = if drilled { pcbnew.parts.leaf_touch(left[p.1], bore[0], reach) } else { pcbnew.parts.leaf_touch(left[p.1], right[q.1], reach) }
+            if hit is .Some(at) { return .Some(at) }
+        } }
+        return .None
+    }
+    // Two silkscreen items look for each other, and the one with the lower identifier leads in the comparison.
+    let m: u64 = 0
+    let n: u64 = 0
+    while m < x.len() || n < y.len() {
+        if n == y.len() || (m < x.len() && x[m].0 <= y[n].0) {
+            for q in y { if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) { return .Some(at) } }
+            m += 1
+        } else {
+            for p in x { if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) { return .Some(at) } }
+            n += 1
+        }
+    }
+    .None
+}
+
+/// Move silkscreen markers to where KiCad has them.
+priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
+    let on: Vec<u64> = []
+    let layers: Vec<u64> = []
+    for i in 0..found.len() {
+        let v = found[i]
+        if !(v.kind == "silk_overlap" || v.kind == "silk_over_copper") || v.items.len() != 2 || v.layer >= 64 { continue }
+        if b.items[v.items[0]].plotted_annotation || b.items[v.items[1]].plotted_annotation { continue }
+        on.push(i)
+        for l in [silk_side(b, v), v.layer] { if !layers.contains(l) { layers.push(l) } }
+    }
+    if on.is_empty() { return }
+    let boxes = std.tasks.par_map_dynamic(layers, 1, |l: u64| -> pcbnew.geom.Box2 { tree_bounds(s, b, l) })
+    let rows: [Violation] = found
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
+        let v = rows[i]
+        let first = silk_side(b, v)
+        let x = boxes[layers.index_of(first) ?? 0]
+        let y = boxes[layers.index_of(v.layer) ?? 0]
+        silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), x, y) ?? v.at
+    })
+    for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
+}
+
+/// The silkscreen a marker belongs to.
+priv fn silk_side(b: pcbnew.board.Board, v: Violation) -> u64 {
+    for l in BACK_SIDE { if l == v.layer && !(l is 25 | 27) { return 7 } }
+    if (v.layer is 25 | 27) && !pcbnew.board.has(b.items[v.items[0]].layers, 5) { 7 } else { 5 }
+}
+
+/// An exclusion goes by the place of its marker, so it is looked up again.
+priv fn move_marker(mut found: Vec<Violation>, b: pcbnew.board.Board, i: u64, at: pcbnew.geom.P) {
+    found[i].at = at
+    if !b.setup.exclusions.is_empty() {
+        let skip = excluded(b, found[i])
+        found[i].excluded = skip
+    }
+}
+
+/// Move the markers of bridged solder mask halfway between the two pieces of copper.
+priv fn settle_bridges(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
+    let on: Vec<u64> = []
+    for i in 0..found.len() { if found[i].kind == "solder_mask_bridge" && found[i].items.len() >= 2 { on.push(i) } }
+    if on.is_empty() { return }
+    let rows: [Violation] = found
+    let spots = std.tasks.par_map_dynamic(on, 16, |i: u64| -> pcbnew.geom.P {
+        let v = rows[i]
+        let x = v.items[v.items.len() - 2]
+        let y = v.items[v.items.len() - 1]
+        if b.items[y].uuid < b.items[x].uuid {
+            let z = x
+            x = y
+            y = z
+        }
+        let l: u64 = if v.layer == 1 { 0 } else { 2 }
+        pcbnew.parts.between(b, x, face(s, b, x, l), y, face(s, b, y, l)) ?? b.items[x].at
+    })
+    for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
+}

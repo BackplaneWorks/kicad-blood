@@ -274,7 +274,22 @@ pub enum Edit {
     Wire { points: Vec<XY>, bus: bool },
     Junction { at: XY },
     NoConnect { at: XY },
-    Label { at: XY, text: String, kind: LabelKind },
+    Label {
+        at: XY,
+        text: String,
+        kind: LabelKind,
+        /// Where it points: 0 right, 90 up.
+        #[serde(default)]
+        turn: f64,
+    },
+    /// The short slanted line that joins a wire to a bus.
+    BusEntry { at: XY, size: XY },
+    /// An entry on a bus with a wire and the label of one of its nets.
+    Unfold { at: XY, size: XY, net: String, label: XY, turn: f64, points: Vec<XY> },
+    /// Labels, class flags and texts as another kind of these. A text box's label starts on `grid`.
+    ChangeText { ids: Vec<u64>, to: Becomes, grid: f64 },
+    /// Items in each other's places, in this order.
+    SwapPlaces { ids: Vec<u64> },
     Route {
         legs: Vec<Leg>,
         vias: Vec<XY>,
@@ -412,6 +427,24 @@ pub enum GraphicKind {
     Poly,
 }
 
+/// What a label or text on a sheet can be changed to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Becomes {
+    Label(LabelKind),
+    Text,
+    TextBox,
+}
+/// The size of a bus entry: right and down, and a quarter turn on for each 90 degrees.
+pub fn bus_entry(turn: f64) -> XY {
+    match (turn / 90.).round().rem_euclid(4.) as i64 {
+        1 => [2.54, -2.54],
+        2 => [-2.54, -2.54],
+        3 => [-2.54, 2.54],
+        _ => [2.54, 2.54],
+    }
+}
+
 /// What holds text on a board, besides a text by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -455,6 +488,9 @@ pub enum Mode {
     /// With its text, which a table only keeps for the others.
     Plate(Plate, String),
     Label { text: String, kind: LabelKind },
+    BusEntry,
+    /// A wire out of the bus at `at` for one of its nets, whose label goes where the first click is.
+    Unfold { net: String, at: XY, label: Option<XY> },
     Sheet { name: String, file: String },
     /// The pins still to be placed on a sheet, with their shapes.
     SheetPin { left: Vec<(String, String)> },
@@ -754,7 +790,12 @@ pub fn repeated(edit: &Edit) -> Option<Edit> {
         Edit::Wire { points, bus } => Edit::Wire { points: points.iter().map(down).collect(), bus: *bus },
         Edit::Junction { at } => Edit::Junction { at: down(at) },
         Edit::NoConnect { at } => Edit::NoConnect { at: down(at) },
-        Edit::Label { at, text, kind } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind },
+        Edit::Label { at, text, kind, turn } => Edit::Label { at: down(at), text: counted_on(text), kind: *kind, turn: *turn },
+        Edit::BusEntry { at, size } => Edit::BusEntry { at: down(at), size: *size },
+        Edit::Unfold { at, size, net, label, turn, .. } => {
+            // The wire follows by itself; the entry and its label are what one repeats.
+            Edit::Unfold { at: down(at), size: *size, net: counted_on(net), label: down(label), turn: *turn, points: vec![] }
+        }
         Edit::Text { layer, at, text, height, pen } => Edit::Text { layer: layer.clone(), at: down(at), text: text.clone(), height: *height, pen: *pen },
         // This one follows the cursor.
         Edit::PlaceSymbol { .. } => edit.clone(),
@@ -851,6 +892,15 @@ impl Tools {
         self.pair_lead = None;
         self.tuned = None;
         self.part = Part::default();
+        // A label does not start out turned as the last part was.
+        let sort = |m: &Mode| match m {
+            Mode::Label { .. } | Mode::Unfold { .. } => 1,
+            Mode::BusEntry => 2,
+            _ => 0,
+        };
+        if sort(&mode) != sort(&self.mode) {
+            self.angle = 0.;
+        }
         self.mode = mode;
     }
 
@@ -953,7 +1003,7 @@ impl Tools {
     }
     /// `R`: turn the part being placed, otherwise the selection about `center` (or the cursor).
     pub fn rotate(&mut self, degrees: f64, center: Option<XY>, doc: &mut dyn Picker) -> Vec<Edit> {
-        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_)) {
+        if matches!(self.mode, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. } | Mode::PlaceFootprint(_) | Mode::Label { .. } | Mode::BusEntry | Mode::Unfold { .. }) {
             self.angle = (self.angle + degrees).rem_euclid(360.);
             return vec![];
         }
@@ -985,6 +1035,13 @@ impl Tools {
         match &mut self.phase {
             Phase::Path { points } => {
                 points.pop();
+                // The label stays on the wire, and comes loose with its last vertex.
+                if let Mode::Unfold { label, .. } = &mut self.mode {
+                    *label = label.filter(|l| points[1.min(points.len())..].contains(l)).or(points.last().copied()).filter(|_| points.len() > 1);
+                    if label.is_none() {
+                        points.clear();
+                    }
+                }
                 if points.is_empty() {
                     self.phase = Phase::Idle;
                 }
@@ -1314,6 +1371,14 @@ impl Tools {
                 };
                 vec![]
             }
+            Mode::Unfold { net, at: from, label } => {
+                if !matches!(self.phase, Phase::Path { .. }) || label.is_none() {
+                    self.phase = Phase::Path { points: vec![self.out_of(from)] };
+                    self.mode = Mode::Unfold { net, at: from, label: Some(at) };
+                }
+                self.add_vertex(at);
+                if doc.connects(at) { self.finish() } else { vec![] }
+            }
             Mode::Wire { .. } => {
                 let started = matches!(self.phase, Phase::Path { .. });
                 self.add_vertex(at);
@@ -1478,6 +1543,7 @@ impl Tools {
             }],
             Mode::Junction
             | Mode::NoConnect
+            | Mode::BusEntry
             | Mode::Text(_)
             | Mode::Label { .. }
             | Mode::PlaceSymbol(_)
@@ -1491,7 +1557,9 @@ impl Tools {
             Mode::Junction => Edit::Junction { at },
             Mode::NoConnect => Edit::NoConnect { at },
             Mode::Text(text) => Edit::Text { layer: self.layer.clone(), at, text, height: self.text_height, pen: Some(self.pen()) },
-            Mode::Label { text, kind } => Edit::Label { at, text, kind },
+            Mode::BusEntry => Edit::BusEntry { at, size: bus_entry(self.angle) },
+            Mode::Label { text, kind } => Edit::Label { at, text, kind, turn: self.angle },
+            Mode::Unfold { net, .. } => Edit::Label { at, text: net, kind: LabelKind::Local, turn: self.angle },
             Mode::PlaceSymbol(lib_id) => Edit::PlaceSymbol { lib_id, at, angle: self.angle, numbers: None, part: self.part.clone() },
             Mode::PlaceUnit { like, unit, .. } => Edit::PlaceUnit { like, unit, at, angle: self.angle },
             Mode::PlaceFootprint(lib_id) => Edit::PlaceFootprint { lib_id, at, angle: self.angle },
@@ -1593,7 +1661,7 @@ impl Tools {
     }
 
     fn add_vertex(&mut self, at: XY) {
-        let ortho = matches!(self.mode, Mode::Wire { .. });
+        let ortho = matches!(self.mode, Mode::Wire { .. } | Mode::Unfold { .. });
         let flip = self.straight_first;
         if let Phase::Path { points } = &mut self.phase {
             let last = *points.last().expect("a path has a start");
@@ -1607,6 +1675,12 @@ impl Tools {
         }
     }
 
+    /// Where the entry on a bus at `at` ends, which is on the side of the cursor.
+    fn out_of(&self, at: XY) -> XY {
+        let [x, y] = sub(self.cursor, at);
+        [at[0] + if x < 0. { -2.54 } else { 2.54 }, at[1] + if y < 0. { -2.54 } else { 2.54 }]
+    }
+
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
         if self.each.is_some() {
@@ -1614,6 +1688,12 @@ impl Tools {
             return vec![];
         }
         match (std::mem::replace(&mut self.phase, Phase::Idle), &self.mode) {
+            (Phase::Path { points }, Mode::Unfold { net, at, label: Some(label) }) => {
+                let done = Edit::Unfold { at: *at, size: sub(points[0], *at), net: net.clone(), label: *label, turn: self.angle, points: simplify(&points) };
+                // The next wire starts wherever it is clicked.
+                self.mode = Mode::Wire { bus: false };
+                vec![done]
+            }
             (Phase::Path { points }, Mode::Wire { bus }) => {
                 let points = simplify(&points);
                 if points.len() < 2 { vec![] } else { vec![Edit::Wire { points, bus: *bus }] }
@@ -1727,6 +1807,18 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
+            Phase::Idle | Phase::Path { .. } if self.seen && matches!(self.mode, Mode::Unfold { .. }) => {
+                let Mode::Unfold { at, label, .. } = &self.mode else { return vec![] };
+                let (mut path, label) = match (&self.phase, label) {
+                    (Phase::Path { points }, Some(label)) => (points.clone(), *label),
+                    _ => (vec![self.out_of(*at)], self.cursor),
+                };
+                path.extend(elbow90(*path.last().expect("it has a start"), self.cursor, self.straight_first));
+                path.insert(0, *at);
+                let mut out = run(&path, 0.1524, color("Wires"));
+                out.extend(self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, label), color: (i.color & !0xff) | 0xb0, ..*i }));
+                out
+            }
             Phase::Idle if self.seen && !self.ghost.is_empty() && self.placing(self.cursor).is_some() => {
                 self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, self.cursor), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
             }

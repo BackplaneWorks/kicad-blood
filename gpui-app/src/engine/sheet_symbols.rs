@@ -140,7 +140,7 @@ impl Doc {
         Ok(Batch { put: one.into(), ..Batch::default() })
     }
     /// The height of new letters, in mm.
-    fn letter(&self) -> f64 {
+    pub(super) fn letter(&self) -> f64 {
         let project = fs::read(self.folder.join(format!("{}.kicad_pro", self.copy().0))).ok();
         let project: Value = project.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         project["schematic"]["drawing"]["default_text_size"].as_f64().filter(|v| *v > 0.).unwrap_or(50.) * 0.0254

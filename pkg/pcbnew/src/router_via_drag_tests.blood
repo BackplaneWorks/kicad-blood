@@ -612,3 +612,85 @@ test "staggered bridge refuses off-centre overlap and a tap below the project mi
     let relaxed = strict.replace("0.15","0.1")
     assert preview_stack_drag(mut snap,0,target,relaxed,"").is_some()
 }
+
+test "via shove moves a foreign back track and a front lead with one undo" {
+    let cross = r#"(segment (start 4 -4) (end 4 8) (width 0.2) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000004"))"#
+    let lead = r#"(segment (start 1 1) (end -1 1) (width 0.2) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))"#
+    let src = via_fixture("${lead}${cross}")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(4000000,1000000)
+    let project = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.2}}}}"#
+    assert preview_via_drag(mut snap,0,p,project,"",true).is_none()
+    let .Some(plan) = preview_via_shove(mut snap,0,p,project,"") else { assert false; return }
+    assert snap.configured[0].index.moving.is_empty()
+    assert plan.tracks.removed.len() == 2
+    let ids: Vec<str> = []
+    for i in 0..plan.tracks.changed.len() {
+        ids.push("20000000-0000-4000-8000-00000000000${i}")
+    }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let lease = pcbnew.coedit.RegionLease { lease_id:"remote",actor_id:"human",
+        bbox:pcbnew.coedit.BBoxNm.from_rect(3900000,7900000,4100000,8100000),held_uuids:[] }
+    assert reg.acquire(lease)
+    assert via_drag_delta(snap,plan,"bot",0,ids,reg).is_none()
+    assert reg.release("remote")
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    let back: u64 = 0
+    for it in after.items {
+        if it.kind == .Via { assert it.at == plane(p); continue }
+        if it.layers == 4 {
+            assert after.nets[it.net].name == "B"
+            assert pcbnew.geom.point_seg(plane(p),it.at,it.end).d >= 360000000000.0
+            back += 1
+        } else { assert it.at == plane(p) || it.end == plane(p) }
+    }
+    assert back >= 3
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+    let locked = pcbnew.board.parse(src.replace("(segment (start 4","(segment (locked yes) (start 4"))?
+    let fixed = snapshot(move locked)
+    assert preview_via_shove(mut fixed,0,p,project,"").is_none()
+    assert fixed.configured[0].index.moving.is_empty()
+    assert preview_via_drag(mut fixed,0,pt(2000000,1000000),project,"",true).is_some()
+}
+
+test "via shove retains both drills and moves the blocking via's attached lead" {
+    let other = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))"#
+    let lead = r#"(segment (start 5 5) (end 5 2) (width 0.2) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000008"))"#
+    let p = pt(5000000,5400000)
+    for extra in [other.clone(),"${other}${lead}"] {
+        let src = via_fixture(extra)
+        let b = pcbnew.board.parse(src)?
+        let snap = snapshot(move b)
+        let .Some(plan) = preview_via_shove(mut snap,0,p,"","") else { assert false; return }
+        assert plan.companions.len() == 1
+        let ids: Vec<str> = []
+        for i in 0..plan.tracks.changed.len() { ids.push("20000000-0000-4000-8000-00000000000${i}") }
+        let reg = pcbnew.coedit.LeaseRegistry.new()
+        let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+        let doc = kicad_doc.open(src)?
+        assert commit_route(mut doc.doc,[],delta,0) == "OK"
+        let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+        assert after.vias.len() == 2 && after.items[0].at == plane(p)
+        assert after.items[1].uuid == "10000000-0000-4000-8000-000000000007"
+        assert pcbnew.geom.norm(after.items[1].at,plane(p)) >= 600000.0
+        assert after.vias[1].drill == 300000
+        if extra != other {
+            let attached = false
+            for it in after.items {
+                if it.kind == .Track && (it.at == after.items[1].at || it.end == after.items[1].at) { attached = true }
+            }
+            assert attached
+        }
+        assert kicad_doc.undo(mut doc.doc,"bot")
+        assert kicad_doc.render(doc)? == src
+    }
+    let mixed = pcbnew.board.parse(via_fixture(other.replace("(drill 0.3)","(drill 0.25)")))?
+    let snap = snapshot(move mixed)
+    assert preview_via_shove(mut snap,0,p,"","").is_none()
+    assert snap.configured[0].index.moving.is_empty()
+}

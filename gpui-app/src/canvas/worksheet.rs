@@ -1,4 +1,5 @@
 //! Drawing-sheet geometry lives outside the document's item and hit-test lists.
+use super::pictures::{Picture, Print, decode};
 use super::{Item, Scene, Shape, XY, text_width};
 use crate::editors::{page_settings::PageSettings, sexpr::Sexpr};
 use base64::Engine;
@@ -7,20 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Debug)]
 pub(crate) struct Template {
     root: Sexpr,
-    images: HashMap<usize, Arc<Bitmap>>,
-}
-
-#[derive(Debug)]
-struct Bitmap {
-    pixels: Arc<gpui::RenderImage>,
-    size: [u32; 2],
-    mm: XY,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Logo {
-    image: Arc<Bitmap>,
-    center: XY,
+    images: HashMap<usize, Arc<Print>>,
 }
 
 impl Template {
@@ -31,105 +19,21 @@ impl Template {
             .iter()
             .enumerate()
             .filter(|(_, n)| n.key() == "bitmap")
-            .filter_map(|(i, n)| Some((i, Arc::new(Bitmap::decode(n)?))))
+            .filter_map(|(i, n)| Some((i, Arc::new(logo(n)?))))
             .collect();
         Arc::new(Self { root, images })
     }
 }
 
-impl Bitmap {
-    fn decode(node: &Sexpr) -> Option<Self> {
-        let data: String = node
-            .get("data")?
-            .items()
-            .iter()
-            .skip(1)
-            .map(Sexpr::text)
-            .collect();
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .ok()?;
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 << 20);
-        reader.limits(limits);
-        let raw = reader.decode().ok()?;
-        let scale = node.get("scale").and_then(|v| v.num(0)).unwrap_or(1.);
-        if !scale.is_finite() || scale <= 0. || scale > 1000. {
-            return None;
-        }
-        let mm = [raw.width(), raw.height()].map(|n| n as f64 * scale * 25.4 / 300.);
-        let mut bgra = if raw.width().max(raw.height()) > 1024 {
-            raw.thumbnail(1024, 1024)
-        } else {
-            raw
-        }
-        .into_rgba8();
-        for p in bgra.pixels_mut() {
-            p.0.swap(0, 2);
-        }
-        let size = [bgra.width(), bgra.height()];
-        let pixels = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(bgra)]));
-        Some(Self { pixels, size, mm })
+/// A logo of the title block, which no layer hides.
+fn logo(node: &Sexpr) -> Option<Print> {
+    let data: String = node.get("data")?.items().iter().skip(1).map(Sexpr::text).collect();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let scale = node.get("scale").and_then(|v| v.num(0)).unwrap_or(1.);
+    if !scale.is_finite() || scale <= 0. || scale > 1000. {
+        return None;
     }
-}
-
-impl Logo {
-    fn bounds(&self, t: super::view::Transform) -> super::Rect {
-        let [x, y] = t.project(self.center);
-        let [w, h] = self.image.mm.map(|d| d * t.scale * 0.5);
-        [x - w, y - h, x + w, y + h]
-    }
-    pub(super) fn paint(
-        &self,
-        w: &mut gpui::Window,
-        t: super::view::Transform,
-        frame: super::Rect,
-    ) {
-        use gpui::{Bounds, point, px, size};
-        let [x, y, r, b] = self.bounds(t);
-        let [l, u, width, height] = frame;
-        if r <= l || b <= u || x >= l + width || y >= u + height {
-            return;
-        }
-        let bounds = Bounds::new(
-            point(px(x as f32), px(y as f32)),
-            size(px((r - x) as f32), px((b - y) as f32)),
-        );
-        let _ = w.paint_image(
-            bounds,
-            Default::default(),
-            self.image.pixels.clone(),
-            0,
-            false,
-        );
-    }
-    pub(super) fn raster(&self, surface: &mut image::RgbImage, t: super::view::Transform) {
-        let [l, u, r, b] = self.bounds(t);
-        let Some(bytes) = self.image.pixels.as_bytes(0) else {
-            return;
-        };
-        let [w, h] = self.image.size;
-        // Sample only the visible rectangle, even at maximum zoom.
-        for y in u.round() as u32..(b.round() as u32).min(surface.height()) {
-            let row = (((y as f64 + 0.5 - u) * h as f64 / (b - u)) as u32).min(h - 1);
-            for x in l.round() as u32..(r.round() as u32).min(surface.width()) {
-                let col = (((x as f64 + 0.5 - l) * w as f64 / (r - l)) as u32).min(w - 1);
-                let at = ((row * w + col) * 4) as usize;
-                let alpha = bytes[at + 3] as u32;
-                let pixel = surface.get_pixel_mut(x, y);
-                for k in 0..3 {
-                    pixel[k] =
-                        ((pixel[k] as u32 * (255 - alpha) + bytes[at + 2 - k] as u32 * alpha + 127)
-                            / 255) as u8;
-                }
-            }
-        }
-    }
+    Some(Print::new(decode(&bytes, 1024)?, scale, 0., 1.))
 }
 
 #[derive(Default, Clone, Debug)]
@@ -200,7 +104,7 @@ impl Scene {
 
 struct Drawing {
     ink: Vec<Item>,
-    logos: Vec<Logo>,
+    logos: Vec<Picture>,
     color: u32,
 }
 impl Drawing {
@@ -404,9 +308,10 @@ impl Layout {
                     else {
                         break;
                     };
-                    d.logos.push(Logo {
+                    d.logos.push(Picture {
+                        layer: i32::MIN,
                         center,
-                        image: image.clone(),
+                        print: image.clone(),
                     });
                 } else if n.key() == "polygon" {
                     let Some([x, y]) = pos("pos") else { break };
@@ -540,7 +445,7 @@ mod tests {
             let header = parse(r#"(title_block (title "Test"))"#).unwrap();
             doc.put_sections("Page settings", &[header]).unwrap();
             let changed = doc.scene().unwrap();
-            assert!(Arc::ptr_eq(&scene.logos[0].image, &changed.logos[0].image));
+            assert!(Arc::ptr_eq(&scene.logos[0].print, &changed.logos[0].print));
             doc.undo().unwrap();
             assert!(capture(&scene) == capture(&doc.scene().unwrap()));
         }
