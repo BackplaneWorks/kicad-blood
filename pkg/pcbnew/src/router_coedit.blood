@@ -107,16 +107,31 @@ pub fn plan_delta(actor_id: str, base_seq: u64, input: str, reg: pcbnew.coedit.L
             created = move path
         },
         "shove" => {
-            let hits = highlight(r.path, r.world)
-            let .Some(result) = shove(r.path, r.world, r.margin, r.budget) else { return .None }
-            for i in hits {
+            let .Some(result) = propagate(r.path, r.world, r.margin, r.budget) else { return .None }
+            let vias: Vec<u64> = []
+            for i in result.removed {
                 if i >= r.world_ids.len() { return .None }
+                if r.world[i].a == r.world[i].b {
+                    vias.push(i)
+                    continue
+                }
                 d.push_item(item_delta(r.world[i], r.world_ids[i], ""))
             }
-            // shove orders new tracks, unchanged world, then replacements.
             created = r.path.clone()
-            let start = r.path.len() + r.world.len() - hits.len()
-            for i in start..result.len() { created.push(result[i]) }
+            let next: u64 = 0
+            for s in result.added {
+                if s.a != s.b {
+                    created.push(s)
+                    continue
+                }
+                let i = vias[next]
+                next += 1
+                let old = item_delta(r.world[i],r.world_ids[i],"")
+                let edit = item_delta(s,r.world_ids[i],"(at ${coord(s.a)})")
+                edit.kind = "move_via"
+                edit.bbox = old.bbox.union(edit.bbox)
+                d.push_item(edit)
+            }
         },
         "diff-pair" => {
             let .Some(pair) = diff_pair(r.path, Point { x: r.dx, y: r.dy }, r.net, r.gap, r.world) else { return .None }
@@ -160,10 +175,17 @@ pub fn commit_route(mut doc: kicad_doc.Document, prior: Vec<pcbnew.coedit.Operat
     for item in d.deltas {
         let b = item.bbox
         boxes.push(kicad_doc.Region { x1: b.min_x, y1: b.min_y, x2: b.max_x, y2: b.max_y, layers: item.layer_mask })
-        if item.op == .Delete {
+        if item.kind == "move_via" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            let nodes = kicad_sexpr.parse(text) ?? []
+            if nodes.len() < 3 || token(text,nodes[1]) != "via" || kicad_sexpr.child(text,nodes,0,"locked").is_some() { return "INVALID_ITEM" }
+            let .Some(at) = kicad_sexpr.child(text,nodes,0,"at") else { return "INVALID_ITEM" }
+            edits.push(kicad_doc.raw(item.uuid,kicad_sexpr.replace(text,nodes[at],item.sexpr)))
+        } else if item.op == .Delete {
             let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""
-            if !text.starts_with("(segment") { return "INVALID_ITEM" }
+            if !text.starts_with("(segment") || text.contains("(locked") { return "INVALID_ITEM" }
             edits.push(kicad_doc.Edit { id: item.uuid.clone(), value: .None })
         } else {
             if kicad_doc.item(doc, item.uuid).is_some() { return "UUID_CONFLICT" }

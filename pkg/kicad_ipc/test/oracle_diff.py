@@ -91,6 +91,8 @@ def settle(b):
 
 
 def main(server, boards):
+    import json
+    manifest = json.loads(subprocess.check_output([server, "--describe"]))
     bad = total = 0
     for board in boards:
         with tempfile.TemporaryDirectory(prefix="ipcd") as root:
@@ -122,6 +124,9 @@ def main(server, boards):
                         print("     ", g[0], g[1][:200], g[2], len(g[3]), "from", at, g[3][max(0, at - 40):at + 80])
                 return got
 
+            status, _, _, caps = sides[1].ask("kiapi.backplane.GetCapabilities", b"")
+            assert status == "AS_OK" and manifest["version"] == one(caps, 1).decode()
+            assert manifest["capabilities"] == [v.decode() for n, _, v in fields(caps) if n == 5]
             both("ping", C + "Ping", b"")
             both("no document", C + "GetOpenDocuments", varint(8) + varint(3))
             both("missing", C + "OpenDocument", varint(8) + varint(3) + ld(2, "/nonexistent/none.kicad_pro"), only_status=True)
@@ -131,6 +136,14 @@ def main(server, boards):
             both("no such document", C + "GetItems", ld(1, ld(1, varint(8) + varint(3) + ld(4, "other.kicad_pcb"))))
             both("unmodified", C + "GetDocumentModifiedState", ld(1, doc))
             both("layers", B + "GetBoardEnabledLayers", ld(1, doc))
+            for n in (0, 3, 4, 34, *range(35, 54), 62, 99):
+                both(f"layer {n}", B + "GetBoardLayerName", ld(1, doc) + varint(16) + varint(n))
+            for name in ("F.Cu", "F.SilkS", "F.Silkscreen", "In12.Cu", "f.cu", "missing"):
+                both("lookup " + name, B + "GetBoardLayerByName", ld(1, doc) + ld(2, name))
+            for n in range(4):
+                both(f"origin {n}", B + "GetBoardOrigin", ld(1, doc) + varint(16) + varint(n))
+            both("title", C + "GetTitleBlockInfo", ld(1, doc))
+            both("page", C + "GetPageSettings", ld(1, doc))
             both("nets", B + "GetNets", ld(1, doc))
             both("bad request", "kiapi.nothing.Here", b"")
             sizes = []

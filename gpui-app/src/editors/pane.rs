@@ -21,6 +21,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "notices.rs"]
+mod notices;
+
 pub struct Options {
     /// Process start, the zero of every startup timing.
     pub started: Instant,
@@ -34,6 +37,7 @@ pub struct Options {
 
 /// One open document and everything the person has set on it.
 struct Sheet {
+    review: notices::Review,
     doc: Document,
     scene: Scene,
     view: Viewport,
@@ -151,7 +155,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
+        Self { review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -991,6 +995,7 @@ impl KicadBloodPane {
         if turn.is_some() {
             if std::mem::take(&mut sheet.look) {
                 sheet.see_claims();
+                sheet.review.update(sheet.doc.merge_history());
             }
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
@@ -2272,6 +2277,11 @@ impl Render for KicadBloodPane {
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                 .on_scroll_wheel(cx.listener(Self::scroll));
+        }
+        if !overlay {
+            if let Some(panel) = self.sheets.get(&mode).and_then(|s| s.review.panel(mode, theme, cx)) {
+                middle = middle.child(panel);
+            }
         }
         if let Some(note) = self.note() {
             middle = middle.child(

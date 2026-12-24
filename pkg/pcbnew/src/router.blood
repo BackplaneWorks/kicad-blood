@@ -198,20 +198,114 @@ pub fn sketch_route(points: Vec<Point>, trace: Trace, world: Vec<Segment>, margi
     .Some(move out)
 }
 
-// Return a replacement world. Reroute each movable blocker between its
-// original anchors, treating the new path and all other traces as fixed.
+// Carry original indices through each wave so a commit removes secondary
+// blockers too. Accepted legs become fixed, bounding propagation by world size.
+priv struct Displacement {
+    removed: Vec<u64>,
+    added: Vec<Segment>,
+}
+
+priv fn relocate(i: u64, world: Vec<Segment>, fixed: Vec<Segment>, removed: Vec<u64>,
+                 margin: i64, budget: u64) -> Option<Displacement> {
+    let via = world[i]
+    let links: Vec<u64> = [i]
+    for j in 0..world.len() {
+        let s = world[j]
+        if j == i || s.trace.net != via.trace.net || (s.trace.layers & via.trace.layers) == 0 { continue }
+        if s.a != via.a && s.b != via.a {
+            // A contact in the interior cannot be dragged as an endpoint.
+            if near(via.a,s,(via.trace.width+s.trace.width).to_f64()/2.0) { return .None }
+            continue
+        }
+        if !s.trace.movable || removed.contains(j) || s.a == s.b { return .None }
+        links.push(j)
+    }
+    let best: Option<Displacement> = .None
+    let distance = std.i64.MAX
+    for obstacle in fixed {
+        if !collision(via,obstacle) { continue }
+        let rect = bounds(obstacle.a,obstacle.b,(spacing(via.trace,obstacle.trace)+1)/2+1)
+        for x in [via.a.x,rect.left,rect.right] {
+            for y in [via.a.y,rect.top,rect.bottom] {
+                let p = Point { x,y }
+                let d = abs_nm(x-via.a.x)+abs_nm(y-via.a.y)
+                if d >= distance || d > margin || !valid_point(p) { continue }
+                let moved = Segment { a:p,b:p,trace:via.trace }
+                if !visible(moved,fixed) { continue }
+                let added: Vec<Segment> = [moved]
+                let ok = true
+                for j in links {
+                    if j == i { continue }
+                    let s = world[j]
+                    let anchor = if s.a == via.a { s.b } else { s.a }
+                    let .Some(leg) = walk(p,anchor,s.trace,fixed,margin,budget) else {
+                        ok = false
+                        break
+                    }
+                    for t in leg { added.push(t) }
+                }
+                if ok {
+                    distance = d
+                    best = .Some(Displacement { removed:links.clone(),added:move added })
+                }
+            }
+        }
+    }
+    move best
+}
+
+priv fn propagate(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Displacement> {
+    let fixed = path.clone()
+    for s in world {
+        if !s.trace.movable {
+            if !visible(s,path) { return .None }
+            fixed.push(s)
+        }
+    }
+    let result = Displacement { removed:[],added:[] }
+    let pending = highlight(path,world)
+    let cursor: u64 = 0
+    while cursor < pending.len() {
+        if cursor >= budget { return .None }
+        for j in cursor..pending.len() {
+            if world[pending[j]].a == world[pending[j]].b {
+                let tmp = pending[cursor]
+                pending[cursor] = pending[j]
+                pending[j] = tmp
+                break
+            }
+        }
+        let i = pending[cursor]
+        cursor += 1
+        if result.removed.contains(i) { continue }
+        let s = world[i]
+        if !s.trace.movable || s.trace.net <= 0 { return .None }
+        let change = if s.a == s.b {
+            let .Some(v) = relocate(i,world,fixed,result.removed,margin,budget) else { return .None }
+            move v
+        } else {
+            let .Some(leg) = walk(s.a,s.b,s.trace,fixed,margin,budget) else { return .None }
+            Displacement { removed:[i],added:move leg }
+        }
+        for j in change.removed { result.removed.push(j) }
+        for j in highlight(change.added,world) {
+            if !pending.contains(j) && !result.removed.contains(j) { pending.push(j) }
+        }
+        for t in change.added {
+            fixed.push(t)
+            result.added.push(t)
+        }
+    }
+    .Some(move result)
+}
+
 pub fn shove(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: u64) -> Option<Vec<Segment>> {
-    let hits = highlight(path, world)
+    let .Some(change) = propagate(path,world,margin,budget) else { return .None }
     let out = path.clone()
     for i in 0..world.len() {
-        if !hits.contains(i) { out.push(world[i]) }
+        if !change.removed.contains(i) { out.push(world[i]) }
     }
-    for i in hits {
-        let s = world[i]
-        if !s.trace.movable || s.a == s.b { return .None }
-        let .Some(leg) = walk(s.a, s.b, s.trace, out, margin, budget) else { return .None }
-        for t in leg { out.push(t) }
-    }
+    for s in change.added { out.push(s) }
     .Some(move out)
 }
 
@@ -348,12 +442,46 @@ priv fn lane(c: Connection, guide: Vec<Point>, world: Vec<Segment>, margin: i64,
     .Some(move out)
 }
 
+// A common guide with no caller offsets is the bundle centreline.
+// Preserve request order for progress, failed indices and UUID assignment.
+pub fn assign_lanes(connections: Vec<Connection>, guide: Vec<Point>) -> Vec<Connection> {
+    let lanes = connections.clone()
+    if guide.is_empty() || lanes.len() < 2 { return move lanes }
+    let first = lanes[0]
+    let horizontal = abs_nm(first.finish.x-first.start.x) >= abs_nm(first.finish.y-first.start.y)
+    let order: Vec<u64> = []
+    for i in 0..lanes.len() {
+        let c = lanes[i]
+        if c.offset.x != 0 || c.offset.y != 0 || c.trace.net == first.trace.net && i != 0 { return move lanes }
+        order.push(i)
+    }
+    order.sort_by { i,j =>
+        let a = connections[i].start
+        let b = connections[j].start
+        if horizontal { a.y.cmp(b.y).then(i.cmp(j)) } else { a.x.cmp(b.x).then(i.cmp(j)) }
+    }
+    let pitch: Vec<i64> = [0]
+    let total: i64 = 0
+    for i in 1..order.len() {
+        total += (spacing(lanes[order[i-1]].trace,lanes[order[i]].trace)+1)/2
+        if total > 5000000000 { return move lanes }
+        pitch.push(total)
+    }
+    for i in 0..order.len() {
+        let delta = pitch[i]-total/2
+        if horizontal { lanes[order[i]].offset.y = delta }
+        else { lanes[order[i]].offset.x = delta }
+    }
+    move lanes
+}
+
 pub fn bundle(connections: Vec<Connection>, guide: Vec<Point>, world: Vec<Segment>, margin: i64, budget: u64) -> Bundle {
+    let lanes = assign_lanes(connections,guide)
     let occupied = world.clone()
     let placed: Vec<Segment> = []
     let failed: Vec<u64> = []
     for i in 0..connections.len() {
-        if lane(connections[i], guide, occupied, margin, budget) is .Some(path) {
+        if lane(lanes[i], guide, occupied, margin, budget) is .Some(path) {
             for s in path {
                 occupied.push(s)
                 placed.push(s)
