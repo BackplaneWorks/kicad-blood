@@ -1,0 +1,176 @@
+namespace pcbnew.drc
+
+// Keep each uncovered island separate. One long trace can cross two
+// independent gaps in a plane and belongs in both markers.
+priv struct BreakRegion {
+    item: u64
+    box: pcbnew.geom.Box2
+    path: Vec<pcbnew.polygon.Point>
+    seen: bool = false
+}
+
+priv fn reference_plane(b: pcbnew.board.Board, layer: u64, pattern: str) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let plane: Vec<Vec<pcbnew.polygon.Point>> = []
+    for it in b.items {
+        if it.kind != .Zone || !pcbnew.board.has(it.layers, layer) { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area || (!pattern.is_empty() && !pcbnew.rules.wild(pattern.lower(), b.nets[it.net].name.lower())) { continue }
+        let start = plane.len()
+        for shape in it.shapes {
+            if !pcbnew.board.has(shape.mask, layer) { continue }
+            for k in shape.span.first..shape.span.first + shape.span.len {
+                let q = b.geo.prims[k]
+                let path: Vec<pcbnew.polygon.Point> = []
+                for j in q.first..q.first + q.len {
+                    path.push(pcbnew.polygon.point(b.geo.pts[j].x, b.geo.pts[j].y))
+                }
+                if pcbnew.shapes.twice(path) < 0 { path.reverse() }
+                plane.push(move path)
+            }
+        }
+        if plane.len() != start { continue }
+        // No fill for this layer. The first outline is the exterior.
+        for k in 0..z.outline.len() {
+            let path: Vec<pcbnew.polygon.Point> = []
+            for p in z.outline[k] { path.push(pcbnew.polygon.point(p.x, p.y)) }
+            if path.len() < 3 { continue }
+            if (pcbnew.shapes.twice(path) < 0) == (k == 0) { path.reverse() }
+            plane.push(move path)
+        }
+    }
+    pcbnew.polygon.boolean(plane, [], .Union)
+}
+
+priv fn break_group(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, rule: u64,
+                    tracks: Vec<u64>, plane: Vec<Vec<pcbnew.polygon.Point>>) {
+    let gaps: Vec<BreakRegion> = []
+    for i in tracks {
+        let it = b.items[i]
+        let path = if it.kind == .Arc { sliver_arc(it) } else { sliver_track(it) }
+        let diff = pcbnew.polygon.boolean([move path], plane, .Difference)
+        for piece in pcbnew.zone_io.fracture(diff) {
+            let box = pcbnew.geom.box_empty()
+            for p in piece.points { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(p.x, p.y), 0) }
+            gaps.push(BreakRegion { item: i, box, path: piece.points.clone() })
+        }
+    }
+    for first in 0..gaps.len() {
+        if gaps[first].seen { continue }
+        let box = gaps[first].box
+        let queue = [first].to_vec()
+        gaps[first].seen = true
+        let items: Vec<u64> = []
+        let head: u64 = 0
+        while head < queue.len() {
+            let k = queue[head]
+            head += 1
+            if !items.contains(gaps[k].item) { items.push(gaps[k].item) }
+            box = pcbnew.geom.box_union(box, gaps[k].box)
+            let near = pcbnew.geom.box_grow(gaps[k].box, 1)
+            let probe: Vec<Vec<pcbnew.polygon.Point>> = []
+            for j in first + 1..gaps.len() {
+                if gaps[j].seen || !pcbnew.geom.box_hits(near, gaps[j].box) { continue }
+                if probe.is_empty() { probe = pcbnew.polygon.offset([gaps[k].path.clone()], 1, 4) }
+                if pcbnew.polygon.boolean(probe, [gaps[j].path.clone()], .Intersection).is_empty() { continue }
+                gaps[j].seen = true
+                queue.push(j)
+            }
+        }
+        let layer = low(b.items[items[0]].layers)
+        let at = pcbnew.geom.pt(box.x0 + (box.x1 - box.x0) / 2, box.y0 + (box.y1 - box.y0) / 2)
+        add(mut log, b, s, Violation { kind: "net_chain_return_path", severity: "", items: move items, at, layer, rule })
+    }
+}
+
+pub fn return_paths(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
+    if !pcbnew.rules.has_rules(s.rules, .ReturnPath) { return }
+    let groups: Vec<Vec<Vec<u64>>> = []
+    let ids: Vec<Map<str, u64>> = []
+    for _ in s.rules.rules {
+        groups.push([])
+        ids.push(Map.new())
+    }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc) { continue }
+        let chain = b.nets[it.net].chain
+        if chain.is_empty() { continue }
+        let f = pcbnew.rules.find(s.rules, b, .ReturnPath, i, NONE, low(it.layers))
+        if f.rule == NONE || f.severity == .Ignore { continue }
+        let r = f.rule
+        let k = groups[r].len()
+        if ids[r].get_view(chain) is .Some(index) { k = index.to_owned() }
+        else {
+            ids[r].insert(chain.clone(), k)
+            groups[r].push([])
+        }
+        groups[r][k].push(i)
+    }
+    for r in 0..groups.len() {
+        if groups[r].is_empty() { continue }
+        let name = s.rules.rules[r].reference_layer
+        if name.is_empty() { continue }
+        let layer = pcbnew.board.layer_id(name)
+        if layer >= 64 {
+            for k in 0..b.names.len() { if b.names[k] == name { layer = k; break } }
+        }
+        if layer >= 64 { continue }
+        let plane = reference_plane(b, layer, s.rules.rules[r].reference_net)
+        for tracks in groups[r] { break_group(mut log, s, b, r, tracks, plane) }
+    }
+}
+
+priv fn return_case(fill: str, pattern: str) -> Vec<Violation> needs { std.tasks.Tasks } {
+    let text = r#"(kicad_pcb (version 20260531) (layers (0 F.Cu signal) (2 B.Cu signal))
+        (net_chains (net_chain (name "signal") (members (net "D") (net "E"))))
+        (segment (start 0 0) (end 4 0) (width 0.2) (layer F.Cu) (net "D") (uuid "a"))
+        (segment (start 4 0) (end 8 0) (width 0.2) (layer F.Cu) (net "D") (uuid "b"))
+        (segment (start 0 3) (end 4 3) (width 0.2) (layer F.Cu) (net "other") (uuid "c"))
+        (zone (net "GND") (layer B.Cu) (uuid "z")
+            (polygon (pts (xy -1 -1) (xy 9 -1) (xy 9 1) (xy -1 1))) FILL))"#.replace("FILL", fill)
+    let .Ok(b) = try pcbnew.board.parse(text) else { return [] }
+    let s = prepare(mut b, "", "(version 1) (rule reference (constraint return_path (layer \"B.Cu\") (net \"$pattern\")))")
+    let out: Vec<Violation> = []
+    for v in check(s, b, .None).found {
+        if v.kind == "net_chain_return_path" { out.push(v.clone()) }
+    }
+    out
+}
+
+test "return path uses same-layer fills before outlines and groups only touching uncovered copper" {
+    provide { std.tasks.PoolTasks } {
+        assert return_case("", "gn?").is_empty()
+        let missing = return_case("", "VCC")
+        assert missing.len() == 1
+        assert missing[0].items.len() == 2 && missing[0].layer == 0
+        let island = "(filled_polygon (layer B.Cu) (pts (xy 3 -1) (xy 5 -1) (xy 5 1) (xy 3 1)))"
+        let split = return_case(island, "G*")
+        assert split.len() == 2
+        assert split[0].items.len() == 1 && split[1].items.len() == 1
+        assert split[0].items[0] != split[1].items[0]
+        let hole = "(polygon (pts (xy 3 -0.5) (xy 5 -0.5) (xy 5 0.5) (xy 3 0.5)))"
+        let gap = return_case(hole, "GND")
+        assert gap.len() == 1 && gap[0].items.len() == 2
+        assert gap[0].at == pcbnew.geom.pt(4000000, 0)
+    }
+}
+
+test "two independent gaps on one trace produce separate return path markers" {
+    let .Ok(b) = try pcbnew.board.parse(r#"(kicad_pcb (version 20260531)
+        (layers (0 F.Cu signal) (2 B.Cu signal))
+        (net_chains (net_chain (name "C") (members (net "A") (net "B"))))
+        (segment (start 0 0) (end 10 0) (width 0.2) (layer F.Cu) (net "A") (uuid "x"))
+        (zone (net "GND") (layer B.Cu) (uuid "z")
+            (polygon (pts (xy 4 -1) (xy 6 -1) (xy 6 1) (xy 4 1)))))"#) else {
+        assert false
+        return
+    }
+    let s = geometry_state(mut b, "", r#"(version 1)
+        (rule plane (constraint return_path (layer "B.Cu") (net "GND")) (severity warning))"#)
+    let out: Vec<Violation> = []
+    return_paths(mut out, s, b)
+    assert out.len() == 2
+    assert out[0].items[0] == out[1].items[0]
+    assert out[0].severity == "warning" && out[1].severity == "warning"
+    assert (out[0].at.x - out[1].at.x).abs() > 6000000
+}
