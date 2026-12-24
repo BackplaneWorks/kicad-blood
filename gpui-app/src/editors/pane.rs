@@ -632,6 +632,11 @@ struct Transaction {
     pending: Vec<PendingEdit>,
 }
 
+// Keep 360 logical pixels for the drawing after the 44 px rail. The
+// inspector takes 248 px and the hierarchy another 216 px when docked.
+const INSPECTOR_WIDTH: f32 = 44. + 360. + 248.;
+const TREE_WIDTH: f32 = INSPECTOR_WIDTH + 216.;
+
 pub struct KicadBloodPane {
     options: Options,
     focus: FocusHandle,
@@ -675,6 +680,9 @@ pub struct KicadBloodPane {
     launching: bool,
     /// Where the canvas was last laid out, in the window.
     canvas_frame: Rc<Cell<Option<Rect>>>,
+    pane_width: Rc<Cell<f32>>,
+    compact_tree: bool,
+    compact_inspector: bool,
     /// Multi-sheet schematic hierarchy navigation state.
     hierarchy: HierarchyNavState,
     /// Searchable Place Symbol / Place Power library browser modal.
@@ -865,6 +873,9 @@ impl KicadBloodPane {
             opening: None,
             launching: false,
             canvas_frame: Default::default(),
+            pane_width: Default::default(),
+            compact_tree: false,
+            compact_inspector: false,
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
@@ -2496,7 +2507,7 @@ impl KicadBloodPane {
                         return;
                     }
                     "sch.hierarchy" => {
-                        self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+                        self.toggle_tree();
                         cx.notify();
                         return;
                     }
@@ -2991,8 +3002,9 @@ impl KicadBloodPane {
                 self.save_as(mode, path).and_then(|_| done())
             }
             CameraGet => {
-                let (center, scale) = sheet!().view.camera();
-                Ok(json!({ "center_mm": center, "px_per_mm": scale }))
+                let view = &sheet!().view;
+                let (center, scale) = view.camera();
+                Ok(json!({ "center_mm": center, "px_per_mm": scale, "viewport_px": view.size_px() }))
             }
             CameraSet { center_mm, px_per_mm } => {
                 if sheet!().view.set_camera(center_mm, px_per_mm) {
@@ -3567,6 +3579,25 @@ impl Render for KicadBloodPane {
         }
         middle = middle.child(top);
         let editing = matches!(mode, EditorMode::Schematic | EditorMode::Pcb);
+        // Measure the host allocation, not the enclosing desktop window.
+        // Compact panels float above the drawing without changing its camera.
+        let width = self.pane_width.get();
+        let dock_tree = width >= TREE_WIDTH;
+        let dock_inspector = width >= INSPECTOR_WIDTH;
+        let schematic = mode == EditorMode::Schematic;
+        if dock_tree || !schematic {
+            self.compact_tree = false;
+        }
+        if dock_inspector || !editing {
+            self.compact_inspector = false;
+        }
+        let pane_width = self.pane_width.clone();
+        let measure_width = gpui::canvas(move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            let w = f32::from(b.size.width);
+            if pane_width.replace(w) != w {
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        }, |_, _, _, _| {}).absolute().size_full();
         let mut side = div().flex().flex_col().h_full().overflow_hidden();
         if editing && self.ui.show_layers {
             side = side.child(ui::layers_panel::render_layers_panel(&self.ui.layers, theme, &cb));
@@ -3577,6 +3608,16 @@ impl Render for KicadBloodPane {
         if editing && self.ui.show_selection_filter {
             side =
                 side.child(ui::selection_filter::render_selection_filter(&self.ui.selection_filter, mode, theme, &cb));
+        }
+        if editing && !dock_inspector {
+            let button = ui::icons::icon_button("compact-inspector", ui::icons::Icon::PanelRight,
+                "Layers and properties", "", self.compact_inspector, theme)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.compact_tree = false;
+                    this.compact_inspector = !this.compact_inspector;
+                    cx.notify();
+                }));
+            middle = middle.child(div().absolute().bottom_2().right_2().occlude().bg(theme.panel()).child(button));
         }
         let weak_hier = cx.weak_entity();
         let cb_hier: schematic_hierarchy::HierarchyCallback = Rc::new(move |action, window, cx| {
@@ -3626,12 +3667,20 @@ impl Render for KicadBloodPane {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .child(measure_width)
                     .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
-                    .when(mode == EditorMode::Schematic && self.hierarchy.sidebar_open, |d| {
+                    .when(schematic && dock_tree && self.hierarchy.sidebar_open, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
                     })
                     .child(middle)
-                    .child(side),
+                    .when(dock_inspector || self.compact_inspector, |d| {
+                        d.child(side.when(!dock_inspector, |s| s.absolute().top_0().right_0().bottom(px(44.)).h_auto().occlude().bg(theme.panel())))
+                    })
+                    .when(self.compact_tree, |d| {
+                        d.child(div().absolute().left(px(44.)).top_0().h_full().occlude()
+                            .child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier)))
+                    }),
             )
             .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
@@ -3730,12 +3779,24 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    fn toggle_tree(&mut self) {
+        if self.pane_width.get() < TREE_WIDTH {
+            self.compact_inspector = false;
+            self.compact_tree = !self.compact_tree;
+        } else {
+            self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+        }
+    }
+
     fn handle_hierarchy_action(
         &mut self,
         action: HierarchyAction,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(action, HierarchyAction::ToggleSidebar) {
+            self.compact_tree = false;
+        }
         match action {
             HierarchyAction::NavigateTo { instance_path, file } => {
                 let _ = self.hierarchy.enter_sheet(&instance_path);
@@ -3761,7 +3822,7 @@ impl KicadBloodPane {
                 }
             }
             HierarchyAction::ToggleSidebar => {
-                self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+                self.toggle_tree();
             }
             HierarchyAction::PlaceSheet => {
                 self.message = Some("Draw hierarchical sheet rectangle on canvas".into());
