@@ -548,9 +548,36 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
     if kind < 10 { "0$kind" } else { "$kind$id" }
 }
 
+/// The schematic `src`, which lies at `path`, in KiCad's newest format.
+pub fn upgrade_schematic_at(path: str, src: str) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+    let stem = path[0..path.len() - 10]
+    let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
+    let aliases: Map<str, Vec<str>> = Map.new()
+    let folder = kicad_cli.paths.parent(path)
+    if src.contains("(bus_alias") {
+        for e in (try std.sys.Fs.list(if folder.is_empty() { "." } else { folder.clone() })).ok() ?? [] {
+            if !e.name.ends_with(".kicad_pro") { continue }
+            let text = std.sys.Fs.read_text(kicad_cli.paths.join(folder, e.name)) catch { _ => continue }
+            let s = eeschema.erc.Settings.parse(text) catch { _ => continue }
+            for name in s.bus_aliases.keys() { aliases.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
+        }
+    }
+    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases)?
+}
+
+/// Whether a project holds this alias with the same members; KiCad drops it from the sheet either way.
+priv fn alias_recorded(t: kicad_sexpr.Tree, aliases: Map<str, Vec<str>>) -> bool {
+    let known = aliases.get(kicad_sexpr.unquote(t.items()[1].raw())) catch { _ => return false }
+    let members = t.find("members") ?? return false
+    let rows = members.items()
+    if rows.len() != known.len() + 1 { return false }
+    for i in 0..known.len() { if kicad_sexpr.unquote(rows[i + 1].raw()) != known[i] { return false } }
+    true
+}
+
 /// The schematic `src` in KiCad's newest format. `project` is the name of the project
-/// file beside it, empty without one.
-pub fn upgrade_schematic(src: str, project: str) -> str fails { NoUpgrade } {
+/// file beside it, empty without one; `aliases` are the bus aliases projects there hold.
+pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new()) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
@@ -563,6 +590,7 @@ pub fn upgrade_schematic(src: str, project: str) -> str fails { NoUpgrade } {
         match x.head() {
             "version" | "generator" | "generator_version" => {}
             "host" | "page" => {}
+            "bus_alias" => if !alias_recorded(x, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
             "sheet_instances" => {
                 for p in x.items() { if is_list(p, "path") && kicad_sexpr.unquote(p.items()[1].raw()) != "/" && (kicad_sexpr.unquote(p.items()[1].raw()) != "/${on.root}" || p.value("page", 0) != "1") { fail NoUpgrade { what: "page numbers that KiCad would lose" } } }
                 if version >= PAGES_READ { rows.push(sheet_item(x, "kicad_sch", on)?) }
@@ -707,12 +735,12 @@ priv fn library(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 priv fn sheet_from(version: str, items: str) -> kicad_sexpr.Tree {
-    let text = upgrade_schematic("(kicad_sch (version $version) (generator \"eeschema\") (uuid \"10000000-0000-0000-0000-000000000000\") (paper \"A4\") $items)", "mine") catch { _ => { assert false; "" } }
+    let text = upgrade_schematic("(kicad_sch (version $version) (generator \"eeschema\") (uuid \"10000000-0000-0000-0000-000000000000\") (paper \"A4\") $items)", "mine", Map.new()) catch { _ => { assert false; "" } }
     kicad_sexpr.tree(text) catch { _ => .List([]) }
 }
 
 priv fn refused_sheet(items: str) -> bool {
-    let _ = upgrade_schematic("(kicad_sch (version 20250114) (uuid \"10000000-0000-0000-0000-000000000000\") $items)", "") catch { _ => return true }
+    let _ = upgrade_schematic("(kicad_sch (version 20250114) (uuid \"10000000-0000-0000-0000-000000000000\") $items)", "", Map.new()) catch { _ => return true }
     false
 }
 
@@ -782,4 +810,13 @@ test "an id used twice on a sheet is counted up" {
     let ids = ""
     for x in t.items() { if is_list(x, "wire") { ids.push(x.value("uuid", 0)[35..36]) } }
     assert ids == "9a"
+}
+
+test "a bus alias goes only when a project holds the same" {
+    let alias = kicad_sexpr.tree("(bus_alias \"A\" (members \"B\" \"C\"))") catch { _ => .List([]) }
+    let same: Map<str, Vec<str>> = Map.new()
+    same.insert("A", ["B", "C"])
+    let other: Map<str, Vec<str>> = Map.new()
+    other.insert("A", ["B"])
+    assert alias_recorded(alias, same) && !alias_recorded(alias, other) && !alias_recorded(alias, Map.new())
 }
