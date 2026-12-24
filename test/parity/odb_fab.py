@@ -17,6 +17,13 @@ def check(cli, board, legacy=False):
         if legacy:
             print(board.stem, feature_ids(tree), "resolved feature references")
             keys = ["eda layers"]
+        elif board.stem.startswith("issue24875"):
+            # The trapezoid is on the back of a front-side footprint. Compare
+            # board-space copper and expanded mask plus package-local geometry.
+            keys = sorted(k for k in want.keys() | got.keys() if k.startswith(("b.cu: ", "b.mask: ")))
+            keys.append("eda packages")
+            assert want["b.cu: surface"] and want["b.mask: surface"]
+            feature_ids(tree)
         else:
             keys = sorted(k for k in want.keys() | got.keys() if k.startswith("f.fab: "))
             assert want["f.fab: line"]
@@ -33,3 +40,5 @@ if __name__ == "__main__":
     check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
     check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
+    for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew" / name / (name + ".kicad_pcb"))
