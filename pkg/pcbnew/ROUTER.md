@@ -679,10 +679,13 @@ Each chain avoids the others' old sites and previously accepted
 destinations. Each stack retains its own generator. If a later
 branch is blocked, the router tries an alternative site on an earlier
 branch, allowing eight extra branch searches across the whole shove.
-Direct blockers joined by a straight centre-to-centre track move
-together. The track keeps its UUID and each generator moves by the
-same offset. Locked tracks, unsupported taps and connections that
-require different offsets can still prevent the move. The search
+Direct blockers joined by a straight centre-to-centre track first try
+moving together. The track keeps its UUID and each generator moves
+by the same offset. If that fails for two stacks with just one shared
+track and no taps or staggered bridges, they can move independently.
+The router then walks between the new endpoints around the displaced
+copper. Supply one new UUID per replacement segment at commit.
+Locked tracks and unsupported junctions can prevent the move. The search
 can miss valid positions between samples. With custom rules the pair check
 uses the full search radius as a clearance floor.
 
