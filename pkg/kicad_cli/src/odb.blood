@@ -658,9 +658,10 @@ priv fn emit_custom_pad_surfaces(mut body: std.bytes.Bytes, mut feat_count: u64,
     }
 }
 
-priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly, error: i64) {
+priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly, error: i64, inset: i64 = 0) {
     if p.pts.len() < 3 { return }
     let shape = graphic_shape(p, error)
+    if inset > 0 { shape = shape.grown(-inset, .Round, error).fractured() }
     for poly in shape.polys {
         let pts: Vec<kicad_cli.model.Pt> = []
         // KiCad rotates a chain beginning inside an arc back to its start.
@@ -810,19 +811,6 @@ priv fn emit_layer_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut s
     for r in board.gr_rects {
         if canon_layer(r.layer) == lay {
             emit_rect_graphic(mut body, mut syms, mut feat_count, r)
-        } else if r.mask == lay && (r.layer == "F.Cu" || r.layer == "B.Cu") {
-            let opening = r.clone()
-            let width = r.width_nm + 2 * r.mask_margin
-            opening.width_nm = std.num.max(0, width)
-            // After the outline vanishes the excess contraction shrinks the fill.
-            if width < 0 {
-                opening.x1 = std.num.min(r.x1, r.x2) - width
-                opening.y1 = std.num.min(r.y1, r.y2) - width
-                opening.x2 = std.num.max(r.x1, r.x2) + width
-                opening.y2 = std.num.max(r.y1, r.y2) + width
-                if opening.x2 <= opening.x1 || opening.y2 <= opening.y1 { continue }
-            }
-            emit_rect_graphic(mut body, mut syms, mut feat_count, opening)
         }
     }
     for c in board.gr_circles {
@@ -1006,6 +994,67 @@ priv fn build_copper_features(board: kicad_cli.model.BoardModel, lay_name: str, 
     finalize_with_strings(syms, feat_count, "@0 .pad_usage\n@1 .smd\n@2 .geometry\n@3 .string\n@4 .tear_drop\n", strings, body)
 }
 
+// A graphics item with two layers contributes an independent mask feature.
+// Widen its pen first. Any contraction past zero also reduces the closed shape.
+priv fn mask_graphics(mut body: std.bytes.Bytes, mut syms: SymTable, mut count: u64, lay: str, error: i64,
+                      lines: [kicad_cli.model.GrLine], curves: [kicad_cli.model.GrCurve], arcs: [kicad_cli.model.GrArc],
+                      rects: [kicad_cli.model.GrRect], circles: [kicad_cli.model.GrCircle], polys: [kicad_cli.model.GrPoly]) {
+    for l in lines {
+        if l.mask != lay { continue }
+        let width = std.num.max(0, l.width_nm + 2 * l.mask_margin)
+        let sym = sym_intern(mut syms, "r${fmt_um(width)}")
+        push_line_rec(mut body, l.x1, l.y1, l.x2, l.y2, sym, ";;")
+        count += 1
+    }
+    for c in curves {
+        if c.mask != lay { continue }
+        let g = c.clone()
+        g.width_nm = std.num.max(0, c.width_nm + 2 * c.mask_margin)
+        emit_curve(mut body, mut syms, mut count, g, error)
+    }
+    for a in arcs {
+        if a.mask != lay { continue }
+        let width = std.num.max(0, a.width_nm + 2 * a.mask_margin)
+        let sym = sym_intern(mut syms, "r${fmt_um(width)}")
+        push_arc_rec(mut body, a.x1, a.y1, a.mx, a.my, a.x2, a.y2, sym, ";;")
+        count += 1
+    }
+    for r in rects {
+        if r.mask != lay { continue }
+        let g = r.clone()
+        let pen = r.width_nm + 2 * r.mask_margin
+        g.width_nm = std.num.max(0, pen)
+        if pen < 0 {
+            g.x1 = std.num.min(r.x1, r.x2)
+            g.y1 = std.num.min(r.y1, r.y2)
+            g.x2 = std.num.max(r.x1, r.x2) + 2 * pen
+            g.y2 = std.num.max(r.y1, r.y2) + 2 * pen
+            if g.x2 <= g.x1 || g.y2 <= g.y1 { continue }
+        }
+        emit_rect_graphic(mut body, mut syms, mut count, g)
+    }
+    for c in circles {
+        if c.mask != lay { continue }
+        let g = c.clone()
+        let pen = c.width_nm + 2 * c.mask_margin
+        g.width_nm = std.num.max(0, pen)
+        if pen < 0 {
+            let radius = round_i64(std.f64.hypot((c.ex-c.cx).to_f64(), (c.ey-c.cy).to_f64()))
+            g.ex = c.cx + std.num.max(1, radius + pen)
+            g.ey = c.cy
+        }
+        emit_circle_graphic(mut body, mut syms, mut count, g)
+    }
+    for p in polys {
+        if p.mask != lay { continue }
+        let g = p.clone()
+        let pen = p.width_nm + 2 * p.mask_margin
+        g.layer = lay.clone()
+        g.width_nm = std.num.max(0, pen)
+        emit_poly_graphic(mut body, mut syms, mut count, g, error, std.num.max(0, -pen))
+    }
+}
+
 priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: str, error: i64) -> str {
     let syms = sym_new()
     let strings = sym_new()
@@ -1031,6 +1080,20 @@ priv fn build_mask_paste_features(board: kicad_cli.model.BoardModel, lay_name: s
     }
     if lay_name.ends_with(".Mask") {
         emit_tracks(mut body, mut syms, mut feat_count, board, lay_name, true)
+        for z in board.zones {
+            if z.layer != lay_name { continue }
+            for poly in z.polys {
+                if poly.len() < 3 { continue }
+                push_surface_attrs(mut body, poly, true, ";;")
+                feat_count += 1
+            }
+        }
+        mask_graphics(mut body, mut syms, mut feat_count, lay_name, error,
+                      board.gr_lines, board.gr_curves, board.gr_arcs, board.gr_rects, board.gr_circles, board.gr_polys)
+        for fp in board.footprints {
+            mask_graphics(mut body, mut syms, mut feat_count, lay_name, error,
+                          fp.lines, fp.curves, fp.arcs, fp.rects, fp.circles, fp.polys)
+        }
     }
     let ties: Vec<Tie> = []
     emit_layer_graphics(mut body, mut syms, mut strings, mut feat_count, board, lay_name, mut ties, 2, error)
@@ -2500,6 +2563,8 @@ priv fn build_eda_data(board: kicad_cli.model.BoardModel, cu_layers: [str], ties
     // First compute each ZoneFill polygon's feature index in order of board.zones (matching build_copper_features).
     let zf_fids: Vec<(u64, str, u64, u64)> = []
     for z in board.zones {
+        // Mask fills have no electrical subnet or copper feature index.
+        if !z.layer.ends_with(".Cu") { continue }
         let li = eda_layer(mut lyr_idx, mut lyr_names, board, z.layer)
         for poly in z.polys {
             if poly.len() < 3 { continue }
@@ -2688,7 +2753,13 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     for l in board.layers { if l.name.ends_with(".Cu") { copper.push(l.name.clone()) } }
     for seg in board.segments { if !copper.contains(seg.layer) { return false } }
     for arc in board.arcs { if !copper.contains(arc.layer) { return false } }
-    for z in board.zones { if !copper.contains(z.layer) { return false } }
+    for z in board.zones {
+        if z.layer == "F.Mask" || z.layer == "B.Mask" {
+            let found = false
+            for l in board.layers { if l.name == z.layer { found = true; break } }
+            if !found { return false }
+        } else if !copper.contains(z.layer) { return false }
+    }
     mkdir_p(out_dir)
     for name in ["input", "symbols", "user", "wheels"] {
         std.sys.Fs.make_dir_all(std.path.join(out_dir, name)) catch { _ => return false }
@@ -3771,4 +3842,20 @@ test "ODB core sheets keep distinct properties and share adjacent copper IDs" {
         assert two.contains("material=second") && two.contains(".layer_dielectric=0.180")
         assert !two.contains(".loss_tangent")
     }
+}
+
+test "odb shared shape mask pens and closed-shape contraction" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb
+        (gr_line (start 1 1) (end 5 1) (stroke (width 0.2)) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.05))
+        (gr_arc (start 1 2) (mid 2 3) (end 3 2) (stroke (width 0.2)) (layers "F.Cu" "F.Mask") (solder_mask_margin -0.02))
+        (gr_curve (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 2 1)) (stroke (width 0.2)) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.08))
+        (footprint "test" (layer "B.Cu") (at 10 10)
+            (fp_circle (center 0 0) (end 1 0) (stroke (width 0.2)) (fill yes) (layers "B.Cu" "B.Mask") (solder_mask_margin -0.15))
+            (fp_rect (start 0 0) (end 2 3) (stroke (width 0.2)) (fill yes) (layers "B.Cu" "B.Mask") (solder_mask_margin -0.15)))
+    )"#, "Mask")
+    let front = build_mask_paste_features(board, "F.Mask", 5000)
+    let back = build_mask_paste_features(board, "B.Mask", 5000)
+    assert front.contains(" r300.0\n") && front.contains(" r160.0\n") && front.contains(" r360.0\n")
+    assert back.contains(" r1800.0\n") && back.contains(" rect1800.0x2800.0\n")
+    assert build_mask_paste_features(board, "F.Paste", 5000).contains("\nF 0\n")
 }
