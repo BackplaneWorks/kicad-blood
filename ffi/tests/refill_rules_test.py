@@ -1,4 +1,4 @@
-"""Run with LIBRARY BOARD... on the three reference boards, using in-memory previews."""
+"""Run with LIBRARY BOARD... on the three reference boards, using in-memory documents."""
 import ctypes as c
 import json
 import sys
@@ -21,9 +21,19 @@ def check(lib, path):
         assert rc == expected, (path, op, rc)
         if rc != -5:
             return
+        if op == b"zone.commit":
+            # Measuring the reply must leave both transaction and document intact.
+            assert serialized() == data
         buf = c.create_string_buffer(size.value)
         assert lib.kb_doc_engine_dispatch(*args, buf, len(buf), c.byref(size)) == 1
         return json.loads(buf.raw)
+
+    def serialized():
+        size = c.c_uint64()
+        assert lib.kb_doc_serialize(doc, None, 0, c.byref(size)) == -5
+        buf = c.create_string_buffer(size.value)
+        assert lib.kb_doc_serialize(doc, buf, len(buf), c.byref(size)) == 1
+        return buf.raw
 
     try:
         rows = call(b"QueryNetPoursAndIslands", {"layer": "F.Cu"})
@@ -44,6 +54,37 @@ def check(lib, path):
         assert call(op, base) == original
         print(path.stem, row["uuid"], "rule-aware rings", len(result["rings"][0]),
               "project changed geometry", result["rings"] != original["rings"], flush=True)
+        board = b"RefillBoard"
+        request = dict(base_seq=0, project=project, dru=dru)
+        call(board, dict(request, base_seq=1), -9)
+        call(board, dict(request, project="{"), -3)
+        preview = call(board, request)
+        assert preview["base_seq"] == 0 and preview["rules"] is True
+        changes = preview["replacements"]
+        by_key = {(r["uuid"], r["layer"]): r["pours"] for r in changes}
+        assert changes and len(changes) == len(by_key)
+        print(path.stem, len(changes), "replacements for", len({k[0] for k in by_key}), "zones", flush=True)
+        actor = b"agent:refill"
+        tx = c.c_uint64()
+        assert lib.kb_tx_begin(doc, actor, len(actor), b"Fill", 4, c.byref(tx)) == 1
+        assert serialized() == data
+        # Different layers of one UUID are valid. Repeating a layer is ambiguous.
+        commit = dict(tx=tx.value, base_seq=0, replacements=changes)
+        call(b"zone.commit", dict(commit, replacements=[changes[0], changes[0]]), -13)
+        assert serialized() == data
+        assert call(b"zone.commit", commit) == {"ok": True}
+        call(board, request, -9)
+        after = serialized()
+        assert after != data
+        for layer in sorted({k[1] for k in by_key}):
+            saved = call(b"QueryNetPoursAndIslands", {"layer": layer})
+            actual = {r["uuid"]: r["pours"] for r in saved}
+            for (uid, name), pours in by_key.items():
+                if name == layer:
+                    assert actual[uid] == pours, (uid, layer)
+        assert lib.kb_undo(doc, actor, len(actor)) == 1 and serialized() == data
+        assert lib.kb_redo(doc, actor, len(actor)) == 1 and serialized() == after
+        print(path.stem, "commit, readback, stale rejection, undo and redo passed", flush=True)
     finally:
         lib.kb_doc_close(doc)
 
@@ -55,6 +96,9 @@ if __name__ == "__main__":
     u, p, n = c.c_uint64, c.c_char_p, c.c_size_t
     library.kb_doc_open_bytes.argtypes = [p, n, c.POINTER(u)]
     library.kb_doc_engine_dispatch.argtypes = [u, p, n, p, n, p, n, c.POINTER(u)]
+    library.kb_doc_serialize.argtypes = [u, p, n, c.POINTER(u)]
+    library.kb_tx_begin.argtypes = [u, p, n, p, n, c.POINTER(u)]
+    library.kb_undo.argtypes = library.kb_redo.argtypes = [u, p, n]
     library.kb_doc_close.argtypes = [u]
     assert sys.argv[2:], "pass at least one reference board"
     for board in sys.argv[2:]:
