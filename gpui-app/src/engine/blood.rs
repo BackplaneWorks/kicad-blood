@@ -73,6 +73,8 @@ pub(crate) mod zone_shapes;
 pub(crate) mod connection;
 #[path = "groups.rs"]
 mod groups;
+#[path = "new_copies.rs"]
+pub(crate) mod new_copies;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]

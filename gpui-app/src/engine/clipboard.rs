@@ -183,7 +183,7 @@ fn numbered(name: &str, used: &HashSet<String>) -> String {
 }
 
 /// `R12` is `R` and 12, `#PWR01` is `#PWR` and 1, and `R?` has no number.
-fn split(name: &str) -> (&str, Option<u64>) {
+pub(super) fn split(name: &str) -> (&str, Option<u64>) {
     let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '?');
     (prefix, name[prefix.len()..].parse().ok())
 }
@@ -241,7 +241,7 @@ pub(super) fn name(symbol: &mut Sexpr, reference: &str) {
     }
 }
 
-fn reference_of(symbol: &Sexpr) -> Option<String> {
+pub(super) fn reference_of(symbol: &Sexpr) -> Option<String> {
     symbol.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1))
 }
 /// All references a sheet's symbols have, in every copy of it.

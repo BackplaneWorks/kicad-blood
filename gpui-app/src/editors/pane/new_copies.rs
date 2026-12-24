@@ -1,0 +1,78 @@
+//! Sheets that show a file once more: their parts get numbers in the same step, as in KiCad.
+use super::*;
+use crate::engine::new_copies::{Counting, Used, note, number_copy};
+use std::collections::BTreeMap;
+
+/// The sheets of the project by KiCad's paths, with their files.
+type Copies = HashMap<String, PathBuf>;
+
+impl KicadBloodPane {
+    fn copies_now(&mut self) -> Option<Copies> {
+        self.follow_sheets();
+        let tree = self.hierarchy.tree.as_ref()?;
+        Some(tree.nodes.iter().map(|n| (tree.kicad_instance_path(n), n.file.clone())).collect())
+    }
+    /// The person's edits. The parts inside sheets that are new with them are numbered too.
+    pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
+        let sheets = |e: &Edit| match e {
+            Edit::Sheet { .. } | Edit::Paste { .. } | Edit::Duplicate { .. } => true,
+            Edit::SetProperty { key, .. } => key == "Sheetfile",
+            _ => false,
+        };
+        let before = if self.mode() == EditorMode::Schematic && edits.iter().any(sheets) { self.copies_now() } else { None };
+        let Some(before) = before else { return self.apply_edits(edits) };
+        let (made, numbered) = crate::engine::steps::together(|| {
+            let made = self.apply_edits(edits)?;
+            Ok::<_, String>((made, self.number_copies(&before)))
+        })?;
+        match numbered {
+            Ok(0) => {}
+            Ok(n) => self.message = Some(format!("{n} part{} inside numbered", if n == 1 { "" } else { "s" })),
+            Err(why) => self.message = Some(format!("The parts inside have no numbers yet, use Annotate: {why}")),
+        }
+        Ok(made)
+    }
+    /// Number the parts in the copies that were not there `before`. Answers how many.
+    fn number_copies(&mut self, before: &Copies) -> Result<usize, String> {
+        self.follow_sheets();
+        let Some(tree) = &self.hierarchy.tree else { return Ok(0) };
+        let Some(project) = tree.root_file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return Ok(0) };
+        let all: Vec<(usize, String, PathBuf)> = tree
+            .in_page_order()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, n)| !n.missing && !n.looped)
+            .map(|(i, n)| (i, tree.kicad_instance_path(n), n.file.clone()))
+            .collect();
+        let new = |path: &str, file: &PathBuf| before.get(path) != Some(file);
+        if !all.iter().any(|(_, path, file)| new(path, file)) {
+            return Ok(0);
+        }
+        let rules = self.numbering_rules();
+        let mut sheets = self.sheets_now()?;
+        let mut used = Used::new();
+        for (file, sheet) in &sheets {
+            for (_, path, _) in all.iter().filter(|(_, path, f)| f == file && !new(path, f)) {
+                note(sheet, &project, path, &mut used);
+            }
+        }
+        let mut changed: BTreeMap<PathBuf, std::collections::BTreeSet<usize>> = BTreeMap::new();
+        let mut count = 0;
+        for (i, path, file) in all.iter().filter(|(_, path, file)| new(path, file)) {
+            let Some((_, sheet)) = sheets.iter_mut().find(|(f, _)| f == file) else { continue };
+            let other = all.iter().find(|(_, p, f)| f == file && p != path).map(|(_, p, _)| p.as_str());
+            let how = Counting { project: &project, path, after: rules.after(*i), like: other.filter(|_| rules.shared) };
+            let made = number_copy(sheet, &how, &mut used);
+            count += made.len();
+            changed.entry(file.clone()).or_default().extend(made);
+        }
+        changed.retain(|_, items| !items.is_empty());
+        let files: Vec<PathBuf> = changed.keys().cloned().collect();
+        self.on_sheets(&files, |file, doc| {
+            let sheet = &sheets.iter().find(|(f, _)| f == file).ok_or("A sheet was closed meanwhile")?.1;
+            let items: Vec<_> = changed[file].iter().map(|i| sheet.items()[*i].clone()).collect();
+            doc.rewrite("Number parts", &items)
+        })?;
+        Ok(count)
+    }
+}

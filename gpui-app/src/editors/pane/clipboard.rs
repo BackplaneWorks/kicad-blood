@@ -6,6 +6,20 @@ fn count(n: usize) -> String {
     if n == 1 { "1 item".into() } else { format!("{n} items") }
 }
 
+/// The project's choices in Annotate.
+pub(super) struct Rules {
+    start: u64,
+    /// So many numbers for each page.
+    by: Option<u64>,
+    pub(super) shared: bool,
+}
+impl Rules {
+    /// On the sheet in this place of the page order, numbers by the page come after this.
+    pub(super) fn after(&self, place: usize) -> Option<u64> {
+        self.by.map(|n| (place as u64 + 1) * n)
+    }
+}
+
 impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
@@ -141,18 +155,24 @@ impl KicadBloodPane {
     /// How the project numbers new symbols on this sheet, as Annotate was last set for it.
     fn numbers(&mut self, taken: Vec<String>) -> Option<crate::editors::tools::Numbers> {
         let file = self.sheet().ok()?.doc.path().to_owned();
+        let rules = self.numbering_rules();
         let tree = self.hierarchy.tree.as_ref()?;
-        let project = std::fs::read(tree.root_file.with_extension("kicad_pro")).ok();
-        let project: serde_json::Value = project.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let how = &project["schematic"];
-        let start = how["annotate_start_num"].as_u64().unwrap_or(0);
         let copies = tree.in_page_order().into_iter().enumerate().filter(|(_, n)| is_file(&n.file, &file));
-        let after = |i: usize| match how["annotation"]["method"].as_u64() {
-            Some(1) => (i as u64 + 1) * 100,
-            Some(2) => (i as u64 + 1) * 1000,
-            _ => start,
-        };
-        let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), after(i))).collect();
-        Some(crate::editors::tools::Numbers { taken, copies, by_page: matches!(how["annotation"]["method"].as_u64(), Some(1 | 2)), shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true) })
+        let copies = copies.map(|(i, n)| (tree.kicad_instance_path(n), rules.after(i).unwrap_or(rules.start))).collect();
+        Some(crate::editors::tools::Numbers { taken, copies, by_page: rules.by.is_some(), shared: rules.shared })
+    }
+    pub(super) fn numbering_rules(&self) -> Rules {
+        let file = self.hierarchy.tree.as_ref().map(|t| t.root_file.with_extension("kicad_pro"));
+        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let how = &project["schematic"];
+        Rules {
+            start: how["annotate_start_num"].as_u64().unwrap_or(0),
+            by: match how["annotation"]["method"].as_u64() {
+                Some(1) => Some(100),
+                Some(2) => Some(1000),
+                _ => None,
+            },
+            shared: how["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
+        }
     }
 }
