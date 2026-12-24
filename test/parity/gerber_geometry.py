@@ -139,12 +139,15 @@ def main():
     ap.add_argument("--board", type=Path, action="append")
     ap.add_argument("--precision", choices=["5", "6"])
     ap.add_argument("--use-drill-file-origin", action="store_true")
+    ap.add_argument("--common-layers")
     ap.add_argument("--board-plot-params", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     env = os.environ.copy()
     env.pop("BLOOD_KICAD_BRIDGE", None)
     flags = ["--precision", args.precision] if args.precision else []
+    if args.common_layers:
+        flags.extend(["--common-layers", args.common_layers])
     if args.use_drill_file_origin:
         flags.append("--use-drill-file-origin")
     ok = True
