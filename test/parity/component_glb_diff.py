@@ -2,7 +2,8 @@
 """Compare component-only GLBs by reference, placement, world bounds and triangle count.
 With --surfaces, check oriented triangles and coplanar retriangulation within 0.1 µm (SciPy).
 
-Usage: component_glb_diff.py BLOOD_CLI [--surfaces] [FCC|FM1|QPP ...]
+With --materials, group by material, allowing one float32 ULP per PBR channel.
+Usage: component_glb_diff.py BLOOD_CLI [--surfaces|--materials] [FCC|FM1|QPP ...]
 The KiCad bridge is disabled. A match is necessary but insufficient for surface
 parity. Box detection recognizes the current Blood fallback vertex layout.
 """
@@ -33,9 +34,9 @@ class Part:
     bounds: np.ndarray
     triangles: int
     box: bool
-    surface: np.ndarray | None
+    surface: dict | None
     other_vertices: int
-    lines: np.ndarray | None
+    lines: dict | None
 
 
 def transform(node):
@@ -52,7 +53,14 @@ def transform(node):
     return matrix
 
 
-def parts(path, surfaces=False):
+def appearance(material):
+    pbr = material.get("pbrMetallicRoughness", {})
+    return (*pbr.get("baseColorFactor", [1]*4), pbr.get("metallicFactor", 1),
+            pbr.get("roughnessFactor", 1), *material.get("emissiveFactor", [0]*3),
+            material.get("alphaMode", "OPAQUE"), material.get("doubleSided", False))
+
+
+def parts(path, surfaces=False, materials=False):
     data = path.read_bytes()
     magic, version, size, n, kind = struct.unpack_from("<4sIII4s", data)
     assert (magic, version, size, kind) == (b"glTF", 2, len(data), b"JSON")
@@ -88,7 +96,11 @@ def parts(path, surfaces=False):
                        np.array_equal(ids.reshape(6, 6), np.arange(6)[:, None]*4 + [0, 1, 2, 0, 2, 3]))
                 points = xyz[ids] @ world[:3, :3].T + world[:3, 3]
                 assert np.isfinite(points).all()
-                yield points, len(ids)//3 if mode == 4 else 0, box, mode
+                key = ()
+                if materials:
+                    mat = doc["materials"][primitive["material"]] if "material" in primitive else {}
+                    key = appearance(mat)
+                yield points, len(ids)//3 if mode == 4 else 0, box, mode, key
         for child in node.get("children", []):
             yield from visit(child, world)
 
@@ -100,16 +112,21 @@ def parts(path, surfaces=False):
             node = doc["nodes"][index]
             origin = (parent @ transform(node))[:3, 3] * 1000
             primitives = list(visit(index, parent))
-            points = np.concatenate([p for p, _, _, _ in primitives]) * 1000
+            points = np.concatenate([p for p, _, _, _, _ in primitives]) * 1000
             bounds = np.stack([points.min(axis=0), points.max(axis=0)])
-            other = sum(len(p) for p, n, _, _ in primitives if not n)
+            other = sum(len(p) for p, n, _, _, _ in primitives if not n)
             surface = lines = None
             if surfaces:
-                segments = [p for p, _, _, mode in primitives if mode == 1]
-                lines = np.concatenate(segments).reshape(-1, 2, 3)*1000 if segments else np.empty((0, 2, 3))
-                faces = [p for p, n, _, _ in primitives if n]
-                surface = np.concatenate(faces).reshape(-1, 3, 3) * 1000 if faces else np.empty((0, 3, 3))
-            result[node["name"]].append(Part(origin, bounds, sum(t for _, t, _, _ in primitives),
+                groups = defaultdict(list)
+                for p, _, _, mode, key in primitives:
+                    groups[mode, key].append(p)
+                surface, lines = {}, {}
+                for (mode, key), pieces in groups.items():
+                    if mode == 4:
+                        surface[key] = np.concatenate(pieces).reshape(-1, 3, 3)*1000
+                    elif mode == 1:
+                        lines[key] = np.concatenate(pieces).reshape(-1, 2, 3)*1000
+            result[node["name"]].append(Part(origin, bounds, sum(t for _, t, _, _, _ in primitives),
                                              len(primitives) == 1 and primitives[0][2], surface, other, lines))
     assert result, "no component geometry"
     return result
@@ -198,6 +215,40 @@ def check_surface_match():
     assert surface_match(points[a], points[b]) == "different"
 
 
+def align_materials(ref, got):
+    # OCCT can round the same colour one float32 step differently when
+    # importing a part on its own versus in the full assembly. Require a
+    # unique corresponding material and preserve exact discrete settings.
+    if ref is None or ref.keys() == got.keys():
+        return got
+    aligned = {}
+    for key, geometry in got.items():
+        candidates = []
+        for other in ref:
+            if key[-2:] != other[-2:]:
+                continue
+            a = np.array(key[:-2], dtype=np.float32).view(np.uint32).astype(np.int64)
+            b = np.array(other[:-2], dtype=np.float32).view(np.uint32).astype(np.int64)
+            if np.max(abs(a-b)) <= 1:
+                candidates.append(other)
+        if len(candidates) != 1 or candidates[0] in aligned:
+            return got
+        aligned[candidates[0]] = geometry
+    return aligned
+
+
+def check_materials():
+    default = appearance({})
+    step = np.float32(1.0)
+    adjacent = np.nextafter(step, np.float32(0.0))
+    expected = {default: None}
+    for red, valid in [(adjacent, True), (np.nextafter(adjacent, np.float32(0.0)), False)]:
+        candidate = {(red, *default[1:]): None}
+        assert (align_materials(expected, candidate) == expected) == valid
+    for material in ({"doubleSided": True}, {"pbrMetallicRoughness": {"metallicFactor": 0}}):
+        assert align_materials(expected, {appearance(material): None}) != expected
+
+
 def compare(board, ref, got):
     total = sum(map(len, ref.values()))
     actual = sum(map(len, got.values()))
@@ -216,12 +267,21 @@ def compare(board, ref, got):
             placed += int(pos)
             bounded += int(bbox)
             counts += int(faces)
-            status = "unchecked" if a.surface is None else surface_match(a.surface, b.surface)
-            coplanar += int(status == "coplanar")
-            surface = status != "different"
+            surface = True
+            if a.surface is not None:
+                candidate = align_materials(a.surface, b.surface)
+                statuses = [surface_match(a.surface[k], candidate[k]) for k in a.surface.keys() & candidate.keys()]
+                surface = a.surface.keys() == candidate.keys() and "different" not in statuses
+                coplanar += int(surface and "coplanar" in statuses)
             if not surface:
+                if len(differences) < 2 and a.surface.keys() != b.surface.keys():
+                    print(name, "expected materials", a.surface.keys()-b.surface.keys(),
+                          "extra", b.surface.keys()-a.surface.keys())
                 differences.append(name)
-            lines = a.other_vertices == b.other_vertices and (a.lines is None or same_lines(a.lines, b.lines))
+            lines = a.other_vertices == b.other_vertices
+            if a.lines is not None:
+                candidate = align_materials(a.lines, b.lines)
+                lines &= a.lines.keys() == candidate.keys() and all(same_lines(v, candidate[k]) for k, v in a.lines.items())
             if not lines:
                 other.append(name)
             matched += int(pos and bbox and faces and surface and lines)
@@ -239,7 +299,7 @@ def compare(board, ref, got):
     return total == actual == matched
 
 
-def run(board, cli, surfaces=False):
+def run(board, cli, surfaces=False, materials=False):
     env = dict(os.environ)
     env.pop("BLOOD_KICAD_BRIDGE", None)
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
@@ -253,14 +313,18 @@ def run(board, cli, surfaces=False):
             p = subprocess.run(args, env=env, capture_output=True)
             if p.returncode:
                 raise RuntimeError((tool, p.returncode, p.stderr[-500:]))
-            files.append(parts(path, surfaces))
+            files.append(parts(path, surfaces, materials))
         return compare(board, *files)
 
 
 if __name__ == "__main__":
     args = sys.argv[2:]
-    if "--surfaces" in args:
+    materials = "--materials" in args
+    surfaces = materials or "--surfaces" in args
+    if surfaces:
         check_surface_match()
-    results = [run(b, sys.argv[1], "--surfaces" in args)
-               for b in [arg for arg in args if arg != "--surfaces"] or BOARDS]
+    if materials:
+        check_materials()
+    boards = [arg for arg in args if arg not in ("--surfaces", "--materials")]
+    results = [run(b, sys.argv[1], surfaces, materials) for b in boards or BOARDS]
     sys.exit(0 if all(results) else 1)
