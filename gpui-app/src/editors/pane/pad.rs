@@ -26,12 +26,6 @@ fn shown(pad: usize, layer: usize, v: &Look) -> Shown {
     let drill = |i: usize| usize::from(m.drills[i].is_some());
     [pad, v.kind, v.stack, layer, v.face(layer).shape, usize::from(v.slot), drill(0), drill(1), end(0), end(1)]
 }
-/// All copper of the board, from the front.
-pub(super) fn copper(sheet: &Sheet) -> Vec<String> {
-    let mut all: Vec<String> = sheet.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
-    all.sort_by_key(|l| if l == FRONT { 0 } else { l.trim_start_matches("In").trim_end_matches(".Cu").parse().unwrap_or(usize::MAX) });
-    all
-}
 
 const PAD: &str = "Pad";
 const NUMBER: &str = "Number";
@@ -480,7 +474,7 @@ impl KicadBloodPane {
         }
         let mut nets: Vec<String> = sheet.doc.nets()?.into_iter().map(|n| n.0).filter(|n| !n.is_empty()).collect();
         nets.sort();
-        let copper = copper(sheet);
+        let copper = sheet.copper();
         let own = sheet.doc.properties(id)?;
         let part = own.into_iter().find(|p| p.0 == "Reference").map(|p| p.1).unwrap_or_default();
         let mut form = Form::new(Kind::Pad, sheet.doc.path().to_owned(), sheet.doc.revision());

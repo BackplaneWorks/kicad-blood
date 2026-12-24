@@ -1185,10 +1185,13 @@ impl Doc {
             }
             "Locked" => {
                 n.items_mut().retain(|c| c.key() != "locked" && c.text() != "locked");
-                if yes(value)? {
+                let on = yes(value)?;
+                if on && kind == "via" {
+                    pads::put(n, &padstack::VIA, "locked", Some(list("locked", [atom("yes")])));
+                } else if on {
                     // Text and footprints put it after their name. KiCad reads a shape's points
                     // first, a dimension's type too, and refuses a board that has anything before them.
-                    let shape = kind.starts_with("gr_") && kind != "gr_text" || kind == "dimension";
+                    let shape = kind.starts_with("gr_") && kind != "gr_text" || matches!(kind.as_str(), "dimension" | "segment" | "arc");
                     let at = n.items().iter().position(|c| if shape { matches!(c.key(), "layer" | "layers") } else { !c.items().is_empty() });
                     let at = at.unwrap_or(if shape { n.items().len() } else { 1 });
                     n.items_mut().insert(at, list("locked", [atom("yes")]));

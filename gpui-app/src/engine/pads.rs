@@ -367,7 +367,7 @@ impl Look {
             hull: n.at(&["options", "clearance"]).is_some_and(|c| c.arg(0) == "convexhull"),
             drops: Style::read(n),
             stack: super::padstack::mode(n),
-            layers: stack_of(n).map(|l| (l.arg(0), Face::read(l))).collect(),
+            layers: stack_of(n).filter(|l| l.arg(0) != "F.Cu").map(|l| (l.arg(0), Face::read(l))).collect(),
             machining: Machining::read(n),
         }
     }
@@ -552,6 +552,12 @@ impl Look {
         let now = self.tidied();
         let one = |key: &str, v: Option<f64>| v.map(|v| list(key, [num(v)]));
         let nonzero = |v: f64| Some(v).filter(|v| *v != 0.);
+        // The front is the pad's own. Some files have it in the stack too, where it would win.
+        if now != *was {
+            if let Some(s) = n.get_mut("padstack") {
+                s.items_mut().retain(|l| l.key() != "layer" || l.arg(0) != "F.Cu");
+            }
+        }
         if now.number != was.number {
             n.items_mut()[1] = quote(&now.number);
         }
@@ -703,7 +709,7 @@ impl Doc {
         }
         Ok((t, self.expression(t)?))
     }
-    fn copper_names(&self) -> Vec<String> {
+    pub(super) fn copper_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
         out.sort_by_key(|l| board_edits::depth(l));
         out

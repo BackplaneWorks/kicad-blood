@@ -150,18 +150,18 @@ const CHANGES: [Change; 32] = [
     |v, _| *v = v.stacked(0, &[]),
     |v, _| {
         *v = v.of_kind(THROUGH, false);
-        v.machining.drills[0] = Some((v.hole[0].max(v.hole[1]) + 0.2, "F.Cu".into()));
+        v.machining.drills[0] = Some((super::rounded(v.hole[0].max(v.hole[1]) + 0.2), "F.Cu".into()));
     },
     |v, all| {
         *v = v.of_kind(THROUGH, false);
         let hole = v.hole[0].max(v.hole[1]);
-        v.machining.drills = [Some((hole + 0.1, all[all.len() / 2].clone())), Some((hole + 0.3, "B.Cu".into()))];
-        v.machining.ends[1] = Some(Finish { bore: true, size: hole * 3., depth: 0.35, angle: 0. });
+        v.machining.drills = [Some((super::rounded(hole + 0.1), all[all.len() / 2].clone())), Some((super::rounded(hole + 0.3), "B.Cu".into()))];
+        v.machining.ends[1] = Some(Finish { bore: true, size: super::rounded(hole * 3.), depth: 0.35, angle: 0. });
     },
     |v, _| {
         *v = v.of_kind(THROUGH, false);
-        v.machining.drills[1] = Some((v.hole[0].max(v.hole[1]) + 0.2, "B.Cu".into()));
-        v.machining.ends[0] = Some(Finish { bore: false, size: v.hole[0].max(v.hole[1]) * 2.5, depth: 0., angle: 90.5 });
+        v.machining.drills[1] = Some((super::rounded(v.hole[0].max(v.hole[1]) + 0.2), "B.Cu".into()));
+        v.machining.ends[0] = Some(Finish { bore: false, size: super::rounded(v.hole[0].max(v.hole[1]) * 2.5), depth: 0., angle: 90.5 });
     },
     |v, _| v.machining = Default::default(),
 ];
@@ -175,7 +175,7 @@ fn pads_of_boards() {
     for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
         let mut doc = Document::open(&path).unwrap();
         let before = doc.text().unwrap();
-        let mut copper: Vec<String> = doc.layers().iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
+        let mut copper: Vec<String> = doc.layers().unwrap().iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
         copper.sort_by_key(|l| super::board_edits::depth(l));
         let mut parts: Vec<u64> = doc.drop_sites().unwrap().into_iter().filter(|s| s.pad.is_some()).map(|s| s.id).collect();
         parts.dedup();
@@ -231,4 +231,15 @@ fn pads_of_boards() {
         refused.dedup();
         eprintln!("{}: {done} changed, {same} as they were, {others} under another part, refused {refused:?}", path.file_name().unwrap().to_string_lossy());
     }
+}
+
+#[test]
+fn a_front_named_in_the_stack_gives_way_to_the_pads_own() {
+    let pad = r#"(pad "1" thru_hole rect (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu") (padstack (mode custom) (layer "F.Cu" (shape rect) (size 1 1)) (layer "B.Cu" (shape rect) (size 2 2))))"#;
+    assert_eq!(after(pad, 0., |_| {}), pad);
+    let new = after(pad, 0., |v| {
+        assert_eq!(v.layers.len(), 1);
+        v.size = [3.; 2];
+    });
+    assert_eq!(new, pad.replace("(size 1 1) (drill", "(size 3 3) (drill").replace(r#"(layer "F.Cu" (shape rect) (size 1 1)) "#, ""));
 }

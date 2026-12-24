@@ -94,6 +94,8 @@ pub(super) fn turn_over(n: &mut Sexpr) {
     let Some(mut stack) = n.get("padstack").cloned() else { return };
     let Some(at) = stack.items().iter().position(|l| l.key() == "layer" && l.arg(0) == "F.Cu") else { return };
     let new = stack.items_mut().remove(at);
+    // Some files name the front in it as well, which is now the back.
+    stack.items_mut().retain(|l| l.key() != "layer" || l.arg(0) != "B.Cu");
     stack.items_mut().push(front_as(n, "B.Cu"));
     stack.items_mut()[1..].sort_by_key(|l| if l.key() == "layer" && l.arg(0) != INNER { depth(&l.arg(0)) } else { 0 });
     put_front(n, &new);

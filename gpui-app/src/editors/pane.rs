@@ -294,6 +294,12 @@ fn within(scene: &Scene, area: Rect, touching: bool) -> Vec<u64> {
 type Read = (Document, Scene, Vec<LayerInfo>, Vec<Unrouted>, Option<canvas::Prepared>);
 
 impl Sheet {
+    /// All copper of the board, from the front.
+    fn copper(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone()).collect();
+        all.sort_by_key(|l| if l == FRONT { 0 } else { l.trim_start_matches("In").trim_end_matches(".Cu").parse().unwrap_or(usize::MAX) });
+        all
+    }
     /// The part of opening that runs off the UI thread.
     /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
     fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
@@ -2323,7 +2329,7 @@ impl KicadBloodPane {
             _ => {
                 let mut own = crate::engine::plate_choices(key);
                 if own.is_empty() && board {
-                    own = crate::engine::pads::via_choices(key, &pad::copper(sheet));
+                    own = crate::engine::pads::via_choices(key, &sheet.copper());
                 }
                 if own.is_empty() { crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect() } else { own }
             }
