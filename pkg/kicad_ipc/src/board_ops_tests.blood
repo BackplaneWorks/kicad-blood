@@ -172,3 +172,44 @@ test "UpdateBoardStackup and SetBoardEnabledLayers update board stackup, layers,
         }
     }
 }
+
+test "a whole RefillZones makes the teardrops anew in one step, with the caller's own open commit in view" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let drop = "(teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2) (curved_edges no) (filter_ratio 0.9) (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))"
+        let track = "00000000-0000-4000-8000-0000000000a1"
+        let named = "00000000-0000-4000-8000-0000000000a2"
+        for legacy in [false, true] {
+            let table = if legacy { "(net 0 \"\") (net 1 \"N\")" } else { "" }
+            let net = if legacy { "(net 1)" } else { "(net \"N\")" }
+            let pad_net = if legacy { "(net 1 \"N\")" } else { net }
+            let version = if legacy { "20241229" } else { "20261031" }
+            let old = "(zone $net ${if legacy { "(net_name \"N\") " } else { "" }}(layer \"F.Cu\") (hatch none 0.1) (attr (teardrop (type padvia))) (connect_pads yes (clearance 0)) (min_thickness 0.0254) (fill yes) (polygon (pts (xy 50 50) (xy 51 50) (xy 51 51)))"
+            let pcb = "(kicad_pcb (version $version) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (${if legacy { "31" } else { "2" }} \"B.Cu\" signal)) (setup) $table (footprint \"a:b\" (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-0000000000b1\") (at 10 10) (pad \"1\" smd circle (at 0 0) (size 2 2) (layers \"F.Cu\") $pad_net $drop (uuid \"00000000-0000-4000-8000-0000000000b2\"))) (segment (start 10 10) (end 20 10) (width 0.3) (layer \"F.Cu\") $net (uuid \"$track\")) $old) $old (uuid \"$named\")))"
+            std.sys.Fs.write("/drops.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+            let s = server("")
+            assert preload(mut s, "/drops.kicad_pcb").is_none()
+            let call = ops_call("kiapi.board.commands.RefillZones")
+            assert refill_zones(mut s.docs[0], call, []).code == OK
+            let one = kicad_doc.render(s.docs[0].src) ?? ""
+            assert one.split("(attr (teardrop").len() == 2 && !one.contains("(xy 50 50)") && !one.contains(named)
+            assert one.contains("(net 1) (net_name \"N\")") == legacy
+            journal(mut s, 0)
+            assert !s.docs[0].known.contains(kicad_doc.section_id("teardrops"))
+            assert (nameless_zones(s.docs[0])?).len() == 1
+            // Again: nothing changes.
+            assert refill_zones(mut s.docs[0], call, []).code == OK
+            assert (kicad_doc.render(s.docs[0].src) ?? "") == one
+            // One step back brings back both old ones.
+            assert kicad_doc.undo(mut s.docs[0].src.doc, "")
+            assert (kicad_doc.render(s.docs[0].src) ?? "") == pcb
+            // In an open commit the caller's own wider track counts, and nobody else sees it.
+            let wide = (sexpr(s.docs[0], track) ?? "").replace("(width 0.3)", "(width 0.6)")
+            s.docs[0].txs.push(Tx { actor: "", id: "t", base: 0, edits: [edit(s.docs[0], track, .Some(wide))] })
+            assert refill_zones(mut s.docs[0], call, []).code == OK
+            assert (kicad_doc.render(s.docs[0].src) ?? "") == pcb
+            let own = board_for(s.docs[0], "") ?? ""
+            assert own.contains("(width 0.6)") && own.split("(attr (teardrop").len() == 2 && !own.contains("(xy 50 50)")
+            assert !own.contains(one[(one.find("(attr (teardrop") ?? 0)..(one.rfind(")") ?? 0)])
+        }
+    }
+}
