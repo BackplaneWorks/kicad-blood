@@ -91,10 +91,10 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
 
 /// Build KiCad S-expression `.net` (version "E") text from a root `.kicad_sch` file.
 pub fn export_kicadsexpr(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
-    export_netlist(path,false)?
+    export_netlist(path,"kicadsexpr")?
 }
 
-priv fn export_netlist(path: str, orcad: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+priv fn export_netlist(path: str, format: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let proj_path = if path.ends_with(".kicad_sch") {
         "${path[0..path.len() - 10]}.kicad_pro"
     } else {
@@ -110,7 +110,7 @@ priv fn export_netlist(path: str, orcad: bool) -> str needs { std.sys.Fs, std.sy
         settings.top_level_sheets[0].uuid = ""
     }
     let excluded: Set<str> = Set.new()
-    if orcad {
+    if format != "kicadsexpr" {
         for screen in screens {
             for sym in screen.symbols {
                 if !sym.on_board { let _ = excluded.insert(sym.id.clone()) }
@@ -119,7 +119,8 @@ priv fn export_netlist(path: str, orcad: bool) -> str needs { std.sys.Fs, std.sy
     }
     let model = eeschema.erc.Model.build(move screens, settings, proj_name)
 
-    if orcad { return orcad_text(model,excluded,timestamp()) }
+    if format == "pads" || format == "cadstar" { return legacy_text(model,excluded,timestamp(),format == "pads") }
+    if format == "orcadpcb2" { return orcad_text(model,excluded,timestamp()) }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("(export\n\t(version \"E\")\n\t(design\n")
     o.push_str("\t\t(source ${esc(path)})\n")
@@ -258,7 +259,9 @@ priv fn export_netlist(path: str, orcad: bool) -> str needs { std.sys.Fs, std.sy
     o.to_str() ?? ""
 }
 
-priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> {
+priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> { collect_rows(model,true) }
+
+priv fn collect_rows(model: eeschema.erc.Model, expand: bool) -> Vec<NetRow> {
     // Escape slashes inside sheet titles without altering path separators
     let prefixes: Map<str, str> = Map.new()
     for sheet in model.sheets {
@@ -293,7 +296,8 @@ priv fn net_rows(model: eeschema.erc.Model) -> Vec<NetRow> {
                 if pin.power_symbol() || fact.reference.is_empty() || fact.reference.starts_with("#") { continue }
                 let pt = pin_type_net_str(pin.etype)
                 if has_nc && pin.etype != .NoConnect { pt = "$pt+no_connect" }
-                for pnum in eeschema.connectivity.expand_stacked_pin_numbers(pin.number) {
+                let numbers = if expand { eeschema.connectivity.expand_stacked_pin_numbers(pin.number) } else { let one: Vec<str> = [pin.number.clone()]; one }
+                for pnum in numbers {
                     let key = "${fact.reference}\u{0}$pnum"
                     if !node_seen.insert(key) { continue }
                     if fallback_nc.is_empty() && !fact.nc_name.is_empty() {
@@ -353,15 +357,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock } {
             i += 1
         }
     }
-    if format != "kicadsexpr" && format != "orcadpcb2" { return 254 }
+    if format != "kicadsexpr" && format != "orcadpcb2" && format != "pads" && format != "cadstar" { return 254 }
     if input.is_empty() { return 1 }
-    let name = "${file_stem(input)}.net"
+    let ext = if format == "pads" { "asc" } else if format == "cadstar" { "frp" } else { "net" }
+    let name = "${file_stem(input)}.$ext"
     if output.is_empty() { output = name }
     else if output.ends_with("/") { output = std.path.join(output,name) }
     else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
         output = std.path.join(output,name)
     }
-    let text = export_netlist(input,format == "orcadpcb2") catch { _ => return 1 }
+    let text = export_netlist(input,format) catch { _ => return 1 }
     if text.is_empty() { return 254 }
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }
