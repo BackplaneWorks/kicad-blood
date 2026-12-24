@@ -90,6 +90,7 @@ priv fn via_target(mut state: RuleBoard,seed: u64,old: Segment,next: Segment) ->
 
 pub struct ViaDrag {
     pub via: pcbnew.coedit.ItemDelta,
+    pub generator: Option<pcbnew.coedit.ItemDelta> = .None,
     pub companions: Vec<pcbnew.coedit.ItemDelta> = [],
     pub tracks: LineChanges,
 }
@@ -191,7 +192,7 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
         }
         if count < 2 || (via.kind == .Micro && count != 2) { return .None }
     }
-    for g in snap.board.groups { if g.members.contains(it.uuid) { return .None } }
+    if moving.is_empty() && snap.board.group_of.contains(it.uuid) { return .None }
     let width: i64 = if it.machined_hole == pcbnew.board.NONE { 0 } else {
         2*snap.board.geo.prims[it.machined_hole].r
     }
@@ -234,6 +235,18 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         if column.contains(seed) { moving = column.clone(); break }
     }
     if moving.len() < 2 { return .None }
+    // A generated column is movable only as a complete, independently
+    // owned unit. Reject extra members, nested groups and shared vias.
+    let owner = pcbnew.board.NONE
+    for g in snap.board.groups {
+        let count: u64 = 0
+        for i in moving { if g.members.contains(snap.board.items[i].uuid) { count += 1 } }
+        if count == 0 { continue }
+        if owner != pcbnew.board.NONE || g.stack_item == pcbnew.board.NONE || !g.stack_origin_only ||
+            count != moving.len() || count != g.members.len() || g.uuid.is_empty() ||
+            snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
+        owner = g.stack_item
+    }
     let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving) else { return .None }
     for i in moving {
         if i == seed { continue }
@@ -252,6 +265,20 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         for leg in member.tracks.original { plan.tracks.original.push(leg) }
         for leg in member.tracks.changed { plan.tracks.changed.push(leg) }
     }
+    if owner != pcbnew.board.NONE {
+        let gen = snap.board.items[owner]
+        let origin = shift(cursor,gen.at.x-start.x,gen.at.y-start.y)
+        if !valid_point(origin) { return .None }
+        let edit = plan.via.clone()
+        edit.kind = "move_stack"
+        edit.uuid = gen.uuid.clone()
+        edit.sexpr = "(xy ${coord(origin)})"
+        for companion in plan.companions {
+            edit.bbox = edit.bbox.union(companion.bbox)
+            edit.layer_mask |= companion.layer_mask
+        }
+        plan.generator = .Some(move edit)
+    }
     .Some(move plan)
 }
 
@@ -267,6 +294,7 @@ pub fn via_drag_delta(snap: Snapshot,preview: ViaDrag,actor: str,seq: u64,ids: V
     }
     delta.push_item(preview.via)
     for item in preview.companions { delta.push_item(item) }
+    if preview.generator is .Some(owner) { delta.push_item(owner) }
     if delta.deltas.len() != delta.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(delta,reg).is_empty() { return .None }
     .Some(move delta)
 }
