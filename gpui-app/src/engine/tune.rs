@@ -360,7 +360,7 @@ impl Doc {
             let layer = self.layers.iter().find(|l| l.id == raw.layer).map(|l| l.name.clone()).unwrap_or_default();
             let width = self.expression(*raw)?.get("width").and_then(|w| w.num(0)).ok_or("A track without a width")?;
             let legs = self.legs(points, width, self.mask(&layer)?)?;
-            let hits = self.ask_route("route.board_hits", &net, &legs, 0., false)?;
+            let hits = self.ask_route("route.board_hits", &net, &legs, 0.)?;
             let own = |id: Uuid| raws.iter().any(|r| uuid_of(r) == id) || rest.iter().any(|r| r.0 == id);
             let hits = hits.as_array().ok_or("Invalid clearance answer")?;
             if !hits.iter().all(|h| h["uuid"].as_str().and_then(uuid_words).is_some_and(own)) {

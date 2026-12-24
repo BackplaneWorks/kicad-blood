@@ -633,7 +633,6 @@ impl Doc {
 
     /// Commit a batch as one undoable step. Gives the ids of what it wrote.
     pub(super) fn commit_batch(&mut self, actor: &str, label: &str, batch: Batch) -> R<Vec<u64>> {
-        let a = api();
         let mut keys = vec![];
         for n in &batch.put {
             let key = uuid_words(&n.get("uuid").ok_or("The item has no UUID")?.arg(0)).ok_or("Invalid item UUID")?;
@@ -642,6 +641,11 @@ impl Doc {
             }
             keys.push(key);
         }
+        self.commit_keyed(actor, label, batch, keys, Sexpr::compact)
+    }
+    /// `keys` are the ids of what is put, in the same order.
+    pub(super) fn commit_keyed(&mut self, actor: &str, label: &str, batch: Batch, keys: Vec<(u64, u64)>, text: fn(&Sexpr) -> String) -> R<Vec<u64>> {
+        let a = api();
         let mut tx = 0;
         status("begin", unsafe {
             a.kb_tx_begin(self.h, actor.as_ptr(), actor.len(), label.as_ptr(), label.len(), &mut tx)
@@ -651,7 +655,7 @@ impl Doc {
                 status("delete", unsafe { a.kb_tx_delete(self.h, tx, t.uuid_hi, t.uuid_lo) })?;
             }
             for (n, &(hi, lo)) in batch.put.iter().zip(&keys) {
-                let text = n.compact();
+                let text = text(n);
                 status("write", unsafe { a.kb_tx_put(self.h, tx, hi, lo, text.as_ptr(), text.len()) })?;
             }
             status("commit", unsafe { a.kb_tx_commit(self.h, tx, &mut self.rev) })

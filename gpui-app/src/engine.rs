@@ -369,6 +369,8 @@ trait Session {
     fn plan_update(&mut self, parts: &crate::editors::sexpr::Sexpr, sheets: blood::Sheets, options: UpdateOptions) -> Result<BoardUpdate, String>;
     fn commit_update(&mut self, actor: &str, update: BoardUpdate) -> Result<Vec<u64>, String>;
     /// Write these items over the ones with the same uuids, in one step.
+    fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String>;
+    fn put_sections(&mut self, actor: &str, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String>;
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> Result<(), String>;
     fn revision(&self) -> u64;
     fn render(&mut self) -> Result<Vec<u8>, String>;
@@ -736,6 +738,15 @@ impl Document {
         self.mutate(Actor::Person, Step::Edit, |engine, id| {
             engine.apply(id, edit)
         })
+    }
+    /// A board's `general`, `layers` or `setup`, as it is now.
+    pub fn section(&self, name: &str) -> Result<crate::editors::sexpr::Sexpr, String> {
+        let _turn = agents::person();
+        self.engine.section(name)
+    }
+    /// Replace some of those sections in one undo step.
+    pub fn put_sections(&mut self, label: &str, sections: &[crate::editors::sexpr::Sexpr]) -> Result<(), String> {
+        self.mutate(Actor::Person, Step::Edit, |engine, id| engine.put_sections(id, label, sections))
     }
     pub fn undo(&mut self) -> Result<(), String> {
         self.mutate(Actor::Person, Step::Undo, |engine, id| engine.undo(id))

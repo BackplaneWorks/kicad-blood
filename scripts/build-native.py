@@ -3,6 +3,9 @@
 
 Run with Python 3.9+ on the target machine. Use --only cli, --only ipc or
 --only ffi to limit the build. Output includes the generated ABI header.
+Blood 0.0.20 cannot emit staticlib for Windows MSVC. Windows defaults to
+the DLL alone. Use --static with a compiler supporting archives on Windows,
+or --no-static to skip the archive on Linux and macOS.
 No shell, KiCad installation or external fixture is required.
 """
 import argparse
@@ -26,6 +29,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build")
     parser.add_argument("--only", choices=["cli", "ipc", "ffi"], action="append")
+    parser.add_argument("--static", action=argparse.BooleanOptionalAction, default=not WIN,
+                        help="also build and validate the FFI archive (default on Linux and macOS)")
     parser.add_argument("--blood", default=os.environ.get("BLOOD") or shutil.which("blood")
                         or str(Path.home() / ".blood" / "bin" / ("blood" + EXE)))
     args = parser.parse_args()
@@ -67,10 +72,11 @@ def main():
         header = out / "kicad_blood.h"
         lib = build("kicad_ffi", SHARED[sys.platform], "--emit", "cdylib",
                     "--emit-header", header)
-        static = build("kicad_ffi", STATIC, "--emit", "staticlib")
-        with static.open("rb") as stream:
-            if stream.read(8) != b"!<arch>\n":
-                raise RuntimeError(f"invalid static library {static}")
+        if args.static:
+            static = build("kicad_ffi", STATIC, "--emit", "staticlib")
+            with static.open("rb") as stream:
+                if stream.read(8) != b"!<arch>\n":
+                    raise RuntimeError(f"invalid static library {static}")
         if header.read_text(encoding="utf-8") != (ROOT / "ffi/kicad_blood.h").read_text(encoding="utf-8"):
             raise RuntimeError(f"{header} differs from the public ABI header")
         api = ctypes.CDLL(str(lib))

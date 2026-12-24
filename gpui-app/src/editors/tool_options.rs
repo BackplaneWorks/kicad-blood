@@ -115,6 +115,9 @@ impl Opt {
             _ => return None,
         })
     }
+    pub fn is_size(&self) -> bool {
+        self.size(&mut Tools::default()).is_some()
+    }
     /// What it is set to, as the person would type it.
     pub fn value(&self, tools: &mut Tools, mils: bool) -> String {
         if let Some(mm) = self.size(tools) {
@@ -132,6 +135,21 @@ impl Opt {
     /// Take what was typed. Nothing changes when it makes no sense.
     pub fn set(&self, tools: &mut Tools, value: &str) -> Result<(), String> {
         let value = value.trim();
+        // One of the board's own sizes: a via with its hole, a pair with its gap.
+        if let (Some((size, other)), ViaSize | PairWidth) = (value.split_once('/'), self) {
+            let (size, other) = (length(size)?, length(other)?);
+            if size <= 0. || other <= 0. || *self == ViaSize && other >= size {
+                return Err("A via must be wider than its drill".into());
+            }
+            let rules = &mut tools.rules;
+            if *self == ViaSize {
+                (rules.via_size, rules.via_drill) = (size, other);
+            } else {
+                (rules.pair_width, rules.pair_gap) = (size, other);
+            }
+            tools.own_sizes = true;
+            return Ok(());
+        }
         if self.size(tools).is_some() {
             let mm = length(value)?;
             if mm < 0. || mm == 0. && !matches!(self, Clearance | Target) {
@@ -226,7 +244,7 @@ impl Opt {
     }
 }
 
-fn shown(mm: f64, mils: bool) -> String {
+pub(super) fn shown(mm: f64, mils: bool) -> String {
     let (n, unit) = if mils { (mm / 0.0254, "mil") } else { (mm, "mm") };
     // Rounded to the nanometre KiCad stores, without trailing zeros.
     let digits = if mils { 1e5 } else { 1e6 };
@@ -333,9 +351,7 @@ pub fn render(
             (Way::Shove, Icon::PushShove, "Push other tracks and vias aside"),
             (Way::Free, Icon::Warning, "Go straight through and leave violations to the rules check"),
         ];
-        // Nothing is pushed aside for a pair.
-        let pair = matches!(tools.mode(), Mode::Pair);
-        let ways = ways.into_iter().filter(|w| !(pair && w.0 == Way::Shove)).map(|(way, image, tip)| {
+        let ways = ways.into_iter().map(|(way, image, tip)| {
             icon_button(id(&Around(way)), image, tip, "", Around(way).on(tools), theme)
                 .size(px(24.))
                 .on_mouse_down(MouseButton::Left, press(Around(way)))
@@ -429,6 +445,9 @@ mod tests {
         assert!(Width.set(&mut tools, "0").is_err());
         assert!(Clearance.set(&mut tools, "0").is_ok());
         assert!(ViaSize.set(&mut tools, "0.1").is_err());
+        ViaSize.set(&mut tools, "0.5 mm / 0.2 mm").unwrap();
+        assert_eq!((tools.rules.via_size, tools.rules.via_drill), (0.5, 0.2));
+        assert!(ViaSize.set(&mut tools, "0.2 / 0.5").is_err());
         assert!(Priority.set(&mut tools, "-1").is_err());
         assert_eq!(Width.value(&mut tools, false), "0.254 mm");
     }

@@ -41,35 +41,133 @@ pub struct Zone {
     pub island_area_nm2: i64 = 0
     pub hatch_pitch: i64 = 0
     pub hatch_width: i64 = 0
+    pub hatch_gap: i64 = 0
+    pub hatch_orientation_deg: f64 = 0.0
+    pub hatch_smoothing_level: i64 = 0
+    pub hatch_smoothing_value: f64 = 0.0
+    pub hatch_border_min_thickness: bool = false
+    pub hatch_min_hole_area: f64 = 0.3
 }
 
-priv fn hatch(paths: Vec<Vec<Point>>, pitch: i64, width: i64) -> Vec<Vec<Point>> {
-    if paths.is_empty() || pitch <= width || width <= 0 { return paths.clone() }
-    let first = paths[0][0]
-    let x0 = first.x
-    let y0 = first.y
-    let x1 = x0
-    let y1 = y0
+priv fn rotate_pt(p: Point, cos_a: f64, sin_a: f64) -> Point {
+    let fx = p.x.to_f64()
+    let fy = p.y.to_f64()
+    point(
+        std.f64.round(fx * cos_a - fy * sin_a).to_i64(),
+        std.f64.round(fx * sin_a + fy * cos_a).to_i64()
+    )
+}
+
+priv fn build_hatch_hole(hole_size: i64, gap: i64, min_thick: i64, level: i64, smooth_val: f64, max_error: i64) -> Vec<Point> {
+    let base = rectangle(0, 0, hole_size, hole_size)
+    if level <= 0 || smooth_val <= 0.0 { return base }
+    let sv = std.f64.round(gap.to_f64() * smooth_val / 2.0).to_i64()
+    if sv <= 20000 { return base }
+    let eff_level = if sv < 40000 && level > 1 { 1 } else { level }
+    sv = std.num.min(sv + min_thick / 2, gap / 2)
+    if sv <= 0 || sv * 2 >= hole_size { return base }
+    if eff_level == 1 {
+        // Chamfered square hole
+        let a = sv
+        let b = hole_size - sv
+        return [
+            point(a, 0), point(b, 0),
+            point(hole_size, a), point(hole_size, b),
+            point(b, hole_size), point(a, hole_size),
+            point(0, b), point(0, a)
+        ]
+    }
+    // Filleted (rounded) square hole
+    let err = std.num.max(max_error * 2, sv / 20)
+    if level > 2 { err = std.num.max(err / 2, 1000) }
+    let s = arc_steps(sv, err)
+    let inner: Vec<Vec<Point>> = [rectangle(sv, sv, hole_size - sv, hole_size - sv)]
+    let rounded = offset_with_mode(inner, sv, s, .Round, false, false)
+    if !rounded.is_empty() { return rounded[0].clone() }
+    base
+}
+
+/// KiCad `ZONE_FILLER::fillHatchZone` (zone_filler.cpp:5746-5900):
+/// rotated grid of chamfered/filleted square holes, clipped by deflated fill border
+/// and filtered by `hatch_min_hole_area`.
+priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    if paths.is_empty() { return paths.clone() }
+    let gap = if z.hatch_gap > 0 { z.hatch_gap } else if z.hatch_pitch > z.hatch_width { z.hatch_pitch - z.hatch_width } else { 0 }
+    if gap <= 0 || z.hatch_width <= 0 { return paths.clone() }
+    let thickness = if z.minimum > 0 { std.num.max(z.hatch_width, z.minimum + 1000) } else { z.hatch_width }
+    let gridsize = thickness + gap
+    if gridsize <= 0 { return paths.clone() }
+    let max_err = z.max_error
+    let rad = z.hatch_orientation_deg * 0.017453292519943295
+    let has_rot = std.f64.abs(z.hatch_orientation_deg) > 1.0e-6
+    let c_neg = std.f64.cos(-rad)
+    let s_neg = std.f64.sin(-rad)
+    let c_pos = std.f64.cos(rad)
+    let s_pos = std.f64.sin(rad)
+
+    // Compute rotated bounding box of filled copper
+    let first = if has_rot { rotate_pt(paths[0][0], c_neg, s_neg) } else { paths[0][0] }
+    let x0 = first.x; let y0 = first.y; let x1 = first.x; let y1 = first.y
     for ring in paths {
         for p in ring {
-            x0 = std.num.min(x0, p.x)
-            y0 = std.num.min(y0, p.y)
-            x1 = std.num.max(x1, p.x)
-            y1 = std.num.max(y1, p.y)
+            let rp = if has_rot { rotate_pt(p, c_neg, s_neg) } else { p }
+            if rp.x < x0 { x0 = rp.x }
+            if rp.y < y0 { y0 = rp.y }
+            if rp.x > x1 { x1 = rp.x }
+            if rp.y > y1 { y1 = rp.y }
         }
     }
-    let cuts: Vec<Vec<Point>> = []
-    let x = x0 + width
-    while x < x1 - width {
-        let y = y0 + width
-        while y < y1 - width {
-            cuts.push(rectangle(x, y, std.num.min(x + pitch - width, x1 - width),
-                                std.num.min(y + pitch - width, y1 - width)))
-            y += pitch
+
+    let hole_size = gap + z.minimum
+    let hole_base = build_hatch_hole(hole_size, gap, z.minimum, z.hatch_smoothing_level, z.hatch_smoothing_value, if max_err > 0 { max_err } else { 5000 })
+    let base_area2 = area2([hole_base.clone()])
+    let min_area2 = std.f64.round(base_area2.to_f64() * z.hatch_min_hole_area).to_i64()
+
+    let x_start = if z.hatch_gap > 0 { x0 - (x0 % gridsize) - gridsize } else { x0 + thickness }
+    let y_start = if z.hatch_gap > 0 { y0 - (y0 % gridsize) - gridsize } else { y0 + thickness }
+    let holes: Vec<Vec<Point>> = []
+    let xx = x_start
+    while xx <= x1 {
+        let yy = y_start
+        while yy <= y1 {
+            let h: Vec<Point> = []
+            for hp in hole_base {
+                let shifted = point(hp.x + xx, hp.y + yy)
+                h.push(if has_rot { rotate_pt(shifted, c_pos, s_pos) } else { shifted })
+            }
+            holes.push(move h)
+            yy += gridsize
         }
-        x += pitch
+        xx += gridsize
     }
-    boolean(paths, cuts, .Difference)
+    if holes.is_empty() { return paths.clone() }
+
+    // Clip holes against deflated fill to preserve solid border of width `hatch_thickness` (or `min_thickness`)
+    let deflate_d = if z.hatch_border_min_thickness {
+        max_err * 2
+    } else {
+        std.num.max(thickness - z.minimum, max_err * 2)
+    }
+    let clip_poly = if deflate_d > 0 {
+        let clip_steps = if max_err > 0 { arc_steps(deflate_d, max_err) } else { z.half_steps }
+        offset_with(paths, -deflate_d, clip_steps, .Chamfer, true)
+    } else {
+        paths.clone()
+    }
+    if clip_poly.is_empty() { return paths.clone() }
+    let clipped = boolean(holes, clip_poly, .Intersection)
+    if clipped.is_empty() { return paths.clone() }
+
+    // Filter out truncated holes smaller than `hatch_min_hole_area`
+    let kept_holes: Vec<Vec<Point>> = []
+    for ring in clipped {
+        let a2 = area2([ring.clone()])
+        if a2 < 0 || a2 >= min_area2 {
+            kept_holes.push(ring.clone())
+        }
+    }
+    if kept_holes.is_empty() { return paths.clone() }
+    boolean(paths, kept_holes, .Difference)
 }
 
 priv fn in_ring(path: Vec<Point>, p: Point) -> bool {
@@ -420,17 +518,21 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
         }
     }
     if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
-    copper = hatch(copper, z.hatch_pitch, z.hatch_width)
     // KiCad zone_filler.cpp retains a 1 um tolerance on either side and intersects
     // the re-inflated fill with preDeflate so corners never bulge into clearance holes.
+    // For hatched zones, `hatch_zone` runs on the deflated core (before re-inflation by
+    // `min_thickness / 2`) so the final hole size equals `hatch_gap` and borders stay crisp.
     let radius = z.minimum / 2 - 1000
     if radius > 1000 {
         let pre_deflate = copper.clone()
         let s = if outside { arc_steps(radius, z.max_error) } else { z.half_steps }
         let core = offset_with(copper, -radius, s, .Chamfer, true)
         core = drop_small_polygons(core, z.minimum)
+        core = hatch_zone(core, z)
         let inflated = offset_with(core, radius, s, .Round, true)
         copper = boolean(pre_deflate, inflated, .Intersection)
+    } else {
+        copper = hatch_zone(copper, z)
     }
     // Emit only thermal spokes whose outer end actually meets filled zone copper
     // (or bridges to another same-net thermal pad's spoke, matching KiCad zone_filler.cpp),
