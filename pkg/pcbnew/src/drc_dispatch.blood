@@ -383,6 +383,24 @@ priv fn reply(name: str, v: std.json.Value, mut entry: PreparedDrc, slot: u64) -
     encode_drc(name, v, all, report.skipped)
 }
 
+// The initial stream is sorted by key. A subscriber returning that
+// sequence can be compared in place without copying keys into two maps.
+// Fall back to the general path for insertions, removals or reordering.
+priv fn aligned_changes(v: std.json.Value, all: [Sent]) -> Option<Vec<u64>> {
+    let .Some(known) = v.get_view("known") else { return .None }
+    if known is .Object { keys, values } {
+        if keys.len() != all.len() { return .None }
+        let changed: Vec<u64> = []
+        for i in 0..all.len() {
+            if keys[i] != all[i].key || (i > 0 && keys[i-1] == keys[i]) { return .None }
+            let .Some(rev) = values[i].as_str_view() else { return .None }
+            if rev != all[i].rev { changed.push(i) }
+        }
+        return .Some(move changed)
+    }
+    .None
+}
+
 priv fn encode_drc(name: str, v: std.json.Value, all: [Sent], skipped: [str]) -> Option<str> {
     let errors: u64 = 0
     let warnings: u64 = 0
@@ -391,35 +409,45 @@ priv fn encode_drc(name: str, v: std.json.Value, all: [Sent], skipped: [str]) ->
     let o = std.bytes.Bytes.new()
     o.push_str("{\"ok\":true,\"errors\":$errors,\"warnings\":$warnings")
     let stream = name == "StreamIncrementalDrc"
-    let known: Map<str, str> = Map.new()
-    if v.get_view("known") is .Some(k) {
-        if k is .Object { keys, values } { for i in 0..keys.len() { known.insert(keys[i].clone(), values[i].as_str() ?? "") } }
-    }
-    o.push_str(if stream { ",\"changed\":[" } else { ",\"violations\":[" })
-    let first = true
-    let live: Map<str, bool> = Map.new()
-    for f in all {
-        if stream && !known.is_empty() {
-            if known.get_view(f.key) is .Some(rev) {
-                live.insert(f.key.clone(), true)
-                if rev == f.rev { continue }
-            }
+    let aligned: Option<Vec<u64>> = if stream { aligned_changes(v, all) } else { .None }
+    if aligned is .Some(changes) {
+        o.push_str(",\"changed\":[")
+        for i in 0..changes.len() {
+            if i > 0 { o.push_str(",") }
+            o.push_str(all[changes[i]].text)
         }
-        if !first { o.push_str(",") }
-        first = false
-        o.push_str(f.text)
-    }
-    o.push_str("]")
-    if stream {
-        o.push_str(",\"removed\":[")
-        first = true
-        for k in known.keys() {
-            if live.contains(k) { continue }
+        o.push_str("],\"removed\":[],\"total\":${all.len()}")
+    } else {
+        let known: Map<str, str> = Map.new()
+        if v.get_view("known") is .Some(k) {
+            if k is .Object { keys, values } { for i in 0..keys.len() { known.insert(keys[i].clone(), values[i].as_str() ?? "") } }
+        }
+        o.push_str(if stream { ",\"changed\":[" } else { ",\"violations\":[" })
+        let first = true
+        let live: Map<str, bool> = Map.new()
+        for f in all {
+            if stream && !known.is_empty() {
+                if known.get_view(f.key) is .Some(rev) {
+                    live.insert(f.key.clone(), true)
+                    if rev == f.rev { continue }
+                }
+            }
             if !first { o.push_str(",") }
             first = false
-            o.push_str(std.json.encode(k))
+            o.push_str(f.text)
         }
-        o.push_str("],\"total\":${all.len()}")
+        o.push_str("]")
+        if stream {
+            o.push_str(",\"removed\":[")
+            first = true
+            for k in known.keys() {
+                if live.contains(k) { continue }
+                if !first { o.push_str(",") }
+                first = false
+                o.push_str(std.json.encode(k))
+            }
+            o.push_str("],\"total\":${all.len()}")
+        }
     }
     // Checks this engine does not run yet, so that a clean reply is not taken for more than it is.
     o.push_str(",\"not_checked\":[")
