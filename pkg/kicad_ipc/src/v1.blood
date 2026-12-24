@@ -213,8 +213,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             put_uint(mut o, 1, if modified(s.docs[i]) { 2 } else { 1 })
             good("kiapi.common.commands.GetDocumentModifiedStateResponse", move o)
         }
-        "kiapi.common.commands.BeginCommit" => begin(mut s.docs[i], c),
-        "kiapi.common.commands.EndCommit" => end(mut s.docs[i], c, body),
+        "kiapi.common.commands.BeginCommit" => begin_commit(mut s, root, i, c),
+        "kiapi.common.commands.EndCommit" => end_commit(mut s, root, i, c, body),
         "kiapi.common.commands.GetItems" => {
             let kinds = uints(body, 2)
             if s.docs[i].kind == DOC_SCH {
@@ -454,6 +454,71 @@ priv fn revert(mut s: Server, i: u64) -> Reply needs { std.sys.Fs, std.sys.Rando
 }
 
 // ---- commits ----
+
+priv fn begin_commit(mut s: Server, root: u64, i: u64, c: Call) -> Reply needs { std.sys.Random } {
+    if s.docs[i].kind != DOC_SCH { return begin(mut s.docs[i], c) }
+    for k in 0..s.docs.len() {
+        if s.docs[k].kind == DOC_SCH && tx_of(s.docs[k], c.actor).is_some() {
+            return refuse(BAD, "the client ${c.client} already has a commit in progress")
+        }
+    }
+    let id = fresh_id()
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, id)
+    for k in 0..s.docs.len() {
+        if s.docs[k].kind == DOC_SCH {
+            let base = kicad_doc.sequence(s.docs[k].src.doc)
+            s.docs[k].txs.push(Tx { actor: c.actor.clone(), id: id.clone(), base, edits: [] })
+        }
+    }
+    let _ = root
+    good("kiapi.common.commands.BeginCommitResponse", move o)
+}
+
+priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply {
+    if s.docs[i].kind != DOC_SCH { return end(mut s.docs[i], c, body) }
+    let anchor = if tx_of(s.docs[root], c.actor).is_some() { root } else { i }
+    let .Some(t0) = tx_of(s.docs[anchor], c.actor) else {
+        return refuse(BAD, "the client ${c.client} does not has a commit in progress")
+    }
+    let id = text(part(body, 1), 1)
+    if id != s.docs[anchor].txs[t0].id { return refuse(BAD, "the id $id does not match the commit in progress") }
+    let action = uint(body, 2)
+    if action != 1 && action != 2 { return refuse(BAD, "the commit needs an action: commit or drop") }
+
+    // Detach the matching transaction from every open schematic sheet in the hierarchy.
+    let staged: Vec<(u64, Tx)> = []
+    for k in 0..s.docs.len() {
+        if s.docs[k].kind != DOC_SCH { continue }
+        if tx_of(s.docs[k], c.actor) is .Some(tk) {
+            if s.docs[k].txs[tk].id == id {
+                if s.docs[k].txs.try_remove(tk) is .Some(tx) {
+                    staged.push((k, move tx))
+                }
+            }
+        }
+    }
+
+    if action == 1 {
+        let label = text(body, 3)
+        if label.is_empty() { label = "API commit" }
+        let committed: Vec<u64> = []
+        for entry in staged {
+            let k = entry.0
+            let tx = entry.1
+            if tx.edits.is_empty() { continue }
+            let r = commit(mut s.docs[k], tx.actor, label, tx.edits, tx.base, c.now)
+            if r.status != "OK" {
+                for prev in committed {
+                    let _ = kicad_doc.undo_actor(mut s.docs[prev].src.doc, c.actor)
+                }
+                return refuse(BUSY, why(r))
+            }
+            committed.push(k)
+        }
+    }
+    good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
+}
 
 priv fn begin(mut d: Open, c: Call) -> Reply needs { std.sys.Random } {
     if tx_of(d, c.actor).is_some() { return refuse(BAD, "the client ${c.client} already has a commit in progress") }
