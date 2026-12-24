@@ -1912,7 +1912,7 @@ pub fn refill_rebuilt(board: pcbnew.board.Board, project: str, dru: str) -> Opti
         let search = pcbnew.drc.island_search(on, r, pourings(on, done))
         let nets: Set<u64> = Set.new()
         for k in 0..drops.len() {
-            if drops[k].pad == pcbnew.teardrops.NONE || !joined_by_zone(search, drops[k]) { continue }
+            if drops[k].pad == pcbnew.teardrops.NONE || !pcbnew.teardrops.joined_by_zone(search, drops[k].track, drops[k].pad, drops[k].layer) { continue }
             let _ = nets.insert(drops[k].net)
             let _ = kept.remove(items[k])
         }
@@ -1972,13 +1972,179 @@ priv fn standing(all: Poured) -> Vec<RefillDone> {
     out
 }
 
-/// Does one piece of a zone of the net touch both the pad and the track?
-priv fn joined_by_zone(s: pcbnew.drc.IslandSearch, d: pcbnew.teardrops.Drop) -> bool {
-    let mine: Set<u64> = Set.new()
-    for f in pcbnew.drc.island_contacts(s, d.track) { if pcbnew.drc.pour_node(s, f, d.net, d.layer) { let _ = mine.insert(f) } }
-    if mine.is_empty() { return false }
-    for f in pcbnew.drc.island_contacts(s, d.pad) { if mine.contains(f) { return true } }
-    false
+/// What becomes of a board's teardrops when some of its items change.
+pub struct EditedDrops {
+    /// For each teardrop in the edited board, in the order of the file, does it stay?
+    pub kept: Vec<bool>
+    /// The new ones. Until the next refill their copper is their outline.
+    pub made: Vec<pcbnew.teardrops.Drop>
+}
+
+priv fn drop_items(b: pcbnew.board.Board) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Zone && b.zones[b.items[i].sub].teardrop { out.push(i) } }
+    out
+}
+
+/// A teardrop by its place, as it has no name in a file.
+priv fn drop_key(b: pcbnew.board.Board, i: u64) -> str {
+    let it = b.items[i]
+    let s = "${b.nets[it.net].name} ${it.layers} ${b.zones[it.sub].priority}"
+    for ring in b.zones[it.sub].outline { for p in ring { s.push(" ${p.x},${p.y}") } }
+    s
+}
+
+/// Items named in `touched`, or parts of such a footprint.
+priv fn touched_items(b: pcbnew.board.Board, touched: Set<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if touched.contains(it.uuid.lower()) || (it.fp != pcbnew.board.NONE && touched.contains(b.items[b.fps[it.fp].item].uuid.lower())) { out.push(i) }
+    }
+    out
+}
+
+/// Copper that an edit changed, where it was or is now.
+@derive(Copy)
+priv struct Moved { layers: u64, net: u64, bb: pcbnew.geom.Box2 }
+
+/// KiCad's update of teardrops when an edit is committed: those go whose pad, via or track changed, and those
+/// that changed copper of another net comes near; then what the same tracks, pads and vias ask for is made again,
+/// clear of the rest. Both boards have the teardrops from before the edit and their project settings, but no rules
+/// prepared. `touched` names the items that were edited, added or deleted. None when all stay and none is new.
+pub fn drops_after_edit(before: pcbnew.board.Board, after: pcbnew.board.Board, project: str, dru: str, touched: [str]) -> Option<EditedDrops> needs { std.tasks.Tasks } {
+    if after.legacy_drops || (!pcbnew.teardrops.in_use(before) && !pcbnew.teardrops.in_use(after)) { return .None }
+    let ids: Set<str> = Set.new()
+    for id in touched { let _ = ids.insert(id.lower()) }
+    let a = before.clone()
+    let _ = pcbnew.drc.settle_nets(mut a, project, dru)
+    let b = after.clone()
+    let _ = pcbnew.drc.settle_edited_nets(mut b, project, dru, a.items, touched)
+    // Names of the tracks, and of the pads and vias, whose teardrops are out of date.
+    let tracks: Set<str> = Set.new()
+    let places: Set<str> = Set.new()
+    let codes: Map<str, u64> = Map.new()
+    for i in 0..a.nets.len() { codes.insert(a.nets[i].name.clone(), i) }
+    let moved: Vec<Moved> = []
+    let copper: u64 = 0
+    for l in 0..32u64 { copper |= pcbnew.board.bit(2 * l) }
+    for new in [false, true] {
+        let c = if new { b } else { a }
+        for i in touched_items(c, ids) {
+            let it = c.items[i]
+            if it.kind == .Pad || it.kind == .Via { let _ = places.insert(it.uuid.clone()) }
+            if it.kind == .Track || it.kind == .Arc {
+                let _ = tracks.insert(it.uuid.clone())
+                if !new {
+                    for l in 0..32u64 {
+                        if (it.layers & pcbnew.board.bit(2 * l)) == 0 { continue }
+                        for j in pcbnew.teardrops.contacts(a, i, 2 * l) {
+                            if a.items[j].kind == .Pad || a.items[j].kind == .Via { let _ = places.insert(a.items[j].uuid.clone()) }
+                        }
+                    }
+                }
+            }
+            if it.kind == .Zone || it.kind == .Footprint || (it.layers & copper) == 0 { continue }
+            // The net as edited: KiCad looks before it passes nets on. One the old board does not have is no other's.
+            let net = if new { codes.lookup(after.nets[after.items[i].net].name) ?? pcbnew.board.NONE } else { it.net }
+            moved.push(Moved { layers: it.layers & copper, net, bb: it.bb })
+        }
+    }
+    if tracks.is_empty() && places.is_empty() && moved.is_empty() { return .None }
+    let old = drop_items(a)
+    let ready = b.clone()
+    let reach = pcbnew.teardrops.widest(ready, pcbnew.rules.prepare(mut ready, project, dru))
+    let anchors: Vec<Vec<u64>> = []
+    for d in old {
+        let it = a.items[d]
+        let on: Vec<u64> = []
+        if (it.layers & copper) != 0 {
+            on = pcbnew.teardrops.contacts(a, d, pcbnew.teardrops.layer_of(it))
+            let wide = pcbnew.geom.box_grow(it.bb, reach)
+            for m in moved {
+                if (m.layers & it.layers) == 0 || (it.net != 0 && m.net == it.net) || !pcbnew.geom.box_hits(wide, m.bb) { continue }
+                for j in on { let _ = if a.items[j].kind == .Track || a.items[j].kind == .Arc { tracks.insert(a.items[j].uuid.clone()) } else { places.insert(a.items[j].uuid.clone()) } }
+                break
+            }
+        }
+        anchors.push(move on)
+    }
+    let gone: Map<str, u64> = Map.new()
+    for k in 0..old.len() {
+        let stale = false
+        for j in anchors[k] { if tracks.contains(a.items[j].uuid) || places.contains(a.items[j].uuid) { stale = true } }
+        if stale {
+            let key = drop_key(a, old[k])
+            gone.insert(key.clone(), (gone.lookup(key) ?? 0) + 1)
+        }
+    }
+    let now = drop_items(b)
+    let kept: Vec<bool> = []
+    for d in now {
+        let key = drop_key(b, d)
+        let left = gone.lookup(key) ?? 0
+        if left > 0 { gone.insert(key, left - 1) }
+        kept.push(left == 0)
+    }
+    // An opening in the mask stays with the copper it lies over.
+    for k in 0..now.len() {
+        let it = b.items[now[k]]
+        if (it.layers & copper) != 0 { continue }
+        let side: u64 = if pcbnew.board.has(it.layers, pcbnew.board.F_MASK) { 0 } else { 2 }
+        let over = false
+        for n in 0..now.len() {
+            let o = b.items[now[n]]
+            if kept[n] && pcbnew.board.has(o.layers, side) && centred(it.bb, o.bb) && centred(o.bb, it.bb) { over = true }
+        }
+        kept[k] = over
+    }
+    let taken: Set<(u64, i64)> = Set.new()
+    for k in 0..now.len() {
+        let it = b.items[now[k]]
+        if !kept[k] { pcbnew.board.retire_zone(mut b, now[k]) }
+        else { let _ = taken.insert((pcbnew.teardrops.layer_of(it), b.zones[it.sub].priority)) }
+    }
+    let r = pcbnew.rules.prepare(mut b, project, dru)
+    let some = pcbnew.teardrops.Touched { tracks: Set.new(), places: Set.new(), pours: pcbnew.drc.island_search(b, r, poured_already(b)) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if (it.kind == .Track || it.kind == .Arc) && tracks.contains(it.uuid) { let _ = some.tracks.insert(i) }
+        if (it.kind == .Pad || it.kind == .Via) && places.contains(it.uuid) { let _ = some.places.insert(i) }
+    }
+    let made = pcbnew.teardrops.make_some(b, r, move .Some(move some))
+    pcbnew.teardrops.rank_around(mut made, taken)
+    let all = made.is_empty()
+    for k in kept { all = all && k }
+    if all { return .None }
+    .Some(EditedDrops { kept: move kept, made: move made })
+}
+
+/// Is the middle of `b` in `a`?
+priv fn centred(a: pcbnew.geom.Box2, b: pcbnew.geom.Box2) -> bool {
+    let x = (b.x0 + b.x1) / 2
+    let y = (b.y0 + b.y1) / 2
+    x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1
+}
+
+/// The pours that the board has now, piece by piece.
+priv fn poured_already(b: pcbnew.board.Board) -> Vec<pcbnew.drc.Pouring> {
+    let out: Vec<pcbnew.drc.Pouring> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Zone || it.net == 0 || b.zones[it.sub].teardrop || b.zones[it.sub].rule_area { continue }
+        for s in it.shapes {
+            for l in 0..32u64 {
+                if (s.mask & pcbnew.board.bit(2 * l)) == 0 { continue }
+                let pieces: Vec<Vec<pcbnew.geom.P>> = []
+                for k in s.span.first..s.span.first + s.span.len {
+                    let q = b.geo.prims[k]
+                    pieces.push(b.geo.pts[q.first..q.first + q.len].to_vec())
+                }
+                out.push(pcbnew.drc.Pouring { item: i, layer: 2 * l, pieces: move pieces })
+            }
+        }
+    }
+    out
 }
 
 /// The polygons KiCad makes of an item grown by `gap`, its arcs drawn outside the true curve. `s` is its shape.

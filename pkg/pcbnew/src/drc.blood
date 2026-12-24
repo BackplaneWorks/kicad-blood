@@ -457,6 +457,11 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
                 for q in 0..p.len { b.geo.pts.push(b.geo.pts[p.first + q]) }
                 let id = b.geo.seal(first, r, p.closed, p.fill)
                 b.geo.prims[id].bow = p.bow
+                // The chords of a circle fall short of its box, by which KiCad sorts the edges.
+                if form.form == .Circle && p.bow != NONE {
+                    let q = b.geo.bows[p.bow]
+                    b.geo.prims[id].bb = pcbnew.geom.box_add(pcbnew.geom.box_empty(), q.c, pcbnew.geom.round(q.r) + r)
+                }
                 add_edge(mut s, mut es, b, i, id)
             }
         }
@@ -1680,6 +1685,15 @@ priv fn marked(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pc
     pcbnew.parts.marker(b, i, x, j, y, std.num.max(0i64, clearance - EPS), bore, drilled) ?? h.at
 }
 
+/// How far beyond a clearance two items are still looked at by KiCad's own steps.
+const NIGH: i64 = 1000
+
+/// What KiCad finds between `i` and `j`, where the plain distance `h` says they are near enough to look.
+priv fn settled_hit(b: pcbnew.board.Board, i: u64, x: pcbnew.geom.Span, j: u64, y: pcbnew.geom.Span, clearance: i64, h: pcbnew.geom.Hit, bore: bool = false, drilled: bool = false) -> pcbnew.geom.Hit {
+    if h.d == pcbnew.geom.FAR { return h }
+    pcbnew.parts.touching(b, i, x, j, y, std.num.max(0i64, clearance - EPS), bore, drilled) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
+}
+
 /// Net tie pads let their own net run up to the pad.
 priv fn tied(b: pcbnew.board.Board, net: u64, layer: u64, at: pcbnew.geom.P, other: u64) -> bool {
     let f = b.items[other].fp
@@ -1795,6 +1809,8 @@ priv fn wire_gap(b: pcbnew.board.Board, i: u64, j: u64, sx: pcbnew.geom.Span,
     pcbnew.geom.gap(b.geo,sx,sy,limit)
 }
 
+priv fn one_arc(b: pcbnew.board.Board, x: pcbnew.geom.Span) -> bool { x.len == 1 && b.geo.prims[x.first].bow != NONE }
+
 /// Track, via or graphic `i` against non-zone copper `j` on one layer.
 priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, from: u64, to: u64, layer: u64) {
     let r = s.rules
@@ -1813,6 +1829,11 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
     let ny = net_of(b, j)
     let sx = shape(s, b, i, layer)
     let sy = shape(s, b, j, layer)
+    // KiCad looks a via up by its land, and its test of an arc against a disc can miss one.
+    if !bare && (x.kind == .Via && one_arc(b, sy) || y.kind == .Via && one_arc(b, sx)) {
+        let far = std.num.max(s.far.copper, s.far.hole)
+        if pcbnew.parts.touching(b, i, sx, j, sy, far) is .None { return }
+    }
     let hurt = false
     if gaps {
         let f = pcbnew.rules.find(r, b, .Clearance, i, j, layer)
@@ -1826,9 +1847,8 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     return
                 }
             }
-            let h = wire_gap(b, i, j, sx, sy, c)
+            let h = settled_hit(b, i, sx, j, sy, c, wire_gap(b, i, j, sx, sy, c + NIGH), bare && j == to, bare && i == to)
             if h.d < pcbnew.geom.FAR && hit(h, c) {
-                h.at = marked(b, i, sx, j, sy, c, h, bare && j == to, bare && i == to)
                 if (nx != NONE && nx != 0 && tied(b, nx, layer, h.at, j)) || (ny != NONE && ny != 0 && tied(b, ny, layer, h.at, i)) {
                     // Allowed by the net tie.
                 } else {
@@ -1856,9 +1876,10 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
         if f.severity == .Ignore { continue }
         let c = f.min ?? 0
         let own = if turn == 0 { sx } else { sy }
-        let h = pcbnew.geom.gap(b.geo, own, physical_bore(b,q,layer), c)
+        let drill = physical_bore(b, q, layer)
+        let h = settled_hit(b, p, own, q, drill, c, pcbnew.geom.hole_gap(b.geo, own, drill, c + NIGH), true, bare && p == to)
         if h.d < pcbnew.geom.FAR && hit(h, c) {
-            let v = both("hole_clearance", p, q, marked(b, p, own, q, physical_bore(b,q,layer), c, h, true, bare && p == to), layer)
+            let v = both("hole_clearance", p, q, h.at, layer)
             v.actual = h.d.to_i64()
             v.limit = c
             v.rule = f.rule
@@ -1942,12 +1963,12 @@ priv fn pad_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
     if f.severity == .Ignore || c <= 0 { return }
     let a = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: x.at }
     let first = true
-    if pads && y.hr > 0 && lit_x { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
+    if pads && y.hr > 0 && lit_x { a = pcbnew.geom.hole_gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if !(a.d < pcbnew.geom.FAR && hit(a, c)) && pads && x.hr > 0 && lit_y {
-        a = pcbnew.geom.gap(b.geo, sy, physical_bore(b,i,layer), c)
+        a = pcbnew.geom.hole_gap(b.geo, sy, physical_bore(b,i,layer), c)
         first = false
     }
-    if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.gap(b.geo, sx, physical_bore(b,j,layer), c) }
+    if y.kind == .Via && y.hr > 0 && pcbnew.board.has(y.layers, layer) { a = pcbnew.geom.hole_gap(b.geo, sx, physical_bore(b,j,layer), c) }
     if a.d < pcbnew.geom.FAR && hit(a, c) {
         let at = if first { marked(b, i, sx, j, physical_bore(b,j,layer), c, a, true) } else { marked(b, j, sy, i, physical_bore(b,i,layer), c, a, true) }
         let v = both("hole_clearance", i, j, at, layer)
@@ -2307,7 +2328,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             for part in it.shapes {
                 if pcbnew.outline.gap(b.geo, s.outline, part.span, 0).d == 0.0 { inside = true }
             }
-            if !inside { add(mut log, b, s, single("copper_outside_board", i, it.at, low(it.layers))) }
+            if !inside { add(mut log, b, s, single("copper_outside_board", i, drawing_anchor(b, i), low(it.layers))) }
         }
     }
 }
@@ -2663,7 +2684,7 @@ priv fn missing_edge_position(b: pcbnew.board.Board) -> pcbnew.geom.P {
             continue
         }
         if it.kind == .Shape && b.shapes[it.sub].form == .Arc && it.shapes.len() == 1 && it.shapes[0].span.len == 1 {
-            let arc = pcbnew.geom.arc_box(it.at,it.mid,it.end)
+            let arc = if b.shapes[it.sub].stored_mid is .Some(mid) { pcbnew.parts.drawn_arc_box(it.at, mid, it.end) } else { pcbnew.geom.arc_box(it.at,it.mid,it.end) }
             bb = pcbnew.geom.box_union(bb,pcbnew.geom.box_grow(arc,std.num.max(it.width,0)/2))
             continue
         }
@@ -2888,6 +2909,10 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), sh, std.num.max(0, c + extra)), extra)
                     // A table counts together with its cells.
                     if it.plotted_annotation || o.plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
+                    // Two items on silk are tried by KiCad's own steps once they are near enough.
+                    if l == first && hits(h, c) && !pcbnew.board.is_table(b, i) && !pcbnew.board.is_table(b, j) {
+                        h = pcbnew.parts.touching(b, i, face(s, b, i, first), j, sh, c) ?? pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: h.at }
+                    }
                     // KiCad indexes the physical drill as a second shape on
                     // each pad layer. A small or offset land need not cover it.
                     if o.kind == .Pad && o.hole.len > 0 && !hits(h, c) {

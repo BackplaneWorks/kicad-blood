@@ -1,0 +1,54 @@
+namespace kicad_coedit_test.teardrops
+
+// Two independent via contacts, one with an owned drop, one anonymous.
+// Widening one track and deleting the other must publish exactly one change.
+test "mixed copper commit restores owned and generated drops in one undo" {
+    provide { std.tasks.Tasks.Deterministic } { mixed_commit()? }
+}
+
+test "mixed copper commit with native pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { mixed_commit()? }
+}
+
+priv fn mixed_commit() needs { std.tasks.Tasks } fails { kicad_sexpr.Bad, pcbnew.board.Bad } {
+    let a = "11111111-1111-4111-8111-111111111113"
+    let b = "11111111-1111-4111-8111-111111111114"
+    let owned = "aaaaaaaa-1111-4111-8111-111111111111"
+    let via = r#"(size 1) (drill 0.5) (layers "F.Cu" "B.Cu") (teardrops (enabled yes) (prefer_zone_connections yes))"#
+    let track = "(segment (start 10 10) (end 16 10) (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid $a))"
+    let body = r#"(kicad_pcb (version 20260513) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (setup)
+        (via (at 10 10) VIA (net "A") (uuid "11111111-1111-4111-8111-111111111111"))
+        (via (at 30 10) VIA (net "B") (uuid "11111111-1111-4111-8111-111111111112"))
+        (segment (start 30 10) (end 36 10) (width 0.25) (layer "F.Cu") (net "B") (uuid "11111111-1111-4111-8111-111111111114"))"#.replace("VIA", via)
+    let bare = "$body$track)"
+    let ids = [a.clone(), b.clone()]
+    let .Some(initial) = pcbnew.zone_io.drops_after_edit(bare, bare, "", "", ids)? else { assert false; return }
+    assert initial.section.len() == 2
+    let text = "$body$track"
+    for z in initial.section {
+        if z.contains("(net \"A\")") { text.push(z.replace("(zone ", "(zone (uuid $owned) ")) }
+        else { text.push(z) }
+    }
+    text.push(")")
+    let src = kicad_doc.open(text)?
+    let wide = track.replace("0.25", "0.4")
+    let edits: Vec<kicad_doc.Edit> = [kicad_doc.raw(a, wide), kicad_doc.Edit { id: b.clone(), value: .None }]
+    assert kicad_doc.changes_drop_inputs(src.doc, edits)
+    let staged = src.clone()
+    assert kicad_doc.atomic(mut staged.doc, 0, "agent", "preview", edits).status == "OK"
+    let after = kicad_doc.render_for_drop_update(staged, src)?
+    assert after.contains(owned) && (after.contains(initial.section[0]) || after.contains(initial.section[1]))
+    let .Some(plan) = pcbnew.zone_io.drops_after_edit(text, after, "", "", ids)? else { assert false; return }
+    assert plan.gone == [owned.clone()] && plan.section.len() == 1
+    let fresh = plan.section[0]
+    assert fresh.contains("(net \"A\")") && !initial.section.contains(fresh)
+    for id in plan.gone { edits.push(kicad_doc.Edit { id: id.clone(), value: .None }) }
+    edits.push(kicad_doc.raw(kicad_doc.section_id("teardrops"), "(teardrops $fresh)"))
+    assert kicad_doc.atomic(mut src.doc, 0, "agent", "widen and delete", edits).status == "OK"
+    assert kicad_doc.changes(src.doc, 0).len() == 1
+    let updated = kicad_doc.render(src)?
+    assert updated.contains(wide) && updated.contains(fresh) && !updated.contains(owned) && !updated.contains(b)
+    assert pcbnew.board.parse(updated)?.zones.len() == 1
+    assert kicad_doc.undo_actor(mut src.doc, "agent").status == "OK" && kicad_doc.render(src)? == text
+    assert kicad_doc.redo_actor(mut src.doc, "agent").status == "OK" && kicad_doc.render(src)? == updated
+}
