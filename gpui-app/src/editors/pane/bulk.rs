@@ -419,7 +419,16 @@ impl Form {
         let Some((open, field)) = self.open.as_ref().zip(self.fields.get(self.active)) else { return vec![] };
         let Value::One(all, _) = &field.value else { return vec![] };
         let words = field.said(&open.typed).to_lowercase();
-        (0..all.len()).filter(|&i| field.said(&all[i]).to_lowercase().contains(words.trim())).collect()
+        let fits = (0..all.len()).filter(|&i| field.said(&all[i]).to_lowercase().contains(words.trim()));
+        fits.chain(self.new_net().map(|_| all.len())).collect()
+    }
+    /// The net that was typed for a pad, when there is none of that name yet. It comes after the others in the list.
+    fn new_net(&self) -> Option<String> {
+        let (open, field) = self.open.as_ref().zip(self.fields.get(self.active))?;
+        let Value::One(all, _) = &field.value else { return None };
+        let name = open.typed.trim();
+        let there = || all.iter().any(|n| field.said(n) == field.said(name));
+        (self.kind == Kind::Pad && field.name == pad::NET && !name.is_empty() && !there()).then(|| name.to_owned())
     }
     fn press(&mut self, i: usize) {
         self.active = i;
@@ -451,8 +460,12 @@ impl Form {
         }
     }
     fn pick(&mut self, to: usize) {
-        if let Value::One(_, at) = &mut self.fields[self.active].value {
-            *at = to;
+        let new = self.new_net();
+        if let Value::One(all, at) = &mut self.fields[self.active].value {
+            if to == all.len() {
+                all.extend(new);
+            }
+            *at = to.min(all.len() - 1);
         }
         self.open = None;
     }
@@ -806,7 +819,10 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                                 .when(n == o.at, |d| d.bg(t.active()))
                                 .hover(|s| s.bg(t.hover()))
                                 .on_mouse_down(MouseButton::Left, click(Action::Pick(to)))
-                                .child(div().truncate().child(field.said(&all[to]))),
+                                .child(div().truncate().child(match all.get(to) {
+                                    Some(choice) => field.said(choice),
+                                    None => format!("New net: {}", o.typed.trim()),
+                                })),
                         );
                     }
                     col = col.child(list);

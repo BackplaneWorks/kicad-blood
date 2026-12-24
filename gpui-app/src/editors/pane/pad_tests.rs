@@ -51,6 +51,37 @@ fn a_pad_is_changed_only_when_something_is() {
 }
 
 #[test]
+fn a_pad_can_go_on_a_net_that_is_not_there_yet() {
+    let mut f = form();
+    let i = f.fields.iter().position(|x| x.name == NET).unwrap();
+    let mut typed = |f: &mut Form, text: &str| {
+        (f.active, f.open) = (i, None);
+        f.key(text, false, Some(text));
+        f.found().len()
+    };
+    // One that is there is not made again. Part of its name finds it first.
+    assert_eq!(typed(&mut f, "A"), 1);
+    f.pads.nets.push("AB{slash}C".into());
+    f.lay_out(&[]);
+    assert_eq!(typed(&mut f, "AB/C"), 1);
+    assert_eq!(typed(&mut f, "AB"), 2);
+    f.key("enter", false, None);
+    assert_eq!(f.chosen(NET), Some("AB{slash}C"));
+    assert_eq!(typed(&mut f, " /RF/IN "), 1);
+    f.key("enter", false, None);
+    f.settle();
+    assert_eq!(made(&f).1.net, "/RF/IN");
+    // It stays when the rows are made again.
+    turn(&mut f, SHAPE, "circle");
+    assert_eq!(made(&f).1.net, "/RF/IN");
+    // Other lists offer nothing new.
+    f.active = f.fields.iter().position(|x| x.name == TYPE).unwrap();
+    f.open = None;
+    f.key("zz", false, Some("zz"));
+    assert!(f.found().is_empty());
+}
+
+#[test]
 fn the_rows_follow_the_type_and_shape() {
     let mut f = form();
     set(&mut f, LOCAL[0], "0.3");
