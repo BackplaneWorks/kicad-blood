@@ -1,7 +1,7 @@
 """The pcb-sync-3d commands against KiCad's own api-server on a board made here.
 
   pcb_sync_live.py SERVER"""
-import os, re, shutil, subprocess, sys, tempfile, time
+import base64, hashlib, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from kipc import Client, RUNTIME, ld, varint
 
@@ -66,6 +66,10 @@ CASES = {
     "set without a part": [("SetFootprint3DModels", "mode: 2")],
     "set on an unknown part": [("SetFootprint3DModels", 'reference: "R99" mode: 2')],
     "set a path with a variable": [("SetFootprint3DModels", 'reference: "R1" models: ' + MODEL % "${KIPRJMOD}/none.step"), SAVE],
+    "embed dry run": [("EmbedBoard3DModels", "dry_run: true"), SAVE],
+    "embed one": [("EmbedBoard3DModels", 'references: "R1"'), ("VerifyBoard3DModels", ""), SAVE],
+    "embed all twice": [("EmbedBoard3DModels", ""), ("EmbedBoard3DModels", ""), ("VerifyBoard3DModels", ""), SAVE],
+    "embed a missing file": [("EmbedBoard3DModels", 'references: "R7"'), SAVE],
     "only a path": [("SetFootprint3DModels", 'reference: "R1" models: {filename: "%s"}' % STEP), SAVE],
     "a scale in part": [("SetFootprint3DModels", 'reference: "R1" models: {filename: "%s" visible: true scale: {x_nm: 2} offset: {z_nm: 1.25}}' % STEP), SAVE],
     "mixed models": MIXED + [("VerifyBoard3DModels", "include_dnp: true"), SAVE],
@@ -83,9 +87,16 @@ def settled():
         return open(path).read()
 
 
+def unpacked(m):
+    """File data as what it holds: KiCad packs it smaller and breaks its lines elsewhere."""
+    raw = subprocess.run(["zstd", "-dcq"], input=base64.b64decode(re.sub(r"\s", "", m[1])), capture_output=True, check=True).stdout
+    return "(data %d %s)" % (len(raw), hashlib.sha256(raw).hexdigest())
+
+
 def norm_words(t):
     """Text whose random ids and temporary folders are named by first use."""
     seen = {}
+    t = re.sub(r"\(data\s+\|(.*?)\|\s*\)", unpacked, t, flags=re.S)
     # Ours leaves an empty line before a part's first model and says 0.5 for 0.5000.
     t = re.sub(r"(?m)^\s*\n", "", re.sub(r"\(opacity 0\.5000\)", "(opacity 0.5)", t))
     t = re.sub(r"/[^\s\"]*pcbsync-[^/\"]*", "<dir>", t)
@@ -126,6 +137,22 @@ def run(argv, steps):
     return out
 
 
+def kept_by_kicad(text):
+    """KiCad saves our embedded model again unchanged, and draws it with no library about."""
+    with tempfile.TemporaryDirectory(prefix="pcbsync-", dir=os.environ.get("BP_TMP") or None) as root:
+        path = root + "/b.kicad_pcb"
+        open(path, "w").write(text)
+        r = subprocess.run([ORACLE[0], "pcb", "export", "step", "--force", "-o", root + "/b.step", path], capture_output=True, text=True,
+                           env=dict(os.environ, KICAD10_3DMODEL_DIR="/none"))
+        lost = re.findall(r"Could not add 3D model for (\w+)", r.stdout + r.stderr)
+        subprocess.run([ORACLE[0], "pcb", "upgrade", "--force", path], check=True, capture_output=True)
+        data = lambda t: re.findall(r"\(data \d+ \w+\)|\(checksum [^)]*\)", norm_words(t))
+        good = "R1" not in lost and "R4" in lost and data(text) == data(open(path).read()) != []
+        if not good:
+            print("KiCad loses the embedded model", lost, data(text))
+        return good
+
+
 BOARD = settled()
 
 
@@ -144,8 +171,9 @@ def main(server):
             at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
             cut = lambda l: " ".join(s.strip()[:110] for s in l[max(0, at - 3):at + 4])
             print(f"{k}: {name}: {st} / KiCad {st2}\n   ours : {cut(x)}\n   KiCad: {cut(y)}")
-    for name in ("EmbedBoard3DModels", "UpdateFootprintsFromLibrary"):
-        # Refused, and the board left alone, until the engine writes what KiCad reads.
+    bad += not kept_by_kicad(run([server], CASES["embed one"])[-1][2])
+    for name in ("UpdateFootprintsFromLibrary",):
+        # Refused, and the board left alone, until it is checked against KiCad.
         (_, st, _), (_, _, t) = run([server], [(name, 'references: "R1"'), SAVE])
         bad += st != "AS_UNIMPLEMENTED" or t != BOARD
     print(f"pcb-sync-3d: {len(CASES)} cases, {bad} answers differ from KiCad")
