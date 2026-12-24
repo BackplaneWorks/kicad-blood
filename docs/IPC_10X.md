@@ -144,7 +144,7 @@ Zero child processes spawned; all exports execute directly against the loaded `B
 | `ExportExcellon` | Excellon metric/inch drill (merged or PTH/NPTH split, oval `G85` slots, X2 comments) | `pkg/kicad_cli/src/drill.blood` |
 | `ExportPos` | Pick-and-place CSV / ASCII (`mm`/`in`, side/DNP/SMD filters) | `pkg/kicad_cli/src/pos.blood` |
 | `ExportBom` | PCB/Schematic CSV (grouped/ungrouped, MPN/DNP) & legacy XML (`<export version="E">`) | `pkg/kicad_cli/src/bom.blood` |
-| `ExportDxf` | AutoCAD DXF (`LINE`, `ARC`, `CIRCLE` per layer, `mm`/`in`) | `pkg/kicad_cli/src/dxf.blood` |
+| `ExportDxf` | AutoCAD DXF of the open board, as `pcb export dxf --mode-single` writes it (`mm`/`in`) | `pkg/kicad_cli/src/board_dxf.blood`, `pkg/kicad_plot/src/board_dxf.blood` |
 | `ExportSvg` / `ExportPdf` | Vector SVG 1.1 / PDF 1.4 plot | `pkg/kicad_cli/src/{svg,pdf}.blood` |
 | `ExportStepGlb` | 3D STEP / GLB export hook | Wing 3 / `backplane-step2glb` |
 | `RenderLayer2D` | 2D flat display-list or raster PNG/SVG of requested layers & viewport | `pkg/kicad_scene` / `gpui-app/` |
