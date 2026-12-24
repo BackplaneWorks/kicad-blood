@@ -142,80 +142,159 @@ priv fn width_contains(ring: [pcbnew.polygon.Point], p: pcbnew.polygon.Point) ->
     winding != 0
 }
 
-priv fn connection_width(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, widths: [i64], l: u64) {
+// Geometry belongs to one net and layer. The owners and effective rule
+// at a narrow point can change when another net moves near it, so resolve
+// those only when reporting a candidate.
+@derive(Copy)
+priv struct WidthCandidate {
+    at: pcbnew.geom.P
+    actual: i64
+    limit: i64
+}
+
+priv struct WidthNet {
+    ids: Vec<u64>
+    hits: Vec<WidthCandidate>
+}
+
+priv struct WidthLayer {
+    nets: Vec<WidthNet>
+}
+
+priv fn width_candidates(b: pcbnew.board.Board, flash: [u64], widths: [i64], layer: u64, ids: [u64]) -> Vec<WidthCandidate> {
     let epsilon = 2 * (EPS + b.setup.max_error + 500)
-    let reach: i64 = 0
-    for w in widths { reach = std.num.max(reach, w) }
-    let layer = pcbnew.board.stack_layer(b, l)
-    // A distant part of an affected net can determine whether either
-    // side of a cut is substantial. Keep the entire net on this layer.
-    let affected_nets: Map<u64, bool> = Map.new()
-    if !run.whole {
-        let area = pcbnew.geom.box_grow(run.area, 2 * reach)
-        for i in pcbnew.boxes.query(s.copper[l], area) { affected_nets.insert(b.items[i].net, true) }
-        for h in pcbnew.boxes.query(s.pours[l], area) { affected_nets.insert(b.items[s.fills[h].item].net, true) }
-        if affected_nets.is_empty() { return }
+    let hits: Vec<WidthCandidate> = []
+    let paths: Vec<Vec<pcbnew.polygon.Point>> = []
+    for i in ids {
+        if (b.items[i].kind is .Via | .Pad) && !pcbnew.board.has(flash[i], layer) { continue }
+        width_paths(mut paths, b, i, layer)
     }
-    let by_net: Vec<Vec<u64>> = []
-    for _ in b.nets { by_net.push([]) }
+    let merged = pcbnew.polygon.boolean(paths,[], .Union)
+    // Keep vertices on the same island searchable together but
+    // follow each outline separately, without synthetic cut edges.
+    let areas: Vec<i64> = []
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let children: Vec<Vec<u64>> = []
+    for k in 0..merged.len() {
+        areas.push(pcbnew.polygon.area2([merged[k].clone()]))
+        let box = pcbnew.geom.box_empty()
+        for v in merged[k] { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(v.x, v.y), 0) }
+        boxes.push(box)
+        children.push([k])
+    }
+    for k in 0..merged.len() {
+        if areas[k] >= 0 { continue }
+        let owner = NONE
+        let pt = merged[k][0]
+        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), pcbnew.geom.pt(pt.x, pt.y), 0)
+        for j in 0..merged.len() {
+            if areas[j] <= -areas[k] || (owner != NONE && areas[j] >= areas[owner]) { continue }
+            if !pcbnew.geom.box_hits(boxes[j], box) { continue }
+            if width_contains(merged[j], pt) { owner = j }
+        }
+        if owner != NONE { children[owner].push(k) }
+    }
+    for k in 0..merged.len() {
+        if areas[k] <= 0 { continue }
+        let pts: Vec<pcbnew.geom.P> = []
+        let prev: Vec<u64> = []
+        let next: Vec<u64> = []
+        for j in children[k] {
+            let base = pts.len()
+            let n = merged[j].len()
+            for t in 0..n {
+                let p = merged[j][t]
+                pts.push(pcbnew.geom.pt(p.x, p.y))
+                prev.push(base + (t + n - 1) % n)
+                next.push(base + (t + 1) % n)
+            }
+        }
+        for w in widths {
+            for hit in necks(w - epsilon, pts, prev, next) {
+                hits.push(WidthCandidate { at: hit.0, actual: hit.1, limit: w })
+            }
+        }
+    }
+    hits
+}
+
+priv fn width_layer(b: pcbnew.board.Board, flash: [u64], widths: [i64], layer: u64) -> WidthLayer {
+    let nets: Vec<WidthNet> = []
+    for _ in b.nets { nets.push(WidthNet { ids: [], hits: [] }) }
     for i in 0..b.items.len() {
         let it = b.items[i]
-        if !run.whole && !affected_nets.contains(it.net) { continue }
         if !(it.kind is .Zone | .Track | .Arc | .Via | .Pad) || !pcbnew.board.has(it.layers, layer) { continue }
-        if (it.kind is .Via | .Pad) && !pcbnew.board.has(s.flash[i], layer) { continue }
         if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
-        by_net[it.net].push(i)
+        nets[it.net].ids.push(i)
     }
-    for ids in by_net {
-        if ids.is_empty() { continue }
-        let paths: Vec<Vec<pcbnew.polygon.Point>> = []
-        for i in ids { width_paths(mut paths, b, i, layer) }
-        let merged = pcbnew.polygon.boolean(paths,[], .Union)
-        // Keep vertices on the same island searchable together but
-        // follow each outline separately, without synthetic cut edges.
-        let areas: Vec<i64> = []
-        let boxes: Vec<pcbnew.geom.Box2> = []
-        let children: Vec<Vec<u64>> = []
-        for k in 0..merged.len() {
-            areas.push(pcbnew.polygon.area2([merged[k].clone()]))
-            let box = pcbnew.geom.box_empty()
-            for v in merged[k] { box = pcbnew.geom.box_add(box, pcbnew.geom.pt(v.x, v.y), 0) }
-            boxes.push(box)
-            children.push([k])
+    for n in 0..nets.len() {
+        if nets[n].ids.is_empty() { continue }
+        let candidates = width_candidates(b, flash, widths, layer, nets[n].ids)
+        nets[n].hits = move candidates
+    }
+    WidthLayer { nets: move nets }
+}
+
+priv fn report_widths(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, layer: u64, index: WidthLayer) {
+    for net in index.nets {
+        for h in net.hits {
+            if !run.whole && !pcbnew.geom.box_hits(run.area, pcbnew.geom.box_add(pcbnew.geom.box_empty(), h.at, h.limit)) { continue }
+            width_hit(mut log, s, b, layer, h.limit, h.at, h.actual)
         }
-        for k in 0..merged.len() {
-            if areas[k] >= 0 { continue }
-            let owner = NONE
-            let pt = merged[k][0]
-            let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), pcbnew.geom.pt(pt.x, pt.y), 0)
-            for j in 0..merged.len() {
-                if areas[j] <= -areas[k] || (owner != NONE && areas[j] >= areas[owner]) { continue }
-                if !pcbnew.geom.box_hits(boxes[j], box) { continue }
-                if width_contains(merged[j], pt) { owner = j }
-            }
-            if owner != NONE { children[owner].push(k) }
+    }
+}
+
+priv fn connection_width(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, widths: [i64], l: u64) {
+    let layer = pcbnew.board.stack_layer(b, l)
+    if l < s.width_index.len() {
+        report_widths(mut log, run, s, b, layer, s.width_index[l])
+    } else {
+        let index = width_layer(b, s.flash, widths, layer)
+        report_widths(mut log, run, s, b, layer, index)
+    }
+}
+
+priv fn index_widths(s: State, b: pcbnew.board.Board) -> Vec<WidthLayer> needs { std.tasks.Tasks } {
+    let widths = width_limits(s, b)
+    if widths.is_empty() { return [] }
+    let layers: Vec<u64> = []
+    for l in 0..b.copper { layers.push(pcbnew.board.stack_layer(b, l)) }
+    std.tasks.par_map_dynamic(layers, 1, |layer: u64| -> WidthLayer { width_layer(b, s.flash, widths, layer) })
+}
+
+// A straight track or arc swept entirely inside a fixed same-net pour
+// leaves its union unchanged. Test the circumference including hole
+// boundaries and allow for circumscribed caps and integer rounding.
+priv fn covered_route(b: pcbnew.board.Board, item: u64, layer: u64, ids: [u64], delta: pcbnew.geom.P) -> bool {
+    if !(b.items[item].kind is .Track | .Arc) { return false }
+    let span = on_layer(b, item, layer)
+    if span.len != 1 { return false }
+    let trace = b.geo.prims[span.first]
+    let steps = (pcbnew.polygon.arc_steps(trace.r, 5000) + 3) / 4 * 4
+    let margin = pcbnew.polygon.outer_radius(trace.r, steps) - trace.r + 2 +
+        std.f64.ceil(pcbnew.geom.norm(delta, pcbnew.geom.pt(0,0))).to_i64()
+    for i in ids {
+        if b.items[i].kind != .Zone { continue }
+        let fill = on_layer(b, i, layer)
+        for j in fill.first..fill.first + fill.len {
+            let edge = b.geo.prims[j]
+            if !pcbnew.geom.inside(b.geo, edge, b.geo.pts[trace.first]) { continue }
+            edge.fill = false
+            if pcbnew.geom.prim_gap(b.geo, trace, edge, margin).d > margin.to_f64() { return true }
         }
-        for k in 0..merged.len() {
-            if areas[k] <= 0 { continue }
-            if !run.whole && !pcbnew.geom.box_hits(boxes[k], pcbnew.geom.box_grow(run.area, reach)) { continue }
-            let pts: Vec<pcbnew.geom.P> = []
-            let prev: Vec<u64> = []
-            let next: Vec<u64> = []
-            for j in children[k] {
-                let base = pts.len()
-                let n = merged[j].len()
-                for t in 0..n {
-                    let p = merged[j][t]
-                    pts.push(pcbnew.geom.pt(p.x, p.y))
-                    prev.push(base + (t + n - 1) % n)
-                    next.push(base + (t + 1) % n)
-                }
-            }
-            for w in widths {
-                for hit in necks(w - epsilon, pts, prev, next) {
-                    width_hit(mut log, s, b, layer, w, hit.0, hit.1)
-                }
-            }
-        }
+    }
+    false
+}
+
+/// A translation preserves item and layer membership. Rebuild the moved
+/// net's complete outline, including distant copper on the same island.
+priv fn refresh_widths(mut index: Vec<WidthLayer>, b: pcbnew.board.Board, flash: [u64], widths: [i64], item: u64, delta: pcbnew.geom.P) {
+    let net = b.items[item].net
+    for l in 0..index.len() {
+        let layer = pcbnew.board.stack_layer(b, l)
+        if !pcbnew.board.has(b.items[item].layers, layer) { continue }
+        if covered_route(b, item, layer, index[l].nets[net].ids, delta) { continue }
+        let hits = width_candidates(b, flash, widths, layer, index[l].nets[net].ids)
+        index[l].nets[net].hits = move hits
     }
 }
