@@ -35,18 +35,13 @@ priv fn sine(deg: f64) -> f64 {
 /// RotatePoint, which rounds the arm rather than the place when `whole`.
 priv fn spun(p: pcbnew.geom.P, c: pcbnew.geom.P, deg: f64, whole: bool) -> pcbnew.geom.P {
     let v = pcbnew.geom.sub(p, c)
+    if whole { v = narrow(v) }
     let s = sine(deg)
     let k = cosine(deg)
     let x = v.y.to_f64() * s + v.x.to_f64() * k
     let y = v.y.to_f64() * k - v.x.to_f64() * s
-    if whole { return pcbnew.geom.pt(c.x + pcbnew.geom.round(x), c.y + pcbnew.geom.round(y)) }
+    if whole { return narrow(pcbnew.geom.pt(c.x + held32(pcbnew.geom.round(x)), c.y + held32(pcbnew.geom.round(y)))) }
     pcbnew.geom.pt(pcbnew.geom.round(x + c.x.to_f64()), pcbnew.geom.round(y + c.y.to_f64()))
-}
-
-/// The square of a distance in 64 bits. Between the centres of straight arcs it runs over, and KiCad goes on with what is left.
-priv fn wrapped_square(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 {
-    let v = pcbnew.geom.sub(a, b)
-    std.i64.wrapping_add(std.i64.wrapping_mul(v.x, v.x), std.i64.wrapping_mul(v.y, v.y))
 }
 
 priv fn kept(v: i64) -> i64 { std.num.max(-FARTHEST - 1, std.num.min(FARTHEST, v)) }
@@ -64,28 +59,14 @@ priv fn hoop(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P) -> Curve {
 }
 
 /// SHAPE_ARC from its centre, start and turn.
-fn swung(c: pcbnew.geom.P, a: pcbnew.geom.P, deg: f64) -> Curve { hoop(a, spun(a, c, 0.0 - deg / 2.0, false), spun(a, c, 0.0 - deg, false)) }
+fn swung(c: pcbnew.geom.P, a: pcbnew.geom.P, deg: f64) -> Curve { hoop(a, held(spun(a, c, 0.0 - deg / 2.0, false)), held(spun(a, c, 0.0 - deg, false))) }
 
-/// SHAPE_ARC::sliceContainsPoint.
-fn Curve.holds(q: Curve, p: pcbnew.geom.P) -> bool {
-    let from = turn(degrees(pcbnew.geom.sub(q.a, q.c)))
-    let sweep = q.sweep()
-    let at = turn(degrees(pcbnew.geom.sub(p, q.c)))
-    if sweep >= 0.0 {
-        while at < from { at += 360.0 }
-        return at <= from + sweep
-    }
-    while at > from { at -= 360.0 }
-    at >= from + sweep
-}
+/// Rounding stops at the ends of 32 bits.
+fn held32(v: i64) -> i64 { std.num.max(-2147483648, std.num.min(2147483647, v)) }
+priv fn held(p: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.pt(held32(p.x), held32(p.y)) }
 
 /// The place of the whole circle nearest to `p`, or with `far` the one farthest from it.
-fn Curve.rim(q: Curve, p: pcbnew.geom.P, far: bool) -> pcbnew.geom.P {
-    if q.r >= 2147483648.0 { return p }
-    let v = if far { pcbnew.geom.sub(q.c, p) } else { pcbnew.geom.sub(p, q.c) }
-    if v.x == 0 && v.y == 0 { v = pcbnew.geom.pt(1, 0) }
-    pcbnew.geom.add(resized(v, q.r.to_i64()), q.c)
-}
+fn Curve.rim(q: Curve, p: pcbnew.geom.P, far: bool) -> pcbnew.geom.P { rim_point(q.c, q.whole(), p, far) }
 
 /// CIRCLE::Intersect.
 fn Curve.meets(p: Curve, q: Curve) -> Vec<pcbnew.geom.P> {
@@ -95,8 +76,10 @@ fn Curve.meets(p: Curve, q: Curve) -> Vec<pcbnew.geom.P> {
     let r = p.r.to_i64()
     let s = q.r.to_i64()
     if d == 0 || d > r + s || d < (r - s).abs() { return [] }
-    let x = (d * d + r * r - s * s) / (2 * d)
-    let rest = r * r - x * x
+    // For metre-wide circles the squares run over 64 bits, as they do in KiCad.
+    let sum = std.i64.wrapping_sub(std.i64.wrapping_add(std.i64.wrapping_mul(d, d), r * r), s * s)
+    let x = sum / (2 * d)
+    let rest = std.i64.wrapping_sub(r * r, std.i64.wrapping_mul(x, x))
     if rest < 0 { return [] }
     let y = pcbnew.geom.round(rest.to_f64().sqrt())
     let at = 0.0 - degrees(v)
@@ -116,22 +99,22 @@ fn Curve.square_gap(p: Curve, q: Curve) -> i64 {
     for u in [p.a, p.z] { for v in [q.a, q.z] { best = std.num.min(best, square(pcbnew.geom.sub(u, v))) } }
     if best == 0 { return 0 }
     for u in [p.a, p.z] {
-        if !q.holds(u) { continue }
+        if !q.faces(u) { continue }
         best = square(pcbnew.geom.sub(u, q.rim(u, false)))
         if same || best == 0 { return best }
     }
     for v in [q.a, q.z] {
-        if !p.holds(v) { continue }
+        if !p.faces(v) { continue }
         best = square(pcbnew.geom.sub(v, p.rim(v, false)))
         if same || best == 0 { return best }
     }
     if same { return best }
-    for x in p.meets(q) { if p.holds(x) && q.holds(x) { return 0 } }
+    for x in p.meets(q) { if p.faces(x) && q.faces(x) { return 0 } }
     let inner = apart.to_f64() < (p.r - q.r) * (p.r - q.r)
     let u = p.rim(q.c, inner && p.r <= q.r)
     let v = q.rim(p.c, inner && p.r > q.r)
-    let left = p.holds(u)
-    let right = q.holds(v)
+    let left = p.faces(u)
+    let right = q.faces(v)
     if left && right { return std.num.min(best, square(pcbnew.geom.sub(u, v))) }
     if right { for w in [p.a, p.z] { best = std.num.min(best, square(pcbnew.geom.sub(w, v))) } }
     if left { for w in [q.a, q.z] { best = std.num.min(best, square(pcbnew.geom.sub(w, u))) } }
