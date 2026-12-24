@@ -139,10 +139,14 @@ impl Cache {
     fn matches(&self, scene: &Scene) -> bool {
         self.same_source(scene) && std::sync::Arc::ptr_eq(&scene.revisions, &self.scene.revisions)
     }
-    fn same_source(&self, scene: &Scene) -> bool {
+    fn same_document(&self, scene: &Scene) -> bool {
         std::sync::Arc::ptr_eq(&scene.document, &self.scene.document)
+    }
+    fn same_source(&self, scene: &Scene) -> bool {
+        self.same_document(scene)
             && scene.hidden == self.scene.hidden
-            && scene.veiled == self.scene.veiled
+            // What is drawn over the document is not in the mesh.
+            && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
             && scene.colors == self.scene.colors
     }
     /// Only reuse geometry when its projection, clipping and style are
@@ -161,6 +165,15 @@ impl Cache {
             .iter()
             .map(|run| available.remove(&std::sync::Arc::as_ptr(&run.key)).cloned())
             .collect()
+    }
+
+    /// What to show until the next picture of `scene` is ready.
+    fn retire(self, scene: &Scene) -> Option<Mesh> {
+        match self.stream {
+            _ if !self.same_document(scene) => None,
+            None => Some(self.mesh),
+            Some(_) => self.previous,
+        }
     }
 
     fn receive(&mut self) {
@@ -424,17 +437,14 @@ fn ensure_mesh(
         };
         let mut size = [width, height];
         let mut reuse = Vec::new();
-        let previous = slot.take().filter(|c| c.same_source(scene)).and_then(|c| {
-            if !c.failed && c.stream.is_none() && c.mesh.covers(t, frame) {
+        // The last picture stays up while a layer or a class is being switched, too.
+        let previous = slot.take().and_then(|c| {
+            if c.same_source(scene) && !c.failed && c.stream.is_none() && c.mesh.covers(t, frame) {
                 transform = c.mesh.transform;
                 size = c.mesh.size;
                 reuse = c.reuse(scene);
             }
-            if c.stream.is_none() {
-                Some(c.mesh)
-            } else {
-                c.previous
-            }
+            c.retire(scene)
         });
         let dirty = if reuse.is_empty() {
             scene.items.len()
@@ -1176,6 +1186,33 @@ fn prepared_mesh_survives_handoff_and_revalidates_on_resize_or_style_change() {
             .iter()
             .all(|batch| batch.paths.is_empty())
     );
+}
+
+#[test]
+fn the_last_picture_stays_while_visibility_changes() {
+    let mut scene = Scene::new(vec![super::Item {
+        id: 1,
+        layer: 1,
+        color: 0xffffffff,
+        shape: Shape::Line([0., 0.], [10., 5.], 0.01),
+    }]);
+    let frame = [44., 32., 1208., 894.];
+    let mut view = Viewport::default();
+    view.adopt(prepare(&scene, frame));
+    let first = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
+    // The grid, markers and ratsnest are drawn over the picture, which stays as it is.
+    scene.veiled = super::class::OVER;
+    ensure_mesh(None, &view, &view.cache, &scene, frame);
+    let cache = view.cache.take().unwrap();
+    assert!(Arc::ptr_eq(&first, &cache.mesh.chunks[0]));
+    // Anything else is drawn anew, behind the old picture.
+    scene.veiled |= super::class::TRACKS;
+    scene.hidden.insert(1);
+    assert!(!cache.same_source(&scene));
+    assert!(Arc::ptr_eq(&first, &cache.retire(&scene).unwrap().chunks[0]));
+    // Another document never shows through.
+    let cache = prepare(&scene, frame).cache;
+    assert!(cache.retire(&Scene::new(scene.items().to_vec())).is_none());
 }
 
 #[test]
