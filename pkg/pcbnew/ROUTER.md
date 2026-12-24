@@ -291,8 +291,10 @@ The caller chooses the lane shapes and handles skew and arc generation.
 The returned `BoardShove.path` concatenates the first lane and its mate
 in input order. Split at the original first lane length. To commit, supply
 `ids_required` fresh UUIDs in `ids` on the original query and call
-`plan_board_shove` on the same revision, then `commit_checked_route`.
-The resulting single undo restores both lanes and displaced obstacles.
+`plan_board_shove` on the same revision. Use `commit_checked_refill` when
+copper pours may change. Use `commit_checked_route` to keep the saved
+fills. A single undo restores both lanes, displaced obstacles and any
+changed fills.
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
 
@@ -313,9 +315,19 @@ Collision and walk queries include cached pours by default. Shove
 queries default to `cached_pours: false` in both preview and planning,
 following KiCad’s PNS syncZone. Keepouts remain active in both modes.
 Set `cached_pours: true` to protect existing fills when a refill is
-unavailable. Refill affected zones before final DRC. The checked commit
-API runs DRC against the staged document including its existing fills
-and may reject a preview if those fills have not been updated.
+unavailable. The existing `commit_checked_route` checks saved fills and
+can reject a preview if those fills need updating.
+
+Call `pcbnew.router.commit_checked_refill(mut source, delta, now, project, rules)`
+under the document writer lock with a trusted route plan and a task
+provider. It requires an exact base sequence, computes a full board refill
+after staging the route, and submits changed zone texts and the route as
+one transaction. A lease on a changed zone or its influence area blocks
+the transaction. New DRC errors also prevent publication. Inspect the
+returned `RouteReview` for status, issues and unchecked rules. Rebuild
+the router snapshot and invalidate subscriber caches after publication.
+This opt-in operation can change fills away from the route and incurs
+full refill and DRC costs.
 
 The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
@@ -557,7 +569,10 @@ blood run router_probe.fanout.main -- "$BASE"
 
 For a shove, give `fanout` a second argument containing a JSON request.
 The probe loads the sibling project and design rules and allocates item
-IDs for the preview. For example, this QPP request detours from the
+IDs for the preview. Add `"atomic":true` to exercise `commit_checked_refill`
+and verify a single revision. Without it, the probe edits a private
+document and refills a separate copy for comparison. This QPP request
+detours from the
 existing RUN track at x = 119 mm and reconnects at the other end.
 
 ```sh
