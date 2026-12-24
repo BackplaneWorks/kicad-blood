@@ -143,6 +143,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.find_next", "Find Next", "Edit", "F3"),
         CommandEntry::new("edit.replace", "Replace Text on All Sheets", "Edit", "Ctrl+Alt+F"),
         CommandEntry::new("edit.change_symbol", "Change Symbol of the Selected Parts", "Edit", ""),
+        CommandEntry::new("tools.update_symbols", "Update Symbols from Library", "Tools", ""),
         CommandEntry::new("align.left", "Align Left", "Align", ""),
         CommandEntry::new("align.right", "Align Right", "Align", ""),
         CommandEntry::new("align.top", "Align Top", "Align", ""),
@@ -266,7 +267,7 @@ fn command_icon(id: &str) -> Icon {
         "tool.properties" => Icon::Properties,
         "tools.annotate" => Icon::Annotate,
         "tools.update_pcb" => Icon::UpdatePcb,
-        "edit.replace" | "edit.change_symbol" => Icon::Replace,
+        "edit.replace" | "edit.change_symbol" | "tools.update_symbols" => Icon::Replace,
         "align.left"
         | "align.right"
         | "align.top"

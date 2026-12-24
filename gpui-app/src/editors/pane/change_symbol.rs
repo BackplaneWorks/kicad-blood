@@ -60,4 +60,39 @@ impl KicadBloodPane {
         }
         Ok(())
     }
+    /// The drawing and pins of the parts selected, or of all, as in their libraries now. On every
+    /// sheet, as a sheet keeps one drawing for all parts with the same symbol.
+    pub(super) fn update_symbols(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("This works on schematics".into());
+        }
+        let sheet = self.sheet()?;
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        let mut chosen = HashSet::new();
+        for id in ids {
+            if sheet.doc.kind(id)?.0 == "symbol" {
+                chosen.extend(sheet.doc.properties(id)?.into_iter().find(|f| f.0 == "Name").map(|f| f.1));
+            }
+        }
+        let folder = sheet.doc.path().parent().unwrap_or(Path::new(".")).to_owned();
+        let sheets = self.sheets_now()?;
+        let mut wanted: std::collections::BTreeSet<String> = sheets.iter().flat_map(|s| crate::engine::used(&s.1)).collect();
+        wanted.retain(|id| chosen.is_empty() || chosen.contains(id));
+        let library = crate::engine::library_symbols(&folder, wanted.iter().map(String::as_str));
+        let lost: Vec<&str> = library.iter().filter(|l| l.1.is_err()).map(|l| l.0.as_str()).collect();
+        let lost = if lost.is_empty() { String::new() } else { format!(". Not found in any library: {}", lost.join(", ")) };
+        let plan: HashMap<PathBuf, Vec<String>> = sheets.into_iter()
+            .map(|(file, sheet)| (file, crate::engine::outdated(&sheet, &library).into_iter().collect::<Vec<_>>()))
+            .filter(|p| !p.1.is_empty()).collect();
+        let names: std::collections::BTreeSet<&str> = plan.values().flatten().map(String::as_str).collect();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let note = match names.len() {
+            0 => format!("Up to date with the libraries: {} symbol{}{lost}", wanted.len(), s(wanted.len())),
+            n => format!("Updated {n} symbol{} on {} sheet{}: {}{lost}", s(n), plan.len(), s(plan.len()), names.into_iter().collect::<Vec<_>>().join(", ")),
+        };
+        let files: Vec<PathBuf> = plan.keys().cloned().collect();
+        self.on_sheets(&files, |file, doc| doc.apply(&Edit::UpdateSymbols { lib_ids: plan[file].clone() }).map(|_| ()))?;
+        self.message = Some(note);
+        Ok(())
+    }
 }
