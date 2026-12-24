@@ -1190,6 +1190,16 @@ priv struct RoutElem {
     y2: i64
 }
 
+// Full circles are separate closed contours. Keep their exact center and
+// radius, since reducing them to profile chords changes the cutter path.
+priv fn collect_rout_circles(mut out: Vec<(i64, i64, i64)>, circles: [kicad_cli.model.GrCircle]) {
+    for c in circles {
+        if c.layer != "Edge.Cuts" { continue }
+        let r = round_i64(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64()))
+        if r > 100 { out.push((c.cx, c.cy, r)) }
+    }
+}
+
 priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> (str, bool) {
     let open_chain = false
     let syms = sym_new()
@@ -1329,6 +1339,23 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel, merged: bool) -> 
             }
         }
         chain_id += 1
+    }
+
+    if !open_chain && !merged {
+        let circles: Vec<(i64, i64, i64)> = []
+        collect_rout_circles(mut circles, board.gr_circles)
+        for fp in board.footprints { collect_rout_circles(mut circles, fp.circles) }
+        // Clipped holes are visited from the bottom of the board up.
+        circles.sort_by { a, b =>
+            let bottom = (b.1 + b.2).cmp(a.1 + a.2)
+            if a.1 + a.2 == b.1 + b.2 { a.0.cmp(b.0) } else { bottom }
+        }
+        for c in circles {
+            let right = c.0 + c.2
+            push_arc_exact(mut body, right, c.1, right, c.1, c.0, c.1, false, zero_sym, ";0=$chain_id")
+            chain_id += 1
+            feat_count += 1
+        }
     }
 
     // Plated/non-plated oval slots each get their own incrementing .rout_chain ID
@@ -2848,6 +2875,29 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
     let shape = kicad_plot.PolySet.new()
     if !contours.is_empty() { shape.polys.push(move contours) }
     let profile = (move shape).simplified()
+    // Several disjoint circular footprint holes alone give KiCad no board
+    // contour to route. Its profile encloses the holes at their stroke bounds.
+    let fallback = false
+    if loops.len() > 1 && profile.polys.len() == loops.len() {
+        let bb = kicad_cli.model.bbox_empty()
+        let holes: u64 = 0
+        for fp in board.footprints {
+            for c in fp.circles {
+                if c.layer != "Edge.Cuts" { continue }
+                let radius = round_i64(std.f64.hypot((c.ex-c.cx).to_f64(), (c.ey-c.cy).to_f64())) + c.width_nm / 2
+                bb = kicad_cli.model.bbox_include(bb, c.cx - radius, c.cy - radius)
+                bb = kicad_cli.model.bbox_include(bb, c.cx + radius, c.cy + radius)
+                holes += 1
+            }
+        }
+        if holes == loops.len() && bb.valid {
+            let frame = kicad_plot.PolySet.new()
+            frame.add([kicad_plot.P { x: bb.min_x, y: bb.min_y }, kicad_plot.P { x: bb.max_x, y: bb.min_y },
+                       kicad_plot.P { x: bb.max_x, y: bb.max_y }, kicad_plot.P { x: bb.min_x, y: bb.max_y }])
+            profile = frame.with(.Subtract, profile)
+            fallback = true
+        }
+    }
     // The profile is the largest resulting island. Intersecting cutouts
     // can create extra islands during clipping and invalidate routing.
     let largest: u64 = 0
@@ -2884,7 +2934,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
             cutouts.push(move hole)
         }
     }
-    let (routing, open_chain) = build_rout_features(board, merged)
+    let (routing, open_chain) = build_rout_features(board, merged || fallback)
     if open_chain {
         // KiCad uses the stroked Edge.Cuts extent for a broken outline.
         let bb = kicad_cli.model.edge_bbox(board, true)
