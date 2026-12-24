@@ -73,6 +73,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
             let all = halves.iter().flat_map(|h| h.legs.iter().flat_map(|l| l.points.iter().copied()).chain(h.vias.iter().copied()));
             (vec![], all.collect())
         }
+        Edit::Dimension { shape, .. } => (vec![], shape.grips()),
         Edit::Graphic { shape, .. } => (
             vec![],
             match shape {

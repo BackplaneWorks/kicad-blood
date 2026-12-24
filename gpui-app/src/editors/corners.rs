@@ -1,7 +1,7 @@
 //! The points by which a zone or a drawing is taken hold of, and what it becomes when one of them
 //! is moved, added or removed. The rules are KiCad's point editor's: a side keeps its direction
 //! and slides between its neighbours, the corner across from a rectangle's stays.
-use crate::canvas::XY;
+use crate::{canvas::XY, engine::Dimension};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -18,6 +18,7 @@ pub enum Figure {
     Curve([XY; 4]),
     /// Closed outlines: the first is the shape or the zone, the others its holes.
     Poly(Vec<Vec<XY>>),
+    Dimension(Box<Dimension>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,7 @@ impl Figure {
             Self::Circle(c, e) => point(&[*c, *e]),
             Self::Arc(a, m, b) => point(&[*a, *m, *b]),
             Self::Curve(v) => point(v),
+            Self::Dimension(d) => point(&d.grips()),
             Self::Rect(a, b) => ring(0, &square(*a, *b)),
             Self::Poly(all) => all.iter().enumerate().flat_map(|(c, v)| ring(c, v)).collect(),
         }
@@ -151,6 +153,7 @@ impl Figure {
                 *c = to;
             }
             (Self::Circle(_, e), Grip::Point(_)) => *e = to,
+            (Self::Dimension(d), Grip::Point(i)) => **d = d.moved(i, to),
             (Self::Rect(a, b), Grip::Corner(_, i)) => {
                 let across = square(*a, *b)[(i + 2) % 4];
                 let v = square(across, to);
@@ -239,6 +242,7 @@ impl Figure {
         const LEAST: f64 = 1e-6;
         match self {
             Self::Line(a, b) | Self::Circle(a, b) => dist(*a, *b) < LEAST,
+            Self::Dimension(d) => d.flat(),
             Self::Rect(a, b) => (a[0] - b[0]).abs() < LEAST || (a[1] - b[1]).abs() < LEAST,
             Self::Arc(a, m, b) => circle(*a, *m, *b).is_none(),
             Self::Curve(v) => v.iter().all(|p| dist(*p, v[0]) < LEAST),
@@ -252,6 +256,7 @@ impl Figure {
         let closed = |v: &[XY]| v.iter().chain(v.first()).copied().collect::<Vec<XY>>();
         match self {
             Self::Line(a, b) => vec![vec![*a, *b]],
+            Self::Dimension(d) => d.art().lines.iter().map(|l| l.to_vec()).collect(),
             Self::Rect(a, b) => vec![closed(&square(*a, *b))],
             Self::Circle(c, e) => bent(&|t| [c[0] + dist(*c, *e) * (t * TAU).cos(), c[1] + dist(*c, *e) * (t * TAU).sin()]),
             Self::Arc(a, m, b) => match circle(*a, *m, *b) {

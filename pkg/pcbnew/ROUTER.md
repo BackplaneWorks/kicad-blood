@@ -453,8 +453,11 @@ for each preview in a drag. Discard a refused preview.
 
 Via previews check individual layer diameters and reserve the largest
 annulus for leases. `isStackedVia()` and `fromTo()` refer to the connections
-at drag start. Position rules see the proposed geometry. Post-machined
-vias, generated stacks, attached arcs, ambiguous off-centre taps and
+at drag start. Position rules see the proposed geometry. For backdrilled
+vias, hole-to-hole spacing uses the largest tool on each stack whenever
+the two holes share a layer. Copper clearance uses the enlarged bore only
+on layers reached by machining. A removed annulus cannot carry a trace.
+Generated stacks, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
 Shoving other nets during this gesture remains open.
 
@@ -468,6 +471,7 @@ blood run router_probe.gesture.main -- "$QA/pns_regressions"
 blood run router_probe.drag.main -- "$QA/pns_regressions"
 blood run router_probe.via_drag.main -- "$QA/pns_regressions"
 blood run router_probe.stack_drag.main -- "$QA/drc_via_stack"
+blood run router_probe.backdrill.main -- "$QA/issue25021"
 blood run router_probe.fanout.main -- "$BASE"
 ```
 
@@ -477,6 +481,7 @@ blood run router_probe.fanout.main -- "$BASE"
 | `drag` | The 18-event ultrasound recording matched three removed UUIDs and three added segments by endpoints, layer, width and net. |
 | `via_drag` | Issue 23449 completed 103 events. Four previews were movable. The recording has no committed result or expected cursor positions. |
 | `stack_drag` | Nine moves across four loose stacks preserved relative positions and undid exactly. Four selections across two non-stack boards were refused. The probe uses a 0.075 mm annular minimum for the 0.3 mm vias with 0.15 mm drills. |
+| `backdrill` | Four independent 0.1 mm moves, three on backdrilled vias. Each move preserved the via UUID, machining mask and bore size on reparse, passed Blood DRC and undid byte for byte. |
 | `fanout` | The first eligible via with at least two attached tracks moves 0.1 mm in positive X. The probe commits in memory, refills a copy, checks Blood DRC error identities and verifies byte-exact undo of the route edit. |
 
 These probes leave the fixtures on disk unchanged. The recorded gestures

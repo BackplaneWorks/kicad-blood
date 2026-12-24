@@ -11,6 +11,7 @@ pub(super) struct Target {
     owner: String,
     path: Sexpr,
     legacy: bool,
+    pub(super) definition: Option<std::sync::Arc<Sexpr>>,
     replacement: HashMap<String, String>,
     base: HashMap<String, String>,
 }
@@ -135,6 +136,7 @@ pub(super) fn read(
         owner: owner.arg(0),
         path: path.clone(),
         legacy,
+        definition: None,
         replacement: HashMap::new(),
         base: result.values.clone(),
     });
@@ -291,7 +293,8 @@ pub(super) fn resolve(symbols: &mut [Symbol], root: &Path, variant: &str) -> Res
     if ids.is_empty() {
         return Ok(());
     }
-    let defs = crate::engine::library_symbols(root, ids.iter().map(String::as_str));
+    let defs: BTreeMap<_,_> = crate::engine::library_symbols(root, ids.iter().map(String::as_str))
+        .into_iter().map(|(id, def)| (id, def.map(std::sync::Arc::new))).collect();
     for symbol in symbols {
         let Some(target) = symbol.target.as_mut() else {
             continue;
@@ -307,6 +310,7 @@ pub(super) fn resolve(symbols: &mut [Symbol], root: &Path, variant: &str) -> Res
             .all("variant")
             .find(|v| named(v, variant))
             .unwrap();
+        target.definition = Some(def.clone());
         for field in def.all("property") {
             let name = field.arg(0);
             if name == REFERENCE || name.starts_with("ki_") {

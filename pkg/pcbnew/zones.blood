@@ -3,7 +3,7 @@ namespace pcbnew.polygon
 /// One layer at a time. Obstacles are actual copper outlines (including tracks,
 /// vias and pads). Keepouts and already resolved priority pours use gap zero
 /// when they already include their clearance.
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct Obstacle {
     pub rings: Vec<Vec<Point>>
     pub gap: i64 = 0
@@ -14,7 +14,7 @@ pub struct Obstacle {
     pub late: bool = false
 }
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct Thermal {
     pub center: Point
     pub radius: i64
@@ -94,6 +94,13 @@ pub struct Zone {
     pub hatch_smoothing_level: i64 = 0
     pub hatch_smoothing_value: f64 = 0.0
     pub hatch_min_hole_area: f64 = 0.3
+    /// Dummy copper on a grid: 1 dots, 2 squares, 3 a mesh. 0 is a plain zone.
+    pub thieving: i64 = 0
+    pub thieving_size: i64 = 0
+    pub thieving_gap: i64 = 0
+    pub thieving_width: i64 = 0
+    pub thieving_stagger: bool = false
+    pub thieving_orientation_deg: f64 = 0.0
 }
 
 priv fn rotate_pt(p: Point, cos_a: f64, sin_a: f64) -> Point {
@@ -983,17 +990,101 @@ priv fn hatch_guards(webs: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, z: Zone, exte
     boolean(all, [], .Union)
 }
 
+/// Replaces deflated copper by stamps on a grid, or cuts a mesh into it
+/// (ZONE_FILLER::addCopperThievingPattern). Only whole stamps stay.
+priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let mesh = z.thieving == 3
+    let none: Vec<Vec<Point>> = []
+    if z.thieving_gap <= 0 || (if mesh { z.thieving_width } else { z.thieving_size }) <= 0 || core.is_empty() { return none }
+    let turned = z.thieving_orientation_deg != 0.0
+    // KiCad positive angles rotate clockwise in board coordinates.
+    let rad = -z.thieving_orientation_deg * 0.017453292519943295
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    let field = if turned { rotated(core, c, -s) } else { core.clone() }
+    let offset = if turned { rotate_pt(z.hatch_offset, c, -s) } else { z.hatch_offset }
+    let .Some((lo, hi)) = rings_bounds(field) else { return none }
+    let out: Vec<Vec<Point>> = []
+    if mesh {
+        // The voids shrink by the minimum width when the copper grows back.
+        let void = z.thieving_gap + z.minimum
+        let stride = z.thieving_width + z.thieving_gap
+        let interior = grow(z, core, -z.thieving_width, .Chamfer, true)
+        if interior.is_empty() { return core.clone() }
+        let x0 = grid_start(lo.x, stride, offset.x + stride / 2, void / 2)
+        let y = grid_start(lo.y, stride, offset.y + stride / 2, void / 2)
+        while y <= hi.y + void {
+            let x = x0
+            while x <= hi.x + void {
+                out.push(rectangle(x - void / 2, y - void / 2, x + void / 2, y + void / 2))
+                x += stride
+            }
+            y += stride
+        }
+        if turned { out = rotated(out, c, s) }
+        return boolean(core, boolean(out, interior, .Intersection), .Difference)
+    }
+    let square = z.thieving == 2
+    let stride = z.thieving_size + z.thieving_gap
+    let radius = std.num.max(z.thieving_size / 2 - z.minimum / 2, 1)
+    let side = std.num.max(z.thieving_size - z.minimum, 1)
+    // KiCad rounds the drawn half up, but not the one it tests with.
+    let half = (side + 1) / 2
+    let centres = grow(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
+    let (tree, areas) = build_ring_index(centres)
+    let rays = ray_index(centres)
+    let x0 = grid_start(lo.x, stride, offset.x, 0)
+    let y = grid_start(lo.y, stride, offset.y, 0)
+    let odd = false
+    while y <= hi.y + radius {
+        let x = if z.thieving_stagger && odd { x0 + stride / 2 } else { x0 }
+        while x <= hi.x + radius {
+            let at = point(x, y)
+            if point_in_copper(centres, rays, tree, areas, at) {
+                out.push(if square { rectangle(x - half, y - half, x + half, y + half) } else { oval_outline(at, at, radius, z.max_error, 8) })
+            }
+            x += stride
+        }
+        y += stride
+        odd = !odd
+    }
+    if turned { rotated(out, c, s) } else { out }
+}
+
+/// The first grid line, moved by `shift`, which is no more than `reach` past `from`.
+priv fn grid_start(from: i64, stride: i64, shift: i64, reach: i64) -> i64 {
+    let at = from - from % stride + shift
+    while at - reach > from { at -= stride }
+    at
+}
+
+priv fn rotated(rings: Vec<Vec<Point>>, c: f64, s: f64) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for ring in rings {
+        let turned: Vec<Point> = []
+        for p in ring { turned.push(rotate_pt(p, c, s)) }
+        out.push(move turned)
+    }
+    out
+}
+
 /// KiCad's ZONE_FILLER::fillCopperZone, one layer of one zone.
 pub fn fill(z: Zone) -> Vec<Vec<Point>> {
-    let (copper, _) = fill_told(z)
+    let (copper, _, _) = fill_told(z, .None)
     copper
 }
 
-/// The fill, and whether a second pour of the same job comes out the same.
-pub fn fill_told(z: Zone) -> (Vec<Vec<Point>>, bool) {
-    let poured = fill_raw(z)
+/// The fill, whether a second pour of the same job comes out the same, and
+/// the stage to pour it from again once the zones around it have changed.
+pub fn fill_told(z: Zone, held: Option<Stage>) -> (Vec<Vec<Point>>, bool, Stage) {
+    let pours = late_pours(z)
+    let stage = match held {
+        .Some(before) => if still_good(before, z, pours) { before.clone() } else { lay(z, pours) }
+        .None => lay(z, pours)
+    }
+    let poured = pour(z, stage, pours)
     let steady = z.poured_twice || poured.again.is_empty()
-    (on_board(z, fill_anywhere(z, poured)), steady)
+    (on_board(z, fill_anywhere(z, poured)), steady, move stage)
 }
 
 priv fn on_board(z: Zone, poured: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
@@ -1031,6 +1122,71 @@ priv struct Poured {
 
 /// The fill before its islands are removed.
 priv fn fill_raw(z: Zone) -> Poured {
+    let pours = late_pours(z)
+    pour(z, lay(z, pours), pours)
+}
+
+/// A fill up to the point where the higher zones are taken out of it. Apart
+/// from the spokes, nothing in it depends on how those were poured.
+pub struct Stage {
+    /// What the job was made from, without the higher zones.
+    priv early: Vec<Obstacle> = []
+    priv thermals: Vec<Thermal> = []
+    priv nothing: bool = false
+    /// The copper before the spokes went in.
+    priv bare: Vec<Vec<Point>> = []
+    priv spokes: Vec<Vec<Point>> = []
+    priv kept: Vec<bool> = []
+    priv refused: Vec<Vec<Point>> = []
+    priv copper: Vec<Vec<Point>> = []
+    priv solid: Vec<Vec<Point>> = []
+    priv cuts: Vec<Vec<Point>> = []
+    priv holes: Vec<Vec<Point>> = []
+    priv max_apron: Vec<Vec<Point>> = []
+    priv max_extents: Vec<Vec<Point>> = []
+    priv squares: Squares = Squares {}
+}
+
+/// Higher zones of other nets with their clearances.
+priv fn late_pours(z: Zone) -> Vec<Vec<Point>> {
+    let pours: Vec<Vec<Point>> = []
+    for item in z.obstacles {
+        if !item.late { continue }
+        for path in (if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) { pours.push(path.clone()) }
+    }
+    pours
+}
+
+priv fn early_obstacles(z: Zone) -> Vec<Obstacle> {
+    let out: Vec<Obstacle> = []
+    for item in z.obstacles { if !item.late { out.push(item.clone()) } }
+    out
+}
+
+/// Does the copper of an earlier pour still serve, now that the higher zones
+/// may have changed? It does unless another choice of spokes follows.
+priv fn still_good(s: Stage, z: Zone, pours: Vec<Vec<Point>>) -> bool {
+    if s.thermals != z.thermals || s.early != early_obstacles(z) { return false }
+    if s.nothing { return true }
+    if s.max_apron.is_empty() && (!pours.is_empty() || z.pruned_twice) { return false }
+    if s.spokes.is_empty() || s.bare.is_empty() { return true }
+    let kept = kept_spokes(s.spokes, if pours.is_empty() { s.bare.clone() } else { boolean(s.bare, pours, .Difference) }, z.minimum / 2 - 1000, z)
+    kept == s.kept && refusals(s.spokes, kept, pours, z) == s.refused
+}
+
+/// Spokes which a higher zone may have kept from holding.
+priv fn refusals(spokes: Vec<Vec<Point>>, kept: Vec<bool>, pours: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
+    let refused: Vec<Vec<Point>> = []
+    if z.hatch_width > 0 { return refused }
+    let .Some((from, to)) = rings_bounds(pours) else { return refused }
+    for i in 0..spokes.len() {
+        let end = spokes[i][3]
+        if !kept[i] && end.x >= from.x && end.x <= to.x && end.y >= from.y && end.y <= to.y { refused.push(spokes[i].clone()) }
+    }
+    refused
+}
+
+priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
     let max_extents = boolean(z.outline, [], .Union)
     if !z.board_clip.is_empty() { max_extents = boolean(max_extents, z.board_clip, .Intersection) }
     let copper = max_extents.clone()
@@ -1057,19 +1213,17 @@ priv fn fill_raw(z: Zone) -> Poured {
         copper = boolean(smooth, reach, .Intersection)
         max_extents = boolean(smooth, own, .Intersection)
     }
-    let .Some((lo, hi)) = rings_bounds(copper) else { return Poured { copper: [] } }
+    let .Some((lo, hi)) = rings_bounds(copper) else { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     let cuts: Vec<Vec<Point>> = []
-    let pours: Vec<Vec<Point>> = []
-    let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0
+    let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0 && z.thieving == 0
     let points = z.far_points
     for item in z.obstacles {
         if !overlaps_box(lo, hi, item.rings, item.gap) {
             if squared && !item.late { points += count_points(if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) }
             continue
         }
-        if item.late {
-            for path in (if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) { pours.push(path.clone()) }
-        } else if item.gap == 0 {
+        if item.late { continue }
+        if item.gap == 0 {
             for path in item.rings { cuts.push(path.clone()) }
         } else if item.inscribed {
             for path in grow(z, item.rings, item.gap, .Round, false) { cuts.push(path.clone()) }
@@ -1119,16 +1273,12 @@ priv fn fill_raw(z: Zone) -> Poured {
     // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
     let refused: Vec<Vec<Point>> = []
+    let kept: Vec<bool> = []
+    let bare: Vec<Vec<Point>> = []
     if !spokes.is_empty() && !copper.is_empty() {
-        let kept = kept_spokes(spokes, if pours.is_empty() { copper.clone() } else { boolean(copper, pours, .Difference) }, radius, z)
-        if !hatched {
-            if rings_bounds(pours) is .Some((from, to)) {
-                for i in 0..spokes.len() {
-                    let end = spokes[i][3]
-                    if !kept[i] && end.x >= from.x && end.x <= to.x && end.y >= from.y && end.y <= to.y { refused.push(spokes[i].clone()) }
-                }
-            }
-        }
+        kept = kept_spokes(spokes, if pours.is_empty() { copper.clone() } else { boolean(copper, pours, .Difference) }, radius, z)
+        bare = copper.clone()
+        refused = refusals(spokes, kept, pours, z)
         let bars: Vec<Vec<Point>> = []
         let boxes: Vec<kicad_geom.Entry> = []
         for i in 0..spokes.len() {
@@ -1171,39 +1321,49 @@ priv fn fill_raw(z: Zone) -> Poured {
             webs = grow(z, webs, -radius, .Chamfer, false)
             core = hatch_zone(core, z, hatch_guards(webs, cuts, z, max_extents))
         }
-        copper = regrow(z, core, bridges(core, z.minimum), radius)
+        copper = if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else { regrow(z, core, bridges(core, z.minimum), radius) }
         if !webs.is_empty() { copper = boolean(copper, webs, .Union) }
     } else if hatched {
         copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
+    } else if z.thieving > 0 {
+        copper = boolean(thieve(copper, z), [], .Union)
     }
-    if copper.is_empty() { return Poured { copper: [] } }
+    if copper.is_empty() { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     // Reinflated corners and spokes may stand beyond the zone, in a clearance
     // or in a drill. The outside of the zone is one more thing to stay clear of.
     for path in drills { cuts.push(path.clone()) }
-    let .Some((flo, fhi)) = rings_bounds(copper) else { return Poured { copper: [] } }
+    let .Some((flo, fhi)) = rings_bounds(copper) else { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     let frame: Vec<Vec<Point>> = [rectangle(std.num.min(flo.x, lo.x) - 1000, std.num.min(flo.y, lo.y) - 1000,
         std.num.max(fhi.x, hi.x) + 1000, std.num.max(fhi.y, hi.y) + 1000)]
     // The strip beyond the zone keeps clear of the holes alone.
     let holes = cuts.clone()
     for path in boolean(frame, max_extents, .Difference) { cuts.push(path.clone()) }
     copper = boolean(copper, cuts, .Difference)
+    Stage { early: early_obstacles(z), thermals: z.thermals.clone(), bare: move bare, spokes: move spokes, kept: move kept, refused: move refused,
+        copper: move copper, solid: move solid, cuts: move cuts, holes: move holes, max_apron: move max_apron, max_extents: move max_extents, squares }
+}
+
+/// Takes the higher zones out.
+priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
+    if s.nothing { return Poured { copper: [] } }
+    let radius = z.minimum / 2 - 1000
     let again: Vec<Vec<Point>> = []
-    let landed = landings(refused, copper, pours, z)
+    let landed = landings(s.refused, s.copper, pours, z)
     if !landed.is_empty() {
-        landed = boolean(boolean(landed, max_extents, .Intersection), cuts, .Difference)
-        again = give_way(z, boolean(copper, landed, .Union), pours, holes, max_apron, max_extents, radius, Squares {})
+        landed = boolean(boolean(landed, s.max_extents, .Intersection), s.cuts, .Difference)
+        again = give_way(z, boolean(s.copper, landed, .Union), pours, s.holes, s.max_apron, s.max_extents, radius, Squares {})
         if !z.reservations.is_empty() { again = boolean(again, z.reservations, .Difference) }
     }
-    copper = give_way(z, copper, pours, holes, max_apron, max_extents, radius, squares)
+    let copper = give_way(z, s.copper, pours, s.holes, s.max_apron, s.max_extents, radius, s.squares)
     if !z.reservations.is_empty() { copper = boolean(copper, z.reservations, .Difference) }
-    if hatched && (!pours.is_empty() || !z.reservations.is_empty()) {
+    if z.hatch_width > 0 && (!pours.is_empty() || !z.reservations.is_empty()) {
         // The second pour closes the bars that the higher zones cut open.
         let carved = pours.clone()
         for ring in z.reservations { carved.push(ring.clone()) }
         carved = boolean(carved, [], .Union)
         let border = boolean(grow(z, carved, z.minimum, .Round, false), carved, .Difference)
-        border = boolean(boolean(border, solid, .Intersection), max_extents, .Intersection)
-        again = boolean(copper, boolean(border, cuts, .Difference), .Union)
+        border = boolean(boolean(border, s.solid, .Intersection), s.max_extents, .Intersection)
+        again = boolean(copper, boolean(border, s.cuts, .Difference), .Union)
     }
     Poured { copper: without_specks(copper, z.max_error), again: without_specks(again, z.max_error) }
 }

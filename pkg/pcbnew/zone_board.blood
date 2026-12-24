@@ -171,6 +171,18 @@ priv fn outline_kind(b: pcbnew.board.Board, it: pcbnew.board.Item) -> Outline {
 /// pens and arcs, or one grown area when it is filled.
 priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, s: pcbnew.geom.Span, gap: i64, bare: i64) {
     let form = outline_kind(b, it)
+    if job.max_error > 0 && it.kind == .Shape && b.shapes[it.sub].form == .Arc && s.len == 1 && b.geo.prims[s.first].bow != pcbnew.board.NONE {
+        // KiCad works the middle out again for its checks, but fills round the
+        // arc through the point in the file, wherever that is on it.
+        let bow = b.geo.bows[b.geo.prims[s.first].bow]
+        let back = pcbnew.geom.norm(bow.a, it.end) < pcbnew.geom.norm(bow.a, it.at)
+        let (from, to) = if back { (it.end, it.at) } else { (it.at, it.end) }
+        if pcbnew.polygon.chord_arc(pt(from), pt(it.mid), pt(to)) is .Some(arc) {
+            let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, std.num.max(it.width / 2 - bare, 0) + gap, job.max_error)
+            if !rings.is_empty() { job.obstacles.push(pcbnew.polygon.Obstacle { rings: move rings }) }
+            return
+        }
+    }
     if form != .Rect || b.shapes[it.sub].radius <= 0 || job.max_error <= 0 || (it.fp != pcbnew.board.NONE && !pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)) {
         exclude(mut job, b.geo, s, gap, bare, form)
         return
@@ -325,9 +337,15 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
         hatch_orientation_deg: if z.hatch_mode { z.hatch_orientation } else { 0.0 },
         hatch_smoothing_level: if z.hatch_mode { z.hatch_smoothing_level } else { 0 },
         hatch_smoothing_value: if z.hatch_mode { z.hatch_smoothing_value } else { 0.0 },
-        hatch_min_hole_area: if z.hatch_mode { z.hatch_min_hole_area } else { 0.3 }
+        hatch_min_hole_area: if z.hatch_mode { z.hatch_min_hole_area } else { 0.3 },
+        thieving: if z.thieving { z.thieving_pattern } else { 0 },
+        thieving_size: z.thieving_size,
+        thieving_gap: z.thieving_gap,
+        thieving_width: z.thieving_width,
+        thieving_stagger: z.thieving_stagger,
+        thieving_orientation_deg: z.thieving_orientation
     }
-    if z.hatch_mode {
+    if z.hatch_mode || z.thieving {
         for entry in b.hatch_defaults { if entry.0 == idx.layer_id { job.hatch_offset = pt(entry.1) } }
         for entry in z.hatch_offsets { if entry.0 == idx.layer_id { job.hatch_offset = pt(entry.1) } }
     }
@@ -933,6 +951,7 @@ priv struct RefillDone {
     pours: Vec<pcbnew.zone_io.Pour>
     /// Pouring it again changes nothing unless a zone around it does.
     steady: bool = true
+    stage: Option<pcbnew.polygon.Stage> = .None
 }
 
 priv struct RefillPlan {
@@ -1020,16 +1039,17 @@ priv fn run_refill_task(
     lidx: Index,
     winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>,
     t: RefillTask,
-    again: bool
+    again: bool,
+    held: Option<pcbnew.polygon.Stage>
 ) -> RefillDone {
     let w = winners.clone()
     let .Some(job) = prepare_ranked(b, .Some(r.clone()), lidx, t.uuid, mut w, .None) else {
         return RefillDone { task: t.clone(), rings: [], pours: [] }
     }
     if again { job.poured_twice = true }
-    let (rings, steady) = pcbnew.polygon.fill_told(job)
+    let (rings, steady, stage) = pcbnew.polygon.fill_told(job, held)
     let pours = pcbnew.zone_io.fracture(rings)
-    RefillDone { task: t.clone(), rings: move rings, pours: move pours, steady }
+    RefillDone { task: t.clone(), rings: move rings, pours: move pours, steady, stage: .Some(move stage) }
 }
 
 /// KiCad gives up on fills that do not settle after this many rounds.
@@ -1190,7 +1210,7 @@ pub fn refill_board_serial(
     for prio in plan.priorities {
         for t in plan.tasks {
             if t.priority != prio { continue }
-            let one = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t.clone(), false)
+            let one = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t.clone(), false, .None)
             layer_winners[t.layer_slot][t.zone_sub] = .Some(one.rings.clone())
             done.push(move one)
         }
@@ -1206,7 +1226,7 @@ pub fn refill_board_serial(
         if redo.is_empty() { break }
         for k in redo {
             let t = done[k].task.clone()
-            done[k] = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true)
+            done[k] = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true, done[k].stage)
         }
     }
     finished(done, gone)
@@ -1244,7 +1264,7 @@ pub fn refill_board_parallel(
         // Longest-Processing-Time-first (largest zone bbox area first) avoids tail stragglers.
         tier_tasks.sort_by { a, b => b.bbox_area.cmp(a.bbox_area).then(a.order.cmp(b.order)) }
         let tier_done = std.tasks.par_map_dynamic(tier_tasks, 1, |t: RefillTask| -> RefillDone {
-            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, false)
+            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, false, .None)
         })
         for one in tier_done {
             layer_winners[one.task.layer_slot][one.task.zone_sub] = .Some(one.rings.clone())
@@ -1261,7 +1281,7 @@ pub fn refill_board_parallel(
         if redo.is_empty() { break }
         let fresh = std.tasks.par_map_dynamic(redo, 1, |k: u64| -> RefillDone {
             let t = done[k].task.clone()
-            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true)
+            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true, done[k].stage)
         })
         for i in 0..redo.len() { done[redo[i]] = fresh[i].clone() }
     }

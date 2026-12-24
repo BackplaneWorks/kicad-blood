@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "symbol_formats.rs"]
 mod formats;
+#[path = "variant_preview.rs"]
+mod preview;
+#[path = "variant_manager.rs"]
+mod manager;
 #[path = "symbol_variants.rs"]
 mod variants;
 #[path = "symbol_presets.rs"]
@@ -106,6 +110,8 @@ struct Row {
 enum Typing {
     Cell,
     Preset,
+    VariantName,
+    VariantDescription,
     Format(formats::Field),
     Filter,
     NewField,
@@ -132,8 +138,10 @@ pub(super) struct Table {
     filter: String,
     views: presets::Views,
     formats: formats::Formats,
+    manager: manager::Editor,
     variants: Vec<String>,
     variant: String,
+    preview: Option<preview::Preview>,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -153,6 +161,9 @@ pub(super) enum Action {
     Open(usize),
     View(presets::Command),
     NextVariant,
+    Preview,
+    FitPreview(bool),
+    Manage(manager::Command),
     NextFormat,
     Format(formats::Command),
     Grouped,
@@ -322,8 +333,10 @@ impl Table {
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
             filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
             views: presets::Views::new(settings),
+            manager: Default::default(),
             variants: Vec::new(),
             variant: String::new(),
+            preview: None,
             formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
@@ -544,6 +557,8 @@ impl Table {
                 }
             }
             Typing::Format(field) => self.formats.set(field, text.text),
+            Typing::VariantName => self.manager.name = name,
+            Typing::VariantDescription => self.manager.description = name,
             Typing::Preset => self.views.name = name,
             Typing::Filter => {}
             Typing::NewField | Typing::Rename(_) if name.is_empty() => {}
@@ -729,7 +744,7 @@ impl KicadBloodPane {
         let project = tree.root_file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
         let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
-        let variants = variants::names(&settings["schematic"]);
+        let variants = manager::available(&settings["schematic"], &sheets, &project);
         if !variant.is_empty() && !variants.iter().any(|n| n == variant) {
             return Err("Project variants changed. Reopen the table".into());
         }
@@ -745,6 +760,7 @@ impl KicadBloodPane {
             return Err("There are no parts in this schematic yet".into());
         }
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.manager = manager::Editor::load(&settings["schematic"], variant);
         table.variants = variants;
         table.variant = variant.into();
         table.formats = formats::Formats::load(&settings["schematic"]);
@@ -786,6 +802,7 @@ impl KicadBloodPane {
             (new.open, new.grouped, new.listed, new.filter, new.scroll) = (old.open, old.grouped, old.listed, old.filter, old.scroll);
             new.views.keep_selection(&old.views);
             new.formats = old.formats;
+            new.manager.open = old.manager.open;
             new.arrange();
         }
         self.fields = Some(new);
@@ -793,6 +810,14 @@ impl KicadBloodPane {
     }
     pub(super) fn fields_key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>, cx: &mut Context<Self>) {
         let Some(table) = self.fields.as_mut() else { return };
+        if table.preview.is_some() {
+            match key {
+                "escape" => self.fields_action(Action::Preview, cx),
+                "home" => self.fields_action(Action::FitPreview(false), cx),
+                _ => {}
+            }
+            return;
+        }
         match table.key(key, cmd, shift, typed) {
             Ok(Some(action)) => self.fields_action(action, cx),
             Ok(None) => {}
@@ -829,7 +854,13 @@ impl KicadBloodPane {
         if action != Action::Format(formats::Command::Delete) {
             table.formats.deleting = false;
         }
+        if action != Action::Manage(manager::Command::Delete) {
+            table.manager.confirm = false;
+        }
         match action {
+            Action::Manage(command) => if let Err(e) = self.manage_variant(command) {
+                if let Some(t) = self.fields.as_mut() { t.error = e; }
+            },
             Action::Format(command) => if let Err(e) = table.format_command(command) {
                 table.error = e;
             },
@@ -894,6 +925,24 @@ impl KicadBloodPane {
                     return;
                 }
                 self.sync();
+            }
+            Action::FitPreview(changes) => {
+                if let Some(p) = &mut table.preview { p.fit(changes); }
+            }
+            Action::Preview => {
+                if table.preview.take().is_some() { return; }
+                if table.pending() != 0 {
+                    table.error = "Apply or undo field edits before previewing the sheet".into();
+                    return;
+                }
+                let variant = table.variant.clone();
+                let result = self.preview_variant(&variant);
+                if let Some(table) = &mut self.fields {
+                    match result {
+                        Ok(p) => table.preview = Some(p),
+                        Err(e) => table.error = e,
+                    }
+                }
             }
             Action::NextVariant => {
                 if table.pending() != 0 {

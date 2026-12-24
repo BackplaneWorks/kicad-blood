@@ -35,6 +35,8 @@ pub(crate) mod change_symbol;
 pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
+#[path = "dimensions.rs"]
+pub(crate) mod dimensions;
 #[path = "figures.rs"]
 pub(crate) mod figures;
 #[path = "connection.rs"]
@@ -188,6 +190,8 @@ struct Doc {
     page: Option<crate::editors::page_settings::PageSettings>,
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
+    /// The dimensions on a board, for drawing them and telling what the mouse is on.
+    dimensions: HashMap<u64, dimensions::Dimension>,
     rules: routing::Rules,
     fans: pair::Fans,
     measured: tune::Measured,
@@ -387,6 +391,7 @@ impl Doc {
         let named = self.named()?;
         profile.mark("references");
         self.read_looks()?;
+        self.dimensions = self.read_dimensions();
         let colors: HashMap<_, _> = self.layers.iter().map(|l| (l.id, l.color)).collect();
         // File order often puts filled zones last, obscuring all traces.
         // Preserve source order within each paint pass.
@@ -489,6 +494,13 @@ impl Doc {
                 true => w,
                 false => 0.,
             };
+            if kind == KB_ITEM_DIMENSION {
+                // The engine has the line between the points it measures, not what KiCad draws.
+                if let Some(d) = self.dimensions.get(&id) {
+                    out.extend(d.shapes().into_iter().map(|shape| (Item { id, layer, color, shape }, p.item)));
+                    continue;
+                }
+            }
             let mut edges = vec![];
             let mut emit = |shape: Shape| {
                 let border = match &shape {
@@ -705,9 +717,17 @@ impl Doc {
 
     fn hits(&self, [x, y]: XY, t: f64) -> R<Vec<u32>> {
         let (x, y, t) = (units(x)?, units(y)?, units(t)?);
-        read(16, |p, n, r| unsafe {
+        let mut found = read(16, |p, n, r| unsafe {
             api().kb_hit_test(self.h, x, y, t, std::ptr::null(), 0, p, n, r)
-        })
+        })?;
+        if !self.dimensions.is_empty() {
+            found.retain(|&i| !self.ids.get(i as usize).is_some_and(|id| self.dimensions.contains_key(id)));
+            let on = self.dimensions.iter().filter(|(_, d)| d.touches([mm(x), mm(y)], mm(t)));
+            let mut on: Vec<u32> = on.filter_map(|(id, _)| Some(*self.index.get(id)? as u32)).collect();
+            on.sort_unstable();
+            found.splice(0..0, on);
+        }
+        Ok(found)
     }
 }
 
@@ -778,6 +798,7 @@ fn kind_name(t: Raw) -> &'static str {
         KB_ITEM_PIN => "pin",
         KB_ITEM_SHEET => "sheet",
         KB_ITEM_NO_CONNECT => "no_connect",
+        KB_ITEM_DIMENSION => "dimension",
         _ => "graphic",
     }
 }
@@ -864,6 +885,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Zone { .. } => "Add zone",
         Edit::Graphic { .. } => "Draw",
         Edit::Redraw { .. } => "Change shape",
+        Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
@@ -1166,6 +1188,7 @@ impl Session for Doc {
         self.layers = std::mem::take(&mut doc.layers);
         self.scene = doc.scene.take();
         self.owners = std::mem::take(&mut doc.owners);
+        self.dimensions = std::mem::take(&mut doc.dimensions);
         self.fonts = std::mem::take(&mut doc.fonts);
         self.looks = std::mem::take(&mut doc.looks);
         self.sheet_nets = std::mem::take(&mut doc.sheet_nets);
@@ -1818,4 +1841,21 @@ fn real_sheets() {
         count += 1;
     }
     assert!(count > 0);
+}
+
+impl Document {
+    /// Render a transient sheet without registering a second live editor or
+    /// changing the selection, revision or history of the editable document.
+    pub(crate) fn preview_sheet(text: &str, folder: &Path, project: &str, path: &str) -> R<Scene> {
+        let a = library()?;
+        let mut h = 0;
+        status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
+        let mut doc = Doc::default();
+        doc.h = h;
+        doc.folder = folder.into();
+        doc.project = project.into();
+        doc.here = Some((project.into(), path.into()));
+        doc.refresh()?;
+        doc.scene()
+    }
 }

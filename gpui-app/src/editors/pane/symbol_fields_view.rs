@@ -1,5 +1,6 @@
 //! How the Symbol Fields Table looks.
 use super::*;
+use super::manager::Command as Variant;
 use super::formats::{Command as Fmt, Field};
 use super::presets::Command as View;
 use ui::{Icon, icon, tooltip};
@@ -75,6 +76,28 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
             .child(icon(glyph).size(px(13.)).text_color(fg))
             .child(label.to_owned())
     };
+    if let Some(p) = &table.preview {
+        return div().absolute().inset_0().p(px(28.)).flex().occlude().bg(t.overlay_backdrop())
+            .child(div().size_full().flex().flex_col().bg(t.panel()).text_color(t.text()).text_size(px(12.))
+                .child(div().flex().flex_wrap().items_center().gap_2().p_2()
+                    .child(button("return-table", Icon::Table, "Back to fields", Action::Preview, true, true)
+                        .tooltip(tooltip("Return to fields", Some("Esc"), t)))
+                    .child(button("fit-variant", Icon::ZoomFit, "Sheet", Action::FitPreview(false), false, true)
+                        .tooltip(tooltip("Fit sheet", Some("Home"), t)))
+                    .child(button("fit-overrides", Icon::ZoomSelection, "Changes", Action::FitPreview(true), false, p.changes.is_some())
+                        .tooltip(tooltip("Fit changed parts", None, t)))
+                    .child(div().flex_1().overflow_hidden().child(p.title.clone())))
+                .child(div().id("variant-sheet").flex_1().min_h_0()
+                    .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                        if let Some(p) = this.fields.as_mut().and_then(|table| table.preview.as_mut()) {
+                            let dy = f32::from(e.delta.pixel_delta(px(40.)).y);
+                            p.view.zoom(e.position, (dy as f64 * 0.005).exp());
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(canvas::render_themed(&p.view, &p.scene, &t))));
+    }
     let ticked = move |on: bool, color| {
         div().w(px(13.)).h(px(13.)).flex_shrink_0().flex().items_center().justify_center().border_1().border_color(if on { color } else { t.dim() })
             .when(on, move |d| d.bg(color).child(icon(Icon::Check).size(px(10.)).text_color(t.on_accent())))
@@ -282,8 +305,27 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                                 Action::NextVariant, false, true)
                                 .w(px(154.)).overflow_hidden()
                                 .tooltip(tooltip("Next assembly variant. Edits affect only the displayed variant.", None, t))))
+                        .when(!table.variants.is_empty(), |d| d.child(
+                            button("preview-variant", Icon::Eye, "Preview", Action::Preview, false, true)
+                                .tooltip(tooltip("Preview the active schematic sheet with these assembly options", None, t))))
+                        .child(button("variant-manager", Icon::Settings, "Variants", Action::Manage(Variant::Toggle), table.manager.open, true)
+                            .tooltip(tooltip("Create and manage assembly variants", None, t)))
                         .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
+                .when(table.manager.open, |d| {
+                    let e = &table.manager;
+                    d.child(div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1()
+                        .border_b_1().border_color(t.line())
+                        .child(button("variant-new", Icon::New, "New", Action::Manage(Variant::New), false, true))
+                        .child(box_("variant-name", Icon::Layers, 164., Action::Manage(Variant::Name), now(Typing::VariantName),
+                            if e.name.is_empty() { "Variant name".into() } else { e.name.clone() }, !e.name.is_empty()))
+                        .child(box_("variant-desc", Icon::Text, 220., Action::Manage(Variant::Description), now(Typing::VariantDescription),
+                            if e.description.is_empty() { "Description".into() } else { e.description.clone() }, !e.description.is_empty()))
+                        .child(button("variant-save", Icon::Save, if e.new { "Create" } else { "Save variant" }, Action::Manage(Variant::Save), false, table.views.can_save())
+                            .tooltip(tooltip("Writes the project now. Save changed sheets with Ctrl+S.", None, t)))
+                        .child(button("variant-delete", Icon::Delete, if e.confirm { "Confirm delete" } else { "Delete variant" },
+                            Action::Manage(Variant::Delete), false, !e.new && table.views.can_save())))
+                })
                 .when(table.formats.open, |d| {
                     let field = |id, label: &'static str, field, width| {
                         div().flex().items_center().gap_1().text_color(t.dim()).child(label)
