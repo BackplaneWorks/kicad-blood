@@ -618,15 +618,15 @@ for each preview in a drag. Discard a refused preview.
   The nearest stationary junction stays fixed.
 - **Shove during a via drag.** Use
   `preview_via_shove(mut snap, seed, cursor, project, rules)` for a
-  single via with optional straight leads. It tries the ordinary drag
-  first. A blocked through via without post-machining can push movable
-  tracks on other nets away from the landing. It can also displace
-  unmachined through vias with uniform diameters on each layer,
-  including their attached straight tracks. Each displaced via keeps its
-  UUID and drill size and appears in `plan.companions`. The preview includes all
-  replacement segments in the same `ViaDrag`. It rejects an overlap
-  between displaced copper and the new leads. A conflict along a lead
-  alone cannot trigger a shove.
+  single via with optional straight leads. A through via without
+  post-machining can push movable tracks and through vias on other nets
+  away from the landing or the new leads. If a direct route would use
+  fewer lead segments than walking around an obstacle, the preview tries
+  to push the obstacle while keeping stationary taps. If that fails, it
+  keeps the walk or tries clearing just the landing and routing again.
+  Displaced vias need a uniform diameter across layers and no machining.
+  Each keeps its UUID and drill size and appears in `plan.companions`.
+  The preview includes all replacement segments in the same `ViaDrag`.
 - **Drag a stack.** For a loose microvia column or a generated stack,
   use `preview_stack_drag(mut snap, seed, cursor, project, rules)` instead.
   All members move by the same displacement. A shared coaxial landing
@@ -636,7 +636,14 @@ for each preview in a drag. Discard a refused preview.
   extend at the saved pitch along the last direction, or along positive X
   from the origin when fewer than two points are stored. The edit preserves
   implicit points and the UUID of each connecting track. Select
-  the stack by any member via. All three functions return `Option<ViaDrag>`.
+  the stack by any member via.
+- **Shove during a stack drag.** Use
+  `preview_stack_shove(mut snap, seed, cursor, project, rules)` to try
+  the ordinary stack drag first. If blocked, the translated vias and
+  staggered bridges can push movable straight tracks on other nets.
+  Each landing uses its own layer span and drill. Shoving requires
+  unmachined microvias of uniform diameter across each via's layers.
+  All via previews return `Option<ViaDrag>`.
 - **Commit the via preview.** Supply one fresh UUID per segment in
   `plan.tracks.changed` to `via_drag_delta(snap, plan, actor, seq, ids, registry)`.
   Existing via UUIDs and attributes survive the position edits.
@@ -659,7 +666,7 @@ rules. A locked or grouped lead, an off-centre overlap or both lead
 ends on the bridge prevent the move.
 Nested generators, attached arcs, ambiguous off-centre taps and
 locked members can prevent a move. Attached traces walk around obstacles.
-Stack drags cannot shove.
+Stack drags cannot displace other vias or shove from external leads alone.
 
 ## Replaying router fixtures
 
@@ -723,7 +730,8 @@ passes that stream through an anonymous seekable buffer to the native
 KiCad board loader. Supply the optional shove JSON as one more argument
 after the base path. Pass `via-shove` there to require a via drag that
 displaces at least one track on another net. Use `via-push-via` to require
-a displaced via.
+a displaced via. Use `via-push-lead` to require fewer lead segments than
+the ordinary walk on the same drag and displacement of foreign copper.
 
 ```sh
 blood build router_probe.fanout.main -o "$TMPDIR/fanout"

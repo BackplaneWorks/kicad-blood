@@ -52,6 +52,18 @@ def check(cli, board, legacy=False):
                     "drill_plated_f.cu-b.cu: pad"]
             keys.extend(k for k in want if "/dielectric_" in k and k.endswith("/attrlist"))
             assert len(keys) > 4 and all(want[k] for k in keys)
+        elif board.stem in ("issue18878", "api_kitchen_sink"):
+            # A shared copper/mask track has a different width on each layer.
+            keys = [f"{layer}: {kind}" for layer in ("f.mask", "b.mask", "f.paste", "b.paste")
+                    for kind in ("line", "arc")]
+            assert want["f.mask: line"]
+            if board.stem == "api_kitchen_sink":
+                assert want["f.mask: arc"]
+                for layer in ("f.mask", "f.cu"):
+                    key = f"{layer}: pad"
+                    def fill(records):
+                        return [row for row in records if row[0][1:3] == (172, -56.5)]
+                    assert len(fill(want[key])) == 1 and fill(want[key]) == fill(got[key])
         elif board.stem == "complex_hierarchy":
             keys = ["bottom_copper: surface", "top_copper: surface"]
             assert any(".tear_drop" in dict(row[1]) for key in keys for row in want[key])
@@ -91,6 +103,8 @@ if __name__ == "__main__":
     for suffix in ("", "-unrouted"):
         check(sys.argv[1], demos / "multichannel" / ("multichannel_mixer" + suffix + ".kicad_pcb"))
     check(sys.argv[1], demos / "cm5_minima/CM5_MINIMA_3.kicad_pcb")
+    for name in ("issue18878", "api_kitchen_sink"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
     jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
     if jetson.is_file():
         check(sys.argv[1], jetson)
