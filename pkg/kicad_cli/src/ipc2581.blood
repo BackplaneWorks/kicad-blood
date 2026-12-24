@@ -13,6 +13,7 @@ pub struct Ipc2581Options {
 }
 
 pub struct Ipc2581Config {
+    pub inches: bool = false
     pub precision: u64 = 6
     pub include_nets: bool = true
     pub include_refdes: bool = true
@@ -41,18 +42,25 @@ priv fn push_xml_esc(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-priv fn push_mm(mut out: std.bytes.Bytes, nm: i64, prec: u64) {
-    if prec == 6 { kicad_cli.model.push_nm_mm(mut out, nm, prec); return }
-    // Match FormatTrimmedDecimal's binary scale and nearest-even rounding.
-    let scale: i64 = 1
-    for _ in prec..6 { scale *= 10 }
-    let n = if nm < 0 && -nm*2 < scale { 0 } else { nm }
-    kicad_plot.push_fixed(mut out, n.to_f64()*0.000001, prec)
+@derive(Copy)
+priv struct Dimensions {
+    digits: u64 = 6
+    inches: bool = false
 }
 
-priv fn fmt_mm(nm: i64, prec: u64) -> str {
+priv fn push_length(mut out: std.bytes.Bytes, nm: i64, prec: Dimensions) {
+    if !prec.inches && prec.digits == 6 { kicad_cli.model.push_nm_mm(mut out, nm, 6); return }
+    // KiCad applies this binary scale before rounding to the requested decimals.
+    let factor: f64 = if prec.inches { (1.0 / 25.4) / 1000000.0 } else { 0.000001 }
+    let value = nm.to_f64() * factor
+    let threshold: f64 = 0.5
+    for _ in 0..prec.digits { threshold /= 10.0 }
+    kicad_plot.push_fixed(mut out, if value < 0.0 && value >= -threshold { 0.0 } else { value }, prec.digits)
+}
+
+priv fn fmt_length(nm: i64, prec: Dimensions) -> str {
     let b = std.bytes.Bytes.new()
-    push_mm(mut b, nm, prec)
+    push_length(mut b, nm, prec)
     b.to_str() ?? "0"
 }
 
@@ -415,11 +423,11 @@ priv fn dicts_new() -> Dicts {
     }
 }
 
-priv fn intern_line_desc(mut d: Dicts, width_nm: i64, prec: u64) -> str {
+priv fn intern_line_desc(mut d: Dicts, width_nm: i64, prec: Dimensions) -> str {
     let key = "L_$width_nm"
     if d.line_map.lookup(key) is .Some(id) { return move id }
     let id = "LINE_${d.line_entries.len() + 1}"
-    let body = "<LineDesc lineWidth=\"${fmt_mm(width_nm, prec)}\" lineEnd=\"ROUND\"/>"
+    let body = "<LineDesc lineWidth=\"${fmt_length(width_nm, prec)}\" lineEnd=\"ROUND\"/>"
     d.line_entries.push((id.clone(), body))
     d.line_map.insert(key, id.clone())
     move id
@@ -441,24 +449,24 @@ priv fn intern_usr(mut d: Dicts, prefix: str, key: str, xml_body: str) -> str {
     move id
 }
 
-priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: u64) -> str {
+priv fn intern_hollow_circle(mut d: Dicts, diam_nm: i64, prec: Dimensions) -> str {
     let w = std.num.max(diam_nm, 1000)
     let key = "UC_$w"
-    let body = "<UserSpecial><Circle diameter=\"${fmt_mm(w, prec)}\"><LineDesc lineWidth=\"0.10\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle></UserSpecial>"
+    let body = "<UserSpecial><Circle diameter=\"${fmt_length(w, prec)}\"><LineDesc lineWidth=\"${fmt_length(100000, prec)}\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle></UserSpecial>"
     intern_usr(mut d, "UCIRCLE", key, body)
 }
 
-priv fn intern_pad_std_prim(mut d: Dicts, shape: str, sx: i64, sy: i64, rratio_ppb: i64, prec: u64) -> str {
+priv fn intern_pad_std_prim(mut d: Dicts, shape: str, sx: i64, sy: i64, rratio_ppb: i64, prec: Dimensions) -> str {
     let w = std.num.max(sx, 1000)
     let h = std.num.max(sy, 1000)
     if shape == "circle" {
         let key = "C_$w"
-        let body = "<Circle diameter=\"${fmt_mm(w, prec)}\"/>"
+        let body = "<Circle diameter=\"${fmt_length(w, prec)}\"/>"
         return intern_std(mut d, "CIRCLE", key, body)
     }
     if shape == "oval" {
         let key = "O_${w}_$h"
-        let body = "<Oval width=\"${fmt_mm(w, prec)}\" height=\"${fmt_mm(h, prec)}\"/>"
+        let body = "<Oval width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\"/>"
         return intern_std(mut d, "OVAL", key, body)
     }
     if shape == "roundrect" {
@@ -466,30 +474,30 @@ priv fn intern_pad_std_prim(mut d: Dicts, shape: str, sx: i64, sy: i64, rratio_p
         let rad = if rratio_ppb > 0 { (mn.to_f64() * (rratio_ppb.to_f64() / 1000000000.0) + 0.5).to_i64() } else { mn / 4 }
         let safe_r = std.num.min(std.num.max(rad, 1000), mn / 2)
         let key = "RR_${w}_${h}_$safe_r"
-        let body = "<RectRound width=\"${fmt_mm(w, prec)}\" height=\"${fmt_mm(h, prec)}\" radius=\"${fmt_mm(safe_r, prec)}\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"/>"
+        let body = "<RectRound width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\" radius=\"${fmt_length(safe_r, prec)}\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"/>"
         return intern_std(mut d, "ROUNDRECT", key, body)
     }
     let key = "R_${w}_$h"
-    let body = "<RectCenter width=\"${fmt_mm(w, prec)}\" height=\"${fmt_mm(h, prec)}\"/>"
+    let body = "<RectCenter width=\"${fmt_length(w, prec)}\" height=\"${fmt_length(h, prec)}\"/>"
     intern_std(mut d, "RECT", key, body)
 }
 
-priv fn push_polygon_xml_styled(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], width_nm: i64, fill: bool, prec: u64, flip_y: bool) {
+priv fn push_polygon_xml_styled(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], width_nm: i64, fill: bool, prec: Dimensions, flip_y: bool) {
     if pts.len() < 3 { return }
     out.push_str("<Polygon><PolyBegin x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
     for i in 1..pts.len() {
         out.push_str("<PolyStepSegment x=\"")
-        push_mm(mut out, pts[i].x, prec); out.push_str("\" y=\"")
-        push_mm(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
+        push_length(mut out, pts[i].x, prec); out.push_str("\" y=\"")
+        push_length(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
     }
     out.push_str("<PolyStepSegment x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
     if !fill {
         if width_nm > 0 {
-            out.push_str("<LineDesc lineWidth=\""); push_mm(mut out, width_nm, prec)
+            out.push_str("<LineDesc lineWidth=\""); push_length(mut out, width_nm, prec)
             out.push_str("\" lineEnd=\"ROUND\"/>")
         }
         out.push_str("<FillDesc fillProperty=\"HOLLOW\"/>")
@@ -507,7 +515,7 @@ priv fn emit_gr_set_open(mut out: std.bytes.Bytes, fp_ref: str) {
     }
 }
 
-priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: kicad_cli.model.GrRect, prec: u64) {
+priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: kicad_cli.model.GrRect, prec: Dimensions) {
     let w = abs_i64(r.x2 - r.x1)
     let h = abs_i64(r.y2 - r.y1)
     if w <= 0 || h <= 0 { return }
@@ -515,53 +523,53 @@ priv fn emit_rect_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, r: k
     let my = (r.y1 + r.y2) / 2
     let b = std.bytes.Bytes.new()
     if r.radius_nm > 0 {
-        b.push_str("<UserSpecial><RectRound width=\""); push_mm(mut b, w, prec)
-        b.push_str("\" height=\""); push_mm(mut b, h, prec)
-        b.push_str("\" radius=\""); push_mm(mut b, r.radius_nm, prec)
+        b.push_str("<UserSpecial><RectRound width=\""); push_length(mut b, w, prec)
+        b.push_str("\" height=\""); push_length(mut b, h, prec)
+        b.push_str("\" radius=\""); push_length(mut b, r.radius_nm, prec)
         b.push_str("\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"")
         if r.fill {
             b.push_str("/></UserSpecial>")
         } else {
-            b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, r.width_nm, prec)
+            b.push_str("><LineDesc lineWidth=\""); push_length(mut b, r.width_nm, prec)
             b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectRound></UserSpecial>")
         }
     } else {
-        b.push_str("<UserSpecial><RectCenter width=\""); push_mm(mut b, w, prec)
-        b.push_str("\" height=\""); push_mm(mut b, h, prec); b.push_str("\"")
+        b.push_str("<UserSpecial><RectCenter width=\""); push_length(mut b, w, prec)
+        b.push_str("\" height=\""); push_length(mut b, h, prec); b.push_str("\"")
         if r.fill {
             b.push_str("/></UserSpecial>")
         } else {
-            b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, r.width_nm, prec)
+            b.push_str("><LineDesc lineWidth=\""); push_length(mut b, r.width_nm, prec)
             b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectCenter></UserSpecial>")
         }
     }
     let body = b.to_str() ?? ""
     let uid = intern_usr(mut d, "URECT", body, body)
     emit_gr_set_open(mut out, fp_ref)
-    out.push_str("<Location x=\""); push_mm(mut out, mx, prec)
-    out.push_str("\" y=\""); push_mm(mut out, -my, prec)
+    out.push_str("<Location x=\""); push_length(mut out, mx, prec)
+    out.push_str("\" y=\""); push_length(mut out, -my, prec)
     out.push_str("\"/><UserPrimitiveRef id=\""); out.push_str(uid); out.push_str("\"/></Features></Set>\n")
 }
 
-priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c: kicad_cli.model.GrCircle, prec: u64) {
+priv fn emit_circle_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, c: kicad_cli.model.GrCircle, prec: Dimensions) {
     let dx = (c.ex - c.cx).to_f64()
     let dy = (c.ey - c.cy).to_f64()
     let rad = std.f64.sqrt(dx * dx + dy * dy)
     let diam = (rad * 2.0 + 0.5).to_i64()
     if diam <= 0 { return }
     let b = std.bytes.Bytes.new()
-    b.push_str("<UserSpecial><Circle diameter=\""); push_mm(mut b, diam, prec); b.push_str("\"")
+    b.push_str("<UserSpecial><Circle diameter=\""); push_length(mut b, diam, prec); b.push_str("\"")
     if c.fill {
         b.push_str("/></UserSpecial>")
     } else {
-        b.push_str("><LineDesc lineWidth=\""); push_mm(mut b, c.width_nm, prec)
+        b.push_str("><LineDesc lineWidth=\""); push_length(mut b, c.width_nm, prec)
         b.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></Circle></UserSpecial>")
     }
     let body = b.to_str() ?? ""
     let uid = intern_usr(mut d, "UCIRCLE", body, body)
     emit_gr_set_open(mut out, fp_ref)
-    out.push_str("<Location x=\""); push_mm(mut out, c.cx, prec)
-    out.push_str("\" y=\""); push_mm(mut out, -c.cy, prec)
+    out.push_str("<Location x=\""); push_length(mut out, c.cx, prec)
+    out.push_str("\" y=\""); push_length(mut out, -c.cy, prec)
     out.push_str("\"/><UserPrimitiveRef id=\""); out.push_str(uid); out.push_str("\"/></Features></Set>\n")
 }
 
@@ -651,22 +659,22 @@ priv fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
     move out
 }
 
-priv fn push_poly_steps(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: u64, flip_y: bool) {
+priv fn push_poly_steps(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: Dimensions, flip_y: bool) {
     if pts.len() < 3 { return }
     out.push_str("<PolyBegin x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
     for i in 1..pts.len() {
         out.push_str("<PolyStepSegment x=\"")
-        push_mm(mut out, pts[i].x, prec); out.push_str("\" y=\"")
-        push_mm(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
+        push_length(mut out, pts[i].x, prec); out.push_str("\" y=\"")
+        push_length(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
     }
     out.push_str("<PolyStepSegment x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
 }
 
-priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: u64) {
+priv fn emit_poly_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, p: kicad_cli.model.GrPoly, prec: Dimensions) {
     if p.pts.len() < 3 { return }
     let pts = expand_poly_pts(p)
     let b = std.bytes.Bytes.new()
@@ -727,7 +735,7 @@ priv fn ipc_strokes(input: kicad_scene.StrokedText) -> kicad_scene.StrokedText {
     kicad_scene.StrokedText { runs: move runs, points: move points }
 }
 
-priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, prec: u64) {
+priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, fp_val: str, t: kicad_cli.model.GrText, prec: Dimensions) {
     let txt = t.text.replace(r#"${REFERENCE}"#, fp_ref).replace(r#"${VALUE}"#, fp_val)
     if txt.is_empty() { return }
     let body = std.bytes.Bytes.new()
@@ -753,19 +761,19 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, fp_v
             if cnt == 2 {
                 let a = strokes.points[start]
                 let b = strokes.points[start + 1]
-                body.push_str("<Line startX=\""); push_mm(mut body, a.x, prec)
-                body.push_str("\" startY=\""); push_mm(mut body, -a.y, prec)
-                body.push_str("\" endX=\""); push_mm(mut body, b.x, prec)
-                body.push_str("\" endY=\""); push_mm(mut body, -b.y, prec)
+                body.push_str("<Line startX=\""); push_length(mut body, a.x, prec)
+                body.push_str("\" startY=\""); push_length(mut body, -a.y, prec)
+                body.push_str("\" endX=\""); push_length(mut body, b.x, prec)
+                body.push_str("\" endY=\""); push_length(mut body, -b.y, prec)
                 body.push_str("\"><LineDescRef id=\""); body.push_str(lid); body.push_str("\"/></Line>")
             } else if cnt > 2 {
                 let p0 = strokes.points[start]
                 body.push_str("<Polyline><PolyBegin x=\"")
-                push_mm(mut body, p0.x, prec); body.push_str("\" y=\""); push_mm(mut body, -p0.y, prec); body.push_str("\"/>")
+                push_length(mut body, p0.x, prec); body.push_str("\" y=\""); push_length(mut body, -p0.y, prec); body.push_str("\"/>")
                 for i in (start + 1)..(start + cnt) {
                     let pt = strokes.points[i]
                     body.push_str("<PolyStepSegment x=\"")
-                    push_mm(mut body, pt.x, prec); body.push_str("\" y=\""); push_mm(mut body, -pt.y, prec); body.push_str("\"/>")
+                    push_length(mut body, pt.x, prec); body.push_str("\" y=\""); push_length(mut body, -pt.y, prec); body.push_str("\"/>")
                 }
                 body.push_str("<LineDescRef id=\""); body.push_str(lid); body.push_str("\"/></Polyline>")
             }
@@ -785,7 +793,7 @@ priv fn emit_text_feat(mut out: std.bytes.Bytes, mut d: Dicts, fp_ref: str, fp_v
     out.push_str("</UserSpecial></Features></Set>\n")
 }
 
-priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad_cli.model.BoardModel, lay: str, prec: u64) {
+priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad_cli.model.BoardModel, lay: str, prec: Dimensions) {
     for l in board.gr_lines {
         if canon_layer(l.layer) != lay { continue }
         emit_gr_set_open(mut out, "")
@@ -850,19 +858,19 @@ priv fn emit_layer_graphics(mut out: std.bytes.Bytes, mut d: Dicts, board: kicad
     }
 }
 
-priv fn push_polygon_xml(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: u64, flip_y: bool) {
+priv fn push_polygon_xml(mut out: std.bytes.Bytes, pts: [kicad_cli.model.Pt], prec: Dimensions, flip_y: bool) {
     if pts.len() < 3 { return }
     out.push_str("<Polygon><PolyBegin x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/>")
     for i in 1..pts.len() {
         out.push_str("<PolyStepSegment x=\"")
-        push_mm(mut out, pts[i].x, prec); out.push_str("\" y=\"")
-        push_mm(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
+        push_length(mut out, pts[i].x, prec); out.push_str("\" y=\"")
+        push_length(mut out, if flip_y { -pts[i].y } else { pts[i].y }, prec); out.push_str("\"/>")
     }
     out.push_str("<PolyStepSegment x=\"")
-    push_mm(mut out, pts[0].x, prec); out.push_str("\" y=\"")
-    push_mm(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/></Polygon>")
+    push_length(mut out, pts[0].x, prec); out.push_str("\" y=\"")
+    push_length(mut out, if flip_y { -pts[0].y } else { pts[0].y }, prec); out.push_str("\"/></Polygon>")
 }
 
 priv fn to_poly_ring(pts: [kicad_cli.model.Pt]) -> Vec<pcbnew.polygon.Point> {
@@ -947,7 +955,7 @@ priv fn custom_pad_paths(pad: kicad_cli.model.Pad, exp: i64) -> Vec<Vec<pcbnew.p
 }
 
 /// Returns (is_user, prim_id) for a pad on a given layer.
-priv fn pad_prim_for_layer(mut d: Dicts, pad: kicad_cli.model.Pad, lay: str, prec: u64) -> (bool, str) {
+priv fn pad_prim_for_layer(mut d: Dicts, pad: kicad_cli.model.Pad, lay: str, prec: Dimensions) -> (bool, str) {
     if pad.kind == "np_thru_hole" && lay.ends_with(".Cu") {
         let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
         return (true, intern_hollow_circle(mut d, diam, prec))
@@ -986,7 +994,7 @@ priv fn padstack_layers_order(cu_layers: [str]) -> Vec<str> {
     move out
 }
 
-priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], prec: u64) -> str {
+priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [str], prec: Dimensions) -> str {
     let body = std.bytes.Bytes.new()
     if pad.drill_nm > 0 && !is_drill_slot(pad) {
         let diam = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
@@ -995,7 +1003,7 @@ priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [
         let plating = if pad.kind == "np_thru_hole" { "NONPLATED" } else { "PLATED" }
         body.push_str("          <PadstackHoleDef name=\"")
         body.push_str(prefix); body.push_i64(pad.drill_nm); body.push_str("_"); body.push_i64(dy)
-        body.push_str("\" diameter=\""); push_mm(mut body, diam, prec)
+        body.push_str("\" diameter=\""); push_length(mut body, diam, prec)
         body.push_str("\" platingStatus=\""); body.push_str(plating)
         body.push_str("\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"0.0\" y=\"0.0\"/>\n")
     }
@@ -1022,11 +1030,11 @@ priv fn intern_pad_padstack(mut d: Dicts, pad: kicad_cli.model.Pad, ps_layers: [
     move name
 }
 
-priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, cu_layers: [str], prec: u64) -> (str, str) {
+priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, cu_layers: [str], prec: Dimensions) -> (str, str) {
     let prim = intern_hollow_circle(mut d, via.size_nm, prec)
     let body = std.bytes.Bytes.new()
     body.push_str("          <PadstackHoleDef name=\"PH"); body.push_i64(via.drill_nm)
-    body.push_str("\" diameter=\""); push_mm(mut body, via.drill_nm, prec)
+    body.push_str("\" diameter=\""); push_length(mut body, via.drill_nm, prec)
     body.push_str("\" platingStatus=\"VIA\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"0.0\" y=\"0.0\"/>\n")
     // Copper layers in KiCad order: F.Cu, B.Cu, In1.Cu..InN.Cu
     let cu_ord: Vec<str> = []
@@ -1058,44 +1066,44 @@ priv fn intern_via_padstack(mut d: Dicts, via: kicad_cli.model.Via, cu_layers: [
     (move name, move prim)
 }
 
-priv fn push_line_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, w: i64, prec: u64) {
-    out.push_str("<Line startX=\""); push_mm(mut out, x1, prec)
-    out.push_str("\" startY=\""); push_mm(mut out, -y1, prec)
-    out.push_str("\" endX=\""); push_mm(mut out, x2, prec)
-    out.push_str("\" endY=\""); push_mm(mut out, -y2, prec)
-    out.push_str("\"><LineDesc lineWidth=\""); push_mm(mut out, w, prec)
+priv fn push_line_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, w: i64, prec: Dimensions) {
+    out.push_str("<Line startX=\""); push_length(mut out, x1, prec)
+    out.push_str("\" startY=\""); push_length(mut out, -y1, prec)
+    out.push_str("\" endX=\""); push_length(mut out, x2, prec)
+    out.push_str("\" endY=\""); push_length(mut out, -y2, prec)
+    out.push_str("\"><LineDesc lineWidth=\""); push_length(mut out, w, prec)
     out.push_str("\" lineEnd=\"ROUND\"/></Line>")
 }
 
-priv fn push_arc_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, w: i64, prec: u64) {
+priv fn push_arc_xml(mut out: std.bytes.Bytes, x1: i64, y1: i64, mx: i64, my: i64, x2: i64, y2: i64, w: i64, prec: Dimensions) {
     let (ok, cx, cy, cw) = arc_center_cw(x1, -y1, mx, -my, x2, -y2)
     if !ok {
         push_line_xml(mut out, x1, y1, x2, y2, w, prec)
         return
     }
-    out.push_str("<Arc startX=\""); push_mm(mut out, x1, prec)
-    out.push_str("\" startY=\""); push_mm(mut out, -y1, prec)
-    out.push_str("\" endX=\""); push_mm(mut out, x2, prec)
-    out.push_str("\" endY=\""); push_mm(mut out, -y2, prec)
-    out.push_str("\" centerX=\""); push_mm(mut out, cx, prec)
-    out.push_str("\" centerY=\""); push_mm(mut out, cy, prec)
+    out.push_str("<Arc startX=\""); push_length(mut out, x1, prec)
+    out.push_str("\" startY=\""); push_length(mut out, -y1, prec)
+    out.push_str("\" endX=\""); push_length(mut out, x2, prec)
+    out.push_str("\" endY=\""); push_length(mut out, -y2, prec)
+    out.push_str("\" centerX=\""); push_length(mut out, cx, prec)
+    out.push_str("\" centerY=\""); push_length(mut out, cy, prec)
     out.push_str("\" clockwise=\""); out.push_str(if cw { "true" } else { "false" })
-    out.push_str("\"><LineDesc lineWidth=\""); push_mm(mut out, w, prec)
+    out.push_str("\"><LineDesc lineWidth=\""); push_length(mut out, w, prec)
     out.push_str("\" lineEnd=\"ROUND\"/></Arc>")
 }
 
 priv fn emit_pad_instance(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
-                          pad: kicad_cli.model.Pad, pin_name: str, lay: str, ps_name: str, include_refdes: bool, prec: u64) {
+                          pad: kicad_cli.model.Pad, pin_name: str, lay: str, ps_name: str, include_refdes: bool, prec: Dimensions) {
     let rot = norm_deg_mdeg(pad.angle_mdeg)
     let (is_usr, pid) = pad_prim_for_layer(mut d, pad, lay, prec)
     out.push_str("<Pad padstackDefRef=\""); out.push_str(ps_name); out.push_str("\">")
     if rot != 0 {
         out.push_str("<Xform rotation=\"")
-        push_mm(mut out, rot * 1000, 3)
+        kicad_cli.model.push_nm_mm(mut out, rot * 1000, 3)
         out.push_str("\"/>")
     }
-    out.push_str("<Location x=\""); push_mm(mut out, pad.x, prec)
-    out.push_str("\" y=\""); push_mm(mut out, -pad.y, prec); out.push_str("\"/>")
+    out.push_str("<Location x=\""); push_length(mut out, pad.x, prec)
+    out.push_str("\" y=\""); push_length(mut out, -pad.y, prec); out.push_str("\"/>")
     if is_usr {
         out.push_str("<UserPrimitiveRef id=\""); out.push_str(pid); out.push_str("\"/>")
     } else {
@@ -1232,7 +1240,7 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
 }
 
 priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
-                            target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: u64, dedup_mode: bool) {
+                            target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: Dimensions, dedup_mode: bool) {
     let abs_buf = std.bytes.Bytes.new()
     let rel_buf = std.bytes.Bytes.new()
     let bb = kicad_cli.model.bbox_empty()
@@ -1306,31 +1314,31 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         if !r.fill && r.radius_nm <= 0 {
             let x0 = std.num.min(p1.x, p2.x); let x1 = std.num.max(p1.x, p2.x)
             let y0 = std.num.min(-p1.y, -p2.y); let y1 = std.num.max(-p1.y, -p2.y)
-            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_mm(mut rel_buf, mx, prec)
-            rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -my, prec)
+            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_length(mut rel_buf, mx, prec)
+            rel_buf.push_str("\" y=\""); push_length(mut rel_buf, -my, prec)
             rel_buf.push_str("\"/><Polyline><PolyBegin x=\"")
-            push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
-            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
-            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
-            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
-            rel_buf.push_str("<PolyStepSegment x=\""); push_mm(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
-            rel_buf.push_str("<LineDesc lineWidth=\""); push_mm(mut rel_buf, r.width_nm, prec); rel_buf.push_str("\" lineEnd=\"ROUND\"/></Polyline></Marking>")
+            push_length(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_length(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_length(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_length(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_length(mut rel_buf, x1, prec); rel_buf.push_str("\" y=\""); push_length(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_length(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_length(mut rel_buf, y0, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<PolyStepSegment x=\""); push_length(mut rel_buf, x0, prec); rel_buf.push_str("\" y=\""); push_length(mut rel_buf, y1, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<LineDesc lineWidth=\""); push_length(mut rel_buf, r.width_nm, prec); rel_buf.push_str("\" lineEnd=\"ROUND\"/></Polyline></Marking>")
         } else {
-            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_mm(mut rel_buf, mx, prec)
-            rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -my, prec); rel_buf.push_str("\"/>")
+            rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_length(mut rel_buf, mx, prec)
+            rel_buf.push_str("\" y=\""); push_length(mut rel_buf, -my, prec); rel_buf.push_str("\"/>")
             if r.radius_nm > 0 {
-                rel_buf.push_str("<RectRound width=\""); push_mm(mut rel_buf, w, prec)
-                rel_buf.push_str("\" height=\""); push_mm(mut rel_buf, h, prec)
-                rel_buf.push_str("\" radius=\""); push_mm(mut rel_buf, r.radius_nm, prec)
+                rel_buf.push_str("<RectRound width=\""); push_length(mut rel_buf, w, prec)
+                rel_buf.push_str("\" height=\""); push_length(mut rel_buf, h, prec)
+                rel_buf.push_str("\" radius=\""); push_length(mut rel_buf, r.radius_nm, prec)
                 rel_buf.push_str("\" upperRight=\"true\" upperLeft=\"true\" lowerRight=\"true\" lowerLeft=\"true\"")
                 if r.fill { rel_buf.push_str("/>") }
                 else {
-                    rel_buf.push_str("><LineDesc lineWidth=\""); push_mm(mut rel_buf, r.width_nm, prec)
+                    rel_buf.push_str("><LineDesc lineWidth=\""); push_length(mut rel_buf, r.width_nm, prec)
                     rel_buf.push_str("\" lineEnd=\"ROUND\"/><FillDesc fillProperty=\"HOLLOW\"/></RectRound>")
                 }
             } else {
-                rel_buf.push_str("<RectCenter width=\""); push_mm(mut rel_buf, w, prec)
-                rel_buf.push_str("\" height=\""); push_mm(mut rel_buf, h, prec); rel_buf.push_str("\"")
+                rel_buf.push_str("<RectCenter width=\""); push_length(mut rel_buf, w, prec)
+                rel_buf.push_str("\" height=\""); push_length(mut rel_buf, h, prec); rel_buf.push_str("\"")
                 rel_buf.push_str("/>")
             }
             rel_buf.push_str("</Marking>")
@@ -1348,18 +1356,18 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         let hw = c.width_nm / 2
         bb = kicad_cli.model.bbox_include(bb, lc.x - rad - hw, lc.y - rad - hw)
         bb = kicad_cli.model.bbox_include(bb, lc.x + rad + hw, lc.y + rad + hw)
-        rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_mm(mut rel_buf, lc.x, prec)
-        rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -lc.y, prec)
-        rel_buf.push_str("\"/><Polyline><PolyBegin x=\""); push_mm(mut rel_buf, lc.x+rad, prec)
-        rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -lc.y, prec); rel_buf.push_str("\"/>")
+        rel_buf.push_str("<Marking markingUsage=\"NONE\"><Location x=\""); push_length(mut rel_buf, lc.x, prec)
+        rel_buf.push_str("\" y=\""); push_length(mut rel_buf, -lc.y, prec)
+        rel_buf.push_str("\"/><Polyline><PolyBegin x=\""); push_length(mut rel_buf, lc.x+rad, prec)
+        rel_buf.push_str("\" y=\""); push_length(mut rel_buf, -lc.y, prec); rel_buf.push_str("\"/>")
         for x in [lc.x-rad, lc.x+rad] {
-            rel_buf.push_str("<PolyStepCurve x=\""); push_mm(mut rel_buf, x, prec)
-            rel_buf.push_str("\" y=\""); push_mm(mut rel_buf, -lc.y, prec)
-            rel_buf.push_str("\" centerX=\""); push_mm(mut rel_buf, lc.x, prec)
-            rel_buf.push_str("\" centerY=\""); push_mm(mut rel_buf, -lc.y, prec)
+            rel_buf.push_str("<PolyStepCurve x=\""); push_length(mut rel_buf, x, prec)
+            rel_buf.push_str("\" y=\""); push_length(mut rel_buf, -lc.y, prec)
+            rel_buf.push_str("\" centerX=\""); push_length(mut rel_buf, lc.x, prec)
+            rel_buf.push_str("\" centerY=\""); push_length(mut rel_buf, -lc.y, prec)
             rel_buf.push_str("\" clockwise=\"true\"/>")
         }
-        rel_buf.push_str("<LineDesc lineWidth=\""); push_mm(mut rel_buf, c.width_nm, prec)
+        rel_buf.push_str("<LineDesc lineWidth=\""); push_length(mut rel_buf, c.width_nm, prec)
         rel_buf.push_str("\" lineEnd=\"ROUND\"/></Polyline>")
         rel_buf.push_str("</Marking>")
     }
@@ -1412,21 +1420,21 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
                 let b = strokes.points[start + 1]
                 bb = kicad_cli.model.bbox_include(bb, a.x, a.y)
                 bb = kicad_cli.model.bbox_include(bb, b.x, b.y)
-                tbuf.push_str("<Line startX=\""); push_mm(mut tbuf, a.x, prec)
-                tbuf.push_str("\" startY=\""); push_mm(mut tbuf, -a.y, prec)
-                tbuf.push_str("\" endX=\""); push_mm(mut tbuf, b.x, prec)
-                tbuf.push_str("\" endY=\""); push_mm(mut tbuf, -b.y, prec)
+                tbuf.push_str("<Line startX=\""); push_length(mut tbuf, a.x, prec)
+                tbuf.push_str("\" startY=\""); push_length(mut tbuf, -a.y, prec)
+                tbuf.push_str("\" endX=\""); push_length(mut tbuf, b.x, prec)
+                tbuf.push_str("\" endY=\""); push_length(mut tbuf, -b.y, prec)
                 tbuf.push_str("\"><LineDescRef id=\""); tbuf.push_str(lid); tbuf.push_str("\"/></Line>")
             } else if cnt > 2 {
                 let p0 = strokes.points[start]
                 bb = kicad_cli.model.bbox_include(bb, p0.x, p0.y)
                 tbuf.push_str("<Polyline><PolyBegin x=\"")
-                push_mm(mut tbuf, p0.x, prec); tbuf.push_str("\" y=\""); push_mm(mut tbuf, -p0.y, prec); tbuf.push_str("\"/>")
+                push_length(mut tbuf, p0.x, prec); tbuf.push_str("\" y=\""); push_length(mut tbuf, -p0.y, prec); tbuf.push_str("\"/>")
                 for i in (start + 1)..(start + cnt) {
                     let pt = strokes.points[i]
                     bb = kicad_cli.model.bbox_include(bb, pt.x, pt.y)
                     tbuf.push_str("<PolyStepSegment x=\"")
-                    push_mm(mut tbuf, pt.x, prec); tbuf.push_str("\" y=\""); push_mm(mut tbuf, -pt.y, prec); tbuf.push_str("\"/>")
+                    push_length(mut tbuf, pt.x, prec); tbuf.push_str("\" y=\""); push_length(mut tbuf, -pt.y, prec); tbuf.push_str("\"/>")
                 }
                 tbuf.push_str("<LineDescRef id=\""); tbuf.push_str(lid); tbuf.push_str("\"/></Polyline>")
             }
@@ -1495,7 +1503,7 @@ priv fn deflate_courtyard(ring: Vec<kicad_cli.model.Pt>) -> Vec<kicad_cli.model.
     if out.len() >= 3 { move out } else { move rev }
 }
 
-priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: u64, dedup_mode: bool) -> str {
+priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: Dimensions, dedup_mode: bool) -> str {
     let unflip = fp.layer == "B.Cu"
     let out = std.bytes.Bytes.with_capacity(2048)
 
@@ -1554,10 +1562,10 @@ priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_name
         pb.push_str(if pad.drill_nm > 0 { "THRU" } else { "SURFACE" })
         pb.push_str("\">")
         if rel_ang != 0 {
-            pb.push_str("<Xform rotation=\""); push_mm(mut pb, rel_ang * 1000, 3); pb.push_str("\"/>")
+            pb.push_str("<Xform rotation=\""); kicad_cli.model.push_nm_mm(mut pb, rel_ang * 1000, 3); pb.push_str("\"/>")
         }
-        pb.push_str("<Location x=\""); push_mm(mut pb, lp.x, prec)
-        pb.push_str("\" y=\""); push_mm(mut pb, -lp.y, prec); pb.push_str("\"/>")
+        pb.push_str("<Location x=\""); push_length(mut pb, lp.x, prec)
+        pb.push_str("\" y=\""); push_length(mut pb, -lp.y, prec); pb.push_str("\"/>")
         if is_usr {
             pb.push_str("<UserPrimitiveRef id=\""); pb.push_str(pid); pb.push_str("\"/>")
         } else {
@@ -1642,7 +1650,8 @@ pub fn export_ipc2581(board: kicad_cli.model.BoardModel, opts: Ipc2581Options) -
 }
 
 pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
-    let prec = opts.precision
+    let prec = Dimensions { digits: opts.precision, inches: opts.inches }
+    let unit = if opts.inches { "INCH" } else { "MILLIMETER" }
     let dicts = dicts_new()
     let identity = dicts_new()
 
@@ -1673,7 +1682,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
         }
         let sname = fp_short_name(fp.lib_id)
         // Package identity is independent of output rounding.
-        let dkey_body = if prec < 6 { build_package_body(mut identity, fp, pnames, ps_layers, 6, true) }
+        let dkey_body = if prec.inches || prec.digits < 6 { build_package_body(mut identity, fp, pnames, ps_layers, Dimensions {}, true) }
                         else { build_package_body(mut dicts, fp, pnames, ps_layers, prec, true) }
         let pkey = "${sname}\n${dkey_body}"
         if pkg_map.lookup(pkey) is .Some(pname) {
@@ -1824,8 +1833,8 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 let (ps_id, _) = via_ps[vi]
                 let std_circ = intern_pad_std_prim(mut dicts, "circle", via.size_nm, via.size_nm, 0, prec)
                 via_buf.push_str("<Pad padstackDefRef=\""); via_buf.push_str(ps_id)
-                via_buf.push_str("\"><Location x=\""); push_mm(mut via_buf, via.x, prec)
-                via_buf.push_str("\" y=\""); push_mm(mut via_buf, -via.y, prec)
+                via_buf.push_str("\"><Location x=\""); push_length(mut via_buf, via.x, prec)
+                via_buf.push_str("\" y=\""); push_length(mut via_buf, -via.y, prec)
                 via_buf.push_str("\"/><StandardPrimitiveRef id=\""); via_buf.push_str(std_circ); via_buf.push_str("\"/></Pad>")
             }
             if feat_buf.is_empty() && via_buf.is_empty() { continue }
@@ -1880,8 +1889,8 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
             if !via.tent_front { continue }
             let (ps_id, prim_id) = via_ps[vi]
             lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
-            lf_buf.push_str("\"><Location x=\""); push_mm(mut lf_buf, via.x, prec)
-            lf_buf.push_str("\" y=\""); push_mm(mut lf_buf, -via.y, prec)
+            lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
+            lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
             lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
         }
         lf_buf.push_str("</Set>\n        </LayerFeature>\n")
@@ -1893,8 +1902,8 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
             if !via.tent_back { continue }
             let (ps_id, prim_id) = via_ps[vi]
             lf_buf.push_str("<Pad padstackDefRef=\""); lf_buf.push_str(ps_id)
-            lf_buf.push_str("\"><Location x=\""); push_mm(mut lf_buf, via.x, prec)
-            lf_buf.push_str("\" y=\""); push_mm(mut lf_buf, -via.y, prec)
+            lf_buf.push_str("\"><Location x=\""); push_length(mut lf_buf, via.x, prec)
+            lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
             lf_buf.push_str("\"/><UserPrimitiveRef id=\""); lf_buf.push_str(prim_id); lf_buf.push_str("\"/></Pad>")
         }
         lf_buf.push_str("</Set>\n        </LayerFeature>\n")
@@ -1969,9 +1978,9 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, via.net); lf_buf.push_str("\"")
             }
             lf_buf.push_str("><Hole name=\"H"); lf_buf.push_u64(hid)
-            lf_buf.push_str("\" diameter=\""); push_mm(mut lf_buf, via.drill_nm, prec)
+            lf_buf.push_str("\" diameter=\""); push_length(mut lf_buf, via.drill_nm, prec)
             lf_buf.push_str("\" platingStatus=\"VIA\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"")
-            push_mm(mut lf_buf, via.x, prec); lf_buf.push_str("\" y=\""); push_mm(mut lf_buf, -via.y, prec)
+            push_length(mut lf_buf, via.x, prec); lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -via.y, prec)
             lf_buf.push_str("\"/></Set>\n")
             hid += 1
         }
@@ -1987,10 +1996,10 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                     lf_buf.push_str(" net=\""); push_xml_esc(mut lf_buf, pad.net); lf_buf.push_str("\"")
                 }
                 lf_buf.push_str("><Hole name=\"H"); lf_buf.push_u64(hid)
-                lf_buf.push_str("\" diameter=\""); push_mm(mut lf_buf, diam, prec)
+                lf_buf.push_str("\" diameter=\""); push_length(mut lf_buf, diam, prec)
                 lf_buf.push_str("\" platingStatus=\""); lf_buf.push_str(plated)
                 lf_buf.push_str("\" plusTol=\"0.0\" minusTol=\"0.0\" x=\"")
-                push_mm(mut lf_buf, pad.x, prec); lf_buf.push_str("\" y=\""); push_mm(mut lf_buf, -pad.y, prec)
+                push_length(mut lf_buf, pad.x, prec); lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -pad.y, prec)
                 lf_buf.push_str("\"/></Set>\n")
                 hid += 1
             }
@@ -2019,13 +2028,13 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 lf_buf.push_str("><SlotCavity name=\"SLOT"); lf_buf.push_u64(sid)
                 lf_buf.push_str("\" platingStatus=\""); lf_buf.push_str(plated)
                 lf_buf.push_str("\" plusTol=\"0.0\" minusTol=\"0.0\">")
-                lf_buf.push_str("<Location x=\""); push_mm(mut lf_buf, pad.x, prec)
-                lf_buf.push_str("\" y=\""); push_mm(mut lf_buf, -pad.y, prec); lf_buf.push_str("\"/>")
+                lf_buf.push_str("<Location x=\""); push_length(mut lf_buf, pad.x, prec)
+                lf_buf.push_str("\" y=\""); push_length(mut lf_buf, -pad.y, prec); lf_buf.push_str("\"/>")
                 if rot != 0 {
-                    lf_buf.push_str("<Xform rotation=\""); push_mm(mut lf_buf, rot * 1000, 3); lf_buf.push_str("\"/>")
+                    lf_buf.push_str("<Xform rotation=\""); kicad_cli.model.push_nm_mm(mut lf_buf, rot * 1000, 3); lf_buf.push_str("\"/>")
                 }
-                lf_buf.push_str("<Oval width=\""); push_mm(mut lf_buf, ow, prec)
-                lf_buf.push_str("\" height=\""); push_mm(mut lf_buf, oh, prec)
+                lf_buf.push_str("<Oval width=\""); push_length(mut lf_buf, ow, prec)
+                lf_buf.push_str("\" height=\""); push_length(mut lf_buf, oh, prec)
                 lf_buf.push_str("\"/></SlotCavity></Set>\n")
                 sid += 1
             }
@@ -2103,19 +2112,19 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
         out.push_str("    <LayerRef name=\""); push_xml_esc(mut out, dl.0); out.push_str("\"/>\n")
     }
     out.push_str("    <BomRef name=\""); push_xml_esc(mut out, board.name); out.push_str("_1\"/>\n")
-    out.push_str("    <DictionaryStandard units=\"MILLIMETER\">\n")
+    out.push_str("    <DictionaryStandard units=\"$unit\">\n")
     for i in 0..dicts.std_entries.len() {
         out.push_str("      <EntryStandard id=\""); out.push_str(dicts.std_entries[i].0)
         out.push_str("\">"); out.push_str(dicts.std_entries[i].1); out.push_str("</EntryStandard>\n")
     }
     out.push_str("    </DictionaryStandard>\n")
-    out.push_str("    <DictionaryUser units=\"MILLIMETER\">\n")
+    out.push_str("    <DictionaryUser units=\"$unit\">\n")
     for i in 0..dicts.usr_entries.len() {
         out.push_str("      <EntryUser id=\""); out.push_str(dicts.usr_entries[i].0)
         out.push_str("\">"); out.push_str(dicts.usr_entries[i].1); out.push_str("</EntryUser>\n")
     }
     out.push_str("    </DictionaryUser>\n")
-    out.push_str("    <DictionaryLineDesc units=\"MILLIMETER\">\n")
+    out.push_str("    <DictionaryLineDesc units=\"$unit\">\n")
     for i in 0..dicts.line_entries.len() {
         out.push_str("      <EntryLineDesc id=\""); out.push_str(dicts.line_entries[i].0)
         out.push_str("\">"); out.push_str(dicts.line_entries[i].1); out.push_str("</EntryLineDesc>\n")
@@ -2196,7 +2205,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
 
     // Ecad
     out.push_str("  <Ecad name=\"Design\">\n")
-    out.push_str("    <CadHeader units=\"MILLIMETER\">\n")
+    out.push_str("    <CadHeader units=\"$unit\">\n")
     if !board.stack.is_empty() {
         let diel_n: u64 = 0
         for si in 0..board.stack.len() {
@@ -2273,9 +2282,9 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
         thick_nm = if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }
     }
 
-    out.push_str("      <Stackup name=\"Primary_Stackup\" overallThickness=\""); push_mm(mut out, thick_nm, prec)
+    out.push_str("      <Stackup name=\"Primary_Stackup\" overallThickness=\""); push_length(mut out, thick_nm, prec)
     out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" whereMeasured=\"MASK\" stackupStatus=\"PROPOSED\">\n")
-    out.push_str("        <StackupGroup name=\"Primary_Stackup_Group\" thickness=\""); push_mm(mut out, thick_nm, prec)
+    out.push_str("        <StackupGroup name=\"Primary_Stackup_Group\" thickness=\""); push_length(mut out, thick_nm, prec)
     out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\">\n")
     let seq: u64 = 0
     if !board.stack.is_empty() {
@@ -2293,7 +2302,7 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
                 seq += 1
             }
             out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, sref)
-            out.push_str("\" thickness=\""); push_mm(mut out, sm.thickness, prec)
+            out.push_str("\" thickness=\""); push_length(mut out, sm.thickness, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq)
             out.push_str("\"><SpecRef id=\"SPEC_"); push_xml_esc(mut out, sref); out.push_str("\"/></StackupLayer>\n")
             seq += 1
@@ -2311,26 +2320,26 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
         let diel_nm = std.num.max((thick_nm - total_cu_nm) / n_diel, 50000)
         for sl in [("F.Silkscreen", 0i64), ("F.Paste", 0i64), ("F.Mask", 10000i64)] {
             out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
-            out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
+            out.push_str("\" thickness=\""); push_length(mut out, sl.1, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
             seq += 1
         }
         for i in 0..cu_layers.len() {
             let ct = if i == 0 || i + 1 == cu_layers.len() { outer_cu_nm } else { inner_cu_nm }
             out.push_str("          <StackupLayer layerOrGroupRef=\""); push_xml_esc(mut out, cu_layers[i])
-            out.push_str("\" thickness=\""); push_mm(mut out, ct, prec)
+            out.push_str("\" thickness=\""); push_length(mut out, ct, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
             seq += 1
             if i + 1 < cu_layers.len() {
                 out.push_str("          <StackupLayer layerOrGroupRef=\"DIELECTRIC_"); out.push_u64(i + 1)
-                out.push_str("\" thickness=\""); push_mm(mut out, diel_nm, prec)
+                out.push_str("\" thickness=\""); push_length(mut out, diel_nm, prec)
                 out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
                 seq += 1
             }
         }
         for sl in [("B.Mask", 10000i64), ("B.Paste", 0i64), ("B.Silkscreen", 0i64)] {
             out.push_str("          <StackupLayer layerOrGroupRef=\""); out.push_str(sl.0)
-            out.push_str("\" thickness=\""); push_mm(mut out, sl.1, prec)
+            out.push_str("\" thickness=\""); push_length(mut out, sl.1, prec)
             out.push_str("\" tolPlus=\"0.0\" tolMinus=\"0.0\" sequence=\""); out.push_u64(seq); out.push_str("\"/>\n")
             seq += 1
         }
@@ -2398,10 +2407,10 @@ pub fn export_ipc2581_with_config(board: kicad_cli.model.BoardModel, opts: Ipc25
         out.push_str("\" layerRef=\""); push_xml_esc(mut out, fp.layer)
         out.push_str("\" mountType=\""); out.push_str(mount); out.push_str("\">")
         if rot != 0 {
-            out.push_str("<Xform rotation=\""); push_mm(mut out, rot * 1000, 3); out.push_str("\"/>")
+            out.push_str("<Xform rotation=\""); kicad_cli.model.push_nm_mm(mut out, rot * 1000, 3); out.push_str("\"/>")
         }
-        out.push_str("<Location x=\""); push_mm(mut out, fp.x, prec)
-        out.push_str("\" y=\""); push_mm(mut out, -fp.y, prec); out.push_str("\"/></Component>\n")
+        out.push_str("<Location x=\""); push_length(mut out, fp.x, prec)
+        out.push_str("\" y=\""); push_length(mut out, -fp.y, prec); out.push_str("\"/></Component>\n")
     }
 
     // LayerFeatures

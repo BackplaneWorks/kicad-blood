@@ -10,12 +10,12 @@ import zipfile
 from interchange_diff import BOARDS, ORACLE, ipc2581, leftovers
 
 
-def archive(cli, folder, board, precision):
+def archive(cli, folder, board, precision, units):
     folder.mkdir()
     dest = folder / "package.rev.B.zip"
     args = [cli, "pcb", "export", "ipc2581", "--compress", "--version", "C",
             "--data-set", "userdef", "--net-names", "include", "--ref-des", "include",
-            "--units", "mm", "--precision", str(precision), "--bom-rev", "A&B",
+            "--units", units, "--precision", str(precision), "--bom-rev", "A&B",
             "-o", dest, board]
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
     subprocess.run(args, check=True, env=env)
@@ -26,24 +26,28 @@ def archive(cli, folder, board, precision):
         with z.open(member) as data:
             content = data.read()  # verifies CRC
         assert b'revision="A&amp;B"' in content
+        label = b"INCH" if units == "in" else b"MILLIMETER"
+        for tag in (b"CadHeader", b"DictionaryLineDesc", b"DictionaryStandard", b"DictionaryUser"):
+            assert b'<' + tag + b' units="' + label + b'"' in content, tag
         xml = folder / member.filename
         xml.write_bytes(content)
     return ipc2581(xml)
 
 
-def check(cli, board, precision):
+def check(cli, board, precision, units):
     with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as tmp:
-        want = archive(ORACLE, Path(tmp, "oracle"), board, precision)
-        have = archive(cli, Path(tmp, "native"), board, precision)
+        want = archive(ORACLE, Path(tmp, "oracle"), board, precision, units)
+        have = archive(cli, Path(tmp, "native"), board, precision, units)
     errors = {}
     for key in sorted(want.keys() | have.keys()):
         missing, extra, *_ = leftovers(want[key], have[key])
         if missing or extra:
             errors[key] = missing, extra
-    print(board.stem, precision, errors or "pass", flush=True)
+    print(board.stem, units, precision, errors or "pass", flush=True)
     return not errors
 
 
 if __name__ == "__main__":
     boards = list(map(Path, sys.argv[2:])) or BOARDS
-    sys.exit(not all([check(sys.argv[1], b, n) for b in boards for n in (4, 6)]))
+    sys.exit(not all([check(sys.argv[1], b, n, units) for b in boards
+                      for units in ("mm", "in") for n in (4, 6)]))
