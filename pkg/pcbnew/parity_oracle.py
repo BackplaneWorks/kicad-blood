@@ -20,6 +20,16 @@ NAMES = ["Extra", "MPN", "datasheet", "Description", "Datasheet", "value", "Refe
          "ki_keywords", "ki_fp_filters", "ki_description", "Footprint", "footprint", "a b", "${TV}"]
 
 
+def words(r):
+    """A text for a field: one of the above, two of them, or a name made of others."""
+    k = r.random()
+    if k < .6:
+        return r.choice(TEXTS)
+    if k < .8:
+        return r.choice(TEXTS) + r.choice(["", " ", "{", "}"]) + r.choice(TEXTS)
+    return r.choice(["${%s}", "@{%s}", "~{%s}", "@{'%s'+1}", "\\${%s}", "${R1:%s}", "${%s"]) % r.choice(TEXTS + NAMES + ["VAL", "2*3", "TV"]) + r.choice(["", "x", "${TV}"])
+
+
 def q(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
@@ -96,18 +106,18 @@ def board(r, text, count):
         kind = r.choice("value value ref field field field name drop newfield fpid attr attr attr net net net nonet padnum padcut cut twin twin lower type".split())
         named = {t.get(p, 0): p for p in props}
         if kind == "value" and "Value" in named:
-            t.put(t.word(named["Value"], 1), q(r.choice(TEXTS)))
+            t.put(t.word(named["Value"], 1), q(words(r)))
         elif kind == "ref" and "Reference" in named:
             t.put(t.word(named["Reference"], 1), q(r.choice(["", "R1", "r1", "ZZ9", "${TV}", "R?", r.choice(refs or ["R1"])])))
         elif kind == "field" and props:
-            t.put(t.word(r.choice(props), 1), q(r.choice(TEXTS)))
+            t.put(t.word(r.choice(props), 1), q(words(r)))
         elif kind == "name" and props:
             t.put(t.word(r.choice(props), 0), q(r.choice(NAMES)))
         elif kind == "drop" and props:
             t.cut(r.choice(props))
         elif kind == "newfield":
             t.add(f, "(property %s %s (at 0 0 0) (layer \"F.Fab\") (hide yes) (uuid \"%08x-1111-4222-8333-444444444444\") (effects (font (size 1 1) (thickness 0.15))))"
-                  % (q(r.choice(NAMES)), q(r.choice(TEXTS)), r.getrandbits(32)))
+                  % (q(r.choice(NAMES)), q(words(r)), r.getrandbits(32)))
         elif kind == "fpid":
             t.put(t.word(f, 0), q(r.choice(["Lib:Other", "Other", "", "Lib:A{slash}B", "Lib:A/B", "resistor_smd:r_0402", t.get(f, 0).split(":")[-1], t.get(f, 0).upper()])))
         elif kind == "attr":
