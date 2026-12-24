@@ -43,6 +43,8 @@ echo "==> Same answers as kicad-cli api-server"
 printf '%s\0' "${BOARDS[@]}" | xargs -0 -P4 -I{} python3 pkg/kicad_ipc/test/oracle_diff.py "$BIN" {}
 echo "==> API discovery and descriptor closure"
 python3 pkg/kicad_ipc/test/describe.py "$BIN" "$COEDIT"
+python3 pkg/kicad_ipc/test/sch_sheets_test.py "$BIN"
+python3 pkg/kicad_ipc/test/board_ops_live.py "$BIN" "$P/usb-test-board/usb-test-board.kicad_pcb"
 python3 pkg/kicad_ipc/test/review.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/custom_rules.py "$BIN" "$COEDIT"
 python3 pkg/kicad_ipc/test/assembly.py "$BIN" "$COEDIT"
