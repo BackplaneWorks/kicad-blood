@@ -37,6 +37,8 @@ mod notices;
 mod change_footprint;
 #[path = "pane/change_symbol.rs"]
 mod change_symbol;
+#[path = "pane/clipboard.rs"]
+mod clipboard;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -808,6 +810,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Flip { .. } => "flip",
         Edit::Delete { .. } => "delete",
         Edit::Duplicate { .. } => "duplicate",
+        Edit::Paste { .. } => "paste",
         Edit::PlaceSymbol { .. } => "place_symbol",
         Edit::ChangeSymbol { .. } => "change_symbol",
         Edit::UpdateSymbols { .. } => "update_symbols",
@@ -1450,13 +1453,14 @@ impl KicadBloodPane {
         if edits.is_empty() {
             return Ok(vec![]);
         }
+        let edits = &*self.numbered(edits)?;
         let sheet = self.sheet()?;
         let (mut changed, mut failed, mut displaced) = (vec![], None, None);
         for edit in edits {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Duplicate { .. }) {
+                    if matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
@@ -2446,6 +2450,8 @@ impl KicadBloodPane {
                 let path = self.sheet()?.doc.path().to_string_lossy().into_owned();
                 self.ask(Ask::SaveAs, path);
             }
+            Cut | Copy => self.copy(command == Cut, cx)?,
+            Paste => self.paste(cx)?,
             Label => self.ask(Ask::Label(LabelKind::Local), ""),
             GlobalLabel => self.ask(Ask::Label(LabelKind::Global), ""),
             HierLabel => self.ask(Ask::Label(LabelKind::Hier), ""),
@@ -3516,6 +3522,9 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.graphic" => Command::Line,
         "tool.text" => Command::Text,
         "tool.duplicate" => Command::Duplicate,
+        "edit.cut" => Command::Cut,
+        "edit.copy" => Command::Copy,
+        "edit.paste" => Command::Paste,
         "tool.measure" => Command::Measure,
         "tool.mirror_vertical" => Command::FlipVertical,
         "tool.properties" => Command::Properties,

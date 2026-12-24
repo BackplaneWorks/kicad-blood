@@ -354,14 +354,30 @@ priv fn mkdir_p(path: str) needs { std.sys.Fs } {
 priv fn push_surface_attrs(mut body: std.bytes.Bytes, pts: [kicad_cli.model.Pt], flip_y: bool, attrs: str) {
     let n = pts.len()
     if n < 3 { return }
-    let last = pts[n - 1]
-    let ly = if flip_y { -last.y } else { last.y }
-    body.push_str("S P 0 "); body.push_str(attrs); body.push_str("\nOB ")
-    push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str(" I\n")
-    body.push_str("OS "); push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str("\n")
-    for i in 0..n {
-        body.push_str("OS "); push_mm(mut body, pts[i].x); body.push_str(" ")
-        push_mm(mut body, if flip_y { -pts[i].y } else { pts[i].y }); body.push_str("\n")
+    // KiCad ODB_SURFACE_DATA::AddContour: island contours are CW in ODB++ Y-up (area > 0 in KiCad Y-down).
+    // When area < 0 in KiCad Y-down, reverse: OB pts[0], OS pts[0], OS pts[n-1]..pts[0].
+    let rev = flip_y && poly_area2(pts) < 0.0
+    body.push_str("S P 0 "); body.push_str(attrs); body.push_str("\n")
+    if rev {
+        let p0 = pts[0]
+        let y0 = if flip_y { -p0.y } else { p0.y }
+        body.push_str("OB "); push_mm(mut body, p0.x); body.push_str(" "); push_mm(mut body, y0); body.push_str(" I\n")
+        body.push_str("OS "); push_mm(mut body, p0.x); body.push_str(" "); push_mm(mut body, y0); body.push_str("\n")
+        let k = n
+        while k > 0 {
+            k -= 1
+            body.push_str("OS "); push_mm(mut body, pts[k].x); body.push_str(" ")
+            push_mm(mut body, if flip_y { -pts[k].y } else { pts[k].y }); body.push_str("\n")
+        }
+    } else {
+        let last = pts[n - 1]
+        let ly = if flip_y { -last.y } else { last.y }
+        body.push_str("OB "); push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str(" I\n")
+        body.push_str("OS "); push_mm(mut body, last.x); body.push_str(" "); push_mm(mut body, ly); body.push_str("\n")
+        for i in 0..n {
+            body.push_str("OS "); push_mm(mut body, pts[i].x); body.push_str(" ")
+            push_mm(mut body, if flip_y { -pts[i].y } else { pts[i].y }); body.push_str("\n")
+        }
     }
     body.push_str("OE\nSE\n")
 }
@@ -446,24 +462,21 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
                 line_idxs[bi]
             }
             let attr = ";0=$sidx"
-            // KiCad ODB++ emits outlined text surfaces CW in Y-up (area2 < 0 in Y-up <=> area2 > 0 in KiCad Y-down).
-            if poly_area2(ring) < 0.0 {
-                let rev: Vec<kicad_cli.model.Pt> = []
-                let k = ring.len()
-                while k > 0 {
-                    k -= 1
-                    rev.push(ring[k])
-                }
-                push_surface_attrs(mut body, rev, true, attr)
-            } else {
-                push_surface_attrs(mut body, ring, true, attr)
-            }
+            push_surface_attrs(mut body, ring, true, attr)
             feat_count += 1
         }
         return
     }
-    let sidx = sym_intern(mut strings, sanitize_odb_str(lines[0]))
-    let attr = ";0=$sidx"
+    let line_attrs: Vec<str> = []
+    for ln in lines {
+        let s = sanitize_odb_str(ln)
+        if s.is_empty() {
+            line_attrs.push("")
+        } else {
+            let sidx = sym_intern(mut strings, s)
+            line_attrs.push(";0=$sidx")
+        }
+    }
     let sym = sym_intern(mut syms, "r${fmt_um(std.num.max(t.thickness_nm, 10000))}")
     let at = kicad_scene.Pt { x: t.x, y: t.y }
     let style = kicad_scene.TextStyle {
@@ -471,10 +484,40 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
         angle: t.angle_mdeg * 1000, spacing: 1000000, flags: t.flags,
     }
     let strokes = kicad_scene.stroke_text(txt, at, style)
-    for run in strokes.runs {
+    let run_ys: Vec<i64> = []
+    let min_y: i64 = 9223372036854775807
+    let max_y: i64 = -9223372036854775807
+    if line_attrs.len() > 1 {
+        for run in strokes.runs {
+            let start = run.first.to_u64()
+            let cnt = run.count.to_u64()
+            let sum: i64 = 0
+            for i in start..(start + cnt) {
+                let pt = strokes.points[i]
+                let lp = xform_rot(0, 0, -t.angle_mdeg, pt.x - t.x, pt.y - t.y)
+                sum += lp.y
+            }
+            let cy = if cnt == 0 { 0 } else { sum / cnt.to_i64() }
+            run_ys.push(cy)
+            if cnt > 0 {
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
+            }
+        }
+    }
+    let span: i64 = if line_attrs.len() > 1 && max_y >= min_y { std.num.max(max_y - min_y + 1, 1) } else { 1 }
+    for ri in 0..strokes.runs.len() {
+        let run = strokes.runs[ri]
         let start = run.first.to_u64()
         let cnt = run.count.to_u64()
         if cnt < 2 { continue }
+        let attr = if line_attrs.len() == 1 {
+            line_attrs[0]
+        } else {
+            let band = ((run_ys[ri] - min_y) * line_attrs.len().to_i64()) / span
+            let bi = std.num.min(std.num.max(band, 0).to_u64(), line_attrs.len() - 1)
+            line_attrs[bi]
+        }
         for i in start..(start + cnt - 1) {
             let a = strokes.points[i]
             let b = strokes.points[i + 1]
@@ -487,7 +530,25 @@ priv fn emit_text_lines(mut body: std.bytes.Bytes, mut syms: SymTable, mut strin
 priv fn emit_poly_graphic(mut body: std.bytes.Bytes, mut syms: SymTable, mut feat_count: u64, p: kicad_cli.model.GrPoly) {
     if p.pts.len() < 3 { return }
     if p.fill {
-        push_surface(mut body, p.pts, true)
+        // Normalize to KiCad Y-down CCW (ODB++ Y-up CW) and end on Clipper2's (min y, max x) vertex.
+        let pts: Vec<kicad_cli.model.Pt> = []
+        if poly_area2(p.pts) < 0.0 {
+            let k = p.pts.len()
+            while k > 0 { k -= 1; pts.push(p.pts[k]) }
+        } else {
+            for pt in p.pts { pts.push(pt) }
+        }
+        let best: u64 = 0
+        for i in 1..pts.len() {
+            if pts[i].y < pts[best].y || (pts[i].y == pts[best].y && pts[i].x > pts[best].x) {
+                best = i
+            }
+        }
+        let rot: Vec<kicad_cli.model.Pt> = []
+        for k in 1..=pts.len() {
+            rot.push(pts[(best + k) % pts.len()])
+        }
+        push_surface(mut body, rot, true)
         feat_count += 1
     }
     if !p.fill || p.width_nm > 0 {
@@ -778,8 +839,21 @@ priv fn build_tenting_features(board: kicad_cli.model.BoardModel, front: bool) -
     finalize_features(syms, feat_count, ah.to_str() ?? "", body)
 }
 
+priv fn push_arc_exact(mut body: std.bytes.Bytes, x1: i64, y1: i64, x2: i64, y2: i64, cx: i64, cy: i64, cw: bool, sym: u64, attrs: str) {
+    body.push_str("A ")
+    push_mm(mut body, x1); body.push_str(" "); push_mm(mut body, -y1); body.push_str(" ")
+    push_mm(mut body, x2); body.push_str(" "); push_mm(mut body, -y2); body.push_str(" ")
+    push_mm(mut body, cx); body.push_str(" "); push_mm(mut body, -cy); body.push_str(" ")
+    body.push_u64(sym); body.push_str(" P 0 "); body.push_str(if cw { "Y" } else { "N" })
+    body.push_str(attrs); body.push_str("\n")
+}
+
 priv struct RoutElem {
     is_arc: bool
+    has_center: bool = false
+    cx: i64 = 0
+    cy: i64 = 0
+    cw: bool = true
     x1: i64
     y1: i64
     mx: i64
@@ -806,6 +880,47 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
             elems.push(RoutElem { is_arc: true, x1: a.x1, y1: a.y1, mx: a.mx, my: a.my, x2: a.x2, y2: a.y2 })
         }
     }
+    for r in board.gr_rects {
+        if r.layer != "Edge.Cuts" { continue }
+        let x0 = std.num.min(r.x1, r.x2)
+        let x1 = std.num.max(r.x1, r.x2)
+        let y0 = std.num.min(r.y1, r.y2)
+        let y1 = std.num.max(r.y1, r.y2)
+        let rad = std.num.min(r.radius_nm, std.num.min((x1 - x0) / 2, (y1 - y0) / 2))
+        if rad > 0 {
+            // Top edge, top-right arc (CW in Y-up), right edge, bottom-right arc, bottom edge, bottom-left arc, left edge, top-left arc
+            if x1 - rad > x0 + rad { elems.push(RoutElem { is_arc: false, x1: x0 + rad, y1: y0, mx: 0, my: 0, x2: x1 - rad, y2: y0 }) }
+            elems.push(RoutElem { is_arc: true, has_center: true, cx: x1 - rad, cy: y0 + rad, cw: true, x1: x1 - rad, y1: y0, mx: 0, my: 0, x2: x1, y2: y0 + rad })
+            if y1 - rad > y0 + rad { elems.push(RoutElem { is_arc: false, x1: x1, y1: y0 + rad, mx: 0, my: 0, x2: x1, y2: y1 - rad }) }
+            elems.push(RoutElem { is_arc: true, has_center: true, cx: x1 - rad, cy: y1 - rad, cw: true, x1: x1, y1: y1 - rad, mx: 0, my: 0, x2: x1 - rad, y2: y1 })
+            if x1 - rad > x0 + rad { elems.push(RoutElem { is_arc: false, x1: x1 - rad, y1: y1, mx: 0, my: 0, x2: x0 + rad, y2: y1 }) }
+            elems.push(RoutElem { is_arc: true, has_center: true, cx: x0 + rad, cy: y1 - rad, cw: true, x1: x0 + rad, y1: y1, mx: 0, my: 0, x2: x0, y2: y1 - rad })
+            if y1 - rad > y0 + rad { elems.push(RoutElem { is_arc: false, x1: x0, y1: y1 - rad, mx: 0, my: 0, x2: x0, y2: y0 + rad }) }
+            elems.push(RoutElem { is_arc: true, has_center: true, cx: x0 + rad, cy: y0 + rad, cw: true, x1: x0, y1: y0 + rad, mx: 0, my: 0, x2: x0 + rad, y2: y0 })
+        } else {
+            elems.push(RoutElem { is_arc: false, x1: x0, y1: y0, mx: 0, my: 0, x2: x1, y2: y0 })
+            elems.push(RoutElem { is_arc: false, x1: x1, y1: y0, mx: 0, my: 0, x2: x1, y2: y1 })
+            elems.push(RoutElem { is_arc: false, x1: x1, y1: y1, mx: 0, my: 0, x2: x0, y2: y1 })
+            elems.push(RoutElem { is_arc: false, x1: x0, y1: y1, mx: 0, my: 0, x2: x0, y2: y0 })
+        }
+    }
+    for p in board.gr_polys {
+        if p.layer != "Edge.Cuts" || p.pts.len() < 2 { continue }
+        for i in 0..p.pts.len() {
+            let a = p.pts[i]
+            let ni = (i + 1) % p.pts.len()
+            let b = p.pts[ni]
+            if pts_near(a.x, a.y, b.x, b.y) { continue }
+            let mid: Option<kicad_cli.model.Pt> = .None
+            for ar in p.arcs {
+                if ar.0 == ni { mid = .Some(ar.1); break }
+            }
+            match mid {
+                .Some(m) => elems.push(RoutElem { is_arc: true, x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y }),
+                .None => elems.push(RoutElem { is_arc: false, x1: a.x, y1: a.y, mx: 0, my: 0, x2: b.x, y2: b.y }),
+            }
+        }
+    }
     let used: Vec<bool> = []
     for _ in 0..elems.len() { used.push(false) }
     let chains: Vec<Vec<RoutElem>> = []
@@ -827,7 +942,7 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
                     used[j] = true; ch.push(e.clone()); tx = e.x2; ty = e.y2; found = true; break
                 } else if pts_near(tx, ty, e.x2, e.y2) {
                     used[j] = true
-                    ch.push(RoutElem { is_arc: e.is_arc, x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
+                    ch.push(RoutElem { is_arc: e.is_arc, has_center: e.has_center, cx: e.cx, cy: e.cy, cw: !e.cw, x1: e.x2, y1: e.y2, mx: e.mx, my: e.my, x2: e.x1, y2: e.y1 })
                     tx = e.x1; ty = e.y1; found = true; break
                 }
             }
@@ -867,14 +982,18 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
             while k > 0 {
                 k -= 1
                 let e = chains[ci][k]
-                if e.is_arc { push_arc_rec(mut body, e.x2, e.y2, e.mx, e.my, e.x1, e.y1, zero_sym, attr) }
-                else { push_line_rec(mut body, e.x2, e.y2, e.x1, e.y1, zero_sym, attr) }
+                if e.is_arc {
+                    if e.has_center { push_arc_exact(mut body, e.x2, e.y2, e.x1, e.y1, e.cx, e.cy, !e.cw, zero_sym, attr) }
+                    else { push_arc_rec(mut body, e.x2, e.y2, e.mx, e.my, e.x1, e.y1, zero_sym, attr) }
+                } else { push_line_rec(mut body, e.x2, e.y2, e.x1, e.y1, zero_sym, attr) }
                 feat_count += 1
             }
         } else {
             for e in chains[ci] {
-                if e.is_arc { push_arc_rec(mut body, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, zero_sym, attr) }
-                else { push_line_rec(mut body, e.x1, e.y1, e.x2, e.y2, zero_sym, attr) }
+                if e.is_arc {
+                    if e.has_center { push_arc_exact(mut body, e.x1, e.y1, e.x2, e.y2, e.cx, e.cy, e.cw, zero_sym, attr) }
+                    else { push_arc_rec(mut body, e.x1, e.y1, e.mx, e.my, e.x2, e.y2, zero_sym, attr) }
+                } else { push_line_rec(mut body, e.x1, e.y1, e.x2, e.y2, zero_sym, attr) }
                 feat_count += 1
             }
         }
@@ -902,15 +1021,31 @@ priv fn build_rout_features(board: kicad_cli.model.BoardModel) -> str {
     finalize_features(syms, feat_count, "@0 .rout_chain\n@1 .rout_plated\n", body)
 }
 
-priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64) -> bool {
+priv fn is_via_in_pad(board: kicad_cli.model.BoardModel, vx: i64, vy: i64, drill_r: i64) -> bool {
     for fp in board.footprints {
         for pad in fp.pads {
             if pad.kind == "np_thru_hole" { continue }
-            let rot = norm_mdeg(pad.angle_mdeg)
-            let swap = (rot >= 45000 && rot < 135000) || (rot >= 225000 && rot < 315000)
-            let hw = (if swap { pad.sy } else { pad.sx }) / 2
-            let hh = (if swap { pad.sx } else { pad.sy }) / 2
-            if abs_i64(vx - pad.x) <= hw && abs_i64(vy - pad.y) <= hh { return true }
+            if !pad_on_layer(pad, "F.Cu") && !pad_on_layer(pad, "B.Cu") { continue }
+            let lp = xform_rot(0, 0, -pad.angle_mdeg, vx - pad.x, vy - pad.y)
+            let hw = pad.sx / 2
+            let hh = pad.sy / 2
+            let dx = abs_i64(lp.x).to_f64()
+            let dy = abs_i64(lp.y).to_f64()
+            let r = drill_r.to_f64()
+            if pad.shape == "circle" {
+                let lim = hw.to_f64() + r
+                if dx * dx + dy * dy <= lim * lim { return true }
+            } else if pad.shape == "roundrect" {
+                let cr = (std.num.min(pad.sx, pad.sy).to_f64() * pad.rratio_ppb.to_f64()) / 1000000000.0
+                let ix = std.f64.max(dx - (hw.to_f64() - cr), 0.0)
+                let iy = std.f64.max(dy - (hh.to_f64() - cr), 0.0)
+                let lim = cr + r
+                if ix * ix + iy * iy <= lim * lim { return true }
+            } else {
+                let ix = std.f64.max(dx - hw.to_f64(), 0.0)
+                let iy = std.f64.max(dy - hh.to_f64(), 0.0)
+                if ix * ix + iy * iy <= r * r { return true }
+            }
         }
     }
     false
@@ -959,7 +1094,7 @@ priv fn build_drill_plated(board: kicad_cli.model.BoardModel) -> (str, str) {
         let tk = "V:${via.drill_nm}"
         if tool_seen.lookup(tk) is .None { tool_seen.insert(tk, true); tool_sizes.push((via.drill_nm, true)) }
         let gidx = sym_intern(mut via_geoms, "VIA_ROUNDD${via.size_nm}") + 1
-        let vip = is_via_in_pad(board, via.x, via.y)
+        let vip = is_via_in_pad(board, via.x, via.y, via.drill_nm / 2)
         if vip { any_vip = true }
         body.push_str("P "); push_mm(mut body, via.x); body.push_str(" "); push_mm(mut body, -via.y)
         body.push_str(" "); body.push_u64(sym); body.push_str(" P 0 8 0.0 ;0=2")
@@ -1112,7 +1247,7 @@ priv fn build_stephdr() -> str {
 priv fn build_metadata_xml(board: kicad_cli.model.BoardModel, has_plated_slots: bool, has_top_silk: bool, has_bot_silk: bool) -> str {
     let cu_count: u64 = 0
     for l in board.layers { if l.name.ends_with(".Cu") { cu_count += 1 } }
-    let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
+    let th_mm = fmt_mm_odb(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
     let top_mask = match stack_entry(board, "F.Mask") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
     let bot_mask = match stack_entry(board, "B.Mask") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
     let top_silk = match stack_entry(board, "F.Silkscreen") { .Some(sm) => to_lower_ascii(sm.color), .None => "" }
@@ -1223,12 +1358,11 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
     }
     for via in board.vias {
         let nid = net_id.lookup(via.net) ?? 0
-        // Count track endpoints at this via on the same net: >= 2 => midpoint ('m'), else endpoint ('e')
+        // KiCad FabTestPoints: exact anchor match with >= 2 connected traces/arcs => midpoint ('m'), else ('e')
         let deg: u64 = 0
         for seg in board.segments {
             if seg.net != via.net { continue }
-            if (abs_i64(seg.x1 - via.x) <= 10000 && abs_i64(seg.y1 - via.y) <= 10000) ||
-               (abs_i64(seg.x2 - via.x) <= 10000 && abs_i64(seg.y2 - via.y) <= 10000) {
+            if (seg.x1 == via.x && seg.y1 == via.y) || (seg.x2 == via.x && seg.y2 == via.y) {
                 deg += 1
                 if deg >= 2 { break }
             }
@@ -1236,56 +1370,49 @@ priv fn build_cadnet_netlist(board: kicad_cli.model.BoardModel) -> str {
         if deg < 2 {
             for arc in board.arcs {
                 if arc.net != via.net { continue }
-                if (abs_i64(arc.x1 - via.x) <= 10000 && abs_i64(arc.y1 - via.y) <= 10000) ||
-                   (abs_i64(arc.x2 - via.x) <= 10000 && abs_i64(arc.y2 - via.y) <= 10000) {
+                if (arc.x1 == via.x && arc.y1 == via.y) || (arc.x2 == via.x && arc.y2 == via.y) {
                     deg += 1
                     if deg >= 2 { break }
                 }
             }
         }
         let me = if deg >= 2 { "m" } else { "e" }
+        let sm: u64 = 3
+        if !via.tent_front { sm -= 1 }
+        if !via.tent_back { sm -= 2 }
+        let exp = if sm == 3 { "c" } else if sm == 2 { "s" } else if sm == 1 { "p" } else { "e" }
         b.push_u64(nid); b.push_str(" "); push_mm(mut b, via.drill_nm / 2); b.push_str(" ")
         push_mm(mut b, via.x); b.push_str(" "); push_mm(mut b, -via.y)
-        b.push_str(" B "); b.push_str(me); b.push_str(" c staggered 0 0 0 v\n")
+        b.push_str(" B "); b.push_str(me); b.push_str(" "); b.push_str(exp); b.push_str(" staggered 0 0 0 v\n")
     }
     for fp in board.footprints {
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" {
-                if pad.drill_nm > 0 {
-                    let d_nm = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
-                    b.push_str("0 "); push_mm(mut b, d_nm / 2); b.push_str(" ")
-                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
-                    b.push_str(" B e e staggered 0 0 0\n")
-                }
-                continue
-            }
+            let on_top = pad_on_layer(pad, "F.Cu")
+            let on_bot = pad_on_layer(pad, "B.Cu")
+            if !on_top && !on_bot { continue }
+            let side = if on_top && on_bot { "B" } else if on_top { "T" } else { "D" }
+            let sm: u64 = 3
+            if pad_on_layer(pad, "F.Mask") { sm -= 1 }
+            if pad_on_layer(pad, "B.Mask") { sm -= 2 }
+            let exp = if sm == 3 { "c" } else if sm == 2 { "s" } else if sm == 1 { "p" } else { "e" }
             let nid = net_id.lookup(pad.net) ?? 0
-            if pad.kind == "thru_hole" {
-                let d_nm = if pad.drill_nm > 0 {
-                    if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
-                } else { 2000 }
-                let shape_ch = if pad.shape == "circle" { "c" } else { "e" }
+            let is_tp = pad.fabrication == "testpoint"
+            if pad.drill_nm > 0 {
+                let d_nm = if pad.drill_y_nm > 0 { std.num.min(pad.drill_nm, pad.drill_y_nm) } else { pad.drill_nm }
                 b.push_u64(nid); b.push_str(" "); push_mm(mut b, d_nm / 2); b.push_str(" ")
                 push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
-                b.push_str(" B e "); b.push_str(shape_ch); b.push_str(" staggered 0 0 0\n")
+                b.push_str(" "); b.push_str(side); b.push_str(" e "); b.push_str(exp); b.push_str(" staggered 0 0 0")
+                if is_tp { b.push_str(" t") }
+                b.push_str("\n")
             } else {
                 let w_nm = pad.sx
-                let h_nm = pad.sy
-                let on_top = pad_on_layer(pad, "F.Cu")
-                let on_bot = pad_on_layer(pad, "B.Cu")
-                if on_top {
-                    b.push_u64(nid); b.push_str(" 0.002 ")
-                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
-                    b.push_str(" T "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
-                    b.push_str(" e s\n")
-                }
-                if on_bot {
-                    let kind_ch = if pad.kind == "connect" { "p" } else if pad.shape == "circle" { "c" } else { "s" }
-                    b.push_u64(nid); b.push_str(" 0.002 ")
-                    push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
-                    b.push_str(" D "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
-                    b.push_str(" e "); b.push_str(kind_ch); b.push_str("\n")
-                }
+                let h_nm = if pad.shape == "circle" { pad.sx } else { pad.sy }
+                b.push_u64(nid); b.push_str(" 0.002 ")
+                push_mm(mut b, pad.x); b.push_str(" "); push_mm(mut b, -pad.y)
+                b.push_str(" "); b.push_str(side); b.push_str(" "); push_mm(mut b, w_nm); b.push_str(" "); push_mm(mut b, h_nm)
+                b.push_str(" e "); b.push_str(exp)
+                if is_tp { b.push_str(" t") }
+                b.push_str("\n")
             }
         }
     }
@@ -1312,7 +1439,7 @@ priv fn write_empty_layer(layers_dir: str, name: str, attrlist: str) -> bool nee
 
 priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], has_top_parts: bool, has_bot_parts: bool, has_tf: bool, has_tb: bool) -> str {
     let b = std.bytes.Bytes.with_capacity(8192)
-    let th_mm = fmt_mm_fixed(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 }, 2)
+    let th_mm = fmt_mm_odb(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<StackupFile Version=\"8.1\" DefaultUnits=\"MM\">\n")
     let company = board.company.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
     b.push_str("  <EdaData CompanyName=\"$company\">\n    <Specs>\n      <Spec SpecName=\"pcb\">\n")
@@ -1350,6 +1477,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
                 b.push_str("          <Dielectric DielectricType=\""); b.push_str(dtype); b.push_str("\" MaterialReference=\""); b.push_str(dmat); b.push_str("\">\n")
                 if !sm.epsilon.is_empty() || !sm.loss.is_empty() {
                     b.push_str("            <Properties PropertyName=\"default\">\n              <Property")
+                    if !sm.loss.is_empty() { b.push_str(" FrequencyVal=\"1.0\" Units=\"GHz\"") }
                     if !sm.epsilon.is_empty() { b.push_str(" DielectricConstant_Dk=\""); b.push_str(fmt_decimal_min(sm.epsilon, 2)); b.push_str("\"") }
                     if !sm.loss.is_empty() { b.push_str(" LossTangent_Df=\""); b.push_str(fmt_decimal_min(sm.loss, 3)); b.push_str("\"") }
                     b.push_str("/>\n            </Properties>\n")
@@ -1456,20 +1584,31 @@ priv fn push_ct_rect(mut b: std.bytes.Bytes, x0: i64, y0: i64, x1: i64, y1: i64)
     b.push_str("OE\nCE\n")
 }
 
+priv fn pin_label(pad: kicad_cli.model.Pad, index: u64) -> str {
+    if pad.kind == "np_thru_hole" { return "NPTH$index" }
+    let name = pad.num.trim().replace(" ", "_")
+    if name.is_empty() { "PAD$index" } else { name }
+}
+
+// Both sides share the same package dictionary in steps/pcb/eda/data.
+priv fn package_key(fp: kicad_cli.model.Footprint) -> str {
+    let pname = fp_lib_item_name(fp.lib_id)
+    let kbuf = std.bytes.Bytes.new()
+    kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
+    for pad in fp.pads {
+        let lp = fp_local_pt(fp, pad.x, pad.y)
+        kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
+        kbuf.push_i64(lp.x / 1000); kbuf.push_str(","); kbuf.push_i64(lp.y / 1000)
+        kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
+    }
+    kbuf.to_str() ?? pname.clone()
+}
+
 priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardModel) {
     let seen: Map<str, bool> = Map.new()
     for fp in board.footprints {
         let pname = fp_lib_item_name(fp.lib_id)
-        // Key by package name + pad count + first/last local pad positions
-        let kbuf = std.bytes.Bytes.new()
-        kbuf.push_str(pname); kbuf.push_str("|"); kbuf.push_u64(fp.pads.len())
-        for pad in fp.pads {
-            let lp = fp_local_pt(fp, pad.x, pad.y)
-            kbuf.push_str("|"); kbuf.push_str(pad.num); kbuf.push_str(",")
-            kbuf.push_i64(lp.x / 1000); kbuf.push_str(","); kbuf.push_i64(lp.y / 1000)
-            kbuf.push_str(","); kbuf.push_i64(pad.sx / 1000); kbuf.push_str(","); kbuf.push_i64(pad.sy / 1000)
-        }
-        let key = kbuf.to_str() ?? pname.clone()
+        let key = package_key(fp)
         if seen.lookup(key) is .Some(_) { continue }
         seen.insert(move key, true)
 
@@ -1561,7 +1700,7 @@ priv fn emit_eda_packages(mut b: std.bytes.Bytes, board: kicad_cli.model.BoardMo
         }
         for pi in 0..fp.pads.len() {
             let pad = fp.pads[pi]
-            let pin_name = if pad.num.trim().is_empty() { "PAD$pi" } else { pad.num.trim().replace(" ", "_") }
+            let pin_name = pin_label(pad,pi)
             let ptype = if pad.drill_nm > 0 { "T" } else { "S" }
             let etype = if pad.kind == "np_thru_hole" { "M" } else { "E" }
             let mtype = if pad.kind == "np_thru_hole" { "H" }
@@ -1752,16 +1891,28 @@ test "ODB height field fallback honors metric and imperial units" {
 }
 
 priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str, is_bot: bool, heights: Map<str,i64>) -> (u64, str) {
-    let (_, net_id) = collect_all_nets(board)
+    let (names, net_id) = collect_all_nets(board)
+    // SNT numbering is per net in eda/data, in track, arc, via, pad order.
+    let subnet: Vec<u64> = []
+    for _ in names { subnet.push(0) }
+    for seg in board.segments { subnet[net_id.lookup(seg.net) ?? 0] += 1 }
+    for arc in board.arcs { subnet[net_id.lookup(arc.net) ?? 0] += 1 }
+    for via in board.vias { subnet[net_id.lookup(via.net) ?? 0] += 1 }
     let cbuf = std.bytes.Bytes.with_capacity(16384)
     cbuf.push_str("UNITS=MM\n@0 .comp_mount_type\n@1 .no_pop\n@2 .comp_height\n")
     let pkg_tbl = sym_new()
     let count: u64 = 0
     let mir = if is_bot { "M" } else { "N" }
     for fp in board.footprints {
-        if fp.layer != want_layer { continue }
+        let pidx = sym_intern(mut pkg_tbl, package_key(fp))
+        if fp.layer != want_layer {
+            for pad in fp.pads {
+                let nid = if pad.kind == "np_thru_hole" { 0 } else { net_id.lookup(pad.net) ?? 0 }
+                subnet[nid] += 1
+            }
+            continue
+        }
         let pname = if !fp.lib_id.is_empty() { odb_part_name(fp.lib_id) } else { fp.value.clone() }
-        let pidx = sym_intern(mut pkg_tbl, pname)
         let rot = norm_mdeg(-fp.angle_mdeg)
         let mtype: u64 = if fp.smd { 1 } else if fp.through_hole { 2 } else { 0 }
         cbuf.push_str("CMP "); cbuf.push_u64(pidx); cbuf.push_str(" ")
@@ -1779,29 +1930,34 @@ priv fn build_components_file(board: kicad_cli.model.BoardModel, want_layer: str
         }
         if height > 0 { cbuf.push_str(",2="); push_mm(mut cbuf, height) }
         cbuf.push_str("\n")
-        let has_val_prop = false
+        // KiCad writes one single-line PRP per normalized field name.
+        let keys: Vec<str> = []
+        let fields: Map<str,str> = Map.new()
         for pr in fp.props {
             if pr.key == "Reference" || pr.key == "Footprint" || pr.key == "Sheetfile" || pr.key == "Sheetname" || pr.key.starts_with("ki_") {
                 continue
             }
-            if pr.key == "Value" { has_val_prop = true }
-            cbuf.push_str("PRP "); cbuf.push_str(odb_prop_key(pr.key))
-            cbuf.push_str(" '"); cbuf.push_str(pr.val); cbuf.push_str("'\n")
+            let key = odb_prop_key(pr.key)
+            if !fields.contains(key) { keys.push(key.clone()) }
+            fields.insert(key, pr.val.clone())
         }
-        if !has_val_prop {
-            cbuf.push_str("PRP Value '"); cbuf.push_str(fp.value); cbuf.push_str("'\n")
+        if !fields.contains("Value") { keys.push("Value"); fields.insert("Value",fp.value.clone()) }
+        for key in keys {
+            let value = (fields.lookup(key) ?? "").replace("\r","").replace("\n"," ")
+            cbuf.push_str("PRP "); cbuf.push_str(key)
+            cbuf.push_str(" '"); cbuf.push_str(value); cbuf.push_str("'\n")
         }
         let pin_i: u64 = 0
         for pad in fp.pads {
-            if pad.kind == "np_thru_hole" { continue }
-            let nid = net_id.lookup(pad.net) ?? 0
+            let nid = if pad.kind == "np_thru_hole" { 0 } else { net_id.lookup(pad.net) ?? 0 }
             let prot = norm_mdeg(-pad.angle_mdeg)
-            let pnum = if pad.num.is_empty() { "${pin_i + 1}" } else { pad.num.clone() }
+            let pnum = pin_label(pad,pin_i)
             cbuf.push_str("TOP "); cbuf.push_u64(pin_i); cbuf.push_str(" ")
             push_mm(mut cbuf, pad.x); cbuf.push_str(" "); push_mm(mut cbuf, -pad.y)
             cbuf.push_str(" "); kicad_cli.model.push_nm_mm(mut cbuf, prot * 1000, 3)
             cbuf.push_str(" "); cbuf.push_str(mir); cbuf.push_str(" ")
-            cbuf.push_u64(nid); cbuf.push_str(" 0 "); cbuf.push_str(pnum); cbuf.push_str("\n")
+            cbuf.push_u64(nid); cbuf.push_str(" "); cbuf.push_u64(subnet[nid]); subnet[nid] += 1
+            cbuf.push_str(" "); cbuf.push_str(pnum); cbuf.push_str("\n")
             pin_i += 1
         }
         count += 1
@@ -1827,7 +1983,7 @@ pub fn export_odb_dir(board: kicad_cli.model.BoardModel, out_dir: str, heights: 
         "JOB_NAME=job\nUNITS=MM\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE=KiCad EDA\n") { return false }
     if !write_file(std.path.join(std.path.join(out_dir, "misc"), "userattr"), build_userattr()) { return false }
     if !write_file(std.path.join(step_dir, "stephdr"), build_stephdr()) { return false }
-    let board_th_um = fmt_um(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
+    let board_th_um = fmt_um_odb(if board.thickness_nm > 0 { board.thickness_nm } else { 1600000 })
     if !write_file(std.path.join(step_dir, "attrlist"), "UNITS=MM\n.board_thickness=$board_th_um\n") { return false }
 
     let has_plated_slots = false

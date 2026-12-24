@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "change_symbol.rs"]
 pub(crate) mod change_symbol;
+#[path = "clipboard.rs"]
+pub(crate) mod clipboard;
 #[path = "instances.rs"]
 mod instances;
 #[path = "sheet_nets.rs"]
@@ -1149,6 +1151,9 @@ impl Session for Doc {
     fn revision(&self) -> u64 {
         self.rev
     }
+    fn copy_out(&mut self, ids: &[u64], from: XY) -> R<String> {
+        Doc::copy_out(self, ids, from)
+    }
     fn render(&mut self) -> R<Vec<u8>> {
         read(0, |p, n, r| unsafe {
             api().kb_doc_serialize(self.h, p, n, r)
@@ -1286,6 +1291,9 @@ impl Session for Doc {
         }
         if let Edit::ChangeSymbol { ids, lib_id } = edit {
             return self.change_symbols(actor, ids, lib_id);
+        }
+        if let Edit::Paste { text, from, to, taken } = edit {
+            return self.paste(actor, text, [to[0] - from[0], to[1] - from[1]], taken.as_deref());
         }
         if let Edit::UpdateSymbols { lib_ids } = edit {
             return self.update_symbols(actor, lib_ids);

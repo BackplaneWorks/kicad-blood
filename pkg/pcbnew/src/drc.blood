@@ -47,6 +47,8 @@ pub struct State {
     pub flash: Vec<u64>
     pour_limits: Vec<pcbnew.outline.Area>
     pub outline: pcbnew.outline.Area
+    /// The graphics the board outline is made of.
+    pub edge_ids: Vec<u64> = []
     /// Board edge pieces: item and shape without line width.
     edges: Vec<Slot>
     edge_tree: pcbnew.boxes.Tree
@@ -431,6 +433,7 @@ priv fn edge_shapes(mut s: State, mut b: pcbnew.board.Board) {
     s.edge_tree = pcbnew.boxes.pack(move es)
     let rings = pcbnew.outline.join(b, ids, 20000)
     s.edge_problems = pcbnew.outline.problems(b,ids,rings)
+    s.edge_ids = ids.clone()
     s.open_edge = rings.open.clone()
     if rings.open.is_empty() { s.outline = pcbnew.outline.store(mut b.geo, rings.rings, 0) }
 }
@@ -732,7 +735,7 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
         for i in v.items { if run.air.contains(air_net(s, b, i)) { return true } }
         return false
     }
-    if k == "creepage" || k == "isolated_copper" || k == "malformed_microvia_stack_span" || k.starts_with("microvia_stack_") { return true }
+    if k == "creepage" || k == "isolated_copper" || k == "via_stitch_overlap" || k == "malformed_microvia_stack_span" || k.starts_with("microvia_stack_") { return true }
     let i = v.items[0]
     if k == "length_out_of_range" || k == "skew_out_of_range" || k == "too_many_vias" { return true }
     if k.starts_with("diff_pair_") { return paired(run, b, i) }
@@ -745,7 +748,7 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
     }
     if v.items.len() == 1 { return near(run, b, i) }
     if k == "copper_edge_clearance" || k == "silk_edge_clearance" { return near(run, b, v.items[1]) }
-    if k == "track_not_centered_on_via" { return near(run, b, i) || near(run, b, v.items[1]) }
+    if k == "track_not_centered_on_via" || k == "track_on_post_machined_layer" { return near(run, b, i) || near(run, b, v.items[1]) }
     for x in v.items { if live(run, b, x) { return true } }
     k == "solder_mask_bridge" && aperture(b, i) && near(run, b, i)
 }
@@ -775,6 +778,27 @@ priv fn nearby_assignments(s: State, n: u64, seeds: [u64]) -> Vec<u64> {
     }
     for i in s.turned { if seen[i] { result.push(i) } }
     result
+}
+
+// Translating a single, uniquely numbered pad cannot move the
+// courtyard or change the annulus of a sibling pad. Retain broader checks
+// for net ties, stacked pads, possible hole/courtyard interactions and spatial rules.
+priv fn local_pad(s: State, b: pcbnew.board.Board, i: u64, area: pcbnew.geom.Box2) -> bool {
+    let it = b.items[i]
+    if it.kind != .Pad || it.fp == NONE { return false }
+    let pad = b.pads[it.sub]
+    let fp = b.fps[it.fp]
+    if pad.number.is_empty() || !fp.net_ties.is_empty() { return false }
+    if it.hr > 0 {
+        for f in pcbnew.boxes.query(s.yards, area) {
+            if f == it.fp { continue }
+            if pcbnew.geom.box_hits(s.rules.front[f].bb, area) || pcbnew.geom.box_hits(s.rules.back[f].bb, area) { return false }
+        }
+    }
+    for k in fp.first..fp.first + fp.count {
+        if k != i && b.items[k].kind == .Pad && b.pads[b.items[k].sub].number == pad.number { return false }
+    }
+    true
 }
 
 /// Works out what a change affects.
@@ -813,6 +837,7 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
         if it.kind is .Zone | .Footprint { broad = true }
         if it.kind == .Zone { poured = true }
         if drawing || it.fp == NONE { continue }
+        if c.translation_only && c.items.len() == 1 && !c.removed_area && !s.spatial && local_pad(s, b, i, area) { continue }
         // Net ties, courtyards and pad numbers tie the parts of a footprint together.
         let fp = b.fps[it.fp]
         run.hot[fp.item] = true
@@ -987,6 +1012,12 @@ pub struct Schedule {
     pads: Vec<u64>
 }
 
+/// Profile the scope without exposing mutable scheduling data to callers.
+pub fn scope_summary(plan: Schedule) -> str {
+    let box = plan.run.area
+    "bounds ${box.x0} ${box.y0} ${box.x1} ${box.y1} hot ${plan.on.len()} nearby ${plan.around.len()} air ${plan.run.air.len()} all_air ${plan.run.all_air}"
+}
+
 pub fn schedule(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Schedule {
     let run = affected(s, b, change)
     // Changed items lead pair checks; items around them are looked at on their own.
@@ -1129,7 +1160,7 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         14 => clusters(mut log, run, s, b)
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
-        18 => slivers(mut log, s, b, on)
+        18 => slivers(mut log, s, b, on, if run.whole { .None } else { .Some(run.area) })
         20 => creepage(mut log, s, b)
         _ => outline_ok(mut log, run, s, b)
     }
@@ -1821,7 +1852,10 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
         meet(mut log, run, s, b, i, j, layer)
     } else if it.kind == .Pad {
-        if o.kind == .Pad && !mine(run, b, i, j) { return }
+        // copper_gaps visits both directions even when only one pad
+        // moved. Use the full check's owner, including mask-only holes
+        // which cannot lead a check on a copper layer.
+        if o.kind == .Pad && !precedes(b, i, j) { return }
         pad_meet(mut log, run, s, b, i, j, layer)
     } else {
         if other_wire || (o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
@@ -1896,25 +1930,35 @@ priv fn straddles(b: pcbnew.board.Board, outline: pcbnew.outline.Area, span: pcb
     false
 }
 
-priv fn split_silk(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, near: [u64]) {
+/// The middle of the box KiCad puts around a silk item.
+priv fn silk_middle(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.P {
     let it = b.items[i]
-    if near.is_empty() || it.shapes.is_empty() || !straddles(b,s.outline,it.shapes[0].span) { return }
-    let best = pcbnew.geom.FAR
+    let q = it.bb
+    if it.kind is .Text | .Field | .Dimension && !(b.texts[it.sub].outline_font && b.texts[it.sub].cache.len > 0) {
+        let level = pcbnew.board.level_box(b, pcbnew.stroke.Font.new(), i)
+        if it.kind != .Dimension {
+            let c = pcbnew.geom.pt((level.x0 + level.x1) / 2, (level.y0 + level.y1) / 2)
+            return pcbnew.geom.rotate_about(c, it.at, b.texts[it.sub].style.deg)
+        }
+        if b.texts[it.sub].text != "" { q = pcbnew.geom.box_union(q, level) }
+    }
+    if it.kind == .TextBox && it.at != it.end { return pcbnew.geom.mid(it.at, it.end) }
+    pcbnew.geom.pt((q.x0 + q.x1) / 2, (q.y0 + q.y1) / 2)
+}
+
+/// KiCad looks for the outline point nearest to the item and names the edge that runs through it. The outline has
+/// chords for curves, so at a round edge that point mostly misses the edge and KiCad reports nothing.
+priv fn split_silk(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: u64, mut cut: Vec<Vec<pcbnew.geom.P>>) {
+    let it = b.items[i]
+    if it.shapes.is_empty() || !straddles(b,s.outline,it.shapes[0].span) { return }
+    if cut.is_empty() { cut = pcbnew.outline.cut_open(b, s.edge_ids) }
+    let .Some(pos) = pcbnew.outline.nearest(cut, silk_middle(b, i)) else { return }
     let owner = NONE
-    let pos = it.at
-    for e in near {
+    for e in pcbnew.boxes.query(s.edge_tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), pos, 500)) {
         let g = s.edges[e]
         if !pcbnew.board.has(b.items[g.item].layers,pcbnew.board.EDGE) { continue }
-        let p = b.geo.prims[g.span.first]
-        let n = if p.closed || p.len == 1 { p.len } else { p.len-1 }
-        for k in 0..n {
-            let h = pcbnew.geom.point_seg(it.at,b.geo.pts[p.first+k],b.geo.pts[p.first+(k+1)%p.len])
-            if h.d < best || (h.d == best && owner != NONE && b.items[g.item].uuid < b.items[owner].uuid) {
-                best = h.d
-                owner = g.item
-                pos = h.at
-            }
-        }
+        if pcbnew.geom.reach(b.geo, b.geo.prims[g.span.first], pos) > 500.0 { continue }
+        if owner == NONE || b.items[g.item].uuid < b.items[owner].uuid { owner = g.item }
     }
     if owner == NONE { return }
     let f = pcbnew.rules.find(s.rules,b,.Silk,owner,i,64)
@@ -1929,6 +1973,7 @@ priv fn split_silk(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, i: 
 priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     if s.edges.is_empty() { return }
     let far = std.num.max(s.far.edge, s.far.silk)
+    let cut: Vec<Vec<pcbnew.geom.P>> = []
     for i in on {
         let it = b.items[i]
         if run.fixed_edges && !live(run, b, i) { continue }
@@ -1975,8 +2020,8 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                 }
             }
         }
-        if silk && seen.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
-            split_silk(mut log,s,b,i,near)
+        if silk && seen.is_empty() && !near.is_empty() && (it.kind is .Field | .Text | .TextBox | .Dimension | .Other | .Shape) {
+            split_silk(mut log,s,b,i,mut cut)
         }
         if cu && !pcbnew.outline.is_empty(s.outline) && (it.kind != .Zone || b.zones[it.sub].teardrop) {
             let inside = it.visual.len > 0 && pcbnew.outline.gap(b.geo,s.outline,it.visual,0).d == 0.0
