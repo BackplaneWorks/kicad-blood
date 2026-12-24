@@ -1159,6 +1159,9 @@ priv fn build_technical_features(board: kicad_cli.model.BoardModel, lay_name: st
         for pad in fp.pads {
             if !pad_on_layer(pad, lay_name) { continue }
             let extra = kicad_cli.model.land_margin(pad, lay_name)
+            // FAB_PAD_GEOMETRY suppresses a fully eroded aperture. A
+            // custom pad may still have material beyond its anchor.
+            if pad.shape != "custom" && (pad.sx + 2 * extra.x <= 0 || pad.sy + 2 * extra.y <= 0) { continue }
             if pad_surface(pad, extra.x) {
                 let attr = if is_smd_like(pad) { ";0=0,1" } else { ";0=0" }
                 emit_custom_pad_surfaces(mut body, mut feat_count, pad, extra, error, attr)
@@ -1378,8 +1381,12 @@ priv fn rout_chains(whole: kicad_cli.model.BoardModel) -> (Vec<Vec<RoutElem>>, b
         // Use the preceding endpoint at sub-micron joins. Doing this after
         // reversing the contour picks the opposite end of each gap.
         if !open_chain {
-            for i in 0..ch.len() {
-                let prev = ch[(i + ch.len() - 1) % ch.len()].clone()
+            // Close on the original start, as the profile walk does.
+            let last = ch.len() - 1
+            ch[last].x2 = sx
+            ch[last].y2 = sy
+            for i in 1..ch.len() {
+                let prev = ch[i - 1].clone()
                 ch[i].x1 = prev.x2
                 ch[i].y1 = prev.y2
             }
@@ -2236,7 +2243,7 @@ priv fn build_stackup_xml(board: kicad_cli.model.BoardModel, cu_layers: [str], h
     for side in protection {
         let layer = if side.1 { "f.cu" } else { "b.cu" }
         let th: i64 = match stack_entry(board, layer) { .Some(sm) => if sm.thickness > 0 { sm.thickness } else { 35000 }, .None => 35000 }
-        let oz = fmt_mm_fixed((th * 1000000) / 35000, 1)
+        let oz = trim_decimal_odb(fmt_mm_fixed((th * 1000000 + 17500) / 35000, 6))
         b.push_str("        <Material MaterialName=\"${side.0}\">\n          <Conductor ConductorType=\"COPPER\" CopperWeight_oz_ft2=\"")
         b.push_str(oz); b.push_str("\"/>\n          <Default_Thickness Thickness=\""); b.push_str(fmt_mm_odb(th)); b.push_str("\" Units=\"MM\"/>\n        </Material>\n")
     }
@@ -2928,6 +2935,14 @@ priv fn odb_part_name(lib_id: str) -> str {
         else { o.push_byte(c) }
     }
     o.to_str() ?? lib_id.clone()
+}
+
+test "ODB paste erosion suppresses a collapsed rectangular aperture" {
+    let board = kicad_cli.model.parse_board(r#"(kicad_pcb
+        (footprint "Chip" (layer "F.Cu") (at 10 10)
+            (pad "1" smd rect (at 0 0) (size 1 2)
+                (layers "F.Cu" "F.Paste") (solder_paste_margin -0.5))))"#, "Paste")
+    assert build_technical_features(board, "F.Paste", 5000).contains("\nF 0\n")
 }
 
 test "ODB explicit silkscreen pads use the land size without mask expansion" {
