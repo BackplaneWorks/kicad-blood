@@ -264,6 +264,7 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
     for (file, sheet) in sheets {
         let copies = copies(file);
         let library = presets::UnitNames::from_sheet(sheet);
+        let areas = variants::Areas::read(sheet);
         for node in sheet.all("symbol") {
             let own = node.all("property").find(|p| p.arg(0) == REFERENCE).map(|p| p.arg(1)).unwrap_or_default();
             if own.is_empty() || own.starts_with('#') {
@@ -282,7 +283,9 @@ fn collect_variant(sheets: &[(PathBuf, Sexpr)], copies: impl Fn(&Path) -> Vec<St
                 let full = library.full(&id, &reference, unit, settings);
                 // Parts without a number yet are not one part.
                 let key = if reference.ends_with('?') { format!("{reference}\0{i}{here}") } else { reference };
-                parts.entry(key).or_default().push((unit, i, full, paths.get(here).copied().unwrap_or_default(), here.clone()));
+                let flags = paths.get(here).copied().unwrap_or_default();
+                let flags = areas.symbol(node, &id, unit, flags);
+                parts.entry(key).or_default().push((unit, i, full, flags, here.clone()));
             }
         }
     }
