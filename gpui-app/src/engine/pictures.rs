@@ -69,6 +69,37 @@ impl Placed {
     }
 }
 
+/// KiCad shows a footprint's tracing pictures only in its own editor. The
+/// transparent frame contributes to Fit but cannot intercept clicks on pads.
+#[derive(Default)]
+pub(crate) struct LibraryPictures(HashMap<u64, Option<Placed>>);
+
+impl LibraryPictures {
+    pub(crate) fn read(&mut self, cell: Option<&Sexpr>, items: &mut Vec<Item>) -> Vec<Picture> {
+        let previous = std::mem::take(&mut self.0);
+        let Some(fp) = cell.filter(|n| matches!(n.key(), "footprint" | "module")) else {
+            return vec![];
+        };
+        let mut prints = vec![];
+        for image in fp.all("image") {
+            let key = mark(image.compact());
+            let placed = self.0.entry(key).or_insert_with(|| {
+                previous.get(&key).cloned().unwrap_or_else(|| Placed::read(image, &previous, 0.6))
+            });
+            let Some(p) = placed else { continue };
+            let corners = p.corners();
+            items.extend((0..4).map(|k| Item {
+                id: 0,
+                layer: 0,
+                color: FRAME,
+                shape: Shape::Line(corners[k], corners[(k + 1) % 4], 0.),
+            }));
+            prints.push(Picture { layer: 0, center: p.center, print: p.print.clone() });
+        }
+        prints
+    }
+}
+
 impl Doc {
     /// Those now in the document. Each also gets a frame, which is what a marquee and Zoom to Fit
     /// go by and what shows that it is selected.
@@ -250,6 +281,28 @@ mod tests {
         assert!(first.inside([10. + long / 2., 5.])[1].abs() > first.print.mm[1] / 2.);
         assert!(first.corners().iter().all(|c| ((c[1] - 5.).abs() - long).abs() < 1e-9));
     }
+    #[test]
+    fn tracing_picture_is_only_in_the_footprint_editor() {
+        let mut png = vec![];
+        image::RgbaImage::new(30, 10).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut fp = sexpr::parse("(footprint A (image (at 2 3) (rotate 90) (scale 2)))").unwrap();
+        fp.get_mut("image").unwrap().set(data(&png));
+        let mut cache = LibraryPictures::default();
+        let mut frames = vec![];
+        let first = cache.read(Some(&fp), &mut frames);
+        assert_eq!(first[0].center, [2., 3.]);
+        assert_eq!(frames.len(), 4);
+        assert!(frames.iter().all(|i| i.id == 0));
+        let bounds = crate::canvas::Scene::new(frames).bounds();
+        assert!((bounds[3] - bounds[1] - 5.08).abs() < 1e-6);
+        let next = cache.read(Some(&fp), &mut vec![]);
+        assert!(Arc::ptr_eq(&first[0].print, &next[0].print));
+        let board = list("kicad_pcb", [fp]);
+        let mut frames = vec![];
+        assert!(cache.read(Some(&board), &mut frames).is_empty());
+        assert!(frames.is_empty() && cache.0.is_empty());
+    }
+
     #[test]
     fn footprint_picture_uses_board_coordinates() {
         let mut png = vec![];

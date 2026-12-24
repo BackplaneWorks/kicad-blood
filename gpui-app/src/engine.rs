@@ -240,6 +240,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 pub use blood::preview;
+pub(crate) use blood::pictures::LibraryPictures;
 use serde_json::Value;
 
 type Properties = Vec<(String, String, bool)>;

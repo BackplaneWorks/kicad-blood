@@ -71,6 +71,7 @@ pub struct LibraryEditor {
     focus: FocusHandle,
     view: Viewport,
     scene: Scene,
+    pictures: crate::engine::LibraryPictures,
     current: usize,
     unit: Unit,
     selected: BTreeSet<u64>,
@@ -132,6 +133,7 @@ impl LibraryEditor {
             focus: cx.focus_handle(),
             view,
             scene: Scene::default(),
+            pictures: Default::default(),
             current,
             unit: Unit { number: 1, style: 1 },
             selected: BTreeSet::new(),
@@ -192,10 +194,12 @@ impl LibraryEditor {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let cell = self.doc.cell(self.current);
-        let items = cell.map(|c| self.kind.draw(&self.doc, c, self.unit)).unwrap_or_default();
+        let mut items = cell.map(|c| self.kind.draw(&self.doc, c, self.unit)).unwrap_or_default();
         // Hidden fields and 3D models are not drawn but can be selected in the side panel.
         self.selected.retain(|id| cell.is_some_and(|c| node(c, *id).is_some()));
+        let pictures = self.pictures.read(cell, &mut items);
         self.scene = Scene::new(items);
+        self.scene.pictures = pictures.into();
         self.sync(cx);
         cx.emit(LibraryEvent::Changed);
     }
