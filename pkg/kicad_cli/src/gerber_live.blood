@@ -1,0 +1,50 @@
+namespace kicad_cli.gerber
+
+// IPC returns artwork in memory. Refuse boards that also need fabrication
+// sidecars until construction() can return those without writing to disk.
+priv fn needs_construction(path: str) -> bool needs { std.sys.Fs } {
+    let file = "$path.backplane.json"
+    let exists = std.sys.Fs.exists(file) catch { _ => return true }
+    if !exists { return false }
+    let raw = std.sys.Fs.read_text(file) catch { _ => return true }
+    let root = std.json.Value.parse(raw) catch { _ => return true }
+    if root.get_view("board_structure") is .Some(info) {
+        if (info.as_str() ?? "present") != "" { return true }
+    }
+    for key in ["items", "extensions"] {
+        let .Some(items) = root.get_view(key) else { continue }
+        let .Some(meta) = items.get_view("root") else { continue }
+        let .Some(info) = meta.get_view("board_structure") else { continue }
+        let structure = pcbnew.structure.parse(info) catch { _ => return true }
+        if !pcbnew.structure.is_empty(structure) { return true }
+    }
+    false
+}
+
+/// Plot the committed editor snapshot. Only project settings come from disk.
+/// Return no files if any selected layer cannot be drawn.
+pub fn live_layers(mut board: kicad_cli.model.BoardModel, move src: str, path: str, layers: [str]) -> (Vec<(str,str)>,str) needs { std.sys.Fs } {
+    if layers.is_empty() { return ([], "no exportable layers") }
+    if needs_construction(path) { return ([], "unreadable metadata or unsupported board construction layers") }
+    let options = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true }
+    let plot = kicad_plot.board_from(move src, path, options) catch { kicad_plot.Unsupported { what } => return ([], what) }
+    board.revision = plot.revision() catch { kicad_plot.Unsupported { what } => return ([], what) }
+    for k in 0..board.layers.len() {
+        if board.layers[k].label == "hide" { board.layers[k].label = "" }
+        if board.version < 20200922 { board.layers[k].label = board.layers[k].name.clone() }
+    }
+    let files: Vec<(str,str)> = []
+    let opts = default_options()
+    let seen: Set<str> = Set.new()
+    for layer in layers {
+        let file = layer_file(board, layer, opts.protel_ext)
+        if seen.contains(file) { return ([], "duplicate Gerber filename $file") }
+        seen.insert(file.clone())
+        let data = plotted_layer(mut plot, board, layer, opts, [], false) catch { kicad_plot.Unsupported { what } => return ([], what) }
+        files.push((file,data))
+    }
+    let stem = if path.ends_with(".kicad_pcb") { path[0..path.len()-10].clone() } else { path.clone() }
+    let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
+    files.push(("${board.name}-job.gbrjob",layer_job(board,layers,opts.protel_ext,project)))
+    (move files,"")
+}
