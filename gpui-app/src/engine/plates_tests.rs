@@ -71,3 +71,60 @@ fn new_ones_are_as_kicad_makes_them() {
     assert!(second.compact().contains("(justify left mirror)"));
     assert!(make("F.Cu", Plate::Barcode, [[0., 0.], [40., 40.]], "", 1., 0.1, 0.1, [1, 1]).is_err());
 }
+
+#[test]
+fn table_sizes_respect_spans_and_each_editors_anchor() {
+    let ends = [[10., 20.], [40., 30.]];
+    let mut t = sheet_plate(Plate::Table, ends, "", 1.27, 0., [3, 2]).unwrap();
+    let mut cells_here = cells_mut(&mut t);
+    cells_here[0].set(list("span", [atom("2"), atom("1")]));
+    cells_here[1].set(list("span", [atom("0"), atom("0")]));
+    assert!(set(&mut t, "Width B", "500 mil").unwrap());
+    assert!(set(&mut t, "Height 1", "8").unwrap());
+    assert_eq!(of(&t, "Width B"), "12.7");
+    assert_eq!(cells(&t)[0].xy("size"), Some([22.7, 8.]));
+    assert_eq!(cells(&t)[5].xy("at"), Some([32.7, 28.]));
+    let saved = t.clone();
+    assert!(set(&mut t, "Height 1", "-1").is_err());
+    assert_eq!(saved, t);
+
+    let mut b = make("F.Cu", Plate::Table, ends, "", 1.27, 0.2, 0.1, [3, 2]).unwrap();
+    for cell in cells_mut(&mut b) {
+        cell.set(list("angle", [num(90.)]));
+    }
+    assert!(set(&mut b, "Width A", "14").unwrap());
+    assert_eq!(cells(&b)[0].xy("start"), Some([8., 20.]));
+    assert_eq!(cells(&b)[0].xy("end"), Some([22., 25.]));
+    assert_eq!(cells(&b)[1].xy("start"), Some([10., 8.]));
+    assert_eq!(cells(&b)[3].xy("start"), Some([13., 20.]));
+}
+
+#[test]
+#[ignore = "KICAD_TEST_BOARD and KICAD_TEST_SHEET, real Blood library"]
+fn table_sizes_undo() {
+    for key in ["KICAD_TEST_BOARD", "KICAD_TEST_SHEET"] {
+        let path = PathBuf::from(std::env::var_os(key).unwrap());
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let id = doc
+            .apply(&Edit::Plate {
+                layer: "F.SilkS".into(),
+                what: Plate::Table,
+                ends: [[10., 20.], [50., 32.]],
+                text: String::new(),
+                height: 1.27,
+                pen: 0.15,
+                width: 0.15,
+                cells: [2, 3],
+            })
+            .unwrap()[0];
+        for (k, v) in [("Width B", "32"), ("Height 2", "6")] {
+            doc.apply(&Edit::SetProperty { id, key: k.into(), value: v.into() }).unwrap();
+            assert!(doc.properties(id).unwrap().iter().any(|(name, value, _)| name == k && value == v));
+        }
+        for _ in 0..3 {
+            doc.undo().unwrap();
+        }
+        assert!(doc.text().unwrap() == before);
+    }
+}

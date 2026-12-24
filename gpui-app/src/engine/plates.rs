@@ -36,12 +36,15 @@ fn square(sort: &str) -> bool {
 }
 /// `A1`, by column and row, as KiCad calls a table's cells.
 fn address(i: usize, across: usize) -> String {
-    let (mut col, row) = (i % across, i / across);
+    format!("{}{}", column(i % across), i / across + 1)
+}
+
+fn column(mut col: usize) -> String {
     let mut letters = String::new();
     loop {
         letters.insert(0, char::from(b'A' + (col % 26) as u8));
         if col < 26 {
-            return format!("{letters}{}", row + 1);
+            return letters;
         }
         col = col / 26 - 1;
     }
@@ -84,6 +87,13 @@ pub(super) fn properties(n: &Sexpr) -> Vec<(String, String)> {
             }
             for (key, group) in WIDTHS {
                 add(key, n.at(&[group, "stroke", "width"]).map(|w| w.arg(0)).unwrap_or_default());
+            }
+            for (axis, field) in SIZES.iter().enumerate() {
+                if let Some(values) = n.get(field) {
+                    for i in 0..values.items().len() - 1 {
+                        add(&size_label(axis, i), values.arg(i));
+                    }
+                }
             }
             let across = across(n);
             for (i, cell) in cells(n).into_iter().enumerate().filter(|c| !covered(c.1)) {
@@ -143,6 +153,96 @@ fn degrees(value: &str) -> R<f64> {
     Ok(v.rem_euclid(360.))
 }
 
+const SIZES: [&str; 2] = ["column_widths", "row_heights"];
+
+fn size_label(axis: usize, i: usize) -> String {
+    if axis == 0 { format!("Width {}", column(i)) } else { format!("Height {}", i + 1) }
+}
+
+/// KiCad anchors a board table at the first cell's centre and a sheet table
+/// at the first corner. A span changes the cell size, not the next grid line.
+fn resize(table: &mut Sexpr, axis: usize, key: &str, value: &str) -> R<bool> {
+    let sizes = table.get(SIZES[axis]).ok_or("Missing table sizes")?;
+    let Some(index) = (0..sizes.items().len() - 1).find(|&i| size_label(axis, i) == key) else {
+        return Ok(false);
+    };
+    let length = units(positive(value)?)?;
+    if length == 0 {
+        return Err("Table size rounds to zero".into());
+    }
+    let mut grid = [vec![0.], vec![0.]];
+    for (dim, line) in grid.iter_mut().enumerate() {
+        let values = table.get(SIZES[dim]).ok_or("Missing table sizes")?;
+        for i in 0..values.items().len() - 1 {
+            let v = if dim == axis && i == index { mm(length) } else { values.num(i).ok_or("Invalid table size")? };
+            if v <= 0. {
+                return Err("Invalid table size".into());
+            }
+            line.push(line[i] + v);
+        }
+    }
+    let cols = across(table);
+    let all = cells(table);
+    if all.is_empty() || grid[0].len() - 1 != cols || all.len() != cols.saturating_mul(grid[1].len() - 1) {
+        return Err("Table dimensions do not match its cells".into());
+    }
+    let sheet = all[0].get("at").is_some();
+    let (anchor, angle) = if sheet {
+        (all[0].xy("at").ok_or("Missing cell position")?, all[0].get("at").and_then(|a| a.num(2)).unwrap_or(0.))
+    } else {
+        let a = all[0].xy("start").ok_or("Expected rectangular table cells")?;
+        let b = all[0].xy("end").ok_or("Missing cell corner")?;
+        ([(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.], all[0].get("angle").and_then(|a| a.num(0)).unwrap_or(0.))
+    };
+    let mut offset = [0.; 2];
+    let mut layout = Vec::with_capacity(all.len());
+    for (i, cell) in all.into_iter().enumerate() {
+        let mut pos = [0.; 2];
+        let mut size = [0.; 2];
+        for (d, j) in [i % cols, i / cols].into_iter().enumerate() {
+            let span = cell.get("span").and_then(|s| s.num(d)).unwrap_or(1.).max(1.) as usize;
+            let far = grid[d].get(j.saturating_add(span)).ok_or("Cell extends beyond the table")?;
+            size[d] = far - grid[d][j];
+            if i == 0 && !sheet {
+                offset[d] = size[d] / 2.;
+            }
+            pos[d] = grid[d][j] - offset[d] + if sheet { 0. } else { size[d] / 2. };
+        }
+        let cell_angle = cell.get("at").and_then(|a| a.num(2)).unwrap_or(angle);
+        let (sin, cos) = cell_angle.to_radians().sin_cos();
+        let [x, y] = pos;
+        let center = [anchor[0] + cos * x + sin * y, anchor[1] + cos * y - sin * x];
+        let pair = if sheet {
+            let at = cell.get("at").ok_or("Missing cell position")?;
+            let rotated = [size[0] * cos + size[1] * sin, size[1] * cos - size[0] * sin];
+            [list("at", [num(center[0]), num(center[1]), num(at.num(2).unwrap_or(0.))]), list("size", rotated.map(num))]
+        } else {
+            if cell.get("start").is_none() || cell.get("end").is_none() {
+                return Err("Expected rectangular table cells".into());
+            }
+            let corner = |k, sign: f64| list(k, [0, 1].map(|d| num(center[d] + sign * size[d] / 2.)));
+            [corner("start", -1.), corner("end", 1.)]
+        };
+        for item in &pair {
+            for i in 0..2 {
+                units(item.num(i).ok_or("Invalid cell coordinate")?)?;
+            }
+        }
+        layout.push(pair);
+    }
+    table.get_mut(SIZES[axis]).unwrap().items_mut()[index + 1] = num(mm(length));
+    for (cell, pair) in cells_mut(table).into_iter().zip(layout) {
+        if pair.iter().all(|part| cell.get(part.key()) == Some(part)) {
+            continue;
+        }
+        for part in pair {
+            cell.set(part);
+        }
+        cell.items_mut().retain(|n| n.key() != "render_cache");
+    }
+    Ok(true)
+}
+
 /// Sets a property of one of these. False when it is one that every item has.
 pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
     let bit = |b: bool| atom(if b { "yes" } else { "no" });
@@ -177,6 +277,8 @@ pub(super) fn set(n: &mut Sexpr, key: &str, value: &str) -> R<bool> {
             let v = positive(value)?;
             n.get_mut(group).and_then(|g| g.get_mut("stroke")).ok_or("This table has no such lines")?.set(list("width", [num(v)]));
         }
+        ("table", _) if key.starts_with("Width ") => return resize(n, 0, key, value),
+        ("table", _) if key.starts_with("Height ") => return resize(n, 1, key, value),
         ("table", _) => {
             let across = across(n);
             let Some(cell) = cells_mut(n).into_iter().enumerate().find(|(i, _)| address(*i, across) == key) else { return Ok(false) };
