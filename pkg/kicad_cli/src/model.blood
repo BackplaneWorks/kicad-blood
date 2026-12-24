@@ -105,6 +105,7 @@ pub struct Via {
 }
 
 pub struct GrLine {
+    pub style: str = ""
     pub seq: u64 = 0
     pub x1: i64
     pub y1: i64
@@ -114,7 +115,17 @@ pub struct GrLine {
     pub layer: str
 }
 
+/// A Bezier curve by its four control points.
+pub struct GrCurve {
+    pub seq: u64 = 0
+    pub style: str = ""
+    pub pts: Vec<Pt>
+    pub width_nm: i64
+    pub layer: str
+}
+
 pub struct GrArc {
+    pub style: str = ""
     pub seq: u64 = 0
     pub x1: i64
     pub y1: i64
@@ -185,6 +196,11 @@ pub struct Pad {
     pub sx: i64
     pub sy: i64
     pub rratio_ppb: i64
+    // A trapezoid's difference between opposite sides, and cut corners by name.
+    pub delta_x: i64 = 0
+    pub delta_y: i64 = 0
+    pub chamfer_ppb: i64 = 0
+    pub chamfers: Vec<str> = []
     pub mask_margin: i64
     pub paste_margin: i64
     pub paste_ratio_ppb: i64 = 0
@@ -222,6 +238,7 @@ pub struct Footprint {
     pub pads: Vec<Pad>
     pub lines: Vec<GrLine>
     pub arcs: Vec<GrArc>
+    pub curves: Vec<GrCurve> = []
     pub rects: Vec<GrRect>
     pub circles: Vec<GrCircle>
     pub polys: Vec<GrPoly>
@@ -230,6 +247,7 @@ pub struct Footprint {
 
 pub struct ZoneFill {
     pub zone_idx: u64 = 0
+    pub teardrop: bool = false
     pub layer: str
     pub net: str
     pub polys: Vec<Vec<Pt>>
@@ -250,6 +268,8 @@ pub struct StackMaterial {
     pub epsilon: str
     pub loss: str
     pub spec_freq: str = ""
+    // Further sheets of one dielectric, after the first.
+    pub sheets: Vec<StackMaterial> = []
 }
 
 pub struct BoardModel {
@@ -278,6 +298,7 @@ pub struct BoardModel {
     pub vias: Vec<Via>
     pub gr_lines: Vec<GrLine>
     pub gr_arcs: Vec<GrArc>
+    pub gr_curves: Vec<GrCurve> = []
     pub gr_rects: Vec<GrRect>
     pub gr_circles: Vec<GrCircle>
     pub gr_polys: Vec<GrPoly>
@@ -724,6 +745,36 @@ fn parse_stroke_width(src: str, nodes: [kicad_sexpr.Node], parent: u64) -> i64 {
     100000 // default 0.1 mm
 }
 
+fn stroke_style(src: str, nodes: [kicad_sexpr.Node], parent: u64) -> str {
+    let st = find_child(src, nodes, parent, "stroke") ?? parent
+    let style = child_arg(src, nodes, st, "type", 0)
+    if style == "default" || style == "solid" { "" } else { style }
+}
+
+/// A dielectric's extra sheets follow the word `addsublayer`.
+fn stack_sheets(src: str, nodes: [kicad_sexpr.Node], item: u64, first: StackMaterial) -> Vec<StackMaterial> {
+    let out: Vec<StackMaterial> = []
+    let i = item + 2
+    while i < nodes[item].after {
+        if !nodes[i].list {
+            if atom_str(src, nodes, i) == "addsublayer" {
+                out.push(StackMaterial { layer: first.layer.clone(), kind: first.kind.clone(), color: "", material: "", thickness: 0, epsilon: "", loss: "" })
+            }
+        } else if !out.is_empty() {
+            let last = out.len() - 1
+            let what = list_head(src, nodes, i)
+            let value = nth_arg(src, nodes, i, 0)
+            if what == "thickness" { out[last].thickness = mm_to_nm(value) }
+            else if what == "material" { out[last].material = move value }
+            else if what == "epsilon_r" { out[last].epsilon = move value }
+            else if what == "loss_tangent" { out[last].loss = move value }
+            else if what == "color" { out[last].color = move value }
+        }
+        i = nodes[i].after
+    }
+    move out
+}
+
 fn parse_fill_bool(src: str, nodes: [kicad_sexpr.Node], parent: u64) -> bool {
     let f = child_arg(src, nodes, parent, "fill", 0)
     f == "yes" || f == "solid"
@@ -897,13 +948,15 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     let j = stack + 2
                     while j < nodes[stack].after {
                         if list_head(src, nodes, j) == "layer" {
-                            board.stack.push(StackMaterial {
+                            let sheet = StackMaterial {
                                 layer: nth_arg(src, nodes, j, 0), kind: child_arg(src, nodes, j, "type", 0),
                                 color: child_arg(src, nodes, j, "color", 0), material: child_arg(src, nodes, j, "material", 0),
                                 thickness: mm_to_nm(child_arg(src, nodes, j, "thickness", 0)),
                                 epsilon: child_arg(src, nodes, j, "epsilon_r", 0), loss: child_arg(src, nodes, j, "loss_tangent", 0),
                                 spec_freq: child_arg(src, nodes, j, "spec_frequency", 0),
-                            })
+                            }
+                            sheet.sheets = stack_sheets(src, nodes, j, sheet)
+                            board.stack.push(move sheet)
                         }
                         j = nodes[j].after
                     }
@@ -1005,7 +1058,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 let w = parse_stroke_width(src, nodes, cur)
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 gr_seq += 1
-                board.gr_lines.push(GrLine { seq: gr_seq, x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay })
+                board.gr_lines.push(GrLine { style: stroke_style(src, nodes, cur), seq: gr_seq, x1: x1, y1: y1, x2: x2, y2: y2, width_nm: w, layer: lay })
             } else if h == "gr_arc" {
                 let x1 = mm_to_nm(child_arg(src, nodes, cur, "start", 0))
                 let y1 = mm_to_nm(child_arg(src, nodes, cur, "start", 1))
@@ -1016,7 +1069,13 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                 let w = parse_stroke_width(src, nodes, cur)
                 let lay = child_arg(src, nodes, cur, "layer", 0)
                 gr_seq += 1
-                board.gr_arcs.push(GrArc { seq: gr_seq, x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay })
+                board.gr_arcs.push(GrArc { style: stroke_style(src, nodes, cur), seq: gr_seq, x1: x1, y1: y1, mx: mx, my: my, x2: x2, y2: y2, width_nm: w, layer: lay })
+            } else if h == "gr_curve" {
+                gr_seq += 1
+                if find_child(src, nodes, cur, "pts") is .Some(p) {
+                    board.gr_curves.push(GrCurve { seq: gr_seq, pts: parse_pts_list(src, nodes, p), style: stroke_style(src, nodes, cur),
+                        width_nm: parse_stroke_width(src, nodes, cur), layer: child_arg(src, nodes, cur, "layer", 0) })
+                }
             } else if h == "gr_rect" {
                 let x1 = mm_to_nm(child_arg(src, nodes, cur, "start", 0))
                 let y1 = mm_to_nm(child_arg(src, nodes, cur, "start", 1))
@@ -1057,7 +1116,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                         })
                     }
                 }
-            } else if h == "footprint" {
+            } else if h == "footprint" || h == "module" {
                 board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults))
             } else if h == "zone" {
                 if find_child(src, nodes, cur, "keepout") is .None {
@@ -1098,6 +1157,8 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                         j = nodes[j].after
                     }
                 }
+                let teardrop = false
+                if find_child(src, nodes, cur, "attr") is .Some(a) { teardrop = find_child(src, nodes, a, "teardrop") is .Some(_) }
                 let zc = cur + 1
                 let zend = nodes[cur].after
                 if zc < zend && !nodes[zc].list { zc = nodes[zc].after }
@@ -1109,7 +1170,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                             if !pts.is_empty() {
                                 let polys = Vec.new<Vec<Pt>>()
                                 polys.push(move pts)
-                                board.zones.push(ZoneFill { zone_idx: zidx, layer: zlay, net: znet.clone(), polys: polys })
+                                board.zones.push(ZoneFill { zone_idx: zidx, teardrop, layer: zlay, net: znet.clone(), polys: polys })
                             }
                         }
                     }
@@ -1317,6 +1378,11 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let sx = mm_to_nm(child_arg(src, nodes, cur, "size", 0))
                 let sy = mm_to_nm(child_arg(src, nodes, cur, "size", 1))
                 let rratio = parse_scaled_i64(child_arg(src, nodes, cur, "roundrect_rratio", 0), 9)
+                let cuts: Vec<str> = []
+                if find_child(src, nodes, cur, "chamfer") is .Some(c) {
+                    let k = c + 2
+                    while k < nodes[c].after { cuts.push(atom_str(src, nodes, k)); k = nodes[k].after }
+                }
                 let drill_nm: i64 = 0
                 let drill_y_nm: i64 = 0
                 let offset_x: i64 = 0
@@ -1399,6 +1465,10 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     sx: sx,
                     sy: sy,
                     rratio_ppb: rratio,
+                    delta_x: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 0)),
+                    delta_y: mm_to_nm(child_arg(src, nodes, cur, "rect_delta", 1)),
+                    chamfer_ppb: parse_scaled_i64(child_arg(src, nodes, cur, "chamfer_ratio", 0), 9),
+                    chamfers: move cuts,
                     mask_margin: effective.mask, offset_x: offset_x, offset_y: offset_y,
                     paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
                     custom_polys: move polys,
@@ -1415,14 +1485,21 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let p2 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))
                 let w = parse_stroke_width(src, nodes, cur)
                 let fl = child_arg(src, nodes, cur, "layer", 0)
-                fp.lines.push(GrLine { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
+                fp.lines.push(GrLine { style: stroke_style(src, nodes, cur), x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
             } else if h == "fp_arc" {
                 let p1 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "start", 0)), mm_to_nm(child_arg(src, nodes, cur, "start", 1)))
                 let pm = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "mid", 0)), mm_to_nm(child_arg(src, nodes, cur, "mid", 1)))
                 let p2 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))
                 let w = parse_stroke_width(src, nodes, cur)
                 let fl = child_arg(src, nodes, cur, "layer", 0)
-                fp.arcs.push(GrArc { x1: p1.x, y1: p1.y, mx: pm.x, my: pm.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
+                fp.arcs.push(GrArc { style: stroke_style(src, nodes, cur), x1: p1.x, y1: p1.y, mx: pm.x, my: pm.y, x2: p2.x, y2: p2.y, width_nm: w, layer: fl })
+            } else if h == "fp_curve" {
+                if find_child(src, nodes, cur, "pts") is .Some(p) {
+                    let pts: Vec<Pt> = []
+                    for q in parse_pts_list(src, nodes, p) { pts.push(transform_fp_pt(fx, fy, fang, q.x, q.y)) }
+                    fp.curves.push(GrCurve { pts: move pts, style: stroke_style(src, nodes, cur),
+                        width_nm: parse_stroke_width(src, nodes, cur), layer: child_arg(src, nodes, cur, "layer", 0) })
+                }
             } else if h == "fp_rect" {
                 let p1 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "start", 0)), mm_to_nm(child_arg(src, nodes, cur, "start", 1)))
                 let p2 = transform_fp_pt(fx, fy, fang, mm_to_nm(child_arg(src, nodes, cur, "end", 0)), mm_to_nm(child_arg(src, nodes, cur, "end", 1)))

@@ -6,12 +6,26 @@ use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct Variables {
+    addresses: std::cell::OnceCell<HashMap<String, (usize, usize)>>,
     project: HashMap<String, String>,
     // The manager may already be editing an entirely different variant.
     descriptions: HashMap<String, String>,
+    places: HashMap<String, crate::engine::Place>,
     titles: HashMap<PathBuf, HashMap<String, String>>,
 }
 impl Variables {
+    pub(super) fn set_places(&mut self, tree: &crate::editors::schematic_hierarchy::HierarchyTree) {
+        self.places = tree
+            .nodes
+            .iter()
+            .filter(|n| !n.looped)
+            .filter_map(|n| {
+                let place = super::super::sheet_pages::place(tree, &n.instance_path)?;
+                Some((tree.kicad_instance_path(n), place))
+            })
+            .collect();
+    }
+
     pub(super) fn load(sheets: &[(PathBuf, Sexpr)], project: &Value) -> Self {
         let mut titles = HashMap::new();
         for (file, sheet) in sheets {
@@ -58,6 +72,8 @@ impl Variables {
                     ))
                 })
                 .collect(),
+            addresses: Default::default(),
+            places: HashMap::new(),
             titles,
         }
     }
@@ -65,22 +81,62 @@ impl Variables {
 
 impl Table {
     fn variable(&self, p: usize, name: &str) -> Option<String> {
+        let Some((address, token)) = name.split_once(':') else {
+            return self.unit_variable(p, 0, name);
+        };
+        // Explicit requests for another assembly need a separate set of
+        // field overrides. Preserve them rather than show the wrong part.
+        let key = match token.split_once(':') {
+            Some((key, variant)) if variant == self.variant => key,
+            Some(_) => return None,
+            None => token,
+        };
+        let addresses = self.variables.addresses.get_or_init(|| {
+            let mut map = HashMap::new();
+            for (i, part) in self.parts.iter().enumerate() {
+                map.entry(part.reference.clone()).or_insert((i, 0));
+                for (u, &index) in part.symbols.iter().enumerate() {
+                    if let Some((reference, _)) = part.unit_refs.get(u) {
+                        map.entry(reference.clone()).or_insert((i, u));
+                    }
+                    let uuid = &self.symbols[index].uuid;
+                    if !uuid.is_empty() {
+                        let path = part.instances[u].trim_matches('/');
+                        map.insert(format!("{path}/{uuid}"), (i, u));
+                    }
+                }
+            }
+            map
+        });
+        let Some(&(other, unit)) = addresses.get(address.trim_start_matches('/')) else {
+            // Keep literal fields containing a colon and unsupported tokens.
+            return self.unit_variable(p, 0, name);
+        };
+        self.unit_variable(other, unit, key).or_else(|| {
+            Some(format!(
+                "<Unresolved: {}:{key}>",
+                self.parts[other].reference
+            ))
+        })
+    }
+
+    fn unit_variable(&self, p: usize, unit: usize, name: &str) -> Option<String> {
         let part = &self.parts[p];
-        let index = *part.symbols.first()?;
+        let index = *part.symbols.get(unit)?;
         let symbol = &self.symbols[index];
         let file = &symbol.file;
         let field = |key: &str| {
             self.columns
                 .iter()
                 .position(|c| c.name.eq_ignore_ascii_case(key))
-                .map(|c| self.of_part(p, c))
+                .map(|c| self.of_symbol(index, c))
         };
         // A field defined only on a different symbol must not shadow
         // this sheet's title or a project variable.
         if name.eq_ignore_ascii_case(REFERENCE) {
             return Some(
                 part.unit_refs
-                    .first()
+                    .get(unit)
                     .map_or(&part.reference, |u| &u.0)
                     .clone(),
             );
@@ -93,6 +149,18 @@ impl Table {
             return Some(self.of_symbol(index, c).to_owned());
         }
         match name {
+            "#" | "##" | "SHEETNAME" | "SHEETPATH" => {
+                let place = self.variables.places.get(part.instances.get(unit)?)?;
+                Some(
+                    match name {
+                        "#" => &place.page,
+                        "##" => &place.count,
+                        "SHEETNAME" => &place.name,
+                        _ => &place.path,
+                    }
+                    .clone(),
+                )
+            }
             "PROJECTNAME" => Some(self.root.file_stem()?.to_string_lossy().into_owned()),
             "FILENAME" => Some(file.file_name()?.to_string_lossy().into_owned()),
             "FILEPATH" => Some(file.display().to_string()),
@@ -242,4 +310,98 @@ mod tests {
         assert!(csv.contains("\"R1,R2\",\"20k\",\"root-R1-B,root-R2-B\""));
         assert_eq!(table.of_part(0, 1), "${Sim.Params}");
     }
+}
+
+#[test]
+#[ignore = "KICAD_TEST_SHEET points to QPP root"]
+fn qpp_channel_paths() {
+    use crate::editors::{schematic_hierarchy::HierarchyTree, sexpr};
+    use serde_json::json;
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_SHEET").unwrap());
+    let tree = HierarchyTree::from_root(&root).unwrap();
+    let sheets: Vec<_> = tree
+        .unique_files()
+        .into_iter()
+        .map(|f| {
+            let sheet = sexpr::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            (f, sheet)
+        })
+        .collect();
+    let copies = |file: &std::path::Path| {
+        tree.find_by_file(file)
+            .into_iter()
+            .map(|n| tree.kicad_instance_path(n))
+            .collect()
+    };
+    let (symbols, parts) =
+        super::collect_project(&sheets, copies, "quad_power_profiler", &Value::Null);
+    let mut table = Table::new(
+        root,
+        symbols,
+        parts,
+        &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"}]}),
+    );
+    table.variables.set_places(&tree);
+    let raw = "${#}/${##} ${SHEETNAME} ${SHEETPATH}";
+    let mut shared = None;
+    for channel in 1..=4 {
+        let reference = format!("D{}14", channel + 1);
+        let p = table
+            .parts
+            .iter()
+            .position(|p| p.reference == reference)
+            .unwrap();
+        let symbol = table.parts[p].symbols[0];
+        let address = format!(
+            "{}/{}",
+            table.parts[p].instances[0], table.symbols[symbol].uuid
+        );
+        assert_eq!(
+            table.variable(0, &format!("{address}:REFERENCE")),
+            Some(reference.clone())
+        );
+        assert_eq!(
+            table.variable(0, &format!("{reference}:SHEETPATH")),
+            Some(format!("/Channel {channel}/"))
+        );
+        assert_eq!(*shared.get_or_insert(symbol), symbol);
+        table.changed.insert((symbol, 1), raw.into());
+        assert_eq!(
+            table.resolved(p, 1),
+            format!("{}/12 Channel {channel} /Channel {channel}/", channel + 1)
+        );
+        assert_eq!(table.of_part(p, 1), raw);
+    }
+    table.arrange();
+    let csv = table.csv();
+    for channel in 1..=4 {
+        assert!(csv.contains(&format!("Channel {channel} /Channel {channel}/")));
+    }
+}
+
+#[test]
+fn cross_part_fields_follow_pending_edits() {
+    use crate::editors::sexpr;
+    use serde_json::json;
+    let file = PathBuf::from("root.kicad_sch");
+    let sheet = sexpr::parse(r#"(kicad_sch
+        (symbol (uuid "x") (property "Reference" "R1") (property "Value" "${R2:Value} ${/root/y:REFERENCE}"))
+        (symbol (uuid "y") (property "Reference" "R2") (property "Value" "10k")))"#).unwrap();
+    let (symbols, parts) = super::collect_project(
+        &[(file.clone(), sheet)],
+        |_| vec!["/root".into()],
+        "root",
+        &Value::Null,
+    );
+    let mut table = Table::new(
+        file,
+        symbols,
+        parts,
+        &json!({"fields_ordered":[{"name":"Reference"},{"name":"Value"}]}),
+    );
+    assert_eq!(table.resolved(0, 1), "10k R2");
+    table.step(|t| t.put(1, 1, "20k"));
+    assert_eq!(table.resolved(0, 1), "20k R2");
+    assert!(table.csv().contains("20k R2"));
+    assert_eq!(table.of_part(0, 1), "${R2:Value} ${/root/y:REFERENCE}");
 }

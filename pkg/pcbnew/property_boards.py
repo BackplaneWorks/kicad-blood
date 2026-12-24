@@ -67,7 +67,12 @@ class Gen:
         sty=f'(style (thickness {s.n(.1,.3)}) (arrow_length {s.n(1,2)}) (text_position_mode {s.c(0,1,2)}) {s.c("(arrow_direction outward)","(arrow_direction inward)") if k in("aligned","orthogonal") else ""} {"(extension_height "+s.n(.3,.8)+")" if k in ("aligned","orthogonal") else ""} {"(text_frame "+str(s.c(0,1,2))+")" if k=="leader" else ""} (extension_offset {s.n(.1,.6)}) {s.o(.5,lambda:"(keep_text_aligned yes)")})'
         u=s.U('dim '+k); l=s.layer(.2)
         tx='' if k=='center' else f'(gr_text "x" (at {s.xy(x,y+3)} {s.ang()}) (layer "{l}") (uuid "{u}") {s.eff()})'
-        return f'(dimension (type {k}) {s.lock()} (layer "{l}") (uuid "{u}") (pts (xy {s.xy(x,y)}) (xy {s.xy(x+10,y)})) {ex} {fmt} {sty} {tx} {s.cp()})'
+        return f'(dimension (type {k}) {s.lock()} (layer "{l}") (uuid "{u}") (pts (xy {s.xy(x,y)}) (xy {s.xy(x+10,y)})) {ex} {fmt} {sty} {tx} {s.cp()})'+s.held(k,u)
+    def held(s,k,u):
+        # Now and then a constraint sets the length.
+        if k not in ('aligned','orthogonal','radial') or s.r.random()<.7: return ''
+        a=s.c('start end','start end','end start','start start').split()
+        return f'(constraint (type {s.c("fixed_length","fixed_length","fixed_length","fixed_radius")}) (uuid "{uuid.UUID(int=s.r.getrandbits(128),version=4)}") (members (member "{u}" {a[0]}) (member "{u}" {a[1]})) (value {s.st("10","7","0.3","12.7")}) {s.o(.3,lambda:"(driving no)")})'
     def target(s,x,y): return f'(target {s.c("x","plus")} (at {s.xy(x,y)}) (size {s.n(2,5)}) {s.o(.7,lambda:"(width "+s.n(.1,.3)+")")} (layer "{s.layer(0)}") (uuid "{s.U("target")}"))'
     def barcode(s,x,y):
         k=s.c('code39','code128','datamatrix','qr','microqr')

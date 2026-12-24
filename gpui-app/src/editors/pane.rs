@@ -47,6 +47,10 @@ mod bulk;
 mod symbol_fields;
 #[path = "pane/text_variables.rs"]
 mod text_variables;
+#[path = "pane/sheet_pages.rs"]
+mod sheet_pages;
+#[path = "pane/history.rs"]
+mod history;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -622,6 +626,8 @@ enum Ask {
     /// Another footprint for these parts, which go by `names`.
     Footprint { ids: Vec<u64>, names: String },
     SaveAs,
+    /// The page of this copy of a sheet.
+    SheetPage { instance: String, name: String },
     Find,
     /// All the text there is to replace in.
     Replace(Vec<replace::Line>),
@@ -774,6 +780,8 @@ pub struct KicadBloodPane {
     /// Interactive BOM editor modal state.
     fields: Option<symbol_fields::Table>,
     variables: Option<text_variables::Variables>,
+    /// The open schematic file and its sheets when the tree was last compared with them.
+    seen_sheets: Option<(PathBuf, u64)>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
@@ -872,6 +880,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::CleanUp { .. } => "clean_up",
         Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
@@ -982,6 +991,7 @@ impl KicadBloodPane {
             annotate_dialog: AnnotateDialogState::default(),
             fields: None,
             variables: None,
+            seen_sheets: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
             placing: None,
@@ -1644,22 +1654,6 @@ impl KicadBloodPane {
         }
     }
     /// The person's own undo and redo. Agents' work stays.
-    fn history(&mut self, redo: bool) -> Result<(), String> {
-        let sheet = self.sheet()?;
-        // While a track is drawn, undo takes back its last corner.
-        if !redo && sheet.tools.routing() {
-            sheet.tools.step_back();
-            return Ok(());
-        }
-        let done = if redo { sheet.doc.redo() } else { sheet.doc.undo() };
-        done.map_err(|e| match e.ends_with("history entry not found") {
-            true => format!("Nothing to {}", if redo { "redo" } else { "undo" }),
-            false => e,
-        })?;
-        sheet.shared.record(HUMAN_ACTOR_ID, if redo { "redo" } else { "undo" }, vec![]);
-        let mode = self.mode();
-        self.refresh(mode)
-    }
     fn history_agent(&mut self, mode: EditorMode, actor: &str, redo: bool) -> Result<(), String> {
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         if redo { sheet.doc.redo_actor(actor)? } else { sheet.doc.undo_actor(actor)? }
@@ -1704,6 +1698,11 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.show_plan();
         }
+        if mode == EditorMode::Schematic {
+            self.follow_sheets();
+        }
+        let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
+        let sheet_steps = (mode == EditorMode::Schematic).then(|| self.sheet_steps());
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
@@ -1726,6 +1725,11 @@ impl KicadBloodPane {
                     Ok(true) => caught = caught.and(sheet.refresh()),
                     Ok(false) => {}
                     Err(e) => caught = Err(e),
+                }
+                match place.map(|p| sheet.doc.show_place(p)) {
+                    Some(Ok(true)) => caught = caught.and(sheet.refresh()),
+                    Some(Err(e)) => caught = Err(e),
+                    _ => {}
                 }
                 sheet.scene.set_page_instance(&self.hierarchy);
             }
@@ -1750,7 +1754,7 @@ impl KicadBloodPane {
             let others = mode == EditorMode::Schematic && self.parked_schematics.values_mut().any(|s| s.doc.dirty());
             self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
-        (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet.doc.steps();
+        (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
         let check = &mut self.ui.erc_drc;
         if check_kind(mode) == Some(check.kind) {
             check.outdated = check.checked.is_some_and(|r| sheet.doc.changed_since(r));
@@ -2218,6 +2222,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::SheetPage { instance, .. } => {
+                let result = self.set_page(&instance, &value);
+                return self.say(result);
+            }
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2427,7 +2435,7 @@ impl KicadBloodPane {
             _ => {
                 if let Some(typed) = typed {
                     // The first key replaces the value there was. Backspace edits it instead.
-                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. }) && !prompt.typed {
+                    if matches!(prompt.ask, Ask::Option(_) | Ask::Property { .. } | Ask::SheetPage { .. }) && !prompt.typed {
                         prompt.value.clear();
                     }
                     prompt.value.push_str(&typed);
@@ -2760,6 +2768,12 @@ impl KicadBloodPane {
                     Some(Entry::Fields) => {
                         let opened = self.open_fields();
                         self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::SheetPage) => {
+                        let asked = self.ask_page(None);
+                        self.say(asked);
                         cx.notify();
                         return;
                     }
@@ -3606,6 +3620,7 @@ enum Entry {
     Fields,
     Bulk(bulk::Kind),
     Variables,
+    SheetPage,
     Zone(zones::Order),
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
@@ -3627,6 +3642,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.save_as" => Command::SaveAs,
         "tools.bom" => return Some(Fields),
         "tools.text_variables" => return Some(Variables),
+        "edit.sheet_page" => return Some(SheetPage),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -3664,6 +3680,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
+        "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
@@ -3909,6 +3926,7 @@ impl Render for KicadBloodPane {
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint".to_string(),
                 Ask::Footprint { names, .. } => format!("Another footprint for {names}"),
+                Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
                 Ask::Find => "Find".to_string(),
                 Ask::Replace(_) => "Replace (capitals count)".to_string(),
@@ -4196,6 +4214,10 @@ impl KicadBloodPane {
                 } else {
                     self.message = Some(format!("Sheet file not found: {}", file.display()));
                 }
+            }
+            HierarchyAction::EditPage { instance_path } => {
+                let asked = self.ask_page(Some(instance_path));
+                self.say(asked);
             }
             HierarchyAction::LeaveSheet => {
                 if let Some(file) = self.hierarchy.leave_sheet() {

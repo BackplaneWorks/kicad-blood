@@ -41,6 +41,9 @@ pub fn is_cell(b: Board, i: u64) -> bool { b.items[i].kind == .TextBox && b.text
 /// A table as a whole.
 pub fn is_table(b: Board, i: u64) -> bool { b.items[i].kind == .Other && b.items[i].plotted_annotation && b.items[i].visual.len == 0 }
 
+/// A barcode that has something to draw.
+pub fn is_barcode(b: Board, i: u64) -> bool { b.items[i].kind == .Other && b.items[i].visual.len > 0 }
+
 /// Copper of one item on the layers in `mask`.
 @derive(Copy)
 pub struct LayerShape { pub mask: u64, pub span: pcbnew.geom.Span, pub size: i64 = 0, pub ring: i64 = -1 }
@@ -255,6 +258,9 @@ pub struct Group {
     pub members: Vec<str>
     pub stack_item: u64 = NONE
     pub stack_origin_only: bool = false
+    pub staggered: bool = false
+    pub stack_pitch: i64 = 0
+    pub stack_hops: Vec<pcbnew.geom.P> = []
     pub start_layer: u64 = NO_LAYER
     pub end_layer: u64 = NO_LAYER
     /// The item of a via stitching area, with its net and outline.
@@ -422,6 +428,17 @@ pub fn layer_name(id: u64) -> str {
     TECH[(id - 1) / 2].clone()
 }
 
+/// The name KiCad shows for a layer that the board gives none.
+pub fn long_name(id: u64) -> str {
+    if id < 32 && !LONG[id].is_empty() { LONG[id].clone() } else { layer_name(id) }
+}
+
+const LONG: [str; 32] = [
+    "", "F.Mask", "", "B.Mask", "", "F.Silkscreen", "", "B.Silkscreen", "", "F.Adhesive", "", "B.Adhesive", ""
+    "F.Paste", "", "B.Paste", "", "User.Drawings", "", "User.Comments", "", "User.Eco1", "", "User.Eco2", ""
+    "Edge.Cuts", "", "Margin", "", "B.Courtyard", "", "F.Courtyard"
+]
+
 priv fn name_mask(name: str, copper: u64) -> u64 {
     if name == "*.Cu" { return copper }
     if name == "F&B.Cu" { return 5 }
@@ -541,6 +558,38 @@ pub fn nm(t: str) -> i64 {
 
 priv fn len_at(d: Doc, i: u64) -> i64 { if i == NONE { 0 } else { nm(raw(d, i)) } }
 priv fn num_at(d: Doc, i: u64) -> f64 { if i == NONE { 0.0 } else { std.num.parse_f64(raw(d, i)) ?? 0.0 } }
+
+// Keep only explicit hop coordinates. Generated points are inferred from
+// pitch by the router and must not be written back to the source.
+priv fn stack_xy(d: Doc,k: u64) -> bool {
+    if k == NONE || !d.n[k].list || head(d,k) != "xy" || d.n[k].after != k+4 { return false }
+    for i in k+2..k+4 {
+        let .Ok(value) = try std.num.parse_f64(raw(d,i)) else { return false }
+        if !(value >= -2147.483647 && value <= 2147.483647) { return false }
+    }
+    true
+}
+
+priv fn stack_path(mut g: Group,d: Doc,j: u64,origin: u64) {
+    if origin == NONE || !stack_xy(d,kid(d,origin,"xy")) { return }
+    let hops = kid(d,j,"hops")
+    if string(d,j,"style") != "staggered" {
+        g.stack_origin_only = hops == NONE
+        return
+    }
+    g.stack_pitch = length(d,j,"pitch")
+    if hops != NONE {
+        let pts = kid(d,hops,"pts")
+        if pts == NONE { return }
+        let k = pts+2
+        while k < d.n[pts].after {
+            if !stack_xy(d,k) { return }
+            g.stack_hops.push(point(d,k))
+            k = d.n[k].after
+        }
+    }
+    g.staggered = true
+}
 
 priv fn point(d: Doc, i: u64) -> pcbnew.geom.P {
     if i == NONE { return pcbnew.geom.pt(0, 0) }
@@ -2342,7 +2391,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     // A plain (xy x y) tuple occupies four nodes. Reserve for large
     // pours once to avoid relocating the point pool during expansion.
     if d.n.len() > 100000 { b.geo.pts.reserve(d.n.len()/4) }
-    for i in 0..64 { b.names.push(layer_name(i)) }
+    for i in 0..64 { b.names.push(long_name(i)) }
     let ver = kid_arg(d, 0, "version")
     if ver != NONE { b.version = std.num.parse_u64(raw(d, ver)) ?? 0 }
     let gen = kid(d, 0, "general")
@@ -2459,7 +2508,7 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                         if ring != NONE { g.outline = poly_points(d, ring) }
                     } else {
                         it.locked = flag(d,j,"locked")
-                        g.stack_origin_only = origin != NONE && kid(d,origin,"xy") != NONE && kid(d,j,"hops") == NONE
+                        stack_path(mut g,d,j,origin)
                         g.stack_item = put(mut b, move it)
                     }
                     g.start_layer = layer_id(string(d, j, "start_layer"))
@@ -2847,15 +2896,17 @@ pub fn letter(mut b: Board, again: bool) {
         // Tables also use Other.sub, for their first cell.
         if kind == .Other && !is_table(b,i) && b.items[i].sub < b.symbols.len() {
             let sub = b.items[i].sub
-            if again && !b.symbols[sub].text.contains(r"${") { continue }
+            // The project may also bring another arc error than the captions were drawn with.
+            if again && b.setup.max_error == 5000 && !b.symbols[sub].text.contains(r"${") { continue }
             let parent = b.items[i].fp
             let value = expand(b, parent, b.items[i].layers, b.symbols[sub].text, 0)
             let at = b.items[i].at
             let drawn = pcbnew.barcode_linear.draw(mut b.geo,b.symbols[sub].kind,value,at,b.symbols[sub].size,
-                b.items[i].deg,b.symbols[sub].back,b.symbols[sub].knockout,b.symbols[sub].margins,b.symbols[sub].height,b.symbols[sub].ecc)
+                b.items[i].deg,b.symbols[sub].back,b.symbols[sub].knockout,b.symbols[sub].margins,b.symbols[sub].height,b.symbols[sub].ecc,b.setup.max_error)
             let span = drawn.0
             b.symbols[sub].hulls = drawn.1
             b.items[i].visual = span
+            b.items[i].shapes = if span.len > 0 { [LayerShape { mask: b.items[i].layers, span }] } else { [] }
             b.items[i].plotted_annotation = span.len > 0
             b.items[i].bb = if span.len > 0 { pcbnew.geom.span_box(b.geo,span) }
                             else { pcbnew.geom.box_add(pcbnew.geom.box_empty(),at,0) }

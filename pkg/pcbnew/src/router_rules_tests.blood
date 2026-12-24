@@ -20,10 +20,11 @@ test "candidate rules use both nets, actual layer, gap and revision" {
             (constraint clearance (min 0.5mm)))"#
     let input = rule_input(rule)
     let count = snap.board.items.len()
+    let points = snap.board.geo.pts.len()
     for _ in 0..3 {
         assert (snapshot_preview(mut snap,false,input)? ?? "").contains("blocker")
-        assert snap.configured[0].board.items.len() == count
-        assert snap.configured[0].board.geo.pts.len() == snap.board.geo.pts.len()
+        assert snap.local_index.len() == 1 && snap.configured.is_empty()
+        assert snap.board.items.len() == count && snap.board.geo.pts.len() == points
     }
     assert (snapshot_preview(mut snap,false,input.replace("F.Cu","B.Cu"))? ?? "") == "[]"
     assert (snapshot_preview(mut snap,false,input.replace("0.5mm","0.4mm"))? ?? "") == "[]"
@@ -44,14 +45,17 @@ test "reject illegal widths, disallowed routes and malformed rules without pollu
 test "via diameter drill and annular constraints use physical dimensions and release scratch geometry" {
     let b = pcbnew.board.parse(rule_fixture())?
     let snap = snapshot(move b)
+    let vias = snap.board.vias.len()
+    let prims = snap.board.geo.prims.len()
+    let points = snap.board.geo.pts.len()
     let input = r#"{"net":"D+","copper":0,"edge":0,"hole":0,"drill":300000,"rules":"(version 1) (rule ring (constraint annular_width (min 0.15mm)))","path":[{"a":{"x":1000000,"y":4000000},"b":{"x":1000000,"y":4000000},"trace":{"net":0,"width":600000,"layers":5}}]}"#
     assert (snapshot_preview(mut snap,false,input)? ?? "") == "[]"
     assert snapshot_preview(mut snap,false,input.replace("300000","300002"))?.is_none()
     assert snapshot_preview(mut snap,false,input.replace("annular_width","via_diameter").replace("0.15mm","0.7mm"))?.is_none()
     assert snapshot_preview(mut snap,false,input.replace("annular_width","hole_size").replace("0.15mm","0.4mm"))?.is_none()
-    assert snap.configured[0].board.vias.len() == snap.board.vias.len()
-    assert snap.configured[0].board.geo.prims.len() == snap.board.geo.prims.len()
-    assert snap.configured[0].board.geo.pts.len() == snap.board.geo.pts.len()
+    assert vias == snap.board.vias.len()
+    assert prims == snap.board.geo.prims.len()
+    assert points == snap.board.geo.pts.len()
 }
 
 test "physical hole rules apply to proposed drills even over same-net copper" {
@@ -94,4 +98,23 @@ test "only unused free pins waive electrical clearance and still obey physical r
     }
     let plated = snapshot(pcbnew.board.parse(text.replace("smd rect","thru_hole circle (drill 0.4)"))?)
     assert (snapshot_preview(mut plated,false,rule_input(""))? ?? "").contains("pad1")
+}
+
+test "snapshot rules match full preparation across local, remote and project queries" {
+    let board = pcbnew.board.parse(rule_fixture())?
+    let snap = snapshot(board.clone())
+    let local = rule_input(r#"(version 1) (rule gap (condition "B.Width == 0.2mm") (constraint clearance (min 0.5mm)))"#)
+    let remote = rule_input(r#"(version 1) (rule stack (condition "A.isStackedVia()") (constraint clearance (min 0.5mm)))"#)
+    let spatial = rule_input(r#"(version 1) (rule yard (condition "A.intersectsCourtyard('U1')") (constraint clearance (min 0.5mm)))"#)
+    let project = local.replace("{\"net\"","{\"project\":\"{}\",\"net\"")
+    for request in [local.clone(),remote.clone(),remote.clone(),spatial.clone(),project.clone(),local.clone()] {
+        let .Some(expected) = board_preview(mut board,false,request)? else { assert false; return }
+        assert (snapshot_preview(mut snap,false,request)? ?? "invalid") == expected
+        if request == local {
+            assert snap.local_index.len() == 1 && expected.contains("blocker")
+        } else {
+            assert snap.configured.len() == 1
+            assert matches_query(snap.configured[0],std.json.decode<BoardQuery>(request)?)
+        }
+    }
 }

@@ -35,6 +35,8 @@ pub(crate) mod change_symbol;
 pub(crate) mod arrange;
 #[path = "bulk.rs"]
 pub(crate) mod bulk;
+#[path = "cleanup.rs"]
+pub(crate) mod cleanup;
 #[path = "dimensions.rs"]
 pub(crate) mod dimensions;
 #[path = "figures.rs"]
@@ -179,6 +181,9 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    /// Where that copy is, and whether a text on it says so.
+    place: text_vars::Place,
+    placed: std::cell::Cell<bool>,
     // Only detached previews carry a variant and the root project file.
     assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
@@ -485,7 +490,7 @@ impl Doc {
                     text = text_vars::plain(&text);
                 }
                 if text.contains("${") {
-                    text = self.spelled(&text, self.layer_name(layer), &vars);
+                    text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
                 for (shape, cut) in self.lettering(&p, &text)? {
                     for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
@@ -547,7 +552,7 @@ impl Doc {
                 KB_PRIM_TEXT => {
                     let mut text = self.text_at(p.first, p.count)?.to_owned();
                     if text.contains("${") {
-                        text = self.spelled(&text, self.layer_name(layer), &vars);
+                        text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                     }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
@@ -906,6 +911,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "Change shape",
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
+        Edit::CleanUp { .. } => "Clean up tracks and vias",
         Edit::Text { .. } => "Add text",
         Edit::SetProperties { changes } => match changes.first().map(|c| (&*c.1, &*c.2)) {
             Some(("Locked", "yes")) => "Lock",
@@ -990,6 +996,19 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn show_place(&mut self, place: text_vars::Place) -> R<bool> {
+        if self.kind != KB_DOC_SCHEMATIC || self.place == place {
+            return Ok(false);
+        }
+        self.place = place;
+        if !self.placed.get() {
+            return Ok(false);
+        }
+        self.refresh().map(|()| true)
+    }
+    fn sheets_mark(&self) -> u64 {
+        self.looks.sheets
     }
     fn reread_project(&mut self) -> R<()> {
         self.layout = None;
@@ -1188,6 +1207,7 @@ impl Session for Doc {
         doc.page = self.page.clone();
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
+        doc.place = self.place.clone();
         doc.fonts = self.fonts.clone();
         doc.looks = self.looks.clone();
         Reader { base: self.rev, unsaved: false, changes: vec![], doc }
@@ -1195,9 +1215,10 @@ impl Session for Doc {
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev || doc.here != self.here {
+        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place {
             return None;
         }
+        self.placed.set(doc.placed.get());
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;
@@ -1320,6 +1341,9 @@ impl Session for Doc {
     }
     fn revision(&self) -> u64 {
         self.rev
+    }
+    fn all_copper_pieces(&mut self) -> R<cleanup::Copper> {
+        Doc::copper_pieces(self)
     }
     fn lines(&mut self) -> R<Vec<bulk::Line>> {
         Doc::lines(self)
@@ -1869,7 +1893,7 @@ fn real_sheets() {
 impl Document {
     /// Render a transient sheet without registering a second live editor or
     /// changing the selection, revision or history of the editable document.
-    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str) -> R<Scene> {
+    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str, place: text_vars::Place) -> R<Scene> {
         let a = library()?;
         let mut h = 0;
         status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
@@ -1877,6 +1901,7 @@ impl Document {
         doc.h = h;
         doc.folder = sheet.parent().unwrap_or(root).into();
         doc.project = sheet.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        doc.place = place;
         doc.assembly = Some((variant.into(), root.join(format!("{project}.kicad_pro"))));
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;

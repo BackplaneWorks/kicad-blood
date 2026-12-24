@@ -251,8 +251,8 @@ pub struct Document {
     /// What agents did through their server, and who lost a claim to the person, not yet told.
     news: Vec<Change>,
     displaced: Vec<String>,
-    /// How many of the person's own steps can be undone and redone.
-    steps: (u32, u32),
+    /// The person's own steps that can be undone and redone.
+    steps: steps::Steps,
 }
 
 // Blood revisions increase even on undo. A clean document requires every
@@ -408,6 +408,8 @@ trait Session {
     fn since(&mut self, revision: u64) -> Result<Vec<Change>, String>;
     fn refresh(&mut self) -> Result<(), String>;
     fn show_copy(&mut self, project: &str, path: &str) -> Result<bool, String>;
+    fn show_place(&mut self, place: Place) -> Result<bool, String>;
+    fn sheets_mark(&self) -> u64;
     fn reread_project(&mut self) -> Result<(), String>;
     fn show_classes(&mut self) -> Result<bool, String> {
         Ok(false)
@@ -458,6 +460,7 @@ trait Session {
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
+    fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
@@ -481,12 +484,21 @@ impl Document {
             engine,
             news: vec![],
             displaced: vec![],
-            steps: (0, 0),
+            steps: Default::default(),
         })
     }
     /// Whether the person has something to undo, and to redo.
     pub fn steps(&self) -> (bool, bool) {
-        (self.steps.0 > 0, self.steps.1 > 0)
+        (self.steps.last().is_some(), self.steps.next(0).is_some())
+    }
+    pub fn history(&self) -> &steps::Steps {
+        &self.steps
+    }
+    /// Takes back the last step as if it had never been.
+    pub fn take_back(&mut self) -> Result<(), String> {
+        self.undo()?;
+        self.steps.forget();
+        Ok(())
     }
     /// Resolve an editable top-level UUID or an unambiguous reference.
     pub fn find(&mut self, address: &str) -> Result<u64, String> {
@@ -735,6 +747,15 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
     }
+    /// Tells the texts of a sheet what page it is and where. True when the scene has to be read again.
+    pub fn show_place(&mut self, place: Place) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.show_place(place)
+    }
+    /// A number that changes when a sheet symbol of a schematic does.
+    pub fn sheets_mark(&self) -> u64 {
+        self.engine.sheets_mark()
+    }
     /// Gives the wires of a schematic the colours of their net classes as they are now. True when
     /// the scene has to be read again.
     pub fn show_classes(&mut self) -> Result<bool, String> {
@@ -848,18 +869,22 @@ impl Document {
         }
         self.saved.record(id, step, revision);
         if actor == Actor::Person && revision != before {
-            let (undo, redo) = self.steps;
-            self.steps = match step {
-                Step::Edit => (undo + 1, 0),
-                Step::Undo => (undo.saturating_sub(1), redo + 1),
-                Step::Redo => (undo + 1, redo.saturating_sub(1)),
-            };
+            match step {
+                Step::Edit => self.steps.edit(),
+                Step::Undo => self.steps.undo(),
+                Step::Redo => self.steps.redo(),
+            }
         }
         agents::ring();
         Ok(result)
     }
 
     /// Every item of a board, those of footprints left out.
+    /// The copper and what touches what, for cleaning it up.
+    pub fn copper(&mut self) -> Result<cleanup::Copper, String> {
+        let _turn = self.turn()?;
+        self.engine.all_copper_pieces()
+    }
     pub fn lines(&mut self) -> Result<Vec<Line>, String> {
         let _turn = self.turn()?;
         self.engine.lines()
@@ -962,6 +987,7 @@ impl Document {
 
 pub mod agents;
 mod annotate;
+pub mod steps;
 mod blood;
 pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, Unrouted};
 mod checks;
@@ -971,11 +997,12 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
+pub(crate) use blood::cleanup;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
-pub(crate) use blood::{text_vars::{expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, expand as expand_text, of_project}, clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

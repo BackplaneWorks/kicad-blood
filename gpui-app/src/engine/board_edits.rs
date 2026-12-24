@@ -616,6 +616,7 @@ impl Doc {
                 batch.put.push(shape.node(layer, fresh()));
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
+            Edit::CleanUp { gone, grown } if board => batch = self.tidy_batch(gone, grown)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height } if board => {
                 self.known_layer(layer)?;

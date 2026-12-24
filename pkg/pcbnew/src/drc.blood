@@ -699,6 +699,8 @@ pub struct Run {
     drawing_only: bool = false
     outline_edit: bool = false
     fixed_edges: bool = false
+    fixed_keepouts: bool = false
+    moved_route: u64 = NONE
     sliver_layers: u64 = NONE
     sliver_area: Option<pcbnew.geom.Box2> = .None
     /// The change with the largest rule distance around it.
@@ -769,6 +771,7 @@ pub fn stale(run: Run, s: State, b: pcbnew.board.Board, v: Violation) -> bool {
             return live(run, b, v.items[1])
         }
     }
+    if run.fixed_keepouts && k == "items_not_allowed" { return check_keepout(run,b,i) }
     if v.items.len() == 1 { return near(run, b, i) }
     if k == "copper_edge_clearance" || k == "silk_edge_clearance" { return near(run, b, v.items[1]) }
     if k == "track_not_centered_on_via" || k == "track_on_post_machined_layer" { return near(run, b, i) || near(run, b, v.items[1]) }
@@ -846,10 +849,14 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
         run.outline_edit = true
     }
     run.whole = false
-    // A contact-preserving route refit changes neither the board outline
-    // nor the edge rules on stationary geometry. Keep those findings even
-    // when a board-sized zone overlaps the edited route's search box.
-    run.fixed_edges = c.contacts_unchanged && c.translation_only && !s.spatial && !c.removed_area
+    // Unchanged copper and silk keep their edge markers when only the
+    // translated item can change clearance. Castellated holes exempt nearby
+    // tracks, and a footprint can own both holes and outline geometry.
+    if c.translation_only && !run.outline_edit && !s.spatial && !c.removed_area && c.items.len() == 1 {
+        let i = c.items[0]
+        let local = c.contacts_unchanged || (!pcbnew.rules.has_rules(s.rules,.Edge) && !pcbnew.rules.has_rules(s.rules,.Silk))
+        run.fixed_edges = local && b.items[i].kind != .Footprint && !s.teeth.contains(i)
+    }
     let words = (b.items.len() + 63) / 64
     run.hot = Vec.with_capacity(words)
     for _ in 0..words { run.hot.push(0) }
@@ -875,6 +882,12 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
     for i in c.items {
         if !run.outline_edit && !independent_drawing(b.items[i]) { drawing = false }
     }
+    // Built-in keepouts depend only on the item and rule area geometries.
+    // Footprints can own zones and custom rules may use other items.
+    run.fixed_keepouts = c.translation_only && !c.removed_area && !pcbnew.rules.has_rules(s.rules, .Disallow)
+    if run.fixed_keepouts && c.items.len() == 1 && b.items[c.items[0]].kind is .Track | .Via | .Arc {
+        run.moved_route = c.items[0]
+    }
     let broad = c.removed_area
     let poured = false
     for i in c.items {
@@ -883,7 +896,10 @@ priv fn affected_items(s: State, b: pcbnew.board.Board, change: Option<Change>, 
         if it.kind == .Footprint { run.all_air = true }
         if it.net != 0 { run.air.insert(it.net, true) }
         area = pcbnew.geom.box_union(area, it.bb)
-        if it.kind is .Zone | .Footprint { broad = true }
+        if it.kind is .Zone | .Footprint {
+            run.fixed_keepouts = false
+            broad = true
+        }
         if it.kind == .Zone { poured = true }
         if drawing || it.fp == NONE { continue }
         if c.translation_only && c.items.len() == 1 && !c.removed_area && !s.spatial && local_pad(s, b, i, area) { continue }
@@ -1871,7 +1887,8 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
     let it = b.items[i]
     let o = b.items[j]
     let wire = it.kind is .Track | .Arc | .Via
-    if !wire && it.kind != .Pad && it.kind != .Shape { return }
+    let bars = pcbnew.board.is_barcode(b, i)
+    if !wire && !(it.kind is .Pad | .Shape) && !bars { return }
     let other_wire = o.kind is .Track | .Arc | .Via
     if o.kind is .Zone | .Footprint { return }
     if wire {
@@ -1887,10 +1904,10 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         if o.kind == .Pad && !precedes(b, i, j) { return }
         pad_meet(mut log, run, s, b, i, j, layer)
     } else {
-        if other_wire || (o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
+        if other_wire || (it.kind == .Shape && o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
         let ni = net_of(b, i)
         if ni != NONE && ni != 0 && ni == net_of(b, j) { return }
-        if o.kind == .Shape && !precedes(b, i, j) { return }
+        if (o.kind == .Shape || pcbnew.board.is_barcode(b, j)) && !precedes(b, i, j) { return }
         // KiCad drops half of these pairs: it leaves them to the text box, which never leads.
         if o.kind == .TextBox && !pcbnew.board.is_cell(b, j) && it.uuid > o.uuid { return }
         meet(mut log, run, s, b, i, j, layer)
@@ -2155,6 +2172,14 @@ priv fn hole_in_yard(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
     }
 }
 
+// Net propagation can make a stationary route hot. Built-in keepouts
+// use the authored spans, independent of net or conditional flashing.
+priv fn check_keepout(run: Run, b: pcbnew.board.Board, i: u64) -> bool {
+    if !run.fixed_keepouts { return true }
+    if run.moved_route != NONE { return run.moved_route == i }
+    live(run,b,i)
+}
+
 priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let r = s.rules
     let custom = pcbnew.rules.has_rules(r, .Disallow)
@@ -2167,6 +2192,7 @@ priv fn keepouts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
             let z = b.zones[it.sub]
             if z.rule_area && r.keepouts.contains(i) { continue }
         }
+        if !check_keepout(run,b,i) { continue }
         let wire = it.kind is .Track | .Arc
         let flag = pcbnew.rules.item_flag(b, i, false)
         let held = false

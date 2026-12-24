@@ -10,6 +10,8 @@ use ui::{Icon, icon};
 
 #[path = "arrange.rs"]
 mod arrange;
+#[path = "cleanup.rs"]
+mod cleanup;
 #[path = "text_graphics.rs"]
 mod text_graphics;
 #[path = "import_drawing.rs"]
@@ -19,6 +21,7 @@ mod import_drawing;
 pub(super) enum Kind {
     Tracks,
     Delete,
+    CleanUp,
     Layers,
     Move,
     Relative,
@@ -34,6 +37,7 @@ impl Kind {
     fn title(self) -> (&'static str, Icon, &'static str) {
         match self {
             Self::Tracks => ("Edit Tracks & Vias", Icon::RouteTrack, "Apply"),
+            Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -103,6 +107,7 @@ pub(super) struct Form {
     scroll: ScrollHandle,
     ground: arrange::Ground,
     ink: text_graphics::Ink,
+    tidy: cleanup::Tidy,
     brought: import_drawing::Brought,
 }
 
@@ -142,6 +147,7 @@ impl Form {
             scroll: ScrollHandle::new(),
             ground: Default::default(),
             ink: Default::default(),
+            tidy: Default::default(),
             brought: Default::default(),
         }
     }
@@ -223,6 +229,7 @@ impl Form {
                 self.one("On layer", "any", layers.iter().map(|l| l.0.clone()));
                 self.one("Locked items", "leave them", ["delete them too".into(), "delete only them".into()]);
             }
+            Kind::CleanUp => self.lay_out_cleanup(copper()),
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -350,6 +357,7 @@ impl Form {
                 let onto = if onto.is_empty() { String::new() } else { format!(". What is on {} stays there too", onto.join(", ")) };
                 Ok((Edit::SwapLayers { to }, format!("{} on these layers{onto}", counted(n, "item"))))
             }
+            Kind::CleanUp => self.tidy_edit(),
             _ => self.place(),
         }
     }
@@ -498,11 +506,12 @@ impl KicadBloodPane {
         // Only the changes to many look at the whole board.
         let lines = if kind.places() { vec![] } else { sheet.doc.lines()? };
         let nets: BTreeSet<String> = lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone()).collect();
-        let classes = if kind == Kind::Tracks { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
+        let classes = if matches!(kind, Kind::Tracks | Kind::CleanUp) { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
         // Front to back, as the layers panel has them.
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
         let layers: Vec<(String, bool)> = layers.into_iter().map(|l| (l.name.clone(), l.copper)).collect();
+        let tidy = if kind == Kind::CleanUp { cleanup::Tidy::read(&mut sheet.doc)? } else { Default::default() };
         let revision = sheet.doc.revision();
         let mut form = Form {
             lines,
@@ -511,9 +520,11 @@ impl KicadBloodPane {
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
             ground,
+            tidy,
             ..Form::new(kind, path, revision)
         };
         form.lay_out(&layers);
+        form.settle();
         self.bulk = Some(form);
         Ok(())
     }
@@ -585,13 +596,14 @@ impl KicadBloodPane {
         if sheet.doc.path() != path || sheet.doc.revision() != revision || sheet.doc.behind()? {
             return Err("The board changed meanwhile. Close this and open it again".into());
         }
-        if let Edit::Delete { ids } = &edit {
+        if let Edit::Delete { ids } | Edit::CleanUp { gone: ids, .. } = &edit {
             sheet.tools.selection.retain(|id| !ids.contains(id));
         }
         self.apply(&[edit])?;
         self.message = Some(match kind {
             Kind::Tracks => format!("{}. Run DRC", what.replace("will change", "changed")),
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
+            Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Layers if zones => "Layers swapped. B fills the zones that moved".into(),
             Kind::Layers => "Layers swapped".into(),
             Kind::Move => what.replacen("Moves", "Moved", 1),
@@ -604,6 +616,7 @@ impl KicadBloodPane {
 }
 
 pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -> impl IntoElement + use<> {
+    let preview = (form.kind == Kind::Import).then(|| form.import_preview(t, cx)).flatten();
     let click = |action| cx.listener(move |this, _: &MouseDownEvent, _, cx| {
         cx.stop_propagation();
         this.bulk_action(action, cx)
@@ -763,6 +776,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                     .child(title)
                     .child(div().min_w_0().truncate().text_color(t.dim()).child(form.path.file_name().unwrap_or_default().to_string_lossy().into_owned())),
             )
+            .children(preview)
             .child(rows)
             .child(
                 div()
