@@ -2,7 +2,10 @@ namespace pcbnew.drc
 
 const RIM_RUN: u64 = 8
 
+priv struct SurfaceRound { c: pcbnew.geom.P, r: i64, bow: u64 = NONE }
+
 priv struct Surface {
+    rounds: Vec<SurfaceRound> = []
     runs: Vec<pcbnew.geom.Box2> = []
     points: Vec<pcbnew.geom.P>
     holes: Vec<u64>
@@ -37,8 +40,34 @@ priv fn surface(s: State, b: pcbnew.board.Board) -> Surface {
     }
     for i in 0..b.items.len() {
         let it = b.items[i]
+        if it.kind == .Shape && pcbnew.board.has(it.layers,pcbnew.board.EDGE) {
+            let sh = b.shapes[it.sub]
+            if sh.form == .Circle { out.rounds.push(SurfaceRound { c:it.at,r:sh.radius }) }
+            if sh.form == .Rect && sh.radius > 0 {
+                let r = sh.radius
+                let lo = pcbnew.geom.pt(it.at.x+r,it.at.y+r)
+                let hi = pcbnew.geom.pt(it.end.x-r,it.end.y-r)
+                if lo.x <= hi.x && lo.y <= hi.y {
+                    out.rounds.push(SurfaceRound { c:lo,r })
+                    if lo != hi { out.rounds.push(SurfaceRound { c:hi,r }) }
+                    if lo.x != hi.x && lo.y != hi.y {
+                        out.rounds.push(SurfaceRound { c:pcbnew.geom.pt(lo.x,hi.y),r })
+                        out.rounds.push(SurfaceRound { c:pcbnew.geom.pt(hi.x,lo.y),r })
+                    }
+                }
+            }
+            if sh.form == .Arc && !it.shapes.is_empty() && it.shapes[0].span.len > 0 {
+                let id = b.geo.prims[it.shapes[0].span.first].bow
+                if id != NONE {
+                    let arc = b.geo.bows[id]
+                    out.rounds.push(SurfaceRound { c:arc.c,r:pcbnew.geom.round(arc.r),bow:id })
+                }
+            }
+        }
         if it.kind != .Pad || it.hr <= 0 || b.pads[it.sub].kind != .Unplated { continue }
         out.holes.push(i)
+        out.rounds.push(SurfaceRound { c:it.ha,r:it.hr })
+        if it.hb != it.ha { out.rounds.push(SurfaceRound { c:it.hb,r:it.hr }) }
         let a = pcbnew.polygon.point(it.ha.x, it.ha.y)
         let z = pcbnew.polygon.point(it.hb.x, it.hb.y)
         for p in pcbnew.polygon.capsule(a, z, pcbnew.polygon.outer_radius(it.hr, 128), 128) {
@@ -140,8 +169,61 @@ priv fn rim_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P)
     best
 }
 
-priv struct RouteEnd { item: u64 = NONE, at: pcbnew.geom.P, dist: f64 }
-priv struct SurfacePath { a: u64 = NONE, z: u64 = NONE, start: pcbnew.geom.P, finish: pcbnew.geom.P, dist: f64 }
+// A detour search visits chord vertices. A round conductor facing a
+// curved obstacle touches the line tangent to the actual circle instead.
+// VECTOR2I truncates each offset before translating it to board space.
+priv fn tangent_marker(b: pcbnew.board.Board, face: Surface, layer: u64, item: u64, via: pcbnew.geom.P, at: pcbnew.geom.P) -> pcbnew.geom.P {
+    let span = on_layer(b,item,layer)
+    if span.len != 1 { return at }
+    let q = b.geo.prims[span.first]
+    if q.r <= 0 || q.bow != NONE { return at }
+    let best = at
+    let error = pcbnew.geom.FAR
+    for k in q.first..q.first+q.len {
+        let p = b.geo.pts[k]
+        let r = q.r.to_f64()
+        if (pcbnew.geom.norm(at,p)-r).abs() > 2.0 { continue }
+        for edge in face.rounds {
+            let radius = edge.r.to_f64()
+            if radius <= 0.0 || (pcbnew.geom.norm(edge.c,via)-radius).abs() > 2.0+radius*0.00031 { continue }
+            let d = pcbnew.geom.round(pcbnew.geom.norm(edge.c,p)).to_f64()
+            if d <= radius { continue }
+            let offset = std.f64.asin(radius/d)
+            let angle = pcbnew.geom.angle_of(p,edge.c)
+            for sign in [-1.0f64,1.0] {
+                let t = angle + sign*offset
+                let u = t+sign*1.5707963267948966
+                let end = pcbnew.geom.pt(edge.c.x+(radius*u.cos()).to_i64(),edge.c.y+(radius*u.sin()).to_i64())
+                if edge.bow != NONE && !pcbnew.geom.swept(b.geo.bows[edge.bow],end) { continue }
+                let delta = pcbnew.geom.norm(end,via)
+                if delta >= error || delta > 2.0 + radius*0.06 { continue }
+                let candidate = pcbnew.geom.pt(p.x+(r*t.cos()).to_i64(),p.y+(r*t.sin()).to_i64())
+                if pcbnew.geom.norm(candidate,at) > 2.0 + 0.001*r { continue }
+                error = delta
+                best = candidate
+            }
+        }
+    }
+    best
+}
+
+// For a direct line between circular ends, KiCad resizes the original
+// centre vector once per end. Reprojecting already rounded rims can shift
+// a marker by a nanometre.
+priv fn surface_cap(g: pcbnew.geom.Geo, span: pcbnew.geom.Span, other: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    if span.len != 1 { return .None }
+    let q = g.prims[span.first]
+    if q.r <= 0 || q.bow != NONE || q.len == 0 || q.len > 2 { return .None }
+    let a = g.pts[q.first]
+    let z = g.pts[q.first+q.len-1]
+    if a == z { return .Some(a) }
+    let foot = pcbnew.parts.foot(a,z,other,false)
+    if foot == a || foot == z { return .Some(foot) }
+    .None
+}
+
+priv struct RouteEnd { origin: u64 = NONE, item: u64 = NONE, at: pcbnew.geom.P, dist: f64 }
+priv struct SurfacePath { first: u64 = NONE, last: u64 = NONE, a: u64 = NONE, z: u64 = NONE, start: pcbnew.geom.P, finish: pcbnew.geom.P, dist: f64 }
 
 // Equal-length routes occur at shared endpoints. Order conductors by
 // centre in board coordinates to make the result independent of file order.
@@ -265,6 +347,7 @@ priv fn detour(mut cache: SurfaceCache, mut best: SurfacePath, s: State, b: pcbn
         remaining.push(lower)
         points.push(k)
         nodes.push(cached_end(mut cache, s, b, face, left, layer, k, best.dist - lower))
+        nodes[nodes.len()-1].origin = k
         done.push(false)
     }
     while true {
@@ -279,14 +362,14 @@ priv fn detour(mut cache: SurfaceCache, mut best: SurfacePath, s: State, b: pcbn
         let u = face.points[points[index]]
         let end = cached_end(mut cache, s, b, face, right, layer, points[index], best.dist - d)
         if end.item != NONE {
-            best = SurfacePath { a: nodes[index].item, z: end.item, start: nodes[index].at, finish: end.at, dist: d + end.dist }
+            best = SurfacePath { a: nodes[index].item, z: end.item, start: nodes[index].at, finish: end.at, first: nodes[index].origin, last: points[index], dist: d + end.dist }
         }
         for j in 0..nodes.len() {
             if done[j] { continue }
             let v = face.points[points[j]]
             let alt = d + pcbnew.geom.norm(u, v)
             if alt < nodes[j].dist && alt + remaining[j] < best.dist && sight_line(mut cache, s, b, face, points[index], points[j]) {
-                nodes[j] = RouteEnd { item: nodes[index].item, at: nodes[index].at, dist: alt }
+                nodes[j] = RouteEnd { origin:nodes[index].origin, item: nodes[index].item, at: nodes[index].at, dist: alt }
             }
         }
     }
@@ -343,6 +426,10 @@ priv fn surface_path(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, f
             }
             best = SurfacePath { a: i, z: j, start: u.at, finish: v.at, dist: h.d }
             if best.dist == 0.0 { return best }
+            if surface_cap(b.geo,a,v.at) is .Some(p) && surface_cap(b.geo,z,u.at) is .Some(q) {
+                best.start = pcbnew.geom.add(p,pcbnew.parts.resized(pcbnew.geom.sub(q,p),b.geo.prims[a.first].r))
+                best.finish = pcbnew.geom.add(q,pcbnew.parts.resized(pcbnew.geom.sub(p,q),b.geo.prims[z.first].r))
+            }
         }
     }
     if blocked < best.dist { detour(mut cache, mut best, s, b, face, left, right, layer) }
@@ -425,7 +512,12 @@ priv fn search_surface(mut cache: SurfaceCache, mut log: Vec<Violation>, s: Stat
                 seen.insert(key, true)
                 // Solve traces back from the higher net code. Its first
                 // copper connection is the marker, even on a detour.
-                let at = if x != 0 && b.nets[x].declaration > b.nets[y].declaration { path.start } else { path.finish }
+                let reversed = x != 0 && b.nets[x].declaration > b.nets[y].declaration
+                let at = if reversed { path.start } else { path.finish }
+                let corner = if reversed { path.first } else { path.last }
+                if corner != NONE {
+                    at = tangent_marker(b,face,layer,if reversed { path.a } else { path.z },face.points[corner],at)
+                }
                 let v = both("creepage", path.a, path.z, at, layer)
                 v.actual = pcbnew.geom.round(path.dist)
                 v.limit = minimum
