@@ -465,6 +465,8 @@ trait Session {
     fn counting(&mut self, path: &Path) -> Result<statistics::Counting, String>;
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String>;
+    fn looks(&mut self, id: u64) -> Result<(Vec<pads::Look>, bool), String>;
+    fn pad_at(&mut self, at: XY, tolerance: f64, layer: &str) -> Result<Option<(u64, usize)>, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
@@ -984,6 +986,16 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.all_copper_pieces()
     }
+    /// The pads of a footprint, in the order of the file, and whether it is on the back.
+    pub fn looks(&mut self, id: u64) -> Result<(Vec<pads::Look>, bool), String> {
+        let _turn = self.turn()?;
+        self.engine.looks(id)
+    }
+    /// The footprint whose pad is here, and which of its pads it is. One on `layer` comes first.
+    pub fn pad_at(&mut self, at: XY, tolerance: f64, layer: &str) -> Result<Option<(u64, usize)>, String> {
+        let _turn = self.turn()?;
+        self.engine.pad_at(at, tolerance, layer)
+    }
     /// The pads and vias that can have teardrops.
     pub fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String> {
         let _turn = self.turn()?;
@@ -1152,7 +1164,7 @@ pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub(crate) use blood::look::{picked, symbol_hatch};
 pub(crate) use blood::cleanup;
-pub use blood::{statistics, teardrops};
+pub use blood::{pads, statistics, teardrops};
 pub(crate) use blood::look::pattern as net_pattern;
 /// The nets that a bus of this name has by itself, without aliases.
 pub(crate) fn bus_members(name: &str) -> Vec<String> {
