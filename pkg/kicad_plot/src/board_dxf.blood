@@ -21,9 +21,63 @@ pub fn BoardPlot.dxf_table(b: BoardPlot, layers: [u64]) -> Vec<DxfLayer> {
 
 fn is_joined(layer: u64) -> bool { is_copper(layer) || layer == F_MASK || layer == B_MASK || layer == F_PASTE || layer == B_PASTE }
 
+/// The outlines of a layer, with the parts drawn for them.
+pub struct DxfOutlines { priv set: PolySet, priv drew: Vec<u64> }
+
+/// The outlines the files of `runs` need, by layer, worked out side by side for `dxf` to take.
+pub fn BoardPlot.dxf_outlines(mut b: BoardPlot, runs: [Vec<u64>], contours: bool) -> Map<u64, DxfOutlines> needs { std.tasks.Tasks } fails { Unsupported } {
+    let layers: Vec<u64> = []
+    let sets: Vec<PolySet> = []
+    let drew: Vec<Vec<u64>> = []
+    for run in runs {
+        for layer in run {
+            if !(contours || is_joined(layer)) || b.clips(layer) || b.is_webbed(layer) || layers.contains(layer) { continue }
+            b.drew = []
+            for _ in 0..b.parts.len() { b.drew.push(false) }
+            layers.push(layer)
+            sets.push(b.everything(layer)?)
+            let own: Vec<u64> = []
+            for k in 0..b.parts.len() { if b.drew[k] { own.push(k) } }
+            drew.push(own)
+        }
+    }
+    let out: Map<u64, DxfOutlines> = Map.new()
+    let k: u64 = 0
+    let joined = all_simplified(move sets)
+    for set in move joined {
+        out.insert(layers[k], DxfOutlines { set: move set, drew: drew[k].clone() })
+        k += 1
+    }
+    out
+}
+
+fn BoardPlot.clips(b: BoardPlot, layer: u64) -> bool { b.o.clip_silk && (layer == F_SILK || layer == B_SILK) }
+
+// Whether a layer is solder mask with a least width.
+fn BoardPlot.is_webbed(b: BoardPlot, layer: u64) -> bool { (layer == F_MASK || layer == B_MASK) && b.least_mask > 0 }
+
+// The areas of a layer, not joined yet. Outlines are of everything: KiCad heeds no wish to leave
+// out or mark parts and their texts here.
+fn BoardPlot.everything(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupported } {
+    let (refs, values, hide, sketch, cross) = (b.o.refs, b.o.values, b.o.hide_dnp, b.o.sketch_dnp, b.o.cross_dnp)
+    b.o.refs = true
+    b.o.values = true
+    b.o.hide_dnp = false
+    b.o.sketch_dnp = false
+    b.o.cross_dnp = false
+    let set = if b.is_webbed(layer) { b.layer_polys(layer, false)? } else { b.contours(layer)? }
+    b.o.refs = refs
+    b.o.values = values
+    b.o.hide_dnp = hide
+    b.o.sketch_dnp = sketch
+    b.o.cross_dnp = cross
+    set
+}
+
 /// Draws layers for one file, the drawing sheet first when the board has one, on no layer.
-/// `merged` puts all of them on the first, as a file with common layers has them.
-pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64) -> Vec<DxfLayer> fails { Unsupported } {
+/// `merged` puts all of them on the first, as a file with common layers has them. Outlines are taken
+/// from `ready` where it has them.
+pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64, ready: Map<u64, DxfOutlines>) -> Vec<DxfLayer> fails { Unsupported } {
     let out: Vec<DxfLayer> = []
     if b.o.frame {
         // Without layers to draw, a page is its frame.
@@ -51,25 +105,17 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
             on = only(layer)
         }
         on = on.with(only(layer))
-        let clipped = b.o.clip_silk && (layer == F_SILK || layer == B_SILK)
+        let clipped = b.clips(layer)
         if (contours || is_joined(layer)) && !clipped {
-            // Outlines are of everything: KiCad heeds no wish to leave out or mark parts and their texts here.
-            let (refs, values, hide, sketch, cross) = (b.o.refs, b.o.values, b.o.hide_dnp, b.o.sketch_dnp, b.o.cross_dnp)
-            b.o.refs = true
-            b.o.values = true
-            b.o.hide_dnp = false
-            b.o.sketch_dnp = false
-            b.o.cross_dnp = false
-            let set = b.contours(layer)?
-            b.o.refs = refs
-            b.o.values = values
-            b.o.hide_dnp = hide
-            b.o.sketch_dnp = sketch
-            b.o.cross_dnp = cross
-            for poly in set.polys { for ring in poly { c.chain(ring.clone(), false, 0) } }
+            if ready.get_view(layer) is .Some(known) {
+                for k in known.drew { b.drew[k] = true }
+                c.outlines(known.set)
+            } else {
+                let set = b.everything(layer)?
+                c.outlines(if b.is_webbed(layer) { set } else { set.simplified() })
+            }
             // Paste has the drill marks of the page alone, and so has a mask with a least width.
-            let webbed = (layer == F_MASK || layer == B_MASK) && b.least_mask > 0
-            if layer != F_PASTE && layer != B_PASTE && !webbed { b.hole_marks(mut c, layer) }
+            if layer != F_PASTE && layer != B_PASTE && !b.is_webbed(layer) { b.hole_marks(mut c, layer) }
         } else if clipped {
             let drawn = b.fresh()
             b.layer(mut drawn, layer)?
@@ -80,7 +126,9 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
         b.last_marks(mut c, on)
         c.view = view
         let first = if merged { run[0] } else { layer }
-        out.push(DxfLayer { name: b.title_of(first), color: b.theme.of(first), canvas: c.clone() })
+        let done = b.fresh()
+        std.mem.swap(mut done, mut c)
+        out.push(DxfLayer { name: b.title_of(first), color: b.theme.of(first), canvas: move done })
     }
     move out
 }
@@ -305,7 +353,6 @@ fn BoardPlot.part_words(mut b: BoardPlot, k: u64, layer: u64, mut out: PolySet) 
 
 // All of a layer, joined.
 fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupported } {
-    if (layer == F_MASK || layer == B_MASK) && b.least_mask > 0 { return b.layer_polys(layer, false)? }
     let out = PolySet.new()
     for x in 0..b.drawings.len() {
         let t = b.drawings[x]
@@ -350,7 +397,7 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
         b.zone(mut c, t.node, layer)?
         b.areas(c, mut out)?
     }
-    (move out).simplified()
+    out
 }
 
 // The area of a pad, with the margins of solder mask and paste.
