@@ -25,12 +25,22 @@ pub fn together<T>(change: impl FnOnce() -> T) -> T {
     change()
 }
 
+#[derive(Debug)]
+struct Entry {
+    // Shared by all files in one user action.
+    step: u64,
+    // Current group identity in this document's Blood history.
+    revision: u64,
+    // Global order in which the entry reached its current stack.
+    order: u64,
+}
+
 /// Those of one file.
 #[derive(Debug, Default)]
 pub struct Steps {
-    done: Vec<u64>,
+    done: Vec<Entry>,
     /// Taken back: the step, and when.
-    undone: Vec<(u64, u64)>,
+    undone: Vec<Entry>,
     /// When the last new one was made.
     edited: u64,
     // Only Page Settings restores the visible sheet on undo and redo.
@@ -50,39 +60,59 @@ impl Steps {
         self.pages.get(&step).map(String::as_str)
     }
 
-    pub(super) fn edit(&mut self) {
+    pub(super) fn edit(&mut self, revision: u64) {
         self.edited = SAME.get().unwrap_or_else(next);
-        self.done.push(self.edited);
+        self.done.push(Entry {
+            step: self.edited,
+            revision,
+            order: self.edited,
+        });
         self.clear_redo();
     }
+
     pub(super) fn clear_redo(&mut self) {
-        for (step, _) in self.undone.drain(..) {
-            self.pages.remove(&step);
+        for entry in self.undone.drain(..) {
+            self.pages.remove(&entry.step);
         }
     }
-    pub(super) fn undo(&mut self) {
-        if let Some(step) = self.done.pop() {
-            self.undone.push((step, next()));
-        }
-    }
-    pub(super) fn redo(&mut self) {
-        if let Some((step, _)) = self.undone.pop() {
-            self.done.push(step);
-        }
+
+    /// Agent replay can take a dependent personal edit from the middle of
+    /// either stack. Never substitute a newer unrelated step for a missing one.
+    pub(super) fn replay(&mut self, redo: bool, previous: u64, revision: u64) {
+        let (from, to) = if redo {
+            (&mut self.undone, &mut self.done)
+        } else {
+            (&mut self.done, &mut self.undone)
+        };
+        let Some(i) = from
+            .iter()
+            .rposition(|e| previous == 0 || e.revision == previous)
+        else {
+            return;
+        };
+        let entry = from.remove(i);
+        to.push(Entry {
+            step: entry.step,
+            revision,
+            order: next(),
+        });
     }
     /// The step taken back last never was: the change it belonged to was refused.
     pub(super) fn forget(&mut self) {
-        if let Some((step, _)) = self.undone.pop() {
-            self.pages.remove(&step);
+        if let Some(entry) = self.undone.pop() {
+            self.pages.remove(&entry.step);
         }
     }
     /// The step to undo next.
     pub fn last(&self) -> Option<u64> {
-        self.done.last().copied()
+        self.done.last().map(|e| e.step)
     }
     /// The step to redo next, unless something new was done after it was taken back.
     pub fn next(&self, edited: u64) -> Option<u64> {
-        self.undone.last().filter(|u| u.1 > edited).map(|u| u.0)
+        self.undone
+            .last()
+            .filter(|u| u.order > edited)
+            .map(|u| u.step)
     }
     /// The step that undo or redo would take in this file alone.
     pub fn at(&self, redo: bool) -> Option<u64> {
@@ -96,10 +126,17 @@ impl Steps {
 /// The step to undo, or to redo, of these files as a whole.
 pub fn due<'a>(files: impl Iterator<Item = &'a Steps> + Clone, redo: bool) -> Option<u64> {
     if !redo {
-        return files.filter_map(Steps::last).max();
+        return files
+            .filter_map(|s| s.done.last())
+            .max_by_key(|e| e.order)
+            .map(|e| e.step);
     }
     let edited = files.clone().map(Steps::edited).max()?;
-    files.filter_map(|s| s.next(edited)).min()
+    files
+        .filter_map(|s| s.undone.last())
+        .filter(|e| e.order > edited)
+        .max_by_key(|e| e.order)
+        .map(|e| e.step)
 }
 
 #[cfg(test)]
@@ -109,29 +146,29 @@ mod tests {
     #[test]
     fn files_have_one_order() {
         let (mut a, mut b) = (Steps::default(), Steps::default());
-        a.edit();
+        a.edit(0);
         together(|| {
-            a.edit();
-            b.edit();
+            a.edit(0);
+            b.edit(0);
         });
-        b.edit();
+        b.edit(0);
         let at = |a: &Steps, b: &Steps, redo| due([a, b].into_iter(), redo);
         // The last one is on b alone, the one before on both.
         assert!(at(&a, &b, false) == b.last() && a.last() < b.last());
-        b.undo();
+        b.replay(false, 0, 0);
         assert!(at(&a, &b, false) == a.last() && a.last() == b.last());
         let both = a.last();
-        a.undo();
-        b.undo();
+        a.replay(false, 0, 0);
+        b.replay(false, 0, 0);
         assert_eq!(at(&a, &b, true), both);
         assert!(at(&a, &b, false) == a.last() && b.last().is_none());
-        a.redo();
-        b.redo();
+        a.replay(true, 0, 0);
+        b.replay(true, 0, 0);
         assert!(at(&a, &b, true).is_some_and(|s| Some(s) > both));
         // Something new on a: what was taken back on b is gone.
-        a.edit();
+        a.edit(0);
         assert_eq!(at(&a, &b, true), None);
-        a.undo();
+        a.replay(false, 0, 0);
         assert_eq!(at(&a, &b, true), a.next(0));
     }
 }
@@ -139,15 +176,36 @@ mod tests {
 #[test]
 fn page_target_survives_redo_but_not_branching() {
     let mut s = Steps::default();
-    s.edit();
+    s.edit(0);
     let first = s.last().unwrap();
     s.pages.insert(first, "/copy4".into());
-    s.undo();
+    s.replay(false, 0, 0);
     assert_eq!(s.page_instance(s.at(true).unwrap()), Some("/copy4"));
-    s.redo();
+    s.replay(true, 0, 0);
     assert_eq!(s.page_instance(s.last().unwrap()), Some("/copy4"));
-    s.undo();
-    s.edit();
+    s.replay(false, 0, 0);
+    s.edit(0);
     assert_eq!(s.page_instance(first), None);
     assert_eq!(s.page_instance(s.last().unwrap()), None);
+}
+
+#[test]
+fn replay_order_across_sheets_follows_the_stack_not_the_original_edit_time() {
+    let (mut a, mut b) = (Steps::default(), Steps::default());
+    a.edit(1);
+    let first = a.last();
+    b.edit(1);
+    let second = b.last();
+    a.edit(2);
+    let third = a.last();
+    a.replay(false, 1, 3);
+    assert_eq!(a.last(), third);
+    b.replay(false, 1, 2);
+    assert_eq!(due([&a, &b].into_iter(), true), second);
+    b.replay(true, 2, 3);
+    assert_eq!(due([&a, &b].into_iter(), false), second);
+    a.replay(true, 3, 4);
+    assert_eq!(due([&a, &b].into_iter(), false), first);
+    a.replay(false, 4, 5);
+    assert_eq!(a.last(), third);
 }

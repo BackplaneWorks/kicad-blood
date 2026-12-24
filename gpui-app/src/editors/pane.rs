@@ -335,7 +335,7 @@ impl Sheet {
             self.refresh()?;
         }
         for c in news.into_iter().filter(|c| !c.actor.is_empty()) {
-            let op = if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
+            let op = if c.redo { "redo" } else if c.undo { "undo" } else if c.label.is_empty() { "edit" } else { &c.label };
             self.shared.record(&c.actor, op, c.ids);
             self.shared.mark(&c.actor, c.area);
         }

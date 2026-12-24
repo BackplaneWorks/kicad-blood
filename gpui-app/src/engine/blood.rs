@@ -1244,7 +1244,7 @@ impl Session for Doc {
         Ok(info.dirty != 0)
     }
     fn since(&mut self, revision: u64) -> R<Vec<Change>> {
-        let log = self.changes(revision, 0)?;
+        let log = self.changes(revision, 4096)?;
         let mut changes = Vec::new();
         for c in log["changes"].as_array().into_iter().flatten() {
             let ids = ["created", "modified", "deleted"]
@@ -1258,6 +1258,9 @@ impl Session for Doc {
                 actor: c["actor"].as_str().unwrap_or_default().into(),
                 label: c["label"].as_str().unwrap_or_default().into(),
                 undo: c["undo"] == true,
+                replay_of: c["replay_of"].as_u64().unwrap_or(0),
+                redo: c["redo"] == true,
+                redo_cleared: c["redo_cleared"] == true,
                 ids,
                 area: (|| Some([side("x0")?, side("y0")?, side("x1")?, side("y1")?]))(),
             });
