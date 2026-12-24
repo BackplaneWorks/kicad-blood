@@ -81,3 +81,9 @@ gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targ
 - KiCad Blood in src/window.rs adds paint_path_zoomed using the existing scale_moved copy to transform cached triangles during zoom while keeping clipping in window coordinates.
 - On Linux, `src/scene.rs` shares logical path vertices across projections with copy-on-write storage. `src/platform/blade/blade_renderer.rs` applies the offset and scale during vertex packing. Path bounds and clipping stay in physical screen coordinates. Other backends keep their existing vertex layout.
 - Linux paths submitted consecutively under the same clip share a bounds-tree entry after the first path. Stable sorting retains source order. Blade resolves the union once even for equal orders, since these paths can overlap. Explicit non-overlapping paint layers keep their original order.
+
+- `src/platform/blade/kept_vertices.rs` (Linux only): vertices of a path that is painted a second time stay on the GPU, in pages of 16 MB,
+  up to 512 MB; what does not fit is sent each frame as before. Each path is one draw whose instance is its index, and the vertex shader
+  places it (`PathRasterizationPath::offset`, `scale`), where the CPU moved and sent every vertex of the plot again each frame. An entry is
+  named by its `Arc` and holds a `Weak`, so vertices go once the client drops them. The Metal and DirectX renderers still send all of them.
+  With `KB_PROFILE_GPU` set, each frame that sends some says how many.
