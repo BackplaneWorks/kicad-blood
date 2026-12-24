@@ -16,6 +16,8 @@ priv struct Extras {
     chained: Map<str, str>
     /// Library symbols that variants show instead, by library id.
     others: Map<str, LibCopy>
+    /// Numbered pads of each part's resolved footprint, by reference.
+    fp_pads: Map<str, Set<str>>
 }
 
 /// The flags of a sheet symbol and of those above it, for the sheet they show.
@@ -452,6 +454,13 @@ priv fn left_off(model: eeschema.erc.Model, more: Extras, part: Part) -> bool {
     match facts.placed.lookup(sym.id) { .Some(p) => !p.on_board, .None => false }
 }
 
+priv fn mapped_node(more: Extras, ref_des: str, pin: str) -> bool {
+    match more.fp_pads.get_view(ref_des) {
+        .Some(pads) => pads.contains(pin)
+        .None => true
+    }
+}
+
 priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
     let d = doc("nets", [])
     let given = directive_classes(model, more)
@@ -466,7 +475,7 @@ priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
         let extra = given.lookup(r.component) ?? []
         if more.chained.lookup(r.name) is .Some(c) { extra.push(c) }
         let left: u64 = 0
-        for p in r.nodes { if !absent.contains(p.ref_des) { left += 1 } }
+        for p in r.nodes { if !absent.contains(p.ref_des) && mapped_node(more, p.ref_des, p.pin) { left += 1 } }
         // A net without pins is not listed, yet has its number.
         code += 1
         if left == 0 { continue }
@@ -474,7 +483,7 @@ priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
         let name = if sexpr { r.name.clone() } else { shown.clone() }
         let n = doc("net", [("code", "$code"), ("name", name), ("class", more.classes.class_names(shown, extra))])
         for p in r.nodes {
-            if absent.contains(p.ref_des) { continue }
+            if absent.contains(p.ref_des) || !mapped_node(more, p.ref_des, p.pin) { continue }
             let node = doc("node", [("ref", p.ref_des.clone()), ("pin", p.pin.clone())])
             if p.pin_fn.is_empty() && p.stacked { node.attrs.push(("pinfunction", p.pin.clone())) }
             if !p.pin_fn.is_empty() { node.attrs.push(("pinfunction", "${p.pin_fn}_${p.pin}")) }
@@ -600,11 +609,30 @@ priv fn read_locations(path: str, home: eeschema.erc.LibraryHome, folder: str, d
     }
 }
 
+/// Numbered pads in a `.kicad_mod` footprint file.
+priv fn footprint_pads(mod_text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let nodes = kicad_sexpr.parse(mod_text) ?? []
+    if nodes.is_empty() || !nodes[0].list { return out }
+    let j: u64 = 2
+    while j < nodes[0].after {
+        if nodes[j].list && j + 2 < nodes[j].after && !nodes[j + 1].list && !nodes[j + 2].list {
+            if mod_text[nodes[j + 1].start..nodes[j + 1].end] == "pad" {
+                let num = kicad_sexpr.unquote(mod_text[nodes[j + 2].start..nodes[j + 2].end].clone())
+                if !num.is_empty() { let _ = out.insert(move num) }
+            }
+        }
+        j = nodes[j].after
+    }
+    out
+}
+
 priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, home: Option<eeschema.erc.LibraryHome>, path: str, pro: str, texts: Map<str, str>) -> Extras
     needs { std.sys.Fs } fails { kicad_plot.Unsupported }
 {
     let more = Extras {
         facts: Map.new(), libraries: Map.new(), text_vars: [], variants: [], chained: Map.new(), others: Map.new(),
+        fp_pads: Map.new(),
         classes: kicad_plot.read_drawing(pro) catch { _ => fail kicad_plot.Unsupported { what: "project file" } },
     }
     for sh in model.sheets {
@@ -653,6 +681,34 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
     }
     read_locations("$folder/sym-lib-table", h, folder, 0, mut more.libraries)
     if !h.config.is_empty() { read_locations("${h.config}/sym-lib-table", h, folder, 0, mut more.libraries) }
+    let fp_libs: Map<str, str> = Map.new()
+    if !pro.is_empty() { read_locations("$folder/fp-lib-table", h, folder, 0, mut fp_libs) }
+    if !h.config.is_empty() { read_locations("${h.config}/fp-lib-table", h, folder, 0, mut fp_libs) }
+    if !fp_libs.is_empty() {
+        let vars = h.vars.clone()
+        vars.insert("KIPRJMOD", folder.clone())
+        let cache: Map<str, Set<str>> = Map.new()
+        let checked: Set<str> = Set.new()
+        for sym in model.symbols {
+            if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.footprint.is_empty() || more.fp_pads.contains(sym.reference) { continue }
+            if checked.insert(sym.footprint.clone()) {
+                let (lib, fp_name) = split_lib_id(sym.footprint)
+                if !lib.is_empty() && !fp_name.is_empty() {
+                    if fp_libs.lookup(lib) is .Some(raw_uri) {
+                        let dir = kicad_cli.paths.portable(kicad_sexpr.expand(raw_uri, vars))
+                        let mod_path = if dir.ends_with("/") { "$dir$fp_name.kicad_mod" } else { "$dir/$fp_name.kicad_mod" }
+                        if (try std.sys.Fs.read_text(mod_path)).ok() is .Some(src) {
+                            let pads = footprint_pads(src)
+                            if !pads.is_empty() { cache.insert(sym.footprint.clone(), move pads) }
+                        }
+                    }
+                }
+            }
+            if cache.lookup(sym.footprint) is .Some(pads) {
+                more.fp_pads.insert(sym.reference.clone(), pads.clone())
+            }
+        }
+    }
     more
 }
 
@@ -667,5 +723,49 @@ priv fn migrate_symbols(mut model: eeschema.erc.Model, home: Option<eeschema.erc
         if !old { continue }
         let sym = model.symbols[i].clone()
         model.symbols[i].fields = eeschema.sim.migrated_fields(folder, vars, sym.fields, sym.reference, sym.all_pins)
+    }
+}
+
+test "netlist omits unmapped pins when resolved footprint has numbered pads" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/p/L.pretty")?
+        std.sys.write_text("/p/fp-lib-table", r#"(fp_lib_table (version 7) (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/L.pretty")(options "")(descr "")))"#)?
+        std.sys.write_text("/p/L.pretty/OnePad.kicad_mod", "(footprint \"OnePad\" (version 20241229) (layer \"F.Cu\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))\n")?
+        std.sys.write_text("/p/L.pretty/NoNum.kicad_mod", "(footprint \"NoNum\" (version 20241229) (layer \"F.Cu\") (pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\")))\n")?
+        std.sys.write_text("/p/t.kicad_pro", "{\"meta\":{\"filename\":\"t.kicad_pro\",\"version\":1}}\n")?
+        let sch = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001")
+          (lib_symbols
+            (symbol "L:R" (in_bom yes) (on_board yes)
+              (property "Reference" "R" (at 0 0 0)) (property "Value" "R" (at 0 0 0)) (property "Footprint" "" (at 0 0 0)) (property "Datasheet" "" (at 0 0 0))
+              (symbol "R_1_1"
+                (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+                (pin passive line (at 0 -2.54 90) (length 1.27) (name "~") (number "2")))))
+          (symbol (lib_id "L:R") (at 100 100 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-4000-8000-000000000002")
+            (property "Reference" "R1" (at 100 100 0)) (property "Value" "10k" (at 100 100 0)) (property "Footprint" "L:OnePad" (at 100 100 0)) (property "Datasheet" "" (at 100 100 0))
+            (pin "1" (uuid "00000000-0000-4000-8000-000000000011")) (pin "2" (uuid "00000000-0000-4000-8000-000000000012"))
+            (instances (project "t" (path "/00000000-0000-4000-8000-000000000001" (reference "R1") (unit 1)))))
+          (symbol (lib_id "L:R") (at 120 100 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-4000-8000-000000000003")
+            (property "Reference" "R2" (at 120 100 0)) (property "Value" "10k" (at 120 100 0)) (property "Footprint" "L:NoNum" (at 120 100 0)) (property "Datasheet" "" (at 120 100 0))
+            (pin "1" (uuid "00000000-0000-4000-8000-000000000013")) (pin "2" (uuid "00000000-0000-4000-8000-000000000014"))
+            (instances (project "t" (path "/00000000-0000-4000-8000-000000000001" (reference "R2") (unit 1)))))
+          (symbol (lib_id "L:R") (at 140 100 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-4000-8000-000000000004")
+            (property "Reference" "R3" (at 140 100 0)) (property "Value" "10k" (at 140 100 0)) (property "Footprint" "Missing:FP" (at 140 100 0)) (property "Datasheet" "" (at 140 100 0))
+            (pin "1" (uuid "00000000-0000-4000-8000-000000000015")) (pin "2" (uuid "00000000-0000-4000-8000-000000000016"))
+            (instances (project "t" (path "/00000000-0000-4000-8000-000000000001" (reference "R3") (unit 1)))))
+          (wire (pts (xy 100 97.46) (xy 110 97.46)) (uuid "00000000-0000-4000-8000-000000000021"))
+          (wire (pts (xy 100 102.54) (xy 110 102.54)) (uuid "00000000-0000-4000-8000-000000000022"))
+          (label "A_NET1" (at 110 97.46 0) (uuid "00000000-0000-4000-8000-000000000031"))
+          (label "B_NET2" (at 110 102.54 0) (uuid "00000000-0000-4000-8000-000000000032"))
+          (wire (pts (xy 120 97.46) (xy 130 97.46)) (uuid "00000000-0000-4000-8000-000000000023"))
+          (label "C_NET3" (at 130 97.46 0) (uuid "00000000-0000-4000-8000-000000000033"))
+          (wire (pts (xy 140 97.46) (xy 150 97.46)) (uuid "00000000-0000-4000-8000-000000000024"))
+          (label "D_NET4" (at 150 97.46 0) (uuid "00000000-0000-4000-8000-000000000034")))"#
+        std.sys.write_text("/p/t.kicad_sch", sch)?
+        let out = export_netlist("/p/t.kicad_sch", "kicadsexpr", Map.new(), .None)?
+        assert out.contains("(name \"/A_NET1\")")
+        assert !out.contains("(name \"/B_NET2\")")
+        assert out.contains("(code \"3\")\n\t\t\t(name \"/C_NET3\")")
+        assert out.contains("(ref \"R2\")")
+        assert out.contains("(ref \"R3\")")
     }
 }
