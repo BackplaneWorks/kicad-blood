@@ -1,0 +1,586 @@
+/// The way SketchRoute finds: a search over a grid on all the layers the board
+/// routes on, with the board's own kinds of via, kept clear of everything by the
+/// board's rules, then pulled into runs at 0, 45 and 90 degrees. Pours of other
+/// nets are no obstacle: they are poured again round the new copper.
+namespace kicad_ipc
+
+/// Something a track of one net must keep away from: the least distance of a track's
+/// centre line and of a via's centre, by kind of via; -1 when it need not.
+priv struct Wall { prim: u64, layers: u64, track: i64, vias: Vec<i64> }
+
+/// A kind of via the board uses. `cost` is as a length of track.
+priv struct ViaKind { kind: pcbnew.board.ViaType, layers: u64, size: i64, drill: i64, cost: i64, in_pad: bool }
+
+@derive(Copy)
+priv struct Gap { a: u64, z: u64, from: pcbnew.geom.P, to: pcbnew.geom.P }
+
+@derive(Copy)
+priv struct Knot { at: pcbnew.geom.P, layer: u64, kind: u64 }
+
+/// What a search works on: the board with what was routed so far, and its rules.
+priv struct Bench {
+    b: pcbnew.board.Board
+    rules: pcbnew.rules.Rules
+    /// Copper layers tracks may run on, from the top.
+    layers: Vec<u64>
+    kinds: Vec<ViaKind>
+    keepouts: Vec<pcbnew.router.Segment>
+    guide: Vec<pcbnew.geom.P>
+    preferred: u64
+}
+
+priv struct Course { points: Vec<Knot>, width: i64 }
+
+/// KiCad's own: a dangling connection counts once per piece of the net.
+priv fn board_gaps(mut b: pcbnew.board.Board) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    provide { std.tasks.Tasks.Deterministic } {
+        // Without the project: no severity or exclusion there may hide a connection.
+        let s = pcbnew.drc.prepare(mut b, "", "")
+        let plan = pcbnew.drc.schedule(s, b, .None)
+        for j in plan.jobs {
+            if j.part != RATSNEST_JOB { continue }
+            for v in pcbnew.drc.execute(plan, s, b, j) {
+                if v.kind == "unconnected_items" && v.items.len() == 2 { out.push((v.items[0], v.items[1])) }
+            }
+        }
+    }
+    out
+}
+
+priv fn anchors(b: pcbnew.board.Board, i: u64) -> Vec<pcbnew.geom.P> {
+    let it = b.items[i]
+    if it.kind == .Pad { return [pcbnew.geom.add(it.at, pcbnew.geom.rotate(b.pads[it.sub].offset, it.deg))] }
+    if it.kind == .Track || it.kind == .Arc { return [it.at, it.end] }
+    [it.at]
+}
+
+/// The gap between two items at their nearest anchors; none when one is a pour.
+priv fn gap_between(b: pcbnew.board.Board, a: u64, z: u64) -> Option<Gap> {
+    if b.items[a].kind == .Zone || b.items[z].kind == .Zone { return .None }
+    let best: Option<Gap> = .None
+    let least = pcbnew.geom.FAR
+    for p in anchors(b, a) {
+        for q in anchors(b, z) {
+            let d = pcbnew.geom.norm(p, q)
+            if d < least { least = d; best = Option.Some(Gap { a, z, from: p, to: q }) }
+        }
+    }
+    best
+}
+
+/// Layers to route on and vias to use, as the board itself does it: a layer the stackup calls
+/// power, or an inner one with a pour and next to no track, is a plane and only vias pass.
+priv fn board_ways(b: pcbnew.board.Board, text: str, size: i64, drill: i64) -> (Vec<u64>, Vec<ViaKind>) {
+    let tracks: Map<u64, u64> = Map.new()
+    let (count, vias, micro) = (0u64, 0u64, false)
+    let poured: u64 = 0
+    let used: Map<str, u64> = Map.new()
+    let kinds: Vec<ViaKind> = []
+    let times: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Track || it.kind == .Arc {
+            count += 1
+            for l in 0u64..64 { if pcbnew.board.has(it.layers & pcbnew.board.ALL_CU, l) { tracks.insert(l, (tracks.lookup(l) ?? 0) + 1) } }
+        } else if it.kind == .Zone {
+            if !b.zones[it.sub].rule_area && it.net != 0 { poured |= it.layers }
+        } else if it.kind == .Via {
+            let v = b.vias[it.sub]
+            let layers = it.layers & pcbnew.board.ALL_CU
+            let key = "$layers ${it.width} ${v.drill} ${v.kind == .Micro}"
+            vias += 1
+            if v.kind == .Micro { micro = true }
+            if used.lookup(key) is .Some(k) { times[k] += 1; continue }
+            used.insert(key, kinds.len())
+            times.push(1)
+            kinds.push(ViaKind { kind: v.kind, layers, size: it.width, drill: v.drill, cost: 0, in_pad: v.kind == .Micro || v.filled })
+        }
+    }
+    let on: Vec<u64> = []
+    let all: Vec<u64> = []
+    for k in 0..b.copper {
+        let l = pcbnew.board.stack_layer(b, k)
+        all.push(l)
+        if text.contains("${quoted(pcbnew.board.layer_name(l))} power") { continue }
+        if k != 0 && k + 1 != b.copper && pcbnew.board.has(poured, l) && (tracks.lookup(l) ?? 0) * 50 < count { continue }
+        on.push(l)
+    }
+    if on.is_empty() { on = all.clone() }
+    // Of the sizes used often between two layers the largest, and the smallest for where no larger fits.
+    let pick: Vec<ViaKind> = []
+    let done: Set<u64> = Set.new()
+    for i in 0..kinds.len() {
+        if !done.insert(kinds[i].layers) { continue }
+        let (most, sum) = (0u64, 0u64)
+        for k in 0..kinds.len() { if kinds[k].layers == kinds[i].layers { most = std.num.max(most, times[k]); sum += times[k] } }
+        let large: Option<u64> = .None
+        let small: Option<u64> = .None
+        for k in 0..kinds.len() {
+            if kinds[k].layers != kinds[i].layers { continue }
+            if times[k] * 4 >= most && (large is .None || kinds[k].size > kinds[large ?? 0].size) { large = Option.Some(k) }
+            if times[k] >= 2 && (small is .None || kinds[k].size < kinds[small ?? 0].size) { small = Option.Some(k) }
+        }
+        let .Some(g) = large else { continue }
+        let v = kinds[g].clone()
+        let deep: i64 = -1
+        for l in all { if pcbnew.board.has(v.layers, l) { deep += 1 } }
+        v.cost = 1000000 + 400000 * deep
+        if micro && v.kind != .Micro { v.cost += (6000000.0 * (1.0 - sum.to_f64() / vias.to_f64())).to_i64() }
+        let usual = v.size
+        let dear = v.cost + 100000
+        pick.push(move v)
+        if small is .Some(k) {
+            if kinds[k].size < usual { let w = kinds[k].clone(); w.cost = dear; pick.push(move w) }
+        }
+    }
+    if pick.is_empty() && all.len() > 1 {
+        let layers: u64 = 0
+        for l in all { layers |= pcbnew.board.bit(l) }
+        pick.push(ViaKind { kind: .Through, layers, size, drill, cost: 1000000 + 400000 * (all.len().to_i64() - 1), in_pad: false })
+    }
+    (on, pick)
+}
+
+priv fn least(f: pcbnew.rules.Found) -> i64 { if f.severity == .Ignore { 0 } else { f.min ?? 0 } }
+
+/// A track or via of the net, put last in the board to ask its rules about. Gives its item.
+priv fn lay(mut w: Bench, net: u64, a: pcbnew.geom.P, z: pcbnew.geom.P, width: i64, layers: u64, via: Option<ViaKind>) -> u64 {
+    let id = w.b.geo.seg(a, z, (width + 1) / 2)
+    let (kind, sub, hr) = (pcbnew.board.Kind.Track, pcbnew.board.NONE, 0i64)
+    let hole = pcbnew.geom.Span {}
+    if via is .Some(v) {
+        kind = .Via
+        sub = w.b.vias.len()
+        w.b.vias.push(pcbnew.board.Via { kind: v.kind, drill: v.drill })
+        hr = (v.drill + 1) / 2
+        hole = pcbnew.geom.Span { first: w.b.geo.seg(a, a, hr), len: 1 }
+    }
+    w.b.items.push(pcbnew.board.Item {
+        kind, uuid: "", net, layers, at: a, end: z, mid: a, width, bb: w.b.geo.prims[id].bb, sub,
+        shapes: [pcbnew.board.LayerShape { mask: layers, span: pcbnew.geom.Span { first: id, len: 1 }, size: width }],
+        ha: a, hb: a, hole, hr,
+    })
+    w.rules.ties.push([])
+    w.b.items.len() - 1
+}
+
+/// Takes back what was laid from item n on.
+priv fn unlay(mut w: Bench, n: u64) {
+    while w.b.items.len() > n { let _ = try w.b.items.pop(); let _ = try w.rules.ties.pop() }
+}
+
+priv fn largest(w: Bench, k: pcbnew.rules.Ct, x: u64, y: u64, layers: u64) -> i64 {
+    let most: i64 = 0
+    for l in 0u64..64 {
+        if pcbnew.board.has(layers, l) { most = std.num.max(most, least(pcbnew.rules.find(w.rules, w.b, k, x, y, l))) }
+    }
+    most
+}
+
+/// The kinds of via the rules allow this net.
+priv fn allowed_kinds(mut w: Bench, net: u64, at: pcbnew.geom.P) -> Vec<ViaKind> {
+    let out: Vec<ViaKind> = []
+    for v in w.kinds.clone() {
+        let i = lay(mut w, net, at, at, v.size, v.layers, .Some(v.clone()))
+        if v.size >= largest(w, .ViaDiameter, i, pcbnew.rules.NONE, v.layers) && v.drill >= largest(w, .HoleSize, i, pcbnew.rules.NONE, v.layers)
+            && (v.size - v.drill) / 2 >= largest(w, .Annular, i, pcbnew.rules.NONE, v.layers) { out.push(v.clone()) }
+        unlay(mut w, i)
+    }
+    out
+}
+
+priv fn walls(mut w: Bench, net: u64, width: i64, kinds: Vec<ViaKind>, area: pcbnew.geom.Box2) -> Vec<Wall> {
+    let n = w.b.items.len()
+    let at = pcbnew.geom.pt((area.x0 + area.x1) / 2, (area.y0 + area.y1) / 2)
+    let all: u64 = 0
+    for l in w.layers { all |= pcbnew.board.bit(l) }
+    let track = lay(mut w, net, at, at, width, all, .None)
+    let probes: Vec<u64> = []
+    for v in kinds { probes.push(lay(mut w, net, at, at, v.size, v.layers, .Some(v))) }
+    let half = (width + 1) / 2
+    let edge = pcbnew.board.bit(pcbnew.board.EDGE) | pcbnew.board.bit(pcbnew.board.MARGIN)
+    let out: Vec<Wall> = []
+    for i in 0..n {
+        if !pcbnew.geom.box_hits(area, pcbnew.geom.box_grow(w.b.items[i].bb, 1000000)) { continue }
+        let it = w.b.items[i].clone()
+        if it.kind == .Zone {
+            let z = w.b.zones[it.sub]
+            if !z.rule_area || (!z.no_tracks && !z.no_vias) { continue }
+            let vias: Vec<i64> = []
+            for v in kinds { vias.push(if z.no_vias { (v.size + 1) / 2 } else { -1 }) }
+            for k in 0..z.area.len { out.push(Wall { prim: z.area.first + k, layers: it.layers & pcbnew.board.ALL_CU, track: if z.no_tracks { half } else { -1 }, vias: vias.clone() }) }
+            continue
+        }
+        let same = it.net == net
+        for s in it.shapes {
+            let rim = (s.mask & edge) != 0
+            let on = if rim { pcbnew.board.ALL_CU } else { s.mask & pcbnew.board.ALL_CU }
+            if on == 0 || s.span.len == 0 { continue }
+            let ct: pcbnew.rules.Ct = if rim { .Edge } else { .Clearance }
+            let far: i64 = -1
+            if rim || !same { far = half + largest(w, ct, track, i, if rim { pcbnew.board.bit(w.layers[0]) } else { on & all }) }
+            if !rim && (on & all) == 0 { far = -1 }
+            let vias: Vec<i64> = []
+            for k in 0..kinds.len() {
+                let v = kinds[k]
+                if !rim && same {
+                    // A drilled via stays out of a surface pad of its own net.
+                    let own = it.kind == .Pad && it.hr == 0 && !v.in_pad
+                    vias.push(if own { (v.size + 1) / 2 } else { -1 })
+                    continue
+                }
+                let near = if rim { pcbnew.board.bit(w.layers[0]) } else { on & v.layers }
+                if near == 0 { vias.push(-1); continue }
+                let need = (v.size + 1) / 2 + largest(w, ct, probes[k], i, near)
+                if !rim { need = std.num.max(need, (v.drill + 1) / 2 + largest(w, .HoleClearance, probes[k], i, near)) }
+                vias.push(need)
+            }
+            for k in 0..s.span.len { out.push(Wall { prim: s.span.first + k, layers: on, track: far, vias: vias.clone() }) }
+        }
+        if it.hr > 0 {
+            let on = if it.kind == .Pad { pcbnew.board.ALL_CU } else { it.layers & pcbnew.board.ALL_CU }
+            let one = pcbnew.board.bit(w.layers[0])
+            let own = same && it.net != 0
+            let far = if own { -1 } else { half + largest(w, .HoleClearance, track, i, one) }
+            let vias: Vec<i64> = []
+            for k in 0..kinds.len() {
+                let need = (kinds[k].drill + 1) / 2 + largest(w, .HoleToHole, probes[k], i, one)
+                if !own { need = std.num.max(need, (kinds[k].size + 1) / 2 + largest(w, .HoleClearance, probes[k], i, one)) }
+                vias.push(need)
+            }
+            for k in 0..it.hole.len { out.push(Wall { prim: it.hole.first + k, layers: on, track: far, vias: vias.clone() }) }
+        }
+    }
+    for s in w.keepouts {
+        let id = w.b.geo.seg(pcbnew.geom.pt(s.a.x, s.a.y), pcbnew.geom.pt(s.b.x, s.b.y), (s.trace.width + 1) / 2)
+        let vias: Vec<i64> = []
+        for v in kinds { vias.push((v.size + 1) / 2) }
+        out.push(Wall { prim: id, layers: s.trace.layers, track: half, vias })
+    }
+    unlay(mut w, n)
+    out
+}
+
+/// The walls of one search, found by place.
+priv struct Maze { walls: Vec<Wall>, tree: kicad_geom.RTree }
+
+priv fn geom_box(q: pcbnew.geom.Box2, by: i64) -> kicad_geom.Box {
+    kicad_geom.Box { lo: kicad_geom.Point { x: q.x0 - by, y: q.y0 - by }, hi: kicad_geom.Point { x: q.x1 + by, y: q.y1 + by } }
+}
+
+priv fn maze(w: Bench, move list: Vec<Wall>) -> Maze {
+    let rows: Vec<kicad_geom.Entry> = []
+    for i in 0..list.len() {
+        if list[i].track >= 0 { rows.push(kicad_geom.Entry { area: geom_box(w.b.geo.prims[list[i].prim].bb, list[i].track), id: i }) }
+    }
+    Maze { walls: move list, tree: kicad_geom.pack(move rows) }
+}
+
+/// May the centre line of the track run straight from a to z on this layer? Exact.
+priv fn clear(mut w: Bench, m: Maze, a: pcbnew.geom.P, z: pcbnew.geom.P, layer: u64) -> bool {
+    let id = w.b.geo.seg(a, z, 0)
+    let line = w.b.geo.prims[id]
+    for i in kicad_geom.query(m.tree, geom_box(line.bb, 0)) {
+        let q = m.walls[i]
+        if !pcbnew.board.has(q.layers, layer) { continue }
+        let hit = pcbnew.geom.prim_gap(w.b.geo, line, w.b.geo.prims[q.prim], q.track)
+        if hit.d <= 0.0 || hit.d < q.track.to_f64() { return false }
+    }
+    true
+}
+
+/// The corners from a to z: straight, or one bend at 45 degrees either end.
+priv fn bends(a: pcbnew.geom.P, z: pcbnew.geom.P) -> Vec<Vec<pcbnew.geom.P>> {
+    let dx = z.x - a.x
+    let dy = z.y - a.y
+    if dx == 0 || dy == 0 || dx.abs() == dy.abs() { return [[]] }
+    let k = std.num.min(dx.abs(), dy.abs())
+    let sx: i64 = if dx < 0 { -k } else { k }
+    let sy: i64 = if dy < 0 { -k } else { k }
+    [[pcbnew.geom.pt(a.x + sx, a.y + sy)], [pcbnew.geom.pt(z.x - sx, z.y - sy)]]
+}
+
+priv fn acute(a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
+    (m.x - a.x).to_f64() * (z.x - m.x).to_f64() + (m.y - a.y).to_f64() * (z.y - m.y).to_f64() < 0.0
+}
+
+priv fn joined(mut w: Bench, m: Maze, a: pcbnew.geom.P, z: pcbnew.geom.P, layer: u64, before: Option<pcbnew.geom.P>, after: Option<pcbnew.geom.P>) -> Option<Vec<pcbnew.geom.P>> {
+    for mids in bends(a, z) {
+        let run: Vec<pcbnew.geom.P> = [a]
+        for p in mids { run.push(p) }
+        run.push(z)
+        if before is .Some(p) { if acute(p, a, run[1]) { continue } }
+        if after is .Some(p) { if acute(run[run.len() - 2], z, p) { continue } }
+        let fits = true
+        for i in 1..run.len() { if !clear(mut w, m, run[i - 1], run[i], layer) { fits = false; break } }
+        if fits { return .Some(mids.clone()) }
+    }
+    .None
+}
+
+/// One layer's run with as few corners as the walls allow, its ends kept.
+priv fn pulled(mut w: Bench, m: Maze, run: Vec<pcbnew.geom.P>, layer: u64) -> Vec<pcbnew.geom.P> {
+    let now: Vec<pcbnew.geom.P> = []
+    for p in run {
+        if now.len() >= 2 {
+            let (a, b) = (now[now.len() - 2], now[now.len() - 1])
+            let turn = (b.x - a.x).to_f64() * (p.y - b.y).to_f64() - (b.y - a.y).to_f64() * (p.x - b.x).to_f64()
+            if turn == 0.0 && !acute(a, b, p) { now[now.len() - 1] = p; continue }
+        }
+        if now.is_empty() || now[now.len() - 1] != p { now.push(p) }
+    }
+    for _ in 0u64..4 {
+        let next: Vec<pcbnew.geom.P> = [now[0]]
+        let (i, better) = (0u64, false)
+        while i + 1 < now.len() {
+            let to = i + 1
+            let via: Vec<pcbnew.geom.P> = []
+            let j = now.len() - 1
+            while j > i + 1 {
+                let before: Option<pcbnew.geom.P> = if next.len() > 1 { Option.Some(next[next.len() - 2]) } else { Option.None }
+                let after: Option<pcbnew.geom.P> = if j + 1 < now.len() { Option.Some(now[j + 1]) } else { Option.None }
+                if joined(mut w, m, now[i], now[j], layer, before, after) is .Some(mids) {
+                    if mids.len() < j - i - 1 { to = j; via = mids; better = true; break }
+                }
+                j -= 1
+            }
+            for p in via { next.push(p) }
+            next.push(now[to])
+            i = to
+        }
+        now = next
+        if !better { break }
+    }
+    now
+}
+
+priv fn off_guide(guide: [pcbnew.geom.P], p: pcbnew.geom.P) -> f64 {
+    let best = pcbnew.geom.FAR
+    for i in 1..guide.len() { best = std.f64.min(best, pcbnew.geom.point_seg(p, guide[i - 1], guide[i]).d) }
+    best.sqrt()
+}
+
+const STEPS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+
+/// A course over a grid of `step` laid through the start, inside `area`.
+priv fn grid_search(mut w: Bench, net: u64, g: Gap, width: i64, kinds: Vec<ViaKind>, area: pcbnew.geom.Box2, step: i64, until: u64, m: Maze) -> Option<Course> needs { std.sys.Clock } {
+    let left = (g.from.x - area.x0) / step
+    let down = (g.from.y - area.y0) / step
+    let nx = left + (area.x1 - g.from.x) / step + 1
+    let ny = down + (area.y1 - g.from.y) / step + 1
+    if left < 0 || down < 0 || nx < 2 || ny < 2 { return .None }
+    let x0 = g.from.x - left * step
+    let y0 = g.from.y - down * step
+    let cells = (nx * ny).to_u64()
+    let deep = w.layers.len()
+    // Bits: layers where a track's centre may not be, and kinds of via.
+    let shut: Vec<u64> = Vec.filled(cells, 0u64)
+    let holes: Vec<u64> = Vec.filled(cells, 0u64)
+    let half_diagonal = step.to_f64() * step.to_f64() / 2.0
+    for q in m.walls {
+        let prim = w.b.geo.prims[q.prim]
+        let on: u64 = 0
+        for l in 0..deep { if pcbnew.board.has(q.layers, w.layers[l]) { on |= 1 << l } }
+        for k in 0..kinds.len() + 1 {
+            let need = if k == 0 { q.track } else { q.vias[k - 1] }
+            if need < 0 { continue }
+            if k == 0 {
+                if on == 0 { continue }
+                // Between two free points the line may come nearer than either.
+                need = std.f64.sqrt(need.to_f64() * need.to_f64() + half_diagonal).to_i64()
+            }
+            let bits = if k == 0 { on } else { 1 << (k - 1) }
+            // Edge by edge: one outline may span the board.
+            let last = if prim.closed || prim.len < 2 { prim.len } else { prim.len - 1 }
+            let reach = (prim.r + need - 1).to_f64()
+            for e in 0..last + 1 {
+                let whole = e == last
+                if whole && !prim.fill { continue }
+                let u = w.b.geo.pts[prim.first + if whole { 0 } else { e }]
+                let v = w.b.geo.pts[prim.first + if whole { 0 } else { (e + 1) % prim.len }]
+                let far = if whole { 0 } else { prim.r + need }
+                let bb = if whole { prim.bb } else { pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), u, 0), v, 0) }
+                let i0 = std.num.max(0i64, (bb.x0 - far - x0) / step)
+                let i1 = std.num.min(nx - 1, (bb.x1 + far - x0) / step + 1)
+                let j = std.num.max(0i64, (bb.y0 - far - y0) / step)
+                let j1 = std.num.min(ny - 1, (bb.y1 + far - y0) / step + 1)
+                while j <= j1 {
+                    let i = i0
+                    while i <= i1 {
+                        let c = (j * nx + i).to_u64()
+                        let missing = if k == 0 { (shut[c] & bits) != bits } else { (holes[c] & bits) == 0 }
+                        if missing {
+                            let p = pcbnew.geom.pt(x0 + i * step, y0 + j * step)
+                            let hit = if whole { pcbnew.geom.inside(w.b.geo, prim, p) } else { pcbnew.geom.point_seg(p, u, v).d <= reach * reach }
+                            if hit { if k == 0 { shut[c] |= bits } else { holes[c] |= bits } }
+                        }
+                        i += 1
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    let nodes = cells * deep
+    let cost: Vec<i64> = Vec.filled(nodes, std.i64.MAX)
+    let from: Vec<u64> = Vec.filled(nodes, pcbnew.board.NONE)
+    let shut_done: Vec<bool> = Vec.filled(nodes, false)
+    let heap: std.BinaryHeap<(i64, u64)> = std.BinaryHeap.new()
+    let start = (down * nx + left).to_u64()
+    let ends = w.b.items[g.z].layers
+    for l in 0..deep {
+        if !pcbnew.board.has(w.b.items[g.a].layers, w.layers[l]) { continue }
+        cost[start * deep + l] = 0
+        heap.push((0, start * deep + l))
+    }
+    let diagonal = (step * 1414) / 1000
+    let steps: u64 = 0
+    while heap.pop() is .Some(top) {
+        let n = top.1
+        if shut_done[n] { continue }
+        shut_done[n] = true
+        steps += 1
+        if steps % 4096 == 0 && route_millis() > until { return .None }
+        let c = n / deep
+        let l = n % deep
+        let i = (c % nx.to_u64()).to_i64()
+        let j = (c / nx.to_u64()).to_i64()
+        let p = pcbnew.geom.pt(x0 + i * step, y0 + j * step)
+        let layer = w.layers[l]
+        let come = from[n]
+        let dir: Option<(i64, i64)> = .None
+        if come != pcbnew.board.NONE && come / deep != c {
+            let was = come / deep
+            dir = Option.Some((i - (was % nx.to_u64()).to_i64(), j - (was / nx.to_u64()).to_i64()))
+        }
+        if pcbnew.board.has(ends, layer) && (p.x - g.to.x).abs() <= step && (p.y - g.to.y).abs() <= step {
+            if p == g.to || joined(mut w, m, p, g.to, layer, .None, .None) is .Some(_) {
+                return .Some(Course { points: trail(from, n, deep, nx, x0, y0, step, w.layers, kinds, holes, g.to), width })
+            }
+        }
+        for k in 0u64..8 {
+            let (dx, dy) = STEPS[k]
+            let bend: i64 = 0
+            if dir is .Some(d) {
+                let dot = d.0 * dx + d.1 * dy
+                if dot < 0 { continue }
+                if d.0 != dx || d.1 != dy { bend = if dot == 0 { 3 * step } else { step } }
+            }
+            let (ni, nj) = (i + dx, j + dy)
+            if ni < 0 || nj < 0 || ni >= nx || nj >= ny { continue }
+            let nc = (nj * nx + ni).to_u64()
+            let to = nc * deep + l
+            if shut_done[to] { continue }
+            // Out of the pad the walls may leave less than the grid's own margin.
+            if (shut[nc] & (1 << l)) != 0 {
+                if c != start && (shut[c] & (1 << l)) == 0 { continue }
+                if !clear(mut w, m, p, pcbnew.geom.pt(x0 + ni * step, y0 + nj * step), layer) { continue }
+            }
+            let run = if dx != 0 && dy != 0 { diagonal } else { step }
+            let price = run
+            if w.preferred != pcbnew.board.NO_LAYER { if layer != w.preferred { price += run / 2 } }
+            else if w.guide.len() < 2 && deep > 1 && ((l % 2 == 0 && dx == 0) || (l % 2 == 1 && dy == 0)) { price += run / 5 }
+            if w.guide.len() > 1 {
+                let off = off_guide(w.guide, pcbnew.geom.pt(x0 + ni * step, y0 + nj * step))
+                price += (run.to_f64() * std.f64.min(2.0, off / 1000000.0)).to_i64()
+            }
+            let sum = cost[n] + price + bend
+            if sum >= cost[to] { continue }
+            cost[to] = sum
+            from[to] = n
+            heap.push((-(sum + ahead(ni, nj, g.to, x0, y0, step)), to))
+        }
+        for k in 0..kinds.len() {
+            if !pcbnew.board.has(kinds[k].layers, layer) || (holes[c] & (1 << k)) != 0 { continue }
+            for o in 0..deep {
+                if o == l || !pcbnew.board.has(kinds[k].layers, w.layers[o]) { continue }
+                let to = c * deep + o
+                let sum = cost[n] + kinds[k].cost
+                if shut_done[to] || sum >= cost[to] { continue }
+                cost[to] = sum
+                from[to] = n
+                heap.push((-(sum + ahead(i, j, g.to, x0, y0, step)), to))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ahead(i: i64, j: i64, to: pcbnew.geom.P, x0: i64, y0: i64, step: i64) -> i64 {
+    let dx = (x0 + i * step - to.x).abs()
+    let dy = (y0 + j * step - to.y).abs()
+    let (lo, hi) = (std.num.min(dx, dy), std.num.max(dx, dy))
+    ((hi + lo * 414 / 1000) * 11) / 10
+}
+
+/// Back from the last node to the start; a layer change notes the cheapest via that makes it.
+priv fn trail(from: Vec<u64>, last: u64, deep: u64, nx: i64, x0: i64, y0: i64, step: i64, layers: Vec<u64>, kinds: Vec<ViaKind>, holes: Vec<u64>, to: pcbnew.geom.P) -> Vec<Knot> {
+    let back: Vec<Knot> = [Knot { at: to, layer: layers[last % deep], kind: pcbnew.board.NONE }]
+    let n = last
+    while n != pcbnew.board.NONE {
+        let c = n / deep
+        let layer = layers[n % deep]
+        let kind = pcbnew.board.NONE
+        let was = from[n]
+        if was != pcbnew.board.NONE && was / deep == c {
+            for k in 0..kinds.len() {
+                if (holes[c] & (1 << k)) != 0 || !pcbnew.board.has(kinds[k].layers, layer) || !pcbnew.board.has(kinds[k].layers, layers[was % deep]) { continue }
+                if kind == pcbnew.board.NONE || kinds[k].cost < kinds[kind].cost { kind = k }
+            }
+        }
+        back.push(Knot { at: pcbnew.geom.pt(x0 + (c % nx.to_u64()).to_i64() * step, y0 + (c / nx.to_u64()).to_i64() * step), layer, kind })
+        n = was
+    }
+    back.reverse()
+    back
+}
+
+priv struct Laid { from: pcbnew.geom.P, to: pcbnew.geom.P, layer: u64, width: i64, via: Option<ViaKind> }
+
+/// One gap closed: tried near by on a fine enough grid, then wider, then finer.
+priv fn close_gap(mut w: Bench, net: u64, g: Gap, widths: [i64], until: u64) -> Option<(Vec<Laid>, bool)> needs { std.sys.Clock } {
+    let kinds = allowed_kinds(mut w, net, g.from)
+    let reach = pcbnew.geom.norm(g.from, g.to).to_i64()
+    let whole = pcbnew.geom.box_empty()
+    for it in w.b.items { if (it.layers & pcbnew.board.bit(pcbnew.board.EDGE)) != 0 || it.kind == .Pad { whole = pcbnew.geom.box_union(whole, it.bb) } }
+    for n in 0..widths.len() {
+        for (more, step) in [(3000000i64, 100000i64), (3000000i64, 50000i64), (std.num.max(15000000i64, reach), 100000i64)] {
+            if route_millis() > until { return .None }
+            let area = pcbnew.geom.box_empty()
+            for p in [g.from, g.to] { area = pcbnew.geom.box_add(area, p, std.num.max(more, if more < 10000000 { reach / 3 } else { 0 })) }
+            for p in w.guide { area = pcbnew.geom.box_add(area, p, 1000000) }
+            area = pcbnew.geom.Box2 { x0: std.num.max(area.x0, whole.x0), y0: std.num.max(area.y0, whole.y0), x1: std.num.min(area.x1, whole.x1), y1: std.num.min(area.y1, whole.y1) }
+            // A window too large for the grid gets a coarser one.
+            let s = step
+            while (area.x1 - area.x0) / s * ((area.y1 - area.y0) / s) * w.layers.len().to_i64() > 4000000 { s += step / 2 }
+            let m = maze(w, walls(mut w, net, widths[n], kinds, area))
+            let .Some(way) = grid_search(mut w, net, g, widths[n], kinds, area, s, until, m) else { continue }
+            let out: Vec<Laid> = []
+            let run: Vec<pcbnew.geom.P> = []
+            for k in 0..way.points.len() {
+                let at = way.points[k]
+                if k > 0 && at.layer != way.points[k - 1].layer {
+                    put_run(mut w, m, mut out, run, way.points[k - 1].layer, way.width)
+                    run = []
+                    if at.kind != pcbnew.board.NONE { out.push(Laid { from: at.at, to: at.at, layer: at.layer, width: kinds[at.kind].size, via: Option.Some(kinds[at.kind].clone()) }) }
+                }
+                run.push(at.at)
+            }
+            put_run(mut w, m, mut out, run, way.points[way.points.len() - 1].layer, way.width)
+            for l in out {
+                let _ = lay(mut w, net, l.from, l.to, l.width, if l.via is .Some(v) { v.layers } else { pcbnew.board.bit(l.layer) }, l.via)
+            }
+            return .Some((move out, n > 0))
+        }
+    }
+    .None
+}
+
+priv fn put_run(mut w: Bench, m: Maze, mut out: Vec<Laid>, run: Vec<pcbnew.geom.P>, layer: u64, width: i64) {
+    if run.len() < 2 { return }
+    let line = pulled(mut w, m, run, layer)
+    for i in 1..line.len() {
+        if line[i] != line[i - 1] { out.push(Laid { from: line[i - 1], to: line[i], layer, width, via: Option.None }) }
+    }
+}

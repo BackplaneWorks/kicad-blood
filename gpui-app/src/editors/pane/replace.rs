@@ -129,6 +129,32 @@ impl KicadBloodPane {
         }
         Ok(out)
     }
+    /// Change these sheets, open or not: all of them or none. Each gets one undo step.
+    pub(super) fn on_sheets(&mut self, files: &[PathBuf], mut change: impl FnMut(&PathBuf, &mut Document) -> Result<(), String>) -> Result<(), String> {
+        for file in files {
+            if !self.open_schematics().any(|s| is_file(file, s.doc.path())) {
+                let sheet = Sheet::new(Sheet::load(file, self.canvas_frame.get())?);
+                self.parked_schematics.insert(file.clone(), sheet);
+            }
+        }
+        let mut done: Vec<&PathBuf> = vec![];
+        for file in files {
+            let sheet = self.open_schematics().find(|s| is_file(file, s.doc.path())).ok_or("A sheet was closed meanwhile")?;
+            if let Err(e) = change(file, &mut sheet.doc) {
+                let mut why = format!("{}: {e}. Nothing was changed", file.display());
+                for file in done {
+                    let undone = self.open_schematics().find(|s| is_file(file, s.doc.path())).map(|s| s.doc.undo().and_then(|_| s.refresh()));
+                    if let Some(Err(e)) = undone {
+                        why = format!("{why}, but {} could not be put back: {e}", file.display());
+                    }
+                }
+                return Err(why);
+            }
+            sheet.refresh()?;
+            done.push(file);
+        }
+        self.refresh(EditorMode::Schematic)
+    }
     fn lines(&mut self) -> Result<Vec<Line>, String> {
         let mut out = vec![];
         for (file, mut sheet) in self.sheets_now()? {
@@ -183,33 +209,13 @@ impl KicadBloodPane {
                 count += n;
             }
         }
-        for (file, _) in &plan {
-            if !self.open_schematics().any(|s| is_file(file, s.doc.path())) {
-                let sheet = Sheet::new(Sheet::load(file, self.canvas_frame.get())?);
-                self.parked_schematics.insert(file.clone(), sheet);
-            }
-        }
-        let mut done: Vec<&PathBuf> = vec![];
-        for (file, items) in &plan {
-            let sheet = self.open_schematics().find(|s| is_file(file, s.doc.path())).ok_or("A sheet was closed meanwhile")?;
-            if let Err(e) = sheet.doc.rewrite("Replace text", items) {
-                let mut why = format!("{}: {e}. Nothing was replaced", file.display());
-                for file in done {
-                    let undone = self.open_schematics().find(|s| is_file(file, s.doc.path())).map(|s| s.doc.undo().and_then(|_| s.refresh()));
-                    if let Some(Err(e)) = undone {
-                        why = format!("{why}, but {} could not be put back: {e}", file.display());
-                    }
-                }
-                return Err(why);
-            }
-            sheet.refresh()?;
-            done.push(file);
-        }
+        let edits: HashMap<PathBuf, Vec<Sexpr>> = plan.into_iter().collect();
+        let files: Vec<PathBuf> = edits.keys().cloned().collect();
+        self.on_sheets(&files, |file, doc| doc.rewrite("Replace text", &edits[file]))?;
         let s = |n: usize| if n == 1 { "" } else { "s" };
-        self.refresh(EditorMode::Schematic)?;
         self.message = Some(format!(
             "Replaced {old} with {new} in {count} place{} on {} sheet{}. Undo works on each sheet by itself",
-            s(count), plan.len(), s(plan.len()),
+            s(count), files.len(), s(files.len()),
         ));
         Ok(())
     }

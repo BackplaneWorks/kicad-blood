@@ -1,7 +1,7 @@
 //! Give placed parts another library symbol. What the person gave them stays.
 use super::*;
 use crate::editors::sexpr::{Sexpr, list, num, quote};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The unit and body style of a definition's drawing, from its name `NAME_unit_style`.
 fn part_of(drawing: &Sexpr) -> Option<(u32, u32)> {
@@ -19,7 +19,8 @@ fn field(node: &Sexpr, key: &str) -> String {
 
 /// `placed` as the symbol `lib`. Its place, UUID, number and value stay, and so does each field
 /// that the library leaves empty or does not have. A power symbol's value is its net, so that is new.
-fn changed(placed: &Sexpr, def: &Sexpr, lib: &str) -> R<Sexpr> {
+/// With `texts` every field stays as it is, for an update of the same symbol.
+fn changed(placed: &Sexpr, def: &Sexpr, lib: &str, texts: bool) -> R<Sexpr> {
     let reference = field(placed, "Reference");
     let power = def.get("power").is_some();
     if reference.starts_with('#') != power {
@@ -46,7 +47,9 @@ fn changed(placed: &Sexpr, def: &Sexpr, lib: &str) -> R<Sexpr> {
             continue;
         }
         if let Some(own) = out.items_mut().iter_mut().find(|n| n.key() == "property" && n.arg(0) == key) {
-            own.items_mut()[2] = quote(&text);
+            if !texts {
+                own.items_mut()[2] = quote(&text);
+            }
         } else {
             let mut own = theirs.clone();
             if let Some(at) = placed.get("at") {
@@ -66,6 +69,53 @@ fn changed(placed: &Sexpr, def: &Sexpr, lib: &str) -> R<Sexpr> {
     let pins: Vec<_> = pins.collect();
     out.items_mut().splice(at..at, pins);
     Ok(out)
+}
+
+/// Evened out over file versions, as far as it shows.
+fn plain(node: &Sexpr) -> Sexpr {
+    match node {
+        Sexpr::Atom(a) => match a.parse::<f64>() {
+            Ok(v) => num(v),
+            Err(_) => node.clone(),
+        },
+        Sexpr::List(items) => {
+            // KiCad works out how thick bold text is.
+            let shows = items.iter().filter(|n| !matches!(n.key(), "id" | "uuid" | "thickness") && n.compact() != "(hide no)");
+            // `hide` was a bare word once.
+let even = |(i, n): (usize, &Sexpr)| match n {
+                Sexpr::Atom(a) if i > 0 && a == "hide" => list("hide", [Sexpr::Atom("yes".into())]),
+                n => plain(n),
+            };
+            Sexpr::List(shows.enumerate().map(even).collect())
+        }
+    }
+}
+/// What is drawn for each unit and body style, in any order.
+fn drawing(def: &Sexpr) -> BTreeMap<(u32, u32), Vec<String>> {
+    let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for unit in def.all("symbol") {
+        let shapes = unit.items().iter().skip(2).filter(|n| n.key() != "unit_name").map(|n| plain(n).compact());
+        out.entry(part_of(unit).unwrap_or_default()).or_default().extend(shapes);
+    }
+    out.retain(|_, shapes| !shapes.is_empty());
+    out.values_mut().for_each(|shapes| shapes.sort());
+    out
+}
+/// The library symbols placed on a sheet.
+pub(crate) fn used(sheet: &Sexpr) -> BTreeSet<String> {
+    sheet.all("symbol").filter_map(|s| s.get("lib_id")).map(|l| l.arg(0)).collect()
+}
+/// Those of them whose drawing or pins are not as in `library`, in any copy the sheet keeps.
+pub(crate) fn outdated(sheet: &Sexpr, library: &BTreeMap<String, R<Sexpr>>) -> BTreeSet<String> {
+    let own: HashMap<String, &Sexpr> = sheet.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|d| (d.arg(0), d)).collect();
+    // A symbol changed in the sheet alone goes by a name of its own there.
+    let copies: BTreeSet<_> = sheet.all("symbol").filter_map(|s| {
+        let id = s.get("lib_id")?.arg(0);
+        Some((s.get("lib_name").map_or_else(|| id.clone(), |n| n.arg(0)), id))
+    }).collect();
+    let drawn: BTreeMap<_, _> = library.iter().filter_map(|(id, def)| Some((id, drawing(def.as_ref().ok()?)))).collect();
+    let other = |(name, id): &(String, String)| drawn.get(id).is_some_and(|new| own.get(name).is_none_or(|def| drawing(def) != *new));
+    copies.into_iter().filter(other).map(|c| c.1).collect()
 }
 
 /// A definition as KiCad lays it out among a sheet's own.
@@ -111,7 +161,7 @@ impl Doc {
         let mut keys = vec![];
         for part in parts {
             batch.made.push(batch.put.len());
-            batch.put.push(changed(part, def, lib)?);
+            batch.put.push(changed(part, def, lib, false)?);
             keys.push(key(part).ok_or("Invalid item UUID")?);
         }
         if let Some(def) = import {
@@ -122,6 +172,34 @@ impl Doc {
             batch.made.iter_mut().for_each(|i| *i += 1);
         }
         self.commit_keyed(actor, "Change symbol", batch, keys, filed)
+    }
+}
+
+impl Doc {
+    /// The drawing and pins of these symbols as in their library, wherever they are on the sheet.
+    pub(super) fn update_symbols(&mut self, actor: &str, lib_ids: &[String]) -> R<Vec<u64>> {
+        if self.kind != KB_DOC_SCHEMATIC {
+            return Err("Only a schematic has symbols".into());
+        }
+        let tree = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
+        let mut batch = Batch::default();
+        let mut keys = vec![];
+        for (lib, def) in placement::library_symbols(&self.folder, lib_ids.iter().map(String::as_str)) {
+            let def = def?;
+            let (mut hi, mut lo) = (0, 0);
+            status("symbol definition ID", unsafe { api().kb_definition_id(lib.as_ptr(), lib.len(), &mut hi, &mut lo) })?;
+            for part in tree.all("symbol").filter(|s| s.get("lib_id").is_some_and(|l| l.arg(0) == lib)) {
+                batch.made.push(batch.put.len());
+                batch.put.push(changed(part, &def, &lib, true)?);
+                keys.push(part.get("uuid").and_then(|u| uuid_words(&u.arg(0))).ok_or("Invalid item UUID")?);
+            }
+            batch.put.push(def);
+            keys.push((hi, lo));
+        }
+        if batch.made.is_empty() {
+            return Err("None of these symbols is on the sheet".into());
+        }
+        self.commit_keyed(actor, "Update symbols", batch, keys, filed)
     }
 }
 

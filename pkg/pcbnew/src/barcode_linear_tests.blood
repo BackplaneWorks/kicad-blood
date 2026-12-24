@@ -1,0 +1,87 @@
+namespace pcbnew.barcode_linear
+
+// Reference runs from the KiCad 17.4 Zint backend, excluding quiet zones.
+test "linear symbol widths agree with the bundled encoder" {
+    assert runs("code39","ab12") == "12112121112111121121112112112121121111211122111121121121211"
+    assert runs("code39","V1.2 -/+%") == "1211212111122111112121121111212211112111112211112112211121111211112121121211121112111212111112121211121121211"
+    assert runs("code128","AB12") == "2112141113231311231131411122321313212331112"
+    assert runs("code128","123456") == "2112321122321311233311211321312331112"
+    assert runs("code128","X1234567a") == "2112143311211131411122321311233311211141313121311211242123212331112"
+    assert runs("code128","Aa\tBC") == "2112141113231211244113111421121311231313211141312331112"
+    assert runs("code128","é") == "2112141141311421122313112331112"
+    assert runs("code128","ééééABC") == "2112141141311421121141311421121141311421121141311421121113231311231313211214212331112"
+    assert runs("code128","1234éééá56") == "2112321122321311231141311141311141311421121421121421121211241131413311214311112331112"
+    assert runs("code128","Z-9.12") == "2112143123111221323211221222311131411122324311112331112"
+    assert runs("code39","A*").is_empty()
+    assert runs("code128","Ω").is_empty()
+}
+
+test "board clearance sees spaces, back reflection before rotation and knockout margins" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (barcode (at 0 0) (layer "F.Cu") (size 7.7 3) (text "AB12") (type code39) (hide yes) (uuid "a"))
+        (barcode (at 0 0 90) (layer "B.Cu") (size 7.7 3) (text "AB12") (type code39) (hide yes) (uuid "b"))
+        (barcode (at 0 0) (layer "F.Cu") (size 7.7 3) (text "AB12") (type code39) (hide yes)
+            (knockout yes) (margins 0.6 0) (uuid "c"))
+        (barcode (at 0 0) (layer "F.Cu") (size 7.7 3) (text "AB12") (type code128) (text_height 1) (uuid "d")))"#)?
+    let a = b.items[0].visual
+    let back = b.items[1].visual
+    let inv = b.items[2].visual
+    assert a.len == 30
+    assert pcbnew.drc.near_point(b,a,pcbnew.geom.pt(-3800000,0),0)
+    assert !pcbnew.drc.near_point(b,a,pcbnew.geom.pt(-3700000,0),0)
+    assert pcbnew.drc.near_point(b,back,pcbnew.geom.pt(0,-3800000),0)
+    assert !pcbnew.drc.near_point(b,back,pcbnew.geom.pt(0,-3700000),0)
+    assert !pcbnew.drc.near_point(b,back,pcbnew.geom.pt(0,-3600000),0)
+    assert pcbnew.drc.near_point(b,back,pcbnew.geom.pt(0,3600000),0)
+    assert !pcbnew.drc.near_point(b,inv,pcbnew.geom.pt(-3800000,0),0)
+    assert pcbnew.drc.near_point(b,inv,pcbnew.geom.pt(-3700000,0),0)
+    assert b.items[2].bb.x1 == 4450000
+    assert b.items[2].bb.y1 == 1800000
+    assert b.items[3].bb.y1 > 2500000
+}
+
+test "linear barcodes refresh after project overrides and invalid values" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (barcode (at 1 2) (layer "F.Cu") (size 7.7 3) (text "${REVISION}${PART}") (type code39) (hide yes) (uuid "a"))
+        (barcode (at 1 2) (layer "F.Cu") (size 7.7 3) (text "AB12") (type code39) (hide yes) (uuid "b"))
+        (property "PART" "1") (title_block (rev "AB")))"#)?
+    assert b.items[0].visual.len == 25
+    pcbnew.board.read_project(mut b,r#"{"text_variables":{"PART":"*21"}}"#)?
+    assert b.items[0].visual.len == 0
+    assert !pcbnew.board.is_table(b,0)
+    assert b.items[0].bb.x0 == 1000000
+    pcbnew.board.read_project(mut b,r#"{"text_variables":{"PART":"12"}}"#)?
+    let a = b.items[0].visual
+    let ref = b.items[1].visual
+    assert a.len == 30 && ref.len == 30
+    for i in 0..a.len {
+        assert b.geo.prims[a.first+i].bb.x0 == b.geo.prims[ref.first+i].bb.x0
+        assert b.geo.prims[a.first+i].bb.x1 == b.geo.prims[ref.first+i].bb.x1
+    }
+}
+
+test "footprint barcodes use board coordinates, parent fields and back-layer reflection" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "test" (layer "B.Cu") (at 20 30 90) (uuid "f")
+          (barcode (at 22 33 45) (layer "B.Cu") (size 7.7 3) (text "${REFERENCE}") (type code39) (hide yes) (uuid "a"))
+          (property "Reference" "AB12"))
+        (barcode (at 22 33 45) (layer "B.Cu") (size 7.7 3) (text "AB12") (type code39) (hide yes) (uuid "b"))
+        (footprint "front" (layer "F.Cu") (at 10 10 90) (uuid "g")
+          (barcode (at 11 12) (layer "F.Cu") (size 8 4) (text "1234") (type code128) (hide yes) (uuid "c"))))"#)?
+    assert b.fps[0].count == 1 && b.items[1].fp == 0
+    assert b.items[0].bb.x0 == b.items[2].bb.x0
+    assert b.items[0].bb.y1 == b.items[2].bb.y1
+    let a = b.items[1].visual
+    let ref = b.items[2].visual
+    assert a.len == 30 && ref.len == 30
+    for i in 0..a.len {
+        let left = b.geo.prims[a.first+i]
+        let right = b.geo.prims[ref.first+i]
+        for j in 0..4 { assert b.geo.pts[left.first+j] == b.geo.pts[right.first+j] }
+    }
+    assert b.items[3].bb.x0 == 9000000
+    assert b.items[3].bb.y1 == 16000000
+}

@@ -1,0 +1,270 @@
+namespace pcbnew.barcode_linear
+
+// ISO/IEC 16388 and 15417 run widths, in symbol order.
+// /*
+//     libzint - the open source barcode library
+//     Copyright (C) 2008-2025 Robin Stuart <rstuart114@gmail.com>
+//     Bugfixes thanks to Christian Sakowski and BogDan Vatra
+//
+//     Redistribution and use in source and binary forms, with or without
+//     modification, are permitted provided that the following conditions
+//     are met:
+//
+//     1. Redistributions of source code must retain the above copyright
+//        notice, this list of conditions and the following disclaimer.
+//     2. Redistributions in binary form must reproduce the above copyright
+//        notice, this list of conditions and the following disclaimer in the
+//        documentation and/or other materials provided with the distribution.
+//     3. Neither the name of the project nor the names of its contributors
+//        may be used to endorse or promote products derived from this software
+//        without specific prior written permission.
+//
+//     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+//     ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+//     IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+//     ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE
+//     FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+//     DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+//     OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+//     HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+//     LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+//     OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+//     SUCH DAMAGE.
+//  */
+// /* SPDX-License-Identifier: BSD-3-Clause */
+priv const RUN39: str = "11122121112112111121112211112121221111111112211121211221111111222111111112112121211211211111221121112111121121112112112121211211111111221121211122111111212211111111122121211112211111211221111111222111211111122111211112212121111211111121122121112112111121211211111111222121111122111121112211111121221122111111211221111121222111111112112111212211211111122121111112111121212211112111122111211112121211111212111211121112121111121212111211212111"
+priv const RUN128: str = "212222222122222221121223121322131222122213122312132212221213221312231212112232122132122231113222123122123221223211221132221231213212223112312131311222321122321221312212322112322211212123212321232121111323131123131321112313132113132311211313231113231311112133112331132131113123113321133121313121211331231131213113213311213131311123311321331121312113312311332111314111221411431111111224111422121124121421141122141221112214112412122114122411142112142211241211221114413111241112134111111242121142121241114212124112124211411212421112421211212141214121412121111143111341131141114113114311411113411311113141114131311141411131211412211214211232"
+
+priv fn runs39(text: str) -> str {
+    if text.is_empty() || text.len() > 86 { return "" }
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%"
+    let result = RUN39[430..440].clone()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 'a' && c <= 'z' { c -= 32 }
+        let k: u64 = 0
+        while k < alphabet.len() && alphabet.byte(k) != c { k += 1 }
+        if k == alphabet.len() { return "" }
+        result.push(RUN39[k*10..k*10+10])
+    }
+    result.push(RUN39[430..439])
+    move result
+}
+
+// State 0 is the start, 1/2 are A/B, 3/4 extended A/B, 5/6 decimal
+// pairs with the previous extended latch preserved. A single character
+// can also shift banks or invert its high bit with FNC4.
+priv fn high(s: u64) -> bool { s == 3 || s == 4 || s == 6 }
+
+priv fn prefix(prev: u64,s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if prev == s { return move out }
+    if s >= 5 {
+        if prev == 0 { out.push(105) } else {
+            if high(prev) != high(s) {
+                out.push(100+prev%2)
+                out.push(100+prev%2)
+            }
+            out.push(99)
+        }
+    } else {
+        let latch = 100+s%2
+        if prev == 0 { out.push(104-s%2) }
+        else if prev >= 5 || prev%2 != s%2 { out.push(latch) }
+        if high(prev) != high(s) {
+            out.push(latch)
+            out.push(latch)
+        }
+    }
+    move out
+}
+
+priv fn runs128(text: str) -> str {
+    if text.is_empty() || text.len() > 404 { return "" }
+    let data: Vec<u64> = []
+    let a = false
+    let b = false
+    let ext = false
+    let pos: u64 = 0
+    while pos < text.len() {
+        let c = text.byte(pos).to_u64()
+        pos += 1
+        if c >= 128 {
+            if (c != 194 && c != 195) || pos == text.len() { return "" }
+            c = (c-192)*64+text.byte(pos).to_u64()-128
+            pos += 1
+            ext = true
+        }
+        if c%128 < 32 { a = true }
+        if c%128 >= 96 { b = true }
+        data.push(c)
+    }
+    let states: Vec<u64> = []
+    for base in [0u64,2] {
+        if base == 2 && !ext { break }
+        states.push(5+base/2)
+        if b || !a { states.push(2+base) }
+        if a { states.push(1+base) }
+    }
+    let cost: Vec<u64> = []
+    let choice: Vec<u64> = []
+    for _ in 0..(data.len()+1)*7 { cost.push(0)
+        choice.push(0) }
+    for k in 0..data.len() {
+        let i = data.len()-1-k
+        let ch = data[i]%128
+        let pair = data[i] >= 48 && data[i] <= 57 && i+1 < data.len() && data[i+1] >= 48 && data[i+1] <= 57
+        for prior in 0..7 {
+            let slot = i*7+prior
+            cost[slot] = 10000
+            for s in states {
+                if s >= 5 && (!pair || ((prior == 0 || prior >= 5) && high(prior) != high(s))) { continue }
+                let len = prefix(prior,s).len()+1
+                if s < 5 {
+                    if (s%2 == 1 && ch >= 96) || (s%2 == 0 && ch < 32) { len += 1 }
+                    if high(s) != (data[i] >= 128) { len += 1 }
+                }
+                let next = if s >= 5 { i+2 } else { i+1 }
+                len += cost[next*7+s]
+                if len < cost[slot] { cost[slot] = len
+                    choice[slot] = s }
+            }
+        }
+    }
+    if cost[0] > 102 { return "" }
+    let words: Vec<u64> = []
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let s = choice[i*7+prev]
+        for v in prefix(prev,s) { words.push(v) }
+        if s >= 5 {
+            words.push((data[i]-48)*10+data[i+1]-48)
+            i += 2
+        } else {
+            let ch = data[i]%128
+            if high(s) != (data[i] >= 128) { words.push(100+s%2) }
+            if (s%2 == 1 && ch >= 96) || (s%2 == 0 && ch < 32) { words.push(98) }
+            words.push(if ch < 32 { ch+64 } else { ch-32 })
+            i += 1
+        }
+        prev = s
+    }
+    let check = words[0]
+    for j in 1..words.len() { check += j*words[j] }
+    words.push(check%103)
+    let out = ""
+    for w in words { out.push(RUN128[w*6..w*6+6]) }
+    out.push("2331112")
+    move out
+}
+
+pub fn runs(kind: str,text: str) -> str {
+    if kind == "code39" { runs39(text) } else if kind == "code128" { runs128(text) } else { "" }
+}
+
+priv fn lo(a:i64,b:i64) -> i64 { if a < b { a } else { b } }
+priv fn hi(a:i64,b:i64) -> i64 { if a > b { a } else { b } }
+
+priv fn place(x: i64, y: i64, at: pcbnew.geom.P, deg: f64, back: bool) -> pcbnew.geom.P {
+    let local = pcbnew.geom.pt(if back { -x } else { x }, y)
+    pcbnew.geom.add(at, pcbnew.geom.rotate(local, deg))
+}
+
+priv fn emit(mut g: pcbnew.geom.Geo, ring: Vec<pcbnew.polygon.Point>, at: pcbnew.geom.P, deg: f64, back: bool) {
+    let first = g.pts.len()
+    for p in ring { g.pts.push(place(p.x,p.y,at,deg,back)) }
+    let _ = g.seal(first,0,true,true)
+}
+
+priv fn edge(i: u64,n: u64,half: i64) -> i64 {
+    pcbnew.geom.round(((2*i).to_i64()-n.to_i64()).to_f64()*half.to_f64()/n.to_f64())
+}
+
+/// Rescale each edge from its module coordinate so rounding cannot accumulate
+/// across a symbol. Assemble in local space before back-side reflection.
+pub fn draw(mut g: pcbnew.geom.Geo, kind: str, text: str, at: pcbnew.geom.P, size: pcbnew.geom.P,
+            deg: f64, back: bool, knockout: bool, margins: pcbnew.geom.P, height: i64, ecc: u64) -> pcbnew.geom.Span {
+    let first = g.prims.len()
+    let hx = hi(size.x/2,5000)
+    let hy = hi(size.y/2,5000)
+    let ink: Vec<Vec<pcbnew.polygon.Point>> = []
+    if kind == "qr" {
+        let grid = pcbnew.barcode_qr.encode(text,ecc)
+        if grid.size == 0 && !text.is_empty() {
+            // Conservative fallback for unsupported character sets.
+            let _ = g.rect(at,hx,hy,deg,0)
+            return pcbnew.geom.Span { first, len: 1 }
+        }
+        let n = grid.size
+        for y in 0..n {
+            let x: u64 = 0
+            while x < n {
+                if grid.cells[y*n+x] == 0 { x += 1
+                    continue }
+                let start = x
+                while x < n && grid.cells[y*n+x] != 0 { x += 1 }
+                let bar = pcbnew.polygon.rectangle(edge(start,n,hx),edge(y,n,hy),edge(x,n,hx),edge(y+1,n,hy))
+                if knockout { ink.push(move bar) } else { emit(mut g,bar,at,deg,back) }
+            }
+        }
+    } else {
+        let widths = runs(kind,text)
+        if widths.is_empty() { return pcbnew.geom.Span { first, len: 0 } }
+        let total: i64 = 0
+        for i in 0..widths.len() { total += widths.byte(i).to_i64()-48 }
+        let cursor: i64 = 0
+        let left = -hx
+        for i in 0..widths.len() {
+            cursor += widths.byte(i).to_i64()-48
+            let right = pcbnew.geom.round((2*cursor-total).to_f64()*hx.to_f64()/total.to_f64())
+            if i%2 == 0 && right > left {
+                let bar = pcbnew.polygon.rectangle(left,-hy,right,hy)
+                if knockout { ink.push(move bar) } else { emit(mut g,bar,at,deg,back) }
+            }
+            left = right
+        }
+    }
+
+    let x0 = -hx
+    let x1 = hx
+    let bottom = hy
+    if height > 0 {
+        let lines = pcbnew.stroke.lines(pcbnew.stroke.Font.new(),text,pcbnew.geom.pt(0,0),
+            pcbnew.stroke.Style { width: height, height, thick: height/8 })
+        if !lines.is_empty() {
+            let r = hi(height/16,1)
+            let low = lines[0].a.x
+            let high = low
+            let top = lines[0].a.y
+            for l in lines {
+                low = lo(low,lo(l.a.x,l.b.x))
+                high = hi(high,hi(l.a.x,l.b.x))
+                top = lo(top,lo(l.a.y,l.b.y))
+            }
+            let dx = -(low+high)/2
+            let dy = hy+1000000+r-top
+            x0 = lo(x0,low+dx-r)
+            x1 = hi(x1,high+dx+r)
+            for l in lines {
+                let a = pcbnew.polygon.point(l.a.x+dx,l.a.y+dy)
+                let b = pcbnew.polygon.point(l.b.x+dx,l.b.y+dy)
+                bottom = hi(bottom,hi(a.y+r,b.y+r))
+                if knockout {
+                    ink.push(pcbnew.polygon.capsule(a,b,r,pcbnew.polygon.arc_steps(r,5000)))
+                } else {
+                    let _ = g.seg(place(a.x,a.y,at,deg,back),place(b.x,b.y,at,deg,back),r)
+                }
+            }
+        }
+    }
+    if knockout {
+        let minimum = ((lo(size.x,size.y)+999999)/1000000)*100000
+        let mx = hi(margins.x,minimum)
+        let my = hi(margins.y,minimum)
+        let box = pcbnew.polygon.rectangle(x0-mx,-hy-my,x1+mx,bottom+my)
+        let inverted = pcbnew.polygon.boolean([box],ink,.Difference)
+        for pour in pcbnew.zone_io.fracture(inverted) { emit(mut g,pour.points,at,deg,back) }
+    }
+    pcbnew.geom.Span { first, len: g.prims.len()-first }
+}

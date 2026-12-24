@@ -21,15 +21,65 @@ pub fn is_empty(a: Area) -> bool { a.edges.len == 0 }
 /// Joins the graphics in `ids` end to end. Ends within `eps` count as touching.
 /// `open` lists where a chain stops short; the region is malformed when it is not empty.
 pub fn join(b: pcbnew.board.Board, ids: [u64], eps: i64) -> Rings {
-    join_shapes(b, ids, eps, false)
+    join_shapes(b, ids, eps, false, 0)
+}
+
+/// The board area as the closed contours KiCad cuts it into: arcs become the chords KiCad picks, and a doubled line
+/// joins each hole to its outline.
+pub fn cut_open(b: pcbnew.board.Board, ids: [u64]) -> Vec<Vec<pcbnew.geom.P>> {
+    let joined = join_shapes(b, ids, 20000, false, b.setup.max_error)
+    let out: Vec<Vec<pcbnew.geom.P>> = []
+    if !joined.open.is_empty() { return out }
+    // KiCad's joining lines run to the left and those of `fracture` to the right, hence the half turn.
+    // It also makes the lower of two leftmost corners the one KiCad starts from.
+    let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+    for ring in joined.rings {
+        let nested = false
+        for other in joined.rings { if other.len() > 2 && ring.len() > 2 && contains(other, ring) { nested = !nested } }
+        let path: Vec<pcbnew.polygon.Point> = []
+        for p in ring {
+            let q = pcbnew.polygon.point(-p.x, -p.y)
+            if path.is_empty() || path[path.len() - 1] != q { path.push(q) }
+        }
+        if path.len() > 1 && path[0] == path[path.len() - 1] { let _ = path.pop() ?? path[0] }
+        if (pcbnew.shapes.twice(path) < 0) != nested { path.reverse() }
+        rings.push(move path)
+    }
+    for pour in pcbnew.zone_io.fracture(pcbnew.polygon.boolean(rings, [], .Union)) {
+        let ring: Vec<pcbnew.geom.P> = []
+        for p in pour.points { ring.push(pcbnew.geom.pt(-p.x, -p.y)) }
+        out.push(move ring)
+    }
+    out
+}
+
+/// The point of the contours nearest to `p`. KiCad compares whole nanometres and keeps the first of equals.
+pub fn nearest(rings: [Vec<pcbnew.geom.P>], p: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    let best: Option<pcbnew.geom.P> = .None
+    let least = pcbnew.geom.FAR
+    for ring in rings {
+        let from = pcbnew.geom.NONE
+        let d = pcbnew.geom.FAR
+        for i in 0..ring.len() {
+            let h = std.f64.floor(pcbnew.geom.point_seg(p, ring[i], ring[(i + 1) % ring.len()]).d.sqrt())
+            if h < d { d = h; from = i }
+        }
+        if from == pcbnew.geom.NONE { continue }
+        let at = pcbnew.geom.point_seg(p, ring[from], ring[(from + 1) % ring.len()]).at
+        if pcbnew.geom.norm(at, p) < least {
+            least = pcbnew.geom.norm(at, p)
+            best = .Some(at)
+        }
+    }
+    best
 }
 
 /// Courtyard markers count unique pairs of graphics bordering open gaps.
 pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
-    join_shapes(b, ids, 20000, true)
+    join_shapes(b, ids, 20000, true, 0)
 }
 
-priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool) -> Rings {
+priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool, err: i64) -> Rings {
     let out = Rings { owners: [], rings: [], open: [] }
     let runs: Vec<Vec<pcbnew.geom.P>> = []
     let owners: Vec<u64> = []
@@ -38,6 +88,21 @@ priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool) 
         let sh = b.shapes[it.sub]
         if it.shapes.is_empty() { continue }
         let span = it.shapes[0].span
+        if err > 0 && sh.form == .Circle {
+            let start = pcbnew.geom.pt(it.at.x + sh.radius, it.at.y)
+            let run: Vec<pcbnew.geom.P> = [start]
+            pcbnew.board.polygon_arc(mut run, start, pcbnew.geom.pt(it.at.x - sh.radius, it.at.y), start, err)
+            out.owners.push(id)
+            out.rings.push(move run)
+            continue
+        }
+        if err > 0 && sh.form == .Arc && it.at != it.end {
+            let run: Vec<pcbnew.geom.P> = [it.at]
+            pcbnew.board.polygon_arc(mut run, it.at, it.mid, it.end, err)
+            owners.push(id)
+            runs.push(move run)
+            continue
+        }
         if sh.form == .Circle {
             out.owners.push(id)
             out.rings.push(circle(it.at, sh.radius))
