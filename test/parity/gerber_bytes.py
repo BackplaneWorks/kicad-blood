@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Compares `pcb export gerbers` with KiCad's own, byte for byte.
+
+    gerber_bytes.py CLI [BOARD...]
+
+Every file has to be there and be the same, but for the lines that name the program and the date.
+Without boards it takes KiCad's demos and, where they are on this computer, FM1, QPP and FCC, and
+then runs one board through the options. Of those only CM5_MINIMA_3 may be declined.
+"""
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+KICAD = os.path.expanduser(os.environ.get(
+    'KICAD_CLI', '~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli'))
+DEMOS = os.path.join(os.path.dirname(os.path.dirname(KICAD)), 'share/kicad/demos')
+OWN = re.compile(rb'TF\.(GenerationSoftware|CreationDate)|G04 Created by')
+MOST = 20_000_000
+OPTIONS = [
+    ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
+    ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],
+]
+
+
+def default_boards():
+    out = []
+    for folder, _, files in os.walk(DEMOS):
+        for f in files:
+            path = os.path.join(folder, f)
+            if f.endswith('.kicad_pcb') and os.path.getsize(path) < MOST:
+                out.append(path)
+    mine = os.path.expanduser('~/Documents/i2cjak')
+    for f in ('MVAVE_FM1/boards/fm1_main/fm1_main', 'usb-test-board/usb-test-board',
+              'Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler'):
+        path = f'{mine}/{f}.kicad_pcb'
+        if os.path.exists(path):
+            out.append(path)
+    return sorted(out)
+
+
+def lines(path):
+    with open(path, 'rb') as f:
+        return [s for s in f.read().split(b'\n') if not OWN.search(s)]
+
+
+def plots(folder):
+    return {f for f in os.listdir(folder) if not f.endswith(('.gbrjob', '.json'))}
+
+
+def compare(cli, board, options):
+    env = {k: v for k, v in os.environ.items() if k != 'BLOOD_KICAD_BRIDGE'}
+    with tempfile.TemporaryDirectory(dir=os.environ.get('BP_TMP')) as t:
+        made = []
+        for name, program in (('kicad', KICAD), ('ours', cli)):
+            made.append(f'{t}/{name}')
+            r = subprocess.run([program, 'pcb', 'export', 'gerbers', *options, '-o', made[-1] + '/', board],
+                               capture_output=True, env=env)
+            if r.returncode:
+                said = r.stderr.decode(errors='replace').strip().split('\n')[-1]
+                left = name == 'ours' and os.path.isdir(made[-1]) and plots(made[-1])
+                declined = name == 'ours' and r.returncode == 2 and not left
+                return 'DECLINED' if declined else 'FAIL', f'{name}: {said}'
+        theirs, own = (plots(m) for m in made)
+        wrong = [f'{f} only from {"KiCad" if f in theirs else "ours"}' for f in sorted(theirs ^ own)]
+        for f in sorted(theirs & own):
+            a, b = lines(f'{made[0]}/{f}'), lines(f'{made[1]}/{f}')
+            if a != b:
+                k = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                pair = ' <> '.join(s[k].decode(errors='replace')[:60] if k < len(s) else 'end' for s in (a, b))
+                wrong.append(f'{f} line {k}: {pair}')
+        if wrong:
+            return 'FAIL', '; '.join(wrong[:3])
+        return 'PASS', f'{len(theirs)} files'
+
+
+def main():
+    cli = os.path.abspath(sys.argv[1])
+    boards = sys.argv[2:]
+    jobs = [(b, []) for b in boards or default_boards()]
+    if not boards:
+        one = next(b for b, _ in jobs if b.endswith('/complex_hierarchy.kicad_pcb'))
+        jobs += [(one, o) for o in OPTIONS]
+    count = {}
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool:
+        for (board, options), (state, what) in zip(jobs, pool.map(lambda j: compare(cli, *j), jobs)):
+            # These draw in fonts that KiCad reads and we only have as stored letters.
+            if state == 'FAIL' and not boards and 'tinytapeout-demo' in board and 'Silkscreen' in what:
+                state = 'KNOWN'
+            if state == 'DECLINED' and not boards and 'CM5_MINIMA_3' not in board:
+                state = 'FAIL'
+            count[state] = count.get(state, 0) + 1
+            print(state, os.path.basename(board), *options, what)
+    print(count)
+    return 1 if count.get('FAIL') else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

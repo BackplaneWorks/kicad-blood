@@ -1,6 +1,8 @@
 //! Interactive tools as a state machine. Pointer and key input goes in, `Edit`s for the engine
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
+use super::corners::{Figure, Grip, Left};
+use crate::engine::Drawn;
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -162,6 +164,15 @@ pub enum Edit {
         #[serde(default)]
         shove: bool,
     },
+    /// Zones without their copper. Boards only.
+    Unfill { ids: Vec<u64> },
+    /// Other points for a zone or a drawing, and with `also` a second one like it. Boards only.
+    Redraw {
+        id: u64,
+        figure: Figure,
+        #[serde(default)]
+        also: Option<Figure>,
+    },
     /// Another course for one straight track, from its start to its end.
     Reshape { id: u64, points: Vec<XY> },
     /// The same for the two halves of a pair, which stay side by side.
@@ -300,6 +311,10 @@ pub trait Picker {
     }
     /// Tell the person why nothing happened.
     fn refuse(&mut self, _why: &str) {}
+    /// How far from a point still counts as on it.
+    fn reach(&self) -> f64 {
+        0.
+    }
     fn hit(&mut self, at: XY) -> Option<u64>;
     /// Items wholly inside `area`, or touching it when `touching`.
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64>;
@@ -335,6 +350,8 @@ enum Phase {
     Marquee { from: XY, to: XY, mods: Mods },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
+    /// A corner or a side of the selected zone or drawing.
+    Shape { grip: Grip, from: XY, to: Option<XY> },
     /// What is on the clipboard follows the cursor, held by `from`.
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
     /// Vertices fixed so far; the free end follows the cursor.
@@ -348,6 +365,10 @@ pub struct Tools {
     mode: Mode,
     phase: Phase,
     pub selection: BTreeSet<u64>,
+    /// The points of the selected item, when it is one that has some.
+    pub figure: Option<(u64, Drawn)>,
+    /// The corner last taken hold of.
+    grip: Option<Grip>,
     pub layer: String,
     pub graphic_width: f64,
     pub text_height: f64,
@@ -378,6 +399,8 @@ impl Default for Tools {
             mode: Mode::Select,
             phase: Phase::Idle,
             selection: BTreeSet::new(),
+            figure: None,
+            grip: None,
             layer: "F.Cu".into(),
             graphic_width: 0.1,
             text_height: 1.0,
@@ -844,6 +867,7 @@ impl Tools {
                 };
             }
             Phase::Marquee { to, .. } | Phase::Carry { to, .. } => *to = at,
+            Phase::Shape { from, to, .. } if to.is_some() || dist(*from, at) > threshold => *to = Some(at),
             _ => {}
         }
     }
@@ -877,7 +901,14 @@ impl Tools {
         }
         match self.mode.clone() {
             Mode::Select => {
-                self.phase = Phase::Pressed { at, hit: doc.hit(raw), mods };
+                let held = if mods == Mods::default() { self.grip_at(raw, doc.reach()) } else { None };
+                self.phase = match held {
+                    Some(grip) => {
+                        self.grip = Some(grip);
+                        Phase::Shape { grip, from: raw, to: None }
+                    }
+                    None => Phase::Pressed { at, hit: doc.hit(raw), mods },
+                };
                 vec![]
             }
             Mode::Wire { .. } => {
@@ -1023,8 +1054,64 @@ impl Tools {
                 vec![]
             }
             Phase::Carry { picked: false, .. } => self.drop_carried(),
+            Phase::Shape { grip, to, .. } => {
+                self.phase = Phase::Idle;
+                let Some((to, (id, was))) = to.zip(self.shaped()) else { return vec![] };
+                let figure = was.figure.moved(grip, to);
+                if figure == was.figure { vec![] } else { vec![Edit::Redraw { id: *id, figure, also: None }] }
+            }
             _ => vec![],
         }
+    }
+
+    /// The selected zone or drawing with points to take hold of.
+    fn shaped(&self) -> Option<&(u64, Drawn)> {
+        self.figure.as_ref().filter(|f| self.mode == Mode::Select && self.selection.len() == 1 && self.selection.contains(&f.0))
+    }
+    /// Its points that are far enough apart, at this scale, to tell them from the item itself.
+    fn grips(&self, reach: f64) -> Vec<(Grip, XY)> {
+        let Some((_, drawn)) = self.shaped() else { return vec![] };
+        let all = drawn.figure.grips();
+        let least = 6. * reach;
+        let far = |a: XY, b: XY| dist(a, b) >= least;
+        if !all.iter().any(|g| far(g.1, all[0].1)) {
+            return vec![];
+        }
+        let corner = |g: Grip| all.iter().find(|a| a.0 == g).map(|a| a.1);
+        let wide = |g: &(Grip, XY)| match g.0 {
+            Grip::Side(c, i) => corner(Grip::Corner(c, i)).is_some_and(|a| far(a, g.1) || dist(a, g.1) * 2. >= least),
+            _ => true,
+        };
+        all.iter().filter(|g| wide(g)).copied().collect()
+    }
+    fn grip_at(&self, at: XY, reach: f64) -> Option<Grip> {
+        let shown = self.grips(reach);
+        self.shaped()?.1.figure.grip_at(at, reach).filter(|g| shown.iter().any(|s| s.0 == *g))
+    }
+    /// A new corner beside the cursor; a line or an arc falls in two.
+    pub fn add_corner(&mut self) -> Result<Vec<Edit>, String> {
+        let (id, drawn) = self.shaped().ok_or("Select a zone or a drawing first")?;
+        let (figure, also) = drawn.figure.with_corner(self.cursor).ok_or("Only outlines, lines and arcs take another corner")?;
+        Ok(vec![Edit::Redraw { id: *id, figure, also }])
+    }
+    /// Without the corner under the cursor, or else the one last taken hold of.
+    pub fn remove_corner(&mut self, reach: f64) -> Result<Vec<Edit>, String> {
+        let (id, drawn) = self.shaped().ok_or("Select a zone or an outline first")?;
+        let is_corner = |g: &Grip| matches!(g, Grip::Corner(..));
+        let grip = self.grip_at(self.cursor, reach).filter(is_corner).or(self.grip.filter(is_corner));
+        let grip = grip.ok_or("Point at the corner to remove")?;
+        let edit = match drawn.figure.without(grip).ok_or("Only the corners of an outline can be removed")? {
+            Left::Figure(figure) => Edit::Redraw { id: *id, figure, also: None },
+            Left::Nothing => Edit::Delete { ids: vec![*id] },
+        };
+        self.grip = None;
+        Ok(vec![edit])
+    }
+    pub fn set_figure(&mut self, figure: Option<(u64, Drawn)>) {
+        if self.figure.as_ref().map(|f| f.0) != figure.as_ref().map(|f| f.0) {
+            self.grip = None;
+        }
+        self.figure = figure;
     }
 
     fn drop_carried(&mut self) -> Vec<Edit> {
@@ -1122,6 +1209,19 @@ impl Tools {
         Some((dx.hypot(dy), (-dy).atan2(dx).to_degrees()))
     }
 
+    /// The points to take hold of: discs at the corners, smaller ones on the sides.
+    fn handles(&self, held: Option<(Grip, XY)>, reach: f64) -> Vec<Item> {
+        let mut out = vec![];
+        let shown = self.grips(reach);
+        let disc = |at, r, color| Item { id: 0, layer: i32::MAX, color, shape: Shape::Circle(at, r, 0.) };
+        for (grip, at) in held.map_or(shown, |h| vec![h]) {
+            let r = reach * if matches!(grip, Grip::Side(..)) { 0.6 } else { 0.9 };
+            out.push(disc(at, r, 0x10161eff));
+            out.push(disc(at, r * 0.7, if self.grip == Some(grip) { 0xffe14dff } else { 0xffffffff }));
+        }
+        out
+    }
+
     /// Preview for `Scene::overlay`. `items` is the scene, for ghosts of what is being moved;
     /// `color` gives a layer's RRGGBBAA.
     pub fn preview(&self, items: &[Item], px_per_mm: f64, color: &dyn Fn(&str) -> u32) -> Vec<Item> {
@@ -1144,7 +1244,18 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
-            Phase::Idle | Phase::Pressed { .. } => vec![],
+            Phase::Idle | Phase::Pressed { .. } => self.handles(None, 5. * hair),
+            Phase::Shape { grip, to, .. } => {
+                let Some((_, was)) = self.shaped() else { return vec![] };
+                let mut out = vec![];
+                if let Some(to) = to {
+                    let new = was.figure.moved(*grip, *to);
+                    let shade = if new.crosses() || new.flat() { 0xffe14dff } else { (color(&was.layer) & !0xff) | 0xd0 };
+                    out.extend(new.lines().iter().flat_map(|l| run(l, was.width.max(1.5 * hair), shade)));
+                }
+                out.extend(self.handles(to.map(|to| (*grip, to)), 5. * hair));
+                out
+            }
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
             }
@@ -1513,6 +1624,40 @@ mod tests {
         assert_eq!(made, [Edit::Zone { layer: "F.Cu".into(), points: vec![[0., 0.], [5., 0.], [5., 5.]], spec: ZoneSpec::default() }]);
         click(&mut t, [0., 0.], 1, NONE);
         assert!(t.finish().is_empty());
+    }
+
+    #[test]
+    fn a_selected_outline_is_changed_by_its_corners() {
+        let mut t = Tools::default();
+        let drawn = |v: &[XY]| Drawn { figure: Figure::Poly(vec![v.to_vec()]), layer: "F.Cu".into(), width: 0. };
+        let points = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        t.set_figure(Some((1, drawn(&points))));
+        // Not selected, so a press is for the item under it.
+        t.down([10., 10.], [10., 10.], 1, NONE, &mut Fake);
+        assert!(!matches!(t.phase, Phase::Shape { .. }));
+        t.cancel();
+        t.selection = [1].into();
+        t.down([10., 10.], [10., 10.], 1, NONE, &mut Fake);
+        // A click alone changes nothing and keeps the selection.
+        assert!(t.up([10., 10.], &mut Fake).is_empty() && t.ids() == [1]);
+        t.down([10., 10.], [10., 10.], 1, NONE, &mut Fake);
+        t.moved([12., 11.], 0.1);
+        assert!(!t.preview(&[], 10., &|_| 0xff).is_empty());
+        let mut want = points;
+        want[2] = [12., 11.];
+        let made = |v: &[XY]| vec![Edit::Redraw { id: 1, figure: drawn(v).figure, also: None }];
+        assert_eq!(t.up([12., 11.], &mut Fake), made(&want));
+        // Escape in the middle leaves it as it was.
+        t.down([10., 10.], [10., 10.], 1, NONE, &mut Fake);
+        t.moved([15., 15.], 0.1);
+        t.cancel();
+        assert!(t.up([15., 15.], &mut Fake).is_empty());
+        // The cursor is over no corner: the one last held goes.
+        assert_eq!(t.remove_corner(0.5), Ok(made(&[points[0], points[1], points[3]])));
+        t.moved([5., -1.], 0.1);
+        assert_eq!(t.add_corner(), Ok(made(&[points[0], [5., 0.], points[1], points[2], points[3]])));
+        t.selection.insert(2);
+        assert!(t.add_corner().is_err());
     }
 
     #[test]

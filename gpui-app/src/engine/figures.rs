@@ -1,0 +1,257 @@
+//! The points of a zone or a drawing on a board, read from the item and put back into it.
+use super::board_edits::Batch;
+use super::*;
+use crate::editors::{
+    corners::Figure,
+    sexpr::{Sexpr, list, num},
+};
+
+/// A figure as its item draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawn {
+    pub figure: Figure,
+    pub layer: String,
+    /// Of its line; a zone has none.
+    pub width: f64,
+}
+
+/// A zone, for what goes before what.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneLine {
+    pub id: u64,
+    pub priority: u32,
+    /// By name, one by one.
+    pub layers: Vec<String>,
+    /// The outline and the holes after it. An arc has only its three points here.
+    pub outline: Vec<Vec<XY>>,
+    /// It keeps things out and has no copper itself.
+    pub rule: bool,
+    pub filled: bool,
+}
+
+/// The corners of `(pts …)`. None when there are arcs among them.
+fn corners(n: &Sexpr) -> Option<Vec<XY>> {
+    let points = &n.get("pts")?.items()[1..];
+    points.iter().map(|p| if p.key() == "xy" { Some([p.num(0)?, p.num(1)?]) } else { None }).collect()
+}
+fn figure(n: &Sexpr) -> Option<Figure> {
+    Some(match n.key() {
+        "gr_line" => Figure::Line(n.xy("start")?, n.xy("end")?),
+        "gr_rect" => Figure::Rect(n.xy("start")?, n.xy("end")?),
+        "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
+        "gr_arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
+        "gr_curve" => Figure::Curve(corners(n)?.try_into().ok()?),
+        "gr_poly" => Figure::Poly(vec![corners(n)?]),
+        // KiCad draws teardrops itself.
+        "zone" if n.get("attr").is_none_or(|a| a.get("teardrop").is_none()) => {
+            Figure::Poly(n.all("polygon").map(corners).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())?)
+        }
+        _ => return None,
+    })
+}
+fn pts(v: &[XY]) -> Sexpr {
+    list("pts", v.iter().map(|p| list("xy", p.map(num))))
+}
+/// The item with these points. It keeps what kind it is.
+fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
+    let kind = n.key().to_owned();
+    let mut set = |key: &str, p: &XY| n.set(list(key, p.map(num)));
+    match (kind.as_str(), figure) {
+        ("gr_line", Figure::Line(a, b)) | ("gr_rect", Figure::Rect(a, b)) => {
+            set("start", a);
+            set("end", b);
+        }
+        ("gr_circle", Figure::Circle(c, e)) => {
+            set("center", c);
+            set("end", e);
+        }
+        ("gr_arc", Figure::Arc(a, m, b)) => {
+            set("start", a);
+            set("mid", m);
+            set("end", b);
+        }
+        ("gr_curve", Figure::Curve(v)) => n.set(pts(v)),
+        ("gr_poly", Figure::Poly(all)) if all.len() == 1 => n.set(pts(&all[0])),
+        ("zone", Figure::Poly(all)) => {
+            let items = n.items_mut();
+            let at = items.iter().position(|c| c.key() == "polygon").ok_or("The zone has no outline")?;
+            items.retain(|c| c.key() != "polygon");
+            items.splice(at..at, all.iter().map(|v| list("polygon", [pts(v)])));
+        }
+        _ => return Err("That is not a shape for this item".into()),
+    }
+    Ok(())
+}
+
+impl Doc {
+    /// The zones, without the teardrops, which KiCad looks after.
+    pub(super) fn zones(&self) -> R<Vec<ZoneLine>> {
+        let mut out = vec![];
+        for (t, &id) in self.items.iter().zip(&self.ids) {
+            // Those in a footprint are not in the board's own order.
+            if self.kind != KB_DOC_BOARD || t.kind != KB_ITEM_ZONE || t.parent != KB_NONE {
+                continue;
+            }
+            let n = self.expression(*t)?;
+            if n.key() != "zone" || n.get("attr").is_some_and(|a| a.get("teardrop").is_some()) || out.iter().any(|z: &ZoneLine| z.id == id) {
+                continue;
+            }
+            let copper = || self.layers.iter().filter(|l| l.copper).map(|l| l.name.clone());
+            let mut layers = vec![];
+            for name in n.get("layers").or(n.get("layer")).map_or(&[][..], |l| &l.items()[1..]).iter().map(Sexpr::text) {
+                match name.as_str() {
+                    "*.Cu" => layers.extend(copper()),
+                    "F&B.Cu" => layers.extend(["F.Cu".into(), "B.Cu".into()]),
+                    _ => layers.push(name),
+                }
+            }
+            let place = |p: &Sexpr| match p.key() {
+                "arc" => ["start", "mid", "end"].iter().filter_map(|k| p.xy(k)).collect(),
+                _ => p.num(0).zip(p.num(1)).map(|(x, y)| [x, y]).into_iter().collect::<Vec<XY>>(),
+            };
+            let outline = n.all("polygon").filter_map(|p| p.get("pts")).map(|p| p.items()[1..].iter().flat_map(place).collect()).collect();
+            let priority = n.get("priority").and_then(|p| p.arg(0).parse().ok()).unwrap_or(0);
+            out.push(ZoneLine { id, priority, layers, outline, rule: n.get("keepout").is_some(), filled: n.get("filled_polygon").is_some() });
+        }
+        Ok(out)
+    }
+    pub(super) fn unfill(&self, ids: &[u64]) -> R<Batch> {
+        let mut batch = Batch::default();
+        for id in ids {
+            let mut n = self.expression(self.get(*id)?)?;
+            n.items_mut().retain(|c| !matches!(c.key(), "filled_polygon" | "fill_segments"));
+            batch.put.push(n);
+        }
+        Ok(batch)
+    }
+    /// The points of an item that has some to take hold of.
+    pub(super) fn figure(&self, id: u64) -> R<Option<Drawn>> {
+        if self.kind != KB_DOC_BOARD {
+            return Ok(None);
+        }
+        let n = self.expression(self.get(id)?)?;
+        let width = n.get("stroke").and_then(|s| s.get("width")).and_then(|w| w.num(0)).unwrap_or(0.);
+        let layer = n.get("layer").or(n.get("layers")).map(|l| l.arg(0)).unwrap_or_default();
+        Ok(figure(&n).map(|figure| Drawn { figure, layer, width }))
+    }
+    /// New points for an item, and a second one like it with `also`.
+    pub(super) fn redraw(&self, id: u64, figure: &Figure, also: Option<&Figure>) -> R<Batch> {
+        for p in [Some(figure), also].into_iter().flatten().flat_map(|f| f.grips()) {
+            units(p.1[0])?;
+            units(p.1[1])?;
+        }
+        if figure.flat() || also.is_some_and(Figure::flat) {
+            return Err("Nothing would be left of it".into());
+        }
+        let mut n = self.expression(self.get(id)?)?;
+        // One that crosses itself already may be put right step by step.
+        if figure.crosses() && !self::figure(&n).is_some_and(|f| f.crosses()) {
+            return Err("The outline would cross itself".into());
+        }
+        let mut batch = Batch::default();
+        if let Some(also) = also {
+            let mut second = n.clone();
+            put(&mut second, also)?;
+            placement::renew(&mut second);
+            batch.put.push(second);
+        }
+        put(&mut n, figure)?;
+        batch.put.insert(0, n);
+        Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editors::corners::Grip;
+
+    #[test]
+    fn points_go_in_and_out() {
+        for text in [
+            r#"(gr_line (start 0 0) (end 4 0) (stroke (width 0.1)) (layer "Edge.Cuts"))"#,
+            r#"(gr_rect (start 0 0) (end 4 3) (radius 1) (layer "F.SilkS"))"#,
+            "(gr_circle (center 1 1) (end 3 1) (fill no))",
+            "(gr_arc (start 1 0) (mid 0 1) (end -1 0))",
+            "(gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)))",
+            "(gr_poly (pts (xy 0 0) (xy 1 1) (xy 2 0)) (fill yes))",
+            r#"(zone (net "GND") (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))) (polygon (pts (xy 5 1) (xy 6 1) (xy 6 2))) (filled_polygon (pts (xy 7 7))))"#,
+        ] {
+            let was = sexpr::parse(text).unwrap();
+            let mut n = was.clone();
+            let f = figure(&was).unwrap();
+            put(&mut n, &f).unwrap();
+            assert_eq!(n.compact(), was.compact());
+            let grip = f.grips()[0].0;
+            let changed = f.moved(grip, [-2., -1.5]);
+            put(&mut n, &changed).unwrap();
+            assert_eq!(figure(&n).unwrap(), changed);
+            // A line's ends only.
+            assert_eq!(n.items().len(), was.items().len());
+        }
+        for text in [
+            "(gr_poly (pts (arc (start 0 0) (mid 1 1) (end 2 0)) (xy 1 -3)))",
+            "(gr_text \"x\" (at 0 0))",
+            "(zone (attr (teardrop (type padvia))) (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9))))",
+        ] {
+            assert_eq!(figure(&sexpr::parse(text).unwrap()), None);
+        }
+        assert!(put(&mut sexpr::parse("(gr_line (start 0 0) (end 1 1))").unwrap(), &Figure::Rect([0.; 2], [1.; 2])).is_err());
+    }
+
+    /// On KICAD_TEST_BOARD: every zone and drawing has a corner moved, some get or lose one, and
+    /// undo gives the same bytes. The board in KICAD_TEST_OUT is for KiCad to read.
+    #[test]
+    #[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+    fn corners_on_a_real_board() {
+        let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+        let mut doc = Document::open(&env("KICAD_TEST_BOARD")).unwrap();
+        let before = doc.text().unwrap();
+        let ids: Vec<u64> = doc.lines().unwrap().iter().filter(|l| matches!(l.class, Class::Zone | Class::Shape)).map(|l| l.id).collect();
+        // Emptied and filled is as it was; so is a zone that goes to the top and back by undo.
+        let zones = doc.zones().unwrap();
+        let filled: Vec<u64> = zones.iter().filter(|z| z.filled).map(|z| z.id).collect();
+        assert!(!filled.is_empty());
+        doc.apply(&Edit::Unfill { ids: filled.clone() }).unwrap();
+        assert!(!doc.zones().unwrap().iter().any(|z| z.filled));
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == before);
+        eprintln!("result: {} zones, {} filled", zones.len(), filled.len());
+        let (mut steps, mut refused, mut none, mut slowest) = (0, 0, 0, std::time::Duration::ZERO);
+        for (k, &id) in ids.iter().take(60).enumerate() {
+            let Some(drawn) = doc.figure(id).unwrap() else {
+                none += 1;
+                continue;
+            };
+            let grips = drawn.figure.grips();
+            let (grip, at) = grips[k % grips.len()];
+            let mut figure = drawn.figure.moved(grip, [at[0] + 0.25, at[1] - 0.5]);
+            let mut also = None;
+            if k % 3 == 1 {
+                if let Some(cut) = figure.with_corner(at) {
+                    (figure, also) = cut;
+                }
+            }
+            if let (true, Some(crate::editors::corners::Left::Figure(f))) = (k % 3 == 2, figure.without(Grip::Corner(0, 0))) {
+                figure = f;
+            }
+            let start = std::time::Instant::now();
+            match doc.apply(&Edit::Redraw { id, figure: figure.clone(), also: also.clone() }) {
+                Ok(made) => {
+                    steps += 1;
+                    assert_eq!(made.len(), 1 + usize::from(also.is_some()));
+                    assert_eq!(doc.figure(id).unwrap().unwrap().figure, figure);
+                }
+                Err(_) => refused += 1,
+            }
+            slowest = slowest.max(start.elapsed());
+        }
+        eprintln!("result: {steps} changed, {refused} refused, {none} without points, slowest {slowest:?}");
+        assert!(steps > 0);
+        std::fs::write(env("KICAD_TEST_OUT").join("corners.kicad_pcb"), doc.text().unwrap()).unwrap();
+        for _ in 0..steps {
+            doc.undo().unwrap();
+        }
+        assert!(doc.text().unwrap() == before);
+    }
+}

@@ -51,8 +51,9 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::ChangeSymbol { ids, .. }
         | Edit::ChangeFootprint { ids, .. }
         | Edit::UpdateFootprints { ids }
+        | Edit::Unfill { ids }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
-        Edit::SetProperty { id, .. } => (vec![*id], vec![]),
+        Edit::SetProperty { id, .. } | Edit::Redraw { id, .. } => (vec![*id], vec![]),
         Edit::Arrange { moves, copies, .. } => (moves.iter().chain(copies).map(|m| m.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), vec![]),
         Edit::SetProperties { changes } => (changes.iter().map(|c| c.0).collect(), vec![]),
         Edit::PlaceSymbol { at, .. }
