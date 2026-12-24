@@ -1,0 +1,152 @@
+/// `pcb downgrade` and `sch downgrade`: a copy for an older KiCad.
+namespace kicad_cli.downgrade;
+
+priv const BAD_ARGS: u8 = 1
+priv const REFUSED: u8 = 2
+priv const BAD_INPUT: u8 = 3
+priv const BAD_OUTPUT: u8 = 4
+
+/// The versions there is a writer for, newest first.
+priv fn targets() -> Vec<Target> {
+    [
+        Target { name: "KiCad 10.0", id: "10.0", board: "20260206", sheet: "20260306" },
+        Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" },
+    ]
+}
+
+pub struct Ask {
+    pub input: str = ""
+    pub output: str = ""
+    pub target: str = ""
+    pub report: str = ""
+    pub variant: str = ""
+    pub force: bool = false
+    pub dry: bool = false
+    pub omit: bool = false
+}
+
+/// The command line, or why it is left to KiCad.
+pub fn ask(args: [str]) -> Ask fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = Ask {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        match word {
+            "--force" => a.force = true,
+            "--dry-run" => a.dry = true,
+            "--drop-approximations" => a.omit = true,
+            "-o" | "--output" | "--target" | "--report" | "--variant" => {
+                if i == args.len() { fail kicad_cli.upgrade.NoUpgrade { what: "option without a value" } }
+                let v = args[i].clone()
+                i += 1
+                match word { "--target" => a.target = v, "--report" => a.report = v, "--variant" => a.variant = v, _ => a.output = v }
+            }
+            _ => {
+                if word.starts_with("-") || !a.input.is_empty() { fail kicad_cli.upgrade.NoUpgrade { what: "option ${if word.starts_with("-") { word } else { "count" }}" } }
+                a.input = move word
+            }
+        }
+    }
+    if a.input.is_empty() { fail kicad_cli.upgrade.NoUpgrade { what: "command without a file" } }
+    a
+}
+
+priv fn find_target(name: str) -> Option<Target> {
+    for t in targets() { if name.is_empty() || t.name.lower() == name.lower() || t.id == name { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn design_file(path: str) -> bool {
+    for e in ["pro", "sch", "pcb", "dru", "wks", "sym", "mod"] { if path.ends_with(".kicad_$e") { return true } }
+    let name = kicad_cli.paths.leaf(path)
+    name == "sym-lib-table" || name == "fp-lib-table"
+}
+
+priv fn label(f: Fate) -> str { match f { .Lower => "approximate", .Drop => "drop", .Block => "block" } }
+
+/// The report as KiCad's `--report` writes it.
+pub fn report_text(target: str, losses: [Loss]) -> str {
+    let blocked = false
+    for l in losses { if l.fate is .Block { blocked = true } }
+    let out = "KiCad Compatibility Report\nTarget: $target\n\nCompatibility preview. This report describes planned changes.\n"
+    out.push(if blocked { "Export is blocked by unsupported features." } else if !losses.is_empty() { "Export requires approval for the changes below." } else { "No compatibility changes were reported." })
+    out.push("\n\nCounts cover reported items only.\n\nKeep: 0\n")
+    for part in [("Approximate", "approximate"), ("Drop", "drop"), ("Cannot export", "block")] {
+        let count: u64 = 0
+        let rows = ""
+        for l in losses {
+            if label(l.fate) != part.1 { continue }
+            count += l.count
+            rows.push("  ${l.what} (${l.count})\n    ${l.note}\n")
+        }
+        out.push("\n${part.0}: $count\n$rows")
+    }
+    out.push("\nNot exported (not this project's): 0\n")
+    out
+}
+
+/// `path` from the root of the file system.
+priv fn from_root(path: str) -> str needs { std.sys.Fs } {
+    if kicad_cli.paths.absolute(path) { return kicad_cli.paths.normalize(path) }
+    let here = std.sys.Fs.resolve(".") catch { _ => return path.clone() }
+    kicad_cli.paths.normalize(kicad_cli.paths.join(here, path))
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = ask(args[2..args.len()])?
+    let pcb = args[0] == "pcb"
+    if !pcb { fail kicad_cli.upgrade.NoUpgrade { what: "schematic downgrade" } }
+    let input = kicad_cli.paths.portable(a.input)
+    let output = kicad_cli.paths.portable(a.output)
+    if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Board file does not exist or is not accessible"); return BAD_INPUT }
+    if !a.dry {
+        if output.is_empty() { std.sys.Stdio.eprintln("An output file is required. Use --output."); return BAD_ARGS }
+        if (try std.sys.Fs.lstat(output)).is_ok() { std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
+    }
+    if design_file(a.report) { std.sys.Stdio.eprintln("The report file must not be a design or library file."); return BAD_ARGS }
+    let .Some(target) = find_target(a.target) else {
+        let names = ""
+        for t in targets() {
+            if !names.is_empty() { names.push(", ") }
+            names.push("'${t.name}' ('${t.id}')")
+        }
+        std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: $names")
+        return BAD_ARGS
+    }
+    let losses: Vec<Loss> = []
+    let code = lower_board(a, input, output, target, mut losses)?
+    if !a.report.is_empty() {
+        std.sys.Fs.write_atomic(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
+            std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
+            return BAD_ARGS
+        } }
+    }
+    code
+}
+
+priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    if !a.variant.is_empty() {
+        if target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
+        fail kicad_cli.upgrade.NoUpgrade { what: "option --variant" }
+    }
+    let src = std.sys.Fs.read_text(input) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
+    let stem = if input.ends_with(".kicad_pcb") { input[0..input.len() - 10].clone() } else { input.clone() }
+    let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
+    let done = downgrade_board(src, project, target, a.omit, a.dry)?
+    losses = done.losses.clone()
+    let blocked = false
+    for l in losses {
+        if l.fate is .Block { blocked = true }
+        say("  [${label(l.fate)}] ${l.what} (${l.count}): ${l.note}\n")
+    }
+    if a.dry { return 0 }
+    if blocked { std.sys.Stdio.eprintln("Cannot export: the board uses features the target cannot represent."); return REFUSED }
+    if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
+    if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
+    std.sys.Fs.write_atomic(output, std.bytes.of_str(done.text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
+    say("Saved downgraded board to '${from_root(output)}'\n")
+    0
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => () } }
