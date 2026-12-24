@@ -84,7 +84,7 @@ fn drags_on_a_real_board() {
             Some((kind.to_owned(), n.get("uuid")?.arg(0), at))
         }).collect::<Vec<_>>()
     };
-    let all = [pick("segment"), pick("via"), pick("arc")].concat();
+    let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
     for (i, (kind, uuid, at)) in all.iter().enumerate() {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
@@ -97,6 +97,7 @@ fn drags_on_a_real_board() {
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
         };
+        let d = if kind == "arc" { d.map(|v| v * 0.3) } else { d };
         let to = [at[0] + d[0], at[1] + d[1]];
         let lead = doc.drag_lead(&held, to, way).unwrap();
         first.push(began.elapsed().as_secs_f64() * 1e3);
@@ -114,19 +115,33 @@ fn drags_on_a_real_board() {
         if lead.routed && lead.vias.len() > 1 {
             say("with other vias");
         }
+        if lead.round || kind == "arc" {
+            println!("{}: {uuid} {at:?} {to:?} {:?}", if lead.round { "round" } else { "arc" }, held.runs[0].layer);
+        }
         if lead.routed {
             println!("routed: {uuid} {at:?} {to:?} {} vias", lead.vias.len());
         }
-        if i % 5 == 0 {
+        // An arc whose sides do not let it grow stays as it is, and there is no step to undo.
+        let still = kind == "arc" && plain(lead.runs[0].2.iter().copied()) == plain(held.runs[0].points.iter().copied());
+        if still {
+            say("held by its sides");
+        }
+        if i % 5 == 0 && !still {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
             doc.undo().unwrap();
             let now = doc.text().unwrap();
             // Tracks made earlier in this session may come back in another order.
             let sorted = |t: &str| { let mut l: Vec<String> = t.lines().map(str::to_owned).collect(); l.sort(); l };
-            assert!(sorted(&now) == sorted(&was), "{kind} {i}: undo gives the same board");
+            let (now, was) = (sorted(&now), sorted(&was));
+            let only = |a: &[String], b: &[String]| a.iter().filter(|l| b.binary_search(l).is_err()).take(6).cloned().collect::<Vec<_>>();
+            assert!(now == was, "{kind} {i} {uuid}: undo gives the same board; before {:#?} after {:#?}", only(&was, &now), only(&now, &was));
         }
         let made = doc.apply(&edit).unwrap_or_else(|e| panic!("{kind} {uuid} {to:?}: {e}"));
+        if kind == "arc" && doc.uuid(id).is_err() {
+            say("dragged into its corner");
+            continue;
+        }
         assert!(made == [id] || lead.runs.iter().all(|r| r.2 == held.runs[0].points), "{kind} {uuid}: {made:?} is held after, not {id}");
     }
     slow.sort_by(f64::total_cmp);

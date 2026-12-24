@@ -545,7 +545,9 @@ impl Doc {
             let Some(new) = done else { return Ok(None) };
             *line = new;
         }
-        Ok(if self.has_room(held, &out, to)? { Some(out) } else { None })
+        // Back where it was is no way round.
+        let moved = matches!(held.grip, Grip::Via { .. }) || held.runs.iter().zip(&out).any(|(r, l)| plain(r.points.iter().copied()) != *l);
+        Ok(if moved && self.has_room(held, &out, to)? { Some(out) } else { None })
     }
 
     /// How it would lie with the cursor at `to`.
