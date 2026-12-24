@@ -1,11 +1,17 @@
-//! From a part on the board to its symbols, and back.
+//! From a part or net on the board to where it is in the schematic, and back.
 use super::*;
 use crate::editors::schematic_hierarchy::SymbolInstanceLocation;
 
 /// How much is shown around what was gone to, at the least, in mm.
 const ROOM: f64 = 60.;
 
-/// The parts with enough around them to see where they are.
+/// What to go to in the other editor.
+enum Target {
+    Parts(Vec<String>),
+    Net(String),
+}
+
+/// What is there with enough around them to see where they are.
 fn around([x, y, r, b]: Rect) -> Rect {
     let grow = |a: f64, b: f64| ((ROOM - (b - a)) / 2.).max((b - a) * 0.25);
     let (w, h) = (grow(x, r), grow(y, b));
@@ -24,6 +30,9 @@ impl Sheet {
     fn chosen_parts(&mut self) -> Vec<String> {
         let mut ids: Vec<u64> = self.tools.selection.iter().copied().collect();
         ids.extend(self.children.iter().map(|c| c.parent));
+        self.references(ids)
+    }
+    fn references(&mut self, ids: Vec<u64>) -> Vec<String> {
         let mut out = vec![];
         for id in ids {
             if !self.doc.kind(id).is_ok_and(|k| k.0 == "footprint" || k.0 == "symbol") {
@@ -35,6 +44,22 @@ impl Sheet {
             }
         }
         out
+    }
+    fn chosen_net(&mut self) -> Option<String> {
+        let ids: Vec<u64> = self.tools.selection.iter().copied().collect();
+        let nets = ids.into_iter().filter_map(|id| self.doc.properties(id).ok()?.into_iter().find(|p| p.0 == "Net"));
+        nets.map(|p| p.1).find(|n| !n.is_empty())
+    }
+    /// The net stands out, all of it in view. False when there is nothing of it here.
+    fn go_to_net(&mut self, net: &str) -> Result<bool, String> {
+        if self.doc.net_items(net)?.is_empty() {
+            return Ok(false);
+        }
+        self.highlight(Some(net))?;
+        if let Some(bounds) = self.scene.lit_bounds() {
+            self.view.fit(around(bounds));
+        }
+        Ok(true)
     }
     fn go_to(&mut self, parts: Vec<Address>) -> Result<(), String> {
         self.select(parts)?;
@@ -61,14 +86,28 @@ impl KicadBloodPane {
             Err(why) => self.message = Some(why),
         }
     }
-    fn chosen(&mut self, mode: EditorMode) -> Result<Vec<String>, String> {
-        let parts = self.sheets.get_mut(&mode).ok_or("Open a board or schematic first")?.chosen_parts();
-        if parts.is_empty() { Err("Select a part first".into()) } else { Ok(parts) }
+    /// The parts selected, or else the net of what is selected, or else the net that stands out.
+    fn chosen(&mut self, mode: EditorMode) -> Result<Target, String> {
+        let sheet = self.sheets.get_mut(&mode).ok_or("Open a board or schematic first")?;
+        let parts = sheet.chosen_parts();
+        if !parts.is_empty() {
+            return Ok(Target::Parts(parts));
+        }
+        let net = sheet.chosen_net().or_else(|| self.ui.layers.highlighted_net.clone().filter(|n| !n.is_empty()));
+        net.map(Target::Net).ok_or_else(|| "Select a part or a wire first".into())
     }
     fn probe_board(&mut self) -> Result<Option<String>, String> {
-        let parts = self.chosen(EditorMode::Schematic)?;
+        let target = self.chosen(EditorMode::Schematic)?;
         self.bring_board()?;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
+        let parts = match target {
+            Target::Parts(parts) => parts,
+            Target::Net(net) if board.go_to_net(&net)? => {
+                self.ui.layers.highlighted_net = Some(net);
+                return Ok(None);
+            }
+            Target::Net(net) => return Err(format!("Not on the board: {net}")),
+        };
         let (on, off): (Vec<_>, Vec<_>) = parts.into_iter().partition(|p| board.doc.find(p).is_ok());
         let missing = (!off.is_empty()).then(|| format!("Not on the board, or there more than once: {}", off.join(", ")));
         if on.is_empty() {
@@ -78,13 +117,17 @@ impl KicadBloodPane {
         Ok(missing)
     }
     fn probe_schematic(&mut self) -> Result<Option<String>, String> {
-        let parts = self.chosen(EditorMode::Pcb)?;
+        let target = self.chosen(EditorMode::Pcb)?;
         if self.hierarchy.tree.is_none() {
             let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path().to_owned();
             let root = [Some(board.clone()), only_project(&board)].into_iter().flatten().map(|p| p.with_extension("kicad_sch"));
             let root = root.into_iter().find(|p| p.is_file()).ok_or("This board has no schematic beside it")?;
             self.hierarchy.load_root(&root)?;
         }
+        let parts = match target {
+            Target::Parts(parts) => parts,
+            Target::Net(net) => return self.probe_net(net).map(|()| None),
+        };
         let tree = self.hierarchy.tree.as_ref().ok_or("This board has no schematic beside it")?;
         let found: Vec<_> = parts.iter().map(|p| (p, tree.resolve_reference(p))).collect();
         let nowhere: Vec<_> = found.iter().filter(|f| f.1.is_empty()).map(|f| f.0.as_str()).collect();
@@ -105,6 +148,38 @@ impl KicadBloodPane {
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
         sheet.go_to(symbols.into_iter().map(Address::Name).collect())?;
         Ok((!notes.is_empty()).then(|| notes.join(". ")))
+    }
+    /// A copy of the sheet that was on screen has the same items, with other nets.
+    fn show_active_copy(&mut self) -> Result<(), String> {
+        let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
+        if let (Some(sheet), Some((file, (project, path)))) = (self.sheets.get_mut(&EditorMode::Schematic), copy)
+            && is_file(&file, sheet.doc.path())
+            && sheet.doc.show_copy(&project, &path)?
+        {
+            sheet.refresh()?;
+        }
+        Ok(())
+    }
+    /// The sheet on screen if the net is on it, or else that of the first part on the net.
+    fn probe_net(&mut self, net: String) -> Result<(), String> {
+        self.show_active_copy()?;
+        let here = self.sheets.get_mut(&EditorMode::Schematic).map(|s| s.go_to_net(&net)).transpose()?;
+        if here != Some(true) {
+            let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
+            let on = board.doc.net_items(&net)?;
+            let parts = board.references(on);
+            let tree = self.hierarchy.tree.as_ref().ok_or("This board has no schematic beside it")?;
+            let place = parts.iter().find_map(|p| tree.resolve_reference(p).into_iter().next());
+            let place = place.ok_or_else(|| format!("No part on {net} is in the saved schematic"))?;
+            self.activate_schematic_sync(&place.sheet_file, Some(&place.instance_path))?;
+            self.show_active_copy()?;
+            let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
+            if !sheet.go_to_net(&net)? {
+                return Err(format!("{} has no net {net}: the board is not up to date with the schematic", place.sheet_name));
+            }
+        }
+        self.ui.layers.highlighted_net = Some(net);
+        Ok(())
     }
 }
 

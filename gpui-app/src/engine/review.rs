@@ -57,11 +57,17 @@ fn pick<'a>(wanted: &[String], names: &[&'a str]) -> (Vec<&'a str>, Vec<String>)
 // The top-level netlist carries the names assigned across sheet pins.
 // Use the live session for the open sheet, even if it has never been saved.
 fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnectivity> {
+    let (file, tree, netlist) = schematic_netlist(doc, file)?;
+    let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())
+}
+
+/// The sheet as it stands, and the netlist of the project it is in.
+pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(PathBuf, sexpr::Sexpr, Option<sexpr::Sexpr>)> {
     use crate::editors::sexpr::parse;
     let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
     let tree = parse(&text).map_err(|e| e.to_string())?;
     let file = file.canonicalize().unwrap_or(file);
-    let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let root = super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone());
     let input = serde_json::json!({"path":file, "root":root});
     let netlist = doc.zone_read("SchExportNetlist", &input)
@@ -70,7 +76,7 @@ fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnec
     if let Err(e) = &netlist {
         log::warn!("Using local schematic labels for review: {e}");
     }
-    SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref().ok())
+    Ok((file, tree, netlist.ok()))
 }
 
 #[cfg(test)]
