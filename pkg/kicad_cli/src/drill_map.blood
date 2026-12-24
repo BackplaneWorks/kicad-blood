@@ -45,7 +45,7 @@ fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit,ox:i64,oy:i64) {
 
 // KiCad approximates each quarter with half-length end segments.
 // Split the maximum radial error between the chords and their vertices.
-fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64) {
+fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:bool) {
     let l = kicad_plot.low(s.x1,s.x2)-x
     let t = kicad_plot.low(s.y1,s.y2)-y
     let r = kicad_plot.high(s.x1,s.x2)-x
@@ -63,6 +63,18 @@ fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64) {
     let pts:Vec<kicad_plot.P> = []
     for i in 0..4 {
         let origin = centers[i]
+        // PDF draws a continuous path with an explicit straight edge
+        // between each pair of five-degree arc sequences.
+        if pdf {
+            for j in 0..19 {
+                let angle = pi+pi*0.5*i.to_f64()+pi*j.to_f64()/36.0
+                let p = mp(origin.x+kicad_plot.near(rad*std.f64.cos(angle)),
+                           origin.y+kicad_plot.near(rad*std.f64.sin(angle)))
+                if j == 18 || j == 0 && i > 0 { pts.push(p) }
+                pts.push(p)
+            }
+            continue
+        }
         for j in 0..n+2 {
             let end = j == 0 || j == n+1
             let angle = pi+pi*0.5*i.to_f64()+half*(if j == 0 { 0 } else if end { 2*n } else { 2*j-1 }).to_f64()
@@ -75,7 +87,7 @@ fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64) {
     c.poly(move pts,false,s.width_nm)
 }
 
-fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64) {
+fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64,pdf:bool) {
     for l in b.gr_lines {
         if l.layer != "Edge.Cuts" { continue }
         c.pen.width = l.width_nm
@@ -88,7 +100,7 @@ fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64) {
         c.arc(kicad_plot.PF { x:at.x-x.to_f64(),y:at.y-y.to_f64() },r,start,sweep,false,a.width_nm)
     }
     for s in b.gr_rects {
-        if s.layer == "Edge.Cuts" { rounded_box(mut c,s,x,y) }
+        if s.layer == "Edge.Cuts" { rounded_box(mut c,s,x,y,pdf) }
     }
     for p in b.gr_polys {
         if p.layer != "Edge.Cuts" || p.pts.is_empty() { continue }
@@ -116,16 +128,16 @@ fn caption(t:DrillTool,n:u64,slots:u64) -> str {
     "${mm}mm / $inch\" ($counts)$plating"
 }
 
-fn map_svg(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str) -> str {
+fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,pdf:bool,date:str) -> std.bytes.Bytes {
     let bb = kicad_cli.model.edge_bbox(b,true)
     let w = (bb.max_x-bb.min_x).to_f64()
     let h = (bb.max_y-bb.min_y).to_f64()
-    if w <= 0.0 || h <= 0.0 { return "" }
+    if w <= 0.0 || h <= 0.0 { return std.bytes.Bytes.new() }
     let scale = std.f64.min(3.0,std.f64.min(277002200.0/w,116004320.0/h))
     let x = kicad_plot.near((bb.min_x+bb.max_x).to_f64()*0.5-148501100.0/scale)
     let y = kicad_plot.near((bb.min_y+bb.max_y).to_f64()*0.5-63002160.0/scale)
     let c = kicad_plot.Canvas.new(1000000.0/scale)
-    outline(mut c,b,x,y)
+    outline(mut c,b,x,y,pdf)
     let tools = tool_list(hits)
     let factor = std.f64.min(1.0,1.0/scale)
     let size = kicad_plot.near(2000000.0*factor)
@@ -152,29 +164,40 @@ fn map_svg(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str) -> str {
         step = kicad_plot.high(kicad_plot.near((2000000.0*factor+thick.to_f64())*1.2),
             d+thick+(1000000.0/scale).to_i64())
     }
-    let page = kicad_plot.SvgPage { name:name.clone(),creator:"PCBNEW",date:"",
-        view:kicad_plot.Box { x:0,y:0,w:kicad_plot.near(297002200.0/scale),h:kicad_plot.near(210007200.0/scale) } }
     let font = kicad_plot.Font.new()
-    kicad_plot.write_svg(c,page,mut font).into_str_lossy()
+    if pdf {
+        let info = kicad_plot.PdfInfo { creator:"PCBNEW",title:name.clone(),
+            date:"${date[0..4]}:${date[5..7]}:${date[8..10]}:${date[11..19]}" }
+        let sheet = kicad_plot.PdfPage { canvas:move c,w:11693.0,h:8268.0,number:"1",name:"",line:200000 }
+        return kicad_plot.write_pdf([sheet],info,mut font) catch { _ => std.bytes.Bytes.new() }
+    }
+    let page = kicad_plot.SvgPage { name:name.clone(),creator:"PCBNEW",date:date.clone(),
+        view:kicad_plot.Box { x:0,y:0,w:kicad_plot.near(297002200.0/scale),h:kicad_plot.near(210007200.0/scale) } }
+    kicad_plot.write_svg(c,page,mut font)
 }
 
-pub fn svg_maps(b:kicad_cli.model.BoardModel,split:bool) -> Vec<(str,str)> {
-    let files:Vec<(str,str)> = []
+pub fn maps(b:kicad_cli.model.BoardModel,split:bool,ext:str) -> Vec<(str,std.bytes.Bytes)> needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns+offset*1000000000 })[0..19].clone()
+    let files:Vec<(str,std.bytes.Bytes)> = []
     let hits = ordered_hits(b,DrillOptions {})
     for npth in [false,true] {
         if npth && !split { continue }
         let subset:Vec<DrillHit> = []
         for h in hits { if !split || (h.kind == 2) == npth { subset.push(h) } }
         let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
-        let name = "${b.name}$suffix-drl_map.svg"
-        let svg = map_svg(b,subset,name)
-        if svg.is_empty() { return [] }
-        files.push((name,svg))
+        let name = "${b.name}$suffix-drl_map.$ext"
+        let data = map_page(b,subset,name,ext=="pdf",date)
+        if data.is_empty() { return [] }
+        files.push((name,data))
     }
     for pair in drill_spans(b) {
         let opts = DrillOptions { first:pair.0,last:pair.1 }
-        let name = "${b.name}-${layer_name(pair.0,b.copper_layers)}-${layer_name(pair.1,b.copper_layers)}-drl_map.svg"
-        files.push((name,map_svg(b,ordered_hits(b,opts),name)))
+        let name = "${b.name}-${layer_name(pair.0,b.copper_layers)}-${layer_name(pair.1,b.copper_layers)}-drl_map.$ext"
+        let data = map_page(b,ordered_hits(b,opts),name,ext=="pdf",date)
+        if data.is_empty() { return [] }
+        files.push((name,data))
     }
     move files
 }
