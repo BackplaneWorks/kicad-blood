@@ -121,6 +121,8 @@ pub(crate) struct MetalRenderer {
     kept_vertices: KeptVertices,
 }
 
+/// The shader's name for a `PathVertex` (build.rs exports it).
+#[allow(dead_code)]
 #[repr(C)]
 pub struct PathRasterizationVertex {
     pub xy_position: Point<f32>,
@@ -635,33 +637,30 @@ impl MetalRenderer {
             &viewport_size as *const Size<DevicePixels> as *const _,
         );
 
-        let fresh = self.kept_vertices.fresh(&self.device, paths, first);
-        // (the page bound now; the fresh vertices are no page)
-        let mut bound: Option<Option<usize>> = None;
-        let mut next = 0;
+        let (fresh, places) = self.kept_vertices.fresh(&self.device, paths, first);
+        // (the buffer bound now, and whether it is a page of kept vertices)
+        let mut bound = None;
         for (i, path) in paths.iter().enumerate() {
             let count = path.vertices.len() as u64;
             if count == 0 {
                 continue;
             }
-            let (page, start) = match self.kept_vertices.place(first + i) {
-                Some((page, start)) => (Some(page), start),
-                None => {
-                    next += count;
-                    (None, next - count)
-                }
+            let kept = self.kept_vertices.place(first + i);
+            let Some((buffer, start)) = kept.or(places[i]) else {
+                continue;
             };
-            if bound != Some(page) {
-                let buffer = match page {
-                    Some(page) => self.kept_vertices.page(page),
-                    None => fresh.as_deref(),
+            if bound != Some((kept.is_some(), buffer)) {
+                bound = Some((kept.is_some(), buffer));
+                let buffer = if kept.is_some() {
+                    self.kept_vertices.page(buffer)
+                } else {
+                    Some(&*fresh[buffer])
                 };
                 command_encoder.set_vertex_buffer(
                     PathRasterizationInputIndex::Vertices as u64,
                     buffer,
                     0,
                 );
-                bound = Some(page);
             }
             // Its own draw, in order. The instance names the path.
             command_encoder.draw_primitives_instanced_base_instance(

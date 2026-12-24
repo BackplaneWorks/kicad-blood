@@ -17,6 +17,8 @@ const PAGE: u64 = 1 << 20;
 const FEW: usize = 20_000;
 /// Vertices held at most: 512 MB. What does not fit is sent every frame.
 const HELD: u64 = 1 << 25;
+/// Vertices in a buffer made for one frame: 256 MB, unless a single path has more.
+const SENT: u64 = 1 << 24;
 
 struct Kept {
     /// Never upgraded to be read, but while it lives nothing else can have the address that names it.
@@ -51,20 +53,54 @@ impl KeptVertices {
         Some(&self.pages.get(page)?.as_ref()?.buffer)
     }
 
-    /// The vertices of those of `paths` that are not kept, one after the other. `first` is their place in the scene.
-    pub(super) fn fresh(&self, device: &metal::Device, paths: &[Path<ScaledPixels>], first: usize) -> Option<metal::Buffer> {
-        let fresh = || paths.iter().enumerate().filter(|(i, _)| self.place(first + i).is_none()).map(|(_, path)| &path.vertices);
-        let count: u64 = fresh().map(|v| v.len() as u64).sum();
-        if count == 0 {
-            return None;
+    /// Buffers with the vertices of those of `paths` that are not kept, and where each of these has its own. `first` is
+    /// their place in the scene. A buffer ends between two paths, before it is larger than the device allows.
+    pub(super) fn fresh(&self, device: &metal::Device, paths: &[Path<ScaledPixels>], first: usize) -> (Vec<metal::Buffer>, Vec<Option<(usize, u64)>>) {
+        let most = (device.max_buffer_length() / VERTEX).min(SENT);
+        let mut sizes: Vec<u64> = Vec::new();
+        let places: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let count = path.vertices.len() as u64;
+                if count == 0 || self.place(first + i).is_some() {
+                    return None;
+                }
+                if count * VERTEX > device.max_buffer_length() {
+                    log::error!("a path of {count} vertices is more than a buffer of this device holds");
+                    return None;
+                }
+                if sizes.last().is_none_or(|size| size + count > most) {
+                    sizes.push(0);
+                }
+                let start = *sizes.last()?;
+                *sizes.last_mut()? += count;
+                Some((sizes.len() - 1, start))
+            })
+            .collect();
+        let buffers: Vec<_> = sizes
+            .iter()
+            .map(|size| device.new_buffer(size * VERTEX, MTLResourceOptions::StorageModeShared))
+            .collect();
+        for (path, place) in paths.iter().zip(&places) {
+            if let Some((buffer, start)) = *place {
+                write(&buffers[buffer], start, &path.vertices);
+            }
         }
-        let buffer = device.new_buffer(count * VERTEX, MTLResourceOptions::StorageModeShared);
-        let mut at = 0;
-        for vertices in fresh() {
-            write(&buffer, at, vertices);
-            at += vertices.len() as u64;
+        static PROFILE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("KB_PROFILE_GPU").is_some());
+        if *PROFILE {
+            let kept: u64 = self.pages.iter().flatten().map(|page| page.live).sum();
+            let largest = paths.iter().map(|path| path.vertices.len()).max();
+            eprintln!(
+                "path vertices: {} sent for this frame in {} buffers, {kept} kept, {} paths, largest {largest:?}; a buffer holds {}",
+                sizes.iter().sum::<u64>(),
+                sizes.len(),
+                paths.len(),
+                device.max_buffer_length() / VERTEX,
+            );
         }
-        Some(buffer)
+        (buffers, places)
     }
 
     /// Once a frame, before its passes.
@@ -156,7 +192,7 @@ fn room(pages: &mut Vec<Option<Page>>, device: &metal::Device, count: u64) -> Op
     }
     let size = count.max(PAGE);
     let held: u64 = pages.iter().flatten().map(|page| page.size).sum();
-    if held + size > HELD {
+    if held + size > HELD || size * VERTEX > device.max_buffer_length() {
         return None;
     }
     let buffer = device.new_buffer(size * VERTEX, MTLResourceOptions::StorageModeShared);
