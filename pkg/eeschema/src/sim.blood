@@ -90,28 +90,55 @@ fn opened(q: Request) -> Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSh
 
 fn unreadable(path: str) -> str { std.json.encode(Refused { refused: "the schematic '$path' cannot be read" }) }
 
-pub fn dispatch(op: str, input: str) -> Option<str>
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad }
-{
+/// The refusal for a request that can't be served, or nothing.
+fn Request.fault(q: Request) -> Option<str> {
+    for o in q.overrides { if o.reference.is_empty() { return .Some(std.json.encode(Refused { refused: "an override needs a reference" })) } }
+    .None
+}
+
+/// The deck with the request's analysis, options and breaks, and which breaks were made.
+fn Request.deck(q: Request) -> (Circuit, Vec<BrokenPin>) needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let c = opened(q)?
+    let (command, options) = q.settle(c)
+    c.set_for(command, options)
+    let broken = c.mend(q.breaks)
+    (c, broken)
+}
+
+fn Circuit.reply_with(c: Circuit, broken: Vec<BrokenPin>) -> str needs { std.sys.Fs } {
+    let out = c.answer(c.text())
+    out.broken = broken.clone()
+    std.json.encode(out)
+}
+
+/// Answers without starting a program. A deck with an IBIS driver that has measured waveforms needs
+/// `dispatch_solving`; here it comes with an error instead of the driver's curves.
+pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.json.Bad } {
     if op == "AssignSimulationModel" { return .Some(std.json.encode(assign(std.json.decode<AssignRequest>(input)?))) }
     if op == "SetSimulationSetup" { return .Some(std.json.encode(set_setup(std.json.decode<SetupRequest>(input)?))) }
     if op != "GetSimulationModels" && op != "GetSimulationNetlist" && op != "GetSimulationSetup" { return .None }
     let q = std.json.decode<Request>(input)?
-    for o in q.overrides { if o.reference.is_empty() { return .Some(std.json.encode(Refused { refused: "an override needs a reference" })) } }
-    let c = opened(q) catch { eeschema.erc.BadSheet { .. } => { return .Some(unreadable(q.path)) } }
-    match op {
-        "GetSimulationModels" => .Some(std.json.encode(c.models(q.references, q.include_params, q.only_problems))),
-        "GetSimulationSetup" => .Some(std.json.encode(SetupReply { setup: c.setup() })),
-        _ => {
-            let (command, options) = q.settle(c)
-            c.set_for(command, options)
-            let broken = c.mend(q.breaks)
-            c.solve_ibis(q.ngspice, q.code_models, q.scratch)
-            let out = c.answer(c.text())
-            out.broken = broken
-            .Some(std.json.encode(out))
-        }
+    if q.fault() is .Some(why) { return .Some(why) }
+    if op == "GetSimulationNetlist" {
+        let (c, broken) = q.deck() catch { eeschema.erc.BadSheet { .. } => { return .Some(unreadable(q.path)) } }
+        c.leave_ibis()
+        return .Some(c.reply_with(broken))
     }
+    let c = opened(q) catch { eeschema.erc.BadSheet { .. } => { return .Some(unreadable(q.path)) } }
+    if op == "GetSimulationSetup" { return .Some(std.json.encode(SetupReply { setup: c.setup() })) }
+    .Some(std.json.encode(c.models(q.references, q.include_params, q.only_problems)))
+}
+
+/// `dispatch` for a host that may start ngspice, which finds the curves of IBIS drivers.
+pub fn dispatch_solving(op: str, input: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.json.Bad }
+{
+    if op != "GetSimulationNetlist" { return dispatch(op, input)? }
+    let q = std.json.decode<Request>(input)?
+    if q.fault() is .Some(why) { return .Some(why) }
+    let (c, broken) = q.deck() catch { eeschema.erc.BadSheet { .. } => { return .Some(unreadable(q.path)) } }
+    c.solve_ibis(q.ngspice, q.code_models, q.scratch)
+    .Some(c.reply_with(broken))
 }
 
 // ---- Runs ----
@@ -353,7 +380,7 @@ pub fn dispatch_run(mut r: Runner, op: str, input: str) -> Option<str>
             .Some(std.json.encode(r.collect(q.run_id, q.wait_ms ?? 250)))
         }
         "StopSimulation" => .Some(std.json.encode(StopReply { stopping: r.stop(std.json.decode<Request>(input)?.run_id) }))
-        _ => dispatch(op, input)?
+        _ => dispatch_solving(op, input)?
     }
 }
 
