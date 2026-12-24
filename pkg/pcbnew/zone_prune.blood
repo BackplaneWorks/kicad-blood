@@ -262,22 +262,61 @@ fn connect_nearby(move s: kicad_geom.clip.PolySet, reach: i64) -> kicad_geom.cli
 
 /// ZONE_FILLER::pruneMinWidth, for copper that higher zones were taken out of. `strip` stands in for the copper of
 /// zones of the same net beside this one.
-fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+priv fn pruned(copper: kicad_geom.clip.PolySet, strip: kicad_geom.clip.PolySet, minimum: i64, error: i64, tidy: bool) -> kicad_geom.clip.PolySet {
     let radius = minimum / 2 - 1000
-    let before = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
-    let whole = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
-    if !strip.is_empty() {
-        whole = whole.with(.Union, kicad_geom.clip.PolySet.of_rings(clip_rings(strip), .Union, []).grown(1000, .Round, error))
+    let whole = copper.clone()
+    if !strip.polys.is_empty() { whole = whole.with(.Union, strip.grown(1000, .Round, error)) }
+    let core = whole.grown(-radius, .Square, error)
+    let open = if tidy { (move core).fractured() } else { (move core).opened() }
+    let deep = drop_small(connect_nearby(move open, minimum), minimum)
+    (if tidy { deep.grown_joined(radius, .Round, error) } else { deep.grown(radius, .Round, error) }).with(.Intersect, copper)
+}
+
+/// applyTiled: a set of ten thousand corners or more is worked on in squares.
+priv fn in_squares(rings: Vec<Vec<Point>>, minimum: i64) -> Grid {
+    let n: u64 = 0
+    for ring in rings { n += ring.len() }
+    if n < 10000 { Grid {} } else { grid_over(rings, 128, 3 * minimum) }
+}
+
+fn prune_again(copper: Vec<Vec<Point>>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let g = in_squares(copper, minimum)
+    if g.side == 0 {
+        let whole = kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, [])
+        return rings_of(pruned(whole, kicad_geom.clip.PolySet.of_rings(clip_rings(strip), .Union, []), minimum, error, true))
     }
-    let core = drop_small(connect_nearby(whole.grown(-radius, .Square, error).fractured(), minimum), minimum)
-    rings_of(core.grown_joined(radius, .Round, error).with(.Intersect, before))
+    let all = boxed(copper)
+    let beside = boxed(strip)
+    let out: Vec<Vec<Point>> = []
+    for k in 0..g.nx * g.ny {
+        let core = g.core(k)
+        let around = core.grown(3 * minimum)
+        let part = all.within(around)
+        if part.polys.is_empty() { continue }
+        for ring in rings_of(pruned(part, beside.within(around), minimum, error, true).with(.Intersect, core.set())) { out.push(ring.clone()) }
+    }
+    clipped(out, [], .Union)
 }
 
 /// The first prune of a solid fill: deflated, joined where it nearly meets, and grown back.
-fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+priv fn opened_up(copper: kicad_geom.clip.PolySet, minimum: i64, error: i64) -> kicad_geom.clip.PolySet {
     let radius = minimum / 2 - 1000
-    let core = drop_small(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []).grown(-radius, .Square, error), minimum)
-    rings_of(connect_nearby(core.fractured(), minimum).grown_joined(radius, .Round, error))
+    let core = drop_small(copper.grown(-radius, .Square, error), minimum)
+    connect_nearby(core.fractured(), minimum).grown_joined(radius, .Round, error)
+}
+
+fn prune_first(copper: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let g = in_squares(copper, minimum)
+    if g.side == 0 { return rings_of(opened_up(kicad_geom.clip.PolySet.of_rings(clip_rings(copper), .Union, []), minimum, error)) }
+    let all = boxed(copper)
+    let out: Vec<Vec<Point>> = []
+    for k in 0..g.nx * g.ny {
+        let core = g.core(k)
+        let part = all.within(core.grown(3 * minimum))
+        if part.polys.is_empty() { continue }
+        for ring in rings_of(opened_up(part, minimum, error).with(.Intersect, core.set())) { out.push(ring.clone()) }
+    }
+    clipped(out, [], .Union)
 }
 
 priv fn near_side(p: Point, a: Point, b: Point) -> f64 {
@@ -337,4 +376,223 @@ fn clipped(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
 fn clip_grown(paths: Vec<Vec<Point>>, distance: i64, error: i64, strategy: CornerStrategy) -> Vec<Vec<Point>> {
     let corners: kicad_geom.clip.Corners = match strategy { .Round => .Round, .Chamfer => .Square, .Miter => .Miter }
     rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown(distance, corners, error))
+}
+
+/// A set of polygons to take the parts within rectangles from (POLY_RECT_CLIPPER).
+fn boxed(rings: Vec<Vec<Point>>) -> Boxed {
+    let out = Boxed {}
+    for ring in clip_rings(rings) {
+        let box = RunBox { lo: ring[0], hi: ring[0] }
+        let runs: Vec<RunBox> = []
+        let i: u64 = 0
+        while i < ring.len() {
+            let end = std.num.min(i + RUN, ring.len())
+            let run = RunBox { lo: ring[i], hi: ring[i] }
+            for k in i..end { run = run.with(ring[k]) }
+            box = box.with(run.lo).with(run.hi)
+            runs.push(run)
+            i = end
+        }
+        out.rings.push(ring.clone())
+        out.boxes.push(box)
+        out.runs.push(move runs)
+    }
+    out
+}
+
+priv const RUN: u64 = 32
+
+@derive(Copy)
+priv struct RunBox { lo: kicad_geom.clip.P, hi: kicad_geom.clip.P }
+
+priv fn RunBox.with(b: RunBox, p: kicad_geom.clip.P) -> RunBox {
+    RunBox {
+        lo: kicad_geom.clip.P { x: std.num.min(b.lo.x, p.x), y: std.num.min(b.lo.y, p.y) }
+        hi: kicad_geom.clip.P { x: std.num.max(b.hi.x, p.x), y: std.num.max(b.hi.y, p.y) }
+    }
+}
+
+/// A rectangle, as its two corners.
+@derive(Copy)
+struct Pane { lo: Point, hi: Point }
+
+fn Pane.grown(p: Pane, by: i64) -> Pane { Pane { lo: point(p.lo.x - by, p.lo.y - by), hi: point(p.hi.x + by, p.hi.y + by) } }
+fn Pane.ring(p: Pane) -> Vec<Point> { rectangle(p.lo.x, p.lo.y, p.hi.x, p.hi.y) }
+priv fn Pane.set(p: Pane) -> kicad_geom.clip.PolySet { kicad_geom.clip.PolySet { polys: [[clip_ring(p.ring())]] } }
+priv fn Pane.misses(p: Pane, b: RunBox) -> bool { b.hi.x < p.lo.x || b.lo.x > p.hi.x || b.hi.y < p.lo.y || b.lo.y > p.hi.y }
+priv fn Pane.holds(p: Pane, b: RunBox) -> bool { b.lo.x >= p.lo.x && b.hi.x <= p.hi.x && b.lo.y >= p.lo.y && b.hi.y <= p.hi.y }
+
+struct Boxed {
+    priv rings: Vec<Vec<kicad_geom.clip.P>> = []
+    priv boxes: Vec<RunBox> = []
+    priv runs: Vec<Vec<RunBox>> = []
+}
+
+fn Boxed.within(b: Boxed, p: Pane) -> kicad_geom.clip.PolySet {
+    let near: Vec<Vec<kicad_geom.clip.P>> = []
+    let cut = false
+    for i in 0..b.rings.len() {
+        if p.misses(b.boxes[i]) { continue }
+        if p.holds(b.boxes[i]) { near.push(b.rings[i].clone()); continue }
+        cut = true
+        if b.runs[i].len() <= 4 { near.push(b.rings[i].clone()); continue }
+        // What a run that stays beyond one side does between its ends changes nothing within.
+        let short: Vec<kicad_geom.clip.P> = []
+        let ring = b.rings[i].clone()
+        for r in 0..b.runs[i].len() {
+            let from = r * RUN
+            let end = std.num.min(from + RUN, ring.len())
+            if p.misses(b.runs[i][r]) {
+                short.push(ring[from])
+                if end - 1 > from { short.push(ring[end - 1]) }
+            } else { for k in from..end { short.push(ring[k]) } }
+        }
+        near.push(move short)
+    }
+    if near.is_empty() { return kicad_geom.clip.PolySet.new() }
+    if cut { kicad_geom.clip.PolySet.of_rings(near, .Intersect, [clip_ring(p.ring())]) } else { kicad_geom.clip.PolySet.of_rings(near, .Union, []) }
+}
+
+/// The squares a large set is worked on in.
+@derive(Copy)
+struct Grid { at: Point = Point { x: 0, y: 0 }, side: i64 = 0, nx: i64 = 0, ny: i64 = 0 }
+
+fn Grid.core(g: Grid, i: i64) -> Pane {
+    let x = g.at.x + i % g.nx * g.side
+    let y = g.at.y + i / g.nx * g.side
+    Pane { lo: point(x, y), hi: point(x + g.side, y + g.side) }
+}
+
+/// The squares a box comes within `margin` of.
+priv fn Grid.near(g: Grid, b: RunBox, margin: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let left = b.lo.x - margin - g.at.x
+    let right = b.hi.x + margin - g.at.x
+    let top = b.lo.y - margin - g.at.y
+    let bottom = b.hi.y + margin - g.at.y
+    if right < 0 || bottom < 0 || left > g.nx * g.side || top > g.ny * g.side { return out }
+    for y in std.num.clamp(top / g.side, 0, g.ny - 1)..std.num.clamp(bottom / g.side, 0, g.ny - 1) + 1 {
+        for x in std.num.clamp(left / g.side, 0, g.nx - 1)..std.num.clamp(right / g.side, 0, g.nx - 1) + 1 { out.push((y * g.nx + x).to_u64()) }
+    }
+    out
+}
+
+/// How many squares of `wanted` go into a set, none if it is too small for four.
+fn grid_over(rings: Vec<Vec<Point>>, wanted: i64, reach: i64) -> Grid {
+    let .Some((lo, hi)) = rings_bounds(rings) else { return Grid {} }
+    let wide = hi.x - lo.x
+    let high = hi.y - lo.y
+    let side = std.num.max(std.f64.round(std.f64.sqrt(wide.to_f64() * high.to_f64() / wanted.to_f64())).to_i64(), 8 * reach)
+    let nx = (wide + side - 1) / side
+    let ny = (high + side - 1) / side
+    if nx * ny < 4 { Grid {} } else { Grid { at: lo, side, nx, ny } }
+}
+
+priv fn box_of(ring: Vec<Point>) -> RunBox {
+    let p = kicad_geom.clip.P { x: ring[0].x, y: ring[0].y }
+    let b = RunBox { lo: p, hi: p }
+    for q in ring { b = b.with(kicad_geom.clip.P { x: q.x, y: q.y }) }
+    b
+}
+
+/// One square of a fill before the higher zones come out of it. A settled one has none near.
+struct Square {
+    settled: bool = false
+    copper: Vec<Vec<Point>> = []
+}
+
+/// ZONE_FILLER::buildTiledFill: `outline` with its spokes, without `cuts`, pruned square by square. `late` comes out once more
+/// after that. A square is settled when none of the zones in `higher` come within `margin`.
+fn lay_squares(g: Grid, outline: Vec<Vec<Point>>, cuts: Vec<Vec<Point>>, late: Vec<Vec<Point>>, extents: Vec<Vec<Point>>, higher: Vec<Vec<Point>>, margin: i64, minimum: i64, error: i64) -> Vec<Square> {
+    let reach = 3 * minimum
+    let radius = minimum / 2 - 1000
+    let count = (g.nx * g.ny).to_u64()
+    let mine: Vec<Vec<u64>> = []
+    let after: Vec<Vec<u64>> = []
+    let stirred: Vec<bool> = []
+    for _ in 0..count {
+        mine.push([])
+        after.push([])
+        stirred.push(false)
+    }
+    for i in 0..cuts.len() { if cuts[i].len() > 2 { for k in g.near(box_of(cuts[i]), 2 * reach) { mine[k].push(i) } } }
+    for i in 0..late.len() { if late[i].len() > 2 { for k in g.near(box_of(late[i]), 2 * reach) { after[k].push(i) } } }
+    if !higher.is_empty() {
+        let zones = boxed(clipped(higher, [], .Union))
+        for b in zones.boxes { for k in g.near(b, margin) {
+            if !stirred[k] && !zones.within(g.core(k.to_i64()).grown(margin)).polys.is_empty() { stirred[k] = true }
+        } }
+    }
+    let whole = boxed(outline)
+    let area = boxed(extents)
+    let out: Vec<Square> = []
+    for k in 0..count {
+        let core = g.core(k.to_i64())
+        let target = if stirred[k] { core.grown(reach) } else { core }
+        let copper = whole.within(target.grown(reach))
+        if copper.polys.is_empty() { out.push(Square { settled: !stirred[k] }); continue }
+        let near: Vec<Vec<kicad_geom.clip.P>> = []
+        for i in mine[k] { near.push(clip_ring(cuts[i])) }
+        let holes = kicad_geom.clip.PolySet.of_rings(near, .Union, [])
+        let deep = drop_small(copper.with(.Subtract, holes).grown(-radius, .Square, error), minimum)
+        let full = connect_nearby(deep.opened(), minimum).grown(radius, .Round, error)
+        // Outside the zone and outside the square are more to keep clear of.
+        for i in after[k] { holes.polys.push([clip_ring(late[i])]) }
+        let outside = target.grown(4 * reach).set().with(.Subtract, area.within(target))
+        holes.append(move outside)
+        out.push(Square { settled: !stirred[k], copper: rings_of(full.with(.Subtract, holes)) })
+    }
+    out
+}
+
+/// ZONE_FILLER::finishTiledFill, up to the zones of the same net: takes the fills of higher zones out of the squares near them.
+fn finish_squares(g: Grid, squares: Vec<Square>, pours: Vec<Obstacle>, strip: Vec<Vec<Point>>, minimum: i64, error: i64) -> Vec<Vec<Point>> {
+    let reach = 3 * minimum
+    let pieces: Vec<kicad_geom.clip.PolySet> = []
+    let large: Vec<Option<Boxed>> = []
+    let gaps: Vec<i64> = []
+    let near: Vec<Vec<u64>> = []
+    for _ in squares { near.push([]) }
+    for o in pours {
+        if o.rings.is_empty() { continue }
+        for poly in kicad_geom.clip.PolySet.of_rings(clip_rings(o.rings), .Union, []).polys {
+            // As the one outline it is stored as, with a way to every hole and back.
+            let points: u64 = 3 * (poly.len() - 1)
+            for ring in poly { points += ring.len() }
+            let one = kicad_geom.clip.PolySet { polys: [poly.clone()] }
+            let rings = rings_of(one)
+            for k in g.near(box_of(rings[0]), o.gap + reach) { near[k].push(pieces.len()) }
+            large.push(if points > 500 { .Some(boxed(rings)) } else { .None })
+            gaps.push(o.gap)
+            pieces.push(move one)
+        }
+    }
+    let beside = boxed(strip)
+    let done: Vec<Vec<Point>> = []
+    for k in 0..squares.len() {
+        if squares[k].copper.is_empty() { continue }
+        if squares[k].settled {
+            for ring in squares[k].copper { done.push(ring.clone()) }
+            continue
+        }
+        let core = g.core(k.to_i64())
+        let around = core.grown(reach)
+        let copper = kicad_geom.clip.PolySet.of_rings(clip_rings(squares[k].copper), .Union, [])
+        let holes = kicad_geom.clip.PolySet.new()
+        let any = false
+        for i in near[k] {
+            let part = if large[i] is .Some(b) { b.within(around.grown(gaps[i] + error)) } else { pieces[i].clone() }
+            if part.polys.is_empty() { continue }
+            any = true
+            holes.append(part.grown(gaps[i], .Round, error))
+        }
+        if any {
+            copper = copper.with(.Subtract, holes)
+            let apron = beside.within(around)
+            if !apron.polys.is_empty() { apron = apron.with(.Subtract, holes) }
+            copper = pruned(copper, apron, minimum, error, false)
+        }
+        for ring in rings_of(copper.with(.Intersect, core.set())) { done.push(ring.clone()) }
+    }
+    clipped(done, [], .Union)
 }
