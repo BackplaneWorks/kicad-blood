@@ -79,6 +79,8 @@ pub(crate) mod look;
 mod joints;
 #[path = "sheet_symbols.rs"]
 mod sheet_symbols;
+#[path = "sheet_rule_area.rs"]
+mod sheet_rule_area;
 pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
@@ -652,6 +654,11 @@ impl Doc {
                             lines(w).into_iter().for_each(emit);
                         }
                     } else {
+                        let t = self.items[p.item as usize];
+                        if v.len() >= 3 && v.first() != v.last() && self.looks.areas.contains(&(t.uuid_hi, t.uuid_lo)) {
+                            emit(Shape::Polygon(v, stroke));
+                            continue;
+                        }
                         for pair in v.windows(2) {
                             emit(Shape::Line(pair[0], pair[1], w))
                         }
@@ -1839,6 +1846,9 @@ impl Session for Doc {
                     && let Some(name) = fields.iter_mut().find(|f| f.0 == "Name")
                 {
                     name.1 = text_vars::plain(&name.1);
+                }
+                if node.key() == "rule_area" && let Some(f) = fields.iter_mut().find(|f| f.0 == "Kind") {
+                    f.1 = "rule area".into();
                 }
                 let own = self.sheet_settings(&node);
                 // A part's fields are what people come for.

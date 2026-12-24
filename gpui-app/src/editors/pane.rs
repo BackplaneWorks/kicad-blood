@@ -1900,6 +1900,7 @@ impl KicadBloodPane {
                     None => match sheet.tools.mode() {
                         Mode::Plate(Plate::Table, _) => "Table · Click opposite corners, then edit cells in Properties".into(),
                         Mode::Plate(Plate::TextBox, _) => "Text box · Click opposite corners".into(),
+                        Mode::Zone if mode == EditorMode::Schematic => "Rule area · Click corners, Enter to close".into(),
                         Mode::ZoneFrom { cut: true, .. } => "Zone cutout · Click outline vertices, Enter to close".into(),
                         Mode::ZoneFrom { .. } => "Similar zone · Click outline vertices, Enter to close".into(),
                         _ => self.ui.toolbar.active_tool.status_hint().to_string(),
@@ -2793,6 +2794,7 @@ impl KicadBloodPane {
     /// Commands that act on the open sheet's tools or camera.
     fn tool_command(&mut self, command: Command, window: &Window) -> Result<Vec<Edit>, String> {
         use Command::*;
+        let schematic = self.mode() == EditorMode::Schematic;
         let (sheet, filter) = self.picked()?;
         // On a board one part turns about its own origin, as in KiCad.
         let turns = matches!(command, Rotate | RotateBack | Flip) && matches!(sheet.doc.path().extension(), Some(e) if e == "kicad_pcb");
@@ -2854,6 +2856,10 @@ impl KicadBloodPane {
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
+            }
+            RuleArea if schematic => {
+                tools.zone.keepout = Some(Keepout::default());
+                tools.set_mode(Mode::Zone);
             }
             Zone | RuleArea => {
                 // A zone is copper, on the net of what is selected unless told otherwise.

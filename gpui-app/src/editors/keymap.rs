@@ -173,7 +173,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "x") if kind == Pcb => Via,
         (false, _, false, "/") => Posture,
         (false, true, false, "z") if kind == Pcb => Zone,
-        (true, true, false, "k") if kind == Pcb => RuleArea,
+        (true, true, false, "k") if matches!(kind, Schematic | Pcb) => RuleArea,
         (false, false, false, "b") if kind == Pcb => FillZones,
         (true, true, false, "l") => Line,
         (true, true, false, "m") => Measure,

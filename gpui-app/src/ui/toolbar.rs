@@ -269,6 +269,7 @@ impl ToolKind {
                 Self::Bus,
                 Self::Label,
                 Self::Sheet,
+                Self::RuleArea,
                 Self::DrawGraphic,
                 Self::PlaceText,
                 Self::Move,
@@ -703,7 +704,7 @@ pub fn render_tool_rail(
                 .border_l_2()
                 .border_color(if active { theme.accent() } else { theme.panel() })
                 .hover(|s| s.bg(theme.hover()))
-                .tooltip(tooltip(tool.label(), Some(tool.hotkey(state.mode)), t))
+                .tooltip(tooltip(if tool == ToolKind::RuleArea && state.mode == EditorMode::Schematic { "Draw Rule Area" } else { tool.label() }, Some(tool.hotkey(state.mode)), t))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb(UiAction::SelectTool(tool), window, cx);
                 })

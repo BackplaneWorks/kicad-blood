@@ -321,6 +321,9 @@ impl Doc {
             return plates::properties(n).into_iter().map(|(k, v)| (k, v, true)).collect();
         }
         let mut all = settings(n, units, styles);
+        if n.key() == "rule_area" && let Some(line) = n.get("polyline") {
+            all.extend(settings(line, units, styles));
+        }
         let (project, here) = self.copy();
         if let Some(unit) = instances::reference_unit(n, project, here).and_then(|r| r.1)
             && let Some(s) = all.iter_mut().find(|s| s.0 == "Unit")
@@ -360,6 +363,10 @@ impl Doc {
     }
     fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
         let (project, here) = self.copy();
+        if n.key() == "rule_area" && let Some(line) = n.get_mut("polyline")
+            && change(line, key, value, 1, 1)? {
+            return Ok(());
+        }
         if n.key() == "table" && plates::set(n, key, value)? {
             return Ok(());
         }

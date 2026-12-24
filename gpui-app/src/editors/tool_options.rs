@@ -309,6 +309,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
         Mode::Tune => vec![Target, BumpSpacing, BumpHeight],
         Mode::Pair => vec![PairWidth, PairGap, ViaSize, ViaDrill],
         Mode::Via => vec![ViaSize, ViaDrill],
+        Mode::Zone if !board => vec![],
         Mode::Zone if tools.zone.keepout.is_some() => vec![Name],
         Mode::Zone => vec![Net, Clearance, MinWidth, ThermalGap, Spoke, Priority, Name],
         _ => vec![],

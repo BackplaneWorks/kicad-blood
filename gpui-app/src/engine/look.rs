@@ -45,6 +45,7 @@ struct Class {
 
 #[derive(Clone, Default)]
 pub(super) struct Looks {
+    pub(super) areas: HashSet<(u64, u64)>,
     own: HashMap<(u64, u64), Look>,
     tables: HashMap<(u64, u64), TableStyle>,
     /// In the order that counts: the first that says something is followed. `Default` is last.
@@ -461,6 +462,7 @@ impl Doc {
         }
         let tree = sexpr::parse(&String::from_utf8_lossy(&self.render()?)).map_err(|e| e.to_string())?;
         let known = |n: &&Sexpr| !matches!(n.key(), "symbol" | "lib_symbols" | "sheet_instances");
+        self.looks.areas = tree.all("rule_area").filter_map(|n| uuid_words(&n.at(&["polyline", "uuid"])?.arg(0))).collect();
         self.looks.own = tree.items().iter().filter(known).filter_map(|n| {
             // The outline of a rule area is a shape inside it.
             let n = if n.key() == "rule_area" { n.get("polyline")? } else { n };

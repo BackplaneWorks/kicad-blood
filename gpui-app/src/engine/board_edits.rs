@@ -21,6 +21,7 @@ pub(super) struct Batch {
 
 /// An item's UUID, which KiCad 6 and 7 call `tstamp`, and a group's `id`.
 pub(super) fn identity(n: &Sexpr) -> Option<&Sexpr> {
+    if n.key() == "rule_area" { return n.at(&["polyline", "uuid"]); }
     n.get("uuid").or_else(|| n.get("tstamp")).or_else(|| n.get("id").filter(|_| matches!(n.key(), "group" | "generated")))
 }
 
@@ -490,7 +491,7 @@ fn mirror_symbolic(n: &mut Sexpr, at: XY, how: Mirror) -> R<()> {
                 }
             }
         }
-        "wire" | "bus" | "bus_entry" | "junction" | "no_connect" | "polyline" | "circle" | "rectangle" => {
+        "wire" | "bus" | "bus_entry" | "junction" | "no_connect" | "polyline" | "rule_area" | "circle" | "rectangle" => {
             map_points(n, &flip(at));
             if n.key() == "bus_entry" {
                 let size = n.xy("size").ok_or("Missing bus entry size")?;
@@ -712,6 +713,9 @@ impl Doc {
                 }
             }
             Edit::Drag { ids, delta } => batch = self.drag(ids, *delta)?,
+            Edit::Zone { points, spec, .. } if self.kind == KB_DOC_SCHEMATIC && spec.keepout.is_some() => {
+                batch.put.push(sheet_rule_area::make(points)?);
+            }
             Edit::Zone { layer, points, spec } if board => {
                 self.known_layer(layer)?;
                 spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
