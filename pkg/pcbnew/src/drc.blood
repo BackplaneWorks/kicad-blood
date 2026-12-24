@@ -1456,12 +1456,17 @@ priv fn texts(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board
 
 priv fn holes(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     let worst = s.far.drill
-    for i in on {
-        if !holed(b, i) { continue }
-        let it = b.items[i]
-        let q = pcbnew.geom.box_grow(b.geo.prims[it.hole.first].bb, worst)
-        for j in pcbnew.boxes.query(s.drills, q) {
-            if !mine(run, b, i, j) { continue }
+    for seed in on {
+        if !holed(b, seed) { continue }
+        let q = pcbnew.geom.box_grow(b.geo.prims[b.items[seed].hole.first].bb, worst)
+        for other in pcbnew.boxes.query(s.drills, q) {
+            if !mine(run, b, seed, other) { continue }
+            // An incremental query starts from the changed drill. Use
+            // full-check order for the marker and directional A/B rules.
+            let forward = run.whole || precedes(b, seed, other)
+            let i = if forward { seed } else { other }
+            let j = if forward { other } else { seed }
+            let it = b.items[i]
             let o = b.items[j]
             if it.kind == .Via && o.kind == .Via {
                 if it.layers & o.layers & pcbnew.board.ALL_CU == 0 { continue }
@@ -1781,7 +1786,7 @@ priv fn pour_meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             if net == zi.net { continue }
         }
         if zi.net != 0 && net != NONE && zi.net == net { continue }
-        if it.kind == .Zone && b.zones[zi.sub].teardrop && !mine(run, b, i, z) { continue }
+        if it.kind == .Zone && b.zones[zi.sub].teardrop && !precedes(b, i, z) { continue }
         if it.kind == .Shape && it.fp != NONE && s.rules.ties[i].contains(zi.net) && zi.net != 0 { continue }
         let fill = copper(b, z, pcbnew.board.bit(layer))
         let gaps = true
@@ -1860,7 +1865,7 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
     if o.kind is .Zone | .Footprint { return }
     if wire {
         if pcbnew.rules.connected(b, j) && o.net == it.net { return }
-        if other_wire && !mine(run, b, i, j) { return }
+        if other_wire && !precedes(b, i, j) { return }
         if it.kind == .Via && o.kind == .Via && layer != low(it.layers & o.layers & pcbnew.board.copper_mask(b.copper)) { return }
         if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
         meet(mut log, run, s, b, i, j, layer)
@@ -1874,7 +1879,7 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         if other_wire || (o.kind == .Shape && it.fp != NONE && it.fp == o.fp) { return }
         let ni = net_of(b, i)
         if ni != NONE && ni != 0 && ni == net_of(b, j) { return }
-        if o.kind == .Shape && !mine(run, b, i, j) { return }
+        if o.kind == .Shape && !precedes(b, i, j) { return }
         // KiCad drops half of these pairs: it leaves them to the text box, which never leads.
         if o.kind == .TextBox && !pcbnew.board.is_cell(b, j) && it.uuid > o.uuid { return }
         meet(mut log, run, s, b, i, j, layer)
@@ -1900,12 +1905,18 @@ priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
             for y in others {
                 let peer = copper(b, y, pcbnew.board.bit(layer))
                 if !pcbnew.geom.box_hits(bb, pcbnew.geom.span_box(b.geo,peer)) { continue }
-                let f = pcbnew.rules.find(s.rules, b, .Clearance, z, y, layer)
+                // Either fill may start an incremental query. gap() can
+                // return a different endpoint when its inputs are reversed.
+                let forward = run.whole || precedes(b,z,y)
+                let a = if forward { z } else { y }
+                let d = if forward { y } else { z }
+                let f = pcbnew.rules.find(s.rules, b, .Clearance, a, d, layer)
                 let c = f.min ?? 0
                 if f.severity == .Ignore || c <= 0 { continue }
-                let h = pcbnew.geom.gap(b.geo, fill, peer, c)
+                let h = if forward { pcbnew.geom.gap(b.geo, fill, peer, c) }
+                    else { pcbnew.geom.gap(b.geo, peer, fill, c) }
                 if h.d < pcbnew.geom.FAR && pcbnew.geom.round(h.d) < c {
-                    let v = both("clearance", z, y, h.at, layer)
+                    let v = both("clearance", a, d, h.at, layer)
                     v.actual = pcbnew.geom.round(h.d)
                     v.limit = c
                     v.rule = f.rule
