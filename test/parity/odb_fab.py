@@ -8,11 +8,11 @@ from interchange_diff import ORACLE, export, leftovers, odb
 from odb_archive import feature_ids
 
 
-# Full circles stay arcs in the routing layer. The last three fixtures
+# Circles stay arcs and footprint edges join board edges. The last three fixtures
 # have clipped or incomplete contours, where KiCad suppresses the route.
-CIRCLE_ARCS = {
+ROUT_ARCS = {
     "api_kitchen_sink": 2, "issue24312": 6, "odb_circles": 1,
-    "fw16_MCIO8i": 36, "issue8909": 18, "issue24885": 0,
+    "tinytapeout-demo": 12, "fw16_MCIO8i": 36, "issue8909": 18, "issue24885": 0,
     "edgecuts-circles-only": 0, "constraints": 0,
 }
 
@@ -108,7 +108,7 @@ def check(cli, board, legacy=False):
             keys.append("eda packages")
             assert want["b.cu: surface"] and want["b.mask: surface"]
             feature_ids(tree)
-        elif board.stem in CIRCLE_ARCS and board.stem != "constraints":
+        elif board.stem in ROUT_ARCS and board.stem != "constraints":
             keys = []
         else:
             keys = sorted(k for k in want.keys() | got.keys() if k.startswith("f.fab: "))
@@ -120,8 +120,8 @@ def check(cli, board, legacy=False):
                 assert want["f.mask: surface"] and want["f.mask: line"]
             if board.stem == "constraints":
                 keys.append("misc/metadata.xml")
-        if board.stem in CIRCLE_ARCS:
-            assert len(want["rout: arc"]) == CIRCLE_ARCS[board.stem]
+        if board.stem in ROUT_ARCS:
+            assert len(want["rout: arc"]) == ROUT_ARCS[board.stem]
             assert want["profile: surface"]
             keys.extend(["rout: header", "rout: line", "rout: arc", "profile: surface"])
         for key in keys:
@@ -134,6 +134,7 @@ if __name__ == "__main__":
     demos = Path(os.getenv("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
     check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
     check(sys.argv[1], demos / "complex_hierarchy/complex_hierarchy.kicad_pcb")
+    check(sys.argv[1], demos / "tiny_tapeout/tinytapeout-demo.kicad_pcb")
     check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
