@@ -16,6 +16,8 @@ else
 fi
 WORK="$(mktemp -d "$BP_TMP/ipc-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+# The checks copy boards and start servers; /tmp may be a RAM disk.
+export TMPDIR="$WORK"
 export BLOOD_DB="${BLOOD_DB:-$WORK/db}"
 BIN="$WORK/kicad-blood-ipc"
 

@@ -13,6 +13,8 @@ from plan_route_test import PLAN, nets_of, without_tracks
 from zone_test import ORACLE, session
 
 PLANS = 60
+# KiCad's server keeps some 26 MB of every reopened board, so it is started again after so many.
+SESSION = 8
 
 
 def plan_of(rng, nets, layers):
@@ -65,6 +67,8 @@ def variants(board, root, rng):
 
 
 def answers(argv, board, plans):
+    if len(plans) > SESSION:
+        return answers(argv, board, plans[:SESSION]) + answers(argv, board, plans[SESSION:])
     out = []
     with session(argv, board) as (c, doc, path):
         for p in plans:
