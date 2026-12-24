@@ -49,7 +49,7 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 | PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, exact integer Y-sweep + X-bucketed polygon booleans & `ERROR_OUTSIDE` offsetting | Verified (`53d44a0`/`add6419`, 39/39 native + 39/39 VM) |
 | Copper Zone Filler & Teardrops | `pkg/pcbnew` | Board perimeter clipping, `.kicad_dru` custom rules, clipped connecting-spoke thermals + opposing spoke bridging, area-based island pruning, teardrops, footprint-local zones, horizontal-ray `fracture()` | Verified (`add6419`: 0 zone errors, 0 unconnected & 0 triangulation warnings on QPP/FM1/FCC full multi-layer refills; 0.045%/0.073%/0.1005% oracle parity) |
 | Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest, OpenEMS merged `copper-json` (`5bad090`) | Verified (`ratsnest_test.blood`, `openems_tests.blood`: 35/35 slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets) |
-| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`a944169`, worst sampled partial checks of 2.11 ms on VCU118 and 2.46 ms on QPP), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports in each of two caches with strict edge and endpoint checks at `de9056f`, subject to KiCad report caps) |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`261dd5b`, 4,426 sampled moves agreed with full checks, worst-case latency still open), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports in each of two caches with strict edge and endpoint checks at `de9056f`, subject to KiCad report caps) |
 | Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard, `157d69c` multi-unit `tstamps`), geographic back-annotation | Verified (`update_from_sch.blood`, W3 `593180e`) |
 | PCB Routers & Fork Engines | `pkg/pcbnew` | Interactive PNS (shove/walk-around/diff-pair/trombone/OptimizeTracks), `rules_merge`, `structure`, `rigid_flex`, `assembly`+`multiboard` (`4c037ba`), `routing-plan` (`9f8205a`) | Tested (78/78 router on VM and native, 401/401 native pcbnew at `27f7dfd`; `assembly`/`multiboard` 10/10; `plan` 6/6; `replicate-layout` 1,500 distinct generated boards against live 17.4) |
 
@@ -322,18 +322,24 @@ Single sequential runs of `PROBE BOARD 5` at `1a8ebb6`, in milliseconds. Prepara
 | Quad Power Profiler | 40k | 4 | 17.30 | 28.61 | 140.75 |
 | FM1 main | 7.9k | 4 | 2.71 | 5.33 | 6.97 |
 
-At `a944169`, 1,536 moves and 659 delete/restore pairs across 377 boards matched full checks. The partial check uses prior net names and fresh contacts. When prior nets are unknown it rechecks every open net. A single translated route can supply its previous bounds in `Change.area` and set `translation_only` to avoid checking unrelated copper between the old and new positions.
+At `261dd5b`, all 4,426 sampled moves on 370 boards matched full Blood checks after merging retained findings. Seven more boards had no eligible sample. The release probe requested 16 moves per readable QA board and 80 per project board on four CPUs. The timings below cover only the partial check after preparation. They exclude the merge, serialization and I/O. Strict comparisons against KiCad also matched on 374 readable QA boards and three projects, subject to KiCad report caps. The edited states were compared to full Blood runs.
 
-| Board | Moves | Worst partial (ms) | Last preparation (ms) | Last full check (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| VCU118 | 5 | 2.11 | 307.96 | 401.83 |
-| Quad Power Profiler | 4 | 2.46 | 30.36 | 67.73 |
+| Board | Moves | Worst partial (ms) |
+| --- | ---: | ---: |
+| VCU118 | 15 | 9.77 |
+| Quad Power Profiler | 56 | 7.80 |
+| usb test board | 58 | 3.26 |
+| MVAVE FM1 | 63 | 7.26 |
+
+The 10 ms target remains open. The same QPP sample peaked at 15.33 ms before rebase. Three QA boards exceeded 10 ms after merge (`issue21482` 86.16 ms, `issue22475` 37.46 ms and `stickhub-extra-via` 26.51 ms).
+
+Supply previous net names and fresh contacts. Unknown previous nets force a check of every open net. For a single translation, provide the previous bounds in `Change.area` and set `translation_only`. Diagonal tracks restrict contact searches to the old and new strips. A standalone board edge still requires global containment, outline and creepage checks. Mixed edge edits fall back to full DRC.
 
 At `89aafd0`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispatch_cached(mut cache, op, input)` for JSON or `dispatch_live(mut cache, op, options, text)` for a borrowed document. Both compare exact board text, path, project and rules. The cache retains the full report and the latest dirty-area report. Each scope can retain up to 8 MiB of additional serialized output for requests without known revisions. Larger replies still include every finding.
 
 For an unchanged document, save `cache.preparations` after a successful live request. Pass that token to `dispatch_snapshot(mut cache, token, op, options)` with the same path and no text field. The token identifies a preparation within this cache only. Discard it on any edit or document replacement. Fall back to `dispatch_live` on `.None`, including changes to project or rules. Each request reevaluates companion data, library inputs and subscriber revisions. IPC and FFI callers must manage the cache lifetime. For a changed document, `prepare_reusing` retains fill tips and unchanged layer/net width candidates (`6cd4ffb`). Small edits can retain packed spatial order (`678571c`). Equal-size indexes refit changed pages. A size change rebuilds the page hierarchy. Single-item edits can also retain contact edges after checking copper, drill shapes and layer policies (`a3d0dd1`). The engine recomputes connected components because removing a bridge can split an island. Parsing and scanning the new board still take time.
 
-At `a3d0dd1`, `PROBE BOARD 3 splice` exercised retained preparation on both deletion and restoration, comparing each merged partial result with a full check from an independent parse. All 659 deletions and 659 restorations matched on 244 routed boards. Another 133 boards had no routes to sample and `fakeboard` failed to parse.
+At `61c04a3`, `PROBE BOARD 8 splice` exercised retained preparation on both deletion and restoration, comparing each merged partial result with a full check from an independent parse. All 1,429 deletions and 1,429 restorations matched on 244 routed boards. Another 133 boards had no routes to sample and `fakeboard` failed to parse.
 
 For direct edits to a prepared board, `translate_route` accepts tracks, arcs and vias whose contacts remain stable. `translate_drawing` handles eligible graphics. On `.None` the caller must apply the edit through the normal preparation path. At `f5f687d`, the release build of `PROBE BOARD 512 route-profile` translated the first 512 accepted routes by 10 µm in X and alternating ±5 µm in Y. The final merged report on each board matched a fresh Blood check. The probe times the update and partial check together. It excludes initial preparation, merging prior findings, serialization, rejected attempts and a separate serial replay of the checks.
 
