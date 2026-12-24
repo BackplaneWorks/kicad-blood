@@ -91,6 +91,8 @@ icons! {
     Erc = "erc",
     Error = "error",
     Excluded = "excluded",
+    Ellipse = "ellipse",
+    EllipseArc = "ellipse-arc",
     Export = "export",
     Eye = "eye",
     EyeOff = "eye-off",

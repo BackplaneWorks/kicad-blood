@@ -334,7 +334,7 @@ impl Doc {
         {
             s.1 = unit_name(unit);
         }
-        all.into_iter().map(|(k, v)| (k.into(), v, true)).collect()
+        all.into_iter().map(|(k, v)| (k.into(), v)).chain(ellipses::properties(n)).map(|(k, v)| (k, v, true)).collect()
     }
     /// The items written with their changes made. A sheet's pin is written with its sheet.
     pub(super) fn set_on_sheet(&mut self, changes: &[(u64, String, String)]) -> R<Vec<Sexpr>> {
@@ -371,7 +371,7 @@ impl Doc {
             && change(line, key, value, 1, 1)? {
             return Ok(());
         }
-        if pictures::set(n, key, value)? || n.key() == "table" && plates::set(n, key, value)? {
+        if pictures::set(n, key, value)? || ellipses::set(n, key, value)? || n.key() == "table" && plates::set(n, key, value)? {
             return Ok(());
         }
         if n.key() == "symbol" && key == "Reference" {

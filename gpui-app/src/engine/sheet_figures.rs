@@ -54,6 +54,7 @@ fn figure(n: &Sexpr) -> Option<Figure> {
         }
         "arc" => Figure::Arc(n.xy("start")?, n.xy("mid")?, n.xy("end")?),
         "bezier" => Figure::Curve(corners(n)?.try_into().ok()?),
+        "ellipse" | "ellipse_arc" => Figure::Oval(ellipses::read(n)?),
         "text_box" | "sheet" => {
             let (a, b) = boxed(n)?;
             Figure::Rect(a, b)
@@ -95,6 +96,7 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
             set("end", b);
         }
         Figure::Curve(v) => n.set(pts(v)),
+        Figure::Oval(o) => ellipses::write(n, o),
         Figure::Line(a, b) => n.set(pts(&[*a, *b])),
         Figure::Path(v) => n.set(pts(v)),
         Figure::Poly(all) if all.len() == 1 => {
@@ -261,6 +263,7 @@ mod tests {
             "(circle (center 1 1) (radius 2.5))",
             "(arc (start 0 0) (mid 1 1) (end 2 0))",
             "(bezier (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)))",
+            "(ellipse_arc (center 1 1) (major_radius 5) (minor_radius 2) (rotation_angle 30) (start_angle 0) (end_angle 90))",
             "(text_box \"a\" (at 1 2 90) (size 5 4))",
         ] {
             let was = parse(text).unwrap();

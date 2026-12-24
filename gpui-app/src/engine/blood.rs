@@ -49,6 +49,10 @@ pub(crate) mod dimensions;
 pub(crate) mod pictures;
 #[path = "figures.rs"]
 pub(crate) mod figures;
+#[path = "ellipses.rs"]
+mod ellipses;
+#[path = "pivots.rs"]
+pub mod pivots;
 #[path = "sheet_figures.rs"]
 mod sheet_figures;
 #[path = "convert.rs"]
@@ -1542,6 +1546,9 @@ impl Session for Doc {
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
+    }
+    fn pivot(&mut self, ids: &[u64], turn: bool) -> R<pivots::Pivot> {
+        Doc::pivot(self, ids, turn)
     }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)
