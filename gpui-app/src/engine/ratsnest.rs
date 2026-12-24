@@ -177,8 +177,15 @@ impl Doc {
 
     /// Like `hit`, among what `scene` shows.
     pub(super) fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
-        let found = self.hit_matching(at, t, scene, |_| true)?;
-        Ok(if found.is_none() && self.kind == KB_DOC_SCHEMATIC { self.body_at(at, scene) } else { found })
+        Ok(self.hits_seen(at, t, scene)?.first().copied())
+    }
+    /// All of what `hit_seen` takes the first of, so that a caller can pass over some.
+    pub(super) fn hits_seen(&self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
+        let mut found = self.hits_matching(at, t, scene, |_| true)?;
+        if found.is_empty() && self.kind == KB_DOC_SCHEMATIC {
+            found.extend(self.body_at(at, scene));
+        }
+        Ok(found)
     }
     /// The symbol whose body has `at` in its box, also where nothing is drawn: the one with the nearest middle.
     fn body_at(&self, at: XY, scene: &Scene) -> Option<u64> {
@@ -196,10 +203,14 @@ impl Doc {
     }
 
     pub(super) fn hit_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Option<u64>> {
+        Ok(self.hits_matching(at, t, scene, accept)?.first().copied())
+    }
+    fn hits_matching(&self, at: XY, t: f64, scene: &Scene, accept: impl Fn(u64) -> bool) -> R<Vec<u64>> {
         let mut hits = self.hits(at, t)?;
+        self.vias_first(at, &mut hits)?;
         hits.retain(|&i| self.ids.get(i as usize).is_some_and(|&id| accept(id)));
         if self.owners.len() != scene.items().len() || hits.is_empty() {
-            return Ok(hits.first().map(|&i| self.ids[i as usize]));
+            return Ok(hits.iter().map(|&i| self.ids[i as usize]).collect());
         }
         let ids: Vec<u64> = hits.iter().map(|&i| self.ids.get(i as usize).copied().unwrap_or_default()).collect();
         // A piece of a footprint must itself be visible, the footprint only some of it.
@@ -219,7 +230,28 @@ impl Doc {
             }
         }
         // What has no shape of its own cannot be hidden.
-        Ok((0..hits.len()).find(|&k| seen[k] || !drawn[k]).map(|k| ids[k]))
+        Ok((0..hits.len()).filter(|&k| seen[k] || !drawn[k]).map(|k| ids[k]).collect())
+    }
+    /// Orders the vias and tracks among `hits` as KiCad does: what is under `at` itself before what
+    /// is only near, and a via before the tracks that end on it, which can be had anywhere along
+    /// them. Everything else keeps its place.
+    fn vias_first(&self, at: XY, hits: &mut [u32]) -> R<()> {
+        let kind = |i: u32| self.items.get(i as usize).map(|t| t.kind);
+        let places: Vec<usize> = (0..hits.len()).filter(|&k| matches!(kind(hits[k]), Some(KB_ITEM_TRACK | KB_ITEM_VIA))).collect();
+        if !places.iter().any(|&k| kind(hits[k]) == Some(KB_ITEM_VIA)) || places.len() < 2 {
+            return Ok(());
+        }
+        let under = self.hits(at, 0.)?;
+        let mut lines: Vec<u32> = places.iter().map(|&k| hits[k]).collect();
+        lines.sort_by_key(|i| match under.contains(i) {
+            true if kind(*i) == Some(KB_ITEM_VIA) => 0,
+            true => 1,
+            false => 2,
+        });
+        for (k, i) in places.into_iter().zip(lines) {
+            hits[k] = i;
+        }
+        Ok(())
     }
 }
 

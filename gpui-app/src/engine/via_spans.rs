@@ -8,7 +8,7 @@ use crate::editors::tools::Span;
 use serde_json::json;
 
 /// KiCad tells buried from blind in files since this version.
-const BURIED_SINCE: i64 = 20250926;
+pub(super) const BURIED_SINCE: i64 = 20250926;
 
 impl Doc {
     /// All copper from the front to the back.

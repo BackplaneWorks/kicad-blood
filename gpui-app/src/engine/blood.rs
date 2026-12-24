@@ -55,6 +55,8 @@ mod stackup_table;
 pub mod statistics;
 #[path = "pads.rs"]
 pub mod pads;
+#[path = "padstack.rs"]
+pub mod padstack;
 #[path = "teardrops.rs"]
 pub mod teardrops;
 #[path = "pictures.rs"]
@@ -1678,6 +1680,9 @@ impl Session for Doc {
     }
     fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
         Doc::hit_seen(self, at, t, scene)
+    }
+    fn hits_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Vec<u64>> {
+        Doc::hits_seen(self, at, t, scene)
     }
     fn unrouted(&mut self) -> R<Vec<Unrouted>> {
         Doc::unrouted(self)
