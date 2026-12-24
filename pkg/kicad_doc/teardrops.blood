@@ -14,17 +14,39 @@ priv fn at_padvia(s: str, ns: [kicad_sexpr.Node]) -> bool {
     drop_token(s, ns, t, "type") == "padvia"
 }
 
-/// The teardrops of a refill, which the document holds as one item `(teardrops (zone ..) ..)` that no
-/// file has. They take the place of every one the file came with, and undoing the item brings those back.
-priv fn made_drops(s: str) -> str fails { kicad_sexpr.Bad } {
-    let ns = kicad_sexpr.parse(s)?
-    let out = std.bytes.Bytes.with_capacity(s.len())
+// Reject malformed replacement lists before recording a transaction. A
+// legacy tstamp is an owner just like uuid, never an anonymous drop.
+priv fn validate_drops(s: str, ns: [kicad_sexpr.Node]) fails { kicad_sexpr.Bad } {
+    if ns.len() < 2 || s[ns[1].start..ns[1].end] != "teardrops" { fail kicad_sexpr.Bad { at: 0 } }
     let i: u64 = 2
     while i < ns[0].after {
-        if !ns[i].list || !generated_drop(s, ns, i) || kicad_sexpr.child(s, ns, i, "uuid").is_some() { fail kicad_sexpr.Bad { at: ns[i].start } }
-        out.push_str("\n\t")
-        out.push_str(s[ns[i].start..ns[i].end])
+        if !ns[i].list || i+1 >= ns[i].after || s[ns[i+1].start..ns[i+1].end] != "zone" ||
+            !generated_drop(s, ns, i) || kicad_sexpr.child(s, ns, i, "uuid").is_some() ||
+            kicad_sexpr.child(s, ns, i, "tstamp").is_some() {
+            fail kicad_sexpr.Bad { at: ns[i].start }
+        }
         i = ns[i].after
+    }
+}
+
+/// A refill replaces the original anonymous zones. Deletions made after
+/// the refill still apply. Actor undo restores both items and versions.
+priv fn made_drops(src: Source, s: str, since: u64) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(s)?
+    let spans: Vec<Span> = []
+    let i: u64 = 2
+    while i < ns[0].after {
+        spans.push(Span { id: "", start: ns[i].start, end: ns[i].end })
+        i = ns[i].after
+    }
+    let stale = if since < sequence(src.doc) && !spans.is_empty() {
+        stale_drops(src, since, s, spans)
+    } else { Set.new() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for span in spans {
+        if stale.contains(span.start) { continue }
+        out.push_str("\n\t")
+        out.push_str(s[span.start..span.end])
     }
     out.push_str("\n")
     out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
@@ -104,13 +126,13 @@ priv fn touches_trace(a: DropTrace, b: DropTrace) -> bool {
         reaches_trace(b.line.a,a.line,r) || reaches_trace(b.line.b,a.line,r)
 }
 
-priv fn stale_drops(src: Source) -> Set<u64> {
+priv fn stale_drops(src: Source, since: u64, drops: str, spans: [Span]) -> Set<u64> {
     let stale: Set<u64> = Set.new()
     let dirty: Vec<(str,str)> = []
     for span in src.spans {
         if span.id.is_empty() || src.doc.items.contains(span.id) { continue }
         let s = src.text[span.start..span.end]
-        if !s.starts_with("(segment") { continue }
+        if !s.starts_with("(segment") || (src.doc.versions.get(span.id) ?? 0) <= since { continue }
         let ns = kicad_sexpr.parse(s) ?? []
         if ns.is_empty() { continue }
         let net = drop_token(s, ns, 0, "net")
@@ -134,7 +156,8 @@ priv fn stale_drops(src: Source) -> Set<u64> {
             let .Some(width) = drop_coord(s, ns[w+2]) else { continue }
             if width <= 0 { continue }
             let trace = DropTrace { line: t, width }
-            if src.doc.items.contains(span.id) { pending.push(trace) } else { removed.push(trace); chain.push(t) }
+            if src.doc.items.contains(span.id) { pending.push(trace) }
+            else if (src.doc.versions.get(span.id) ?? 0) > since { removed.push(trace); chain.push(t) }
         }
         // Include direct copper contacts even when a track lands midway along
         // another. Do not fan out along the net to unrelated junctions.
@@ -143,9 +166,9 @@ priv fn stale_drops(src: Source) -> Set<u64> {
                 if touches_trace(t, old) { chain.push(t.line); break }
             }
         }
-        for span in src.spans {
+        for span in spans {
             if !span.id.is_empty() { continue }
-            let s = src.text[span.start..span.end]
+            let s = drops[span.start..span.end]
             if !s.contains(key.0) || !s.contains(key.1) { continue }
             let ns = kicad_sexpr.parse(s) ?? []
             if !ns.is_empty() && drop_token(s, ns, 0, "net") == key.0 &&
@@ -197,4 +220,36 @@ test "made teardrops take the place of those in the file as one step, and undo b
     assert atomic(mut src.doc, sequence(src.doc), "", "teardrops", [raw(id, "(teardrops)")]).status == "OK"
     assert render(src)? == "(kicad_pcb $zone\n)"
     assert undo(mut src.doc, "") && undo(mut src.doc, "") && render(src)? == text
+}
+
+test "invalid generated children cannot enter the document through a refill" {
+    let id = section_id("teardrops")
+    let src = open("(kicad_pcb)")?
+    let attr = "(attr (teardrop (type padvia)))"
+    for child in ["(segment $attr)", "(zone $attr (uuid abc))", "(zone $attr (tstamp abc))", "(zone)", "atom"] {
+        let edit = raw(id,"(teardrops $child)")
+        assert atomic(mut src.doc,0,"","invalid",[edit]).status == "INVALID_ITEM"
+        assert sequence(src.doc) == 0 && render(src)? == "(kicad_pcb)"
+    }
+}
+
+test "track deletion invalidates regenerated padvia copper until actor undo or a new refill" {
+    let id = section_id("teardrops")
+    let a = "00000000-0000-4000-8000-000000000001"
+    let front = "(net \"N\") (layer \"F.Cu\")"
+    let segment = "(segment $front (start 0 0) (end 3 0) (width 0.2) (uuid $a))"
+    let drop = "(zone $front (attr (teardrop (type padvia))) (polygon (pts (xy 1 -1) (xy 1 1) (xy 2 0))))"
+    let far = drop.replace("F.Cu","B.Cu")
+    let src = open("(kicad_pcb $segment)")?
+    assert atomic(mut src.doc,0,"agent:a","refill",[raw(id,"(teardrops $drop$far)")]).status == "OK"
+    let full = render(src)?
+    assert full.contains(drop) && full.contains(far)
+    assert atomic(mut src.doc,1,"agent:b","cut",[Edit { id: a, value: .None }]).status == "OK"
+    let cut = render(src)?
+    assert !cut.contains(drop) && cut.contains(far)
+    assert undo_actor(mut src.doc,"agent:b").status == "OK" && render(src)? == full
+    assert redo_actor(mut src.doc,"agent:b").status == "OK" && render(src)? == cut
+    assert atomic(mut src.doc,sequence(src.doc),"agent:a","refill",[raw(id,"(teardrops $drop)")]).status == "OK"
+    assert render(src)?.contains(drop)
+    assert undo_actor(mut src.doc,"agent:a").status == "OK" && render(src)? == cut
 }
