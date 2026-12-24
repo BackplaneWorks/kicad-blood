@@ -308,7 +308,7 @@ Up to 256 are accepted. Each path has its own shape and end. All of them
 are checked against each other and stay fixed while the obstacles move
 once around the whole group. If any path is blocked, nothing moves. `gap`
 is the least distance from that path to every other one. Paths of one net
-may touch. `BoardShove.path` lists `path`, `mate_path`, then the `mates`
+may touch, but their drills keep the hole-to-hole distance. `BoardShove.path` lists `path`, `mate_path`, then the `mates`
 in order.
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
