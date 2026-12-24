@@ -3,7 +3,7 @@ property_oracle.py KICAD_CLI PROBE BOARDS SEED [names]. PROBE is drc_probe.check
 import collections,json,os,random,re,shutil,subprocess,sys,tempfile
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-from property_boards import Gen,PROPERTIES,HEAD
+from property_boards import Gen,PROPERTIES,HEAD,build
 K,P,N,S=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); ONLY=sys.argv[5].split(',') if len(sys.argv)>5 else None
 ROOT=os.environ.get('DUMP') or tempfile.mkdtemp()
 def rule(r,g,name,kind):
@@ -23,11 +23,13 @@ def one(k):
     r=random.Random(S*100000+k); g=Gen(r); body=[]
     makers=[g.track,g.via,g.shape,g.text,g.box,g.table,g.dim,g.target,g.barcode,g.zone,g.fp,g.masked]
     for i in range(r.randint(2,4)): body.append(r.choice(makers)(20+i*40,30))
+    flex=build(g) if r.random()<.4 or ONLY and set(ONLY)&{'Region','Regional Stack','Allowed Copper'} else ''
     names=ONLY or list(PROPERTIES); rules=[]
     for q in range(40):
         n=r.choice(names); rules.append((n,rule(r,g,n,PROPERTIES[n])))
     d=f'{ROOT}/{S}_{k}'; os.makedirs(d,exist_ok=True)
     open(d+'/x.kicad_pcb','w').write(HEAD+'\n'.join(body)+')'); open(d+'/x.kicad_pro','w').write('{}')
+    if flex: open(d+'/x.kicad_pcb.backplane.json','w').write(flex)
     open(d+'/x.kicad_dru','w').write('(version 1)\n'+''.join(f'(rule r{q} (constraint assertion "!({t})"))\n' for q,(n,t) in enumerate(rules)))
     p=subprocess.run([K,'pcb','drc','--severity-all','--format','json','-o',d+'/d.json',d+'/x.kicad_pcb'],capture_output=True,text=True)
     if not os.path.exists(d+'/d.json'): return k,'unread',p.stdout+p.stderr,[],rules,g
