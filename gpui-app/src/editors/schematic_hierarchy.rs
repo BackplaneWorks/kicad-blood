@@ -379,6 +379,13 @@ impl HierarchyTree {
         }
     }
 
+    /// All sheets as KiCad counts them.
+    pub fn in_page_order(&self) -> Vec<&SheetNode> {
+        let mut all: Vec<&SheetNode> = self.nodes.iter().collect();
+        all.sort_by(|a, b| page_order(&a.page, &b.page));
+        all
+    }
+
     /// Match a KiCad `(path "...")` string from a symbol's `(instances ...)` block to a `SheetNode`.
     fn match_kicad_path(&self, kicad_path: &str, file: &Path) -> Option<&SheetNode> {
         let trimmed = kicad_path.trim_end_matches('/');

@@ -88,7 +88,7 @@ fn a_board_follows_its_schematic() {
         }
         seen
     };
-    doc.apply(&Edit::Duplicate { ids: vec![ids[0]], delta: [0., -30.] }).unwrap();
+    doc.apply(&Edit::Duplicate { ids: vec![ids[0]], delta: [0., -30.], numbers: None }).unwrap();
     doc.apply(&Edit::Delete { ids: ids[10..18].to_vec() }).unwrap();
     // Some symbols name another footprint now, and every other one's part is on the back.
     let board = parse(&doc.text().unwrap()).unwrap();

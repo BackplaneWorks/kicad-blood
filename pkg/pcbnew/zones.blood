@@ -1293,11 +1293,11 @@ priv fn refusals(spokes: Vec<Vec<Point>>, kept: Vec<bool>, pours: Vec<Vec<Point>
     refused
 }
 
-priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
+/// BuildSmoothedPoly: the zone's area with a strip over the zones of its net, and without.
+priv fn extents(z: Zone) -> (Vec<Vec<Point>>, Vec<Vec<Point>>) {
     let max_extents = boolean(z.outline, [], .Union)
     if !z.board_clip.is_empty() { max_extents = boolean(max_extents, z.board_clip, .Intersection) }
     let copper = max_extents.clone()
-    let outside = z.max_error > 0
     // BuildSmoothedPoly allows minimum-width pruning to extend one
     // minimum thickness into adjacent same-net copper before trimming.
     if !z.neighbor_outlines.is_empty() && z.minimum > 0 {
@@ -1320,6 +1320,27 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
         copper = boolean(smooth, reach, .Intersection)
         max_extents = boolean(smooth, own, .Intersection)
     }
+    (move copper, move max_extents)
+}
+
+/// ZONE_FILLER::fillNonCopperZone: nothing but what `obstacles` holds is left out, small pieces stay, and nothing
+/// cuts back what the strip over neighbours adds.
+pub fn fill_flat(z: Zone) -> Vec<Vec<Point>> {
+    let (copper, _) = extents(z)
+    let cuts: Vec<Vec<Point>> = []
+    for item in z.obstacles { for path in (if item.gap > 0 { grow(z, item.rings, item.gap, .Round, false) } else { item.rings.clone() }) { cuts.push(path.clone()) } }
+    if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
+    if copper.is_empty() { return copper }
+    let radius = z.minimum / 2 - 1000
+    if radius != 0 { copper = grow(z, copper, -radius, .Chamfer, true) }
+    if z.hatch_width > 0 { copper = hatch_zone(copper, z, []) } else if z.thieving > 0 { copper = thieve(copper, z) }
+    if radius > 1000 { copper = grow(z, copper, radius, .Round, true) }
+    copper
+}
+
+priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage {
+    let outside = z.max_error > 0
+    let (copper, max_extents) = extents(z)
     let .Some((lo, hi)) = rings_bounds(copper) else { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
     let cuts: Vec<Vec<Point>> = []
     let squared = z.pruned_twice && z.worst > 0 && z.hatch_width == 0 && z.thieving == 0
@@ -1486,15 +1507,25 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured {
 /// clear of the higher zones.
 priv fn landings(refused: Vec<Vec<Point>>, copper: Vec<Vec<Point>>, pours: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     let out: Vec<Vec<Point>> = []
+    if refused.is_empty() { return out }
+    let (tree, areas) = build_ring_index(copper)
+    let rays = ray_index(copper)
+    let near: Vec<kicad_geom.Entry> = []
+    for i in 0..pours.len() { if !pours[i].is_empty() { near.push(kicad_geom.Entry { area: ring_box(pours[i], 0), id: i }) } }
+    let beside = kicad_geom.pack(move near)
     for s in refused {
         let end = s[3]
         let depth: i64 = 0
-        for ring in copper { if in_ring(ring, end) { if area2([ring.clone()]) > 0 { depth += 1 } else { depth -= 1 } } }
+        let spot = kicad_geom.Point { x: end.x, y: end.y }
+        for i in kicad_geom.query(tree, kicad_geom.bounds(spot, spot)) { if indexed_hit(copper[i], rays[i], end) { if areas[i] > 0 { depth += 1 } else { depth -= 1 } } }
         if depth <= 0 { continue }
         let reach = z.minimum / 2
         let square = rectangle(end.x - reach, end.y - reach, end.x + reach, end.y + reach)
         let close = false
-        for ring in boolean([square], pours, .Intersection) {
+        // A higher zone whose box stays clear of the square has nothing in it.
+        let higher: Vec<Vec<Point>> = []
+        for i in kicad_geom.query(beside, ring_box(square, 0)) { higher.push(pours[i].clone()) }
+        for ring in boolean([square], higher, .Intersection) {
             if in_ring(ring, end) && area2([ring.clone()]) > 0 { close = true }
             for i in 0..ring.len() {
                 let a = ring[i]
@@ -1610,8 +1641,9 @@ priv fn give_way(z: Zone, whole_copper: Vec<Vec<Point>>, higher: Vec<Vec<Point>>
     let copper = whole_copper.clone()
     let pours = higher.clone()
     if (!pours.is_empty() || z.pruned_twice) && !copper.is_empty() {
+        // The clearances are out of it already.
+        if !pours.is_empty() { copper = boolean(copper, pours, .Difference) }
         for path in cuts { pours.push(path.clone()) }
-        copper = boolean(copper, pours, .Difference)
         if radius > 1000 && !copper.is_empty() {
             let near: Vec<Vec<Point>> = []
             if squares.side > 0 {

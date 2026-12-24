@@ -333,7 +333,12 @@ The obstacle
 index covers loaded layer primitives, hole spans, edge strokes and
 track/via keepouts. To enable rule evaluation, pass `project` as project
 JSON text or `rules` as design rule text. A positive `drill` in nm also
-enables this mode for proposed vias. Physical hole clearance applies even
+enables this mode for proposed vias. For `route.board_hits`, pass
+`"via_kind":"micro"`, `"blind"`, `"buried"` or `"through"` alongside
+`drill`. Omission defaults to through. Unknown values reject the query.
+The kind selects the project diameter and drill minima and applies to
+via predicates in custom rules. The caller supplies the layer mask and
+is responsible for choosing a valid span. Physical hole clearance applies even
 against same-net copper. Either kind of user physical rule activates the
 implicit 1 mm barcode separation unless a matching rule overrides it.
 
@@ -380,10 +385,25 @@ rule preparation included before the optimization below.
 For collision and walk previews, `snapshot_preview`
 can compile the rule index directly against the open board. Area,
 courtyard, stack and path predicates still use full preparation. The local
-index follows translations and track reshapes and is replaced when the project, limits,
-drill or rules change. The snapshot applies project settings during the
+index follows translations and track reshapes and is replaced when the project, limits
+or rules change. Changing only the drill or via kind reuses compiled rules. The snapshot applies project settings during the
 query and restores the board setup afterward. Project text variables,
 barcode relettering and component assignments use full preparation. Targets and barcodes can still require a syntax pass for width.
+
+The [via-kind probe](../router_probe/src/via_kind.blood) uses the first
+through via as an occupied target and loads the sibling project and rules.
+Run `blood build router_probe.via_kind.main --release -o "$OUT"` and
+`"$OUT" "$BASE"` with the board path stripped of its extension.
+The 69 MiB corpus vme-wren board includes a 0.2 mm hole minimum
+under the FPGA and DDR. The probe alternates 0.6/0.3 mm through vias
+and 0.45/0.2 mm F.Cu to In1.Cu microvias (diameter/drill).
+
+Three release runs on CPU 14 at `f47c45c` gave median first-query costs
+of 256.59 ms through and 237.14 ms micro. After one warm-up, all 120
+alternating replies matched the corresponding fresh snapshot byte for
+byte. Median switch times were 8.72 ms through and 1.64 ms micro (60
+each). Times include JSON decoding and reply encoding. They exclude
+board loading, snapshot construction, client encoding and UI work.
 
 Five alternating QPP samples per condition compared the first query
 after shared open on CPU 14 with the previous implementation. Each rule

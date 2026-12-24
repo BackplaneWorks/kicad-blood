@@ -77,7 +77,7 @@ fn a_drawing_goes_onto_a_real_board() {
     crate::engine::glimpse(&text, true).unwrap();
     println!("note: {n} items drawn in {:?}", now.elapsed());
     let now = std::time::Instant::now();
-    doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0.; 2], taken: None }).unwrap();
+    doc.apply(&Edit::Paste { text, from: [0.; 2], to: [0.; 2], numbers: None }).unwrap();
     println!("note: put in place in {:?}", now.elapsed());
     std::fs::write(env("KICAD_TEST_OUT"), doc.text().unwrap()).unwrap();
     doc.undo().unwrap();

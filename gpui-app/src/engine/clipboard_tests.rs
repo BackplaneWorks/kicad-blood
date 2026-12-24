@@ -156,7 +156,7 @@ fn hierarchical_sheet_cut_copy_paste_and_undo() {
     assert!(!seen.board && seen.left_out == 0 && !seen.shapes.is_empty());
 
     // Paste a second copy beside the first: gets unique Sheetname and fresh UUIDs.
-    let made = doc.apply(&Edit::Paste { text: text.clone(), from: [0., 0.], to: [40., 0.], taken: None }).unwrap();
+    let made = doc.apply(&Edit::Paste { text: text.clone(), from: [0., 0.], to: [40., 0.], numbers: None }).unwrap();
     assert_eq!(made.len(), 1);
     let after_dup = sexpr::parse(&doc.text().unwrap()).unwrap();
     let before_sheets = sexpr::parse(&before).unwrap().all("sheet").count();
@@ -167,7 +167,7 @@ fn hierarchical_sheet_cut_copy_paste_and_undo() {
     // Cut and paste back in place: preserves Sheet UUID + Sheetname and restores count; undo restores exact bytes.
     let orig_uuid = doc.uuid(sheet_id).unwrap();
     doc.apply(&Edit::Delete { ids: vec![sheet_id] }).unwrap();
-    let made_back = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [0., 0.], taken: None }).unwrap();
+    let made_back = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [0., 0.], numbers: None }).unwrap();
     assert_eq!(made_back.len(), 1);
     assert_eq!(doc.uuid(made_back[0]).unwrap(), orig_uuid, "cut+paste back preserves sheet UUID for child instance paths");
     doc.undo().unwrap();
@@ -196,7 +196,7 @@ fn cut_and_pasted_copper_is_as_before() {
     let seen = glimpse(&text, true).unwrap();
     eprintln!("result: {} of {} bytes, {} shapes drawn in {:?}", ids.len(), text.len(), seen.shapes.len(), now.elapsed());
     doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
-    let put = |to| Edit::Paste { text: text.clone(), from: [0., 0.], to, taken: None };
+    let put = |to| Edit::Paste { text: text.clone(), from: [0., 0.], to, numbers: None };
     let made = doc.apply(&put([10., 20.])).unwrap();
     assert_eq!(made.len(), ids.len());
     let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
@@ -225,6 +225,7 @@ fn cut_and_pasted_sheets_are_as_before() {
         if nodes.len() > 1 && !twice {
             continue;
         }
+        let copies = nodes.iter().map(|n| (tree.kicad_instance_path(n), 0)).collect();
         let read = |f: &PathBuf| sexpr::parse(&std::fs::read_to_string(f).unwrap()).unwrap();
         let mut taken: Vec<String> = tree.unique_files().iter().filter(|f| **f != file).flat_map(|f| references(&read(f))).collect();
         taken.sort();
@@ -239,7 +240,7 @@ fn cut_and_pasted_sheets_are_as_before() {
             doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
         }
         let to = if twice { [1270., 0.] } else { [0.; 2] };
-        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to, taken: Some(taken) }).unwrap();
+        let made = doc.apply(&Edit::Paste { text, from: [0.; 2], to, numbers: Some(Numbers { taken, copies, ..Default::default() }) }).unwrap();
         eprintln!("result: {}: {} items, {} shapes, {} copies", file.display(), made.len(), seen.shapes.len(), nodes.len());
         assert_eq!(made.len(), ids.len());
         let after = doc.text().unwrap();
@@ -275,7 +276,7 @@ fn whole_group_cut_paste_and_undo() {
     assert_eq!(ids.len(), leaves.len() + 1);
     assert_eq!(Clip::parse(&copied).unwrap().items.len(), ids.len());
     doc.apply(&Edit::Delete { ids: ids.clone() }).unwrap();
-    let made = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [2., 3.], taken: None }).unwrap();
+    let made = doc.apply(&Edit::Paste { text, from: [0., 0.], to: [2., 3.], numbers: None }).unwrap();
     assert_eq!(made.len(), leaves.len(), "only visible members should be selected");
     let new: HashSet<_> = made.iter().map(|&i| doc.uuid(i).unwrap()).collect();
     let after = sexpr::parse(&doc.text().unwrap()).unwrap();
@@ -380,7 +381,7 @@ fn moved_repeated_sheet_keeps_child_references_and_board_links() {
     let id = doc.find(&expected.0).unwrap();
     let text = doc.copy_out(&[id], [0.; 2]).unwrap();
     doc.apply(&Edit::Delete { ids: vec![id] }).unwrap();
-    doc.apply(&Edit::Paste { text, from: [0.; 2], to: [5.08, 0.], taken: None }).unwrap();
+    doc.apply(&Edit::Paste { text, from: [0.; 2], to: [5.08, 0.], numbers: None }).unwrap();
     assert!(check(&doc.text().unwrap()) == expected);
     doc.undo().unwrap();
     doc.undo().unwrap();
@@ -394,4 +395,28 @@ fn legacy_group_id_is_renewed_on_paste() {
     let group = clip.items.iter().find(|n| n.key() == "group").unwrap();
     assert_eq!(group.get("uuid").unwrap().arg(0).len(), 36);
     assert_eq!(group.get("members").unwrap().arg(0), clip.items[0].get("uuid").unwrap().arg(0));
+}
+
+#[test]
+fn copied_parts_count_on_from_their_own_number() {
+    let part = |name: &str| sexpr::parse(&format!(r#"(symbol (unit 1) (property "Reference" "{name}"))"#)).unwrap();
+    let run = |names: &[&str], numbers: Numbers| -> Vec<Vec<String>> {
+        let mut all: Vec<Sexpr> = names.iter().map(|n| part(n)).collect();
+        number(&mut all.iter_mut().collect::<Vec<_>>(), "p", Some("/a/c"), &numbers);
+        all.iter().map(|s| {
+            let paths = s.at(&["instances", "project"]).unwrap().all("path").map(|p| p.get("reference").unwrap().arg(0));
+            std::iter::once(reference_of(s).unwrap()).chain(paths).collect()
+        }).collect()
+    };
+    let taken = || ["R1", "R2", "R4", "U1", "#PWR01"].map(String::from).to_vec();
+    let one = |after| vec![("/a/c".to_string(), after)];
+    let first = |v: Vec<Vec<String>>| v.into_iter().map(|v| v[0].clone()).collect::<Vec<_>>();
+    // R1 comes before R4 whatever their order, units stay together, and a free number stays.
+    let names = ["R4", "R1", "U1", "U1", "#PWR01", "C9", "R?", "R?"];
+    assert_eq!(first(run(&names, Numbers { taken: taken(), copies: one(0), ..Default::default() })), ["R5", "R3", "U2", "U2", "#PWR02", "C9", "R6", "R7"]);
+    assert_eq!(first(run(&["R4", "C9"], Numbers { taken: taken(), copies: one(200), by_page: true, ..Default::default() })), ["R201", "C201"]);
+    // Two copies of the sheet, the second one open.
+    let two = || vec![("/a/b".to_string(), 0), ("/a/c".to_string(), 0)];
+    assert_eq!(run(&["R1", "R2"], Numbers { taken: taken(), copies: two(), ..Default::default() }), [["R6", "R3", "R6"], ["R7", "R5", "R7"]]);
+    assert_eq!(run(&["R1", "#PWR01"], Numbers { taken: taken(), copies: two(), shared: true, ..Default::default() }), [["R3", "R3", "R3"], ["#PWR03", "#PWR02", "#PWR03"]]);
 }

@@ -165,8 +165,8 @@ fn a_real_board_is_made_untidy() {
     let some = |all: &[u64], every: usize, from: usize| -> Vec<u64> { all.iter().copied().skip(from).step_by((all.len() / every).max(1)).collect() };
     let mut twice = some(&tracks, 25, 3);
     twice.extend(some(&vias, 12, 2));
-    doc.apply(&Edit::Duplicate { ids: twice, delta: [0., 0.] }).unwrap();
-    doc.apply(&Edit::Duplicate { ids: some(&tracks, 12, 7), delta: [0.31, 0.17] }).unwrap();
+    doc.apply(&Edit::Duplicate { ids: twice, delta: [0., 0.], numbers: None }).unwrap();
+    doc.apply(&Edit::Duplicate { ids: some(&tracks, 12, 7), delta: [0.31, 0.17], numbers: None }).unwrap();
     doc.apply(&Edit::Delete { ids: some(&tracks, 60, 1).into_iter().chain(some(&vias, 15, 1)).collect() }).unwrap();
     std::fs::write(env("KICAD_TEST_OUT").join("untidy.kicad_pcb"), doc.text().unwrap()).unwrap();
 }
