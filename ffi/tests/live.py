@@ -172,6 +172,103 @@ def ratsnest(doc, tmp):
     print(f'  ratsnest: {len(theirs)} airwires after cutting 40 tracks, as KiCad')
 
 
+def preview(doc, **req):
+    """route.board_hits, whose `path` is the lane and not a file; None when refused."""
+    a, b, n = b'route.board_hits', json.dumps(req).encode(), U64()
+    f = lib.c.kb_doc_engine_dispatch
+    if f(doc.h, a, SZ(len(a)), b, SZ(len(b)), None, SZ(0), C.byref(n)) not in (1, SMALL): return None
+    return json.loads(lib.sized(f, doc.h, a, SZ(len(a)), b, SZ(len(b))))
+
+
+def kept_check(doc, tmp):
+    """A check kept from the last revision says what a fresh one does."""
+    import time
+    side = lambda end: (tmp / (name + end)).read_text() if (tmp / (name + end)).exists() else ''
+    ask = dict(project=side('.kicad_pro'), rules=side('.kicad_dru'))
+    text = doc.text()
+    def both(**more):
+        t = time.monotonic()
+        mine = doc.op('PcbRunDrc', **ask, **more)
+        t = time.monotonic() - t
+        f = tmp / f'fresh.kicad_pcb'
+        f.write_text(doc.text())
+        new = Doc(lib, f)
+        theirs = new.op('PcbRunDrc', **ask, **more)
+        new.close()
+        rows = lambda r: sorted(json.dumps({k: x for k, x in v.items() if k != 'revision'}, sort_keys=True) for v in r['violations'])
+        assert mine['ok'] and rows(mine) == rows(theirs), (len(mine['violations']), len(theirs['violations']))
+        return t, len(mine['violations'])
+    first, _ = both()
+    calls = [json.dumps(doc.op('PcbRunDrc', **ask)['violations'], sort_keys=True) for _ in range(2)]
+    assert calls[0] == calls[1]
+    again, _ = both()
+    segs = re.findall(r'\n\t(\((?:segment|via)\n.*?\(uuid "([^"]+)"\).*?\n\t\))', text, re.S)
+    counts, steps = [], 0
+    for sexpr, uid in rnd.sample(segs, 3):
+        doc.apply([dict(uuid=uid, sexpr=shifted(sexpr, 0.35, 0.2))])
+        steps += 1
+        counts.append(both()[1])
+    doc.apply([dict(uuid=rnd.choice(segs)[1], sexpr=None)])
+    counts.append(both()[1])
+    x, y = map(float, re.search(r'\((?:start|at) (\S+) (\S+)\)', segs[0][0]).groups())
+    both(dirty_bbox_nm=dict(min_x=int(x * 1e6) - 3_000_000, min_y=int(y * 1e6) - 3_000_000, max_x=int(x * 1e6) + 3_000_000, max_y=int(y * 1e6) + 3_000_000))
+    for _ in range(steps + 1): assert doc.undo() == 1
+    both()
+    assert doc.text() == text
+    print(f'  kept check: {counts} findings after each edit as a fresh check; first {first * 1e3:.0f} ms, again {again * 1e3:.1f} ms')
+
+
+def shifted(sexpr, dx, dy):
+    return re.sub(r'\((start|end|at) (\S+) (\S+)\)', lambda m: f'({m[1]} {float(m[2]) + dx:.6f} {float(m[3]) + dy:.6f})', sexpr)
+
+
+def moved_preview(doc, tmp):
+    """After a moved track or via, previews answer as on the board read anew."""
+    text = doc.text()
+    segs = re.findall(r'\n\t(\((?:segment|via)\n.*?\(uuid "([^"]+)"\).*?\n\t\))', text, re.S)
+    pick = rnd.sample([x for x in segs if x[0].startswith('(segment')], 3) + rnd.sample([x for x in segs if x[0].startswith('(via')], 2)
+    def hits(d, x, y):
+        leg = lambda a, b: dict(a=dict(x=a[0], y=a[1]), b=dict(x=b[0], y=b[1]), trace=dict(net=0, width=200000, layers=1))
+        q = [leg((x - 2_000_000, y), (x + 2_000_000, y)), leg((x + 2_000_000, y), (x + 2_000_000, y + 1_500_000))]
+        return sorted(h['uuid'] for h in preview(d, net='', copper=150000, edge=200000, hole=200000, path=q))
+    seen = 0
+    for i, (sexpr, uid) in enumerate(pick):
+        x, y = (round(float(v) * 1e6) for v in re.search(r'\((?:start|at) (\S+) (\S+)\)', sexpr).groups())
+        spots = [(x, y), (x + 5_000_000, y - 4_000_000), (x + 5_350_000, y - 4_000_000)]
+        for p in spots: hits(doc, *p)
+        doc.apply([dict(uuid=uid, sexpr=shifted(sexpr, 5, -4))])
+        f = tmp / 'fresh.kicad_pcb'
+        f.write_text(doc.text())
+        new = Doc(lib, f)
+        for p in spots:
+            a, b = hits(doc, *p), hits(new, *p)
+            assert a == b, (uid, p, set(a) ^ set(b))
+            seen += uid in a
+        new.close()
+    for _ in pick: assert doc.undo() == 1
+    assert doc.text() == text
+    print(f'  moved preview: {len(pick)} moves, 15 answers as on a board read anew, {seen} name the moved item')
+
+
+def shove(tmp):
+    """Two lanes push one crossing track, protected nets stay."""
+    f = tmp / 'shove.kicad_pcb'
+    seg = lambda x1, y1, x2, y2, net, n: f'(segment (start {x1} {y1}) (end {x2} {y2}) (width 0.25) (layer "F.Cu") (net "{net}") (uuid "{n}0000000-0000-4000-8000-000000000000"))'
+    f.write_text('(kicad_pcb (version 20261031) (generator "t") (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
+                 + '\n'.join([seg(5, 2, 5, 8, 'B', 1), seg(1, 5, 3, 5, 'A', 2), seg(1, 6, 3, 6, 'C', 3)]) + ')\n')
+    doc = Doc(lib, f)
+    lane = lambda y: [dict(a=dict(x=3_000_000, y=y), b=dict(x=7_000_000, y=y), trace=dict(net=0, width=250000, layers=1))]
+    ask = dict(shove=True, net='A', mate_net='C', mate_gap=750000, copper=200000, edge=200000, hole=200000, margin=4_000_000, path=lane(5_000_000), mate_path=lane(6_000_000))
+    r = preview(doc, **ask)
+    assert len(r['path']) == 2 and r['replaced'] == ['10000000-0000-4000-8000-000000000000'] and r['displaced'], r
+    nets_ = {p['trace']['net'] for p in r['path']}
+    assert len(nets_) == 2 and not nets_ & {p['trace']['net'] for p in r['displaced']}
+    for bad in (dict(mate_gap=750001), dict(mate_net='A'), dict(mate_net='unknown')):
+        assert preview(doc, **dict(ask, **bad)) is None, bad
+    doc.close()
+    print('  shove: two lanes, the crossing track moved, three bad requests refused')
+
+
 def plan(doc):
     """A plan is verified against the board as it is now, never on its word."""
     text = doc.text()
@@ -379,7 +476,7 @@ def main():
         tmp = Path(t)
         copy_project(tmp)
         doc = Doc(lib, tmp / f'{name}.kicad_pcb')
-        todo = [lambda: scenes(doc), lambda: strokes(doc), lambda: ratsnest(doc, tmp), lambda: route(doc), lambda: plan(doc), libraries]
+        todo = [lambda: scenes(doc), lambda: strokes(doc), lambda: ratsnest(doc, tmp), lambda: route(doc), lambda: plan(doc), lambda: kept_check(doc, tmp), lambda: moved_preview(doc, tmp), lambda: shove(tmp), libraries]
         failed = []
         def run(what, f):
             try: return f()

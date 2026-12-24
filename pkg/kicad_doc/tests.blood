@@ -241,3 +241,38 @@ test "upgrade_pcb and upgrade_sch normalize legacy format and dispatch works" {
     assert upgrade_dispatch("doc.upgrade_sch", "{\"text\":${std.json.encode(legacy_sch)}}")?.is_some()
     assert upgrade_dispatch("doc.unknown", "{}")?.is_none()
 }
+
+test "board header sections (general, layers, setup) edit, undo and redo byte-identically" {
+    let text = "(kicad_pcb (version 20261031)\n\t(general (thickness 1.6))\n\t(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n\t(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035))))\n\t(segment (start 0 0) (end 10 0) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"00000000-0000-4000-8000-000000000001\"))\n)"
+    let s = open(text)?
+    // Non-section item count stays 1; all 3 header sections are addressable by fixed section_id.
+    assert count(s.doc) == 1
+    let g_id = section_id("general")
+    let l_id = section_id("layers")
+    let st_id = section_id("setup")
+    assert valid_uuid(g_id) && valid_uuid(l_id) && valid_uuid(st_id)
+    assert g_id != l_id && l_id != st_id && st_id != definition_id("setup")
+    assert s.doc.items.contains(g_id) && s.doc.items.contains(l_id) && s.doc.items.contains(st_id)
+    let .Some(st_item) = item(s.doc, st_id) else { assert false; return }
+    assert (st_item.fields.lookup("sexpr") ?? "") == "(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035))))"
+
+    // Atomic edit of general + layers + setup in one undoable transaction
+    let edits = [
+        raw(g_id, "(general (thickness 0.8))"),
+        raw(l_id, "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" signal))"),
+        raw(st_id, "(setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.07))))"),
+    ]
+    assert atomic(mut s.doc, sequence(s.doc), "", "board setup", edits).status == "OK"
+    let edited = render(s)?
+    assert edited.contains("(general (thickness 0.8))")
+    assert edited.contains("(4 \"In1.Cu\" signal)")
+    assert edited.contains("(thickness 0.07)")
+    assert count(s.doc) == 1
+
+    // Mismatched section head is rejected
+    assert atomic(mut s.doc, sequence(s.doc), "", "bad", [raw(st_id, "(layers (0 \"F.Cu\" signal))")]).status == "INVALID_ITEM"
+
+    // Byte-identical undo & redo
+    assert undo(mut s.doc, "") && render(s)? == text
+    assert redo(mut s.doc, "") && render(s)? == edited
+}
