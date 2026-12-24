@@ -240,7 +240,7 @@ fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: 
 }
 
 /// Fit pasted hierarchical `(sheet ...)` items to the destination schematic:
-/// reject recursive sheet cycles, preserve a sheet's UUID when unused in `target` (so cut+paste
+/// reject recursive sheet cycles, preserve an unused sheet UUID in its original parent (so cut+paste
 /// back into the same parent keeps child symbol instance paths and PCB links intact), deduplicate
 /// `Sheetname` on collision, keep `Sheetfile`, and rewrite `(instances ...)` to `paths`.
 fn fit_pasted_sheets(
@@ -248,7 +248,7 @@ fn fit_pasted_sheets(
     target: &Sexpr,
     paths: &Sexpr,
     dest_folder: &std::path::Path,
-    orig_sheet_uuids: &HashMap<usize, String>,
+    original_sheets: &HashMap<usize, Sexpr>,
 ) -> R<()> {
     let dest_uuid = target.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut existing_uuids: HashSet<String> = target
@@ -256,6 +256,8 @@ fn fit_pasted_sheets(
         .iter()
         .filter_map(|n| n.get("uuid").map(|u| u.arg(0)))
         .collect();
+    existing_uuids.extend(target.all("sheet").flat_map(|s| s.all("pin"))
+        .filter_map(|pin| pin.get("uuid").map(|u| u.arg(0))));
     if !dest_uuid.is_empty() {
         existing_uuids.insert(dest_uuid.clone());
     }
@@ -278,11 +280,26 @@ fn fit_pasted_sheets(
         if let Some(sf) = n.all("property").find(|p| p.arg(0) == "Sheetfile").map(|p| p.arg(1)) {
             check_sheet_cycle(&sf, dest_folder, &dest_uuid)?;
         }
-        if let Some(orig) = orig_sheet_uuids.get(&idx) {
-            if uuid_words(orig).is_some() && !existing_uuids.contains(orig) {
-                if let Some(u) = n.items_mut().iter_mut().find(|c| c.key() == "uuid") {
-                    *u = list("uuid", [quote(orig)]);
-                    existing_uuids.insert(orig.clone());
+        // An unused UUID alone does not establish a move: the clipboard may
+        // have come from an entirely different parent or project.
+        if let Some(original) = original_sheets.get(&idx)
+            && let Some(owners) = original.get("instances")
+            && let Some(id) = original.get("uuid").map(|u| u.arg(0))
+            && uuid_words(&id).is_some()
+            && !existing_uuids.contains(&id)
+            && owners.all("project").any(|p| p.all("path").any(|old| {
+                paths.all("project").any(|dest| dest.arg(0) == p.arg(0)
+                    && dest.all("path").any(|path| path.arg(0) == old.arg(0)))
+            }))
+        {
+            *n.get_mut("uuid").ok_or("Missing sheet UUID")? = list("uuid", [quote(&id)]);
+            existing_uuids.insert(id);
+            for (pin, old) in n.items_mut().iter_mut().filter(|p| p.key() == "pin").zip(original.all("pin")) {
+                if let (Some(u), Some(original_id)) = (pin.get_mut("uuid"), old.get("uuid")) {
+                    let key = original_id.arg(0);
+                    if uuid_words(&key).is_some() && existing_uuids.insert(key) {
+                        *u = original_id.clone();
+                    }
                 }
             }
         }
@@ -307,6 +324,9 @@ fn fit_pasted_sheets(
             .flat_map(|p| p.items_mut())
             .filter(|p| p.key() == "path")
         {
+            let orig_page = n.get("instances").into_iter().flat_map(|o| o.all("project"))
+                .flat_map(|p| p.all("path")).find(|old| old.arg(0) == path.arg(0))
+                .and_then(|old| old.get("page")).map(|p| p.arg(0)).unwrap_or_else(|| orig_page.clone());
             let page = if !orig_page.is_empty() && !used_pages.contains(&orig_page) {
                 orig_page.clone()
             } else {
@@ -470,12 +490,12 @@ impl Doc {
         if clip.board != board {
             return Err(wrong_kind(clip.board));
         }
-        let orig_sheet_uuids: HashMap<usize, String> = clip
+        let original_sheets: HashMap<usize, Sexpr> = clip
             .items
             .iter()
             .enumerate()
             .filter(|(_, n)| n.key() == "sheet")
-            .filter_map(|(i, n)| Some((i, n.get("uuid")?.arg(0))))
+            .map(|(i, n)| (i, n.clone()))
             .collect();
         renew(&mut clip.items);
         clip.items.iter_mut().for_each(|n| board_edits::shift(n, delta));
@@ -484,7 +504,7 @@ impl Doc {
         if board {
             self.fit_board(&mut clip.items)?;
         } else {
-            for (name, def) in self.fit_sheet(&mut clip, taken, &orig_sheet_uuids)? {
+            for (name, def) in self.fit_sheet(&mut clip, taken, &original_sheets)? {
                 let (mut hi, mut lo) = (0, 0);
                 status("symbol definition ID", unsafe { api().kb_definition_id(name.as_ptr(), name.len(), &mut hi, &mut lo) })?;
                 keys.push((hi, lo));
@@ -546,7 +566,7 @@ impl Doc {
     }
 
     /// Fit symbols and hierarchical sheets to this sheet. Gives the definitions it lacks, with the names they go by here.
-    fn fit_sheet(&mut self, clip: &mut Clip, taken: Option<&[String]>, orig_sheet_uuids: &HashMap<usize, String>) -> R<Vec<(String, Sexpr)>> {
+    fn fit_sheet(&mut self, clip: &mut Clip, taken: Option<&[String]>, original_sheets: &HashMap<usize, Sexpr>) -> R<Vec<(String, Sexpr)>> {
         let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
         let mut used: HashSet<String> = references(&sheet).into_iter().chain(taken.into_iter().flatten().cloned()).collect();
         let paths = self.copies(&sheet)?;
@@ -591,7 +611,7 @@ impl Doc {
             n.items_mut().push(own);
         }
         let dest_folder = self.folder.clone();
-        fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, orig_sheet_uuids)?;
+        fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, original_sheets)?;
         Ok(added)
     }
     /// The copies of this sheet, as its symbols list them.
