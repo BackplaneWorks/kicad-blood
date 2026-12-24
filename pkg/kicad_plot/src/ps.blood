@@ -1,0 +1,320 @@
+/// Writes a drawing list as KiCad's PostScript plotter does. The same things are drawn in the same order; a colour
+/// or dash that is already picked is not picked again.
+namespace kicad_plot
+
+pub struct PsPage {
+    pub creator: str
+    pub title: str = ""
+    /// `Thu Dec 24 15:39:43 2026`
+    pub date: str
+    pub number: str
+    /// The name of the paper and its size in mils.
+    pub paper: str
+    pub w: f64
+    pub h: f64
+    /// The usual line.
+    pub line: i64
+    /// Corrections for a printer that is off.
+    pub stretch: PF
+    /// How the frame lies on the page.
+    pub head: Option<View> = .None
+}
+
+struct Ps {
+    out: std.bytes.Bytes
+    unit: f64
+    tall: i64
+    across: i64
+    view: View
+    width: i64 = -1
+    color: Option<Color> = .None
+    dash: u64 = 0
+    dash_width: i64 = 0
+    dash_ratio: f64
+    gap_ratio: f64
+    mono: bool
+}
+
+/// `v` as `%g` gives it.
+fn push_g(mut out: std.bytes.Bytes, v: f64) {
+    let a = std.f64.abs(v)
+    if a == 0.0 || a >= 0.0001 && a < 999999.5 {
+        push_general(mut out, v)
+        return
+    }
+    let up = a >= 1.0
+    let e: u64 = 0
+    let m = a
+    while up && m >= 9.999995 {
+        m /= 10.0
+        e += 1
+    }
+    while !up && m < 0.9999995 {
+        m *= 10.0
+        e += 1
+    }
+    if v < 0.0 { out.push_byte('-') }
+    push_general(mut out, m)
+    out.push_str(if up { "e+" } else { "e-" })
+    if e < 10 { out.push_byte('0') }
+    out.push_str("$e")
+}
+
+// A share of a colour, with three significant digits.
+fn push_share(mut out: std.bytes.Bytes, v: f64) {
+    let digits: u64 = if v >= 0.9995 { 0 } else if v >= 0.09995 { 3 } else if v >= 0.009995 { 4 } else if v >= 0.0009995 { 5 } else { 6 }
+    let part = std.bytes.Bytes.new()
+    push_fixed(mut part, v, digits)
+    let n = part.len()
+    if digits > 0 {
+        while part.byte(n - 1) == '0' { n -= 1 }
+        if part.byte(n - 1) == '.' { n -= 1 }
+    }
+    out.push_bytes(part.view_range(0, n))
+}
+
+// Text in brackets, one byte a letter.
+fn push_ps_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('(')
+    for c in s.chars() {
+        let k: u32 = c
+        if k > 255 { continue }
+        if k == '(' || k == ')' || k == '\\' { out.push_byte('\\') }
+        out.push_byte(k.to_u8())
+    }
+    out.push_byte(')')
+}
+
+fn Ps.nums(mut p: Ps, all: [f64], op: str) {
+    for v in all {
+        push_g(mut p.out, v)
+        p.out.push_byte(' ')
+    }
+    p.out.push_str(op)
+    p.out.push_byte('\n')
+}
+
+fn Ps.x(p: Ps, x: i64) -> f64 {
+    let v = (x - p.view.off.x).to_f64() * p.view.scale
+    (if p.view.mirror { p.across.to_f64() - v } else { v }) * p.unit
+}
+
+fn Ps.y(p: Ps, y: i64) -> f64 { (p.tall.to_f64() - (y - p.view.off.y).to_f64() * p.view.scale) * p.unit }
+
+fn Ps.long(p: Ps, v: f64) -> f64 { v * p.view.scale * p.unit }
+
+fn Ps.pen(mut p: Ps, pen: i64) {
+    let w = if pen == 0 { 1 } else { pen }
+    if w == p.width { return }
+    p.width = w
+    p.nums([p.long(w.to_f64())], "setlinewidth")
+}
+
+fn Ps.style(mut p: Ps, pen: Pen) {
+    let k = pen.color
+    let same = false
+    if p.color is .Some(o) { same = o.r == k.r && o.g == k.g && o.b == k.b && o.a == k.a }
+    if !same {
+        p.color = .Some(k)
+        // Ink is never see-through, so that is mixed with white paper.
+        for v in [k.r, k.g, k.b] {
+            push_share(mut p.out, if k.a < 1.0 { v * k.a + (1.0 - k.a) } else { v })
+            p.out.push_byte(' ')
+        }
+        p.out.push_str("setrgbcolor\n")
+    }
+    if pen.dash == p.dash && (pen.dash == SOLID || pen.width == p.dash_width) { return }
+    p.dash = pen.dash
+    p.dash_width = pen.width
+    let w = pen.width.to_f64()
+    let mark = p.long(std.f64.max(p.dash_ratio - 1.0, 1.0) * w).to_i64()
+    let dot = p.long(0.2 * w).to_i64()
+    let gap = p.long(std.f64.max(p.gap_ratio + 1.0, 1.0) * w).to_i64()
+    let marks: Vec<i64> = if pen.dash == DASHED { [mark, gap] } else if pen.dash == DOTTED { [dot, gap] } else if pen.dash == DASHDOT {
+        [mark, gap, dot, gap]
+    } else if pen.dash == DASHDOTDOT { [mark, gap, dot, gap, dot, gap] } else { [] }
+    if marks.is_empty() {
+        p.out.push_str("solidline\n")
+        return
+    }
+    p.out.push_byte('[')
+    for i in 0..marks.len() {
+        if i > 0 { p.out.push_byte(' ') }
+        p.out.push_i64(marks[i])
+    }
+    p.out.push_str("] 0 setdash\n")
+}
+
+fn Ps.points(mut p: Ps, pts: [P], again: bool) {
+    p.out.push_str("newpath\n")
+    for i in 0..pts.len() {
+        // The pen does not move to where it is.
+        if !again && i > 1 && is_at(pts[i], pts[i - 1]) { continue }
+        p.nums([p.x(pts[i].x), p.y(pts[i].y)], if i == 0 { "moveto" } else { "lineto" })
+    }
+}
+
+fn Ps.path(mut p: Ps, pts: [P]) {
+    p.points(pts, false)
+    p.out.push_str("stroke\n")
+}
+
+fn Ps.poly(mut p: Ps, pts: [P], pen: i64, fill: bool) {
+    p.pen(pen)
+    if pts.len() <= 1 { return }
+    p.points(pts, true)
+    p.out.push_str(if fill { "poly1\n" } else { "poly0\n" })
+}
+
+fn heading_of(x: f64, y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    if y == 0.0 { return if x >= 0.0 { 0.0 } else { -180.0 } }
+    if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
+    if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
+    if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
+    std.f64.atan2(y, x) / RADIANS
+}
+
+fn Ps.arc(mut p: Ps, at: PF, r: f64, start: f64, sweep: f64, pen: i64, fill: bool) {
+    let x = p.x(at.x.to_i64())
+    let y = p.y(at.y.to_i64())
+    let ways: Vec<f64> = []
+    for a in [start, start + sweep] {
+        let (s, c) = sin_cos_deg(a)
+        ways.push(heading_of(p.x((at.x + r * c).to_i64()) - x, p.y((at.y + r * s).to_i64()) - y))
+    }
+    // The page turns the ends over.
+    if p.view.mirror == (sweep < 0.0) { ways = [ways[1], ways[0]] }
+    p.pen(pen)
+    p.nums([x, y, p.long(r), ways[0], ways[1]], if fill { "arc1" } else { "arc0" })
+}
+
+fn Ps.text(mut p: Ps, t: Label, pen: Pen, mut font: Font) {
+    p.pen(pen.width)
+    if t.face == 0 {
+        for q in font.strokes(t, pen.width) { p.path([q.a, q.b]) }
+        return
+    }
+    for q in font.face_pieces(t) {
+        if q.bar {
+            p.pen(pen.width)
+            p.path(q.pts)
+        } else {
+            let pts = q.pts.clone()
+            if !pts.is_empty() && !is_at(pts[0], pts[pts.len() - 1]) { pts.push(pts[0]) }
+            p.poly(pts, 0, true)
+        }
+    }
+}
+
+fn Ps.image(mut p: Ps, at: P, size: PF, png: [u8]) fails { Unsupported } {
+    let k = read_png(png)?
+    let a = P { x: (at.x.to_f64() - size.x / 2.0).to_i64(), y: (at.y.to_f64() + size.y / 2.0).to_i64() }
+    let b = P { x: (a.x.to_f64() + size.x).to_i64(), y: (a.y.to_f64() - size.y).to_i64() }
+    p.out.push_str("/origstate save def\n/pix ${k.w} string def\n")
+    p.nums([p.x(a.x), p.y(a.y)], "translate")
+    p.nums([std.f64.abs(p.x(b.x) - p.x(a.x)), std.f64.abs(p.y(b.y) - p.y(a.y))], "scale")
+    p.out.push_str("${k.w} ${k.h} 8 [${k.w} 0 0 -${k.h} 0 ${k.h}]\n{currentfile pix readhexstring pop}\n")
+    p.out.push_str(if p.mono { "image\n" } else { "false 3 colorimage\n" })
+    for i in 0..k.w * k.h {
+        if i > 0 && i % 16 == 0 { p.out.push_byte('\n') }
+        let seen = if k.alpha.is_empty() { 1.0 } else { k.alpha[i].to_f64() / 255.0 }
+        let c: Vec<i64> = []
+        for j in 0..3 {
+            let v = k.rgb[i * 3 + j].to_i64()
+            c.push(if seen < 1.0 { near(v.to_f64() * seen + 255.0 * (1.0 - seen)) } else { v })
+        }
+        if p.mono {
+            p.out.push_hex(near(c[0].to_f64() * 0.2126 + c[1].to_f64() * 0.7152 + c[2].to_f64() * 0.0722).to_u64(), 2, .Upper)
+        } else { for v in c { p.out.push_hex(v.to_u64(), 2, .Upper) } }
+    }
+    p.out.push_str("\norigstate restore\n")
+}
+
+/// The whole PostScript file for one page.
+pub fn write_ps(c: Canvas, page: PsPage, mut font: Font) -> std.bytes.Bytes fails { Unsupported } {
+    let mil = near(c.per_mm * 0.0254)
+    let p = Ps {
+        out: std.bytes.Bytes.with_capacity(1048576), unit: 1.0 / (mil.to_f64() / 10.0), tall: page.h.to_i64() * mil, across: page.w.to_i64() * mil
+        view: c.view, dash_ratio: c.dash_ratio, gap_ratio: c.gap_ratio, mono: c.mono
+    }
+    let upright = page.h > page.w
+    let (w, h) = if upright { (page.w, page.h) } else { (page.h, page.w) }
+    p.out.push_str("%!PS-Adobe-3.0\n%%Creator: ${page.creator}\n%%CreationDate: ${page.date}\n%%Title: ")
+    push_ps_text(mut p.out, page.title)
+    p.out.push_str("\n%%Pages: 1\n%%PageOrder: Ascend\n")
+    p.out.push_str("%%BoundingBox: 0 0 ${std.f64.ceil(w * 0.072).to_i64()} ${std.f64.ceil(h * 0.072).to_i64()}\n")
+    p.out.push_str("%%DocumentMedia: ${if page.paper == "User" { "Custom" } else { page.paper }} ${near(w * 0.072)} ${near(h * 0.072)} 0 () ()\n")
+    p.out.push_str(if upright { "%%Orientation: Portrait\n" } else { "%%Orientation: Landscape\n" })
+    p.out.push_str("%%EndComments\n")
+    p.out.push_str(PROLOG)
+    let own = c.view
+    if page.head is .Some(v) { p.view = v } else if c.fixed > 0 { p.view = as_drawn() }
+    p.out.push_str("%%Page: ")
+    push_ps_text(mut p.out, page.number)
+    p.out.push_str(" 1\n%%BeginPageSetup\ngsave\n0.0072 0.0072 scale\nlinemode1\n")
+    if !upright { p.out.push_str("${10 * w.to_i64()} 0 translate 90 rotate\n") }
+    if page.stretch.x != 1.0 || page.stretch.y != 1.0 { p.nums([page.stretch.x, page.stretch.y], "scale") }
+    p.nums([p.long(page.line.to_f64())], "setlinewidth")
+    p.out.push_str("%%EndPageSetup\n")
+    for i in 0..c.ops.len() {
+        if i == c.fixed { p.view = own }
+        let op = c.ops[i]
+        p.style(op.pen)
+        let w = op.pen.width
+        match op.shape {
+            .Path(pts) => {
+                p.pen(w)
+                p.path(pts)
+            }
+            .Poly(pts) | .Trace(pts) => p.poly(pts, w, op.fill),
+            .Chain(pts) => {
+                let all = pts.clone()
+                if !is_at(all[0], all[all.len() - 1]) { all.push(all[0]) }
+                p.poly(all, w, op.fill)
+            }
+            .Rect(a, b) => {
+                p.pen(w)
+                let x = p.x(a.x)
+                let y = p.y(a.y)
+                p.nums([x, y, p.x(b.x) - x, p.y(b.y) - y], if op.fill { "rect1" } else { "rect0" })
+            }
+            .Circle(at, d) => {
+                p.pen(w)
+                p.nums([p.x(at.x), p.y(at.y), p.long(d.to_f64() / 2.0)], if op.fill { "cir1" } else { "cir0" })
+            }
+            .Arc(at, r, a, d) => p.arc(at, r, a, d, w, op.fill),
+            .Bezier(_, _, _, _) => {
+                let known = false
+                for b in c.bends {
+                    if b.0 != i { continue }
+                    if c.strokes.contains(i) {
+                        p.pen(w)
+                        p.path(b.1)
+                    } else { p.poly(b.1, w, op.fill) }
+                    known = true
+                }
+                if !known { fail Unsupported { what: "curve in a PostScript file" } }
+            }
+            .Flash(_, _) | .Curved(_) | .Pick | .Rest | .Polarity(_) | .Said(_, _) | .Hush => {},
+            .Text(t) => p.text(t, op.pen, mut font),
+            .Image(at, size, png) => {
+                p.pen(w)
+                p.image(at, size, png)?
+            }
+        }
+    }
+    p.out.push_str("showpage\ngrestore\n%%EOF\n")
+    p.out
+}
+
+priv const PROLOG: str = "%%BeginProlog\n/line { newpath moveto lineto stroke } bind def\n/cir0 { newpath 0 360 arc stroke } bind def\n/cir1 { newpath 0 360 arc gsave fill grestore stroke } bind def\n/cir2 { newpath 0 360 arc gsave fill grestore stroke } bind def\n/arc0 { newpath arc stroke } bind def\n/arc1 { newpath 4 index 4 index moveto arc closepath gsave fill\n    grestore stroke } bind def\n/arc2 { newpath 4 index 4 index moveto arc closepath gsave fill\n    grestore stroke } bind def\n/poly0 { stroke } bind def\n/poly1 { closepath gsave fill grestore stroke } bind def\n/poly2 { closepath gsave fill grestore stroke } bind def\n/rect0 { rectstroke } bind def\n/rect1 { rectfill } bind def\n/rect2 { rectfill } bind def\n/linemode0 { 0 setlinecap 0 setlinejoin 0 setlinewidth } bind def\n/linemode1 { 1 setlinecap 1 setlinejoin } bind def\n/dashedline { [200] 100 setdash } bind def\n/solidline { [] 0 setdash } bind def\n/phantomshow { moveto\n    /KicadFont findfont 0.000001 scalefont setfont\n    show } bind def\n/textshow { gsave\n    findfont exch scalefont setfont concat 1 scale 0 0 moveto show\n    } bind def\n/reencodefont {\n  findfont dup length dict begin\n  { 1 index /FID ne\n    { def }\n    { pop pop } ifelse\n  } forall\n  /Encoding ISOLatin1Encoding def\n  currentdict\n  end } bind def\n/KicadFont /Helvetica reencodefont definefont pop\n/KicadFont-Bold /Helvetica-Bold reencodefont definefont pop\n/KicadFont-Oblique /Helvetica-Oblique reencodefont definefont pop\n/KicadFont-BoldOblique /Helvetica-BoldOblique reencodefont definefont pop\n%%EndProlog\n"
+
+test "numbers in a PostScript file" {
+    let all: Vec<(f64, str)> = [(0.0, "0"), (116930.0, "116930"), (3937.007874, "3937.01"), (0.03937007874, "0.0393701"), (1234567.0, "1.23457e+06"), (0.00001234, "1.234e-05"), (-90.0, "-90")]
+    for (v, s) in all {
+        let b = std.bytes.Bytes.new()
+        push_g(mut b, v)
+        assert b.into_str_lossy() == s
+    }
+}

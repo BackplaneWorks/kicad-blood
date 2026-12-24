@@ -16,6 +16,9 @@ pub struct Variants {
     facts: Map<str, FileFacts>
     /// Library symbols that variants show instead, by library id.
     others: Map<str, LibCopy>
+    /// The same as they are written.
+    shapes: Map<str, str> = Map.new()
+    project: str = ""
     /// Name and description.
     listed: Map<str, str>
     folder: str
@@ -29,7 +32,7 @@ pub fn no_variants() -> Variants { Variants { facts: Map.new(), others: Map.new(
 /// Reads what the sheet files of a schematic say about variants.
 pub fn variants_of(model: eeschema.erc.Model, project: str, path: str, home: Option<eeschema.erc.LibraryHome>) -> Variants needs { std.sys.Fs } {
     let folder = kicad_cli.paths.parent(path)
-    let v = Variants { facts: Map.new(), others: Map.new(), listed: Map.new(), folder: if folder.is_empty() { "." } else { folder }, home: home.clone() }
+    let v = Variants { facts: Map.new(), others: Map.new(), listed: Map.new(), folder: if folder.is_empty() { "." } else { folder }, home: home.clone(), project: file_stem(path) }
     for sh in model.sheets {
         if v.facts.contains(sh.file) { continue }
         let src = std.sys.Fs.read_text(sh.file) ?? ""
@@ -61,6 +64,26 @@ priv fn change_of(changes: [Change], name: str, path: str) -> Option<Change> {
     out
 }
 
+/// The path of the use that a sheet shows. A moved hierarchy keeps every path below its root; failing that, the
+/// project's first use serves.
+fn Variants.use_of(v: Variants, p: Placed, path: str) -> str {
+    let best: u64 = 4
+    let out = path.clone()
+    for u in p.uses {
+        if u.1 == path { return u.1.clone() }
+        let same = under_root(u.1) == under_root(path)
+        let mine = u.0 == v.project
+        let rank: u64 = if same && mine { 0 } else if same { 1 } else if mine { 2 } else { 3 }
+        if rank < best { best = rank; out = u.1.clone() }
+    }
+    out
+}
+
+priv fn under_root(path: str) -> str {
+    let k = std.text.find_from(path, "/", 1) catch { _ => return "" }
+    path[k..path.len()].clone()
+}
+
 /// A symbol's own flags and those a variant gives it.
 priv fn both_flags(p: Placed, c: Option<Change>) -> ([bool; 5], [bool; 5]) {
     let own: [bool; 5] = [p.dnp, !p.in_bom, !p.on_board, p.no_sim, !p.in_pos]
@@ -88,7 +111,9 @@ priv fn other_symbol(mut v: Variants, facts: FileFacts, id: str) -> Option<LibCo
     let found = eeschema.library.symbol(id, v.folder, kicad_cli.erc.global_table(h, "sym-lib-table"), h.vars) catch { _ => .None }
     let .Some(t) = found else { return .None }
     let out: Option<LibCopy> = .None
-    for c in read_facts("(kicad_sch (version 20260306) (lib_symbols ${t.pretty()}))").copies.values() {
+    let whole = "(kicad_sch (version 20260306) (lib_symbols ${t.pretty()}))"
+    v.shapes.insert(id.clone(), symbol_as(whole, id))
+    for c in read_facts(whole).copies.values() {
         v.others.insert(id.clone(), c.clone())
         out = .Some(c.clone())
     }
@@ -102,14 +127,14 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
     let sh = model.sheets[y.sheet]
     let facts = v.facts.lookup(sh.file) ?? FileFacts {}
     let p = facts.placed.lookup(y.id) ?? return .None
-    let change = change_of(p.changes, name, sh.uuid_path)
+    let change = change_of(p.changes, name, v.use_of(p, sh.uuid_path))
     let (own, flags) = both_flags(p, change)
     let off_board = own[2]
     let here = y.sheet
     while model.sheets[here].parent != eeschema.erc.NONE {
         let up = model.sheets[here].parent
         if (v.facts.lookup(model.sheets[up].file) ?? FileFacts {}).sheets.lookup(model.sheets[here].id) is .Some(s) {
-            let (was, is_now) = both_flags(s.flags, change_of(s.flags.changes, name, model.sheets[up].uuid_path))
+            let (was, is_now) = both_flags(s.flags, change_of(s.flags.changes, name, v.use_of(s.flags, model.sheets[up].uuid_path)))
             for i in 0..4 { own[i] = own[i] || was[i]; flags[i] = flags[i] || is_now[i] }
             off_board = off_board || is_now[2]
         }
@@ -140,19 +165,19 @@ pub fn Variants.symbol(mut v: Variants, model: eeschema.erc.Model, k: u64, name:
 
 /// The sheet files as they would be if the variant were the design itself. Nothing when a file is used more than once
 /// and the variant changes one use otherwise than another, or when it renames a power symbol's net.
-priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str, drawn: bool = false) -> Option<Map<str, str>> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     for y in model.symbols {
         if !y.power && !y.reference.starts_with("#") { continue }
         let sh = model.sheets[y.sheet]
         if (v.facts.lookup(sh.file) ?? FileFacts {}).placed.lookup(y.id) is .Some(p) {
-            if change_of(p.changes, name, sh.uuid_path) is .Some(c) { if !c.fields.is_empty() || !c.other.is_empty() { return .None } }
+            if change_of(p.changes, name, v.use_of(p, sh.uuid_path)) is .Some(c) { if !c.fields.is_empty() || !c.other.is_empty() { return .None } }
         }
     }
     for sh in model.sheets {
         let facts = v.facts.lookup(sh.file) ?? FileFacts {}
         let src = std.sys.Fs.read_text(sh.file) ?? ""
-        let text = edited_sheet(mut v, src, facts, name, sh.uuid_path)
+        let text = edited_sheet(mut v, src, facts, name, sh.uuid_path, drawn)
         if out.get_view(sh.file) is .Some(had) {
             if had != text { return .None }
             continue
@@ -160,6 +185,16 @@ priv fn varied_texts(mut v: Variants, model: eeschema.erc.Model, name: str) -> O
         out.insert(sh.file.clone(), text)
     }
     .Some(move out)
+}
+
+/// A schematic as a variant makes it: what is said about the variant and the text of its files. The name is empty when
+/// the schematic has no such variant, and nothing comes back for what the files alone don't tell.
+pub fn schematic_in(path: str, name: str) -> Option<(str, str, Map<str, str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let plain = load(path, Map.new(), ("", "")) catch { _ => return .None }
+    let all = variants_of(plain.model, plain.pro, path, .Some(kicad_cli.erc.packaged_home()))
+    let .Some(about) = all.about(name) else { return .Some(("", "", Map.new())) }
+    let .Some(texts) = varied_texts(mut all, plain.model, name, true) else { return .None }
+    .Some((name.clone(), about, move texts))
 }
 
 /// A schematic's netlist in a variant. Nothing for what the files alone don't tell.
