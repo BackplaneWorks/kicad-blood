@@ -45,7 +45,18 @@ priv struct Maker {
     drops: Vec<Drop>
     /// The drops as prims, with their boxes.
     prims: Vec<u64>
+    only: Option<Touched> = .None
 }
+
+/// What an edit asks to make anew, as items: teardrops of these tracks, and any on these pads and vias.
+pub struct Touched {
+    pub tracks: Set<u64>
+    pub places: Set<u64>
+    /// The pours as they are, which can make a teardrop on a pad needless.
+    pub pours: pcbnew.drc.IslandSearch
+}
+
+priv fn asked(m: Maker, track: u64) -> bool { if m.only is .Some(t) { t.tracks.contains(track) } else { true } }
 
 // ---- whole number geometry as KiCad rounds it ----
 
@@ -1010,7 +1021,7 @@ priv fn collides(m: Maker, outline: Vec<pcbnew.geom.P>, id: u64, source: u64, la
     for j in nearby(m, layer, wide) {
         if holds(own, j) { continue }
         let it = m.b.items[j]
-        if it.kind == .Zone || it.kind == .Footprint { continue }
+        if it.kind == .Footprint { continue }
         let theirs = on_layer(it, layer)
         if theirs.len == 0 { continue }
         if net != 0 {
@@ -1132,6 +1143,7 @@ priv fn at_pad(mut m: Maker, i: u64, j: u64, layer: u64) {
     if from && to { return }
     if from != to && grazes(m.b, t, o, if from { t.a } else { t.z }) { return }
     let wait = if pad && s.prefer_zone { j } else { NONE }
+    if wait != NONE { if m.only is .Some(t) { if joined_by_zone(t.pours, i, j, layer) { return } } }
     if from || to || !covers(m.b, t, it.at) {
         if fitted(mut m, s, t, i, o) is .Some(ring) { keep(mut m, ring, i, j, 0, layer, false, wait) }
         return
@@ -1177,7 +1189,7 @@ priv fn groups(b: pcbnew.board.Board) -> Vec<(u64, Vec<u64>)> {
     out
 }
 
-priv fn layer_of(it: pcbnew.board.Item) -> u64 {
+pub fn layer_of(it: pcbnew.board.Item) -> u64 {
     for l in 0..64u64 { if l % 2 == 0 && pcbnew.board.has(it.layers, l) { return l } }
     0
 }
@@ -1203,6 +1215,7 @@ priv fn at_ends(mut m: Maker) {
                     if spot.is_none() && (away(t.a, p) <= NEAR.to_f64() || away(t.z, p) <= NEAR.to_f64()) { spot = .Some(p) }
                 }
                 let .Some(p) = spot else { continue }
+                if !asked(m, row[i]) && !asked(m, row[k]) { continue }
                 if on_pad(m, row[i], p, g.0, false) { continue }
                 let o = Anchor { id: row[k], at: p, middle: p, width: c.width, round: true, layer: g.0, pad: false, custom: false }
                 if fitted(mut m, s, t, row[i], o) is .Some(ring) { keep(mut m, ring, row[i], row[k], 0, g.0, true, NONE) }
@@ -1311,6 +1324,7 @@ priv fn at_junctions(mut m: Maker) {
                 if best > -0.9 { continue }
                 let stem = unit(vec(pcbnew.geom.sub(far, at)))
                 if cross(stem, arms[one].dir).abs() < 0.42 || cross(stem, arms[two].dir).abs() < 0.42 { continue }
+                if !asked(m, i) && !asked(m, arms[one].id) && !asked(m, arms[two].id) { continue }
                 if on_pad(m, i, end, g.0, true) { continue }
                 for k in [one, two] {
                     let arm = arms[k]
@@ -1351,8 +1365,21 @@ priv fn at_junctions(mut m: Maker) {
     }
 }
 
+/// Does one piece of a zone of the net touch both the pad and the track?
+pub fn joined_by_zone(s: pcbnew.drc.IslandSearch, track: u64, pad: u64, layer: u64) -> bool {
+    let net = s.board.items[track].net
+    let mine: Set<u64> = Set.new()
+    for f in pcbnew.drc.island_contacts(s, track) { if pcbnew.drc.pour_node(s, f, net, layer) { let _ = mine.insert(f) } }
+    if mine.is_empty() { return false }
+    for f in pcbnew.drc.island_contacts(s, pad) { if mine.contains(f) { return true } }
+    false
+}
+
 /// Larger ones first, layer by layer.
-pub fn rank(mut drops: Vec<Drop>) {
+pub fn rank(mut drops: Vec<Drop>) { rank_around(mut drops, Set.new()) }
+
+/// The same, passing over the priorities that teardrops on the board have: layer and number.
+pub fn rank_around(mut drops: Vec<Drop>, taken: Set<(u64, i64)>) {
     let sizes: Map<str, i64> = Map.new()
     for d in drops {
         let ring: Vec<pcbnew.polygon.Point> = []
@@ -1364,6 +1391,7 @@ pub fn rank(mut drops: Vec<Drop>) {
     let next = FIRST
     for i in 0..drops.len() {
         if i > 0 && drops[i].layer != drops[i - 1].layer { next = FIRST }
+        while taken.contains((drops[i].layer, next)) { next += 1 }
         drops[i].priority = next
         next += 1
     }
@@ -1379,18 +1407,67 @@ pub fn in_use(b: pcbnew.board.Board) -> bool {
     false
 }
 
-/// All teardrops the board should have. Those it has must be off it.
-pub fn make(b: pcbnew.board.Board, r: pcbnew.rules.Rules) -> Vec<Drop> {
-    let m = Maker { b: b.clone(), r: r.clone(), trees: [], reach: 0, keepouts: [], edges: [], drops: [], prims: [] }
-    m.reach = pcbnew.rules.worst(r, b, .Clearance)
+/// What KiCad keeps clear around a barcode. It counts in the widest clearance of boards without one, too.
+const BARCODE: i64 = 1000000
+
+/// BOARD::GetMaxClearanceValue: the widest clearance anything on the board can ask for.
+pub fn widest(b: pcbnew.board.Board, r: pcbnew.rules.Rules) -> i64 {
+    let reach = std.num.max(BARCODE, pcbnew.rules.worst(r, b, .Clearance))
     for kind in [pcbnew.rules.Ct.Physical, pcbnew.rules.Ct.PhysicalHole, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.Edge, pcbnew.rules.Ct.HoleToHole] {
-        m.reach = std.num.max(m.reach, pcbnew.rules.worst(r, b, kind))
+        reach = std.num.max(reach, pcbnew.rules.worst(r, b, kind))
     }
+    reach
+}
+
+/// Does a round end or side only just reach the edge of an outline? KiCad does not count that as contact.
+priv fn grazed(geo: pcbnew.geom.Geo, area: pcbnew.geom.Span, round: pcbnew.geom.Span) -> bool {
+    if round.len != 1 { return false }
+    let q = geo.prims[round.first]
+    if q.r == 0 || q.closed || q.fill || q.len == 0 { return false }
+    let r = q.r.to_f64()
+    for i in area.first..area.first + area.len {
+        let ring = geo.prims[i]
+        if !ring.fill || ring.r != 0 || pcbnew.geom.inside(geo, ring, geo.pts[q.first]) { return false }
+        for e in 0..ring.len {
+            let a = geo.pts[ring.first + e]
+            let z = geo.pts[ring.first + (e + 1) % ring.len]
+            for k in 0..std.num.max(q.len, 2) - 1 {
+                if pcbnew.geom.seg_seg(geo.pts[q.first + k], geo.pts[q.first + std.num.min(k + 1, q.len - 1)], a, z).d < r * r { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Pads, vias and tracks that an item touches on a layer, whatever their nets.
+pub fn contacts(b: pcbnew.board.Board, i: u64, layer: u64) -> Vec<u64> {
+    let mine = on_layer(b.items[i], layer)
+    let out: Vec<u64> = []
+    if mine.len == 0 { return out }
+    let box = pcbnew.geom.span_box(b.geo, mine)
+    for j in 0..b.items.len() {
+        let o = b.items[j]
+        if j == i || (o.kind != .Pad && o.kind != .Via && o.kind != .Track && o.kind != .Arc) || !pcbnew.geom.box_hits(o.bb, box) { continue }
+        // A pad keeps its net, and so does a teardrop.
+        if o.kind == .Pad && b.items[i].kind == .Zone && o.net != b.items[i].net { continue }
+        let theirs = on_layer(o, layer)
+        if theirs.len > 0 && pcbnew.geom.gap(b.geo, mine, theirs, 0).d == 0.0 && !grazed(b.geo, mine, theirs) { out.push(j) }
+    }
+    out
+}
+
+/// All teardrops the board should have. Those it has must be off it.
+pub fn make(b: pcbnew.board.Board, r: pcbnew.rules.Rules) -> Vec<Drop> { make_some(b, r, move .None) }
+
+/// The teardrops to make after an edit, not ranked. Those that stay are on the board, and new ones keep clear of them.
+pub fn make_some(b: pcbnew.board.Board, r: pcbnew.rules.Rules, move only: Option<Touched>) -> Vec<Drop> {
+    let some = only.is_some()
+    let m = Maker { b: b.clone(), r: r.clone(), trees: [], reach: widest(b, r), keepouts: [], edges: [], drops: [], prims: [], only: move only }
     for l in 0..32u64 {
         let rows: Vec<kicad_geom.Entry> = []
         for i in 0..b.items.len() {
             let it = b.items[i]
-            if (it.layers & pcbnew.board.bit(2 * l)) == 0 || it.kind == .Zone || it.kind == .Footprint || it.shapes.is_empty() { continue }
+            if (it.layers & pcbnew.board.bit(2 * l)) == 0 || (it.kind == .Zone && !b.zones[it.sub].teardrop) || it.kind == .Footprint || it.shapes.is_empty() { continue }
             rows.push(kicad_geom.Entry { area: boxed(it.bb), id: i })
         }
         m.trees.push(kicad_geom.pack(move rows))
@@ -1407,11 +1484,15 @@ pub fn make(b: pcbnew.board.Board, r: pcbnew.rules.Rules) -> Vec<Drop> {
         let layer = layer_of(b.items[i])
         let ends = joined(m, i, layer)
         for kind in [pcbnew.board.Kind.Pad, pcbnew.board.Kind.Via] {
-            for j in ends { if b.items[j].kind == kind { at_pad(mut m, i, j, layer) } }
+            for j in ends {
+                if b.items[j].kind != kind { continue }
+                if !asked(m, i) { if m.only is .Some(t) { if !t.places.contains(j) { continue } } }
+                at_pad(mut m, i, j, layer)
+            }
         }
     }
     if b.setup.track_drops.enabled { at_ends(mut m) }
     if b.setup.junction_drops.enabled { at_junctions(mut m) }
-    rank(mut m.drops)
+    if !some { rank(mut m.drops) }
     m.drops.clone()
 }
