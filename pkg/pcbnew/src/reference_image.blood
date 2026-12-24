@@ -1,0 +1,100 @@
+namespace pcbnew.board
+
+// Reference images affect the board box but have no copper or selectable
+// DRC geometry. Read metadata only, without inflating or retaining pixels.
+priv fn image_uint(data: [u8], start: u64, n: u64) -> u64 {
+    let x: u64 = 0
+    for k in start..start+n { x = x*256 + data[k].to_u64() }
+    x
+}
+
+priv fn raster_size(d: [u8], legacy: bool) -> Option<(u64,u64,i64)> {
+    let ppi: i64 = 300
+    if d.len() >= 33 && image_uint(d,0,4) == 0x89504e47 && image_uint(d,4,4) == 0x0d0a1a0a &&
+        image_uint(d,8,4) == 13 && image_uint(d,12,4) == 0x49484452 {
+        let k: u64 = 33
+        while k+8 <= d.len() {
+            let n = image_uint(d,k,4)
+            let tag = image_uint(d,k+4,4)
+            if tag == 0x49444154 { break } // IDAT
+            if k+12+n > d.len() { return .None }
+            if tag == 0x70485973 && n == 9 && d[k+16] == 1 { // pHYs in pixels per metre
+                let ppm = image_uint(d,k+8,4)
+                // KiCad's earlier wxWidgets path truncated pixels/cm first.
+                if ppm > 100 {
+                    let cm = if legacy && ppm >= 200 { (ppm/100).to_f64() } else { ppm.to_f64()/100.0 }
+                    ppi = pcbnew.geom.round(cm*2.54)
+                }
+                break
+            }
+            k += 12+n
+        }
+        return .Some((image_uint(d,16,4),image_uint(d,20,4),ppi))
+    }
+    if d.len() < 4 || image_uint(d,0,2) != 0xffd8 { return .None }
+    let k: u64 = 2
+    while k+4 <= d.len() && d[k] == 255 {
+        let tag = d[k+1]
+        if tag == 255 {
+            k += 1
+            continue
+        }
+        let n = image_uint(d,k+2,2)
+        if n < 2 || k+2+n > d.len() { return .None }
+        if tag == 0xe0 && n >= 16 && image_uint(d,k+4,4) == 0x4a464946 {
+            let density = image_uint(d,k+12,2).to_i64()
+            if density > 1 {
+                if d[k+11] == 1 { ppi = density }
+                if d[k+11] == 2 { ppi = pcbnew.geom.round(density.to_f64()*2.54) }
+            }
+        }
+        if (tag == 0xc0 || tag == 0xc1 || tag == 0xc2) && n >= 8 {
+            return .Some((image_uint(d,k+7,2),image_uint(d,k+5,2),ppi))
+        }
+        k += n+2
+    }
+    .None
+}
+
+fn reference_bounds(d: Doc, i: u64, version: u64) -> Option<pcbnew.geom.Box2> {
+    let data = kid(d,i,"data")
+    if data == NONE { return .None }
+    let raw_data = std.bytes.Bytes.new()
+    // Bound metadata work even for a multi-megabyte embedded image.
+    for k in data+2..d.n[data].after {
+        if d.n[k].list { return .None }
+        for j in d.n[k].start..d.n[k].end {
+            let c = d.src.byte(j)
+            if c > ' ' && c != '"' && c != '|' { raw_data.push_byte(c) }
+            if raw_data.len() == 131072 { break }
+        }
+        if raw_data.len() == 131072 { break }
+    }
+    let bytes = std.enc.base64_decode_vec(raw_data.view_of(),std.enc.Base64.Standard) catch { _ => return .None }
+    let .Some((x,y,ppi)) = raster_size(bytes,version < 20260623) else { return .None }
+    if x == 0 || y == 0 { return .None }
+    let at = point(d,kid(d,i,"at"))
+    let scale = num_at(d,kid_arg(d,i,"scale"))
+    if scale == 0.0 { scale = 1.0 }
+    let unit = 25400000.0/ppi.to_f64()*scale
+    if !(unit > 0.0 && std.num.max(x,y).to_f64()*unit <= 2147483647.0) { return .None }
+    let w = pcbnew.geom.round(x.to_f64()*unit).to_f64()
+    let h = pcbnew.geom.round(y.to_f64()*unit).to_f64()
+    let angle = num_at(d,kid_arg(d,i,"rotate")) * 0.017453292519943295
+    let c = std.f64.abs(angle.cos())
+    let s = std.f64.abs(angle.sin())
+    let width = pcbnew.geom.round(w*c+h*s)
+    let height = pcbnew.geom.round(w*s+h*c)
+    let left = at.x-width/2
+    let top = at.y-height/2
+    .Some(pcbnew.geom.Box2 { x0:left, y0:top, x1:left+width, y1:top+height })
+}
+
+test "JFIF density and progressive frame dimensions are independent of pixel data" {
+    let header: Vec<u8> = [
+        255,216,255,224,0,16,74,70,73,70,0,1,1,2,0,100,0,100,0,0
+        255,194,0,11,8,0,16,1,0,1,1,17,0
+    ]
+    assert raster_size(header,false) == .Some((256,16,254))
+    assert raster_size(header[0..28],false).is_none()
+}
