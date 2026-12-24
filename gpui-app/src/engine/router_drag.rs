@@ -2,19 +2,43 @@
 //! out what moves where, and writes it itself, from the same question.
 use super::track_drag::{Dragged, Held};
 use super::*;
+use crate::editors::sexpr;
 use serde_json::json;
+use std::collections::HashSet;
+
+fn stack_members(board: &str) -> HashSet<(u64, u64)> {
+    let mut out = HashSet::new();
+    if !board.contains("via_stack") {
+        return out;
+    }
+    for (from, _) in board.match_indices("(generated") {
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        let end = board[from..].bytes().position(|c| {
+            match c {
+                _ if escaped => { escaped = false; return false }
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                b'(' if !quoted => depth += 1,
+                b')' if !quoted => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        // Words in a text on the board may look like one.
+        let Some(n) = end.and_then(|end| sexpr::parse(&board[from..=from + end]).ok()) else { continue };
+        if n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "via_stack") {
+            out.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
+        }
+    }
+    out
+}
 
 impl Doc {
-    /// The vias and tracks of generated via stacks, which are made and replaced together.
+    /// The vias and tracks of generated via stacks, which are made and replaced together. The
+    /// engine does not list what is generated, so this reads the board's text.
     pub(super) fn stacked(&self) -> R<HashSet<(u64, u64)>> {
-        let mut out = HashSet::new();
-        for t in self.items.iter().filter(|t| t.kind == KB_ITEM_GROUP && (t.uuid_hi, t.uuid_lo) != (0, 0)) {
-            let n = self.expression(*t)?;
-            if n.key() == "generated" && n.get("type").is_some_and(|t| t.arg(0) == "via_stack") {
-                out.extend(n.get("members").into_iter().flat_map(|m| (1..m.items().len()).map(|i| m.arg(i - 1))).filter_map(|u| uuid_words(&u)));
-            }
-        }
-        Ok(out)
+        let text = read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })?;
+        Ok(stack_members(&String::from_utf8_lossy(&text)))
     }
     /// Whether this via only moves with others: one of a generated stack, or one right above another.
     pub(super) fn in_stack(&self, via: Raw) -> R<bool> {
@@ -72,3 +96,7 @@ impl Doc {
         self.refresh()
     }
 }
+
+#[cfg(test)]
+#[path = "router_drag_tests.rs"]
+mod tests;

@@ -8,7 +8,7 @@ use super::board_edits::{Batch, depth};
 use super::*;
 use crate::canvas::Rect;
 use crate::editors::sexpr;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 /// A point in nanometres. Ends join only where they are equal.
 type At = [i64; 2];

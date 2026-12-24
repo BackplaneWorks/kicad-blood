@@ -66,6 +66,9 @@ fn drags_on_a_real_board() {
         if lead.routed && lead.vias.len() > 1 {
             say("with other vias");
         }
+        if lead.routed {
+            println!("routed: {uuid} {at:?} {to:?} {} vias", lead.vias.len());
+        }
         if i % 5 == 0 {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
