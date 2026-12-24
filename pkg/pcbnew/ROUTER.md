@@ -318,6 +318,11 @@ Set `cached_pours: true` to protect existing fills when a refill is
 unavailable. The existing `commit_checked_route` checks saved fills and
 can reject a preview if those fills need updating.
 
+`route.board_hits` checks full clearances by default. Pass `"slack": 500`
+to allow a shortfall of up to 500 nm, KiCad's DRC epsilon. Clearances
+at or below the requested slack stay strict. The value applies only to
+this query and must be between 0 and 1,000,000,000 nm inclusive.
+
 Call `pcbnew.router.commit_checked_refill(mut source, delta, now, project, rules)`
 under the document writer lock with a trusted route plan and a task
 provider. It requires an exact base sequence, computes a full board refill
