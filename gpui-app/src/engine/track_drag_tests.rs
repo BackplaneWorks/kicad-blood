@@ -118,7 +118,8 @@ fn drags_on_a_real_board() {
     };
     let all: Vec<_> = std::env::var("KICAD_TEST_KINDS").unwrap_or("segment via arc".into()).split(' ').flat_map(pick).collect();
     let (mut count, mut slow, mut first) = (BTreeMap::<String, usize>::new(), vec![], vec![]);
-    for (i, (kind, uuid, at)) in all.iter().enumerate() {
+    let only = std::env::var("KICAD_TEST_ONLY").ok();
+    for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.contains(&t.1))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
         // One that an earlier drag wrote anew.
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
@@ -129,10 +130,19 @@ fn drags_on_a_real_board() {
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
         };
+        let taken = began.elapsed();
         let d = if kind == "arc" { d.map(|v| v * 0.3) } else { d };
         let to = [at[0] + d[0], at[1] + d[1]];
         let lead = doc.drag_lead(&held, to, way).unwrap();
         first.push(began.elapsed().as_secs_f64() * 1e3);
+        if first[first.len() - 1] > 1500. {
+            println!("slow: {uuid} {} ms, of these {} to take hold", began.elapsed().as_millis(), taken.as_millis());
+            let clock = std::time::Instant::now();
+            let copper = doc.copper_of(&held.net).unwrap();
+            let read = clock.elapsed();
+            let (pieces, _) = doc.pieces(&copper, &held.runs.first().map_or("F.Cu".into(), |r| r.layer.clone()));
+            println!("  {} tracks, {} pads and vias read in {} ms, {} pieces in {} ms", copper.tracks.len(), copper.lands.len(), read.as_millis(), pieces.len(), (clock.elapsed() - read).as_millis());
+        }
         // The mouse moves on: the board is read already.
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
@@ -231,7 +241,7 @@ fn drags_several_on_a_real_board() {
         let to = [at[0] + far * across[0], at[1] + far * across[1]];
         let Some(held) = doc.hold_track(&ids, *at, false).unwrap() else { *count.entry("not dragged".into()).or_default() += 1; continue };
         // The first look reads the board again; the mouse then moves on.
-        doc.drag_lead(&held, *at, Way::Walk).unwrap();
+        doc.drag_lead(&held, to, Way::Walk).unwrap();
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
