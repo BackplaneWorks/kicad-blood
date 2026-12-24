@@ -49,8 +49,6 @@ def check_links(archive):
 def heights(cli, board, dest):
     env = dict(os.environ, BLOOD_KICAD_BRIDGE="/nonexistent")
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
-    if cli != ORACLE:
-        env["BLOOD_KICAD_UNVERIFIED"] = "1"
     env.setdefault("KICAD10_3DMODEL_DIR", str(Path(ORACLE).parent.parent / "share/kicad/3dmodels"))
     subprocess.run([cli, "pcb", "export", "odb", "-o", dest, board], check=True, env=env)
     rows = defaultdict(list)
