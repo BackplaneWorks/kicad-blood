@@ -2,26 +2,21 @@ namespace pcbnew.drc
 
 // The open connection is undirected, but the marker belongs to the source
 // of the first Delaunay half-edge. Keep face slots stable across diagonal
-// flips. This pass never changes the spanning tree or resolves length ties.
+// flips. Small nets retain the existing tree. Large nets reuse the mesh for Kruskal.
 struct AirMesh {
     vertices: Vec<u64>
-    directed: Map<u64,u64>
+    twin: Vec<u64>
+    rim: Vec<u64>
+    stack: Vec<u64>
 }
 
-priv fn air_key(a: u64, b: u64) -> u64 { (a << 32) | b }
 priv fn face_next(i: u64) -> u64 { if i % 3 == 2 { i-2 } else { i+1 } }
 
-priv fn AirMesh.index_face(mut m: AirMesh, edge: u64) {
-    let base = edge - edge%3
-    for j in base..base+3 {
-        m.directed.insert(air_key(m.vertices[j],m.vertices[face_next(j)]),j)
-    }
-}
-
-priv fn AirMesh.lookup(m: AirMesh, a: u64, b: u64) -> u64 {
-    let j = m.directed.get(air_key(a,b)) ?? NONE
-    // A flipped diagonal leaves a stale key until it is inserted again.
-    if j == NONE || m.vertices[j] != a || m.vertices[face_next(j)] != b { NONE } else { j }
+// Interior half-edges come in opposite pairs. On the hull keep the
+// outgoing edge of each vertex, so a new face needs no map lookups.
+priv fn AirMesh.link(mut m: AirMesh, j: u64, t: u64) {
+    m.twin[j] = t
+    if t == NONE { m.rim[m.vertices[j]] = j } else { m.twin[t] = j }
 }
 
 priv fn air_circle_contains(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, p: pcbnew.geom.P) -> bool {
@@ -41,26 +36,40 @@ priv fn AirMesh.extend(mut m: AirMesh, p: [pcbnew.geom.P], a: u64, i: u64, b: u6
     m.vertices.push(a)
     m.vertices.push(i)
     m.vertices.push(b)
-    m.index_face(base)
-    let stack: Vec<u64> = [base+2]
+    let old = m.rim[a]
+    if old == NONE || m.vertices[face_next(old)] != b { return false }
+    let before = m.rim[i]
+    let after = m.rim[b]
+    m.twin.push(NONE)
+    m.twin.push(NONE)
+    m.twin.push(NONE)
+    m.link(base+2,old)
+    m.link(base, if before != NONE && m.vertices[face_next(before)] == a { before } else { NONE })
+    m.link(base+1, if after != NONE && m.vertices[face_next(after)] == i { after } else { NONE })
+    m.stack.push(base+2)
     let budget = base + 3
-    while !stack.is_empty() {
+    while !m.stack.is_empty() {
         if budget == 0 { return false }
         budget -= 1
-        let j = stack.pop() ?? return false
+        let j = m.stack.pop() ?? return false
         let u = m.vertices[j]
         let v = m.vertices[face_next(j)]
-        let t = m.lookup(v,u)
+        let t = m.twin[j]
         if t == NONE { continue }
         let x = m.vertices[face_next(face_next(j))]
         let y = m.vertices[face_next(face_next(t))]
         if !air_circle_contains(p[x],p[u],p[v],p[y]) { continue }
         m.vertices[j] = y
         m.vertices[t] = x
-        m.index_face(j)
-        m.index_face(t)
-        stack.push(face_next(t))
-        stack.push(j)
+        let l = face_next(face_next(j))
+        let r = face_next(face_next(t))
+        let left = m.twin[l]
+        let right = m.twin[r]
+        m.link(j,right)
+        m.link(t,left)
+        m.link(l,r)
+        m.stack.push(face_next(t))
+        m.stack.push(j)
     }
     true
 }
@@ -123,49 +132,83 @@ priv fn air_mesh(p: [pcbnew.geom.P]) -> Option<AirMesh> {
     }
     if c == NONE { return .None }
     if air_turn(p[a],p[b],p[c]) { let tmp = b; b = c; c = tmp }
-    let m = AirMesh { vertices: [a,b,c], directed: Map.new() }
-    m.index_face(0)
+    let mut_rim = hull.clone()
+    mut_rim[a] = 0
+    mut_rim[b] = 1
+    mut_rim[c] = 2
+    let m = AirMesh { vertices: [a,b,c], twin: [NONE,NONE,NONE], rim: move mut_rim, stack: [] }
+    let prev = hull.clone()
     hull[a] = b
     hull[b] = c
     hull[c] = a
+    prev[b] = a
+    prev[c] = b
+    prev[a] = c
     let order: Vec<u64> = []
     let dist: Vec<f64> = []
     for i in 0..n {
         dist.push(air_squared(p[i],x,y))
-        if i != a && i != b && i != c { order.push(i) }
+        order.push(i)
     }
-    order.sort_by { l,h => dist[l].cmp(dist[h]).then(l.cmp(h)) }
-    let start = a
+    air_radial_order(mut order,dist)
+    let count = std.f64.ceil(n.to_f64().sqrt()).to_u64()
+    let sectors: Vec<u64> = []
+    for _ in 0..count { sectors.push(NONE) }
+    for j in [a,b,c] { sectors[air_sector(p[j],x,y,count)] = j }
     for i in order {
-        // Find the start of the visible arc on the clockwise hull.
-        let left = start
-        let prev = NONE
-        for _ in 0..n+2 {
-            let next = hull[left]
-            if next == NONE { return .None }
-            if !air_turn(p[i],p[left],p[next]) { prev = left }
-            else if prev != NONE { break }
-            left = next
+        if i == a || i == b || i == c { continue }
+        // Probe around the seed circle for a live hull vertex, then
+        // extend in both directions from the first visible edge.
+        let key = air_sector(p[i],x,y,count)
+        let start = NONE
+        for j in 0..count {
+            let v = sectors[(key+j)%count]
+            if v != NONE && hull[v] != NONE { start = prev[v]; break }
         }
-        if prev == NONE || !air_turn(p[i],p[left],p[hull[left]]) { continue }
-        let right = left
+        if start == NONE { return .None }
+        let left = start
+        while !air_turn(p[i],p[left],p[hull[left]]) {
+            left = hull[left]
+            if left == start { break }
+        }
+        if !air_turn(p[i],p[left],p[hull[left]]) { continue }
+        let right = hull[left]
+        if !m.extend(p,left,i,right) { return .None }
         while air_turn(p[i],p[right],p[hull[right]]) {
             let next = hull[right]
-            if !m.extend(p,right,i,next) { return .None }
+            if next == left || !m.extend(p,right,i,next) { return .None }
+            hull[right] = NONE
             right = next
-            if right == left { return .None }
+        }
+        if left == start {
+            while air_turn(p[i],p[prev[left]],p[left]) {
+                let v = prev[left]
+                if v == right || !m.extend(p,v,i,left) { return .None }
+                hull[left] = NONE
+                left = v
+            }
         }
         hull[left] = i
         hull[i] = right
-        start = left
+        prev[right] = i
+        prev[i] = left
+        sectors[key] = i
+        sectors[air_sector(p[left],x,y,count)] = left
     }
     .Some(move m)
 }
 
+priv fn air_sector(p: pcbnew.geom.P, x: f64, y: f64, n: u64) -> u64 {
+    let dx = p.x.to_f64()-x
+    let dy = p.y.to_f64()-y
+    let size = std.f64.abs(dx)+std.f64.abs(dy)
+    if size == 0.0 { return 0 }
+    let t = if dy > 0.0 { 3.0-dx/size } else { 1.0+dx/size }
+    (t*0.25*n.to_f64()).to_u64()%n
+}
+
 priv fn direct_air_edges(nodes: [AirNode], mut edges: Vec<AirEdge>) {
-    // Keep large power nets on the column search alone. Walking a long
-    // convex hull for every new point can take quadratic time.
-    if nodes.len() < 3 || nodes.len() > 2048 || edges.is_empty() { return }
+    if nodes.len() < 3 || nodes.len() > 65536 || edges.is_empty() { return }
     let points: Vec<pcbnew.geom.P> = []
     let ids: Vec<u64> = []
     for node in nodes {
@@ -173,12 +216,117 @@ priv fn direct_air_edges(nodes: [AirNode], mut edges: Vec<AirEdge>) {
         ids.push(points.len()-1)
     }
     let .Some(m) = air_mesh(points) else { return }
+    // Link the chosen tree edges by source vertex. Only a first
+    // half-edge pointing into that vertex can reverse the marker.
+    let head: Vec<u64> = []
+    for _ in points { head.push(NONE) }
+    let next: Vec<u64> = []
     for j in 0..edges.len() {
-        let e = edges[j]
-        let a = ids[e.a]
-        let b = ids[e.z]
-        if m.lookup(b,a) < m.lookup(a,b) {
-            edges[j] = AirEdge { a: e.z, z: e.a, length: e.length }
+        let a = ids[edges[j].a]
+        next.push(head[a])
+        head[a] = j
+    }
+    for k in 0..m.vertices.len() {
+        if m.twin[k] < k { continue }
+        let a = m.vertices[face_next(k)]
+        let b = m.vertices[k]
+        let j = head[a]
+        while j != NONE {
+            let e = edges[j]
+            if ids[e.z] == b { edges[j] = AirEdge { a: e.z, z: e.a, length: e.length } }
+            j = next[j]
         }
     }
+}
+
+// Equal radii occur on regular pad grids. Match the Linux oracle's
+// median-of-three partition order before the stable short-run finish.
+// Include seed vertices here as they influence those partitions.
+priv fn air_radial_order(mut ids: Vec<u64>, dist: [f64]) {
+    let pending: Vec<(u64,u64)> = [(0,ids.len())]
+    let budget = 64 * ids.len()
+    while !pending.is_empty() {
+        let (lo,hi) = pending.pop() ?? return
+        if hi-lo <= 16 {
+            for i in lo+1..hi {
+                let v = ids[i]
+                let k = i
+                while k > lo && dist[v] < dist[ids[k-1]] {
+                    ids[k] = ids[k-1]
+                    k -= 1
+                }
+                ids[k] = v
+            }
+            continue
+        }
+        if budget < hi-lo {
+            ids.sort_by { a,b => dist[a].cmp(dist[b]).then(a.cmp(b)) }
+            return
+        }
+        budget -= hi-lo
+        let a = lo+1
+        let b = lo+(hi-lo)/2
+        let c = hi-1
+        let x = dist[ids[a]]
+        let y = dist[ids[b]]
+        let z = dist[ids[c]]
+        let pivot = if x < y { if y < z { b } else if x < z { c } else { a } }
+                    else if x < z { a } else if y < z { c } else { b }
+        let v = ids[pivot]
+        ids[pivot] = ids[lo]
+        ids[lo] = v
+        let l = lo+1
+        let r = hi
+        loop {
+            while l < hi && dist[ids[l]] < dist[v] { l += 1 }
+            r -= 1
+            while r > lo && dist[ids[r]] > dist[v] { r -= 1 }
+            if l >= r { break }
+            let t = ids[l]
+            ids[l] = ids[r]
+            ids[r] = t
+            l += 1
+        }
+        pending.push((lo,l))
+        pending.push((l,hi))
+    }
+}
+
+// For large nets, build the directed tree from the same triangles instead
+// of performing a second geometric search. Pack a rounded nanometre length,
+// two ordered 15-bit position indices and the direction in ascending order.
+priv fn mesh_tree(nodes: [AirNode], runs: [(u64,u64)], parent: [u64], mut tree: Vec<AirEdge>) -> bool {
+    if runs.len() > 32768 || runs.len() < 3 { return false }
+    let points: Vec<pcbnew.geom.P> = Vec.with_capacity(runs.len())
+    for r in runs { points.push(nodes[r.0].pos) }
+    let .Some(m) = air_mesh(points) else { return false }
+    let keys: Vec<u64> = Vec.with_capacity(m.vertices.len()/2)
+    for k in 0..m.vertices.len() {
+        if m.twin[k] < k { continue }
+        let a = m.vertices[k]
+        let b = m.vertices[face_next(k)]
+        if nodes[runs[a].0].group == nodes[runs[b].0].group { continue }
+        let d = pcbnew.geom.round(pcbnew.geom.norm(points[a],points[b])).to_u64()
+        if d >= 8589934592 { return false }
+        let ends = if a < b { (a << 16) | (b << 1) } else { (b << 16) | (a << 1) | 1 }
+        keys.push((d << 31) | ends)
+    }
+    keys.sort()
+    let roots = parent.to_vec()
+    let initial = tree.len()
+    for key in keys {
+        let a = runs[(key >> 16) & 32767].0
+        let b = runs[(key >> 1) & 32767].0
+        let u = seek(mut roots,nodes[a].group)
+        let v = seek(mut roots,nodes[b].group)
+        if u == v { continue }
+        roots[std.num.max(u,v)] = std.num.min(u,v)
+        let (from,to) = if key & 1 == 0 { (a,b) } else { (b,a) }
+        tree.push(AirEdge { a: from, z: to, length: (key >> 31).to_i64() })
+        if tree.len()+1 == roots.len() { return true }
+    }
+    // A degenerate mesh can omit an anchor. Retain the original forest
+    // and let the column search handle it.
+    tree.truncate(initial)
+    false
 }

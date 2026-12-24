@@ -272,6 +272,7 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
         }
         start = end
     }
+    if nodes.len() >= 1024 && nodes.len() <= 65536 && mesh_tree(nodes,runs,parent,mut tree) { return tree }
     let grid = if nodes.len() >= 1024 { air_grid(nodes) } else { AirGrid {} }
     if grid.ids.is_empty() {
         for i in 0..nodes.len() {
@@ -387,10 +388,14 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
         // Connectivity list order breaks ties between colocated anchors.
         let rank: u64 = if it.kind == .Pad { 2 } else if it.kind == .Shape { 3 } else { 1 }
         nodes.push(AirNode { pos, item: i, group, rank })
-        if it.kind is .Track | .Arc { nodes.push(AirNode { pos: it.end, item: i, group, rank }) }
+        if it.kind == .Shape && !b.shapes[it.sub].filled && b.shapes[it.sub].form == .Arc {
+            // PCB_SHAPE exposes the midpoint and both ends of an open arc.
+            nodes.push(AirNode { pos: it.mid, item: i, group, rank })
+            nodes.push(AirNode { pos: it.end, item: i, group, rank })
+        } else if it.kind is .Track | .Arc { nodes.push(AirNode { pos: it.end, item: i, group, rank }) }
     }
     let edges = air_tree(mut nodes, size)
-    direct_air_edges(nodes, mut edges)
+    if nodes.len() < 1024 { direct_air_edges(nodes, mut edges) }
     for e in edges {
         let a = nodes[e.a]
         let z = nodes[e.z]
@@ -463,16 +468,65 @@ priv fn island_center(b: pcbnew.board.Board, slot: Slot) -> pcbnew.geom.P {
     pcbnew.geom.pt((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
 }
 
-// The first vertices of two pours can be a board width apart even
-// when their rims nearly touch. Grow the edge search until it encloses
-// a solution, keeping the caller's upper bound and edge tie order.
-priv fn island_gap(g: pcbnew.geom.Geo, a: pcbnew.geom.Span, b: pcbnew.geom.Span, bound: i64) -> pcbnew.geom.Hit {
-    let radius = std.num.min(250000i64, bound)
-    loop {
-        let h = pcbnew.geom.gap(g, a, b, radius)
-        if radius >= bound || h.d <= radius.to_f64() { return h }
-        radius = std.num.min(bound, radius * 4)
+struct AirBlock { first: u64, end: u64, center: pcbnew.geom.P, radius: i64 }
+
+priv fn air_blocks(g: pcbnew.geom.Geo, q: pcbnew.geom.Prim) -> Vec<AirBlock> {
+    let out: Vec<AirBlock> = []
+    let step = std.num.max(20u64,q.len/100+1)
+    let first = q.first
+    while first < q.first+q.len {
+        let end = std.num.min(first+step,q.first+q.len)
+        let bb = pcbnew.geom.box_empty()
+        for j in first..end { bb = pcbnew.geom.box_add(bb,g.pts[j],0) }
+        let lo = pcbnew.geom.pt(bb.x0,bb.y0)
+        let hi = pcbnew.geom.pt(bb.x1,bb.y1)
+        out.push(AirBlock { first, end, center: pcbnew.geom.mid(lo,hi), radius: pcbnew.geom.round(pcbnew.geom.norm(lo,hi))/2 })
+        first = end
     }
+    out
+}
+
+// SHAPE_LINE_CHAIN::ClosestSegmentsFast probes the five nearest block
+// pairs. Each vertex owns its incoming segment, including the closing
+// edge. Keep the point on the source island, not the gap midpoint.
+priv fn island_gap(g: pcbnew.geom.Geo, a: pcbnew.geom.Span, b: pcbnew.geom.Span, bound: i64) -> pcbnew.geom.Hit {
+    let u = g.prims[a.first]
+    let v = g.prims[b.first]
+    let left = air_blocks(g,u)
+    let right = air_blocks(g,v)
+    let pairs: Vec<IslandPair> = []
+    for x in 0..left.len() {
+        for y in 0..right.len() {
+            let d = pcbnew.geom.round(pcbnew.geom.norm(left[x].center,right[y].center)) - left[x].radius - right[y].radius
+            pairs.push(IslandPair { x, y, distance: d.to_f64() })
+        }
+    }
+    pairs.sort_by { l,r => l.distance.cmp(r.distance) }
+    let hit = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: pcbnew.geom.pt(0,0) }
+    let limit = bound
+    for k in 0..std.num.min(5u64,pairs.len()) {
+        let l = left[pairs[k].x]
+        let r = right[pairs[k].y]
+        for i in l.first..l.end {
+            let p = g.pts[if i == u.first { u.first+u.len-1 } else { i-1 }]
+            let q = g.pts[i]
+            let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),p,0),q,0)
+            for j in r.first..r.end {
+                let c = g.pts[if j == v.first { v.first+v.len-1 } else { j-1 }]
+                let d = g.pts[j]
+                let bb = pcbnew.geom.box_grow(box,limit)
+                if (c.x < bb.x0 && d.x < bb.x0) || (c.x > bb.x1 && d.x > bb.x1) ||
+                   (c.y < bb.y0 && d.y < bb.y0) || (c.y > bb.y1 && d.y > bb.y1) { continue }
+                let (sq,pos) = pcbnew.parts.nearest(p,q,c,d)
+                let gap = sq.to_f64().sqrt()
+                if gap < hit.d && gap <= bound.to_f64() {
+                    hit = pcbnew.geom.Hit { d: gap, at: pos }
+                    limit = gap.to_i64()
+                }
+            }
+        }
+    }
+    hit
 }
 
 // Match RN_NET::OptimizeRNEdges: rank pairs by island centers, then
