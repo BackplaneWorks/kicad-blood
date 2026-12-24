@@ -1590,6 +1590,146 @@ pub fn refill_board_serial(
     joined(finished(done, gone), flat_fills(b, filter, board_clip))
 }
 
+/// The copper layers on which a pad or via that drops its unused rings keeps one for a pour, from the top.
+pub struct KeptRings {
+    pub uuid: str
+    pub layers: Vec<str>
+}
+
+/// The sides of one piece of copper by height, to ask for many points.
+priv struct Striped {
+    box: pcbnew.geom.Box2
+    ring: Vec<pcbnew.geom.P>
+    step: i64
+    rows: Vec<Vec<u64>>
+}
+
+priv fn striped(move ring: Vec<pcbnew.geom.P>) -> Striped {
+    let box = pcbnew.geom.box_empty()
+    for p in ring { box = pcbnew.geom.box_add(box, p, 0) }
+    let n = ring.len()
+    let count = std.num.clamp(n / 4, 1, 20000)
+    let step = (box.y1 - box.y0) / count.to_i64() + 1
+    let rows: Vec<Vec<u64>> = []
+    for _ in 0..count { rows.push([]) }
+    for i in 0..n {
+        let a = ring[i]
+        let c = ring[(i + 1) % n]
+        // POLY_YSTRIPES_INDEX leaves these out, so copper that comes near with nothing but a level side doesn't
+        // count. The plots of both programs are to show the same rings.
+        if a.y == c.y { continue }
+        for k in (std.num.min(a.y, c.y) - box.y0) / step..(std.num.max(a.y, c.y) - box.y0) / step + 1 { rows[k.to_u64()].push(i) }
+    }
+    Striped { box, ring: move ring, step, rows: move rows }
+}
+
+/// Does the piece hold the point, or come within `reach` of it?
+priv fn comes_to(s: Striped, at: pcbnew.geom.P, reach: i64) -> bool {
+    if at.x < s.box.x0 - reach || at.x > s.box.x1 + reach || at.y < s.box.y0 - reach || at.y > s.box.y1 + reach { return false }
+    let n = s.ring.len()
+    let last = s.rows.len().to_i64() - 1
+    let odd = false
+    if at.y >= s.box.y0 && at.y <= s.box.y1 {
+        for i in s.rows[((at.y - s.box.y0) / s.step).to_u64()] {
+            let a = s.ring[i]
+            let c = s.ring[(i + 1) % n]
+            if (a.y > at.y) != (c.y > at.y) && at.x.to_f64() < a.x.to_f64() + (at.y - a.y).to_f64() / (c.y - a.y).to_f64() * (c.x - a.x).to_f64() { odd = !odd }
+        }
+    }
+    if odd { return true }
+    let from = std.num.clamp((at.y - reach - s.box.y0) / s.step, 0, last)
+    let to = std.num.clamp((at.y + reach - s.box.y0) / s.step, 0, last)
+    for k in from..to + 1 {
+        for i in s.rows[k.to_u64()] { if pcbnew.geom.point_seg(at, s.ring[i], s.ring[(i + 1) % n]).d <= reach.to_f64() * reach.to_f64() { return true } }
+    }
+    false
+}
+
+/// How far from its middle a pad or via still touches copper around it: to its ring, or its hole if larger.
+priv fn ring_reach(b: pcbnew.board.Board, i: u64, layer: u64) -> i64 {
+    let it = b.items[i]
+    for s in it.shapes {
+        if (s.mask & pcbnew.board.bit(layer)) == 0 { continue }
+        if it.kind == .Via { return std.num.max(b.vias[it.sub].drill, s.size) / 2 }
+        let hole = b.pads[it.sub].drill
+        return std.num.max(std.num.min(hole.x, hole.y), std.num.min(s.box.x, s.box.y)) / 2
+    }
+    0
+}
+
+/// ZONE_FILLER::UnflashUnreachedItems: the outlines of the zones have decided which rings to keep; those that the
+/// poured copper then does not come to go as well. `decided` knows the first; `drops` replaces the teardrops on it.
+priv fn kept_rings(decided: pcbnew.board.Board, fills: Vec<ZoneFillResult>, drops: Option<Vec<DropFill>>) -> Vec<KeptRings> {
+    let asked: Vec<u64> = []
+    let nets: Set<u64> = Set.new()
+    for i in 0..decided.items.len() {
+        let it = decided.items[i]
+        if it.uuid.is_empty() { continue }
+        if (it.kind == .Pad && decided.pads[it.sub].remove_unused && decided.pads[it.sub].kind == .Plated) || (it.kind == .Via && decided.vias[it.sub].remove_unused) {
+            asked.push(i)
+            let _ = nets.insert(it.net)
+        }
+    }
+    let out: Vec<KeptRings> = []
+    if asked.is_empty() { return out }
+    let pieces: Map<(u64, u64), Vec<Striped>> = Map.new()
+    let fresh: Map<(str, u64), u64> = Map.new()
+    for k in 0..fills.len() { fresh.insert((fills[k].uuid.clone(), fills[k].layer_id), k) }
+    for it in decided.items {
+        if it.kind != .Zone || !nets.contains(it.net) || decided.zones[it.sub].rule_area { continue }
+        if decided.zones[it.sub].teardrop && drops.is_some() { continue }
+        for l in 0..decided.copper {
+            let layer = pcbnew.board.stack_layer(decided, l)
+            if (it.layers & pcbnew.board.bit(layer)) == 0 { continue }
+            let mine = pieces.lookup((it.net, layer)) ?? []
+            if fresh.lookup((it.uuid.clone(), layer)) is .Some(k) {
+                for pour in fills[k].pours {
+                    let ring: Vec<pcbnew.geom.P> = []
+                    for p in pour.points { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+                    if ring.len() > 2 { mine.push(striped(move ring)) }
+                }
+            } else {
+                for part in it.shapes {
+                    if (part.mask & pcbnew.board.bit(layer)) == 0 { continue }
+                    for k in part.span.first..part.span.first + part.span.len {
+                        let g = decided.geo.prims[k]
+                        let ring: Vec<pcbnew.geom.P> = []
+                        for v in g.first..g.first + g.len { ring.push(decided.geo.pts[v]) }
+                        if ring.len() > 2 { mine.push(striped(move ring)) }
+                    }
+                }
+            }
+            pieces.insert((it.net, layer), move mine)
+        }
+    }
+    for d in drops ?? [] {
+        if !nets.contains(d.drop.net) { continue }
+        let mine = pieces.lookup((d.drop.net, d.drop.layer)) ?? []
+        for pour in d.pours {
+            let ring: Vec<pcbnew.geom.P> = []
+            for p in pour.points { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+            if ring.len() > 2 { mine.push(striped(move ring)) }
+        }
+        pieces.insert((d.drop.net, d.drop.layer), move mine)
+    }
+    for i in asked {
+        let it = decided.items[i]
+        let layers: Vec<str> = []
+        for l in 0..decided.copper {
+            let layer = pcbnew.board.stack_layer(decided, l)
+            let bit = pcbnew.board.bit(layer)
+            if (it.layers & bit) == 0 || !conditional(decided, i, layer) { continue }
+            let barred = if it.kind == .Pad { decided.pads[it.sub].no_zone } else { decided.vias[it.sub].no_zone }
+            if (barred & bit) != 0 { continue }
+            let reach = ring_reach(decided, i, layer)
+            let .Some(near) = pieces.get_view((it.net, layer)) else { continue }
+            for k in 0..near.len() { if comes_to(near[k], it.at, reach) { layers.push(pcbnew.board.layer_name(layer)); break } }
+        }
+        out.push(KeptRings { uuid: it.uuid.clone(), layers: move layers })
+    }
+    out
+}
+
 /// Refill all (or filtered) zones on a board in parallel using `std.tasks.Tasks`.
 /// Builds per-layer spatial indexes in parallel, then executes each priority tier in
 /// parallel while reusing higher-priority winner pours across all lower-priority zones.
@@ -1601,6 +1741,20 @@ pub fn refill_board_parallel(
 ) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
     let all = pour_all(b, r, filter)
     joined(finished(all.done, all.gone), flat_fills(b, filter, build_board_clip(b)))
+}
+
+/// What a refill changes: the pours, and which rings of pads and vias stay for them.
+pub struct Refilled {
+    pub fills: Vec<ZoneFillResult>
+    pub rings: Vec<KeptRings>
+}
+
+/// `refill_board_parallel` with the rings that `zone_io.write_rings` puts in the file.
+pub fn refill_board_rings(b: pcbnew.board.Board, r: pcbnew.rules.Rules, filter: Set<str>) -> Refilled needs { std.tasks.Tasks } {
+    let all = pour_all(b, r, filter)
+    let fills = finished(all.done, all.gone)
+    let rings = if all.decided is .Some(decided) { kept_rings(decided, fills, .None) } else { [] }
+    Refilled { fills: joined(fills, flat_fills(b, filter, build_board_clip(b))), rings: move rings }
 }
 
 /// All pours of a board with the islands that go from each.
@@ -1668,6 +1822,7 @@ pub struct DropFill {
 pub struct Rebuilt {
     pub fills: Vec<ZoneFillResult>
     pub drops: Vec<DropFill>
+    pub rings: Vec<KeptRings>
 }
 
 /// Refills a whole board and makes its teardrops anew, as KiCad does: none for a board without any
@@ -1736,7 +1891,9 @@ pub fn refill_rebuilt(b: pcbnew.board.Board, project: str, dru: str) -> Option<R
         }
         DropFill { drop: d.clone(), pours: move pours }
     })
-    .Some(Rebuilt { fills: joined(finished(all.done, all.gone), flat_fills(bare, Set.new(), clip)), drops: move fills })
+    let poured = finished(all.done, all.gone)
+    let rings = if all.decided is .Some(decided) { kept_rings(decided, poured, .Some(fills.clone())) } else { [] }
+    .Some(Rebuilt { fills: joined(poured, flat_fills(bare, Set.new(), clip)), drops: move fills, rings: move rings })
 }
 
 /// The fills without the pieces that went.
