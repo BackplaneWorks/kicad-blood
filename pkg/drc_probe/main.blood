@@ -41,6 +41,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 2 && args[1] == "stream-known" { return drc_probe.dirty.subscriber(args[0]) }
         if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         if args.len() == 3 && (args[2] == "refit" || args[2] == "route-refit" || args[2] == "route-profile") {
             return drc_probe.dirty.refit(args[0], args[1], args[2] != "refit", args[2] == "route-profile")
@@ -285,6 +286,40 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
     out.push_str("#delete $n add $n differences $errors\n")
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     if errors == 0 { 0 } else { 1 }
+}
+
+/// Replay a subscriber's revisions from an actual dirty reply. Construct
+/// options outside the timed section so the measurement isolates dispatch.
+pub fn subscriber(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cache = pcbnew.drc.DrcCache.new()
+    let op = "StreamIncrementalDrc"
+    let box = r#"{"min_x":0,"min_y":0,"max_x":1000000,"max_y":1000000}"#
+    let first = "{\"path\":${std.json.encode(path)},\"dirty_bbox_nm\":$box}"
+    let .Some(reply) = pcbnew.drc.dispatch_cached(mut cache, op, first) catch { _ => return 4 } else { return 4 }
+    let parsed = std.json.Value.parse(reply) catch { _ => return 4 }
+    let .Some(rows) = parsed.get_view("changed") else { return 4 }
+    let request = std.bytes.Bytes.new()
+    request.push_str("{\"path\":${std.json.encode(path)},\"dirty_bbox_nm\":$box,\"known\":{")
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { return 4 }
+        let .Some(key) = row.get_view("key") else { return 4 }
+        let .Some(rev) = row.get_view("rev") else { return 4 }
+        if i > 0 { request.push_str(",") }
+        request.push_str(std.json.encode(key.as_str() ?? return 4))
+        request.push_str(":")
+        request.push_str(std.json.encode(rev.as_str() ?? return 4))
+    }
+    request.push_str("}}")
+    let options = std.json.Value.parse(request.to_str() ?? return 4) catch { _ => return 4 }
+    let token = cache.preparations
+    for i in 0..5 {
+        let start = std.sys.Clock.now()
+        let delta = pcbnew.drc.dispatch_snapshot(mut cache, token, op, options) ?? return 1
+        let elapsed = std.sys.Clock.now() - start
+        if !delta.contains("\"changed\":[],\"removed\":[]") { return 1 }
+        std.sys.Stdio.write_out("#known ${rows.len()} initial ${reply.len()} reply ${delta.len()} ns $elapsed\n") catch { _ => return 3 }
+    }
+    0
 }
 
 /// PROBE BOARD stream checks a cold snapshot, repeated stream and a

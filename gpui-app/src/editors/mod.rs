@@ -3,6 +3,7 @@ pub mod board_setup;
 pub mod footprint_editor;
 pub mod keymap;
 pub mod library;
+pub mod page_settings;
 pub mod pair;
 pub mod pane;
 pub mod project;
