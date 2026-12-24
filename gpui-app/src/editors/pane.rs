@@ -53,6 +53,8 @@ mod text_variables;
 mod sheet_pages;
 #[path = "pane/history.rs"]
 mod history;
+#[path = "pane/reshape.rs"]
+mod reshape;
 #[path = "pane/zones.rs"]
 mod zones;
 #[path = "pane/origins.rs"]
@@ -643,6 +645,8 @@ enum Ask {
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
     PlanSplit { id: String },
+    /// How large the corners become.
+    Corner(super::tools::Corner),
 }
 struct Prompt {
     ask: Ask,
@@ -741,6 +745,7 @@ pub struct KicadBloodPane {
     plan_hand: Option<plan::Hand>,
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
+    corners: reshape::Last,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -883,6 +888,9 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::BreakTrack { .. } => "break_track",
+        Edit::CutCorners { .. } => "cut_corners",
+        Edit::PutTogether { .. } => "put_together",
         Edit::MergeZones { .. } => "merge_zones",
         Edit::CutZone { .. } => "cut_zone",
         Edit::CopyZone { .. } => "copy_zone",
@@ -969,6 +977,7 @@ impl KicadBloodPane {
             watching_plan: false,
             plan_hand: None,
             plan_at: [0.; 2],
+            corners: reshape::Last::default(),
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -1524,8 +1533,12 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
+                    }
+                    if matches!(edit, Edit::CutCorners { .. }) {
+                        // What could not be cut stays selected too.
+                        sheet.tools.selection.extend(made.iter().copied());
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
@@ -2236,6 +2249,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } | Ask::PlanSplit { .. } => return self.plan_answer(ask, value),
+            Ask::Corner(corner) => {
+                let result = self.corner_answer(corner, &value);
+                return self.say(result);
+            }
             Ask::SheetPage { instance, .. } => {
                 let result = self.set_page(&instance, &value);
                 return self.say(result);
@@ -2817,6 +2834,13 @@ impl KicadBloodPane {
                     }
                     Some(Entry::Origin(origin, back)) => {
                         let done = if back { self.put_origin(origin, [0.; 2]) } else { self.take_origin(origin) };
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::Reshape(act)) => {
+                        let done = self.reshape(act);
                         self.say(done);
                         self.sync();
                         cx.notify();
@@ -3648,6 +3672,7 @@ enum Entry {
     Variables,
     SheetPage,
     Zone(zones::Order),
+    Reshape(reshape::Act),
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
     Unfill,
@@ -3690,6 +3715,14 @@ fn palette(id: &str) -> Option<Entry> {
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
+        "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
+        "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
+        "shape.dogbone" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Dogbone { radius: 1. }))),
+        "shape.extend" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Extend))),
+        "shape.merge" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Merge))),
+        "shape.subtract" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Subtract))),
+        "shape.intersect" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Intersect))),
         "zone.raise" => return Some(Entry::Zone(zones::Order::Raise)),
         "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
         "zone.top" => return Some(Entry::Zone(zones::Order::Top)),
@@ -3967,6 +4000,7 @@ impl Render for KicadBloodPane {
                 Ask::Option(option) => option.label().to_string(),
                 Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
                 Ask::PlanNet { .. } => "Net of the plane".to_string(),
+                Ask::Corner(corner) => reshape::asks(*corner).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };

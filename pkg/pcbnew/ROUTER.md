@@ -498,18 +498,38 @@ geometry fails before any mutation. Successful updates reuse point
 storage and refresh the plain and local rule indexes once per batch.
 Full spatial and connectivity rule state is discarded.
 
-The [reshape probe](../router_probe/src/reshape.blood) changed 64 tracks
-per board and compared old and new line queries with independently
-rebuilt indexes, with and without project settings. All 768 hit lists
-matched. Single-run batch update times were 15.1 µs on FCC, 17.8 µs on
-FM1 and 19.2 µs on QPP. These exclude document changes, initial index
-construction and queries. Run `blood run router_probe.reshape.main -- "$BASE"`
-with the board path without its extension.
+Use `pcbnew.router.splice_tracks(mut snap, remove, add)` to append
+ordinary straight tracks or replace a suffix of earlier appends. Pass
+the removed UUIDs in original board order, followed by `NewTrack`
+records in the order they appear in the committed document. Each record
+has a UUID, existing net name, one copper layer bit in `layers`, both
+endpoints and a width in nm. The caller must verify that each new item
+is unlocked, with no group, mask, custom fields or other overrides.
+Use an empty removal list for additions, and an empty addition list to
+undo them. The operation checks IDs, geometry and nets before mutation.
+It scans the existing item IDs on addition, reuses the packed base tree,
+and invalidates spatial, connectivity and cached property bindings.
+It cannot remove items that were present when the snapshot was opened.
 
-Both APIs update preview state only. On false, discard the snapshot
-and parse the committed revision. Do the same after additions,
-removals, reordering, zone refill and unsupported geometry or metadata
-changes. The document remains authoritative for saving and undo.
+The [reshape probe](../router_probe/src/reshape.blood) appended 64 tracks
+per board, removed them and reshaped 64 existing tracks. It compared
+plain and project queries against fresh indexes after the append and
+again after removal plus reshape. All 1,536 hit lists matched. Single-run
+batch timings in µs include ID checks and exclude document changes,
+initial index construction and queries.
+
+| Board | Append | Remove | Reshape |
+| --- | ---: | ---: | ---: |
+| FCC | 69.2 | 18.1 | 17.4 |
+| FM1 | 102.0 | 9.4 | 13.0 |
+| QPP | 753.6 | 22.4 | 17.4 |
+
+Run `blood run router_probe.reshape.main -- "$BASE"` with the board
+path without its extension. These APIs update preview state only.
+On false, discard the snapshot and parse the committed revision.
+Do the same after reordering, zone refill and unsupported geometry
+or metadata changes. The document remains authoritative for saving
+and undo.
 
 ## Interactive routing and dragging
 

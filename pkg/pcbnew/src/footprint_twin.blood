@@ -1,0 +1,1087 @@
+namespace pcbnew.board
+
+// Is a placed footprint still the one in its library? KiCad turns a copy of the library's footprint to the
+// side and angle of the placed one, sorts the parts of both and compares them one by one, in the frame of
+// the footprint. The order counts: a part that sorts differently is compared with another one.
+
+/// Where a footprint stands. Its parts turn by `deg` and grow by `sx` and `sy`.
+@derive(Copy)
+struct Stand { at: pcbnew.geom.P, deg: f64, sx: f64, sy: f64 }
+
+@derive(Copy)
+struct Corner { p: pcbnew.geom.P, arc: bool = false }
+
+/// A graphic, on a footprint or in a custom pad. `form` numbers go up in KiCad's order.
+struct Drawn {
+    form: u64
+    layer: u64 = F_SILK
+    p: pcbnew.geom.P
+    q: pcbnew.geom.P
+    mid: pcbnew.geom.P
+    c1: pcbnew.geom.P
+    c2: pcbnew.geom.P
+    ring: Vec<Corner> = []
+    radius: i64 = 0
+    major: i64 = 0
+    minor: i64 = 0
+    turn: f64 = 0.0
+    from: f64 = 0.0
+    to: f64 = 0.0
+    width: i64 = 0
+    style: str = "solid"
+    color: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    fill: str = "no"
+    uuid: str = ""
+}
+
+const SEGMENT: u64 = 0
+const BOX: u64 = 1
+const BOW: u64 = 2
+const DISC: u64 = 3
+const POLYGON: u64 = 4
+const BEZIER: u64 = 5
+const OVAL: u64 = 6
+const OVAL_ARC: u64 = 7
+
+/// The copper of a pad on one layer. A pad of one shape has it on layer 0, inner layers share layer 4.
+struct Face {
+    layer: u64 = 0
+    shape: u64 = 0
+    size: pcbnew.geom.P
+    delta: pcbnew.geom.P
+    offset: pcbnew.geom.P
+    round: f64 = 0.25
+    cut: f64 = 0.2
+    /// Cut corners: 1 top left, 2 top right, 4 bottom left, 8 bottom right.
+    corners: u64 = 0
+    prims: Vec<Drawn> = []
+}
+
+struct Land {
+    number: str
+    kind: str
+    at: pcbnew.geom.P
+    turn: f64 = 0.0
+    die: i64 = 0
+    /// Unused layers: 0 stay, 1 go, 2 go except the outer ones.
+    loose: u64 = 0
+    layers: u64 = 0
+    prop: str = "none"
+    /// 0 one shape, 1 front, inside and back, 2 any layer.
+    mode: u64 = 0
+    faces: Vec<Face>
+    drill: pcbnew.geom.P
+    slot: bool = false
+    turned: bool = false
+    uuid: str = ""
+}
+
+struct Area {
+    smoothing: str = "none"
+    radius: i64 = 0
+    name: str = ""
+    priority: i64 = 0
+    rule: bool = false
+    /// Not allowed: fills, footprints, pads, tracks, vias.
+    bans: [bool; 5] = [false, false, true, true, true]
+    layers: u64 = 0
+    connect: u64 = 1
+    clearance: i64 = 500000
+    thermal_gap: i64 = 500000
+    thermal_width: i64 = 500000
+    thickness: i64 = 250000
+    islands: i64 = 0
+    island_area: i64 = 10000000
+    mode: str = "polygon"
+    hatch_thickness: i64 = 1000000
+    hatch_gap: i64 = 1500000
+    hatch_turn: f64 = 0.0
+    hatch_level: i64 = 0
+    hatch_value: f64 = 0.1
+    hatch_hole: f64 = 0.15
+    rings: Vec<Vec<Corner>> = []
+    uuid: str = ""
+}
+
+struct Code { layer: u64, at: pcbnew.geom.P, size: pcbnew.geom.P, height: i64, text: str, kind: str, ecc: str, uuid: str }
+
+struct Twin {
+    stand: Stand
+    back: bool
+    mounts: [bool; 3]
+    custom_stack: bool
+    ties: Vec<str>
+    drawn: Vec<Drawn>
+    codes: Vec<Code>
+    lands: Vec<Land>
+    areas: Vec<Area>
+}
+
+/// A file with footprints, read once for all of them.
+pub struct Pattern { d: Doc, version: u64, pub root: u64 }
+
+/// A library file. Its footprint is at `root`.
+pub fn read_pattern(src: str) -> Option<Pattern> {
+    let .Some(p) = read_source(src) else { return .None }
+    if head(p.d, 0) == "kicad_footprint_lib" {
+        p.root = kid(p.d, 0, "footprint")
+        if p.root == NONE { return .None }
+        p.version = std.num.max(p.version, std.num.parse_u64(string(p.d, p.root, "version")) ?? 0)
+    }
+    if head(p.d, p.root) != "footprint" && head(p.d, p.root) != "module" { return .None }
+    .Some(move p)
+}
+
+/// The text of a board, for the footprints in it.
+pub fn read_source(src: str) -> Option<Pattern> {
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => {
+        if at >= src.len() { return .None }
+        kicad_sexpr.parse(src[0..at]) catch { kicad_sexpr.Bad { .. } => { return .None } }
+    } }
+    if nodes.len() < 3 || !nodes[0].list { return .None }
+    let d = Doc { src: src.clone(), n: move nodes, codes: Map.new() }
+    let version = std.num.parse_u64(string(d, 0, "version")) ?? 0
+    .Some(Pattern { d: move d, version, root: 0 })
+}
+
+/// The footprints on a board, in the order of `Board.fps`.
+pub fn Pattern.footprints(p: Pattern) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let j: u64 = 2
+    while j < p.d.n[0].after {
+        if p.d.n[j].list && (head(p.d, j) == "footprint" || head(p.d, j) == "module") { out.push(j) }
+        j = p.d.n[j].after
+    }
+    out
+}
+
+/// Does the footprint at `i` in the text of board `b` differ from its library's?
+pub fn footprint_differs(b: Board, text: Pattern, i: u64, lib: Pattern) -> bool {
+    let own = stand_of(text.d, i)
+    let other = stand_of(lib.d, lib.root)
+    let back = string(text.d, i, "layer") == "B.Cu"
+    let flip = back != (string(lib.d, lib.root, "layer") == "B.Cu")
+    let twin = Stand { at: pcbnew.geom.pt(0, 0), deg: own.deg, sx: other.sx, sy: other.sy }
+    let x = read_twin(text.d, i, own, own, false, false, text.version, b)
+    let y = read_twin(lib.d, lib.root, twin, other, flip, true, lib.version, b)
+    twins_differ(b, move x, move y)
+}
+
+priv fn stand_of(d: Doc, i: u64) -> Stand {
+    let s = Stand { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: 1.0, sy: 1.0 }
+    let t = kid(d, i, "transform")
+    if t != NONE {
+        s.at = point(d, kid(d, t, "translate"))
+        s.deg = num_at(d, kid_arg(d, t, "rotate"))
+        let k = kid(d, t, "scale")
+        if k != NONE {
+            s.sx = factor(num_at(d, arg(d, k, 0)))
+            s.sy = factor(num_at(d, arg(d, k, 1)))
+        }
+    } else {
+        let at = kid(d, i, "at")
+        if at != NONE {
+            s.at = point(d, at)
+            s.deg = num_at(d, arg(d, at, 2))
+        }
+    }
+    s.deg = within(s.deg)
+    if s.deg > 180.0 { s.deg -= 360.0 }
+    s
+}
+
+/// An angle from 0 up to 360 degrees.
+priv fn within(deg: f64) -> f64 {
+    let a = deg
+    if a < 0.0 || a >= 360.0 { a -= std.f64.floor(a / 360.0) * 360.0 }
+    if a >= 360.0 { a -= 360.0 }
+    a
+}
+
+priv fn sine(deg: f64) -> f64 {
+    let a = within(deg)
+    let half = 0.7071067811865476
+    if a == 0.0 || a == 180.0 { 0.0 }
+    else if a == 90.0 { 1.0 }
+    else if a == 270.0 { -1.0 }
+    else if a == 45.0 || a == 135.0 { half }
+    else if a == 225.0 || a == 315.0 { 0.0 - half }
+    else { (deg * 3.14159265358979323846 / 180.0).sin() }
+}
+
+priv fn Stand.put(s: Stand, p: pcbnew.geom.P) -> pcbnew.geom.P {
+    let x = p.x.to_f64() * s.sx
+    let y = p.y.to_f64() * s.sy
+    let sin = sine(s.deg)
+    let cos = sine(s.deg + 90.0)
+    pcbnew.geom.pt(pcbnew.geom.round(y * sin + x * cos + s.at.x.to_f64()), pcbnew.geom.round(y * cos - x * sin + s.at.y.to_f64()))
+}
+
+priv fn Stand.back(s: Stand, p: pcbnew.geom.P) -> pcbnew.geom.P {
+    let x = (p.x - s.at.x).to_f64()
+    let y = (p.y - s.at.y).to_f64()
+    let sin = sine(-s.deg)
+    let cos = sine(s.deg + 90.0)
+    pcbnew.geom.pt(pcbnew.geom.round((y * sin + x * cos) / s.sx), pcbnew.geom.round((y * cos - x * sin) / s.sy))
+}
+
+priv fn Stand.uneven(s: Stand) -> bool { std.f64.abs(s.sx - s.sy) > 0.000000001 * std.f64.max(s.sx, s.sy) }
+
+priv fn Stand.cardinal(s: Stand) -> bool { sine(s.deg * 2.0) == 0.0 }
+
+/// The layer on the other side of the board.
+priv fn other_side(layer: u64, copper: u64) -> u64 {
+    if layer == 0 { return 2 }
+    if layer == 2 { return 0 }
+    if layer < 64 && layer % 2 == 0 {
+        if copper < 4 { return layer }
+        let last = 2 * copper - 2
+        return if layer > last { 4 } else { last + 4 - layer }
+    }
+    if layer is 1 | 5 | 9 | 13 | 29 | 33 { return layer + 2 }
+    if layer is 3 | 7 | 11 | 15 | 31 | 35 { return layer - 2 }
+    layer
+}
+
+priv fn other_sides(mask: u64, copper: u64) -> u64 {
+    let out: u64 = 0
+    let rest = mask
+    while rest != 0 {
+        let k = rest.trailing_zeros()
+        out |= bit(other_side(k, copper))
+        rest &= rest - 1
+    }
+    out
+}
+
+/// User layers past the ones that fit in a mask still have a number.
+priv fn layer_number(name: str) -> u64 {
+    if name.starts_with("User.") { return 2 * (std.num.parse_u64(name[5..name.len()]) ?? 99) + 37 }
+    layer_id(name)
+}
+
+priv fn mirrored(p: pcbnew.geom.P, flip: bool) -> pcbnew.geom.P { pcbnew.geom.pt(p.x, if flip { -p.y } else { p.y }) }
+
+priv fn corners_in(d: Doc, i: u64, flip: bool) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    let k = kid(d, i, "pts")
+    if k == NONE { return move out }
+    let j = k + 2
+    while j < d.n[k].after {
+        if head(d, j) == "arc" {
+            let path: Vec<pcbnew.geom.P> = []
+            let a = mirrored(point(d, kid(d, j, "start")), flip)
+            path.push(a)
+            polygon_arc(mut path, a, mirrored(point(d, kid(d, j, "mid")), flip), mirrored(point(d, kid(d, j, "end")), flip), 1000)
+            for p in path { out.push(Corner { p, arc: true }) }
+        } else {
+            let p = mirrored(point(d, j), flip)
+            // Appending a point twice in a row keeps one.
+            if out.is_empty() || out[out.len() - 1].p != p { out.push(Corner { p }) }
+        }
+        j = d.n[j].after
+    }
+    out
+}
+
+/// Reads the shape of a graphic in the frame of its footprint.
+priv fn read_drawn(d: Doc, i: u64, flip: bool, legacy_arcs: bool) -> Drawn {
+    let h: view str = head(d, i)
+    let zero = pcbnew.geom.pt(0, 0)
+    let x = Drawn { form: SEGMENT, p: zero, q: zero, mid: zero, c1: zero, c2: zero, uuid: uuid(d, i) }
+    let from = point(d, kid(d, i, "start"))
+    let to = point(d, kid(d, i, "end"))
+    if h.ends_with("_ellipse") || h.ends_with("_ellipse_arc") {
+        x.form = if h.ends_with("_arc") { OVAL_ARC } else { OVAL }
+        x.mid = mirrored(point(d, kid(d, i, "center")), flip)
+        x.major = length(d, i, "major_radius")
+        x.minor = length(d, i, "minor_radius")
+        x.turn = num_at(d, kid_arg(d, i, "rotation_angle"))
+        x.from = num_at(d, kid_arg(d, i, "start_angle"))
+        x.to = num_at(d, kid_arg(d, i, "end_angle"))
+        if flip {
+            x.turn = -x.turn
+            let first = x.from
+            x.from = -x.to
+            x.to = -first
+        }
+    } else if h.ends_with("_arc") {
+        let a = from
+        let m = zero
+        let e = to
+        if legacy_arcs {
+            let deg = num_at(d, kid_arg(d, i, "angle"))
+            m = pcbnew.geom.rotate_about(to, from, -deg * 0.5)
+            let tip = pcbnew.geom.rotate_about(to, from, -deg)
+            a = if deg < 0.0 { tip } else { to }
+            e = if deg < 0.0 { to } else { tip }
+        } else {
+            m = point(d, kid(d, i, "mid"))
+        }
+        let cross = (m.x - a.x).to_f64() * (e.y - a.y).to_f64() - (m.y - a.y).to_f64() * (e.x - a.x).to_f64()
+        if !legacy_arcs && a != e && cross == 0.0 {
+            x.p = a
+            x.q = e
+        } else {
+            x.form = BOW
+            let seen = drawn_mid(a, m, e)
+            let turned = if pcbnew.geom.arc_center(a, seen, e) is .Some(c) { pcbnew.geom.arc_sweep(a, seen, e, c.0) < 0.0 } else { false }
+            // The ends go round the same way whichever comes first, also after a flip.
+            x.p = if turned != flip { e } else { a }
+            x.q = if turned != flip { a } else { e }
+            x.mid = mirrored(m, flip)
+        }
+        x.p = mirrored(x.p, flip)
+        x.q = mirrored(x.q, flip)
+    } else if h.ends_with("_circle") {
+        x.form = DISC
+        x.p = mirrored(point(d, kid(d, i, "center")), flip)
+        x.q = mirrored(to, flip)
+    } else if h.ends_with("_poly") {
+        x.form = POLYGON
+        x.ring = corners_in(d, i, flip)
+    } else if h.ends_with("_curve") {
+        x.form = BEZIER
+        let pts = poly_points(d, i)
+        if pts.len() == 4 {
+            x.p = mirrored(pts[0], flip)
+            x.c1 = mirrored(pts[1], flip)
+            x.c2 = mirrored(pts[2], flip)
+            x.q = mirrored(pts[3], flip)
+        }
+    } else {
+        if h.ends_with("_rect") || h.ends_with("_bbox") {
+            x.form = BOX
+            x.radius = length(d, i, "radius")
+        }
+        x.p = mirrored(from, flip)
+        x.q = mirrored(to, flip)
+    }
+    let one = kid(d, i, "layer")
+    if one != NONE { x.layer = layer_number(word(d, one, 0)) }
+    let more = kid(d, i, "layers")
+    if more != NONE {
+        let j = more + 2
+        while j < d.n[more].after {
+            let n = layer_number(text_at(d, j))
+            if is_copper(n) { x.layer = n }
+            j = d.n[j].after
+        }
+    }
+    let s = kid(d, i, "stroke")
+    x.width = if s == NONE { length(d, i, "width") } else { length(d, s, "width") }
+    if s != NONE {
+        let kind = string(d, s, "type")
+        if !kind.is_empty() { x.style = kind }
+        let c = kid(d, s, "color")
+        if c != NONE { for k in 0u64..4 { x.color[k] = num_at(d, arg(d, c, k)) } }
+    }
+    let f = kid(d, i, "fill")
+    if f != NONE {
+        let first = arg(d, f, 0)
+        let kind = if first == NONE { "no" } else if d.n[first].list { word(d, first, 0) } else { text_at(d, first) }
+        x.fill = if kind == "solid" { "yes" } else if kind == "none" { "no" } else { kind }
+    } else if (x.width == 0 && (x.form == BOX || x.form == DISC)) || (x.form == POLYGON && x.layer != EDGE) { x.fill = "yes" }
+    if x.width <= 0 && x.fill == "no" { x.width = 100000 }
+    x.width = std.num.max(x.width, 0)
+    x
+}
+
+/// What is left of a graphic after it was put on the board and tidied up there.
+priv fn settle(mut x: Drawn, s: Stand, error: i64) {
+    if x.form == SEGMENT {
+        if x.p.x > x.q.x || (x.p.x == x.q.x && x.p.y < x.q.y) {
+            let first = s.back(s.put(x.q))
+            x.q = s.back(s.put(x.p))
+            x.p = first
+        }
+    } else if x.form == BOX {
+        if s.cardinal() && (x.radius == 0 || !s.uneven()) {
+            level_box_of(mut x, s, s.put(x.p), s.put(x.q))
+            x.radius = ((x.radius.to_f64() * s.sx).to_i64().to_f64() / s.sx).to_i64()
+        } else {
+            let ring: Vec<Corner> = []
+            if x.radius > 0 {
+                let hub = pcbnew.geom.pt(half_of(x.p.x + x.q.x), half_of(x.p.y + x.q.y))
+                for v in soft_box(abs(x.q.x - x.p.x), abs(x.q.y - x.p.y), x.radius, 0, [false, false, false, false], error) {
+                    ring.push(Corner { p: pcbnew.geom.add(hub, v) })
+                }
+            } else {
+                for v in [x.p, pcbnew.geom.pt(x.q.x, x.p.y), x.q, pcbnew.geom.pt(x.p.x, x.q.y)] { ring.push(Corner { p: v }) }
+            }
+            x.form = POLYGON
+            x.ring = move ring
+            settle_ring(mut x, s)
+        }
+    } else if x.form == POLYGON {
+        settle_ring(mut x, s)
+    } else if x.form == BEZIER {
+        x.c1 = s.back(s.put(x.c1))
+        x.c2 = s.back(s.put(x.c2))
+    } else if x.form >= OVAL && s.uneven() && sine(x.turn * 2.0) != 0.0 {
+        // Squeezed across its axes it is no ellipse any more.
+        let e = pcbnew.ellipse.Ellipse { at: x.mid, a: x.major.to_f64(), b: x.minor.to_f64(), turn: x.turn, from: x.from, to: x.to, arc: x.form == OVAL_ARC }
+        for p in e.points(error.to_f64()) { x.ring.push(Corner { p }) }
+        if !e.arc && x.ring.len() > 1 && x.ring[0].p == x.ring[x.ring.len() - 1].p { x.ring.truncate(x.ring.len() - 1) }
+        x.form = POLYGON
+        settle_ring(mut x, s)
+    } else if x.form == OVAL || x.form == OVAL_ARC {
+        // KiCad compares ellipses where they stand on the board, so only one at the origin can match.
+        x.mid = s.put(x.mid)
+        x.major = grown(x.major, s.sx)
+        x.minor = grown(x.minor, if s.uneven() { s.sy } else { s.sx })
+        x.turn -= s.deg
+    } else if s.uneven() {
+        let c = x.p
+        let reach = pcbnew.geom.norm(x.p, x.q)
+        if x.form == BOW {
+            if pcbnew.geom.arc_center(x.p, x.mid, x.q) is .Some(a) {
+                c = a.0
+                reach = pcbnew.geom.norm(x.p, c)
+                x.from = bearing(c, x.p)
+                x.to = bearing(c, x.q)
+                if within(bearing(c, x.mid) - x.from) > within(x.to - x.from) {
+                    let first = x.from
+                    x.from = x.to
+                    x.to = first
+                }
+                if x.to < x.from { x.to += 360.0 }
+            }
+        }
+        x.form = if x.form == BOW { OVAL_ARC } else { OVAL }
+        x.mid = s.put(c)
+        x.major = grown(reach.to_i64(), std.f64.max(s.sx, s.sy))
+        x.minor = grown(reach.to_i64(), std.f64.min(s.sx, s.sy))
+    }
+}
+
+priv fn bearing(c: pcbnew.geom.P, p: pcbnew.geom.P) -> f64 { std.f64.atan2((p.y - c.y).to_f64(), (p.x - c.x).to_f64()) * 180.0 / 3.14159265358979323846 }
+
+priv fn level_box_of(mut x: Drawn, s: Stand, a: pcbnew.geom.P, b: pcbnew.geom.P) {
+    x.form = BOX
+    x.p = s.back(pcbnew.geom.pt(std.num.min(a.x, b.x), std.num.min(a.y, b.y)))
+    x.q = s.back(pcbnew.geom.pt(std.num.max(a.x, b.x), std.num.max(a.y, b.y)))
+}
+
+/// Moves an outline. Even growth builds it anew, which leaves out points that fall on the one before.
+priv fn moved(ring: Vec<Corner>, s: Stand, out_of: bool) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    let even = !s.uneven()
+    for c in ring {
+        let p = if out_of { s.back(c.p) } else { s.put(c.p) }
+        if !even || out.is_empty() || out[out.len() - 1].p != p { out.push(Corner { p, arc: c.arc }) }
+    }
+    if even && out.len() > 1 && out[0].p == out[out.len() - 1].p { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn settle_ring(mut x: Drawn, s: Stand) {
+    let on = moved(x.ring, s, false)
+    if on.len() == 4 {
+        let flat = on[0].p.y == on[1].p.y && on[1].p.x == on[2].p.x && on[2].p.y == on[3].p.y && on[3].p.x == on[0].p.x
+        let tall = on[0].p.x == on[1].p.x && on[1].p.y == on[2].p.y && on[2].p.x == on[3].p.x && on[3].p.y == on[0].p.y
+        if flat || tall {
+            level_box_of(mut x, s, on[0].p, on[2].p)
+            x.radius = 0
+            return
+        }
+    }
+    x.ring = moved(on, s, true)
+}
+
+/// The footprint's growth as a pad turned by `deg` in it feels it.
+priv fn felt(s: Stand, deg: f64) -> (f64, f64) {
+    if s.sx == 1.0 && s.sy == 1.0 { return (1.0, 1.0) }
+    let c = sine(deg + 90.0)
+    let t = sine(deg)
+    (s.sx * c * c + s.sy * t * t, s.sx * t * t + s.sy * c * c)
+}
+
+priv fn shape_number(name: str) -> u64 {
+    if name == "rect" { 1 } else if name == "oval" { 2 } else if name == "trapezoid" { 3 }
+    else if name == "roundrect" { 4 } else if name == "custom" { 6 } else { 0 }
+}
+
+/// One token about the copper of a pad.
+priv fn read_face(mut f: Face, d: Doc, j: u64, s: Stand, turn: f64, flip: bool, legacy_arcs: bool) {
+    let h: view str = head(d, j)
+    if h == "size" {
+        let p = point(d, j)
+        f.size = pcbnew.geom.pt(std.num.max(p.x, 0), std.num.max(p.y, 0))
+    } else if h == "shape" { f.shape = shape_number(word(d, j, 0))
+    } else if h == "rect_delta" { f.delta = point(d, j)
+    } else if h == "offset" { f.offset = point(d, j)
+    } else if h == "roundrect_rratio" { f.round = std.f64.max(0.0, std.f64.min(0.5, num_at(d, arg(d, j, 0))))
+    } else if h == "chamfer_ratio" {
+        f.cut = num_at(d, arg(d, j, 0))
+        if f.cut > 0.0 { f.shape = 5 }
+    } else if h == "chamfer" {
+        f.corners = 0
+        for k in 0u64..4 { if flag(d, j, ["top_left", "top_right", "bottom_left", "bottom_right"][k]) { f.corners |= bit(k) } }
+        if f.corners != 0 { f.shape = 5 }
+    } else if h == "primitives" {
+        let grow = felt(s, turn)
+        let k = j + 2
+        while k < d.n[j].after {
+            if d.n[k].list { f.prims.push(read_part(d, k, grow, flip, legacy_arcs)) }
+            k = d.n[k].after
+        }
+    }
+}
+
+priv fn read_part(d: Doc, i: u64, grow: (f64, f64), flip: bool, legacy_arcs: bool) -> Drawn {
+    let x = read_drawn(d, i, flip, legacy_arcs)
+    let s = Stand { at: pcbnew.geom.pt(0, 0), deg: 0.0, sx: grow.0, sy: grow.1 }
+    if s.sx == 1.0 && s.sy == 1.0 { return move x }
+    if s.uneven() && (x.form == BOW || x.form == DISC) {
+        settle(mut x, s, 5000)
+        return move x
+    }
+    x.p = s.put(x.p)
+    x.q = s.put(x.q)
+    x.mid = s.put(x.mid)
+    x.c1 = s.put(x.c1)
+    x.c2 = s.put(x.c2)
+    for k in 0..x.ring.len() { x.ring[k].p = s.put(x.ring[k].p) }
+    x
+}
+
+/// Where the padstack keeps what it has on a layer.
+priv fn Land.face(l: Land, layer: u64) -> u64 {
+    if l.mode == 0 { return 0 }
+    for k in 0..l.faces.len() { if l.faces[k].layer == layer { return k } }
+    // KiCad falls back to the inside, or to the front. A flipped pad may have no front, then its first layer does.
+    let spare = if l.mode == 1 { 4 } else { 0 }
+    for k in 0..l.faces.len() { if l.faces[k].layer == spare { return k } }
+    0
+}
+
+priv fn read_land(d: Doc, i: u64, s: Stand, own: Stand, flip: bool, copied: bool, legacy_arcs: bool, copper: u64) -> Land {
+    let zero = pcbnew.geom.pt(0, 0)
+    let kind = word(d, i, 1)
+    let l = Land { number: word(d, i, 0), kind: kind.clone(), at: zero, drill: zero, uuid: uuid(d, i), faces: [
+        Face { shape: shape_number(word(d, i, 2)), size: pcbnew.geom.pt(1524000, 1524000), delta: zero, offset: zero }] }
+    let holed = kind == "thru_hole" || kind == "np_thru_hole"
+    if holed { l.drill = if kind == "thru_hole" { pcbnew.geom.pt(1, 1) } else { pcbnew.geom.pt(762000, 762000) } }
+    let j = i + 2
+    while j < d.n[i].after {
+        if !d.n[j].list {
+            j = d.n[j].after
+            continue
+        }
+        let h: view str = head(d, j)
+        if h == "at" {
+            l.at = point(d, j)
+            l.turn = within(num_at(d, arg(d, j, 2)) - own.deg)
+        } else if h == "drill" {
+            let sizes: Vec<i64> = []
+            let k = j + 2
+            while k < d.n[j].after {
+                if d.n[k].list {
+                    if head(d, k) == "offset" { l.faces[0].offset = point(d, k) }
+                } else if raw(d, k) == "oval" { l.slot = true
+                } else { sizes.push(nm(raw(d, k))) }
+                k = d.n[k].after
+            }
+            if holed && !sizes.is_empty() { l.drill = pcbnew.geom.pt(sizes[0], sizes[sizes.len() - 1]) }
+        } else if h == "layers" { l.layers = mask_of(d, i, ALL_CU)
+        } else if h == "die_length" { l.die = len_at(d, arg(d, j, 0))
+        } else if h == "property" {
+            let k = j + 2
+            while k < d.n[j].after {
+                let v = raw(d, k)
+                if v == "none" || v is "pad_prop_bga" | "pad_prop_fiducial_glob" | "pad_prop_fiducial_loc" | "pad_prop_testpoint" | "pad_prop_castellated" | "pad_prop_heatsink" | "pad_prop_mechanical" | "pad_prop_pressfit" { l.prop = v.to_owned() }
+                k = d.n[k].after
+            }
+        } else if h == "remove_unused_layers" { l.loose = if word(d, j, 0) == "no" { 0 } else { 1 }
+        } else if h == "keep_end_layers" { l.loose = if word(d, j, 0) == "no" { 1 } else { 2 }
+        } else if h == "padstack" {
+            let mode = string(d, j, "mode")
+            l.mode = if mode == "front_inner_back" { 1 } else if mode == "custom" { 2 } else { 0 }
+            let k = j + 2
+            while k < d.n[j].after {
+                if d.n[k].list && head(d, k) == "layer" {
+                    let name = word(d, k, 0)
+                    let layer = if name == "Inner" { 4 } else { layer_id(name) }
+                    if l.mode == 1 && layer > 4 { layer = 4 }
+                    let at = l.face(layer)
+                    if l.mode != 0 && l.faces[at].layer != layer {
+                        let fresh = l.faces[if l.mode == 1 { at } else { 0 }].clone()
+                        fresh.layer = layer
+                        at = l.faces.len()
+                        l.faces.push(move fresh)
+                    }
+                    l.faces[at].offset = zero
+                    l.faces[at].delta = zero
+                    let m = k + 2
+                    while m < d.n[k].after {
+                        if d.n[m].list {
+                            if head(d, m) == "primitives" { l.faces[at].prims.clear() }
+                            read_face(mut l.faces[at], d, m, s, l.turn, flip, legacy_arcs)
+                        }
+                        m = d.n[m].after
+                    }
+                }
+                k = d.n[k].after
+            }
+        } else { read_face(mut l.faces[0], d, j, s, l.turn, flip, legacy_arcs) }
+        j = d.n[j].after
+    }
+    if kind == "np_thru_hole" || l.layers & ALL_CU == 0 { l.number = "" }
+    for k in 0..l.faces.len() {
+        if l.faces[k].size.x <= 0 || l.faces[k].size.y <= 0 { l.faces[k].size = pcbnew.geom.pt(1000, 1000) }
+    }
+    l.at = own.back(own.put(l.at))
+    if l.mode == 1 { for layer in [4u64, 2] {
+        let at = l.face(layer)
+        if l.faces[at].layer != layer {
+            let fresh = l.faces[at].clone()
+            fresh.layer = layer
+            l.faces.push(move fresh)
+        }
+    } }
+    if copied {
+        // KiCad tidies up a pad when it copies the library's footprint.
+        for k in 0..l.faces.len() {
+            if l.faces[k].shape != 6 { l.faces[k].prims.clear() }
+            if l.faces[k].shape == 4 && l.faces[k].round == 0.0 { l.faces[k].shape = 1 }
+            if l.faces[k].shape == 0 { l.faces[k].size.y = l.faces[k].size.x }
+        }
+    }
+    l.turned = flip
+    if flip {
+        l.at = mirrored(l.at, true)
+        l.turn = within(-l.turn)
+        l.layers = other_sides(l.layers, copper)
+        for k in 0..l.faces.len() {
+            l.faces[k].offset = mirrored(l.faces[k].offset, true)
+            l.faces[k].delta = mirrored(l.faces[k].delta, true)
+            let c = l.faces[k].corners
+            l.faces[k].corners = ((c & 3) << 2) | (c >> 2)
+            if l.mode == 1 && l.faces[k].layer < 4 { l.faces[k].layer = 2 - l.faces[k].layer }
+            if l.mode == 2 { l.faces[k].layer = other_side(l.faces[k].layer, copper) }
+        }
+    }
+    l.at = s.back(s.put(l.at))
+    l
+}
+
+priv fn read_area(d: Doc, i: u64, s: Stand, flip: bool, absolute: bool, copper: u64) -> Area {
+    let a = Area { name: string(d, i, "name"), layers: mask_of(d, i, ALL_CU), uuid: uuid(d, i) }
+    let j = i + 2
+    while j < d.n[i].after {
+        if !d.n[j].list {
+            j = d.n[j].after
+            continue
+        }
+        let h: view str = head(d, j)
+        if h == "priority" { a.priority = std.num.parse_i64(raw(d, arg(d, j, 0))) ?? 0
+        } else if h == "connect_pads" {
+            if flag(d, j, "yes") { a.connect = 2 }
+            if flag(d, j, "no") { a.connect = 0 }
+            if flag(d, j, "thru_hole_only") { a.connect = 3 }
+            if maybe_length(d, j, "clearance") is .Some(v) { a.clearance = v }
+        } else if h == "min_thickness" { a.thickness = len_at(d, arg(d, j, 0))
+        } else if h == "placement" { a.rule = true
+        } else if h == "keepout" {
+            a.rule = true
+            a.bans[1] = false
+            a.bans[2] = false
+            for k in 0u64..5 {
+                let v = string(d, j, ["copperpour", "footprints", "pads", "tracks", "vias"][k])
+                if !v.is_empty() { a.bans[k] = v == "not_allowed" }
+            }
+        } else if h == "polygon" {
+            let ring = corners_in(d, j, flip && !absolute)
+            if absolute { for k in 0..ring.len() { ring[k] = Corner { p: mirrored(s.back(ring[k].p), flip) } } }
+            if !ring.is_empty() { a.rings.push(move ring) }
+        } else if h == "fill" {
+            let k = j + 2
+            while k < d.n[j].after {
+                if !d.n[k].list {
+                    k = d.n[k].after
+                    continue
+                }
+                let t: view str = head(d, k)
+                let v = arg(d, k, 0)
+                if t == "mode" { a.mode = if raw(d, v) == "segment" { "polygon" } else { text_at(d, v) }
+                } else if t == "hatch_thickness" { a.hatch_thickness = len_at(d, v)
+                } else if t == "hatch_gap" { a.hatch_gap = len_at(d, v)
+                } else if t == "hatch_orientation" { a.hatch_turn = within(num_at(d, v))
+                } else if t == "hatch_smoothing_level" { a.hatch_level = num_at(d, v).to_i64()
+                } else if t == "hatch_smoothing_value" { a.hatch_value = num_at(d, v)
+                } else if t == "hatch_min_hole_area" { a.hatch_hole = num_at(d, v)
+                } else if t == "thermal_gap" { a.thermal_gap = len_at(d, v)
+                } else if t == "thermal_bridge_width" { a.thermal_width = len_at(d, v)
+                } else if t == "smoothing" { if !a.rule || raw(d, v) == "none" { a.smoothing = text_at(d, v) }
+                } else if t == "radius" { if !a.rule { a.radius = len_at(d, v) }
+                } else if t == "island_removal_mode" {
+                    let mode = std.num.parse_i64(raw(d, v)) ?? -1
+                    if mode >= 0 && mode <= 2 { a.islands = mode }
+                } else if t == "island_area_min" { a.island_area = len_at(d, v) }
+                k = d.n[k].after
+            }
+        }
+        j = d.n[j].after
+    }
+    if a.mode == "thieving" { a.layers = bit(topmost(a.layers)) }
+    if a.rule { a.clearance = 0 }
+    if flip {
+        a.hatch_turn = within(-a.hatch_turn)
+        a.layers = other_sides(a.layers, copper)
+    }
+    a
+}
+
+/// `own` is where the footprint stands in its file, `s` where it is compared.
+priv fn read_twin(d: Doc, i: u64, s: Stand, own: Stand, flip: bool, copied: bool, version: u64, b: Board) -> Twin {
+    let t = Twin { stand: s, back: string(d, i, "layer") == "B.Cu", mounts: [false, false, false]
+        custom_stack: kid(d, i, "stackup") != NONE, ties: [], drawn: [], codes: [], lands: [], areas: [] }
+    if flip { t.back = !t.back }
+    let legacy_arcs = version <= 20210925
+    let j = i + 2
+    while j < d.n[i].after {
+        if d.n[j].list {
+            let h: view str = head(d, j)
+            if h == "pad" { t.lands.push(read_land(d, j, s, own, flip, copied, legacy_arcs, b.copper))
+            } else if h == "zone" {
+                let a = read_area(d, j, own, flip, version < 20260616, b.copper)
+                if !a.rings.is_empty() { t.areas.push(move a) }
+            } else if h == "attr" {
+                t.mounts = [flag(d, j, "through_hole"), flag(d, j, "smd"), flag(d, j, "allow_soldermask_bridges")]
+            } else if h == "net_tie_pad_groups" {
+                let k = j + 2
+                while k < d.n[j].after {
+                    t.ties.push(text_at(d, k))
+                    k = d.n[k].after
+                }
+            } else if h == "barcode" {
+                let kind = string(d, j, "type")
+                let ecc = string(d, j, "ecc_level").replace("l", "L").replace("m", "M").replace("q", "Q").replace("h", "H")
+                let layer = layer_number(string(d, j, "layer"))
+                // The position is read as one on the board, then moved with the copy.
+                let p = mirrored(point(d, kid(d, j, "at")), flip)
+                t.codes.push(Code { layer: if flip { other_side(layer, b.copper) } else { layer }
+                    at: if s.at == pcbnew.geom.pt(0, 0) && flip { s.put(p) } else { p }
+                    size: point(d, kid(d, j, "size")), height: length(d, j, "text_height"), text: string(d, j, "text")
+                    ecc: if ecc == "H" && kind.starts_with("micro") { "Q" } else { ecc }, kind, uuid: uuid(d, j) })
+            } else if h.starts_with("fp_") && !h.starts_with("fp_text") {
+                let x = read_drawn(d, j, flip, legacy_arcs)
+                if flip { x.layer = other_side(x.layer, b.copper) }
+                x.width = grown(x.width, if s.uneven() { (s.sx + s.sy) / 2.0 } else { s.sx })
+                settle(mut x, s, b.setup.max_error)
+                t.drawn.push(move x)
+            }
+        }
+        j = d.n[j].after
+    }
+    t
+}
+
+// ---- KiCad's order ----
+
+priv fn by_point(a: pcbnew.geom.P, b: pcbnew.geom.P) -> std.Ordering { a.x.cmp(b.x).then(a.y.cmp(b.y)) }
+
+priv fn by_value(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Layer sets order as the lists of their layers.
+priv fn by_layers(a: u64, b: u64) -> std.Ordering {
+    let x = a
+    let y = b
+    while x != 0 && y != 0 {
+        let first = x.trailing_zeros().cmp(y.trailing_zeros())
+        if first != .Equal { return first }
+        x &= x - 1
+        y &= y - 1
+    }
+    if x != 0 { .Greater } else if y != 0 { .Less } else { .Equal }
+}
+
+priv fn by_ring(a: Vec<Corner>, b: Vec<Corner>) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    for k in 0..a.len() {
+        let c = by_point(a[k].p, b[k].p)
+        if c != .Equal { return c }
+    }
+    .Equal
+}
+
+priv fn tenths(a: f64) -> i64 { pcbnew.geom.round(a * 10.0) }
+
+priv fn by_drawn(a: Drawn, b: Drawn) -> std.Ordering {
+    let c = a.layer.cmp(b.layer).then(a.form.cmp(b.form))
+    if c != .Equal { return c }
+    if a.form == POLYGON { c = by_ring(a.ring, b.ring)
+    } else if a.form >= OVAL {
+        c = by_point(a.p, b.p).then(by_point(a.q, b.q)).then(by_point(a.mid, b.mid)).then(a.major.cmp(b.major)).then(a.minor.cmp(b.minor))
+            .then(tenths(a.turn).cmp(tenths(b.turn)))
+        if a.form == OVAL_ARC { c = c.then(tenths(a.from).cmp(tenths(b.from))).then(tenths(a.to).cmp(tenths(b.to))) }
+    } else {
+        c = by_point(a.p, b.p).then(by_point(a.q, b.q))
+        if a.form == BOW { c = c.then(by_point(a.mid, b.mid)) }
+        if a.form == BEZIER { c = c.then(by_point(a.c1, b.c1)).then(by_point(a.c2, b.c2)) }
+    }
+    c.then(a.width.cmp(b.width)).then(a.uuid.cmp(b.uuid))
+}
+
+/// Pad numbers in KiCad's order, where a run of digits counts as a number.
+priv fn by_number(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if x >= '0' && x <= '9' && y >= '0' && y <= '9' {
+            let m: i64 = 0
+            let n: i64 = 0
+            while i < a.len() && a.byte(i) >= '0' && a.byte(i) <= '9' {
+                if m < 100000000 { m = m * 10 + (a.byte(i) - '0').to_i64() }
+                i += 1
+            }
+            while j < b.len() && b.byte(j) >= '0' && b.byte(j) <= '9' {
+                if n < 100000000 { n = n * 10 + (b.byte(j) - '0').to_i64() }
+                j += 1
+            }
+            if m != n { return m.cmp(n) }
+            x = if i < a.len() { a.byte(i) } else { 0 }
+            y = if j < b.len() { b.byte(j) } else { 0 }
+        }
+        if x != y { return x.cmp(y) }
+        if i < a.len() { i += 1 }
+        if j < b.len() { j += 1 }
+    }
+    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
+}
+
+/// The layers of a padstack in the order that KiCad walks them, which for free ones is the order of its hash map.
+priv fn Land.visits(l: Land) -> Vec<u64> {
+    if l.mode == 0 { return [0] }
+    if l.mode == 1 { return [0, 4, 2] }
+    let out: Vec<u64> = []
+    let n = l.faces.len()
+    for k in 0..n { out.push(l.faces[if l.turned { k } else { n - 1 - k }].layer) }
+    out
+}
+
+priv fn Land.size(l: Land, layer: u64, s: Stand) -> pcbnew.geom.P {
+    let f = l.faces[l.face(layer)]
+    let g = felt(s, l.turn)
+    let even = (s.sx + s.sy) * 0.5
+    if f.shape == 0 { pcbnew.geom.pt(grown(f.size.x, even), grown(f.size.y, even)) } else { pcbnew.geom.pt(grown(f.size.x, g.0), grown(f.size.y, g.1)) }
+}
+
+priv fn by_land(a: Land, b: Land, s: Stand) -> std.Ordering {
+    let c = by_number(a.number, b.number).then(by_point(a.at, b.at))
+    if c != .Equal { return c }
+    // The last layer that differs decides.
+    let full = if b.mode == 2 || (b.mode == 1 && a.mode == 0) { b } else { a }
+    for layer in full.visits() {
+        let here = by_point(a.size(layer, s), b.size(layer, s)).then(a.faces[a.face(layer)].shape.cmp(b.faces[b.face(layer)].shape))
+        if here != .Equal { c = here }
+    }
+    if c != .Equal { return c }
+    by_layers(a.layers, b.layers).then(a.uuid.cmp(b.uuid))
+}
+
+priv fn by_area(a: Area, b: Area) -> std.Ordering {
+    let c = a.priority.cmp(b.priority).then(by_layers(a.layers, b.layers))
+    if c != .Equal { return c }
+    let x: Vec<Corner> = []
+    let y: Vec<Corner> = []
+    for r in a.rings { for p in r { x.push(p) } }
+    for r in b.rings { for p in r { y.push(p) } }
+    by_ring(x, y).then(a.uuid.cmp(b.uuid))
+}
+
+// ---- KiCad's tests ----
+
+priv fn apart(a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool { abs(a.x - b.x) > 10 || abs(a.y - b.y) > 10 }
+
+/// Is `p` within half a nanometre or so of the line from `a` to `b`?
+priv fn on_line(p: pcbnew.geom.P, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    if p.x < std.num.min(a.x, b.x) || p.x > std.num.max(a.x, b.x) || p.y < std.num.min(a.y, b.y) || p.y > std.num.max(a.y, b.y) { return false }
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let vx = p.x - a.x
+    let vy = p.y - a.y
+    let e = vx * ux + vy * uy
+    let f = ux * ux + uy * uy
+    if e <= 0 { return vx == 0 && vy == 0 }
+    if e >= f { return p == b }
+    let cross = (ux * vy - uy * vx).to_f64()
+    pcbnew.geom.round(cross * cross / f.to_f64()) < 1
+}
+
+/// A closed outline without the points that lie on a line between others.
+priv fn plain_ring(ring: Vec<Corner>) -> Vec<pcbnew.geom.P> {
+    let n = ring.len()
+    let out: Vec<pcbnew.geom.P> = []
+    if n < 3 {
+        for c in ring { out.push(c.p) }
+        return move out
+    }
+    let start: u64 = 0
+    while start < n {
+        out.push(ring[start].p)
+        let end = (start + 2) % n
+        let good = true
+        while good && end != start {
+            let k = (start + 1) % n
+            while k != end {
+                if ring[k].arc || !on_line(ring[k].p, ring[start].p, ring[end].p) {
+                    good = false
+                    break
+                }
+                k = (k + 1) % n
+            }
+            if good { end = (end + 1) % n }
+        }
+        if end == (start + 2) % n {
+            start += 1
+        } else {
+            let next = (end + n - 1) % n
+            if next <= start { break }
+            start = next
+        }
+    }
+    out
+}
+
+/// Two outlines match when their corners do, each sorted by its angle about their middle.
+priv fn rings_differ(a: Vec<Corner>, b: Vec<Corner>) -> bool {
+    let x = plain_ring(a)
+    let y = plain_ring(b)
+    if x.len() != y.len() { return true }
+    around(mut x)
+    around(mut y)
+    for k in 0..x.len() { if apart(x[k], y[k]) { return true } }
+    false
+}
+
+priv fn around(mut ring: Vec<pcbnew.geom.P>) {
+    let sx = 0.0
+    let sy = 0.0
+    for p in ring {
+        sx += p.x.to_f64()
+        sy += p.y.to_f64()
+    }
+    let n = ring.len().to_f64()
+    let all: Vec<(f64, pcbnew.geom.P)> = []
+    for p in ring { all.push((std.f64.atan2(p.y.to_f64() - sy / n, p.x.to_f64() - sx / n), p)) }
+    all.sort_by { a, b => by_value(a.0, b.0) }
+    for k in 0..all.len() { ring[k] = all[k].1 }
+}
+
+/// `stroke` says whether the pen counts, which it only does on copper.
+priv fn drawn_differs(a: Drawn, b: Drawn, stroke: bool, corner: bool) -> bool {
+    if a.form != b.form { return true }
+    if a.form == BOX {
+        let p = pcbnew.geom.pt(std.num.min(a.p.x, a.q.x), std.num.min(a.p.y, a.q.y))
+        let q = pcbnew.geom.pt(std.num.max(a.p.x, a.q.x), std.num.max(a.p.y, a.q.y))
+        if apart(p, pcbnew.geom.pt(std.num.min(b.p.x, b.q.x), std.num.min(b.p.y, b.q.y))) { return true }
+        if apart(q, pcbnew.geom.pt(std.num.max(b.p.x, b.q.x), std.num.max(b.p.y, b.q.y))) { return true }
+        if corner && a.radius != b.radius { return true }
+    } else if a.form == POLYGON {
+        if a.ring.len() != b.ring.len() || a.ring.is_empty() || rings_differ(a.ring, b.ring) { return true }
+    } else if a.form >= OVAL {
+        if apart(a.mid, b.mid) || a.major != b.major || a.minor != b.minor || a.turn != b.turn { return true }
+        if a.form == OVAL_ARC && (a.from != b.from || a.to != b.to) { return true }
+    } else {
+        if apart(a.p, b.p) || apart(a.q, b.q) { return true }
+        if a.form == BOW && pcbnew.geom.norm(a.mid, b.mid) > 500.0 { return true }
+        if a.form == BEZIER && (apart(a.c1, b.c1) || apart(a.c2, b.c2)) { return true }
+    }
+    if stroke {
+        if a.width != b.width || a.style != b.style { return true }
+        for k in 0u64..4 { if a.color[k] != b.color[k] { return true } }
+    }
+    a.fill != b.fill
+}
+
+priv fn turns_differ(a: Land, b: Land) -> bool {
+    let delta = std.f64.abs(a.turn - b.turn)
+    if delta > 180.0 { delta = 360.0 - delta }
+    if delta <= 0.00001 { return false }
+    if a.mode != b.mode || a.slot != b.slot { return true }
+    let circular = (!a.slot || a.drill.x == a.drill.y) && (!b.slot || b.drill.x == b.drill.y)
+    let even = true
+    let zero = pcbnew.geom.pt(0, 0)
+    for f in a.faces {
+        let g = b.faces[b.face(f.layer)]
+        if f.shape != g.shape { return true }
+        if f.shape != 0 { circular = false }
+        if f.shape > 4 || f.shape == 3 { even = false }
+        if f.offset != zero || g.offset != zero || f.delta != zero || g.delta != zero { return true }
+    }
+    !circular && !(even && std.f64.abs(delta - 180.0) <= 0.00001)
+}
+
+/// Do the copper layers match, if the inner ones may have been spread over the board's?
+priv fn layers_differ(a: u64, b: u64, spread: bool) -> bool {
+    if !spread { return a != b }
+    let inner = ALL_CU & ~5u64
+    a & ~inner != b & ~inner || (b & inner) & ~a != 0
+}
+
+priv fn lands_differ(b: Board, x: Land, y: Land, s: Stand, t: Stand, spread: bool) -> bool {
+    if x.die != y.die || apart(x.at, y.at) || x.number != y.number || x.loose != y.loose { return true }
+    if layers_differ(x.layers & b.enabled, y.layers & b.enabled, spread) { return true }
+    if x.kind != y.kind || x.prop != y.prop || turns_differ(x, y) { return true }
+    let gx = felt(s, x.turn)
+    let gy = felt(t, y.turn)
+    for f in x.faces {
+        let g = y.faces[y.face(f.layer)]
+        if f.shape != g.shape || x.size(f.layer, s) != y.size(f.layer, t) || f.delta != g.delta { return true }
+        if (f.shape == 4 || f.shape == 5) && std.f64.abs(f.round - g.round) > 0.00001 { return true }
+        if f.shape == 5 && (std.f64.abs(f.cut - g.cut) > 0.00001 || f.corners != g.corners) { return true }
+        if apart(pcbnew.geom.pt(grown(f.offset.x, gx.0), grown(f.offset.y, gx.1)), pcbnew.geom.pt(grown(g.offset.x, gy.0), grown(g.offset.y, gy.1))) { return true }
+        if f.prims.len() != g.prims.len() { return true }
+        for k in 0..f.prims.len() { if drawn_differs(f.prims[k], g.prims[k], true, false) { return true } }
+    }
+    x.slot != y.slot || hole_of(x, s, gx) != hole_of(y, t, gy)
+}
+
+priv fn hole_of(l: Land, s: Stand, g: (f64, f64)) -> pcbnew.geom.P {
+    let even = (s.sx + s.sy) * 0.5
+    if l.slot { pcbnew.geom.pt(grown(l.drill.x, g.0), grown(l.drill.y, g.1)) } else { pcbnew.geom.pt(grown(l.drill.x, even), grown(l.drill.y, even)) }
+}
+
+priv fn areas_differ(b: Board, x: Area, y: Area) -> bool {
+    if x.smoothing != y.smoothing || x.radius != y.radius || x.name != y.name || x.priority != y.priority || x.rule != y.rule { return true }
+    for k in 0u64..5 { if x.bans[k] != y.bans[k] { return true } }
+    if layers_differ(x.layers, y.layers & b.enabled, has(y.layers, 4)) { return true }
+    if x.connect != y.connect || x.clearance != y.clearance || x.thermal_gap != y.thermal_gap || x.thermal_width != y.thermal_width { return true }
+    if x.thickness != y.thickness || x.islands != y.islands || x.island_area != y.island_area || x.mode != y.mode { return true }
+    if x.hatch_thickness != y.hatch_thickness || x.hatch_gap != y.hatch_gap || std.f64.abs(x.hatch_turn - y.hatch_turn) > 0.00001 { return true }
+    if x.hatch_level != y.hatch_level || x.hatch_value != y.hatch_value || x.hatch_hole != y.hatch_hole || x.rings.len() != y.rings.len() { return true }
+    for k in 0..x.rings.len() { if x.rings[k].len() != y.rings[k].len() && k + 1 == x.rings.len() { return true } }
+    for k in 0..x.rings.len() { if rings_differ(x.rings[k], y.rings[k]) { return true } }
+    false
+}
+
+priv fn twins_differ(b: Board, move x: Twin, move y: Twin) -> bool {
+    for k in 0u64..3 { if x.mounts[k] != y.mounts[k] { return true } }
+    if x.custom_stack != y.custom_stack || x.ties != y.ties { return true }
+    if x.drawn.len() != y.drawn.len() || x.codes.len() != y.codes.len() || x.lands.len() != y.lands.len() || x.areas.len() != y.areas.len() { return true }
+    let s = x.stand
+    let t = y.stand
+    x.drawn.sort_by { p, q => by_drawn(p, q) }
+    y.drawn.sort_by { p, q => by_drawn(p, q) }
+    for k in 0..x.drawn.len() {
+        if x.drawn[k].layer != y.drawn[k].layer || drawn_differs(x.drawn[k], y.drawn[k], is_copper(x.drawn[k].layer), true) { return true }
+    }
+    x.codes.sort_by { p, q => p.layer.cmp(q.layer).then(p.uuid.cmp(q.uuid)) }
+    y.codes.sort_by { p, q => p.layer.cmp(q.layer).then(p.uuid.cmp(q.uuid)) }
+    for k in 0..x.codes.len() {
+        let p = x.codes[k]
+        let q = y.codes[k]
+        if p.text != q.text || apart(p.at, q.at) || p.size != q.size || p.height != q.height || p.kind != q.kind || p.ecc != q.ecc { return true }
+    }
+    x.lands.sort_by { p, q => by_land(p, q, s) }
+    y.lands.sort_by { p, q => by_land(p, q, t) }
+    for k in 0..x.lands.len() { if lands_differ(b, x.lands[k], y.lands[k], s, t, !x.custom_stack) { return true } }
+    x.areas.sort_by { p, q => by_area(p, q) }
+    y.areas.sort_by { p, q => by_area(p, q) }
+    for k in 0..x.areas.len() { if areas_differ(b, x.areas[k], y.areas[k]) { return true } }
+    false
+}
