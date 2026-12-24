@@ -3,7 +3,7 @@ use super::*;
 use super::board_edits::Batch;
 use super::review::Copper;
 use crate::editors::pair::{apart, partner, span};
-use crate::editors::sexpr::{self, Sexpr, num, quote};
+use crate::editors::sexpr::{self, Sexpr, num};
 use crate::editors::pair::Two;
 use crate::editors::tune::{Beside, Mate, TuneSpec, Tuned, bumps};
 
@@ -421,8 +421,7 @@ impl Doc {
                 *part.get_mut(key).ok_or("A track without ends")? = sexpr::list(key, p.map(num));
             }
             if i > 0 {
-                let id = crate::editors::library::uuid().text();
-                *part.get_mut("uuid").ok_or("A track without a UUID")? = sexpr::list("uuid", [quote(&id)]);
+                super::placement::renew(&mut part);
             }
             batch.put.push(part);
         }

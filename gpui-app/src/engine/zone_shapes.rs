@@ -9,9 +9,9 @@ use i_overlay::{
 };
 
 /// In KiCad's nanometres, which are exact.
-type Point = IntPoint<i32>;
+pub(super) type Point = IntPoint<i32>;
 /// An outline and the holes after it.
-type Area = Vec<Vec<Point>>;
+pub(super) type Area = Vec<Vec<Point>>;
 
 /// Why a zone stays out when others become one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,16 +84,16 @@ fn sort_out(zones: &[(&ZoneLine, String)]) -> Merging {
     out
 }
 
-fn point(p: XY) -> R<Point> {
+pub(super) fn point(p: XY) -> R<Point> {
     let n = |v| i32::try_from(units(v)?).map_err(|_| "Coordinate out of range".to_string());
     Ok(Point::new(n(p[0])?, n(p[1])?))
 }
-fn place(p: Point) -> XY {
+pub(super) fn place(p: Point) -> XY {
     [p.x as f64 / 1e6, p.y as f64 / 1e6]
 }
 
 /// An arc as the straight pieces that KiCad takes for it (`SHAPE_ARC::ConvertToPolyline`), without its end.
-fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
+pub(super) fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
     // A fifth of what it takes for boards elsewhere, `getArcPolygonizationMaxError`.
     const ERROR: f64 = 1000.;
     let [a, m, b] = [a, m, b].map(|p| p.map(|v| (v * 1e6).round()));
@@ -133,7 +133,7 @@ fn straightened(a: XY, m: XY, b: XY) -> Vec<XY> {
     }
     out
 }
-fn outline(n: &Sexpr) -> R<Vec<Point>> {
+pub(super) fn outline(n: &Sexpr) -> R<Vec<Point>> {
     let mut out = vec![];
     for p in &n.get("pts").ok_or("The zone has no outline")?.items()[1..] {
         match (p.key(), p.xy("start"), p.xy("mid"), p.xy("end")) {
@@ -148,7 +148,7 @@ fn outline(n: &Sexpr) -> R<Vec<Point>> {
     Ok(out)
 }
 
-fn combine(a: &[Area], b: &[Area], rule: OverlayRule) -> Vec<Area> {
+pub(super) fn combine(a: &[Area], b: &[Area], rule: OverlayRule) -> Vec<Area> {
     Overlay::from_subj_and_clip(a, b).overlay(rule, FillRule::NonZero)
 }
 /// What a zone covers, whichever way round its outline and its holes are written.
@@ -162,7 +162,7 @@ fn covered(n: &Sexpr) -> R<Vec<Area>> {
     let whole = combine(&[all], &[], OverlayRule::Subject);
     Ok(holes.into_iter().fold(whole, |area, hole| combine(&area, &[vec![hole]], OverlayRule::Difference)))
 }
-fn size(a: &Area) -> f64 {
+pub(super) fn size(a: &Area) -> f64 {
     let one = |v: &Vec<Point>| (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(p, q)| p.x as f64 * q.y as f64 - q.x as f64 * p.y as f64).sum::<f64>().abs() / 2.;
     a.first().map_or(0., one) - a[1..].iter().map(one).sum::<f64>()
 }

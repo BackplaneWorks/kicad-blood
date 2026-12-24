@@ -112,6 +112,28 @@ pub struct Place {
     pub about: Option<XY>,
 }
 
+/// What becomes of the corners of lines, in mm.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    /// An arc. The only one for tracks.
+    Fillet { radius: f64 },
+    /// A straight piece from as far along one line as along the other.
+    Chamfer { setback: f64 },
+    /// Room for a cutter of this radius, with a slot where the corner is narrower than it.
+    Dogbone { radius: f64 },
+    /// Two lines are drawn on until they meet.
+    Extend,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Together {
+    Merge,
+    /// The largest without the others.
+    Subtract,
+    Intersect,
+}
+
 /// One undoable change, in mm and KiCad degrees (counter-clockwise positive).
 /// Over IPC an edit is `{"op": "move", "ids": [7], "delta": [1, 0]}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +188,18 @@ pub enum Edit {
     },
     /// Zones without their copper. Boards only.
     Unfill { ids: Vec<u64> },
+    /// One track in two, at the place on it nearest to `at` or, with `grid`, where a line of the
+    /// grid through that point crosses it. Boards only.
+    BreakTrack {
+        id: u64,
+        at: XY,
+        #[serde(default)]
+        grid: Option<XY>,
+    },
+    /// Where these lines, or tracks, end in the same place. Boards only.
+    CutCorners { ids: Vec<u64>, how: Corner },
+    /// Drawn outlines, rectangles and circles as one. Boards only.
+    PutTogether { ids: Vec<u64>, how: Together },
     /// Zones that touch, as one in the place of the first. Boards only.
     MergeZones { ids: Vec<u64> },
     /// A zone without what is inside these points. It may fall in pieces. Boards only.

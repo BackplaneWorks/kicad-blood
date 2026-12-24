@@ -697,6 +697,9 @@ impl Doc {
                 batch.put.push(shape.node(layer, fresh()));
             }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
+            Edit::BreakTrack { id, at, grid } if board => batch = self.break_track(*id, *at, *grid)?,
+            Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
+            Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
             Edit::MergeZones { ids } if board => batch = self.merge_zones(ids)?,
             Edit::CutZone { id, points } if board => batch = self.cut_zone(*id, points)?,
             Edit::CopyZone { id, delta, points, layer } if board => batch = self.copy_zone(*id, *delta, points.as_deref(), layer.as_deref())?,
