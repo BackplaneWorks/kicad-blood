@@ -25,7 +25,7 @@ fi
 for board in "$@"; do
     echo "$board"
     output=$(mktemp -d "$TMPDIR/board.XXXXXXXX")
-    "$TMPDIR/cli" pcb export step -o "$output/blood.step" "$board"
+    "$TMPDIR/cli" pcb export step --board-only -o "$output/blood.step" "$board"
     "$oracle" pcb export step --board-only -o "$output/kicad.step" "$board" > "$output/log" || {
         cat "$output/log" >&2
         exit 1
@@ -42,8 +42,8 @@ for board in "$@"; do
         }
     ' "$output/measured"
 
-    # Optional GLB / STL validation when blood-kicad-cli supports those subcommands
-    if "$TMPDIR/cli" pcb export glb -o "$output/blood.glb" "$board" >/dev/null 2>&1; then
+    # Validate native board-only GLB / STL substrate exports
+    if "$TMPDIR/cli" pcb export glb --board-only -o "$output/blood.glb" "$board" >/dev/null 2>&1; then
         python3 - "$output/blood.glb" <<'PY'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
@@ -54,7 +54,7 @@ print(f"  GLB OK: {len(data)} bytes (glTF v2)")
 PY
     fi
 
-    if "$TMPDIR/cli" pcb export stl -o "$output/blood.stl" "$board" >/dev/null 2>&1; then
+    if "$TMPDIR/cli" pcb export stl --board-only -o "$output/blood.stl" "$board" >/dev/null 2>&1; then
         python3 - "$output/blood.stl" <<'PY'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
