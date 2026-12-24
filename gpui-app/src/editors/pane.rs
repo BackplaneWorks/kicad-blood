@@ -177,8 +177,9 @@ impl Pick<'_> {
 }
 impl Picker for Pick<'_> {
     fn hit(&mut self, at: XY) -> Option<u64> {
-        let found = self.doc.hit_seen(at, self.tolerance, self.scene);
-        self.ok(found).filter(|&id| self.allowed(id))
+        // What the filter keeps out does not hide what lies under it.
+        let found = self.doc.hits_seen(at, self.tolerance, self.scene);
+        self.ok(found).into_iter().find(|&id| self.allowed(id))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
         let mut ids = within(self.scene, area, touching);
