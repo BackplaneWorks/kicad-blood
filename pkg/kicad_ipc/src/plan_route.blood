@@ -92,26 +92,30 @@ priv fn open_pads(l: Loose, pads: [str]) -> Vec<str> {
 }
 
 /// Per corridor and plane {state, routed, total, unrouted, drc, problems, problem_count}.
+/// `drc` counts the excluded violations on the nets of a corridor at work or done.
 /// `problems` are the numbers of the audit's warnings about the item.
-priv fn plan_progress(p: Plan, l: Loose, audit: std.json.Value) -> std.json.Value {
+priv fn plan_progress(p: Plan, l: Loose, audit: std.json.Value, marks: Map<str, i64>) -> std.json.Value {
     let o = std.json.object()
     for array in ["corridors", "planes"] {
         for x in plan_rows(p, array) {
             let st = js(x, "status")
-            let (routed, total, open) = (0i64, 0i64, 0i64)
+            let (routed, total, open, drc) = (0i64, 0i64, 0i64, 0i64)
             if array == "corridors" {
                 if x.get_view("progress") is .Some(g) { routed = ji(g, "routed"); total = ji(g, "total") }
-                if st == "routed" || st == "verified" {
+                if one_of(st, ["routing", "routed", "verified"]) {
                     for g in plan_rows(p, "groups") {
                         if js(g, "id") != js(x, "group") { continue }
-                        for net in jl(g, "nets") { if l.pad_nets.contains(net) { open += 1 } }
+                        for net in jl(g, "nets") {
+                            drc += marks.lookup(net) ?? 0
+                            if st != "routing" && l.pad_nets.contains(net) { open += 1 }
+                        }
                     }
                 }
             }
             let problems = plan_problems(audit, x)
             let r = std.json.object()
-            r.push("drc", std.json.Value.from_i64(0))
-            r.push("problem_count", std.json.Value.from_u64(open.to_u64() + problems.len()))
+            r.push("drc", std.json.Value.from_i64(drc))
+            r.push("problem_count", std.json.Value.from_u64((open + drc).to_u64() + problems.len()))
             r.push("problems", json_list(problems))
             r.push("routed", std.json.Value.from_i64(routed))
             r.push("state", string_value(if st == "proposed" && jb(x, "edited") { "edited" } else { st }))
@@ -124,10 +128,10 @@ priv fn plan_progress(p: Plan, l: Loose, audit: std.json.Value) -> std.json.Valu
 }
 
 /// The report RoutePlan sends with each step.
-priv fn plan_report(d: Open, p: Plan, b: pcbnew.board.Board, l: Loose) -> str needs { std.sys.Fs } {
+priv fn plan_report(d: Open, p: Plan, source: str, b: pcbnew.board.Board, l: Loose) -> str needs { std.sys.Fs } {
     let project = std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro") ?? ""
     let out = ""
-    write_json(mut out, plan_progress(p, l, plan_audit(p, b.net_ids, plan_pitch(project))), -1, false)
+    write_json(mut out, plan_progress(p, l, plan_audit(p, b.net_ids, plan_pitch(project)), excluded_marks(source, b, project)), -1, false)
     out
 }
 
@@ -308,7 +312,7 @@ priv fn route_live_plan(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.s
     put_int(mut reply, 4, routed)
     put_int(mut reply, 5, total)
     put_int(mut reply, 6, failed)
-    put_text(mut reply, 8, plan_report(d, p, board, loose))
+    put_text(mut reply, 8, plan_report(d, p, source, board, loose))
     good("kiapi.backplane.plan.RoutePlanResponse", move reply)
 }
 

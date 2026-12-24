@@ -315,6 +315,79 @@ priv fn plan_problems(audit: std.json.Value, row: std.json.Value) -> Vec<std.jso
     out
 }
 
+/// The kinds of violation a project can exclude, as KiCad accepts them: the name of
+/// today's markers, and after "=" the one of projects before version 3 where it differs.
+priv const MARKS: str = r"allowed_items=items_not_allowed annular_width assertion_failure clearance connection_width copper_sliver
+creepage dangling_track=track_dangling dangling_via=via_dangling diff_pair_gap_out_of_range
+diff_pair_uncoupled_length_too_long disabled_layer_item=item_on_disabled_layer drill_out_of_range
+drilled_holes_colocated=holes_co_located drilled_holes_too_close=hole_to_hole
+duplicate_footprint=duplicate_footprints edge_clearance=copper_edge_clearance extra_footprint footprint
+footprint_filters=footprint_filters_mismatch footprint_scaled_with_pads footprint_type_mismatch
+hole_aspect_ratio hole_clearance invalid_outline isolated_copper length_out_of_range lib_footprint_issues
+lib_footprint_mismatch line_width malformed_courtyard malformed_microvia_stack_span microvia_crosses_core
+microvia_drill_out_of_range microvia_stack_depth microvia_stack_not_filled mirrored_text_on_front_layer
+missing_courtyard missing_footprint missing_tuning_profile net_chain_return_path_break=net_chain_return_path
+net_chain_stub_too_long=net_chain_stub_length net_chain_tuning_profiles net_conflict
+nonmirrored_text_on_back_layer npth_in_courtyard=npth_inside_courtyard
+overlapping_footprints=courtyards_overlap pad_th_with_no_hole=through_hole_pad_without_hole padstack
+pth_in_courtyard=pth_inside_courtyard schematic_fields_parity=footprint_symbol_field_mismatch
+schematic_parity=footprint_symbol_mismatch shorting_items silk_clearance=silk_overlap silk_edge_clearance
+silk_mask_clearance=silk_over_copper skew_out_of_range soldermask_bridge=solder_mask_bridge starved_thermal
+text_height text_on_edgecuts=text_on_edge_cuts text_thickness track_angle track_not_centered_on_via
+track_on_post_machined_layer track_segment_length track_width tracks_crossing unconnected_items
+unresolved_variable via_count_out_of_range=too_many_vias via_diameter"
+
+/// Violations the project excludes, by net. KiCad opens a board with these as its
+/// markers: each counts for the nets of its first two items, and not at all when
+/// one of them is gone. `source` is the board's text.
+priv fn excluded_marks(source: str, b: pcbnew.board.Board, project: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let root = std.json.Value.parse(project) catch { std.json.Bad { .. } => return out }
+    let settings = json_at(json_at(root, "board"), "design_settings")
+    let list = json_at(settings, "drc_exclusions")
+    if list.len() == 0 { return out }
+    let before = ji(json_at(settings, "meta"), "version") < 3
+    let fresh: Set<str> = Set.new()
+    let former: Set<str> = Set.new()
+    for row in MARKS.replace("\n", " ").split(" ") {
+        let names = row.split("=")
+        let _ = fresh.insert(names[0].clone())
+        let _ = former.insert(names[names.len() - 1].clone())
+    }
+    let net_of: Map<str, str> = Map.new()
+    for it in b.items { if it.net > 0 && it.net < b.nets.len() { net_of.insert(it.uuid.clone(), b.nets[it.net].name.clone()) } }
+    let seen: Set<str> = Set.new()
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { continue }
+        let key = ""
+        let ids: Vec<str> = []
+        if e.get_view("marker") is .Some(m) {
+            let kind = js(m, "error_type")
+            if !kind.starts_with("DRCET_") || !fresh.contains(std.text.ascii_lower_str(kind[6..kind.len()].clone())) { continue }
+            let items = json_at(m, "items")
+            for k in 0..items.len() { if items.at_view(k) is .Some(x) { ids.push(js(x, "value")) } }
+            key = "$kind ${json_at(m, "position").encode()}"
+            for id in ids { key.push(" $id") }
+        } else {
+            // "kind|x|y|item|item", alone or in a list before the person's comment.
+            key = e.as_str() ?? ""
+            if e.is_array() { if e.at_view(0) is .Some(x) { key = x.as_str() ?? "" } }
+            let parts = key.split("|")
+            if !before || parts.len() < 5 || !former.contains(parts[0]) { continue }
+            let at = if parts[0] == "unconnected_items" && parts.len() >= 7 { 5u64 } else { 3 }
+            ids.push(parts[at].clone())
+            if !one_of(parts[0], ["copper_sliver", "generic_warning", "generic_error"]) { ids.push(parts[at + 1].clone()) }
+        }
+        let whole = true
+        for id in ids { if !id.is_empty() && id != "00000000-0000-0000-0000-000000000000" && !source.contains(id) { whole = false } }
+        if !whole || !seen.insert(key) { continue }
+        for k in 0..std.num.min(ids.len(), 2) {
+            if net_of.lookup(ids[k]) is .Some(net) { out.insert(net.clone(), (out.lookup(net) ?? 0) + 1) }
+        }
+    }
+    out
+}
+
 /// Default net class of the project beside the board: track and clearance, in nm.
 priv fn plan_pitch(project: str) -> i64 {
     let r = (pcbnew.stackup.parse_kicad_pro_net_settings(project) catch { _ => pcbnew.stackup.NetSettings.new() }).resolve("")
@@ -363,7 +436,7 @@ priv fn plan_derived(p: Plan, source: str, project: str) -> std.json.Value fails
         layers.push(n, r.finish())
     }
     let progress = std.json.object()
-    progress.push("items", plan_progress(p, l, audit))
+    progress.push("items", plan_progress(p, l, audit, excluded_marks(source, b, project)))
     progress.push("layers", layers.finish())
     progress.push("parts", parts.finish())
     let o = std.json.object()
