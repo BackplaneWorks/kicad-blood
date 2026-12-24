@@ -1,7 +1,7 @@
 //! The strip above the canvas with the settings of the tool in hand: shapes and line widths, what
 //! a zone joins and how, what a rule area keeps out, track and via sizes.
 use crate::editors::tools::{GraphicKind, Keepout, Mode, Tools, Way};
-use crate::engine::{LayerInfo, length};
+use crate::engine::{LayerInfo, dimensions::Kind, length};
 use crate::theme::{Theme, layer_color};
 use crate::ui::{Icon, icon, icon_button, tooltip};
 use gpui::{prelude::*, *};
@@ -31,6 +31,7 @@ pub enum Opt {
     Spoke,
 
     Shape(GraphicKind),
+    Measures(Kind),
     Around(Way),
     /// A zone covers this layer too.
     Also(String),
@@ -59,6 +60,14 @@ const SHAPES: [(GraphicKind, Icon, &str); 5] = [
     (GraphicKind::Poly, Icon::Polygon, "Polygon: click each corner, Enter to close"),
 ];
 
+const KINDS: [(Kind, Icon, &str); 5] = [
+    (Kind::Aligned, Icon::Dimension, "Between two points: click both, then where its line goes"),
+    (Kind::Orthogonal, Icon::Angle90, "Across or up and down: click two points, then where its line goes"),
+    (Kind::Radial, Icon::Arc, "Radius: click the centre, then the circle"),
+    (Kind::Leader, Icon::Label, "Leader: click what it points at, then beside its text"),
+    (Kind::Center, Icon::Origin, "Centre mark: click the centre, then how far it reaches"),
+];
+
 impl Opt {
     pub fn label(&self) -> &'static str {
         match self {
@@ -84,6 +93,7 @@ impl Opt {
             ThermalGap => "Thermal gap",
             Spoke => "Spoke width",
             Shape(_) => "Shape",
+            Measures(_) => "Kind",
             Around(_) => "Obstacles",
             Also(_) => "Layers",
             Solid => "Solid pads",
@@ -185,6 +195,7 @@ impl Opt {
         }
         match self {
             Shape(kind) => tools.set_mode(Mode::Graphic(*kind)),
+            Measures(kind) => tools.set_mode(Mode::Dimension(*kind)),
             Around(way) => tools.way = *way,
             ClassSizes => tools.own_sizes = !tools.own_sizes,
             Partner => {
@@ -227,6 +238,7 @@ impl Opt {
         let no = tools.zone.keepout.as_ref();
         match self {
             Shape(kind) => *tools.mode() == Mode::Graphic(*kind),
+            Measures(kind) => *tools.mode() == Mode::Dimension(*kind),
             Around(way) => tools.way == *way,
             ClassSizes => !tools.own_sizes,
             Partner => tools.tune.partner,
@@ -256,6 +268,7 @@ pub fn typed(tools: &Tools, board: bool) -> Vec<Opt> {
     let mut out = match tools.mode() {
         Mode::Graphic(_) => vec![Layer, Width],
         Mode::Text(_) => vec![Text, Layer, Height],
+        Mode::Dimension(_) => vec![Layer],
         Mode::Route => vec![TrackWidth, ViaSize, ViaDrill],
         Mode::Tune if tools.tune.partner => vec![BumpSpacing, BumpHeight],
         Mode::Tune => vec![Target, BumpSpacing, BumpHeight],
@@ -344,6 +357,14 @@ pub fn render(
                 .on_mouse_down(MouseButton::Left, press(Shape(k)))
         });
         bar = bar.child(group().gap(px(2.)).children(shapes)).child(rule());
+    }
+    if let Mode::Dimension(kind) = *tools.mode() {
+        let kinds = KINDS.iter().map(|&(k, image, tip)| {
+            icon_button(id(&Measures(k)), image, tip, "", k == kind, theme)
+                .size(px(24.))
+                .on_mouse_down(MouseButton::Left, press(Measures(k)))
+        });
+        bar = bar.child(group().gap(px(2.)).children(kinds)).child(rule());
     }
     if matches!(tools.mode(), Mode::Route | Mode::Pair) {
         let ways = [

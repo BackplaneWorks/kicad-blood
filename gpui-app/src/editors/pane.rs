@@ -16,7 +16,7 @@ use super::tools::{Edit, GraphicKind, Keepout, LabelKind, Lead, Mirror, Mode, Mo
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
 use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
-use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, Report, Unrouted, agents::{self, Claim}};
+use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, LayerInfo, Numbering, Loose, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -869,6 +869,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Arrange { .. } => "arrange",
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
+        Edit::Dimension { .. } => "dimension",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -1502,7 +1503,7 @@ impl KicadBloodPane {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
@@ -1785,6 +1786,7 @@ impl KicadBloodPane {
             Mode::PlaceSymbol(_) => ToolKind::PlaceSymbol,
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
+            Mode::Dimension(_) => ToolKind::Dimension,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -1831,7 +1833,7 @@ impl KicadBloodPane {
                     self.ui.properties.set_selection(
                         ui::SelectedItemSummary {
                             id,
-                            kind: "Item".into(),
+                            kind: heading(&fields),
                             title,
                             selection_count: sheet.tools.selection.len(),
                         },
@@ -2160,7 +2162,7 @@ impl KicadBloodPane {
             "Pad connection" => {
                 ["thermal", "solid", "thermal for through holes", "none"].map(String::from).to_vec()
             }
-            _ => vec![],
+            _ => crate::engine::Dimension::choices(key).iter().map(|c| c.to_string()).collect(),
         }
     }
     /// A click on a setting of the tool in hand.
@@ -2638,6 +2640,7 @@ impl KicadBloodPane {
             None => None,
         };
         let cursor = sheet.view.cursor.unwrap_or_default();
+        let style = (command == Dimension).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -2683,6 +2686,10 @@ impl KicadBloodPane {
             }
             Line => tools.set_mode(Mode::Graphic(GraphicKind::Line)),
             Measure => tools.set_mode(Mode::Measure),
+            Dimension => {
+                tools.dimensions = style.unwrap_or_default();
+                tools.set_mode(Mode::Dimension(dimensions::Kind::Aligned));
+            }
             FrontLayer | BackLayer => {
                 let next = if command == FrontLayer { FRONT } else { BACK };
                 if tools.routing() {
@@ -2973,7 +2980,7 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
         if self.aim_origin(raw, mods, true) {
@@ -3003,7 +3010,7 @@ impl KicadBloodPane {
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
         }
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let threshold = 4. / sheet.view.px_per_mm();
         if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false) {
             self.sync();
@@ -3035,7 +3042,7 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
-        let at = sheet.view.snap(raw);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.up(at, &mut pick);
         if pick.error.is_some() {
@@ -3577,6 +3584,7 @@ fn tool_command(tool: ToolKind) -> Command {
         ToolKind::Duplicate => Command::Duplicate,
         ToolKind::Properties => Command::Properties,
         ToolKind::Measure => Command::Measure,
+        ToolKind::Dimension => Command::Dimension,
     }
 }
 
@@ -3699,6 +3707,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.layer_next" => Command::LayerNext,
         "view.layer_previous" => Command::LayerPrevious,
         "tool.measure" => Command::Measure,
+        "tool.dimension" => Command::Dimension,
         "tool.mirror_vertical" => Command::FlipVertical,
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
@@ -4594,4 +4603,10 @@ mod tests {
         let label = json!({ "op": "label", "at": [0.0, 0.0], "text": "VCC", "kind": "global" });
         assert!(matches!(serde_json::from_value(label).unwrap(), Edit::Label { kind: LabelKind::Global, .. }));
     }
+}
+
+/// The kind of an item as a heading: "no_connect" is "No connect".
+fn heading(fields: &[(String, String, bool)]) -> String {
+    let kind = fields.iter().find(|f| f.0 == "Kind").map_or("item".into(), |f| f.1.replace('_', " "));
+    kind[..1].to_uppercase() + &kind[1..]
 }

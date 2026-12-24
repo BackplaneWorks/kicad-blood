@@ -198,6 +198,7 @@ pub fn render_properties_panel(
         Some(sel) if sel.selection_count > 1 => {
             format!("Properties · {} selected", sel.selection_count)
         }
+        Some(sel) if sel.title.is_empty() => sel.kind.clone(),
         Some(sel) => format!("{} · {}", sel.kind, sel.title),
         None => "Properties".to_string(),
     };

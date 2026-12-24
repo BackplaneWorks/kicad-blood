@@ -2,7 +2,7 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use super::corners::{Figure, Grip, Left};
-use crate::engine::Drawn;
+use crate::engine::{Drawn, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Shape, XY};
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -166,6 +166,7 @@ pub enum Edit {
     },
     /// Zones without their copper. Boards only.
     Unfill { ids: Vec<u64> },
+    Dimension { layer: String, shape: Box<Dimension> },
     /// Other points for a zone or a drawing, and with `also` a second one like it. Boards only.
     Redraw {
         id: u64,
@@ -235,6 +236,7 @@ pub enum Mode {
     PlaceSymbol(String),
     PlaceFootprint(String),
     Measure,
+    Dimension(Kind),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -372,6 +374,8 @@ pub struct Tools {
     pub layer: String,
     pub graphic_width: f64,
     pub text_height: f64,
+    /// What the next dimension starts with.
+    pub dimensions: dimensions::Style,
     pub rules: RouteRules,
     /// The person chose the sizes, so a net class does not change them.
     pub own_sizes: bool,
@@ -404,6 +408,7 @@ impl Default for Tools {
             layer: "F.Cu".into(),
             graphic_width: 0.1,
             text_height: 1.0,
+            dimensions: Default::default(),
             rules: RouteRules::default(),
             own_sizes: false,
             way: Way::default(),
@@ -891,7 +896,7 @@ impl Tools {
             self.pair_lead = None;
             return self.finish();
         }
-        if clicks > 1 && matches!(self.phase, Phase::Path { .. } | Phase::Routing { .. }) {
+        if clicks > 1 && matches!(self.phase, Phase::Path { .. } | Phase::Routing { .. }) && !matches!(self.mode, Mode::Dimension(_)) {
             // The first click of the two was refused: the route so far stays, and so does the reason.
             if matches!(self.phase, Phase::Routing { .. }) && self.way != Way::Free && self.lead.as_ref().is_some_and(|l| !l.clear) {
                 doc.refuse(BLOCKED);
@@ -1006,6 +1011,21 @@ impl Tools {
                 // A line carries on from its end, as KiCad's does.
                 self.phase = if kind == GraphicKind::Line { Phase::Path { points: vec![at] } } else { Phase::Idle };
                 vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }]
+            }
+            Mode::Dimension(kind) => {
+                let mut points = if let Phase::Path { points } = &self.phase { points.clone() } else { vec![] };
+                // Twice the same point measures nothing.
+                if points.len() == 1 && same(points[0], at) {
+                    return vec![];
+                }
+                if points.len() < if kind.barred() { 2 } else { 1 } {
+                    points.push(at);
+                    self.phase = Phase::Path { points };
+                    return vec![];
+                }
+                let shape = self.dimension(at);
+                self.phase = Phase::Idle;
+                shape.filter(|d| !d.flat()).map(|d| Edit::Dimension { layer: self.layer.clone(), shape: Box::new(d) }).into_iter().collect()
             }
             Mode::Measure => {
                 self.phase = match &self.phase {
@@ -1202,6 +1222,20 @@ impl Tools {
         }
     }
 
+    /// The dimension being drawn, with its next point at `to`.
+    fn dimension(&self, to: XY) -> Option<Dimension> {
+        let (Mode::Dimension(kind), Phase::Path { points }) = (&self.mode, &self.phase) else { return None };
+        let new = self.dimensions.start(*kind, &self.layer, *points.first()?);
+        Some(match points.get(1) {
+            Some(end) => new.drawn(*end, Some(to)),
+            None => new.drawn(to, None),
+        })
+    }
+    /// Whether a click means a point of something drawn rather than the grid.
+    pub fn takes_points(&self) -> bool {
+        let dragged = matches!((&self.phase, &self.figure), (Phase::Shape { .. }, Some((_, d))) if matches!(d.figure, Figure::Dimension(_)));
+        dragged || matches!(self.mode, Mode::Dimension(_) | Mode::Measure)
+    }
     /// Distance and angle for the status bar while measuring.
     pub fn measured(&self) -> Option<(f64, f64)> {
         let (Mode::Measure, Phase::Path { points }) = (&self.mode, &self.phase) else { return None };
@@ -1251,6 +1285,9 @@ impl Tools {
                 if let Some(to) = to {
                     let new = was.figure.moved(*grip, *to);
                     let shade = if new.crosses() || new.flat() { 0xffe14dff } else { (color(&was.layer) & !0xff) | 0xd0 };
+                    if let Figure::Dimension(d) = &new {
+                        out.extend(said(d).map(|s| item(shade, s)));
+                    }
                     out.extend(new.lines().iter().flat_map(|l| run(l, was.width.max(1.5 * hair), shade)));
                 }
                 out.extend(self.handles(to.map(|to| (*grip, to)), 5. * hair));
@@ -1348,6 +1385,11 @@ impl Tools {
                             None => radius,
                         }
                     }
+                    Mode::Dimension(_) => {
+                        let Some(d) = self.dimension(self.cursor) else { return vec![] };
+                        let shapes = if d.flat() { vec![] } else { d.shapes() };
+                        shapes.into_iter().chain(said(&d)).map(|s| item(color(&self.layer), s)).collect()
+                    }
                     Mode::Measure => {
                         if path.len() == 1 {
                             path.push(self.cursor);
@@ -1362,6 +1404,12 @@ impl Tools {
             }
         }
     }
+}
+
+/// Its text while it changes.
+fn said(d: &Dimension) -> Option<Shape> {
+    let w = &d.words;
+    (d.kind != Kind::Center && !d.flat()).then(|| Shape::Text(w.at, w.text.clone(), w.size[1], w.angle))
 }
 
 pub fn shifted(shape: &Shape, [dx, dy]: XY) -> Shape {
