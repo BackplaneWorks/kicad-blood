@@ -183,3 +183,147 @@ test "a Windows path opens, and a Unix name keeps its backslash" {
         assert preload(mut s, r#"boards\a.kicad_pcb"#).is_some()
     }
 }
+
+priv struct V1Got { code: u64, body: Vec<u8> }
+
+priv fn v1_call(mut s: Server, kind: str, body: std.bytes.Bytes) -> V1Got needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+    let a = handle(mut s, request("client", kind, body).view_of(), 0, 0)
+    let b = a.bytes.view_of()
+    let env = part(b, 3)
+    V1Got { code: uint(part(b, 2), 1), body: part(env, 2).to_vec() }
+}
+
+priv fn doc_header(d: Open) -> std.bytes.Bytes {
+    let doc = std.bytes.Bytes.new()
+    put_uint(mut doc, 1, DOC_PCB)
+    put_text(mut doc, 2, d.file)
+    let proj = std.bytes.Bytes.new()
+    put_text(mut proj, 2, d.dir)
+    put_message(mut doc, 5, proj)
+    let h = std.bytes.Bytes.new()
+    put_message(mut h, 1, doc)
+    h
+}
+
+test "BoardText and BoardGraphicShape full IPC CRUD" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let tid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let lid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let rid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let src = r#"(kicad_pcb (version 20261031) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+            (gr_text "OLD" (at 10 20 90) (layer "F.SilkS") (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") (effects (font (face "Lato") (size 1.5 1.5) (thickness 0.2))) (render_cache "OLD" 90 (polygon (pts (xy 10 20) (xy 11 20) (xy 11 21)))))
+            (gr_line (start 0 0) (end 10 0) (stroke (width 0.15) (type solid)) (layer "Edge.Cuts") (uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))
+            (gr_rect (start 1 2) (end 5 6) (stroke (width 0.1) (type dash)) (fill yes) (layer "F.SilkS") (uuid "cccccccc-cccc-4ccc-8ccc-cccccccccccc")))"#
+        std.sys.Fs.write("/gfx.kicad_pcb", std.bytes.of_str(src))?
+        let s = server("")
+        assert preload(mut s, "/gfx.kicad_pcb").is_none()
+
+        // 1. GetItems by KOT_BOARD_TEXT (7)
+        let req_t = std.bytes.Bytes.new()
+        put_message(mut req_t, 1, doc_header(s.docs[0]))
+        put_uint(mut req_t, 2, KOT_BOARD_TEXT)
+        let r_t = v1_call(mut s, "kiapi.common.commands.GetItems", req_t)
+        assert r_t.code == 1
+        let t_items = every(r_t.body, 3)
+        assert t_items.len() == 1
+        let t_any = r_t.body[t_items[0].from..t_items[0].to]
+        assert text(t_any, 1).ends_with(BOARD_TEXT_TYPE)
+        let t_pb = part(t_any, 2)
+        assert text(part(t_pb, 1), 1) == tid
+        assert text(part(t_pb, 2), 5) == "OLD"
+        assert uint(t_pb, 3) == 40 // BL_F_SilkS
+
+        // 2. GetItems by KOT_BOARD_SHAPE (3)
+        let req_s = std.bytes.Bytes.new()
+        put_message(mut req_s, 1, doc_header(s.docs[0]))
+        put_uint(mut req_s, 2, KOT_BOARD_SHAPE)
+        let r_s = v1_call(mut s, "kiapi.common.commands.GetItems", req_s)
+        assert r_s.code == 1
+        assert every(r_s.body, 3).len() == 2
+
+        // 3. GetItemsById for both
+        let req_id = std.bytes.Bytes.new()
+        put_message(mut req_id, 1, doc_header(s.docs[0]))
+        put_id(mut req_id, 2, tid)
+        put_id(mut req_id, 2, lid)
+        let r_id = v1_call(mut s, "kiapi.common.commands.GetItemsById", req_id)
+        assert r_id.code == 1 && every(r_id.body, 3).len() == 2
+
+        // 4. CreateItems: add BoardText + BoardGraphicShape (circle)
+        let new_t = std.bytes.Bytes.new()
+        let nt_txt = std.bytes.Bytes.new()
+        let nt_pos = std.bytes.Bytes.new()
+        put_int(mut nt_pos, 1, 30_000_000); put_int(mut nt_pos, 2, 40_000_000)
+        put_message(mut nt_txt, 2, nt_pos)
+        put_text(mut nt_txt, 5, "HELLO")
+        put_message(mut new_t, 2, nt_txt)
+        put_uint(mut new_t, 3, 40) // F.SilkS
+
+        let new_s = std.bytes.Bytes.new()
+        let ns_shape = std.bytes.Bytes.new()
+        let ns_circ = std.bytes.Bytes.new()
+        let nc_c = std.bytes.Bytes.new(); put_int(mut nc_c, 1, 5_000_000); put_int(mut nc_c, 2, 5_000_000)
+        let nc_r = std.bytes.Bytes.new(); put_int(mut nc_r, 1, 8_000_000); put_int(mut nc_r, 2, 5_000_000)
+        put_message(mut ns_circ, 1, nc_c); put_message(mut ns_circ, 2, nc_r)
+        put_message(mut ns_shape, 7, ns_circ)
+        put_message(mut new_s, 1, ns_shape)
+        put_uint(mut new_s, 2, 47) // Edge.Cuts
+        put_id(mut new_s, 4, "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+
+        let req_c = std.bytes.Bytes.new()
+        put_message(mut req_c, 1, doc_header(s.docs[0]))
+        put_any(mut req_c, 2, BOARD_TEXT_TYPE, new_t.view_of())
+        put_any(mut req_c, 2, BOARD_SHAPE_TYPE, new_s.view_of())
+        let r_c = v1_call(mut s, "kiapi.common.commands.CreateItems", req_c)
+        assert r_c.code == 1
+        let c_rows = every(r_c.body, 3)
+        assert c_rows.len() == 2
+        let row0 = r_c.body[c_rows[0].from..c_rows[0].to]
+        let row1 = r_c.body[c_rows[1].from..c_rows[1].to]
+        assert uint(part(row0, 1), 1) == 1 && uint(part(row1, 1), 1) == 1
+        let created_tid = text(part(part(part(row0, 2), 2), 1), 1)
+        let created_sid = text(part(part(part(row1, 2), 2), 4), 1)
+        assert kicad_doc.valid_uuid(created_tid) && kicad_doc.valid_uuid(created_sid)
+
+        // 5. UpdateItems on existing BoardText (verifying render_cache is dropped!) + BoardGraphicShape
+        let upd_t = std.bytes.Bytes.new()
+        put_id(mut upd_t, 1, tid)
+        let ut_txt = std.bytes.Bytes.new()
+        let ut_pos = std.bytes.Bytes.new()
+        put_int(mut ut_pos, 1, 15_000_000); put_int(mut ut_pos, 2, 25_000_000)
+        put_message(mut ut_txt, 2, ut_pos)
+        put_text(mut ut_txt, 5, "NEW")
+        put_message(mut upd_t, 2, ut_txt)
+        put_uint(mut upd_t, 3, 40)
+
+        let upd_s = std.bytes.Bytes.new()
+        let us_shape = std.bytes.Bytes.new()
+        let us_seg = std.bytes.Bytes.new()
+        let us_a = std.bytes.Bytes.new(); put_int(mut us_a, 1, 2_000_000); put_int(mut us_a, 2, 3_000_000)
+        let us_b = std.bytes.Bytes.new(); put_int(mut us_b, 1, 12_000_000); put_int(mut us_b, 2, 3_000_000)
+        put_message(mut us_seg, 1, us_a); put_message(mut us_seg, 2, us_b)
+        put_message(mut us_shape, 4, us_seg)
+        put_message(mut upd_s, 1, us_shape)
+        put_uint(mut upd_s, 2, 47)
+        put_id(mut upd_s, 4, lid)
+
+        let req_u = std.bytes.Bytes.new()
+        put_message(mut req_u, 1, doc_header(s.docs[0]))
+        put_any(mut req_u, 2, BOARD_TEXT_TYPE, upd_t.view_of())
+        put_any(mut req_u, 2, BOARD_SHAPE_TYPE, upd_s.view_of())
+        let r_u = v1_call(mut s, "kiapi.common.commands.UpdateItems", req_u)
+        assert r_u.code == 1
+        let updated_raw = seen_by(s.docs[0], "", tid) ?? ""
+        assert updated_raw.contains("\"NEW\"") && !updated_raw.contains("render_cache")
+
+        // 6. DeleteItems on created items
+        let req_d = std.bytes.Bytes.new()
+        put_message(mut req_d, 1, doc_header(s.docs[0]))
+        put_id(mut req_d, 2, created_tid)
+        put_id(mut req_d, 2, created_sid)
+        let r_d = v1_call(mut s, "kiapi.common.commands.DeleteItems", req_d)
+        assert r_d.code == 1
+        assert seen_by(s.docs[0], "", created_tid).is_none()
+        assert seen_by(s.docs[0], "", created_sid).is_none()
+    }
+}

@@ -643,3 +643,56 @@ pub fn open_parsed_board(move text: str,move nodes: Vec<kicad_sexpr.Node>) -> Op
     }
     OpenBoard { source:move source,routing:snapshot(move built.board) }
 }
+
+/// Geometry-only replacement of a committed straight segment in nm.
+/// The caller verifies that net, layers and all other fields are unchanged.
+pub struct TrackEdit {
+    pub item: u64,
+    pub uuid: str,
+    pub start: pcbnew.geom.P,
+    pub end: pcbnew.geom.P,
+    pub width: i64,
+}
+
+/// Validate the entire batch before moving any points. A false result
+/// leaves the snapshot on its previous revision. Reopen from the document
+/// if the edit needs new item slots or a different primitive layout.
+pub fn reshape_tracks(mut snap: Snapshot, changes: [TrackEdit]) -> bool {
+    let seen: Set<u64> = Set.new()
+    let slots: Vec<u64> = []
+    for c in changes {
+        if !seen.insert(c.item) || c.uuid.is_empty() || c.width <= 0 || c.width > 1000000000 || c.start == c.end { return false }
+        let .Some(it) = snap.board.items.get_view(c.item) else { return false }
+        if it.kind != .Track || it.uuid != c.uuid || it.shapes.len() != 1 { return false }
+        let span = it.shapes[0].span
+        if span.len != 1 || snap.board.geo.prims[span.first].len != 2 { return false }
+        let r = c.width/2
+        for p in [c.start,c.end] {
+            if p.x < -2147483648+r || p.x > 2147483647-r || p.y < -2147483648+r || p.y > 2147483647-r { return false }
+        }
+        slots.push(c.item)
+    }
+    if slots.is_empty() { return true }
+    for c in changes {
+        let i = c.item
+        let k = snap.board.items[i].shapes[0].span.first
+        let at = snap.board.geo.prims[k].first
+        let r = c.width/2
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),c.start,r),c.end,r)
+        snap.board.geo.pts[at] = c.start
+        snap.board.geo.pts[at+1] = c.end
+        snap.board.geo.prims[k].r = r
+        snap.board.geo.prims[k].bb = bb
+        snap.board.items[i].at = c.start
+        snap.board.items[i].end = c.end
+        snap.board.items[i].mid = pcbnew.geom.mid(c.start,c.end)
+        snap.board.items[i].width = c.width
+        snap.board.items[i].shapes[0].size = c.width
+        snap.board.items[i].bb = bb
+    }
+    if snap.limits.copper >= 0 { let _ = update_slots(mut snap.index,snap.board,slots,[]) }
+    if !snap.local_index.is_empty() { let _ = update_slots(mut snap.local_index[0],snap.board,slots,[]) }
+    // Spatial predicates and fromTo paths can depend on the previous shape.
+    snap.configured.clear()
+    true
+}
