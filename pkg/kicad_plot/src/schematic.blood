@@ -11,8 +11,8 @@ pub struct Plotted {
     pub below: str
     /// The sheet's own name.
     pub name: str
-    /// Index of the sheet above, or this one for a top-level sheet.
-    pub parent: u64
+    /// The title of the page of the sheet above, or this one's own for a top-level sheet.
+    pub above: str
     pub number: str
     pub canvas: Canvas
     /// Page size in mils.
@@ -52,6 +52,12 @@ pub struct SchematicOptions {
     pub world: World = World {}
     /// Draw nothing and only say in which order the symbols of each file come.
     pub order: bool = false
+    /// The numbers of the pages to draw, or none for all.
+    pub pages: Vec<str> = []
+    /// Black on white, without most fills.
+    pub mono: bool = false
+    /// The colours to use, or the ones every schematic has.
+    pub theme: Option<Theme> = .None
 }
 
 /// The ids of the symbols in every file of a schematic, in the order KiCad's tree gives them once it is open and
@@ -102,39 +108,6 @@ fn written_by(text: str) -> u64 {
         i += 1
     }
     n
-}
-
-struct Theme {
-    page: Color
-    bus: Color
-    wire: Color
-    junction: Color
-    no_connect: Color
-    notes: Color
-    label: Color
-    hier: Color
-    global: Color
-    class_flag: Color
-    rule_area: Color
-    sheet: Color
-    sheet_name: Color
-    sheet_file: Color
-    sheet_label: Color
-    field: Color
-    reference: Color
-    value: Color
-    frame: Color
-    dnp: Color
-}
-
-fn theme() -> Theme {
-    Theme {
-        page: rgb(245, 244, 239), bus: rgb(0, 0, 132), wire: rgb(0, 150, 0), junction: rgb(0, 150, 0)
-        no_connect: rgb(0, 0, 132), notes: rgb(0, 0, 194), label: rgb(15, 15, 15), hier: rgb(114, 86, 0), global: rgb(132, 0, 0), class_flag: rgb(72, 72, 72), rule_area: rgb(255, 0, 0)
-        sheet: rgb(132, 0, 0), sheet_name: rgb(0, 100, 100), sheet_file: rgb(114, 86, 0), sheet_label: rgb(0, 100, 100)
-        field: rgb(132, 0, 132), reference: rgb(0, 100, 100), value: rgb(0, 100, 100), frame: rgb(132, 0, 0)
-        dnp: rgba(220, 9, 13, 0.85)
-    }
 }
 
 /// A field of a symbol or sheet, ready to draw.
@@ -1002,13 +975,14 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
 }
 
 fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model, back: bool) fails { Unsupported } {
+    if back && p.look.mono { return }
     let at = point(x, "at")
     let far = plus(at, point(x, "size"))
     let s = stroke_of(x)
     let dnp = x.value("dnp", 0) == "yes"
     let edge = s.color ?? p.t.sheet
     let fill: Option<Color> = if x.find("fill") is .Some(f) { color_of(f) } else { .None }
-    let inside = fill ?? rgba(255, 255, 255, 0.0)
+    let inside = fill ?? p.t.sheet_fill
     if dnp { edge = faded(edge, inside) }
     p.dim = dnp
     let width = if s.width == 0 { p.look.line } else { high(s.width, THIN) }
@@ -1042,7 +1016,7 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
         n += 1
         let color = if name == "Sheetname" || name == "Sheet name" { p.t.sheet_name } else if name == "Sheetfile" || name == "Sheet file" {
             p.t.sheet_file
-        } else { p.t.field }
+        } else { p.t.sheet_field }
         let title = if name == "Sheet name" { "Sheetname" } else if name == "Sheet file" { "Sheetfile" } else { name.clone() }
         if title == "Sheetname" || title == "Sheetfile" { shown = shown.trim().clone() }
         if p.popups { facts.push("!$title = $shown") }
@@ -1359,6 +1333,7 @@ fn Plotter.rule(mut p: Plotter, a: P, b: P, s: Stroke) {
 
 /// SCH_RULE_AREA::Plot.
 fn Plotter.rule_area(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupported } {
+    if back && p.look.mono { return }
     let .Some(line) = x.find("polyline") else { return }
     let .Some(f) = read_figure(line, false, p.version)? else { return }
     if f.pts.is_empty() { return }
@@ -1918,10 +1893,10 @@ fn plot_model(
     path: str, stem: str, pro: str, options: SchematicOptions, move settings: eeschema.erc.Settings, move drawing: Drawing, made: Map<str, str>
     world: World, model: eeschema.erc.Model, only: Set<str>, mut font: Font
 ) -> Vec<Plotted> needs { std.sys.Fs } fails { Unsupported } {
-    let theme_now = theme()
+    let theme_now = options.theme ?? theme()
     let look = Look {
-        page: theme_now.page, device: rgb(132, 0, 0), body: rgb(255, 255, 194), pin: rgb(132, 0, 0), pin_name: rgb(0, 100, 100)
-        pin_number: rgb(169, 0, 0), line: if options.zero_pen { 0 } else { high(drawing.line, THIN) }, pin_symbol: drawing.pin_symbol
+        page: theme_now.page, device: theme_now.device, body: theme_now.body, pin: theme_now.pin, pin_name: theme_now.pin_name
+        pin_number: theme_now.pin_number, mono: options.mono, line: if options.zero_pen { 0 } else { high(drawing.line, THIN) }, pin_symbol: drawing.pin_symbol
         text_gap: near(24.0 * drawing.text_offset) * 254
     }
     let given = flagged(model)
@@ -1978,8 +1953,6 @@ fn plot_model(
     let dir = std.path.parent(path) catch { _ => "." }
     let frame: Option<kicad_sexpr.Tree> = if options.frame { .Some(frame_sheet(settings.drawing_sheet, root, dir, options.vars)?) } else { .None }
     let order = sheet_order(model)
-    let place: Map<u64, u64> = Map.new()
-    for k in 0..order.len() { place.insert(order[k], k) }
     // A file that several pages show is taken apart once.
     let shows: Map<str, u64> = Map.new()
     for s in model.sheets { shows.insert(s.file.clone(), (shows.lookup(s.file) ?? 0) + 1) }
@@ -1987,6 +1960,10 @@ fn plot_model(
     for i in order {
         let text = made.lookup(model.sheets[i].file) ?? (std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } })
         let file = model.sheets[i].file.clone()
+        let shown = options.pages.is_empty() || options.pages.contains(model.sheets[i].page)
+        // The first page of a file settles the order of its items, shown or not.
+        let settles = !shown && p.held.lookup(file).is_none() && model.sheets.any({ s => s.file == file && options.pages.contains(s.page) })
+        if !shown && !settles && !text.contains("(face ") { continue }
         // A file that names fonts counts for the ones after it.
         if options.order && !only.is_empty() && !only.contains(file) && !text.contains("(face ") { continue }
         let kept = apart.lookup(file)
@@ -2006,6 +1983,7 @@ fn plot_model(
             if text.contains("(face ") { p.font.learn(t, places) }
             if frame is .Some(wks) { p.font.learn(wks, places) }
         }
+        if !shown && !settles { continue }
         let (paper, w, h) = paper_size(t)?
         p.version = number(t.value("version", 0)).to_u64()
         p.sheet = i
@@ -2023,7 +2001,7 @@ fn plot_model(
         p.c = Canvas.new(10000.0)
         p.c.dash_ratio = dash_ratio
         p.c.gap_ratio = gap_ratio
-        if options.background {
+        if options.background && !options.mono {
             p.c.pen.color = p.t.page
             p.c.rect(P { x: 0, y: 0 }, P { x: near(w * 254.0), y: near(h * 254.0) }, true, 1)
         }
@@ -2038,13 +2016,22 @@ fn plot_model(
         if frame is .Some(wks) { plot_sheet(mut p.c, mut p.font, wks, facts, p.t.frame, p.look.line, 254.0)? }
         facts.file = p.root_name.clone()
         p.about = .Some(facts)
+        if !shown {
+            let fresh = p.loaded(t, model)?
+            p.held.insert(p.file.clone(), p.sheets.len())
+            p.sheets.push(fresh)
+            continue
+        }
         let symbols: Vec<str> = []
         if !options.order { p.page(t, model)? } else if p.held.lookup(p.file).is_none() {
             symbols = p.loaded(t, model)?.symbols()
             p.held.insert(p.file.clone(), 0)
         }
-        let up = model.sheets[i].parent
+        if options.mono { p.c.without_colors() }
         let steps = step_names(model, i)
+        let up = if model.sheets[i].parent < model.sheets.len() { model.sheets[i].parent } else { i }
+        let over = step_names(model, up)
+        let above = page_title(if over.len() > 0 { over[over.len() - 1].clone() } else { top_name(model, up, settings, stem, drawing_named) }, model.sheets[up].page)
         let heading = Heading {
             title: if p.about is .Some(k) { expand(model.sheets[0].title_block.title, k, 0) } else { "" }, author: settings.text_vars.lookup("AUTHOR") ?? ""
             subject: settings.text_vars.lookup("SUBJECT") ?? ""
@@ -2062,7 +2049,7 @@ fn plot_model(
         if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
         out.push(Plotted {
             path: shown_path(model, i), root: root_file, below, name: if steps.len() > 0 { steps[steps.len() - 1].clone() } else { top_name(model, i, settings, stem, drawing_named) }
-            parent: place.lookup(if up < model.sheets.len() { up } else { i }) ?? 0, number: model.sheets[i].page.clone()
+            above, number: model.sheets[i].page.clone()
             canvas: std.mem.replace(mut p.c, Canvas.new(10000.0)), w, h, line: drawing_line, title: heading, file: model.sheets[i].file.clone(), symbols
         })
     }
