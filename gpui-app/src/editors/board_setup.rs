@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::sexpr::{self, Sexpr, atom, list, quote};
-use crate::engine::{Document, dimensions, persist};
+use crate::engine::{Document, dimensions, persist, teardrops};
 
 mod text_box;
 mod view;
@@ -21,13 +21,14 @@ pub enum Tab {
     Classes,
     Sizes,
     Dimensions,
+    Teardrops,
     Severity,
     Rules,
 }
 impl Tab {
-    pub const ALL: [Self; 8] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Dimensions, Self::Severity, Self::Rules];
+    pub const ALL: [Self; 9] = [Self::Stackup, Self::Layers, Self::Limits, Self::Classes, Self::Sizes, Self::Dimensions, Self::Teardrops, Self::Severity, Self::Rules];
     pub fn label(self) -> &'static str {
-        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Dimensions", "Violation Severity", "Custom Rules"][self as usize]
+        ["Stackup", "Layers", "Constraints", "Net Classes", "Tracks & Vias", "Dimensions", "Teardrops", "Violation Severity", "Custom Rules"][self as usize]
     }
 }
 
@@ -46,6 +47,8 @@ pub enum Table {
     Erc,
     /// The layers themselves, with their names.
     Name,
+    /// Teardrops of each kind.
+    Drop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +80,8 @@ pub enum Kind {
     Length,
     Count,
     Number,
+    /// A share, stored as a part of one.
+    Percent,
     Text,
     /// A click takes the next of these.
     Choice(&'static [&'static str]),
@@ -118,6 +123,17 @@ const CLASS: &[Column] = &[
     col("microvia_drill", "uVia hole", Size),
     col("diff_pair_width", "Pair width", Size),
     col("diff_pair_gap", "Pair gap", Size),
+];
+const DROP: &[Column] = &[
+    col("", "For", Text),
+    col("length", "Best length", Percent),
+    col("longest", "Max. length", Length),
+    col("width", "Best width", Percent),
+    col("widest", "Max. width", Length),
+    col("limit", "Track limit", Percent),
+    col("two_tracks", "Two tracks", YES),
+    col("prefer_zone", "Prefer zone", YES),
+    col("curved", "Curved", YES),
 ];
 const PATTERN: &[Column] = &[col("pattern", "Nets named", Text), col("netclass", "Net class", Text)];
 const TRACK: &[Column] = &[col("", "Track width", Size)];
@@ -180,6 +196,7 @@ impl Table {
             Self::Via => VIA,
             Self::Pair => PAIR,
             Self::Name => NAME,
+            Self::Drop => DROP,
             Self::Drc | Self::Erc => &[],
         }
     }
@@ -197,7 +214,7 @@ impl Table {
             Self::Erc => "/erc/rule_severities",
             Self::Dimension => "/board/design_settings/defaults",
             Self::Limit => "/board/design_settings/rules",
-            Self::Layer | Self::Board | Self::Name => "",
+            Self::Layer | Self::Board | Self::Name | Self::Drop => "",
         }
     }
     /// The first entry of the size lists stands for "from the net class" and is not shown.
@@ -336,6 +353,7 @@ impl BoardSetup {
             Table::Board => if self.has_stackup() { BOARD.len() } else { 0 },
             Table::Name => self.part("layers").items().len() - 1,
             Table::Limit => LIMIT.len(),
+            Table::Drop => teardrops::TARGETS.len(),
             Table::Dimension => DIMENSION.len(),
             Table::Drc => self.checks[0].len(),
             Table::Erc => self.checks[1].len(),
@@ -353,7 +371,7 @@ impl BoardSetup {
     }
     fn json_at(&self, Cell(table, row, column): Cell) -> Option<&Value> {
         match table {
-            Table::Layer | Table::Board | Table::Name => None,
+            Table::Layer | Table::Board | Table::Name | Table::Drop => None,
             Table::Limit => self.project.pointer(&Self::limit_path(LIMIT[row].key)),
             Table::Drc | Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
             Table::Track => self.entries(table).get(row + 1),
@@ -376,6 +394,25 @@ impl BoardSetup {
                 "dimensions/arrow_length" => plain(style.arrow),
                 "dimensions/extension_offset" => plain(style.gap),
                 _ => return None,
+            });
+        }
+        if let Table::Drop = cell.0 {
+            if cell.2 > 0 && !self.open_to(cell) {
+                return None;
+            }
+            let style = teardrops::Style::of_project(&self.project, cell.1);
+            let flag = |on| if on { "yes" } else { "no" }.to_owned();
+            let share = |v: f64| plain((v * 1e8).round() / 1e6);
+            return Some(match DROP[cell.2].key {
+                "length" => share(style.length),
+                "longest" => plain(style.longest),
+                "width" => share(style.width),
+                "widest" => plain(style.widest),
+                "limit" => share(style.limit),
+                "two_tracks" => flag(style.two_tracks),
+                "prefer_zone" => flag(style.prefer_zone),
+                "curved" => flag(style.curved),
+                _ => teardrops::TARGETS[cell.1].1.into(),
             });
         }
         if let Table::Name = cell.0 {
@@ -405,6 +442,8 @@ impl BoardSetup {
             // KiCad finds the default class by its name.
             Cell(Table::Class, row, 0) => !self.is_default(row),
             Cell(Table::Layer, ..) => self.layer_has(cell),
+            // A track's have no zone to prefer, and a fillet has one stem.
+            Cell(Table::Drop, row, column) => !matches!((row, DROP[column].key), (_, "") | (teardrops::TRACK.., "prefer_zone") | (teardrops::JUNCTION, "two_tracks")),
             Cell(Table::Name, row, column) => column == 2 || column == 1 && self.text(Cell(Table::Name, row, 0)).ends_with(".Cu"),
             _ => true,
         }
@@ -434,6 +473,9 @@ impl BoardSetup {
         };
         if table == Table::Name {
             return self.name_layer(row, column, value);
+        }
+        if table == Table::Drop {
+            return self.set_teardrop(row, DROP[column].key, &value.unwrap_or_default());
         }
         if matches!(table, Table::Layer | Table::Board) {
             return self.set_layer_value(cell, value);
@@ -488,6 +530,28 @@ impl BoardSetup {
         }
         Ok(())
     }
+    fn set_teardrop(&mut self, target: usize, key: &str, value: &str) -> Result<(), String> {
+        let mut style = teardrops::Style::of_project(&self.project, target);
+        let figure = value.parse::<f64>().unwrap_or(0.);
+        // KiCad's own limits for these fields.
+        let share = |least: f64, most: f64| {
+            if (least..=most).contains(&figure) { Ok((figure * 1e6).round() / 1e8) } else { Err(format!("This is from {least} to {most} %")) }
+        };
+        let junction = target == teardrops::JUNCTION;
+        match key {
+            "length" => style.length = if junction { share(10., 500.) } else { share(20., 100.) }?,
+            "longest" => style.longest = figure,
+            "width" => style.width = if junction { share(100., 1000.) } else { share(60., 100.) }?,
+            "widest" => style.widest = figure,
+            "limit" => style.limit = if junction { share(10., 200.) } else { share(0., 100.) }?,
+            "two_tracks" => style.two_tracks = value == "yes",
+            "prefer_zone" => style.prefer_zone = value == "yes",
+            "curved" => style.curved = value == "yes",
+            _ => return Err("This cannot be changed".into()),
+        }
+        style.put_in_project(&mut self.project, target);
+        Ok(())
+    }
     /// In mm for lengths. A unit may be written behind the figure.
     fn number(&self, typed: &str, kind: Kind) -> Result<f64, String> {
         let length = matches!(kind, Size | Length);
@@ -496,6 +560,7 @@ impl BoardSetup {
         let unit = units.iter().find_map(|(u, k)| lower.strip_suffix(u).map(|n| (n.trim_end(), *k)));
         let (figure, scale) = match unit {
             Some(found) if length => found,
+            _ if kind == Percent => (lower.trim_end_matches('%').trim_end(), 1.),
             _ => (lower.as_str(), if length && self.mils { 0.0254 } else { 1. }),
         };
         // A decimal comma.
@@ -1041,6 +1106,19 @@ impl BoardSetup {
         }
         Ok(!changed.is_empty())
     }
+}
+
+/// The project beside a board as it is, or an empty one.
+pub(super) fn project_of(board: &Path) -> Result<Value, String> {
+    let file = Source::open(board.with_extension("kicad_pro"))?;
+    file.read.as_ref().map_or(Ok(json!({})), |b| serde_json::from_slice(b).map_err(|e| format!("{}: {e}", name(&file.path))))
+}
+/// Changes the project beside a board. A file that would stay the same is left alone.
+pub(super) fn change_project(board: &Path, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let was = project_of(board)?;
+    let mut new = was.clone();
+    change(&mut new);
+    if new == was { Ok(()) } else { Source::open(board.with_extension("kicad_pro"))?.write(project_text(&new)?) }
 }
 
 /// The sizes the board offers for a setting of the routing tools: a width, a via with its hole, a

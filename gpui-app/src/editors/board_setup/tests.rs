@@ -244,3 +244,26 @@ fn dimension_defaults_round_trip_as_indices_flags_and_nanometres() {
     assert_eq!(reopened.text(cell(6)), "60");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn teardrops_have_kicads_limits_and_stay_shares_in_the_project() {
+    let (dir, mut doc, mut s) = board(project());
+    let cell = |row, key| Cell(Table::Drop, row, DROP.iter().position(|c| c.key == key).unwrap());
+    assert_eq!((s.text(cell(0, "length")), s.text(cell(3, "width"))), ("50".into(), "300".into()));
+    assert_eq!(put(&mut s, &mut doc, cell(0, "length"), "45 %"), None);
+    assert_eq!(put(&mut s, &mut doc, cell(3, "width"), "250"), None);
+    assert_eq!(put(&mut s, &mut doc, cell(1, "longest"), "20 mil"), None);
+    for bad in ["19", "101", "-1", ""] {
+        assert!(put(&mut s, &mut doc, cell(0, "length"), bad).is_some(), "{bad}");
+    }
+    s.act(Action::Edit(cell(2, "curved")), &mut doc);
+    // A track has no zone to prefer.
+    assert!(!s.open_to(cell(2, "prefer_zone")) && s.text(cell(2, "prefer_zone")).is_empty());
+    s.act(Action::Save, &mut doc);
+    assert_eq!(s.error, None);
+    let saved = project_of(&dir.join("a.kicad_pcb")).unwrap();
+    let of = |i| teardrops::Style::of_project(&saved, i);
+    assert_eq!((of(0).length, of(3).width, of(1).longest, of(2).curved), (0.45, 2.5, 0.508, true));
+    assert_eq!(saved["net_settings"], project()["net_settings"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

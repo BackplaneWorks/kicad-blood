@@ -8,6 +8,15 @@ from interchange_diff import ORACLE, export, leftovers, odb
 from odb_archive import feature_ids
 
 
+# Circles stay arcs and footprint edges join board edges. The last three fixtures
+# have clipped or incomplete contours, where KiCad suppresses the route.
+ROUT_ARCS = {
+    "api_kitchen_sink": 2, "issue24312": 6, "odb_circles": 1,
+    "tinytapeout-demo": 12, "fw16_MCIO8i": 36, "issue8909": 18, "issue24885": 0,
+    "edgecuts-circles-only": 0, "constraints": 0,
+}
+
+
 def check(cli, board, legacy=False):
     with tempfile.TemporaryDirectory(dir=os.getenv("BP_TMP")) as directory:
         ref, tree = Path(directory, "ref"), Path(directory, "native")
@@ -99,6 +108,8 @@ def check(cli, board, legacy=False):
             keys.append("eda packages")
             assert want["b.cu: surface"] and want["b.mask: surface"]
             feature_ids(tree)
+        elif board.stem in ROUT_ARCS and board.stem != "constraints":
+            keys = []
         else:
             keys = sorted(k for k in want.keys() | got.keys() if k.startswith("f.fab: "))
             assert want["f.fab: line"]
@@ -109,6 +120,10 @@ def check(cli, board, legacy=False):
                 assert want["f.mask: surface"] and want["f.mask: line"]
             if board.stem == "constraints":
                 keys.append("misc/metadata.xml")
+        if board.stem in ROUT_ARCS:
+            assert len(want["rout: arc"]) == ROUT_ARCS[board.stem]
+            assert want["profile: surface"]
+            keys.extend(["rout: header", "rout: line", "rout: arc", "profile: surface"])
         for key in keys:
             missing, extra, a, b = leftovers(want[key], got[key])
             assert not (missing or extra), (board.name, key, missing, extra, a, b)
@@ -119,6 +134,7 @@ if __name__ == "__main__":
     demos = Path(os.getenv("KICAD_DEMOS", ".ref/Backplane_KiCad/demos"))
     check(sys.argv[1], demos.parent / "qa/data/cli/artwork_generation_regressions/ZoneFill-4.0.7.kicad_pcb", True)
     check(sys.argv[1], demos / "complex_hierarchy/complex_hierarchy.kicad_pcb")
+    check(sys.argv[1], demos / "tiny_tapeout/tinytapeout-demo.kicad_pcb")
     check(sys.argv[1], demos / "constraints/constraints.kicad_pcb")
     check(sys.argv[1], demos / "stickhub/StickHub.kicad_pcb")
     for name in ("issue24875", "issue24875_capstraight", "issue24875_fullround"):
@@ -130,6 +146,9 @@ if __name__ == "__main__":
         check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
     check(sys.argv[1], demos.parent / "qa/data/pcbnew/issue24690/soldermask_shape.kicad_pcb")
     check(sys.argv[1], demos.parent / "qa/data/pcbnew/issue24772/fw16_MCIO8i.kicad_pcb")
+    for name in ("issue24312/issue24312", "issue25089/odb_circles", "issue8909",
+                 "issue24885/issue24885", "ipc2581/edgecuts-circles-only"):
+        check(sys.argv[1], demos.parent / "qa/data/pcbnew" / (name + ".kicad_pcb"))
     jetson = demos / "jetson-agx-thor-baseboard/jetson-agx-thor-baseboard.kicad_pcb"
     if jetson.is_file():
         check(sys.argv[1], jetson)

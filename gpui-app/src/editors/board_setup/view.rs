@@ -460,6 +460,14 @@ pub fn render(s: &BoardSetup, theme: &Theme, on: &SetupCallback, window: &mut Wi
                     .child(pen.hint("Defaults for new dimensions. Use Edit Text & Graphics Properties to update existing dimensions."))
                     .child(pen.list(s, Table::Dimension, 210.))
                     .child(pen.hint("Existing dimensions keep their arrow lengths and extension offsets.")),
+                Tab::Teardrops => {
+                    let rows: Vec<usize> = (0..s.rows(Table::Drop)).collect();
+                    let widths = [Some(150.), Some(92.), Some(92.), Some(92.), Some(92.), Some(92.), Some(84.), Some(90.), Some(70.)];
+                    div()
+                        .child(pen.hint("What new teardrops of pads and vias start with, in % of the pad's smaller side or the via. Edit Teardrops adds them, and existing ones keep what they have."))
+                        .child(pen.grid(s, Table::Drop, &rows, &widths, |_| vec![]))
+                        .child(pen.hint("Those of tracks always follow this page, in % of the wider track: they change with the next zone fill. Edit Teardrops switches them on."))
+                }
                 _ => pen.severity(s),
             };
             div().flex_1().min_h_0().flex().flex_col().child(div().id(("setup-page", tab as usize)).flex_1().min_h_0().overflow_y_scroll().child(inside.pb_2()))
