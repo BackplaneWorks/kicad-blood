@@ -181,7 +181,11 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_preset(ThemePreset::BackplaneDark)
+        Self::from_preset(match std::env::var("KICAD_BLOOD_THEME").as_deref() {
+            Ok("light") => ThemePreset::BackplaneLight,
+            Ok("kicad-dark") => ThemePreset::KicadDefaultDark,
+            _ => ThemePreset::BackplaneDark,
+        })
     }
 }
 
