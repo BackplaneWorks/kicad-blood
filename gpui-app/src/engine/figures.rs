@@ -1,5 +1,6 @@
 //! The points of a zone or a drawing on a board, read from the item and put back into it.
 use super::board_edits::Batch;
+use super::dimensions::Dimension;
 use super::*;
 use crate::editors::{
     corners::Figure,
@@ -36,6 +37,7 @@ fn corners(n: &Sexpr) -> Option<Vec<XY>> {
 }
 fn figure(n: &Sexpr) -> Option<Figure> {
     Some(match n.key() {
+        "dimension" => Figure::Dimension(Box::new(Dimension::read(n)?)),
         "gr_line" => Figure::Line(n.xy("start")?, n.xy("end")?),
         "gr_rect" => Figure::Rect(n.xy("start")?, n.xy("end")?),
         "gr_circle" => Figure::Circle(n.xy("center")?, n.xy("end")?),
@@ -54,6 +56,10 @@ fn pts(v: &[XY]) -> Sexpr {
 }
 /// The item with these points. It keeps what kind it is.
 fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
+    if let ("dimension", Figure::Dimension(d)) = (n.key(), figure) {
+        d.write(n);
+        return Ok(());
+    }
     let kind = n.key().to_owned();
     let mut set = |key: &str, p: &XY| n.set(list(key, p.map(num)));
     match (kind.as_str(), figure) {
@@ -84,6 +90,10 @@ fn put(n: &mut Sexpr, figure: &Figure) -> R<()> {
 }
 
 impl Doc {
+    pub(super) fn read_dimensions(&self) -> HashMap<u64, Dimension> {
+        let all = self.items.iter().zip(&self.ids).filter(|(t, _)| self.kind == KB_DOC_BOARD && t.kind == KB_ITEM_DIMENSION);
+        all.filter_map(|(t, id)| Some((*id, Dimension::read(&self.expression(*t).ok()?)?))).collect()
+    }
     /// The zones, without the teardrops, which KiCad looks after.
     pub(super) fn zones(&self) -> R<Vec<ZoneLine>> {
         let mut out = vec![];

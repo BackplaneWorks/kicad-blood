@@ -5,6 +5,8 @@ use std::f64::consts::{PI, TAU};
 
 #[path = "drawing_dxf_binary.rs"]
 mod binary;
+#[path = "drawing_hatch.rs"]
+mod hatch;
 
 type Pair<'a> = (i32, &'a str);
 /// Blocks may hold blocks, and a small file may ask for a great many.
@@ -263,6 +265,10 @@ impl Making<'_, '_> {
                 let turn = (turn > 1e-9 && turn < TAU - 1e-9).then_some((a, turn));
                 round(place(d, 10), m, [-m[1] * k, m[0] * k], turn, &map).into_iter().for_each(|s| put(self.out, s, width));
             }
+            "HATCH" => match hatch::solid(d, &flat) {
+                Ok(shape) => self.out.pieces.push(Piece { shape, width: Some(0.), filled: true, layer: layer.to_owned(), line_colour: None, fill_colour: None }),
+                Err(reason) => *self.out.left_out.entry(reason.into()).or_default() += 1,
+            },
             "LWPOLYLINE" => {
                 let mut corners: Vec<(XY, f64, f64)> = vec![];
                 let all = number(d, 43).unwrap_or(0.);
@@ -372,20 +378,24 @@ impl Making<'_, '_> {
         for i in 0..if closed && n > 1 { n } else { n.saturating_sub(1) } {
             let ((a, bulge, wide), (b, ..)) = (corners[i], corners[(i + 1) % n]);
             let width = (wide > 0.).then(|| wide * map.grown());
-            let long = far(a, b);
-            // The bulge is the height of the arc over half its chord, to the right of the way.
-            if (bulge * long / 2. * map.grown()).abs() < 1e-4 {
-                put(self.out, Shape::Bit(Bit::Line(map.at(a), map.at(b))), width);
-                continue;
-            }
-            let half = mix(a, b, 0.5);
-            let top = [half[0] + (b[1] - a[1]) / 2. * bulge, half[1] - (b[0] - a[0]) / 2. * bulge];
-            if map.even().is_some() {
-                put(self.out, Shape::Bit(Bit::Arc(map.at(a), map.at(top), map.at(b))), width);
-            } else {
-                curves(a, top, b).iter().for_each(|c| put(self.out, Shape::Bit(c.map(|p| map.at(p))), width));
-            }
+            segment(a, b, bulge, map, |bit| put(self.out, Shape::Bit(bit), width));
         }
+    }
+}
+
+fn segment(a: XY, b: XY, bulge: f64, map: &Map, mut emit: impl FnMut(Bit)) {
+    let long = far(a, b);
+    // The bulge is the height of the arc over half its chord, to the right of the way.
+    if (bulge * long / 2. * map.grown()).abs() < 1e-4 {
+        emit(Bit::Line(map.at(a), map.at(b)));
+        return;
+    }
+    let half = mix(a, b, 0.5);
+    let top = [half[0] + (b[1] - a[1]) / 2. * bulge, half[1] - (b[0] - a[0]) / 2. * bulge];
+    if map.even().is_some() {
+        emit(Bit::Arc(map.at(a), map.at(top), map.at(b)));
+    } else {
+        curves(a, top, b).iter().for_each(|c| emit(c.map(|p| map.at(p))));
     }
 }
 

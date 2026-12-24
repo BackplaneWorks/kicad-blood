@@ -100,6 +100,7 @@ pub enum ToolKind {
     PlaceText,
     Duplicate,
     Properties,
+    Dimension,
     Measure,
 }
 
@@ -128,6 +129,7 @@ impl ToolKind {
             Self::Duplicate => Icon::Duplicate,
             Self::Properties => Icon::Properties,
             Self::DrawGraphic => Icon::Line,
+            Self::Dimension => Icon::Dimension,
             Self::Measure => Icon::Measure,
         }
     }
@@ -156,6 +158,7 @@ impl ToolKind {
             Self::Duplicate => "Duplicate",
             Self::Properties => "Edit Properties",
             Self::DrawGraphic => "Draw Graphic",
+            Self::Dimension => "Add Dimension",
             Self::Measure => "Measure Ruler",
         }
     }
@@ -184,6 +187,7 @@ impl ToolKind {
             Self::Duplicate => "Dup",
             Self::Properties => "Prp",
             Self::DrawGraphic => "Gfx",
+            Self::Dimension => "Dim",
             Self::Measure => "Msr",
         }
     }
@@ -216,6 +220,7 @@ impl ToolKind {
             Self::PlaceText => "Ctrl+Shift+T",
             Self::Duplicate => "Ctrl+D",
             Self::Properties => "E",
+            Self::Dimension => "Ctrl+Shift+H",
             Self::Measure => "Ctrl+Shift+M",
         }
     }
@@ -244,6 +249,7 @@ impl ToolKind {
             Self::Duplicate => "Duplicate (Ctrl+D) · Click to place the copy",
             Self::Properties => "Properties (E)",
             Self::DrawGraphic => "Graphic (Ctrl+Shift+L) · Choose a shape above, then click",
+            Self::Dimension => "Dimension (Ctrl+Shift+H) · Choose a kind above, then click two points and where its line goes",
             Self::Measure => "Measure · Click two points",
         }
     }
@@ -285,6 +291,7 @@ impl ToolKind {
                 Self::Flip,
                 Self::Delete,
                 Self::Properties,
+                Self::Dimension,
                 Self::Measure,
             ],
             EditorMode::Project | EditorMode::Viewer3D => &[Self::Select],

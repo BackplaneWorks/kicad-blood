@@ -87,9 +87,9 @@ fn gaps_close_and_loose_ends_are_counted() {
 fn holes_are_cut_out_of_areas() {
     let text = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10">
         <path fill="#1f6feb" fill-rule="evenodd" d="M0 0H10V10H0Z M2 2H4V4H2Z M6 6H8V8H6Z"/>
-        <circle cx="15" cy="5" r="2" fill="none" stroke="black" stroke-width="0.5"/><text x="1" y="1">no</text></svg>"##;
+        <circle cx="15" cy="5" r="2" fill="none" stroke="black" stroke-width="0.5"/><text opacity="0" x="1" y="1">hidden search text</text></svg>"##;
     let d = svg::read(text.as_bytes()).unwrap();
-    assert_eq!(d.left_out["texts"], 1);
+    assert!(d.left_out.is_empty());
     let m = made(&d, true, 0.);
     assert_eq!(m.items.iter().map(Sexpr::key).collect::<Vec<_>>(), ["gr_poly", "gr_circle"]);
     let ring: Vec<[f64; 2]> = m.items[0].get("pts").unwrap().all("xy").map(|p| [p.num(0).unwrap(), p.num(1).unwrap()]).collect();
@@ -124,5 +124,28 @@ fn a_real_drawing_opens() {
             }
             Err(e) => println!("{path}: {e}"),
         }
+    }
+}
+
+#[test]
+#[ignore = "requires an installed system font with Latin and Greek glyphs"]
+fn svg_text_follows_viewbox_and_nested_transforms() {
+    let read = |transform: &str| {
+        let text = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="40mm" viewBox="0 0 40 20">
+            <g transform="{transform}"><text x="1" y="7" fill="#0088aa" font-size="4" font-family="MissingTestFont, sans-serif">B<tspan>Ω±</tspan></text></g></svg>"##);
+        svg::read(text.as_bytes()).unwrap()
+    };
+    let a = read("translate(0 0)");
+    let b = read("translate(12 2) scale(1.5)");
+    assert!(b.left_out.is_empty() && !b.pieces.is_empty());
+    let bounds = a.area(|_| true).unwrap();
+    let moved = b.area(|_| true).unwrap();
+    for i in 0..4 {
+        let expected = bounds[i] * 1.5 + [24., 4.][i % 2];
+        assert!((moved[i] - expected).abs() < 0.001, "{bounds:?} -> {moved:?}");
+    }
+    assert_eq!(b.pieces[0].fill_colour, Some([0, 136, 170]));
+    for board in [true, false] {
+        assert!(made(&b, board, 0.).items.len() >= 3);
     }
 }

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "symbol_formats.rs"]
 mod formats;
+#[path = "variant_preview.rs"]
+mod preview;
 #[path = "variant_manager.rs"]
 mod manager;
 #[path = "symbol_variants.rs"]
@@ -139,6 +141,7 @@ pub(super) struct Table {
     manager: manager::Editor,
     variants: Vec<String>,
     variant: String,
+    preview: Option<preview::Preview>,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -158,6 +161,8 @@ pub(super) enum Action {
     Open(usize),
     View(presets::Command),
     NextVariant,
+    Preview,
+    FitPreview(bool),
     Manage(manager::Command),
     NextFormat,
     Format(formats::Command),
@@ -331,6 +336,7 @@ impl Table {
             manager: Default::default(),
             variants: Vec::new(),
             variant: String::new(),
+            preview: None,
             formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
@@ -804,6 +810,14 @@ impl KicadBloodPane {
     }
     pub(super) fn fields_key(&mut self, key: &str, cmd: bool, shift: bool, typed: Option<&str>, cx: &mut Context<Self>) {
         let Some(table) = self.fields.as_mut() else { return };
+        if table.preview.is_some() {
+            match key {
+                "escape" => self.fields_action(Action::Preview, cx),
+                "home" => self.fields_action(Action::FitPreview(false), cx),
+                _ => {}
+            }
+            return;
+        }
         match table.key(key, cmd, shift, typed) {
             Ok(Some(action)) => self.fields_action(action, cx),
             Ok(None) => {}
@@ -911,6 +925,24 @@ impl KicadBloodPane {
                     return;
                 }
                 self.sync();
+            }
+            Action::FitPreview(changes) => {
+                if let Some(p) = &mut table.preview { p.fit(changes); }
+            }
+            Action::Preview => {
+                if table.preview.take().is_some() { return; }
+                if table.pending() != 0 {
+                    table.error = "Apply or undo field edits before previewing the sheet".into();
+                    return;
+                }
+                let variant = table.variant.clone();
+                let result = self.preview_variant(&variant);
+                if let Some(table) = &mut self.fields {
+                    match result {
+                        Ok(p) => table.preview = Some(p),
+                        Err(e) => table.error = e,
+                    }
+                }
             }
             Action::NextVariant => {
                 if table.pending() != 0 {

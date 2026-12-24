@@ -966,6 +966,8 @@ pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
+pub use blood::dimensions::Dimension;
+pub(crate) use blood::dimensions;
 pub use blood::figures::{Drawn, ZoneLine};
 pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference_unit};
 pub(crate) use checks::root_sheet;

@@ -605,6 +605,16 @@ impl Doc {
                 self.known_layer(layer)?;
                 batch.put.push(graphic(layer, *width, shape)?);
             }
+            Edit::Dimension { layer, shape } if board => {
+                self.known_layer(layer)?;
+                if shape.flat() {
+                    return Err("A dimension needs two different points".into());
+                }
+                for v in shape.grips().concat() {
+                    units(v)?;
+                }
+                batch.put.push(shape.node(layer, fresh()));
+            }
             Edit::Unfill { ids } if board => batch = self.unfill(ids)?,
             Edit::Redraw { id, figure, also } if board => batch = self.redraw(*id, figure, also.as_ref())?,
             Edit::Text { layer, at, text: words, height } if board => {
@@ -817,6 +827,18 @@ impl Doc {
         }
         let kind = n.key().to_string();
         let part = kind == "footprint";
+        if let Some(mut d) = dimensions::Dimension::read(n) {
+            if d.set(key, value)? {
+                for v in d.grips().concat() {
+                    units(v)?;
+                }
+                d.write(n);
+                if let Some(font) = n.get_mut("gr_text").filter(|_| key == "Text height").and_then(|t| t.get_mut("effects")).and_then(|e| e.get_mut("font")) {
+                    font.set(list("size", [num(d.words.size[1]), num(d.words.size[0])]));
+                }
+                return Ok(());
+            }
+        }
         match key {
             "X" | "Y" => {
                 let v = length(value)?;
@@ -840,6 +862,9 @@ impl Doc {
                 }
                 n.items_mut().retain(|c| c.key() != "layers");
                 n.set(list("layer", [quote(value)]));
+                if let Some(t) = n.get_mut("gr_text").filter(|_| kind == "dimension") {
+                    t.set(list("layer", [quote(value)]));
+                }
             }
             "Net" => {
                 self.named_nets()?;
@@ -951,6 +976,11 @@ impl Doc {
         }
         if matches!(kind, "segment" | "arc" | "via") || kind == "zone" && n.get("keepout").is_none() {
             add("Net", of(n, "net").unwrap_or_default());
+        }
+        if let Some(d) = dimensions::Dimension::read(n) {
+            for (key, value) in d.properties() {
+                add(key, value);
+            }
         }
         match kind {
             "segment" | "arc" => add("Width", of(n, "width").unwrap_or_default()),
