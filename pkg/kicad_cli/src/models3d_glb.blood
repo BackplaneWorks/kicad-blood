@@ -478,7 +478,10 @@ priv fn export_glb_assembly_inner(
     let helper = step_helper()
     let embedded = embedded_index(pcb_text)
 
-    for p in asm.placements {
+    // Reserve mesh IDs in first-use order. Only distinct files get jobs.
+    let jobs: Vec<u64> = []
+    for i in 0..asm.placements.len() {
+        let p = asm.placements[i]
         // Match KiCad: skip models whose external/embedded file does not exist on disk
         if !p.file_exists { continue }
         let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
@@ -486,11 +489,59 @@ priv fn export_glb_assembly_inner(
         if mesh_cache.lookup(cache_key) is .Some(existing) {
             mesh_id = existing
         } else {
+            mesh_id = meshes.len() + jobs.len()
+            jobs.push(i)
+            mesh_cache.insert(cache_key, mesh_id)
+        }
+        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
+        nodes.push((name, mesh_id, move gmat))
+    }
+
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("glb")
+    let dir = kicad_cli.paths.join(tmp, "blood-glb-${seed.0}-${seed.1}")
+    let ready = jobs.len() > 1 && !helper.is_empty() && (try std.sys.Fs.create_dir_mode(dir,448)).is_ok()
+    let base: u64 = 0
+    while base < jobs.len() {
+        let paths: Vec<str> = []
+        let states: Vec<MeshStatus> = []
+        while paths.len() < 4 && base + paths.len() < jobs.len() {
+            let p = asm.placements[jobs[base + paths.len()]]
+            let step = if p.step_path.is_empty() { p.resolved_path.clone() } else { p.step_path.clone() }
+            let lower = step.lower()
+            // Embedded files still use mesh_step's private unpack directory.
+            if ready && !p.resolved_path.is_empty() && !step.starts_with("kicad-embed://") && (lower.ends_with(".step") || lower.ends_with(".stp")) {
+                paths.push(move step)
+            } else { paths.push("") }
+            states.push(.Unstarted)
+        }
+        mesh_batch(helper, paths.view_of(), "$dir/$base", 0, mut states, true)
+        // Older helpers return 2 for --free-edges. Retry only those files.
+        let legacy: Vec<str> = []
+        let retry = false
+        for j in 0..paths.len() {
+            if states[j] is .RetryLegacy {
+                legacy.push(paths[j].clone())
+                retry = true
+            } else { legacy.push("") }
+        }
+        if retry { mesh_batch(helper, legacy.view_of(), "$dir/$base", 0, mut states) }
+        for j in 0..paths.len() {
+            let p = asm.placements[jobs[base+j]]
             let prims: Vec<GlbPrim> = []
             if !p.resolved_path.is_empty() {
                 let step = if !p.step_path.is_empty() { p.step_path.clone() } else { p.resolved_path.clone() }
                 let lower = step.lower()
-                if !helper.is_empty() && (lower.ends_with(".step") || lower.ends_with(".stp")) {
+                if states[j] is .Ready {
+                    if (try std.sys.Fs.read("$dir/$base-$j.glb")).ok() is .Some(bytes) {
+                        prims = step_prims(bytes.view_of())
+                    }
+                    std.sys.Fs.remove_tree("$dir/$base-$j.glb") ?? ()
+                    if (try std.sys.Fs.read_text(step)).ok() is .Some(text) && unstyled_step(text) {
+                        for k in 0..prims.len() { prims[k].unstyled = true }
+                    }
+                } else if states[j] is .Unstarted && !helper.is_empty() && (lower.ends_with(".step") || lower.ends_with(".stp")) {
                     let (start, end) = embedded.lookup(step) ?? (0,0)
                     prims = mesh_step(helper, step, pcb_text[start..end])
                 }
@@ -505,14 +556,11 @@ priv fn export_glb_assembly_inner(
                 let (w, d, h) = estimate_fp_size_mm(p.fpid)
                 prims.push(make_proxy_box_prim(w, d, h, p.reference))
             }
-            mesh_id = meshes.len()
             meshes.push(move prims)
-            mesh_cache.insert(cache_key, mesh_id)
         }
-        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
-        let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
-        nodes.push((name, mesh_id, move gmat))
+        base += paths.len()
     }
+    if ready { std.sys.Fs.remove_tree(dir) ?? () }
 
     // Ensure at least one degenerate/empty mesh if board has 0 components so GLB is always valid
     if meshes.is_empty() {
