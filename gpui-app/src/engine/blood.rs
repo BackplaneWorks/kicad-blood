@@ -178,6 +178,7 @@ struct Doc {
     groups: groups::Groups,
     refs: Option<HashMap<String, Option<u64>>>,
     rev: u64,
+    redo_count: u64,
     kind: u32,
     project: String,
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
@@ -319,6 +320,7 @@ pub(super) fn open_session(path: &Path) -> Result<Box<dyn Session + Send>, Strin
     profile.mark("blood_open");
     let mut doc = Doc::default();
     doc.h = h;
+    status("enable co-edit history", unsafe { api().kb_set_coedit_undo(h, 1) })?;
     doc.project = path
         .file_stem()
         .unwrap_or_default()
@@ -351,6 +353,7 @@ impl Doc {
         profile.mark("blood_info");
         self.kind = info.kind;
         self.rev = info.revision;
+        self.redo_count = info.redo_count;
         self.scene = None;
         self.items = read(info.item_count, |p, n, r| unsafe {
             a.kb_scene_items(h, p, n, r)
@@ -1267,6 +1270,7 @@ impl Session for Doc {
         self.locked.clear();
         self.refs = None;
         self.rev = doc.rev;
+        self.redo_count = doc.redo_count;
         self.kind = doc.kind;
         self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
@@ -1383,6 +1387,9 @@ impl Session for Doc {
     }
     fn put_items(&mut self, actor: &str, label: &str, items: Vec<crate::editors::sexpr::Sexpr>) -> R<()> {
         self.commit_batch(actor, label, Batch { put: items, ..Default::default() }).map(|_| ())
+    }
+    fn has_redo(&self) -> bool {
+        self.redo_count != 0
     }
     fn revision(&self) -> u64 {
         self.rev
