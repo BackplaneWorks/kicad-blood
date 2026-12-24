@@ -61,6 +61,8 @@ mod board_text;
 mod look;
 #[path = "junctions.rs"]
 mod junctions;
+#[path = "text_vars.rs"]
+pub(crate) mod text_vars;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -408,6 +410,7 @@ impl Doc {
             }
         };
         let mut joints = junctions::Contacts::default();
+        let vars = std::cell::OnceCell::new();
         for p in prims {
             let id = *self
                 .ids
@@ -471,6 +474,17 @@ impl Doc {
                 {
                     text = format!("{new}{unit}");
                 }
+                if layer == KB_LAYER_PIN_NAME as i32
+                    && let Some(other) = self.looks.alternate(self.items[p.item as usize])
+                {
+                    text = other.to_owned();
+                }
+                if text.contains('{') {
+                    text = text_vars::plain(&text);
+                }
+                if text.contains("${") {
+                    text = self.spelled(&text, self.layer_name(layer), &vars);
+                }
                 for (shape, cut) in self.lettering(&p, &text)? {
                     for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
                         out.push((Item { id, layer, color, shape }, p.item));
@@ -529,7 +543,10 @@ impl Doc {
                     }
                 }
                 KB_PRIM_TEXT => {
-                    let text = self.text_at(p.first, p.count)?.to_owned();
+                    let mut text = self.text_at(p.first, p.count)?.to_owned();
+                    if text.contains("${") {
+                        text = self.spelled(&text, self.layer_name(layer), &vars);
+                    }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
                     let shift = |left, right| {
@@ -971,6 +988,10 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn reread_project(&mut self) -> R<()> {
+        self.layout = None;
+        self.refresh()
     }
     fn show_classes(&mut self) -> R<bool> {
         Doc::show_classes(self)
