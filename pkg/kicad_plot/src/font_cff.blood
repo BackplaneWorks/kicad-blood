@@ -1,4 +1,4 @@
-/// The letters of a PostScript (CFF) font, fitted to the pixel grid as FreeType's Adobe engine does:
+/// The letters of a PostScript (CFF or CFF2) font, fitted to the pixel grid as FreeType's Adobe engine does:
 /// up and down only, by the hints and blue zones of the font.
 namespace kicad_plot
 
@@ -14,6 +14,8 @@ struct CffPart {
     group: i64
     /// Where its own subroutines are, 0 for none.
     locals: u64
+    /// Which kind of its store letters are mixed by at first.
+    kind: i64
     /// Its matrix in 16.16, the shift in units, and its units to the em.
     matrix: [i64; 4]
     shift: [i64; 2]
@@ -27,7 +29,18 @@ struct CffPart {
     ready: i64
 }
 
-struct CffFont { letters: u64, globals: u64, charset: u64, cid: bool, picks: u64, upem: i64, parts: Vec<CffPart> }
+struct CffFont {
+    /// It is of the second version of the format, whose letters are mixed from several shapes.
+    two: bool
+    store: u64
+    letters: u64
+    globals: u64
+    charset: u64
+    cid: bool
+    picks: u64
+    upem: i64
+    parts: Vec<CffPart>
+}
 
 @derive(Copy)
 struct CffZone { low: i64, high: i64, flat: i64, bottom: bool, at: i64 }
@@ -56,10 +69,14 @@ fn CffEdge.top(e: CffEdge) -> bool { e.flags & (PAIR_TOP | GHOST_TOP) != 0 }
 fn CffEdge.pair(e: CffEdge) -> bool { e.flags & (PAIR_TOP | PAIR_LOW) != 0 }
 fn CffEdge.held(e: CffEdge) -> bool { e.flags & HELD != 0 }
 
+// How many items an index has; the second version of the format counts further.
+fn FontFile.index_count(f: FontFile, at: u64, two: bool) -> u64 { if two { f.u32(at) } else { f.u16(at) } }
+
 // Item `i` of an index: where it starts and ends.
-fn FontFile.index_item(f: FontFile, at: u64, i: u64) -> Option<(u64, u64)> {
-    let n = f.u16(at)
-    if at == 0 || i >= n { return .None }
+fn FontFile.index_item(f: FontFile, from: u64, i: u64, two: bool) -> Option<(u64, u64)> {
+    let n = f.index_count(from, two)
+    if from == 0 || i >= n { return .None }
+    let at = if two { from + 2 } else { from }
     let size = f.u8(at + 2)
     let base = at + 2 + size * (n + 1)
     let ends: [u64; 2] = [0, 0]
@@ -83,8 +100,30 @@ fn ten_to(n: i64) -> i64 {
     v
 }
 
+// A number of a dictionary: where it is, or its value in 16.16 once it is mixed from several shapes.
+@derive(Copy)
+struct CffNumber { at: u64, mixed: Option<i64> }
+
+// How much each region of a store of shapes counts for this one, of the kind with a number.
+fn FontFile.cff_weights(f: FontFile, store: u64, kind: i64) -> Option<Vec<i64>> {
+    if store == 0 || f.u16(store) != 1 || kind < 0 || kind.to_u64() >= f.u16(store + 6) || f.vary.is_empty() { return .None }
+    let at = store + f.u32(store + 8 + 4 * kind.to_u64())
+    let regions = store + f.u32(store + 2)
+    let spot = f.vary[0].spot.clone()
+    let out: Vec<i64> = []
+    if f.vary[0].live && f.u16(regions) != spot.len() { return .None }
+    for m in 0..f.u16(at + 4) {
+        let k = f.u16(at + 6 + 2 * m)
+        if k >= f.u16(regions + 2) { return .None }
+        out.push(if f.vary[0].live { f.region(regions + 4 + 6 * spot.len() * k, spot) } else { 0 })
+    }
+    .Some(out)
+}
+
 // A number of a dictionary that is no fraction.
-fn FontFile.cff_int(f: FontFile, at: u64) -> i64 {
+fn FontFile.cff_int(f: FontFile, n: CffNumber) -> i64 {
+    if n.mixed is .Some(v) { return short((v + 0x8000) >> 16) }
+    let at = n.at
     let v = f.u8(at).to_i64()
     if v == 30 { return f.cff_real(at, 0, false).0 >> 16 }
     if v == 28 { return f.i16(at + 1) }
@@ -95,9 +134,13 @@ fn FontFile.cff_int(f: FontFile, at: u64) -> i64 {
 }
 
 // A number in 16.16, times ten to `more`.
-fn FontFile.cff_fixed(f: FontFile, at: u64, more: i64) -> i64 {
-    if f.u8(at) == 30 { return f.cff_real(at, more, false).0 }
-    let v = f.cff_int(at) * ten_to(more)
+fn FontFile.cff_fixed(f: FontFile, n: CffNumber, more: i64) -> i64 {
+    if n.mixed is .Some(m) {
+        let v = m * ten_to(more)
+        return if v > 0x7FFFFFFF { 0x7FFFFFFF } else if v < -0x7FFFFFFF { -0x7FFFFFFF } else { v }
+    }
+    if f.u8(n.at) == 30 { return f.cff_real(n.at, more, false).0 }
+    let v = f.cff_int(n) * ten_to(more)
     if v > 0x7FFF { 0x7FFFFFFF } else if v < -0x7FFF { -0x7FFFFFFF } else { v << 16 }
 }
 
@@ -199,20 +242,37 @@ fn FontFile.cff_real(f: FontFile, at: u64, more: i64, floating: bool) -> (i64, i
 }
 
 // A dictionary: each operator, those after 12 from 256 on, with the places of its numbers.
-fn FontFile.cff_dict(f: FontFile, from: u64, to: u64) -> Map<u64, Vec<u64>> {
-    let out: Map<u64, Vec<u64>> = Map.new()
-    let held: Vec<u64> = []
+// Numbers are mixed from several shapes by those a store, if any, has.
+fn FontFile.cff_dict(f: FontFile, from: u64, to: u64, store: u64 = 0) -> Map<u64, Vec<CffNumber>> {
+    let out: Map<u64, Vec<CffNumber>> = Map.new()
+    let held: Vec<CffNumber> = []
+    let kind: i64 = 0
     let p = from
     while p < to {
         let v = f.u8(p)
         if v >= 27 && v != 31 && v != 255 {
-            held.push(p)
+            held.push(CffNumber { at: p, mixed: .None })
             if v == 30 {
                 p += 1
                 while p < to && f.u8(p) >> 4 != 15 && f.u8(p) & 15 != 15 { p += 1 }
             } else { p += if v == 28 { 2 } else if v == 29 { 4 } else if v > 246 { 1 } else { 0u64 } }
+        } else if store != 0 && v == 23 {
+            // The dictionary counts for nothing from where this cannot be done.
+            let .Some(w) = f.cff_weights(store, kind) else { return out }
+            if held.is_empty() { return out }
+            let n = f.cff_int(held[held.len() - 1])
+            held.truncate(held.len() - 1)
+            if n < 0 || n.to_u64() * (w.len() + 1) > held.len() { return out }
+            let base = held.len() - n.to_u64() * (w.len() + 1)
+            for i in 0..n.to_u64() {
+                let sum = f.cff_fixed(held[base + i], 0)
+                for j in 0..w.len() { sum += mul_fix(f.cff_fixed(held[base + n.to_u64() + i * w.len() + j], 0), w[j]) }
+                held[base + i] = CffNumber { at: 0, mixed: .Some(word32(sum)) }
+            }
+            held.truncate(base + n.to_u64())
         } else {
             let op = v
+            if v == 22 && !held.is_empty() { kind = f.cff_int(held[0]) }
             if v == 12 {
                 p += 1
                 op = 256 + f.u8(p)
@@ -225,12 +285,12 @@ fn FontFile.cff_dict(f: FontFile, from: u64, to: u64) -> Map<u64, Vec<u64>> {
     out
 }
 
-fn FontFile.cff_num(f: FontFile, d: Map<u64, Vec<u64>>, op: u64, usual: i64) -> i64 {
+fn FontFile.cff_num(f: FontFile, d: Map<u64, Vec<CffNumber>>, op: u64, usual: i64) -> i64 {
     let at = (try d.get(op)).ok() ?? []
     if at.is_empty() { usual } else { f.cff_int(at[0]) }
 }
 
-fn FontFile.cff_list(f: FontFile, d: Map<u64, Vec<u64>>, op: u64, most: u64) -> Vec<i64> {
+fn FontFile.cff_list(f: FontFile, d: Map<u64, Vec<CffNumber>>, op: u64, most: u64) -> Vec<i64> {
     let out: Vec<i64> = []
     let sum: i64 = 0
     for at in (try d.get(op)).ok() ?? [] {
@@ -242,7 +302,7 @@ fn FontFile.cff_list(f: FontFile, d: Map<u64, Vec<u64>>, op: u64, most: u64) -> 
 }
 
 // The matrix of a dictionary, whose units to the em say how small it is.
-fn FontFile.cff_matrix(f: FontFile, d: Map<u64, Vec<u64>>, mut p: CffPart) {
+fn FontFile.cff_matrix(f: FontFile, d: Map<u64, Vec<CffNumber>>, mut p: CffPart) {
     let at = (try d.get(263)).ok() ?? []
     if at.len() < 6 { return }
     p.fixed = true
@@ -250,7 +310,7 @@ fn FontFile.cff_matrix(f: FontFile, d: Map<u64, Vec<u64>>, mut p: CffPart) {
     let s: Vec<i64> = []
     let (most, least): (i64, i64) = (-1000000, 1000000)
     for i in 0..6 {
-        let (a, b) = if f.u8(at[i]) == 30 { f.cff_real(at[i], 0, true) } else { (f.cff_int(at[i]) << 16, 0i64) }
+        let (a, b) = if f.u8(at[i].at) == 30 { f.cff_real(at[i].at, 0, true) } else { (f.cff_int(at[i]) << 16, 0i64) }
         v.push(a)
         s.push(b)
         if a != 0 {
@@ -282,9 +342,9 @@ fn CffPart.even_out(mut p: CffPart) {
     for i in 0..2 { p.shift[i] = p.shift[i] >> 16 }
 }
 
-fn FontFile.cff_part(f: FontFile, base: u64, d: Map<u64, Vec<u64>>) -> CffPart {
+fn FontFile.cff_part(f: FontFile, base: u64, d: Map<u64, Vec<CffNumber>>, store: u64) -> CffPart {
     let p = CffPart {
-        blues: [], other: [], family: [], family_other: [], blue_scale: 2596864, blue_shift: 7, blue_fuzz: 1, group: 0, locals: 0, matrix: [0x10000, 0, 0, 0x10000], shift: [0, 0]
+        blues: [], other: [], family: [], family_other: [], blue_scale: 2596864, blue_shift: 7, blue_fuzz: 1, group: 0, locals: 0, kind: 0, matrix: [0x10000, 0, 0, 0x10000], shift: [0, 0]
         upem: 0, fixed: false, zones: [], box: [], snap: false, move_near: 0, ready: 0
     }
     f.cff_matrix(d, mut p)
@@ -292,7 +352,7 @@ fn FontFile.cff_part(f: FontFile, base: u64, d: Map<u64, Vec<u64>>) -> CffPart {
     if where_at.len() < 2 { return p }
     let (size, from) = (f.cff_int(where_at[0]).to_u64(), base + f.cff_int(where_at[1]).to_u64())
     if size == 0 || from + size > f.d.len() { return p }
-    let own = f.cff_dict(from, from + size)
+    let own = f.cff_dict(from, from + size, store)
     p.blues = f.cff_list(own, 6, 14)
     if p.blues.len() % 2 != 0 { p.blues.truncate(p.blues.len() - 1) }
     p.other = f.cff_list(own, 7, 10)
@@ -305,24 +365,37 @@ fn FontFile.cff_part(f: FontFile, base: u64, d: Map<u64, Vec<u64>>) -> CffPart {
     p.blue_fuzz = f.cff_num(own, 267, 1)
     if p.blue_fuzz < 0 || p.blue_fuzz > 1000 { p.blue_fuzz = 1 }
     p.group = f.cff_num(own, 273, 0)
+    if store != 0 { p.kind = f.cff_num(own, 22, 0) }
     let subs = f.cff_num(own, 19, 0)
     if subs > 0 { p.locals = from + subs.to_u64() }
     p
 }
 
-/// Reads what table CFF says of a font, or nothing when it cannot be used.
+/// Reads what table CFF or CFF2 says of a font, or nothing when it cannot be used.
 fn FontFile.read_cff(f: FontFile) -> Option<CffFont> {
-    let (base, _) = f.table("CFF ")
-    if base == 0 || f.u8(base) != 1 { return .None }
+    let two = f.table("CFF2").0 != 0
+    let (base, _) = f.table(if two { "CFF2" } else { "CFF " })
+    if base == 0 || f.u8(base) != (if two { 2 } else { 1u64 }) { return .None }
     let names = base + f.u8(base + 2)
-    let tops = f.index_end(names)
-    let (from, to) = f.index_item(tops, 0)?
+    let (from, to, globals): (u64, u64, u64) = (names, names + f.u16(base + 3), names + f.u16(base + 3))
+    if !two {
+        let tops = f.index_end(names)
+        let item = f.index_item(tops, 0, false)?
+        from = item.0
+        to = item.1
+        globals = f.index_end(f.index_end(tops))
+    }
     let d = f.cff_dict(from, to)
-    let globals = f.index_end(f.index_end(tops))
     let at = f.cff_num(d, 17, 0)
     if at <= 0 || f.cff_num(d, 262, 2) != 2 { return .None }
-    let c = CffFont { letters: base + at.to_u64(), globals, charset: f.cff_num(d, 15, 0).to_u64(), cid: (try d.get(286)).ok() is .Some(_), picks: 0, upem: 0, parts: [] }
-    let top = f.cff_part(base, d)
+    let c = CffFont { two, store: 0, letters: base + at.to_u64(), globals, charset: f.cff_num(d, 15, 0).to_u64(), cid: (try d.get(286)).ok() is .Some(_), picks: 0, upem: 0, parts: [] }
+    if two {
+        // It is always in parts; how long the store is comes before it.
+        c.cid = true
+        let store = f.cff_num(d, 24, 0)
+        if store > 0 { c.store = base + store.to_u64() + 2 }
+    }
+    let top = f.cff_part(base, d, 0)
     if !top.fixed { top.upem = f.upem }
     top.even_out()
     c.upem = top.upem
@@ -332,9 +405,9 @@ fn FontFile.read_cff(f: FontFile) -> Option<CffFont> {
     }
     let list = base + f.cff_num(d, 292, 0).to_u64()
     c.picks = base + f.cff_num(d, 293, 0).to_u64()
-    for i in 0..f.u16(list) {
-        let (a, b) = f.index_item(list, i)?
-        let p = f.cff_part(base, f.cff_dict(a, b))
+    for i in 0..low(f.index_count(list, c.two).to_i64(), 256).to_u64() {
+        let (a, b) = f.index_item(list, i, c.two)?
+        let p = f.cff_part(base, f.cff_dict(a, b), c.store)
         if p.fixed && top.fixed {
             let by = if top.upem > 1 && p.upem > 1 { low(top.upem, p.upem) } else { 1i64 }
             let (m, n, s) = (top.matrix, p.matrix, p.shift)
@@ -358,7 +431,7 @@ fn FontFile.read_cff(f: FontFile) -> Option<CffFont> {
 
 // The part of the font a letter belongs to.
 fn FontFile.cff_pick(f: FontFile, c: CffFont, g: u64) -> u64 {
-    if !c.cid { return 0 }
+    if !c.cid || c.two && c.parts.len() < 2 { return 0 }
     let k: u64 = 0
     if f.u8(c.picks) == 0 { k = f.u8(c.picks + 1 + g) } else {
         for i in 0..f.u16(c.picks + 1) {
@@ -600,6 +673,10 @@ struct CffPen {
     store: Vec<i64>
     bad: bool
     steps: u64
+    /// How many numbers may wait, the kind to mix by, and what that comes to once it was used.
+    most: u64
+    kind: i64
+    weights: Vec<Vec<i64>>
 }
 
 fn CffPen.build(mut p: CffPen, start: bool, mask: [bool], lift: i64) -> CffMap {
@@ -812,7 +889,7 @@ fn CffPen.arg(mut p: CffPen, i: u64) -> i64 {
 }
 
 fn CffPen.push(mut p: CffPen, v: i64, whole: bool) {
-    if p.st.len() >= 48 {
+    if p.st.len() >= p.most {
         p.bad = true
         return
     }
@@ -839,6 +916,26 @@ fn CffPen.pop_whole(mut p: CffPen) -> i64 {
         return 0
     }
     p.pop() >> 16
+}
+
+// Mixes the numbers that wait: first those of the usual shape, then what each region adds to them.
+fn CffPen.mix(mut p: CffPen) {
+    let k = p.pop_whole()
+    let w = p.weights[0].clone()
+    if p.bad || k < 0 || k.to_u64() * (w.len() + 1) > p.st.len() {
+        p.bad = true
+        return
+    }
+    let n = k.to_u64()
+    let base = p.st.len() - n * (w.len() + 1)
+    for i in 0..n {
+        let sum = p.st[base + i]
+        for j in 0..w.len() { sum = word32(sum + mul_fix(w[j], p.st[base + n + i * w.len() + j])) }
+        p.st[base + i] = sum
+        p.whole[base + i] = false
+    }
+    p.st.truncate(base + n)
+    p.whole.truncate(base + n)
 }
 
 fn CffPen.clear(mut p: CffPen) {
@@ -1056,7 +1153,7 @@ fn CffPen.curves(mut p: CffPen, op: u64) {
 
 // Draws a letter's program with the pen at a place.
 fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i64, inner: bool) {
-    let .Some(item) = f.index_item(c.letters, g) else {
+    let .Some(item) = f.index_item(c.letters, g, c.two) else {
         p.bad = true
         return
     }
@@ -1081,6 +1178,7 @@ fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i
     for _ in 0..32 { p.store.push(0) }
     let calls: Vec<(u64, u64)> = []
     let (at, to) = item
+    let two = c.two
     while !p.bad {
         p.steps += 1
         if p.steps > 2000000 {
@@ -1088,6 +1186,8 @@ fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i
             return
         }
         let op = if at < to { f.u8(at) } else if calls.is_empty() { 14 } else { 11u64 }
+        // The second version ends letters and subroutines by their length alone.
+        if two && at < to && (op == 11 || op == 14) { op = 0 }
         at += 1
         if op >= 32 || op == 28 {
             if op == 28 {
@@ -1135,9 +1235,9 @@ fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i
             8 | 24 | 25 | 26 | 27 | 30 | 31 => p.curves(op)
             10 | 29 => {
                 let list = if op == 29 { c.globals } else { p.part.locals }
-                let count = f.u16(list)
+                let count = f.index_count(list, two)
                 let k = p.pop_whole() + if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768i64 }
-                let sub: Option<(u64, u64)> = if k < 0 || list == 0 || calls.len() > 16 { .None } else { f.index_item(list, k.to_u64()) }
+                let sub: Option<(u64, u64)> = if k < 0 || list == 0 || calls.len() > 16 { .None } else { f.index_item(list, k.to_u64(), two) }
                 let .Some(s) = sub else {
                     p.bad = true
                     return
@@ -1166,13 +1266,29 @@ fn FontFile.cff_run(f: FontFile, c: CffFont, mut p: CffPen, g: u64, x: i64, y: i
                     35 => p.flex("111111111111", false)
                     36 => p.flex("111110101110", false)
                     37 => p.flex("111111111100", true)
-                    23 | 26 => p.bad = true
-                    _ => if more < 38 && p.reckon(more) { continue }
+                    23 | 26 => if !two { p.bad = true }
+                    _ => if !two && more < 38 && p.reckon(more) { continue }
                 }
+            }
+            15 => if two {
+                if !p.weights.is_empty() { p.bad = true }
+                let k = p.pop_whole()
+                if k >= 0 { p.kind = k }
+            }
+            16 => if two {
+                if p.weights.is_empty() {
+                    let .Some(w) = f.cff_weights(c.store, p.kind) else {
+                        p.bad = true
+                        return
+                    }
+                    p.weights.push(w)
+                }
+                p.mix()
+                continue
             }
             14 => {
                 p.close()
-                if n > 1 {
+                if n > 1 && !two {
                     if inner {
                         p.bad = true
                         return
@@ -1228,7 +1344,7 @@ fn SizedFont.cff_outline(mut s: SizedFont, g: u64) -> Outline fails { Unsupporte
     part.ready_zones(fine)
     let p = CffPen {
         part: part.clone(), wide: fine, tall: fine, stems: [], uprights: 0, mask: [], masked: false, fresh: false, lift: 0, first: CffMap.new(), ring: CffMap.new(), now: CffMap.new()
-        x: 0, y: 0, sx: 0, sy: 0, px: 0, py: 0, pending: true, open: false, closing: false, held: [], o: Outline.new(), begun: false, st: [], whole: [], store: [], bad: false, steps: 0
+        x: 0, y: 0, sx: 0, sy: 0, px: 0, py: 0, pending: true, open: false, closing: false, held: [], o: Outline.new(), begun: false, st: [], whole: [], store: [], bad: false, steps: 0, most: if c.two { 513 } else { 48 }, kind: part.kind, weights: []
     }
     p.o.cubic = true
     s.f.cff_run(c, mut p, g, 0, 0, false)

@@ -93,8 +93,11 @@ if [ -f "$vary" ]; then
     printf '<?xml version="1.0"?><fontconfig><dir>%s/vary</dir><cachedir>%s/cache3</cachedir></fontconfig>' "$seen" "$seen" > "$seen/vary.conf"
     FONTCONFIG_FILE="$seen/vary.conf" python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
 fi
-# PostScript outlines: a plain font, and a collection of large ones whose letters are in groups.
-for post in /usr/share/fonts/opentype/urw-base35/URWGothic-Book.otf /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc; do
+# PostScript outlines: a plain font, a collection of large ones whose letters are in groups, and a
+# variable one, if any is installed.
+mixed=$(fc-list ':variable=true:fontformat=CFF' file 2> /dev/null | sed 's/: *$//' | sort | sed -n 1p)
+[ -n "$mixed" ] || echo "SKIP variable PostScript font: none is installed"
+for post in /usr/share/fonts/opentype/urw-base35/URWGothic-Book.otf /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc "$mixed"; do
     [ -f "$post" ] || continue
     rm -rf "$seen/post" "$seen/cache4"
     mkdir "$seen/post"
