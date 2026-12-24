@@ -133,8 +133,8 @@ pub(super) struct Vars {
     parts: HashMap<String, u32>,
 }
 
-/// Today where the computer is, as KiCad writes it.
-fn today() -> String {
+/// The seconds since 1970 where the computer is.
+fn local_time() -> i64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     #[cfg(unix)]
     let now = {
@@ -143,7 +143,20 @@ fn today() -> String {
         let known = unsafe { !libc::localtime_r(&seconds, &mut local).is_null() };
         now + if known { local.tm_gmtoff as i64 } else { 0 }
     };
-    let [y, m, d] = date(now.div_euclid(86400));
+    now
+}
+/// Now, as in `Thu Dec 24 08:17:46 2026`.
+pub(super) fn now() -> String {
+    let now = local_time();
+    let (day, s) = (now.div_euclid(86400), now.rem_euclid(86400));
+    let [y, m, d] = date(day);
+    let week = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][day.rem_euclid(7) as usize];
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m as usize - 1];
+    format!("{week} {month} {d:>2} {:02}:{:02}:{:02} {y}", s / 3600, s / 60 % 60, s % 60)
+}
+/// Today where the computer is, as KiCad writes it.
+fn today() -> String {
+    let [y, m, d] = date(local_time().div_euclid(86400));
     format!("{y:04}-{m:02}-{d:02}")
 }
 /// Year, month and day of a day counted from 1970.

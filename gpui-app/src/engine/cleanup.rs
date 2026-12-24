@@ -55,11 +55,11 @@ enum Kind {
 
 /// A line, a dot or an area, `r` wide to each side.
 #[derive(Clone, Debug)]
-struct Solid {
+pub(super) struct Solid {
     pts: Vec<XY>,
     filled: bool,
     r: f64,
-    area: Rect,
+    pub(super) area: Rect,
 }
 /// Closer than this and two shapes only just meet, which is not a connection.
 const MEET: f64 = 4e-7;
@@ -86,7 +86,7 @@ impl Solid {
         let area = pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |a, p| [a[0].min(p[0]), a[1].min(p[1]), a[2].max(p[0]), a[3].max(p[1])]);
         Self { pts, filled, r, area: [area[0] - r, area[1] - r, area[2] + r, area[3] + r] }
     }
-    fn of(shape: &Shape) -> Option<Self> {
+    pub(super) fn of(shape: &Shape) -> Option<Self> {
         // Many short lines stand for a curve, never further from it than this.
         let bent = |c: XY, r: f64, from: f64, sweep: f64| {
             let step = 2. * (1. - 1e-5 / r.max(1e-3)).acos().to_degrees();
@@ -128,7 +128,15 @@ impl Solid {
         }
         (self.edges().map(|[a, b]| from_line(p, a, b)).fold(f64::MAX, f64::min) - self.r).max(0.)
     }
-    fn touches(&self, o: &Self) -> bool {
+    /// How far apart two are, 0 when they touch.
+    pub(super) fn gap(&self, o: &Self) -> f64 {
+        if self.holds(o.pts[0]) || o.holds(self.pts[0]) {
+            return 0.;
+        }
+        let lines = self.edges().flat_map(|a| o.edges().map(move |b| between(a, b)));
+        (lines.fold(f64::MAX, f64::min) - self.r - o.r).max(0.)
+    }
+    pub(super) fn touches(&self, o: &Self) -> bool {
         if !meet(self.area, o.area) {
             return false;
         }
