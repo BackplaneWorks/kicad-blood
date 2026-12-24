@@ -204,6 +204,15 @@ priv fn exclude_pad(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcb
         job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move ring] })
         return
     }
+    if p.shape == .Oval && p.normal && job.max_error > 0 && s.len == 1 {
+        // Half of an odd size is rounded down here, and up where pads are measured.
+        let (dx, dy) = (p.size.x / 2, p.size.y / 2)
+        let r = std.num.min(dx, dy)
+        let c = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
+        let v = pcbnew.geom.rotate(pcbnew.geom.pt(dx - r, dy - r), it.deg)
+        stroke(mut job, pcbnew.geom.sub(c, v), pcbnew.geom.add(c, v), r + gap, 16)
+        return
+    }
     if job.max_error > 0 {
         for q in it.shapes {
             if q.span.first != s.first { continue }
@@ -266,11 +275,9 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
         let bow = b.geo.bows[b.geo.prims[s.first].bow]
         let back = pcbnew.geom.norm(bow.a, it.end) < pcbnew.geom.norm(bow.a, it.at)
         let (from, to) = if back { (it.end, it.at) } else { (it.at, it.end) }
-        if pcbnew.polygon.chord_arc(pt(from), pt(it.mid), pt(to)) is .Some(arc) {
-            let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, std.num.max(it.width / 2 - bare, 0) + gap, job.max_error)
-            if !rings.is_empty() { push_arc(mut job, rings) }
-            return
-        }
+        let ring = pcbnew.polygon.arc_drawn(pt(from), pt(it.mid), pt(to), (std.num.max(it.width / 2 - bare, 0) + gap) * 2, job.max_error)
+        if !ring.is_empty() { push_arc(mut job, [move ring]) }
+        return
     }
     if job.max_error > 0 && it.kind == .Shape && b.shapes[it.sub].form == .Poly && b.shapes[it.sub].filled && s.len == 1 {
         let p = b.geo.prims[s.first]
@@ -293,6 +300,22 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
     if pen <= 0 { return }
     let ends = [pcbnew.geom.pt(lo.x + r, lo.y), pcbnew.geom.pt(hi.x - r, lo.y), pcbnew.geom.pt(hi.x, lo.y + r), pcbnew.geom.pt(hi.x, hi.y - r)
         pcbnew.geom.pt(hi.x - r, hi.y), pcbnew.geom.pt(lo.x + r, hi.y), pcbnew.geom.pt(lo.x, hi.y - r), pcbnew.geom.pt(lo.x, lo.y + r)]
+    // With no side left between two corners KiCad draws both as one half circle.
+    if (hi.x - lo.x == 2 * r) != (hi.y - lo.y == 2 * r) {
+        let level = hi.y - lo.y == 2 * r
+        let halves = if level {
+            [(ends[1], pcbnew.polygon.point(hi.x, lo.y + r), ends[4]), (ends[5], pcbnew.polygon.point(lo.x, lo.y + r), ends[0])]
+        } else {
+            [(ends[7], pcbnew.polygon.point(lo.x + r, lo.y), ends[2]), (ends[3], pcbnew.polygon.point(lo.x + r, hi.y), ends[6])]
+        }
+        for i in 0u64..2 {
+            let (from, mid, to) = halves[i]
+            stroke(mut job, halves[1 - i].2, from, pen, 8)
+            let ring = pcbnew.polygon.arc_drawn(pt(from), mid, pt(to), 2 * pen, job.max_error)
+            if !ring.is_empty() { push_arc(mut job, [move ring]) }
+        }
+        return
+    }
     // How far the middle of a corner lies from its square corner.
     let k = r - pcbnew.geom.round(r.to_f64() * 0.70710678118654752)
     let mids = [pcbnew.polygon.point(hi.x - k, lo.y + k), pcbnew.polygon.point(hi.x - k, hi.y - k), pcbnew.polygon.point(lo.x + k, hi.y - k), pcbnew.polygon.point(lo.x + k, lo.y + k)]
@@ -300,12 +323,8 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
         let from = ends[2 * i + 1]
         let to = ends[(2 * i + 2) % 8]
         if ends[2 * i] != from { stroke(mut job, ends[2 * i], from, pen, 8) }
-        if pcbnew.polygon.chord_arc(pt(from), mids[i], pt(to)) is .Some(arc) {
-            let rings = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, pen, job.max_error)
-            if !rings.is_empty() { push_arc(mut job, rings) }
-        } else {
-            stroke(mut job, from, to, pen, 8)
-        }
+        let ring = pcbnew.polygon.arc_drawn(pt(from), mids[i], pt(to), 2 * pen, job.max_error)
+        if !ring.is_empty() { push_arc(mut job, [move ring]) }
     }
 }
 
@@ -331,12 +350,8 @@ priv fn exclude(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, s: pcbnew.geom
         } else if p.bow != pcbnew.board.NONE && job.max_error > 0 {
             let bow = g.bows[p.bow]
             if bow.mid is .Some(m) {
-                if pcbnew.polygon.chord_arc(pt(bow.a), pt(m), pt(bow.z)) is .Some(arc) {
-                    let ring = pcbnew.polygon.arc_outline(arc.0, arc.1, arc.2, arc.3, radius, job.max_error)
-                    if !ring.is_empty() { push_arc(mut job, ring) }
-                } else {
-                    stroke(mut job, bow.a, bow.z, radius, least)
-                }
+                let ring = pcbnew.polygon.arc_drawn(pt(bow.a), pt(m), pt(bow.z), 2 * radius, job.max_error)
+                if !ring.is_empty() { push_arc(mut job, [move ring]) }
                 continue
             }
             let rings = pcbnew.polygon.arc_outline(pt(bow.c), bow.r, bow.from, bow.span, radius, job.max_error)
@@ -1083,6 +1098,13 @@ priv fn ties_net(b: pcbnew.board.Board, zone: u64, i: u64, mask: u64) -> bool {
 priv fn is_drawn(k: pcbnew.board.Kind) -> bool { k is .Shape | .Text | .Field | .TextBox | .Dimension | .Other }
 
 priv fn on_copper(it: pcbnew.board.Item, layer: u64) -> bool { (it.layers & layer) != 0 }
+
+/// TransformShapeToPolygon of a text box, dimension, table, barcode or target.
+pub fn graphic_outlines(b: pcbnew.board.Board, i: u64, gap: i64, max_error: i64) -> Vec<pcbnew.polygon.Obstacle> {
+    let job = pcbnew.polygon.Zone { outline: [], max_error }
+    exclude_graphic(mut job, b, i, gap, false)
+    job.obstacles.clone()
+}
 
 /// Cuts everything that is drawn but no plain shape, each kind in KiCad's own
 /// way (ZONE_FILLER::addKnockout). `thin`: a target counts without its pen.
