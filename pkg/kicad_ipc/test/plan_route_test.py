@@ -6,7 +6,12 @@ between two parts, nets that are not there, planes with and without a net.
 
 One net loses its tracks first. The two routers draw different copper, so a
 corridor with something to route is compared by its total alone, and what this server says of the result
-is checked by kicad-cli's design rule check of the saved board."""
+is checked by kicad-cli's design rule check of the saved board.
+
+Two planes that overlap are poured in one go here. KiCad pours one by one and
+leaves them too close to each other, so those are judged alone: its check must
+find no error between them, nor between one and anything but a zone that was on
+the board before. Neither server refills those."""
 import json, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,9 +19,9 @@ from kipc import RUNTIME, fields, ld, one, varint
 from zone_test import ORACLE, session
 
 PLAN = "kiapi.backplane.plan."
-# The fill engine leaves some islands of this pour larger than KiCad does, by
-# RefillZones too; KiCad's own refill of the saved board gives the smaller area.
-KNOWN = {}
+# What the place chosen for a test plane brings with it: pads with room for one
+# spoke, and drawn mask openings, which no pour looks at.
+SPOT = ("starved_thermal", "solder_mask_bridge")
 
 
 def nets_of(text):
@@ -87,12 +92,17 @@ def plain(net):
     return net.replace("{slash}", "/")
 
 
-def findings(path):
-    """KiCad's own check of a saved board: {net: errors}, nets with a missing connection"""
+def checked(path):
+    """KiCad's own design rule report of a saved board"""
     out = Path(path).with_suffix(".drc.json")
     subprocess.run([RUNTIME + "/bin/kicad-cli", "pcb", "drc", "--format", "json", "--all-track-errors", "--severity-all", "-o", out, path],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    got = json.loads(out.read_text())
+    return json.loads(out.read_text())
+
+
+def findings(path):
+    """{net: errors}, nets with a missing connection"""
+    got = checked(path)
     nets = lambda v: [m[1] for i in v["items"][:2] if (m := re.search(r"\[([^\]]*)\]", i["description"]))]
     errors = {}
     for v in got["violations"]:
@@ -171,7 +181,7 @@ def compare(server, board):
     for (said, copper), (ksaid, kcopper) in zip(zones, kzones):
         if said != ksaid:
             bad.append(("zone", [x for x in said if x not in ksaid], [x for x in ksaid if x not in said]))
-        if abs(copper - kcopper) > max(0.02, KNOWN.get(name, 0.005) * kcopper):
+        if abs(copper - kcopper) > max(0.02, 0.005 * kcopper):
             bad.append(("zone copper", copper, kcopper))
     if len(zones) != len(kzones):
         bad.append(("zones", len(zones), len(kzones)))
@@ -204,6 +214,41 @@ def compare(server, board):
     return len(bad)
 
 
+def overlapping(server, board):
+    text = Path(board).read_text()
+    pads = nets_of(text)
+    a, b = sorted(pads, key=lambda n: (-len(pads[n]), n))[:2]
+    xy = [tuple(map(float, m)) for m in re.findall(r"\n\t\(footprint .*?\n\t\t\(at ([-\d.]+) ([-\d.]+)", text, re.S)]
+    x, y = sorted(xy)[len(xy) // 2]
+    box = lambda dx: [[[x - 6 + dx, y - 6], [x + 6 + dx, y - 6], [x + 6 + dx, y + 6], [x - 6 + dx, y + 6]]]
+    plan = dict(format=1, revision=1, groups=[dict(id="g-1", name="g-1", nets=[a, b])], corridors=[],
+                planes=[dict(id="p-1", layer="F.Cu", net=a, outline=box(0), priority=19, status="approved"),
+                        dict(id="p-2", layer="F.Cu", net=b, outline=box(4), priority=18, status="approved")])
+    with tempfile.TemporaryDirectory(prefix="planes-") as root:
+        copy = Path(root) / Path(board).name
+        for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
+            if Path(board).with_suffix(ext).exists():
+                shutil.copy(Path(board).with_suffix(ext), root)
+        with session([server], copy) as (c, doc, path):
+            Path(path).with_suffix(".kicad_plan").write_text(json.dumps(plan))
+            assert c.send("kiapi.common.commands.RevertDocument", ld(1, doc))[0] == "AS_OK"
+            made = []
+            while not made:
+                st, why, _, b = c.send(PLAN + "RoutePlan", ld(1, doc) + b"\x18\x06" + varint(32) + varint(1500))
+                assert st == "AS_OK", (st, why)
+                made = [v.decode() for n, _, v in fields(b) if n == 7]
+                assert made or not one(b, 1, 0), "no planes"
+            assert c.send("kiapi.common.commands.SaveDocument", ld(1, doc))[0] == "AS_OK"
+            zones = [zone_of(tree(Path(path).read_text()), i)[1] for i in made]
+            bad = []
+            for v in checked(path)["violations"]:
+                said = [i["description"] for i in v["items"]]
+                if v["severity"] != "error" or v["type"] in SPOT or not any("'plan:" in t for t in said): continue
+                if all("'plan:" in t or "Zone '" not in t for t in said): bad.append((v["type"], v["description"], said))
+    print(f"{Path(board).stem}: overlapping planes {[round(z, 2) for z in zones]} mm2,", "clear of each other and the rest" if not bad else f"ERRORS {bad[:3]}")
+    return len(bad) + (len(zones) != 2) + (zones[0] <= 0)
+
+
 if __name__ == "__main__":
     with ThreadPoolExecutor(3) as pool:
-        sys.exit(1 if sum(pool.map(lambda b: compare(sys.argv[1], b), sys.argv[2:])) else 0)
+        sys.exit(1 if sum(pool.map(lambda b: compare(sys.argv[1], b) + overlapping(sys.argv[1], b), sys.argv[2:])) else 0)
