@@ -17,25 +17,60 @@ test "jobset parse_and_plan rejects unknown job types and missing inputs, plans 
 
         // 3. Valid native multi-job jobset plans exact argvs with Windows backslash normalization,
         // Gerber precision/drill-origin, and drill map/format options
-        let good = r#"{"jobs":[{"id":"j1","type":"pcb_export_gerbers","settings":{"precision":5,"use_drill_origin":true,"layers":["F.Cu","Edge.Cuts"]}},{"id":"j2","type":"pcb_export_drill","settings":{"format":"gerber","gerber_precision":5,"drill_origin":"plot","generate_map":true,"map_format":"svg"}},{"id":"j3","type":"sch_export_netlist","settings":{"format":"kicadsexpr","output_filename":"demo.net"}}],"outputs":[{"id":"o1","description":"Fab","type":"folder","settings":{"output_path":".\\fab_out"}}]}"#
+        let good = r#"{"jobs":[{"id":"j1","type":"pcb_export_gerbers","settings":{"precision":5,"use_drill_origin":true,"plot_drawing_sheet":false,"layers":["F.Cu","Edge.Cuts"]}},{"id":"j2","type":"pcb_export_drill","settings":{"format":"gerber","gerber_precision":5,"drill_origin":"plot","generate_map":true,"map_format":"svg"}},{"id":"j3","type":"sch_export_netlist","settings":{"format":"kicad","output_filename":"demo.net"}}],"outputs":[{"id":"o1","description":"Fab","type":"folder","settings":{"output_path":".\\fab_out"}}]}"#
         match parse_and_plan(good, "/proj/demo.kicad_pro", "Fab") {
             .Ready { jobs } => {
                 assert jobs.len() == 3
                 assert jobs[0].kind == "pcb_export_gerbers" && jobs[0].out_dir == "/proj/fab_out"
                 assert jobs[0].argv.contains("--precision") && jobs[0].argv.contains("5") && jobs[0].argv.contains("--use-drill-file-origin") && jobs[0].argv.contains("F.Cu,Edge.Cuts")
                 assert jobs[1].kind == "pcb_export_drill" && jobs[1].argv.contains("gerber") && jobs[1].argv.contains("--gerber-precision") && jobs[1].argv.contains("--generate-map")
-                assert jobs[2].kind == "sch_export_netlist" && jobs[2].argv.contains("/proj/fab_out/demo.net")
+                assert jobs[2].kind == "sch_export_netlist" && jobs[2].argv.contains("demo.net") && jobs[2].out_dir == "/proj/fab_out"
             }
             _ => assert false,
         }
 
         // 4. Archive members are planned relative to their own staging directory
-        let arch = r#"{"jobs":[{"id":"j1","type":"pcb_export_gerbers","settings":{}}],"outputs":[{"id":"o1","type":"archive","settings":{"output_path":"fab.zip"}}]}"#
+        let arch = r#"{"jobs":[{"id":"j1","type":"pcb_export_ipcd356","settings":{}}],"outputs":[{"id":"o1","type":"archive","settings":{"output_path":"fab.zip"}}]}"#
         let .Ready { jobs } = parse_and_plan(arch, "/proj/demo.kicad_pro", "") else { assert false; return }
-        assert jobs[0].archive == "/proj/fab.zip" && jobs[0].out_dir.is_empty()
-        let unsafe_name = arch.replace("pcb_export_gerbers", "pos").replace("{}", r#"{"output_filename":"../outside.csv"}"#)
+        assert jobs[0].archive && jobs[0].out_dir == "/proj/fab.zip"
+        let unsafe_name = arch.replace("pcb_export_ipcd356", "pcb_export_pos").replace("{}", r#"{"output_filename":"../outside.csv"}"#)
         assert parse_and_plan(unsafe_name, "/proj/demo.kicad_pro", "") is .Error { .. }
         let other = arch.replace(r#""output_path""#, r#""format":"tar","output_path""#)
         assert parse_and_plan(other, "/proj/demo.kicad_pro", "") is .NeedBridge
+    }
+}
+
+priv fn planned(kind: str, settings: str) -> str needs { std.sys.Fs } {
+    let text = "{\"jobs\":[{\"id\":\"j\",\"type\":\"$kind\",\"settings\":$settings}],\"outputs\":[{\"id\":\"o\",\"type\":\"folder\",\"settings\":{\"output_path\":\"out\"}}]}"
+    match parse_and_plan(text, "/proj/demo.kicad_pro", "") {
+        .NeedBridge => "bridge",
+        .Error { msg } => "error",
+        .Ready { jobs } => {
+            let lines: Vec<str> = []
+            for j in jobs { lines.push(std.text.join(j.argv, " ")) }
+            std.text.join(lines, "\n")
+        },
+    }
+}
+
+test "jobset settings have KiCad's names and defaults, and none is dropped" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/proj") ?? ()
+        std.sys.Fs.write("/proj/demo.kicad_pcb", std.bytes.of_str("(kicad_pcb)")) ?? ()
+        std.sys.Fs.write("/proj/demo.kicad_sch", std.bytes.of_str("(kicad_sch)")) ?? ()
+        // A rule check compares with the schematic and fails on violations unless told not to.
+        assert planned("pcb_drc", "{}") == "pcb drc --severity-error --severity-warning --units mm --format report --exit-code-violations --schematic-parity -o demo-drc.rpt /proj/demo.kicad_pcb"
+        assert planned("sch_erc", r#"{"severity":4,"units":"in","format":"json","fail_on_error":false}"#) == "sch erc --severity-exclusions --units in --format json -o demo-erc.json /proj/demo.kicad_sch"
+        assert planned("pcb_export_drill", r#"{"output_dir":"sub"}"#).contains("-o sub --format excellon --drill-origin absolute -u in")
+        // One position file for each side.
+        assert planned("pcb_export_pos", r#"{"format":"csv"}"#).contains("--side front -o demo-top-pos.csv") && planned("pcb_export_pos", r#"{"format":"csv"}"#).contains("--side back -o demo-bottom-pos.csv")
+        assert planned("pcb_export_pos", r#"{"output_filename":"${PROJECTNAME}.x/p.txt","single_file":true}"#).contains("--side both -o demo.x/p-all.txt")
+        assert planned("sch_export_plot_svg", r#"{"format":"svg","output_dir":"plots"}"#) == "sch export svg -o plots /proj/demo.kicad_sch"
+        // What the native commands cannot do is KiCad's to do.
+        for row in [("pcb_export_gerbers", r#"{"negative":true}"#), ("pcb_export_svg", r#"{"layers":["F.Cu"],"mirror":true}"#), ("pcb_export_pos", r#"{"variant":"A"}"#)
+            ("sch_export_plot_pdf", r#"{"page_size":"A4"}"#), ("sch_export_bom", "{}"), ("pcb_export_ipcd356", r#"{"output_filename":"${VARIANT}.d356"}"#)] {
+            assert planned(row.0, row.1) == "bridge"
+        }
+        assert planned("pcb_export_pdf", "{}") == "error" && planned("drill", "{}") == "error" && planned("pcb_drc", r#"{"output_filename":"../x"}"#) == "error"
     }
 }

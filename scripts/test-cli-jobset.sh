@@ -31,9 +31,9 @@ with open(js_path, "w") as f:
     json.dump({
         "meta": {"version": 1},
         "jobs": [
-            {"id": "j1", "type": "pcb_export_gerbers", "settings": {}},
+            {"id": "j1", "type": "pcb_export_gerbers", "settings": {"plot_drawing_sheet": False}},
             {"id": "j2", "type": "pcb_export_drill", "settings": {}},
-            {"id": "j3", "type": "sch_export_netlist", "settings": {"format": "kicadsexpr", "output_filename": "fcc.net"}},
+            {"id": "j3", "type": "sch_export_netlist", "settings": {"format": "kicad", "output_filename": "fcc.net"}},
             {"id": "j4", "type": "pcb_export_ipcd356", "settings": {"output_filename": "fcc.d356"}},
         ],
         "outputs": [
@@ -65,3 +65,12 @@ assert res_bad.returncode != 0, "unknown job type must fail!"
 
 print(f"PASS: native jobset run generated {len(files)} fab files (gerbers+drill+netlist+ipcd356) and rejected unknown job type")
 PY
+
+# Every setting of every job, against KiCad where it is installed.
+KICAD_SRC="${KICAD_SRC:-$ROOT/.ref/Backplane_KiCad}"
+KICAD_CLI="${KICAD_CLI:-$HOME/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli}"
+if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
+  KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_settings.py" "$BLOOD_CLI" "$KICAD_SRC/qa/data/pcbnew/variant_test/variant_test.kicad_pro"
+else
+  echo "SKIP: jobset settings, needs kicad-cli and KiCad's test boards"
+fi

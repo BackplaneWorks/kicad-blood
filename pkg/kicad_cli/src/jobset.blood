@@ -7,7 +7,8 @@ namespace kicad_cli.jobset
 pub const BRIDGE: u8 = 254
 
 pub struct PlannedJob {
-    pub archive: str = ""
+    /// Whether the destination is a ZIP file rather than a folder.
+    pub archive: bool = false
     pub group: u64 = 0
     pub id: str
     pub kind: str
@@ -90,232 +91,352 @@ priv fn j_str_list(obj: std.json.Value, key: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn is_known_bridged_type(t: str) -> bool {
-    t == "pcb_export_render" || t == "pcb_export_odb" ||
-    t == "pcb_export_gencad" || t == "pcb_export_idf" || t == "pcb_export_vrml" ||
-    t == "pcb_export_ps" ||
-    t == "pcb_export_png" || t == "pcb_export_stats" || t == "pcb_export_stackup" ||
-    t == "pcb_export_hyperlynx" || t == "pcb_export_specctra_dsn" || t == "special_copy_files" ||
-    t == "special_execute"
+/// The rows of a job type that the native commands can follow only at their default, as `key=value` words
+/// (`key=` for an empty text or list). A setting with any other value is one for KiCad, never one to drop.
+priv fn at_defaults(settings: std.json.Value, spec: str) -> bool {
+    for word in spec.split(" ") {
+        let eq = word.find("=") catch { _ => return false }
+        let want = word[eq + 1..word.len()]
+        let .Some(v) = settings.get_view(word[0..eq]) else { continue }
+        let ok = if v.as_bool() is .Some(b) { want == (if b { "true" } else { "false" }) }
+            else if v.as_str() is .Some(s) { s.replace(" ", "") == want }
+            else if v.is_array() { v.len() == 0 }
+            else if v.as_f64() is .Some(n) { n == (std.num.parse_f64(want) catch { _ => return false }) }
+            else { false }
+        if !ok { return false }
+    }
+    true
 }
 
-priv fn build_job_argv(
-    jtype: str,
-    settings: std.json.Value,
-    out_dir: str,
-    pcb_path: str,
-    sch_path: str,
-    proj_stem: str,
-) -> (u8, Vec<str>, str) needs { std.sys.Fs } {
-    let out_name = j_str(settings, "output_filename")
-    if jtype == "pcb_export_gerbers" || jtype == "gerbers" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let argv: Vec<str> = ["pcb", "export", "gerbers", "-o", out_dir.clone()]
-        let prec = j_i64(settings, "precision", 0)
-        if prec == 5 || prec == 6 { argv.push("--precision"); argv.push("$prec") }
-        if j_bool(settings, "use_drill_origin", false) { argv.push("--use-drill-file-origin") }
+priv fn j_num(obj: std.json.Value, key: str, def: f64) -> f64 {
+    if obj.get_view(key) is .Some(v) { v.as_f64() ?? def } else { def }
+}
+
+priv fn or_word(s: str, def: str) -> str { if s.is_empty() { def.clone() } else { s.clone() } }
+
+/// Pushes the option of every setting that is on.
+priv fn push_on(mut argv: Vec<str>, settings: std.json.Value, rows: [(str, bool, str)]) {
+    for r in rows { if j_bool(settings, r.0, r.1) { argv.push(r.2.clone()) } }
+}
+
+priv fn push_two(mut argv: Vec<str>, option: str, value: str) {
+    argv.push(option.clone())
+    argv.push(value.clone())
+}
+
+/// What one job runs: nothing for a job that is KiCad's to do.
+priv enum Runs {
+    Native { argvs: Vec<Vec<str>> }
+    Companion
+    Wrong { msg: str }
+}
+
+/// Where a job writes. `name` is the output path of the job with the project's name put in.
+priv struct Place {
+    dir: str
+    name: str
+    stem: str
+}
+
+/// The file a job writes, where a path that ends as a folder takes the usual name inside it.
+priv fn file_in(p: Place, usual: str) -> str {
+    if p.name.is_empty() { join_path(p.dir, usual) } else if p.name.ends_with("/") { join_path(p.dir, "${p.name}$usual") } else { join_path(p.dir, p.name) }
+}
+
+/// `board.pos` as `board-top.pos`, for the part of the name before the last dot.
+priv fn with_tail(path: str, tail: str, ext: str) -> str {
+    let slash = path.rfind("/") ?? 0
+    let dot = path.rfind(".") ?? path.len()
+    if dot <= slash + 1 && dot < path.len() { dot = path.len() }
+    let end = if ext.is_empty() { path[dot..path.len()].clone() } else { ext.clone() }
+    "${path[0..dot]}$tail$end"
+}
+
+priv fn severities(mut argv: Vec<str>, settings: std.json.Value) -> bool {
+    // KiCad's bits: 32 errors, 16 warnings, 4 exclusions.
+    let bits = j_i64(settings, "severity", 48)
+    if bits <= 0 || bits > 63 || bits / 32 + bits / 16 % 2 + bits / 4 % 2 == 0 { return false }
+    if bits / 32 % 2 == 1 { argv.push("--severity-error") }
+    if bits / 16 % 2 == 1 { argv.push("--severity-warning") }
+    if bits / 4 % 2 == 1 { argv.push("--severity-exclusions") }
+    let units = or_word(j_str(settings, "units"), "mm")
+    push_two(mut argv, "--units", units)
+    push_two(mut argv, "--format", or_word(j_str(settings, "format"), "report"))
+    push_on(mut argv, settings, [("fail_on_error", true, "--exit-code-violations")])
+    true
+}
+
+/// How a plot job draws the fabrication layers, where KiCad's jobs sketch and cross out parts not to be placed.
+priv fn push_fab(mut argv: Vec<str>, settings: std.json.Value) {
+    push_on(mut argv, settings, [
+        ("sketch_pads_on_fab_layers", false, "--sketch-pads-on-fab-layers"), ("plot_pad_numbers", false, "--sketch-pad-numbers")
+        ("hide_dnp_footprints_on_fab_layers", false, "--hide-DNP-footprints-on-fab-layers")
+        ("sketch_dnp_footprints_on_fab_layers", true, "--sketch-DNP-footprints-on-fab-layers")
+        ("crossout_dnp_footprints_on_fab_layers", true, "--crossout-DNP-footprints-on-fab-layers")
+        ("subtract_solder_mask_from_silk", false, "--subtract-soldermask")
+    ])
+}
+
+priv fn drill_word(settings: std.json.Value) -> str {
+    let shape = j_str(settings, "drill_shape")
+    if shape.is_empty() || shape == "full" { "2" } else if shape == "small" { "1" } else { "0" }
+}
+
+priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> Runs {
+    let argv: Vec<str> = ["pcb", "export"]
+    let common = j_str_list(settings, "layers_to_include_on_all_layers")
+    if kind == "pcb_export_gerbers" {
+        if !at_defaults(settings, "mirror=false black_and_white=false negative=false plot_footprint_values=true plot_ref_des=true drawing_sheet= check_zones=false variant= disable_aperture_macros=false create_gerber_job_file=true all_copper_layers=false") { return .Companion }
+        // KiCad takes a missing row as a sheet to draw, for every kind of plot.
+        if j_bool(settings, "plot_drawing_sheet", true) { return .Companion }
+        argv.push("gerbers")
+        push_two(mut argv, "-o", join_path(p.dir, p.name))
+        push_two(mut argv, "--precision", if j_i64(settings, "precision", 5) == 6 { "6" } else { "5" })
+        push_fab(mut argv, settings)
+        push_on(mut argv, settings, [("use_drill_origin", false, "--use-drill-file-origin")])
         if !j_bool(settings, "use_protel_file_extension", true) { argv.push("--no-protel-ext") }
         if !j_bool(settings, "use_x2_format", true) { argv.push("--no-x2") }
         if !j_bool(settings, "include_netlist_attributes", true) { argv.push("--no-netlist") }
-        if j_bool(settings, "subtract_solder_mask_from_silk", false) { argv.push("--subtract-soldermask") }
-        if j_bool(settings, "disable_aperture_macros", false) { argv.push("--disable-aperture-macros") }
         let layers = j_str_list(settings, "layers")
-        if !layers.is_empty() { argv.push("--layers"); argv.push(move layers) }
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_drill" || jtype == "drill" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let argv: Vec<str> = ["pcb", "export", "drill", "-o", out_dir.clone()]
-        let dfmt = j_str(settings, "format")
-        if dfmt == "gerber" || dfmt == "excellon" { argv.push("--format"); argv.push(dfmt.clone()) }
-        let dorg = j_str(settings, "drill_origin")
-        if dorg == "plot" || dorg == "abs" { argv.push("--drill-origin"); argv.push(if dorg == "plot" { "plot" } else { "absolute" }) }
-        let units = j_str(settings, "units")
-        if units == "mm" || units == "in" { argv.push("-u"); argv.push(move units) }
-        if !j_bool(settings, "excellon.combine_pth_npth", true) { argv.push("--excellon-separate-th") }
-        if j_bool(settings, "excellon.minimal_header", false) { argv.push("--excellon-min-header") }
-        if j_bool(settings, "excellon.mirror_y", false) { argv.push("--excellon-mirror-y") }
-        if j_bool(settings, "excellon.oval_drill_route", false) { argv.push("--excellon-oval-format"); argv.push("route") }
-        let gprec = j_i64(settings, "gerber_precision", 0)
-        if dfmt == "gerber" && (gprec == 5 || gprec == 6) { argv.push("--gerber-precision"); argv.push("$gprec") }
-        if j_bool(settings, "generate_map", false) {
-            argv.push("--generate-map")
-            let mfmt = j_str(settings, "map_format")
-            if !mfmt.is_empty() { argv.push("--map-format"); argv.push(move mfmt) }
-        }
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_pos" || jtype == "pos" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let fname = if out_name.is_empty() { "$proj_stem-pos.csv" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", "pos", "--format", "csv", "-o", join_path(out_dir, fname), pcb_path.clone()]
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_dxf" || jtype == "dxf" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        // A job without polygon mode draws in a way that no option of the command asks for.
-        if !j_bool(settings, "polygon_mode", true) || j_bool(settings, "check_zones", false) || !j_str(settings, "variant").is_empty() ||
-           !j_str(settings, "drawing_sheet").is_empty() {
-            return (BRIDGE, [], "")
-        }
+        if !layers.is_empty() { push_two(mut argv, "--layers", layers) }
+        if !common.is_empty() { push_two(mut argv, "--common-layers", common) }
+    } else if kind == "pcb_export_dxf" {
+        // The command turns contours and polygon mode on together, a job can have one of them.
+        let contours = j_bool(settings, "plot_graphic_items_using_contours", true)
+        if contours != j_bool(settings, "polygon_mode", true) { return .Companion }
+        if !at_defaults(settings, "check_zones=false variant= drawing_sheet= negative=false use_kicad_font=true all_copper_layers=false") { return .Companion }
         let layers = j_str_list(settings, "layers")
-        if layers.is_empty() { return (BRIDGE, [], "") }
-        // A name for the output is that of a folder.
-        let argv: Vec<str> = ["pcb", "export", "dxf", "--mode-multi", "--use-contours", "-o", join_path(out_dir, out_name), "--layers", move layers]
-        let common = j_str_list(settings, "layers_to_include_on_all_layers")
-        if !common.is_empty() { argv.push("--common-layers"); argv.push(move common) }
-        argv.push("--output-units")
-        argv.push(if j_str(settings, "units") == "mm" { "mm" } else { "in" })
-        argv.push("--drill-shape-opt")
-        let shape = j_str(settings, "drill_shape")
-        argv.push(if shape.is_empty() || shape == "full" { "2" } else if shape == "small" { "1" } else { "0" })
-        let scale = j_i64(settings, "scale", 1)
-        if scale != 1 { argv.push("--scale"); argv.push("$scale") }
-        if j_bool(settings, "plot_drawing_sheet", true) { argv.push("--include-border-title") }
+        if layers.is_empty() { return .Wrong { msg: "At least one layer must be specified" } }
+        let single = j_str(settings, "gen_mode") == "single"
+        argv.push("dxf")
+        argv.push(if single { "--mode-single" } else { "--mode-multi" })
+        if contours { argv.push("--use-contours") }
+        push_two(mut argv, "-o", if single { file_in(p, "${p.stem}.dxf") } else { join_path(p.dir, p.name) })
+        push_two(mut argv, "--layers", layers)
+        if !common.is_empty() { push_two(mut argv, "--common-layers", common) }
+        push_two(mut argv, "--output-units", if j_str(settings, "units") == "mm" { "mm" } else { "in" })
+        push_two(mut argv, "--drill-shape-opt", drill_word(settings))
+        let scale = j_num(settings, "scale", 1.0)
+        if scale != 1.0 { push_two(mut argv, "--scale", "$scale") }
+        push_fab(mut argv, settings)
+        push_on(mut argv, settings, [("plot_drawing_sheet", true, "--include-border-title"), ("use_drill_origin", false, "--use-drill-origin")])
         if !j_bool(settings, "plot_footprint_values", true) { argv.push("--exclude-value") }
         if !j_bool(settings, "plot_ref_des", true) { argv.push("--exclude-refdes") }
-        for x in [
-            ("sketch_pads_on_fab_layers", "--sketch-pads-on-fab-layers"), ("plot_pad_numbers", "--sketch-pad-numbers"), ("use_drill_origin", "--use-drill-origin")
-            ("subtract_solder_mask_from_silk", "--subtract-soldermask"), ("hide_dnp_footprints_on_fab_layers", "--hide-DNP-footprints-on-fab-layers")
-            ("sketch_dnp_footprints_on_fab_layers", "--sketch-DNP-footprints-on-fab-layers")
-            ("crossout_dnp_footprints_on_fab_layers", "--crossout-DNP-footprints-on-fab-layers")
-        ] { if j_bool(settings, x.0, false) { argv.push(x.1.clone()) } }
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_ipcd356" || jtype == "ipcd356" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let fname = if out_name.is_empty() { "$proj_stem.d356" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", "ipcd356", "-o", join_path(out_dir, fname), pcb_path.clone()]
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_copper_json" || jtype == "copper_json" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let fname = if out_name.is_empty() { "$proj_stem.copper.json" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", "copper-json", "-o", join_path(out_dir, fname), pcb_path.clone()]
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_ipc2581" || jtype == "ipc2581" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let compress = j_bool(settings, "compress", false)
-        let def_ext = if compress { "cvg" } else { "xml" }
-        let fname = if out_name.is_empty() { "$proj_stem.$def_ext" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", "ipc2581", "-o", join_path(out_dir, fname)]
-        if compress { argv.push("--compress") }
-        let units = j_str(settings, "units")
-        if units == "mm" || units == "in" { argv.push("--units"); argv.push(move units) }
-        let prec = j_i64(settings, "precision", 0)
-        if prec > 0 { argv.push("--precision"); argv.push("$prec") }
-        let bom_rev = j_str(settings, "bom_rev")
-        if !bom_rev.is_empty() { argv.push("--bom-rev"); argv.push(move bom_rev) }
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
-    }
-    if jtype == "pcb_export_pdf" || jtype == "pcb_export_svg" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let fmt = if jtype == "pcb_export_pdf" { "pdf" } else { "svg" }
-        // Bridge any plot setting that native plot.blood does not handle yet, never silently drop it.
-        if j_bool(settings, "negative", false) ||
-           j_bool(settings, "check_zones", false) ||
-           !j_str(settings, "variant").is_empty() ||
-           !j_str(settings, "drawing_sheet").is_empty() ||
-           !j_str(settings, "theme").is_empty() ||
-           !j_str(settings, "background_color").is_empty() ||
-           (fmt == "svg" && (j_bool(settings, "mirror", false) || j_i64(settings, "scale", 1) != 1)) {
-            return (BRIDGE, [], "")
-        }
-        let fname = if out_name.is_empty() { "$proj_stem.$fmt" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", fmt, "-o", join_path(out_dir, fname)]
+    } else if kind == "pcb_export_pdf" {
+        if !at_defaults(settings, "negative=false check_zones=false variant= drawing_sheet= use_drill_origin=false all_copper_layers=false pdf_metadata=true background_color=rgba(0,0,0,0)") { return .Companion }
         let layers = j_str_list(settings, "layers")
-        if !layers.is_empty() { argv.push("--layers"); argv.push(move layers) }
-        if j_bool(settings, "black_and_white", false) { argv.push("--black-and-white") }
-        if j_bool(settings, "mirror", false) { argv.push("--mirror") }
-        if j_bool(settings, "subtract_solder_mask_from_silk", false) { argv.push("--subtract-soldermask") }
-        if j_bool(settings, "exclude_drawing_sheet", false) { argv.push("--exclude-drawing-sheet") }
-        if j_bool(settings, "mode_multipage", false) { argv.push("--mode-multipage") }
-        if j_bool(settings, "mode_single", false) { argv.push("--mode-single") }
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
+        if layers.is_empty() { return .Wrong { msg: "At least one layer must be specified" } }
+        let front = j_bool(settings, "front_fp_property_popups", true)
+        if front != j_bool(settings, "back_fp_property_popups", true) { return .Companion }
+        // A page for each layer goes to one document only with `single_document`, whatever the mode is called.
+        let flat = or_word(j_str(settings, "pdf_gen_mode"), "all-layers-one-file") == "all-layers-one-file"
+        let one = flat || j_bool(settings, "single_document", false)
+        argv.push("pdf")
+        argv.push(if flat { "--mode-single" } else if one { "--mode-multipage" } else { "--mode-separate" })
+        push_two(mut argv, "-o", if one { file_in(p, "${p.stem}.pdf") } else { join_path(p.dir, p.name) })
+        push_two(mut argv, "--layers", layers)
+        if !common.is_empty() { push_two(mut argv, "--common-layers", common) }
+        push_two(mut argv, "--drill-shape-opt", drill_word(settings))
+        push_two(mut argv, "--scale", "${j_num(settings, "scale", 1.0)}")
+        let theme = j_str(settings, "color_theme")
+        if !theme.is_empty() { push_two(mut argv, "--theme", theme) }
+        push_fab(mut argv, settings)
+        push_on(mut argv, settings, [("plot_drawing_sheet", true, "--include-border-title"), ("mirror", false, "--mirror"), ("black_and_white", false, "--black-and-white")])
+        if !front { argv.push("--no-property-popups") }
+        if !j_bool(settings, "plot_footprint_values", true) { argv.push("--exclude-value") }
+        if !j_bool(settings, "plot_ref_des", true) { argv.push("--exclude-refdes") }
+    } else if kind == "pcb_export_svg" {
+        if !at_defaults(settings, "negative=false check_zones=false variant= drawing_sheet= use_drill_origin=false all_copper_layers=false mirror=false scale=1 precision=4 plot_footprint_values=true plot_ref_des=true") { return .Companion }
+        let layers = j_str_list(settings, "layers")
+        if layers.is_empty() { return .Wrong { msg: "At least one layer must be specified" } }
+        let many = j_str(settings, "gen_mode") == "multi"
+        argv.push("svg")
+        argv.push(if many { "--mode-multi" } else { "--mode-single" })
+        push_two(mut argv, "-o", if many { join_path(p.dir, p.name) } else { file_in(p, "${p.stem}.svg") })
+        push_two(mut argv, "--layers", layers)
+        if !common.is_empty() { push_two(mut argv, "--common-layers", common) }
+        push_two(mut argv, "--drill-shape-opt", drill_word(settings))
+        let theme = j_str(settings, "color_theme")
+        if !theme.is_empty() { push_two(mut argv, "--theme", theme) }
+        push_fab(mut argv, settings)
+        push_on(mut argv, settings, [("black_and_white", false, "--black-and-white"), ("fit_page_to_board", false, "--fit-page-to-board")])
+        if !j_bool(settings, "plot_drawing_sheet", true) { argv.push("--exclude-drawing-sheet") }
+    } else if kind == "pcb_export_drill" {
+        let gerber = j_str(settings, "format") == "gerber"
+        argv.push("drill")
+        push_two(mut argv, "-o", join_path(p.dir, p.name))
+        push_two(mut argv, "--format", if gerber { "gerber" } else { "excellon" })
+        push_two(mut argv, "--drill-origin", if j_str(settings, "drill_origin") == "plot" { "plot" } else { "absolute" })
+        push_two(mut argv, "-u", if j_str(settings, "units") == "mm" { "mm" } else { "in" })
+        let zeros = match j_str(settings, "zero_format") { "surpress_leading" => "suppressleading", "surpress_trailing" => "suppresstrailing", "keep_zeros" => "keep", _ => "decimal" }
+        push_two(mut argv, "--excellon-zeros-format", zeros)
+        push_two(mut argv, "--gerber-precision", if j_i64(settings, "gerber_precision", 6) == 6 { "6" } else { "5" })
+        if j_bool(settings, "excellon.oval_drill_route", false) { push_two(mut argv, "--excellon-oval-format", "route") }
+        if !j_bool(settings, "excellon.combine_pth_npth", true) { argv.push("--excellon-separate-th") }
+        push_on(mut argv, settings, [("excellon.minimal_header", false, "--excellon-min-header"), ("excellon.mirror_y", false, "--excellon-mirror-y")
+            ("generate_tenting", false, "--generate-tenting"), ("generate_map", false, "--generate-map"), ("generate_report", false, "--generate-report")])
+        let map = or_word(j_str(settings, "map_format"), "pdf")
+        push_two(mut argv, "--map-format", if map == "postscript" { "ps" } else { map })
+        let report = j_str(settings, "report_filename")
+        if !report.is_empty() { push_two(mut argv, "--report-path", join_path(p.dir, report)) }
+    } else if kind == "pcb_export_pos" {
+        if !at_defaults(settings, "variant=") { return .Companion }
+        return positions(settings, p, board)
+    } else if kind == "pcb_export_ipcd356" {
+        argv.push("ipcd356")
+        push_two(mut argv, "-o", file_in(p, "${p.stem}.d356"))
+    } else if kind == "pcb_export_copper_json" {
+        if !at_defaults(settings, "merge_polygons=true check_zones=false max_error_mm=0.01") { return .Companion }
+        argv.push("copper-json")
+        push_two(mut argv, "-o", file_in(p, "${p.stem}_copper.json"))
+    } else if kind == "pcb_export_ipc2581" {
+        if !at_defaults(settings, "version=C field_bom_map.internal_id= field_bom_map.mfg= field_bom_map.mfg_pn= field_bom_map.dist_pn= field_bom_map.dist= data_set=userdef mode=userdef net_names=include variant= variant_names= drawing_sheet= sections= custom_sections=false check_zones=false") { return .Companion }
+        let compress = j_bool(settings, "compress", false)
+        argv.push("ipc2581")
+        push_two(mut argv, "-o", file_in(p, if compress { "${p.stem}.zip" } else { "${p.stem}.xml" }))
+        push_two(mut argv, "--units", or_word(j_str(settings, "units"), "mm"))
+        push_two(mut argv, "--precision", "${j_i64(settings, "precision", 6)}")
+        push_two(mut argv, "--ref-des", or_word(j_str(settings, "ref_des"), "include"))
+        push_on(mut argv, settings, [("compress", false, "--compress")])
+        let revision = j_str(settings, "bom_rev")
+        if !revision.is_empty() { push_two(mut argv, "--bom-rev", revision) }
+    } else if kind == "pcb_export_3d" {
+        return solid(settings, p, board)
+    } else if kind == "pcb_drc" {
+        if !at_defaults(settings, "variant=") { return .Companion }
+        let run: Vec<str> = ["pcb", "drc"]
+        if !severities(mut run, settings) { return .Companion }
+        push_on(mut run, settings, [("parity", true, "--schematic-parity"), ("report_all_track_errors", false, "--all-track-errors")
+            ("refill_zones", false, "--refill-zones"), ("save_board", false, "--save-board")])
+        push_two(mut run, "-o", file_in(p, if j_str(settings, "format") == "json" { "${p.stem}-drc.json" } else { "${p.stem}-drc.rpt" }))
+        run.push(board.clone())
+        return .Native { argvs: [run] }
+    } else { return .Companion }
+    argv.push(board.clone())
+    .Native { argvs: [argv] }
+}
+
+/// A position job marks its files with the side, and writes one for each side unless asked for a single one.
+priv fn positions(settings: std.json.Value, p: Place, board: str) -> Runs {
+    let format = or_word(j_str(settings, "format"), "ascii")
+    let side = or_word(j_str(settings, "side"), "both")
+    let gerber = format == "gerber"
+    let base = file_in(p, if format == "csv" { "${p.stem}.csv" } else if gerber { "${p.stem}.gbr" } else { "${p.stem}.pos" })
+    let shared: Vec<str> = ["pcb", "export", "pos", "--format", format.clone(), "-u", or_word(j_str(settings, "units"), "mm")]
+    push_on(mut shared, settings, [("use_drill_place_file_origin", true, "--use-drill-file-origin"), ("exclude_dnp", false, "--exclude-dnp"), ("exclude_bom", false, "--exclude-bom")])
+    if gerber { push_on(mut shared, settings, [("gerber_board_edge", true, "--gerber-board-edge")]) } else {
+        push_on(mut shared, settings, [("smd_only", false, "--smd-only"), ("exclude_footprints_with_th", false, "--exclude-fp-th"), ("negate_bottom_x", false, "--bottom-negate-x")])
     }
-    if jtype == "pcb_export_3d" || jtype == "3d" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        if !j_str(settings, "variant").is_empty() { return (BRIDGE, [], "") }
-        let board_only = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
-        let export_body = j_bool(settings, "export_board_body", true)
-        let fmt = j_str(settings, "format")
-        if fmt.is_empty() { fmt = "step" }
-        if fmt != "step" && fmt != "stl" && fmt != "glb" { return (BRIDGE, [], "") }
-        if fmt == "stl" && !board_only { return (BRIDGE, [], "") }
-        let fname = if out_name.is_empty() { "$proj_stem.$fmt" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "export", fmt, "--force"]
-        if board_only { argv.push("--board-only") }
-        else if !export_body { argv.push("--no-board-body") }
-        if !board_only && j_bool(settings, "subst_models", false) { argv.push("--subst-models") }
-        if !board_only && !j_bool(settings, "include_dnp", true) { argv.push("--no-dnp") }
-        if j_bool(settings, "cut_vias_in_body", false) { argv.push("--cut-vias-in-body") }
-        if j_bool(settings, "export_pads", false) { argv.push("--include-pads") }
-        if j_bool(settings, "export_tracks", false) { argv.push("--include-tracks") }
-        if j_bool(settings, "export_silkscreen", false) { argv.push("--include-silkscreen") }
-        if j_bool(settings, "export_soldermask", false) { argv.push("--include-soldermask") }
-        if j_bool(settings, "export_zones", false) { argv.push("--include-zones") }
-        argv.push("-o"); argv.push(join_path(out_dir, fname))
-        argv.push(pcb_path.clone())
-        return (0, move argv, "")
+    let sides: Vec<str> = if side == "both" && (gerber || !j_bool(settings, "single_file", false)) { ["front", "back"] } else { [side.clone()] }
+    let argvs: Vec<Vec<str>> = []
+    for s in sides {
+        let word = if s == "front" { "top" } else if s == "back" { "bottom" } else { "all" }
+        let file = if gerber { with_tail(base, "-pnp_$word", ".gbr") } else if format == "csv" { with_tail(base, "-$word-pos", "") } else { with_tail(base, "-$word", "") }
+        let argv = shared.clone()
+        push_two(mut argv, "--side", s)
+        push_two(mut argv, "-o", file)
+        argv.push(board.clone())
+        argvs.push(move argv)
     }
-    if jtype == "pcb_drc" || jtype == "drc" {
-        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
-        let fmt = j_str(settings, "format")
-        if fmt.is_empty() { fmt = "report" }
-        let ext = if fmt == "json" { "json" } else { "rpt" }
-        let fname = if out_name.is_empty() { "$proj_stem-drc.$ext" } else { out_name.clone() }
-        let argv: Vec<str> = ["pcb", "drc", "--format", fmt, "-o", join_path(out_dir, fname), pcb_path.clone()]
-        if j_bool(settings, "schematic_parity", false) || j_bool(settings, "parity", false) { argv.push("--schematic-parity") }
-        if j_bool(settings, "fail_on_error", false) { argv.push("--exit-code-violations") }
-        if j_bool(settings, "report_all_track_errors", false) { argv.push("--all-track-errors") }
-        let units = j_str(settings, "units")
-        if units == "mm" || units == "in" || units == "mils" { argv.push("--units"); argv.push(move units) }
-        return (0, move argv, "")
+    .Native { argvs }
+}
+
+priv fn solid(settings: std.json.Value, p: Place, board: str) -> Runs {
+    if !at_defaults(settings, "variant= use_grid_origin=false user_origin.x=0 user_origin.y=0 fuse_shapes=false fill_all_vias=false extra_pad_thickness=true folded=false net_filter= component_filter= model_report= require_refs= export_inner_copper=false optimize_step=true include_unspecified=true") { return .Companion }
+    let bare = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
+    let fmt = or_word(j_str(settings, "format"), "step")
+    if fmt != "step" && fmt != "stl" && fmt != "glb" { return .Companion }
+    if fmt == "stl" && !bare { return .Companion }
+    let argv: Vec<str> = ["pcb", "export", fmt.clone(), "--force"]
+    if bare { argv.push("--board-only") } else {
+        if !j_bool(settings, "export_board_body", true) { argv.push("--no-board-body") }
+        push_on(mut argv, settings, [("subst_models", true, "--subst-models")])
+        if !j_bool(settings, "include_dnp", true) { argv.push("--no-dnp") }
     }
-    if jtype == "sch_erc" || jtype == "erc" {
-        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
-        let fmt = j_str(settings, "format")
-        if fmt.is_empty() { fmt = "report" }
-        let ext = if fmt == "json" { "json" } else { "rpt" }
-        let fname = if out_name.is_empty() { "$proj_stem-erc.$ext" } else { out_name.clone() }
-        let argv: Vec<str> = ["sch", "erc", "--format", fmt, "-o", join_path(out_dir, fname), sch_path.clone()]
-        return (0, move argv, "")
+    push_on(mut argv, settings, [("use_drill_origin", false, "--drill-origin"), ("cut_vias_in_body", false, "--cut-vias-in-body"), ("export_pads", false, "--include-pads"), ("export_tracks", false, "--include-tracks")
+        ("export_silkscreen", false, "--include-silkscreen"), ("export_soldermask", false, "--include-soldermask"), ("export_zones", false, "--include-zones")])
+    push_two(mut argv, "-o", file_in(p, "${p.stem}.$fmt"))
+    argv.push(board.clone())
+    .Native { argvs: [argv] }
+}
+
+priv fn schematic_job(kind: str, settings: std.json.Value, p: Place, sheet: str) -> Runs {
+    let argv: Vec<str> = ["sch"]
+    if kind == "sch_erc" {
+        argv.push("erc")
+        if !severities(mut argv, settings) { return .Companion }
+        push_two(mut argv, "-o", file_in(p, if j_str(settings, "format") == "json" { "${p.stem}-erc.json" } else { "${p.stem}-erc.rpt" }))
+    } else if kind == "sch_export_netlist" {
+        if !at_defaults(settings, "spice.save_all_voltages=false spice.save_all_currents=false spice.save_all_events=false spice.save_all_dissipations=false variant_names=") { return .Companion }
+        let (name, ext) = match or_word(j_str(settings, "format"), "kicad") {
+            "xml" => ("kicadxml", "xml"), "orcadpcb2" => ("orcadpcb2", "net"), "cadstar" => ("cadstar", "frp")
+            "pads" => ("pads", "asc"), "spice" => ("spice", "cir"), "spicemodel" => ("spicemodel", "cir"), "allegro" => return .Companion, _ => ("kicadsexpr", "net")
+        }
+        for word in ["export", "netlist", "--format", name] { argv.push(word.clone()) }
+        push_two(mut argv, "-o", file_in(p, "${p.stem}.$ext"))
+    } else if kind.starts_with("sch_export_plot_") {
+        // The format written in the job decides, not the type of the job, and is PDF when missing.
+        let fmt = or_word(j_str(settings, "format"), "pdf")
+        if fmt != "pdf" && fmt != "svg" && fmt != "dxf" { return .Companion }
+        if !at_defaults(settings, "drawing_sheet= plot_all=true sheet_path= show_hop_over=false page_size=auto min_pen_width=847 variant_name= variant_names= color_theme=") { return .Companion }
+        let mono = j_bool(settings, "black_and_white", false)
+        if mono && fmt != "dxf" { return .Companion }
+        argv.push("export")
+        argv.push(fmt.clone())
+        if mono { argv.push("--black-and-white") }
+        if !j_bool(settings, "plot_drawing_sheet", true) { argv.push("--exclude-drawing-sheet") }
+        if fmt != "dxf" && !j_bool(settings, "use_background_color", true) { argv.push("--no-background-color") }
+        if fmt == "pdf" {
+            if !j_bool(settings, "pdf_property_popups", true) { argv.push("--exclude-pdf-property-popups") }
+            if !j_bool(settings, "pdf_hierarchical_links", true) { argv.push("--exclude-pdf-hierarchical-links") }
+            if !j_bool(settings, "pdf_metadata", true) { argv.push("--exclude-pdf-metadata") }
+        }
+        let folder = kind != "sch_export_plot_pdf"
+        push_two(mut argv, "-o", if fmt == "pdf" {
+            if folder && !p.name.is_empty() { join_path(p.dir, "${p.name}/${p.stem}.pdf") } else { file_in(p, "${p.stem}.pdf") }
+        } else { join_path(p.dir, p.name) })
+    } else { return .Companion }
+    argv.push(sheet.clone())
+    .Native { argvs: [argv] }
+}
+
+priv fn native_type(t: str) -> bool {
+    match t {
+        "pcb_export_gerbers" | "pcb_export_drill" | "pcb_export_pos" | "pcb_export_dxf" | "pcb_export_pdf" | "pcb_export_svg" | "pcb_export_ipcd356" => true,
+        "pcb_export_copper_json" | "pcb_export_ipc2581" | "pcb_export_3d" | "pcb_drc" => true,
+        "sch_erc" | "sch_export_netlist" | "sch_export_plot_svg" | "sch_export_plot_pdf" | "sch_export_plot_dxf" => true,
+        _ => false,
     }
-    if jtype == "sch_export_netlist" || jtype == "netlist" {
-        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
-        let fmt = j_str(settings, "format")
-        if fmt.is_empty() { fmt = "kicadsexpr" }
-        let ext = if fmt == "kicadxml" { "xml" } else if fmt == "allegro" { "tel" } else if fmt == "pads" { "asc" } else if fmt == "cadstar" { "frp" } else { "net" }
-        let fname = if out_name.is_empty() { "$proj_stem.$ext" } else { out_name.clone() }
-        let argv: Vec<str> = ["sch", "export", "netlist", "--format", fmt, "-o", join_path(out_dir, fname), sch_path.clone()]
-        return (0, move argv, "")
+}
+
+/// KiCad's other job types.
+priv fn is_known_bridged_type(t: str) -> bool {
+    match t {
+        "pcb_export_bom" | "pcb_export_gencad" | "pcb_export_hpgl" | "pcb_export_hyperlynx" | "pcb_export_idf" | "pcb_export_odb" | "pcb_export_png" => true,
+        "pcb_export_ps" | "pcb_export_specctra_dsn" | "pcb_export_stackup" | "pcb_export_stats" | "pcb_render" => true,
+        "sch_export_bom" | "sch_export_plot_hpgl" | "sch_export_plot_png" | "sch_export_plot_ps" => true,
+        "special_archive" | "special_copyfiles" | "special_execute" => true,
+        _ => false,
     }
-    if jtype == "sch_export_bom" || jtype == "bom" {
-        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
-        let fname = if out_name.is_empty() { "$proj_stem.csv" } else { out_name.clone() }
-        let argv: Vec<str> = ["sch", "export", "bom", "-o", join_path(out_dir, fname), sch_path.clone()]
-        return (0, move argv, "")
+}
+
+priv fn plan_job(kind: str, settings: std.json.Value, dir: str, pcb: str, sch: str, stem: str) -> Runs needs { std.sys.Fs } {
+    if !native_type(kind) { return if is_known_bridged_type(kind) { .Companion } else { .Wrong { msg: "unknown job type: $kind" } } }
+    // The jobs that write many files keep a folder.
+    let folder = kind == "pcb_export_drill" || kind == "sch_export_plot_svg" || kind == "sch_export_plot_dxf"
+    let name = norm_slashes(j_str(settings, if folder { "output_dir" } else { "output_filename" })).replace(r#"${PROJECTNAME}"#, stem)
+    let report = j_str(settings, "report_filename")
+    for path in [name.clone(), report] {
+        if path.contains(r#"${"#) || path.contains("$$(") { return .Companion }
+        if norm_slashes(path).split("/").contains("..") { return .Wrong { msg: "output must stay inside destination: $path" } }
     }
-    if jtype == "sch_export_pythonbom" || jtype == "pythonbom" {
-        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
-        let fname = if out_name.is_empty() { "$proj_stem.xml" } else { out_name.clone() }
-        let argv: Vec<str> = ["sch", "export", "python-bom", "-o", join_path(out_dir, fname), sch_path.clone()]
-        return (0, move argv, "")
+    let p = Place { dir: dir.clone(), name, stem: stem.clone() }
+    if kind.starts_with("pcb_") {
+        if !file_exists(pcb) { return .Wrong { msg: "missing board file: $pcb" } }
+        return board_job(kind, settings, p, pcb)
     }
-    if jtype == "sch_export_svg" || jtype == "sch_export_pdf" || jtype == "sch_export_dxf" {
-        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
-        let fmt = if jtype == "sch_export_svg" { "svg" } else if jtype == "sch_export_pdf" { "pdf" } else { "dxf" }
-        let argv: Vec<str> = ["sch", "export", fmt, "-o", out_dir.clone(), sch_path.clone()]
-        return (0, move argv, "")
-    }
-    if is_known_bridged_type(jtype) { return (BRIDGE, [], "") }
-    (1, [], "unknown job type: $jtype")
+    if !file_exists(sch) { return .Wrong { msg: "missing schematic file: $sch" } }
+    schematic_job(kind, settings, p, sch)
 }
 
 /// Parse a `.kicad_jobset` JSON file and plan all native jobs for `project_path`.
@@ -351,102 +472,56 @@ pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -
         if otype != "folder" && otype != "archive" && !otype.is_empty() { return .NeedBridge }
         let rel_out = if out_obj.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
         let path = rel_out.replace(r#"${PROJECTNAME}"#, proj_stem)
-        let dest = if path.is_empty() { proj_dir.clone() } else { join_path(proj_dir, path) }
+        if path.is_empty() { return .Error { msg: "destination $oid requires an output path" } }
+        if path.contains(r#"${"#) { return .NeedBridge }
+        let dest = join_path(proj_dir, path)
+        while dest.len() > 1 && dest.ends_with("/") { dest = dest[0..dest.len() - 1].clone() }
         let archive = otype == "archive"
         if archive {
-            if path.is_empty() { return .Error { msg: "archive destination requires an output path" } }
             if out_obj.get_view("settings") is .Some(settings) {
                 let format = j_str(settings, "format")
                 if !format.is_empty() && format != "zip" { return .NeedBridge }
             }
         }
-        let out_dir = if archive { "" } else { dest.clone() }
 
-        let only_ids: Set<str> = Set.new()
-        if out_obj.get_view("only") is .Some(ov) && ov.is_array() {
-            for k in 0..ov.len() {
-                if ov.at_view(k) is .Some(iv) {
-                    if iv.as_str() is .Some(s) && !s.is_empty() { only_ids.insert(s.clone()) }
+        // The jobs a destination names, in its order, or all of them.
+        let chosen: Vec<u64> = []
+        let named: u64 = 0
+        if out_obj.get_view("only") is .Some(names) && names.is_array() {
+            named = names.len()
+            for k in 0..names.len() {
+                let .Some(name) = names.at_view(k) else { continue }
+                for ji in 0..jobs_val.len() {
+                    let .Some(job) = jobs_val.at_view(ji) else { continue }
+                    if j_str(job, "id") == (name.as_str() ?? "") { chosen.push(ji); break }
                 }
             }
         }
+        if named == 0 { for ji in 0..jobs_val.len() { chosen.push(ji) } }
 
-        for ji in 0..jobs_val.len() {
+        for ji in chosen {
             let .Some(job_obj) = jobs_val.at_view(ji) else { continue }
-            let jid = j_str(job_obj, "id")
-            if !only_ids.is_empty() && !only_ids.contains(jid) { continue }
             let jtype = j_str(job_obj, "type")
-            let (rc, argv, err) = if job_obj.get_view("settings") is .Some(sv) {
-                build_job_argv(jtype, sv, out_dir, pcb_path, sch_path, proj_stem)
-            } else {
-                build_job_argv(jtype, empty_obj, out_dir, pcb_path, sch_path, proj_stem)
-            }
-            if rc == BRIDGE { return .NeedBridge }
-            if rc != 0 { return .Error { msg: err } }
-            if archive {
-                for i in 1..argv.len() {
-                    if argv[i-1] != "-o" { continue }
-                    let file = norm_slashes(argv[i])
-                    if file.starts_with("/") || file.contains(":") || file.split("/").contains("..") {
-                        return .Error { msg: "archive member must stay inside destination: $file" }
+            // Files are named within a folder of their own, and reach the destination once every job is done.
+            let runs = if job_obj.get_view("settings") is .Some(sv) { plan_job(jtype, sv, "", pcb_path, sch_path, proj_stem) }
+                else { plan_job(jtype, empty_obj, "", pcb_path, sch_path, proj_stem) }
+            match runs {
+                .Companion => return .NeedBridge,
+                .Wrong { msg } => return .Error { msg },
+                .Native { argvs } => {
+                    for argv in argvs {
+                        for i in 1..argv.len() {
+                            if argv[i-1] != "-o" && argv[i-1] != "--report-path" { continue }
+                            if argv[i].starts_with("/") || argv[i].contains(":") { return .NeedBridge }
+                        }
+                        planned.push(PlannedJob { group: oi, archive, id: j_str(job_obj, "id"), kind: jtype.clone(), out_dir: dest.clone(), argv: argv.clone() })
                     }
-                }
+                },
             }
-            planned.push(PlannedJob { group: oi, archive: if archive { dest.clone() } else { "" }, id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
         }
     }
     if !output_filter.is_empty() && !matched_output {
         return .Error { msg: "output '$output_filter' not found in jobset" }
     }
     .Ready { jobs: move planned }
-}
-
-/// CLI entrypoint for `blood-kicad-cli jobset run ...`.
-/// `exec` runs each planned native subcommand argv (e.g. `kicad_cli.main.run_cli`).
-pub fn run_with_exec(args: [str], exec: fn([str]) -> u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let job_file = ""
-    let proj_file = ""
-    let output_filter = ""
-    let stop_on_error = false
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if a == "-h" || a == "--help" { return 0 }
-        else if a == "--stop-on-error" { stop_on_error = true; i += 1 }
-        else if (a == "-f" || a == "--file") && i + 1 < args.len() { job_file = args[i + 1].clone(); i += 2 }
-        else if a == "--output" && i + 1 < args.len() { output_filter = args[i + 1].clone(); i += 2 }
-        else if a.starts_with("-") { return BRIDGE }
-        else { proj_file = a.clone(); i += 1 }
-    }
-    if job_file.is_empty() || proj_file.is_empty() {
-        std.sys.Stdio.eprintln("jobset run: --file <jobset> and <project.kicad_pro> are required")
-        return 1
-    }
-    let text = std.sys.Fs.read_text(job_file) catch {
-        _ => {
-            std.sys.Stdio.eprintln("jobset run: cannot read $job_file")
-            return 1
-        }
-    }
-    match parse_and_plan(text, proj_file, output_filter) {
-        .NeedBridge => BRIDGE,
-        .Error { msg } => {
-            std.sys.Stdio.eprintln("jobset run: $msg")
-            1
-        }
-        .Ready { jobs } => {
-            for j in jobs { if !j.archive.is_empty() { return BRIDGE } }
-            let overall: u8 = 0
-            for job in jobs {
-                std.sys.Fs.make_dir_all(job.out_dir) catch { _ => () }
-                let rc = exec(job.argv.view_of())
-                if rc == BRIDGE { return BRIDGE }
-                if rc != 0 {
-                    overall = rc
-                    if stop_on_error { return overall }
-                }
-            }
-            overall
-        }
-    }
 }
