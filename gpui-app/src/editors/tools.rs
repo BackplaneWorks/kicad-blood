@@ -115,7 +115,16 @@ pub enum Edit {
     Junction { at: XY },
     NoConnect { at: XY },
     Label { at: XY, text: String, kind: LabelKind },
-    Route { legs: Vec<Leg>, vias: Vec<XY>, width: f64, via_size: f64, via_drill: f64 },
+    Route {
+        legs: Vec<Leg>,
+        vias: Vec<XY>,
+        width: f64,
+        via_size: f64,
+        via_drill: f64,
+        /// Push other tracks and vias aside where they are in the way.
+        #[serde(default)]
+        shove: bool,
+    },
     Zone {
         layer: String,
         points: Vec<XY>,
@@ -163,8 +172,62 @@ pub struct Mods {
     pub ctrl: bool,
 }
 
+/// What a track being drawn does about what is in its way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Way {
+    #[default]
+    Walk,
+    Shove,
+    /// Goes where it is drawn. The rules check finds the rest.
+    Free,
+}
+
+/// Where a route is taken up. A size is `None` when the project does not give one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Start {
+    pub net: String,
+    pub at: XY,
+    pub layer: String,
+    pub width: Option<f64>,
+    pub via_size: Option<f64>,
+    pub via_drill: Option<f64>,
+}
+
+/// A track that gives way to the one being drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pushed {
+    pub layer: String,
+    pub from: XY,
+    pub to: XY,
+    pub width: f64,
+}
+
+/// The way from a route's last corner towards the cursor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lead {
+    /// The corners after the last one, ending at the cursor or the copper it was pulled onto.
+    pub points: Vec<XY>,
+    pub clear: bool,
+    /// It ends on copper of its own net.
+    pub joined: bool,
+    pub pushed: Vec<Pushed>,
+}
+
 /// What the tools ask of the open document.
 pub trait Picker {
+    /// Take up a route here. `None` when it cannot start.
+    fn route_start(&mut self, _raw: XY, at: XY, layer: &str) -> Option<Start> {
+        Some(Start { at, layer: layer.into(), ..Start::default() })
+    }
+    fn route_lead(&mut self, _tools: &Tools, _raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
+        let joined = self.connects(to);
+        Lead { points: elbow45(from, to, straight_first), clear: true, joined, pushed: vec![] }
+    }
+    fn via_fits(&mut self, _tools: &Tools, _at: XY) -> bool {
+        true
+    }
+    /// Tell the person why nothing happened.
+    fn refuse(&mut self, _why: &str) {}
     fn hit(&mut self, at: XY) -> Option<u64>;
     /// Items wholly inside `area`, or touching it when `touching`.
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64>;
@@ -207,6 +270,12 @@ pub struct Tools {
     pub graphic_width: f64,
     pub text_height: f64,
     pub rules: RouteRules,
+    /// The person chose the sizes, so a net class does not change them.
+    pub own_sizes: bool,
+    pub way: Way,
+    /// The net being routed.
+    pub net: String,
+    lead: Option<Lead>,
     /// Settings for the next zone.
     pub zone: ZoneSpec,
     /// Angle for the next placed part.
@@ -228,6 +297,10 @@ impl Default for Tools {
             graphic_width: 0.1,
             text_height: 1.0,
             rules: RouteRules::default(),
+            own_sizes: false,
+            way: Way::default(),
+            net: String::new(),
+            lead: None,
             zone: ZoneSpec::default(),
             angle: 0.,
             straight_first: true,
@@ -330,6 +403,7 @@ impl Tools {
     }
     pub fn set_mode(&mut self, mode: Mode) {
         self.phase = Phase::Idle;
+        self.lead = None;
         self.mode = mode;
     }
 
@@ -430,28 +504,71 @@ impl Tools {
     }
 
     fn route_tail(&self, legs: &[Leg]) -> Vec<XY> {
+        if let Some(lead) = &self.lead {
+            return lead.points.clone();
+        }
         let from = *legs.last().and_then(|l| l.points.last()).expect("a route has a start");
         elbow45(from, self.cursor, self.straight_first)
     }
 
-    /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
-    pub fn via(&mut self) {
-        let tail = match &self.phase {
-            Phase::Routing { legs, .. } => self.route_tail(legs),
-            _ => {
-                self.set_mode(Mode::Via);
-                return;
-            }
+    /// Work out the way from the last corner to the cursor. `raw` is the pointer off the grid.
+    pub fn guide(&mut self, raw: XY, doc: &mut dyn Picker) {
+        let from = match &self.phase {
+            Phase::Routing { legs, .. } => legs.last().and_then(|l| l.points.last()).copied(),
+            _ => None,
         };
-        let other = usize::from(self.layer == self.rules.pair[0]);
-        let next = self.rules.pair[other].clone();
-        let at = self.cursor;
+        self.lead = from.map(|from| doc.route_lead(self, raw, from, self.cursor, self.straight_first));
+    }
+    /// The layer the next leg runs on.
+    pub fn leg_layer(&self) -> &str {
+        match &self.phase {
+            Phase::Routing { legs, .. } => legs.last().map_or(&self.layer, |l| &l.layer),
+            _ => &self.layer,
+        }
+    }
+    /// The net and the length so far, while routing.
+    pub fn routed(&self) -> Option<(&str, f64)> {
+        let Phase::Routing { legs, .. } = &self.phase else { return None };
+        let run = |p: &[XY]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+        let mut tail = vec![*legs.last()?.points.last()?];
+        tail.extend(self.route_tail(legs));
+        Some((&self.net, legs.iter().map(|l| run(&l.points)).sum::<f64>() + run(&tail)))
+    }
+
+    /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
+    pub fn via(&mut self, raw: XY, doc: &mut dyn Picker) {
+        let other = usize::from(self.leg_layer() == self.rules.pair[0]);
+        self.go_to(self.rules.pair[other].clone(), raw, doc);
+        if !self.busy() {
+            self.set_mode(Mode::Via);
+        }
+    }
+    /// Carry on on another layer: through a via while routing.
+    pub fn go_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+        if !matches!(self.phase, Phase::Routing { .. }) {
+            // The via tool keeps the layer in hand.
+            return;
+        }
+        if self.leg_layer() == next {
+            return;
+        }
+        self.guide(raw, doc);
+        let lead = self.lead.take().unwrap_or_default();
+        let Phase::Routing { legs, .. } = &self.phase else { return };
+        let at = lead.points.last().or_else(|| legs.last()?.points.last()).copied().unwrap_or(self.cursor);
+        if self.way != Way::Free && !lead.clear {
+            return doc.refuse("The track cannot get here");
+        }
+        if self.way != Way::Free && !doc.via_fits(self, at) {
+            return doc.refuse("A via does not fit here");
+        }
         if let Phase::Routing { legs, vias } = &mut self.phase {
-            legs.last_mut().expect("a route has a leg").points.extend(tail);
+            legs.last_mut().expect("a route has a leg").points.extend(lead.points);
             legs.push(Leg { layer: next.clone(), points: vec![at] });
             vias.push(at);
         }
         self.layer = next;
+        self.guide(raw, doc);
     }
 
     fn point(&mut self, at: XY) {
@@ -503,17 +620,36 @@ impl Tools {
                 if started && doc.connects(at) { self.finish() } else { vec![] }
             }
             Mode::Route => {
-                if let Phase::Routing { legs, .. } = &self.phase {
-                    let tail = self.route_tail(legs);
-                    if let Phase::Routing { legs, .. } = &mut self.phase {
-                        legs.last_mut().expect("a route has a leg").points.extend(tail);
+                if matches!(self.phase, Phase::Routing { .. }) {
+                    self.guide(raw, doc);
+                    let lead = self.lead.take().unwrap_or_default();
+                    if !lead.clear && self.way != Way::Free {
+                        doc.refuse("The track cannot get here within the rules");
+                        self.lead = Some(lead);
+                        return vec![];
                     }
-                    if doc.connects(at) { self.finish() } else { vec![] }
-                } else {
-                    let leg = Leg { layer: self.layer.clone(), points: vec![at] };
+                    let joined = lead.joined;
+                    if let Phase::Routing { legs, .. } = &mut self.phase {
+                        legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+                    }
+                    if joined {
+                        return self.finish();
+                    }
+                    self.guide(raw, doc);
+                } else if let Some(start) = doc.route_start(raw, at, &self.layer) {
+                    if !self.own_sizes {
+                        let r = &mut self.rules;
+                        r.width = start.width.unwrap_or(r.width);
+                        r.via_size = start.via_size.unwrap_or(r.via_size);
+                        r.via_drill = start.via_drill.unwrap_or(r.via_drill);
+                    }
+                    self.net = start.net;
+                    self.layer = start.layer.clone();
+                    let leg = Leg { layer: start.layer, points: vec![start.at] };
                     self.phase = Phase::Routing { legs: vec![leg], vias: vec![] };
-                    vec![]
+                    self.guide(raw, doc);
                 }
+                vec![]
             }
             Mode::Zone | Mode::Graphic(GraphicKind::Poly) => {
                 let closes = matches!(&self.phase, Phase::Path { points } if points.len() > 2 && same(points[0], at));
@@ -568,7 +704,12 @@ impl Tools {
                 };
                 vec![]
             }
+            Mode::Via if !doc.via_fits(self, at) && self.way != Way::Free => {
+                doc.refuse("A via does not fit here");
+                vec![]
+            }
             Mode::Via => vec![Edit::Route {
+                shove: false,
                 legs: vec![],
                 vias: vec![at],
                 width: self.rules.width,
@@ -665,6 +806,7 @@ impl Tools {
                     return vec![];
                 }
                 vec![Edit::Route {
+                    shove: self.way == Way::Shove,
                     legs,
                     vias,
                     width: self.rules.width,
@@ -714,7 +856,17 @@ impl Tools {
                 }
                 let mut tail = vec![*last.points.last().expect("a leg has a start")];
                 tail.extend(self.route_tail(legs));
-                out.extend(run(&tail, self.rules.width, (color(&last.layer) & !0xff) | 0xb0));
+                let blocked = self.lead.as_ref().is_some_and(|l| !l.clear);
+                let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
+                out.extend(run(&tail, self.rules.width, shade));
+                for p in self.lead.iter().flat_map(|l| &l.pushed) {
+                    let shade = (color(&p.layer) & !0xff) | 0xb0;
+                    if p.from == p.to {
+                        out.push(item(shade, Shape::Circle(p.from, p.width / 2., 0.)));
+                    } else {
+                        out.extend(run(&[p.from, p.to], p.width, shade));
+                    }
+                }
                 for &at in vias {
                     out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
                     out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
@@ -901,7 +1053,7 @@ mod tests {
         t.set_mode(Mode::Route);
         click(&mut t, [0., 0.], 1, NONE);
         t.moved([10., 4.], 0.1);
-        t.via();
+        t.via([0.; 2], &mut Fake);
         assert_eq!(t.layer, "B.Cu");
         let made = click(&mut t, [20., 4.], 1, NONE);
         let [Edit::Route { legs, vias, .. }] = &made[..] else { panic!("{made:?}") };
@@ -916,7 +1068,7 @@ mod tests {
         t.set_mode(Mode::Route);
         click(&mut t, [0., 0.], 1, NONE);
         t.moved([10., 0.], 0.1);
-        t.via();
+        t.via([0.; 2], &mut Fake);
         t.step_back();
         assert_eq!(t.layer, "F.Cu");
         assert!(t.busy());
