@@ -305,6 +305,8 @@ pub struct LibDoc {
     pub path: PathBuf,
     cells: Vec<Sexpr>,
     pub symbols: bool,
+    /// The file is a list of cells, as symbol libraries are and as the KiCad fork saves footprints.
+    wrapped: bool,
     undo: Vec<(Change, u64)>,
     redo: Vec<(Change, u64)>,
     state: u64,
@@ -361,16 +363,19 @@ impl LibDoc {
         let symbols = match root.key() {
             "kicad_symbol_lib" => true,
             "footprint" | "module" => false,
+            "kicad_footprint_lib" if root.all("footprint").next().is_some() => false,
             other => return Err(format!("{} is not a symbol library or footprint ({other:?})", path.display())),
         };
+        let wrapped = matches!(root.key(), "kicad_symbol_lib" | "kicad_footprint_lib");
         let cells = match root {
-            Sexpr::List(items) if symbols => items,
+            Sexpr::List(items) if wrapped => items,
             root => vec![root],
         };
         Ok(Self {
             path: path.into(),
             cells,
             symbols,
+            wrapped,
             undo: vec![],
             redo: vec![],
             state: 0,
@@ -383,11 +388,8 @@ impl LibDoc {
     /// The symbols or the footprint in the file: cell index and name.
     pub fn parts(&self) -> Vec<(usize, String)> {
         let it = self.cells.iter().enumerate();
-        if self.symbols {
-            it.filter(|(_, c)| c.key() == "symbol").map(|(i, c)| (i, c.arg(0))).collect()
-        } else {
-            it.map(|(i, c)| (i, c.arg(0))).collect()
-        }
+        let part = |c: &Sexpr| if self.symbols { c.key() == "symbol" } else { matches!(c.key(), "footprint" | "module") };
+        it.filter(|(_, c)| part(c)).map(|(i, c)| (i, c.arg(0))).collect()
     }
 
     pub fn cell(&self, i: usize) -> Option<&Sexpr> {
@@ -539,7 +541,7 @@ impl LibDoc {
     }
 
     pub fn text(&self) -> String {
-        if self.symbols { Sexpr::List(self.cells.clone()).to_file() } else { self.cells[0].to_file() }
+        if self.wrapped { Sexpr::List(self.cells.clone()).to_file() } else { self.cells[0].to_file() }
     }
 
     /// Refuses when someone else changed the file since it was opened, unless `overwrite`.

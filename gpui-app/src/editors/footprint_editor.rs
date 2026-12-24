@@ -471,6 +471,19 @@ mod tests {
     }
 
     #[test]
+    fn a_footprint_in_a_library_wrapper_keeps_it() {
+        let text = format!("(kicad_footprint_lib (version 20261031) (generator \"t\") {FP})");
+        let mut d = LibDoc::from_text(Path::new("t.kicad_mod"), &text).unwrap();
+        let (cell, name) = d.parts().remove(0);
+        assert_eq!((d.parts().len(), name.as_str()), (1, "T"));
+        d.edit(&FootprintKind, cell, |c| Ok(FootprintKind.create(c, Tool::Pin, &[[3., 0.]], UNIT, ""))).unwrap();
+        let again = LibDoc::from_text(Path::new("t.kicad_mod"), &d.text()).unwrap();
+        assert!(again.text().starts_with("(kicad_footprint_lib"));
+        assert_eq!(again.cell(cell).unwrap().all("pad").count(), 3);
+        assert!(LibDoc::from_text(Path::new("t.kicad_mod"), "(kicad_footprint_lib (version 1))").is_err());
+    }
+
+    #[test]
     fn a_turned_pad_is_picked_where_it_is_drawn() {
         let d = doc();
         assert!(pad(&d, [1.9, 0.]).is_some());

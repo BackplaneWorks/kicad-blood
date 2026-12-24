@@ -12,7 +12,7 @@ use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Edit, GraphicKind, LabelKind, Mode, Mods, Picker, Tools};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
-use crate::engine::{Document, LayerInfo, Report, agents::{self, Claim}};
+use crate::engine::{Child, Document, LayerInfo, Report, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
 use crate::theme::Theme;
@@ -66,6 +66,8 @@ struct Sheet {
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
     others: Vec<(Claim, Option<Rect>)>,
+    /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
+    children: Vec<Child>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -161,7 +163,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        Self { review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![] }
+        Self { review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -170,6 +172,8 @@ impl Sheet {
         self.stale = true;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).collect();
         self.tools.selection.retain(|id| live.contains(id));
+        let doc = &mut self.doc;
+        self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
         Ok(())
     }
     /// Take in what agents did through the KiCad API. True when the canvas changed.
@@ -278,6 +282,22 @@ impl Sheet {
             })
             .collect()
     }
+    /// Select what a caller names, all of it or nothing. A pad or pin is outlined and its part left alone.
+    fn select(&mut self, named: Vec<Address>) -> Result<(), String> {
+        let (mut ids, mut children) = (Vec::new(), Vec::new());
+        for a in named {
+            match self.resolve(vec![a.clone()]) {
+                Ok(id) => ids.extend(id),
+                Err(e) => match &a {
+                    Address::Name(name) => children.push(self.doc.child(name).map_err(|_| e)?),
+                    Address::Id(_) => return Err(e),
+                },
+            }
+        }
+        self.tools.selection = ids.into_iter().collect();
+        self.children = children;
+        Ok(())
+    }
     /// The same items by UUID, which outlive this session; null for one that has none.
     fn uuids(&self, ids: &[u64]) -> Vec<Option<String>> {
         ids.iter().map(|&id| self.doc.uuid(id).ok()).collect()
@@ -347,8 +367,17 @@ impl Sheet {
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
             self.tools.preview(self.scene.items(), self.view.px_per_mm(), &|name| Self::color(layers, name));
+        let gap = 2. / self.view.px_per_mm();
+        self.scene.overlay.extend(self.children.iter().map(|c| {
+            let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
+            let outline = canvas::Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]], gap);
+            canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
+        }));
     }
 }
+
+/// The outline around a pad or pin a caller pointed out.
+const CHILD: u32 = 0xffe066ff;
 
 /// What the one-line prompt is collecting.
 #[derive(Clone, Debug, PartialEq)]
@@ -1650,6 +1679,9 @@ impl KicadBloodPane {
             Some([x, y, r, b]) => Some(sheet.view.snap([(x + r) / 2., (y + b) / 2.])),
             None => None,
         };
+        if command == Command::Cancel {
+            sheet.children.clear();
+        }
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
@@ -1887,6 +1919,7 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
+        sheet.children.clear();
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
         let error = pick.error;
@@ -2086,11 +2119,12 @@ impl KicadBloodPane {
             SelectionGet => {
                 let sheet = sheet!();
                 let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
-                Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids }))
+                let children: Vec<_> = sheet.children.iter()
+                    .map(|c| json!({ "uuid": c.uuid, "number": c.number, "parent": sheet.doc.uuid(c.parent).ok() })).collect();
+                Ok(json!({ "uuids": sheet.uuids(&ids), "ids": ids, "children": children }))
             }
             SelectionSet { ids } => {
-                let sheet = sheet!();
-                sheet.tools.selection = sheet.resolve(ids)?.into_iter().collect();
+                sheet!().select(ids)?;
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
