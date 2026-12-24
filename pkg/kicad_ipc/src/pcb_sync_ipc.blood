@@ -1,0 +1,317 @@
+/// Wire-exact protobuf handlers for `api/proto/backplane/pcb_sync.proto` (`pcb-sync-3d`):
+///   - `kiapi.backplane.UpdateFootprintsFromLibrary`
+///   - `kiapi.backplane.VerifyBoard3DModels`
+///   - `kiapi.backplane.SetFootprint3DModels`
+///   - `kiapi.backplane.EmbedBoard3DModels`
+/// Backed by Wing 1's pure-Blood `pcbnew.pcb_sync` engine.
+namespace kicad_ipc
+
+pub const PCB_SYNC_COMMANDS: [(str, str, bool); 4] = [
+    ("kiapi.backplane.UpdateFootprintsFromLibrary", "kiapi.backplane.UpdateFootprintsFromLibraryResponse", true),
+    ("kiapi.backplane.VerifyBoard3DModels", "kiapi.backplane.VerifyBoard3DModelsResponse", true),
+    ("kiapi.backplane.SetFootprint3DModels", "kiapi.backplane.SetFootprint3DModelsResponse", true),
+    ("kiapi.backplane.EmbedBoard3DModels", "kiapi.backplane.EmbedBoard3DModelsResponse", true),
+]
+
+priv fn model3d_status_enum(s: str) -> u64 {
+    match s {
+        "M3DS_OK" => 1,
+        "M3DS_EMBEDDED" => 2,
+        "M3DS_UNRESOLVED_PATH" => 3,
+        "M3DS_MISSING_FILE" => 4,
+        "M3DS_HIDDEN" => 5,
+        "M3DS_NO_MODEL" => 6,
+        "M3DS_FILTERED_DNP" => 7,
+        _ => 0,
+    }
+}
+
+priv fn fp_update_status_enum(s: str) -> u64 {
+    match s {
+        "FUS_UPDATED" => 1,
+        "FUS_UNCHANGED" => 2,
+        "FUS_SKIPPED_LOCKED" => 3,
+        "FUS_NOT_FOUND" => 4,
+        "FUS_ERROR" => 5,
+        _ => 0,
+    }
+}
+
+priv fn put_vec3d(mut o: std.bytes.Bytes, num: u64, v: pcbnew.pcb_sync.Vec3) {
+    let m = std.bytes.Bytes.new()
+    put_double(mut m, 1, v.x)
+    put_double(mut m, 2, v.y)
+    put_double(mut m, 3, v.z)
+    put_message(mut o, num, m)
+}
+
+priv fn decode_vec3d(b: [u8], def_val: f64) -> pcbnew.pcb_sync.Vec3 {
+    if b.len() == 0 { return pcbnew.pcb_sync.Vec3 { x: def_val, y: def_val, z: def_val } }
+    pcbnew.pcb_sync.Vec3 {
+        x: if has(b, 1) { double(b, 1) } else { def_val },
+        y: if has(b, 2) { double(b, 2) } else { def_val },
+        z: if has(b, 3) { double(b, 3) } else { def_val },
+    }
+}
+
+priv fn put_model3d(mut o: std.bytes.Bytes, num: u64, m: pcbnew.pcb_sync.Model3D) {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, 1, m.filename)
+    put_vec3d(mut b, 2, m.scale)
+    put_vec3d(mut b, 3, m.rotate)
+    put_vec3d(mut b, 4, m.offset)
+    put_bool(mut b, 5, m.visible)
+    put_double(mut b, 6, m.opacity)
+    put_message(mut o, num, b)
+}
+
+priv fn decode_model3d(b: [u8]) -> pcbnew.pcb_sync.Model3D {
+    pcbnew.pcb_sync.Model3D {
+        filename: text(b, 1),
+        scale: decode_vec3d(part(b, 2), 1.0),
+        rotate: decode_vec3d(part(b, 3), 0.0),
+        offset: decode_vec3d(part(b, 4), 0.0),
+        visible: if has(b, 5) { uint(b, 5) != 0 } else { true },
+        opacity: if has(b, 6) { double(b, 6) } else { 1.0 },
+    }
+}
+
+priv fn put_model3d_entry_report(mut o: std.bytes.Bytes, num: u64, e: pcbnew.pcb_sync.Model3DEntryReport) {
+    let b = std.bytes.Bytes.new()
+    if e.index > 0 { put_uint(mut b, 1, e.index) }
+    put_model3d(mut b, 2, e.model)
+    put_uint(mut b, 3, model3d_status_enum(e.status))
+    if !e.resolved_path.is_empty() { put_text(mut b, 4, e.resolved_path) }
+    put_bool(mut b, 5, e.file_exists)
+    put_bool(mut b, 6, e.has_step_companion)
+    if !e.step_companion_path.is_empty() { put_text(mut b, 7, e.step_companion_path) }
+    put_message(mut o, num, b)
+}
+
+priv fn put_fpid_str(mut o: std.bytes.Bytes, num: u64, fpid: str) {
+    if fpid.is_empty() { return }
+    let col = fpid.find(":") ?? fpid.len()
+    let m = std.bytes.Bytes.new()
+    if col < fpid.len() {
+        put_text(mut m, 1, fpid[0..col].clone())
+        put_text(mut m, 2, fpid[col + 1..fpid.len()].clone())
+    } else {
+        put_text(mut m, 2, fpid)
+    }
+    put_message(mut o, num, m)
+}
+
+priv fn decode_fpid_str(b: [u8]) -> str {
+    if b.len() == 0 { return "" }
+    let nick = text(b, 1)
+    let entry = text(b, 2)
+    if nick.is_empty() { entry } else if entry.is_empty() { "" } else { "$nick:$entry" }
+}
+
+priv fn board_dir_clean(d: Open) -> str {
+    if d.dir.ends_with("/") && d.dir.len() > 1 { d.dir[0..d.dir.len() - 1].clone() } else { d.dir.clone() }
+}
+
+priv fn sync_env() -> Map<str, str> needs { std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    for k in [
+        "KICAD10_3DMODEL_DIR", "KICAD9_3DMODEL_DIR", "KICAD8_3DMODEL_DIR",
+        "KICAD10_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR", "KICAD8_FOOTPRINT_DIR",
+        "KICAD_3DMODEL_DIR", "KICAD_FOOTPRINT_DIR", "HOME",
+    ] {
+        if std.sys.Env.var(k) is .Some(v) { m.insert(k.clone(), move v) }
+    }
+    m
+}
+
+pub fn verify_board_3d_models_ipc(d: Open, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let fp_ids: Vec<str> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1)
+        if !id.is_empty() { fp_ids.push(id) }
+    }
+    let refs: Vec<str> = []
+    for f in every(body, 3) {
+        let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
+        if !r.is_empty() { refs.push(r) }
+    }
+    let req = pcbnew.pcb_sync.Verify3DRequest {
+        pcb: move raw,
+        board_dir: board_dir_clean(d),
+        env: sync_env(),
+        footprint_ids: move fp_ids,
+        references: move refs,
+        include_dnp: uint(body, 4) != 0,
+        only_problems: uint(body, 5) != 0,
+    }
+    let res = pcbnew.pcb_sync.verify_board_3d_models(req)
+    let o = std.bytes.Bytes.new()
+    if res.total_footprints > 0 { put_uint(mut o, 1, res.total_footprints) }
+    if res.footprints_with_valid_model > 0 { put_uint(mut o, 2, res.footprints_with_valid_model) }
+    if res.footprints_missing_model > 0 { put_uint(mut o, 3, res.footprints_missing_model) }
+    if res.total_models > 0 { put_uint(mut o, 4, res.total_models) }
+    if res.valid_models > 0 { put_uint(mut o, 5, res.valid_models) }
+    if res.embedded_models > 0 { put_uint(mut o, 6, res.embedded_models) }
+    if res.missing_models > 0 { put_uint(mut o, 7, res.missing_models) }
+    if res.hidden_models > 0 { put_uint(mut o, 8, res.hidden_models) }
+    for fp in res.footprints {
+        let fb = std.bytes.Bytes.new()
+        put_id(mut fb, 1, fp.footprint_id)
+        put_text(mut fb, 2, fp.reference)
+        put_text(mut fb, 3, fp.value)
+        put_fpid_str(mut fb, 4, fp.fpid)
+        put_bool(mut fb, 5, fp.dnp)
+        put_bool(mut fb, 6, fp.exclude_from_bom)
+        put_bool(mut fb, 7, fp.exclude_from_pos)
+        put_uint(mut fb, 8, model3d_status_enum(fp.overall_status))
+        for m in fp.models { put_model3d_entry_report(mut fb, 9, m) }
+        put_message(mut o, 9, fb)
+    }
+    good("kiapi.backplane.VerifyBoard3DModelsResponse", move o)
+}
+
+pub fn set_footprint_3d_models_ipc(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let fp_id = text(part(body, 2), 1)
+    let ref_des = text(body, 3)
+    if fp_id.is_empty() && ref_des.is_empty() {
+        return refuse(BAD, "footprint_id or reference is required")
+    }
+    let mode_u = uint(body, 4)
+    let mode = if mode_u == 1 { "append" } else if mode_u == 2 { "clear" } else { "replace" }
+    let models: Vec<pcbnew.pcb_sync.Model3D> = []
+    for f in every(body, 5) { models.push(decode_model3d(body[f.from..f.to])) }
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let req = pcbnew.pcb_sync.Set3DRequest {
+        pcb: move raw,
+        board_dir: board_dir_clean(d),
+        env: sync_env(),
+        footprint_id: move fp_id,
+        reference: move ref_des,
+        mode: move mode,
+        models: move models,
+        verify_paths: uint(body, 6) != 0,
+    }
+    let res = pcbnew.pcb_sync.set_footprint_3d_models(req)
+    if !res.ok { return refuse(BAD, if res.error.is_empty() { "SetFootprint3DModels failed" } else { res.error }) }
+    if !res.pcb.is_empty() {
+        if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
+    }
+    let o = std.bytes.Bytes.new()
+    put_id(mut o, 1, res.footprint_id)
+    put_text(mut o, 2, res.reference)
+    for m in res.models { put_model3d_entry_report(mut o, 3, m) }
+    good("kiapi.backplane.SetFootprint3DModelsResponse", move o)
+}
+
+pub fn embed_board_3d_models_ipc(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let fp_ids: Vec<str> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1)
+        if !id.is_empty() { fp_ids.push(id) }
+    }
+    let refs: Vec<str> = []
+    for f in every(body, 3) {
+        let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
+        if !r.is_empty() { refs.push(r) }
+    }
+    let dry_run = uint(body, 4) != 0
+    let req = pcbnew.pcb_sync.Embed3DRequest {
+        pcb: move raw,
+        board_dir: board_dir_clean(d),
+        env: sync_env(),
+        footprint_ids: move fp_ids,
+        references: move refs,
+        dry_run,
+    }
+    let res = pcbnew.pcb_sync.embed_board_3d_models(req)
+    if !dry_run && res.embedded_count > 0 && !res.pcb.is_empty() {
+        if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
+    }
+    let o = std.bytes.Bytes.new()
+    if res.embedded_count > 0 { put_uint(mut o, 1, res.embedded_count) }
+    if res.already_embedded_count > 0 { put_uint(mut o, 2, res.already_embedded_count) }
+    if res.missing_count > 0 { put_uint(mut o, 3, res.missing_count) }
+    for mp in res.missing_paths { put_text(mut o, 4, mp) }
+    good("kiapi.backplane.EmbedBoard3DModelsResponse", move o)
+}
+
+pub fn update_footprints_from_library_ipc(mut d: Open, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env } {
+    let fp_ids: Vec<str> = []
+    for f in every(body, 2) {
+        let id = text(body[f.from..f.to], 1)
+        if !id.is_empty() { fp_ids.push(id) }
+    }
+    let refs: Vec<str> = []
+    for f in every(body, 3) {
+        let r = std.bytes.to_str(body[f.from..f.to]) ?? ""
+        if !r.is_empty() { refs.push(r) }
+    }
+    let match_fpid = decode_fpid_str(part(body, 4))
+    let all = uint(body, 5) != 0
+    if fp_ids.is_empty() && refs.is_empty() && match_fpid.is_empty() && !all {
+        return refuse(BAD, "at least one selector (footprint_ids, references, match_fpid, or all=true) is required")
+    }
+    let raw = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "failed to render board") }
+    let proj_tbl = std.sys.Fs.read_text("${d.dir}fp-lib-table") ?? ""
+    let dry_run = uint(body, 18) != 0
+    let req = pcbnew.pcb_sync.UpdateFootprintsRequest {
+        pcb: move raw,
+        board_dir: board_dir_clean(d),
+        project_fp_lib_table: move proj_tbl,
+        global_fp_lib_table: "",
+        env: sync_env(),
+        footprint_ids: move fp_ids,
+        references: move refs,
+        match_fpid: move match_fpid,
+        all,
+        new_fpid: decode_fpid_str(part(body, 6)),
+        delete_extra_texts: if has(body, 8) { uint(body, 8) != 0 } else { true },
+        reset_text_layers: if has(body, 9) { uint(body, 9) != 0 } else { false },
+        reset_text_effects: if has(body, 10) { uint(body, 10) != 0 } else { false },
+        reset_text_positions: if has(body, 11) { uint(body, 11) != 0 } else { false },
+        reset_text_content: if has(body, 12) { uint(body, 12) != 0 } else { false },
+        reset_fabrication_attrs: if has(body, 13) { uint(body, 13) != 0 } else { true },
+        reset_clearance_overrides: if has(body, 14) { uint(body, 14) != 0 } else { true },
+        reset_3d_models: if has(body, 15) { uint(body, 15) != 0 } else { true },
+        reset_transform: if has(body, 16) { uint(body, 16) != 0 } else { false },
+        override_locks: uint(body, 17) != 0,
+        dry_run,
+    }
+    let res = pcbnew.pcb_sync.update_footprints_from_library(req)
+    if !dry_run && res.updated_count > 0 && !res.pcb.is_empty() {
+        if replace_board_text(mut d, move res.pcb) is .Some(err) { return err }
+    }
+    let o = std.bytes.Bytes.new()
+    if res.matched_count > 0 { put_uint(mut o, 1, res.matched_count) }
+    if res.updated_count > 0 { put_uint(mut o, 2, res.updated_count) }
+    if res.unchanged_count > 0 { put_uint(mut o, 3, res.unchanged_count) }
+    if res.skipped_locked_count > 0 { put_uint(mut o, 4, res.skipped_locked_count) }
+    if res.not_found_count > 0 { put_uint(mut o, 5, res.not_found_count) }
+    if res.error_count > 0 { put_uint(mut o, 6, res.error_count) }
+    for r in res.results {
+        let rb = std.bytes.Bytes.new()
+        put_id(mut rb, 1, r.footprint_id)
+        put_text(mut rb, 2, r.reference)
+        put_fpid_str(mut rb, 3, r.old_fpid)
+        put_fpid_str(mut rb, 4, r.new_fpid)
+        put_uint(mut rb, 5, fp_update_status_enum(r.status))
+        put_bool(mut rb, 6, r.shifted)
+        if !r.message.is_empty() { put_text(mut rb, 7, r.message) }
+        put_message(mut o, 7, rb)
+    }
+    good("kiapi.backplane.UpdateFootprintsFromLibraryResponse", move o)
+}
+
+/// Unified dispatcher for `api/proto/backplane/pcb_sync.proto` (`pcb-sync-3d`).
+pub fn dispatch_pcb_sync(mut d: Open, c: Call, body: [u8]) -> Option<Reply> needs { std.sys.Fs, std.sys.Env } {
+    if d.kind != DOC_PCB { return .None }
+    match c.kind {
+        "kiapi.backplane.VerifyBoard3DModels" => .Some(verify_board_3d_models_ipc(d, body)),
+        "kiapi.backplane.SetFootprint3DModels" => .Some(set_footprint_3d_models_ipc(mut d, body)),
+        "kiapi.backplane.EmbedBoard3DModels" => .Some(embed_board_3d_models_ipc(mut d, body)),
+        "kiapi.backplane.UpdateFootprintsFromLibrary" => .Some(update_footprints_from_library_ipc(mut d, body)),
+        _ => .None,
+    }
+}

@@ -1,0 +1,63 @@
+namespace kicad_ipc
+
+test "pcb-sync-3d IPC handlers verify, set, embed 3D models and update footprints from library" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (footprint "Local:R_0603" (layer "F.Cu") (at 10 10) (uuid "00000000-0000-4000-8000-000000000001") (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS")) (property "Value" "10k" (at 0 1 0) (layer "F.Fab")) (pad "1" smd rect (at -0.8 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask"))))"#
+        let tbl = r#"(fp_lib_table (version 7) (lib (name "Local") (type "KiCad") (uri "${KIPRJMOD}/local.pretty") (options "") (descr "")))"#
+        let fp_new = r#"(footprint "R_0603" (layer "F.Cu") (property "Reference" "REF**" (at 0 0 0) (layer "F.SilkS")) (property "Value" "R_0603" (at 0 1 0) (layer "F.Fab")) (pad "1" smd rect (at -0.8 0) (size 0.9 0.9) (layers "F.Cu" "F.Mask")) (model "${KIPRJMOD}/r0603.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))"#
+        std.sys.Fs.make_dir_all("/proj/local.pretty") ?? ()
+        std.sys.Fs.write("/proj/board.kicad_pcb", std.bytes.of_str(pcb)) ?? ()
+        std.sys.Fs.write("/proj/fp-lib-table", std.bytes.of_str(tbl)) ?? ()
+        std.sys.Fs.write("/proj/local.pretty/R_0603.kicad_mod", std.bytes.of_str(fp_new)) ?? ()
+        std.sys.Fs.write("/proj/r0603.step", std.bytes.of_str("ISO-10303-21;\nEND-ISO-10303-21;\n")) ?? ()
+
+        let s = server("")
+        assert preload(mut s, "/proj/board.kicad_pcb").is_none()
+
+        // 1. VerifyBoard3DModels initially reports 1 footprint missing model
+        let rv = dispatch_pcb_sync(mut s.docs[0], ops_call("kiapi.backplane.VerifyBoard3DModels"), [])
+        assert rv is .Some(_)
+        if rv is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.backplane.VerifyBoard3DModelsResponse"
+            assert uint(rep.body.view_of(), 1) == 1
+            assert uint(rep.body.view_of(), 3) == 1 // footprints_missing_model
+        }
+
+        // 2. SetFootprint3DModels attaches ${KIPRJMOD}/r0603.step with verify_paths=true
+        let req_set = std.bytes.Bytes.new()
+        put_text(mut req_set, 3, "R1")
+        put_uint(mut req_set, 4, 0) // M3DSM_REPLACE
+        let m = std.bytes.Bytes.new()
+        put_text(mut m, 1, "$${KIPRJMOD}/r0603.step")
+        put_bool(mut m, 5, true)
+        put_double(mut m, 6, 1.0)
+        put_message(mut req_set, 5, m)
+        put_bool(mut req_set, 6, true)
+        let rs = dispatch_pcb_sync(mut s.docs[0], ops_call("kiapi.backplane.SetFootprint3DModels"), req_set.view_of())
+        assert rs is .Some(_)
+        if rs is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.backplane.SetFootprint3DModelsResponse"
+            assert text(rep.body.view_of(), 2) == "R1"
+        }
+
+        // 3. EmbedBoard3DModels embeds r0603.step into embedded_files and rewrites to kicad-embed://
+        let re = dispatch_pcb_sync(mut s.docs[0], ops_call("kiapi.backplane.EmbedBoard3DModels"), [])
+        assert re is .Some(_)
+        if re is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.backplane.EmbedBoard3DModelsResponse"
+            assert uint(rep.body.view_of(), 1) == 1 // embedded_count
+        }
+        let after_embed = kicad_doc.render(s.docs[0].src) ?? ""
+        assert after_embed.contains("kicad-embed://")
+
+        // 4. UpdateFootprintsFromLibrary reloads R1 from local.pretty (dry_run=false)
+        let req_up = std.bytes.Bytes.new()
+        put_text(mut req_up, 3, "R1")
+        let ru = dispatch_pcb_sync(mut s.docs[0], ops_call("kiapi.backplane.UpdateFootprintsFromLibrary"), req_up.view_of())
+        assert ru is .Some(_)
+        if ru is .Some(rep) {
+            assert rep.code == OK && rep.kind == "kiapi.backplane.UpdateFootprintsFromLibraryResponse"
+            assert uint(rep.body.view_of(), 1) == 1 && uint(rep.body.view_of(), 2) == 1
+        }
+    }
+}
