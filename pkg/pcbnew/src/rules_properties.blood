@@ -1,0 +1,705 @@
+namespace pcbnew.rules
+
+// Item properties that board checks have no other use for. They are read from the text of the board,
+// once for each property that a rule names. property_oracle.py compares every one with KiCad.
+
+/// The file and its nodes.
+struct Page { s: str, n: Vec<kicad_sexpr.Node> }
+
+priv fn open_page(src: str) -> Page {
+    let n = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { at } => {
+        // Text may follow the board; everything before it was read.
+        kicad_sexpr.parse(src[0..std.num.min(at, src.len())]) catch { kicad_sexpr.Bad { .. } => [] }
+    } }
+    Page { s: src.clone(), n: move n }
+}
+
+/// Child list `name` of list `i`.
+priv fn kid(p: Page, i: u64, name: str) -> u64 {
+    if i == NONE { return NONE }
+    let j = i + 2
+    while j < p.n[i].after {
+        if p.n[j].list && j + 1 < p.n[j].after && p.s[p.n[j + 1].start..p.n[j + 1].end] == name { return j }
+        j = p.n[j].after
+    }
+    NONE
+}
+
+priv fn arg(p: Page, i: u64, k: u64) -> str {
+    if i == NONE { return "" }
+    let j = i + 2
+    let left = k
+    while j < p.n[i].after {
+        if left == 0 { return word(p.s, p.n, j) }
+        left -= 1
+        j = p.n[j].after
+    }
+    ""
+}
+
+/// First argument of child `name`; empty without one.
+priv fn of(p: Page, i: u64, name: str) -> str { arg(p, kid(p, i, name), 0) }
+
+/// `(name yes)`, `(name)` or the bare word `name`.
+priv fn on(p: Page, i: u64, name: str) -> bool {
+    if i == NONE { return false }
+    let j = i + 2
+    while j < p.n[i].after {
+        if !p.n[j].list { if word(p.s, p.n, j) == name { return true } }
+        j = p.n[j].after
+    }
+    let k = kid(p, i, name)
+    k != NONE && arg(p, k, 0) != "no"
+}
+
+priv fn len_of(p: Page, i: u64, name: str, or: i64) -> Val {
+    let t = of(p, i, name)
+    num(if t.is_empty() { or } else { pcbnew.board.nm(t) })
+}
+
+priv fn len_at(p: Page, i: u64, k: u64) -> Val { num(pcbnew.board.nm(arg(p, i, k))) }
+
+/// A length that may be missing, which rules can compare with null.
+priv fn maybe(p: Page, i: u64, name: str) -> Val {
+    let t = of(p, i, name)
+    if t.is_empty() { Val.Nothing } else { num(pcbnew.board.nm(t)) }
+}
+
+priv fn real(t: str, or: f64) -> Val { Val.Num { n: if t.is_empty() { or } else { std.num.parse_f64(t) ?? or } } }
+
+/// The whole number an angle turns into, folded to (-180, 180] or [0, 360).
+priv fn turned(deg: f64, low: f64) -> f64 {
+    let d = deg
+    while d < low { d += 360.0 }
+    while d >= low + 360.0 { d -= 360.0 }
+    d
+}
+
+/// Words for a setting that a side can take over from the board.
+priv fn side(p: Page, i: u64, name: str, face: str, yes_: str, no: str) -> Val {
+    let k = if face.is_empty() { i } else { kid(p, i, name) }
+    let what = if face.is_empty() { name } else { face }
+    let j = kid(p, k, what)
+    let t = arg(p, j, 0)
+    if t == "yes" || (j != NONE && t.is_empty()) || (j == NONE && !face.is_empty() && on(p, k, what)) { return txt(yes_) }
+    if t == "no" { return txt(no) }
+    txt("From board stackup")
+}
+
+priv fn style_name(p: Page, i: u64) -> str {
+    match of(p, i, "type") {
+        "dash" => "Dashed"
+        "dot" => "Dotted"
+        "dash_dot" => "Dash-Dot"
+        "dash_dot_dot" => "Dash-Dot-Dot"
+        _ => "Solid"
+    }
+}
+
+priv fn teardrop(p: Page, i: u64, name: str) -> Val {
+    let t = kid(p, i, "teardrops")
+    match name {
+        "enable teardrops" => yes(t != NONE && of(p, t, "enabled") != "no" && kid(p, t, "enabled") != NONE)
+        "best length ratio" => real(of(p, t, "best_length_ratio"), 0.5)
+        "max length" => len_of(p, t, "max_length", 1000000)
+        "best width ratio" => real(of(p, t, "best_width_ratio"), 1.0)
+        "max width" => len_of(p, t, "max_width", 2000000)
+        "curved teardrops" => yes(of(p, t, "curved_edges") == "yes")
+        "prefer zone connections" => yes(of(p, t, "prefer_zone_connections") != "no")
+        "allow teardrops to span two tracks" => yes(of(p, t, "allow_two_segments") != "no")
+        "max width ratio" => real(of(p, t, "filter_ratio"), 0.9)
+        _ => .Absent
+    }
+}
+
+/// Drill into one face: its list, or `NONE`.
+priv fn bore(p: Page, i: u64, top: bool) -> u64 {
+    for name in ["backdrill", "tertiary_drill"] {
+        let k = kid(p, i, name)
+        if k != NONE && of(p, k, "layers") == (if top { "F.Cu" } else { "B.Cu" }) && pcbnew.board.nm(of(p, k, "size")) > 0 { return k }
+    }
+    NONE
+}
+
+priv fn bore_mode(p: Page, i: u64) -> str {
+    let t = bore(p, i, true) != NONE
+    let u = bore(p, i, false) != NONE
+    if t && u { "Backdrill both" } else if t { "Backdrill top" } else if u { "Backdrill bottom" } else { "No backdrill" }
+}
+
+priv fn zone_link(t: str) -> Val {
+    txt(match t {
+        "0" => "None"
+        "1" => "Thermal reliefs"
+        "2" => "Solid"
+        "3" => "Thermal reliefs for PTH"
+        _ => "Inherited"
+    })
+}
+
+priv fn lettering(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let t = b.texts[it.sub]
+    let node = if it.kind == .Dimension { kid(p, it.node, "gr_text") } else { it.node }
+    let font = kid(p, kid(p, node, "effects"), "font")
+    match name {
+        "text" => txt(t.text)
+        "font" => {
+            let face = of(p, font, "face")
+            txt(if face.is_empty() { "KiCad Font" } else { face })
+        }
+        "auto thickness" => yes(kid(p, font, "thickness") == NONE)
+        "thickness" => if kid(p, font, "thickness") == NONE { num(t.thick) } else { num(t.style.thick) }
+        "italic" => yes(t.style.italic)
+        "bold" => yes(on(p, font, "bold"))
+        "mirrored" => yes(t.mirrored)
+        "visible" => if it.kind == .Field { yes(t.visible) } else { Val.Undef }
+        "width" => num(t.style.width)
+        "height" => num(t.style.height)
+        "horizontal justification" => txt(match t.style.h { .Left => "Left", .Center => "Center", .Right => "Right" })
+        "vertical justification" => txt(match t.style.v { .Top => "Top", .Center => "Center", .Bottom => "Bottom" })
+        "orientation" => Val.Num { n: turned(it.deg, 0.0) }
+        "knockout" => yes(t.knockout)
+        _ => .Absent
+    }
+}
+
+priv fn drawn(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let sh = b.shapes[it.sub]
+    let oval = sh.oval != NONE
+    let poly = !oval && (sh.form == .Poly || crooked(b, i))
+    let bow = oval && b.ovals[sh.oval].arc
+    let level = sh.form == .Rect && !poly
+    // An elliptical arc that a footprint's scale skews turns into an open polygon.
+    let open = bow || (!oval && !poly && (sh.form is .Line | .Arc | .Curve)) || (poly && word(p.s, p.n, it.node + 1).ends_with("_ellipse_arc"))
+    let round_ = sh.form == .Circle
+    match name {
+        // Its other holders, alignment targets, store a number. KiCad knows only the first kind.
+        "shape" => .Undef
+        "center x" => if round_ { num(it.at.x) } else { Val.Undef }
+        "center y" => if round_ { num(it.at.y) } else { Val.Undef }
+        "radius" => if round_ { num(sh.radius) } else { Val.Undef }
+        "width" => if level { num(it.end.x - it.at.x) } else { Val.Undef }
+        "height" => if level { num(it.end.y - it.at.y) } else { Val.Undef }
+        "corner radius" => if level { num(sh.radius) } else { Val.Undef }
+        "major radius" => if oval { Val.Num { n: b.ovals[sh.oval].a } } else { Val.Undef }
+        "minor radius" => if oval { Val.Num { n: b.ovals[sh.oval].b } } else { Val.Undef }
+        "ellipse rotation" => if oval { Val.Num { n: b.ovals[sh.oval].turn } } else { Val.Undef }
+        "arc start angle" => if bow { Val.Num { n: b.ovals[sh.oval].from } } else { Val.Undef }
+        "arc end angle" => if bow { Val.Num { n: b.ovals[sh.oval].to } } else { Val.Undef }
+        "line width" => num(it.width)
+        "line style" => txt(style_name(p, kid(p, it.node, "stroke")))
+        "angle" => if sh.form == .Arc { swept(it) } else { Val.Undef }
+        "fill" => if open && !poly { Val.Undef } else {
+            txt(match of(p, it.node, "fill") {
+                "yes" | "solid" => "Solid"
+                "hatch" => "Hatch"
+                "reverse_hatch" => "Reverse Hatch"
+                "cross_hatch" => "Cross-hatch"
+                _ => "None"
+            })
+        }
+        "start shape" | "end shape" | "start length" | "end length" | "start width" | "end width" | "start stroke width" | "end stroke width" => {
+            if !open { return .Undef }
+            let tip = kid(p, it.node, if name.starts_with("start") { "start_shape" } else { "end_shape" })
+            if name.ends_with("shape") {
+                return txt(match arg(p, tip, 0) {
+                    "arrow" => "Arrow"
+                    "circle" => "Circle"
+                    "square" => "Square"
+                    "arrow_open" => "Open Arrow"
+                    _ => "None"
+                })
+            }
+            if name.ends_with("length") { return len_of(p, tip, "length", 0) }
+            if name.ends_with("stroke width") { return len_of(p, kid(p, tip, "stroke"), "width", 0) }
+            len_of(p, tip, "width", 0)
+        }
+        "soldermask" => if outer(it.layers) { yes(masked(it.layers)) } else { Val.Undef }
+        "soldermask margin override" => if outer(it.layers) { maybe(p, it.node, "solder_mask_margin") } else { Val.Undef }
+        "number box" | "thermal spoke template" => .Undef
+        _ => .Absent
+    }
+}
+
+priv fn swept(it: pcbnew.board.Item) -> Val {
+    let .Some(c) = pcbnew.geom.arc_center(it.at, it.mid, it.end) else { return .Undef }
+    let a = std.f64.atan2((it.at.y - c.0.y).to_f64(), (it.at.x - c.0.x).to_f64())
+    let z = std.f64.atan2((it.end.y - c.0.y).to_f64(), (it.end.x - c.0.x).to_f64())
+    let d = (z - a) * 180.0 / 3.141592653589793
+    Val.Num { n: if d <= 0.0 { d + 360.0 } else { d } }
+}
+
+priv fn outer(layers: u64) -> bool { (layers & 5) != 0 }
+priv fn masked(layers: u64) -> bool { (layers & (pcbnew.board.bit(pcbnew.board.F_MASK) | pcbnew.board.bit(pcbnew.board.B_MASK))) != 0 }
+
+priv fn padded(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let q = b.pads[it.sub]
+    let node = it.node
+    let metal = q.kind != .Unplated
+    let hole = kid(p, node, "drill")
+    let bored_ = hole != NONE && (q.kind is .Plated | .Unplated)
+    // Pads without a hole have one of no shape, which counts as not round.
+    let slot = !bored_ || arg(p, hole, 0) == "oval"
+    match name {
+        "orientation" => Val.Num { n: turned(it.deg, 0.0) }
+        "pad type" => txt(if arg(p, node, 1) == "non_component" { "Non-component" } else { match q.kind {
+            .Plated => "Through-hole"
+            .Surface => "SMD"
+            .Edge => "Edge connector"
+            .Unplated => "NPTH, mechanical"
+        } })
+        "pad shape" => if !q.normal { Val.Undef } else { txt(match q.shape {
+            .Circle => "Circle"
+            .Oval => "Oval"
+            .Rect => "Rectangle"
+            .Trapezoid => "Trapezoid"
+            .RoundRect => "Rounded rectangle"
+            .Chamfered => "Chamfered rectangle"
+            .Custom => "Custom"
+        }) }
+        "pad number" => if metal { txt(if (it.layers & pcbnew.board.ALL_CU) == 0 { "" } else { q.number }) } else { Val.Undef }
+        "pin name" => txt(q.pin_function)
+        "pin type" => Val.Pin { s: q.pin_type.clone() }
+        "simulation electrical type" => txt(match of(p, node, "sim_electrical_type") { "source" => "Source", "sink" => "Sink", _ => "None" })
+        "size x" => if q.normal { num(q.size.x) } else { Val.Undef }
+        "size y" => if q.normal && q.shape != .Circle { num(q.size.y) } else { Val.Undef }
+        "corner radius ratio" => if q.normal && (q.shape is .RoundRect | .Chamfered) { real(of(p, node, "roundrect_rratio"), 0.0) } else { Val.Undef }
+        "corner radius size" => {
+            if !q.normal || !(q.shape is .RoundRect | .Chamfered) { return .Undef }
+            let ratio = std.num.parse_f64(of(p, node, "roundrect_rratio")) ?? 0.0
+            num(pcbnew.geom.round(ratio * std.num.min(q.size.x, q.size.y).to_f64()))
+        }
+        "hole shape" => txt(if !bored_ { "Undefined" } else if slot { "Oblong" } else { "Round" })
+        "hole size x" => num(q.drill.x)
+        "hole size y" => if slot { num(q.drill.y) } else { Val.Undef }
+        "top counterbore depth" | "top countersink angle" | "bottom counterbore depth" | "bottom countersink angle" => {
+            let k = kid(p, node, if name.starts_with("top") { "front_post_machining" } else { "back_post_machining" })
+            let sunk = name.ends_with("angle")
+            if slot || arg(p, k, 0) != (if sunk { "countersink" } else { "counterbore" }) { return .Undef }
+            if !sunk { return len_of(p, k, "depth", 0) }
+            Val.Num { n: (std.num.parse_f64(of(p, k, "angle")) ?? 0.0) * 10.0 }
+        }
+        "backdrill mode" => txt(bore_mode(p, node))
+        "bottom backdrill size" => if slot || bore(p, node, false) == NONE { Val.Undef } else { len_of(p, bore(p, node, false), "size", 0) }
+        "top backdrill size" => if slot || bore(p, node, true) == NONE { Val.Undef } else { len_of(p, bore(p, node, true), "size", 0) }
+        "fabrication property" => txt(match q.prop {
+            "pad_prop_bga" => "BGA pad"
+            "pad_prop_fiducial_glob" => "Fiducial, global to board"
+            "pad_prop_fiducial_loc" => "Fiducial, local to footprint"
+            "pad_prop_testpoint" => "Test point pad"
+            "pad_prop_heatsink" => "Heatsink pad"
+            "pad_prop_castellated" => "Castellated pad"
+            "pad_prop_mechanical" => "Mechanical pad"
+            "pad_prop_pressfit" => "Press-fit pad"
+            _ => "None"
+        })
+        "copper layers" => txt(if !q.remove_unused { "All copper layers" } else if q.keep_ends { "Front, back and connected layers" } else { "Connected layers only" })
+        "pad to die length" => if metal { len_of(p, node, "die_length", 0) } else { Val.Undef }
+        "pad to die delay" => if metal { Val.Num { n: (std.num.parse_f64(of(p, node, "die_delay")) ?? 0.0) * 1000.0 } } else { Val.Undef }
+        "clearance override" => maybe(p, node, "clearance")
+        "soldermask margin override" => maybe(p, node, "solder_mask_margin")
+        "solderpaste margin override" => maybe(p, node, "solder_paste_margin")
+        "solderpaste margin ratio override" => {
+            let t = of(p, node, "solder_paste_margin_ratio")
+            if t.is_empty() { Val.Nothing } else { real(t, 0.0) }
+        }
+        "zone connection style" => zone_link(of(p, node, "zone_connect"))
+        "thermal relief spoke width" => len_of(p, node, "thermal_bridge_width", 0)
+        "thermal relief spoke angle" => {
+            let t = of(p, node, "thermal_bridge_angle")
+            let anchor = of(p, kid(p, node, "options"), "anchor")
+            real(t, if q.shape == .Circle || (q.shape == .Custom && anchor != "rect") { 45.0 } else { 90.0 })
+        }
+        "thermal relief gap" => maybe(p, node, "thermal_gap")
+        _ => teardrop(p, node, name)
+    }
+}
+
+priv fn bored(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let v = b.vias[it.sub]
+    let node = it.node
+    match name {
+        "automatically update net" => yes(!v.free)
+        "diameter" => num(it.width)
+        "hole" => num(v.drill)
+        "via type" => txt(match v.kind { .Through => "Through", .Blind => "Blind", .Buried => "Buried", .Micro => "Micro" })
+        "front tenting" => side(p, node, "tenting", "front", "Tented", "Not tented")
+        "back tenting" => side(p, node, "tenting", "back", "Tented", "Not tented")
+        "front covering" => side(p, node, "covering", "front", "Covered", "Not covered")
+        "back covering" => side(p, node, "covering", "back", "Covered", "Not covered")
+        "front plugging" => side(p, node, "plugging", "front", "Plugged", "Not plugged")
+        "back plugging" => side(p, node, "plugging", "back", "Plugged", "Not plugged")
+        "capping" => side(p, node, "capping", "", "Capped", "Not capped")
+        "filling" => side(p, node, "filling", "", "Filled", "Not filled")
+        "backdrill mode" => {
+            let mode = bore_mode(p, node)
+            if v.kind == .Through || mode != "No backdrill" { txt(mode) } else { Val.Undef }
+        }
+        "bottom backdrill size" => if bore(p, node, false) == NONE { Val.Undef } else { len_of(p, bore(p, node, false), "size", 0) }
+        "top backdrill size" => if bore(p, node, true) == NONE { Val.Undef } else { len_of(p, bore(p, node, true), "size", 0) }
+        "prefer zone connections" => .Undef
+        _ => teardrop(p, node, name)
+    }
+}
+
+priv fn poured(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let z = b.zones[it.sub]
+    let node = it.node
+    let copper = !z.rule_area && (it.layers & pcbnew.board.ALL_CU) != 0
+    let solid = copper && !z.thieving
+    let fill = kid(p, node, "fill")
+    let room = kid(p, node, "placement")
+    let dots = kid(p, fill, "thieving")
+    match name {
+        "priority" => if copper { num(z.priority) } else { Val.Undef }
+        "name" => txt(z.name)
+        "keep out tracks" => if z.rule_area { yes(z.no_tracks) } else { Val.Undef }
+        "keep out vias" => if z.rule_area { yes(z.no_vias) } else { Val.Undef }
+        "keep out pads" => if z.rule_area { yes(z.no_pads) } else { Val.Undef }
+        "keep out zone fills" => if z.rule_area { yes(z.no_pour) } else { Val.Undef }
+        "keep out footprints" => if z.rule_area { yes(z.no_footprints) } else { Val.Undef }
+        "enable" => if z.rule_area { yes(of(p, room, "enabled") == "yes") } else { Val.Undef }
+        "source type" => {
+            if !z.rule_area || of(p, room, "enabled") != "yes" { return .Undef }
+            txt(if kid(p, room, "component_class") != NONE { "Component Class" } else if kid(p, room, "group") != NONE { "Group" } else { "Sheet Name" })
+        }
+        "source name" => {
+            if !z.rule_area || of(p, room, "enabled") != "yes" { return .Undef }
+            for k in ["sheetname", "component_class", "group"] { if kid(p, room, k) != NONE { return txt(of(p, room, k)) } }
+            txt("")
+        }
+        "fill mode" => if copper { txt(if z.thieving { "Copper thieving" } else if z.hatch_mode { "Hatch pattern" } else { "Solid fill" }) } else { Val.Undef }
+        "hatch orientation" => if solid { real(of(p, fill, "hatch_orientation"), 0.0) } else { Val.Undef }
+        "hatch width" => if solid { len_of(p, fill, "hatch_thickness", 1000000) } else { Val.Undef }
+        "hatch gap" => if solid { len_of(p, fill, "hatch_gap", 1500000) } else { Val.Undef }
+        "hatch minimum hole ratio" => if solid { real(of(p, fill, "hatch_min_hole_area"), 0.15) } else { Val.Undef }
+        "smoothing effort" => if solid { real(of(p, fill, "hatch_smoothing_level"), 0.0) } else { Val.Undef }
+        "smoothing amount" => if solid { real(of(p, fill, "hatch_smoothing_value"), 0.1) } else { Val.Undef }
+        "thieving pattern" => if z.thieving { txt(match of(p, dots, "type") { "squares" => "Squares", "hatch" => "Hatch", _ => "Dots" }) } else { Val.Undef }
+        "thieving element size" => if z.thieving { len_of(p, dots, "size", 0) } else { Val.Undef }
+        "thieving gap" => if z.thieving { len_of(p, dots, "gap", 0) } else { Val.Undef }
+        "thieving line width" => if z.thieving { len_of(p, dots, "width", 0) } else { Val.Undef }
+        "thieving stagger" => if z.thieving { yes(of(p, dots, "stagger") == "yes") } else { Val.Undef }
+        "thieving orientation" => if z.thieving { real(of(p, dots, "orientation"), 0.0) } else { Val.Undef }
+        "remove islands" => if solid { txt(match of(p, fill, "island_removal_mode") { "1" => "Never", "2" => "Below area limit", _ => "Always" }) } else { Val.Undef }
+        "minimum island area" => if solid { Val.Num { n: (std.num.parse_f64(of(p, fill, "island_area_min")) ?? 10.0) * 1000000000000.0 } } else { Val.Undef }
+        "clearance" => if copper { len_of(p, kid(p, node, "connect_pads"), "clearance", 500000) } else { Val.Undef }
+        "minimum width" => if copper { num(z.min_thickness) } else { Val.Undef }
+        "pad connections" => if solid { txt(match arg(p, kid(p, node, "connect_pads"), 0) { "yes" => "Solid", "no" => "None", "thru_hole_only" => "Thermal reliefs for PTH", _ => "Thermal reliefs" }) } else { Val.Undef }
+        "thermal relief gap" => if solid { len_of(p, fill, "thermal_gap", 500000) } else { Val.Undef }
+        "thermal relief spoke width" => if solid { len_of(p, fill, "thermal_bridge_width", 500000) } else { Val.Undef }
+        _ => if teardrop(p, NONE, name) is .Absent { Val.Absent } else { Val.Undef }
+    }
+}
+
+priv fn housed(r: Rules, p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let f = b.fps[it.fp]
+    let node = it.node
+    let attr = kid(p, node, "attr")
+    let size = kid(p, kid(p, node, "transform"), "scale")
+    match name {
+        "orientation" => Val.Num { n: -turned(-it.deg, -180.0) }
+        "scale x" => real(arg(p, size, 0), 1.0)
+        "scale y" => real(arg(p, size, 1), 1.0)
+        "reference" => txt(f.reference)
+        "library link" => txt(f.lib_id)
+        "library description" => txt(of(p, node, "descr"))
+        "keywords" => txt(of(p, node, "tags"))
+        "height" => len_of(p, node, "height", 0)
+        "component class" => txt(class_name(r, it.fp))
+        "footprint type" => txt(if f.attr == "smd" { "SMD" } else if f.attr == "through_hole" { "Through hole" } else { "Unspecified" })
+        "not in schematic" => yes(on(p, attr, "board_only"))
+        "exclude from position files" => yes(on(p, attr, "exclude_from_pos_files"))
+        "exclude from bill of materials" => yes(on(p, attr, "exclude_from_bom"))
+        "exclude from simulation" => yes(on(p, attr, "exclude_from_sim"))
+        "do not populate" => yes(f.dnp)
+        "exempt from courtyard requirement" => yes(f.allow_missing_courtyard)
+        "clearance override" => maybe(p, node, "clearance")
+        "solderpaste margin override" => maybe(p, node, "solder_paste_margin")
+        "solderpaste margin ratio override" => {
+            let t = of(p, node, "solder_paste_margin_ratio")
+            if t.is_empty() { Val.Nothing } else { real(t, 0.0) }
+        }
+        "zone connection style" => zone_link(of(p, node, "zone_connect"))
+        _ => .Absent
+    }
+}
+
+priv fn measured(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let node = b.items[i].node
+    let kind = of(p, node, "type")
+    let note = kind == "leader"
+    let radial = kind == "radial"
+    let mark = kind == "center"
+    let straight = kind == "aligned" || kind == "orthogonal"
+    let f = kid(p, node, "format")
+    let look = kid(p, node, "style")
+    let over = of(p, f, "override_value")
+    match name {
+        "prefix" => if note { Val.Undef } else { txt(of(p, f, "prefix")) }
+        "suffix" => if note { Val.Undef } else { txt(of(p, f, "suffix")) }
+        "override text" => if mark { txt(over) } else { Val.Undef }
+        "value mode" => if note || mark { Val.Undef } else { txt(if kid(p, f, "override_value") != NONE { "Arbitrary" } else { "Driven" }) }
+        "value" => if note || mark { Val.Undef } else { txt(if kid(p, f, "override_value") != NONE { over } else { b.texts[b.items[i].sub].text }) }
+        "text" => if note { txt(if kid(p, f, "override_value") == NONE { "Leader" } else { over }) } else { Val.Undef }
+        "units" => if note { Val.Undef } else { txt(match of(p, f, "units") { "0" => "Inches", "1" => "Mils", "2" => "Millimeters", "3" => "Automatic", _ => if mark { "Inches" } else { "Automatic" } }) }
+        "units format" => if note { Val.Undef } else { txt(match of(p, f, "units_format") { "0" => "1234.0", "2" => "1234.0 (mm)", "1" => "1234.0 mm", _ => if mark || radial { "1234.0" } else { "1234.0 mm" } }) }
+        "precision" => if note { Val.Undef } else { txt(match of(p, f, "precision") {
+            "0" => "0"
+            "1" => "0.0"
+            "2" => "0.00"
+            "3" => "0.000"
+            "5" => "0.00000"
+            "6" => "0.00 in / 0 mils / 0.0 mm"
+            "7" => "0.000 / 0 / 0.00"
+            "8" => "0.0000 / 0.0 / 0.000"
+            "9" => "0.00000 / 0.00 / 0.0000"
+            _ => "0.0000"
+        }) }
+        "suppress trailing zeroes" => if note { Val.Undef } else { yes(on(p, f, "suppress_zeroes")) }
+        "arrow direction" => if straight { txt(if of(p, look, "arrow_direction") == "inward" { "Inward" } else { "Outward" }) } else { Val.Undef }
+        "line thickness" => len_of(p, look, "thickness", 0)
+        "arrow length" => if mark { Val.Undef } else { len_of(p, look, "arrow_length", 0) }
+        "extension line offset" => if mark { Val.Undef } else { len_of(p, look, "extension_offset", 0) }
+        "text position" => if note { Val.Undef } else { txt(match of(p, look, "text_position_mode") { "1" => "Inline", "2" => "Manual", _ => "Outside" }) }
+        "keep aligned with dimension" => yes(on(p, look, "keep_text_aligned"))
+        "crossbar height" => if straight { len_of(p, node, "height", 0) } else { Val.Absent }
+        "extension line overshoot" => if straight { len_of(p, look, "extension_height", 0) } else { Val.Absent }
+        "leader length" => if kind == "radial" { len_of(p, node, "leader_length", 0) } else { Val.Absent }
+        "text frame" => if note { txt(match of(p, look, "text_frame") { "1" => "Rectangle", "2" => "Circle", _ => "None" }) } else { Val.Absent }
+        "keep upright" => yes(false)
+        "vertical justification" | "knockout" => .Undef
+        "color" => txt("rgba(0, 0, 0, 0)")
+        _ => lettering(p, b, i, name)
+    }
+}
+
+priv fn boxes(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let node = it.node
+    let edge = kid(p, node, "margins")
+    let cell = pcbnew.board.is_cell(b, i)
+    if edge == NONE && (name is "margin left" | "margin top" | "margin right" | "margin bottom") {
+        return num(pcbnew.geom.round(it.width.to_f64() / 2.0) + pcbnew.geom.round(b.texts[it.sub].height.to_f64() * 0.75))
+    }
+    match name {
+        "margin left" => len_at(p, edge, 0)
+        "margin top" => len_at(p, edge, 1)
+        "margin right" => len_at(p, edge, 2)
+        "margin bottom" => len_at(p, edge, 3)
+        "border" => if cell { Val.Absent } else { yes(of(p, node, "border") != "no") }
+        "border style" => if cell { Val.Absent } else { txt(style_name(p, kid(p, node, "stroke"))) }
+        // KiCad shows the width without the footprint's scale.
+        "border width" => if cell { Val.Absent } else if it.fp == NONE { num(it.width) } else { num(pcbnew.geom.round(it.width.to_f64() / b.fps[it.fp].mean())) }
+        "column width" | "row height" => if cell { place_in_table(p, b, i, name == "column width") } else { Val.Absent }
+        "orientation" => if cell { Val.Absent } else { Val.Num { n: it.deg } }
+        "knockout" => yes(on(p, node, "knockout"))
+        "fill" | "radius" | "center x" | "center y" | "major radius" | "minor radius" | "ellipse rotation" | "arc start angle" | "arc end angle" | "angle" => .Undef
+        "start shape" | "end shape" | "start length" | "end length" | "start width" | "end width" | "start stroke width" | "end stroke width" => .Undef
+        _ => lettering(p, b, i, name)
+    }
+}
+
+priv fn place_in_table(p: Page, b: pcbnew.board.Board, i: u64, column: bool) -> Val {
+    let home = b.texts[b.items[i].sub].table
+    if home == NONE { return .Undef }
+    let node = b.items[home].node
+    let wide = std.num.parse_u64(of(p, node, "column_count")) ?? 1
+    let cells = kid(p, node, "cells")
+    let at: u64 = 0
+    let j = cells + 2
+    while j < p.n[cells].after && j != b.items[i].node {
+        at += 1
+        j = p.n[j].after
+    }
+    if column { len_at(p, kid(p, node, "column_widths"), at % wide) } else { len_at(p, kid(p, node, "row_heights"), at / wide) }
+}
+
+priv fn other(p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    let node = it.node
+    let head_ = word(p.s, p.n, node + 1)
+    if head_ == "target" {
+        return match name {
+            "size" => len_of(p, node, "size", 0)
+            "width" => len_of(p, node, "width", 200000)
+            "shape" => yes(arg(p, node, 0) == "x")
+            _ => Val.Absent
+        }
+    }
+    if head_ == "table" {
+        let edge = kid(p, node, "border")
+        let rule = kid(p, node, "separators")
+        return match name {
+            "start x" => num(it.at.x)
+            "start y" => num(it.at.y)
+            "external border" => yes(of(p, edge, "external") == "yes")
+            "header border" => yes(of(p, edge, "header") == "yes")
+            "border width" => len_of(p, kid(p, edge, "stroke"), "width", 0)
+            "border style" => txt(style_name(p, kid(p, edge, "stroke")))
+            "row separators" => yes(of(p, rule, "rows") == "yes")
+            "cell separators" => yes(of(p, rule, "cols") == "yes")
+            "separators width" => len_of(p, kid(p, rule, "stroke"), "width", 0)
+            "separators style" => txt(style_name(p, kid(p, rule, "stroke")))
+            "border color" | "separators color" => txt("rgba(0, 0, 0, 0)")
+            _ => Val.Absent
+        }
+    }
+    if head_ != "barcode" { return .Absent }
+    let kind = of(p, node, "type")
+    match name {
+        "text" => txt(of(p, node, "text"))
+        "show text" => yes(!on(p, node, "hide"))
+        "text size" => len_of(p, node, "text_height", 0)
+        "width" => len_at(p, kid(p, node, "size"), 0)
+        "height" => len_at(p, kid(p, node, "size"), 1)
+        "orientation" => Val.Num { n: turned(std.num.parse_f64(arg(p, kid(p, node, "at"), 2)) ?? 0.0, 0.0) }
+        "barcode type" => txt(match kind { "code39" => "CODE_39", "code128" => "CODE_128", "datamatrix" => "DATA_MATRIX", "microqr" => "MICRO_QR_CODE", _ => "QR_CODE" })
+        "error correction" => if kind == "qr" || kind == "microqr" {
+            txt(match of(p, node, "ecc_level") { "M" => "M (Medium)", "Q" => "Q (Quartile)", "H" => "H (High)", _ => "L (Low)" })
+        } else { Val.Undef }
+        "knockout" => yes(on(p, node, "knockout"))
+        "margin x" => if on(p, node, "knockout") { len_at(p, kid(p, node, "margins"), 0) } else { Val.Undef }
+        "margin y" => if on(p, node, "knockout") { len_at(p, kid(p, node, "margins"), 1) } else { Val.Undef }
+        _ => .Absent
+    }
+}
+
+/// `.Absent` when items of this kind have no such property: then the footprint around them answers.
+priv fn written(r: Rules, p: Page, b: pcbnew.board.Board, i: u64, name: str) -> Val {
+    let it = b.items[i]
+    if name == "parent" {
+        if it.fp != NONE && it.kind != .Footprint { return txt(b.fps[it.fp].reference) }
+        if pcbnew.board.is_cell(b, i) && b.texts[it.sub].table != NONE { return txt(b.items[b.texts[it.sub].table].uuid) }
+        return txt("board")
+    }
+    if name == "region" || name == "regional stack" || name == "allowed copper" { return .Undef }
+    match it.kind {
+        .Track | .Arc => match name {
+            "width" => num(it.width)
+            "soldermask" => if outer(it.layers) { yes(masked(it.layers)) } else { Val.Undef }
+            "soldermask margin override" => if outer(it.layers) { maybe(p, it.node, "solder_mask_margin") } else { Val.Undef }
+            _ => if teardrop(p, NONE, name) is .Absent { Val.Absent } else { Val.Undef }
+        }
+        .Via => bored(p, b, i, name)
+        .Pad => padded(p, b, i, name)
+        .Zone => poured(p, b, i, name)
+        .Shape => {
+            let v = drawn(p, b, i, name)
+            if v is .Absent && !(teardrop(p, NONE, name) is .Absent) { return .Undef }
+            v
+        }
+        .Text | .Field => {
+            if name == "keep upright" { return if it.fp == NONE { Val.Undef } else { yes(b.texts[it.sub].upright) } }
+            if name == "name" && it.kind == .Field { return txt(b.texts[it.sub].name) }
+            lettering(p, b, i, name)
+        }
+        .TextBox => {
+            let v = boxes(p, b, i, name)
+            if v is .Absent && !(teardrop(p, NONE, name) is .Absent) { return .Undef }
+            v
+        }
+        .Dimension => measured(p, b, i, name)
+        .Footprint => housed(r, p, b, i, name)
+        .Other => other(p, b, i, name)
+    }
+}
+
+/// Properties that follow an item while it moves, or that change with the net it is on.
+priv fn live(name: str) -> bool {
+    match name {
+        "type" | "netclass" | "net class" | "netname" | "net" | "componentclass" | "layer" | "layer top" | "layer bottom" => true
+        "position x" | "position y" | "locked" => true
+        "start x" | "start y" | "end x" | "end y" => true
+        _ => false
+    }
+}
+
+/// Reads the properties that rules name and that no column holds yet.
+priv fn fill(mut r: Rules, b: pcbnew.board.Board) {
+    let page = Page { s: "", n: [] }
+    for k in 0..r.nodes.len() {
+        if r.nodes[k].op != .Prop || r.nodes[k].who == 3 || r.nodes[k].column != NONE || live(r.nodes[k].text) { continue }
+        let name = r.nodes[k].text.clone()
+        let at = r.column_names.find_index { x => x == name } ?? NONE
+        if at == NONE {
+            if page.n.is_empty() {
+                if b.source.is_empty() {
+                    r.notes.push("property '$name' needs the text of the board")
+                    continue
+                }
+                page = open_page(b.source)
+            }
+            let column: Vec<Val> = []
+            for i in 0..b.items.len() { column.push(if b.items[i].node == NONE { Val.Absent } else { written(r, page, b, i, name) }) }
+            for i in 0..b.items.len() {
+                if !(column[i] is .Absent) { continue }
+                let fp = b.items[i].fp
+                let from = if fp == NONE { NONE } else { b.fps[fp].item }
+                column[i] = if from == NONE || column[from] is .Absent { Val.Undef } else { column[from].clone() }
+            }
+            at = r.columns.len()
+            r.columns.push(move column)
+            r.column_names.push(name)
+        }
+        r.nodes[k].column = at
+    }
+}
+
+/// Every property name KiCad 10.99.0-bp.17.4 has, for any kind of item.
+priv fn has_property(name: str) -> bool {
+    for n in [
+        "affects cursor snap", "affects placement", "affects routing", "allow teardrops to span two tracks"
+        "allowed copper", "angle", "arc end angle", "arc start angle", "arrow direction", "arrow length"
+        "associated layer", "auto thickness", "automatically update net", "back covering", "back plugging"
+        "back tenting", "backdrill mode", "backdrills", "barcode type", "best length ratio", "best width ratio"
+        "bold", "border", "border color", "border style", "border width", "bottom backdrill size"
+        "bottom counterbore depth", "bottom countersink angle", "capped", "capping", "castellated", "cell separators"
+        "center x", "center y", "clearance", "clearance override", "color", "column separators", "column width"
+        "component class", "componentclass", "copper layers", "corner radius", "corner radius ratio"
+        "corner radius size", "crossbar height", "curved teardrops", "decimal places", "diameter", "do not populate"
+        "drill", "driving", "ellipse rotation", "enable", "enable teardrops", "end layer", "end length", "end shape"
+        "end stroke width", "end width", "end x", "end y", "error correction", "exclude from bill of materials"
+        "exclude from position files", "exclude from simulation", "exempt from courtyard requirement"
+        "extension line offset", "extension line overshoot", "extent x", "extent y", "external border"
+        "fabrication property", "fill", "fill color", "fill mode", "filling", "font", "font name", "font size"
+        "footprint type", "front covering", "front plugging", "front tenting", "grid type", "guarded net"
+        "guide cross", "hatch gap", "hatch minimum hole ratio", "hatch orientation", "hatch width", "header border"
+        "height", "hole", "hole shape", "hole size x", "hole size y", "hole span", "horizontal justification"
+        "hyperlink", "initial side", "italic", "keep aligned with dimension", "keep out footprints", "keep out pads"
+        "keep out tracks", "keep out vias", "keep out zone fills", "keep upright", "keywords", "knockout", "layer"
+        "layer bottom", "layer top", "layout", "leader length", "library description", "library link", "line color"
+        "line style", "line thickness", "line width", "locked", "major radius", "margin bottom", "margin left"
+        "margin right", "margin top", "margin x", "margin y", "max amplitude", "max length", "max width"
+        "max width ratio", "min amplitude", "min spacing", "minimum island area", "minimum width", "minor radius"
+        "mirrored", "mode", "name", "net", "net class", "netclass", "netname", "not in schematic", "number box"
+        "offset x", "offset y", "opacity", "orientation", "origin x", "origin y", "outline slots"
+        "override custom rules", "override text", "pad connections", "pad number", "pad shape", "pad to die delay"
+        "pad to die length", "pad type", "parent", "phi extent", "phi spacing", "pin name", "pin type", "pitch"
+        "plated holes", "position x", "position y", "precision", "prefer zone connections", "prefix", "priority"
+        "radius", "radius extent", "radius spacing", "reference", "region", "regional stack", "remove islands"
+        "rounded", "row height", "row separators", "scale", "scale x", "scale y", "seed", "separators color"
+        "separators style", "separators width", "shape", "show text", "show totals", "simulation electrical type"
+        "size", "size x", "size y", "slots", "smoothing amount", "smoothing effort", "soldermask"
+        "soldermask margin override", "solderpaste margin override", "solderpaste margin ratio override"
+        "source name", "source type", "spacing x", "spacing y", "start layer", "start length", "start shape"
+        "start stroke width", "start width", "start x", "start y", "style", "suffix", "suppress trailing zeroes"
+        "symbol size", "target delay", "target length", "target skew", "target skew delay", "text", "text frame"
+        "text position", "text size", "thermal relief gap", "thermal relief spoke angle"
+        "thermal relief spoke width", "thermal spoke template", "thickness", "thieving element size", "thieving gap"
+        "thieving line width", "thieving orientation", "thieving pattern", "thieving stagger", "tick interval"
+        "top backdrill size", "top counterbore depth", "top countersink angle", "transform offset x"
+        "transform offset y", "tuning mode", "type", "units", "units format", "update order", "use netclass values"
+        "value", "value mode", "vertical justification", "via diameter", "via hole", "via type", "vias", "visible"
+        "width", "zone connection style"
+    ] {
+        if n == name { return true }
+    }
+    false
+}

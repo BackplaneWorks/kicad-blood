@@ -307,7 +307,7 @@ priv fn poly_area2(pts: [kicad_cli.model.Pt]) -> f64 {
 }
 
 /// Extract closed Edge.Cuts polygon loops in Y-up coordinates (x, -y).
-priv fn extract_edge_loops(board: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cli.model.Pt>> {
+pub fn extract_edge_loops(board: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cli.model.Pt>> {
     let loops: Vec<Vec<kicad_cli.model.Pt>> = []
     let segs: Vec<Seg2> = []
     for l in board.gr_lines {
@@ -638,7 +638,7 @@ priv fn is_mandatory_non_value_prop(k: str) -> bool {
     k == "Reference" || k == "Footprint" || k == "Datasheet" || k == "Description" || k.starts_with("ki_")
 }
 
-priv fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
+pub fn expand_poly_pts(p: kicad_cli.model.GrPoly) -> Vec<kicad_cli.model.Pt> {
     if p.arcs.is_empty() { return p.pts.clone() }
     let out: Vec<kicad_cli.model.Pt> = []
     let n = p.pts.len()
@@ -704,7 +704,7 @@ priv fn same_point(a: kicad_scene.Pt, b: kicad_scene.Pt) -> bool {
 
 // IPC-2581 chains successive pen segments at either end of the last
 // polyline, including across Newstroke pen lifts (e.g. the fork of Y).
-priv fn ipc_strokes(input: kicad_scene.StrokedText) -> kicad_scene.StrokedText {
+pub fn ipc_strokes(input: kicad_scene.StrokedText) -> kicad_scene.StrokedText {
     let points: Vec<kicad_scene.Pt> = Vec.with_capacity(input.points.len())
     let runs: Vec<kicad_scene.StrokeRun> = []
     let first: u64 = 0
@@ -1246,6 +1246,29 @@ priv fn extract_courtyard_loop(fp: kicad_cli.model.Footprint, target_lay: str, u
     (move chain, width)
 }
 
+pub fn package_text_bounds(initial: kicad_cli.model.BBox, t: kicad_cli.model.GrText, txt: str,
+                           lp: kicad_cli.model.Pt, tang: i64) -> kicad_cli.model.BBox {
+    let bb = initial
+    let margin = ((3*t.thickness_nm + 1)/2)*2
+    let w = kicad_scene.text_line_width(txt, t.size_x_nm) - (t.size_x_nm+2)/5 + margin
+    let extra = ((t.size_y_nm+margin)*17+50)/100
+    let h = t.size_y_nm + margin + extra
+    let left = -w/2
+    let top = -h/2
+    let mirror = (t.flags & kicad_scene.MIRROR) != 0
+    if (t.flags & kicad_scene.LEFT) != 0 { left = if mirror { -w } else { 0 } }
+    if (t.flags & kicad_scene.RIGHT) != 0 { left = if mirror { 0 } else { -w } }
+    if (t.flags & kicad_scene.TOP) != 0 { top = -extra }
+    if (t.flags & kicad_scene.BOTTOM) != 0 { top = extra-h }
+    for x in [left, left+w] {
+        for y in [top, top+h] {
+            let corner = xform(lp.x, lp.y, tang, x, y)
+            bb = kicad_cli.model.bbox_include(bb, corner.x, corner.y)
+        }
+    }
+    bb
+}
+
 priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cli.model.Footprint,
                             target_lay: str, node_name: str, is_fab: bool, unflip: bool, prec: Dimensions, dedup_mode: bool) {
     let abs_buf = std.bytes.Bytes.new()
@@ -1394,23 +1417,7 @@ priv fn emit_pkg_layer_node(mut out: std.bytes.Bytes, mut d: Dicts, fp: kicad_cl
         // AssemblyDrawing uses the complete text box, including the
         // Newstroke side bearings, pen margin and vertical clearance.
         if is_fab {
-            let margin = ((3*t.thickness_nm + 1)/2)*2
-            let w = kicad_scene.text_line_width(txt, t.size_x_nm) - (t.size_x_nm+2)/5 + margin
-            let extra = ((t.size_y_nm+margin)*17+50)/100
-            let h = t.size_y_nm + margin + extra
-            let left = -w/2
-            let top = -h/2
-            let mirror = (t.flags & kicad_scene.MIRROR) != 0
-            if (t.flags & kicad_scene.LEFT) != 0 { left = if mirror { -w } else { 0 } }
-            if (t.flags & kicad_scene.RIGHT) != 0 { left = if mirror { 0 } else { -w } }
-            if (t.flags & kicad_scene.TOP) != 0 { top = -extra }
-            if (t.flags & kicad_scene.BOTTOM) != 0 { top = extra-h }
-            for x in [left, left+w] {
-                for y in [top, top+h] {
-                    let corner = xform(lp.x, lp.y, tang, x, y)
-                    bb = kicad_cli.model.bbox_include(bb, corner.x, corner.y)
-                }
-            }
+            bb = package_text_bounds(bb, t, txt, lp, tang)
         }
         let at = kicad_scene.Pt { x: lp.x, y: lp.y }
         let style = kicad_scene.TextStyle {
@@ -1508,6 +1515,25 @@ priv fn deflate_courtyard(ring: Vec<kicad_cli.model.Pt>) -> Vec<kicad_cli.model.
         }
     }
     if out.len() >= 3 { move out } else { move rev }
+}
+
+/// Local courtyard with KiCad's 5 µm inset. ODB++ prefers the rear
+/// courtyard where both sides have been drawn.
+pub fn package_courtyard(fp: kicad_cli.model.Footprint) -> Vec<kicad_cli.model.Pt> {
+    for layer in ["B.Courtyard", "F.Courtyard"] {
+        let (path, _) = extract_courtyard_loop(fp, layer, false)
+        if path.len() >= 3 {
+            // The IPC polygon builder uses Y-up. Offset in KiCad coordinates
+            // to retain the native contour start for the ODB++ writer.
+            let local: Vec<kicad_cli.model.Pt> = []
+            for v in path {
+                if fp.layer == "B.Cu" { local.push(kicad_cli.model.Pt { x: -v.x, y: v.y }) }
+                else { local.push(kicad_cli.model.Pt { x: v.x, y: -v.y }) }
+            }
+            return deflate_courtyard(local)
+        }
+    }
+    []
 }
 
 priv fn build_package_body(mut d: Dicts, fp: kicad_cli.model.Footprint, pin_names: [str], ps_layers: [str], prec: Dimensions, dedup_mode: bool) -> str {

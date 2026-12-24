@@ -110,11 +110,129 @@ priv fn cross(mut a: Art, c: pcbnew.geom.P, arm: pcbnew.geom.P) {
     a.lines.push(Line { a: pcbnew.geom.sub(c, side), b: pcbnew.geom.add(c, side) })
 }
 
+/// The first point a dimension measures from, which KiCad calls its position.
+pub fn origin(t: kicad_sexpr.Tree) -> pcbnew.geom.P {
+    if t.find("pts") is .Some(p) { for x in p.items() { if x.head() == "xy" { return pcbnew.turn.at_of(x) } } }
+    pcbnew.geom.pt(0, 0)
+}
+
+/// The ends of the crossbar of an aligned or orthogonal dimension from `a` to `b`.
+priv fn crossbar(t: kicad_sexpr.Tree, a: pcbnew.geom.P, b: pcbnew.geom.P) -> (pcbnew.geom.P, pcbnew.geom.P) {
+    let h = pcbnew.board.nm(t.value("height", 0))
+    if t.value("type", 0) == "aligned" {
+        let run = pcbnew.geom.sub(b, a)
+        let shift = sized(if h > 0 { pcbnew.geom.pt(-run.y, run.x) } else { pcbnew.geom.pt(run.y, -run.x) }, h.abs())
+        return (pcbnew.geom.add(a, shift), pcbnew.geom.add(b, shift))
+    }
+    let flat = t.value("orientation", 0) == "0"
+    let c = pcbnew.geom.add(a, sized(if flat { pcbnew.geom.pt(0, h) } else { pcbnew.geom.pt(h, 0) }, h.abs()))
+    (c, if flat { pcbnew.geom.pt(b.x, c.y) } else { pcbnew.geom.pt(c.x, b.y) })
+}
+
+priv fn ends_of(t: kicad_sexpr.Tree) -> Vec<pcbnew.geom.P> {
+    let ends: Vec<pcbnew.geom.P> = []
+    if t.find("pts") is .Some(p) { for x in p.items() { if x.head() == "xy" { ends.push(pcbnew.turn.at_of(x)) } } }
+    ends
+}
+
+/// The direction of `v` that text keeps to, never upside down.
+priv fn reading(v: pcbnew.geom.P) -> f64 {
+    let deg = pcbnew.turn.wrap(-heading(v))
+    if deg > 90.0 && deg <= 270.0 { deg - 180.0 } else { deg }
+}
+
+/// Where the text goes and how far it turns. KiCad works both out whenever it loads a dimension.
+pub fn settled(t: kicad_sexpr.Tree, height: i64, pen: i64, at: pcbnew.geom.P, deg: f64) -> (pcbnew.geom.P, f64) {
+    let ends = ends_of(t)
+    let .Some(style) = t.find("style") else { return (at, deg) }
+    if ends.len() < 2 { return (at, deg) }
+    let aligned = style.value("keep_text_aligned", 0) == "yes"
+    let kind = t.value("type", 0)
+    if kind == "radial" {
+        if !aligned { return (at, deg) }
+        let knee = pcbnew.geom.add(ends[1], sized(pcbnew.geom.sub(ends[1], ends[0]), pcbnew.board.nm(t.value("leader_length", 0))))
+        return (at, pcbnew.geom.round(reading(pcbnew.geom.sub(at, knee))).to_f64())
+    }
+    if kind != "aligned" && kind != "orthogonal" { return (at, deg) }
+    let (c, d) = crossbar(t, ends[0], ends[1])
+    let half = pcbnew.geom.pt(pcbnew.geom.round((d.x - c.x).to_f64() / 2.0), pcbnew.geom.round((d.y - c.y).to_f64() / 2.0))
+    let mode = style.value("text_position_mode", 0)
+    let spot = at
+    if mode == "1" { spot = pcbnew.geom.add(c, half) } else if mode != "2" && mode != "3" {
+        let away = height + pen
+        let off = if kind == "orthogonal" {
+            if t.value("orientation", 0) == "0" { pcbnew.geom.pt(0, -away) } else { pcbnew.geom.pt(-away, 0) }
+        } else {
+            // Above the bar, and left of an upright one.
+            sized(if half.x == 0 { pcbnew.geom.pt(-half.y.abs(), 0) } else if half.x < 0 { pcbnew.geom.pt(-half.y, half.x) } else { pcbnew.geom.pt(half.y, -half.x) }, away)
+        }
+        spot = pcbnew.geom.add(c, pcbnew.geom.add(half, off))
+    }
+    if !aligned { return (spot, deg) }
+    (spot, if kind == "aligned" { reading(half) } else if half.x.abs() > half.y.abs() { 0.0 } else { 90.0 })
+}
+
+/// `v` with `digits` decimals, rounded like C's printf.
+priv fn decimals(v: f64, digits: u64) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..digits { scale *= 10.0 }
+    let whole = std.f64.floor(v)
+    let part = v - whole
+    let n = std.f64.floor(part * scale)
+    if std.f64.fma(part, scale, -n) < 0.0 { n -= 1.0 }
+    let rest = std.f64.fma(part, scale, -(n + 0.5))
+    let k = whole.to_i64() * scale.to_i64() + n.to_i64()
+    if rest > 0.0 || (rest == 0.0 && k % 2 == 1) { k += 1 }
+    kicad_sexpr.unfixed(k, digits)
+}
+
+/// What the text says: the measured length or the words that override it, with prefix, unit and suffix.
+pub fn saying(t: kicad_sexpr.Tree, saved: str) -> str {
+    let ends = ends_of(t)
+    let .Some(how) = t.find("format") else { return saved.clone() }
+    let kind = t.value("type", 0)
+    if ends.len() < 2 || kind == "center" { return saved.clone() }
+    let units = how.value("units", 0)
+    let text = how.value("override_value", 0).clone()
+    if how.find("override_value") is .None {
+        if kind == "leader" { text = "Leader" } else {
+            let run = pcbnew.geom.sub(ends[1], ends[0])
+            let long = if kind != "orthogonal" { pcbnew.geom.round(pcbnew.geom.norm(ends[0], ends[1])) } else if t.value("orientation", 0) == "0" { run.x.abs() } else { run.y.abs() }
+            let digits = std.num.parse_i64(how.value("precision", 0)) ?? 4
+            if digits >= 6 { digits = if units == "0" { digits - 4 } else if units == "1" { std.num.max(0i64, digits - 7) } else { digits - 5 } }
+            text = decimals(long.to_f64() / (if units == "0" { 25400000.0 } else if units == "1" { 25400.0 } else { 1000000.0 }), std.num.max(0i64, digits).to_u64())
+            if digits > 0 {
+                // `unfixed` leaves out closing zeroes; KiCad shows them unless told not to.
+                if how.find("suppress_zeroes") is .Some(z) && z.arg(0) != "no" {} else { text = padded(text, digits.to_u64()) }
+            }
+        }
+    }
+    let unit = if units == "0" { "in" } else if units == "1" { "mils" } else { "mm" }
+    let form = how.value("units_format", 0)
+    if form.is_empty() && kind != "radial" && kind != "leader" { form = "1" }
+    let tail = if form == "1" { " $unit" } else if form == "2" { " ($unit)" } else { "" }
+    let lead = if kind == "radial" && how.find("prefix") is .None { "R " } else { how.value("prefix", 0) }
+    "$lead$text$tail${how.value("suffix", 0)}"
+}
+
+priv fn padded(v: str, digits: u64) -> str {
+    let have: u64 = 0
+    let out = v.clone()
+    if v.contains(".") {
+        let at = v.len()
+        while v.byte(at - 1) != '.' {
+            at -= 1
+            have += 1
+        }
+    } else { out = "$out." }
+    for _ in have..digits { out = "${out}0" }
+    out
+}
+
 /// `t` is the `(dimension ..)` list, `w` its text (unused for centre marks).
 pub fn art(t: kicad_sexpr.Tree, w: Words) -> Art {
     let out = Art {}
-    let ends: Vec<pcbnew.geom.P> = []
-    if t.find("pts") is .Some(p) { for x in p.items() { if x.head() == "xy" { ends.push(pcbnew.turn.at_of(x)) } } }
+    let ends = ends_of(t)
     let .Some(style) = t.find("style") else { return out }
     if ends.len() < 2 { return out }
     let a = ends[0]
@@ -132,24 +250,18 @@ pub fn art(t: kicad_sexpr.Tree, w: Words) -> Art {
         let h = pcbnew.board.nm(t.value("height", 0))
         let over = pcbnew.board.nm(style.value("extension_height", 0))
         let ring = frame(w, if kind == "aligned" { -w.pen } else { w.pen })
-        let c = a
-        let d = b
+        let (c, d) = crossbar(t, a, b)
         if kind == "aligned" {
             let away = if h > 0 { pcbnew.geom.pt(-run.y, run.x) } else { pcbnew.geom.pt(run.y, -run.x) }
             for p in [a, b] {
                 let q = pcbnew.geom.add(p, sized(away, gap))
                 out.lines.push(Line { a: q, b: pcbnew.geom.add(q, sized(away, h.abs() - gap + over)) })
             }
-            let shift = sized(away, h.abs())
-            c = pcbnew.geom.add(a, shift)
-            d = pcbnew.geom.add(b, shift)
         } else {
             let flat = t.value("orientation", 0) == "0"
             let away = if flat { pcbnew.geom.pt(0, h) } else { pcbnew.geom.pt(h, 0) }
             let q = pcbnew.geom.add(a, sized(away, gap))
             out.lines.push(Line { a: q, b: pcbnew.geom.add(q, sized(away, h.abs() - gap + over)) })
-            c = pcbnew.geom.add(a, sized(away, h.abs()))
-            d = if flat { pcbnew.geom.pt(b.x, c.y) } else { pcbnew.geom.pt(c.x, b.y) }
             let back = if flat { pcbnew.geom.pt(0, b.y - d.y) } else { pcbnew.geom.pt(b.x - d.x, 0) }
             let from = pcbnew.geom.sub(d, sized(back, over))
             out.lines.push(Line { a: from, b: pcbnew.geom.add(from, sized(back, (back.x + back.y).abs() - gap + over)) })

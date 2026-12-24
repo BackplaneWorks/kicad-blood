@@ -132,6 +132,8 @@ priv struct Node {
     num: f64 = 0.0
     text: str = ""
     args: Vec<u64>
+    /// Where `Rules.columns` holds this property.
+    column: u64 = NONE
 }
 
 pub struct Rules {
@@ -144,6 +146,9 @@ pub struct Rules {
     /// Problems found while reading the rule file.
     pub notes: Vec<str>
     priv nodes: Vec<Node>
+    /// Per property that a rule names: its value for every item.
+    priv columns: Vec<Vec<Val>> = []
+    priv column_names: Vec<str> = []
     /// Per zone: its outline shrunk by the DRC epsilon.
     pub areas: Vec<pcbnew.outline.Area>
     pub front: Vec<pcbnew.outline.Area>
@@ -380,7 +385,9 @@ priv fn parse_unit(mut r: Rules, mut x: Lex) -> u64 {
             up = true
             continue
         }
-        return put(mut r, Node { op: .Prop, who, up, text: field.lower().replace("_", " "), args: [] })
+        let prop = match field.lower().replace("_", " ") { "origin x" => "start x", "origin y" => "start y", n => n }
+        if !has_property(prop) && prop != "componentclass" { return fail_at(mut x, "unknown property '$field'") }
+        return put(mut r, Node { op: .Prop, who, up, text: prop, args: [] })
     }
 }
 
@@ -482,6 +489,7 @@ pub fn load(mut r: Rules, b: pcbnew.board.Board, src: str) {
         if n[i].list && i + 1 < n[i].after && word(text, n, i + 1) == "rule" { read_rule(mut r, b, text, n, i) }
         i = n[i].after
     }
+    fill(mut r, b)
 }
 
 priv fn read_rule(mut r: Rules, b: pcbnew.board.Board, s: str, n: Vec<kicad_sexpr.Node>, at: u64) {
@@ -793,7 +801,6 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
             let c = classes[h]
             if c.clearance.is_some() && c.track.is_some() && c.pair_gap.is_some() { full = true }
         }
-        if hit.is_empty() || !full { if !hit.contains(fallback) { hit.push(fallback) } }
         for i in 1..hit.len() {
             let j = i
             while j > 0 && before(classes[hit[j]], classes[hit[j - 1]]) {
@@ -803,6 +810,8 @@ priv fn assign(mut r: Rules, b: pcbnew.board.Board, root: std.json.Value) {
                 j -= 1
             }
         }
+        // Default only fills what the classes of the net leave open, whatever its priority.
+        if hit.is_empty() || !full { if !hit.contains(fallback) { hit.push(fallback) } }
         let clearance: Option<i64> = .None
         let track: Option<i64> = .None
         let gap: Option<i64> = .None
@@ -950,6 +959,7 @@ priv fn assign_components(mut r: Rules, b: pcbnew.board.Board, root: std.json.Va
             terms.push((name,predicate))
         }
     }
+    fill(mut r, b)
     for i in 0..b.fps.len() {
         let fp = b.fps[i]
         let names = fp.classes.clone()
@@ -1040,16 +1050,23 @@ priv fn tie_nets(b: pcbnew.board.Board, i: u64) -> Vec<u64> {
 @derive(Copy)
 pub struct Case { pub kind: Ct, pub a: u64, pub b: u64, pub layer: u64, pub hole: bool = false }
 
-priv enum Val { Undef, Nothing, Num { n: f64 }, Text { s: str }, Layer { id: u64 }, Class { net: u64 }, Parts { fp: u64 } }
+/// `Absent` never leaves a column under construction.
+priv enum Val { Absent, Undef, Nothing, Num { n: f64 }, Text { s: str }, Pin { s: str }, Layer { id: u64 }, Class { net: u64 }, Parts { fp: u64 } }
 
 priv fn number(v: Val) -> f64 { if v is .Num { n } { n } else { 0.0 } }
 
 priv fn text_of(r: Rules, v: Val) -> str {
     match v {
-        .Text { s } => s.clone()
+        .Text { s } | .Pin { s } => s.clone()
         .Class { net } => r.nets[net].name.clone()
         _ => ""
     }
+}
+
+priv fn class_name(r: Rules, fp: u64) -> str {
+    let all = ""
+    for c in r.component_classes[fp] { all = if all.is_empty() { c.clone() } else { "$all,$c" } }
+    all
 }
 
 priv fn like(p: str, t: str) -> bool {
@@ -1077,11 +1094,17 @@ priv fn same(r: Rules, b: pcbnew.board.Board, x: Val, y: Val) -> Option<bool> {
         if y is .Text { s } {
             for c in r.component_classes[fp] { if like(s, c) { return .Some(true) } }
         }
-        return .Some(false)
+        return .Some(like(text_of(r, y), class_name(r, fp)))
     }
     if x is .Nothing && y is .Nothing { return .Some(true) }
     if x is .Num { n } {
         if y is .Num { n: m } { return .Some(n == m) }
+    }
+    if x is .Pin { s } {
+        // The schematic editor's words for a pin type also count. Unlike elsewhere wildcards care for case.
+        let t = text_of(r, y)
+        let words = match s { "tri_state" => "Tri-state", "power_in" => "Power input", "power_out" => "Power output", "no_connect" => "Unconnected", _ => "" }
+        return .Some(s.lower() == t.lower() || wild(t, s) || (words != "" && (words.lower() == t.lower() || wild(t, words))))
     }
     if x is .Text { s } {
         if y is .Text { s: t } { return .Some(like(t, s)) }
@@ -1118,6 +1141,7 @@ priv fn value(r: Rules, b: pcbnew.board.Board, i: u64, c: Case) -> Val {
             if n.who == 3 { return if n.text == "layer" { Val.Layer { id: c.layer } } else { Val.Undef } }
             let it = subject(b, n, c)
             if it == NONE { return .Undef }
+            if n.column != NONE { return r.columns[n.column][it].clone() }
             property(r, b, it, n.text, c)
         }
         .Call => {
@@ -1162,8 +1186,8 @@ priv fn type_name(b: pcbnew.board.Board, i: u64) -> str {
         .TextBox => if pcbnew.board.is_cell(b, i) { "Table Cell" } else { "Text Box" }
         .Zone => if b.zones[it.sub].teardrop { "Track" } else { "Zone" }
         .Footprint => "Footprint"
-        .Dimension => "Dimension"
-        .Other => if it.visual.len > 0 { "Barcode" } else if pcbnew.board.is_table(b, i) { "Table" } else { "" }
+        .Dimension => if b.texts[it.sub].leader { "Leader" } else { "Dimension" }
+        .Other => if it.visual.len > 0 { "Barcode" } else if pcbnew.board.is_table(b, i) { "Table" } else { "Target" }
     }
 }
 
@@ -1175,118 +1199,73 @@ priv fn first_layer(m: u64) -> u64 {
     ANY_LAYER
 }
 
+/// Properties that follow an item while it moves or that change with its net. `rules_properties` reads the others.
 priv fn property(r: Rules, b: pcbnew.board.Board, i: u64, p: str, c: Case) -> Val {
-    let it = b.items[i]
     if p == "type" { return txt(type_name(b, i)) }
-    // KiCad hides these of text boxes and cells from its rules.
-    if it.kind == .TextBox {
-        if p is "start x" | "start y" | "end x" | "end y" { return .Undef }
-        if pcbnew.board.is_cell(b, i) && (p is "layer" | "layer top" | "net" | "position x" | "position y") { return .Undef }
-    }
-    if p == "netclass" || p == "net class" {
-        return if connected(b, i) { Val.Class { net: it.net } } else { Val.Undef }
-    }
-    if p == "netname" || p == "net name" { return if connected(b, i) { txt(b.nets[it.net].name) } else { Val.Undef } }
-    if p == "net" { return if connected(b, i) { Val.Num { n: it.net.to_f64() } } else { Val.Undef } }
+    let it = b.items[i]
     if p == "componentclass" { return if it.fp == NONE { Val.Undef } else { Val.Parts { fp: it.fp } } }
-    if p == "layer" || p == "layer top" {
-        if it.kind != .Pad && it.kind != .Zone { return Val.Layer { id: first_layer(it.layers) } }
-    }
-    if p == "layer bottom" && it.kind == .Via {
-        return Val.Layer { id: if pcbnew.board.has(it.layers, 2) { 2 } else { 63 - lead(it.layers) } }
-    }
-    if p == "position x" { return num(it.at.x) }
-    if p == "position y" { return num(it.at.y) }
-    if p == "start x" { return num(it.at.x) }
-    if p == "start y" { return num(it.at.y) }
-    if p == "end x" { return num(it.end.x) }
-    if p == "end y" { return num(it.end.y) }
-    if p == "locked" { return yes(it.locked) }
-    if p == "orientation" && (it.kind == .Pad || it.kind == .Footprint) { return Val.Num { n: it.deg } }
-    if (p == "width" || p == "line width") && (it.kind is .Track | .Arc | .Shape) { return num(it.width) }
-    if it.kind == .Pad {
-        let q = b.pads[it.sub]
-        if p == "pad type" {
-            return txt(match q.kind {
-                .Plated => "Through-hole"
-                .Surface => "SMD"
-                .Edge => "Edge connector"
-                .Unplated => "NPTH, mechanical"
-            })
+    let v = own(r, b, i, p)
+    if !(v is .Absent) { return v }
+    // The footprint around an item answers for what the item does not have.
+    let w = if it.fp == NONE || it.kind == .Footprint { Val.Absent } else { own(r, b, b.fps[it.fp].item, p) }
+    if w is .Absent { Val.Undef } else { w }
+}
+
+priv fn own(r: Rules, b: pcbnew.board.Board, i: u64, p: str) -> Val {
+    let it = b.items[i]
+    let cell = it.kind == .TextBox && pcbnew.board.is_cell(b, i)
+    let wired = it.kind is .Track | .Arc | .Via | .Pad | .Zone | .Shape | .TextBox
+    let net = if connected(b, i) { it.net } else { 0 }
+    match p {
+        "netclass" => if wired { Val.Class { net } } else { Val.Undef }
+        "netname" => if wired { txt(b.nets[net].name) } else { Val.Undef }
+        "net class" => if wired && bears_net(b, i) { txt(r.nets[net].name) } else { Val.Undef }
+        "net" => if !wired || cell || !bears_net(b, i) || (it.kind == .Shape && (it.layers & pcbnew.board.ALL_CU) == 0) { Val.Undef } else { Val.Num { n: net.to_f64() } }
+        "layer" => match it.kind {
+            .Pad | .Via => .Absent
+            .Zone => if !b.zones[it.sub].thieving { Val.Undef } else { Val.Layer { id: first_layer(it.layers) } }
+            _ => if cell { Val.Absent } else { Val.Layer { id: first_layer(it.layers) } }
         }
-        if p == "pad number" { return txt(q.number) }
-        if p == "pin name" { return txt(q.pin_function) }
-        if p == "pin type" { return txt(q.pin_type) }
-        if p == "size x" { return num(q.size.x) }
-        if p == "size y" { return num(q.size.y) }
-        if p == "hole size x" { return num(q.drill.x) }
-        if p == "hole size y" { return num(q.drill.y) }
-        if p == "pad shape" {
-            return txt(match q.shape {
-                .Circle => "Circle"
-                .Oval => "Oval"
-                .Rect => "Rectangle"
-                .Trapezoid => "Trapezoid"
-                .RoundRect => "Rounded rectangle"
-                .Chamfered => "Chamfered rectangle"
-                .Custom => "Custom"
-            })
+        "layer top" => if it.kind == .Via { Val.Layer { id: first_layer(if it.layers == 4 { it.layers } else { it.layers & ~4u64 }) } } else { Val.Absent }
+        "layer bottom" => if it.kind == .Via { Val.Layer { id: if pcbnew.board.has(it.layers, 2) { 2 } else { 63 - lead(it.layers) } } } else { Val.Absent }
+        "locked" => if it.kind == .Pad { Val.Absent } else { yes(it.locked) }
+        "position x" | "position y" => {
+            if cell || (it.kind is .Track | .Arc) { return .Absent }
+            let at = it.at
+            if it.kind == .Shape {
+                if b.shapes[it.sub].oval != NONE { at = it.mid } else if b.shapes[it.sub].form != .Poly && !crooked(b, i) { return .Undef }
+            }
+            if it.kind == .Zone { at = b.zones[it.sub].corner ?? at }
+            if it.kind == .Dimension {
+                if b.texts[it.sub].dimension is .Some(t) { at = pcbnew.dimension.origin(t) }
+            }
+            num(if p == "position x" { at.x } else { at.y })
         }
-        if p == "fabrication property" {
-            return txt(match q.prop {
-                "pad_prop_bga" => "BGA pad"
-                "pad_prop_fiducial_glob" => "Fiducial, global to board"
-                "pad_prop_fiducial_loc" => "Fiducial, local to footprint"
-                "pad_prop_testpoint" => "Test point pad"
-                "pad_prop_heatsink" => "Heatsink pad"
-                "pad_prop_castellated" => "Castellated pad"
-                "pad_prop_mechanical" => "Mechanical pad"
-                "pad_prop_pressfit" => "Press-fit pad"
-                _ => "None"
-            })
+        "start x" | "start y" | "end x" | "end y" => {
+            let first = p.starts_with("start")
+            if it.kind == .Shape && (b.shapes[it.sub].oval != NONE || (b.shapes[it.sub].form is .Poly | .Circle) || crooked(b, i)) { return .Undef }
+            if !(it.kind is .Track | .Arc | .Shape) && !(first && pcbnew.board.is_table(b, i)) { return .Absent }
+            let at = if first { it.at } else { it.end }
+            num(if p.ends_with("x") { at.x } else { at.y })
         }
+        _ => .Undef
     }
-    if it.kind == .Via {
-        if p == "diameter" { return num(it.width) }
-        if p == "hole" || p == "drill" { return num(it.hr * 2) }
-        if p == "via type" {
-            return txt(match b.vias[it.sub].kind {
-                .Through => "Through"
-                .Blind => "Blind"
-                .Buried => "Buried"
-                .Micro => "Micro"
-            })
-        }
-    }
-    if it.kind == .Zone {
-        if p == "name" { return txt(b.zones[it.sub].name) }
-        if p == "priority" { return num(b.zones[it.sub].priority) }
-        if p == "min thickness" || p == "minimum width" { return num(b.zones[it.sub].min_thickness) }
-    }
-    if it.kind is .Text | .Field | .TextBox | .Dimension {
-        let t = b.texts[it.sub]
-        if p == "text" { return txt(t.text) }
-        if p == "width" { return num(t.style.width) }
-        if p == "italic" { return yes(t.style.italic) }
-        if p == "height" { return num(t.height) }
-        if p == "thickness" { return num(t.thick) }
-        if p == "visible" { return yes(t.visible) }
-        if p == "name" && it.kind == .Field { return txt(t.name) }
-    }
-    if it.fp != NONE {
-        let f = b.fps[it.fp]
-        if p == "reference" { return txt(f.reference) }
-        if p == "value" { return txt(f.value) }
-        if p == "library link" { return txt(f.lib_id) }
-        if p == "do not populate" { return yes(f.dnp) }
-        if p == "component class" {
-            let s = ""
-            for k in r.component_classes[it.fp] { s = if s.is_empty() { k.clone() } else { "$s,$k" } }
-            return txt(s)
-        }
-        if it.kind != .Footprint { return property(r, b, f.item, p, c) }
-    }
-    .Undef
+}
+
+/// A rectangle that its footprint turns or stretches is a polygon to KiCad.
+priv fn crooked(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.kind != .Shape || b.shapes[it.sub].form != .Rect || it.fp == NONE { return false }
+    !pcbnew.board.stays_level(b, it.fp, b.shapes[it.sub].radius)
+}
+
+/// Not a rule area, thieving, a drawing zone or a mechanical hole.
+priv fn bears_net(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.kind == .Pad { return b.pads[it.sub].kind != .Unplated }
+    if it.kind != .Zone { return true }
+    let z = b.zones[it.sub]
+    !z.rule_area && !z.thieving && (it.layers & pcbnew.board.ALL_CU) != 0
 }
 
 priv fn lead(m: u64) -> u64 {
