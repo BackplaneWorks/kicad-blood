@@ -30,14 +30,17 @@ if [ -d "$ref" ]; then
     # Schematics: net class flags, global labels, bus patterns, several root sheets, and old files
     # with hidden power pins, half-turn arcs and overlapping symbols. Then text boxes, wire hops,
     # rule areas and net chains that set classes, label texts that differ from page to page,
-    # and pictures.
+    # pictures, free lines that were dashed by default, and a project file KiCad does not read.
     sch=()
     for f in pcbnew/issue23389 pcbnew/issue24286 pcbnew/issue24597 eeschema/issue23719 eeschema/issue18119 eeschema/issue23403 eeschema/issue9673 \
         eeschema/netlists/issue16915 eeschema/netlists/legacy_power eeschema/spice_netlists/sources \
-        cli/basic_test pcbnew/issue25065 eeschema/issue23962 eeschema/issue24044 eeschema/spice_netlists/potentiometers eeschema/spice_netlists/switches; do
+        cli/basic_test pcbnew/issue25065 eeschema/issue23962 eeschema/issue24044 eeschema/spice_netlists/potentiometers eeschema/spice_netlists/switches \
+        eeschema/netlists/test_multiunit_reannotate_4 eeschema/issue25869 eeschema/issue1768; do
         sch+=("$ref/qa/data/$f/$(basename "$f")")
     done
     sch+=("$ref/qa/data/pcbnew/drc_net_chain_tuning_profiles/test_drc_net_chain_tuning_profiles" "$ref/demos/kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213" "$ref/demos/interf_u/interf_u" "$ref/demos/tiny_tapeout/tinytapeout-demo")
+    # Labels aligned otherwise than their angle says.
+    sch+=("$ref/qa/data/eeschema/ground_pin_test_mixed" "$ref/qa/data/downgrade/golden/current/body_styles")
     # Text in outline fonts, whose files a PDF holds.
     sch+=("$ref/demos/cm5_minima/CM5_MINIMA_3")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"

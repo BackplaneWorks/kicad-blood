@@ -241,6 +241,8 @@ pub struct Text {
     pub cell: bool = false
     /// The item of the table a cell is part of.
     pub table: u64 = NONE
+    /// A knockout text box: zones on layers without copper leave out all of its frame.
+    pub box_out: bool = false
     /// Line width of a text box that has its border switched on.
     pub border: Option<i64> = .None
     /// The `(dimension ..)` list a dimension is drawn from.
@@ -363,6 +365,12 @@ pub fn barcode_hulls(b: Board, i: u64) -> pcbnew.geom.Span {
     else { pcbnew.geom.Span {} }
 }
 
+/// A barcode that is cut out of what lies around it.
+pub fn is_knockout_barcode(b: Board, i: u64) -> bool {
+    let sub = b.items[i].sub
+    b.items[i].kind == .Other && sub < b.symbols.len() && b.items[i].visual.len > 0 && b.symbols[sub].knockout
+}
+
 /// An alignment target: a circle and a cross, upright or (`x`) at 45 degrees.
 pub struct Target { pub item: u64, pub x: bool = false, pub size: i64, pub width: i64 }
 
@@ -410,6 +418,7 @@ pub struct Board {
     pub paper_height: i64 = 210007200
     pub has_barcodes: bool = false
     pub custom_sheet: bool = false
+    pub sheet_loaded: bool = false
     pub sheet_file: str = ""
     pub sheet_texts: Vec<SheetText> = []
     sheet_vars: Map<str, str>
@@ -1417,6 +1426,10 @@ priv fn poly_points(d: Doc, i: u64) -> Vec<pcbnew.geom.P> {
 priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
     let k = kid(d, i, "pts")
     if k == NONE { return }
+    append_contour(mut out,d,k)
+}
+
+priv fn append_contour(mut out: Vec<pcbnew.geom.P>, d: Doc, k: u64) {
     let j = k + 2
     while j < d.n[k].after {
         if d.n[j].after == j+4 && !d.n[j+2].list && !d.n[j+3].list && head(d,j) == "xy" {
@@ -1429,6 +1442,37 @@ priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
             out.push(point(d, j))
         }
         j = d.n[j].after
+    }
+}
+
+// parseRenderCache treats the first pts as the exterior and every
+// subsequent pts as a hole, regardless of the stored winding. Keep
+// already fractured single rings in their original point order.
+priv fn cached_polygon(mut geo: pcbnew.geom.Geo, d: Doc, node: u64) {
+    let k = kid(d,node,"pts")
+    if k == NONE { return }
+    if d.n[k].after == d.n[node].after {
+        let from = geo.pts.len()
+        append_contour(mut geo.pts,d,k)
+        if geo.pts.len() > from + 2 { let _ = geo.seal(from,0,true,true) }
+        return
+    }
+    let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+    while k < d.n[node].after {
+        if head(d,k) == "pts" {
+            let pts: Vec<pcbnew.geom.P> = []
+            append_contour(mut pts,d,k)
+            let ring: Vec<pcbnew.polygon.Point> = []
+            for p in pts { ring.push(pcbnew.polygon.point(p.x,p.y)) }
+            if (pcbnew.shapes.twice(ring) < 0) == rings.is_empty() { ring.reverse() }
+            rings.push(move ring)
+        }
+        k = d.n[k].after
+    }
+    for pour in pcbnew.zone_io.fracture(rings) {
+        let from = geo.pts.len()
+        for p in pour.points { geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
+        let _ = geo.seal(from,0,true,true)
     }
 }
 
@@ -1932,9 +1976,7 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
         let j = rc + 2
         while j < d.n[rc].after {
             if d.n[j].list && head(d, j) == "polygon" {
-                let from = b.geo.pts.len()
-                append_points(mut b.geo.pts,d,j)
-                if b.geo.pts.len() > from + 2 { let _ = b.geo.seal(from, 0, true, true) }
+                cached_polygon(mut b.geo,d,j)
             }
             j = d.n[j].after
         }
@@ -1987,6 +2029,7 @@ priv fn boxed(mut b: Board, d: Doc, i: u64, f: Frame, mut it: Item, mut t: Text)
     if f.fp != NONE && f.mean() != 1.0 { width = grown(pcbnew.geom.round(width.to_f64() / f.mean()), f.mean()) }
     let drawn = if b.version < 20230825 { asked >= 0 } else { string(d, i, "border") != "no" }
     if drawn && !t.cell { t.border = .Some(width) }
+    t.box_out = flag(d, i, "knockout")
     let (q, c) = corners_of(d, i, f, deg)
     if f.fp != NONE && kid(d, i, "start") != NONE { it.at = pcbnew.geom.pt(q.x0, q.y0) }
     let plain = pcbnew.geom.round(width.to_f64() / 2.0) + pcbnew.geom.round(t.height.to_f64() * 0.75)
@@ -2821,11 +2864,14 @@ priv fn sheet_builtin(key: str) -> Option<str> {
 /// Parses a `.kicad_wks` custom drawing sheet and populates `b.sheet_texts` with
 /// page-1 `tbtext` items at their exact KiCad page coordinates (nm).
 pub fn read_drawing_sheet(mut b: Board, wks: str) {
+    b.sheet_loaded = false
     b.sheet_texts.clear()
     let nodes = kicad_sexpr.parse(wks) catch { kicad_sexpr.Bad { .. } => return }
     if nodes.is_empty() { return }
     let d = Doc { src: wks.clone(), n: nodes, codes: Map.new() }
     let root = 0u64
+    let header = head(d,root)
+    if !d.n[root].list || (header != "kicad_wks" && header != "drawing_sheet" && header != "page_layout") { return }
     let left: i64 = 10000000
     let right: i64 = 10000000
     let top: i64 = 10000000
@@ -2908,6 +2954,7 @@ pub fn read_drawing_sheet(mut b: Board, wks: str) {
         k = d.n[k].after
     }
     b.custom_sheet = true
+    b.sheet_loaded = true
 }
 
 // ---- text ----
@@ -3213,6 +3260,10 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     if root.get_view("pcbnew") is .Some(pcb) {
         if pcb.get_view("page_layout_descr_file") is .Some(file) {
             let path = file.as_str() ?? ""
+            if b.sheet_file != path {
+                b.sheet_loaded = false
+                b.sheet_texts.clear()
+            }
             b.sheet_file = path.clone()
             b.custom_sheet = !path.is_empty()
         }

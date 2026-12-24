@@ -1275,3 +1275,77 @@ test "a hatch's ring around a round pad or via comes right up to its relief" {
         assert (std.f64.sqrt(far.to_f64()) - 800000.0).abs() < 3.0
     }
 }
+
+/// Areas in square micrometres of a whole refill, by zone.
+priv fn poured_areas(source: str) -> Vec<(str, i64)> fails { pcbnew.board.Bad } { poured_areas_built(source, "")? }
+
+/// The same on a board with a rigid-flex build.
+priv fn poured_areas_built(source: str, build: str) -> Vec<(str, i64)> fails { pcbnew.board.Bad } {
+    let b = pcbnew.board.parse(source)?
+    pcbnew.drc.load_structure(mut b, build)
+    let rules = pcbnew.rules.prepare(mut b, "", "")
+    let out: Vec<(str, i64)> = []
+    for f in refill_board_serial(b, rules, Set.new()) {
+        let twice: i64 = 0
+        for p in f.pours { twice += pcbnew.polygon.area2([p.points.clone()]).abs() }
+        out.push((f.uuid.clone(), (twice / 2 + 500000) / 1000000))
+    }
+    out
+}
+
+test "zones without copper leave out knockout drawings and barred areas, and nothing else" {
+    let areas = poured_areas(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (1 "F.Mask" user))
+      (zone (layer "F.SilkS") (uuid "box") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy 10 0) (xy 18 0) (xy 18 8) (xy 10 8))))
+      (gr_text_box "Hi" (start 12 2) (end 16 5) (margins 0.3 0.3 0.3 0.3) (layer "F.SilkS") (uuid "t") (effects (font (size 1.2 1.2) (thickness 0.2))) (border yes) (knockout yes) (stroke (width 0.15) (type solid)))
+      (gr_text "plain" (at 14 7 0) (layer "F.SilkS") (uuid "u") (effects (font (size 1.2 1.2) (thickness 0.2))))
+      (zone (layer "F.Mask") (uuid "letters") (connect_pads (clearance 0.2)) (min_thickness 0) (fill yes) (polygon (pts (xy 30 20) (xy 38 20) (xy 38 28) (xy 30 28))))
+      (gr_text "Ab9" (at 34 24 0) (layer "F.Mask" knockout) (uuid "v") (effects (font (size 1.2 1.2) (thickness 0.2))))
+      (zone (layer "F.SilkS") (uuid "barred") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy 0 20) (xy 8 20) (xy 8 28) (xy 0 28))))
+      (zone (layer "F.SilkS") (uuid "bar") (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (fill) (polygon (pts (xy 2 22) (xy 5 22) (xy 5 24) (xy 2 25))))
+      (zone (layer "F.SilkS") (uuid "left") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy 50 0) (xy 55 0) (xy 55 8) (xy 50 8))))
+      (zone (layer "F.SilkS") (uuid "right") (connect_pads (clearance 0.2)) (min_thickness 0.5) (fill yes (smoothing fillet) (radius 0.7)) (polygon (pts (xy 54 3) (xy 59 3) (xy 59 11) (xy 54 11)))))"#)?
+    // kicad-cli 10.99.0-bp.17.4 pcb drc --refill-zones, mm2.
+    for want in [("box", 50922000i64), ("letters", 62224600), ("barred", 56489900), ("left", 41217600), ("right", 42837200)] {
+        let met = false
+        for one in areas { if one.0 == want.0 { assert (one.1 - want.1).abs() < 200; met = true } }
+        assert met
+    }
+    assert areas.len() == 5
+}
+
+test "zones inside a footprint are not poured, and other pours do not give way to them" {
+    let areas = poured_areas(r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user))
+      (footprint "T" (layer "F.Cu") (uuid "f") (at 10 10)
+        (zone (net "B") (layer "F.Cu") (uuid "inner") (priority 5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy -2 -2) (xy 2 -2) (xy 2 2) (xy -2 2))))
+        (zone (layer "F.SilkS") (uuid "ink") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes) (polygon (pts (xy -2 -2) (xy 2 -2) (xy 2 2) (xy -2 2)))))
+      (zone (net "A") (layer "F.Cu") (uuid "low") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1)) (polygon (pts (xy 1 1) (xy 20 1) (xy 20 20) (xy 1 20))))
+      (zone (net "B") (layer "F.Cu") (uuid "high") (priority 1) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1)) (polygon (pts (xy 11 11) (xy 15 11) (xy 15 15) (xy 11 15)))))"#)?
+    // kicad-cli 10.99.0-bp.17.4 gives 341.6168 and 15.9899 mm2.
+    assert areas.len() == 2
+    for one in areas { assert (one.1 - (if one.0 == "low" { 341616800i64 } else { 15989900 })).abs() < 200 }
+}
+
+test "a rigid-flex board pours a layer only in the regions that have it" {
+    let build = r#"{"schema_version":1,"stacks":[
+      {"id":"two","name":"two","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]},
+      {"id":"one","name":"one","kind":"flex","copper_layers":[0],"materials":[],"layers":[]}],
+      "regions":[
+      {"id":"left","name":"left","stack_id":"two","shape":{"outline":[[0,0],[10000000,0],[10000000,11000000],[0,11000000]],"holes":[]}},
+      {"id":"right","name":"right","stack_id":"one","shape":{"outline":[[10000000,0],[21000000,0],[21000000,11000000],[10000000,11000000]],"holes":[]}}]}"#
+    // kicad-cli 10.99.0-bp.17.4 gives 170.9899 and 77.9918 mm2 for the track that starts outside the
+    // pour. Around a track inside it the 17.4 file loses the hole (80.9949): the cut there comes after
+    // the holes are joined to the outline, and only outlines are saved. The relief is kept here.
+    for want in [("0.5", 77991800i64), ("3", 79204800)] {
+        let source = r#"(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 21 11) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "e"))
+      (segment (start FROM 5) (end 5 5) (width 0.3) (layer "B.Cu") (net "B") (uuid "s"))
+      (zone (net "A") (layer "F.Cu") (uuid "front") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1)) (polygon (pts (xy 1 1) (xy 20 1) (xy 20 10) (xy 1 10))))
+      (zone (net "A") (layer "B.Cu") (uuid "back") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (island_removal_mode 1)) (polygon (pts (xy 1 1) (xy 20 1) (xy 20 10) (xy 1 10)))))"#.replace("FROM", want.0)
+        let areas = poured_areas_built(source, build)?
+        assert areas.len() == 2
+        for one in areas { assert (one.1 - (if one.0 == "front" { 170989900i64 } else { want.1 })).abs() < 200 }
+    }
+}

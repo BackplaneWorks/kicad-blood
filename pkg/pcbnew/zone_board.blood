@@ -78,6 +78,10 @@ pub fn index(board: pcbnew.board.Board, layer_id: u64) -> Index {
     index_with_clip(board, layer_id, build_board_clip(board))
 }
 
+/// KiCad pours the zones of the board. Those inside footprints stay as they are, and nothing gives way to them,
+/// but for areas that bar pours.
+priv fn in_part(it: pcbnew.board.Item) -> bool { it.kind == .Zone && it.fp != pcbnew.board.NONE }
+
 priv fn index_with_clip(board: pcbnew.board.Board, layer_id: u64, board_clip: Vec<Vec<pcbnew.polygon.Point>>) -> Index {
     let layer = pcbnew.board.bit(layer_id)
     let entries: Vec<kicad_geom.Entry> = []
@@ -90,7 +94,7 @@ priv fn index_with_clip(board: pcbnew.board.Board, layer_id: u64, board_clip: Ve
         let is_edge = is_drawn(it.kind) && (pcbnew.board.has(it.layers, pcbnew.board.EDGE) || pcbnew.board.has(it.layers, pcbnew.board.MARGIN))
         if !on_layer && !has_hole && !is_edge { continue }
         if on_layer && it.kind == .Zone && !it.uuid.is_empty() { zones.insert(it.uuid.clone(), i) }
-        if it.kind == .Footprint { continue }
+        if it.kind == .Footprint || (in_part(it) && !board.zones[it.sub].rule_area) { continue }
         let gap = std.num.max(it.clearance ?? 0, board.setup.hole_clearance)
         if is_edge { gap = std.num.max(gap, board.setup.edge) }
         if it.kind == .Pad { gap = std.num.max(gap, board.pads[it.sub].thermal_gap) }
@@ -371,32 +375,10 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
 
 /// The job of zone `id`, a teardrop as well. A teardrop joins its own net whole,
 /// also without a net, and pays no heed to keepouts.
-priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, id: u64, mut winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>, beside: Option<u64>) -> Option<pcbnew.polygon.Zone> {
+/// The zone with its own settings and nothing in its way yet.
+priv fn blank_job(b: pcbnew.board.Board, idx: Index, id: u64, gap: i64, worst: i64) -> pcbnew.polygon.Zone {
     let owner = b.items[id]
     let z = b.zones[owner.sub]
-    if z.rule_area || z.area.len == 0 { return .None }
-    let gap = std.num.max(b.setup.clearance, owner.clearance ?? 0)
-    let extra: i64 = if r.is_some() { 500 } else { 0 }
-    let search_margin = std.num.max(gap + b.setup.max_error + 500, std.num.max(z.thermal_gap, b.setup.edge))
-    if r is .Some(rules) {
-        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Clearance) + b.setup.max_error + 500)
-        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Physical) + b.setup.max_error + 500)
-        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .PhysicalHole) + b.setup.max_error + 500)
-        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .HoleClearance) + b.setup.max_error + 500)
-        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Edge) + b.setup.max_error + 500)
-    }
-    // zoneKnockoutMayInteract: how near a higher zone has to be for this one to
-    // be pruned a second time, whether or not it loses copper to it.
-    // KiCad's own rule keeps barcodes 1 mm off, so no board's largest clearance is less.
-    let sway: i64 = 0
-    if r is .Some(rules) {
-        sway = 1000000
-        for kind in [pcbnew.rules.Ct.Clearance, pcbnew.rules.Ct.Physical, pcbnew.rules.Ct.PhysicalHole, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.Edge, pcbnew.rules.Ct.HoleToHole] {
-            sway = std.num.max(sway, pcbnew.rules.worst(rules, b, kind))
-        }
-    }
-    let worst = sway
-    if r.is_some() { sway += b.setup.max_error + 500 + z.min_thickness }
     let job = pcbnew.polygon.Zone {
         uuid: owner.uuid.clone(),
         outline: outlines(z),
@@ -431,6 +413,94 @@ priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: 
         for entry in b.hatch_defaults { if entry.0 == idx.layer_id { job.hatch_offset = pt(entry.1) } }
         for entry in z.hatch_offsets { if entry.0 == idx.layer_id { job.hatch_offset = pt(entry.1) } }
     }
+    job
+}
+
+/// Zones on layers without copper keep clear of nothing but knockout drawings and areas that bar pours.
+priv fn flat_fills(b: pcbnew.board.Board, filter: Set<str>, board_clip: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<ZoneFillResult> {
+    let out: Vec<ZoneFillResult> = []
+    let layers: u64 = 0
+    let asked: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Zone || it.uuid.is_empty() || (it.layers & ~pcbnew.board.ALL_CU) == 0 { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area || z.teardrop || z.area.len == 0 { continue }
+        if !(filter.is_empty() && !in_part(it)) && !filter.contains(it.uuid) && !filter.contains(it.uuid.lower()) { continue }
+        asked.push(i)
+        layers |= it.layers & ~pcbnew.board.ALL_CU
+    }
+    for lid in 0u64..64 {
+        let bit = pcbnew.board.bit(lid)
+        if (layers & bit) == 0 { continue }
+        let idx = index_with_clip(b, lid, board_clip)
+        let holes: Vec<(pcbnew.geom.Box2, u64)> = []
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if (it.layers & bit) == 0 { continue }
+            let out_of = match it.kind {
+                .Text => b.texts[it.sub].knockout
+                .TextBox => b.texts[it.sub].box_out
+                .Field => b.texts[it.sub].knockout && (b.texts[it.sub].name == "Reference" || b.texts[it.sub].name == "Value")
+                .Other => pcbnew.board.is_knockout_barcode(b, i)
+                .Zone => b.zones[it.sub].rule_area && b.zones[it.sub].no_pour
+                _ => false
+            }
+            if out_of { holes.push((it.bb, i)) }
+        }
+        for id in asked {
+            let owner = b.items[id]
+            if (owner.layers & bit) == 0 { continue }
+            let z = b.zones[owner.sub]
+            let job = blank_job(b, idx, id, 0, 0)
+            let area = pcbnew.geom.span_box(b.geo, z.area)
+            for h in holes {
+                if h.0.x1 < area.x0 || h.0.x0 > area.x1 || h.0.y1 < area.y0 || h.0.y0 > area.y1 { continue }
+                if b.items[h.1].kind == .Zone {
+                    job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(b.zones[b.items[h.1].sub]), gap: 0 })
+                } else { exclude_graphic(mut job, b, h.1, 0, true) }
+            }
+            for i in kicad_geom.query(idx.tree, bounds(area)) {
+                let it = b.items[i]
+                if i == id || it.kind != .Zone || (it.layers & bit) == 0 || it.net != owner.net { continue }
+                let other = b.zones[it.sub]
+                if other.rule_area || other.teardrop || other.area.len == 0 || pcbnew.geom.gap(b.geo, z.area, other.area, 0).d != 0.0 { continue }
+                if !walled_off(b, idx, id, i) { for path in outlines(other) { job.neighbor_outlines.push(path.clone()) } }
+            }
+            out.push(ZoneFillResult { uuid: owner.uuid.clone(), layer_name: pcbnew.board.layer_name(lid), layer_id: lid,
+                pours: pcbnew.zone_io.fracture(pcbnew.polygon.fill_flat(job)) })
+        }
+    }
+    out
+}
+
+priv fn prepare_item(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx: Index, id: u64, mut winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>, beside: Option<u64>) -> Option<pcbnew.polygon.Zone> {
+    let owner = b.items[id]
+    let z = b.zones[owner.sub]
+    if z.rule_area || z.area.len == 0 { return .None }
+    let gap = std.num.max(b.setup.clearance, owner.clearance ?? 0)
+    let extra: i64 = if r.is_some() { 500 } else { 0 }
+    let search_margin = std.num.max(gap + b.setup.max_error + 500, std.num.max(z.thermal_gap, b.setup.edge))
+    if r is .Some(rules) {
+        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Clearance) + b.setup.max_error + 500)
+        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Physical) + b.setup.max_error + 500)
+        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .PhysicalHole) + b.setup.max_error + 500)
+        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .HoleClearance) + b.setup.max_error + 500)
+        search_margin = std.num.max(search_margin, pcbnew.rules.worst(rules, b, .Edge) + b.setup.max_error + 500)
+    }
+    // zoneKnockoutMayInteract: how near a higher zone has to be for this one to
+    // be pruned a second time, whether or not it loses copper to it.
+    // KiCad's own rule keeps barcodes 1 mm off, so no board's largest clearance is less.
+    let sway: i64 = 0
+    if r is .Some(rules) {
+        sway = 1000000
+        for kind in [pcbnew.rules.Ct.Clearance, pcbnew.rules.Ct.Physical, pcbnew.rules.Ct.PhysicalHole, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.Edge, pcbnew.rules.Ct.HoleToHole] {
+            sway = std.num.max(sway, pcbnew.rules.worst(rules, b, kind))
+        }
+    }
+    let worst = sway
+    if r.is_some() { sway += b.setup.max_error + 500 + z.min_thickness }
+    let job = blank_job(b, idx, id, gap, worst)
     let area = pcbnew.geom.span_box(b.geo, z.area)
     let same_net: Vec<u64> = []
     // Clearances too far off to matter, which KiCad counts all the same.
@@ -1226,7 +1296,7 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
         if it.kind != .Zone || it.uuid.is_empty() { continue }
         let z = b.zones[it.sub]
         if z.rule_area || z.teardrop || z.area.len == 0 { continue }
-        let requested = filter.is_empty() || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
+        let requested = (filter.is_empty() && !in_part(it)) || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
         if !requested { continue }
         let lid: u64 = 0
         while lid < 64 {
@@ -1257,7 +1327,8 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
         if it.kind != .Zone || it.uuid.is_empty() { continue }
         let z = b.zones[it.sub]
         if z.rule_area || z.teardrop || z.area.len == 0 { continue }
-        let requested = filter.is_empty() || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
+        let requested = (filter.is_empty() && !in_part(it)) || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
+        if !requested && in_part(it) { continue }
         for s in 0..active_layers.len() {
             let lid = active_layers[s]
             if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
@@ -1290,6 +1361,20 @@ priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
     RefillPlan { active_layers: move active_layers, priorities: move priorities, tasks: move tasks }
 }
 
+/// clipToRegionalStacks: on a rigid-flex board a layer has copper only in the regions whose stack has it.
+priv fn in_regions(b: pcbnew.board.Board, layer: u64, rings: Vec<Vec<pcbnew.polygon.Point>>) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let .Some(s) = b.construction else { return rings.clone() }
+    if rings.is_empty() || pcbnew.structure.is_empty(s) { return rings.clone() }
+    let extents: Vec<Vec<pcbnew.polygon.Point>> = []
+    for part in s.regions {
+        let .Some(k) = pcbnew.structure.stack_at(s, part) else { continue }
+        if !s.stacks[k].copper.contains(layer.to_i64()) { continue }
+        for ring in pcbnew.shapes.rings(part.shape) { extents.push(ring.clone()) }
+    }
+    if extents.is_empty() { return [] }
+    pcbnew.polygon.boolean(rings, extents, .Intersection)
+}
+
 priv fn run_refill_task(
     b: pcbnew.board.Board,
     r: pcbnew.rules.Rules,
@@ -1304,7 +1389,8 @@ priv fn run_refill_task(
         return RefillDone { task: t.clone(), rings: [], pours: [] }
     }
     if again { job.poured_twice = true }
-    let (rings, steady, stage) = pcbnew.polygon.fill_told(job, held)
+    let (poured, steady, stage) = pcbnew.polygon.fill_told(job, held)
+    let rings = in_regions(b, t.layer_id, poured)
     let pours = pcbnew.zone_io.fracture(rings)
     RefillDone { task: t.clone(), rings: move rings, pours: move pours, steady, stage: .Some(move stage) }
 }
@@ -1446,7 +1532,13 @@ priv fn finished(done: Vec<RefillDone>, gone: Vec<Set<u64>>) -> Vec<ZoneFillResu
     out
 }
 
-/// Refill all (or filtered) copper zones on a board sequentially, sharing per-layer
+priv fn joined(copper: Vec<ZoneFillResult>, flat: Vec<ZoneFillResult>) -> Vec<ZoneFillResult> {
+    let out = copper.clone()
+    for one in flat { out.push(one.clone()) }
+    out
+}
+
+/// Refill all (or filtered) zones on a board sequentially, sharing per-layer
 /// spatial indexes and computing higher-priority winner pours at most once per `(zone, layer)`.
 pub fn refill_board_serial(
     b: pcbnew.board.Board,
@@ -1454,8 +1546,8 @@ pub fn refill_board_serial(
     filter: Set<str>
 ) -> Vec<ZoneFillResult> {
     let plan = plan_refill(b, filter)
-    if plan.tasks.is_empty() { return [] }
     let board_clip = build_board_clip(b)
+    if plan.tasks.is_empty() { return flat_fills(b, filter, board_clip) }
     let layer_indices: Vec<Index> = []
     for lid in plan.active_layers {
         let one = index_with_clip(b, lid, board_clip)
@@ -1491,10 +1583,10 @@ pub fn refill_board_serial(
             done[k] = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t, true, done[k].stage)
         }
     }
-    finished(done, gone)
+    joined(finished(done, gone), flat_fills(b, filter, board_clip))
 }
 
-/// Refill all (or filtered) copper zones on a board in parallel using `std.tasks.Tasks`.
+/// Refill all (or filtered) zones on a board in parallel using `std.tasks.Tasks`.
 /// Builds per-layer spatial indexes in parallel, then executes each priority tier in
 /// parallel while reusing higher-priority winner pours across all lower-priority zones.
 /// Output order is deterministic and geometry matches sequential `prepare_with_rules` + `fill` + `fracture`.
@@ -1504,7 +1596,7 @@ pub fn refill_board_parallel(
     filter: Set<str>
 ) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
     let all = pour_all(b, r, filter)
-    finished(all.done, all.gone)
+    joined(finished(all.done, all.gone), flat_fills(b, filter, build_board_clip(b)))
 }
 
 /// All pours of a board with the islands that go from each.
@@ -1636,11 +1728,11 @@ pub fn refill_rebuilt(b: pcbnew.board.Board, project: str, dru: str) -> Option<R
         for _ in bare.zones { winners.push(.None) }
         let pours: Vec<pcbnew.zone_io.Pour> = []
         if at.lookup(d.uuid) is .Some(id) {
-            if prepare_item(bare, .Some(r.clone()), indices[slot], id, mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(pcbnew.polygon.fill(job)) }
+            if prepare_item(bare, .Some(r.clone()), indices[slot], id, mut winners, .None) is .Some(job) { pours = pcbnew.zone_io.fracture(in_regions(bare, d.layer, pcbnew.polygon.fill(job))) }
         }
         DropFill { drop: d.clone(), pours: move pours }
     })
-    .Some(Rebuilt { fills: finished(all.done, all.gone), drops: move fills })
+    .Some(Rebuilt { fills: joined(finished(all.done, all.gone), flat_fills(bare, Set.new(), clip)), drops: move fills })
 }
 
 /// The fills without the pieces that went.

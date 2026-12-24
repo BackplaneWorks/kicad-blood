@@ -13,9 +13,10 @@ WORK = Path("/home/user/Documents/i2cjak")
 REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
         "usb-test-board/usb-test-board", "MVAVE_FM1/boards/fm1_main/fm1_main"]
 
-# KiCad writes these texts anew as it upgrades: dimension labels in the running
+# Pins of api_kitchen_sink lose their own properties in KiCad, not here.
+# KiCad writes the texts of the others anew as it upgrades: dimension labels in the running
 # computer's number style, a table of the layer stack, letter outlines.
-KNOWN = {"fw16_MCIO8i", "modern_metadata", "issue14549"}
+KNOWN = {"api_kitchen_sink", "fw16_MCIO8i", "modern_metadata", "issue14549"}
 
 
 def version(path):
@@ -36,7 +37,8 @@ def cases():
     for first, last in ((20210722, 20211014), (20211015, 20221018), (20221019, 20240108), (20240109, 20241228), (20241229, 20241229), (20241230, 20260205), (20260206, 20260206), (20260207, 99999999)):
         boards = sorted(f for f in QA.rglob("*.kicad_pcb") if f.stat().st_size < 1_000_000 and first <= version(f) <= last and f.stem not in KNOWN)
         out += [f for f in boards[::4] if f not in out]
-    return out
+    sheets = sorted(f for f in QA.rglob("*.kicad_sch") if f.stat().st_size < 1_000_000 and version(f) >= 20230121 and f.stem not in KNOWN)
+    return out + [f for f in sheets[::4] if f not in out]
 
 
 def close(a, b):
@@ -57,6 +59,8 @@ def run(cli, src, folder, env):
     f = folder / src.name
     shutil.copy(src, f)
     kind = src.suffix[-3:]
+    # Places in a schematic name the project beside it: have one every other time.
+    if kind == "sch" and int(re.match(r"\d+", folder.name)[0]) % 2: f.with_suffix(".kicad_pro").write_text("{}\n")
     r = subprocess.run([cli, kind, "upgrade", src.name], cwd=folder, env=env, capture_output=True, text=True)
     # KiCad gives items without a UUID a random one and sorts by it, so two of
     # its own runs differ in those UUIDs and in line order.
