@@ -1,0 +1,417 @@
+/// The scene as one block of bytes, whole or as what changed, for hosts that
+/// draw in another process or in a browser.
+///
+/// Binary, little-endian, everything aligned to 8 bytes from the start:
+///   u32 magic "KBSC", u32 format version 1, u32 document kind, u32 delta (0 or 1)
+///   u64 revision, u64 base revision (0 for a whole scene)
+///   u32 items, prims, points, layers, removed, string bytes
+///   then those arrays in that order, laid out as in kicad_blood.h
+///   (`removed` is kicad_ffi_Uuid[]), the strings last.
+/// JSON and CBOR hold the same: {kind, revision, base, delta, layers, items,
+/// prims, removed}. Item `parent` and prim `item` are indices into `items`, or
+/// null; polygons and curves carry `points` as [x, y, x, y, ..], text `text`.
+///
+/// To apply a delta, drop every top-level item whose uuid is in `removed` with
+/// its children and primitives, then add the items and primitives given. Its
+/// indices count from 0 within the delta. A whole scene (delta 0) replaces all.
+namespace kicad_ffi
+
+@export("KB_SCENE_BINARY")
+pub const SCENE_BINARY: u32 = 1
+@export("KB_SCENE_JSON")
+pub const SCENE_JSON: u32 = 2
+@export("KB_SCENE_CBOR")
+pub const SCENE_CBOR: u32 = 3
+/// `since` for a whole scene.
+@export("KB_SCENE_ALL")
+pub const SCENE_ALL: u64 = 0xffff_ffff_ffff_ffff
+
+/// The reply held between the call that asks its size and the one that takes it.
+priv struct Ready { revision: u64, since: u64, format: u32, bytes: std.bytes.Bytes }
+
+/// Which part of the scene goes out.
+priv struct Cut {
+    delta: bool
+    base: u64
+    items: Vec<u32>
+    /// New index of each item, NONE for one that stays home.
+    place: Vec<u32>
+    removed: Vec<Uuid>
+}
+
+/// Scene of the document, or what changed after revision `since`. The reply
+/// is a whole scene when `since` is KB_SCENE_ALL, is not a revision of this
+/// document, is older than the change log, or when a symbol definition changed.
+/// Asking for the size first costs nothing extra: the reply is kept for the
+/// next call with the same arguments.
+@export("kb_scene_export")
+pub fn c_scene_export(doc: u64, format: u32, since: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0
+    if format < SCENE_BINARY || format > SCENE_CBOR { return E_INVALID }
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let code = export_scene(mut s, format, since, mut out, mut needed)
+    std.hot.box_restore(move lease, move s)
+    code
+}
+
+priv fn export_scene(mut s: Session, format: u32, since: u64, mut out: [u8], mut needed: u64) -> i32 {
+    if !refresh(mut s) { return E_PARSE }
+    let now = kicad_doc.sequence(s.source.doc)
+    let kept = !s.ready.is_empty() && s.ready[0].revision == now && s.ready[0].since == since && s.ready[0].format == format
+    if !kept {
+        s.ready.clear()
+        let c = cut(s, since)
+        let b = if format == SCENE_BINARY { pack(s.scene, c, now) } else { tell(s.scene, c, now, format == SCENE_CBOR) }
+        s.ready.push(Ready { revision: now, since, format, bytes: move b })
+    }
+    let code = copy_bytes(s.ready[0].bytes.view_of(), mut out, mut needed)
+    if code == OK { s.ready.clear() }
+    code
+}
+
+priv fn cut(s: Session, since: u64) -> Cut {
+    let c = Cut { delta: false, base: 0, items: [], place: [], removed: [] }
+    let n = s.scene.items.len()
+    if since <= kicad_doc.sequence(s.source.doc) && !kicad_doc.lost(s.source.doc, since) {
+        let touched: Set<(u64, u64)> = Set.new()
+        for ch in kicad_doc.changes(s.source.doc, since) {
+            for list in [ch.created.clone(), ch.modified.clone(), ch.deleted.clone()] {
+                for id in list { touched.insert(halves(id)) }
+            }
+        }
+        let there: Set<(u64, u64)> = Set.new()
+        let take: Vec<bool> = Vec.with_capacity(n)
+        for i in 0..n {
+            let t = s.scene.items[i]
+            if t.parent != kicad_scene.NONE {
+                let up = take[t.parent.to_u64()]
+                take.push(up)
+                continue
+            }
+            let hit = touched.contains((t.uuid_hi, t.uuid_lo))
+            if hit { there.insert((t.uuid_hi, t.uuid_lo)) }
+            take.push(hit)
+        }
+        c.delta = true
+        c.base = since
+        for u in touched.items_view() {
+            c.removed.push(Uuid { hi: u.0, lo: u.1 })
+            // Still in the document yet drawn nowhere by itself: a definition,
+            // which other items are drawn with.
+            if !there.contains(u) && kicad_doc.item(s.source.doc, kicad_scene.uuid_text(u.0, u.1)).is_some() { c.delta = false }
+        }
+        if c.delta {
+            for i in 0..n {
+                if take[i] {
+                    c.place.push(c.items.len().to_u32())
+                    c.items.push(i.to_u32())
+                } else { c.place.push(kicad_scene.NONE) }
+            }
+            return c
+        }
+        c.base = 0
+        c.removed.clear()
+    }
+    for i in 0..n {
+        c.items.push(i.to_u32())
+        c.place.push(i.to_u32())
+    }
+    c
+}
+
+priv fn halves(id: str) -> (u64, u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let digits: [u8] = id
+    for ch in digits {
+        let d: u8 = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10 }
+            else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 } else { continue }
+        hi = (hi << 4) | (lo >> 60)
+        lo = (lo << 4) | d.to_u64()
+    }
+    (hi, lo)
+}
+
+priv fn i64_le(mut b: std.bytes.Bytes, v: i64) { b.push_u64_le(v.cast_unsigned()) }
+priv fn i32_le(mut b: std.bytes.Bytes, v: i32) { b.push_u32_le(v.cast_unsigned()) }
+
+priv fn uses_points(kind: u32) -> bool { kind == kicad_scene.POLYGON || kind == kicad_scene.BEZIER || kind == kicad_scene.POLYLINE }
+
+/// Copies the string and gives its place in the new pool.
+priv fn carry(mut pool: std.bytes.Bytes, s: kicad_scene.Scene, off: u32, len: u32) -> u32 {
+    let at = pool.len().to_u32()
+    pool.push_bytes(s.strings.view_of()[off.to_u64()..(off + len).to_u64()])
+    at
+}
+
+priv fn pack(s: kicad_scene.Scene, c: Cut, revision: u64) -> std.bytes.Bytes {
+    let pool = std.bytes.Bytes.new()
+    let prims: u64 = 0
+    let points: u64 = 0
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        prims += own(s, k)
+        for p in t.first_prim..t.first_prim + t.prim_count {
+            let q = s.prims[p.to_u64()]
+            if q.item == k && uses_points(q.kind) { points += q.count.to_u64() }
+        }
+    }
+    let size = 56 + c.items.len() * 112 + prims * 80 + points * 16 + s.layers.len() * 16 + c.removed.len() * 16 + s.strings.len()
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_str("KBSC")
+    b.push_u32_le(1)
+    b.push_u32_le(s.kind)
+    b.push_u32_le(if c.delta { 1 } else { 0 })
+    b.push_u64_le(revision)
+    b.push_u64_le(c.base)
+    for n in [c.items.len(), prims, points, s.layers.len(), c.removed.len()] { b.push_u32_le(n.to_u32()) }
+    let hole = b.len()
+    b.push_u32_le(0)
+    let first: u32 = 0
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        b.push_u64_le(t.uuid_hi)
+        b.push_u64_le(t.uuid_lo)
+        for v in [t.x0, t.y0, t.x1, t.y1, t.at_x, t.at_y] { i64_le(mut b, v) }
+        b.push_u32_le(t.kind)
+        b.push_u32_le(if t.parent == kicad_scene.NONE { t.parent } else { c.place[t.parent.to_u64()] })
+        i32_le(mut b, t.layer)
+        i32_le(mut b, t.angle)
+        let n = own(s, k).to_u32()
+        b.push_u32_le(first)
+        b.push_u32_le(n)
+        first += n
+        b.push_u32_le(carry(mut pool, s, t.name_off, t.name_len))
+        b.push_u32_le(t.name_len)
+        b.push_u32_le(carry(mut pool, s, t.net_off, t.net_len))
+        b.push_u32_le(t.net_len)
+        b.push_u32_le(t.flags)
+        b.push_u32_le(t.reserved)
+    }
+    let at: u32 = 0
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        for p in t.first_prim..t.first_prim + t.prim_count {
+            let q = s.prims[p.to_u64()]
+            if q.item != k { continue }
+            b.push_u32_le(q.kind)
+            i32_le(mut b, q.layer)
+            b.push_u32_le(c.place[k.to_u64()])
+            b.push_u32_le(q.flags)
+            for v in [q.x0, q.y0, q.x1, q.y1, q.x2, q.y2, q.width] { i64_le(mut b, v) }
+            if uses_points(q.kind) {
+                b.push_u32_le(at)
+                at += q.count
+            } else if q.kind == kicad_scene.TEXT { b.push_u32_le(carry(mut pool, s, q.first, q.count)) }
+            else { b.push_u32_le(q.first) }
+            b.push_u32_le(q.count)
+        }
+    }
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        for p in t.first_prim..t.first_prim + t.prim_count {
+            let q = s.prims[p.to_u64()]
+            if q.item != k || !uses_points(q.kind) { continue }
+            for j in q.first..q.first + q.count {
+                i64_le(mut b, s.points[j.to_u64()].x)
+                i64_le(mut b, s.points[j.to_u64()].y)
+            }
+        }
+    }
+    for l in s.layers {
+        i32_le(mut b, l.id)
+        b.push_u32_le(l.kind)
+        b.push_u32_le(carry(mut pool, s, l.name_off, l.name_len))
+        b.push_u32_le(l.name_len)
+    }
+    for u in c.removed {
+        b.push_u64_le(u.hi)
+        b.push_u64_le(u.lo)
+    }
+    let len = pool.len().to_u32()
+    let word = std.bytes.Bytes.new()
+    word.push_u32_le(len)
+    let _ = std.slice.copy_bytes(mut b.slice_mut(hole, hole + 4), word.view_of())
+    b.push_bytes(pool.view_of())
+    b
+}
+
+/// Primitives of the item itself. Those of its children lie in its range too.
+priv fn own(s: kicad_scene.Scene, k: u32) -> u64 {
+    let t = s.items[k.to_u64()]
+    let n: u64 = 0
+    for p in t.first_prim..t.first_prim + t.prim_count { if s.prims[p.to_u64()].item == k { n += 1 } }
+    n
+}
+
+// ---- JSON and CBOR through one writer. Callers give lengths, which CBOR
+// needs up front; JSON takes its commas from them.
+
+priv struct Pen { b: std.bytes.Bytes, cbor: bool, fresh: bool }
+
+priv fn head(mut p: Pen, major: u8, n: u64) {
+    let m = major << 5
+    if n < 24 { p.b.push_byte(m | n.to_u8()) }
+    else if n < 256 {
+        p.b.push_byte(m | 24)
+        p.b.push_byte(n.to_u8())
+    } else if n < 65536 {
+        p.b.push_byte(m | 25)
+        p.b.push_u16_be(n.to_u16())
+    } else if n < 4294967296 {
+        p.b.push_byte(m | 26)
+        p.b.push_u32_be(n.to_u32())
+    } else {
+        p.b.push_byte(m | 27)
+        p.b.push_u64_be(n)
+    }
+}
+
+priv fn comma(mut p: Pen) {
+    if !p.cbor && !p.fresh { p.b.push_byte(',') }
+    p.fresh = false
+}
+
+priv fn open(mut p: Pen, map: bool, n: u64) {
+    comma(mut p)
+    if p.cbor { head(mut p, if map { 5 } else { 4 }, n) } else { p.b.push_byte(if map { '{' } else { '[' }) }
+    p.fresh = true
+}
+
+priv fn shut(mut p: Pen, map: bool) {
+    if !p.cbor { p.b.push_byte(if map { '}' } else { ']' }) }
+    p.fresh = false
+}
+
+priv fn key(mut p: Pen, k: str) {
+    comma(mut p)
+    if p.cbor {
+        head(mut p, 3, k.len())
+        p.b.push_str(k)
+    } else {
+        std.json.push_str(mut p.b, k)
+        p.b.push_byte(':')
+    }
+    p.fresh = true
+}
+
+priv fn whole(mut p: Pen, v: i64) {
+    comma(mut p)
+    if !p.cbor { p.b.push_i64(v) } else if v >= 0 { head(mut p, 0, v.to_u64()) } else { head(mut p, 1, (-(v + 1)).to_u64()) }
+}
+
+priv fn words_of(mut p: Pen, t: [u8]) {
+    comma(mut p)
+    if p.cbor {
+        head(mut p, 3, t.len())
+        p.b.push_bytes(t)
+    } else { std.json.push_str_bytes(mut p.b, t) }
+}
+
+priv fn simple(mut p: Pen, code: u8, name: str) {
+    comma(mut p)
+    if p.cbor { p.b.push_byte(code) } else { p.b.push_str(name) }
+}
+
+priv fn number(mut p: Pen, k: str, v: i64) {
+    key(mut p, k)
+    whole(mut p, v)
+}
+
+priv fn tell(s: kicad_scene.Scene, c: Cut, revision: u64, cbor: bool) -> std.bytes.Bytes {
+    let p = Pen { b: std.bytes.Bytes.new(), cbor, fresh: true }
+    let pool = s.strings.view_of()
+    open(mut p, true, 8)
+    number(mut p, "kind", s.kind.to_i64())
+    number(mut p, "revision", revision.to_i64())
+    number(mut p, "base", c.base.to_i64())
+    key(mut p, "delta")
+    if c.delta { simple(mut p, 0xf5, "true") } else { simple(mut p, 0xf4, "false") }
+    key(mut p, "layers")
+    open(mut p, false, s.layers.len())
+    for l in s.layers {
+        open(mut p, true, 3)
+        number(mut p, "id", l.id.to_i64())
+        number(mut p, "kind", l.kind.to_i64())
+        key(mut p, "name")
+        words_of(mut p, pool[l.name_off.to_u64()..(l.name_off + l.name_len).to_u64()])
+        shut(mut p, true)
+    }
+    shut(mut p, false)
+    let prims: u64 = 0
+    key(mut p, "items")
+    open(mut p, false, c.items.len())
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        prims += own(s, k)
+        open(mut p, true, 10)
+        key(mut p, "uuid")
+        words_of(mut p, if t.uuid_hi == 0 && t.uuid_lo == 0 { "" } else { kicad_scene.uuid_text(t.uuid_hi, t.uuid_lo) })
+        number(mut p, "kind", t.kind.to_i64())
+        key(mut p, "parent")
+        if t.parent == kicad_scene.NONE { simple(mut p, 0xf6, "null") } else { whole(mut p, c.place[t.parent.to_u64()].to_i64()) }
+        number(mut p, "layer", t.layer.to_i64())
+        number(mut p, "angle", t.angle.to_i64())
+        key(mut p, "at")
+        open(mut p, false, 2)
+        whole(mut p, t.at_x)
+        whole(mut p, t.at_y)
+        shut(mut p, false)
+        key(mut p, "box")
+        open(mut p, false, 4)
+        for v in [t.x0, t.y0, t.x1, t.y1] { whole(mut p, v) }
+        shut(mut p, false)
+        key(mut p, "name")
+        words_of(mut p, pool[t.name_off.to_u64()..(t.name_off + t.name_len).to_u64()])
+        key(mut p, "net")
+        words_of(mut p, pool[t.net_off.to_u64()..(t.net_off + t.net_len).to_u64()])
+        number(mut p, "flags", t.flags.to_i64())
+        shut(mut p, true)
+    }
+    shut(mut p, false)
+    key(mut p, "prims")
+    open(mut p, false, prims)
+    for k in c.items {
+        let t = s.items[k.to_u64()]
+        for i in t.first_prim..t.first_prim + t.prim_count {
+            let q = s.prims[i.to_u64()]
+            if q.item != k { continue }
+            let more = uses_points(q.kind) || q.kind == kicad_scene.TEXT
+            open(mut p, true, if more { 7 } else { 6 })
+            number(mut p, "kind", q.kind.to_i64())
+            number(mut p, "layer", q.layer.to_i64())
+            number(mut p, "item", c.place[k.to_u64()].to_i64())
+            number(mut p, "flags", q.flags.to_i64())
+            number(mut p, "width", q.width)
+            key(mut p, "xy")
+            open(mut p, false, 6)
+            for v in [q.x0, q.y0, q.x1, q.y1, q.x2, q.y2] { whole(mut p, v) }
+            shut(mut p, false)
+            if q.kind == kicad_scene.TEXT {
+                key(mut p, "text")
+                words_of(mut p, pool[q.first.to_u64()..(q.first + q.count).to_u64()])
+            } else if more {
+                key(mut p, "points")
+                open(mut p, false, q.count.to_u64() * 2)
+                for j in q.first..q.first + q.count {
+                    whole(mut p, s.points[j.to_u64()].x)
+                    whole(mut p, s.points[j.to_u64()].y)
+                }
+                shut(mut p, false)
+            }
+            shut(mut p, true)
+        }
+    }
+    shut(mut p, false)
+    key(mut p, "removed")
+    open(mut p, false, c.removed.len())
+    for u in c.removed { words_of(mut p, kicad_scene.uuid_text(u.hi, u.lo)) }
+    shut(mut p, false)
+    shut(mut p, true)
+    move p.b
+}
