@@ -45,6 +45,7 @@ CASES = {
                                "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
     "pcb-pdf-pages": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--no-property-popups", "--ibt", "-l", MORE,
                                      "--cl", "Edge.Cuts", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-svg-fit": lambda b, out: ["pcb", "export", "svg", "--mode-single", "--page-size-mode", "2", "--exclude-drawing-sheet", "-l", "F.Cu,B.Cu,F.Mask,F.SilkS,Edge.Cuts", "-o", f"{out}/{b.name if hasattr(b, 'name') else 'fit'}.svg", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
@@ -237,6 +238,9 @@ def pdf_shapes(path):
 
 
 def pictures(path, work):
+    # The plot of an empty board fitted to it has no size and cannot be drawn.
+    if path.suffix == ".svg" and 'width="0.0000mm" height="0.0000mm"' in path.read_text(errors="replace")[:900]:
+        return
     pattern = work / f"{path.stem}-%d.png"
     subprocess.run(["mutool", "draw", "-q", "-r", str(DPI), "-o", str(pattern), str(path)], capture_output=True, check=True)
     n = 1
