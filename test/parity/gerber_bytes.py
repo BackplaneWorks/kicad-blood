@@ -37,6 +37,7 @@ QA = ('embedded_table_rotated_legacy_v10', 'issue12831', 'issue22267', 'reverse_
 OPTIONS = [
     ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
     ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],
+    ['--include-border-title'], ['--ibt', '--use-drill-file-origin', '-D', 'TITLE=Mine'],
 ]
 
 

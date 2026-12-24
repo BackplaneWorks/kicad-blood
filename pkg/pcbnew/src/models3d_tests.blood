@@ -72,3 +72,42 @@ test "resolve_board_3d computes FCC-style 6-layer outer copper datum (1.595 / -0
         assert dispatch("pcb.unknown", "{}").is_none()
     }
 }
+
+test "anonymous model keys follow board order before placement filters" {
+    provide { std.sys.MemFs() } {
+        let pcb = r#"(kicad_pcb
+          (module "M" (model "one.step"))
+          (footprint "empty")
+          (footprint "D" (attr dnp) (model "skip.step"))
+          (module "legacy" (tstamp 1234) (model "hidden.step" hide))
+          (footprint "M" (model "two.step") (model "three.step"))
+          (footprint "named" (uuid "real") (model "four.step")))"#
+        let plain = resolve_board_3d(Resolve3DRequest { pcb: pcb.clone() })
+        assert plain.ok && plain.footprint_count == 4 && plain.placements.len() == 3
+        assert plain.placements[0].footprint_uuid.is_empty()
+        assert plain.placements[2].footprint_uuid == "real"
+        let keyed = resolve_board_3d(Resolve3DRequest { pcb, anonymous_keys: true })
+        assert keyed.ok && keyed.footprint_count == 6 && keyed.placements.len() == 4
+        assert keyed.placements[0].footprint_uuid == "@footprint:0"
+        assert keyed.placements[1].footprint_uuid == "@footprint:4"
+        assert keyed.placements[2].footprint_uuid == footprint_key("", 4)
+        assert keyed.placements[3].footprint_uuid == footprint_key("real", 5)
+        let legacy = resolve_board_3d(Resolve3DRequest { pcb: r#"(kicad_pcb (module "M" (tstamp 1234) (model "old.step")))"#, anonymous_keys: true })
+        assert legacy.placements[0].footprint_uuid == footprint_key("", 0)
+    }
+}
+
+test "legacy colon model uses a scaled STEP companion without rewriting the model name" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/X.step", std.bytes.of_str("ISO-10303-21;"))?
+        let env: Map<str,str> = Map.new()
+        env.insert("KICAD10_3DMODEL_DIR", "/")
+        let pcb = r#"(kicad_pcb (footprint "Oscillator" (uuid "x1")
+          (model ":KICAD6_3DMODEL_DIR:X.wrl" (scale (xyz 0.4 0.4 0.4)) (rotate (xyz 0 0 90)))))"#
+        let asm = resolve_board_3d(Resolve3DRequest { pcb, board_dir: "/project", env })
+        assert asm.ok && asm.resolved_count == 1 && asm.missing_count == 0
+        let p = asm.placements[0]
+        assert p.raw_path == ":KICAD6_3DMODEL_DIR:X.wrl" && p.resolved_path == "/X.wrl"
+        assert p.step_path == "/X.step" && p.matrix[10] == 0.4
+    }
+}

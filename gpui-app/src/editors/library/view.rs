@@ -236,7 +236,7 @@ impl LibraryEditor {
                 out.extend(picked.map(|i| Item { shape: crate::editors::tools::shifted(&i.shape, d), ..i.clone() }));
             }
             Some(Drag::Marquee { from: [x, y], to: [r, b], .. }) => {
-                out.push(line(Shape::Polygon(vec![[*x, *y], [*r, *y], [*r, *b], [*x, *b]], hair)));
+                out.push(line(Shape::Polygon([[*x, *y], [*r, *y], [*r, *b], [*x, *b]].into(), hair)));
             }
             _ => {}
         }
@@ -249,7 +249,7 @@ impl LibraryEditor {
                         out.push(line(Shape::Line(c, placed[0], hair)));
                     }
                 }
-                (Tool::Rect, _) => out.push(line(Shape::Polygon(vec![a, [c[0], a[1]], c, [a[0], c[1]]], hair))),
+                (Tool::Rect, _) => out.push(line(Shape::Polygon([a, [c[0], a[1]], c, [a[0], c[1]]].into(), hair))),
                 (Tool::Circle, _) => {
                     out.push(line(Shape::Circle(a, (c[0] - a[0]).hypot(c[1] - a[1]).max(hair), hair)))
                 }

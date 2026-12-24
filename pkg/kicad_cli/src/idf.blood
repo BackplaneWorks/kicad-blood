@@ -167,6 +167,7 @@ priv fn explicit_heights(raw: str) -> Map<str, i64> {
     let out: Map<str, i64> = Map.new()
     let nodes = try { kicad_sexpr.parse(raw)? } catch { _ => return out }
     if nodes.len() < 2 || !nodes[0].list { return out }
+    let fi: u64 = 0
     let j: u64 = 2
     while j < nodes[0].after {
         let now = j
@@ -182,14 +183,15 @@ priv fn explicit_heights(raw: str) -> Map<str, i64> {
             k = nodes[k].after
             if !nodes[ck].list || ck + 2 >= nodes[ck].after { continue }
             let ch = raw[nodes[ck + 1].start..nodes[ck + 1].end]
-            if ch == "uuid" || ch == "tstamp" {
+            if ch == "uuid" {
                 uuid = unquote(raw[nodes[ck + 2].start..nodes[ck + 2].end].clone())
             } else if ch == "height" {
                 let v = unquote(raw[nodes[ck + 2].start..nodes[ck + 2].end].clone())
                 h_nm = ((std.num.parse_f64(v) ?? 0.0) * 1_000_000.0 + 0.5).to_i64()
             }
         }
-        if !uuid.is_empty() && h_nm > 0 { out.insert(uuid, h_nm) }
+        if h_nm > 0 { out.insert(pcbnew.models3d.footprint_key(uuid, fi), h_nm) }
+        fi += 1
     }
     out
 }
@@ -321,7 +323,9 @@ pub fn export_idf(b: pcbnew.board.Board, board_name: str, heights: Map<str, i64>
         let is_smd = fp.attr.contains("smd")
         if opts.no_unspecified && !is_tht && !is_smd { continue }
         let f_it = b.items[fp.item]
-        let h_nm = heights.lookup(f_it.uuid) ?? 0
+        // The board parser also accepts tstamp as an ID. The model resolver
+        // uses the source ordinal for all placements without a real UUID.
+        let h_nm = heights.lookup(pcbnew.models3d.footprint_key("", fi)) ?? (heights.lookup(f_it.uuid) ?? 0)
         if h_nm <= 0 { continue }
         let refdes = if fp.reference.is_empty() || fp.reference == "~" { "NOREF_$fi" } else { maybe_quote_ref(fp.reference) }
         let pkg = if fp.lib_id.is_empty() { "FOOTPRINT_$fi" } else { fp.lib_id.clone() }
@@ -481,4 +485,21 @@ test "pcb export idf writes valid IDFv3 emn and emp sections with center origin"
     assert out.emn.contains(".DRILLED_HOLES\n0.30000") && out.emn.contains("PTH C1 PIN ECAD")
     assert out.emn.contains("\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" C1\n0.00000 0.00000 0.000 90.000 TOP ECAD")
     assert out.emp.contains("LIBRARY_FILE 3.0") && out.emp.contains(".ELECTRICAL\n\"Capacitor_SMD:C_0402_1005Metric\" \"100nF\" MM 0.50000")
+}
+
+test "pcb export idf anonymous heights count skipped footprints and legacy modules" {
+    let src = r#"(kicad_pcb (version 20261031)
+      (general (thickness 1.6))
+      (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+      (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+      (footprint "Skipped" (layer "F.Cu") (at 1 1))
+      (module "Legacy" (layer "F.Cu") (tstamp 1234) (at 3 3) (attr smd) (height 1.25))
+      (footprint "Anon" (layer "F.Cu") (at 6 6) (attr smd)))"#
+    let b = pcbnew.board.parse(src)?
+    let heights = explicit_heights(src)
+    heights.insert(pcbnew.models3d.footprint_key("", 2), 2500000)
+    let out = export_idf(b, "demo.kicad_pcb", heights, IdfOptions { no_unspecified: true })
+    assert out.emp.contains("MM 1.25000")
+    assert out.emp.contains("MM 2.50000")
+    assert !out.emp.contains("Skipped")
 }

@@ -7,7 +7,7 @@ const NONE: u64 = 18446744073709551615
 
 /// Checks that look at one item at a time.
 pub fn items(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
-    pads(mut log, r, s, b, on)
+    pcbnew.drc.pad_checks(mut log, s, b, on)
     off_centre(mut log, r, s, b, on)
     pcbnew.stitch.machined(mut log, r, s, b, on)
     variables(mut log, r, s, b, on)
@@ -18,86 +18,15 @@ pub fn whole(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.dr
     drawing_sheet(mut log, s, b)
     matched(mut log, s, b)
     pcbnew.drc.return_paths(mut log, s, b)
-    footprint_types(mut log, r, s, b)
+    pcbnew.drc.footprint_checks(mut log, r, s, b)
     microvias(mut log, r, s, b, on)
     pcbnew.stitch.overlaps(mut log, s, b)
-}
-
-priv fn pads(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board, on: [u64]) {
-    for i in on {
-        let it = b.items[i]
-        if it.kind != .Pad { continue }
-        let bad: u64 = 0
-        let odd: u64 = 0
-        let p = b.pads[it.sub]
-        let cu = it.layers & pcbnew.board.ALL_CU
-        for sh in it.shapes {
-            let size = p.size
-            if p.shape == .Custom {
-                let bb = pcbnew.geom.span_box(b.geo, sh.span)
-                size = pcbnew.geom.pt(bb.x1 - bb.x0, bb.y1 - bb.y0)
-                if disconnected_span(b, sh.span) { bad += 1 }
-            } else if size.x <= 0 || (size.y <= 0 && p.shape != .Circle) {
-                bad += 1
-            } else if p.shape == .RoundRect && p.corner < 0 {
-                bad += 1
-            } else if p.shape == .Chamfered && (p.cut < 0 || p.cut * 2 > std.num.min(size.x, size.y)) {
-                bad += 1
-            } else if p.shape == .Trapezoid && (p.lean.x.abs() * 2 > size.y || p.lean.y.abs() * 2 > size.x) {
-                bad += 1
-            }
-            if cu != 0 && p.drill.x > 0 {
-                if p.drill.x <= 4 || p.drill.y <= 4 { bad += 1 }
-                if p.kind == .Plated {
-                    if swallowed(b, it, sh.span) { odd += 1 }
-                } else if !pcbnew.drc.near_point(b, sh.span, it.at, 0) {
-                    odd += 1
-                }
-            }
-            if (it.clearance ?? 0) < 0 { odd += 1 }
-            let m = it.mask_margin ?? 0
-            if m < 0 && p.shape != .Custom && (-m > size.x || -m > size.y) { odd += 1 }
-            let px = size.x + p.paste_margin + pcbnew.geom.round(size.x.to_f64() * p.paste_ratio)
-            let py = size.y + p.paste_margin + pcbnew.geom.round(size.y.to_f64() * p.paste_ratio)
-            if px <= 0 || py <= 0 { odd += 1 }
-        }
-        if cu & 5 == 0 && (p.drill.x != 0 || p.drill.y != 0) && p.kind != .Unplated { odd += 1 }
-        let use: view str = p.prop
-        if use.starts_with("pad_prop_") {
-            let what: view str = use[9..use.len()]
-            if (what == "fiducial_glob" || what == "fiducial_loc" || what == "testpoint" || what == "heatsink") && p.kind == .Unplated { odd += 1 }
-            if (what == "castellated" || what == "mechanical") && p.kind != .Plated { odd += 1 }
-            if what == "bga" && p.kind != .Surface { odd += 1 }
-            if what == "pressfit" && (p.kind != .Plated || p.drill.x == 0 || p.drill.x != p.drill.y) { odd += 1 }
-        }
-        if p.kind is .Plated | .Unplated {
-            if p.drill.x <= 0 { pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("through_hole_pad_without_hole", i, it.at, pcbnew.drc.low(it.layers))) }
-        } else {
-            let paste = it.layers & (pcbnew.board.bit(13) | pcbnew.board.bit(15))
-            if p.kind == .Edge && paste != 0 { odd += 1 }
-            if p.drill.x > 0 || p.drill.y > 0 { bad += 1 }
-            if count(cu) > 1 { odd += 1 }
-            if cu != 0 {
-                if cu & 5 == 0 { odd += 1 }
-                if (cu & 1 != 0 && pcbnew.board.has(it.layers, 3)) || (cu & 4 != 0 && pcbnew.board.has(it.layers, 1)) { odd += 1 }
-                if (cu & 1 != 0 && pcbnew.board.has(it.layers, 15)) || (cu & 4 != 0 && pcbnew.board.has(it.layers, 13)) { odd += 1 }
-            }
-        }
-        for _ in 0..bad { pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("padstack_invalid", i, it.at, pcbnew.drc.low(it.layers))) }
-        for _ in 0..odd { pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("padstack", i, it.at, pcbnew.drc.low(it.layers))) }
-    }
-}
-
-priv fn count(m: u64) -> u64 {
-    let n: u64 = 0
-    for l in 0..64 { if pcbnew.board.has(m, l) { n += 1 } }
-    n
 }
 
 /// True when a custom pad's anchor and primitives do not connect into a single polygon.
 /// Zero-area primitives (e.g. a 1 nm anchor circle whose integer radius is 0) are dropped
 /// by KiCad's `PAD::MergePrimitivesAsPolygon` boolean union and do not form a separate island.
-priv fn disconnected_span(b: pcbnew.board.Board, sp: pcbnew.geom.Span) -> bool {
+pub fn disconnected_span(b: pcbnew.board.Board, sp: pcbnew.geom.Span) -> bool {
     if sp.len <= 1 { return false }
     let active: Vec<u64> = []
     for k in 0..sp.len {
@@ -126,7 +55,7 @@ priv fn disconnected_span(b: pcbnew.board.Board, sp: pcbnew.geom.Span) -> bool {
 }
 
 /// Does the hole remove all copper of a pad shape?
-priv fn swallowed(b: pcbnew.board.Board, it: pcbnew.board.Item, sp: pcbnew.geom.Span) -> bool {
+pub fn swallowed(b: pcbnew.board.Board, it: pcbnew.board.Item, sp: pcbnew.geom.Span) -> bool {
     if it.hr == 0 { return false }
     for k in sp.first..sp.first + sp.len {
         let q = b.geo.prims[k]
@@ -137,29 +66,6 @@ priv fn swallowed(b: pcbnew.board.Board, it: pcbnew.board.Item, sp: pcbnew.geom.
         }
     }
     true
-}
-
-priv fn footprint_types(mut log: Vec<pcbnew.drc.Violation>, r: pcbnew.drc.Run, s: pcbnew.drc.State, b: pcbnew.board.Board) {
-    if pcbnew.drc.severity(b, "footprint_type_mismatch") == "ignore" { return }
-    for fp in b.fps {
-        let i = fp.item
-        if fp.attr.is_empty() || !pcbnew.drc.near(r, b, i) { continue }
-        let plated = false
-        let flat = false
-        for k in fp.first..fp.first + fp.count {
-            if b.items[k].kind != .Pad { continue }
-            let p = b.pads[b.items[k].sub]
-            let use: view str = p.prop
-            if use == "pad_prop_fiducial_glob" || use == "pad_prop_fiducial_loc" || use == "pad_prop_heatsink"
-                || use == "pad_prop_castellated" || use == "pad_prop_mechanical" { continue }
-            if p.kind == .Plated { plated = true }
-            if p.kind == .Surface && b.items[k].layers & pcbnew.board.ALL_CU != 0 { flat = true }
-        }
-        let want = if plated { "through_hole" } else if flat { "smd" } else { "" }
-        if !want.is_empty() && want != fp.attr {
-            pcbnew.drc.add(mut log, b, s, pcbnew.drc.single("footprint_type_mismatch", i, b.items[i].at, if fp.back { 2 } else { 0 }))
-        }
-    }
 }
 
 // ---- microvias ----

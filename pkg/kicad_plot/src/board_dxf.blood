@@ -76,12 +76,16 @@ fn BoardPlot.everything(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsuppo
 
 /// Draws layers for one file, the drawing sheet first when the board has one, on no layer.
 /// `merged` puts all of them on the first, as a file with common layers has them. Outlines are taken
-/// from `ready` where it has them.
-pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64, ready: Map<u64, DxfOutlines>) -> Vec<DxfLayer> fails { Unsupported } {
+/// from `ready` where it has them. Without `webs`, a mask with a least width shows its drill marks
+/// alone, as KiCad has it when it draws graphics by their contours.
+pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_origin: bool, merged: bool, number: u64, count: u64, ready: Map<u64, DxfOutlines>, webs: bool = true) -> Vec<DxfLayer> fails { Unsupported } {
     let out: Vec<DxfLayer> = []
     if b.o.frame {
         // Without layers to draw, a page is its frame.
+        let negative = b.o.negative
+        b.o.negative = false
         let sheet = b.page([], b.title_of(run[0]), number, count)?
+        b.o.negative = negative
         let flat = Canvas.new(1000000.0)
         b.plain(sheet, mut flat)?
         flat.view = as_drawn()
@@ -96,6 +100,14 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
         if b.o.scale != 1.0 { fail Unsupported { what: "scale from the drill origin" } }
         view.off = b.d.spot(b.d.kid(0, "setup"), "aux_axis_origin")
     }
+    if b.o.negative {
+        // The ground a negative stands on, on no layer either.
+        let ground = b.area()?.grown(5000000)
+        let box = b.fresh()
+        box.chain([P { x: ground.x, y: ground.y }, P { x: ground.x, y: ground.bottom() }, P { x: ground.right(), y: ground.bottom() }, P { x: ground.right(), y: ground.y }], false, 0)
+        box.view = view
+        out.push(DxfLayer { name: "", color: b.theme.frame, canvas: box })
+    }
     let c = b.fresh()
     let on = only(run[0])
     for k in 0..run.len() {
@@ -107,12 +119,12 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
         on = on.with(only(layer))
         let clipped = b.clips(layer)
         if (contours || is_joined(layer)) && !clipped {
-            if ready.get_view(layer) is .Some(known) {
+            if b.is_webbed(layer) && !webs {} else if ready.get_view(layer) is .Some(known) {
                 for k in known.drew { b.drew[k] = true }
                 c.outlines(known.set)
             } else {
                 let set = b.everything(layer)?
-                c.outlines(if b.is_webbed(layer) { set } else { set.simplified() })
+                c.outlines(if b.is_webbed(layer) { set.fractured() } else { set.simplified() })
             }
             // Paste has the drill marks of the page alone, and so has a mask with a least width.
             if layer != F_PASTE && layer != B_PASTE && !b.is_webbed(layer) { b.hole_marks(mut c, layer) }
@@ -135,11 +147,14 @@ pub fn BoardPlot.dxf(mut b: BoardPlot, run: [u64], contours: bool, from_drill_or
 
 fn Canvas.outlines(mut c: Canvas, s: PolySet) { for poly in s.polys { for ring in poly { c.chain(ring.clone(), false, 0) } } }
 
-// Whether the second outline fills the first.
+// Whether the second outline fills the first, or a part of it: one that crosses itself has corners
+// where it does.
 fn fills(border: [P], ring: [P]) -> bool {
     let known: Set<(i64, i64)> = Set.new()
     for p in border { let _ = known.insert((p.x, p.y)) }
-    ring.all({ p => known.contains((p.x, p.y)) })
+    let shared: u64 = 0
+    for p in ring { if known.contains((p.x, p.y)) { shared += 1 } }
+    shared * 2 >= ring.len()
 }
 
 fn BoardPlot.fresh(b: BoardPlot) -> Canvas {
@@ -223,19 +238,21 @@ fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas) fails { Unsupp
             .Poly(pts) | .Chain(pts) => {
                 // A filled polygon with a pen is its border and its middle in one.
                 let solid = op.fill
-                if !solid && op.pen.width > 0 && i < from.ops.len() && from.ops[i].fill && from.ops[i].pen.width == 0 {
-                    if from.ops[i].shape is .Chain(ring) {
-                        if fills(pts, ring) {
-                            solid = true
-                            i += 1
-                        }
-                    }
+                while !op.fill && op.pen.width > 0 && i < from.ops.len() && from.ops[i].fill && from.ops[i].pen.width == 0 {
+                    let mine = false
+                    if from.ops[i].shape is .Chain(ring) { mine = fills(pts, ring) }
+                    if !mine { break }
+                    solid = true
+                    i += 1
                 }
                 if solid && op.pen.width > 0 {
-                    let whole = PolySet.new()
-                    whole.add(pts)
-                    for k in 0..pts.len() { if !is_at(pts[k], pts[(k + 1) % pts.len()]) { whole.oval(pts[k], pts[(k + 1) % pts.len()], op.pen.width, 5080, 0) } }
-                    c.outlines((move whole).simplified())
+                    let middle = PolySet.new()
+                    middle.add(pts)
+                    let border = PolySet.new()
+                    for k in 0..pts.len() { if !is_at(pts[k], pts[(k + 1) % pts.len()]) { border.oval(pts[k], pts[(k + 1) % pts.len()], op.pen.width, 5080, 0) } }
+                    // KiCad draws the first of what they make together, and no more.
+                    let whole = middle.with(.Union, border).fractured()
+                    if !whole.polys.is_empty() { c.chain(whole.polys[0][0].clone(), false, 0) }
                 } else { c.chain(pts.clone(), false, 0) }
             }
             .Trace(pts) => c.chain(pts.clone(), false, 0),
@@ -309,7 +326,17 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
         for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, b.error, 0) }
         return
     }
-    if kind == "table" || kind == "drill_chart" || kind == "dimension" || kind == "target" || kind == "barcode" {
+    if kind == "dimension" {
+        // Its lines before its text, and the ring of a leader as a disc.
+        let (art, _) = b.dimension_art(t.node)?
+        let width = if art.width > 0 { art.width } else { 200000 }
+        for l in art.lines { out.oval(spot_of(l.a), spot_of(l.b), width, b.error, 0) }
+        if art.ring is .Some(r) { out.circle(spot_of(r.0), high(1, r.1) + width / 2, b.error, 0) }
+        let words = b.d.kid(t.node, "gr_text")
+        if words != NO_PLACE { b.text_areas(words, b.dimension_text(t.node), NO_PLACE, layer, mut out)? }
+        return
+    }
+    if kind == "table" || kind == "drill_chart" || kind == "target" || kind == "barcode" {
         let c = Canvas.new(1000000.0)
         c.dash_ratio = b.dash_ratio
         c.gap_ratio = b.gap_ratio
@@ -365,6 +392,8 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
             let t = b.parts[k].shapes[x]
             if !t.on.has(layer) || b.parts[k].own.has(layer) { continue }
             b.drew[k] = true
+            // KiCad has no tables of parts among its outlines.
+            if b.d.name(t.node) == "table" { continue }
             b.item_areas(t, k, layer, mut out)?
             out.append(b.hatch_ink(t.node, t.on, k, false)?)
         }
@@ -402,17 +431,19 @@ fn BoardPlot.contours(mut b: BoardPlot, layer: u64) -> PolySet fails { Unsupport
 
 // The area of a pad, with the margins of solder mask and paste.
 fn BoardPlot.pad_areas(mut b: BoardPlot, k: u64, x: u64, layer: u64, mut out: PolySet) fails { Unsupported } {
-    if is_copper(layer) && !b.has_copper(k, x, layer)? { return }
     let i = b.parts[k].pads[x].node
+    // A round hole leaves an oval pad on copper here, whatever its size.
+    if is_copper(layer) && !b.has_copper(k, x, layer)? {
+        let f = b.face(i, layer)
+        if b.d.word(i, 1) != "np_thru_hole" || f.form != "oval" || b.hole(i).1 { return }
+        out.circle(b.parts[k].world(b.d.spot(i, "at")), f.size.x / 2, b.error, 16)
+        return
+    }
     let own = b.parts[k].node
     let f = b.face(i, layer)
     let form = f.form.clone()
     let mask = layer == F_MASK || layer == B_MASK
     let paste = (layer == F_PASTE || layer == B_PASTE) && b.parts[k].pads[x].on.copper()
-    if is_copper(layer) && (form == "circle" || form == "oval") && b.d.word(i, 1) == "np_thru_hole" {
-        let (hole, _) = b.hole(i)
-        if hole.x >= f.size.x && hole.y >= f.size.y { return }
-    }
     let by: i64 = 0
     let share = 0.0
     if mask && b.parts[k].pads[x].on.copper() {
@@ -459,7 +490,7 @@ fn BoardPlot.via_here(mut b: BoardPlot, i: u64, layer: u64) -> i64 fails { Unsup
 
 // A slot as its two sides and two ends.
 fn Canvas.slot(mut c: Canvas, at: P, size: P, angle: f64) {
-    let by = if size.x > size.y { angle + 90.0 } else { angle }
+    let by = full_turn(angle) + (if size.x > size.y { 90.0 } else { 0.0 })
     let w = low(size.x, size.y) / 2
     let r = w.to_f64()
     let half = (high(size.x, size.y) - low(size.x, size.y)) / 2
@@ -470,6 +501,14 @@ fn Canvas.slot(mut c: Canvas, at: P, size: P, angle: f64) {
     c.arc(real(q[2]), r, -by, 180.0, false, 0)
     c.line(q[3], q[4])
     c.arc(real(q[5]), r, -by, -180.0, false, 0)
+}
+
+// An angle from 0 up to 360, as KiCad keeps the angle of a pad.
+fn full_turn(angle: f64) -> f64 {
+    let out = angle
+    while out < 0.0 { out += 360.0 }
+    while out >= 360.0 { out -= 360.0 }
+    out
 }
 
 // The holes KiCad marks with the joined outlines of a layer: round ones as they are about the

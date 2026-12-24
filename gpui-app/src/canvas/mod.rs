@@ -87,7 +87,8 @@ pub mod class {
 pub enum Shape {
     Line(XY, XY, f64),
     Circle(XY, f64, f64),
-    Polygon(Vec<XY>, f64),
+    /// Closed polygon or filled region. Scenes share the vertices across edits.
+    Polygon(Arc<[XY]>, f64),
     Text(XY, String, f64, f64),
     /// Letters as lines for a round pen of this width, their height, and the words. Scenes share the
     /// lines, as an edit leaves most texts alone.

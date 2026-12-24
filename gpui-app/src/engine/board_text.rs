@@ -189,7 +189,7 @@ impl Doc {
         }
         let pen = self.pen(p);
         let letters = |lines: Vec<Vec<XY>>, cut| if outlined {
-            lines.into_iter().map(|l| (Shape::Polygon(l, 0.), cut)).collect()
+            lines.into_iter().map(|l| (Shape::Polygon(l.into(), 0.), cut)).collect()
         } else {
             vec![(Shape::Strokes(lines.into(), pen, mm(p.y1), text.to_owned()), cut)]
         };
@@ -206,7 +206,7 @@ impl Doc {
         }
         let [l, t, r, b] = [area[0] - margin, area[1] - margin, area[2] + margin, area[3] + margin];
         let plate = [[l, t], [r, t], [r, b], [l, b]].map(|[u, v]| [u * c + v * s, v * c - u * s]);
-        let mut shapes = vec![(Shape::Polygon(plate.to_vec(), 0.), false)];
+        let mut shapes = vec![(Shape::Polygon(plate.into(), 0.), false)];
         shapes.extend(letters(lines, true));
         Ok(shapes)
     }

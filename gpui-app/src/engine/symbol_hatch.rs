@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn hatches_share_origin_and_clip_to_a_concave_outline() {
         let s = Shape::Polygon(
-            vec![
+            [
                 [0., 0.],
                 [8., 0.],
                 [8., 8.],
@@ -98,7 +98,8 @@ mod tests {
                 [3., 1.],
                 [3., 8.],
                 [0., 8.],
-            ],
+            ]
+            .into(),
             0.1,
         );
         let lines = Pattern::Cross.lines(&s, 42);

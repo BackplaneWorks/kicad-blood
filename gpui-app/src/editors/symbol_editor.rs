@@ -246,7 +246,7 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool) {
                                     if let Shape::Line(_, b, _) = lines.last().unwrap().shape {
                                         pts.push(b);
                                     }
-                                    polygon = Shape::Polygon(pts, w);
+                                    polygon = Shape::Polygon(pts.into(), w);
                                     &polygon
                                 }
                                 _ => continue,

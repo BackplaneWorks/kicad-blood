@@ -97,6 +97,8 @@ priv struct Placed {
     pads: PadChoice = PadChoice {}
     /// Names of the fields that show their name with their text.
     named_fields: Vec<str> = []
+    /// The project and sheet path of each of its uses.
+    uses: Vec<(str, str)> = []
 }
 
 priv struct Group { name: str, id: str, lib_id: str, members: Vec<str> }
@@ -236,6 +238,7 @@ priv fn read_placed(f: Sheetfile, list: u64) -> Placed {
         for project in f.args(all) {
             for path in f.args(project) {
                 if !f.is(path, "path") { continue }
+                p.uses.push((f.arg(project, 0), f.arg(path, 0)))
                 for v in f.args(path) {
                     if f.is(v, "variant") { p.changes.push(read_change(f, v, f.arg(path, 0))) }
                 }
@@ -360,19 +363,35 @@ priv fn area_classes(facts: FileFacts, x: i64, y: i64) -> Vec<str> {
     out
 }
 
+/// The first library symbol of a sheet file, under another name.
+fn symbol_as(src: str, name: str) -> str {
+    let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return "" } }
+    let f = Sheetfile { src: src.clone(), nodes }
+    for l in f.args(0) {
+        if !f.is(l, "lib_symbols") { continue }
+        for k in f.args(l) {
+            let at = f.args(k)
+            if !f.is(k, "symbol") || at.is_empty() { continue }
+            return "${src[f.nodes[k].start..f.nodes[at[0]].start]}${kicad_sexpr.quote(name)}${src[f.nodes[at[0]].end..f.nodes[k].end]}"
+        }
+    }
+    ""
+}
+
 /// The text of a sheet file with what a variant changes in the use at `path` written into its symbols and sheets.
-priv fn edited_sheet(mut v: Variants, src: str, facts: FileFacts, name: str, path: str) -> str needs { std.sys.Fs } {
+priv fn edited_sheet(mut v: Variants, src: str, facts: FileFacts, name: str, path: str, drawn: bool = false) -> str needs { std.sys.Fs } {
     let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return src.clone() } }
     let f = Sheetfile { src: src.clone(), nodes }
     // place, end, new text
     let edits: Vec<(u64, u64, str)> = []
+    let added: Set<str> = Set.new()
     for i in f.args(0) {
         let sheet = f.is(i, "sheet")
         if !sheet && !f.is(i, "symbol") { continue }
         let id = f.value(i, "uuid")
         let p = Placed { copy: "" }
         if sheet { if facts.sheets.lookup(id) is .Some(s) { p = s.flags } } else if facts.placed.lookup(id) is .Some(s) { p = s }
-        let .Some(c) = change_of(p.changes, name, path) else { continue }
+        let .Some(c) = change_of(p.changes, name, v.use_of(p, path)) else { continue }
         let (own, new) = both_flags(p, .Some(c.clone()))
         let words = ["dnp", "in_bom", "on_board", "exclude_from_sim", "in_pos_files"]
         for k in 0..words.len() {
@@ -387,7 +406,21 @@ priv fn edited_sheet(mut v: Variants, src: str, facts: FileFacts, name: str, pat
         let fields = c.fields.clone()
         if !c.other.is_empty() && c.other != f.value(i, "lib_id") {
             // The first text of a name counts.
-            if other_symbol(mut v, facts, c.other) is .Some(o) { for g in other_fields(o) { fields.push(g.clone()) } }
+            if other_symbol(mut v, facts, c.other) is .Some(o) {
+                for g in other_fields(o) { fields.push(g.clone()) }
+                // A drawing shows the other symbol itself.
+                if drawn {
+                    for word in ["lib_id", "lib_name"] {
+                        if kicad_sexpr.child(f.src, f.nodes, i, word) is .Some(at) { edits.push((f.nodes[at].start, f.nodes[at].end, if word == "lib_id" { "(lib_id ${kicad_sexpr.quote(c.other)})" } else { "" })) }
+                    }
+                    if facts.copies.lookup(c.other).is_none() && !added.contains(c.other) {
+                        added.insert(c.other.clone())
+                        if v.shapes.lookup(c.other) is .Some(body) {
+                            if kicad_sexpr.child(f.src, f.nodes, 0, "lib_symbols") is .Some(at) { edits.push((f.nodes[at].end - 1, f.nodes[at].end - 1, " $body")) }
+                        }
+                    }
+                }
+            }
         }
         for k in f.args(i) {
             if !f.is(k, "property") { continue }

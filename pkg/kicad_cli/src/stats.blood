@@ -7,6 +7,7 @@ pub struct StatsOptions {
     pub exclude_footprints_without_pads: bool = false
     pub subtract_holes_from_board: bool = false
     pub subtract_holes_from_copper: bool = false
+    pub default_clearance_nm: i64 = 200_000
 }
 
 pub struct DrillRow {
@@ -383,7 +384,7 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
             for ring in r.rings { b_crtyd.add(geom_ring_to_plot(ring)) }
         }
     }
-    let default_clr: i64 = 200_000
+    let default_clr: i64 = opts.default_clearance_nm
     for i in 0..b.items.len() {
         let it = b.items[i]
         if it.kind != .Pad { continue }
@@ -691,6 +692,41 @@ pub fn format_report(d: StatsData, names: [str], project: str, board_name: str, 
     o.into_str_lossy()
 }
 
+@derive(std.Json)
+priv struct ProClass {
+    name: str = ""
+    clearance: f64 = -1.0
+}
+
+@derive(std.Json)
+priv struct ProNetSettings {
+    classes: Vec<ProClass> = []
+}
+
+@derive(std.Json)
+priv struct ProFile {
+    net_settings: ProNetSettings = ProNetSettings {}
+}
+
+priv fn default_netclass_clearance(pcb_path: str) -> i64 needs { std.sys.Fs } {
+    let pro_path = if pcb_path.ends_with(".kicad_pcb") {
+        "${pcb_path[0..pcb_path.len() - 10]}.kicad_pro"
+    } else {
+        "$pcb_path.kicad_pro"
+    }
+    let raw = std.sys.Fs.read_text(pro_path) catch { _ => return 200_000 }
+    let pf = std.json.decode<ProFile>(raw) catch { _ => return 200_000 }
+    let fallback: i64 = 200_000
+    for idx in 0..pf.net_settings.classes.len() {
+        let cls = pf.net_settings.classes[idx]
+        if cls.clearance < 0.0 { continue }
+        let clr_nm = (cls.clearance * 1_000_000.0 + 0.5).to_i64()
+        if idx == 0 { fallback = clr_nm }
+        if cls.name == "Default" { return clr_nm }
+    }
+    fallback
+}
+
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
     let out_path = ""
     let input_path = ""
@@ -735,6 +771,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let dest = if !out_path.is_empty() { out_path } else if opts.json { "$stem-stats.json" } else { "$stem-stats.txt" }
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Failed to read $input_path"); return 1 } }
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    opts.default_clearance_nm = default_netclass_clearance(input_path)
     let plot_opt: Option<kicad_plot.BoardPlot> = try { Option.Some(kicad_cli.plot.gerber_board(input_path)?) } catch { _ => Option.None }
     let data = compute(b, plot_opt, opts)
     let text = if opts.json { format_json(data, b.names, stem, stem, opts.inches) } else { format_report(data, b.names, stem, stem, opts.inches) }

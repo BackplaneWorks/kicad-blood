@@ -1,0 +1,375 @@
+/// Native `pcb export vrml` (VRML 2.0 `.wrl` board and 3D component assembly exporter).
+namespace kicad_cli.models3d_glb
+
+priv fn vrml_unit_scale(units: str) -> Option<f64> {
+    match units {
+        "mm" => .Some(1.0),
+        "m" => .Some(0.001),
+        "in" => .Some(1.0 / 25.4),
+        "tenths" => .Some(1.0 / 2.54),
+        _ => .None,
+    }
+}
+
+priv fn parse_user_origin_nm(spec: str) -> Option<(i64, i64)> {
+    let s = spec.trim()
+    if s.is_empty() { return .Some((0, 0)) }
+    let mul: f64 = 1_000_000.0
+    if s.ends_with("inch") {
+        mul = 25_400_000.0
+        s = s[0..s.len() - 4].trim()
+    } else if s.ends_with("in") {
+        mul = 25_400_000.0
+        s = s[0..s.len() - 2].trim()
+    } else if s.ends_with("mm") {
+        mul = 1_000_000.0
+        s = s[0..s.len() - 2].trim()
+    }
+    let sep = (try s.find("x")).ok() ?? ((try s.find("X")).ok() ?? ((try s.find(",")).ok() ?? return .None))
+    let xs = s[0..sep].trim()
+    let ys = s[sep + 1..s.len()].trim()
+    let xv = std.num.parse_f64(xs) catch { _ => return .None }
+    let yv = std.num.parse_f64(ys) catch { _ => return .None }
+    let ox = if xv * mul >= 0.0 { (xv * mul + 0.5).floor().to_i64() } else { -((-xv * mul + 0.5).floor().to_i64()) }
+    let oy = if yv * mul >= 0.0 { (yv * mul + 0.5).floor().to_i64() } else { -((-yv * mul + 0.5).floor().to_i64()) }
+    .Some((ox, oy))
+}
+
+priv fn fmt_vrml_f(v: f64) -> str {
+    let x = if v.abs() < 1e-9 { 0.0 } else { v }
+    let neg = x < 0.0
+    let a = if neg { -x } else { x }
+    let scaled = (a * 1_000_000.0 + 0.5).floor().to_i64()
+    if scaled == 0 { return "0" }
+    let whole = scaled / 1_000_000
+    let frac = scaled % 1_000_000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "${sign}${whole}" }
+    let fs = "${1_000_000 + frac}"
+    let end: u64 = 7
+    while end > 1 && fs.byte(end - 1) == '0' { end -= 1 }
+    "${sign}${whole}.${fs[1..end]}"
+}
+
+priv fn clamp01(v: f32) -> f64 {
+    let f = v.to_f64()
+    if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+priv fn write_prim_shape(
+    mut out: std.bytes.Bytes,
+    pr: GlbPrim,
+    mat: [f64],
+    unit_scale: f64,
+    shape_id: u64
+) {
+    if pr.lines || pr.indices.len() < 3 || pr.positions.len() < 9 { return }
+    let nverts = pr.positions.len() / 3
+    let r = fmt_vrml_f(clamp01(pr.r))
+    let g = fmt_vrml_f(clamp01(pr.g))
+    let b = fmt_vrml_f(clamp01(pr.b))
+    out.push_str("  DEF SHAPE_${shape_id} Shape {\n")
+    out.push_str("    appearance Appearance {\n")
+    out.push_str("      material Material {\n")
+    out.push_str("        ambientIntensity 0.2\n")
+    out.push_str("        diffuseColor ${r} ${g} ${b}\n")
+    out.push_str("        emissiveColor 0 0 0\n")
+    out.push_str("        shininess 0.1\n")
+    out.push_str("        specularColor 0.12 0.12 0.12\n")
+    out.push_str("        transparency 0\n")
+    out.push_str("      }\n")
+    out.push_str("    }\n")
+    out.push_str("    geometry IndexedFaceSet {\n")
+    out.push_str("      solid FALSE\n")
+    out.push_str("      coord Coordinate {\n")
+    out.push_str("        point [\n")
+    for vi in 0..nverts {
+        let p = placed(pr.positions.view_of(), vi.to_u32(), mat)
+        let sx = fmt_vrml_f(p.x * unit_scale)
+        let sy = fmt_vrml_f(p.y * unit_scale)
+        let sz = fmt_vrml_f(p.z * unit_scale)
+        out.push_str("          ${sx} ${sy} ${sz}")
+        if vi + 1 < nverts { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("        ]\n")
+    out.push_str("      }\n")
+    out.push_str("      coordIndex [\n")
+    let i: u64 = 0
+    while i + 2 < pr.indices.len() {
+        let a = pr.indices[i]
+        let b_idx = pr.indices[i + 1]
+        let c = pr.indices[i + 2]
+        out.push_str("        ${a}, ${b_idx}, ${c}, -1")
+        i += 3
+        if i + 2 < pr.indices.len() { out.push_str(",\n") } else { out.push_str("\n") }
+    }
+    out.push_str("      ]\n")
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+}
+
+priv fn pack_vrml(
+    meshes: [Vec<GlbPrim>],
+    nodes: [(str, u64, Vec<f64>)],
+    unit_scale: f64
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    out.push_str("#VRML V2.0 utf8\n")
+    out.push_str("Transform {\n")
+    out.push_str("  children [\n")
+    let shape_id: u64 = 1
+    for node in nodes {
+        for pr in meshes[node.1] {
+            if pr.lines || pr.indices.len() < 3 { continue }
+            write_prim_shape(mut out, pr, node.2.view_of(), unit_scale, shape_id)
+            shape_id += 1
+        }
+    }
+    out.push_str("  ]\n")
+    out.push_str("}\n")
+    move out
+}
+
+pub fn export_vrml_assembly(
+    board_prim: Option<GlbPrim>,
+    pcb_text: str,
+    board_dir: str,
+    ox_nm: i64,
+    oy_nm: i64,
+    no_dnp: bool,
+    selection: Selection,
+    unit_scale: f64
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let ox_mm = ox_nm.to_f64() / 1_000_000.0
+    let oy_mm = oy_nm.to_f64() / 1_000_000.0
+    let req = pcbnew.models3d.Resolve3DRequest {
+        pcb: pcb_text.clone(),
+        board_dir: board_dir.clone(),
+        env: default_env(),
+        include_dnp: !no_dnp,
+        include_hidden: false,
+        substitute_step: false,
+        origin_x_mm: ox_mm,
+        origin_y_mm: oy_mm,
+    }
+    let asm = pcbnew.models3d.resolve_board_3d(req)
+    let meshes: Vec<Vec<GlbPrim>> = []
+    let nodes: Vec<(str, u64, Vec<f64>)> = []
+    if board_prim is .Some(bp) {
+        meshes.push([bp.clone()])
+        nodes.push(("PCB", 0, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    }
+    let mesh_cache: Map<str, u64> = Map.new()
+    let helper = step_helper()
+    let embedded = embedded_index(pcb_text)
+    let jobs: Vec<u64> = []
+    for i in 0..asm.placements.len() {
+        let p = asm.placements[i]
+        if !selected(selection, p) { continue }
+        if !p.file_exists { continue }
+        let cache_key = if !p.resolved_path.is_empty() { p.resolved_path.clone() } else { "proxy:${p.fpid}" }
+        let mesh_id: u64 = 0
+        if mesh_cache.lookup(cache_key) is .Some(existing) {
+            mesh_id = existing
+        } else {
+            mesh_id = meshes.len() + jobs.len()
+            jobs.push(i)
+            mesh_cache.insert(cache_key, mesh_id)
+        }
+        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
+        nodes.push((name, mesh_id, move gmat))
+    }
+
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let seed = std.sys.Fs.temp_seed("vrml")
+    let dir = kicad_cli.paths.join(tmp, "blood-vrml-${seed.0}-${seed.1}")
+    let ready = jobs.len() > 1 && !helper.is_empty() && (try std.sys.Fs.create_dir_mode(dir, 448)).is_ok()
+    let base: u64 = 0
+    while base < jobs.len() {
+        let paths: Vec<str> = []
+        let states: Vec<MeshStatus> = []
+        while paths.len() < 4 && base + paths.len() < jobs.len() {
+            let p = asm.placements[jobs[base + paths.len()]]
+            let step = if p.step_path.is_empty() { p.resolved_path.clone() } else { p.step_path.clone() }
+            let lower = step.lower()
+            if ready && !p.resolved_path.is_empty() && !step.starts_with("kicad-embed://") && (lower.ends_with(".step") || lower.ends_with(".stp")) {
+                paths.push(move step)
+            } else { paths.push("") }
+            states.push(.Unstarted)
+        }
+        mesh_batch(helper, paths.view_of(), "$dir/$base", 0, mut states, true)
+        let legacy: Vec<str> = []
+        let retry = false
+        for j in 0..paths.len() {
+            if states[j] is .RetryLegacy {
+                legacy.push(paths[j].clone())
+                states[j] = .Unstarted
+                retry = true
+            } else { legacy.push("") }
+        }
+        if retry { mesh_batch(helper, legacy.view_of(), "$dir/$base", 0, mut states, false) }
+        for j in 0..paths.len() {
+            let p = asm.placements[jobs[base + j]]
+            let prims: Vec<GlbPrim> = []
+            if !p.resolved_path.is_empty() {
+                let step = if !p.step_path.is_empty() { p.step_path.clone() } else { p.resolved_path.clone() }
+                let lower = step.lower()
+                if states[j] is .Ready {
+                    if (try std.sys.Fs.read("$dir/$base-$j.glb")).ok() is .Some(raw) {
+                        prims = step_prims(raw.view_of())
+                    }
+                    std.sys.Fs.remove_tree("$dir/$base-$j.glb") ?? ()
+                } else if states[j] is .Unstarted && !helper.is_empty() && (lower.ends_with(".step") || lower.ends_with(".stp")) {
+                    let (start, end) = embedded.lookup(step) ?? (0, 0)
+                    prims = mesh_step(helper, step, pcb_text[start..end])
+                }
+                if prims.is_empty() && (lower.ends_with(".wrl") || lower.ends_with(".vrml")) {
+                    if (try std.sys.Fs.read_text(p.resolved_path)).ok() is .Some(wrl_text) {
+                        prims = parse_wrl_prims(wrl_text)
+                    }
+                }
+                if prims.is_empty() && try_sibling_wrl(p.resolved_path) is .Some(wrl_path) {
+                    if (try std.sys.Fs.read_text(wrl_path)).ok() is .Some(wrl_text) {
+                        prims = parse_wrl_prims(wrl_text)
+                    }
+                }
+            }
+            meshes.push(move prims)
+        }
+        base += paths.len()
+    }
+    if ready { std.sys.Fs.remove_tree(dir) ?? () }
+    pack_vrml(meshes.view_of(), nodes.view_of(), unit_scale)
+}
+
+pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let out_path = ""
+    let board_path = ""
+    let units = "in"
+    let user_origin = ""
+    let models_dir = ""
+    let variant = ""
+    let no_dnp = false
+    let no_unspecified = false
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = kicad_cli.paths.portable(args[i + 1])
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = kicad_cli.paths.portable(a[9..a.len()].clone())
+            i += 1
+        } else if a == "-f" || a == "--force" || a == "--models-relative" {
+            i += 1
+        } else if a == "--no-dnp" {
+            no_dnp = true
+            i += 1
+        } else if a == "--no-unspecified" {
+            no_unspecified = true
+            i += 1
+        } else if a == "--units" && i + 1 < args.len() {
+            units = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--units=") {
+            units = a[8..a.len()].clone()
+            i += 1
+        } else if a == "--user-origin" && i + 1 < args.len() {
+            user_origin = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--user-origin=") {
+            user_origin = a[14..a.len()].clone()
+            i += 1
+        } else if a == "--models-dir" && i + 1 < args.len() {
+            models_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--models-dir=") {
+            models_dir = a[13..a.len()].clone()
+            i += 1
+        } else if a == "--variant" && i + 1 < args.len() {
+            variant = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--variant=") {
+            variant = a[10..a.len()].clone()
+            i += 1
+        } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
+            i += 2
+        } else if a.starts_with("--define-var=") {
+            i += 1
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("Unknown option '${a}'")
+            return 2
+        } else {
+            board_path = kicad_cli.paths.portable(a)
+            i += 1
+        }
+    }
+    if !models_dir.is_empty() || !variant.is_empty() {
+        return 254
+    }
+    let .Some(unit_scale) = vrml_unit_scale(units) else {
+        std.sys.Stdio.eprintln("Invalid VRML units '${units}'")
+        return 2
+    }
+    let .Some((ox_nm, oy_nm)) = parse_user_origin_nm(user_origin) else {
+        std.sys.Stdio.eprintln("Invalid user origin '${user_origin}'")
+        return 2
+    }
+    if board_path.is_empty() {
+        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
+        return 2
+    }
+    let leaf = kicad_cli.paths.leaf(board_path)
+    if out_path.is_empty() {
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+        out_path = "${stem}.wrl"
+    }
+    let src = std.sys.Fs.read_text(board_path) catch { _ => {
+        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
+        return 2
+    } }
+    let (board, _) = kicad_cli.model.checked_board_with_nodes(src, leaf, false, kicad_cli.model.Settled {}, true) catch { _ => {
+        std.sys.Stdio.eprintln("Failed to parse board '${board_path}'")
+        return 2
+    } }
+    prepare_body(mut board)
+    let selection = Selection {}
+    if no_unspecified {
+        for fp in board.footprints {
+            if !fp.smd && !fp.through_hole {
+                selection.excluded.insert(if fp.uuid.is_empty() { fp.refdes.clone() } else { fp.uuid.clone() })
+            }
+        }
+    }
+    let board_prim = kicad_cli.mesh3d.board_body_prim_opts(board, ox_nm, oy_nm, false)
+    let board_dir = kicad_cli.paths.parent(board_path)
+    if board_dir.is_empty() { board_dir = "." }
+    let wrl = export_vrml_assembly(board_prim, src, board_dir, ox_nm, oy_nm, no_dnp, selection, unit_scale)
+    let wrl_str = std.bytes.to_str(wrl.view_of()) ?? ""
+    if !kicad_cli.paths.write_export(out_path, wrl_str) {
+        std.sys.Stdio.eprintln("Failed to write VRML file '${out_path}'")
+        return 2
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("Successfully exported VRML to ${out_path}\n")) ?? ()
+    0
+}
+
+test "vrml unit scale, origin parser, and minimal mesh" {
+    assert vrml_unit_scale("mm") == .Some(1.0)
+    assert vrml_unit_scale("m") == .Some(0.001)
+    assert vrml_unit_scale("in").is_some()
+    assert vrml_unit_scale("tenths").is_some()
+    assert vrml_unit_scale("km").is_none()
+    assert parse_user_origin_nm("") == .Some((0, 0))
+    assert parse_user_origin_nm("25.4x50.8mm") == .Some((25_400_000, 50_800_000))
+    assert parse_user_origin_nm("1x2in") == .Some((25_400_000, 50_800_000))
+    let prim = make_proxy_box_prim(10.0, 20.0, 2.0, "U1")
+    let ident: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let wrl = pack_vrml([[prim]], [("U1", 0, ident)], 1.0)
+    let text = std.bytes.to_str(wrl.view_of()) ?? ""
+    assert text.starts_with("#VRML V2.0 utf8\n")
+    assert text.contains("IndexedFaceSet")
+    assert text.contains("diffuseColor")
+    assert text.contains("coordIndex")
+}
