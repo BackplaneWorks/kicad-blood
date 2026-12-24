@@ -290,3 +290,20 @@ fn a_whole_board_is_turned_over() {
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == before);
 }
+
+/// Every item is locked, for KiCad to read from KICAD_TEST_OUT: it refuses a lock in the wrong place.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+fn locks_on_a_real_board() {
+    let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+    let mut doc = Document::open(&env("KICAD_TEST_BOARD")).unwrap();
+    let before = doc.text().unwrap();
+    let free: Vec<u64> = doc.lines().unwrap().iter().filter(|l| !l.locked).map(|l| l.id).collect();
+    let changes = |value: &str| free.iter().map(|id| (*id, "Locked".to_owned(), value.to_owned())).collect();
+    doc.apply(&Edit::SetProperties { changes: changes("yes") }).unwrap();
+    assert!(doc.lines().unwrap().iter().all(|l| l.locked));
+    println!("result: {} items locked", free.len());
+    std::fs::write(env("KICAD_TEST_OUT").join("locked.kicad_pcb"), doc.text().unwrap()).unwrap();
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == before);
+}
