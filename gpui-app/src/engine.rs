@@ -945,7 +945,7 @@ pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
 pub use blood::connection::Reach;
-pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members};
+pub(crate) use blood::{clipboard::references, change_symbol::{outdated, used}, placement::{library_footprints, library_symbols}, sheet_nets::members, instances::reference};
 pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 

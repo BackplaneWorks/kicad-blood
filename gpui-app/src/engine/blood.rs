@@ -42,7 +42,7 @@ mod groups;
 #[path = "clipboard.rs"]
 pub(crate) mod clipboard;
 #[path = "instances.rs"]
-mod instances;
+pub(crate) mod instances;
 #[path = "sheet_nets.rs"]
 pub(crate) mod sheet_nets;
 pub use nets::NetRow;
