@@ -47,6 +47,27 @@ priv fn field(s: str, ns: [kicad_sexpr.Node], parent: u64, key: str) -> str {
     atom(s, ns[i+2])
 }
 
+/// The id given to the zone that has `before` others in front of it in the file, if the file has none for it.
+/// KiCad makes up a new one on each load; here the board and its text have to agree.
+pub fn made_id(before: u64) -> str {
+    let n = "$before"
+    while n.len() < 12 { n = "0$n" }
+    "5a4f4e45-0000-4000-8000-$n"
+}
+
+/// Until KiCad 8 the ids were called tstamp.
+priv fn item_id(s: str, ns: [kicad_sexpr.Node], zone: u64) -> str {
+    let id = field(s, ns, zone, "uuid")
+    if id.is_empty() { field(s, ns, zone, "tstamp") } else { id }
+}
+
+/// Before KiCad 6 a pour did not tell its layer: a zone had only one.
+priv fn pour_on(s: str, ns: [kicad_sexpr.Node], zone: u64, i: u64, layer: str) -> bool {
+    if !matches(s, ns, i, "filled_polygon") { return false }
+    let own = field(s, ns, i, "layer")
+    own == layer || (own.is_empty() && kicad_sexpr.child(s, ns, i, "layer").is_none() && field(s, ns, zone, "layer") == layer)
+}
+
 priv fn matches(s: str, ns: [kicad_sexpr.Node], i: u64, name: str) -> bool {
     ns[i].list && i + 1 < ns[i].after && s[ns[i+1].start..ns[i+1].end] == name
 }
@@ -103,7 +124,7 @@ priv fn record(s: str, ns: [kicad_sexpr.Node], z: u64, layer: str) -> Record fai
             let index = outline.len()
             outline.push(points(s, ns, i, index, mut sweeps)?)
         }
-        if matches(s, ns, i, "filled_polygon") && field(s, ns, i, "layer") == layer {
+        if pour_on(s, ns, z, i, layer) {
             pours.push(Pour { points: points(s, ns, i, 0, mut sweeps)?, island: field(s, ns, i, "island") == "yes" })
         }
         i = ns[i].after
@@ -122,7 +143,7 @@ priv fn record(s: str, ns: [kicad_sexpr.Node], z: u64, layer: str) -> Record fai
     }
     let net = field(s, ns, z, "net_name")
     if net.is_empty() { net = field(s, ns, z, "net") }
-    Record { uuid: field(s, ns, z, "uuid"), net: move net, layer: layer.clone(),
+    Record { uuid: item_id(s, ns, z), net: move net, layer: layer.clone(),
              outline: move outline, sweeps: move sweeps, pours: move pours, minimum: nm(field(s, ns, z, "min_thickness")) ?? 0,
              clearance, priority: std.num.parse_i64(field(s, ns, z, "priority")) ?? 0,
              keepout: kicad_sexpr.child(s, ns, z, "keepout").is_some(),
@@ -365,21 +386,23 @@ priv fn mm(value: i64) -> str {
 /// Prepare one replacement item for a caller's UUID/sequence-checked atomic
 /// document transaction. Only the selected layer's cached pours may change.
 /// Input is already fractured KiCad contours, never unbridged hole rings.
+/// A zone without an id takes `uuid`.
 pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { kicad_sexpr.Bad } {
     let ns = kicad_sexpr.parse(zone)?
+    let known = if ns.is_empty() { "" } else { item_id(zone, ns, 0) }
     if ns[0].after != ns.len() || !matches(zone, ns, 0, "zone") ||
-        uuid.is_empty() || field(zone, ns, 0, "uuid") != uuid ||
+        uuid.is_empty() || (!known.is_empty() && known.lower() != uuid.lower()) ||
         kicad_sexpr.child(zone, ns, 0, "keepout").is_some() ||
-        !layer.ends_with(".Cu") || layer.contains("\"") || layer.contains("\\") ||
+        !layer.contains(".") || layer.contains("&") || layer.contains("\"") || layer.contains("\\") ||
         layer.contains("\n") || layer.contains("\r") || layer.contains("*") ||
         !on_layer(zone, ns, 0, layer) { fail kicad_sexpr.Bad { at: 0 } }
     let old = record(zone, ns, 0, layer)?
-    if old.pours == pours { return zone.clone() }
+    if old.pours == pours && !known.is_empty() { return zone.clone() }
     let out = ""
     let cursor: u64 = 0
     let i: u64 = 2
     while i < ns[0].after {
-        if matches(zone, ns, i, "filled_polygon") && field(zone, ns, i, "layer") == layer {
+        if pour_on(zone, ns, 0, i, layer) {
             out.push(zone[cursor..ns[i].start])
             cursor = ns[i].end
         }
@@ -387,6 +410,7 @@ pub fn patch(zone: str, uuid: str, layer: str, pours: Vec<Pour>) -> str fails { 
     }
     let close = ns[0].end - 1
     out.push(zone[cursor..close])
+    if known.is_empty() { out.push("\n (uuid ${kicad_sexpr.quote(uuid)})") }
     for pour in pours {
         if pour.points.len() < 3 { fail kicad_sexpr.Bad { at: close } }
         out.push("\n (filled_polygon (layer \"$layer\")")
@@ -461,36 +485,10 @@ pub fn via_drop(net: str, layer: str, outline: [pcbnew.polygon.Point], fill: [pc
 /// The board's text with what `zone_board.refill_rebuilt` answers for it: the pours of its zones
 /// and its teardrops, with their openings in the mask, in place of the old ones.
 pub fn rebuilt(before: str, b: pcbnew.board.Board, r: pcbnew.zone_board.Rebuilt) -> str fails { kicad_sexpr.Bad } {
-    let source = write_rings(before, r.rings)?
-    let ns = kicad_sexpr.parse(source)?
-    let of: Map<str, Vec<u64>> = Map.new()
-    for k in 0..r.fills.len() {
-        let id = r.fills[k].uuid.lower()
-        let rows = of.lookup(id) ?? []
-        rows.push(k)
-        of.insert(id, move rows)
-    }
-    let out = std.bytes.Bytes.with_capacity(source.len())
-    let cursor: u64 = 0
-    let i: u64 = 2
-    while i < ns[0].after {
-        if matches(source, ns, i, "zone") {
-            let zone = source[ns[i].start..ns[i].end].clone()
-            let id = field(source, ns, i, "uuid")
-            if is_drop(source, ns, i) {
-                out.push_str(source[cursor..ns[i].start].trim_end())
-                cursor = ns[i].end
-            } else if of.lookup(id.lower()) is .Some(rows) {
-                for k in rows { zone = patch(zone, id, r.fills[k].layer_name, r.fills[k].pours)? }
-                out.push_str(source[cursor..ns[i].start])
-                out.push_str(zone)
-                cursor = ns[i].end
-            }
-        }
-        i = ns[i].after
-    }
-    let close = ns[0].end - 1
-    out.push_str(source[cursor..close].trim_end())
+    let text = poured(write_rings(before, r.rings)?, r.fills, true)?
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let close = text.trim_end().len() - 1
+    out.push_str(text[0..close].trim_end())
     for d in r.drops {
         let one = d.drop
         out.push_str("\n\t${drop_text(b.nets[one.net].name, pcbnew.board.layer_name(one.layer), one, d.pours)}")
@@ -502,6 +500,84 @@ pub fn rebuilt(before: str, b: pcbnew.board.Board, r: pcbnew.zone_board.Rebuilt)
         }
     }
     out.push_str("\n)\n")
+    out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
+}
+
+/// The board's text with the pours of a refill in its zones, in place of the old ones.
+pub fn with_fills(source: str, fills: [pcbnew.zone_board.ZoneFillResult]) -> str fails { kicad_sexpr.Bad } {
+    poured(source, fills, false)?
+}
+
+/// Copper layers that a board from before 20200922 calls by names of its own, with KiCad's names for them.
+priv fn own_names(s: str, ns: [kicad_sexpr.Node]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if (std.num.parse_i64(field(s, ns, 0, "version")) ?? 0) >= 20200922 { return out }
+    let .Some(table) = kicad_sexpr.child(s, ns, 0, "layers") else { return out }
+    let copper: Vec<str> = []
+    let i = table + 2
+    while i < ns[table].after {
+        if !ns[i].list || i + 3 >= ns[i].after || atom(s, ns[i+3]) == "user" { break }
+        copper.push(atom(s, ns[i+2]))
+        i = ns[i].after
+    }
+    // The place in the list counts, not the number.
+    for k in 0..copper.len() {
+        let name = if k == 0 { "F.Cu" } else if k + 1 == copper.len() { "B.Cu" } else { "In$k.Cu" }
+        if !copper[k].ends_with(".Cu") { out.insert(copper[k].clone(), name) }
+    }
+    out
+}
+
+/// The zone with its layer called as KiCad calls it.
+priv fn known_layer(zone: str, names: Map<str, str>) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(zone)?
+    let .Some(name) = names.lookup(field(zone, ns, 0, "layer")) else { return zone.clone() }
+    let .Some(i) = kicad_sexpr.child(zone, ns, 0, "layer") else { return zone.clone() }
+    "${zone[0..ns[i+2].start]}$name${zone[ns[i+2].end..zone.len()]}"
+}
+
+priv fn poured(source: str, fills: [pcbnew.zone_board.ZoneFillResult], drop_teardrops: bool) -> str fails { kicad_sexpr.Bad } {
+    let ns = kicad_sexpr.parse(source)?
+    if ns.is_empty() { return source.clone() }
+    let names = own_names(source, ns)
+    let of: Map<str, Vec<u64>> = Map.new()
+    for k in 0..fills.len() {
+        let id = fills[k].uuid.lower()
+        let rows = of.lookup(id) ?? []
+        rows.push(k)
+        of.insert(id, move rows)
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let cursor: u64 = 0
+    let seen: u64 = 0
+    let i: u64 = 2
+    while i < ns[0].after {
+        if matches(source, ns, i, "footprint") || matches(source, ns, i, "module") {
+            let j = i + 2
+            while j < ns[i].after {
+                if matches(source, ns, j, "zone") { seen += 1 }
+                j = ns[j].after
+            }
+        }
+        if matches(source, ns, i, "zone") {
+            let zone = source[ns[i].start..ns[i].end].clone()
+            let id = item_id(source, ns, i)
+            if id.is_empty() { id = made_id(seen) }
+            seen += 1
+            if drop_teardrops && is_drop(source, ns, i) {
+                out.push_str(source[cursor..ns[i].start].trim_end())
+                cursor = ns[i].end
+            } else if of.lookup(id.lower()) is .Some(rows) {
+                if names.len() > 0 { zone = known_layer(zone, names)? }
+                for k in rows { zone = patch(zone, id, fills[k].layer_name, fills[k].pours)? }
+                out.push_str(source[cursor..ns[i].start])
+                out.push_str(zone)
+                cursor = ns[i].end
+            }
+        }
+        i = ns[i].after
+    }
+    out.push_str(source[cursor..source.len()])
     out.to_str() ?? fail kicad_sexpr.Bad { at: 0 }
 }
 
@@ -522,7 +598,7 @@ pub fn write_rings(source: str, rings: [pcbnew.zone_board.KeptRings]) -> str fai
             let j = one
             one = ns[one].after
             if !matches(source, ns, j, if footprint { "pad" } else { "via" }) { continue }
-            let .Some(k) = of.lookup(field(source, ns, j, "uuid")) else { continue }
+            let .Some(k) = of.lookup(item_id(source, ns, j)) else { continue }
             let text = "(zone_layer_connections"
             for name in rings[k].layers { text.push(" ${kicad_sexpr.quote(name)}") }
             text.push(")")

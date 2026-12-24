@@ -222,16 +222,41 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
     let .Some(change) = displaced(r) else { return .None }
     if change.removed.is_empty() || change.added.is_empty() { return .None }
     state.index.moving.clear()
+    let .Some(drills) = displaced_items(mut state,r,change,next.trace.net,mut companions) else { return .None }
+    if !via_target(mut state,seed,old,next) { return .None }
+    if limit == 0 {
+        for i in spokes {
+            if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan,false) { return .None }
+        }
+    }
+    // The lead walker saw the stationary board. Check the replacement
+    // copper separately, including bore clearance and asymmetric rules.
+    for j in 0..change.added.len() {
+        let s = change.added[j]
+        if !lanes_clear_drilled(mut state.board,state.index,next,s,0,q.drill,drills[j]) { return .None }
+        for leg in plan.changed {
+            if !lanes_clear_drilled(mut state.board,state.index,leg,s,0,0,drills[j]) { return .None }
+        }
+    }
+    append_displaced_tracks(mut plan,r,change)
+    .Some(move plan)
+}
+
+// Collect and validate foreign items before the new fanout is routed.
+// Keep their old slots hidden alongside the moving column until the
+// caller clears the index. Each output span gets a corresponding drill.
+priv fn displaced_items(mut state: RuleBoard,r: Request,change: Displacement,net: i64,
+                        mut companions: Vec<pcbnew.coedit.ItemDelta>) -> Option<Vec<i64>> {
     let blockers: Vec<u64> = []
     for k in change.removed {
         let s = r.world[k]
-        if s.trace.net == next.trace.net { return .None }
+        if s.trace.net == net { return .None }
         let .Some(i) = shove_source(state.board,state.index,s,r.world_ids[k]) else { return .None }
         let other = state.board.items[i]
         if s.a == s.b {
             if other.kind != .Via || other.machined_hole != pcbnew.board.NONE { return .None }
             let via = state.board.vias[other.sub]
-            if via.kind != .Through || via.drill <= 0 || s.trace.layers != next.trace.layers { return .None }
+            if via.kind != .Through || via.drill <= 0 || s.trace.layers != (state.board.enabled & pcbnew.board.ALL_CU) { return .None }
             for shape in other.shapes {
                 if shape.size != s.trace.width { return .None }
             }
@@ -264,24 +289,13 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
             let a = change.added[i]
             let z = change.added[j]
             if drills[j] == 0 && a.trace.net == z.trace.net { continue }
-            if !lanes_clear_drilled(mut state.board,state.index,a,z,0,drills[i],drills[j]) { return .None }
+            if !lanes_clear_kinds(mut state.board,state.index,a,z,0,drills[i],drills[j],.Through,.Through) { return .None }
         }
     }
-    if !via_target(mut state,seed,old,next) { return .None }
-    if limit == 0 {
-        for i in spokes {
-            if !drag_lead(mut state,seed,i,old.a,next.a,spokes,mut plan,false) { return .None }
-        }
-    }
-    // The lead walker saw the stationary board. Check the replacement
-    // copper separately, including bore clearance and asymmetric rules.
-    for j in 0..change.added.len() {
-        let s = change.added[j]
-        if !lanes_clear_drilled(mut state.board,state.index,next,s,0,q.drill,drills[j]) { return .None }
-        for leg in plan.changed {
-            if !lanes_clear_drilled(mut state.board,state.index,leg,s,0,0,drills[j]) { return .None }
-        }
-    }
+    .Some(move drills)
+}
+
+priv fn append_displaced_tracks(mut plan: LineChanges,r: Request,change: Displacement) {
     for k in change.removed {
         if r.world[k].a == r.world[k].b { continue }
         plan.removed.push(r.world_ids[k].clone())
@@ -289,7 +303,6 @@ priv fn shove_landing(mut state: RuleBoard,seed: u64,old: Segment,next: Segment,
         plan.considered += 1
     }
     for s in change.added { if s.a != s.b { plan.changed.push(s) } }
-    .Some(move plan)
 }
 
 priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
@@ -531,22 +544,17 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
     let .Some(r) = request else { return .None }
     let .Some(change) = displaced(r) else { return .None }
     if change.removed.is_empty() || change.added.is_empty() { return .None }
-    let hidden = moving.clone()
-    for k in change.removed {
-        let leg = r.world[k]
-        if leg.a == leg.b || leg.trace.net == net.to_i64() { return .None }
-        let .Some(i) = shove_source(snap.board,snap.configured[0].index,leg,r.world_ids[k]) else { return .None }
-        if snap.board.items[i].kind != .Track { return .None }
-        hidden.push(i)
-    }
+    let foreign: Vec<pcbnew.coedit.ItemDelta> = []
+    snap.configured[0].index.moving = moving.clone()
+    let checked = displaced_items(mut snap.configured[0],r,change,net.to_i64(),mut foreign)
+    let hidden = snap.configured[0].index.moving.clone()
+    snap.configured[0].index.moving.clear()
+    let .Some(drills) = checked else { return .None }
     let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,hidden) else { return .None }
-    if !stack_clear(mut snap.configured[0],heads,plan.tracks.changed,change.added) { return .None }
-    for k in change.removed {
-        plan.tracks.removed.push(r.world_ids[k].clone())
-        plan.tracks.original.push(r.world[k])
-        plan.tracks.considered += 1
-    }
-    for leg in change.added { plan.tracks.changed.push(leg) }
+    if !stack_clear(mut snap.configured[0],heads,plan.tracks.changed,change.added,drills) { return .None }
+    // Generator bounds and membership cover only the original stack.
+    for edit in foreign { plan.companions.push(edit.clone()) }
+    append_displaced_tracks(mut plan.tracks,r,change)
     .Some(move plan)
 }
 
@@ -554,25 +562,20 @@ priv fn stack_world(mut state: RuleBoard,q: BoardQuery,heads: Vec<(Segment,u64)>
     shove_fanout(mut state.board,state.index,q,heads)
 }
 
-priv fn stack_clear(mut state: RuleBoard,heads: Vec<(Segment,u64)>,leads: Vec<Segment>,added: Vec<Segment>) -> bool {
-    let kind = state.index.via_kind
-    state.index.via_kind = .Micro
-    let clear = true
-    for leg in added {
-        if leg.a == leg.b { clear = false; break }
+priv fn stack_clear(mut state: RuleBoard,heads: Vec<(Segment,u64)>,leads: Vec<Segment>,
+                    added: Vec<Segment>,drills: Vec<i64>) -> bool {
+    for i in 0..added.len() {
+        let leg = added[i]
         for h in heads {
             let it = state.board.items[h.1]
             let drill = if it.kind == .Via { state.board.vias[it.sub].drill } else { 0 }
-            if !lanes_clear_drilled(mut state.board,state.index,h.0,leg,0,drill,0) { clear = false; break }
+            if !lanes_clear_kinds(mut state.board,state.index,h.0,leg,0,drill,drills[i],.Micro,.Through) { return false }
         }
-        if !clear { break }
         for lead in leads {
-            if !lanes_clear(mut state.board,state.index,lead,leg,0) { clear = false; break }
+            if !lanes_clear_kinds(mut state.board,state.index,lead,leg,0,0,drills[i],.Micro,.Through) { return false }
         }
-        if !clear { break }
     }
-    state.index.via_kind = kind
-    clear
+    true
 }
 
 priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,

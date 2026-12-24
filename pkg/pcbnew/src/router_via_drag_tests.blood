@@ -829,3 +829,53 @@ test "stack shove keeps the staggered bridge, hop list and track replacement ato
     assert kicad_doc.undo(mut doc.doc,"bot")
     assert kicad_doc.render(doc)? == src
 }
+
+test "a stack displaces a foreign through via and its back lead outside the generator" {
+    let other = r#"(via (at 5 5) (size 0.7) (drill 0.35) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))
+        (segment (start 5 5) (end 5 2) (width 0.2) (layer "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000008"))"#
+    let src = generated_column().replace("(generated","$other (generated")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(5000000,5400000)
+    let rule = r#"(version 1) (rule "guard" (constraint disallow through_via))"#
+    assert preview_stack_drag(mut snap,0,p,"","").is_none()
+    assert preview_stack_shove(mut snap,0,p,"",rule).is_none()
+    assert snap.configured[0].index.moving.is_empty()
+    let .Some(plan) = preview_stack_shove(mut snap,0,p,"","") else { assert false; return }
+    assert plan.companions.len() == 2 && plan.tracks.removed.len() == 1
+    let .Some(owner) = plan.generator else { assert false; return }
+    assert owner.layer_mask == 81 && plan.companions[1].layer_mask == 85
+    let ids: Vec<str> = []
+    for i in 0..plan.tracks.changed.len() { ids.push("20000000-0000-4000-8000-00000000000${i}") }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let text = kicad_doc.render(doc)?
+    let after = pcbnew.board.parse(text)?
+    assert after.vias.len() == 3 && after.groups[0].members.len() == 2
+    assert after.items[0].at == plane(p) && after.items[1].at == plane(p)
+    let displaced = after.items[2].clone()
+    assert displaced.uuid == "10000000-0000-4000-8000-000000000007"
+    assert after.vias[displaced.sub].drill == 350000
+    assert pcbnew.geom.norm(displaced.at,plane(p)) >= 650000.0
+    let attached = false
+    for it in after.items {
+        if it.kind == .Track && it.layers == 4 && (it.at == displaced.at || it.end == displaced.at) { attached = true }
+    }
+    assert attached
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "shove pair clearance distinguishes a microvia from a through via" {
+    let b = pcbnew.board.parse(stack_pair(""))?
+    let rule = r#"(version 1) (rule "mixed via types" (condition "A.isMicroVia() && !B.isMicroVia()") (constraint clearance (min 0.5mm)))"#
+    let q = BoardQuery { net:"A",path:[],rules:rule,drill:300000,via_kind:"micro",copper:0,edge:0,hole:0 }
+    let .Some(state) = configure(b,q) else { assert false; return }
+    let a = Segment { a:pt(0,0),b:pt(0,0),trace:Trace { net:1,width:600000,layers:17 } }
+    let z = Segment { a:pt(950000,0),b:pt(950000,0),trace:Trace { net:0,width:700000,layers:85 } }
+    assert lanes_clear_kinds(mut state.board,state.index,a,z,0,300000,350000,.Micro,.Micro)
+    assert !lanes_clear_kinds(mut state.board,state.index,a,z,0,300000,350000,.Micro,.Through)
+    assert !lanes_clear_kinds(mut state.board,state.index,z,a,0,350000,300000,.Through,.Micro)
+}
