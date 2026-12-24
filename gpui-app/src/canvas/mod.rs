@@ -64,6 +64,7 @@ pub mod class {
     pub const RATSNEST: u16 = 1 << 9;
     pub const MARKERS: u16 = 1 << 10;
     pub const GRID: u16 = 1 << 11;
+    pub const OVER: u16 = RATSNEST | MARKERS | GRID;
 }
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise

@@ -1,0 +1,291 @@
+/// Native `.kicad_jobset` JSON parser & runner (`blood-kicad-cli jobset run`).
+/// Translates supported KiCad 10 jobset entries into native `blood-kicad-cli` invocations,
+/// strictly failing on unknown job types or missing input files, and returning `BRIDGE` (254)
+/// for KiCad-only job types (e.g. archive outputs, raytraced render, full-component 3D).
+namespace kicad_cli.jobset
+
+pub const BRIDGE: u8 = 254
+
+pub struct PlannedJob {
+    pub id: str
+    pub kind: str
+    pub out_dir: str
+    pub argv: Vec<str>
+}
+
+pub enum PlanOutcome {
+    Ready { jobs: Vec<PlannedJob> }
+    NeedBridge
+    Error { msg: str }
+}
+
+priv fn norm_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn parent_dir(p: str) -> str {
+    let n = norm_slashes(p)
+    let slash = n.rfind("/") ?? n.len()
+    if slash < n.len() { n[0..slash].clone() } else { "." }
+}
+
+priv fn stem_of(p: str) -> str {
+    let n = norm_slashes(p)
+    let slash = n.rfind("/") ?? n.len()
+    let base = if slash < n.len() { n[slash + 1..n.len()].clone() } else { n }
+    let dot = base.rfind(".") ?? base.len()
+    if dot < base.len() && dot > 0 { base[0..dot].clone() } else { base }
+}
+
+priv fn join_path(dir: str, rel: str) -> str {
+    let r = norm_slashes(rel)
+    if r.starts_with("/") || (r.len() >= 2 && r.byte(1) == ':') { return r }
+    let d = norm_slashes(dir)
+    if d.is_empty() || d == "." { return r }
+    if r.starts_with("./") { r = r[2..r.len()].clone() }
+    if d.ends_with("/") { "$d$r" } else { "$d/$r" }
+}
+
+priv fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(p)).ok().is_some()
+}
+
+priv fn j_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn j_bool(obj: std.json.Value, key: str, def: bool) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    def
+}
+
+priv fn is_known_bridged_type(t: str) -> bool {
+    t == "pcb_export_render" || t == "pcb_export_ipc2581" || t == "pcb_export_odb" ||
+    t == "pcb_export_gencad" || t == "pcb_export_idf" || t == "pcb_export_vrml" ||
+    t == "pcb_export_svg" || t == "pcb_export_pdf" || t == "pcb_export_ps" ||
+    t == "pcb_export_png" || t == "pcb_export_stats" || t == "pcb_export_stackup" ||
+    t == "pcb_export_hyperlynx" || t == "pcb_export_specctra_dsn" || t == "special_copy_files" ||
+    t == "special_execute"
+}
+
+priv fn build_job_argv(
+    jtype: str,
+    settings: std.json.Value,
+    out_dir: str,
+    pcb_path: str,
+    sch_path: str,
+    proj_stem: str,
+) -> (u8, Vec<str>, str) needs { std.sys.Fs } {
+    let out_name = j_str(settings, "output_filename")
+    if jtype == "pcb_export_gerbers" || jtype == "gerbers" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let argv: Vec<str> = ["pcb", "export", "gerbers", "-o", out_dir.clone(), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_drill" || jtype == "drill" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let argv: Vec<str> = ["pcb", "export", "drill", "-o", out_dir.clone(), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_pos" || jtype == "pos" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let fname = if out_name.is_empty() { "$proj_stem-pos.csv" } else { out_name.clone() }
+        let argv: Vec<str> = ["pcb", "export", "pos", "--format", "csv", "-o", join_path(out_dir, fname), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_dxf" || jtype == "dxf" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let argv: Vec<str> = ["pcb", "export", "dxf", "-o", out_dir.clone(), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_ipcd356" || jtype == "ipcd356" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let fname = if out_name.is_empty() { "$proj_stem.d356" } else { out_name.clone() }
+        let argv: Vec<str> = ["pcb", "export", "ipcd356", "-o", join_path(out_dir, fname), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_copper_json" || jtype == "copper_json" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let fname = if out_name.is_empty() { "$proj_stem.copper.json" } else { out_name.clone() }
+        let argv: Vec<str> = ["pcb", "export", "copper-json", "-o", join_path(out_dir, fname), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_export_3d" || jtype == "3d" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let board_only = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
+        let fmt = j_str(settings, "format")
+        if fmt.is_empty() { fmt = "step" }
+        if !board_only || (fmt != "step" && fmt != "stl" && fmt != "glb") {
+            return (BRIDGE, [], "")
+        }
+        let fname = if out_name.is_empty() { "$proj_stem.$fmt" } else { out_name.clone() }
+        let argv: Vec<str> = ["pcb", "export", fmt, "--board-only", "--force", "-o", join_path(out_dir, fname), pcb_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "pcb_drc" || jtype == "drc" {
+        if !file_exists(pcb_path) { return (1, [], "missing board file: $pcb_path") }
+        let fmt = j_str(settings, "format")
+        if fmt.is_empty() { fmt = "report" }
+        let ext = if fmt == "json" { "json" } else { "rpt" }
+        let fname = if out_name.is_empty() { "$proj_stem-drc.$ext" } else { out_name.clone() }
+        let argv: Vec<str> = ["pcb", "drc", "--format", fmt, "-o", join_path(out_dir, fname), pcb_path.clone()]
+        if j_bool(settings, "schematic_parity", false) { argv.push("--schematic-parity") }
+        return (0, move argv, "")
+    }
+    if jtype == "sch_erc" || jtype == "erc" {
+        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
+        let fmt = j_str(settings, "format")
+        if fmt.is_empty() { fmt = "report" }
+        let ext = if fmt == "json" { "json" } else { "rpt" }
+        let fname = if out_name.is_empty() { "$proj_stem-erc.$ext" } else { out_name.clone() }
+        let argv: Vec<str> = ["sch", "erc", "--format", fmt, "-o", join_path(out_dir, fname), sch_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "sch_export_netlist" || jtype == "netlist" {
+        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
+        let fmt = j_str(settings, "format")
+        if fmt.is_empty() { fmt = "kicadsexpr" }
+        let ext = if fmt == "kicadxml" { "xml" } else if fmt == "allegro" { "tel" } else if fmt == "pads" { "asc" } else if fmt == "cadstar" { "frp" } else { "net" }
+        let fname = if out_name.is_empty() { "$proj_stem.$ext" } else { out_name.clone() }
+        let argv: Vec<str> = ["sch", "export", "netlist", "--format", fmt, "-o", join_path(out_dir, fname), sch_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "sch_export_bom" || jtype == "bom" {
+        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
+        let fname = if out_name.is_empty() { "$proj_stem.csv" } else { out_name.clone() }
+        let argv: Vec<str> = ["sch", "export", "bom", "-o", join_path(out_dir, fname), sch_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "sch_export_pythonbom" || jtype == "pythonbom" {
+        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
+        let fname = if out_name.is_empty() { "$proj_stem.xml" } else { out_name.clone() }
+        let argv: Vec<str> = ["sch", "export", "python-bom", "-o", join_path(out_dir, fname), sch_path.clone()]
+        return (0, move argv, "")
+    }
+    if jtype == "sch_export_svg" || jtype == "sch_export_pdf" || jtype == "sch_export_dxf" {
+        if !file_exists(sch_path) { return (1, [], "missing schematic file: $sch_path") }
+        let fmt = if jtype == "sch_export_svg" { "svg" } else if jtype == "sch_export_pdf" { "pdf" } else { "dxf" }
+        let argv: Vec<str> = ["sch", "export", fmt, "-o", out_dir.clone(), sch_path.clone()]
+        return (0, move argv, "")
+    }
+    if is_known_bridged_type(jtype) { return (BRIDGE, [], "") }
+    (1, [], "unknown job type: $jtype")
+}
+
+/// Parse a `.kicad_jobset` JSON file and plan all native jobs for `project_path`.
+pub fn parse_and_plan(jobset_text: str, project_path: str, output_filter: str) -> PlanOutcome needs { std.sys.Fs } {
+    let root = std.json.Value.parse(jobset_text) catch { _ => return .Error { msg: "invalid jobset JSON" } }
+    if !root.is_object() { return .Error { msg: "jobset root must be an object" } }
+
+    let proj_dir = parent_dir(project_path)
+    let proj_stem = stem_of(project_path)
+    let pcb_path = join_path(proj_dir, "$proj_stem.kicad_pcb")
+    let sch_path = join_path(proj_dir, "$proj_stem.kicad_sch")
+
+    let jobs_val = match root.get_view("jobs") {
+        .Some(v) if v.is_array() => v,
+        _ => return .Error { msg: "jobset missing jobs array" },
+    }
+    let outs_val = match root.get_view("outputs") {
+        .Some(v) if v.is_array() => v,
+        _ => return .Error { msg: "jobset missing outputs array" },
+    }
+    if jobs_val.len() == 0 { return .Ready { jobs: [] } }
+
+    let empty_obj = std.json.object().finish()
+    let planned: Vec<PlannedJob> = []
+    let matched_output = false
+    for oi in 0..outs_val.len() {
+        let .Some(out_obj) = outs_val.at_view(oi) else { continue }
+        let desc = j_str(out_obj, "description")
+        let oid = j_str(out_obj, "id")
+        if !output_filter.is_empty() && desc != output_filter && oid != output_filter { continue }
+        matched_output = true
+        let otype = j_str(out_obj, "type")
+        if otype != "folder" && !otype.is_empty() { return .NeedBridge }
+        let rel_out = if out_obj.get_view("settings") is .Some(sv) { j_str(sv, "output_path") } else { "" }
+        let out_dir = if rel_out.is_empty() { proj_dir.clone() } else { join_path(proj_dir, rel_out) }
+
+        let only_ids: Set<str> = Set.new()
+        if out_obj.get_view("only") is .Some(ov) && ov.is_array() {
+            for k in 0..ov.len() {
+                if ov.at_view(k) is .Some(iv) {
+                    if iv.as_str() is .Some(s) && !s.is_empty() { only_ids.insert(s.clone()) }
+                }
+            }
+        }
+
+        for ji in 0..jobs_val.len() {
+            let .Some(job_obj) = jobs_val.at_view(ji) else { continue }
+            let jid = j_str(job_obj, "id")
+            if !only_ids.is_empty() && !only_ids.contains(jid) { continue }
+            let jtype = j_str(job_obj, "type")
+            let (rc, argv, err) = if job_obj.get_view("settings") is .Some(sv) {
+                build_job_argv(jtype, sv, out_dir, pcb_path, sch_path, proj_stem)
+            } else {
+                build_job_argv(jtype, empty_obj, out_dir, pcb_path, sch_path, proj_stem)
+            }
+            if rc == BRIDGE { return .NeedBridge }
+            if rc != 0 { return .Error { msg: err } }
+            planned.push(PlannedJob { id: jid, kind: jtype, out_dir: out_dir.clone(), argv: move argv })
+        }
+    }
+    if !output_filter.is_empty() && !matched_output {
+        return .Error { msg: "output '$output_filter' not found in jobset" }
+    }
+    .Ready { jobs: move planned }
+}
+
+/// CLI entrypoint for `blood-kicad-cli jobset run ...`.
+/// `exec` runs each planned native subcommand argv (e.g. `kicad_cli.main.run_cli`).
+pub fn run_with_exec(args: [str], exec: fn([str]) -> u8) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let job_file = ""
+    let proj_file = ""
+    let output_filter = ""
+    let stop_on_error = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { return 0 }
+        else if a == "--stop-on-error" { stop_on_error = true; i += 1 }
+        else if (a == "-f" || a == "--file") && i + 1 < args.len() { job_file = args[i + 1].clone(); i += 2 }
+        else if a == "--output" && i + 1 < args.len() { output_filter = args[i + 1].clone(); i += 2 }
+        else if a.starts_with("-") { return BRIDGE }
+        else { proj_file = a.clone(); i += 1 }
+    }
+    if job_file.is_empty() || proj_file.is_empty() {
+        std.sys.Stdio.eprintln("jobset run: --file <jobset> and <project.kicad_pro> are required")
+        return 1
+    }
+    let text = std.sys.Fs.read_text(job_file) catch {
+        _ => {
+            std.sys.Stdio.eprintln("jobset run: cannot read $job_file")
+            return 1
+        }
+    }
+    match parse_and_plan(text, proj_file, output_filter) {
+        .NeedBridge => BRIDGE,
+        .Error { msg } => {
+            std.sys.Stdio.eprintln("jobset run: $msg")
+            1
+        }
+        .Ready { jobs } => {
+            let overall: u8 = 0
+            for job in jobs {
+                std.sys.Fs.make_dir_all(job.out_dir) catch { _ => () }
+                let rc = exec(job.argv.view_of())
+                if rc == BRIDGE { return BRIDGE }
+                if rc != 0 {
+                    overall = rc
+                    if stop_on_error { return overall }
+                }
+            }
+            overall
+        }
+    }
+}
