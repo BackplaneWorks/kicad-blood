@@ -143,6 +143,14 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.find_next", "Find Next", "Edit", "F3"),
         CommandEntry::new("edit.replace", "Replace Text on All Sheets", "Edit", "Ctrl+Alt+F"),
         CommandEntry::new("edit.change_symbol", "Change Symbol of the Selected Parts", "Edit", ""),
+        CommandEntry::new("align.left", "Align Left", "Align", ""),
+        CommandEntry::new("align.right", "Align Right", "Align", ""),
+        CommandEntry::new("align.top", "Align Top", "Align", ""),
+        CommandEntry::new("align.bottom", "Align Bottom", "Align", ""),
+        CommandEntry::new("align.center_h", "Align to Horizontal Center", "Align", ""),
+        CommandEntry::new("align.center_v", "Align to Vertical Center", "Align", ""),
+        CommandEntry::new("distribute.h", "Distribute Horizontally", "Align", ""),
+        CommandEntry::new("distribute.v", "Distribute Vertically", "Align", ""),
         CommandEntry::new("view.cross_probe", "Go to the Selected Part on the Board or in the Schematic", "View", ""),
         CommandEntry::new("view.theme", "Next Theme: Dark, Light, KiCad Dark", "View", ""),
         CommandEntry::new("inspect.erc", "Run Electrical Rules Check (ERC)", "Inspect", ""),
@@ -259,6 +267,13 @@ fn command_icon(id: &str) -> Icon {
         "tools.annotate" => Icon::Annotate,
         "tools.update_pcb" => Icon::UpdatePcb,
         "edit.replace" | "edit.change_symbol" => Icon::Replace,
+        "align.left"
+        | "align.right"
+        | "align.top"
+        | "align.bottom"
+        | "align.center_h"
+        | "align.center_v" => Icon::Align,
+        "distribute.h" | "distribute.v" => Icon::Distribute,
         "edit.find" | "edit.find_next" => Icon::Search,
         "view.cross_probe" => Icon::CrossProbe,
         "view.theme" => Icon::Contrast,

@@ -79,6 +79,10 @@ pub struct State {
     air_net: Vec<u64>
     /// Items that took the net of the copper they touch.
     turned: Vec<u64> = []
+    authored: Map<u64, u64> = Map.new()
+    /// Stationary copper whose effective net changed since the preceding
+    /// preparation, with the old net resolved in the new board.
+    reassigned: Vec<(u64, u64)> = []
     /// Largest distance asked for by any rule.
     far: Far
     /// Do rules depend on where items lie relative to zones or courtyards?
@@ -159,12 +163,14 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs
     link(mut s, b)
     finish_links(mut s, b)
     // Nets decide clearances and ties, so when copper takes the net it touches everything is worked out again.
-    let turned = spread_nets(s, mut b)
+    let authored: Map<u64, u64> = Map.new()
+    let turned = spread_nets(s, mut b, mut authored)
     if !turned.is_empty() {
         s = geometry_state(mut b, project, dru)
         link(mut s, b)
         finish_links(mut s, b)
         s.turned = move turned
+        s.authored = move authored
     }
     s.fill_tips = index_tips(s, b, [], [], b)
     s.width_index = index_widths(s, b)
@@ -175,14 +181,33 @@ pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs
 /// fills and width candidates for unchanged copper. Copper visibility and rules always use the new board.
 pub fn prepare_reusing(mut b: pcbnew.board.Board, project: str, dru: str, prior: State, before: pcbnew.board.Board) -> State needs { std.tasks.Tasks } {
     let s = relinked_state(mut b, project, dru, prior, before)
-    let turned = spread_nets(s, mut b)
+    let authored: Map<u64, u64> = Map.new()
+    let turned = spread_nets(s, mut b, mut authored)
     if !turned.is_empty() {
         s = relinked_state(mut b, project, dru, prior, before)
         s.turned = move turned
+        s.authored = move authored
+    }
+    // A new bridge between conflicting pads can undo propagation on
+    // remote tracks. Those tracks no longer appear in the new turned list.
+    for i in prior.turned {
+        for j in pcbnew.boxes.query(s.whole, before.items[i].bb) {
+            remember_assignment(mut s, before, i, b, j)
+        }
     }
     s.fill_tips = index_tips(s, b, prior.fills, prior.fill_tips, before)
     s.width_index = reuse_widths(s, b, prior, before)
     s
+}
+
+priv fn remember_assignment(mut s: State, a: pcbnew.board.Board, i: u64, b: pcbnew.board.Board, j: u64) {
+    let old = a.items[i]
+    let now = b.items[j]
+    if old.kind != now.kind || old.at != now.at || old.end != now.end || old.uuid != now.uuid { return }
+    let name = a.nets[old.net].name
+    if name == b.nets[now.net].name { return }
+    let id = if b.net_ids.get_view(name) is .Some(n) { n.to_owned() } else { 0 }
+    s.reassigned.push((j, id))
 }
 
 priv fn relinked_state(mut b: pcbnew.board.Board, project: str, dru: str, prior: State, before: pcbnew.board.Board) -> State needs { std.tasks.Tasks } {
@@ -817,6 +842,18 @@ pub fn affected(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Run 
     if !c.contacts_unchanged {
         let seeds = pcbnew.boxes.query(s.whole, first)
         turned = nearby_assignments(s, b.items.len(), seeds)
+        if !run.all_air {
+            for i in turned {
+                if s.authored.get_view(i) is .Some(net) && net.to_owned() != 0 { run.air.insert(net.to_owned(), true) }
+                if b.items[i].net != 0 { run.air.insert(b.items[i].net, true) }
+            }
+        }
+        for entry in s.reassigned {
+            turned.push(entry.0)
+            if entry.1 != 0 { run.air.insert(entry.1, true) }
+            let net = b.items[entry.0].net
+            if net != 0 { run.air.insert(net, true) }
+        }
         for i in seeds {
             if !run.hot[i] && conductive(b, i) && loose(b, i) && !run.air.contains(b.items[i].net) { turned.push(i) }
         }

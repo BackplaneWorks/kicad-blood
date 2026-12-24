@@ -1,5 +1,5 @@
 """Place a symbol whose definition is new to the sheet, through the C ABI, and
-have KiCad read it. Usage: definitions.py LIB KICAD_CLI PROJECT_DIR SHEET"""
+have KiCad read it. Usage: definitions.py LIB KICAD_CLI PROJECT_DIR SHEET [EXTRA_PAGE_DOC ...]"""
 import ctypes as c, re, shutil, subprocess, sys, tempfile, uuid
 from pathlib import Path
 
@@ -124,3 +124,50 @@ def board_sections(board):
 
 
 board_sections(project / f"{project.name}.kicad_pcb")
+
+
+def page_sections(path):
+    """Apply both Page Settings fields in one undoable in-memory edit."""
+    doc = U()
+    assert lib.kb_doc_open(*s(str(path)), c.byref(doc)) == OK
+    try:
+        before = text(doc)
+        changes = []
+        for name, replacement in (
+            ("paper", '(paper "A5")'),
+            ("title_block", '(title_block (title "Page Ω") (comment 9 "Revision check"))'),
+        ):
+            hi, lo = U(), U()
+            assert lib.kb_section_id(*s(name), c.byref(hi), c.byref(lo)) == OK
+            key = hi.value << 64 | lo.value
+            assert key and key != definition(name)
+            n = U()
+            rc = lib.kb_item_sexpr(doc, U(0), hi, lo, None, Z(0), c.byref(n))
+            if rc == SMALL:
+                buf = c.create_string_buffer(n.value)
+                assert lib.kb_item_sexpr(doc, U(0), hi, lo, buf, Z(n.value), c.byref(n)) == OK
+                assert buf.raw.startswith(("(" + name).encode()) and buf.raw.decode() in before
+            else:
+                assert rc == -7 and "(" + name + " " not in before
+            changes.append((key, replacement))
+        assert changes[0][0] != changes[1][0]
+        assert tx(doc, "page", *changes) == OK
+        after = text(doc)
+        for key, replacement in changes:
+            n = U()
+            args = (doc, U(0), *halves(key))
+            assert lib.kb_item_sexpr(*args, None, Z(0), c.byref(n)) == SMALL
+            buf = c.create_string_buffer(n.value)
+            assert lib.kb_item_sexpr(*args, buf, Z(n.value), c.byref(n)) == OK
+            assert buf.raw.decode() == replacement and after.count(replacement) == 1
+        assert lib.kb_undo(doc, *s("page")) == OK and text(doc) == before
+        assert lib.kb_redo(doc, *s("page")) == OK and text(doc) == after
+        print(f"{path.name}: paper and Unicode title block round-tripped in one undo step")
+    finally:
+        assert lib.kb_doc_close(doc) == OK
+
+
+page_sections(project / f"{project.name}.kicad_pcb")
+page_sections(project / sheet)
+for extra in sys.argv[5:]:
+    page_sections(Path(extra))

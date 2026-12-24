@@ -1,5 +1,6 @@
 //! `KicadBloodPane`: the whole editor as one GPUI view, for the standalone window and for embedding
 //! in Backplane. Keys, menus and IPC requests all end in the same methods here.
+use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
@@ -1531,6 +1532,41 @@ impl KicadBloodPane {
         let result = self.apply(&edits).map(|_| ());
         self.say(result);
     }
+    fn align_selection(&mut self, op: AlignOp) {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            self.message = Some("Align and Distribute are available on boards and schematics".into());
+            return;
+        }
+        let planned = match self.sheet() {
+            Ok(sheet) => {
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let boxes = align::item_bounds(&sheet.scene, &ids);
+                align::plan_align(op, &boxes)
+            }
+            Err(e) => Err(e),
+        };
+        match planned {
+            Ok(edits) if edits.is_empty() => {
+                self.message = Some(format!("{}: selection already aligned", op.label()));
+            }
+            Ok(edits) => {
+                let moved = edits.len();
+                match self.apply(&edits) {
+                    Ok(_) => {
+                        self.message = Some(format!(
+                            "{}: moved {} item{}",
+                            op.label(),
+                            moved,
+                            if moved == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(e) => self.message = Some(e),
+                }
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
     /// The person's own undo and redo. Agents' work stays.
     fn history(&mut self, redo: bool) -> Result<(), String> {
         let sheet = self.sheet()?;
@@ -2597,6 +2633,11 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::PageSettings) => return self.open_page(cx),
+                    Some(Entry::Align(op)) => {
+                        self.align_selection(op);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Run(command)) => return self.run(command, window, cx),
                     Some(Entry::Act(action)) => return self.act(action, window, cx),
                     None => self.message = Some(format!("{id} is not available")),
@@ -3389,12 +3430,16 @@ fn tool_command(tool: ToolKind) -> Command {
 
 enum Entry {
     PageSettings,
+    Align(AlignOp),
     Run(Command),
     Act(UiAction),
 }
 /// The command palette's ids.
 fn palette(id: &str) -> Option<Entry> {
     use Entry::*;
+    if let Some(op) = AlignOp::from_palette_id(id) {
+        return Some(Align(op));
+    }
     let mode = |m| Some(Act(UiAction::SwitchMode(m)));
     let export = |f| Some(Act(UiAction::Export(f)));
     Some(Run(match id {
