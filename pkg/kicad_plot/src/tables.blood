@@ -1,0 +1,357 @@
+/// Drill charts as KiCad fills them in each time it loads a board: a row for each group of holes,
+/// with the cells made to fit. PCB_DRILL_CHART::generate and PCB_GENERATED_TABLE::RebuildCells.
+namespace kicad_plot
+
+priv const MISSING: u64 = 18446744073709551615
+priv const DASH: str = "—"
+
+priv struct ChartColumn { id: str, heading: str, side: str, least: i64 }
+
+// A cell as it will be: the one its look comes from, its words and its box.
+priv struct ChartCell { like: u64, own: bool, words: str, side: str }
+
+priv fn known_column(id: str) -> Option<(str, str, bool)> {
+    let v: (str, str, bool) = match id {
+        "symbol" => ("SYM", "center", true),
+        "drill_diameter" => ("DRILL DIA", "right", true),
+        "slot_size" => ("SLOT W x L", "right", true),
+        "plating" => ("PLATED", "center", true),
+        "operation_count" => ("OPS", "right", true),
+        "site_count" => ("SITE COUNT", "right", false),
+        "layer_span" => ("FROM / TO", "center", true),
+        "operation" => ("OPERATION", "left", false),
+        "protection" => ("PROTECTION", "left", false),
+        "backdrill_stub" => ("BACKDRILL STUB", "right", false),
+        "aspect_ratio" => ("ASPECT RATIO", "right", false),
+        "description" => ("DESCRIPTION", "left", false),
+        _ => return .None,
+    }
+    .Some(v)
+}
+
+/// The board's text with its drill charts brought up to date. None when it has no chart.
+fn BoardPlot.with_charts(mut b: BoardPlot) -> Option<str> fails { Unsupported } {
+    let charts: Vec<u64> = []
+    let i: u64 = 2
+    while i < b.d.n[0].after {
+        if b.d.n[i].list && b.d.name(i) == "drill_chart" { charts.push(i) }
+        i = b.d.n[i].after
+    }
+    if charts.is_empty() { return .None }
+    let rules = b.mark_rules()?
+    let holes = b.holes()?
+    let parts: Vec<(u64, u64, str)> = []
+    for c in charts { parts.push((b.d.n[c].start, b.d.n[c].end, b.chart_text(c, mut rules, holes)?)) }
+    // Marks given now hold for the drill maps too.
+    let fresh = ""
+    for k in rules.fresh {
+        let .Some(m) = rules.known.lookup(k) else { continue }
+        let what = if m.mode == "shape" { "shape ${m.shape}" } else if m.mode == "letter" { "letter ${kicad_sexpr.quote(m.letters)}" } else { m.mode.clone() }
+        fresh = "$fresh (assignment (key ${kicad_sexpr.quote(k)}) (mark $what))"
+    }
+    if !fresh.is_empty() {
+        let set = b.d.kid(0, "setup")
+        let own = b.d.kid(set, "drill_symbol_profile")
+        if own != MISSING {
+            let end = b.d.n[own].end - 1
+            parts.push((end, end, fresh))
+        } else if set != MISSING {
+            let end = b.d.n[set].end - 1
+            parts.push((end, end, " (drill_symbol_profile (group_by size slot plating span operation post_machining) (default_marks shapes_then_letters) (size 1.5) (width 0.15) (freeze_assignments yes)$fresh)"))
+        }
+    }
+    parts.sort_by { p, q => p.0.cmp(q.0) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for p in parts {
+        out.push_str(b.d.text[from..p.0])
+        out.push_str(p.2)
+        from = p.1
+    }
+    out.push_str(b.d.text[from..b.d.text.len()])
+    .Some(out.into_str_lossy())
+}
+
+fn BoardPlot.chart_columns(b: BoardPlot, i: u64) -> Vec<ChartColumn> {
+    let out: Vec<ChartColumn> = []
+    let any = false
+    let seen: Set<str> = Set.new()
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let now = j
+        j = b.d.n[j].after
+        if !b.d.n[now].list || b.d.name(now) != "column" { continue }
+        any = true
+        let id = b.d.string(now, "id")
+        let .Some(k) = known_column(id) else { continue }
+        if !seen.insert(id.clone()) || b.d.flag(now, "hide") { continue }
+        let name = b.d.kid(now, "name")
+        let side = b.d.string(now, "justify")
+        out.push(ChartColumn { heading: if name == MISSING { k.0 } else { b.d.word(name, 0) }, side: if side.is_empty() { k.1 } else { side }, least: high(0, b.d.length(now, "width")), id })
+    }
+    if any { return out }
+    for id in ["symbol", "drill_diameter", "slot_size", "plating", "operation_count", "layer_span"] {
+        if known_column(id) is .Some(k) { out.push(ChartColumn { id: id.clone(), heading: k.0, side: k.1, least: 0 }) }
+    }
+    out
+}
+
+priv fn length_text(v: i64, units: str, places: u64) -> str {
+    let mm = v.to_f64() / 1000000.0
+    if units == "inch" { "${fixed_text(mm / 25.4, places)}″" } else if units == "mils" { "${fixed_text(mm / 25.4 * 1000.0, places)} mil" } else { "${fixed_text(mm, places)} mm" }
+}
+
+fn BoardPlot.chart_cell(b: BoardPlot, id: str, g: HoleGroup, units: str, places: u64) -> str fails { Unsupported } {
+    if id == "symbol" { return if g.mark.mode == "letter" { g.mark.letters.clone() } else if g.mark.mode == "size_text" { length_text(g.wide, units, places) } else { "" } }
+    if id == "drill_diameter" { return length_text(g.wide, units, places) }
+    if id == "slot_size" { return if g.first.slot { "${length_text(g.first.size.x, units, places)} x ${length_text(g.first.size.y, units, places)}" } else { DASH } }
+    if id == "plating" { return if g.first.bare { "No" } else { "Yes" } }
+    if id == "operation_count" { return "${g.count}" }
+    if id == "site_count" { return "${g.sites.len()}" }
+    if id == "layer_span" { return "${b.title_of(g.first.top)} / ${b.title_of(g.first.bottom)}" }
+    if id == "operation" { return if g.first.slot { "Slot" } else { "Drill" } }
+    if id == "backdrill_stub" { return DASH }
+    if id == "description" { return g.mark.about.clone() }
+    fail Unsupported { what: "drill chart with ${id.replace("_", " ")}" }
+}
+
+// What the strokes of a cell's words cover, seen from where they hang.
+fn BoardPlot.cell_ink(mut b: BoardPlot, like: u64, words: str) -> Option<Box> fails { Unsupported } {
+    let f = b.d.kid(b.d.kid(like, "effects"), "font")
+    if b.d.kid(f, "face") != MISSING { fail Unsupported { what: "drill chart in an outline font" } }
+    let zero = P { x: 0, y: 0 }
+    let shown = b.fill(words, MISSING, 0, 0)?
+    if shown.is_empty() { return .None }
+    let (t, pen) = b.label(like, shown, zero, 0.0)?
+    let ink = PolySet.new()
+    for s in b.font.strokes(t, b.stored_pen(f)) { ink.oval(s.a, s.b, pen, 20000, 0) }
+    let pts: Vec<P> = []
+    for poly in ink.polys { for p in poly[0] { pts.push(p) } }
+    if pts.is_empty() { return .None }
+    .Some(box_around(pts))
+}
+
+// The room a row needs so that its words just fit.
+fn BoardPlot.least_height(mut b: BoardPlot, row: [ChartCell]) -> i64 fails { Unsupported } {
+    let out: i64 = 0
+    for c in row {
+        let .Some(r) = b.cell_ink(c.like, c.words)? else { continue }
+        let j = b.d.kid(b.d.kid(c.like, "effects"), "justify")
+        let m = b.d.kid(c.like, "margins")
+        out = high(out, if b.d.flag(j, "top") { b.d.size(m, 1) + r.bottom() } else if b.d.flag(j, "bottom") { b.d.size(m, 3) - r.y } else { 2 * high(-r.y, r.bottom()) })
+    }
+    out
+}
+
+fn numbers_of(b: BoardPlot, i: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if i == MISSING { return out }
+    let j = i + 2
+    while j < b.d.n[i].after {
+        out.push(b.d.size(j, 0))
+        j = b.d.n[j].after
+    }
+    out
+}
+
+fn BoardPlot.chart_text(mut b: BoardPlot, i: u64, mut rules: MarkRules, holes: [Hole]) -> str fails { Unsupported } {
+    let columns = b.chart_columns(i)
+    let cells = b.table_cells(i)
+    let old_across = near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64()
+    if columns.is_empty() || old_across != columns.len() || cells.is_empty() || cells.len() % old_across != 0 { fail Unsupported { what: "drill chart with other columns than cells" } }
+    let across = columns.len()
+    let had = cells.len() / across
+    for c in cells {
+        if b.d.kid(c, "margins") == MISSING || turn(b.d.real(b.d.kid(c, "angle"), 0)) != 0.0 { fail Unsupported { what: "turned drill chart" } }
+        if b.span(c, 0) != 1 || b.span(c, 1) != 1 { fail Unsupported { what: "drill chart with joined cells" } }
+    }
+    let f = b.d.kid(i, "filter")
+    let on = fn_flag(b, f, "plated")
+    let filter = HoleFilter { plated: on, bare: fn_flag(b, f, "npth"), vias: fn_flag(b, f, "vias"), slots: fn_flag(b, f, "slots"), edges: fn_flag(b, f, "castellated") }
+    let groups = rules.groups(holes, filter)
+    rules.assign(mut groups)
+    let units = b.d.string(i, "units")
+    let p = b.d.kid(i, "precision")
+    let places = if p == MISSING { 3 } else { near(b.d.real(p, 0)).to_u64() }
+    let totals = b.d.kid(i, "totals") == MISSING || b.d.flag(i, "totals")
+    // Which old row each new one takes its look from.
+    let keys: Map<str, u64> = Map.new()
+    let first = had
+    let last: u64 = 0
+    let named = b.d.kid(i, "row_keys")
+    if named != MISSING {
+        let j = named + 2
+        while j < b.d.n[named].after {
+            let row = near(b.d.real(j, 0)).to_u64()
+            if row < had {
+                keys.insert(b.d.word(j, 1), row)
+                if row < first { first = row }
+                if row > last { last = row }
+            }
+            j = b.d.n[j].after
+        }
+    }
+    if keys.is_empty() {
+        first = 1
+        last = if totals && had > 1 { had - 2 } else { had - 1 }
+    }
+    let whole = named == MISSING
+    let rows: Vec<Vec<ChartCell>> = []
+    let sources: Vec<Option<u64>> = []
+    let source_of_head: Option<u64> = if first > 0 { .Some(first - 1) } else { .None }
+    sources.push(source_of_head)
+    for k in 0..groups.len() {
+        sources.push(if whole { if first + k <= last { .Some(first + k) } else { .None } } else if keys.lookup(groups[k].key) is .Some(r) { .Some(r) } else { .None })
+    }
+    if totals { sources.push(if last + 1 < had { .Some(last + 1) } else { .None }) }
+    let datas = groups.len()
+    let sum: i64 = 0
+    let sites: Set<(i64, i64)> = Set.new()
+    for g in groups {
+        sum += g.count
+        for s in g.spots { let _ = sites.insert((s.x, s.y)) }
+    }
+    for r in 0..sources.len() {
+        let row: Vec<ChartCell> = []
+        for col in 0..across {
+            let words = if r == 0 { columns[col].heading.clone() } else if r <= datas { b.chart_cell(columns[col].id, groups[r - 1], units, places)? } else if col == 0 { "$sum OPS / ${sites.len()} SITES" } else { "" }
+            let like = MISSING
+            if sources[r] is .Some(s) { like = cells[s * across + col] } else {
+                // A new cell looks like the nearest one of its column that reports holes.
+                for far in 1..sources.len() {
+                    for near_by in [if r >= far { r - far } else { 0 }, r + far] {
+                        if like != MISSING || near_by < 1 || near_by > datas { continue }
+                        if sources[near_by] is .Some(s) { like = cells[s * across + col] }
+                    }
+                }
+            }
+            if like == MISSING { fail Unsupported { what: "drill chart whose rows are all new" } }
+            row.push(ChartCell { like, own: sources[r] is .Some(_), words, side: columns[col].side.clone() })
+        }
+        rows.push(row)
+    }
+    // Columns as wide as their words, or as asked for.
+    let widths: Vec<i64> = []
+    for col in 0..across {
+        let w: i64 = 0
+        for row in rows {
+            let m = b.d.kid(row[col].like, "margins")
+            let ink = b.cell_ink(row[col].like, row[col].words)?
+            let wide = if ink is .Some(r) { r.w } else { 0 }
+            w = high(w, (wide.to_f64() + (b.d.size(m, 0) + b.d.size(m, 2)).to_f64() * 1.5).to_i64())
+        }
+        widths.push(high(w, columns[col].least))
+    }
+    let heights = b.chart_heights(rows, sources, numbers_of(b, b.d.kid(i, "row_heights")), datas)?
+    // KiCad keeps the middle of the first cell and then moves the chart back to its corner.
+    let corner = b.d.spot(cells[0], "start")
+    let body = std.bytes.Bytes.new()
+    let y = corner.y
+    for r in 0..rows.len() {
+        let x = corner.x
+        for col in 0..across {
+            body.push_str(" ")
+            body.push_str(b.cell_text(rows[r][col], x, y, x + widths[col], y + heights[r]))
+            x += widths[col]
+        }
+        y += heights[r]
+    }
+    // Everything else stays as it is.
+    let out = std.bytes.Bytes.new()
+    out.push_str("(drill_chart")
+    let j = i + 2
+    while j < b.d.n[i].after {
+        let kind = b.d.name(j)
+        if kind != "cells" && kind != "row_shapes" && kind != "row_keys" && kind != "column_widths" && kind != "row_heights" {
+            out.push_str(" ")
+            out.push_str(b.d.raw(j))
+        }
+        j = b.d.n[j].after
+    }
+    let (named_rows, shapes, wide, tall) = ("", "", "", "")
+    for k in 0..datas {
+        named_rows = "$named_rows (key ${k + 1} ${kicad_sexpr.quote(groups[k].key)})"
+        if groups[k].mark.mode == "shape" { shapes = "$shapes (shape ${k + 1} ${groups[k].mark.shape})" }
+    }
+    for w in widths { wide = "$wide ${kicad_sexpr.unfixed(w, 6)}" }
+    for h in heights { tall = "$tall ${kicad_sexpr.unfixed(h, 6)}" }
+    let symbol: i64 = -1
+    for col in 0..across { if columns[col].id == "symbol" { symbol = col.to_i64() } }
+    out.push_str(" (row_keys$named_rows) (row_shapes (column $symbol)$shapes) (column_widths$wide) (row_heights$tall) (cells")
+    out.push_str(body.into_str_lossy())
+    out.push_str("))")
+    out.into_str_lossy()
+}
+
+fn fn_flag(b: BoardPlot, i: u64, name: str) -> bool { i == MISSING || b.d.kid(i, name) == MISSING || b.d.flag(i, name) }
+
+// PCB_GENERATED_TABLE::setAutosizedRowHeights. A height that still holds its words stays.
+fn BoardPlot.chart_heights(mut b: BoardPlot, rows: Vec<Vec<ChartCell>>, sources: Vec<Option<u64>>, old: Vec<i64>, datas: u64) -> Vec<i64> fails { Unsupported } {
+    let held: Vec<i64> = []
+    let fit: Vec<i64> = []
+    let most: i64 = 0
+    let counts: Vec<i64> = []
+    for r in 0..rows.len() {
+        let is_data = r >= 1 && r <= datas
+        let h: i64 = 0
+        if sources[r] is .Some(s) { if s < old.len() { h = high(0, old[s]) } }
+        held.push(h)
+        let need: i64 = 0
+        for c in rows[r] {
+            let m = b.d.kid(c.like, "margins")
+            let room = b.d.size(m, 1) + b.d.size(m, 3)
+            let ink = b.cell_ink(c.like, c.words)?
+            need = high(need, (if ink is .Some(q) { q.h } else { 0 }) + room)
+            if is_data {
+                let (_, tall) = b.text_size(c.like)
+                need = high(need, near(line_pitch(tall)) + b.pen_of(c.like) + room)
+            }
+        }
+        fit.push(need)
+        if is_data {
+            most = high(most, need)
+            if h > 0 { counts.push(h) }
+        }
+    }
+    // A row without a height gets the commonest one, the larger where two are as common.
+    let common = most
+    let times: u64 = 0
+    for h in counts {
+        let n: u64 = 0
+        for q in counts { if q == h { n += 1 } }
+        if n > times || n == times && h > common {
+            common = h
+            times = n
+        }
+    }
+    let out: Vec<i64> = []
+    for r in 0..rows.len() {
+        let h = if held[r] == 0 && r >= 1 && r <= datas { common } else { held[r] }
+        out.push(if h > 0 && h >= b.least_height(rows[r])? { h } else { fit[r] })
+    }
+    out
+}
+
+// A cell's own text with other words, another box and its column's alignment.
+fn BoardPlot.cell_text(b: BoardPlot, c: ChartCell, l: i64, t: i64, r: i64, u: i64) -> str {
+    let k = kicad_sexpr.build(b.d.text, b.d.n, c.like)
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("table_cell"), kicad_sexpr.quoted(c.words)]
+    out.push(kicad_sexpr.atoms("start", [kicad_sexpr.unfixed(l, 6), kicad_sexpr.unfixed(t, 6)]))
+    out.push(kicad_sexpr.atoms("end", [kicad_sexpr.unfixed(r, 6), kicad_sexpr.unfixed(u, 6)]))
+    let all = k.items()
+    for x in 0..all.len() {
+        let name = all[x].head()
+        if all[x] is .Atom(_) || name == "start" || name == "end" || name == "render_cache" || name == "uuid" && !c.own { continue }
+        if name != "effects" {
+            out.push(all[x].clone())
+            continue
+        }
+        let words: Vec<str> = []
+        if c.side != "center" { words.push(c.side.clone()) }
+        if all[x].find("justify") is .Some(j) { for w in j.items() { if w.raw() == "top" || w.raw() == "bottom" || w.raw() == "mirror" { words.push(w.raw()) } } }
+        let fx = all[x].without(["justify"])
+        if !words.is_empty() { fx = fx.with("justify", kicad_sexpr.atoms("justify", words)) }
+        out.push(fx)
+    }
+    kicad_sexpr.Tree.List(out).pretty()
+}
