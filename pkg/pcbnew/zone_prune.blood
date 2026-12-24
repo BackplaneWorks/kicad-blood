@@ -79,7 +79,8 @@ priv fn Walk.is_ear(w: Walk, dents: kicad_geom.RTree, v: u64, own: bool) -> bool
     if w.turn(ia, v, ic) >= 0 { return false }
     let (a, b, c) = (w.at[ia], w.at[v], w.at[ic])
     for i in kicad_geom.query(dents, ring_box([point(a.x, a.y), point(b.x, b.y), point(c.x, c.y)], 0)) {
-        if i == ia || i == ic || (own && w.ring[i] != w.ring[v]) { continue }
+        // The last corner of an outline can stick out on its own outline and yet be a dent on the list.
+        if i == v || i == ia || i == ic || (own && w.ring[i] != w.ring[v]) { continue }
         let p = w.at[i]
         if (c.x - p.x) * (a.y - p.y) - (a.x - p.x) * (c.y - p.y) >= 0 &&
             (a.x - p.x) * (b.y - p.y) - (b.x - p.x) * (a.y - p.y) >= 0 &&
@@ -112,8 +113,8 @@ priv fn walk_of(s: kicad_geom.clip.PolySet) -> Option<Walk> {
         for k in 0..n {
             let i = if way > 0.0 { n - 1 - k } else { k }
             let p = ring[i]
-            // Corners within seven nanometres of the one before are passed over.
-            if !first && (p.x - last.x) * (p.x - last.x) + (p.y - last.y) * (p.y - last.y) <= 50 { continue }
+            // Corners within fifty nanometres of the one before are passed over (TriangulateSimplificationLevel).
+            if !first && (p.x - last.x) * (p.x - last.x) + (p.y - last.y) * (p.y - last.y) <= 2500 { continue }
             let v = w.at.len()
             w.at.push(p)
             w.ring.push(r)
@@ -376,6 +377,55 @@ fn clipped(a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
 fn clip_grown(paths: Vec<Vec<Point>>, distance: i64, error: i64, strategy: CornerStrategy) -> Vec<Vec<Point>> {
     let corners: kicad_geom.clip.Corners = match strategy { .Round => .Round, .Chamfer => .Square, .Miter => .Miter }
     rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown(distance, corners, error))
+}
+
+/// Rings without corners within half a nanometre of a straight side, as KiCad cleans a pour that it is about to grow
+/// (SHAPE_LINE_CHAIN::Simplify).
+pub fn straightened(rings: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    let out: Vec<Vec<Point>> = []
+    for ring in rings {
+        let n = ring.len()
+        let kept: Vec<Point> = []
+        let start: u64 = 0
+        while n > 2 && start < n {
+            kept.push(ring[start])
+            let end = (start + 2) % n
+            let plain = true
+            while plain && end != start {
+                let k = (start + 1) % n
+                while plain && k != end {
+                    plain = lies_along(ring[k], ring[start], ring[end])
+                    k = (k + 1) % n
+                }
+                if plain { end = (end + 1) % n }
+            }
+            if end == (start + 2) % n { start += 1; continue }
+            let on = (end + n - 1) % n
+            if on <= start { break }
+            start = on
+        }
+        out.push(if kept.len() > 2 { move kept } else { ring.clone() })
+    }
+    out
+}
+
+/// TestSegmentHit without a tolerance.
+priv fn lies_along(p: Point, a: Point, b: Point) -> bool {
+    if p.x < std.num.min(a.x, b.x) || p.x > std.num.max(a.x, b.x) || p.y < std.num.min(a.y, b.y) || p.y > std.num.max(a.y, b.y) { return false }
+    let u = sub(b, a)
+    let v = sub(p, a)
+    let along = v.x * u.x + v.y * u.y
+    if along <= 0 { return p == a }
+    let whole = u.x * u.x + u.y * u.y
+    if along >= whole { return p == b }
+    let off = (u.x * v.y - u.y * v.x).to_f64()
+    off * off / whole.to_f64() < 0.5
+}
+
+test "a corner that rounding left on a side goes, a real one stays" {
+    let ring: Vec<Point> = [point(0, 0), point(431976, 95599), point(1000000, 221306), point(1000000, 900000), point(500000, 900002), point(0, 900000)]
+    let out = straightened([ring])[0].clone()
+    assert out.len() == 5 && !out.contains(point(431976, 95599)) && out.contains(point(500000, 900002))
 }
 
 /// A set of polygons to take the parts within rectangles from (POLY_RECT_CLIPPER).
