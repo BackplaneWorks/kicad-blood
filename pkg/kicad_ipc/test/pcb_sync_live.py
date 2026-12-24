@@ -1,0 +1,130 @@
+"""The pcb-sync-3d commands against KiCad's own api-server on a board made here.
+
+  pcb_sync_live.py SERVER"""
+import os, re, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from kipc import Client, RUNTIME, ld, varint
+
+ORACLE = [RUNTIME + "/bin/kicad-cli", "api-server"]
+SHARE = RUNTIME + "/share/kicad"
+PRETTY = SHARE + "/footprints/Resistor_SMD.pretty"
+PART = "R_0201_0603Metric"
+STEP = "${KICAD10_3DMODEL_DIR}/Resistor_SMD.3dshapes/%s.step" % PART
+NS = "kiapi.backplane."
+
+
+def footprint(i, ref, model, extra="", attr="smd"):
+    """A part with less in it than the library's, so an update has work to do."""
+    u = lambda k: "%08x-0000-4000-8000-%012x" % (i, k)
+    shape = '(model "%s" (offset (xyz 0 0 0.1)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90)))' % model if model else ""
+    return f'''(footprint "Resistor_SMD:{PART}" {extra} (layer "F.Cu") (uuid "{u(1)}") (at {10 * i} 20 {90 * (i % 2)})
+ (property "Reference" "{ref}" (at 0 -2 0) (layer "F.SilkS") (uuid "{u(2)}") (effects (font (size 1 1) (thickness 0.15))))
+ (property "Value" "10k" (at 0 2 0) (layer "F.Fab") (uuid "{u(3)}") (effects (font (size 1 1) (thickness 0.15))))
+ (attr {attr})
+ (pad "1" smd rect (at -0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste") (net "A") (uuid "{u(4)}"))
+ (pad "2" smd rect (at 0.5 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste") (net "B") (uuid "{u(5)}"))
+ {shape})'''
+
+
+def board():
+    parts = [footprint(1, "R1", STEP), footprint(2, "R2", "${KIPRJMOD}/none.step"), footprint(3, "R3", ""),
+             footprint(4, "R4", STEP, "(locked yes)"), footprint(5, "R5", STEP, attr="smd dnp"),
+             footprint(6, "R6", "${NOWHERE}/x.step"), footprint(7, "R7", "/nowhere/x.wrl")]
+    return '''(kicad_pcb (version 20241229) (generator "pcbnew") (general (thickness 1.6)) (paper "A4")
+ (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (5 "F.SilkS" user) (7 "B.SilkS" user)
+  (13 "F.Paste" user) (15 "B.Paste" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user) (35 "F.Fab" user))
+ (net 0 "") (net 1 "A") (net 2 "B")
+ ''' + "\n".join(parts) + ")\n"
+
+
+ID = '{value: "%08x-0000-4000-8000-000000000001"}'
+MODEL = '{filename: "%s" scale: {x: 1 y: 1 z: 2} rotate: {x: 0 y: 0 z: 45} offset: {x: 0.5 y: 0 z: 0} visible: true opacity: 0.5}'
+SAVE = ("SAVE", "")
+# Each list runs on a fresh board.
+CASES = {
+    "verify all": [("VerifyBoard3DModels", "")],
+    "verify with dnp": [("VerifyBoard3DModels", "include_dnp: true")],
+    "verify problems only": [("VerifyBoard3DModels", "only_problems: true include_dnp: true")],
+    "verify by reference": [("VerifyBoard3DModels", 'references: "R2" references: "R1"')],
+    "verify by id": [("VerifyBoard3DModels", "footprint_ids: " + ID % 3)],
+    "verify an unknown part": [("VerifyBoard3DModels", 'references: "R99"')],
+    "set replaces": [("SetFootprint3DModels", 'reference: "R1" models: ' + MODEL % STEP), SAVE],
+    "set appends": [("SetFootprint3DModels", f"footprint_id: {ID % 1} mode: 1 models: " + MODEL % STEP), SAVE],
+    "set clears": [("SetFootprint3DModels", 'reference: "R1" mode: 2'), SAVE],
+    "set refuses a missing file": [("SetFootprint3DModels", 'reference: "R1" verify_paths: true models: ' + MODEL % "/nowhere/y.step"), SAVE],
+    "set without a part": [("SetFootprint3DModels", "mode: 2")],
+    "set on an unknown part": [("SetFootprint3DModels", 'reference: "R99" mode: 2')],
+    "embed dry run": [("EmbedBoard3DModels", "dry_run: true"), SAVE],
+    "embed one": [("EmbedBoard3DModels", 'references: "R1"'), ("VerifyBoard3DModels", 'references: "R1"'), SAVE],
+    "embed all twice": [("EmbedBoard3DModels", ""), ("EmbedBoard3DModels", ""), SAVE],
+    "update without a selector": [("UpdateFootprintsFromLibrary", "")],
+    "update dry run": [("UpdateFootprintsFromLibrary", "all: true dry_run: true"), SAVE],
+    "update one": [("UpdateFootprintsFromLibrary", 'references: "R1"'), SAVE],
+    "update a turned part": [("UpdateFootprintsFromLibrary", 'references: "R2" references: "R3"'), SAVE],
+    "update all": [("UpdateFootprintsFromLibrary", "all: true"), SAVE],
+    "update a locked part": [("UpdateFootprintsFromLibrary", 'references: "R4" override_locks: true'), SAVE],
+    "update an unknown part": [("UpdateFootprintsFromLibrary", 'references: "R99"')],
+}
+
+
+def norm_words(t):
+    """Text whose random ids and temporary folders are named by first use."""
+    seen = {}
+    t = re.sub(r"/[^\s\"]*pcbsync-[^/\"]*", "<dir>", t)
+    return re.sub(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",
+                  lambda m: m[0] if m[0][8:24] == "-0000-4000-8000-" else seen.setdefault(m[0], "new-id"), t)
+
+
+def run(argv, steps):
+    out = []
+    with tempfile.TemporaryDirectory(prefix="pcbsync-", dir=os.environ.get("BP_TMP") or None) as root:
+        path, sock = root + "/b.kicad_pcb", root + "/s"
+        open(path, "w").write(board())
+        open(root + "/b.kicad_pro", "w").write("{}")
+        open(root + "/fp-lib-table", "w").write(f'(fp_lib_table (version 7) (lib (name "Resistor_SMD") (type "KiCad") (uri "{PRETTY}") (options "") (descr "")))')
+        env = dict(os.environ, KICAD10_3DMODEL_DIR=SHARE + "/3dmodels", KICAD10_FOOTPRINT_DIR=SHARE + "/footprints")
+        proc = subprocess.Popen(argv + ["--socket", sock, "--parent-pid", str(os.getpid())], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            c, end = Client(sock, "agent:sync"), time.monotonic() + 15
+            while True:
+                r = c.send("kiapi.common.commands.OpenDocument", varint(8) + varint(3) + ld(2, path))
+                if r[0] != "AS_NOT_READY" or time.monotonic() > end:
+                    break
+                time.sleep(0.025)
+            assert r[0] == "AS_OK", (argv[0], r[:2])
+            doc = 'board: {type: DOCTYPE_PCB board_filename: "b.kicad_pcb"} '
+            for name, words in steps:
+                if name == "SAVE":
+                    st, why, _, b = c.send("kiapi.common.commands.SaveDocumentToString", ld(1, varint(8) + varint(3) + ld(4, "b.kicad_pcb")))
+                    out.append((name, st, b.decode(errors="replace")))
+                else:
+                    st, why, _, shown = c.call(NS + name, doc + words)
+                    out.append((name, st, shown if st == "AS_OK" else why))
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+    return out
+
+
+def main(server):
+    with ThreadPoolExecutor(6) as pool:
+        jobs = {k: (pool.submit(run, [server], v), pool.submit(run, ORACLE, v)) for k, v in CASES.items()}
+    bad = 0
+    for k, (a, b) in jobs.items():
+        mine, theirs = a.result(), b.result()
+        for (name, st, t), (_, st2, t2) in zip(mine, theirs):
+            x, y = norm_words(t).splitlines(), norm_words(t2).splitlines()
+            # KiCad's wording of a refusal is not part of the contract.
+            if st == st2 and (st != "AS_OK" or x == y):
+                continue
+            bad += 1
+            at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+            cut = lambda l: " ".join(s.strip()[:110] for s in l[max(0, at - 3):at + 4])
+            print(f"{k}: {name}: {st} / KiCad {st2}\n   ours : {cut(x)}\n   KiCad: {cut(y)}")
+    print(f"pcb-sync-3d: {len(CASES)} cases, {bad} answers differ from KiCad")
+    return bad
+
+
+if __name__ == "__main__":
+    sys.exit(1 if main(sys.argv[1]) else 0)
