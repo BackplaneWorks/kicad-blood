@@ -1,0 +1,184 @@
+namespace pcbnew.drc
+
+// The open connection is undirected, but the marker belongs to the source
+// of the first Delaunay half-edge. Keep face slots stable across diagonal
+// flips. This pass never changes the spanning tree or resolves length ties.
+struct AirMesh {
+    vertices: Vec<u64>
+    directed: Map<u64,u64>
+}
+
+priv fn air_key(a: u64, b: u64) -> u64 { (a << 32) | b }
+priv fn face_next(i: u64) -> u64 { if i % 3 == 2 { i-2 } else { i+1 } }
+
+priv fn AirMesh.index_face(mut m: AirMesh, edge: u64) {
+    let base = edge - edge%3
+    for j in base..base+3 {
+        m.directed.insert(air_key(m.vertices[j],m.vertices[face_next(j)]),j)
+    }
+}
+
+priv fn AirMesh.lookup(m: AirMesh, a: u64, b: u64) -> u64 {
+    let j = m.directed.get(air_key(a,b)) ?? NONE
+    // A flipped diagonal leaves a stale key until it is inserted again.
+    if j == NONE || m.vertices[j] != a || m.vertices[face_next(j)] != b { NONE } else { j }
+}
+
+priv fn air_circle_contains(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, p: pcbnew.geom.P) -> bool {
+    let x = (a.x-p.x).to_f64()
+    let y = (a.y-p.y).to_f64()
+    let u = (b.x-p.x).to_f64()
+    let v = (b.y-p.y).to_f64()
+    let h = (c.x-p.x).to_f64()
+    let k = (c.y-p.y).to_f64()
+    let r = u*u + v*v
+    let s = h*h + k*k
+    x*(v*s-r*k) - y*(u*s-r*h) + (x*x+y*y)*(u*k-v*h) < 0.0
+}
+
+priv fn AirMesh.extend(mut m: AirMesh, p: [pcbnew.geom.P], a: u64, i: u64, b: u64) -> bool {
+    let base = m.vertices.len()
+    m.vertices.push(a)
+    m.vertices.push(i)
+    m.vertices.push(b)
+    m.index_face(base)
+    let stack: Vec<u64> = [base+2]
+    let budget = base + 3
+    while !stack.is_empty() {
+        if budget == 0 { return false }
+        budget -= 1
+        let j = stack.pop() ?? return false
+        let u = m.vertices[j]
+        let v = m.vertices[face_next(j)]
+        let t = m.lookup(v,u)
+        if t == NONE { continue }
+        let x = m.vertices[face_next(face_next(j))]
+        let y = m.vertices[face_next(face_next(t))]
+        if !air_circle_contains(p[x],p[u],p[v],p[y]) { continue }
+        m.vertices[j] = y
+        m.vertices[t] = x
+        m.index_face(j)
+        m.index_face(t)
+        stack.push(face_next(t))
+        stack.push(j)
+    }
+    true
+}
+
+priv fn air_turn(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> bool {
+    let x = (b.x-a.x).to_f64()
+    let y = (b.y-a.y).to_f64()
+    let u = (c.x-a.x).to_f64()
+    let v = (c.y-a.y).to_f64()
+    (x*v-y*u)*1e14 > x*x+y*y+u*u+v*v
+}
+
+priv fn air_squared(p: pcbnew.geom.P, x: f64, y: f64) -> f64 {
+    let dx = p.x.to_f64()-x
+    let dy = p.y.to_f64()-y
+    dx*dx + dy*dy
+}
+
+priv fn air_mesh(p: [pcbnew.geom.P]) -> Option<AirMesh> {
+    let n = p.len()
+    if n < 3 { return .None }
+    let bb = pcbnew.geom.box_empty()
+    let hull: Vec<u64> = []
+    for q in p { bb = pcbnew.geom.box_add(bb,q,0); hull.push(NONE) }
+    let x = (bb.x0+bb.x1).to_f64()/2.0
+    let y = (bb.y0+bb.y1).to_f64()/2.0
+    let a: u64 = 0
+    let best = 1e100
+    for i in 0..n {
+        let d = air_squared(p[i],x,y)
+        if d < best { a = i; best = d }
+    }
+    let b: u64 = 0
+    best = 1e100
+    for i in 0..n {
+        let d = air_squared(p[i],p[a].x.to_f64(),p[a].y.to_f64())
+        if i != a && d < best { b = i; best = d }
+    }
+    // The smallest circumcircle through the nearest pair is empty.
+    let u = (p[b].x-p[a].x).to_f64()
+    let v = (p[b].y-p[a].y).to_f64()
+    let r = u*u + v*v
+    let c = NONE
+    best = 1e100
+    for i in 0..n {
+        let h = (p[i].x-p[a].x).to_f64()
+        let k = (p[i].y-p[a].y).to_f64()
+        let det = u*k-v*h
+        if det == 0.0 { continue }
+        let s = h*h + k*k
+        let dx = (k*r-v*s)*0.5/det
+        let dy = (u*s-h*r)*0.5/det
+        let d = dx*dx+dy*dy
+        if d < best {
+            c = i
+            best = d
+            x = p[a].x.to_f64()+dx
+            y = p[a].y.to_f64()+dy
+        }
+    }
+    if c == NONE { return .None }
+    if air_turn(p[a],p[b],p[c]) { let tmp = b; b = c; c = tmp }
+    let m = AirMesh { vertices: [a,b,c], directed: Map.new() }
+    m.index_face(0)
+    hull[a] = b
+    hull[b] = c
+    hull[c] = a
+    let order: Vec<u64> = []
+    let dist: Vec<f64> = []
+    for i in 0..n {
+        dist.push(air_squared(p[i],x,y))
+        if i != a && i != b && i != c { order.push(i) }
+    }
+    order.sort_by { l,h => dist[l].cmp(dist[h]).then(l.cmp(h)) }
+    let start = a
+    for i in order {
+        // Find the start of the visible arc on the clockwise hull.
+        let left = start
+        let prev = NONE
+        for _ in 0..n+2 {
+            let next = hull[left]
+            if next == NONE { return .None }
+            if !air_turn(p[i],p[left],p[next]) { prev = left }
+            else if prev != NONE { break }
+            left = next
+        }
+        if prev == NONE || !air_turn(p[i],p[left],p[hull[left]]) { continue }
+        let right = left
+        while air_turn(p[i],p[right],p[hull[right]]) {
+            let next = hull[right]
+            if !m.extend(p,right,i,next) { return .None }
+            right = next
+            if right == left { return .None }
+        }
+        hull[left] = i
+        hull[i] = right
+        start = left
+    }
+    .Some(move m)
+}
+
+priv fn direct_air_edges(nodes: [AirNode], mut edges: Vec<AirEdge>) {
+    // Keep large power nets on the column search alone. Walking a long
+    // convex hull for every new point can take quadratic time.
+    if nodes.len() < 3 || nodes.len() > 2048 || edges.is_empty() { return }
+    let points: Vec<pcbnew.geom.P> = []
+    let ids: Vec<u64> = []
+    for node in nodes {
+        if points.is_empty() || node.pos != points[points.len()-1] { points.push(node.pos) }
+        ids.push(points.len()-1)
+    }
+    let .Some(m) = air_mesh(points) else { return }
+    for j in 0..edges.len() {
+        let e = edges[j]
+        let a = ids[e.a]
+        let b = ids[e.z]
+        if m.lookup(b,a) < m.lookup(a,b) {
+            edges[j] = AirEdge { a: e.z, z: e.a, length: e.length }
+        }
+    }
+}
