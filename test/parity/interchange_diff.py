@@ -95,7 +95,7 @@ def ipc2581(path):
         if e.tag == "LayerFeature":
             layer = e.get("layerRef")
             for s in e.findall("Set"):
-                about = tuple(sorted((k, value(v)) for k, v in s.attrib.items()))
+                about = tuple(sorted((k, look("PadStackDef", v) if k == "geometry" else value(v)) for k, v in s.attrib.items()))
                 notes = tuple(canon(c) for c in s if c.tag == "NonstandardAttribute")
                 for c in s:
                     if c.tag == "NonstandardAttribute": continue

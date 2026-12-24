@@ -343,6 +343,20 @@ after undo and redo. Changes to copper, hole, edge or cached_pours rebuild
 the index on the existing geometry. Different net names, paths and
 keepouts are evaluated anew. Closing the handle drops the snapshot.
 
+`open_parsed_board` builds the editable document and router snapshot from
+one syntax tree. Each retains its own source bytes so the router can
+resolve custom properties after open. Temporary tracks and vias use their
+proposed widths, diameters and drills in property conditions.
+
+Seven alternating QPP runs of `router_probe.open.main` on CPU 14 measured
+median shared-open peak RSS of 364,048 KiB with retained source and
+334,868 KiB without. The plain first query after open took 4.35 ms with
+retained source (median), excluding a 209.50 ms median open. The query
+covered the segment at (119, 70.4) to (119, 72.4) mm on F.Cu. A separate
+run adding a 1 mm clearance for `B.Width == 0.2mm` returned nine identical
+hits on shared and lazy opens. The shared first query took 113 ms with
+rule preparation included. These are engine timings, excluding file I/O.
+
 A release probe built with `blood build router_probe.obstacles.main` checked
 each existing straight track as anonymous copper against its own layer.
 Single-run measurements in milliseconds on this machine:
