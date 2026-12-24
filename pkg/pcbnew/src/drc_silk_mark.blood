@@ -94,7 +94,17 @@ priv fn curve_order(leaves: [pcbnew.parts.Leaf], i: u64, tree: SilkTree) -> Vec<
 }
 
 /// Where a silkscreen finding goes. `off` says that its pieces only meet where there is no board, so there is none.
-priv struct SilkSpot { hit: Option<pcbnew.geom.Hit> = .None, off: bool = false }
+/// `turn` is when the piece searched with comes in its tree.
+priv struct SilkSpot { hit: Option<pcbnew.geom.Hit> = .None, off: bool = false, turn: u64 = 0 }
+
+/// KiCad passes over an item whose own box misses the board's, even if its mask opening reaches onto the board.
+priv fn near_board(s: State, b: pcbnew.board.Board, i: u64) -> bool {
+    if s.outline.edges.len == 0 { return true }
+    let own = if frame_box(b, i) is .Some(bb) { bb } else { b.items[i].bb }
+    let hole = b.items[i].hole
+    for k in hole.first..hole.first + hole.len { own = pcbnew.geom.box_union(own, b.geo.prims[k].bb) }
+    pcbnew.geom.box_hits(own, s.outline.bb)
+}
 
 /// Where and at what distance KiCad reports silkscreen item `i` on layer `first` against item `j` on layer `l`.
 /// It leaves out every piece of the item searched for that lies off the board or within a cutout.
@@ -113,7 +123,7 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
             if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(left[p.1].bb, near), right[q.1].bb) { continue }
             let hit = if drilled { pcbnew.parts.leaf_touch(left[p.1], bore[0], reach) } else { pcbnew.parts.leaf_touch(left[p.1], right[q.1], reach) }
             if hit is .Some(at) {
-                if drilled || pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
+                if near_board(s, b, j) && (drilled || pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1])) { return SilkSpot { hit: .Some(at), turn: p.0 } }
                 off = true
             }
         } }
@@ -126,7 +136,7 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
         if n == y.len() || (m < x.len() && x[m].0 <= y[n].0) {
             for q in y {
                 if pcbnew.parts.leaf_touch(left[x[m].1], right[q.1], reach) is .Some(at) {
-                    if pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
+                    if near_board(s, b, j) && pcbnew.parts.leaf_on(b.geo, s.outline, right[q.1]) { return SilkSpot { hit: .Some(at) } }
                     off = true
                 }
             }
@@ -134,7 +144,7 @@ priv fn silk_spot(s: State, b: pcbnew.board.Board, i: u64, first: u64, j: u64, l
         } else {
             for p in x {
                 if pcbnew.parts.leaf_touch(left[p.1], right[y[n].1], reach) is .Some(at) {
-                    if pcbnew.parts.leaf_on(b.geo, s.outline, left[p.1]) { return SilkSpot { hit: .Some(at) } }
+                    if near_board(s, b, i) && pcbnew.parts.leaf_on(b.geo, s.outline, left[p.1]) { return SilkSpot { hit: .Some(at) } }
                     off = true
                 }
             }
@@ -162,7 +172,9 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
         let first = silk_side(b, v)
         silk_spot(s, b, v.items[0], first, v.items[1], v.layer, std.num.max(0i64, v.limit), trees[layers.index_of(first) ?? 0], trees[layers.index_of(v.layer) ?? 0])
     })
+    let turns: Map<(u64, u64, u64), u64> = Map.new()
     for k in 0..on.len() {
+        turns.insert((found[on[k]].items[0], found[on[k]].items[1], found[on[k]].layer), spots[k].turn)
         if spots[k].hit is .Some(h) {
             found[on[k]].actual = h.d.to_i64()
             move_marker(mut found, b, on[k], h.at)
@@ -173,6 +185,40 @@ priv fn settle_silk(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) 
         k -= 1
         if spots[k].off { let _ = found.remove(on[k]) catch { _ => break } }
     }
+    once_per_pair(mut found, turns)
+}
+
+/// KiCad reports silkscreen against any two items once: the front before the back, silkscreen before mask openings and
+/// those before the other layers. Two pads that are on silkscreen and open lie over each other twice: the one searched
+/// with first counts.
+priv fn once_per_pair(mut found: Vec<Violation>, turns: Map<(u64, u64, u64), u64>) {
+    let first: Map<(u64, u64), (u64, u64, u64)> = Map.new()
+    for i in 0..found.len() {
+        let v = found[i]
+        if !silk_pair(v) { continue }
+        let key = (std.num.min(v.items[0], v.items[1]), std.num.max(v.items[0], v.items[1]))
+        let rank = silk_rank(v.layer)
+        let turn = turns.get((v.items[0], v.items[1], v.layer)) ?? 0
+        let old = first.get(key) ?? (19u64, 0u64, 0u64)
+        if old.0 < rank || (old.0 == rank && old.2 <= turn) { continue }
+        first.insert(key, (rank, i, turn))
+    }
+    let k = found.len()
+    while k > 0 {
+        k -= 1
+        if !silk_pair(found[k]) { continue }
+        let key = (std.num.min(found[k].items[0], found[k].items[1]), std.num.max(found[k].items[0], found[k].items[1]))
+        let kept = first.get(key) ?? (0u64, k, 0u64)
+        if kept.1 != k { let _ = found.remove(k) catch { _ => return } }
+    }
+}
+
+priv fn silk_pair(v: Violation) -> bool { (v.kind == "silk_overlap" || v.kind == "silk_over_copper") && v.items.len() == 2 }
+
+priv fn silk_rank(l: u64) -> u64 {
+    for k in 0..9 { if FRONT_SIDE[k] == l { return k } }
+    for k in 0..9 { if BACK_SIDE[k] == l { return 9 + k } }
+    18
 }
 
 /// The silkscreen a marker belongs to.
