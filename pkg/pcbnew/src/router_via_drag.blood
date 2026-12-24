@@ -253,6 +253,59 @@ priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,rerouted: Vec<str>
     .Some(move edit)
 }
 
+// Follow PCB_VIA_STACK::BuildMembers. Each adjacent layer pair has
+// one via, and each change of position has a bridge on the shared layer.
+priv fn staggered_members(b: pcbnew.board.Board,g: pcbnew.board.Group,vias: Vec<u64>,bridges: Vec<u64>) -> bool {
+    let copper = pcbnew.board.copper_mask(b.copper)
+    if !pcbnew.board.has(copper,g.start_layer) || !pcbnew.board.has(copper,g.end_layer) { return false }
+    let start = pcbnew.board.stack_order(b,g.start_layer)
+    let end = pcbnew.board.stack_order(b,g.end_layer)
+    let n = g.stack_hops.len()
+    if start == end || (if start < end { end-start } else { start-end }) != vias.len() || n > vias.len() { return false }
+    let origin = b.items[g.stack_item].at
+    let prev = origin
+    let used: u64 = 0
+    for k in 0..vias.len() {
+        let order = if start < end { start+k } else { start-k }
+        let next = if start < end { order+1 } else { order-1 }
+        let layer = pcbnew.board.bit(pcbnew.board.stack_layer(b,order))
+        let mask = layer | pcbnew.board.bit(pcbnew.board.stack_layer(b,next))
+        let at = origin
+        if k < n { at = g.stack_hops[k] }
+        else {
+            if g.stack_pitch <= 0 || g.stack_pitch > 2147483647 { return false }
+            if n < 2 { at.x += k.to_i64()*g.stack_pitch }
+            else {
+                let last = g.stack_hops[n-1]
+                let prior = g.stack_hops[n-2]
+                let length = pcbnew.geom.norm(last,prior)
+                if length == 0.0 { return false }
+                let scale = g.stack_pitch.to_f64()/length
+                at.x = prev.x + pcbnew.geom.round((last.x-prior.x).to_f64()*scale)
+                at.y = prev.y + pcbnew.geom.round((last.y-prior.y).to_f64()*scale)
+            }
+        }
+        let found = false
+        for i in vias {
+            let v = b.items[i]
+            if v.at == at && (v.layers & copper) == mask { found = true; break }
+        }
+        if !found { return false }
+        if k > 0 && prev != at {
+            found = false
+            for i in bridges {
+                let leg = b.items[i]
+                if (leg.layers & copper) == layer && ((leg.at == prev && leg.end == at) ||
+                    (leg.end == prev && leg.at == at)) { found = true; break }
+            }
+            if !found { return false }
+            used += 1
+        }
+        prev = at
+    }
+    used == bridges.len()
+}
+
 // Explicit whole-column gesture. The single-via API still refuses stacks.
 // Resolve the same landing order and drill overlap used by stacked-via DRC.
 pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
@@ -283,19 +336,7 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
                 else if it.kind == .Via && snap.board.vias[it.sub].kind == .Micro { moving.push(i) }
                 else { return .None }
             }
-            if !moving.contains(seed) || bridges.len()+1 != moving.len() { return .None }
-            for j in bridges {
-                let leg = snap.board.items[j]
-                let a = false
-                let z = false
-                for i in moving {
-                    let v = snap.board.items[i]
-                    if (v.layers & leg.layers) == 0 { continue }
-                    if leg.at == v.at { a = true }
-                    if leg.end == v.at { z = true }
-                }
-                if !a || !z { return .None }
-            }
+            if !g.staggered || !moving.contains(seed) || !staggered_members(snap.board,g,moving,bridges) { return .None }
             for j in bridges { moving.push(j) }
         }
     }
