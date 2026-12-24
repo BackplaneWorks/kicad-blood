@@ -76,6 +76,16 @@ fn a_scene_goes_on_from_the_last() {
         }
         took.sort();
         eprintln!("{}: {done} edits, {carried} went on from the last scene, median {:?}, slowest {:?}", path.display(), took[took.len() / 2], took.last().unwrap());
+        // One track at a time, as KiCad was measured.
+        let tracks: Vec<u64> = doc.items.iter().zip(&doc.ids).filter(|(t, _)| t.kind == KB_ITEM_TRACK && t.uuid_hi | t.uuid_lo != 0).map(|(_, id)| *id).collect();
+        let mut took: Vec<_> = tracks.iter().step_by(tracks.len() / 20 + 1).map(|&id| {
+            let start = std::time::Instant::now();
+            doc.apply("", &Edit::Move { ids: vec![id], delta: [0.1, 0.] }).unwrap();
+            start.elapsed()
+        }).collect();
+        same(&mut doc, "track moves");
+        took.sort();
+        eprintln!("{}: track moves, median {:?}, slowest {:?}", path.display(), took[took.len() / 2], took.last().unwrap());
         // Older engines move new items about in the file, and charts want the whole board.
         assert!(carried * 2 > done || !path.starts_with(&folder));
     }

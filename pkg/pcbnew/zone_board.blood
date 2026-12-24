@@ -184,23 +184,53 @@ priv fn exclude_custom(mut job: pcbnew.polygon.Zone, g: pcbnew.geom.Geo, flat: p
 /// Cuts a pad, whatever its shape.
 priv fn exclude_pad(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: pcbnew.board.Item, s: pcbnew.geom.Span, gap: i64) {
     let p = b.pads[it.sub]
-    if (p.shape is .Rect | .RoundRect | .Chamfered | .Trapezoid) && p.normal && gap >= 0 && job.max_error > 0 && s.len == 1 {
+    if (p.shape is .Rect | .RoundRect | .Chamfered | .Trapezoid) && p.normal && job.max_error > 0 && s.len == 1 {
         // Worked out in the pad's own frame and turned after that, as TransformRoundChamferedRectToPolygon does.
-        let hx = p.size.x / 2
-        let hy = p.size.y / 2
-        let spots = [pcbnew.polygon.point(-hx + p.lean.y, -hy - p.lean.x), pcbnew.polygon.point(hx - p.lean.y, -hy + p.lean.x)
-            pcbnew.polygon.point(hx + p.lean.y, hy - p.lean.x), pcbnew.polygon.point(-hx - p.lean.y, hy + p.lean.x)]
+        // VECTOR2I halves an odd size upwards.
+        let hx = pcbnew.parts.halved(p.size.x)
+        let hy = pcbnew.parts.halved(p.size.y)
+        let (corner, cut) = (p.corner, p.cut)
+        let lean = p.lean
+        let tip: Vec<pcbnew.geom.P> = []
+        if gap < 0 {
+            // A pad's mask opening can be smaller than the pad.
+            if lean.x != 0 {
+                let slope = lean.x.to_f64() / hx.to_f64()
+                hy = std.num.max(1i64, hy + pcbnew.geom.round(std.f64.hypot(hx.to_f64(), lean.x.to_f64()) * gap.to_f64() / hx.to_f64()))
+                hx = std.num.max(1i64, hx + gap)
+                lean.x = pcbnew.geom.round(hx.to_f64() * slope)
+                // The short side is gone.
+                if lean.x > hy { tip = [pcbnew.geom.pt(-hx, -hy - lean.x), pcbnew.geom.pt(pcbnew.geom.round(hy.to_f64() / slope), 0), pcbnew.geom.pt(-hx, hy + lean.x)] }
+            } else if lean.y != 0 {
+                let slope = lean.y.to_f64() / hy.to_f64()
+                hx = std.num.max(1i64, hx + pcbnew.geom.round(std.f64.hypot(hy.to_f64(), lean.y.to_f64()) * gap.to_f64() / hy.to_f64()))
+                hy = std.num.max(1i64, hy + gap)
+                lean.y = pcbnew.geom.round(hy.to_f64() * slope)
+                if lean.y > hx { tip = [pcbnew.geom.pt(0, -pcbnew.geom.round(hx.to_f64() / slope)), pcbnew.geom.pt(hx + lean.y, hy), pcbnew.geom.pt(-hx - lean.y, hy)] }
+            } else {
+                hx = std.num.max(1i64, hx + gap)
+                hy = std.num.max(1i64, hy + gap)
+                corner = std.num.max(0i64, corner + gap)
+                cut = std.num.max(0i64, pcbnew.geom.round(cut.to_f64() + gap.to_f64() * (2.0 - 1.4142135623730951)))
+            }
+        }
+        let spots = [pcbnew.polygon.point(-hx + lean.y, -hy - lean.x), pcbnew.polygon.point(hx - lean.y, -hy + lean.x)
+            pcbnew.polygon.point(hx + lean.y, hy - lean.x), pcbnew.polygon.point(-hx - lean.y, hy + lean.x)]
         let ways = [pcbnew.polygon.point(0, -1), pcbnew.polygon.point(1, 0), pcbnew.polygon.point(0, 1), pcbnew.polygon.point(-1, 0), pcbnew.polygon.point(0, -1)]
         let corners: Vec<(pcbnew.polygon.Point, i64)> = []
         for i in 0..4 {
-            if p.cuts[i] && p.cut > 0 {
-                corners.push((pcbnew.polygon.point(spots[i].x - ways[i].x * p.cut, spots[i].y - ways[i].y * p.cut), 0))
-                corners.push((pcbnew.polygon.point(spots[i].x + ways[i + 1].x * p.cut, spots[i].y + ways[i + 1].y * p.cut), 0))
-            } else { corners.push((spots[i], if p.cuts[i] { 0 } else { p.corner })) }
+            if p.cuts[i] && cut > 0 {
+                corners.push((pcbnew.polygon.point(spots[i].x - ways[i].x * cut, spots[i].y - ways[i].y * cut), 0))
+                corners.push((pcbnew.polygon.point(spots[i].x + ways[i + 1].x * cut, spots[i].y + ways[i + 1].y * cut), 0))
+            } else { corners.push((spots[i], if p.cuts[i] { 0 } else { corner })) }
+        }
+        if !tip.is_empty() {
+            corners = []
+            for q in tip { corners.push((pt(q), 0)) }
         }
         let c = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
         let ring: Vec<pcbnew.polygon.Point> = []
-        for q in pcbnew.polygon.soft_outline(corners, gap, job.max_error) { ring.push(pt(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(q.x, q.y), it.deg)))) }
+        for q in pcbnew.polygon.soft_outline(corners, std.num.max(gap, 0i64), job.max_error) { ring.push(pt(pcbnew.geom.add(c, pcbnew.geom.rotate(pcbnew.geom.pt(q.x, q.y), it.deg)))) }
         job.obstacles.push(pcbnew.polygon.Obstacle { rings: [move ring] })
         return
     }
@@ -275,7 +305,7 @@ priv fn exclude_drawn(mut job: pcbnew.polygon.Zone, b: pcbnew.board.Board, it: p
         let bow = b.geo.bows[b.geo.prims[s.first].bow]
         let back = pcbnew.geom.norm(bow.a, it.end) < pcbnew.geom.norm(bow.a, it.at)
         let (from, to) = if back { (it.end, it.at) } else { (it.at, it.end) }
-        let ring = pcbnew.polygon.arc_drawn(pt(from), pt(it.mid), pt(to), (std.num.max(it.width / 2 - bare, 0) + gap) * 2, job.max_error)
+        let ring = pcbnew.polygon.arc_drawn(pt(from), pt(b.shapes[it.sub].stored_mid ?? it.mid), pt(to), (std.num.max(it.width / 2 - bare, 0) + gap) * 2, job.max_error)
         if !ring.is_empty() { push_arc(mut job, [move ring]) }
         return
     }

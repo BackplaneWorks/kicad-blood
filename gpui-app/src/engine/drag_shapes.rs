@@ -93,8 +93,24 @@ fn beside(line: &[XY], at: usize, to: XY, reach: f64) -> XY {
     best.1
 }
 
+/// Where the slope begins that leads to end `end` of segment `at` when that is dragged:
+/// at the end itself when that stays, else at the far end of the slope there is.
+pub(super) fn slope_from(line: &[XY], at: usize, end: usize) -> Option<XY> {
+    let own = dir(line[at], line[at + 1])?;
+    let near = if end == 0 { at.checked_sub(1) } else { Some(at + 1).filter(|i| i + 1 < line.len()) };
+    let Some(i) = near else { return Some(line[at + end]) };
+    match between(dir(line[i], line[i + 1])?, own) {
+        0 => Some(line[at + end]),
+        1 | 4 => Some(line[i + end]),
+        _ => None,
+    }
+}
 /// `line` with segment `at` dragged so that it runs through `to`.
 pub(super) fn segment(line: &[XY], at: usize, to: XY, reach: f64) -> Vec<XY> {
+    segment_later(line, at, to, reach, [0.; 2])
+}
+/// The same, with the slopes at its ends set off so much later: it goes straight on up to there.
+pub(super) fn segment_later(line: &[XY], at: usize, to: XY, reach: f64, by: [f64; 2]) -> Vec<XY> {
     let last = line.len() - 2;
     let Some(way) = dir(line[at], line[at + 1]) else { return line.to_vec() };
     let to = beside(line, at, to, reach);
@@ -110,15 +126,25 @@ pub(super) fn segment(line: &[XY], at: usize, to: XY, reach: f64) -> Vec<XY> {
     if out_of == way {
         (out_of, after) = (turned(way, 1), [b, b]);
     }
+    // Held at a point of its own, a slope sets off from there.
+    let long = away(a, b);
+    let mut set_off = |end: usize, ends: &mut Seg, d: &mut u8| {
+        let from = slope_from(line, at, end).filter(|_| by[end] > 0.)?;
+        let on = (1. - 2. * end as f64) * by[end] / long;
+        *ends = [nm([from[0] + (b[0] - a[0]) * on, from[1] + (b[1] - a[1]) * on]); 2];
+        *d = turned(way, 1);
+        Some(from)
+    };
+    let held = [set_off(0, &mut before, &mut into), set_off(1, &mut after, &mut out_of)];
     let along = |p: XY, d: u8| [p, [p[0] + step(d)[0], p[1] + step(d)[1]]];
     let sides = |p: XY| [along(p, turned(way, -1)), along(p, turned(way, 1))];
     let bends = |d: u8| matches!(between(d, way), 1 | 4);
     let first = match at {
-        0 => { let [l, r] = sides(a); [r, l] }
+        0 if held[0].is_none() => { let [l, r] = sides(a); [r, l] }
         _ if bends(into) => sides(before[0]),
         _ => [along(a, into); 2],
     };
-    let second = if at == last {
+    let second = if at == last && held[1].is_none() {
         let [l, r] = sides(b);
         [r, l]
     } else if bends(out_of) {
@@ -144,7 +170,7 @@ pub(super) fn segment(line: &[XY], at: usize, to: XY, reach: f64) -> Vec<XY> {
         }
     }
     let Some((_, middle)) = best else { return line.to_vec() };
-    plain(line[..at].iter().copied().chain(middle).chain(line[at + 2..].iter().copied()))
+    plain(line[..at].iter().copied().chain(held[0]).chain(middle).chain(held[1]).chain(line[at + 2..].iter().copied()))
 }
 
 /// From the start of `line` to `to`, keeping as much of it as goes on without a sharp bend.

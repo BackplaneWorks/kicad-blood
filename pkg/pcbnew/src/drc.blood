@@ -2856,50 +2856,30 @@ priv fn custom_contours(b: pcbnew.board.Board, sp: pcbnew.geom.Span, clearance: 
     pcbnew.zone_io.fracture(pcbnew.polygon.offset(parts, by, pcbnew.polygon.arc_steps(radius, err)))
 }
 
-priv fn inset_aperture(mut b: pcbnew.board.Board, sp: pcbnew.geom.Span, inset: i64) -> pcbnew.geom.Span {
-    let first = b.geo.prims.len()
-    for island in custom_contours(b,sp,-inset,ARC_ERROR) {
-        let f = b.geo.pts.len()
-        for p in island.points { b.geo.pts.push(pcbnew.geom.pt(p.x,p.y)) }
-        let _ = b.geo.seal(f,0,true,true)
-    }
-    pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
-}
-
+/// PAD::getMaskShape: a pad's opening is its outline grown or shrunk by the expansion.
 priv fn opened(mut b: pcbnew.board.Board, i: u64, sp: pcbnew.geom.Span, extra: i64) -> pcbnew.geom.Span {
-    let form = b.pads[b.items[i].sub].shape
-    if (extra != 0 && form == .Custom) || (extra > 0 && (form is .Trapezoid | .Chamfered)) {
-        let first = b.geo.prims.len()
-        for poly in item_polys(b, i, sp, extra, b.max_error, true).polys {
-            let f = b.geo.pts.len()
-            for p in poly[0] { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
-            let _ = b.geo.seal(f, 0, true, true)
-        }
-        return pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
-    }
-    if sp.len > 1 && extra < 0 { return inset_aperture(mut b, sp, -extra) }
     let first = b.geo.prims.len()
-    for k in sp.first..sp.first + sp.len {
-        let q = b.geo.prims[k]
-        if sp.len == 1 && (q.len < 3 || q.fill) {
-            let ring = pcbnew.outgrow.ring(b.geo, q, extra, ARC_ERROR)
-            let f = b.geo.pts.len()
-            for p in ring { b.geo.pts.push(p) }
-            let _ = b.geo.seal(f, 0, true, true)
-            continue
-        }
-        // Custom pads are merged first and then grown a little further.
-        q.r = std.num.max(0, q.r + extra + if extra > 0 { ARC_ERROR } else { 0 })
+    // TransformCircleToPolygon goes round the other way, and markers depend on where the outline starts.
+    if b.pads[b.items[i].sub].shape != .Custom && sp.len == 1 && b.geo.prims[sp.first].len == 1 {
+        let ring = pcbnew.outgrow.ring(b.geo, b.geo.prims[sp.first], extra, b.max_error)
         let f = b.geo.pts.len()
-        for e in q.first..q.first + q.len { b.geo.pts.push(b.geo.pts[e]) }
-        let _ = b.geo.seal(f, q.r, q.closed, q.fill)
+        for p in ring { b.geo.pts.push(p) }
+        let _ = b.geo.seal(f, 0, true, true)
+        return pcbnew.geom.Span { first, len: 1 }
+    }
+    for poly in item_polys(b, i, sp, extra, b.max_error, true).polys {
+        let f = b.geo.pts.len()
+        for p in poly[0] { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+        let _ = b.geo.seal(f, 0, true, true)
     }
     pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
 }
 
 /// Expansion still to be added to what `face` gives on a mask layer.
+/// A drawing on a mask layer alone keeps its size: KiCad only grows it where the openings of a side are joined.
 priv fn extra_of(s: State, b: pcbnew.board.Board, i: u64) -> i64 {
-    if b.items[i].kind == .Pad { 0 } else { mask_extra(b, i) }
+    let it = b.items[i]
+    if it.kind == .Pad || (it.kind == .Shape && it.layers & pcbnew.board.ALL_CU == 0) { 0 } else { mask_extra(b, i) }
 }
 
 /// Shape of an item on a technical or outer copper layer.
@@ -2942,8 +2922,8 @@ priv fn hidden_text(b: pcbnew.board.Board, i: u64) -> bool {
 }
 
 priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
-    let far = s.far.silk + s.swell
     let single_masks = b.mask_min_width <= 0
+    let far = s.far.silk + s.swell + std.num.max(0, b.mask_min_width)
     let custom = pcbnew.rules.has_rules(s.rules, .Silk)
     for i in on {
         let it = b.items[i]
@@ -3002,8 +2982,8 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                         v.actual = h.d.to_i64()
                         v.limit = c
                         v.rule = f.rule
+                        // Which layer counts is settled with the markers.
                         add(mut log, b, s, move v)
-                        break
                     }
                 }
             }
@@ -3012,7 +2992,9 @@ priv fn silk(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
     }
 }
 
-/// With a minimum mask web KiCad tests silk against the whole mask and names only the silk item.
+/// With a minimum mask web KiCad tests silk against the whole mask and names only the silk item. Openings closer
+/// together than the web are one, and slivers narrower than it are gone, so this lists what comes near an opening and
+/// `settle_whole_mask` decides.
 priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, i: u64, first: u64, near: [u64]) {
     let l = first - 4
     let f = pcbnew.rules.find(s.rules, b, .Silk, i, NONE, l)
@@ -3022,10 +3004,11 @@ priv fn silk_on_mask(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.boar
         if !pcbnew.board.has(on_mask(b, j), l) { continue }
         if b.items[j].kind == .Zone && b.zones[b.items[j].sub].rule_area { continue }
         if pcbnew.board.is_cell(b, j) { continue }
-        let extra = extra_of(s, b, j)
-        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, c + extra)), extra)
-        if b.items[i].plotted_annotation || b.items[j].plotted_annotation { h = nearer(h, table_gap(b, i, j, c)) }
-        if hits(h, c) {
+        let extra = if b.items[j].kind == .Pad { 0 } else { mask_extra(b, j) }
+        let reach = if b.items[i].plotted_annotation { c } else { c + b.mask_min_width + EPS }
+        let h = swollen(pcbnew.geom.gap(b.geo, face(s, b, i, first), face(s, b, j, l), std.num.max(0, reach + extra)), extra)
+        if b.items[i].plotted_annotation || b.items[j].plotted_annotation { h = nearer(h, table_gap(b, i, j, reach)) }
+        if hits(h, reach) {
             let v = single("silk_over_copper", i, h.at, first)
             v.actual = h.d.to_i64()
             v.limit = c

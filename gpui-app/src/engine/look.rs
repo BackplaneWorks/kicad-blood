@@ -664,7 +664,7 @@ impl Doc {
         if shape.is_text() {
             let shape = match shape {
                 Shape::Strokes(mut lines, pen, height, words) if own.raised => {
-                    lines.iter_mut().flatten().for_each(|p| p[1] -= RAISED);
+                    std::sync::Arc::make_mut(&mut lines).iter_mut().flatten().for_each(|p| p[1] -= RAISED);
                     Shape::Strokes(lines, pen, height, words)
                 }
                 shape => shape,
