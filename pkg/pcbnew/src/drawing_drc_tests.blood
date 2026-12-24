@@ -1,0 +1,71 @@
+namespace pcbnew.drc
+
+// Expected findings were confirmed against kicad-cli by drawing_drc_oracle.py.
+
+priv fn drawn(items: [str], rules: str, kind: str) -> u64 needs { std.tasks.Tasks } {
+    let head = "(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal) (5 F.SilkS user) (25 Edge.Cuts user)) (net 0 \"\") (net 1 \"A\") (net 2 \"B\") "
+    let text = head.clone()
+    for x in items { text.push(x) }
+    text.push(")")
+    let .Ok(b) = try pcbnew.board.parse(text) else { return NONE }
+    let s = prepare(mut b, "", rules)
+    let n: u64 = 0
+    for v in check(s, b, .None).found { if v.kind == kind { n += 1 } }
+    n
+}
+
+test "arc distances follow KiCad's order of ends" {
+    let g = pcbnew.geom.Geo.new()
+    // A half circle whose one end lies just outside a small ring; its other end is far off.
+    let ring = g.ring(pcbnew.geom.pt(0, 0), pcbnew.geom.pt(600000, 0), 0)
+    let arc = g.arc(pcbnew.geom.pt(-700000, 0), pcbnew.geom.pt(-5700000, 5000000), pcbnew.geom.pt(-10700000, 0), 0)
+    let back = g.arc(pcbnew.geom.pt(-10700000, 0), pcbnew.geom.pt(-5700000, 5000000), pcbnew.geom.pt(-700000, 0), 0)
+    let near = pcbnew.geom.gap(g, pcbnew.geom.Span { first: back, len: 1 }, pcbnew.geom.Span { first: ring, len: 1 }, 1000000)
+    assert near.d > 99990.0 && near.d < 100010.0
+    let far = pcbnew.geom.gap(g, pcbnew.geom.Span { first: arc, len: 1 }, pcbnew.geom.Span { first: ring, len: 1 }, 1000000)
+    assert far.d >= near.d
+}
+
+test "an arc within a disc is as far away as the rim" {
+    let g = pcbnew.geom.Geo.new()
+    let disc = g.circle(pcbnew.geom.pt(0, 0), 5000000, 0, true)
+    let arc = g.arc(pcbnew.geom.pt(1000000, 0), pcbnew.geom.pt(0, 1000000), pcbnew.geom.pt(-1000000, 0), 0)
+    assert pcbnew.geom.gap(g, pcbnew.geom.Span { first: disc, len: 1 }, pcbnew.geom.Span { first: arc, len: 1 }, 9000000).d > 3990000.0
+}
+
+test "strokes of a dimension on copper form slivers where they merge" {
+    provide { std.tasks.PoolTasks } {
+        let art = "(dimension (type radial) (layer \"F.Cu\") (uuid \"36f8a09b-96c2-40dd-b8d5-acc0dcaf0efe\") (pts (xy 22.8 -0.6) (xy 22.6 -0.7)) (leader_length 1) (format (prefix \"\") (suffix \"\") (units 3) (units_format 0) (precision 4) (override_value \"7.7\")) (style (thickness 0.1) (arrow_length 0.6) (text_position_mode 2) (extension_offset 0) (keep_text_aligned yes)) (gr_text \"7.7\" (at 27.6 -2.11 9) (layer \"F.Cu\") (uuid \"36f8a09b-96c2-40dd-b8d5-acc0dcaf0efe\") (effects (font (size 1 1) (thickness 0.2)) (justify left top))))"
+        assert drawn([art.clone()], "", "copper_sliver") == 1
+        assert drawn([art.replace("(layer \"F.Cu\")", "(layer \"F.SilkS\")")], "", "copper_sliver") == 0
+    }
+}
+
+test "a text box keeps its outline on copper when its border is off" {
+    provide { std.tasks.PoolTasks } {
+        let box = "(gr_text_box \"\" (start 0 0) (end 10 10) (margins 1 1 1 1) (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000001\") (effects (font (size 1 1) (thickness 0.15))) (border no) (stroke (width 0) (type solid)))"
+        let track = "(segment (start -2 5) (end 2 5) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"00000000-0000-4000-8000-000000000002\"))"
+        assert drawn([box.clone(), track.clone()], "", "shorting_items") == 1
+        assert drawn([box, track.replace("(end 2 5)", "(end -1 5)")], "", "shorting_items") == 0
+    }
+}
+
+test "loose copper takes the net of the pad it touches" {
+    provide { std.tasks.PoolTasks } {
+        let fp = "(footprint \"x\" (layer \"F.Cu\") (at 0 0) (uuid \"00000000-0000-4000-8000-000000000001\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net 1 \"A\") (uuid \"00000000-0000-4000-8000-000000000002\")))"
+        let line = "(gr_line (start 0 0) (end 5 0) (stroke (width 0.2) (type solid)) (layer \"F.Cu\") (uuid \"00000000-0000-4000-8000-000000000003\"))"
+        let track = "(segment (start 5 0.35) (end 8 0.35) (width 0.2) (layer \"F.Cu\") (net NET) (uuid \"00000000-0000-4000-8000-000000000004\"))"
+        let rule = "(version 1) (rule c (constraint clearance (min 0.3mm)))"
+        assert drawn([fp.clone(), line.clone(), track.replace("NET", "1")], rule, "clearance") == 0
+        assert drawn([fp, line, track.replace("NET", "2")], rule, "clearance") == 1
+    }
+}
+
+test "physical clearance applies between items of one net" {
+    provide { std.tasks.PoolTasks } {
+        let one = "(segment (start 0 0) (end 5 0) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"00000000-0000-4000-8000-000000000001\"))"
+        let two = "(segment (start 0 0.5) (end 5 0.5) (width 0.2) (layer \"F.Cu\") (net 1) (uuid \"00000000-0000-4000-8000-000000000002\"))"
+        assert drawn([one.clone(), two.clone()], "(version 1) (rule p (constraint physical_clearance (min 0.4mm)))", "clearance") == 1
+        assert drawn([one, two], "(version 1) (rule p (constraint physical_clearance (min 0.2mm)))", "clearance") == 0
+    }
+}

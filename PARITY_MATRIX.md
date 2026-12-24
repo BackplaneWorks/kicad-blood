@@ -326,7 +326,11 @@ FCC vias that extend past same-net pours can invalidate width checks on several 
 
 VCU118's uncapped full response contained 205,849,624 bytes.
 
-The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper, uncached or multi-contour TrueType glyphs and custom drawing sheets. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
+The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper (dimension lines are covered), uncached or multi-contour TrueType glyphs and custom drawing sheets. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
+
+#### Drawings in the DRC
+
+`drawing_drc_oracle.py PROBE KICAD_CLI BOARDS SEED` writes boards of ellipses, arcs, polygons, dimensions of every type, text boxes and tables with random rules, and compares each finding and its distance (within 1 µm; for silk overlaps ours may be the smaller) with `kicad-cli pcb drc`. At 40 boards a seed, 21 of the 23 seeds from 1 to 23 agreed in full in their latest run (not all on the final build) and 3 of 920 boards differed: an arc against a segment twice and an arc against a polygon once (seeds 20 and 23). Loose copper now takes the net it touches as KiCad does when it loads a board, except in the router's own route check, which keeps the nets as written. Physical clearance and physical hole clearance run between all kinds of items; the generated boards exercise them only on F.Fab and F.CrtYd, and one unit case on copper was confirmed with KiCad. Open: QR, Code 39, Code 128 and DataMatrix barcodes count as their envelope, and backdrill and post-machining hole sizes are not used in the physical checks.
 
 ### ERC against `kicad-cli sch erc` (87de17c, fab07da)
 
