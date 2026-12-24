@@ -184,6 +184,10 @@ pub struct Pad {
     pub rratio_ppb: i64
     pub mask_margin: i64
     pub paste_margin: i64
+    pub paste_ratio_ppb: i64 = 0
+    // The electrical pin and drill stay at x,y. The land is displaced locally.
+    pub offset_x: i64 = 0
+    pub offset_y: i64 = 0
     pub custom_polys: Vec<GrPoly>
     pub custom_circles: Vec<GrCircle>
     pub circle_anchor: bool
@@ -470,7 +474,9 @@ pub fn transform_fp_pt(fx: i64, fy: i64, angle_mdeg: i64, lx: i64, ly: i64) -> P
     let s = std.f64.sin(rad)
     let rx = lx.to_f64() * c + ly.to_f64() * s
     let ry = -lx.to_f64() * s + ly.to_f64() * c
-    Pt { x: fx + rx.to_i64(), y: fy + ry.to_i64() }
+    let dx = if rx < 0.0 { (rx - 0.5).to_i64() } else { (rx + 0.5).to_i64() }
+    let dy = if ry < 0.0 { (ry - 0.5).to_i64() } else { (ry + 0.5).to_i64() }
+    Pt { x: fx + dx, y: fy + dy }
 }
 
 pub fn layer_matches(pattern: str, target: str) -> bool {
@@ -857,6 +863,12 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
     let root_end = nodes[0].after
     if cur < root_end && !nodes[cur].list { cur = nodes[cur].after } // skip kicad_pcb
 
+    let defaults = Margins {}
+    if find_child(src, nodes, 0, "setup") is .Some(setup) {
+        defaults.mask = mm_to_nm(child_arg(src, nodes, setup, "pad_to_mask_clearance", 0))
+        defaults.paste = mm_to_nm(child_arg(src, nodes, setup, "pad_to_paste_clearance", 0))
+        defaults.ratio = parse_scaled_i64(child_arg(src, nodes, setup, "pad_to_paste_clearance_ratio", 0), 9)
+    }
     let fill_vias = false
     let cap_vias = false
     let tent_front = true
@@ -1032,7 +1044,7 @@ priv fn board_from_nodes(src: str, name: str, nodes: [kicad_sexpr.Node]) -> Boar
                     }
                 }
             } else if h == "footprint" {
-                board.footprints.push(parse_footprint(src, nodes, cur, board.nets))
+                board.footprints.push(parse_footprint(src, nodes, cur, board.nets, defaults))
             } else if h == "zone" {
                 if find_child(src, nodes, cur, "keepout") is .None {
                     if find_child(src, nodes, cur, "connect_pads") is .Some(cp) {
@@ -1108,7 +1120,62 @@ priv fn footprint_text_angle(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i
     a
 }
 
-fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef]) -> Footprint {
+struct Margins {
+    mask: i64 = 0
+    paste: i64 = 0
+    ratio: i64 = 0
+}
+
+fn margins(src: str, nodes: [kicad_sexpr.Node], id: u64, parent: Margins) -> Margins {
+    let result = parent
+    let mask = child_arg(src, nodes, id, "solder_mask_margin", 0)
+    let paste = child_arg(src, nodes, id, "solder_paste_margin", 0)
+    if !mask.is_empty() { result.mask = mm_to_nm(mask) }
+    if !paste.is_empty() { result.paste = mm_to_nm(paste) }
+    for name in ["solder_paste_ratio", "solder_paste_margin_ratio"] {
+        let ratio = child_arg(src, nodes, id, name, 0)
+        if !ratio.is_empty() { result.ratio = parse_scaled_i64(ratio, 9) }
+    }
+    result
+}
+
+pub fn land_center(p: Pad) -> Pt {
+    transform_fp_pt(p.x, p.y, p.angle_mdeg, p.offset_x, p.offset_y)
+}
+
+fn paste_delta(span: i64, ratio: i64) -> i64 {
+    let delta = span.to_f64() * ratio.to_f64() / 1000000000.0
+    if delta < 0.0 { (delta - 0.5).to_i64() } else { (delta + 0.5).to_i64() }
+}
+
+pub fn land_margin(p: Pad, layer: str) -> Pt {
+    // Paste-only windows and mask-only features already describe the aperture.
+    let copper = false
+    for name in p.layers {
+        if name.ends_with(".Cu") || name == "F.*" || name == "B.*" { copper = true; break }
+    }
+    if !copper { return Pt { x: 0, y: 0 } }
+    if layer.ends_with(".Mask") { return Pt { x: p.mask_margin, y: p.mask_margin } }
+    if layer.ends_with(".Paste") {
+        return Pt { x: p.paste_margin + paste_delta(p.sx, p.paste_ratio_ppb),
+                    y: p.paste_margin + paste_delta(p.sy, p.paste_ratio_ppb) }
+    }
+    Pt { x: 0, y: 0 }
+}
+
+pub fn land_radius(p: Pad, extra: Pt) -> i64 {
+    if p.shape == "rect" { return std.num.max(0, extra.x) }
+    if extra.x != extra.y {
+        let adjusted = std.num.min(p.sx + 2 * extra.x, p.sy + 2 * extra.y)
+        return paste_delta(adjusted, p.rratio_ppb)
+    }
+    let span = std.num.min(p.sx, p.sy)
+    let base = if p.rratio_ppb > 0 { paste_delta(span, p.rratio_ppb) } else { span / 4 }
+    std.num.max(0, base + std.num.min(extra.x, extra.y))
+}
+
+fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetDef], defaults: Margins) -> Footprint {
+    let inherited = margins(src, nodes, fp_idx, defaults)
     let lib_id = nth_arg(src, nodes, fp_idx, 0)
     let lay = child_arg(src, nodes, fp_idx, "layer", 0)
     let fx: i64 = 0
@@ -1238,8 +1305,12 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let rratio = parse_scaled_i64(child_arg(src, nodes, cur, "roundrect_rratio", 0), 9)
                 let drill_nm: i64 = 0
                 let drill_y_nm: i64 = 0
+                let offset_x: i64 = 0
+                let offset_y: i64 = 0
                 let drill_oval = false
                 if find_child(src, nodes, cur, "drill") is .Some(dr) {
+                    offset_x = mm_to_nm(child_arg(src, nodes, dr, "offset", 0))
+                    offset_y = mm_to_nm(child_arg(src, nodes, dr, "offset", 1))
                     let d0 = nth_arg(src, nodes, dr, 0)
                     if d0 == "oval" {
                         drill_oval = true
@@ -1298,6 +1369,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let pnet = net_name(src, nodes, cur, nets)
                 let clearance = child_arg(src, nodes, cur, "clearance", 0)
                 if clearance.is_empty() { clearance = child_arg(src, nodes, fp_idx, "clearance", 0) }
+                let effective = margins(src, nodes, cur, inherited)
                 fp.pads.push(Pad {
                     front_cut: machining(src,nodes,cur,"front_post_machining"),
                     back_cut: machining(src,nodes,cur,"back_post_machining"),
@@ -1313,8 +1385,8 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     sx: sx,
                     sy: sy,
                     rratio_ppb: rratio,
-                    mask_margin: mm_to_nm(child_arg(src, nodes, cur, "solder_mask_margin", 0)),
-                    paste_margin: mm_to_nm(child_arg(src, nodes, cur, "solder_paste_margin", 0)),
+                    mask_margin: effective.mask, offset_x: offset_x, offset_y: offset_y,
+                    paste_margin: effective.paste, paste_ratio_ppb: effective.ratio,
                     custom_polys: move polys,
                     custom_circles: move circles,
                     circle_anchor: circle_anchor,

@@ -67,7 +67,49 @@ pub struct Label {
     pub mirror: bool = false
 }
 
+/// What a Gerber file says about a drawn thing: the function of its aperture and the pad, net
+/// and part it belongs to, each as the attribute is written.
+pub struct Tag {
+    pub role: str = ""
+    pub pad: str = ""
+    pub net: str = ""
+    pub part: str = ""
+    /// Its filled areas do not carry the function.
+    pub plain: bool = false
+}
+
+/// A side of an outline: straight, or an arc through `mid`.
+@derive(Copy)
+pub struct Edge {
+    pub a: P
+    pub mid: P
+    pub b: P
+    pub curve: bool
+}
+
+/// A shape a Gerber file flashes, before it is turned by the angle.
+pub enum Stamp {
+    Round(i64)
+    Oval(P, f64)
+    Box(P, f64)
+    /// Size, corner radius, angle.
+    Soft(P, i64, f64)
+    /// Four to eight corners.
+    Corners(Vec<P>, f64)
+    /// Any outline, its first point repeated at its end.
+    Free(Vec<P>, f64)
+}
+
 pub enum Shape {
+    Flash(P, Stamp)
+    /// A closed outline with arcs.
+    Curved(Vec<Edge>)
+    /// The choice of a pen alone.
+    Pick
+    /// The end of what belongs together.
+    Rest
+    /// Dark, or clear.
+    Polarity(bool)
     /// A stroked pen path.
     Path(Vec<P>)
     Poly(Vec<P>)
@@ -89,6 +131,8 @@ pub struct Op {
     pub pen: Pen
     pub fill: bool
     pub shape: Shape
+    /// Which of the canvas's tags it has.
+    pub tag: u64 = 0
 }
 
 /// A clickable area. A page is `#` and its number.
@@ -137,14 +181,37 @@ pub struct Canvas {
     /// Where the drawing goes, all but its first `fixed` items.
     pub view: View
     pub fixed: u64 = 0
+    /// Whether this is for a Gerber file, and what is known of the things drawn. The first tag says nothing.
+    pub gerber: bool = false
+    pub tags: Vec<Tag>
+    pub tag: u64 = 0
 }
 
 pub fn Canvas.new(per_mm: f64) -> Canvas {
-    Canvas { per_mm, ops: [], pen: Pen { color: rgb(0, 0, 0), width: 0, dash: SOLID }, notes: Notes {}, view: as_drawn() }
+    Canvas { per_mm, ops: [], pen: Pen { color: rgb(0, 0, 0), width: 0, dash: SOLID }, notes: Notes {}, view: as_drawn(), tags: [Tag {}] }
 }
 
+/// What is drawn from here on carries `t`.
+pub fn Canvas.mark(mut c: Canvas, move t: Tag) {
+    if !c.gerber { return }
+    c.tag = c.tags.len()
+    c.tags.push(t)
+}
+
+pub fn Canvas.unmark(mut c: Canvas) { c.tag = 0 }
+
+pub fn Canvas.rest(mut c: Canvas) { if c.gerber { c.push(false, .Rest) } }
+
+pub fn Canvas.pick(mut c: Canvas, width: i64) {
+    if !c.gerber { return }
+    c.pen.width = width
+    c.push(false, .Pick)
+}
+
+fn Canvas.push(mut c: Canvas, fill: bool, move shape: Shape) { c.ops.push(Op { pen: c.pen, fill, shape, tag: c.tag }) }
+
 pub fn Canvas.path(mut c: Canvas, move pts: Vec<P>) {
-    c.ops.push(Op { pen: c.pen, fill: false, shape: .Path(pts) })
+    c.push(false, .Path(pts))
 }
 
 pub fn Canvas.line(mut c: Canvas, a: P, b: P) {
@@ -153,22 +220,22 @@ pub fn Canvas.line(mut c: Canvas, a: P, b: P) {
 
 pub fn Canvas.poly(mut c: Canvas, move pts: Vec<P>, fill: bool, width: i64) {
     c.pen.width = width
-    if pts.len() > 1 { c.ops.push(Op { pen: c.pen, fill, shape: .Poly(pts) }) }
+    if pts.len() > 1 { c.push(fill, .Poly(pts)) }
 }
 
 pub fn Canvas.chain(mut c: Canvas, move pts: Vec<P>, fill: bool, width: i64) {
     c.pen.width = width
-    if pts.len() > 1 { c.ops.push(Op { pen: c.pen, fill, shape: .Chain(pts) }) }
+    if pts.len() > 1 { c.push(fill, .Chain(pts)) }
 }
 
 pub fn Canvas.trace(mut c: Canvas, move pts: Vec<P>, fill: bool, width: i64) {
     c.pen.width = width
-    if pts.len() > 1 { c.ops.push(Op { pen: c.pen, fill, shape: .Trace(pts) }) }
+    if pts.len() > 1 { c.push(fill, .Trace(pts)) }
 }
 
 /// A thick line, or a dot when it has no length.
 pub fn Canvas.segment(mut c: Canvas, a: P, b: P, width: i64) {
-    if a.x == b.x && a.y == b.y { c.circle(a, width, true, 0) } else {
+    if a.x == b.x && a.y == b.y && !c.gerber { c.circle(a, width, true, 0) } else {
         c.pen.width = width
         c.line(a, b)
     }
@@ -176,23 +243,23 @@ pub fn Canvas.segment(mut c: Canvas, a: P, b: P, width: i64) {
 
 pub fn Canvas.rect(mut c: Canvas, a: P, b: P, fill: bool, width: i64) {
     c.pen.width = width
-    c.ops.push(Op { pen: c.pen, fill, shape: .Rect(a, b) })
+    c.push(fill, .Rect(a, b))
 }
 
 pub fn Canvas.circle(mut c: Canvas, at: P, diameter: i64, fill: bool, width: i64) {
     c.pen.width = width
-    c.ops.push(Op { pen: c.pen, fill, shape: .Circle(at, diameter) })
+    c.push(fill, .Circle(at, diameter))
 }
 
 pub fn Canvas.arc(mut c: Canvas, at: PF, radius: f64, start: f64, sweep: f64, fill: bool, width: i64) {
     c.pen.width = width
-    c.ops.push(Op { pen: c.pen, fill, shape: .Arc(at, radius, start, sweep) })
+    c.push(fill, .Arc(at, radius, start, sweep))
 }
 
 pub fn Canvas.text(mut c: Canvas, move t: Label, color: Color, width: i64) {
     c.pen.color = color
     c.pen.width = width
-    c.ops.push(Op { pen: c.pen, fill: false, shape: .Text(t) })
+    c.push(false, .Text(t))
 }
 
 /// KiROUND: nearest, halves away from zero.

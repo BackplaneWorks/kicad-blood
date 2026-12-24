@@ -1,0 +1,125 @@
+namespace pcbnew.router;
+
+priv fn via_fixture(extra: str) -> str {
+    r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")
+             (free yes) (net "A") (uuid "10000000-0000-4000-8000-000000000001"))
+        EXTRA)"#.replace("EXTRA",extra)
+}
+
+test "lone via preview retains its UUID, respects leases and only commits at fix" {
+    let src = via_fixture("")
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let hold = pcbnew.coedit.RegionLease { lease_id:"hold",actor_id:"",
+        bbox:pcbnew.coedit.BBoxNm.from_rect(900000,900000,1100000,1100000),held_uuids:[] }
+    assert reg.acquire(hold)
+    let p = pt(3000000,2500000)
+    assert drag_lone_via(mut snap,0,p,"","","bot",0,reg).is_none()
+    assert reg.release("hold")
+    let .Some(d) = drag_lone_via(mut snap,0,p,"","","bot",0,reg) else { assert false; return }
+    let pts = snap.configured[0].board.geo.pts.len()
+    let prims = snap.configured[0].board.geo.prims.len()
+    for i in 0..10 {
+        assert drag_lone_via(mut snap,0,p,"","","bot",0,reg).is_some()
+    }
+    assert snap.configured[0].board.geo.pts.len() == pts && snap.configured[0].board.geo.prims.len() == prims
+    assert snap.configured[0].board.items[0].at == pcbnew.geom.pt(1000000,1000000)
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],d,0) == "OK"
+    assert kicad_doc.render(doc)? == src.replace("(at 1 1)","(at 3.000000 2.500000)")
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "lone via rejects attached copper, locked vias and back-layer collisions" {
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let p = pt(3000000,2500000)
+    for src in [via_fixture("").replace("(free yes)","(locked yes)"),
+        via_fixture(r#"(segment (start 1 1) (end 2 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "t"))"#),
+        via_fixture(r#"(segment (start 3 1) (end 3 3) (width 0.2) (layer "B.Cu") (net "B") (uuid "t"))"#),
+        via_fixture(r#"(gr_line (start 2 0) (end 2 4) (stroke (width 0.05) (type solid)) (layer "Edge.Cuts") (uuid "edge"))"#)] {
+        let b = pcbnew.board.parse(src)?
+        let snap = snapshot(move b)
+        assert drag_lone_via(mut snap,0,p,"","","",0,reg).is_none()
+    }
+}
+
+test "same-net via copper may overlap but the drill gap is still enforced" {
+    let src = via_fixture(r#"(via (at 4 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "other"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let project = r#"{"board":{"design_settings":{"rules":{"min_hole_to_hole":0.25}}}}"#
+    assert drag_lone_via(mut snap,0,pt(3450000,1000000),project,"","",0,reg).is_some()
+    assert drag_lone_via(mut snap,0,pt(3450001,1000000),project,"","",0,reg).is_none()
+}
+
+priv fn via_spoke_fixture() -> str {
+    r#"(segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000002"))
+        (segment (start 1 5) (end 1 1) (width 0.25) (layer "B.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000003"))"#
+}
+
+test "via drag reconnects front and back traces with one atomic undo" {
+    let src = via_fixture(via_spoke_fixture())
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(2000000,2000000)
+    let .Some(plan) = preview_via_drag(mut snap,0,p,"","",true) else { assert false; return }
+    assert plan.tracks.removed.len() == 2 && plan.tracks.changed.len() == 4
+    let ids: Vec<str> = ["20000000-0000-4000-8000-000000000001","20000000-0000-4000-8000-000000000002",
+                        "20000000-0000-4000-8000-000000000003","20000000-0000-4000-8000-000000000004"]
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let hold = pcbnew.coedit.RegionLease { lease_id:"hold",actor_id:"",
+        bbox:pcbnew.coedit.BBoxNm.from_rect(4900000,900000,5100000,1100000),held_uuids:[] }
+    assert reg.acquire(hold)
+    assert via_drag_delta(snap,plan,"bot",0,ids,reg).is_none()
+    assert reg.release("hold")
+    let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],delta,0) == "OK"
+    let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+    assert after.items.len() == 5
+    let contacts: u64 = 0
+    let terminals: u64 = 0
+    for item in after.items {
+        if item.kind == .Via { assert item.at == plane(p); continue }
+        let front = item.layers == 1
+        assert (front && item.width == 200000) || (item.layers == 4 && item.width == 250000)
+        let far = if front { pt(5000000,1000000) } else { pt(1000000,5000000) }
+        if item.at == plane(far) || item.end == plane(far) { terminals |= item.layers }
+        if item.at == plane(p) || item.end == plane(p) { contacts |= item.layers }
+    }
+    assert terminals == 5 && contacts == 5
+    assert kicad_doc.undo(mut doc.doc,"bot")
+    assert kicad_doc.render(doc)? == src
+}
+
+test "via drag refuses locked spokes and unsplit branches" {
+    let branch = r#"(segment (start 3 1) (end 3 3) (width 0.2) (layer "F.Cu") (net "A") (uuid "branch"))"#
+    for spokes in [via_spoke_fixture().replace("(end 5 1)","(end 5 1) (locked yes)"),"${via_spoke_fixture()}$branch"] {
+        let b = pcbnew.board.parse(via_fixture(spokes))?
+        let snap = snapshot(move b)
+        assert preview_via_drag(mut snap,0,pt(2000000,2000000),"","",true).is_none()
+    }
+}
+
+test "attached via drag avoids a foreign trace along the new route" {
+    let src = via_fixture(r#"(segment (start 1 1) (end 5 1) (width 0.2) (layer "F.Cu") (net "A") (uuid "leg"))
+        (segment (start 3 2.7) (end 3 3.3) (width 0.2) (layer "F.Cu") (net "B") (uuid "obstacle"))"#)
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let p = pt(1000000,5000000)
+    let .Some(plan) = preview_via_drag(mut snap,0,p,"","",true) else { assert false; return }
+    assert plan.tracks.changed.len() > 1
+    let prev = pt(5000000,1000000)
+    for s in plan.tracks.changed {
+        assert s.a == prev && aligned(s.a,s.b)
+        prev = s.b
+    }
+    assert prev == p
+    let idx = board_index(snap.board,BoardLimits { copper:0,edge:0,hole:0 })
+    assert board_hits(mut snap.board,idx,plan.tracks.changed).is_empty()
+}

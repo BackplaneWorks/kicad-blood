@@ -45,6 +45,8 @@ mod routing;
 mod bulk;
 #[path = "pane/symbol_fields.rs"]
 mod symbol_fields;
+#[path = "pane/zones.rs"]
+mod zones;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -103,6 +105,8 @@ struct Sheet {
     /// long as they hold.
     unrouted: Vec<Unrouted>,
     carried: Option<(u64, Vec<u64>, Vec<Loose>)>,
+    /// The revision and the item that the tools' figure was read from.
+    figured: Option<(u64, u64)>,
     aim: Option<(u64, String, XY, Vec<XY>)>,
     /// The nets being drawn, and what stood out before.
     lit: Option<(Vec<String>, Lit)>,
@@ -207,6 +211,9 @@ impl Picker for Pick<'_> {
         let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill]);
         self.ok(fits)
     }
+    fn reach(&self) -> f64 {
+        self.tolerance
+    }
     fn refuse(&mut self, why: &str) {
         self.error = Some(why.into());
     }
@@ -274,7 +281,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -567,7 +574,22 @@ impl Sheet {
         }
         Ok(())
     }
+    /// The points of the one selected item, unless it is locked.
+    fn show_figure(&mut self) -> Result<(), String> {
+        let one = self.tools.selection.first().copied().filter(|_| self.tools.selection.len() == 1);
+        let now = one.map(|id| (self.doc.revision(), id));
+        if self.figured != now {
+            self.figured = now;
+            let figure = match one {
+                Some(id) if !self.doc.kind(id)?.1 => self.doc.figure(id)?.map(|f| (id, f)),
+                _ => None,
+            };
+            self.tools.set_figure(figure);
+        }
+        Ok(())
+    }
     fn show_tools(&mut self) -> Result<(), String> {
+        self.show_figure()?;
         let layers = &self.layers;
         self.scene.selected = self.tools.selection.iter().copied().collect();
         self.scene.overlay =
@@ -839,6 +861,8 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::SetProperties { .. } => "set_properties",
         Edit::SwapLayers { .. } => "swap_layers",
         Edit::Arrange { .. } => "arrange",
+        Edit::Redraw { .. } => "redraw",
+        Edit::Unfill { .. } => "unfill",
         Edit::Annotate => "annotate",
         Edit::FillZones => "fill_zones",
         Edit::UpdateFromSchematic { .. } => "update_from_schematic",
@@ -1553,7 +1577,24 @@ impl KicadBloodPane {
     }
     fn commit(&mut self, edits: Vec<Edit>) {
         let result = self.apply(&edits).map(|_| ());
+        let done = result.is_ok();
         self.say(result);
+        // Its copper is as before until it is filled again.
+        if let (true, [Edit::Redraw { id, .. }]) = (done, &edits[..]) {
+            if self.sheet().is_ok_and(|s| s.doc.kind(*id).is_ok_and(|k| k.0 == "zone")) {
+                self.message = Some("Zone changed. B fills it again".into());
+            }
+        }
+    }
+    fn change_corner(&mut self, add: bool) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let (tools, pick) = sheet.picking(filter);
+        if tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let edits = if add { tools.add_corner() } else { tools.remove_corner(pick.tolerance) }?;
+        self.commit(edits);
+        Ok(())
     }
     fn align_selection(&mut self, op: AlignOp) {
         let mode = self.mode();
@@ -2469,6 +2510,8 @@ impl KicadBloodPane {
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
+            UnfillAll => self.unfill(true)?,
+            AddCorner | RemoveCorner => self.change_corner(command == AddCorner)?,
             MoveExactly => self.open_bulk(bulk::Kind::Move)?,
             PositionRelative => self.open_bulk(bulk::Kind::Relative)?,
             CreateArray => self.open_bulk(bulk::Kind::Array)?,
@@ -2695,6 +2738,13 @@ impl KicadBloodPane {
                     Some(Entry::Bulk(kind)) => {
                         let opened = self.open_bulk(kind);
                         self.say(opened);
+                        cx.notify();
+                        return;
+                    }
+                    Some(entry @ (Entry::Zone(_) | Entry::Unfill)) => {
+                        let done = if let Entry::Zone(to) = entry { self.order_zone(to) } else { self.unfill(false) };
+                        self.say(done);
+                        self.sync();
                         cx.notify();
                         return;
                     }
@@ -3506,6 +3556,8 @@ enum Entry {
     PageSettings,
     Fields,
     Bulk(bulk::Kind),
+    Zone(zones::Order),
+    Unfill,
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
@@ -3539,6 +3591,14 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "zone.raise" => return Some(Entry::Zone(zones::Order::Raise)),
+        "zone.lower" => return Some(Entry::Zone(zones::Order::Lower)),
+        "zone.top" => return Some(Entry::Zone(zones::Order::Top)),
+        "zone.bottom" => return Some(Entry::Zone(zones::Order::Bottom)),
+        "zone.unfill" => return Some(Entry::Unfill),
+        "zone.unfill_all" => Command::UnfillAll,
+        "edit.add_corner" => Command::AddCorner,
+        "edit.remove_corner" => Command::RemoveCorner,
         "edit.move_exactly" => Command::MoveExactly,
         "edit.position_relative" => Command::PositionRelative,
         "edit.array" => Command::CreateArray,

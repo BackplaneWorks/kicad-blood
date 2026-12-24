@@ -1,5 +1,6 @@
 //! How the Symbol Fields Table looks.
 use super::*;
+use super::presets::Command as View;
 use ui::{Icon, icon, tooltip};
 
 /// How much of the width a column asks for beside the others.
@@ -222,7 +223,7 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                 .text_size(px(11.))
                 .child(
                     div()
-                        .flex()
+                        .flex().flex_wrap()
                         .flex_shrink_0()
                         .items_center()
                         .gap_3()
@@ -248,6 +249,24 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                                 .on_mouse_down(MouseButton::Left, click(Action::Close))
                                 .child(icon(Icon::Close).size(px(13.)).text_color(t.dim())),
                         ),
+                )
+                .child(
+                    div().flex().flex_wrap().flex_shrink_0().items_center().gap_2().px_3().py_1()
+                        .border_b_1().border_color(t.line())
+                        .child(button("view-prev", Icon::ChevronLeft, "", Action::View(View::Previous), false, table.views.multiple())
+                            .tooltip(tooltip("Previous preset", None, t)))
+                        .child(box_("view-name", Icon::Table, 168., Action::View(View::Name), now(Typing::Preset),
+                            if table.views.name.is_empty() { "Project view".into() } else { table.views.name.clone() }, !table.views.name.is_empty())
+                            .tooltip(tooltip("Type a new preset name or clear to save only the project view", None, t)))
+                        .child(button("view-next", Icon::ChevronRight, "", Action::View(View::Next), false, table.views.multiple())
+                            .tooltip(tooltip("Next preset", None, t)))
+                        .child(button("view-save", Icon::Save, "Save view", Action::View(View::Save), false, table.views.can_save())
+                            .tooltip(tooltip("Save the current view to this project without applying symbol edits", None, t)))
+                        .child(button("view-delete", Icon::Delete, if table.views.deleting { "Confirm delete" } else { "Delete preset" },
+                            Action::View(View::Delete), false, table.views.named()))
+                        .child(button("view-scope", Icon::Filter, table.views.scope.label(), Action::View(View::Scope), false, true)
+                            .tooltip(tooltip("Change which fields the filter searches", None, t)))
+                        .child(switch("view-dnp", "Hide DNP", table.views.exclude_dnp, Action::View(View::Dnp))),
                 )
                 .child(
                     div()
