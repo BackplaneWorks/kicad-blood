@@ -1,439 +1,462 @@
 namespace pcbnew.drc
 
-const RIM_RUN: u64 = 8
+// Creepage between nets: KiCad's graph of pieces of copper and the board's edge, searched the way CREEPAGE_GRAPH::Solve
+// does it, so that of equally short paths the same one is reported.
 
-priv struct SurfaceRound { c: pcbnew.geom.P, r: i64, bow: u64 = NONE }
-
-priv struct Surface {
-    rounds: Vec<SurfaceRound> = []
-    runs: Vec<pcbnew.geom.Box2> = []
-    points: Vec<pcbnew.geom.P>
-    holes: Vec<u64>
+/// One net's copper on one layer, taken apart as Addshape does it.
+priv struct Land {
+    rims: Vec<pcbnew.parts.Rim> = []
+    tree: pcbnew.boxes.Tree
+    bb: pcbnew.geom.Box2
+    built: bool = false
+    bent: bool = false
+    /// Where the board's edge can be reached from it, by rim.
+    landed: bool = false
+    piers: Vec<Pier> = []
 }
 
-priv fn surface(s: State, b: pcbnew.board.Board) -> Surface {
-    let out = Surface { points: [], holes: [] }
-    let edges = s.outline.edges
-    for i in edges.first..edges.first + edges.len {
-        let q = b.geo.prims[i]
-        // Include the next run's first vertex, wrapping the final
-        // chord to the start. Midpoint contact has a 1 nm tolerance.
-        let start: u64 = 0
-        while start < q.len {
-            let stop = std.num.min(start + RIM_RUN, q.len)
-            let bounds = pcbnew.geom.box_empty()
-            for j in start..stop { bounds = pcbnew.geom.box_add(bounds, b.geo.pts[q.first+j], 0) }
-            out.runs.push(pcbnew.geom.box_add(bounds, b.geo.pts[q.first+stop%q.len], 0))
-            start = stop
-        }
-        for k in q.first..q.first + q.len {
-            let p = b.geo.pts[k]
-            // A cutout vertex buried in another opening is not reachable
-            // along the board surface, even if even-odd fill admits it.
-            let inside: u64 = 0
-            for j in 0..s.outline.fills.len {
-                if edges.first + j == i { continue }
-                if pcbnew.geom.inside(b.geo, b.geo.prims[s.outline.fills.first + j], p) { inside += 1 }
-            }
-            if inside <= 1 { out.points.push(p) }
-        }
+/// From copper `rim` at `at` to the edge's rim `to` at `end`.
+@derive(Copy)
+priv struct Pier { rim: u64, at: pcbnew.geom.P, to: u64, end: pcbnew.geom.P, w: f64 }
+
+priv fn no_land() -> Land { Land { tree: pcbnew.boxes.pack([]), bb: pcbnew.geom.box_empty() } }
+
+priv fn rim_box(p: pcbnew.parts.Rim) -> pcbnew.geom.Box2 {
+    match p.kind {
+        .Line => span_box(p.a, p.z, p.w / 2 + 1)
+        .Bend => pcbnew.geom.box_add(pcbnew.geom.box_empty(), p.c, p.r + p.w / 2 + 1)
+        _ => pcbnew.geom.box_add(pcbnew.geom.box_empty(), p.c, p.r)
     }
-    for i in 0..b.items.len() {
-        let it = b.items[i]
-        if it.kind == .Shape && pcbnew.board.has(it.layers,pcbnew.board.EDGE) {
-            let sh = b.shapes[it.sub]
-            if sh.form == .Circle { out.rounds.push(SurfaceRound { c:it.at,r:sh.radius }) }
-            if sh.form == .Rect && sh.radius > 0 {
-                let r = sh.radius
-                let lo = pcbnew.geom.pt(it.at.x+r,it.at.y+r)
-                let hi = pcbnew.geom.pt(it.end.x-r,it.end.y-r)
-                if lo.x <= hi.x && lo.y <= hi.y {
-                    out.rounds.push(SurfaceRound { c:lo,r })
-                    if lo != hi { out.rounds.push(SurfaceRound { c:hi,r }) }
-                    if lo.x != hi.x && lo.y != hi.y {
-                        out.rounds.push(SurfaceRound { c:pcbnew.geom.pt(lo.x,hi.y),r })
-                        out.rounds.push(SurfaceRound { c:pcbnew.geom.pt(hi.x,lo.y),r })
-                    }
-                }
-            }
-            if sh.form == .Arc && !it.shapes.is_empty() && it.shapes[0].span.len > 0 {
-                let id = b.geo.prims[it.shapes[0].span.first].bow
-                if id != NONE {
-                    let arc = b.geo.bows[id]
-                    out.rounds.push(SurfaceRound { c:arc.c,r:pcbnew.geom.round(arc.r),bow:id })
-                }
-            }
-        }
-        if it.kind != .Pad || it.hr <= 0 || b.pads[it.sub].kind != .Unplated { continue }
-        out.holes.push(i)
-        out.rounds.push(SurfaceRound { c:it.ha,r:it.hr })
-        if it.hb != it.ha { out.rounds.push(SurfaceRound { c:it.hb,r:it.hr }) }
-        let a = pcbnew.polygon.point(it.ha.x, it.ha.y)
-        let z = pcbnew.polygon.point(it.hb.x, it.hb.y)
-        for p in pcbnew.polygon.capsule(a, z, pcbnew.polygon.outer_radius(it.hr, 128), 128) {
-            out.points.push(pcbnew.geom.pt(p.x, p.y))
-        }
-    }
-    out
 }
 
-priv fn visible(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P, z: pcbnew.geom.P) -> bool {
-    let hint = Blocker {}
-    visible_after(s, b, face, a, z, mut hint)
-}
-
-// Neighbouring projections on a zone often lie behind the same slot.
-// A cached chord can disprove visibility but never prove it.
-priv struct Blocker { first: u64 = NONE, last: u64 = NONE }
-
-priv fn visible_after(s: State, b: pcbnew.board.Board, face: Surface, a: pcbnew.geom.P, z: pcbnew.geom.P, mut hint: Blocker) -> bool {
-    if a == z { return true }
-    if hint.first != NONE && pcbnew.geom.seg_cross(a, z, b.geo.pts[hint.first], b.geo.pts[hint.last]) is .Some(p) {
-        if p != a && p != z { return false }
-    }
-    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
-    let padded = pcbnew.geom.box_grow(box, 1)
-    for id in face.holes {
-        let hole = b.items[id]
-        let bore = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), hole.ha, hole.hr), hole.hb, hole.hr)
-        if !pcbnew.geom.box_hits(padded, bore) { continue }
-        if pcbnew.geom.seg_seg(a, z, hole.ha, hole.hb).d < (hole.hr - 2).to_f64() * (hole.hr - 2).to_f64() { return false }
-    }
-    let edges = s.outline.edges
-    if edges.len == 0 { return true }
-    let mid = pcbnew.geom.mid(a, z)
-    let on_edge = false
-    let base: u64 = 0
-    for i in edges.first..edges.first + edges.len {
-        let q = b.geo.prims[i]
-        let first = base
-        base += (q.len + RIM_RUN - 1) / RIM_RUN
-        if !pcbnew.geom.box_hits(q.bb, box) { continue }
-        let k: u64 = 0
-        while k < q.len {
-            if k % RIM_RUN == 0 && !pcbnew.geom.box_hits(face.runs[first + k/RIM_RUN], padded) {
-                k += RIM_RUN
-                continue
-            }
-            let u = b.geo.pts[q.first + k]
-            k += 1
-            let v = b.geo.pts[if k == q.len { q.first } else { q.first + k }]
-            if (u.x < padded.x0 && v.x < padded.x0) || (u.x > padded.x1 && v.x > padded.x1) ||
-               (u.y < padded.y0 && v.y < padded.y0) || (u.y > padded.y1 && v.y > padded.y1) { continue }
-            if (a == u && z == v) || (a == v && z == u) { on_edge = true
-                continue }
-            if pcbnew.geom.seg_cross(a, z, u, v) is .Some(p) {
-                if p != a && p != z {
-                    hint.first = q.first + k - 1
-                    hint.last = if k == q.len { q.first } else { q.first + k }
-                    return false
-                }
-            }
-            if !on_edge && !((u.x < mid.x-1 && v.x < mid.x-1) || (u.x > mid.x+1 && v.x > mid.x+1) ||
-               (u.y < mid.y-1 && v.y < mid.y-1) || (u.y > mid.y+1 && v.y > mid.y+1)) &&
-               pcbnew.geom.point_seg(mid, u, v).d <= 1.0 { on_edge = true }
-        }
-    }
-    on_edge || pcbnew.outline.holds(b.geo, s.outline, mid)
-}
-
-priv fn clear_tracks(s: State, b: pcbnew.board.Board, layer: u64, a: pcbnew.geom.P, z: pcbnew.geom.P, first: u64, last: u64) -> bool {
-    let box = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, 0), z, 0)
-    !pcbnew.boxes.any_hit(s.copper[pcbnew.board.stack_order(b, layer)], box, |i: u64| -> bool {
-        let t = b.items[i]
-        if t.kind != .Track { return false }
-        if pcbnew.geom.seg_cross(a, z, t.at, t.end).is_some() { return true }
-        if i == first || i == last { return false }
-        let r = std.num.max(0, t.width / 2 - 100).to_f64()
-        pcbnew.geom.point_seg(a, t.at, t.end).d < r*r || pcbnew.geom.point_seg(z, t.at, t.end).d < r*r
-    })
-}
-
-priv fn rim_point(b: pcbnew.board.Board, sp: pcbnew.geom.Span, p: pcbnew.geom.P) -> pcbnew.geom.Hit {
-    let best = pcbnew.geom.Hit { d: pcbnew.geom.FAR, at: p }
-    for k in sp.first..sp.first + sp.len {
-        let q = b.geo.prims[k]
-        if pcbnew.geom.inside(b.geo, q, p) { return pcbnew.geom.Hit { d: 0.0, at: p } }
-        let n = if q.closed || q.len <= 1 { q.len } else { q.len - 1 }
-        for j in 0..n {
-            let h = pcbnew.geom.point_seg(p, b.geo.pts[q.first + j], b.geo.pts[q.first + (j + 1) % q.len])
-            let d = h.d.sqrt()
-            let r = q.r.to_f64()
-            if d <= r { return pcbnew.geom.Hit { d: 0.0, at: p } }
-            if d - r >= best.d { continue }
-            let v = pcbnew.geom.sub(p, h.at)
-            best.d = d - r
-            best.at = pcbnew.geom.pt(h.at.x + pcbnew.geom.round(v.x.to_f64() * r / d), h.at.y + pcbnew.geom.round(v.y.to_f64() * r / d))
-        }
-    }
-    best
-}
-
-// A detour search visits chord vertices. A round conductor facing a
-// curved obstacle touches the line tangent to the actual circle instead.
-// VECTOR2I truncates each offset before translating it to board space.
-priv fn tangent_marker(b: pcbnew.board.Board, face: Surface, layer: u64, item: u64, via: pcbnew.geom.P, at: pcbnew.geom.P) -> pcbnew.geom.P {
-    let span = on_layer(b,item,layer)
-    if span.len != 1 { return at }
-    let q = b.geo.prims[span.first]
-    if q.r <= 0 || q.bow != NONE { return at }
-    let best = at
-    let error = pcbnew.geom.FAR
-    for k in q.first..q.first+q.len {
-        let p = b.geo.pts[k]
-        let r = q.r.to_f64()
-        if (pcbnew.geom.norm(at,p)-r).abs() > 2.0 { continue }
-        for edge in face.rounds {
-            let radius = edge.r.to_f64()
-            if radius <= 0.0 || (pcbnew.geom.norm(edge.c,via)-radius).abs() > 2.0+radius*0.00031 { continue }
-            let d = pcbnew.geom.round(pcbnew.geom.norm(edge.c,p)).to_f64()
-            if d <= radius { continue }
-            let offset = std.f64.asin(radius/d)
-            let angle = pcbnew.geom.angle_of(p,edge.c)
-            for sign in [-1.0f64,1.0] {
-                let t = angle + sign*offset
-                let u = t+sign*1.5707963267948966
-                let end = pcbnew.geom.pt(edge.c.x+(radius*u.cos()).to_i64(),edge.c.y+(radius*u.sin()).to_i64())
-                if edge.bow != NONE && !pcbnew.geom.swept(b.geo.bows[edge.bow],end) { continue }
-                let delta = pcbnew.geom.norm(end,via)
-                if delta >= error || delta > 2.0 + radius*0.06 { continue }
-                let candidate = pcbnew.geom.pt(p.x+(r*t.cos()).to_i64(),p.y+(r*t.sin()).to_i64())
-                if pcbnew.geom.norm(candidate,at) > 2.0 + 0.001*r { continue }
-                error = delta
-                best = candidate
-            }
-        }
-    }
-    best
-}
-
-// For a direct line between circular ends, KiCad resizes the original
-// centre vector once per end. Reprojecting already rounded rims can shift
-// a marker by a nanometre.
-priv fn surface_cap(g: pcbnew.geom.Geo, span: pcbnew.geom.Span, other: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
-    if span.len != 1 { return .None }
-    let q = g.prims[span.first]
-    if q.r <= 0 || q.bow != NONE || q.len == 0 || q.len > 2 { return .None }
-    let a = g.pts[q.first]
-    let z = g.pts[q.first+q.len-1]
-    if a == z { return .Some(a) }
-    let foot = pcbnew.parts.foot(a,z,other,false)
-    if foot == a || foot == z { return .Some(foot) }
-    .None
-}
-
-priv struct RouteEnd { origin: u64 = NONE, item: u64 = NONE, at: pcbnew.geom.P, dist: f64 }
-priv struct SurfacePath { first: u64 = NONE, last: u64 = NONE, a: u64 = NONE, z: u64 = NONE, start: pcbnew.geom.P, finish: pcbnew.geom.P, dist: f64 }
-
-// Equal-length routes occur at shared endpoints. Order conductors by
-// centre in board coordinates to make the result independent of file order.
-priv fn before_end(b: pcbnew.board.Board, i: u64, j: u64) -> bool {
-    let x = b.items[i]
-    let y = b.items[j]
-    let a = pcbnew.geom.mid(x.at, x.end)
-    let z = pcbnew.geom.mid(y.at, y.end)
-    if a.x != z.x { return a.x < z.x }
-    if a.y != z.y { return a.y < z.y }
-    x.uuid < y.uuid
-}
-
-priv fn closest_end(s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, p: pcbnew.geom.P, limit: f64) -> RouteEnd {
-    let best = RouteEnd { at: p, dist: limit }
-    let hint = Blocker {}
-    for i in ids {
-        let bb = b.items[i].bb
-        let r = best.dist.to_i64() + 1
-        if p.x + r < bb.x0 || p.x - r > bb.x1 || p.y + r < bb.y0 || p.y - r > bb.y1 { continue }
+priv fn land_item(mut out: Vec<pcbnew.parts.Rim>, s: State, b: pcbnew.board.Board, i: u64, layer: u64) {
+    let it = b.items[i]
+    if it.kind == .Zone {
         let span = on_layer(b, i, layer)
-        let h = rim_point(b, span, p)
-        let tie = h.d == best.dist && best.item != NONE && before_end(b, i, best.item)
-        if h.d > best.dist || (h.d == best.dist && !tie) { continue }
-        if visible_after(s, b, face, p, h.at, mut hint) && clear_tracks(s, b, layer, p, h.at, i, NONE) {
-            best = RouteEnd { item: i, at: h.at, dist: h.d }
-            continue
-        }
-        // KiCad adds individual zone edges to the graph. A nearer edge
-        // covered by a track must not hide the next exposed projection.
-        if b.items[i].kind != .Zone { continue }
-        // The same ray can recur on adjacent edges and fracture cuts.
-        // Only failed rays can be skipped: a shorter projection may round
-        // to the same visible endpoint and must still improve the distance.
-        let blocked = h.at
-        let reach = best.dist.to_i64() + 1
         for k in span.first..span.first + span.len {
             let q = b.geo.prims[k]
-            if !q.closed || q.r != 0 || q.len == 0 { continue }
-            if p.x + reach < q.bb.x0 || p.x - reach > q.bb.x1 || p.y + reach < q.bb.y0 || p.y - reach > q.bb.y1 { continue }
-            let a = b.geo.pts[q.first]
-            for t in 1..q.len + 1 {
-                let u = a
-                a = b.geo.pts[if t == q.len { q.first } else { q.first+t }]
-                if (u.x < p.x-reach && a.x < p.x-reach) || (u.x > p.x+reach && a.x > p.x+reach) ||
-                   (u.y < p.y-reach && a.y < p.y-reach) || (u.y > p.y+reach && a.y > p.y+reach) { continue }
-                let edge = pcbnew.geom.point_seg(p,u,a)
-                if edge.d >= best.dist * best.dist || edge.at == h.at || edge.at == blocked { continue }
-                if visible_after(s,b,face,p,edge.at,mut hint) && clear_tracks(s,b,layer,p,edge.at,i,NONE) {
-                    best = RouteEnd { item: i, at: edge.at, dist: edge.d.sqrt() }
-                    reach = best.dist.to_i64() + 1
-                } else { blocked = edge.at }
+            for e in 0..q.len { out.push(pcbnew.parts.line_rim(b.geo.pts[q.first+e], b.geo.pts[q.first+(e+1)%q.len], 0, i)) }
+        }
+        return
+    }
+    if it.kind == .Via {
+        let r: i64 = 0
+        for sh in it.shapes { for k in sh.span.first..sh.span.first + sh.span.len { r = std.num.max(r, b.geo.prims[k].r) } }
+        out.push(pcbnew.parts.disc_rim(it.at, r, i))
+        return
+    }
+    let bore = it.kind == .Pad && b.pads[it.sub].kind != .Unplated && !pcbnew.board.has(s.flash[i], layer)
+    let made = pcbnew.parts.bodies(b, i, if bore { it.hole } else { on_layer(b, i, layer) }, bore)
+    for q in made {
+        match q.make {
+            .Box => {
+                // The middle of a rounded pad is left out.
+                if made.len() == 5 { continue }
+                let p = [q.a, pcbnew.geom.pt(q.z.x, q.a.y), q.z, pcbnew.geom.pt(q.a.x, q.z.y)]
+                for e in 0..4 { out.push(pcbnew.parts.line_rim(p[e], p[(e+1)%4], 0, i)) }
             }
-        }
-    }
-    best
-}
-
-// Outline visibility is independent of layer and net. Keep directed
-// results because collinear overlaps use the first shared endpoint.
-priv struct SurfaceCache {
-    sight: Vec<u8> = []
-    ends: Map<u64, RouteEnd> = Map.new()
-}
-
-priv fn sight_line(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, i: u64, j: u64) -> bool {
-    let n = face.points.len()
-    if n > 1024 { return visible(s, b, face, face.points[i], face.points[j]) }
-    // Only outline edges and unplated holes affect visibility between
-    // rim vertices. Track occlusion and copper endpoints stay per search.
-    let k = i*n + j
-    if k < s.surface_sight.len() && s.surface_sight[k] != 0 { return s.surface_sight[k] == 1 }
-    if cache.sight.is_empty() { for _ in 0..n*n { cache.sight.push(0) } }
-    if cache.sight[k] == 0 {
-        cache.sight[k] = if visible(s, b, face, face.points[i], face.points[j]) { 1 } else { 2 }
-    }
-    cache.sight[k] == 1
-}
-
-// A successful search gives the nearest exposed rim. An unsuccessful
-// search only rules out paths strictly shorter than its search radius.
-priv fn cached_end(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, ids: [u64], layer: u64, i: u64, limit: f64) -> RouteEnd {
-    let key = ids[0] * face.points.len() + i
-    if cache.ends.get_view(key) is .Some(prev) {
-        if prev.dist >= limit { return RouteEnd { at: face.points[i], dist: limit } }
-        if prev.item != NONE { return prev.to_owned() }
-    }
-    let hit = closest_end(s, b, face, ids, layer, face.points[i], limit)
-    if cache.ends.len() < 131072 { cache.ends.insert(key, hit.clone()) }
-    hit
-}
-
-// A route through p must reach the bounding box of each net. Allow
-// one nanometre per rim for the integer projection of a closest point.
-priv fn rim_bound(box: pcbnew.geom.Box2, p: pcbnew.geom.P) -> f64 {
-    let dx = std.num.max(0, std.num.max(box.x0-p.x,p.x-box.x1)).to_f64()
-    let dy = std.num.max(0, std.num.max(box.y0-p.y,p.y-box.y1)).to_f64()
-    std.f64.max(0.0, (dx*dx + dy*dy).sqrt() - 1.0)
-}
-
-// Multi-source shortest path. Only expand edge vertices reachable within
-// the current best distance, stopping when no remaining route can improve it.
-priv fn detour(mut cache: SurfaceCache, mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64) {
-    // Every vertex of a shorter detour must lie within the current
-    // distance of both nets. Preserve order among the surviving vertices.
-    let reach = best.dist.to_i64() + 1
-    let a = pcbnew.geom.box_empty()
-    let z = pcbnew.geom.box_empty()
-    for i in left { a = pcbnew.geom.box_union(a, b.items[i].bb) }
-    for j in right { z = pcbnew.geom.box_union(z, b.items[j].bb) }
-    let points: Vec<u64> = []
-    let remaining: Vec<f64> = []
-    let nodes: Vec<RouteEnd> = []
-    let done: Vec<bool> = []
-    for k in 0..face.points.len() {
-        let p = face.points[k]
-        let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, reach)
-        if !pcbnew.geom.box_hits(a, box) || !pcbnew.geom.box_hits(z, box) { continue }
-        let lower = rim_bound(z,p)
-        if rim_bound(a,p) + lower >= best.dist { continue }
-        remaining.push(lower)
-        points.push(k)
-        nodes.push(cached_end(mut cache, s, b, face, left, layer, k, best.dist - lower))
-        nodes[nodes.len()-1].origin = k
-        done.push(false)
-    }
-    while true {
-        let index = NONE
-        let d = best.dist
-        for k in 0..nodes.len() {
-            if !done[k] && nodes[k].item != NONE && nodes[k].dist < d && nodes[k].dist + remaining[k] < best.dist { index = k
-                d = nodes[k].dist }
-        }
-        if index == NONE { break }
-        done[index] = true
-        let u = face.points[points[index]]
-        let end = cached_end(mut cache, s, b, face, right, layer, points[index], best.dist - d)
-        if end.item != NONE {
-            best = SurfacePath { a: nodes[index].item, z: end.item, start: nodes[index].at, finish: end.at, first: nodes[index].origin, last: points[index], dist: d + end.dist }
-        }
-        for j in 0..nodes.len() {
-            if done[j] { continue }
-            let v = face.points[points[j]]
-            let alt = d + pcbnew.geom.norm(u, v)
-            if alt < nodes[j].dist && alt + remaining[j] < best.dist && sight_line(mut cache, s, b, face, points[index], points[j]) {
-                nodes[j] = RouteEnd { origin:nodes[index].origin, item: nodes[index].item, at: nodes[index].at, dist: alt }
+            .Ring => {
+                if q.pts.len() < 3 { continue }
+                let last = q.pts[q.pts.len()-1]
+                for p in q.pts {
+                    if p != last { out.push(pcbnew.parts.line_rim(last, p, 0, i)) }
+                    last = p
+                }
             }
+            .Disc => out.push(pcbnew.parts.disc_rim(q.a, q.w, i))
+            .Stroke => out.push(pcbnew.parts.line_rim(q.a, q.z, q.w, i))
+            .Bend => out.push(pcbnew.parts.bend_rim(q.q, i))
+            .Area => { for poly in q.polys { for ring in poly { for e in 0..ring.len() {
+                out.push(pcbnew.parts.line_rim(ring[e], ring[(e+1)%ring.len()], 0, i))
+            } } } }
         }
     }
 }
 
-// A filled polygon is a set of conductive edges. If the nearest
-// projection is buried under another trace, other edges can still
-// supply a visible endpoint.
-priv fn exposed_vertices(mut best: SurfacePath, s: State, b: pcbnew.board.Board, face: Surface, i: u64, j: u64, layer: u64, swap: bool) {
-    let a = on_layer(b, i, layer)
-    let z = on_layer(b, j, layer)
-    for k in a.first..a.first + a.len {
-        let q = b.geo.prims[k]
-        if q.r != 0 || !q.closed { continue }
-        let box = pcbnew.geom.box_grow(b.items[j].bb, best.dist.to_i64() + 1)
-        for t in q.first..q.first + q.len {
-            let p = b.geo.pts[t]
-            if p.x < box.x0 || p.x > box.x1 || p.y < box.y0 || p.y > box.y1 { continue }
-            let h = rim_point(b, z, p)
-            if h.d >= best.dist || !clear_tracks(s, b, layer, p, h.at, i, j) || !visible(s, b, face, p, h.at) { continue }
-            if swap { best = SurfacePath { a: j, z: i, dist: h.d, start: h.at, finish: p } }
-            else { best = SurfacePath { a: i, z: j, dist: h.d, start: p, finish: h.at } }
+priv fn build_land(mut n: Land, s: State, b: pcbnew.board.Board, ids: [u64], layer: u64) {
+    if n.built { return }
+    n.built = true
+    for i in ids { land_item(mut n.rims, s, b, i, layer) }
+    let boxes: Vec<pcbnew.boxes.Entry> = []
+    for k in 0..n.rims.len() {
+        let bb = rim_box(n.rims[k])
+        if n.rims[k].kind == .Bend { n.bent = true }
+        n.bb = pcbnew.geom.box_union(n.bb, bb)
+        boxes.push(entry(bb, k))
+    }
+    n.tree = pcbnew.boxes.pack(move boxes)
+}
+
+/// PATH_CONNECTION::isValid: no track may lie under the path, nor any but the two own items over its ends.
+priv fn passable(s: State, b: pcbnew.board.Board, e: Shore, layer: u64, h: pcbnew.parts.Hop, first: u64, last: u64) -> bool {
+    if !e.bounded { return true }
+    let a = h.start()
+    let z = h.finish()
+    let blocked = pcbnew.boxes.any_hit(s.copper[pcbnew.board.stack_order(b, layer)], span_box(a, z, 0), |i: u64| -> bool {
+        let t = b.items[i]
+        if t.kind != .Track { return false }
+        if pcbnew.parts.meet(a, z, t.at, t.end) is .Some(_) { return true }
+        if i == first || i == last { return false }
+        let half = t.width / 2
+        pcbnew.parts.root(pcbnew.parts.away(t.at, t.end, a)) + 100 < half || pcbnew.parts.root(pcbnew.parts.away(t.at, t.end, z)) + 100 < half
+    })
+    !blocked && e.clear(h)
+}
+
+/// GetBoundingBox, which counts the width of an arc twice.
+priv fn net_box(b: pcbnew.board.Board, i: u64) -> pcbnew.geom.Box2 {
+    let it = b.items[i]
+    if it.kind == .Arc { pcbnew.geom.box_grow(it.bb, (it.width + 1) / 2) } else { it.bb }
+}
+
+priv fn boxes_near(a: pcbnew.geom.Box2, z: pcbnew.geom.Box2, most: f64) -> bool {
+    let dx = std.num.max(0, std.num.max(a.x0 - z.x1, z.x0 - a.x1)).to_f64()
+    let dy = std.num.max(0, std.num.max(a.y0 - z.y1, z.y0 - a.y1)).to_f64()
+    dx * dx + dy * dy <= most * most
+}
+
+/// The ways from a net's copper to the board's edge. To a corner only the shortest count. To a round edge all do:
+/// KiCad can fail to join two spots on it that are straight across from each other, but not a third with both.
+priv fn land_piers(mut n: Land, s: State, b: pcbnew.board.Board, e: Shore, layer: u64) {
+    if n.landed { return }
+    n.landed = true
+    let reach = e.most.to_i64() + 2
+    for j in pcbnew.boxes.query(e.tree, pcbnew.geom.box_grow(n.bb, reach)) {
+        let o = e.rims[j]
+        let tries: Vec<(f64, u64, pcbnew.parts.Hop)> = []
+        for k in pcbnew.boxes.query(n.tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), o.c, o.r + reach)) {
+            let p = n.rims[k]
+            if !in_sight(p, o, e.most) { continue }
+            if p.kind == .Bend && !boxes_near(net_box(b, p.item), e.bounds[j], e.most) { continue }
+            for h in pcbnew.parts.shore_hops(p, o, e.most) { if h.w >= 0.0 { tries.push((h.w, k, h)) } }
+        }
+        tries.sort_by { u, v => u.0.cmp(v.0).then(u.1.cmp(v.1)) }
+        let kept = pcbnew.geom.FAR
+        for t in tries {
+            if o.kind == .Point && kept < t.0 { break }
+            if !passable(s, b, e, layer, t.2, n.rims[t.1].item, NONE) { continue }
+            kept = t.0
+            n.piers.push(Pier { rim: t.1, at: t.2.start(), to: j, end: t.2.finish(), w: t.0 })
         }
     }
 }
 
-priv fn surface_path(mut cache: SurfaceCache, s: State, b: pcbnew.board.Board, face: Surface, left: [u64], right: [u64], layer: u64, limit: i64) -> SurfacePath {
-    let best = SurfacePath { start: pcbnew.geom.pt(0, 0), finish: pcbnew.geom.pt(0, 0), dist: limit.to_f64() }
-    let blocked = best.dist
-    for i in left {
-        let a = on_layer(b, i, layer)
-        let box = pcbnew.geom.box_grow(b.items[i].bb, best.dist.to_i64() + 1)
-        for j in right {
-            if !pcbnew.geom.box_hits(box, b.items[j].bb) { continue }
-            let z = on_layer(b, j, layer)
-            let h = pcbnew.geom.gap(b.geo, a, z, best.dist.to_i64() + 1)
-            if h.d > best.dist { continue }
-            if h.d == best.dist {
-                if best.a == NONE { continue }
-                if i == best.a { if !before_end(b, j, best.z) { continue } }
-                else if !before_end(b, i, best.a) { continue }
-            }
-            // gap returns a point on one of the centre lines. Project
-            // alternately to recover the endpoints on the two copper rims.
-            let u = rim_point(b, a, h.at)
-            let v = rim_point(b, z, u.at)
-            u = rim_point(b, a, v.at)
-            if !visible(s, b, face, u.at, v.at) { blocked = std.f64.min(blocked, h.d)
-                continue }
-            if !clear_tracks(s, b, layer, u.at, v.at, i, j) {
-                if b.items[i].kind is .Zone | .Pad { exposed_vertices(mut best, s, b, face, i, j, layer, false) }
-                if b.items[j].kind is .Zone | .Pad { exposed_vertices(mut best, s, b, face, j, i, layer, true) }
+/// A way straight from one net to the other.
+@derive(Copy)
+priv struct Ferry { a: u64, z: u64, from: pcbnew.geom.P, to: pcbnew.geom.P, w: f64 }
+
+/// The shortest ways between two nets that nothing blocks, and whether a shorter one was blocked or left out.
+priv fn ferries(s: State, b: pcbnew.board.Board, e: Shore, layer: u64, x: Land, y: Land, limit: f64) -> (Vec<Ferry>, bool) {
+    let out: Vec<Ferry> = []
+    let least = limit
+    let blocked = false
+    let swap = x.rims.len() > y.rims.len()
+    let p: view Land = if swap { y } else { x }
+    let q: view Land = if swap { x } else { y }
+    for i in 0..p.rims.len() {
+        let u = p.rims[i]
+        let near = pcbnew.geom.box_grow(rim_box(u), least.to_i64() + 2)
+        if !pcbnew.geom.box_hits(near, q.bb) { continue }
+        for j in pcbnew.boxes.query(q.tree, near) {
+            let v = q.rims[j]
+            if !in_sight(u, v, limit) { continue }
+            let turn = b.items[v.item].uuid < b.items[u.item].uuid
+            let found = if turn { pcbnew.parts.copper_hop(v, u, limit) } else { pcbnew.parts.copper_hop(u, v, limit) }
+            let .Some(h) = found else {
+                // Round copper that overlaps is not joined up in KiCad's graph.
+                if pcbnew.geom.box_hits(rim_box(u), rim_box(v)) { blocked = true }
                 continue
             }
-            best = SurfacePath { a: i, z: j, start: u.at, finish: v.at, dist: h.d }
-            if best.dist == 0.0 { return best }
-            if surface_cap(b.geo,a,v.at) is .Some(p) && surface_cap(b.geo,z,u.at) is .Some(q) {
-                best.start = pcbnew.geom.add(p,pcbnew.parts.resized(pcbnew.geom.sub(q,p),b.geo.prims[a.first].r))
-                best.finish = pcbnew.geom.add(q,pcbnew.parts.resized(pcbnew.geom.sub(p,q),b.geo.prims[z.first].r))
+            if !(h.w >= 0.0) || h.w > least { continue }
+            if !passable(s, b, e, layer, h, u.item, v.item) {
+                blocked = true
+                continue
+            }
+            if h.w < least { out.clear() }
+            least = h.w
+            let g = if turn != swap { h.back() } else { h }
+            out.push(Ferry { a: if swap { j } else { i }, z: if swap { i } else { j }, from: g.start(), to: g.finish(), w: h.w })
+        }
+    }
+    (out, blocked)
+}
+
+/// GRAPH_NODE. `lane` says whose copper `rim` is: none, the first net's or the second's.
+@derive(Copy)
+priv struct Node { at: pcbnew.geom.P, tier: u64 = 0, lane: u64 = 0, rim: u64 = NONE, turn: f64 = 0.0 }
+
+const VIRTUAL: u64 = 4
+
+/// What a search needs, kept from one to the next. The nodes of the board's edge come first.
+priv struct Search {
+    dist: Vec<f64> = []
+    prev: Vec<u64> = []
+    done: Vec<bool> = []
+    head: Vec<u64> = []
+    touched: Vec<u64> = []
+    /// Nodes beyond the edge's own, and links that belong to this search.
+    more: Vec<Node> = []
+    link: Vec<(u64, u64, f64)> = []
+    guests: Map<u64, Vec<u64>> = Map.new()
+    heap: Vec<(f64, u64)> = []
+}
+
+priv fn Search.reset(mut q: Search, fixed: u64) {
+    for k in q.touched {
+        q.dist[k] = pcbnew.geom.FAR
+        q.prev[k] = NONE
+        q.done[k] = false
+        q.head[k] = NONE
+    }
+    q.touched.clear()
+    while q.dist.len() > fixed {
+        let _ = q.dist.pop() catch { _ => 0.0 }
+        let _ = q.prev.pop() catch { _ => 0 }
+        let _ = q.done.pop() catch { _ => false }
+        let _ = q.head.pop() catch { _ => 0 }
+    }
+    while q.dist.len() < fixed { q.grow() }
+    q.more.clear()
+    q.link.clear()
+    q.guests.clear()
+    q.heap.clear()
+}
+
+priv fn Search.grow(mut q: Search) {
+    q.dist.push(pcbnew.geom.FAR)
+    q.prev.push(NONE)
+    q.done.push(false)
+    q.head.push(NONE)
+}
+
+priv fn Search.add(mut q: Search, n: Node) -> u64 {
+    q.more.push(n)
+    q.grow()
+    q.dist.len() - 1
+}
+
+priv fn Search.tie(mut q: Search, u: u64, v: u64, w: f64) {
+    for p in [(u, v), (v, u)] {
+        q.link.push((p.1, q.head[p.0], w))
+        q.head[p.0] = q.link.len() - 1
+        q.touched.push(p.0)
+    }
+}
+
+priv struct Scene { e: Shore, x: Land, y: Land }
+
+priv fn node_at(q: Search, e: Shore, k: u64) -> Node {
+    let n = e.rims.len()
+    if k < n { return Node { at: e.rims[k].c, rim: k } }
+    if k < n + e.spots.len() { return Node { at: e.spots[k-n].at, rim: e.spots[k-n].rim, turn: e.spots[k-n].turn } }
+    q.more[k - n - e.spots.len()]
+}
+
+priv fn rim_of(n: Node, e: Shore, x: Land, y: Land) -> pcbnew.parts.Rim {
+    if n.lane == 0 { e.rims[n.rim] } else if n.lane == 1 { x.rims[n.rim] } else { y.rims[n.rim] }
+}
+
+/// graphNodeLess.
+priv fn ahead(q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land, i: u64, j: u64) -> bool {
+    if i == j { return false }
+    if j == NONE { return false }
+    let u = node_at(q, e, i)
+    let v = node_at(q, e, j)
+    if u.at != v.at { return u.at.x < v.at.x || (u.at.x == v.at.x && u.at.y < v.at.y) }
+    if u.tier != v.tier { return u.tier < v.tier }
+    // Only whole pieces of copper know their net.
+    if u.tier != 0 && u.lane != v.lane { return u.lane < v.lane }
+    if u.rim == NONE || v.rim == NONE { return i < j }
+    let p = rim_of(u, e, x, y)
+    let o = rim_of(v, e, x, y)
+    let c = creep_rank(p.kind).cmp(creep_rank(o.kind)).then(p.c.x.cmp(o.c.x)).then(p.c.y.cmp(o.c.y)).then(p.r.cmp(o.r))
+    let (pa, pz) = ends_key(p)
+    let (oa, oz) = ends_key(o)
+    c = c.then(pa.x.cmp(oa.x)).then(pa.y.cmp(oa.y)).then(pz.x.cmp(oz.x)).then(pz.y.cmp(oz.y))
+    if p.item != o.item && p.item != NONE && o.item != NONE { c = c.then(b.items[p.item].uuid.cmp(b.items[o.item].uuid)) }
+    c.then(i.cmp(j)) == .Less
+}
+
+priv fn ends_key(p: pcbnew.parts.Rim) -> (pcbnew.geom.P, pcbnew.geom.P) {
+    if p.kind is .Line | .Arc | .Bend { (p.a, p.z) } else { (pcbnew.geom.pt(0, 0), pcbnew.geom.pt(0, 0)) }
+}
+
+priv fn heap_first(q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land, u: (f64, u64), v: (f64, u64)) -> bool {
+    if u.0 == v.0 { ahead(q, b, e, x, y, u.1, v.1) } else { u.0 < v.0 }
+}
+
+priv fn Search.push(mut q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land, d: f64, k: u64) {
+    q.heap.push((d, k))
+    let i = q.heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !heap_first(q, b, e, x, y, q.heap[i], q.heap[up]) { break }
+        let t = q.heap[i]
+        q.heap[i] = q.heap[up]
+        q.heap[up] = t
+        i = up
+    }
+}
+
+priv fn Search.take(mut q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land) -> (f64, u64) {
+    let top = q.heap[0]
+    let n = q.heap.len() - 1
+    q.heap[0] = q.heap[n]
+    let _ = q.heap.pop() catch { _ => top }
+    let i: u64 = 0
+    while true {
+        let k = 2 * i + 1
+        if k >= n { break }
+        if k + 1 < n && heap_first(q, b, e, x, y, q.heap[k+1], q.heap[k]) { k += 1 }
+        if !heap_first(q, b, e, x, y, q.heap[k], q.heap[i]) { break }
+        let t = q.heap[i]
+        q.heap[i] = q.heap[k]
+        q.heap[k] = t
+        i = k
+    }
+    top
+}
+
+/// How a search ends: items of the second net and the first, where the path leaves the second, and its length.
+@derive(Copy)
+priv struct Crossing { near: u64, far: u64, at: pcbnew.geom.P, dist: f64 }
+
+priv fn beyond(bb: pcbnew.geom.Box2, p: pcbnew.geom.P) -> f64 {
+    let dx = std.num.max(0, std.num.max(bb.x0-p.x, p.x-bb.x1)).to_f64()
+    let dy = std.num.max(0, std.num.max(bb.y0-p.y, p.y-bb.y1)).to_f64()
+    (dx*dx + dy*dy).sqrt() - 3.0
+}
+
+/// The nodes this search put on a rim.
+priv fn visitors(q: Search, rim: u64) -> Vec<u64> {
+    if q.guests.get_view(rim) is .Some(g) { return g.to_owned() }
+    []
+}
+
+/// CREEPAGE_GRAPH::Solve. Only paths no longer than `bound` are followed.
+priv fn solve(mut q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land, direct: [Ferry], along: bool, bound: f64) -> Option<Crossing> {
+    let fixed = e.rims.len() + e.spots.len()
+    q.reset(fixed)
+    let from = q.add(Node { at: pcbnew.geom.pt(0, 0), tier: VIRTUAL, lane: 1 })
+    let to = q.add(Node { at: pcbnew.geom.pt(0, 0), tier: VIRTUAL, lane: 2 })
+    let known: Map<(u64, u64, i64, i64), u64> = Map.new()
+    for f in direct {
+        let u = harbour(mut q, mut known, x, 1, from, f.a, f.from)
+        let v = harbour(mut q, mut known, y, 2, to, f.z, f.to)
+        q.tie(u, v, f.w)
+    }
+    // From an arc a path can leap, so how far off the other net is says nothing.
+    let leaps = x.bent || y.bent
+    if along {
+        for lane in [1u64, 2] {
+            let n: view Land = if lane == 1 { x } else { y }
+            let other = if lane == 1 { y.bb } else { x.bb }
+            for p in n.piers {
+                if p.w > bound || (!leaps && p.w + beyond(other, p.end) > bound) { continue }
+                let u = harbour(mut q, mut known, n, lane, if lane == 1 { from } else { to }, p.rim, p.at)
+                let v = p.to
+                if e.rims[p.to].kind != .Point {
+                    v = NONE
+                    for k in e.on[p.to] { if e.spots[k].at == p.end { v = e.rims.len() + k
+                        break } }
+                    let guests = visitors(q, p.to)
+                    for k in guests { if q.more[k - fixed].at == p.end { v = k } }
+                    if v == NONE {
+                        v = q.add(Node { at: p.end, rim: p.to, turn: e.spot(p.to, p.end).turn })
+                        guests.push(v)
+                        q.guests.insert(p.to, move guests)
+                    }
+                }
+                q.tie(u, v, p.w)
             }
         }
     }
-    if blocked < best.dist { detour(mut cache, mut best, s, b, face, left, right, layer) }
-    best
+    q.dist[from] = 0.0
+    q.push(b, e, x, y, 0.0, from)
+    while !q.heap.is_empty() {
+        let (d, u) = q.take(b, e, x, y)
+        if d > q.dist[u] || q.done[u] { continue }
+        q.done[u] = true
+        if u == to { break }
+        if u < fixed { for k in 0..e.near[u].len() {
+            let (v, w) = e.near[u][k]
+            relax(mut q, b, e, x, y, u, v, d + w, bound)
+        } }
+        let k = q.head[u]
+        while k != NONE {
+            let (v, next, w) = q.link[k]
+            relax(mut q, b, e, x, y, u, v, d + w, bound)
+            k = next
+        }
+        let n = node_at(q, e, u)
+        if n.lane != 0 || n.tier != 0 || e.rims[n.rim].kind == .Point { continue }
+        let here = Spot { rim: n.rim, at: n.at, turn: n.turn }
+        for k in e.on[n.rim] {
+            let v = e.rims.len() + k
+            if v != u && !q.done[v] { relax(mut q, b, e, x, y, u, v, d + e.glide(here, e.spots[k]), bound) }
+        }
+        let guests = visitors(q, n.rim)
+        for v in guests {
+            if v == u || q.done[v] { continue }
+            let g = q.more[v - fixed]
+            relax(mut q, b, e, x, y, u, v, d + e.glide(here, Spot { rim: g.rim, at: g.at, turn: g.turn }), bound)
+        }
+    }
+    if q.prev[to] == NONE { return .None }
+    let last = q.prev[to]
+    let first = q.prev[last]
+    let out = Crossing { near: y.rims[q.more[last - fixed].rim].item, far: NONE, at: node_at(q, e, first).at, dist: q.dist[to] }
+    let k = to
+    while q.prev[k] != from && q.prev[k] != NONE { k = q.prev[k] }
+    out.far = x.rims[q.more[k - fixed].rim].item
+    .Some(out)
+}
+
+/// A place on a piece of copper, tied to the piece and through it to its net.
+priv fn harbour(mut q: Search, mut known: Map<(u64, u64, i64, i64), u64>, n: Land, lane: u64, net: u64, rim: u64, at: pcbnew.geom.P) -> u64 {
+    let key = (lane, rim, at.x, at.y)
+    if known.get_view(key) is .Some(k) { return k.to_owned() }
+    let whole = (lane + 2, rim, 0i64, 0i64)
+    let piece = NONE
+    if known.get_view(whole) is .Some(k) { piece = k.to_owned() } else {
+        let o = n.rims[rim]
+        piece = q.add(Node { at: o.c, tier: if o.kind == .Line { 3 } else if o.kind == .Disc { 1 } else { 2 }, lane, rim })
+        known.insert(whole, piece)
+        q.tie(net, piece, 0.0)
+    }
+    let made = q.add(Node { at, lane, rim })
+    known.insert(key, made)
+    q.tie(piece, made, 0.0)
+    made
+}
+
+priv fn relax(mut q: Search, b: pcbnew.board.Board, e: Shore, x: Land, y: Land, u: u64, v: u64, alt: f64, bound: f64) {
+    if !(alt <= bound) { return }
+    if alt < q.dist[v] {
+        if v < e.rims.len() + e.spots.len() && !x.bent && !y.bent && alt + beyond(y.bb, node_at(q, e, v).at) > bound { return }
+        q.dist[v] = alt
+        q.prev[v] = u
+        q.touched.push(v)
+        q.push(b, e, x, y, alt, v)
+    } else if alt == q.dist[v] && !q.done[v] && ahead(q, b, e, x, y, u, q.prev[v]) { q.prev[v] = u }
+}
+
+/// The path KiCad finds between two nets on a layer, if one is within `limit`.
+priv fn surface_path(mut q: Search, s: State, b: pcbnew.board.Board, e: Shore, layer: u64, mut lands: Vec<Land>, x: u64, y: u64, limit: f64) -> Option<Crossing> {
+    let (direct, blocked) = ferries(s, b, e, layer, lands[x], lands[y], limit)
+    let best = if direct.is_empty() { limit } else { direct[0].w }
+    let along = false
+    // KiCad's way from an arc to the edge can be shorter than any real one.
+    if (blocked || lands[x].bent || lands[y].bent) && !e.rims.is_empty() {
+        for k in [x, y] { land_piers(mut lands[k], s, b, e, layer) }
+        along = !lands[x].piers.is_empty() && !lands[y].piers.is_empty()
+    }
+    if direct.is_empty() && !along { return .None }
+    if direct.len() == 1 && !along {
+        let f = direct[0]
+        return .Some(Crossing { near: lands[y].rims[f.z].item, far: lands[x].rims[f.a].item, at: f.to, dist: f.w })
+    }
+    solve(mut q, b, e, lands[x], lands[y], direct, along, best)
 }
 
 priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
@@ -441,37 +464,69 @@ priv fn creepage(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board) {
 }
 
 priv fn creepage_layers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, first: u64, end: u64, part: u64, count: u64) {
-    let cache = SurfaceCache {}
-    search_surface(mut cache,mut log,s,b,first,end,part,count)
+    let limit = pcbnew.rules.worst(s.rules, b, .Creepage)
+    if limit <= 0 || severity(b,"creepage") == "ignore" || b.nets.len() < 2 { return }
+    if s.shores.is_empty() {
+        let e = shore(s, b, limit)
+        search_surface(mut log,s,b,e,limit,first,end,part,count)
+    } else { search_surface(mut log,s,b,s.shores[0],limit,first,end,part,count) }
 }
 
-priv fn search_surface(mut cache: SurfaceCache, mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, first: u64, end: u64, part: u64, count: u64) {
-    let limit = pcbnew.rules.worst(s.rules, b, .Creepage)
-    if limit <= 0 || severity(b,"creepage") == "ignore" { return }
+/// Can the item be in KiCad's graph for the layer at all?
+priv fn conducts(b: pcbnew.board.Board, i: u64, layer: u64) -> bool {
+    let it = b.items[i]
+    if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone) || !pcbnew.board.has(it.layers, layer) { return false }
+    if it.kind == .Shape && it.fp != NONE { return false }
+    if it.kind == .Pad && pcbnew.board.has(b.pads[it.sub].machined, layer) { return false }
+    if it.kind == .Via && pcbnew.board.has(b.vias[it.sub].machined, layer) { return false }
+    if it.kind == .Zone && b.zones[it.sub].rule_area { return false }
+    it.kind is .Via | .Pad || on_layer(b, i, layer).len > 0
+}
+
+/// PAD::IsOnCopperLayer knows no copper round an unplated hole as wide as its pad, though the graph has it.
+priv fn ringless(b: pcbnew.board.Board, i: u64) -> bool {
+    if b.items[i].kind != .Pad { return false }
+    let p = b.pads[b.items[i].sub]
+    if p.kind != .Unplated || p.offset != pcbnew.geom.pt(0, 0) || p.size.x > p.drill.x { return false }
+    p.shape == .Circle || (p.shape == .Oval && p.size.y <= p.drill.y)
+}
+
+/// NETINFO_ITEM::GetBoundingBox. A net without copper has its box at the origin.
+priv fn net_boxes(b: pcbnew.board.Board) -> Vec<pcbnew.geom.Box2> {
+    let out: Vec<pcbnew.geom.Box2> = []
+    for _ in b.nets { out.push(pcbnew.geom.box_empty()) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone) || it.layers & pcbnew.board.ALL_CU == 0 || ringless(b, i) { continue }
+        if it.kind == .Shape && it.fp != NONE || it.kind == .Zone && b.zones[it.sub].rule_area { continue }
+        out[it.net] = pcbnew.geom.box_union(out[it.net], net_box(b, i))
+    }
+    for k in 0..out.len() { if out[k].x0 > out[k].x1 { out[k] = pcbnew.geom.Box2 { x0: 0, y0: 0, x1: 0, y1: 0 } } }
+    out
+}
+
+priv fn search_surface(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, e: Shore, limit: i64, first: u64, end: u64, part: u64, count: u64) {
     // Number pairs in the same order as the serial nested loops.
-    // Contiguous ranges preserve tie order and reuse the left rim cache.
+    // Contiguous ranges preserve tie order.
     let n = b.nets.len()
-    if n < 2 { return }
     let net_only = pcbnew.rules.net_conditions_only(s.rules)
-    let face = surface(s, b)
     let seen: Map<u64, bool> = Map.new()
+    let q = Search {}
+    let whole = net_boxes(b)
     for l in first..end {
         let layer = pcbnew.board.stack_layer(b, l)
-        cache.ends = Map.new()
         let nets: Vec<Vec<u64>> = []
         let boxes: Vec<pcbnew.geom.Box2> = []
+        // From an arc a path can leap.
+        let arcs: Vec<bool> = []
         for _ in b.nets { nets.push([])
+            arcs.push(false)
             boxes.push(pcbnew.geom.box_empty()) }
         for i in 0..b.items.len() {
-            let it = b.items[i]
-            if !(it.kind is .Track | .Arc | .Via | .Pad | .Shape | .Zone) || !pcbnew.board.has(it.layers, layer) { continue }
-            if it.kind == .Shape && it.fp != NONE { continue }
-            if it.kind == .Pad && b.pads[it.sub].kind == .Unplated { continue }
-            if (it.kind is .Pad | .Via) && !pcbnew.board.has(s.flash[i], layer) { continue }
-            if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
-            if on_layer(b, i, layer).len == 0 { continue }
-            nets[it.net].push(i)
-            boxes[it.net] = pcbnew.geom.box_union(boxes[it.net], it.bb)
+            if !conducts(b, i, layer) { continue }
+            nets[b.items[i].net].push(i)
+            if b.items[i].kind == .Arc { arcs[b.items[i].net] = true }
+            boxes[b.items[i].net] = pcbnew.geom.box_union(boxes[b.items[i].net], net_box(b, i))
         }
         let begin = surface_cut(nets,part,count)
         let stop = surface_cut(nets,part+1,count)
@@ -488,42 +543,43 @@ priv fn search_surface(mut cache: SurfaceCache, mut log: Vec<Violation>, s: Stat
                 nets[0] = move nearby
             }
         }
+        let lands: Vec<Land> = []
+        for _ in nets { lands.push(no_land()) }
         for x in 0..nets.len() {
             let row = x * (2*n - x - 1) / 2
             if row >= stop { break }
             if nets[x].is_empty() || row + n - x - 1 <= begin { continue }
-            let box = pcbnew.geom.box_grow(boxes[x], limit)
             let low = x + 1 + (std.num.max(row,begin) - row)
             let high = std.num.min(n,x + 1 + (stop - row))
             for y in low..high {
-                if nets[y].is_empty() || !pcbnew.geom.box_hits(box, boxes[y]) { continue }
+                if nets[y].is_empty() || !boxes_near(whole[x], whole[y], limit.to_f64()) { continue }
+                if !arcs[x] && !arcs[y] && !boxes_near(boxes[x], boxes[y], limit.to_f64()) { continue }
                 let reach = limit
                 if net_only {
                     reach = pcbnew.rules.find(s.rules, b, .Creepage, nets[x][0], nets[y][0], layer).min ?? 0
                     if reach <= 0 { continue }
                 }
-                let path = surface_path(mut cache, s, b, face, nets[x], nets[y], layer, reach)
-                if path.a == NONE { continue }
-                let key = path.a * b.items.len() + path.z
+                if !boxes_near(whole[x], whole[y], reach.to_f64()) { continue }
+                build_land(mut lands[x], s, b, nets[x], layer)
+                build_land(mut lands[y], s, b, nets[y], layer)
+                // Solve goes from the lower net code to the higher.
+                let reversed = x != 0 && b.nets[x].declaration > b.nets[y].declaration
+                let (from, to) = if reversed { (y, x) } else { (x, y) }
+                let .Some(path) = surface_path(mut q, s, b, e, layer, mut lands, from, to, reach.to_f64()) else { continue }
+                let key = path.near * b.items.len() + path.far
                 if seen.contains(key) { continue }
-                let rule = pcbnew.rules.find(s.rules, b, .Creepage, path.a, path.z, layer)
+                let rule = pcbnew.rules.find(s.rules, b, .Creepage, path.near, path.far, layer)
                 let minimum = rule.min ?? 0
                 if rule.severity == .Ignore || path.dist >= minimum.to_f64() { continue }
                 seen.insert(key, true)
-                // Solve traces back from the higher net code. Its first
-                // copper connection is the marker, even on a detour.
-                let reversed = x != 0 && b.nets[x].declaration > b.nets[y].declaration
-                let at = if reversed { path.start } else { path.finish }
-                let corner = if reversed { path.first } else { path.last }
-                if corner != NONE {
-                    at = tangent_marker(b,face,layer,if reversed { path.a } else { path.z },face.points[corner],at)
-                }
-                let v = both("creepage", path.a, path.z, at, layer)
+                let v = both("creepage", path.near, path.far, path.at, layer)
                 v.actual = pcbnew.geom.round(path.dist)
                 v.limit = minimum
                 v.rule = rule.rule
                 add(mut log, b, s, move v)
             }
+            // Later rows begin with later nets.
+            lands[x] = no_land()
         }
     }
 }
@@ -568,7 +624,10 @@ priv fn isolated_trace(s: State, b: pcbnew.board.Board, i: u64, old: pcbnew.geom
 // obstruct the shortest path between two unrelated nets, so recompute all
 // pairs on its layer. A winner on a later layer may then become visible.
 priv fn refresh_surface(mut s: State, b: pcbnew.board.Board, mask: u64) needs { std.tasks.Tasks } {
-    if b.copper < 2 || pcbnew.rules.worst(s.rules,b,.Creepage) <= 0 || severity(b,"creepage") == "ignore" { return }
+    let limit = pcbnew.rules.worst(s.rules,b,.Creepage)
+    if b.copper < 2 || limit <= 0 || severity(b,"creepage") == "ignore" { return }
+    // Tracks and vias leave the board's edge as it is.
+    if s.shores.is_empty() { s.shores.push(shore_parallel(s, b, limit)) }
     let count = surface_slices(b)
     let jobs: Vec<u64> = []
     for l in 0..b.copper {
@@ -578,16 +637,7 @@ priv fn refresh_surface(mut s: State, b: pcbnew.board.Board, mask: u64) needs { 
     let results = surface_results(s,b,jobs,count)
     while s.surface_rows.len() < b.copper { s.surface_rows.push([]) }
     let index: u64 = 0
-    for result in move results {
-        let rows = move result.rows
-        if !result.sight.is_empty() {
-            if s.surface_sight.is_empty() { s.surface_sight = move result.sight }
-            else {
-                for k in 0..result.sight.len() {
-                    if result.sight[k] != 0 { s.surface_sight[k] = result.sight[k] }
-                }
-            }
-        }
+    for rows in move results {
         let l = jobs[index]/count
         if index % count == 0 { s.surface_rows[l] = move rows }
         else { s.surface_rows[l].append_move(move rows) }
@@ -595,14 +645,10 @@ priv fn refresh_surface(mut s: State, b: pcbnew.board.Board, mask: u64) needs { 
     }
 }
 
-priv struct SurfaceResult { rows: Vec<Violation>, sight: Vec<u8> }
-
-priv fn surface_results(s: State, b: pcbnew.board.Board, jobs: [u64], count: u64) -> Vec<SurfaceResult> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(jobs,1,|job: u64| -> SurfaceResult {
+priv fn surface_results(s: State, b: pcbnew.board.Board, jobs: [u64], count: u64) -> Vec<Vec<Violation>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(jobs,1,|job: u64| -> Vec<Violation> {
         let rows: Vec<Violation> = []
-        let l = job/count
-        let cache = SurfaceCache {}
-        search_surface(mut cache,mut rows,s,b,l,l+1,job%count,count)
-        SurfaceResult { rows: move rows, sight: move cache.sight }
+        creepage_layers(mut rows,s,b,job/count,job/count+1,job%count,count)
+        rows
     })
 }

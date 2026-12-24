@@ -1,0 +1,406 @@
+namespace pcbnew.drc
+
+// The board's edge as KiCad's creepage graph has it: corners, circles and arcs a path can bend round, the walls it
+// cannot cross, and every way between two of them that stays on the board.
+
+/// A straight side, or a circle or arc of radius `r`.
+@derive(Copy)
+priv struct Wall { a: pcbnew.geom.P, z: pcbnew.geom.P, r: i64 = 0, whole: bool = false, arc: pcbnew.parts.Curve }
+
+/// Where a path meets a circle or an arc; `turn` is its angle there.
+@derive(Copy)
+struct Spot { rim: u64, at: pcbnew.geom.P, turn: f64 }
+
+/// Nodes are the rims first, for corners, and then the spots.
+struct Shore {
+    most: f64
+    rims: Vec<pcbnew.parts.Rim> = []
+    /// The box of the graphic each rim is part of.
+    bounds: Vec<pcbnew.geom.Box2> = []
+    tree: pcbnew.boxes.Tree
+    spots: Vec<Spot> = []
+    /// The spots on each rim.
+    on: Vec<Vec<u64>> = []
+    near: Vec<Vec<(u64, f64)>> = []
+    walls: Vec<Wall> = []
+    wall_tree: pcbnew.boxes.Tree
+    /// Without a sound outline KiCad takes every path.
+    bounded: bool = false
+    sides: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
+    side_tree: pcbnew.boxes.Tree
+    /// Cutouts overlap, so parts of their rims may lie in the air.
+    lumpy: bool = false
+    slack: i64 = 0
+}
+
+priv fn span_box(a: pcbnew.geom.P, z: pcbnew.geom.P, r: i64) -> pcbnew.geom.Box2 {
+    pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(), a, r), z, r)
+}
+
+fn Shore.side(mut e: Shore, a: pcbnew.geom.P, z: pcbnew.geom.P) { e.walls.push(Wall { a, z, arc: pcbnew.parts.no_curve(a, z) }) }
+
+fn Shore.corner(mut e: Shore, p: pcbnew.geom.P, item: u64, bb: pcbnew.geom.Box2) {
+    e.rims.push(pcbnew.parts.corner_rim(p, item))
+    e.bounds.push(bb)
+}
+
+fn Shore.round(mut e: Shore, c: pcbnew.geom.P, r: i64, item: u64, bb: pcbnew.geom.Box2) {
+    e.rims.push(pcbnew.parts.round_rim(c, r, item))
+    e.bounds.push(bb)
+    e.walls.push(Wall { a: c, z: c, r, whole: true, arc: pcbnew.parts.no_curve(c, c) })
+}
+
+fn Shore.bend(mut e: Shore, c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, z: pcbnew.geom.P, item: u64, bb: pcbnew.geom.Box2) {
+    let rim = pcbnew.parts.arc_rim(c, r, a, z, item)
+    e.rims.push(rim)
+    e.bounds.push(bb)
+    e.walls.push(Wall { a: c, z: c, r, arc: rim.cut })
+}
+
+/// An arc as EDA_SHAPE stores it, always turning the same way.
+fn Shore.curve(mut e: Shore, a: pcbnew.geom.P, m: pcbnew.geom.P, z: pcbnew.geom.P, item: u64, bb: pcbnew.geom.Box2) {
+    let q = pcbnew.parts.curve_of(a, m, z, 0)
+    let (u, v) = if q.sweep() < 0.0 { (z, a) } else { (a, z) }
+    e.bend(q.c, std.num.max(1, pcbnew.parts.whole_length(q.c, u)), u, v, item, bb)
+}
+
+fn Shore.box(mut e: Shore, a: pcbnew.geom.P, z: pcbnew.geom.P, r: i64, item: u64, bb: pcbnew.geom.Box2) {
+    let p = pcbnew.geom.pt(z.x, a.y)
+    let q = pcbnew.geom.pt(a.x, z.y)
+    if r <= 0 {
+        for v in [a, z, p, q] { e.corner(v, item, bb) }
+        e.side(a, q)
+        e.side(q, z)
+        e.side(z, p)
+        e.side(p, a)
+        return
+    }
+    let x1 = std.num.min(a.x, z.x)
+    let y1 = std.num.min(a.y, z.y)
+    let x2 = std.num.max(a.x, z.x)
+    let y2 = std.num.max(a.y, z.y)
+    if x2 - x1 > 2 * r {
+        e.side(pcbnew.geom.pt(x1 + r, y1), pcbnew.geom.pt(x2 - r, y1))
+        e.side(pcbnew.geom.pt(x2 - r, y2), pcbnew.geom.pt(x1 + r, y2))
+    }
+    if y2 - y1 > 2 * r {
+        e.side(pcbnew.geom.pt(x2, y1 + r), pcbnew.geom.pt(x2, y2 - r))
+        e.side(pcbnew.geom.pt(x1, y2 - r), pcbnew.geom.pt(x1, y1 + r))
+    }
+    let c1 = pcbnew.geom.pt(x1 + r, y1 + r)
+    let c2 = pcbnew.geom.pt(x2 - r, y1 + r)
+    let c3 = pcbnew.geom.pt(x2 - r, y2 - r)
+    let c4 = pcbnew.geom.pt(x1 + r, y2 - r)
+    if y2 - y1 == 2 * r {
+        e.bend(c1, r, pcbnew.geom.pt(x1 + r, y2), pcbnew.geom.pt(x1 + r, y1), item, bb)
+        e.bend(c2, r, pcbnew.geom.pt(x2 - r, y1), pcbnew.geom.pt(x2 - r, y2), item, bb)
+    } else if x2 - x1 == 2 * r {
+        e.bend(c1, r, pcbnew.geom.pt(x1, y1 + r), pcbnew.geom.pt(x2, y1 + r), item, bb)
+        e.bend(c4, r, pcbnew.geom.pt(x2, y2 - r), pcbnew.geom.pt(x1, y2 - r), item, bb)
+    } else {
+        e.bend(c1, r, pcbnew.geom.pt(x1, y1 + r), pcbnew.geom.pt(x1 + r, y1), item, bb)
+        e.bend(c2, r, pcbnew.geom.pt(x2 - r, y1), pcbnew.geom.pt(x2, y1 + r), item, bb)
+        e.bend(c3, r, pcbnew.geom.pt(x2, y2 - r), pcbnew.geom.pt(x2 - r, y2), item, bb)
+        e.bend(c4, r, pcbnew.geom.pt(x1 + r, y2), pcbnew.geom.pt(x1, y2 - r), item, bb)
+    }
+}
+
+/// BuildCreepageBoardEdges with TransformEdgeToCreepShapes.
+fn Shore.collect(mut e: Shore, b: pcbnew.board.Board) {
+    let cutouts: Vec<pcbnew.geom.Box2> = []
+    for pass in 0..2 { for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Shape || !pcbnew.board.has(it.layers, pcbnew.board.EDGE) || (it.fp == NONE) != (pass == 0) { continue }
+        let sh = b.shapes[it.sub]
+        if sh.oval != NONE { continue }
+        let bb = it.bb
+        if sh.form is .Rect | .Circle | .Poly { cutouts.push(bb) }
+        match sh.form {
+            .Line => {
+                e.corner(it.at, i, bb)
+                e.corner(it.end, i, bb)
+                e.side(it.at, it.end)
+            }
+            .Circle => e.round(it.at, std.num.max(1, sh.radius), i, bb)
+            .Arc => e.curve(it.at, it.mid, it.end, i, bb)
+            .Curve => {
+                if sh.bezier == NONE { continue }
+                let q = b.beziers[sh.bezier]
+                let pts = pcbnew.bezier.points(q[0], q[1], q[2], q[3], b.setup.max_error.to_f64())
+                for k in 1..pts.len() {
+                    if pts[k-1] == pts[k] { continue }
+                    let own = span_box(pts[k-1], pts[k], 0)
+                    e.corner(pts[k-1], NONE, own)
+                    e.corner(pts[k], NONE, own)
+                    e.side(pts[k-1], pts[k])
+                }
+            }
+            _ => {
+                if sh.form == .Rect && (it.fp == NONE || pcbnew.board.stays_level(b, it.fp, 0)) {
+                    e.box(it.at, it.end, sh.radius, i, bb)
+                    continue
+                }
+                if it.shapes.is_empty() || it.shapes[0].span.len == 0 { continue }
+                let q = b.geo.prims[it.shapes[0].span.first]
+                for k in 0..q.len {
+                    e.corner(b.geo.pts[q.first+k], i, bb)
+                    e.side(b.geo.pts[q.first+(k+q.len-1)%q.len], b.geo.pts[q.first+k])
+                }
+            }
+        }
+    } }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Pad || it.hr <= 0 || b.pads[it.sub].kind != .Unplated { continue }
+        let bb = span_box(it.ha, it.hb, it.hr)
+        if it.ha == it.hb {
+            e.round(it.ha, it.hr, NONE, bb)
+            cutouts.push(bb)
+            continue
+        }
+        let v = pcbnew.geom.sub(it.hb, it.ha)
+        let side = pcbnew.parts.resized(pcbnew.geom.pt(-v.y, v.x), it.hr)
+        let tip = pcbnew.parts.resized(v, it.hr)
+        for s in [side, pcbnew.geom.pt(-side.x, -side.y)] {
+            let a = pcbnew.geom.add(it.ha, s)
+            let z = pcbnew.geom.add(it.hb, s)
+            let own = span_box(a, z, 0)
+            e.corner(a, NONE, own)
+            e.corner(z, NONE, own)
+            e.side(a, z)
+        }
+        e.curve(pcbnew.geom.add(it.ha, side), pcbnew.geom.sub(it.ha, tip), pcbnew.geom.sub(it.ha, side), NONE, span_box(it.ha, it.ha, it.hr))
+        e.curve(pcbnew.geom.sub(it.hb, side), pcbnew.geom.add(it.hb, tip), pcbnew.geom.add(it.hb, side), NONE, span_box(it.hb, it.hb, it.hr))
+    }
+    for i in 0..cutouts.len() {
+        for j in i+1..cutouts.len() {
+            if e.lumpy { return }
+            if pcbnew.geom.box_hits(cutouts[i], cutouts[j]) && !box_within(cutouts[i], cutouts[j]) && !box_within(cutouts[j], cutouts[i]) { e.lumpy = true }
+        }
+    }
+}
+
+priv fn box_within(a: pcbnew.geom.Box2, b: pcbnew.geom.Box2) -> bool { b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1 }
+
+priv fn creep_rank(k: pcbnew.parts.Creep) -> i64 { match k { .Point => 1, .Round => 2, .Arc => 3, _ => 0 } }
+
+/// RemoveDuplicatedShapes: of corners in one place, and of equal circles, the last stays.
+fn Shore.tidy(mut e: Shore) {
+    let order: Vec<u64> = []
+    for i in 0..e.rims.len() { order.push(i) }
+    order.sort_by { i, j =>
+        let p = e.rims[i]
+        let q = e.rims[j]
+        let c = creep_rank(p.kind).cmp(creep_rank(q.kind)).then(p.c.x.cmp(q.c.x)).then(p.c.y.cmp(q.c.y))
+        if p.kind == .Round && q.kind == .Round { c = c.then(p.r.cmp(q.r)) }
+        c.then(i.cmp(j))
+    }
+    let rims: Vec<pcbnew.parts.Rim> = []
+    let bounds: Vec<pcbnew.geom.Box2> = []
+    for k in 0..order.len() {
+        let p = e.rims[order[k]]
+        if k + 1 < order.len() {
+            let q = e.rims[order[k+1]]
+            if p.kind == q.kind && p.kind != .Arc && p.c == q.c && p.r == q.r { continue }
+        }
+        rims.push(p)
+        bounds.push(e.bounds[order[k]])
+    }
+    e.rims = move rims
+    e.bounds = move bounds
+}
+
+/// The board's outline as a polygon, without the unplated holes.
+fn Shore.enclose(mut e: Shore, s: State, b: pcbnew.board.Board) {
+    let .Some(rings) = pcbnew.outline.sound(b, s.edge_ids) else { return }
+    let outer = kicad_geom.clip.PolySet.new()
+    let holes = kicad_geom.clip.PolySet.new()
+    for ring in rings {
+        if ring.len() < 3 { continue }
+        let nested = false
+        for other in rings { if other.len() > 2 && pcbnew.outline.contains(other, ring) { nested = !nested } }
+        if nested { holes.add(clip_path(ring)) } else { outer.add(clip_path(ring)) }
+    }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Pad || it.hr <= 0 || b.pads[it.sub].kind != .Unplated { continue }
+        let ring: Vec<pcbnew.geom.P> = []
+        for p in pcbnew.teardrops.oval(it.ha, it.hb, it.hr, b.setup.max_error, false, 0) { ring.push(pcbnew.geom.pt(p.x, p.y)) }
+        holes.add(clip_path(ring))
+    }
+    let area = outer.with(.Subtract, holes)
+    for poly in area.polys { for ring in poly { for k in 0..ring.len() {
+        let u = ring[k]
+        let v = ring[(k + 1) % ring.len()]
+        e.sides.push((pcbnew.geom.pt(u.x, u.y), pcbnew.geom.pt(v.x, v.y)))
+    } } }
+    e.bounded = true
+}
+
+priv fn clip_path(ring: [pcbnew.geom.P]) -> Vec<kicad_geom.clip.P> {
+    let out: Vec<kicad_geom.clip.P> = []
+    for p in ring { out.push(kicad_geom.clip.P { x: p.x, y: p.y }) }
+    out
+}
+
+/// SHAPE_POLY_SET::Contains or PointOnEdge.
+fn Shore.ground(e: Shore, p: pcbnew.geom.P, reach: i64) -> bool {
+    let odd = false
+    for k in pcbnew.boxes.query(e.side_tree, pcbnew.geom.Box2 { x0: p.x - 2, y0: p.y, x1: 4000000000000, y1: p.y }) {
+        let (u, v) = e.sides[k]
+        if (u.y >= p.y) == (v.y >= p.y) { continue }
+        if p.x - u.x < pcbnew.parts.rescale(v.x - u.x, p.y - u.y, v.y - u.y) { odd = !odd }
+    }
+    if odd { return true }
+    let near = reach + 1
+    pcbnew.boxes.any_hit(e.side_tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), p, near + 1), |k: u64| -> bool {
+        pcbnew.parts.away(e.sides[k].0, e.sides[k].1, p) <= near * near
+    })
+}
+
+/// PATH_CONNECTION::isValid as far as the board's edge goes.
+fn Shore.clear(e: Shore, h: pcbnew.parts.Hop) -> bool {
+    if !e.bounded { return true }
+    let a = h.start()
+    let z = h.finish()
+    if pcbnew.parts.nowhere(a) || pcbnew.parts.nowhere(z) { return false }
+    let blocked = pcbnew.boxes.any_hit(e.wall_tree, span_box(a, z, 10), |k: u64| -> bool {
+        let w = e.walls[k]
+        if w.r > 0 {
+            if w.whole { return pcbnew.parts.cuts_round(w.a, w.r, a, z) }
+            return pcbnew.parts.cuts_arc(w.arc, a, z)
+        }
+        a != w.a && a != w.z && z != w.a && z != w.z && pcbnew.parts.meet(a, z, w.a, w.z) is .Some(_)
+    })
+    if blocked { return false }
+    let mid = pcbnew.geom.pt(pcbnew.parts.chopped((h.ax + h.bx) / 2.0), pcbnew.parts.chopped((h.ay + h.by) / 2.0))
+    e.ground(mid, 100)
+}
+
+/// ConnectChildren: along the rim itself from one spot on it to another. No number when there is no such way.
+fn Shore.glide(e: Shore, u: Spot, v: Spot) -> f64 {
+    let o = e.rims[u.rim]
+    let r = o.r.to_f64()
+    if o.kind == .Round {
+        if o.r == 0 { return 0.0 / 0.0 }
+        if e.lumpy && e.bounded {
+            let from = pcbnew.parts.degrees(pcbnew.geom.sub(u.at, o.c)) * pcbnew.parts.RADIANS
+            let turn = pcbnew.parts.degrees(pcbnew.geom.sub(v.at, o.c)) * pcbnew.parts.RADIANS - from
+            while turn > pcbnew.parts.PI { turn -= 2.0 * pcbnew.parts.PI }
+            while turn < 0.0 - pcbnew.parts.PI { turn += 2.0 * pcbnew.parts.PI }
+            if !e.solid(o, from, turn) { return 0.0 / 0.0 }
+        }
+        let w = r * 2.0 * std.f64.asin(pcbnew.parts.long(pcbnew.geom.sub(u.at, v.at)) / (2.0 * r))
+        if w != w { return w }
+        return std.f64.max(w, 0.0)
+    }
+    if e.lumpy && e.bounded {
+        let from = u.turn * pcbnew.parts.RADIANS
+        if !e.solid(o, from, v.turn * pcbnew.parts.RADIANS - from) { return 0.0 / 0.0 }
+    }
+    (r * ((v.turn - u.turn) * pcbnew.parts.RADIANS)).abs()
+}
+
+/// Nine places along an arc must be on the board.
+fn Shore.solid(e: Shore, o: pcbnew.parts.Rim, from: f64, turn: f64) -> bool {
+    for i in 0..9 {
+        let t = from + turn * i.to_f64() / 8.0
+        let p = pcbnew.geom.pt((o.c.x.to_f64() + o.r.to_f64() * t.cos()).to_i64(), (o.c.y.to_f64() + o.r.to_f64() * t.sin()).to_i64())
+        if !e.ground(p, e.slack) { return false }
+    }
+    true
+}
+
+fn Shore.spot(e: Shore, rim: u64, at: pcbnew.geom.P) -> Spot {
+    Spot { rim, at, turn: if e.rims[rim].kind == .Arc { e.rims[rim].angle(at) } else { 0.0 } }
+}
+
+/// The node of a rim at `at`, made when it is new.
+fn Shore.node(mut e: Shore, rim: u64, at: pcbnew.geom.P) -> u64 {
+    if e.rims[rim].kind == .Point { return rim }
+    let n = e.rims.len()
+    for k in e.on[rim] { if e.spots[k].at == at { return n + k } }
+    let made = e.spot(rim, at)
+    e.on[rim].push(e.spots.len())
+    e.spots.push(made)
+    e.near.push([])
+    n + e.spots.len() - 1
+}
+
+/// Both centres are close enough for GeneratePaths to look at the pair.
+priv fn in_sight(p: pcbnew.parts.Rim, q: pcbnew.parts.Rim, most: f64) -> bool {
+    let far = most + p.r.to_f64() + q.r.to_f64()
+    pcbnew.parts.square(pcbnew.geom.sub(p.c, q.c)).to_f64() <= far * far
+}
+
+@derive(Copy)
+priv struct Way { i: u64, j: u64, hop: pcbnew.parts.Hop }
+
+fn Shore.ways(e: Shore, b: pcbnew.board.Board, i: u64, mut out: Vec<Way>) {
+    let p = e.rims[i]
+    let reach = e.most.to_i64() + 2
+    for j in pcbnew.boxes.query(e.tree, pcbnew.geom.box_add(pcbnew.geom.box_empty(), p.c, p.r + reach)) {
+        if j <= i { continue }
+        let q = e.rims[j]
+        if !in_sight(p, q, e.most) { continue }
+        let turn = p.item != q.item && q.item != NONE && (p.item == NONE || b.items[q.item].uuid < b.items[p.item].uuid)
+        let (u, v) = if turn { (j, i) } else { (i, j) }
+        for h in pcbnew.parts.edge_hops(e.rims[u], e.rims[v], e.most) {
+            if h.w >= 0.0 && e.clear(h) { out.push(Way { i: u, j: v, hop: h }) }
+        }
+    }
+}
+
+priv fn bare_shore(s: State, b: pcbnew.board.Board, most: i64) -> Shore {
+    let e = Shore { most: most.to_f64(), slack: b.setup.max_error + 1000, tree: pcbnew.boxes.pack([]), wall_tree: pcbnew.boxes.pack([]), side_tree: pcbnew.boxes.pack([]) }
+    e.collect(b)
+    e.tidy()
+    e.enclose(s, b)
+    let rims: Vec<pcbnew.boxes.Entry> = []
+    for i in 0..e.rims.len() {
+        rims.push(entry(pcbnew.geom.box_add(pcbnew.geom.box_empty(), e.rims[i].c, e.rims[i].r), i))
+        e.on.push([])
+        e.near.push([])
+    }
+    e.tree = pcbnew.boxes.pack(move rims)
+    let walls: Vec<pcbnew.boxes.Entry> = []
+    for i in 0..e.walls.len() {
+        let w = e.walls[i]
+        walls.push(entry(span_box(w.a, w.z, w.r), i))
+    }
+    e.wall_tree = pcbnew.boxes.pack(move walls)
+    let sides: Vec<pcbnew.boxes.Entry> = []
+    for i in 0..e.sides.len() { sides.push(entry(span_box(e.sides[i].0, e.sides[i].1, 0), i)) }
+    e.side_tree = pcbnew.boxes.pack(move sides)
+    e
+}
+
+fn Shore.bridge(mut e: Shore, ways: [Way]) {
+    for w in ways {
+        let u = e.node(w.i, w.hop.start())
+        let v = e.node(w.j, w.hop.finish())
+        e.near[u].push((v, w.hop.w))
+        e.near[v].push((u, w.hop.w))
+    }
+}
+
+priv fn shore(s: State, b: pcbnew.board.Board, most: i64) -> Shore {
+    let e = bare_shore(s, b, most)
+    let ways: Vec<Way> = []
+    for i in 0..e.rims.len() { e.ways(b, i, mut ways) }
+    e.bridge(ways)
+    e
+}
+
+priv fn shore_parallel(s: State, b: pcbnew.board.Board, most: i64) -> Shore needs { std.tasks.Tasks } {
+    let e = bare_shore(s, b, most)
+    let ids: Vec<u64> = []
+    for i in 0..e.rims.len() { ids.push(i) }
+    let found = std.tasks.par_map_dynamic(ids, 16, |i: u64| -> Vec<Way> {
+        let ways: Vec<Way> = []
+        e.ways(b, i, mut ways)
+        ways
+    })
+    for ways in found { e.bridge(ways) }
+    e
+}

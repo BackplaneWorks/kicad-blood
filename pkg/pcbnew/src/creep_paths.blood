@@ -1,0 +1,561 @@
+namespace pcbnew.parts
+
+// The hops KiCad's creepage graph knows between two shapes: GetPaths of drc_creepage_utils.cpp, with its choice of
+// tangents, its shortcuts and its roundings. Which of the hops cross air or copper is settled elsewhere.
+
+/// BE_SHAPE_POINT, BE_SHAPE_CIRCLE, BE_SHAPE_ARC, then CU_SHAPE_SEGMENT, CU_SHAPE_CIRCLE and CU_SHAPE_ARC.
+@derive(Copy, Eq)
+enum Creep { Point, Round, Arc, Line, Disc, Bend }
+
+/// `c` is GetPos and `r` GetRadius. An arc turns from `from` to `to` degrees, which is never less, and begins and ends
+/// in `a` and `z`; `cut` is the arc a hop is tried against. `w` is the width of copper.
+@derive(Copy)
+struct Rim {
+    kind: Creep
+    c: pcbnew.geom.P
+    r: i64 = 0
+    a: pcbnew.geom.P
+    z: pcbnew.geom.P
+    from: f64 = 0.0
+    to: f64 = 0.0
+    w: i64 = 0
+    cos: f64 = 1.0
+    sin: f64 = 0.0
+    long: f64 = 0.0
+    item: u64 = NONE
+    cut: Curve
+}
+
+/// PATH_CONNECTION, from the first shape to the second.
+@derive(Copy)
+struct Hop { ax: f64, ay: f64, bx: f64, by: f64, w: f64 }
+
+fn Rim.copper(s: Rim) -> bool { s.kind is .Line | .Disc | .Bend }
+
+fn corner_rim(p: pcbnew.geom.P, item: u64 = NONE) -> Rim { Rim { kind: .Point, c: p, a: p, z: p, item, cut: no_curve(p, p) } }
+fn round_rim(c: pcbnew.geom.P, r: i64, item: u64 = NONE) -> Rim { Rim { kind: .Round, c, r, a: c, z: c, item, cut: no_curve(c, c) } }
+fn disc_rim(c: pcbnew.geom.P, r: i64, item: u64 = NONE) -> Rim { Rim { kind: .Disc, c, r, a: c, z: c, item, cut: no_curve(c, c) } }
+
+/// GetRadius of a segment covers all of it.
+fn line_rim(a: pcbnew.geom.P, z: pcbnew.geom.P, w: i64, item: u64 = NONE) -> Rim {
+    let at = degrees(pcbnew.geom.sub(z, a)) * RADIANS
+    let long = whole_length(a, z)
+    Rim {
+        kind: .Line, c: pcbnew.geom.pt((a.x + z.x) / 2, (a.y + z.y) / 2), r: long / 2 + w / 2, a, z, w, item
+        cos: kicad_geom.exact.cos(at), sin: kicad_geom.exact.sin(at), long: long.to_f64(), cut: no_curve(a, z)
+    }
+}
+
+/// CalcArcAngles of an arc that turns from `a` to `z` through growing angles.
+fn arc_turns(c: pcbnew.geom.P, a: pcbnew.geom.P, z: pcbnew.geom.P) -> (f64, f64) {
+    let from = degrees(pcbnew.geom.sub(a, c))
+    let to = degrees(pcbnew.geom.sub(z, c))
+    if from == to { to = from + 360.0 }
+    while to < from { to += 360.0 }
+    (from, to)
+}
+
+/// The arc segmentIntersectsArc makes from angles.
+fn cutter(c: pcbnew.geom.P, r: i64, from: f64, to: f64) -> Curve {
+    let at = from * RADIANS
+    let a = pcbnew.geom.pt(c.x + (r.to_f64() * kicad_geom.exact.cos(at)).to_i64(), c.y + (r.to_f64() * kicad_geom.exact.sin(at)).to_i64())
+    curve_of(a, pcbnew.geom.rotate_about(a, c, 0.0 - (to - from) / 2.0), pcbnew.geom.rotate_about(a, c, 0.0 - (to - from)), 0)
+}
+
+fn arc_rim(c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, z: pcbnew.geom.P, item: u64) -> Rim {
+    let (from, to) = arc_turns(c, a, z)
+    Rim { kind: .Arc, c, r, a, z, from, to, item, cut: cutter(c, r, from, to) }
+}
+
+/// Copper keeps the ends as the track has them, though the angles always grow.
+fn bend_rim(q: Curve, item: u64) -> Rim {
+    let (from, to) = if q.sweep() < 0.0 { arc_turns(q.c, q.z, q.a) } else { arc_turns(q.c, q.a, q.z) }
+    let first = if q.sweep() < 0.0 { q.z } else { q.a }
+    Rim { kind: .Bend, c: q.c, r: std.num.max(1, whole_length(q.c, first)), a: q.a, z: q.z, from, to, w: q.width, item, cut: no_curve(q.a, q.z) }
+}
+
+/// A coordinate as a 32 bit integer: no number becomes the lowest one.
+fn chopped(v: f64) -> i64 {
+    if v != v { return -2147483648 }
+    if v < -2147483648.0 { return -2147483648 }
+    if v > 2147483647.0 { return 2147483647 }
+    v.to_i64()
+}
+
+fn Hop.start(h: Hop) -> pcbnew.geom.P { pcbnew.geom.pt(chopped(h.ax), chopped(h.ay)) }
+fn Hop.finish(h: Hop) -> pcbnew.geom.P { pcbnew.geom.pt(chopped(h.bx), chopped(h.by)) }
+fn Hop.back(h: Hop) -> Hop { Hop { ax: h.bx, ay: h.by, bx: h.ax, by: h.ay, w: h.w } }
+
+fn hop(a: pcbnew.geom.P, b: pcbnew.geom.P, w: f64) -> Hop { Hop { ax: a.x.to_f64(), ay: a.y.to_f64(), bx: b.x.to_f64(), by: b.y.to_f64(), w } }
+
+fn wrapped(v: i64) -> i64 {
+    if v < -2147483648 { v + 4294967296 } else if v > 2147483647 { v - 4294967296 } else { v }
+}
+
+/// AngleBetweenStartAndEnd: past `to` when the point is not in front of the arc.
+fn Rim.angle(s: Rim, p: pcbnew.geom.P) -> f64 {
+    let at = degrees(pcbnew.geom.pt(wrapped(p.x - s.c.x), wrapped(p.y - s.c.y)))
+    while at < s.from { at += 360.0 }
+    while at > s.to + 360.0 { at -= 360.0 }
+    at
+}
+
+/// Where a coordinate that is no number ends up, off every board.
+fn nowhere(p: pcbnew.geom.P) -> bool { p.x == -2147483648 || p.y == -2147483648 }
+
+/// segmentIntersectsArc and segmentIntersectsCircle: a touch within 50 nm of either end does not count.
+fn cuts(found: [pcbnew.geom.P], a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool {
+    for p in found {
+        if away(a, b, p) <= 3 && square(pcbnew.geom.sub(p, a)) > 2500 && square(pcbnew.geom.sub(p, b)) > 2500 { return true }
+    }
+    false
+}
+fn cuts_arc(q: Curve, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool { !nowhere(a) && !nowhere(b) && cuts(q.crossed(a, b), a, b) }
+fn cuts_round(c: pcbnew.geom.P, r: i64, a: pcbnew.geom.P, b: pcbnew.geom.P) -> bool { cuts(line_circle(c, r, a, b), a, b) }
+
+// ---- copper to the board's edge ----
+
+fn line_point(s: Rim, p: pcbnew.geom.P, most: f64) -> Option<Hop> {
+    let half = s.w / 2
+    let along = s.cos * (p.x - s.a.x).to_f64() + s.sin * (p.y - s.a.y).to_f64()
+    let at = s.a
+    if along <= 0.0 { at = pcbnew.geom.add(s.a, resized(pcbnew.geom.sub(p, s.a), half)) }
+    else if along >= s.long { at = pcbnew.geom.add(s.z, resized(pcbnew.geom.sub(p, s.z), half)) }
+    else {
+        let on = (square(pcbnew.geom.sub(s.a, p)) - square(pcbnew.geom.sub(s.z, p))).to_f64() / (2.0 * s.long) + s.long / 2.0
+        at = pcbnew.geom.add(s.a, resized(pcbnew.geom.sub(s.z, s.a), on.to_i64()))
+        at = pcbnew.geom.add(at, resized(pcbnew.geom.sub(p, at), half))
+    }
+    let sq = square(pcbnew.geom.sub(p, at)).to_f64()
+    if sq > most * most { return .None }
+    .Some(hop(at, p, sq.sqrt()))
+}
+
+fn disc_point(c: pcbnew.geom.P, r: i64, p: pcbnew.geom.P, most: f64) -> Option<Hop> {
+    let w = (whole_length(c, p) - r).to_f64()
+    if w > most { return .None }
+    .Some(hop(pcbnew.geom.add(c, resized(pcbnew.geom.sub(p, c), r)), p, std.f64.max(w, 0.0)))
+}
+
+fn bend_edge(s: Rim, p: pcbnew.geom.P, most: f64) -> Option<Hop> {
+    if s.angle(p) < s.to {
+        let v = pcbnew.geom.sub(p, s.c)
+        if square(v) > s.r * s.r { return disc_point(s.c, (s.r.to_f64() + s.w.to_f64() / 2.0).to_i64(), p, most) }
+        let inner = s.r.to_f64() - s.w.to_f64() / 2.0
+        let w = std.f64.max(inner - whole_length(s.c, p).to_f64(), 0.0)
+        if w > 0.0 && w < most { return .Some(hop(pcbnew.geom.add(resized(v, inner.to_i64()), s.c), p, w)) }
+        return .None
+    }
+    let near = if square(pcbnew.geom.sub(p, s.a)) > square(pcbnew.geom.sub(p, s.z)) { s.z } else { s.a }
+    disc_point(near, s.w / 2, p, most)
+}
+
+fn tangent(c: pcbnew.geom.P, r: f64, o: pcbnew.geom.P, far: f64, to: f64, t: f64, q: f64, w: f64) -> Hop {
+    hop(pcbnew.geom.pt(c.x + (r * kicad_geom.exact.cos(t + to)).to_i64(), c.y + (r * kicad_geom.exact.sin(t + to)).to_i64()),
+        pcbnew.geom.pt(o.x + ((0.0 - far) * kicad_geom.exact.cos(q - to)).to_i64(), o.y + (far * kicad_geom.exact.sin(q - to)).to_i64()), w)
+}
+
+/// Both tangents, or the same way straight outwards twice from inside the circle.
+fn disc_round(c: pcbnew.geom.P, r: i64, o: pcbnew.geom.P, far: i64, most: f64) -> Option<(Hop, Hop)> {
+    let r1 = r.to_f64()
+    let r2 = far.to_f64()
+    let d = whole_length(c, o).to_f64()
+    let reach = most + r1
+    if d == 0.0 || d * d > reach * reach + r2 * r2 { return .None }
+    let to = degrees(pcbnew.geom.sub(o, c)) * RADIANS
+    if d <= r2 {
+        let w = std.f64.max(r2 - d - r1, 0.0)
+        if w > most { return .None }
+        let x = kicad_geom.exact.cos(to + PI)
+        let y = kicad_geom.exact.sin(to + PI)
+        let h = hop(pcbnew.geom.pt(c.x + (r1 * x).to_i64(), c.y + (r1 * y).to_i64()), pcbnew.geom.pt(o.x + (r2 * x).to_i64(), o.y + (r2 * y).to_i64()), w)
+        return .Some((h, h))
+    }
+    let w = (d * d - r2 * r2).sqrt() - r1
+    if w > most { return .None }
+    w = std.f64.max(w, 0.0)
+    let theta = std.f64.asin(r2 / d)
+    let psi = kicad_geom.exact.acos(r2 / d)
+    .Some((tangent(c, r1, o, r2, to, theta, psi, w), tangent(c, r1, o, r2, to, 0.0 - theta, 0.0 - psi, w)))
+}
+
+/// From `t` along the side of a track to the near side of a circle, or to its far side.
+fn flank(s: Rim, left: bool, o: pcbnew.geom.P, far: i64, t: f64, back: bool) -> Hop {
+    let d = pcbnew.geom.sub(s.z, s.a)
+    let v = resized(pcbnew.geom.pt(-d.y, d.x), s.w / 2)
+    let at = pcbnew.geom.add(s.a, resized(d, t.to_i64()))
+    at = if left { pcbnew.geom.add(at, v) } else { pcbnew.geom.sub(at, v) }
+    let u = resized(d, far)
+    let end = if back { pcbnew.geom.sub(o, u) } else { pcbnew.geom.add(o, u) }
+    hop(at, end, square(pcbnew.geom.sub(end, at)).to_f64().sqrt())
+}
+/// KiCad tests the square before its root.
+fn fits(h: Hop, most: f64) -> bool { square(pcbnew.geom.sub(h.start(), h.finish())).to_f64() < most * most }
+
+fn line_round(s: Rim, o: pcbnew.geom.P, far: i64, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    let half = s.w / 2
+    let r = far.to_f64()
+    let on = s.cos * (o.x - s.a.x).to_f64() + s.sin * (o.y - s.a.y).to_f64()
+    let hi = on + r
+    let lo = on - r
+    let d = pcbnew.geom.sub(s.z, s.a)
+    let left = across(d, pcbnew.geom.sub(o, s.a)) > 0
+    if lo < 0.0 && hi < 0.0 {
+        if disc_round(s.a, half, o, far, most) is .Some(h) { out.push(h.0); out.push(h.1) }
+    } else if lo > s.long && hi > s.long {
+        if disc_round(s.z, half, o, far, most) is .Some(h) { out.push(h.0); out.push(h.1) }
+    } else if lo >= 0.0 && lo <= s.long && hi >= 0.0 && hi <= s.long {
+        let h = flank(s, left, o, far, lo, true)
+        if fits(h, most) {
+            out.push(h)
+            let k = flank(s, left, o, far, hi, false)
+            k.w = h.w
+            out.push(k)
+        }
+    } else if lo >= 0.0 && lo <= s.long {
+        if disc_round(s.z, half, o, far, most) is .Some(h) {
+            out.push(if left { h.1 } else { h.0 })
+            let k = flank(s, left, o, far, lo, true)
+            if fits(k, most) { out.push(k) }
+        }
+    } else if hi >= 0.0 && hi <= s.long {
+        if disc_round(s.a, half, o, far, most) is .Some(h) {
+            out.push(if left { h.0 } else { h.1 })
+            let k = flank(s, left, o, far, hi, false)
+            if fits(k, most) { out.push(k) }
+        }
+    } else if lo < 0.0 && hi > s.long {
+        if disc_round(s.a, half, o, far, most) is .Some(h) { out.push(if left { h.0 } else { h.1 }) }
+        if disc_round(s.z, half, o, far, most) is .Some(h) { out.push(if left { h.1 } else { h.0 }) }
+    }
+    out
+}
+
+/// KiCad measures from an arc to a circle around the arc itself instead of to the board's edge, so what comes out
+/// leads from one end of the arc to the other.
+fn bend_round(s: Rim, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    if disc_bend(s.c, (s.r.to_f64() + s.w.to_f64() / 2.0).to_i64(), s, most) is .Some(h) {
+        if s.angle(h.start()) < s.to { out.push(h.back()) }
+    }
+    for p in [s.a, s.z] { if disc_bend(p, s.w / 2, s, most) is .Some(h) { out.push(h.back()) } }
+    out
+}
+
+fn copper_point(s: Rim, p: pcbnew.geom.P, most: f64) -> Option<Hop> {
+    match s.kind {
+        .Line => line_point(s, p, most)
+        .Disc => disc_point(s.c, s.r, p, most)
+        _ => bend_edge(s, p, most)
+    }
+}
+
+fn copper_round(s: Rim, o: pcbnew.geom.P, far: i64, most: f64) -> Vec<Hop> {
+    match s.kind {
+        .Line => line_round(s, o, far, most)
+        .Disc => match disc_round(s.c, s.r, o, far, most) { .Some(h) => [h.0, h.1], .None => [] }
+        _ => bend_round(s, most)
+    }
+}
+
+fn copper_arc(s: Rim, o: Rim, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    for h in copper_round(s, o.c, o.r, most) { if o.angle(h.finish()) < o.to { out.push(h) } }
+    if out.len() < 2 {
+        for p in [o.a, o.z] {
+            if copper_point(s, p, most) is .Some(h) { if !cuts_arc(o.cut, h.start(), h.finish()) { out.push(h) } }
+        }
+    }
+    out
+}
+
+// ---- copper to copper ----
+
+fn disc_disc(a: pcbnew.geom.P, r: i64, b: pcbnew.geom.P, q: i64, most: f64) -> Option<Hop> {
+    let v = pcbnew.geom.sub(b, a)
+    if square(v) < (r - q) * (r - q) { return .None }
+    let w = (whole_length(a, b) - r - q).to_f64()
+    if w > most || w < 0.0 { return .None }
+    .Some(hop(pcbnew.geom.add(resized(v, r), a), pcbnew.geom.add(resized(pcbnew.geom.sub(a, b), q), b), w))
+}
+
+fn line_disc(s: Rim, c: pcbnew.geom.P, r: i64, most: f64) -> Option<Hop> {
+    let half = s.w / 2
+    let along = s.cos * (c.x - s.a.x).to_f64() + s.sin * (c.y - s.a.y).to_f64()
+    if along <= 0.0 || s.a == s.z { return disc_disc(s.a, half, c, r, most) }
+    if along >= s.long { return disc_disc(s.z, half, c, r, most) }
+    let d = pcbnew.geom.sub(s.z, s.a)
+    let v = resized(pcbnew.geom.pt(-d.y, d.x), half)
+    let at = pcbnew.geom.add(s.a, resized(d, along.to_i64()))
+    at = if across(d, pcbnew.geom.sub(c, s.a)) > 0 { pcbnew.geom.add(at, v) } else { pcbnew.geom.sub(at, v) }
+    // KiCad leaves the whole numbers behind here.
+    let (x, y) = stretch((at.x - c.x).to_f64(), (at.y - c.y).to_f64(), r.to_f64())
+    let bx = x + c.x.to_f64()
+    let by = y + c.y.to_f64()
+    let ax = at.x.to_f64()
+    let ay = at.y.to_f64()
+    let sq = (bx - ax) * (bx - ax) + (by - ay) * (by - ay)
+    if sq > most * most { return .None }
+    .Some(Hop { ax, ay, bx, by, w: sq.sqrt() })
+}
+
+fn back(h: Option<Hop>) -> Option<Hop> { match h { .Some(v) => .Some(v.back()), .None => .None } }
+
+/// The nearer of two ways, unless the new one has no length.
+fn better(best: Option<Hop>, h: Hop) -> bool {
+    match best { .Some(o) => o.w > h.w && h.w > 0.0, .None => true }
+}
+
+fn disc_bend(c: pcbnew.geom.P, r: i64, s: Rim, most: f64) -> Option<Hop> {
+    let v = pcbnew.geom.sub(c, s.c)
+    let far = whole_length(s.c, c)
+    let half = s.w.to_f64() / 2.0
+    if far > s.r + r {
+        if disc_disc(c, r, s.c, (s.r.to_f64() + half).to_i64(), most) is .Some(h) {
+            if s.angle(h.finish()) < s.to { return .Some(h) }
+        }
+    }
+    let best: Option<Hop> = .None
+    for p in [s.a, s.z] {
+        if disc_disc(c, r, p, s.w / 2, most) is .Some(h) { if better(best, h) { best = .Some(h) } }
+    }
+    if square(v) < s.r * s.r && c != s.c && s.angle(c) < s.to {
+        let h = hop(pcbnew.geom.add(c, resized(v, r)), pcbnew.geom.add(s.c, resized(v, (s.r.to_f64() - half).to_i64())), std.f64.max((s.r - far - r).to_f64(), 0.0))
+        if better(best, h) { best = .Some(h) }
+    }
+    let .Some(h) = best else { return .None }
+    if h.w > 0.0 { best } else { .None }
+}
+
+fn line_bend(s: Rim, o: Rim, most: f64) -> Option<Hop> {
+    let .Some(first) = line_disc(s, o.c, (o.r.to_f64() + o.w.to_f64() / 2.0).to_i64(), most) else { return .None }
+    if o.angle(first.start()) < o.to { return .Some(first) }
+    let best: Option<Hop> = .None
+    let tries = [line_disc(s, o.a, o.w / 2, most), line_disc(s, o.z, o.w / 2, most), disc_bend(s.a, s.w / 2, o, most), disc_bend(s.z, s.w / 2, o, most)]
+    for t in tries {
+        if t is .Some(h) {
+            let nearer = match best { .Some(k) => k.w > h.w, .None => true }
+            if nearer { best = .Some(h) }
+        }
+    }
+    best
+}
+
+/// closestPointOnSegment works out how far along in single precision.
+fn shadow(a: pcbnew.geom.P, b: pcbnew.geom.P, p: pcbnew.geom.P) -> pcbnew.geom.P {
+    if a == b || a == p { return a }
+    let ab = pcbnew.geom.sub(b, a)
+    let t = (times(ab, pcbnew.geom.sub(p, a)).to_f64().to_f32() / square(ab).to_f64().to_f32()).to_f64()
+    t = std.f64.max(0.0, std.f64.min(1.0, t))
+    pcbnew.geom.pt((a.x.to_f64() + ab.x.to_f64() * t).to_i64(), (a.y.to_f64() + ab.y.to_f64() * t).to_i64())
+}
+
+fn line_line(s: Rim, o: Rim, most: f64) -> Option<Hop> {
+    let best: (i64, pcbnew.geom.P, pcbnew.geom.P) = (NEVER, s.a, s.a)
+    for t in [(shadow(s.a, s.z, o.a), o.a), (shadow(s.a, s.z, o.z), o.z), (s.a, shadow(o.a, o.z, s.a)), (s.z, shadow(o.a, o.z, s.z))] {
+        let sq = square(pcbnew.geom.sub(t.0, t.1))
+        if sq < best.0 { best = (sq, t.0, t.1) }
+    }
+    let (sq, u, v) = best
+    let w = std.f64.max(sq.to_f64().sqrt() - s.w.to_f64() / 2.0 - o.w.to_f64() / 2.0, 0.0)
+    if w > most { return .None }
+    .Some(hop(pcbnew.geom.add(u, resized(pcbnew.geom.sub(v, u), s.w / 2)), pcbnew.geom.add(v, resized(pcbnew.geom.sub(u, v), o.w / 2)), w))
+}
+
+fn bend_bend(s: Rim, o: Rim, most: f64) -> Option<Hop> {
+    let r = (s.r.to_f64() + s.w.to_f64() / 2.0).to_i64()
+    let q = (o.r.to_f64() + o.w.to_f64() / 2.0).to_i64()
+    let best: Option<Hop> = .None
+    for t in [disc_disc(s.c, r, o.c, q, most), back(disc_bend(o.c, q, s, most)), disc_bend(s.c, r, o, most)] {
+        if t is .Some(h) {
+            let nearer = match best { .Some(k) => k.w > h.w, .None => true }
+            if nearer && s.angle(h.start()) < s.to && o.angle(h.finish()) < o.to { best = .Some(h) }
+        }
+    }
+    for t in [back(disc_bend(o.a, o.w / 2, s, most)), back(disc_bend(o.z, o.w / 2, s, most)), disc_bend(s.a, s.w / 2, o, most), disc_bend(s.z, s.w / 2, o, most)] {
+        if t is .Some(h) {
+            let nearer = match best { .Some(k) => k.w > h.w, .None => true }
+            if nearer { best = .Some(h) }
+        }
+    }
+    best
+}
+
+/// The way between two pieces of copper. KiCad knows one at most.
+fn copper_hop(s: Rim, o: Rim, most: f64) -> Option<Hop> {
+    match (s.kind, o.kind) {
+        (.Bend, .Bend) => bend_bend(s, o, most)
+        (.Bend, .Disc) => back(disc_bend(o.c, o.r, s, most))
+        (.Bend, _) => back(line_bend(o, s, most))
+        (.Disc, .Bend) => disc_bend(s.c, s.r, o, most)
+        (.Disc, .Disc) => disc_disc(s.c, s.r, o.c, o.r, most)
+        (.Disc, _) => back(line_disc(o, s.c, s.r, most))
+        (_, .Bend) => line_bend(s, o, most)
+        (_, .Disc) => line_disc(s, o.c, o.r, most)
+        _ => line_line(s, o, most)
+    }
+}
+
+/// From copper to a corner, circle or arc of the board's edge.
+fn shore_hops(s: Rim, o: Rim, most: f64) -> Vec<Hop> {
+    match o.kind {
+        .Point => match copper_point(s, o.c, most) { .Some(h) => [h], .None => [] }
+        .Round => copper_round(s, o.c, o.r, most)
+        _ => copper_arc(s, o, most)
+    }
+}
+
+// ---- along the board's edge ----
+
+fn point_point(a: pcbnew.geom.P, b: pcbnew.geom.P, most: f64) -> Option<Hop> {
+    let sq = square(pcbnew.geom.sub(a, b)).to_f64()
+    if sq > most * most { return .None }
+    .Some(hop(a, b, sq.sqrt()))
+}
+
+/// VECTOR2D::Resize.
+fn stretch(x: f64, y: f64, to: f64) -> (f64, f64) {
+    if x == 0.0 && y == 0.0 { return (0.0, 0.0) }
+    let u = to * 0.7071067811865476
+    let v = u
+    if x.abs() != y.abs() {
+        let l = x * x + y * y
+        u = (to * to * (x * x) / l).sqrt()
+        v = (to * to * (y * y) / l).sqrt()
+    }
+    (if x < 0.0 { 0.0 - u } else { u }, if y < 0.0 { 0.0 - v } else { v })
+}
+fn unit(x: f64, y: f64) -> (f64, f64) { stretch(x, y, 1.0) }
+
+fn point_round(p: pcbnew.geom.P, c: pcbnew.geom.P, r: i64, most: f64) -> Option<(Hop, Hop)> {
+    if r <= 0 { return .None }
+    let sq = square(pcbnew.geom.sub(p, c)).to_f64()
+    let single = r.to_f64().to_f32()
+    let w2 = sq - (single * single).to_f64()
+    if w2 > most * most { return .None }
+    let (x, y) = unit((p.x - c.x).to_f64(), (p.y - c.y).to_f64())
+    let rr = r.to_f64() * r.to_f64()
+    let along = rr / sq.sqrt()
+    let side = (rr - along * along).sqrt()
+    let w = w2.sqrt()
+    let cx = c.x.to_f64()
+    let cy = c.y.to_f64()
+    let u = pcbnew.geom.pt(chopped(x * along + (0.0 - y) * side + cx), chopped(y * along + x * side + cy))
+    let v = pcbnew.geom.pt(chopped(x * along - (0.0 - y) * side + cx), chopped(y * along - x * side + cy))
+    .Some((hop(p, u, w), hop(p, v, w)))
+}
+
+/// IsThereATangentPassingThroughPoint.
+fn tangents(s: Rim, p: pcbnew.geom.P) -> (bool, bool) {
+    let r = s.r.to_f64()
+    let v = pcbnew.geom.sub(p, s.c)
+    if square(v).to_f64() <= r * r { return (false, false) }
+    let from = s.from * RADIANS
+    let to = s.to * RADIANS
+    let at = s.angle(p) * RADIANS
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    let head = kicad_geom.exact.cos(from) * x + kicad_geom.exact.sin(from) * y
+    let tail = kicad_geom.exact.cos(to) * x + kicad_geom.exact.sin(to) * y
+    let wide = s.to - s.from > 180.0
+    let off = at >= to || at <= from
+    let first = head >= r
+    if wide { first = first && tail <= r }
+    first = first || (tail <= r && off)
+    let last = tail >= r
+    if wide { last = last && head <= r }
+    last = last || (head <= r && off)
+    (!first, !last)
+}
+
+fn point_arc(p: pcbnew.geom.P, s: Rim, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    let (first, last) = tangents(s, p)
+    let both: Option<(Hop, Hop)> = if first || last { point_round(p, s.c, s.r, most) } else { .None }
+    if first && last {
+        if both is .Some(h) { out.push(h.0); out.push(h.1) }
+        return out
+    }
+    if first { if both is .Some(h) { out.push(h.1) } }
+    else if point_point(p, s.a, most) is .Some(h) { out.push(h) }
+    if last { if both is .Some(h) { out.push(h.0) } }
+    else if point_point(p, s.z, most) is .Some(h) { out.push(h) }
+    out
+}
+
+fn round_round(p: pcbnew.geom.P, r: i64, q: pcbnew.geom.P, o: i64, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    let r1 = r.to_f64()
+    let r2 = o.to_f64()
+    let dx = (q.x - p.x).to_f64()
+    let dy = (q.y - p.y).to_f64()
+    let sq = dx * dx + dy * dy
+    let (x, y) = unit(dx, dy)
+    let d = sq.sqrt()
+    let straight = sq - (r1 - r2).abs() * (r1 - r2).abs()
+    let crossed = sq - (r1 + r2) * (r1 + r2)
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let qx = q.x.to_f64()
+    let qy = q.y.to_f64()
+    let nx = 0.0 - y
+    if straight <= most * most {
+        let t = (r1 - r2) / d
+        let u = (1.0 - t * t).sqrt()
+        let w = straight.sqrt()
+        out.push(Hop { ax: px + x * r1 * t + nx * r1 * u, ay: py + y * r1 * t + x * r1 * u, bx: qx + x * r2 * t + nx * r2 * u, by: qy + y * r2 * t + x * r2 * u, w })
+        out.push(Hop { ax: px + x * r1 * t - nx * r1 * u, ay: py + y * r1 * t - x * r1 * u, bx: qx + x * r2 * t - nx * r2 * u, by: qy + y * r2 * t - x * r2 * u, w })
+    }
+    if crossed <= most * most {
+        let t = (r1 + r2) / d
+        let u = (1.0 - t * t).sqrt()
+        let w = crossed.sqrt()
+        out.push(Hop { ax: px + x * r1 * t + nx * r1 * u, ay: py + y * r1 * t + x * r1 * u, bx: qx - x * r2 * t - nx * r2 * u, by: qy - y * r2 * t - x * r2 * u, w })
+        out.push(Hop { ax: px + x * r1 * t - nx * r1 * u, ay: py + y * r1 * t - x * r1 * u, bx: qx - x * r2 * t + nx * r2 * u, by: qy - y * r2 * t + x * r2 * u, w })
+    }
+    out
+}
+
+fn round_arc(c: pcbnew.geom.P, r: i64, s: Rim, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    if whole_length(c, s.c) + s.r < r { return out }
+    for h in round_round(c, r, s.c, s.r, most) { if s.angle(h.finish()) <= s.to { out.push(h) } }
+    if out.len() == 4 { return out }
+    for p in [s.a, s.z] {
+        if point_round(p, c, r, most) is .Some(two) {
+            for h in [two.0, two.1] { if !cuts_arc(s.cut, h.finish(), h.start()) { out.push(h.back()) } }
+        }
+    }
+    out
+}
+
+fn arc_arc(s: Rim, o: Rim, most: f64) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    if whole_length(s.c, o.c) + o.r < s.r { return out }
+    for h in round_arc(o.c, o.r, s, most) { if o.angle(h.start()) <= o.to { out.push(h.back()) } }
+    for h in round_arc(s.c, s.r, o, most) { if s.angle(h.start()) <= s.to { out.push(h) } }
+    out
+}
+
+fn turned(v: Vec<Hop>) -> Vec<Hop> {
+    let out: Vec<Hop> = []
+    for h in v { out.push(h.back()) }
+    out
+}
+fn pair(v: Option<(Hop, Hop)>) -> Vec<Hop> { match v { .Some(h) => [h.0, h.1], .None => [] } }
+
+/// Between two shapes of the board's edge. The order matters to two arcs only.
+fn edge_hops(s: Rim, o: Rim, most: f64) -> Vec<Hop> {
+    match (s.kind, o.kind) {
+        (.Arc, .Arc) => arc_arc(s, o, most)
+        (.Arc, .Round) => turned(round_arc(o.c, o.r, s, most))
+        (.Arc, _) => turned(point_arc(o.c, s, most))
+        (.Round, .Arc) => round_arc(s.c, s.r, o, most)
+        (.Round, .Round) => round_round(s.c, s.r, o.c, o.r, most)
+        (.Round, _) => turned(pair(point_round(o.c, s.c, s.r, most)))
+        (_, .Arc) => point_arc(s.c, o, most)
+        (_, .Round) => pair(point_round(s.c, o.c, o.r, most))
+        _ => match point_point(s.c, o.c, most) { .Some(h) => [h], .None => [] }
+    }
+}
