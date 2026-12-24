@@ -519,6 +519,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     {
         cache.mesh.paint(w, t);
     }
+    let mut complete = cache.stream.is_none() && !cache.failed;
     match &scene.review {
         None => drop(view.review.take()),
         Some(review) => {
@@ -529,6 +530,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             ensure_mesh(Some(cx.background_executor()), view, &view.review, &review.visible(scene), frame);
             let slot = view.review.borrow();
             let cache = slot.as_ref().unwrap();
+            complete &= cache.stream.is_none() && !cache.failed;
             if cache.stream.is_some() {
                 w.request_animation_frame();
             }
@@ -550,7 +552,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     view.stats.set(super::FrameStats {
         submitted: Some(submitted),
         paint_time: submitted - start,
-        complete: cache.stream.is_none() && !cache.failed,
+        complete,
         frames: frame,
         items: scene.items.len(),
         ..last

@@ -4,13 +4,18 @@ use super::*;
 use crate::ipc::review::{self, Snapshot};
 use crate::review_focus::ReviewFocus;
 
+/// The banner covers the top of the canvas.
+fn under_banner([x, y, r, b]: Rect) -> Rect {
+    [x, y - (b - y) * 0.1, r, b]
+}
+
 impl Sheet {
     pub(super) fn set_review_focus(&mut self, focus: ReviewFocus) -> Result<(), String> {
         let resolved = self.doc.review(&focus)?;
         if focus.zoom
             && let Some(bounds) = resolved.bounds
         {
-            self.view.fit(bounds);
+            self.view.fit(under_banner(bounds));
         }
         self.scene.review = Some(Arc::new(resolved));
         self.review_focus = Some(focus);
@@ -178,7 +183,7 @@ impl KicadBloodPane {
         match action {
             UiAction::ZoomToReviewFocus => {
                 if let Some(bounds) = shown.bounds {
-                    sheet.view.fit(bounds);
+                    sheet.view.fit(under_banner(bounds));
                 }
             }
             UiAction::CycleReviewDim => {

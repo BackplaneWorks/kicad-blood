@@ -13,7 +13,7 @@ use crate::ui::{Icon, UiAction, UiCallback, icon, tooltip};
 pub const REVIEW_DIM_STEPS: &[f32] = &[0.18, 0.35, 0.65];
 
 /// Nets shown by name, so that the banner leaves the drawing visible.
-const MOST_NETS: usize = 16;
+const MOST_NETS: usize = 8;
 
 /// A single focused net shown as a color-coded pill in the legend banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
