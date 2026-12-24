@@ -117,7 +117,227 @@ pub struct Report {
     /// Whether that text was the root sheet, or a board.
     root: bool,
     schematic: bool,
+    exclusions: ProjectExclusions,
     pub revision: u64,
+}
+
+impl Report {
+    /// Number of violations in this report suppressed by project DRC/ERC exclusions.
+    pub fn excluded_count(&self) -> usize {
+        let count_list = |list: &Value| -> usize {
+            list.as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|v| self.exclusions.is_excluded(v, self.schematic))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        if self.schematic {
+            self.data["sheets"]
+                .as_array()
+                .map(|sheets| {
+                    sheets
+                        .iter()
+                        .map(|s| count_list(&s["violations"]))
+                        .sum()
+                })
+                .unwrap_or(0)
+        } else {
+            count_list(&self.data["violations"])
+                + count_list(&self.data["unconnected_items"])
+                + self
+                    .data
+                    .get("schematic_parity")
+                    .map(count_list)
+                    .unwrap_or(0)
+        }
+    }
+}
+
+/// Normalized exclusion rule parsed from a KiCad `.kicad_pro` file.
+#[derive(Debug, Clone, PartialEq)]
+struct ExclusionRule {
+    /// Normalized violation type (e.g. `"lib_footprint_mismatch"`).
+    error_type: String,
+    /// Item UUIDs targeted by this exclusion (empty means match by position).
+    items: Vec<String>,
+    /// Optional marker position in mm.
+    pos_mm: Option<[f64; 2]>,
+}
+
+/// Project-level DRC and ERC exclusions loaded from `.kicad_pro`.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectExclusions {
+    drc: Vec<ExclusionRule>,
+    erc: Vec<ExclusionRule>,
+}
+
+fn normalize_error_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("DRCET_")
+        .or_else(|| trimmed.strip_prefix("ERCE_"))
+        .or_else(|| trimmed.strip_prefix("DRC_"))
+        .or_else(|| trimmed.strip_prefix("ERC_"))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+fn parse_nm_field(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        Some(n / 1e6)
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<f64>().ok().map(|n| n / 1e6)
+    } else {
+        None
+    }
+}
+
+fn parse_exclusion_entry(entry: &Value) -> Option<ExclusionRule> {
+    // KiCad 10 structured exclusion: {"marker": {"error_type": "DRCET_...", "items": [{"value": "..."}], "position": {"x_nm": "...", "y_nm": "..."}}}
+    if let Some(marker) = entry.get("marker").or_else(|| entry.is_object().then_some(entry)) {
+        let raw_type = marker
+            .get("error_type")
+            .or_else(|| marker.get("type"))
+            .and_then(Value::as_str)?;
+        let error_type = normalize_error_type(raw_type);
+        let items: Vec<String> = marker
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|i| {
+                        i.as_str()
+                            .or_else(|| i.get("value").and_then(Value::as_str))
+                            .or_else(|| i.get("uuid").and_then(Value::as_str))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pos_mm = marker.get("position").and_then(|p| {
+            let x = p.get("x_nm").and_then(parse_nm_field)?;
+            let y = p.get("y_nm").and_then(parse_nm_field)?;
+            Some([x, y])
+        });
+        return Some(ExclusionRule {
+            error_type,
+            items,
+            pos_mm,
+        });
+    }
+    // Legacy KiCad 8/9 pipe-delimited exclusion string: "type|x_nm|y_nm|uuid1|uuid2"
+    let s = entry.as_str()?;
+    let mut parts = s.split('|');
+    let error_type = normalize_error_type(parts.next()?);
+    if error_type.is_empty() {
+        return None;
+    }
+    let x_mm = parts.next().and_then(|p| p.trim().parse::<f64>().ok()).map(|n| n / 1e6);
+    let y_mm = parts.next().and_then(|p| p.trim().parse::<f64>().ok()).map(|n| n / 1e6);
+    let items: Vec<String> = parts
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    Some(ExclusionRule {
+        error_type,
+        items,
+        pos_mm: x_mm.zip(y_mm).map(|(x, y)| [x, y]),
+    })
+}
+
+impl ProjectExclusions {
+    /// Parse `board.design_settings.drc_exclusions` and `erc.erc_exclusions` from a `.kicad_pro` JSON value.
+    pub fn from_project_json(project: &Value) -> Self {
+        let parse_list = |arr: Option<&Vec<Value>>| -> Vec<ExclusionRule> {
+            arr.into_iter()
+                .flatten()
+                .filter_map(parse_exclusion_entry)
+                .collect()
+        };
+        let drc = parse_list(
+            project
+                .pointer("/board/design_settings/drc_exclusions")
+                .and_then(Value::as_array),
+        );
+        let erc = parse_list(
+            project
+                .pointer("/erc/erc_exclusions")
+                .or_else(|| project.pointer("/erc/exclusions"))
+                .and_then(Value::as_array),
+        );
+        Self { drc, erc }
+    }
+
+    /// Load exclusions from the sibling `.kicad_pro` of `doc_path` (missing or malformed file yields empty exclusions).
+    pub fn load_for(doc_path: &Path) -> Self {
+        let pro = doc_path.with_extension("kicad_pro");
+        let Ok(bytes) = fs::read(&pro) else {
+            return Self::default();
+        };
+        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+            return Self::default();
+        };
+        Self::from_project_json(&json)
+    }
+
+    /// Returns `true` if violation JSON `v` is explicitly marked excluded or matches a saved project exclusion.
+    pub fn is_excluded(&self, v: &Value, schematic: bool) -> bool {
+        if v["excluded"] == true || v["severity"].as_str() == Some("exclusion") {
+            return true;
+        }
+        let rules = if schematic { &self.erc } else { &self.drc };
+        if rules.is_empty() {
+            return false;
+        }
+        let v_type = v
+            .get("type")
+            .or_else(|| v.get("rule"))
+            .and_then(Value::as_str)
+            .map(normalize_error_type)
+            .unwrap_or_default();
+        if v_type.is_empty() {
+            return false;
+        }
+        let v_items: Vec<&str> = v
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|i| i.get("uuid").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let v_pos = v
+            .get("pos")
+            .and_then(|p| Some([p.get("x")?.as_f64()?, p.get("y")?.as_f64()?]))
+            .or_else(|| {
+                v.get("items")
+                    .and_then(Value::as_array)?
+                    .first()?
+                    .get("pos")
+                    .and_then(|p| Some([p.get("x")?.as_f64()?, p.get("y")?.as_f64()?]))
+            });
+
+        rules.iter().any(|rule| {
+            if rule.error_type != v_type {
+                return false;
+            }
+            if !rule.items.is_empty() {
+                // Every excluded item UUID must appear in the violation's items (order-independent).
+                rule.items
+                    .iter()
+                    .all(|uid| v_items.iter().any(|vu| vu == uid))
+            } else if let (Some(rp), Some(vp)) = (rule.pos_mm, v_pos) {
+                (rp[0] - vp[0]).hypot(rp[1] - vp[1]) <= 0.05
+            } else {
+                false
+            }
+        })
+    }
 }
 
 impl Document {
@@ -202,7 +422,13 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
             let mm = |axis: usize| Some(i["at_nm"][axis].as_f64()? / 1e6);
             items.push(json!({ "uuid": i["uuid"], "pos": { "x": mm(0)?, "y": mm(1)? } }));
         }
-        let found = json!({ "severity": v["severity"], "description": v["message"], "items": items });
+        let found = json!({
+            "type": v.get("type").or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
+            "severity": v["severity"],
+            "description": v["message"],
+            "excluded": v["excluded"],
+            "items": items
+        });
         let at = sheets.iter().position(|s| s["path"] == v["sheet_path"]);
         let at = at.unwrap_or_else(|| {
             sheets.push(json!({ "path": v["sheet_path"], "violations": [] }));
@@ -228,6 +454,7 @@ fn run(check: Check) -> Result<Report, String> {
     let path = root.as_path();
     // Unsaved text of a sub-sheet goes to the CLI, whose snapshot proves that the root uses it.
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
+    let exclusions = ProjectExclusions::load_for(path);
     if schematic
         && root == live
         && let Some(data) = blood_erc(path, &text)
@@ -237,6 +464,7 @@ fn run(check: Check) -> Result<Report, String> {
             text,
             root: true,
             schematic,
+            exclusions,
             revision,
         });
     }
@@ -319,6 +547,7 @@ fn run(check: Check) -> Result<Report, String> {
         root: root == live,
         text,
         schematic,
+        exclusions,
         revision,
     })
 }
@@ -328,6 +557,9 @@ fn markers(doc: &mut Document, report: &Report) -> Result<Vec<Marker>, String> {
     let mut markers = Vec::new();
     let mut append = |list: &Value, group: &str| -> Result<(), String> {
         for v in list.as_array().ok_or("Invalid KiCad violation list")? {
+            if report.exclusions.is_excluded(v, report.schematic) {
+                continue;
+            }
             let mut ids = Vec::new();
             let mut at = None;
             let mut here = !group.starts_with('/') || (group == "/" && report.root);
@@ -469,4 +701,74 @@ fn compare_erc(root: &Path, ours: &Value) -> usize {
     eprintln!("ERC: {} reported, {} expected", actual.len(), expected.len());
     assert_eq!(actual, expected);
     expected.len()
+}
+
+#[test]
+fn project_exclusions_match_kicad10_structured_and_legacy_entries() {
+    let project = json!({
+        "board": {
+            "design_settings": {
+                "drc_exclusions": [
+                    {
+                        "marker": {
+                            "error_type": "DRCET_LIB_FOOTPRINT_MISMATCH",
+                            "items": [{ "value": "11111111-1111-4111-8111-111111111111" }],
+                            "position": { "x_nm": "185840000", "y_nm": "97000000" }
+                        }
+                    },
+                    "silk_over_copper|50000000|25000000|22222222-2222-4222-8222-222222222222"
+                ]
+            }
+        },
+        "erc": {
+            "erc_exclusions": [
+                {
+                    "marker": {
+                        "error_type": "ERCE_PIN_NOT_CONNECTED",
+                        "items": [],
+                        "position": { "x_nm": "10000000", "y_nm": "20000000" }
+                    }
+                }
+            ]
+        }
+    });
+    let excl = ProjectExclusions::from_project_json(&project);
+
+    let drc_hit = json!({
+        "type": "lib_footprint_mismatch",
+        "severity": "warning",
+        "items": [{ "uuid": "11111111-1111-4111-8111-111111111111", "pos": { "x": 185.84, "y": 97.0 } }]
+    });
+    assert!(excl.is_excluded(&drc_hit, false));
+
+    let drc_other_uuid = json!({
+        "type": "lib_footprint_mismatch",
+        "severity": "warning",
+        "items": [{ "uuid": "99999999-9999-4999-8999-999999999999", "pos": { "x": 185.84, "y": 97.0 } }]
+    });
+    assert!(!excl.is_excluded(&drc_other_uuid, false));
+
+    let drc_legacy_hit = json!({
+        "type": "silk_over_copper",
+        "severity": "warning",
+        "items": [{ "uuid": "22222222-2222-4222-8222-222222222222" }]
+    });
+    assert!(excl.is_excluded(&drc_legacy_hit, false));
+
+    let erc_pos_hit = json!({
+        "type": "pin_not_connected",
+        "severity": "error",
+        "pos": { "x": 10.01, "y": 20.0 },
+        "items": []
+    });
+    assert!(excl.is_excluded(&erc_pos_hit, true));
+    assert!(!excl.is_excluded(&erc_pos_hit, false));
+
+    let explicit_flag = json!({
+        "type": "clearance",
+        "severity": "error",
+        "excluded": true,
+        "items": []
+    });
+    assert!(excl.is_excluded(&explicit_flag, false));
 }
