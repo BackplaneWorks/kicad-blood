@@ -155,7 +155,7 @@ fn bridge(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio
     }
 }
 
-fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     // `-h` is left alone: `pcb render` takes a height by it.
     if args.len() >= 2 && std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .Some(_) { for a in args { if a == "--help" { return bridge(args) } } }
     if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
@@ -260,7 +260,16 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if args.len() == 3 && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" && !args[2].starts_with("-") {
         let pcb = args[0] == "pcb"
         let text = std.sys.Fs.read_text(kicad_cli.paths.portable(args[2])) catch { _ => return bridge(args) }
-        if !kicad_cli.upgrade.is_current(text, pcb) { return bridge(args) }
+        if !kicad_cli.upgrade.is_current(text, pcb) {
+            if !pcb || !args[2].ends_with(".kicad_pcb") { return bridge(args) }
+            let .Some(board) = kicad_cli.upgrade.upgrade_empty_board(text) else { return bridge(args) }
+            std.sys.Fs.write_atomic(kicad_cli.paths.portable(args[2]), std.bytes.of_str(board)) catch { _ => {
+                std.sys.Stdio.eprintln("Failed to save board file")
+                return 1
+            } }
+            std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved board file using the latest format\n")) catch { _ => return 1 }
+            return 0
+        }
         // KiCad reports this on stderr.
         std.sys.Stdio.eprintln(if pcb { "Board file was not updated" } else { "Schematic file was not updated" })
         return 0
@@ -305,6 +314,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let exclude_bom = false
     let units_arg = if fmt == "pos" { "in" } else { "mm" }
     let side_arg = "both"
+    let board_params = false
+    let common_arg = ""
     let gerber_precision: u64 = 6
     let no_x2 = false
     let no_protel = false
@@ -313,6 +324,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let exclude_dnp = false
     let smd_only = false
     let group_bom = false
+    let bom_fields = ""
+    let bom_labels = ""
+    let bom_group_by = ""
     let generate_map = false
     let map_format = "pdf"
     let generate_report = false
@@ -323,6 +337,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let no_board_body = false
     let no_dnp_3d = false
     let subst_models_3d = false
+    let glb_opts = kicad_cli.mesh3d.GlbOptions {}
     let input_path = ""
 
     let i: u64 = 3
@@ -354,6 +369,12 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
         } else if fmt == "pos" && a == "--bottom-negate-x" {
             negate_bottom = true
+            i += 1
+        } else if fmt == "gerbers" && (a == "--common-layers" || a == "--cl") && i+1 < args.len() {
+            common_arg = args[i+1].clone()
+            i += 2
+        } else if fmt == "gerbers" && a == "--board-plot-params" {
+            board_params = true
             i += 1
         } else if fmt == "gerbers" && a == "--precision" && i+1 < args.len() {
             if args[i+1] != "5" && args[i+1] != "6" {
@@ -432,7 +453,14 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             smd_only = true
             i = i + 1
         } else if a == "--group-by" && i + 1 < args.len() {
-            group_bom = !args[i + 1].is_empty()
+            bom_group_by = args[i + 1].clone()
+            group_bom = !bom_group_by.is_empty()
+            i = i + 2
+        } else if fmt == "bom" && a == "--fields" && i + 1 < args.len() {
+            bom_fields = args[i + 1].clone()
+            i = i + 2
+        } else if fmt == "bom" && a == "--labels" && i + 1 < args.len() {
+            bom_labels = args[i + 1].clone()
             i = i + 2
         } else if (fmt == "glb" || fmt == "stl" || fmt == "step") && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
             if a == "--drill-origin" { use_drill_origin = true }
@@ -440,6 +468,14 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             if a == "--no-board-body" { no_board_body = true }
             if a == "--no-dnp" { no_dnp_3d = true }
             if a == "--subst-models" { subst_models_3d = true }
+            i = i + 1
+        } else if fmt == "glb" && (a == "--include-pads" || a == "--include-soldermask" || a == "--include-silkscreen" || a == "--include-tracks" || a == "--include-zones" || a == "--cut-vias-in-body") {
+            if a == "--include-pads" { glb_opts.include_pads = true }
+            if a == "--include-soldermask" { glb_opts.include_soldermask = true }
+            if a == "--include-silkscreen" { glb_opts.include_silkscreen = true }
+            if a == "--include-tracks" { glb_opts.include_tracks = true }
+            if a == "--include-zones" { glb_opts.include_zones = true }
+            if a == "--cut-vias-in-body" { glb_opts.cut_vias = true }
             i = i + 1
         } else if !a.starts_with("-") {
             if !input_path.is_empty() { return bridge(args) }
@@ -450,9 +486,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
 
-    // Native STL/STEP hold the board alone; native GLB handles both --board-only and --no-board-body (components).
-    if (fmt == "stl" || fmt == "step") && !bare { return bridge(args) }
-    if fmt == "glb" && !bare && !no_board_body { return bridge(args) }
+    // STL currently supports only the board body.
+    if fmt == "stl" && !bare { return bridge(args) }
 
     if input_path.is_empty() {
         std.sys.Stdio.eprintln("error: missing input file")
@@ -495,10 +530,22 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 precision: gerber_precision,
                 drill_origin: pos_origin,
             }
+            let common: Vec<str> = []
+            if board_params {
+                let .Some(saved) = kicad_cli.gerber.board_plot(src, board) else { return bridge(args) }
+                opts = saved.0
+                layers = saved.1
+                common = saved.2
+            } else if !common_arg.is_empty() {
+                for name in parse_layers_arg(common_arg, board) {
+                    if !kicad_cli.gerber.supports_overlay(name) { return bridge(args) }
+                    if !common.contains(name) { common.push(name.clone()) }
+                }
+            }
             let li: u64 = 0
             while li < layers.len() {
                 let lay = layers[li]
-                let gbr = kicad_cli.gerber.export_layer_gerber(board, lay, opts)
+                let gbr = kicad_cli.gerber.export_with_overlays(board, lay, opts, common)
                 let fname = kicad_cli.gerber.gerber_filename(board.name, lay, board.copper_layers, opts.protel_ext)
                 let full = kicad_cli.paths.join(dir, fname)
                 if !write_or_err(full, gbr) { return 1 }
@@ -597,12 +644,20 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
         if fmt == "bom" {
             let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
-            let opts = kicad_cli.bom.BomOptions {
-                group: group_bom,
-                exclude_dnp: exclude_dnp,
-                include_mpn: false,
+            let content = if !bom_fields.is_empty() || !bom_labels.is_empty() || !bom_group_by.is_empty() {
+                kicad_cli.bom.export_pcb_bom_csv_spec(board, kicad_cli.bom.BomSpec {
+                    fields: split_comma(bom_fields),
+                    labels: split_comma(bom_labels),
+                    group_by: split_comma(bom_group_by),
+                    exclude_dnp: exclude_dnp,
+                })
+            } else {
+                kicad_cli.bom.export_pcb_bom_csv(board, kicad_cli.bom.BomOptions {
+                    group: group_bom,
+                    exclude_dnp: exclude_dnp,
+                    include_mpn: false,
+                })
             }
-            let content = kicad_cli.bom.export_pcb_bom_csv(board, opts)
             if !write_or_err(dest, content) { return 1 }
             return 0
         }
@@ -634,13 +689,18 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
         if fmt == "step" {
             let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
-            let step_txt = kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: use_drill_origin })
+            let (step_txt, step_status) = if bare {
+                (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: use_drill_origin }), 0u8)
+            } else {
+                let bdir = std.path.parent(input_path) catch { _ => "." }
+                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body)
+            }
             if step_txt.is_empty() {
-                std.sys.Stdio.eprintln("error: STEP requires a closed, supported Edge.Cuts outline")
+                std.sys.Stdio.eprintln("error: STEP requires an importable model or a closed, supported Edge.Cuts outline")
                 return 1
             }
             if !write_or_err(dest, step_txt) { return 1 }
-            return 0
+            return step_status
         }
 
         if fmt == "stl" {
@@ -661,10 +721,13 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             let glb_bytes = if no_board_body {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
                 kicad_cli.models3d_glb.export_components_glb(src, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin)
-            } else {
+            } else if bare {
                 let ox = if use_drill_origin { board.aux_x } else { 0 }
                 let oy = if use_drill_origin { board.aux_y } else { 0 }
-                kicad_cli.mesh3d.export_glb_with_origin(board, ox, oy)
+                kicad_cli.mesh3d.export_glb_with_opts(board, ox, oy, glb_opts)
+            } else {
+                let bdir = std.path.parent(input_path) catch { _ => "." }
+                kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin)
             }
             if glb_bytes.len() < 20 {
                 std.sys.Stdio.eprintln("error: GLB export produced empty mesh")
@@ -746,12 +809,20 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             }
             if fmt == "bom" {
                 let dest = if out_path.is_empty() { "${stem}-bom.csv" } else { out_path.clone() }
-                let opts = kicad_cli.bom.BomOptions {
-                    group: group_bom,
-                    exclude_dnp: exclude_dnp,
-                    include_mpn: false,
+                let content = if !bom_fields.is_empty() || !bom_labels.is_empty() || !bom_group_by.is_empty() {
+                    kicad_cli.bom.export_sch_bom_csv_spec(merged, kicad_cli.bom.BomSpec {
+                        fields: split_comma(bom_fields),
+                        labels: split_comma(bom_labels),
+                        group_by: split_comma(bom_group_by),
+                        exclude_dnp: exclude_dnp,
+                    })
+                } else {
+                    kicad_cli.bom.export_sch_bom_csv(merged, kicad_cli.bom.BomOptions {
+                        group: group_bom,
+                        exclude_dnp: exclude_dnp,
+                        include_mpn: false,
+                    })
                 }
-                let content = kicad_cli.bom.export_sch_bom_csv(merged, opts)
                 if !write_or_err(dest, content) { return 1 }
                 return 0
             }
@@ -766,8 +837,18 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     2
 }
 
+priv fn split_comma(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return move out }
+    for part in s.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed.clone()) }
+    }
+    move out
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         run_cli(args)
     }

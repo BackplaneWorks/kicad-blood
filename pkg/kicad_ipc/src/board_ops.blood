@@ -511,54 +511,28 @@ pub fn refill_zones(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.F
         let _ = try pcbnew.board.read_project(mut b, project)
     }
     let rules = pcbnew.rules.prepare(mut b, project, dru)
-    let idx_cache: Map<u64, pcbnew.zone_board.Index> = Map.new()
+    let filled = pcbnew.zone_board.refill_board_serial(b, rules, filter)
+
+    // Group filled pours by zone UUID while preserving document order.
+    let by_zone: Map<str, Vec<u64>> = Map.new()
+    for fi in 0..filled.len() {
+        let uid = filled[fi].uuid.lower()
+        if by_zone.lookup(uid) is .Some(list) {
+            list.push(fi)
+            by_zone.insert(uid, move list)
+        } else {
+            by_zone.insert(uid, [fi])
+        }
+    }
 
     let edits: Vec<kicad_doc.Edit> = []
     for id in d.order {
-        if !filter.is_empty() && !filter.contains(id) { continue }
+        let .Some(indices) = by_zone.lookup(id) else { continue }
         let .Some(ztext) = seen_by(d, c.actor, id) else { continue }
         if opening(ztext) != "(zone" { continue }
-        // Determine copper layer(s) of this zone; skip keepout/rule areas
-        let znodes = kicad_sexpr.parse(ztext) catch { _ => continue }
-        if znodes.is_empty() { continue }
-        let is_keepout = false
-        let zlayers: Vec<str> = []
-        let j: u64 = 2
-        while j < znodes[0].after {
-            let h = head(ztext, znodes, j)
-            if h == "keepout" { is_keepout = true }
-            else if h == "layer" && j + 2 < znodes[j].after {
-                zlayers.push(kicad_scene.unquote(ztext[znodes[j + 2].start..znodes[j + 2].end].clone()))
-            } else if h == "layers" {
-                let k = j + 2
-                while k < znodes[j].after {
-                    let ln = kicad_scene.unquote(ztext[znodes[k].start..znodes[k].end].clone())
-                    if ln == "*.Cu" {
-                        for cl in d.layers {
-                            let cn = layer_text(cl)
-                            if cn.ends_with(".Cu") { zlayers.push(cn) }
-                        }
-                    } else if ln.ends_with(".Cu") { zlayers.push(ln) }
-                    k = znodes[k].after
-                }
-            }
-            j = znodes[j].after
-        }
-        if is_keepout || zlayers.is_empty() { continue }
         let updated = ztext.clone()
-        for lname in zlayers {
-            let lid = pcbnew.board.layer_id(lname)
-            if lid >= 64 || lid % 2 != 0 { continue }
-            if !idx_cache.contains(lid) {
-                idx_cache.insert(lid, pcbnew.zone_board.index(b, lid))
-            }
-            if idx_cache.get_view(lid) is .Some(lidx) {
-                if pcbnew.zone_board.prepare_with_rules(b, rules, lidx, id) is .Some(job) {
-                    let rings = pcbnew.polygon.fill(job)
-                    let pours = pcbnew.zone_io.fracture(rings)
-                    updated = pcbnew.zone_io.patch(updated, id, lname, pours) catch { _ => updated.clone() }
-                }
-            }
+        for fi in indices {
+            updated = pcbnew.zone_io.patch(updated, id, filled[fi].layer_name, filled[fi].pours) catch { _ => updated.clone() }
         }
         edits.push(edit(d, id.clone(), .Some(updated)))
     }

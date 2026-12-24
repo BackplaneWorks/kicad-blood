@@ -64,6 +64,10 @@ priv fn between(x: i64, a: i64, b: i64) -> bool {
 // n in [0,d], board span <= 1e9 nm on either axis.
 priv fn scaled(x: i64, n: i64, d: i64) -> i64 {
     if x < 0 { return -scaled(-x, n, d) }
+    // Local crossings usually fit in one native multiply. Keep the long
+    // division for board-spanning segments where the product needs 96 bits.
+    if n == 0 { return 0 }
+    if x <= (std.i64.MAX - d / 2) / n { return (x * n + d / 2) / d }
     let q: i64 = 0
     let r: i64 = 0
     let bit: i64 = 1073741824
@@ -198,13 +202,116 @@ pub fn contains(paths: Vec<Vec<Point>>, p: Point) -> bool {
     inside(edges, point(2 * p.x, 2 * p.y), point(0, 0), .Union, false)
 }
 
-priv fn bucket_of(x: i64, min_x: i64, span: i64, nb: u64) -> u64 {
-    if span <= 0 { return 0 }
-    let rel = x - min_x
-    if rel <= 0 { return 0 }
-    if rel >= span { return nb - 1 }
-    let b = ((rel.to_f64() * nb.to_f64()) / span.to_f64()).to_u64()
-    if b >= nb { nb - 1 } else { b }
+// All coordinates lie within the sweep extent. Choose the smallest
+// power-of-two cell width that also fits the inclusive upper endpoint.
+priv fn bucket_shift(span: i64, nb: u64) -> u64 {
+    if nb == 1 { return 63 }
+    let v = span.to_u64()
+    let shift: u64 = 0
+    while v >= nb {
+        v = v >> 1
+        shift += 1
+    }
+    shift
+}
+
+priv fn bucket_of(x: i64, min_x: i64, shift: u64) -> u64 {
+    (x - min_x).to_u64() >> shift
+}
+
+// Stable byte passes on coordinate differences. Only indices move, and
+// the same scratch buffer serves all three winding event queues.
+priv fn coord_pass(order: [u64], keys: [i64], base: i64, shift: u64, mut out: Vec<u64>) {
+    let starts: Vec<u64> = Vec.with_capacity(256)
+    for _ in 0..256 { starts.push(0) }
+    for i in order {
+        let digit = ((keys[i] - base).to_u64() >> shift) & 255
+        starts[digit] += 1
+    }
+    let at: u64 = 0
+    for j in 0..256 {
+        let n = starts[j]
+        starts[j] = at
+        at += n
+    }
+    for i in order {
+        let digit = ((keys[i] - base).to_u64() >> shift) & 255
+        out[starts[digit]] = i
+        starts[digit] += 1
+    }
+}
+
+// Keep a 32-bit coordinate delta with each index through the stable
+// scatters. Counting all digits at once avoids gathering keys through
+// an increasingly shuffled index array on each pass.
+priv fn packed_sort(mut order: Vec<u64>, keys: [i64], lo: i64, mut scratch: Vec<u64>) {
+    let starts: Vec<u64> = Vec.with_capacity(1024)
+    for _ in 0..1024 { starts.push(0) }
+    for j in 0..order.len() {
+        let i = order[j]
+        let d = (keys[i] - lo).to_u64()
+        order[j] = (d << 32) | i
+        starts[d & 255] += 1
+        starts[256 + ((d >> 8) & 255)] += 1
+        starts[512 + ((d >> 16) & 255)] += 1
+        starts[768 + (d >> 24)] += 1
+    }
+    for k in 0..4 {
+        let at: u64 = 0
+        for j in (k * 256)..(k * 256 + 256) {
+            let n = starts[j]
+            starts[j] = at
+            at += n
+        }
+    }
+    for v in order {
+        let d = (v >> 32) & 255
+        scratch[starts[d]] = v
+        starts[d] += 1
+    }
+    for j in 0..order.len() {
+        let v = scratch[j]
+        let d = 256 + ((v >> 40) & 255)
+        order[starts[d]] = v
+        starts[d] += 1
+    }
+    for v in order {
+        let d = 512 + ((v >> 48) & 255)
+        scratch[starts[d]] = v
+        starts[d] += 1
+    }
+    for j in 0..order.len() {
+        let v = scratch[j]
+        let d = 768 + (v >> 56)
+        order[starts[d]] = v & 4294967295
+        starts[d] += 1
+    }
+}
+
+priv fn coord_sort(mut order: Vec<u64>, keys: [i64], mut scratch: Vec<u64>) {
+    if order.len() < 512 {
+        order.sort_by { i, j => keys[i].cmp(keys[j]) }
+        return
+    }
+    let lo = keys[order[0]]
+    let hi = lo
+    for i in order {
+        lo = std.num.min(lo, keys[i])
+        hi = std.num.max(hi, keys[i])
+    }
+    while scratch.len() < order.len() { scratch.push(0) }
+    let shift: u64 = 0
+    let span = (hi - lo).to_u64()
+    if span > 65535 && span <= 4294967295 && keys.len() <= 4294967295 {
+        packed_sort(mut order, keys, lo, mut scratch)
+        return
+    }
+    while span > 0 {
+        coord_pass(order, keys, lo, shift, mut scratch)
+        coord_pass(scratch[0..order.len()], keys, lo, shift + 8, mut order)
+        shift += 16
+        span = span >> 16
+    }
 }
 
 /// Y-sweep with X-bucketed active set for symmetric edge splitting.
@@ -213,12 +320,12 @@ priv fn bucket_of(x: i64, min_x: i64, span: i64, nb: u64) -> u64 {
 priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Vec<Edge>, Vec<bool>, bool) {
     let n = edges.len()
     if n == 0 { return ([], [], false) }
-    let x_lo: Vec<i64> = []
-    let x_hi: Vec<i64> = []
-    let y_lo: Vec<i64> = []
-    let y_hi: Vec<i64> = []
-    let order: Vec<u64> = []
-    let cut_head: Vec<u64> = []
+    let x_lo: Vec<i64> = Vec.with_capacity(n)
+    let x_hi: Vec<i64> = Vec.with_capacity(n)
+    let y_lo: Vec<i64> = Vec.with_capacity(n)
+    let y_hi: Vec<i64> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let cut_head: Vec<u64> = Vec.with_capacity(n)
     let cut_pts: Vec<Point> = []
     let cut_next: Vec<u64> = []
     let no_cut: u64 = 18446744073709551615
@@ -258,10 +365,17 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
         }
         cut_head.push(no_cut)
     }
-    order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
+    if order.len() >= 512 {
+        let scratch: Vec<u64> = Vec.with_capacity(order.len())
+        // Pairs at equal Y are tested in either order. split_pair picks
+        // the canonical edge for snapping, then cuts sort by projection.
+        coord_sort(mut order, y_lo, mut scratch)
+    } else {
+        order.sort_by { i, j => y_lo[i].cmp(y_lo[j]).then(x_lo[i].cmp(x_lo[j])) }
+    }
     let nb: u64 = if n >= 1024 { 256 } else if n >= 256 { 64 } else { 1 }
-    let span = max_x - min_x
-    let buckets: Vec<Vec<u64>> = []
+    let shift = bucket_shift(max_x - min_x, nb)
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
     for _ in 0..nb { buckets.push([]) }
     let wide: Vec<u64> = []
     let snapped = false
@@ -271,9 +385,9 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
         let xhi = x_hi[idx]
         let e = edges[idx]
         let d_idx = !has_dirty || dirty[idx]
-        let b0 = bucket_of(xlo, min_x, span, nb)
-        let b1 = bucket_of(xhi, min_x, span, nb)
-        // Test against wide active edges (spanning > 2 buckets)
+        let b0 = bucket_of(xlo, min_x, shift)
+        let b1 = bucket_of(xhi, min_x, shift)
+        // Test against wide active edges (spanning more than 13 buckets)
         let k: u64 = 0
         while k < wide.len() {
             let j = wide[k]
@@ -299,21 +413,28 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
                     let _ = buckets[b].pop() catch { NotFound { .. } => { break } }
                     continue
                 }
-                if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] {
+                // Two short edges may share multiple buckets. Only the
+                // first shared bucket owns the pair.
+                if (d_idx || dirty[j]) && x_hi[j] >= xlo && xhi >= x_lo[j] &&
+                    (b == b0 || bucket_of(x_lo[j], min_x, shift) == b) {
                     if split_pair(e, edges[j], mut cut_head, mut cut_pts, mut cut_next, idx, j) { snapped = true }
                 }
                 bk += 1
             }
         }
-        if b1 - b0 > 2 {
+        if b1 - b0 > 12 {
             wide.push(idx)
         } else {
             for b in b0..=b1 { buckets[b].push(idx) }
         }
     }
-    let result: Vec<Edge> = []
-    let next_dirty: Vec<bool> = []
+    // Coincident cuts can repeat many times. Bound the extra reservation
+    // by the input size, and grow normally for denser intersections.
+    let estimate = n + std.num.min(n, cut_pts.len())
+    let result: Vec<Edge> = Vec.with_capacity(estimate)
+    let next_dirty: Vec<bool> = Vec.with_capacity(estimate)
     let pts: Vec<Point> = []
+    let bent = false
     for i in 0..n {
         let e = edges[i]
         let cur = cut_head[i]
@@ -322,42 +443,81 @@ priv fn fragments_sweep(edges: Vec<Edge>, dirty: [bool], has_dirty: bool) -> (Ve
             next_dirty.push(false)
             continue
         }
+        let u = sub(e.b, e.a)
+        // A single cut is already strictly between the endpoints in
+        // projection. Repeated hits at the same vertex count just once.
+        let first = cut_pts[cur]
+        while cur != no_cut && cut_pts[cur] == first { cur = cut_next[cur] }
+        if cur == no_cut {
+            let changed = cross(u, sub(first, e.a)) != 0
+            if changed { bent = true }
+            result.push(Edge { a: e.a, b: first, second: e.second })
+            result.push(Edge { a: first, b: e.b, second: e.second })
+            next_dirty.push(changed)
+            next_dirty.push(changed)
+            continue
+        }
         pts.clear()
+        pts.push(first)
         pts.push(e.a)
         pts.push(e.b)
         while cur != no_cut {
             pts.push(cut_pts[cur])
             cur = cut_next[cur]
         }
-        let u = sub(e.b, e.a)
         pts.sort_by { a, b =>
             let delta = sub(a, b)
             let projection = delta.x * u.x + delta.y * u.y
             if projection < 0 { .Less } else if projection > 0 { .Greater } else { .Equal }
         }
+        let off_line = false
         for k in 1..pts.len() {
             let a = pts[k - 1]
             let b = pts[k]
             if a != b {
                 result.push(Edge { a, b, second: e.second })
-                next_dirty.push(true)
+                // Only fragments with a displaced endpoint can create
+                // new intersections. Exact subdivisions stay on the line.
+                let next_off = cross(u, sub(b, e.a)) != 0
+                next_dirty.push(off_line || next_off)
+                if next_off { bent = true }
+                off_line = next_off
             }
         }
     }
-    (move result, move next_dirty, snapped)
+    (move result, move next_dirty, snapped && bent)
+}
+
+// Open addressing by start vertex. Each occupied slot heads a list of
+// outgoing boundary edges. Compare full coordinates on every collision.
+priv fn vertex_slot(p: Point, heads: [u64], edges: [Edge]) -> u64 {
+    let x = (p.x & 0xffffffff).to_u64()
+    let y = (p.y & 0xffffffff).to_u64()
+    let hash = x.wrapping_mul(0x9e3779b97f4a7c15) ^ y.wrapping_mul(0xc2b2ae3d27d4eb4f)
+    let mask = heads.len() - 1
+    let slot = (hash ^ (hash >> 32)) & mask
+    while heads[slot] < edges.len() && edges[heads[slot]].a != p { slot = (slot + 1) & mask }
+    slot
 }
 
 priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
     let n = edges.len()
-    let used: Vec<bool> = []
-    let next_out: Vec<u64> = []
+    let used: Vec<bool> = Vec.with_capacity(n)
+    let next_out: Vec<u64> = Vec.with_capacity(n)
     let paths: Vec<Vec<Point>> = []
-    let first_out: Map<Point, u64> = Map.new()
+    let capacity: u64 = 1
+    while capacity < 2 * n { capacity *= 2 }
+    let heads: Vec<u64> = Vec.with_capacity(capacity)
+    for _ in 0..capacity { heads.push(n) }
     for i in 0..n {
-        used.push(false)
-        let prev = first_out.lookup(edges[i].a) ?? n
+        let slot = vertex_slot(edges[i].a, heads, edges)
+        let prev = heads[slot]
+        let k = prev
+        while k < n && edges[k].b != edges[i].b { k = next_out[k] }
+        // Retain the first occurrence and the original turn tie-break order.
+        used.push(k < n)
         next_out.push(prev)
-        first_out.insert(edges[i].a, i)
+        if k == n { heads[slot] = i }
     }
     for start in 0..n {
         if used[start] { continue }
@@ -374,7 +534,7 @@ priv fn trace(edges: Vec<Edge>) -> Vec<Vec<Point>> {
             next = n
             let best: f64 = -4.0
             let u = sub(e.b, e.a)
-            let cur = first_out.lookup(e.b) ?? n
+            let cur = heads[vertex_slot(e.b, heads, edges)]
             // Fast path: degree-1 vertex (99.9% of vertices) skips atan2 completely.
             if cur < n && next_out[cur] == n {
                 if !used[cur] { next = cur }
@@ -402,10 +562,41 @@ pub fn boolean(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op) -> Vec<V
     clip_paths(subject, clip, op, false)
 }
 
+// Winding contributions at the midpoint, displaced infinitesimally
+// along either normal. The two rays share a crossing except when the
+// ordinate ties an endpoint or the midpoint lies on the supporting line.
+// The sweep has already restricted my to the closed edge Y interval.
+priv fn ray_steps(f: Edge, mx: i64, my: i64, u: Point) -> (i64, i64) {
+    let v = sub(f.b, f.a)
+    if v.y == 0 { return (0, 0) }
+    let up = v.y > 0
+    let step: i64 = if up { 1 } else { -1 }
+    let ay = 2 * f.a.y - my
+    let by = 2 * f.b.y - my
+    let side = cross(v, point(mx - 2 * f.a.x, -ay))
+    if side != 0 && (side > 0) != up { return (0, 0) }
+    let left = step
+    let right = step
+    if side == 0 {
+        let dot = v.x * u.x + v.y * u.y
+        if (dot > 0) != up { left = 0 }
+        if (dot < 0) != up { right = 0 }
+    }
+    if ay == 0 || by == 0 {
+        let low = (ay == 0) == up
+        if low != (u.x >= 0) { left = 0 }
+        if low != (u.x <= 0) { right = 0 }
+    }
+    (left, right)
+}
+
 priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, positive_only: bool) -> Vec<Vec<Point>> {
     if subject.is_empty() && (op == .Difference || op == .Intersection) { return [] }
     if clip.is_empty() && op == .Intersection { return [] }
-    let edges: Vec<Edge> = []
+    let count: u64 = 0
+    for path in subject { count += path.len() }
+    for path in clip { count += path.len() }
+    let edges: Vec<Edge> = Vec.with_capacity(count)
     collect_edges(subject, false, mut edges)
     collect_edges(clip, true, mut edges)
     if edges.is_empty() { return [] }
@@ -421,15 +612,15 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
         }
     }
     let m = pieces.len()
-    let x2_lo: Vec<i64> = []
-    let x2_hi: Vec<i64> = []
-    let y2_lo: Vec<i64> = []
-    let y2_hi: Vec<i64> = []
-    let mid_x: Vec<i64> = []
-    let mid_y: Vec<i64> = []
-    let edge_order: Vec<u64> = []
-    let end_order: Vec<u64> = []
-    let query_order: Vec<u64> = []
+    let x2_lo: Vec<i64> = Vec.with_capacity(m)
+    let x2_hi: Vec<i64> = Vec.with_capacity(m)
+    let y2_lo: Vec<i64> = Vec.with_capacity(m)
+    let y2_hi: Vec<i64> = Vec.with_capacity(m)
+    let mid_x: Vec<i64> = Vec.with_capacity(m)
+    let mid_y: Vec<i64> = Vec.with_capacity(m)
+    let edge_order: Vec<u64> = Vec.with_capacity(m)
+    let end_order: Vec<u64> = Vec.with_capacity(m)
+    let query_order: Vec<u64> = Vec.with_capacity(m)
     let min_x2 = 2 * pieces[0].a.x
     let max_x2 = min_x2
     for i in 0..m {
@@ -452,42 +643,46 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
         end_order.push(i)
         query_order.push(i)
     }
-    edge_order.sort_by { i, j => y2_lo[i].cmp(y2_lo[j]) }
-    end_order.sort_by { i, j => y2_hi[i].cmp(y2_hi[j]) }
-    query_order.sort_by { i, j => mid_y[i].cmp(mid_y[j]) }
+    let scratch: Vec<u64> = Vec.with_capacity(m)
+    coord_sort(mut edge_order, y2_lo, mut scratch)
+    coord_sort(mut end_order, y2_hi, mut scratch)
+    coord_sort(mut query_order, mid_y, mut scratch)
     let nb: u64 = if m >= 256 { 64 } else { 1 }
-    let span2 = max_x2 - min_x2
-    let b_lo: Vec<u64> = []
-    let b_hi: Vec<u64> = []
-    let is_single: Vec<bool> = []
-    let in_strict: Vec<bool> = []
+    let shift = bucket_shift(max_x2 - min_x2, nb)
+    let b_lo: Vec<u64> = Vec.with_capacity(m)
+    let b_hi: Vec<u64> = Vec.with_capacity(m)
+    let is_single: Vec<bool> = Vec.with_capacity(m)
+    let in_strict: Vec<bool> = Vec.with_capacity(m)
     for i in 0..m {
-        let bl = bucket_of(x2_lo[i], min_x2, span2, nb)
-        let bh = bucket_of(x2_hi[i], min_x2, span2, nb)
+        let bl = bucket_of(x2_lo[i], min_x2, shift)
+        let bh = bucket_of(x2_hi[i], min_x2, shift)
         b_lo.push(bl)
         b_hi.push(bh)
         is_single.push(bl == bh)
         in_strict.push(false)
     }
-    let single_buckets: Vec<Vec<u64>> = []
-    let strict_a: Vec<i64> = []
-    let strict_b: Vec<i64> = []
+    let single_buckets: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    let strict_a: Vec<i64> = Vec.with_capacity(nb)
+    let strict_b: Vec<i64> = Vec.with_capacity(nb)
     for _ in 0..nb {
         single_buckets.push([])
         strict_a.push(0)
         strict_b.push(0)
     }
+    // Groups of eight buckets bound the work per ray to 14 additions
+    // per operand even for a midpoint at the left edge of the board.
+    let group_a: Vec<i64> = [0,0,0,0,0,0,0,0]
+    let group_b: Vec<i64> = [0,0,0,0,0,0,0,0]
     let wide_active: Vec<u64> = []
     let touch_active: Vec<u64> = []
     let boundary: Vec<Edge> = []
-    let seen: Set<Edge> = Set.new()
     let next_enter: u64 = 0
     let next_strict: u64 = 0
     let next_exit: u64 = 0
     for qi in query_order {
         let my = mid_y[qi]
         let mx = mid_x[qi]
-        let qb = bucket_of(mx, min_x2, span2, nb)
+        let qb = bucket_of(mx, min_x2, shift)
         // 1. Add all edges with y2_lo <= my to single_buckets / wide_active, and if single & y2_lo == my to touch_active
         while next_enter < m && y2_lo[edge_order[next_enter]] <= my {
             let ei = edge_order[next_enter]
@@ -507,7 +702,14 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             if is_single[ei] && y2_hi[ei] > my {
                 let f = pieces[ei]
                 let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                if f.second { strict_b[b_lo[ei]] += step } else { strict_a[b_lo[ei]] += step }
+                let b = b_lo[ei]
+                if f.second {
+                    strict_b[b] += step
+                    group_b[b / 8] += step
+                } else {
+                    strict_a[b] += step
+                    group_a[b / 8] += step
+                }
                 in_strict[ei] = true
             }
         }
@@ -518,30 +720,37 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             if in_strict[ei] {
                 let f = pieces[ei]
                 let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
-                if f.second { strict_b[b_lo[ei]] -= step } else { strict_a[b_lo[ei]] -= step }
+                let b = b_lo[ei]
+                if f.second {
+                    strict_b[b] -= step
+                    group_b[b / 8] -= step
+                } else {
+                    strict_a[b] -= step
+                    group_a[b / 8] -= step
+                }
                 in_strict[ei] = false
                 if y2_hi[ei] == my { touch_active.push(ei) }
             }
         }
         let e = pieces[qi]
         let u = sub(e.b, e.a)
-        let lnx = -u.y
         let lny = u.x
-        let rnx = u.y
         let rny = -u.x
         let la: i64 = 0
         let lb: i64 = 0
-        let ra: i64 = 0
-        let rb: i64 = 0
-        // Fast sum of strictly-straddling single-bucket edges strictly to the right of qb
-        for b in (qb + 1)..nb {
-            let sa = strict_a[b]
-            let sb = strict_b[b]
-            la += sa
-            ra += sa
-            lb += sb
-            rb += sb
+        let next_group = qb / 8 + 1
+        for b in (qb + 1)..std.num.min(nb, next_group * 8) {
+            la += strict_a[b]
+            lb += strict_b[b]
         }
+        if nb == 64 {
+            for g in next_group..8 {
+                la += group_a[g]
+                lb += group_b[g]
+            }
+        }
+        let ra = la
+        let rb = lb
         // Check touching single-bucket edges strictly to the right of qb (and prune stale ones)
         let tk: u64 = 0
         while tk < touch_active.len() {
@@ -554,22 +763,16 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             }
             if b_lo[fi] > qb {
                 let f = pieces[fi]
-                let fay2 = 2 * f.a.y - my
-                let fby2 = 2 * f.b.y - my
-                let fu = sub(f.b, f.a)
-                let fw = point(mx - 2 * f.a.x, -fay2)
-                let cw = cross(fu, fw)
-                let labove = positive(fay2, -lny)
-                if labove != positive(fby2, -lny) {
-                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
-                        let step: i64 = if labove { -1 } else { 1 }
+                // A crossing in a bucket to our right is on the ray
+                // regardless of slope. Only the endpoint tie depends on
+                // which side of the midpoint we sample.
+                if f.a.y != f.b.y {
+                    let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
+                    let low = y2_lo[fi] == my
+                    if low == (lny >= 0) {
                         if f.second { lb += step } else { la += step }
                     }
-                }
-                let rabove = positive(fay2, -rny)
-                if rabove != positive(fby2, -rny) {
-                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
-                        let step: i64 = if rabove { -1 } else { 1 }
+                    if low == (rny >= 0) {
                         if f.second { rb += step } else { ra += step }
                     }
                 }
@@ -588,25 +791,8 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             }
             if x2_hi[fi] >= mx {
                 let f = pieces[fi]
-                let fay2 = 2 * f.a.y - my
-                let fby2 = 2 * f.b.y - my
-                let fu = sub(f.b, f.a)
-                let fw = point(mx - 2 * f.a.x, -fay2)
-                let cw = cross(fu, fw)
-                let labove = positive(fay2, -lny)
-                if labove != positive(fby2, -lny) {
-                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
-                        let step: i64 = if labove { -1 } else { 1 }
-                        if f.second { lb += step } else { la += step }
-                    }
-                }
-                let rabove = positive(fay2, -rny)
-                if rabove != positive(fby2, -rny) {
-                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
-                        let step: i64 = if rabove { -1 } else { 1 }
-                        if f.second { rb += step } else { ra += step }
-                    }
-                }
+                let (dl, dr) = ray_steps(f, mx, my, u)
+                if f.second { lb += dl; rb += dr } else { la += dl; ra += dr }
             }
             sk += 1
         }
@@ -622,25 +808,14 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
             }
             if x2_hi[fi] >= mx {
                 let f = pieces[fi]
-                let fay2 = 2 * f.a.y - my
-                let fby2 = 2 * f.b.y - my
-                let fu = sub(f.b, f.a)
-                let fw = point(mx - 2 * f.a.x, -fay2)
-                let cw = cross(fu, fw)
-                let labove = positive(fay2, -lny)
-                if labove != positive(fby2, -lny) {
-                    if positive(cw, fu.x * lny - fu.y * lnx) != labove {
-                        let step: i64 = if labove { -1 } else { 1 }
-                        if f.second { lb += step } else { la += step }
-                    }
+                if x2_lo[fi] > mx && y2_lo[fi] < my && my < y2_hi[fi] {
+                    let step: i64 = if f.a.y < f.b.y { 1 } else { -1 }
+                    if f.second { lb += step; rb += step } else { la += step; ra += step }
+                    wk += 1
+                    continue
                 }
-                let rabove = positive(fay2, -rny)
-                if rabove != positive(fby2, -rny) {
-                    if positive(cw, fu.x * rny - fu.y * rnx) != rabove {
-                        let step: i64 = if rabove { -1 } else { 1 }
-                        if f.second { rb += step } else { ra += step }
-                    }
-                }
+                let (dl, dr) = ray_steps(f, mx, my, u)
+                if f.second { lb += dl; rb += dr } else { la += dl; ra += dr }
             }
             wk += 1
         }
@@ -650,7 +825,7 @@ priv fn clip_paths(subject: Vec<Vec<Point>>, clip: Vec<Vec<Point>>, op: Op, posi
         let a = if left { e.a } else { e.b }
         let b = if left { e.b } else { e.a }
         let edge = Edge { a, b, second: false }
-        if seen.insert(edge) { boundary.push(edge) }
+        boundary.push(edge)
     }
     trace(boundary)
 }

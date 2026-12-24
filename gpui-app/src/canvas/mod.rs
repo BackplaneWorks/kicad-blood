@@ -2,6 +2,7 @@
 //! keyboard focus and tools can share one editor state.
 mod paint;
 mod presence;
+pub(crate) mod plan;
 mod review;
 mod text;
 pub use paint::{Prepared, capture_png, prepare};
@@ -182,6 +183,8 @@ pub struct Scene {
     pub overlay: Vec<Item>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,
+    /// The routing plan, over the board and under what is selected.
+    pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
 }
 /// How a scene tells nets apart.
@@ -359,6 +362,10 @@ impl Scene {
     pub fn bounds(&self) -> Rect {
         self.bounds.unwrap_or([-50., -50., 50., 50.])
     }
+    /// Around all that stands out: of a part that is only its lit pads.
+    pub fn lit_bounds(&self) -> Option<Rect> {
+        (0..self.items.len()).filter(|&i| self.stands_out(i)).filter_map(|i| self.boxes.get(i).copied()).reduce(union)
+    }
     pub fn selection_bounds(&self) -> Option<Rect> {
         self.items
             .iter()
@@ -372,6 +379,17 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lit_bounds_are_of_the_net_and_not_of_the_whole_part() {
+        let item = |x| Item { id: 1, layer: 0, color: 0xffffffff, shape: Shape::Circle([x, 0.], 1., 0.) };
+        let mut scene = Scene::new(vec![item(1.), item(6.)]);
+        scene.nets = [net_key("A"), net_key("B")].into();
+        assert_eq!(scene.lit_bounds(), None);
+        scene.lit_nets.insert(net_key("B"));
+        assert_eq!(scene.lit_bounds(), Some([5., -1., 7., 1.]));
+        scene.highlighted.insert(1);
+        assert_eq!(scene.lit_bounds(), Some([0., -1., 7., 1.]));
+    }
     #[test]
     fn selection_includes_every_piece_of_a_pad() {
         let item = |shape| Item {

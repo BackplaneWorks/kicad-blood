@@ -1,10 +1,15 @@
 """Compare the same selected UUIDs against the live fork and router_probe.selection.main."""
+import argparse
+from collections import Counter
 import json
+import random
+import re
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 pkg = Path(__file__).resolve().parents[1]
@@ -18,7 +23,11 @@ def oracle(board, ids):
     with tempfile.TemporaryDirectory() as d:
         server = Side("oracle", [RUNTIME + "/bin/kicad-cli", "api-server"], d, str(board))
         try:
-            status, msg, _, _ = server.ask(C + "OpenDocument", b"\x08\x03" + ld(2, server.path))
+            for _ in range(50):
+                status, msg, _, _ = server.ask(C + "OpenDocument", b"\x08\x03" + ld(2, server.path))
+                if status != "AS_NOT_READY":
+                    break
+                time.sleep(0.05)
             if status != "AS_OK":
                 raise RuntimeError(msg)
             body = ld(1, b"\x08\x03" + ld(4, server.file)) + b"".join(ld(2, ld(1, uid)) for uid in ids)
@@ -47,21 +56,43 @@ def oracle(board, ids):
             server.p.wait(10)
 
 
-def compare(binary, board):
-    ids = pair(board.read_text())[:2]
+def compare(binary, board, ids, verbose):
     ref = oracle(board, ids)
     actual = json.loads(subprocess.check_output([binary, board.with_suffix(""), *ids]))
     got = [actual[key] for key in ("considered", "optimized", "skipped_diff_pair", "skipped_arcs", "skipped_locked")]
     got.extend([len(actual["changed"]), sorted(actual["removed"])])
     got.append(sorted(sorted((s[k]["x"],s[k]["y"]) for k in ("a","b")) for s in actual["changed"]))
-    if ref[-1] != got[-1]:
-        print("expected",ref[-1],"actual",got[-1])
-    print(board.name, "KiCad", ref[:-2], "Blood", got[:-2],
-          "missing", set(ref[-2])-set(got[-2]), "extra", set(got[-2])-set(ref[-2]), flush=True)
+    print(board.name, "KiCad", ref[:-2], "Blood", got[:-2], flush=True)
+    for label, expected, actual in (
+        ("removed UUIDs", Counter(ref[-2]), Counter(got[-2])),
+        ("segment endpoints", Counter(map(tuple, ref[-1])), Counter(map(tuple, got[-1]))),
+    ):
+        print(label, "matched", sum((expected & actual).values()),
+              "missing", sum((expected - actual).values()), "extra", sum((actual - expected).values()))
+        if verbose and expected != actual:
+            print("missing", expected - actual, "extra", actual - expected)
     return ref == got
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        raise SystemExit(__doc__)
-    sys.exit(int(not all([compare(sys.argv[1], Path(p)) for p in sys.argv[2:]])))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary")
+    parser.add_argument("boards", nargs="+", type=Path)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--sample", type=int, default=0, help="sample track UUIDs instead of the collinear pair")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    if args.sample < 0:
+        parser.error("--sample must be nonnegative")
+    results = []
+    for board in args.boards:
+        text = board.read_text()
+        if args.sample:
+            tracks = re.findall(r'^\t\((?:segment|arc)\n(?:(?!^\t\)).)*?\(uuid "([^"]+)"', text, re.S | re.M)
+            ids = random.Random(args.seed).sample(tracks, min(args.sample, len(tracks)))
+            if not ids:
+                parser.error(f"{board} contains no selectable tracks")
+        else:
+            ids = pair(text)[:2]
+        results.append(compare(args.binary, board, ids, args.verbose))
+    sys.exit(int(not all(results)))

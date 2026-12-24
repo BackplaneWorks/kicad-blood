@@ -133,7 +133,9 @@ priv struct PreparedDrc {
     path: str
     text: str
     project: str
+    legacy: str
     rules: str
+    sheet: Option<str>
     board: pcbnew.board.Board
     state: State
     reports: Vec<ScopeRows>
@@ -183,6 +185,53 @@ priv fn scoped_check(s: State, b: pcbnew.board.Board, area: Option<pcbnew.geom.B
     check(s, b, change)
 }
 
+priv fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { return path[0..i].clone() }
+    }
+    "."
+}
+
+priv fn is_abs_path(p: str) -> bool {
+    p.starts_with("/") || p.starts_with("\\") ||
+        (p.len() >= 3 && p.byte(1) == ':' && (p.byte(2) == '/' || p.byte(2) == '\\'))
+}
+
+priv fn sheet_path(file: str, board_path: str) -> str {
+    let dir = dir_of(board_path)
+    let resolved = file.replace(r"${KIPRJMOD}", dir)
+    if is_abs_path(resolved) { move resolved } else { "$dir/$resolved" }
+}
+
+// A missing file can appear while an editor keeps the same board open.
+// Compare the actual sheet, including absence, just like project and rules.
+priv fn drawing_sheet_source(b: pcbnew.board.Board, board_path: str) -> Option<str> needs { std.sys.Fs } {
+    if b.sheet_file.is_empty() || b.sheet_file.starts_with("kicad-embed://") { return .None }
+    let resolved = sheet_path(b.sheet_file, board_path)
+    (try std.sys.Fs.read_text(resolved)).ok()
+}
+
+/// Call after read_project and before preparing DRC. Load worksheet text
+/// into the board and return the external file contents for cache validation.
+/// Embedded sheets are keyed by the board text and return None.
+pub fn load_drawing_sheet(mut b: pcbnew.board.Board, text: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    b.sheet_texts.clear()
+    let sheet = drawing_sheet_source(b, path)
+    // The board text already keys embedded content, so decode only when
+    // preparing the board. External sheets remain separate cache inputs.
+    let prefix = "kicad-embed://"
+    if b.sheet_file.starts_with(prefix) {
+        let file = b.sheet_file[prefix.len()..b.sheet_file.len()].clone()
+        if pcbnew.embedded_codec.read_text(text, file) is .Some(wks) {
+            pcbnew.board.read_drawing_sheet(mut b, wks)
+        }
+    } else if sheet is .Some(wks) { pcbnew.board.read_drawing_sheet(mut b, wks) }
+    sheet
+}
+
 /// Answers the DRC ops, or None for another op.
 pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
     let cache = DrcCache.new()
@@ -200,6 +249,13 @@ pub fn dispatch_cached(mut cache: DrcCache, op: str, input: str) -> Option<str> 
     dispatch_live(mut cache, name, v, text)
 }
 
+// Match direct board preparation when the only project file is an
+// older INI project. An explicit project field overrides disk settings.
+priv fn legacy_source(v: std.json.Value, base: str, project: str) -> str needs { std.sys.Fs } {
+    if base.is_empty() || !project.is_empty() || v.get_view("project").is_some() { return "" }
+    (try std.sys.Fs.read_text("$base.pro")).ok() ?? ""
+}
+
 /// Run against an open document without encoding its board as JSON.
 /// The caller supplies current text on each call and retains the cache.
 pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -209,11 +265,13 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
     let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     if text.is_empty() { return .Some("{\"ok\":false,\"error\":\"unreadable file\",\"file\":${std.json.encode(path)}}") }
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
+    let legacy = legacy_source(v, base, project)
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
     let area = drc_scope(v)
     if !cache.entries.is_empty() {
         let prior = cache.entries[0]
-        if prior.path == path && prior.text == text && prior.project == project && prior.rules == rules {
+        if prior.path == path && prior.text == text && prior.project == project && prior.legacy == legacy && prior.rules == rules &&
+            prior.sheet == drawing_sheet_source(prior.board, path) {
             return reuse_scope(mut cache, name, v, area)
         }
     }
@@ -225,22 +283,23 @@ pub fn dispatch_live(mut cache: DrcCache, op: str, v: std.json.Value, text: str)
         pcbnew.board.read_project(mut b, project) catch {
             std.json.Bad { .. } => return .Some("{\"ok\":false,\"error\":\"malformed project\",\"file\":${std.json.encode("$base.kicad_pro")}}")
         }
-    }
+    } else if !legacy.is_empty() { pcbnew.board.read_legacy_variables(mut b, legacy) }
+    let sheet = load_drawing_sheet(mut b, text, path)
     let s = if !cache.entries.is_empty() && cache.entries[0].path == path {
         prepare_reusing(mut b, project, rules, cache.entries[0].state, cache.entries[0].board)
     } else { prepare(mut b, project, rules) }
     let report = scoped_check(s, b, area)
     let core = rows(b, s, report)
     cache.entries.clear()
-    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, rules: move rules,
-        board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
+    cache.entries.push(PreparedDrc { path: move path, text: text.clone(), project: move project, legacy: move legacy, rules: move rules,
+        sheet: move sheet, board: move b, state: move s, reports: [ScopeRows { area, core: move core, skipped: report.skipped.clone() }] })
     cache.preparations += 1
     reply(name, v, mut cache.entries[0], 0)
 }
 
 /// Query a specific successful preparation of this open document. The owner
 /// must discard its token when the document changes. A stale token, a changed
-/// project or rules, or supplied replacement text requires dispatch_live.
+/// project, rules or sheet, or supplied replacement text requires dispatch_live.
 pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
     if cache.entries.is_empty() || token != cache.preparations || v.get_view("text").is_some() { return .None }
     let name = op.replace("kiapi.backplane.v2.", "")
@@ -250,9 +309,9 @@ pub fn dispatch_snapshot(mut cache: DrcCache, token: u64, op: str, v: std.json.V
     if prior.path != path { return .None }
     let base = if path.ends_with(".kicad_pcb") { "${path[0..path.len() - 10]}" } else { path.clone() }
     let project = field(v, "project") ?? (try std.sys.Fs.read_text("$base.kicad_pro")).ok() ?? ""
-    if prior.project != project { return .None }
+    if prior.project != project || prior.legacy != legacy_source(v, base, project) { return .None }
     let rules = field(v, "rules") ?? (try std.sys.Fs.read_text("$base.kicad_dru")).ok() ?? ""
-    if prior.rules != rules { return .None }
+    if prior.rules != rules || prior.sheet != drawing_sheet_source(prior.board, path) { return .None }
     reuse_scope(mut cache, name, v, drc_scope(v))
 }
 

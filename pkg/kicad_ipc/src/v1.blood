@@ -185,6 +185,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let at = if spec.len() == 0 && c.kind.ends_with("Commit") {
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
+    } else if uint(spec, 1) == DOC_SCH {
+        schematic_root_index(mut s, text(spec, 4))
     } else { find_doc(s, uint(spec, 1), text(spec, 4)) }
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
@@ -297,9 +299,9 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 29] = [
+pub const CAPABILITIES: [str; 30] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
-    "schematic-sheets", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
+    "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "v2-drc", "v2-coedit", "v2-transactions", "v2-events", "v2-query", "v2-route", "v2-export",
 ]
@@ -405,7 +407,21 @@ priv fn open_document(mut s: Server, body: [u8]) -> Reply needs { std.sys.Fs, st
         return good("kiapi.common.commands.OpenDocumentResponse", move o)
     }
     if kind != DOC_PCB && kind != DOC_SCH { return refuse(UNIMPLEMENTED, "this server opens boards, schematics and projects") }
-    if find_doc(s, kind, "") is .Some(_) { return refuse(BAD, "a document of this type is already open") }
+    if kind == DOC_SCH {
+        if schematic_root_index(mut s, "") is .Some(root) {
+            if find_sheet_in_hierarchy(s.docs[root], path) is .Some(entry) {
+                let _ = sheet_document(mut s, root, entry.file_path) catch { Failed { why } => return refuse(BAD, why) }
+                let sp_doc = specifier(s.docs[root], 2)
+                put_message(mut sp_doc, 3, encode_sheet_path(entry))
+                put_message(mut o, 1, sp_doc)
+                report_project_lock(mut o, s.docs[root].dir, s.docs[root].project)
+                return good("kiapi.common.commands.OpenDocumentResponse", move o)
+            }
+            return refuse(BAD, "a document of this type is already open")
+        }
+    } else if find_doc(s, kind, "") is .Some(_) {
+        return refuse(BAD, "a document of this type is already open")
+    }
     let d = open_doc(kind, path) catch { Failed { why } => return refuse(BAD, why) }
     put_message(mut o, 1, specifier(d, 2))
     report_project_lock(mut o, d.dir, d.project)
@@ -455,27 +471,25 @@ priv fn revert(mut s: Server, i: u64) -> Reply needs { std.sys.Fs, std.sys.Rando
 
 // ---- commits ----
 
-priv fn begin_commit(mut s: Server, root: u64, i: u64, c: Call) -> Reply needs { std.sys.Random } {
+priv fn begin_commit(mut s: Server, root: u64, i: u64, c: Call) -> Reply needs { std.sys.Fs, std.sys.Random } {
     if s.docs[i].kind != DOC_SCH { return begin(mut s.docs[i], c) }
-    for k in 0..s.docs.len() {
-        if s.docs[k].kind == DOC_SCH && tx_of(s.docs[k], c.actor).is_some() {
+    let scope = hierarchy_doc_indices(s, root)
+    for k in scope {
+        if tx_of(s.docs[k], c.actor).is_some() {
             return refuse(BAD, "the client ${c.client} already has a commit in progress")
         }
     }
     let id = fresh_id()
     let o = std.bytes.Bytes.new()
     put_id(mut o, 1, id)
-    for k in 0..s.docs.len() {
-        if s.docs[k].kind == DOC_SCH {
-            let base = kicad_doc.sequence(s.docs[k].src.doc)
-            s.docs[k].txs.push(Tx { actor: c.actor.clone(), id: id.clone(), base, edits: [] })
-        }
+    for k in scope {
+        let base = kicad_doc.sequence(s.docs[k].src.doc)
+        s.docs[k].txs.push(Tx { actor: c.actor.clone(), id: id.clone(), base, edits: [] })
     }
-    let _ = root
     good("kiapi.common.commands.BeginCommitResponse", move o)
 }
 
-priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply {
+priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     if s.docs[i].kind != DOC_SCH { return end(mut s.docs[i], c, body) }
     let anchor = if tx_of(s.docs[root], c.actor).is_some() { root } else { i }
     let .Some(t0) = tx_of(s.docs[anchor], c.actor) else {
@@ -486,13 +500,15 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
     let action = uint(body, 2)
     if action != 1 && action != 2 { return refuse(BAD, "the commit needs an action: commit or drop") }
 
-    // Detach the matching transaction from every open schematic sheet in the hierarchy.
+    // Detach the matching transaction strictly within root's schematic hierarchy.
+    let scope = hierarchy_doc_indices(s, root)
     let staged: Vec<(u64, Tx)> = []
-    for k in 0..s.docs.len() {
-        if s.docs[k].kind != DOC_SCH { continue }
+    let edited_count: u64 = 0
+    for k in scope {
         if tx_of(s.docs[k], c.actor) is .Some(tk) {
             if s.docs[k].txs[tk].id == id {
                 if s.docs[k].txs.try_remove(tk) is .Some(tx) {
+                    if !tx.edits.is_empty() { edited_count += 1 }
                     staged.push((k, move tx))
                 }
             }
@@ -502,12 +518,13 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
     if action == 1 {
         let label = text(body, 3)
         if label.is_empty() { label = "API commit" }
+        let full_label = if edited_count > 1 { "$label [commit:$id]" } else { label.clone() }
         let committed: Vec<u64> = []
         for entry in staged {
             let k = entry.0
             let tx = entry.1
             if tx.edits.is_empty() { continue }
-            let r = commit(mut s.docs[k], tx.actor, label, tx.edits, tx.base, c.now)
+            let r = commit(mut s.docs[k], tx.actor, full_label, tx.edits, tx.base, c.now)
             if r.status != "OK" {
                 for prev in committed {
                     let _ = kicad_doc.undo_actor(mut s.docs[prev].src.doc, c.actor)
@@ -1173,7 +1190,7 @@ priv fn notices_for(mut s: Server, c: Call, body: [u8]) -> Reply {
 
 /// Undo one agent's change by its journal number. An actor's changes come
 /// back newest first, so an older one waits for those after it.
-priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply {
+priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply needs { std.sys.Fs } {
     let o = std.bytes.Bytes.new()
     let first = s.total - s.journal.len()
     let problem = ""
@@ -1183,12 +1200,27 @@ priv fn undo_change(mut s: Server, i: u64, seq: u64) -> Reply {
         let actor = s.journal[seq - first - 1].actor.clone()
         let at = s.journal[seq - first - 1].seq
         let newest: u64 = 0
-        for g in kicad_doc.inspect(s.docs[i].src.doc, false) { if g.actor == actor { newest = g.seq } }
+        let newest_desc = ""
+        for g in kicad_doc.inspect(s.docs[i].src.doc, false) {
+            if g.actor == actor { newest = g.seq; newest_desc = g.description.clone() }
+        }
         if actor.is_empty() { problem = "change $seq is the person's own" }
         else if newest != at { problem = "$actor made later changes, or this one is already undone" }
         else {
+            let tag = commit_tag(newest_desc)
             let r = kicad_doc.undo_actor(mut s.docs[i].src.doc, actor)
             if r.status != "OK" { problem = why(r) }
+            else if s.docs[i].kind == DOC_SCH && !tag.is_empty() {
+                let scope = hierarchy_doc_indices(s, i)
+                for k in scope {
+                    if k == i { continue }
+                    if newest_actor_desc(s.docs[k].src.doc, actor, false) is .Some(d2) {
+                        if commit_tag(d2) == tag {
+                            let _ = kicad_doc.undo_actor(mut s.docs[k].src.doc, actor)
+                        }
+                    }
+                }
+            }
         }
     }
     put_bool(mut o, 1, problem.is_empty())

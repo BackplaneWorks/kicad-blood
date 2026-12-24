@@ -19,6 +19,9 @@ pub struct BoardOptions {
     pub config: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
+    /// Draws text KiCad would draw from a font that is not here with the letters stored in the
+    /// board, and notes it, where it otherwise fails.
+    pub stored_text: bool = false
 }
 
 priv const NOWHERE: u64 = 18446744073709551615
@@ -198,6 +201,8 @@ pub struct BoardPlot {
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
     embedded: bool
+    /// What is drawn otherwise than KiCad draws it.
+    pub notes: Vec<str>
     dash_ratio: f64
     gap_ratio: f64
     /// The layers, and among them the values and references, the project shows.
@@ -406,7 +411,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
-        embedded: d.flag(0, "embedded_fonts")
+        embedded: d.flag(0, "embedded_fonts"), notes: []
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
     }
     k = 2
@@ -560,12 +565,26 @@ fn BoardPlot.text_place(b: BoardPlot, i: u64, part: u64) -> (P, f64) {
     (at, angle)
 }
 
-// The shapes of a text in an outline font, as the file keeps them.
-fn BoardPlot.glyph_rings(b: BoardPlot, i: u64, f: u64, shown: str) -> Vec<Vec<P>> fails { Unsupported } {
+fn BoardPlot.note(mut b: BoardPlot, what: str) {
+    for n in b.notes { if n == what { return } }
+    b.notes.push(what.clone())
+}
+
+// The shapes of a text in an outline font, as the file keeps them, or nothing when the stroke
+// font has to do.
+fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str) -> Option<Vec<Vec<P>>> fails { Unsupported } {
     let saved = b.d.kid(i, "render_cache")
     // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
     let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
-    if b.embedded || !b.faces.contains(key) { fail Unsupported { what: "text in a font that is not here" } }
+    if b.embedded || !b.faces.contains(key) {
+        if !b.o.stored_text { fail Unsupported { what: "text in a font that is not here" } }
+        let face = b.d.string(f, "face")
+        if saved == NOWHERE || b.d.word(saved, 0) != shown {
+            b.note("font '$face' is not installed and the board does not hold its letters: drawn in KiCad's stroke font")
+            return .None
+        }
+        b.note("font '$face' is not installed: drawn with the letters stored in the board, where KiCad picks another font")
+    }
     if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
     if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
     let out: Vec<Vec<P>> = []
@@ -577,7 +596,7 @@ fn BoardPlot.glyph_rings(b: BoardPlot, i: u64, f: u64, shown: str) -> Vec<Vec<P>
         }
         k = b.d.n[k].after
     }
-    out
+    .Some(out)
 }
 
 // Draws the text of `i`, which reads `raw` and belongs to part `part`.
@@ -585,15 +604,20 @@ fn BoardPlot.draw_text(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: 
     let shown = b.fill(raw, part, layer, 0)?
     if shown.is_empty() { return }
     let mark = b.d.arg(b.d.kid(i, "layer"), 1)
-    if mark != NOWHERE { fail Unsupported { what: "knockout text" } }
+    if mark != NOWHERE {
+        c.pen.color = b.theme.of(layer)
+        for one in b.knocked_out(i, raw, part, layer)?.polys { c.chain(one[0].clone(), true, 0) }
+        return
+    }
     let (at, angle) = b.text_place(i, part)
     let f = b.d.kid(b.d.kid(i, "effects"), "font")
     let color = b.theme.of(layer)
     if b.d.kid(f, "face") != NOWHERE {
-        let rings = b.glyph_rings(i, f, shown)?
-        c.pen.color = color
-        for r in rings { c.chain(r.clone(), true, 0) }
-        return
+        if b.glyph_rings(i, f, shown)? is .Some(rings) {
+            c.pen.color = color
+            for r in rings { c.chain(r.clone(), true, 0) }
+            return
+        }
     }
     let (t, pen) = b.label(i, shown, at, angle)?
     if t.text.contains("\n") { spread(mut c, t, color, pen) } else { c.text(t, color, pen) }
@@ -616,6 +640,15 @@ fn BoardPlot.label(b: BoardPlot, i: u64, shown: str, at: P, angle: f64) -> (Labe
     }
     let pen = text_pen(b.stored_pen(f), w, h, bold, 0)
     (t, pen)
+}
+
+// The pen a text is drawn with.
+fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    let size = b.d.kid(f, "size")
+    let h = if size == NOWHERE { 1000000 } else { b.d.size(size, 0) }
+    let w = if size == NOWHERE { 1000000 } else { b.d.size(size, 1) }
+    text_pen(b.stored_pen(f), w, h, b.d.flag(f, "bold"), 0)
 }
 
 // The pen a font asks for, nothing when it leaves that to the size of the text.
@@ -747,20 +780,27 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         }
         if part != NOWHERE { for k in 0..pts.len() { pts[k] = b.parts[part].world(pts[k]) } }
         if pts.len() < 2 { return }
-        if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
+        // A ring of the board itself that repeats its first point has a side of no length more.
+        let twice = pts.len() > 2 && is_at(pts[0], pts[pts.len() - 1])
+        if width > 0 && b.o.pdf && twice && part == NOWHERE && !b.d.curved(i) {
+            let sides: Vec<P> = []
+            for k in 0..pts.len() {
+                sides.push(pts[k])
+                sides.push(pts[(k + 1) % pts.len()])
+            }
+            c.trace(move sides, false, width)
+        } else if width > 0 { if b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, false), false, width) } else { c.chain(pts.clone(), false, width) } }
         if solid {
-            // The union that readies a filling leaves it turning the positive way.
-            let ring = ring_of(pts)
-            let one = pcbnew.polygon.boolean([ring.clone()], [], .Union)
-            let known: Set<pcbnew.polygon.Point> = Set.new()
-            for p in ring { let _ = known.insert(p) }
-            let whole: Vec<P> = []
-            for p in ring { whole.push(P { x: p.x, y: p.y }) }
-            let left: u64 = 0
-            for r in one { for p in r { if known.contains(p) { left += 1 } else { fail Unsupported { what: "polygon that crosses itself" } } } }
-            if one.len() == 1 && left <= known.len() {
-                if form == "poly" && b.o.pdf && b.d.curved(i) { c.trace(b.stepped(i, part, turns_back(pts)), true, 0) } else { c.chain(whole, true, 0) }
-            } else if one.len() > 0 { fail Unsupported { what: "polygon in several parts" } }
+            let whole = PolySet.new()
+            whole.add(pts)
+            whole = (move whole).fractured()
+            // One polygon with all its corners keeps its arcs.
+            if b.o.pdf && form == "poly" && b.d.curved(i) && whole.polys.len() == 1 {
+                let known: Set<(i64, i64)> = Set.new()
+                for p in pts { let _ = known.insert((p.x, p.y)) }
+                for p in whole.polys[0][0] { if !known.contains((p.x, p.y)) { fail Unsupported { what: "polygon that crosses itself" } } }
+                c.trace(b.stepped(i, part, twice_area(pts) < 0), true, 0)
+            } else { for one in whole.polys { c.chain(one[0].clone(), true, 0) } }
         }
     }
 }
@@ -935,13 +975,22 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     let ratio = b.d.real(b.d.kid(i, "roundrect_rratio"), 0)
     let corner = b.d.kid(i, "chamfer")
     let none: [bool; 4] = [false, false, false, false]
-    if form == "roundrect" && corner != NOWHERE && b.d.real(b.d.kid(i, "chamfer_ratio"), 0) > 0.0 {
-        if more.x > 0 { fail Unsupported { what: "grown chamfered pad" } }
+    if form == "roundrect" && corner != NOWHERE {
         let cut: [bool; 4] = [
             b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")
         ]
         let least = low(full.x, full.y).to_f64()
         let length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        if more.x > 0 {
+            // Grown as a polygon, unless the two ways differ.
+            let same_way = more.x == more.y
+            let s = if same_way { size } else { full }
+            let short = low(s.x, s.y).to_f64()
+            let one = PolySet.new()
+            one.add(soft_box(zero, s.x, s.y, 0.0, near(short * ratio), cut, high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * short)), b.error))
+            b.flash_polys(mut c, b.dummy_pad(i, one, if same_way { more.x } else { 0 }, zero), pos, angle)
+            return
+        }
         flash(mut c, soft_box(pos, full.x, full.y, angle, near(least * ratio), cut, length, b.error))
     } else if form == "roundrect" && ratio > 0.0 || form == "rect" && more.x > 0 {
         let radius = if form == "rect" { more.x } else if more.x == more.y { high(0, near(small * ratio) + more.x) } else {
@@ -953,7 +1002,14 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
         let hy = full.y / 2
         flash(mut c, turned([P { x: -hx, y: hy }, P { x: -hx, y: -hy }, P { x: hx, y: -hy }, P { x: hx, y: hy }], pos, angle))
     } else if form == "trapezoid" {
-        if more.x != 0 { fail Unsupported { what: "grown trapezoid pad" } }
+        if more.x != 0 {
+            let d = b.d.spot(i, "rect_delta")
+            let (x, y, p, q) = (size.x / 2, size.y / 2, d.x / 2, d.y / 2)
+            let one = PolySet.new()
+            one.add([P { x: -x - q, y: y + p }, P { x: x + q, y: y - p }, P { x: x - q, y: -y + p }, P { x: -x + q, y: -y - p }])
+            b.flash_polys(mut c, b.dummy_pad(i, one, more.x, zero), pos, angle)
+            return
+        }
         let hx = half_of(size.x)
         let hy = half_of(size.y)
         let t = b.d.spot(i, "rect_delta")
@@ -964,8 +1020,9 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
             P { x: -hx - ty, y: hy + tx }, P { x: hx + ty, y: hy - tx }, P { x: hx - ty, y: -hy + tx }, P { x: -hx + ty, y: -hy - tx }
         ], pos, angle))
     } else if form == "custom" {
-        if more.x != 0 { fail Unsupported { what: "grown custom pad" } }
-        for ring in b.custom(i, size)? { flash(mut c, turned(ring, pos, angle)) }
+        let one = b.custom_polys(i, size, true)?
+        let anchor = if more.x < 0 { P { x: high(0, full.x), y: high(0, full.y) } } else { size }
+        b.flash_polys(mut c, b.dummy_pad(i, one, more.x, anchor), pos, angle)
     } else { fail Unsupported { what: "pad shape $form" } }
 }
 
@@ -974,6 +1031,8 @@ fn turned(pts: [P], at: P, angle: f64) -> Vec<P> {
     for p in pts { out.push(plus(at, spin_about(p, P { x: 0, y: 0 }, angle))) }
     out
 }
+
+fn BoardPlot.flash_polys(b: BoardPlot, mut c: Canvas, s: PolySet, pos: P, angle: f64) { for one in s.polys { flash(mut c, turned(one[0], pos, angle)) } }
 
 fn flash(mut c: Canvas, move pts: Vec<P>) {
     pts.push(pts[0])
@@ -992,82 +1051,6 @@ fn flash_oval(mut c: Canvas, at: P, size: P, angle: f64) {
     let half = (h - w) / 2
     let zero = P { x: 0, y: 0 }
     c.segment(plus(at, spin_about(P { x: 0, y: -half }, zero, a)), plus(at, spin_about(P { x: 0, y: half }, zero, a)), w)
-}
-
-// The copper of a custom pad, before it is turned: its anchor joined with its drawings.
-fn BoardPlot.custom(b: BoardPlot, i: u64, size: P) -> Vec<Vec<P>> fails { Unsupported } {
-    let zero = P { x: 0, y: 0 }
-    let base: Vec<P> = if b.d.string(b.d.kid(i, "options"), "anchor") == "rect" {
-        let x = -(size.x / 2)
-        let y = -(size.y / 2)
-        [P { x, y }, P { x: x + size.x, y }, P { x: x + size.x, y: y + size.y }, P { x, y: y + size.y }]
-    } else { circle_polygon(zero, size.x / 2, b.error, 0) }
-    let more: Vec<Vec<pcbnew.polygon.Point>> = []
-    let list = b.d.kid(i, "primitives")
-    if list == NOWHERE { return [base] }
-    let j = list + 2
-    while j < b.d.n[list].after {
-        let now = j
-        j = b.d.n[j].after
-        if !b.d.n[now].list { continue }
-        let kind = b.d.name(now).to_owned()
-        if kind == "gr_bbox" || kind == "gr_vector" { continue }
-        let width = b.d.length(now, "width")
-        let fill = b.d.word(b.d.kid(now, "fill"), 0)
-        let solid = fill == "yes" || fill == "solid" || fill.is_empty() && (kind == "gr_poly" || width == 0)
-        if kind == "gr_poly" && solid {
-            let ring = ring_of(b.d.outline(now))
-            if width / 2 > 0 {
-                let from: Vec<P> = []
-                for p in ring { if from.is_empty() || !is_at(from[from.len() - 1], P { x: p.x, y: p.y }) { from.push(P { x: p.x, y: p.y }) } }
-                let grown: Vec<pcbnew.polygon.Point> = []
-                for p in swell(from, width / 2, b.error) { grown.push(pcbnew.polygon.point(p.x, p.y)) }
-                more.push(grown)
-            } else { more.push(ring) }
-        } else if kind == "gr_line" {
-            more.push(ring_of(oval_polygon(b.d.spot(now, "start"), b.d.spot(now, "end"), width, b.error)))
-        } else if kind == "gr_circle" && solid {
-            let o = b.d.spot(now, "center")
-            more.push(ring_of(circle_polygon(o, high(1, near(distance(o, b.d.spot(now, "end")))) + width / 2, b.error, 0)))
-        } else if kind == "gr_rect" && solid && width == 0 && b.d.length(now, "radius") == 0 {
-            let a = b.d.spot(now, "start")
-            let e = b.d.spot(now, "end")
-            more.push(ring_of([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }]))
-        } else { fail Unsupported { what: "$kind in a pad" } }
-    }
-    if more.is_empty() { return [base] }
-    let out: Vec<Vec<P>> = []
-    for joined in pcbnew.polygon.boolean([ring_of(base)], more, .Union) {
-        let r: Vec<pcbnew.polygon.Point> = []
-        for q in joined { if r.is_empty() || r[r.len() - 1] != q { r.push(q) } }
-        if pcbnew.polygon.area2([r.clone()]) < 0 { fail Unsupported { what: "hole in a pad" } }
-        let pts: Vec<P> = []
-        let n = r.len()
-        for k in 0..n {
-            // The union drops the points its straight sides do not need.
-            let u = r[(k + n - 1) % n]
-            let v = r[(k + 1) % n]
-            if (r[k].x - u.x) * (v.y - r[k].y) != (r[k].y - u.y) * (v.x - r[k].x) { pts.push(P { x: r[k].x, y: r[k].y }) }
-        }
-        out.push(pts)
-    }
-    out
-}
-
-// A ring for the polygon union: turning the positive way, without its first point repeated.
-fn turns_back(pts: [P]) -> bool {
-    let r: Vec<pcbnew.polygon.Point> = []
-    for p in pts { r.push(pcbnew.polygon.point(p.x, p.y)) }
-    pcbnew.polygon.area2([r]) < 0
-}
-
-fn ring_of(pts: [P]) -> Vec<pcbnew.polygon.Point> {
-    let r: Vec<pcbnew.polygon.Point> = []
-    let n = pts.len()
-    if n > 1 && is_at(pts[0], pts[n - 1]) { n -= 1 }
-    for i in 0..n { r.push(pcbnew.polygon.point(pts[i].x, pts[i].y)) }
-    if pcbnew.polygon.area2([r.clone()]) < 0 { r.reverse() }
-    r
 }
 
 fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {

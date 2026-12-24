@@ -235,7 +235,49 @@ priv fn run_v2(mut s: Server, c: Call, body: [u8], mut again: u64) -> Reply need
     if rpc == "Export" { return export(s.docs[i], c, v) }
     if rpc == "RenderReviewView" { return review_render(s.docs[i], c, v) }
     if rpc.ends_with("ReviewFocus") { return review_focus(mut s.docs[i], c, rpc, v, mut again) }
+    if (rpc == "UndoActor" || rpc == "RedoActor") && s.docs[i].kind == DOC_SCH {
+        return sch_undo_redo(mut s, i, c, rpc == "RedoActor")
+    }
     co_edit(mut s.docs[i], c, rpc, v, mut again)
+}
+
+priv fn sch_undo_redo(mut s: Server, root: u64, c: Call, redo: bool) -> Reply needs { std.sys.Fs } {
+    let scope = hierarchy_doc_indices(s, root)
+    let anchor: Option<(u64, str)> = .None
+    if newest_actor_desc(s.docs[root].src.doc, c.actor, redo) is .Some(desc) {
+        anchor = .Some((root, desc))
+    } else {
+        for k in scope {
+            if k == root { continue }
+            if newest_actor_desc(s.docs[k].src.doc, c.actor, redo) is .Some(desc) {
+                anchor = .Some((k, desc))
+                break
+            }
+        }
+    }
+    let .Some((ak, adesc)) = anchor else {
+        let o = if redo { kicad_doc.redo_actor(mut s.docs[root].src.doc, c.actor) } else { kicad_doc.undo_actor(mut s.docs[root].src.doc, c.actor) }
+        return answer(c, result_json(s.docs[root], [], o))
+    }
+    let tag = commit_tag(adesc)
+    if tag.is_empty() {
+        let o = if redo { kicad_doc.redo_actor(mut s.docs[ak].src.doc, c.actor) } else { kicad_doc.undo_actor(mut s.docs[ak].src.doc, c.actor) }
+        return answer(c, result_json(s.docs[ak], [], o))
+    }
+    // Multi-sheet commit: undo/redo every sheet in root's hierarchy sharing this commit tag.
+    let total_changed: u64 = 0
+    let last_seq: u64 = kicad_doc.sequence(s.docs[root].src.doc)
+    for k in scope {
+        if newest_actor_desc(s.docs[k].src.doc, c.actor, redo) is .Some(d2) {
+            if commit_tag(d2) == tag {
+                let o = if redo { kicad_doc.redo_actor(mut s.docs[k].src.doc, c.actor) } else { kicad_doc.undo_actor(mut s.docs[k].src.doc, c.actor) }
+                if o.status != "OK" { return answer(c, result_json(s.docs[k], [], o)) }
+                total_changed += o.changed
+                last_seq = o.seq
+            }
+        }
+    }
+    answer(c, std.json.encode(Result2 { status: "OK", seq: last_seq, changed: total_changed, conflict: .None }))
 }
 
 priv fn describe_v2(c: Call) -> Reply {

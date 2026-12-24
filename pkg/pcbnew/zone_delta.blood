@@ -109,19 +109,43 @@ pub fn prepare(doc: kicad_doc.Document, actor_id: str, base_seq: u64,
     if kicad_doc.sequence(doc) != base_seq || replacements.is_empty() { return .None }
     let info = Scope { actor_id: actor_id.clone(), base_seq, touched_uuids: [], touched_nets: [], dirty_bbox: [] }
     let edits: Vec<kicad_doc.Edit> = []
+    let uuid_slot: Map<str, u64> = Map.new()
+    let seen_pairs: Set<str> = Set.new()
+    let texts: Vec<str> = []
+    let boxes: Vec<kicad_geom.Box> = []
     for change in replacements {
-        if info.touched_uuids.contains(change.uuid) { return .None }
-        let .Some(text) = source(doc, change.uuid) else { return .None }
-        let row = pcbnew.zone_io.single(text, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
-        let next = pcbnew.zone_io.patch(text, change.uuid, change.layer, change.pours) catch {
-            kicad_sexpr.Bad { .. } => { return .None }
+        let pair_key = "${change.uuid}|${change.layer}"
+        if seen_pairs.contains(pair_key) { return .None }
+        let _ = seen_pairs.insert(move pair_key)
+        if uuid_slot.lookup(change.uuid) is .Some(slot) {
+            let cur = texts[slot]
+            let row = pcbnew.zone_io.single(cur, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
+            let next = pcbnew.zone_io.patch(cur, change.uuid, change.layer, change.pours) catch {
+                kicad_sexpr.Bad { .. } => { return .None }
+            }
+            let area = influence(row, change.pours)
+            texts[slot] = move next
+            boxes[slot] = kicad_geom.merge(boxes[slot], area)
+        } else {
+            let .Some(text) = source(doc, change.uuid) else { return .None }
+            let row = pcbnew.zone_io.single(text, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
+            let next = pcbnew.zone_io.patch(text, change.uuid, change.layer, change.pours) catch {
+                kicad_sexpr.Bad { .. } => { return .None }
+            }
+            let area = influence(row, change.pours)
+            let slot = info.touched_uuids.len()
+            uuid_slot.insert(change.uuid.clone(), slot)
+            info.touched_uuids.push(change.uuid.clone())
+            info.touched_nets.push(row.net.clone())
+            texts.push(move next)
+            boxes.push(area)
         }
-        let area = influence(row, change.pours)
-        info.touched_uuids.push(change.uuid.clone())
-        info.touched_nets.push(row.net.clone())
+    }
+    for i in 0..info.touched_uuids.len() {
+        let area = boxes[i]
         // A zone UUID may span several layers. Protect its full stack.
         info.dirty_bbox.push(kicad_doc.Region { x1: area.lo.x, y1: area.lo.y, x2: area.hi.x, y2: area.hi.y, layers: 0 })
-        edits.push(kicad_doc.raw(change.uuid, next))
+        edits.push(kicad_doc.raw(info.touched_uuids[i], texts[i]))
     }
     .Some(Delta { scope: move info, edits: move edits })
 }

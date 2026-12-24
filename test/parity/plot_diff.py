@@ -324,7 +324,7 @@ def compare(name, ref, got, work):
         x, y = pdf_shapes(ref), pdf_shapes(got)
     for title, only in (("missing", x - y), ("extra", y - x)):
         for item, n in list(only.items())[:LIMIT]:
-            notes.append(f"{name}: {title} x{n}: {item[:400]}")
+            notes.append(f"{name}: {title} x{n}: {item[:20000 if LIMIT > 2 else 400]}")
     notes += [f"[{n}, by drawing order]" for n in small] if x == y else small
     return sum((x & y).values()), sum(x.values()), sum((y - x).values()), pixels, notes
 
@@ -342,6 +342,8 @@ def run(cli, case, board, work):
     if a.returncode:
         return board, case, 0, 0, 0, 0, [f"kicad-cli failed: {a.stderr or a.stdout}"], False
     notes = [f"exit {b.returncode}: {b.stderr[-400:]}"] if b.returncode else []
+    # Drawn otherwise than KiCad on purpose, and said so: no match, whatever the shapes say.
+    notes += [f"not drawn natively: {n[9:]}" for n in b.stderr.splitlines() if n.startswith("warning: ")]
     files = sorted(p.name for p in ref.iterdir())
     for extra in sorted({p.name for p in got.iterdir()} - set(files)):
         notes.append(f"unexpected file {extra}")

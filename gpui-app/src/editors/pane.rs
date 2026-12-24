@@ -32,6 +32,12 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/cross_probe.rs"]
+mod cross_probe;
+mod find;
+mod replace;
+#[path = "pane/plan.rs"]
+mod plan;
 #[path = "pane/review_ipc.rs"]
 mod review_ipc;
 #[path = "tool_options.rs"]
@@ -88,6 +94,9 @@ struct Sheet {
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
+    /// The routing plan beside the board, and what of the board it was last checked against.
+    plan: crate::plan::PlanFile,
+    planned: Option<plan::Planned>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -251,7 +260,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
+        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -569,10 +578,18 @@ enum Ask {
     Text,
     Part,
     SaveAs,
+    Find,
+    /// All the text there is to replace in.
+    Replace(Vec<replace::Line>),
+    With { old: String, lines: Vec<replace::Line> },
     /// The item's editable properties, and which one is showing. Tab moves on.
     Property { id: u64, fields: Vec<(String, String)>, index: usize },
     /// A setting of the tool in hand.
     Option(Opt),
+    /// What a corridor or plane just drawn is for, and a note on the routing plan.
+    PlanNets { layer: String, path: Vec<XY> },
+    PlanNet { layer: String, outline: Vec<XY> },
+    PlanNote { layer: String, at: XY, target: String },
 }
 struct Prompt {
     ask: Ask,
@@ -586,11 +603,23 @@ struct Prompt {
 }
 impl Prompt {
     fn matches(&self) -> Vec<&String> {
+        match &self.ask {
+            Ask::Find if self.typed => return find::ranked(&self.choices, &self.value),
+            Ask::Replace(lines) => {
+                let old = self.value.trim();
+                return lines.iter().zip(&self.choices).filter(|(l, _)| l.text.contains(old)).map(|(_, c)| c).collect();
+            }
+            Ask::With { .. } => return self.choices.iter().collect(),
+            _ => {}
+        }
         let want = if self.typed { self.value.trim().to_lowercase() } else { String::new() };
         self.choices.iter().filter(|c| c.to_lowercase().contains(&want)).collect()
     }
     /// The choice Enter takes. Emptied, it means none at all.
     fn choice(&self) -> Option<usize> {
+        if matches!(self.ask, Ask::Replace(_) | Ask::With { .. }) {
+            return None;
+        }
         let value = self.value.trim();
         let found = self.matches();
         self.at.filter(|&i| i < found.len()).or_else(|| found.iter().position(|c| *c == value)).or_else(|| {
@@ -602,6 +631,13 @@ impl Prompt {
     fn answer(&self) -> String {
         self.choice().map_or_else(|| self.value.trim().to_string(), |i| self.matches()[i].clone())
     }
+    /// What would become of each text, as the new one is typed.
+    fn preview(&mut self) {
+        if let Ask::With { old, lines } = &self.ask {
+            let new = self.value.trim();
+            self.choices = lines.iter().map(|l| l.changed(old, new)).collect();
+        }
+    }
     fn step(&mut self, by: isize) {
         let n = self.matches().len() as isize;
         if n > 0 {
@@ -611,13 +647,26 @@ impl Prompt {
     }
 }
 
-/// An agent's open transaction. It can be rolled back whole, whatever others did meanwhile,
-/// because undo is kept per actor.
+/// A staged schematic edit belongs to a file and an instance, regardless of
+/// which sheet is visible when EndCommit arrives.
+struct PendingEdit {
+    path: PathBuf,
+    instance: Option<(String, String)>,
+    revision: u64,
+    edit: Edit,
+}
+
 struct Transaction {
     actor: String,
     mode: EditorMode,
     edits: usize,
+    pending: Vec<PendingEdit>,
 }
+
+// Keep 360 logical pixels for the drawing after the 44 px rail. The
+// inspector takes 248 px and the hierarchy another 216 px when docked.
+const INSPECTOR_WIDTH: f32 = 44. + 360. + 248.;
+const TREE_WIDTH: f32 = INSPECTOR_WIDTH + 216.;
 
 pub struct KicadBloodPane {
     options: Options,
@@ -633,8 +682,14 @@ pub struct KicadBloodPane {
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
+    watching_plan: bool,
+    /// What the mouse is doing to the routing plan.
+    plan_hand: Option<plan::Hand>,
+    /// Where the mouse last was on the canvas, for a note.
+    plan_at: XY,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
+    found: find::Found,
     ipc: IpcBridge,
     transactions: HashMap<u64, Transaction>,
     transaction_count: u64,
@@ -661,6 +716,9 @@ pub struct KicadBloodPane {
     launching: bool,
     /// Where the canvas was last laid out, in the window.
     canvas_frame: Rc<Cell<Option<Rect>>>,
+    pane_width: Rc<Cell<f32>>,
+    compact_tree: bool,
+    compact_inspector: bool,
     /// Multi-sheet schematic hierarchy navigation state.
     hierarchy: HierarchyNavState,
     /// Searchable Place Symbol / Place Power library browser modal.
@@ -831,8 +889,12 @@ impl KicadBloodPane {
             libraries: HashMap::new(),
             project,
             refocus: false,
+            watching_plan: false,
+            plan_hand: None,
+            plan_at: [0.; 2],
             viewer: None,
             prompt: None,
+            found: Default::default(),
             ipc,
             transactions: HashMap::new(),
             transaction_count: 0,
@@ -850,6 +912,9 @@ impl KicadBloodPane {
             opening: None,
             launching: false,
             canvas_frame: Default::default(),
+            pane_width: Default::default(),
+            compact_tree: false,
+            compact_inspector: false,
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
@@ -1128,7 +1193,16 @@ impl KicadBloodPane {
                                     if already_in_tree {
                                         this.hierarchy.sync_open_file(&sch_path);
                                     } else {
-                                        let _ = this.hierarchy.load_root(&sch_path);
+                                        // A sheet opened by itself still belongs to its schematic.
+                                        let root = std::fs::read_to_string(&sch_path).map_err(|e| e.to_string());
+                                        let root = root.and_then(|t| crate::engine::root_sheet(&sch_path, &t));
+                                        if root.is_ok_and(|r| this.hierarchy.load_root(&r).is_ok())
+                                            && this.hierarchy.tree.as_ref().is_some_and(|t| !t.find_by_file(&sch_path).is_empty())
+                                        {
+                                            this.hierarchy.sync_open_file(&sch_path);
+                                        } else {
+                                            let _ = this.hierarchy.load_root(&sch_path);
+                                        }
                                     }
                                 }
                             }
@@ -1153,6 +1227,9 @@ impl KicadBloodPane {
                 }
                 if !errors.is_empty() {
                     this.message = Some(errors.join("; "));
+                }
+                if last == Some(EditorMode::Pcb) {
+                    this.announce_plan();
                 }
                 if let Some(reply) = reply {
                     if errors.is_empty() {
@@ -1401,8 +1478,23 @@ impl KicadBloodPane {
             });
         }
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+        let _turn = sheet.doc.turn()?;
         let (ids, area) = sheet.reach(edit);
         sheet.shared.allows(actor, &ids, area)?;
+        if mode == EditorMode::Schematic && let Some(id) = tx {
+            if matches!(edit, Edit::Annotate | Edit::UpdateFromSchematic { .. }) {
+                return Err("Run project-wide operations outside the sheet transaction".into());
+            }
+            let transaction = self.transactions.get_mut(&id).ok_or("No such transaction")?;
+            transaction.pending.push(PendingEdit {
+                path: sheet.doc.path().to_owned(),
+                instance: self.hierarchy.active_instance(),
+                revision: sheet.doc.revision(),
+                edit: edit.clone(),
+            });
+            transaction.edits += 1;
+            return Ok(ids);
+        }
         let made = sheet.doc.apply_actor(actor, edit)?;
         sheet.shared.record(actor, op_name(edit), made.clone());
         if let Some(tx) = tx.and_then(|id| self.transactions.get_mut(&id)) {
@@ -1490,6 +1582,9 @@ impl KicadBloodPane {
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let mode = self.mode();
+        if mode == EditorMode::Pcb {
+            self.show_plan();
+        }
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
@@ -1922,6 +2017,8 @@ impl KicadBloodPane {
         let choices = match &ask {
             Ask::Property { fields, index, .. } => self.choices(&fields[*index].0),
             Ask::Option(o) => self.choices(o.label()),
+            Ask::PlanNets { .. } => self.plan_groups().into_iter().map(|g| g.0).chain(self.choices("Net")).collect(),
+            Ask::PlanNet { .. } => self.choices("Net"),
             _ => vec![],
         };
         self.prompt = Some(Prompt { ask, value: value.into(), choices, typed: false, at: None });
@@ -1971,8 +2068,8 @@ impl KicadBloodPane {
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
-        let (value, ask) = (prompt.answer(), prompt.ask);
-        if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_)) {
+        let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
+        if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_) | Ask::With { .. }) {
             return;
         }
         let place = if self.mode() == EditorMode::Schematic { Mode::PlaceSymbol } else { Mode::PlaceFootprint };
@@ -1981,6 +2078,19 @@ impl KicadBloodPane {
             Ask::Text => Mode::Text(value),
             Ask::Part => place(value),
             Ask::Option(option) => return self.set_option(&option, &value),
+            Ask::Replace(lines) => {
+                let result = self.ask_with(value, lines);
+                return self.say(result);
+            }
+            Ask::With { old, .. } => {
+                let result = self.replace(&old, &value);
+                return self.say(result);
+            }
+            Ask::Find => {
+                let result = self.find(typed, value, cx);
+                return self.say(result);
+            }
+            Ask::PlanNets { .. } | Ask::PlanNet { .. } | Ask::PlanNote { .. } => return self.plan_answer(ask, value),
             Ask::SaveAs => {
                 let result = self.save_as(self.mode(), PathBuf::from(value));
                 return self.say(result);
@@ -2003,7 +2113,12 @@ impl KicadBloodPane {
         if path.exists() && path != sheet.doc.path() {
             return Err(format!("{} exists; choose another name", path.display()));
         }
+        let plan = sheet.doc.path().with_extension("kicad_plan");
         sheet.doc.save_as(&path)?;
+        let beside = path.with_extension("kicad_plan");
+        if mode == EditorMode::Pcb && plan.is_file() && !beside.exists() {
+            std::fs::copy(&plan, &beside).map_err(|e| format!("Saved, but not its routing plan: {e}"))?;
+        }
         if mode == self.mode() {
             self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         }
@@ -2113,6 +2228,9 @@ impl KicadBloodPane {
             && cmd && !m.shift && !m.alt && k.key == "n" {
             return self.new_footprint(cx);
         }
+        if !m.alt && self.plan_key(&k.key, cmd, m.shift, cx) {
+            return;
+        }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
@@ -2137,6 +2255,7 @@ impl KicadBloodPane {
             "backspace" => {
                 prompt.value.pop();
                 (prompt.typed, prompt.at) = (true, None);
+                prompt.preview();
             }
             "down" => prompt.step(1),
             "up" => prompt.step(-1),
@@ -2178,6 +2297,7 @@ impl KicadBloodPane {
                     }
                     prompt.value.push_str(&typed);
                     (prompt.typed, prompt.at) = (true, None);
+                    prompt.preview();
                 }
             }
         }
@@ -2278,6 +2398,12 @@ impl KicadBloodPane {
                 }
             }
             UpdatePcb => self.open_update_pcb_dialog(),
+            PlanView => self.plan_action(UiAction::TogglePlanView, cx),
+            Find => self.open_find()?,
+            FindNext => self.find_next(cx)?,
+            Replace => self.open_replace()?,
+            PlanCorridor => self.plan_action(UiAction::DrawPlan { plane: false }, cx),
+            PlanPlane => self.plan_action(UiAction::DrawPlan { plane: true }, cx),
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
@@ -2451,7 +2577,7 @@ impl KicadBloodPane {
                         return;
                     }
                     "sch.hierarchy" => {
-                        self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+                        self.toggle_tree();
                         cx.notify();
                         return;
                     }
@@ -2480,6 +2606,11 @@ impl KicadBloodPane {
                     Ok(()) => format!("{} theme", preset.label()),
                     Err(why) => format!("{} theme, for now only: {why}", preset.label()),
                 });
+                return;
+            }
+            UiAction::CrossProbe => {
+                self.cross_probe(cx);
+                cx.notify();
                 return;
             }
             UiAction::OpenBoardSetup => {
@@ -2544,6 +2675,8 @@ impl KicadBloodPane {
             | UiAction::CycleReviewDim
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
+            UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) | UiAction::DrawPlan { .. } | UiAction::AddPlanNote
+            | UiAction::StepPlan { .. } => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -2556,6 +2689,7 @@ impl KicadBloodPane {
                 if matches!(action, UiAction::TogglePanel(ui::PanelId::NetInspector)) {
                     self.inspect_nets();
                 }
+                self.watch_plan(cx);
                 if matches!(action, UiAction::ToggleObjectVisibility(_)) {
                     let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
                     if let Ok(sheet) = self.sheet() {
@@ -2638,11 +2772,15 @@ impl KicadBloodPane {
             return;
         }
         let _turn = self.my_turn();
-        let Ok((sheet, filter)) = self.picked() else { return };
+        let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
+        if self.click_plan(raw, at, mods.shift, e.click_count) {
+            return self.sync();
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
         let error = pick.error;
@@ -2665,6 +2803,11 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let threshold = 4. / sheet.view.px_per_mm();
+        if self.drag_plan(raw, at, threshold, e.pressed_button == Some(MouseButton::Left)) {
+            self.sync();
+            return cx.notify();
+        }
+        let Ok(sheet) = self.sheet() else { return };
         sheet.tools.moved(at, threshold);
         if sheet.tools.guided() {
             if let Ok((sheet, filter)) = self.picked() {
@@ -2679,6 +2822,10 @@ impl KicadBloodPane {
         cx.notify();
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drop_plan() {
+            self.sync();
+            return cx.notify();
+        }
         let _turn = self.my_turn();
         let Ok((sheet, filter)) = self.picked() else { return };
         let raw = sheet.view.pointer(e.position);
@@ -2772,6 +2919,63 @@ impl KicadBloodPane {
             Err(e) => request.reply_err(e),
         }
     }
+    /// Hold the same reentrant turn as the native IPC bridge across all sheets.
+    /// A person may have edited a sheet or taken a lease since staging.
+    fn commit_sheets(&mut self, tx: &Transaction) -> Result<(), String> {
+        if tx.pending.is_empty() {
+            return Ok(());
+        }
+        let _turn = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Schematic closed")?.doc.turn()?;
+        let mut sheets: HashMap<_, _> = self.open_schematics()
+            .map(|s| (s.doc.path().to_owned(), s)).collect();
+        for p in &tx.pending {
+            let sheet = sheets.get_mut(&p.path).ok_or("A transaction sheet was closed")?;
+            let _guard = sheet.doc.turn()?;
+            if sheet.doc.revision() != p.revision || sheet.doc.written_elsewhere() {
+                return Err(format!("{} changed during the transaction", p.path.display()));
+            }
+            let (ids, area) = sheet.reach(&p.edit);
+            sheet.shared.allows(&tx.actor, &ids, area)?;
+        }
+        let mut applied = Vec::new();
+        let result = (|| -> Result<(), String> {
+            for p in &tx.pending {
+                let sheet = sheets.get_mut(&p.path).unwrap();
+                if let Some((project, instance)) = &p.instance {
+                    sheet.doc.show_copy(project, instance)?;
+                }
+                let before = sheet.doc.revision();
+                let made = sheet.doc.apply_actor(&tx.actor, &p.edit)?;
+                // A no-op created no history entry. Undoing it would pop an earlier edit.
+                if sheet.doc.revision() != before {
+                    applied.push((p, made));
+                }
+            }
+            Ok(())
+        })();
+        let mut failures = Vec::new();
+        if let Err(reason) = result {
+            failures.push(reason);
+            for (p, _) in applied.iter().rev() {
+                if let Err(e) = sheets.get_mut(&p.path).unwrap().doc.undo_actor(&tx.actor) {
+                    failures.push(format!("Rollback failed on {}: {e}", p.path.display()));
+                }
+            }
+        } else {
+            for (p, made) in applied {
+                let sheet = sheets.get_mut(&p.path).unwrap();
+                let area = sheet.reach(&p.edit).1;
+                sheet.shared.record(&tx.actor, op_name(&p.edit), made);
+                sheet.shared.mark(&tx.actor, area);
+            }
+        }
+        for path in tx.pending.iter().map(|p| &p.path).collect::<HashSet<_>>() {
+            if let Err(e) = sheets.get_mut(path).unwrap().refresh() {
+                failures.push(format!("Refresh failed on {}: {e}", path.display()));
+            }
+        }
+        if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+    }
     fn close(&mut self, id: u64, actor: &str) -> Result<Transaction, String> {
         match self.transactions.get(&id) {
             Some(tx) if tx.actor == actor => Ok(self.transactions.remove(&id).expect("just found")),
@@ -2819,6 +3023,31 @@ impl KicadBloodPane {
             CameraGet | CameraSet { .. } | CameraFit | SelectionGet | SelectionSet { .. } | HighlightSet { .. }
                 | HighlightClear | MarkersSet { .. } | MarkersClear | SubscribeEvents { .. }
         );
+        // Resolve only known hierarchy nodes, never a caller-supplied file on disk.
+        let mut document = document;
+        if let EditApply { params, .. } = &command
+            && let Some(path) = params.get("sheet_path")
+        {
+            let path = path.as_str().ok_or("Expected a schematic sheet path")?;
+            let tree = self.hierarchy.tree.as_ref().ok_or("No schematic hierarchy is open")?;
+            let mut matches = tree.nodes.iter().filter(|n| n.instance_path == path
+                || tree.kicad_instance_path(n) == path || n.name == path || n.file == Path::new(path)
+                || n.file.file_name().is_some_and(|f| f == path));
+            let node = matches.next().ok_or("Unknown schematic sheet")?;
+            if matches.next().is_some() {
+                return Err("Ambiguous sheet name, specify the instance path".into());
+            }
+            if let Some(name) = document.as_deref()
+                && !matches!(name, "sch" | "schematic")
+                && ![&tree.root_file, &node.file].iter().any(|p| p.as_path() == Path::new(name)
+                    || p.file_name().is_some_and(|f| f == name))
+            {
+                return Err("The sheet does not match the requested document".into());
+            }
+            let (file, instance) = (node.file.clone(), node.instance_path.clone());
+            self.activate_schematic_sync(&file, Some(&instance))?;
+            document = Some(file.to_string_lossy().into_owned());
+        }
         // If IPC names a parked schematic sheet, swap it into the active Schematic slot transparently.
         if let Some(doc_name) = document.as_deref() {
             let parked_match = self
@@ -2858,8 +3087,9 @@ impl KicadBloodPane {
                 self.save_as(mode, path).and_then(|_| done())
             }
             CameraGet => {
-                let (center, scale) = sheet!().view.camera();
-                Ok(json!({ "center_mm": center, "px_per_mm": scale }))
+                let view = &sheet!().view;
+                let (center, scale) = view.camera();
+                Ok(json!({ "center_mm": center, "px_per_mm": scale, "viewport_px": view.size_px() }))
             }
             CameraSet { center_mm, px_per_mm } => {
                 if sheet!().view.set_camera(center_mm, px_per_mm) {
@@ -2952,17 +3182,21 @@ impl KicadBloodPane {
                     return Err(format!("{actor} already has a transaction open"));
                 }
                 self.transaction_count += 1;
-                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0 });
+                self.transactions.insert(self.transaction_count, Transaction { actor, mode, edits: 0, pending: Vec::new() });
                 Ok(json!({ "tx_id": self.transaction_count }))
             }
             TxCommit { tx_id } => {
-                let tx = self.close(tx_id, &actor)?;
+                let tx = self.close(if tx_id == 0 { tx.unwrap_or(0) } else { tx_id }, &actor)?;
+                self.commit_sheets(&tx)?;
                 Ok(json!({ "edits": tx.edits }))
             }
             TxRollback { tx_id } => {
-                let tx = self.close(tx_id, &actor)?;
-                for _ in 0..tx.edits {
-                    self.history_agent(tx.mode, &actor, false)?;
+                let tx = self.close(if tx_id == 0 { tx.unwrap_or(0) } else { tx_id }, &actor)?;
+                // Schematic edits are still pending. Only board edits have live history.
+                if tx.mode != EditorMode::Schematic {
+                    for _ in 0..tx.edits {
+                        self.history_agent(tx.mode, &actor, false)?;
+                    }
                 }
                 Ok(json!({ "undone": tx.edits }))
             }
@@ -3011,6 +3245,9 @@ impl KicadBloodPane {
                 fields.insert("op".into(), op.into());
                 let mode = target?;
                 let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
+                if mode == EditorMode::Schematic && let Some((project, path)) = self.hierarchy.active_instance() {
+                    sheet.doc.show_copy(&project, &path)?;
+                }
                 let bad = |e: serde_json::Error| e.to_string();
                 if let Some(ids) = fields.get_mut("ids") {
                     *ids = json!(sheet.resolve(serde_json::from_value(ids.take()).map_err(bad)?)?);
@@ -3021,7 +3258,11 @@ impl KicadBloodPane {
                 let edit: Edit = serde_json::from_value(params).map_err(bad)?;
                 let ids = self.apply_agent(mode, &actor, tx, &edit)?;
                 let uuids = self.sheets.get(&mode).map(|s| s.uuids(&ids));
-                Ok(json!({ "ids": ids, "uuids": uuids }))
+                let mut reply = json!({ "ids": ids, "uuids": uuids });
+                if tx.is_some() && mode == EditorMode::Schematic {
+                    reply["staged"] = json!(true);
+                }
+                Ok(reply)
             }
             // What and where the named items are.
             Raw { cmd, params } if cmd == "items.get" => {
@@ -3156,7 +3397,15 @@ fn palette(id: &str) -> Option<Entry> {
         "view.fit" => Command::Fit,
         "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
+        "view.plan" => return Some(Act(UiAction::TogglePanel(ui::PanelId::Plan))),
+        "view.plan_view" => Command::PlanView,
+        "plan.corridor" => Command::PlanCorridor,
+        "plan.plane" => Command::PlanPlane,
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "edit.find" => Command::Find,
+        "edit.find_next" => Command::FindNext,
+        "edit.replace" => Command::Replace,
+        "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
@@ -3370,8 +3619,14 @@ impl Render for KicadBloodPane {
                 Ask::Part if mode == EditorMode::Schematic => "Symbol (library:name)".to_string(),
                 Ask::Part => "Footprint (library:name)".to_string(),
                 Ask::SaveAs => "Save as".to_string(),
+                Ask::Find => "Find".to_string(),
+                Ask::Replace(_) => "Replace (capitals count)".to_string(),
+                Ask::With { old, lines } => format!("Replace {old} in {} place{} with", lines.len(), if lines.len() == 1 { "" } else { "s" }),
                 Ask::Property { fields, index, .. } => fields[*index].0.clone(),
                 Ask::Option(option) => option.label().to_string(),
+                Ask::PlanNets { .. } => "Corridor for a group, or for nets like DDR_DQ*".to_string(),
+                Ask::PlanNet { .. } => "Net of the plane".to_string(),
+                Ask::PlanNote { .. } => "Note for the agent".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
             // A window of the list that keeps the chosen one in it.
@@ -3379,7 +3634,6 @@ impl Render for KicadBloodPane {
             let from = chosen.unwrap_or(0).saturating_sub(ROWS / 2).min(found.len().saturating_sub(ROWS));
             let list = found.iter().enumerate().skip(from).take(ROWS).map(|(i, name)| {
                 let name = (*name).clone();
-                let pick = name.clone();
                 div()
                     .id(("choice", i))
                     .px_2()
@@ -3389,9 +3643,12 @@ impl Render for KicadBloodPane {
                     .hover(|d| d.bg(theme.hover()))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if let Some(prompt) = &mut this.prompt {
-                            (prompt.value, prompt.typed, prompt.at) = (pick.clone(), true, None);
+                        let Some(prompt) = &mut this.prompt else { return };
+                        // These rows only show what would change.
+                        if matches!(prompt.ask, Ask::Replace(_) | Ask::With { .. }) {
+                            return;
                         }
+                        prompt.at = Some(i);
                         this.answer(window, cx);
                         this.sync();
                         cx.notify();
@@ -3421,6 +3678,25 @@ impl Render for KicadBloodPane {
         }
         middle = middle.child(top);
         let editing = matches!(mode, EditorMode::Schematic | EditorMode::Pcb);
+        // Measure the host allocation, not the enclosing desktop window.
+        // Compact panels float above the drawing without changing its camera.
+        let width = self.pane_width.get();
+        let dock_tree = width >= TREE_WIDTH;
+        let dock_inspector = width >= INSPECTOR_WIDTH;
+        let schematic = mode == EditorMode::Schematic;
+        if dock_tree || !schematic {
+            self.compact_tree = false;
+        }
+        if dock_inspector || !editing {
+            self.compact_inspector = false;
+        }
+        let pane_width = self.pane_width.clone();
+        let measure_width = gpui::canvas(move |b: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+            let w = f32::from(b.size.width);
+            if pane_width.replace(w) != w {
+                window.on_next_frame(|window, _| window.refresh());
+            }
+        }, |_, _, _, _| {}).absolute().size_full();
         let mut side = div().flex().flex_col().h_full().overflow_hidden();
         if editing && self.ui.show_layers {
             side = side.child(ui::layers_panel::render_layers_panel(&self.ui.layers, theme, &cb));
@@ -3431,6 +3707,16 @@ impl Render for KicadBloodPane {
         if editing && self.ui.show_selection_filter {
             side =
                 side.child(ui::selection_filter::render_selection_filter(&self.ui.selection_filter, mode, theme, &cb));
+        }
+        if editing && !dock_inspector {
+            let button = ui::icons::icon_button("compact-inspector", ui::icons::Icon::PanelRight,
+                "Layers and properties", "", self.compact_inspector, theme)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.compact_tree = false;
+                    this.compact_inspector = !this.compact_inspector;
+                    cx.notify();
+                }));
+            middle = middle.child(div().absolute().bottom_2().right_2().occlude().bg(theme.panel()).child(button));
         }
         let weak_hier = cx.weak_entity();
         let cb_hier: schematic_hierarchy::HierarchyCallback = Rc::new(move |action, window, cx| {
@@ -3471,21 +3757,29 @@ impl Render for KicadBloodPane {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(ui::toolbar::render_top_bar(&self.ui.toolbar, theme, &cb))
+            .child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width))
             .when(mode == EditorMode::Schematic, |d| {
-                d.child(schematic_hierarchy::render_breadcrumb_bar(&self.hierarchy, theme, &cb_hier))
+                d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
             })
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .child(measure_width)
                     .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
-                    .when(mode == EditorMode::Schematic && self.hierarchy.sidebar_open, |d| {
+                    .when(schematic && dock_tree && self.hierarchy.sidebar_open, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
                     })
                     .child(middle)
-                    .child(side),
+                    .when(dock_inspector || self.compact_inspector, |d| {
+                        d.child(side.when(!dock_inspector, |s| s.absolute().top_0().right_0().bottom(px(44.)).h_auto().occlude().bg(theme.panel())))
+                    })
+                    .when(self.compact_tree, |d| {
+                        d.child(div().absolute().left(px(44.)).top_0().h_full().occlude()
+                            .child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier)))
+                    }),
             )
             .when(editing && self.ui.show_erc_drc, |d| {
                 d.child(ui::erc_drc_panel::render_erc_drc_panel(&self.ui.erc_drc, mils, theme, &cb))
@@ -3494,7 +3788,10 @@ impl Render for KicadBloodPane {
                 let lit = self.ui.layers.highlighted_net.as_deref();
                 d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
             })
-            .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
+            .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
+                d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
+            })
+            .child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
@@ -3581,12 +3878,24 @@ impl KicadBloodPane {
         cx.notify();
     }
 
+    fn toggle_tree(&mut self) {
+        if self.pane_width.get() < TREE_WIDTH {
+            self.compact_inspector = false;
+            self.compact_tree = !self.compact_tree;
+        } else {
+            self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+        }
+    }
+
     fn handle_hierarchy_action(
         &mut self,
         action: HierarchyAction,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(action, HierarchyAction::ToggleSidebar) {
+            self.compact_tree = false;
+        }
         match action {
             HierarchyAction::NavigateTo { instance_path, file } => {
                 let _ = self.hierarchy.enter_sheet(&instance_path);
@@ -3612,7 +3921,7 @@ impl KicadBloodPane {
                 }
             }
             HierarchyAction::ToggleSidebar => {
-                self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
+                self.toggle_tree();
             }
             HierarchyAction::PlaceSheet => {
                 self.message = Some("Draw hierarchical sheet rectangle on canvas".into());

@@ -31,6 +31,8 @@ mod nets;
 mod sections;
 #[path = "instances.rs"]
 mod instances;
+#[path = "sheet_nets.rs"]
+pub(crate) mod sheet_nets;
 pub use nets::NetRow;
 #[path = "tune.rs"]
 mod tune;
@@ -160,6 +162,7 @@ struct Doc {
     measured: tune::Measured,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
+    sheet_nets: sheet_nets::SheetNets,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -1134,6 +1137,9 @@ impl Session for Doc {
         Ok((kind_name(t).into(), locked))
     }
     fn nets(&mut self) -> R<Vec<(String, usize)>> {
+        if self.kind == KB_DOC_SCHEMATIC {
+            return self.sheet_net_list();
+        }
         let mut counts = BTreeMap::new();
         for t in &self.items {
             if t.net_len > 0 {
@@ -1145,6 +1151,9 @@ impl Session for Doc {
         Ok(counts.into_iter().collect())
     }
     fn net_items(&mut self, name: &str) -> R<Vec<u64>> {
+        if self.kind == KB_DOC_SCHEMATIC {
+            return self.sheet_net_items(name);
+        }
         let mut out = Vec::new();
         for (i, t) in self.items.iter().enumerate() {
             if t.net_len > 0 && self.text_at(t.net_off, t.net_len)? == name {
@@ -1283,6 +1292,14 @@ impl Session for Doc {
                 false,
             ),
         ];
+        let power = t.kind == KB_ITEM_SYMBOL && self.text_at(t.name_off, t.name_len)?.starts_with("power:");
+        if self.kind == KB_DOC_SCHEMATIC && (power || matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_JUNCTION | KB_ITEM_LABEL)) {
+            // Without the project's other sheets there may be no name. The rest is still worth showing.
+            let net = self.sheet_net(id).unwrap_or_default();
+            if let Some((field, net)) = fields.iter_mut().find(|f| f.0 == "Net").zip(net) {
+                field.1 = net;
+            }
+        }
         if t.uuid_hi != 0 || t.uuid_lo != 0 {
             let node = self.expression(t)?;
             if self.kind == KB_DOC_BOARD {

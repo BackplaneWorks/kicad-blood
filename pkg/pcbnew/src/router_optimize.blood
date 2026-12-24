@@ -1,15 +1,26 @@
 namespace pcbnew.router;
 
-// PNS COST_ESTIMATOR weights on 45-degree routes. Dot and cross are
-// evaluated after conversion so full board coordinates cannot overflow.
+// PNS scores the nearest octant, including imported non-45-degree tracks.
+// tan(22.5 degrees) separates axial and diagonal directions.
+priv fn octant(s: Segment) -> i64 {
+    let dx = s.b.x-s.a.x
+    let dy = s.b.y-s.a.y
+    let x = abs_nm(dx).to_f64()
+    let y = abs_nm(dy).to_f64()
+    if y < x*0.4142135623730951 { return if dx > 0 { 0 } else { 4 } }
+    if x < y*0.4142135623730951 { return if dy > 0 { 2 } else { 6 } }
+    if dx > 0 { return if dy > 0 { 1 } else { 7 } }
+    if dy > 0 { 3 } else { 5 }
+}
+
 priv fn corner_score(a: Segment,b: Segment) -> i64 {
-    let dot = (a.b.x-a.a.x).to_f64()*(b.b.x-b.a.x).to_f64() +
-              (a.b.y-a.a.y).to_f64()*(b.b.y-b.a.y).to_f64()
-    if dot == 0.0 { return 30 }
-    if kicad_geom.orient(geom(a.a),geom(a.b),geom(b.b)) == 0 {
-        return if dot > 0.0 { 5 } else { 60 }
-    }
-    if dot > 0.0 { 10 } else { 50 }
+    let d = abs_nm(octant(a)-octant(b))
+    match std.num.min(d,8-d) { 0 => 5, 1 => 10, 2 => 30, 3 => 50, _ => 60 }
+}
+
+// Only exact collinearity permits dropping a point from the geometry.
+priv fn straight_seam(a: Segment,b: Segment) -> bool {
+    corner_score(a,b) == 5 && kicad_geom.orient(geom(a.a),geom(a.b),geom(b.b)) == 0
 }
 
 // Costs at both ends matter: a locally short replacement can create
@@ -21,12 +32,12 @@ priv fn bypass_score(line: Vec<Segment>,i: u64,j: u64,legs: Vec<Segment>,strict:
         let prev = if k == 0 { line[i-1] } else { legs[k-1] }
         let v = corner_score(prev,legs[k])
         if strict && v > 10 { return std.i64.MAX }
-        score += v
+        if v != 5 || !straight_seam(prev,legs[k]) { score += v }
     }
     if j < line.len() {
         let v = corner_score(legs[legs.len()-1],line[j])
         if strict && v > 10 { return std.i64.MAX }
-        score += v
+        if v != 5 || !straight_seam(legs[legs.len()-1],line[j]) { score += v }
     }
     score
 }
@@ -51,7 +62,7 @@ priv fn has_branch(s: Segment,world: Vec<Segment>) -> bool {
     false
 }
 
-priv fn bypass(line: Vec<Segment>,i: u64,j: u64,world: Vec<Segment>,strict: bool,original: i64) -> Option<Vec<Segment>> {
+priv fn bypass(line: Vec<Segment>,i: u64,j: u64,world: Vec<Segment>,strict: bool,original: i64,blocked: Set<Leg>) -> Option<Vec<Segment>> {
     let a = line[i].a
     let b = line[j-1].b
     if a == b { return .None }
@@ -63,10 +74,11 @@ priv fn bypass(line: Vec<Segment>,i: u64,j: u64,world: Vec<Segment>,strict: bool
     let y = if dy < 0 { -d } else { d }
     let best = original
     let picked: Option<Vec<Segment>> = .None
-    for p in [shift(a,x,y),shift(b,-x,-y)] {
+    for p in [shift(b,-x,-y),shift(a,x,y)] {
         let legs: Vec<Segment> = []
         append(mut legs,a,p,trace)
         append(mut legs,p,b,trace)
+        if rejected(legs,blocked) { continue }
         let score = bypass_score(line,i,j,legs,strict)
         if score < original && score <= best && highlight(legs,world).is_empty() {
             best = score
@@ -77,54 +89,106 @@ priv fn bypass(line: Vec<Segment>,i: u64,j: u64,world: Vec<Segment>,strict: bool
     move picked
 }
 
+// The board caller checks bypasses using exact geometry. Within one
+// line the width, layer and net are constant, so endpoints identify a leg.
+@derive(Copy,Eq,Hash)
+priv struct Leg { a: Point, b: Point }
+
+priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
+    for s in legs { if blocked.contains(Leg { a:s.a,b:s.b }) { return true } }
+    false
+}
+
+// A straight seam disappears before the next cost comparison. Preserve
+// junctions with other tracks, including endpoints on unsplit branches.
+priv fn simplify_seams(path: Vec<Segment>,world: Vec<Segment>) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for s in path {
+        if !out.is_empty() {
+            let i = out.len()-1
+            if straight_seam(out[i],s) && !anchored_vertex(s.a,s.trace,world) {
+                out[i].b = s.b
+                continue
+            }
+        }
+        out.push(s)
+    }
+    move out
+}
+
 // Consider both 45-degree postures, longest windows first. A successful
 // pass strictly reduces total corner cost, including both seams. Stop at
 // the work bound with the last collision-free path.
 pub fn optimize_line(path: Vec<Segment>,world: Vec<Segment>,require_obtuse_angles: bool) -> Option<Vec<Segment>> {
-    if path.is_empty() { return .Some([]) }
+    let .Some(search) = begin_search(path,world) else { return .None }
+    while next_merge(mut search,world,require_obtuse_angles) is .Some(step) {
+        accept_merge(mut search,step,world)
+    }
+    if !highlight(search.line,world).is_empty() { return .None }
+    .Some(move search.line)
+}
+
+priv struct SearchLine {
+    line: Vec<Segment>, span: u64, offset: u64 = 0, trials: u64 = 0,
+    costs: Vec<i64> = [], stops: Vec<u64> = [], blocked: Set<Leg> = Set.new()
+}
+
+priv struct MergeStep { first: u64, after: u64, legs: Vec<Segment> }
+
+priv fn begin_search(path: Vec<Segment>,world: Vec<Segment>) -> Option<SearchLine> {
     if !valid_segments(path) || !valid_segments(world) { return .None }
     for i in 0..path.len() {
         let s = path[i]
         if s.a == s.b || s.trace != path[0].trace || (i > 0 && path[i-1].b != s.a) { return .None }
     }
-    let line = path.clone()
-    let trials: u64 = 0
+    let line = simplify_seams(path,world)
     let span = line.len()
-    let costs: Vec<i64> = []
-    let stops: Vec<u64> = []
-    while span > 1 && trials < 65536 {
-        if costs.is_empty() {
-            costs.push(0)
-            stops.push(0)
-            for k in 0..line.len() {
-                let v = if k == 0 { 0 } else { corner_score(line[k-1],line[k]) }
-                costs.push(costs[k]+v)
-                let fixed = has_branch(line[k],world)
-                let anchored = anchored_vertex(line[k].a,line[k].trace,world)
-                stops.push(stops[k]+(if fixed { 2 } else if anchored { 1 } else { 0 }))
+    .Some(SearchLine { line:move line,span })
+}
+
+// Leave the cursor on the proposed window. A board collision vetoes one
+// directed leg, so the other posture can still be considered here.
+priv fn next_merge(mut q: SearchLine,world: Vec<Segment>,strict: bool) -> Option<MergeStep> {
+    while q.span > 1 && q.trials < 65536 {
+        if q.costs.is_empty() {
+            q.costs.push(0)
+            q.stops.push(0)
+            for k in 0..q.line.len() {
+                let v = if k == 0 { 0 } else { corner_score(q.line[k-1],q.line[k]) }
+                q.costs.push(q.costs[k]+v)
+                let fixed = has_branch(q.line[k],world)
+                let anchored = anchored_vertex(q.line[k].a,q.line[k].trace,world)
+                q.stops.push(q.stops[k]+(if fixed { 2 } else if anchored { 1 } else { 0 }))
             }
         }
-        let changed = false
-        for i in 0..line.len()-span+1 {
-            let j = i+span
-            trials += 1
-            if trials > 65536 { break }
-            if stops[j] != stops[i+1] || stops[i+1]-stops[i] > 1 { continue }
-            let end = std.num.min(j+1,line.len())
-            let original = costs[end]-costs[i]
-            let .Some(legs) = bypass(line,i,j,world,require_obtuse_angles,original) else { continue }
-            let next: Vec<Segment> = []
-            for k in 0..i { next.push(line[k]) }
-            for s in legs { next.push(s) }
-            for k in j..line.len() { next.push(line[k]) }
-            line = move next
-            costs.clear()
-            stops.clear()
-            changed = true
-            break
+        let i = q.offset
+        let j = i+q.span
+        if j > q.line.len() {
+            q.span -= 1
+            q.offset = 0
+            continue
         }
-        if changed { span = std.num.min(span,line.len()) } else { span -= 1 }
+        q.trials += 1
+        if q.stops[j] == q.stops[i+1] && q.stops[i+1]-q.stops[i] <= 1 {
+            let end = std.num.min(j+1,q.line.len())
+            let original = q.costs[end]-q.costs[i]
+            if bypass(q.line,i,j,world,strict,original,q.blocked) is .Some(legs) {
+                return .Some(MergeStep { first:i,after:j,legs:move legs })
+            }
+        }
+        q.offset += 1
     }
-    if !highlight(line,world).is_empty() { return .None }
-    .Some(move line)
+    .None
+}
+
+priv fn accept_merge(mut q: SearchLine,step: MergeStep,world: Vec<Segment>) {
+    let next: Vec<Segment> = []
+    for k in 0..step.first { next.push(q.line[k]) }
+    for s in step.legs { next.push(s) }
+    for k in step.after..q.line.len() { next.push(q.line[k]) }
+    q.line = simplify_seams(next,world)
+    q.span = std.num.min(q.span,q.line.len())
+    q.offset = 0
+    q.costs.clear()
+    q.stops.clear()
 }

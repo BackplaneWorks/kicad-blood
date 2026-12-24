@@ -859,6 +859,8 @@ pub use blood::{BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, Child, FILL_
 mod checks;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
+pub(crate) use blood::sheet_nets::members;
+pub(crate) use checks::root_sheet;
 pub use checks::{Check, Report};
 
 #[test]

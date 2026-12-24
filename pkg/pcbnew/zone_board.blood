@@ -72,6 +72,10 @@ priv fn build_board_clip(board: pcbnew.board.Board) -> Vec<Vec<pcbnew.polygon.Po
 }
 
 pub fn index(board: pcbnew.board.Board, layer_id: u64) -> Index {
+    index_with_clip(board, layer_id, build_board_clip(board))
+}
+
+priv fn index_with_clip(board: pcbnew.board.Board, layer_id: u64, board_clip: Vec<Vec<pcbnew.polygon.Point>>) -> Index {
     let layer = pcbnew.board.bit(layer_id)
     let entries: Vec<kicad_geom.Entry> = []
     let zones: Map<str, u64> = Map.new()
@@ -89,7 +93,7 @@ pub fn index(board: pcbnew.board.Board, layer_id: u64) -> Index {
         if it.kind == .Pad { gap = std.num.max(gap, board.pads[it.sub].thermal_gap) }
         entries.push(kicad_geom.Entry { area: bounds(pcbnew.geom.box_grow(it.bb, gap)), id: i })
     }
-    Index { layer_id, layer, tree: kicad_geom.pack(move entries), zones: move zones, board_clip: build_board_clip(board) }
+    Index { layer_id, layer, tree: kicad_geom.pack(move entries), zones: move zones, board_clip: board_clip.clone() }
 }
 
 priv fn outlines(zone: pcbnew.board.Zone) -> Vec<Vec<pcbnew.polygon.Point>> {
@@ -269,11 +273,11 @@ priv fn prepare_ranked(b: pcbnew.board.Board, r: Option<pcbnew.rules.Rules>, idx
             let other = b.zones[it.sub]
             if other.rule_area {
                 if !other.no_pour { continue }
-                // Keepout outlines may contain tessellated arcs whose chords bow inward;
-                // inflate by max_error + 500 nm so zone pours never intrude into arc keepouts.
-                clearance = b.setup.max_error + 500
-                if pcbnew.geom.gap(b.geo, z.area, other.area, clearance).d <= clearance.to_f64() {
-                    job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(other), gap: clearance })
+                // KiCad ZONE_FILLER::buildZoneFeatureHoleList (zone_filler.cpp:4899-4900)
+                // subtracts keepout outlines directly with zero clearance inflation so
+                // copper pours meet exact keepout edges (e.g. antenna stub pad at keepout edge).
+                if pcbnew.geom.gap(b.geo, z.area, other.area, 0).d == 0.0 {
+                    job.obstacles.push(pcbnew.polygon.Obstacle { rings: outlines(other), gap: 0 })
                 }
                 continue
             }
@@ -479,4 +483,227 @@ pub fn prepare(b: pcbnew.board.Board, idx: Index, uuid: str) -> Option<pcbnew.po
 /// Build a zone fill job using full .kicad_pro netclasses and .kicad_dru custom rules.
 pub fn prepare_with_rules(b: pcbnew.board.Board, r: pcbnew.rules.Rules, idx: Index, uuid: str) -> Option<pcbnew.polygon.Zone> {
     prepare_inner(b, .Some(r.clone()), idx, uuid)
+}
+
+/// One filled and fractured `(zone, layer)` result from a batch board refill.
+pub struct ZoneFillResult {
+    pub uuid: str
+    pub layer_name: str
+    pub layer_id: u64
+    pub pours: Vec<pcbnew.zone_io.Pour>
+}
+
+priv struct RefillTask {
+    uuid: str
+    zone_sub: u64
+    layer_slot: u64
+    layer_id: u64
+    priority: i64
+    bbox_area: i64
+    emit: bool
+    order: u64
+}
+
+priv struct RefillDone {
+    task: RefillTask
+    rings: Vec<Vec<pcbnew.polygon.Point>>
+    pours: Vec<pcbnew.zone_io.Pour>
+}
+
+priv struct OrderedFill {
+    order: u64
+    result: ZoneFillResult
+}
+
+priv struct RefillPlan {
+    active_layers: Vec<u64>
+    priorities: Vec<i64>
+    tasks: Vec<RefillTask>
+}
+
+priv fn plan_refill(b: pcbnew.board.Board, filter: Set<str>) -> RefillPlan {
+    let active_set: Set<u64> = Set.new()
+    let active_layers: Vec<u64> = []
+    let min_req_prio: Map<u64, i64> = Map.new()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Zone || it.uuid.is_empty() { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area || z.teardrop || z.area.len == 0 { continue }
+        let requested = filter.is_empty() || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
+        if !requested { continue }
+        let lid: u64 = 0
+        while lid < 64 {
+            if (it.layers & pcbnew.board.bit(lid)) != 0 {
+                if !active_set.contains(lid) {
+                    let _ = active_set.insert(lid)
+                    active_layers.push(lid)
+                }
+                if min_req_prio.lookup(lid) is .Some(prev) {
+                    if z.priority < prev { min_req_prio.insert(lid, z.priority) }
+                } else {
+                    min_req_prio.insert(lid, z.priority)
+                }
+            }
+            lid += 2
+        }
+    }
+    active_layers.sort()
+    let layer_slots: Map<u64, u64> = Map.new()
+    for s in 0..active_layers.len() { layer_slots.insert(active_layers[s], s) }
+
+    let tasks: Vec<RefillTask> = []
+    let prio_set: Set<i64> = Set.new()
+    let priorities: Vec<i64> = []
+    let order: u64 = 0
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Zone || it.uuid.is_empty() { continue }
+        let z = b.zones[it.sub]
+        if z.rule_area || z.teardrop || z.area.len == 0 { continue }
+        let requested = filter.is_empty() || filter.contains(it.uuid) || filter.contains(it.uuid.lower())
+        for s in 0..active_layers.len() {
+            let lid = active_layers[s]
+            if (it.layers & pcbnew.board.bit(lid)) == 0 { continue }
+            let needed_winner = if requested { false } else if min_req_prio.lookup(lid) is .Some(mp) { z.priority > mp } else { false }
+            if !requested && !needed_winner { continue }
+            if !prio_set.contains(z.priority) {
+                let _ = prio_set.insert(z.priority)
+                priorities.push(z.priority)
+            }
+            let bb = pcbnew.geom.span_box(b.geo, z.area)
+            let dx = std.num.max(bb.x1 - bb.x0, 0) / 1000
+            let dy = std.num.max(bb.y1 - bb.y0, 0) / 1000
+            tasks.push(RefillTask {
+                uuid: it.uuid.clone(),
+                zone_sub: it.sub,
+                layer_slot: s,
+                layer_id: lid,
+                priority: z.priority,
+                bbox_area: dx * dy,
+                emit: requested,
+                order
+            })
+            order += 1
+        }
+    }
+    // Sort priorities descending so strictly higher-priority zones are filled first
+    // and reused across all lower-priority zones on the same layer.
+    priorities.sort_by { a, b => b.cmp(a) }
+    RefillPlan { active_layers: move active_layers, priorities: move priorities, tasks: move tasks }
+}
+
+priv fn run_refill_task(
+    b: pcbnew.board.Board,
+    r: pcbnew.rules.Rules,
+    lidx: Index,
+    winners: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>,
+    t: RefillTask
+) -> RefillDone {
+    let w = winners.clone()
+    let .Some(job) = prepare_ranked(b, .Some(r.clone()), lidx, t.uuid, mut w) else {
+        return RefillDone { task: t.clone(), rings: [], pours: [] }
+    }
+    let rings = pcbnew.polygon.fill(job)
+    let pours = if t.emit { pcbnew.zone_io.fracture(rings) } else { [] }
+    RefillDone { task: t.clone(), rings: move rings, pours: move pours }
+}
+
+priv fn finalize_refill_results(mut ordered: Vec<OrderedFill>) -> Vec<ZoneFillResult> {
+    ordered.sort_by { a, b => a.order.cmp(b.order) }
+    let out: Vec<ZoneFillResult> = []
+    for item in ordered { out.push(item.result.clone()) }
+    out
+}
+
+/// Refill all (or filtered) copper zones on a board sequentially, sharing per-layer
+/// spatial indexes and computing higher-priority winner pours at most once per `(zone, layer)`.
+pub fn refill_board_serial(
+    b: pcbnew.board.Board,
+    r: pcbnew.rules.Rules,
+    filter: Set<str>
+) -> Vec<ZoneFillResult> {
+    let plan = plan_refill(b, filter)
+    if plan.tasks.is_empty() { return [] }
+    let board_clip = build_board_clip(b)
+    let layer_indices: Vec<Index> = []
+    for lid in plan.active_layers {
+        layer_indices.push(index_with_clip(b, lid, board_clip))
+    }
+    let layer_winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>> = []
+    for _ in plan.active_layers {
+        let w: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+        for _ in b.zones { w.push(.None) }
+        layer_winners.push(move w)
+    }
+    let ordered: Vec<OrderedFill> = []
+    for prio in plan.priorities {
+        for t in plan.tasks {
+            if t.priority != prio { continue }
+            let done = run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t.clone())
+            layer_winners[done.task.layer_slot][done.task.zone_sub] = .Some(done.rings.clone())
+            if done.task.emit {
+                ordered.push(OrderedFill {
+                    order: done.task.order,
+                    result: ZoneFillResult {
+                        uuid: done.task.uuid,
+                        layer_name: pcbnew.board.layer_name(done.task.layer_id),
+                        layer_id: done.task.layer_id,
+                        pours: done.pours
+                    }
+                })
+            }
+        }
+    }
+    finalize_refill_results(mut ordered)
+}
+
+/// Refill all (or filtered) copper zones on a board in parallel using `std.tasks.Tasks`.
+/// Builds per-layer spatial indexes in parallel, then executes each priority tier in
+/// parallel while reusing higher-priority winner pours across all lower-priority zones.
+/// Output order is deterministic and geometry matches sequential `prepare_with_rules` + `fill` + `fracture`.
+pub fn refill_board_parallel(
+    b: pcbnew.board.Board,
+    r: pcbnew.rules.Rules,
+    filter: Set<str>
+) -> Vec<ZoneFillResult> needs { std.tasks.Tasks } {
+    let plan = plan_refill(b, filter)
+    if plan.tasks.is_empty() { return [] }
+    let board_clip = build_board_clip(b)
+    let layer_indices = std.tasks.par_map_dynamic(plan.active_layers, 1, |lid: u64| -> Index {
+        index_with_clip(b, lid, board_clip)
+    })
+    let layer_winners: Vec<Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>>> = []
+    for _ in plan.active_layers {
+        let w: Vec<Option<Vec<Vec<pcbnew.polygon.Point>>>> = []
+        for _ in b.zones { w.push(.None) }
+        layer_winners.push(move w)
+    }
+    let ordered: Vec<OrderedFill> = []
+    for prio in plan.priorities {
+        let tier_tasks: Vec<RefillTask> = []
+        for t in plan.tasks {
+            if t.priority == prio { tier_tasks.push(t.clone()) }
+        }
+        // Longest-Processing-Time-first (largest zone bbox area first) avoids tail stragglers.
+        tier_tasks.sort_by { a, b => b.bbox_area.cmp(a.bbox_area) }
+        let tier_done = std.tasks.par_map_dynamic(tier_tasks, 1, |t: RefillTask| -> RefillDone {
+            run_refill_task(b, r, layer_indices[t.layer_slot], layer_winners[t.layer_slot], t)
+        })
+        for done in tier_done {
+            layer_winners[done.task.layer_slot][done.task.zone_sub] = .Some(done.rings.clone())
+            if done.task.emit {
+                ordered.push(OrderedFill {
+                    order: done.task.order,
+                    result: ZoneFillResult {
+                        uuid: done.task.uuid.clone(),
+                        layer_name: pcbnew.board.layer_name(done.task.layer_id),
+                        layer_id: done.task.layer_id,
+                        pours: done.pours.clone()
+                    }
+                })
+            }
+        }
+    }
+    finalize_refill_results(mut ordered)
 }

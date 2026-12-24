@@ -1,0 +1,127 @@
+namespace eeschema.sim
+
+// Files a schematic carries in itself (`kicad-embed://name`), for models that name their library so.
+// KiCad unpacks them to its cache; here they stay in memory and the deck holds their text.
+
+const EMBED: str = "kicad-embed://"
+
+/// A file as the schematic stores it.
+struct Packed { checksum: str, data: str }
+
+fn turn(x: u64, n: u64) -> u64 { (x << n) | (x >> (64 - n)) }
+
+@overflow(wrap)
+fn stir(x: u64) -> u64 {
+    let a = (x ^ (x >> 33)) * 0xff51afd7ed558ccd
+    let b = (a ^ (a >> 33)) * 0xc4ceb9fe1a85ec53
+    b ^ (b >> 33)
+}
+
+/// KiCad's MurmurHash3 of a file. `old` is the sum its first releases wrote, which pads the end to four bytes.
+@overflow(wrap)
+fn murmur(data: [u8], old: bool) -> str {
+    let h: u64 = 0xABBA2345
+    let g: u64 = h
+    let c: u64 = 0x87c37b91114253d5
+    let d: u64 = 0x4cf5ad432745937f
+    let total = data.len()
+    let i: u64 = 0
+    while i < data.len() {
+        let n = std.num.min(data.len() - i, 16)
+        if n < 16 && old {
+            total += 4 - n % 4
+            // A full last block is what that release forgot.
+            if n >= 12 { break }
+        }
+        let a: u64 = 0
+        let b: u64 = 0
+        for j in 0..std.num.min(n, 8) { a = a | (data[i + j].to_u64() << (8 * j)) }
+        for j in 8..n { b = b | (data[i + j].to_u64() << (8 * (j - 8))) }
+        h = h ^ (turn(a * c, 31) * d)
+        if n == 16 { h = (turn(h, 27) + g) * 5 + 0x52dce729 }
+        g = g ^ (turn(b * d, 33) * c)
+        if n == 16 { g = (turn(g, 31) + h) * 5 + 0x38495ab5 }
+        i += n
+    }
+    h = h ^ total
+    g = g ^ total
+    h = h + g
+    g = g + h
+    h = stir(h)
+    g = stir(g)
+    h = h + g
+    g = g + h
+    let out = std.bytes.Bytes.new()
+    for w in [h, g] { for k in 0..16 { out.push_byte("0123456789ABCDEF".byte((w >> (60 - 4 * k)) & 15)) } }
+    out.to_str() ?? ""
+}
+
+fn sha256_text(data: [u8]) -> str {
+    let s = std.crypto.Sha256.new()
+    s.update(data)
+    let out = std.bytes.Bytes.new()
+    for b in s.finish() { out.push_byte("0123456789abcdef".byte((b >> 4).to_u64())); out.push_byte("0123456789abcdef".byte((b & 15).to_u64())) }
+    out.to_str() ?? ""
+}
+
+/// The file's bytes, or none when they aren't what the checksum says.
+fn Packed.open(p: Packed) -> Option<Vec<u8>> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(p.data).view_of(), std.enc.Base64.Standard) catch { _ => return .None }
+    let plain = std.compress.zstd.decompress(bytes, 1000000000) catch { _ => return .None }
+    let good = if p.checksum.len() == 64 { sha256_text(plain) == p.checksum } else { murmur(plain, false) == p.checksum || murmur(plain, true) == p.checksum }
+    if good { .Some(plain) } else { .None }
+}
+
+/// Takes the files of one sheet's text. The first of a name counts, and none after a damaged one.
+fn Shelf.take_embedded(mut s: Shelf, text: str) {
+    if !text.contains("(embedded_files") { return }
+    let root = kicad_sexpr.tree(text) catch { _ => return }
+    let .Some(.List(items)) = root.find("embedded_files") else { return }
+    for f in items {
+        if f is .Atom(_) { continue }
+        let data = std.bytes.Bytes.new()
+        if f.find("data") is .Some(.List(parts)) {
+            for i in 1..parts.len() {
+                let t = parts[i].raw()
+                for k in 0..t.len() { let c = t.byte(k); if c > ' ' && c != '|' { data.push_byte(c) } }
+            }
+        }
+        let name = f.value("name", 0)
+        let p = Packed { checksum: f.value("checksum", 0), data: data.to_str() ?? "" }
+        if !p.data.is_empty() && p.open().is_none() { s.error("Checksum error in embedded file $name"); return }
+        if s.embedded.lookup(name).is_none() { s.embedded.insert(name, p) }
+    }
+}
+
+/// Whether a path is a file, in the schematic or on the disk.
+fn Shelf.has(s: Shelf, path: str) -> bool needs { std.sys.Fs } {
+    if path.starts_with(EMBED) { return s.embedded.lookup(path[EMBED.len()..path.len()].clone()).is_some() }
+    is_file(path)
+}
+
+fn Shelf.bytes_of(s: Shelf, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.starts_with(EMBED) {
+        let .Some(p) = s.embedded.lookup(path[EMBED.len()..path.len()].clone()) else { return .None }
+        return p.open()
+    }
+    if is_file(path) { (try std.sys.Fs.read(path)).ok() } else { .None }
+}
+
+/// An embedded library as part of the deck.
+fn Shelf.embedded_text(s: Shelf, path: str) -> str {
+    let .Some(p) = s.embedded.lookup(path[EMBED.len()..path.len()].clone()) else { return "" }
+    let out = "* $path\n"
+    for l in decode(p.open() ?? []).split("\n") {
+        // An included file's own end doesn't end the deck.
+        if eeschema.erc.lower(l.trim()) != ".end" { out.push("${l.replace("\r", "")}\n") }
+    }
+    out
+}
+
+test "checksums of embedded files" {
+    assert murmur(std.bytes.of_str("0123456789abcdef").view_of(), false) == "A2E871E8F5C9610A710D34C0ACB593B9"
+    assert murmur(std.bytes.of_str("0123456789abcdefg").view_of(), false) == "78C3DA49CA0AA4074530040AA05EF7A9"
+    assert murmur(std.bytes.of_str("0123456789abcdefghi").view_of(), true) == "0C4E6D7B564358A57BCC24BD35B5CD25"
+    assert murmur(std.bytes.of_str("0123456789abcdefghijklmnopqrs").view_of(), true) == "B93D1AD7293C28EE0F4CF7E72084EE58"
+    assert sha256_text(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

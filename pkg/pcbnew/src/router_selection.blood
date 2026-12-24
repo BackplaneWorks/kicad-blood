@@ -53,65 +53,293 @@ priv fn follow_line(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,back: bool,m
 priv fn turns(line: Vec<Segment>) -> Vec<Point> {
     let points: Vec<Point> = []
     for i in 1..line.len() {
-        if corner_score(line[i-1],line[i]) != 5 { points.push(line[i].a) }
+        if !straight_seam(line[i-1],line[i]) { points.push(line[i].a) }
     }
     move points
 }
 
-// Prefer a long straight exit if a short diagonal turns inside a
-// centred pad. The opposite posture must still pass board collision checks.
-priv fn pad_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,occupied: Vec<Segment>) -> Vec<Segment> {
-    if path.len() != 2 || corner_score(path[0],path[1]) != 10 { return path.clone() }
+// KiCad's outside roundrect polygon clips the first arc chord at the
+// tangent edge and reflects that vertex through the corner bisector.
+// The projection rounds half-nanometres before doubling. For an odd
+// tangent setback the reflected vertex is 1 nm inward on both axes,
+// so the centre ray hits the inward half of the slightly tilted edge.
+priv fn tangent_inset(radius: i64,error: i64) -> i64 {
+    if radius <= 0 { return 0 }
+    let pi = 3.141592653589793
+    let r = radius.to_f64()
+    let tolerance = std.num.clamp(error,1,radius).to_f64()
+    let n = std.f64.max(16.0,(pi/std.f64.acos(1.0-tolerance/r)).ceil())
+    let delta = 2.0*pi/n
+    let outer = (r/(delta*0.5).cos()).round()
+    let first = (pi*0.5-((n/4.0).ceil()-2.0)*delta)*0.5
+    let x = (outer*first.sin()).round()
+    let y = (outer*first.cos()).round()
+    if y >= r { return 0 }
+    let offset = (x*(outer-r)/(outer-y)).round().to_i64()
+    (radius-offset)%2
+}
+
+// Ordered launch paths for PNS SMART_PADS. A rectangle can first follow
+// its long axis to the centre of either end before departing diagonally.
+priv fn breakouts(b: pcbnew.board.Board,idx: BoardIndex,a: Point,t: Trace) -> Vec<Vec<Segment>> {
+    let exits: Vec<Vec<Segment>> = []
+    let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
+    for j in live_entries(idx,rect_of(box,0)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || e.net != t.net || (e.layers & t.layers) == 0 { continue }
+        let item = b.items[e.item]
+        if item.kind != .Pad || item.at != plane(a) { continue }
+        let pad = b.pads[item.sub]
+        if pad.offset != pcbnew.geom.pt(0,0) { continue }
+        let bb = if pad.shape == .Custom { item.bb } else { b.geo.prims[e.prim].bb }
+        let hx = (bb.x1-bb.x0)/2
+        let hy = (bb.y1-bb.y0)/2
+        let axis = item.deg.to_i64().to_f64() == item.deg && item.deg.to_i64()%90 == 0
+        let oval = pad.shape == .Oval && pad.size.x != pad.size.y
+        if oval || (pad.shape == .Rect && axis) {
+            // PNS ApproximateSegmentAsRect applies the radius to the
+            // directed segment ends before normalizing the two corners.
+            let prim = b.geo.prims[e.prim]
+            if oval && prim.len == 2 {
+                let u = b.geo.pts[prim.first]
+                let v = b.geo.pts[prim.first+1]
+                hx = abs_nm(v.x-u.x+2*prim.r)/2
+                hy = abs_nm(v.y-u.y+2*prim.r)/2
+            }
+            let x = hx+t.width
+            let y = hy+t.width
+            for z in [shift(a,x,0),shift(a,-x,0),shift(a,0,y),shift(a,0,-y)] {
+                exits.push([Segment { a,b:z,trace:t }])
+            }
+            let d = std.num.min(x,y)
+            for sx in [1i64,-1] {
+                for sy in [1i64,-1] {
+                    let joint = shift(a,sx*(x-d),sy*(y-d))
+                    let legs: Vec<Segment> = []
+                    append(mut legs,a,joint,t)
+                    append(mut legs,joint,shift(joint,sx*d,sy*d),t)
+                    exits.push(move legs)
+                }
+            }
+        } else {
+            let span = pcbnew.drc.copper(b,e.item,t.layers)
+            if !pcbnew.drc.near_point(b,span,plane(a),0) { continue }
+            for dir in [pcbnew.geom.pt(1,0),pcbnew.geom.pt(1,1),pcbnew.geom.pt(0,1),pcbnew.geom.pt(-1,1),pcbnew.geom.pt(-1,0),pcbnew.geom.pt(-1,-1),pcbnew.geom.pt(0,-1),pcbnew.geom.pt(1,-1)] {
+                let lo: i64 = 0
+                let hi = std.num.max(hx,hy)+2
+                if pad.shape == .Circle || pad.shape == .Oval {
+                    lo = if dir.x*dir.y == 0 { (hx.to_f64()*1.4142135623730951).to_i64() } else { hx }
+                } else {
+                    // Intersect the ray with the pad's copper edge.
+                    while hi-lo > 1 {
+                        let mid = (hi+lo)/2
+                        let z = shift(a,dir.x*mid,dir.y*mid)
+                        if pcbnew.drc.near_point(b,span,plane(z),0) { lo = mid } else { hi = mid }
+                    }
+                }
+                if dir.x*dir.y == 0 && pad.shape == .RoundRect && axis {
+                    lo -= tangent_inset(b.geo.prims[e.prim].r,b.max_error)
+                }
+                // The fork casts a finite ray, so diagonal exits beyond
+                // the half-extent of the pad have no intersection.
+                if pad.shape != .Circle && pad.shape != .Oval && dir.x*dir.y != 0 && lo.to_f64() > ((std.num.max(hx,hy)+5).to_f64()*0.7071067811865476).round() { continue }
+                if lo > 0 { exits.push([Segment { a,b:shift(a,dir.x*lo,dir.y*lo),trace:t }]) }
+            }
+        }
+        break
+    }
+    move exits
+}
+
+priv fn route_length(path: Vec<Segment>) -> i64 {
+    let total: i64 = 0
+    for s in path {
+        let dx = (s.b.x-s.a.x).to_f64()
+        let dy = (s.b.y-s.a.y).to_f64()
+        total += (dx*dx+dy*dy).sqrt().to_i64()
+    }
+    total
+}
+
+priv fn reverse_line(path: Vec<Segment>) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 0..path.len() {
+        let s = path[path.len()-1-i]
+        append(mut out,s.b,s.a,s.trace)
+    }
+    move out
+}
+
+// KiCad's Simplify2 compacts straight runs relative to their first
+// vertex. Its integer line distance tolerates nanometre rounding.
+priv fn compact_line(path: Vec<Segment>) -> Vec<Segment> {
+    if path.len() < 3 { return path.clone() }
+    let out: Vec<Segment> = []
+    for s in path {
+        if !out.is_empty() {
+            let i = out.len()-1
+            let prev = out[i]
+            let x = (s.b.x-prev.a.x).to_f64()
+            let y = (s.b.y-prev.a.y).to_f64()
+            let det = x*(s.a.y-prev.a.y).to_f64()-y*(s.a.x-prev.a.x).to_f64()
+            if corner_score(prev,s) == 5 && det*det < 3.5*(x*x+y*y) {
+                out[i].b = s.b
+                continue
+            }
+        }
+        out.push(s)
+    }
+    move out
+}
+
+priv fn pad_exit(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,occupied: Vec<Segment>,
+                 mut blocked: Set<Leg>,mut checked: Set<Leg>) -> Vec<Segment> {
+    let best = path.clone()
+    if path.len() < 2 { return move best }
+    let t = path[0].trace
+    let used: u64 = 0
     for back in [false,true] {
-        let a = if back { path[1].b } else { path[0].a }
-        let z = if back { path[0].a } else { path[1].b }
-        let joint = path[0].b
-        if a.x == joint.x || a.y == joint.y { continue }
-        let trace = path[0].trace
-        let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
-        for j in live_entries(idx,rect_of(box,0)) {
-            let e = idx.entries[j]
-            if e.kind != .Clearance || e.net != trace.net || (e.layers & trace.layers) == 0 { continue }
-            let pad = b.items[e.item]
-            if pad.kind != .Pad || pad.at != plane(a) || b.pads[pad.sub].offset != pcbnew.geom.pt(0,0) { continue }
-            if !pcbnew.drc.near_point(b,pcbnew.geom.Span { first:e.prim,len:1 },plane(joint),0) { continue }
-            let p = shift(z,a.x-joint.x,a.y-joint.y)
-            if cost(a,p) <= cost(a,joint) { continue }
-            let candidate: Vec<Segment> = [
-                Segment { a:path[0].a,b:p,trace },Segment { a:p,b:path[1].b,trace }
-            ]
-            if highlight(candidate,occupied).is_empty() { return move candidate }
+        if best.len() <= used { break }
+        let line = if back { reverse_line(best) } else { best.clone() }
+        let exits = breakouts(b,idx,line[0].a,t)
+        if exits.is_empty() { continue }
+        let length = route_length(line)
+        let score: i64 = 0
+        for k in 1..line.len() { score += corner_score(line[k-1],line[k]) }
+        let longest: i64 = 0
+        let limit = std.num.min(3,line.len()-used)
+        for i in 0..limit {
+            let z = line[i].b
+            for exit in exits {
+                let len = route_length(exit)
+                if len > length { continue }
+                let a = exit[exit.len()-1].b
+                if a == z { continue }
+                let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
+                let x = if z.x < a.x { -d } else { d }
+                let y = if z.y < a.y { -d } else { d }
+                for p in [shift(a,x,y),shift(z,-x,-y)] {
+                    let legs = exit.clone()
+                    append(mut legs,a,p,t)
+                    append(mut legs,p,z,t)
+                    for k in i+1..line.len() { legs.push(line[k]) }
+                    let cost: i64 = 0
+                    let valid = true
+                    for k in 1..legs.len() {
+                        let v = corner_score(legs[k-1],legs[k])
+                        if v > 10 { valid = false
+                            break }
+                        if !straight_seam(legs[k-1],legs[k]) { cost += v }
+                    }
+                    if !valid || cost > score || (cost == score && len <= longest) { continue }
+                    let simple = compact_line(legs)
+                    let candidate = if back { reverse_line(simple) } else { move simple }
+                    if rejected(candidate,blocked) || !highlight(candidate,occupied).is_empty() { continue }
+                    if !clear_path(mut b,idx,candidate,mut blocked,mut checked) { continue }
+                    score = cost
+                    longest = std.num.max(longest,len)
+                    best = move candidate
+                    used = i+1
+                }
+            }
         }
     }
-    path.clone()
+    move best
+}
+
+priv fn fanout_terminal(b: pcbnew.board.Board,idx: BoardIndex,a: Point,t: Trace) -> bool {
+    let box = pcbnew.geom.Box2 { x0:a.x,x1:a.x,y0:a.y,y1:a.y }
+    for j in live_entries(idx,rect_of(box,0)) {
+        let e = idx.entries[j]
+        if e.kind != .Clearance || e.net != t.net || (e.layers & t.layers) == 0 { continue }
+        let item = b.items[e.item]
+        if (item.kind == .Pad || item.kind == .Via) && item.at == plane(a) { return true }
+    }
+    false
+}
+
+// PNS fanoutCleanup prefers the axial exit on short terminal-to-terminal
+// lines, even when changing posture does not reduce the corner count.
+priv fn fanout_exit(b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
+                    occupied: Vec<Segment>,blocked: Set<Leg>) -> Option<Vec<Segment>> {
+    if path.len() < 2 { return .None }
+    let t = path[0].trace
+    let length: f64 = 0.0
+    for s in path {
+        let dx = (s.b.x-s.a.x).to_f64()
+        let dy = (s.b.y-s.a.y).to_f64()
+        length += (dx*dx+dy*dy).sqrt()
+        if length >= 10.0*t.width.to_f64() { return .None }
+    }
+    let a = path[0].a
+    let z = path[path.len()-1].b
+    if !fanout_terminal(b,idx,a,t) || !fanout_terminal(b,idx,z,t) { return .None }
+    let d = std.num.min(abs_nm(a.x-z.x),abs_nm(a.y-z.y))
+    let x = if z.x < a.x { -d } else { d }
+    let y = if z.y < a.y { -d } else { d }
+    for p in [shift(z,-x,-y),shift(a,x,y)] {
+        let legs: Vec<Segment> = []
+        append(mut legs,a,p,t)
+        append(mut legs,p,z,t)
+        if !rejected(legs,blocked) && highlight(legs,occupied).is_empty() { return .Some(move legs) }
+    }
+    .None
+}
+
+priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
+                   mut blocked: Set<Leg>,mut checked: Set<Leg>) -> bool {
+    for s in path {
+        let key = Leg { a:s.a,b:s.b }
+        if checked.contains(key) { continue }
+        let allowed = false
+        if blockers(mut b,idx,s) is .Some(hits) {
+            allowed = true
+            for hit in hits {
+                let e = idx.entries[hit.0]
+                if e.net > 0 && e.net == s.trace.net { continue }
+                // PNS subtracts the board DRC epsilon from positive clearances.
+                if hit.1 > 500 {
+                    let n = b.geo.pts.len()
+                    let i = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
+                    let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],hit.1)
+                    let _ = try b.geo.prims.pop()
+                    b.geo.pts.truncate(n)
+                    if gap.d >= (hit.1-500).to_f64() { continue }
+                }
+                allowed = false
+                break
+            }
+        }
+        if !allowed {
+            blocked.insert(key)
+            return false
+        }
+        checked.insert(key)
+    }
+    true
 }
 
 priv fn fit_line(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
                  occupied: Vec<Segment>,strict: bool) -> Option<Vec<Segment>> {
-    let proxies = occupied.clone()
-    let seen: Set<u64> = Set.new()
-    for _ in 0..64 {
-        let .Some(simple) = optimize_line(path,proxies,strict) else { return .None }
-        let proposal = pad_exit(b,idx,simple,proxies)
-        let blocked = false
-        let added = false
-        for s in proposal {
-            let .Some(hits) = blockers(mut b,idx,s) else { return .None }
-            for hit in hits {
-                let e = idx.entries[hit.0]
-                if e.net > 0 && e.net == s.trace.net { continue }
-                blocked = true
-                if !seen.insert(hit.0) { continue }
-                let bb = b.geo.prims[e.prim].bb
-                let .Some(proxy) = fence(Guard { actor_id:"",layers:e.layers,
-                    area:Area { min_x:bb.x0,min_y:bb.y0,max_x:bb.x1,max_y:bb.y1 } }) else { return .None }
-                proxy.trace.clearance = hit.1
-                proxies.push(proxy)
-                added = true
-            }
+    let .Some(q) = begin_search(compact_line(path),occupied) else { return .None }
+    let checked: Set<Leg> = Set.new()
+    // PNS mergeFull leaves one original segment outside a bypass.
+    // Strict corner repair also permits replacing a whole dogleg.
+    if !strict && q.span > 0 { q.span -= 1 }
+    while next_merge(mut q,occupied,strict) is .Some(step) {
+        if clear_path(mut b,idx,step.legs,mut q.blocked,mut checked) {
+            accept_merge(mut q,step,occupied)
+            if !strict && q.span == q.line.len() { q.span -= 1 }
         }
-        if !blocked { return .Some(move proposal) }
-        if !added { return .None }
+    }
+    if !highlight(q.line,occupied).is_empty() { return .None }
+    let exit = pad_exit(mut b,idx,compact_line(q.line),occupied,mut q.blocked,mut checked)
+    // Try both fanout postures, the pad exit and the simplified path.
+    for _ in 0..4 {
+        let preferred = if rejected(exit,q.blocked) { q.line.clone() } else { exit.clone() }
+        let proposal = fanout_exit(b,idx,preferred,occupied,q.blocked) ?? move preferred
+        if rejected(proposal,q.blocked) { return .None }
+        if clear_path(mut b,idx,proposal,mut q.blocked,mut checked) { return .Some(move proposal) }
     }
     .None
 }

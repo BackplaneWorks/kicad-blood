@@ -30,7 +30,7 @@ impl Default for Viewport {
             cache: Default::default(),
             review: Default::default(),
             stats: Default::default(),
-            frame: Rc::new(Cell::new([0., 0., 1., 1.])),
+            frame: Rc::new(Cell::new([0.; 4])),
             center: [0.; 2],
             scale: 8.,
             auto_fit: None,
@@ -113,7 +113,16 @@ impl Viewport {
     }
 
     pub(crate) fn measure(&self, frame: Rect) {
-        self.frame.set(frame);
+        // Minimized windows and collapsed docks have no drawable surface.
+        // Retain the last usable measurement until layout supplies a new one.
+        if frame[2] > 1. && frame[3] > 1. && frame.iter().all(|v| v.is_finite()) {
+            self.frame.set(frame);
+        }
+    }
+
+    pub fn size_px(&self) -> Option<XY> {
+        let [_, _, w, h] = self.frame.get();
+        (w > 1. && h > 1.).then_some([w, h])
     }
     /// Apply an absolute remote camera atomically. Invalid inputs leave
     /// auto-fit and the local pointer unchanged.
@@ -129,9 +138,12 @@ impl Viewport {
     }
     pub fn camera(&self) -> (XY, f64) {
         if let Some([x, y, r, b]) = self.auto_fit {
-            let [_, _, w, h] = self.frame.get();
+            let center = [(x + r) * 0.5, (y + b) * 0.5];
+            let Some([w, h]) = self.size_px() else {
+                return (center, self.scale);
+            };
             let scale = 0.9 * (w / (r - x).abs().max(0.01)).min(h / (b - y).abs().max(0.01));
-            ([(x + r) * 0.5, (y + b) * 0.5], scale.clamp(0.001, 100000.))
+            (center, scale.clamp(0.001, 100000.))
         } else {
             (self.center, self.scale)
         }
@@ -233,6 +245,21 @@ mod tests {
         v.pan([36., -72.]);
         assert_eq!(v.world(point(px(366.), px(130.))), q);
     }
+    #[test]
+    fn collapsed_frame_never_fits_to_one_pixel() {
+        let mut view = Viewport::default();
+        view.fit([0., 0., 600., 420.]);
+        view.measure([0., 0., 1., 1.]);
+        assert_eq!(view.size_px(), None);
+        assert_eq!(view.camera(), ([300., 210.], 8.));
+        view.measure([0., 0., 600., 500.]);
+        assert_eq!(view.px_per_mm(), 0.9);
+        view.measure([0., 0., 0., 300.]);
+        assert_eq!(view.px_per_mm(), 0.9);
+        view.measure([0., 0., 300., 500.]);
+        assert_eq!(view.px_per_mm(), 0.45);
+    }
+
     #[test]
     fn negative_snap_and_units() {
         let mut v = Viewport::default();

@@ -14,3 +14,12 @@ fi
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" "${CASES[@]}"
 # The area of text in an outline font is not known yet, which leaves FCC to the companion CLI.
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-fit QPP FM1
+# A board whose font is not installed: the letters it stores, with a warning, same as with the font.
+# Only the font is hidden; the colours still come from the person's KiCad settings.
+seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")
+board=$(python3 -c "import sys; sys.path.insert(0, '$ROOT/test/parity'); import plot_diff; print(plot_diff.BOARDS['FCC'])")
+env -u BLOOD_KICAD_BRIDGE "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/with.svg" "$board.kicad_pcb" > /dev/null
+env -u BLOOD_KICAD_BRIDGE HOME="$seen" XDG_DATA_HOME="$seen" KICAD_CONFIG_HOME="${KICAD_CONFIG_HOME:-$HOME/.config/kicad}" "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/without.svg" "$board.kicad_pcb" > /dev/null 2> "$seen/said"
+grep -q "warning: font .* is not installed" "$seen/said"
+diff <(grep -v '<title>\|date' "$seen/with.svg" | sed 's/without/with/') <(grep -v '<title>\|date' "$seen/without.svg" | sed 's/without/with/') > /dev/null
+echo "PASS missing font: drawn with the letters stored in the board"

@@ -1,5 +1,5 @@
 //! Making a track longer: a row of bumps with cut corners on one straight run.
-use super::pair::{Two, dot, left, plus, toward, traces};
+use super::pair::{Two, dot, left, plus, toward, exact_traces};
 use super::tools::simplify;
 use crate::canvas::XY;
 
@@ -170,7 +170,7 @@ impl Beside {
         let half = self.aside(dot([self.line[0][0] - self.runs[0][0][0], self.line[0][1] - self.runs[0][0][1]], self.dir)).signum() * self.pitch / 2.;
         let up = left(self.dir);
         let from = [plus(self.line[0], up, -half), plus(self.line[0], up, half)];
-        let mut out = traces(from, middle, None, self.pitch)?;
+        let mut out = exact_traces(from, middle, self.pitch)?;
         // Tracks that are almost parallel stay on their own lines.
         for p in &mut out[1] {
             let along = dot([p[0] - self.runs[0][0][0], p[1] - self.runs[0][0][1]], self.dir);
