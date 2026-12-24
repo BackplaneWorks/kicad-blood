@@ -156,6 +156,8 @@ struct Plotter {
     runs: Vec<Crossing>
     taps: Vec<P>
     file: str
+    /// Whether any text of the file names a font.
+    faces: bool = true
     /// The footprints that an old root file lists by symbol.
     footprints: Map<str, str>
     /// The name of the root file, which `FILENAME` is on every page.
@@ -420,6 +422,7 @@ priv const OLD_MODEL: [str; 4] = ["Spice_Primitive", "Spice_Model", "Spice_Node_
 
 /// The fields every symbol has.
 priv const FIXED: [str; 5] = ["Reference", "Value", "Footprint", "Datasheet", "Description"]
+priv const SMALL: [str; 5] = ["reference", "value", "footprint", "datasheet", "description"]
 
 // The reference and unit of the first place saved with a symbol.
 fn first_place(x: kicad_sexpr.Tree) -> Option<(str, u64)> {
@@ -448,11 +451,33 @@ fn Plotter.spots_of(p: Plotter, id: str) -> Vec<u64> { p.spots.lookup("${p.sheet
 
 /// `place` for symbol `k` of the model, worked out once for each state of what is known about it.
 fn Plotter.placed(mut p: Plotter, x: kicad_sexpr.Tree, k: u64, model: eeschema.erc.Model) -> Placed fails { Unsupported } {
-    let key = "$k|${p.early}|${p.no_letter}|${p.bare && names_font(x)}"
+    let info = model.symbols[k]
+    let state: u64 = if p.early { if says_the_same(x, info) { 0 } else { 1 } } else if p.no_letter && info.with_unit != info.reference { 2 } else { 0 }
+    let key = "$k|$state|${p.bare && p.faces && names_font(x)}"
     if p.ready.lookup(key) is .Some(s) { return s.clone() }
     let s = p.place(x, model.symbols[k])?
     p.ready.insert(key, s.clone())
     s
+}
+
+/// Whether a symbol reads the same while its file is read as it does later.
+fn says_the_same(x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo) -> bool {
+    let .Some(first) = first_place(x) else { return false }
+    if first.0 != info.with_unit || first.1 != info.unit { return false }
+    let .List(items) = x else { return false }
+    let n: u64 = 0
+    for f in items {
+        if f is .Atom(_) || f.head() != "property" { continue }
+        let name = f.arg(0)
+        if name == "Sim.Enable" || name == "Spice_Netlist_Enabled" { continue }
+        if n >= info.fields.len() { return false }
+        if info.fields[n].name == "Value" {
+            let raw = f.arg(1)
+            if !raw.contains("$${") && eeschema.erc.unescape(raw) != info.fields[n].shown { return false }
+        }
+        n += 1
+    }
+    true
 }
 
 fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolInfo) -> Placed fails { Unsupported } {
@@ -491,7 +516,8 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
         if p.early && name == "Value" && !f.arg(1).contains("$${") { shown = eeschema.erc.unescape(f.arg(1)) }
         let listed: Option<str> = if name == "Footprint" { p.footprints.lookup(eeschema.erc.lower(x.value("uuid", 0))) } else { .None }
         if listed is .Some(v) { shown = v.clone() }
-        let fixed = FIXED.any({ k => eeschema.erc.lower(k) == eeschema.erc.lower(name) })
+        let small = eeschema.erc.lower(name)
+        let fixed = SMALL.any({ k => k == small })
         if fixed { shown = shown.trim().clone() }
         n += 1
         // Fields for simulation that are missing are empty.
@@ -510,8 +536,8 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
             // The names every symbol has are read in any case, once. KiCad renames a
             // second field of the same name.
             let title = name.clone()
-            for k in FIXED { if eeschema.erc.lower(k) == eeschema.erc.lower(name) && !titles.contains(k) { title = k.clone() } }
-            let taken = FIXED.any({ k => eeschema.erc.lower(k) == eeschema.erc.lower(name) }) && title == name && !FIXED.any({ k => k == name })
+            for i in 0..FIXED.len() { if SMALL[i] == small && !titles.contains(FIXED[i]) { title = FIXED[i].clone() } }
+            let taken = fixed && title == name && !FIXED.any({ k => k == name })
             let again: u64 = if taken { 1 } else { 0 }
             if taken { title = "${name}_1" }
             while titles.contains(title) {
@@ -1900,9 +1926,18 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     let order = sheet_order(model)
     let place: Map<u64, u64> = Map.new()
     for k in 0..order.len() { place.insert(order[k], k) }
+    // A file that several pages show is taken apart once.
+    let shows: Map<str, u64> = Map.new()
+    for s in model.sheets { shows.insert(s.file.clone(), (shows.lookup(s.file) ?? 0) + 1) }
+    let apart: Map<str, kicad_sexpr.Tree> = Map.new()
     for i in order {
         let text = made.lookup(model.sheets[i].file) ?? (std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } })
-        let t = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
+        let file = model.sheets[i].file.clone()
+        let kept = apart.lookup(file)
+        let again = kept.is_some()
+        let t = kept ?? (kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } })
+        if !again && (shows.lookup(file) ?? 0) > 1 { apart.insert(file, t.clone()) }
+        p.faces = text.contains("(face ")
         if options.places is .Some(places) {
             // KiCad finds the fonts of a file's symbols before it has read those the file carries.
             if text.contains("(face ") {
