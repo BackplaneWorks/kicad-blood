@@ -90,6 +90,7 @@ priv fn via_target(mut state: RuleBoard,seed: u64,old: Segment,next: Segment) ->
 
 pub struct ViaDrag {
     pub via: pcbnew.coedit.ItemDelta,
+    pub generator: Option<pcbnew.coedit.ItemDelta> = .None,
     pub companions: Vec<pcbnew.coedit.ItemDelta> = [],
     pub tracks: LineChanges,
 }
@@ -191,7 +192,7 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
         }
         if count < 2 || (via.kind == .Micro && count != 2) { return .None }
     }
-    for g in snap.board.groups { if g.members.contains(it.uuid) { return .None } }
+    if moving.is_empty() && snap.board.group_of.contains(it.uuid) { return .None }
     let width: i64 = if it.machined_hole == pcbnew.board.NONE { 0 } else {
         2*snap.board.geo.prims[it.machined_hole].r
     }
@@ -218,6 +219,40 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
     .Some(ViaDrag { via:move edit,tracks:move tracks })
 }
 
+// A staggered generator owns its connecting traces. Reject taps along
+// those traces rather than silently detaching the rest of the board.
+priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,rerouted: Vec<str>) -> Option<pcbnew.coedit.ItemDelta> {
+    let it = state.board.items[i].clone()
+    let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
+    if !valid_trace(trace) || it.locked || it.uuid.is_empty() || !it.mask_margin.is_none() { return .None }
+    for j in live_entries(state.index,rect_of(it.bb,1)) {
+        let e = state.index.entries[j]
+        if e.kind != .Clearance || (e.layers & trace.layers) == 0 || state.board.items[e.item].kind == .Zone { continue }
+        // A lead at a landing is safe only when its replacement is in
+        // this same transaction. An interior tap still anchors the bridge.
+        let lead = state.board.items[e.item]
+        if lead.kind == .Track && rerouted.contains(lead.uuid) &&
+            (lead.at == it.at || lead.at == it.end || lead.end == it.at || lead.end == it.end) { continue }
+        for shape in it.shapes {
+            if (shape.mask & e.layers) == 0 { continue }
+            let other = state.board.geo.prims[e.prim]
+            for k in 0..shape.span.len {
+                let part = state.board.geo.prims[shape.span.first+k]
+                if pcbnew.geom.prim_gap(state.board.geo,part,other,1).d <= 0.0 { return .None }
+            }
+        }
+    }
+    let old = Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace }
+    let next = Segment { a:shift(offset,it.at.x,it.at.y),b:shift(offset,it.end.x,it.end.y),trace }
+    if !valid_point(next.a) || !valid_point(next.b) || next.a == next.b { return .None }
+    let .Some(hits) = query_blockers_for(mut state.board,state.index,next,false,i) else { return .None }
+    if !hits.is_empty() { return .None }
+    let edit = item_delta(next,it.uuid,"(offset ${coord(offset)})")
+    edit.kind = "move_bridge"
+    edit.bbox = edit.bbox.union(item_delta(old,it.uuid,"").bbox)
+    .Some(move edit)
+}
+
 // Explicit whole-column gesture. The single-via API still refuses stacks.
 // Resolve the same landing order and drill overlap used by stacked-via DRC.
 pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str) -> Option<ViaDrag> {
@@ -233,10 +268,64 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
     for column in pcbnew.rules.columns(snap.board,vias) {
         if column.contains(seed) { moving = column.clone(); break }
     }
+    let bridges: Vec<u64> = []
+    let group = snap.board.group_of.get(snap.board.items[seed].uuid) ?? pcbnew.board.NONE
+    if group != pcbnew.board.NONE {
+        let g = snap.board.groups[group]
+        if g.stack_item == pcbnew.board.NONE { return .None }
+        if !g.stack_origin_only {
+            moving.clear()
+            for i in 0..snap.board.items.len() {
+                let it = snap.board.items[i]
+                if !g.members.contains(it.uuid) { continue }
+                if it.net != net { return .None }
+                if it.kind == .Track { bridges.push(i) }
+                else if it.kind == .Via && snap.board.vias[it.sub].kind == .Micro { moving.push(i) }
+                else { return .None }
+            }
+            if !moving.contains(seed) || bridges.len()+1 != moving.len() { return .None }
+            for j in bridges {
+                let leg = snap.board.items[j]
+                let a = false
+                let z = false
+                for i in moving {
+                    let v = snap.board.items[i]
+                    if (v.layers & leg.layers) == 0 { continue }
+                    if leg.at == v.at { a = true }
+                    if leg.end == v.at { z = true }
+                }
+                if !a || !z { return .None }
+            }
+            for j in bridges { moving.push(j) }
+        }
+    }
     if moving.len() < 2 { return .None }
+    // A generated column is movable only as a complete, independently
+    // owned unit. Reject extra members, nested groups and shared vias.
+    let owner = pcbnew.board.NONE
+    for g in snap.board.groups {
+        let count: u64 = 0
+        for i in moving { if g.members.contains(snap.board.items[i].uuid) { count += 1 } }
+        if count == 0 { continue }
+        if owner != pcbnew.board.NONE || g.stack_item == pcbnew.board.NONE ||
+            count != moving.len() || count != g.members.len() || g.uuid.is_empty() ||
+            snap.board.group_of.contains(g.uuid) || snap.board.items[g.stack_item].locked { return .None }
+        owner = g.stack_item
+    }
+    // The vias precede the bridges in moving. Resolve all external
+    // leads before checking which bridge contacts can move with them.
     let .Some(plan) = preview_member(mut snap,seed,cursor,project,rules,true,moving) else { return .None }
     for i in moving {
         if i == seed { continue }
+        if bridges.contains(i) {
+            let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
+            snap.configured[0].index.moving = moving.clone()
+            let result = bridge_edit(mut snap.configured[0],i,offset,plan.tracks.removed)
+            snap.configured[0].index.moving.clear()
+            let .Some(edit) = result else { return .None }
+            plan.companions.push(move edit)
+            continue
+        }
         if snap.board.items[i].net != net { return .None }
         let at = snap.board.items[i].at
         let target = shift(cursor,at.x-start.x,at.y-start.y)
@@ -251,6 +340,20 @@ pub fn preview_stack_drag(mut snap: Snapshot,seed: u64,cursor: Point,project: st
         plan.tracks.optimized += member.tracks.optimized
         for leg in member.tracks.original { plan.tracks.original.push(leg) }
         for leg in member.tracks.changed { plan.tracks.changed.push(leg) }
+    }
+    if owner != pcbnew.board.NONE {
+        let gen = snap.board.items[owner]
+        let origin = shift(cursor,gen.at.x-start.x,gen.at.y-start.y)
+        if !valid_point(origin) { return .None }
+        let edit = plan.via.clone()
+        edit.kind = "move_stack"
+        edit.uuid = gen.uuid.clone()
+        edit.sexpr = "(xy ${coord(origin)})"
+        for companion in plan.companions {
+            edit.bbox = edit.bbox.union(companion.bbox)
+            edit.layer_mask |= companion.layer_mask
+        }
+        plan.generator = .Some(move edit)
     }
     .Some(move plan)
 }
@@ -267,6 +370,7 @@ pub fn via_drag_delta(snap: Snapshot,preview: ViaDrag,actor: str,seq: u64,ids: V
     }
     delta.push_item(preview.via)
     for item in preview.companions { delta.push_item(item) }
+    if preview.generator is .Some(owner) { delta.push_item(owner) }
     if delta.deltas.len() != delta.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(delta,reg).is_empty() { return .None }
     .Some(move delta)
 }

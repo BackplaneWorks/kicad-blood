@@ -189,6 +189,29 @@ priv fn protected_delta(actor_id: str,base_seq: u64,r: Request,reg: pcbnew.coedi
     .Some(move d)
 }
 
+// Only coordinate lists are rewritten. Visit them in reverse source order
+// so each byte offset remains valid after formatting the previous point.
+priv fn stack_point(text: str,nodes: [kicad_sexpr.Node],k: u64) -> Option<Point> {
+    if nodes[k].after != k+4 { return .None }
+    let .Some(x) = decimal_nm(token(text,nodes[k+2])) else { return .None }
+    let .Some(y) = decimal_nm(token(text,nodes[k+3])) else { return .None }
+    .Some(Point { x,y })
+}
+
+priv fn shift_stack_points(text: str,nodes: [kicad_sexpr.Node],move points: Vec<u64>,
+                           offset: Point) -> Option<str> {
+    points.sort_by { a,b => b.cmp(a) }
+    let out = text.clone()
+    for k in points {
+        let .Some(p) = stack_point(text,nodes,k) else { return .None }
+        let q = shift(p,offset.x,offset.y)
+        if !valid_point(q) { return .None }
+        let head = token(text,nodes[k+1])
+        out = kicad_sexpr.replace(out,nodes[k],"($head ${coord(q)})")
+    }
+    .Some(move out)
+}
+
 // Call under the document writer lock with trusted deltas from the
 // incremental invalidation journal. Reuse an older preview only if all
 // intervening operations are identified and their dirty boxes disjoint.
@@ -220,6 +243,63 @@ pub fn commit_route(mut doc: kicad_doc.Document, prior: Vec<pcbnew.coedit.Operat
             if nodes.len() < 3 || token(text,nodes[1]) != "via" || kicad_sexpr.child(text,nodes,0,"locked").is_some() { return "INVALID_ITEM" }
             let .Some(at) = kicad_sexpr.child(text,nodes,0,"at") else { return "INVALID_ITEM" }
             edits.push(kicad_doc.raw(item.uuid,kicad_sexpr.replace(text,nodes[at],item.sexpr)))
+        } else if item.kind == "move_bridge" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            let nodes = kicad_sexpr.parse(text) ?? []
+            if nodes.len() < 3 || token(text,nodes[1]) != "segment" ||
+                kicad_sexpr.child(text,nodes,0,"locked").is_some() { return "INVALID_ITEM" }
+            let .Some(a) = kicad_sexpr.child(text,nodes,0,"start") else { return "INVALID_ITEM" }
+            let .Some(z) = kicad_sexpr.child(text,nodes,0,"end") else { return "INVALID_ITEM" }
+            let fields = kicad_sexpr.parse(item.sexpr) ?? []
+            if fields.len() != 4 { return "INVALID_ITEM" }
+            let .Some(delta) = stack_point(item.sexpr,fields,0) else { return "INVALID_ITEM" }
+            let .Some(next) = shift_stack_points(text,nodes,[a,z],delta) else { return "INVALID_ITEM" }
+            edits.push(kicad_doc.raw(item.uuid,next))
+        } else if item.kind == "move_stack" {
+            let .Some(old) = kicad_doc.item(doc,item.uuid) else { return "MISSING_ITEM" }
+            let text = old.fields.lookup("sexpr") ?? ""
+            let nodes = kicad_sexpr.parse(text) ?? []
+            if nodes.len() < 3 || token(text,nodes[1]) != "generated" { return "INVALID_ITEM" }
+            let .Some(t) = kicad_sexpr.child(text,nodes,0,"type") else { return "INVALID_ITEM" }
+            if nodes[t].after != t+3 || token(text,nodes[t+2]) != "via_stack" { return "INVALID_ITEM" }
+            if kicad_sexpr.child(text,nodes,0,"locked") is .Some(l) {
+                if nodes[l].after != l+3 || token(text,nodes[l+2]) != "no" { return "INVALID_ITEM" }
+            }
+            let .Some(m) = kicad_sexpr.child(text,nodes,0,"members") else { return "INVALID_ITEM" }
+            if nodes[m].after < m+4 { return "INVALID_ITEM" }
+            let bridges: u64 = 0
+            for k in m+2..nodes[m].after {
+                let id = kicad_sexpr.unquote(token(text,nodes[k]))
+                let included = false
+                for edit in d.deltas {
+                    if edit.uuid != id { continue }
+                    if edit.kind == "move_bridge" { bridges += 1 }
+                    included = edit.kind == "move_via" || edit.kind == "move_bridge"
+                }
+                if !included { return "INVALID_ITEM" }
+            }
+            let .Some(o) = kicad_sexpr.child(text,nodes,0,"origin") else { return "INVALID_ITEM" }
+            let .Some(xy) = kicad_sexpr.child(text,nodes,o,"xy") else { return "INVALID_ITEM" }
+            let points: Vec<u64> = [xy]
+            if kicad_sexpr.child(text,nodes,0,"hops") is .Some(h) {
+                let .Some(pts) = kicad_sexpr.child(text,nodes,h,"pts") else { return "INVALID_ITEM" }
+                let k = pts+2
+                while k < nodes[pts].after {
+                    if nodes[k].after != k+4 || token(text,nodes[k+1]) != "xy" { return "INVALID_ITEM" }
+                    points.push(k)
+                    k = nodes[k].after
+                }
+            }
+            let fields = kicad_sexpr.parse(item.sexpr) ?? []
+            if fields.len() != 4 { return "INVALID_ITEM" }
+            // One hop for each via, plus the separately stored origin.
+            if bridges > 0 && points.len() != bridges+2 { return "INVALID_ITEM" }
+            let .Some(target) = stack_point(item.sexpr,fields,0) else { return "INVALID_ITEM" }
+            let .Some(prev) = stack_point(text,nodes,xy) else { return "INVALID_ITEM" }
+            let offset = Point { x:target.x-prev.x,y:target.y-prev.y }
+            let .Some(next) = shift_stack_points(text,nodes,move points,offset) else { return "INVALID_ITEM" }
+            edits.push(kicad_doc.raw(item.uuid,next))
         } else if item.op == .Delete {
             let .Some(old) = kicad_doc.item(doc, item.uuid) else { return "MISSING_ITEM" }
             let text = old.fields.lookup("sexpr") ?? ""

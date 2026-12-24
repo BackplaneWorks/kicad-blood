@@ -137,12 +137,8 @@ impl KicadBloodPane {
         let root = tree.root_file.parent().unwrap_or(Path::new("."));
         let (sheet, changes, labels) =
             project_sheet(sheet, file, root, &project, &here, variant, inherited)?;
-        let mut scene = Document::preview_sheet(
-            &sheet.to_file(),
-            file.parent().unwrap_or(root),
-            &project,
-            &here,
-        )?;
+        let mut scene =
+            Document::preview_sheet(&sheet.to_file(), file, root, &project, &here, variant)?;
         scene.set_page_instance(&self.hierarchy);
         let name = if variant.is_empty() {
             "Base design"
@@ -188,7 +184,30 @@ fn alternate_preview() {
         )
         .unwrap();
         assert_eq!(rect.is_some(), !variant.is_empty());
-        let scene = Document::preview_sheet(&copy.to_file(), dir, "issue25869", &path).unwrap();
+        let scene =
+            Document::preview_sheet(&copy.to_file(), &file, dir, "issue25869", &path, variant)
+                .unwrap();
+        let tokens = copy.to_file().replace(
+            &format!("\"{expected}\""),
+            "\"Build ${VARIANTNAME}/${VARIANT}!${VARIANT_DESC}\"",
+        );
+        let rendered =
+            Document::preview_sheet(&tokens, &file, dir, "issue25869", &path, variant).unwrap();
+        let label = format!("Build {variant}/{variant}!");
+        if let Some(dir) = std::env::var_os("KB_VARIANT_SHOTS") {
+            let png = canvas::capture_png(&rendered, ([112., 89.], 33.), 960, 500).unwrap();
+            std::fs::write(
+                PathBuf::from(dir).join(format!("tokens-{variant}.png")),
+                png,
+            )
+            .unwrap();
+        }
+        assert!(
+            rendered
+                .items()
+                .iter()
+                .any(|item| matches!(&item.shape, canvas::Shape::Strokes(_,_,_,s) if s==&label))
+        );
         assert!(
             scene
                 .items()

@@ -61,6 +61,8 @@ mod board_text;
 mod look;
 #[path = "junctions.rs"]
 mod junctions;
+#[path = "text_vars.rs"]
+pub(crate) mod text_vars;
 #[path = "old_footprint.rs"]
 mod old_footprint;
 #[path = "change_footprint.rs"]
@@ -177,6 +179,8 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    // Only detached previews carry a variant and the root project file.
+    assembly: Option<(String, PathBuf)>,
     /// Where the file was opened: the project's own libraries are beside it.
     folder: PathBuf,
     items: Vec<Raw>,
@@ -408,6 +412,7 @@ impl Doc {
             }
         };
         let mut joints = junctions::Contacts::default();
+        let vars = std::cell::OnceCell::new();
         for p in prims {
             let id = *self
                 .ids
@@ -471,6 +476,17 @@ impl Doc {
                 {
                     text = format!("{new}{unit}");
                 }
+                if layer == KB_LAYER_PIN_NAME as i32
+                    && let Some(other) = self.looks.alternate(self.items[p.item as usize])
+                {
+                    text = other.to_owned();
+                }
+                if text.contains('{') {
+                    text = text_vars::plain(&text);
+                }
+                if text.contains("${") {
+                    text = self.spelled(&text, self.layer_name(layer), &vars);
+                }
                 for (shape, cut) in self.lettering(&p, &text)? {
                     for (shape, color) in self.styled(&p, id, if cut { 0x10161eff } else { color }, shape) {
                         out.push((Item { id, layer, color, shape }, p.item));
@@ -529,7 +545,10 @@ impl Doc {
                     }
                 }
                 KB_PRIM_TEXT => {
-                    let text = self.text_at(p.first, p.count)?.to_owned();
+                    let mut text = self.text_at(p.first, p.count)?.to_owned();
+                    if text.contains("${") {
+                        text = self.spelled(&text, self.layer_name(layer), &vars);
+                    }
                     let angle = mm(p.x2);
                     let (s, c) = angle.to_radians().sin_cos();
                     let shift = |left, right| {
@@ -971,6 +990,10 @@ impl Session for Doc {
             return Err(e);
         }
         Ok(true)
+    }
+    fn reread_project(&mut self) -> R<()> {
+        self.layout = None;
+        self.refresh()
     }
     fn show_classes(&mut self) -> R<bool> {
         Doc::show_classes(self)
@@ -1846,14 +1869,15 @@ fn real_sheets() {
 impl Document {
     /// Render a transient sheet without registering a second live editor or
     /// changing the selection, revision or history of the editable document.
-    pub(crate) fn preview_sheet(text: &str, folder: &Path, project: &str, path: &str) -> R<Scene> {
+    pub(crate) fn preview_sheet(text: &str, sheet: &Path, root: &Path, project: &str, path: &str, variant: &str) -> R<Scene> {
         let a = library()?;
         let mut h = 0;
         status("preview sheet", unsafe { a.kb_doc_open_bytes(text.as_ptr(), text.len(), &mut h) })?;
         let mut doc = Doc::default();
         doc.h = h;
-        doc.folder = folder.into();
-        doc.project = project.into();
+        doc.folder = sheet.parent().unwrap_or(root).into();
+        doc.project = sheet.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        doc.assembly = Some((variant.into(), root.join(format!("{project}.kicad_pro"))));
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;
         doc.scene()

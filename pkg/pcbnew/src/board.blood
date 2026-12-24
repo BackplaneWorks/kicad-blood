@@ -105,6 +105,8 @@ pub struct Pad {
     pub hull_in_zone: bool = false
     /// Thermal spokes drawn by hand in a custom pad.
     pub spokes: u64 = 0
+    /// Those spokes on the board, before they are cut to length.
+    pub vectors: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
 }
 
 pub struct Via {
@@ -187,6 +189,8 @@ pub struct Text {
     pub anchor: Option<pcbnew.geom.P> = .None
     /// Room for a line in a text box.
     pub column: Option<i64> = .None
+    /// The letters of a knockout text, which its shape shows only as the box around them.
+    pub ink: pcbnew.geom.Span = pcbnew.geom.Span {}
     /// The frame of a text box.
     pub frame: pcbnew.geom.Span = pcbnew.geom.Span {}
     pub cell: bool = false
@@ -207,6 +211,8 @@ pub struct Text {
 pub struct Shape {
     pub form: Form
     pub filled: bool = false
+    /// Filled with lines. A zone keeps out of all of it.
+    pub hatched: bool = false
     pub radius: i64 = 0
     /// Index into `Board.ovals` for ellipses and parts of them, or `NONE`. Their middle is in `mid`.
     pub oval: u64 = NONE
@@ -248,6 +254,7 @@ pub struct Group {
     pub tuning: bool = false
     pub members: Vec<str>
     pub stack_item: u64 = NONE
+    pub stack_origin_only: bool = false
     pub start_layer: u64 = NO_LAYER
     pub end_layer: u64 = NO_LAYER
     /// The item of a via stitching area, with its net and outline.
@@ -305,6 +312,9 @@ pub fn barcode_hulls(b: Board, i: u64) -> pcbnew.geom.Span {
     else { pcbnew.geom.Span {} }
 }
 
+/// An alignment target: a circle and a cross, upright or (`x`) at 45 degrees.
+pub struct Target { pub item: u64, pub x: bool = false, pub size: i64, pub width: i64 }
+
 priv struct BarcodeSymbol {
     hulls: pcbnew.geom.Span = pcbnew.geom.Span {}
     ecc: u64
@@ -322,6 +332,7 @@ pub struct Board {
     /// from `build_parsed`, whose caller keeps the text.
     pub source: str = ""
     symbols: Vec<BarcodeSymbol> = []
+    pub targets: Vec<Target> = []
     pub hatch_defaults: Vec<(u64, pcbnew.geom.P)> = []
     /// Copper keeps the nets it was given, also where it touches another net.
     pub own_nets: bool = false
@@ -1145,7 +1156,11 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     if prims != NONE {
         let j = prims + 2
         while j < d.n[prims].after {
-            if d.n[j].list && head(d, j) == "gr_vector" { p.spokes += 1 }
+            if d.n[j].list && head(d, j) == "gr_vector" {
+                p.spokes += 1
+                let g = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
+                p.vectors.push((pcbnew.geom.add(g, pcbnew.geom.rotate(point(d, kid(d, j, "start")), it.deg)), pcbnew.geom.add(g, pcbnew.geom.rotate(point(d, kid(d, j, "end")), it.deg))))
+            }
             j = d.n[j].after
         }
     }
@@ -1634,7 +1649,9 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     }
     it.shapes.push(LayerShape { mask: it.layers, span: pcbnew.geom.Span { first, len: b.geo.prims.len() - first }, size: it.width })
     it.sub = b.shapes.len()
-    b.shapes.push(got.0)
+    let shape = got.0
+    shape.hatched = hatched
+    b.shapes.push(shape)
     let _ = put(mut b, move it)
 }
 
@@ -1656,7 +1673,8 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     let lk = kid(d, i, "layer")
     if lk != NONE { t.knockout = arg(d, lk, 1) != NONE }
     let fx = kid(d, i, "effects")
-    t.visible = !flag(d, i, "hide") && (fx == NONE || !flag(d, fx, "hide"))
+    // KiCad shows every text of the board itself, whatever the file says.
+    t.visible = (f.fp == NONE && (kind is .Text | .Dimension)) || (!flag(d, i, "hide") && (fx == NONE || !flag(d, fx, "hide")))
     let ft = if fx == NONE { NONE } else { kid(d, fx, "font") }
     // Without effects KiCad takes 50 mil, with effects but no size 60 mil. (size height width)
     let usual = if fx == NONE { 1270000i64 } else { 1524000i64 }
@@ -2420,7 +2438,10 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                 it.at = point(d,kid(d,j,"at"))
                 it.end = it.at
                 it.layers = mask_of(d,j,copper_mask(b.copper))
-                let _ = put(mut b,move it)
+                let size = length(d, j, "size")
+                let k = put(mut b,move it)
+                b.targets.push(Target { item: k, x: flag(d, j, "x"), size, width: length(d, j, "width") })
+                b.items[k].bb = pcbnew.geom.box_grow(b.items[k].bb, size)
             } else if h == "group" || (h == "generated" && (string(d, j, "type") == "tuning_pattern" || string(d, j, "type") == "via_stack" || string(d, j, "type") == "via_stitch")) {
                 let generated = h == "generated"
                 let tuning = generated && string(d, j, "type") == "tuning_pattern"
@@ -2436,7 +2457,11 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
                         g.net = string(d, j, "net_name")
                         let ring = kid(d, j, "outline")
                         if ring != NONE { g.outline = poly_points(d, ring) }
-                    } else { g.stack_item = put(mut b, move it) }
+                    } else {
+                        it.locked = flag(d,j,"locked")
+                        g.stack_origin_only = origin != NONE && kid(d,origin,"xy") != NONE && kid(d,j,"hops") == NONE
+                        g.stack_item = put(mut b, move it)
+                    }
                     g.start_layer = layer_id(string(d, j, "start_layer"))
                     g.end_layer = layer_id(string(d, j, "end_layer"))
                 }
@@ -2878,7 +2903,10 @@ pub fn letter(mut b: Board, again: bool) {
             }
             for k in 0..b.texts[sub].frame.len { b.geo.prims.push(b.geo.prims[b.texts[sub].frame.first + k]) }
             span = pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
-        } else if span.len > 0 && b.texts[sub].knockout { span = slab(mut b, span, at, st, r * 2) }
+        } else if span.len > 0 && b.texts[sub].knockout {
+            b.texts[sub].ink = span
+            span = slab(mut b, span, at, st, r * 2)
+        }
         b.items[i].shapes = []
         if span.len == 0 { continue }
         let mask = b.items[i].layers
