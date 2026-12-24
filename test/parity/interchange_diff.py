@@ -296,6 +296,15 @@ def compare(job):
         bad += max(miss, extra)
         lines.append(f"  {key}: {miss} of {len(want.get(key, []))} missing, {extra} of {len(have.get(key, []))} extra")
         if verbose: lines += [f"    kicad {x[:400]}" for x in ma] + [f"    blood {x[:400]}" for x in mb]
+    if fmt == "odb" and bad:
+        def heights(data):
+            return sum(".comp_height" in dict(attrs) for side in ("top parts", "bottom parts")
+                       for _, attrs, _ in data.get(side, ()))
+        expected, actual = heights(want), heights(have)
+        if actual < expected:
+            lines.append(f"  Component heights present on {actual} placements, KiCad has {expected}. "
+                         "Check KICAD10_3DMODEL_DIR and BACKPLANE_STEP2GLB. "
+                         "Use a backplane-step2glb build accepting --linear and --angular.")
     head = f"{'FAIL' if bad else 'ok  '} {fmt} {board.stem}: {total - bad}/{total} items match, {fast:.0f} ms against {slow:.0f} ms"
     return bad, "\n".join([head] + lines)
 
