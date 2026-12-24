@@ -4,7 +4,6 @@
 //! - Update PCB from Schematic (`F8`) & Back-Annotation dialog (live schematic↔PCB diff preview)
 //! - SPICE Simulation Runner & GPUI Waveform Viewer (`ngspice -b` integration)
 
-use std::collections::{BTreeMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;

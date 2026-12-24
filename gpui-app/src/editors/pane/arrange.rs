@@ -102,14 +102,14 @@ fn point(p: XY) -> String {
 }
 
 impl Form {
-    fn typed(&self, name: &str) -> Result<&str, String> {
+    pub(super) fn typed(&self, name: &str) -> Result<&str, String> {
         let text = self.fields.iter().find_map(|f| match &f.value {
             Value::Text(t) if f.name == name => Some(t.text.trim()),
             _ => None,
         });
         text.ok_or_else(|| format!("{name} is missing"))
     }
-    fn long(&self, name: &str) -> Result<f64, String> {
+    pub(super) fn long(&self, name: &str) -> Result<f64, String> {
         crate::engine::length(self.typed(name)?).map_err(|e| format!("{name}: {e}"))
     }
     fn angle(&self, name: &str) -> Result<f64, String> {
@@ -125,7 +125,7 @@ impl Form {
         usize::try_from(self.whole(name)?).ok().filter(|n| (1..=MOST).contains(n)).ok_or_else(|| format!("{name} goes from 1 to {MOST}"))
     }
     /// The place in its list of what is chosen.
-    fn index(&self, name: &str) -> usize {
+    pub(super) fn index(&self, name: &str) -> usize {
         self.fields.iter().find_map(|f| match f.value {
             Value::One(_, i) if f.name == name => Some(i),
             _ => None,
@@ -137,7 +137,7 @@ impl Form {
             _ => None,
         }).unwrap_or("")
     }
-    fn text(&mut self, name: &str, value: impl Into<String>) {
+    pub(super) fn text(&mut self, name: &str, value: impl Into<String>) {
         self.fields.push(Field::new(name, Value::Text(TextBox::line(value.into()))));
     }
     /// The field just added shows only while this list is at that place.

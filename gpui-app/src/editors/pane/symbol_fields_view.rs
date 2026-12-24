@@ -302,7 +302,10 @@ pub(in crate::editors::pane) fn render(table: &Table, t: &Theme, cx: &mut Contex
                         .border_t_1()
                         .border_color(t.line())
                         .child(div().flex_1().min_w_0().truncate().text_color(color).child(SharedString::from(note)))
-                        .child(button("fields-export", Icon::Export, "Export CSV", Action::Export, false, true))
+                        .child(box_("fields-format", Icon::ChevronRight, 128., Action::NextFormat, None, table.formats.current().name.clone(), true)
+                            .cursor_pointer().flex_shrink_0()
+                            .tooltip(tooltip(table.formats.current().description(), None, t)))
+                        .child(button("fields-export", Icon::Export, "Export", Action::Export, false, true))
                         .child(button("fields-undo", Icon::Undo, "Undo", Action::Undo, false, !table.past.is_empty()))
                         .child(button("fields-apply", Icon::Check, "Apply", Action::Apply, true, pending > 0)),
                 ),

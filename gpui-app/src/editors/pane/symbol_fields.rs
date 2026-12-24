@@ -8,6 +8,8 @@ use crate::editors::{
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[path = "symbol_formats.rs"]
+mod formats;
 #[path = "symbol_presets.rs"]
 mod presets;
 #[path = "symbol_fields_view.rs"]
@@ -123,6 +125,7 @@ pub(super) struct Table {
     sort: (usize, bool),
     filter: String,
     views: presets::Views,
+    formats: formats::Formats,
     /// The row, and the column by its number among all.
     at: (usize, usize),
     typing: Option<(Typing, TextBox)>,
@@ -141,6 +144,7 @@ pub(super) enum Action {
     Group(usize),
     Open(usize),
     View(presets::Command),
+    NextFormat,
     Grouped,
     Listed,
     Filter,
@@ -284,6 +288,7 @@ impl Table {
             sort: (sort, !settings["sort_asc"].as_bool().unwrap_or(true)),
             filter: settings["filter_string"].as_str().unwrap_or_default().to_owned(),
             views: presets::Views::new(settings),
+            formats: formats::Formats::load(&serde_json::Value::Null),
             at: (0, 0),
             typing: None,
             leaving: false,
@@ -554,13 +559,10 @@ impl Table {
     }
     /// The part list as KiCad writes it, of the columns and rows on show.
     fn csv(&self) -> String {
-        let line = |cells: Vec<String>| {
-            let quoted: Vec<String> = cells.iter().map(|c| format!("\"{}\"", c.replace(['\n', '\r', '\t'], "").replace('"', "\"\""))).collect();
-            quoted.join(",") + "\n"
-        };
+        let format = self.formats.current();
         let shown: Vec<usize> = self.shown().collect();
         let bom = self.columns.iter().position(|c| c.name == BOM);
-        let mut out = line(shown.iter().map(|&c| self.columns[c].label.clone()).collect());
+        let mut out = format.header() + &format.line(shown.iter().map(|&c| self.columns[c].label.clone()));
         let mut number = 0;
         for row in self.rows.iter().filter(|r| !r.inner) {
             let parts: Vec<usize> = row.parts.iter().copied().filter(|&p| bom.is_none_or(|c| self.of_part(p, c).is_empty())).collect();
@@ -568,11 +570,12 @@ impl Table {
                 continue;
             }
             number += 1;
-            out += &line(shown.iter().map(|&c| match self.columns[c].name.as_str() {
+            out += &format.line(shown.iter().map(|&c| match self.columns[c].name.as_str() {
+                REFERENCE => format.references(&self.texts(&parts, c)),
                 QUANTITY => parts.len().to_string(),
                 NUMBER => number.to_string(),
                 _ => self.texts(&parts, c).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(","),
-            }).collect());
+            }));
         }
         out
     }
@@ -671,6 +674,7 @@ impl KicadBloodPane {
         let file = std::fs::read(tree.root_file.with_extension("kicad_pro")).unwrap_or_default();
         let settings: serde_json::Value = serde_json::from_slice(&file).unwrap_or_default();
         let mut table = Table::new(tree.root_file.clone(), symbols, parts, &settings["schematic"]["bom_settings"]);
+        table.formats = formats::Formats::load(&settings["schematic"]);
         table.views.load(file, &settings["schematic"]);
         Ok(table)
     }
@@ -701,6 +705,7 @@ impl KicadBloodPane {
             (new.sort, new.at) = ((find(old.sort.0), old.sort.1), (old.at.0, find(old.at.1)));
             (new.open, new.grouped, new.listed, new.filter, new.scroll) = (old.open, old.grouped, old.listed, old.filter, old.scroll);
             new.views.keep_selection(&old.views);
+            new.formats = old.formats;
             new.arrange();
         }
         let s = |n: usize| if n == 1 { "" } else { "s" };
@@ -806,8 +811,12 @@ impl KicadBloodPane {
                 }
                 self.sync();
             }
+            Action::NextFormat => {
+                table.formats.next();
+                table.note = format!("Export to {}", table.root.with_extension(table.formats.current().extension()).display());
+            }
             Action::Export => {
-                let to = table.root.with_extension("csv");
+                let to = table.root.with_extension(table.formats.current().extension());
                 match std::fs::write(&to, table.csv()) {
                     Ok(()) => table.note = format!("Wrote {}", to.display()),
                     Err(e) => table.error = format!("{}: {e}", to.display()),
