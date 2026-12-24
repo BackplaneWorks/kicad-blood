@@ -165,9 +165,8 @@ const LIMIT: &[Column] = &[
     col("min_microvia_diameter", "Minimum uVia size", Length),
     col("min_microvia_drill", "Minimum uVia hole", Length),
     col("min_silk_clearance", "Silkscreen clearance", Length),
-    col("min_silk_line_width", "Minimum silkscreen line", Length),
     col("min_text_height", "Minimum text height", Length),
-    col("min_text_thickness", "Minimum text thickness", Length),
+    col("min_silk_line_width", "Minimum silkscreen line width", Length),
     col("solder_mask_to_copper_clearance", "Solder mask to copper clearance", Length),
     col("min_resolved_spokes", "Minimum thermal relief spokes", Count),
     col("max_error", "Arcs drawn as segments: largest error", Size),
@@ -181,6 +180,20 @@ const BOARD: &[Column] = &[
     col("edge_connector", "Edge connector", Choice(&["no", "yes", "bevelled"])),
     col("edge_plating", "Plated board edge", YES),
 ];
+
+/// What KiCad takes for a length among the limits, in mm.
+fn range_of(limit: &str) -> [f64; 2] {
+    match limit {
+        "min_connection" | "min_hole_clearance" | "min_text_height" => [0., 100.],
+        "min_microvia_diameter" | "min_microvia_drill" | "min_hole_to_hole" => [0., 10.],
+        "min_silk_clearance" => [-10., 100.],
+        "min_copper_edge_clearance" => [-0.01, 25.],
+        "max_error" => [0.001, 0.1],
+        _ => [0., 25.],
+    }
+}
+/// Names that KiCad 10.99 changed with version 4 of these settings: the new one, and the old.
+const RENAMED: [(&str, &str); 2] = [("min_silk_line_width", "min_text_thickness"), ("line_width", "text_thickness")];
 
 impl Table {
     /// Each row holds these; for `is_list` tables each row is one of them.
@@ -314,13 +327,32 @@ impl BoardSetup {
         };
         setup.checks = [Table::Drc, Table::Erc].map(|t| {
             let all = setup.project.pointer(t.path()).and_then(Value::as_object);
-            all.map_or(vec![], |m| m.keys().cloned().collect())
+            let mut names: Vec<String> = all.map_or(vec![], |m| m.keys().cloned().collect());
+            if let (Table::Drc, Some((new, old))) = (t, RENAMED.iter().find(|r| names.iter().any(|n| n == r.1))) {
+                // By its new name, once. From version 4 on, KiCad does not read the old one.
+                if setup.before_version_4() && !names.iter().any(|n| n == new) {
+                    names.iter_mut().filter(|n| n == old).for_each(|n| *n = new.to_string());
+                }
+                names.retain(|n| n != old);
+            }
+            names
         });
         Ok(setup)
     }
 
     pub fn changed(&self) -> bool {
         self.project != self.project_was || self.rules.text != self.rules_was || self.board != self.board_was
+    }
+
+    /// Whether KiCad still renames settings when it reads them. It does not when there is no version.
+    fn before_version_4(&self) -> bool {
+        self.project.pointer("/board/design_settings/meta/version").and_then(Value::as_i64).is_some_and(|v| (0..4).contains(&v))
+    }
+    /// The name a setting has in this file. In an older one it is the old name, unless the new one
+    /// is there too, which wins.
+    fn stored<'a>(&self, parent: &str, key: &'a str) -> &'a str {
+        let there = |k: &str| self.project.pointer(parent).is_some_and(|p| p.get(k).is_some());
+        RENAMED.iter().find(|r| r.0 == key && self.before_version_4() && !there(key)).map_or(key, |r| r.1)
     }
 
     // ---- tables
@@ -363,17 +395,18 @@ impl BoardSetup {
     pub fn check_name(&self, table: Table, row: usize) -> &str {
         &self.checks[(table == Table::Erc) as usize][row]
     }
-    fn limit_path(key: &str) -> String {
+    fn limit_path(&self, key: &str) -> String {
         match key.strip_prefix('/') {
             Some(key) => format!("/board/design_settings/{key}"),
-            None => format!("{}/{key}", Table::Limit.path()),
+            None => format!("{}/{}", Table::Limit.path(), self.stored(Table::Limit.path(), key)),
         }
     }
     fn json_at(&self, Cell(table, row, column): Cell) -> Option<&Value> {
         match table {
             Table::Layer | Table::Board | Table::Name | Table::Drop => None,
-            Table::Limit => self.project.pointer(&Self::limit_path(LIMIT[row].key)),
-            Table::Drc | Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
+            Table::Limit => self.project.pointer(&self.limit_path(LIMIT[row].key)),
+            Table::Drc => self.project.pointer(table.path())?.get(self.stored(table.path(), self.check_name(table, row))),
+            Table::Erc => self.project.pointer(table.path())?.get(self.check_name(table, row)),
             Table::Track => self.entries(table).get(row + 1),
             t => self.entries(t).get(row + t.skip())?.get(t.columns()[column].key),
         }
@@ -469,6 +502,15 @@ impl BoardSetup {
             ("", _) if optional => None,
             ("", _) => return Err("A value is needed here".into()),
             (_, Text | Choice(_)) => Some(typed.to_owned()),
+            (_, kind @ (Size | Length)) if table == Table::Limit => {
+                let [least, most] = range_of(LIMIT[row].key);
+                let v = self.figure(typed, kind)?;
+                if !(least..=most).contains(&v) {
+                    let shown = |v: f64| if self.mils { format!("{} mil", trim(format!("{:.3}", v / 0.0254))) } else { format!("{} mm", plain(v)) };
+                    return Err(format!("This is from {} to {}", shown(least), shown(most)));
+                }
+                Some(plain((v * 1e6).round() / 1e6))
+            }
             (_, kind) => Some(plain(self.number(typed, kind)?)),
         };
         if table == Table::Name {
@@ -510,11 +552,12 @@ impl BoardSetup {
         });
         match (table, new) {
             (Table::Limit, Some(new)) => {
-                let place = self.place(&Self::limit_path(LIMIT[row].key), new.clone());
+                let place = self.place(&self.limit_path(LIMIT[row].key), new.clone());
                 *place = new;
             }
             (Table::Drc | Table::Erc, Some(new)) => {
-                let name = self.check_name(table, row).to_owned();
+                let name = self.check_name(table, row);
+                let name = if table == Table::Drc { self.stored(table.path(), name) } else { name }.to_owned();
                 self.place(table.path(), json!({}))[name] = new;
             }
             (Table::Track, Some(new)) => self.entries_mut(table)[row + 1] = new,
@@ -555,6 +598,17 @@ impl BoardSetup {
     /// In mm for lengths. A unit may be written behind the figure.
     fn number(&self, typed: &str, kind: Kind) -> Result<f64, String> {
         let length = matches!(kind, Size | Length);
+        let v = self.figure(typed, kind)?;
+        match kind {
+            _ if v < 0. => Err("This cannot be below zero".into()),
+            Size if v < 1e-6 => Err("This must be above zero".into()),
+            _ if length && v > 1000. => Err("That is more than a metre".into()),
+            Count if v.fract() != 0. || v > 1000. => Err("This is a whole number".into()),
+            _ => Ok((v * 1e6).round() / 1e6),
+        }
+    }
+    fn figure(&self, typed: &str, kind: Kind) -> Result<f64, String> {
+        let length = matches!(kind, Size | Length);
         let lower = typed.to_lowercase();
         let units = [("mils", 0.0254), ("mil", 0.0254), ("um", 1e-3), ("µm", 1e-3), ("mm", 1.), ("in", 25.4), ("\"", 25.4)];
         let unit = units.iter().find_map(|(u, k)| lower.strip_suffix(u).map(|n| (n.trim_end(), *k)));
@@ -565,14 +619,8 @@ impl BoardSetup {
         };
         // A decimal comma.
         let figure = if figure.contains('.') { figure.to_owned() } else { figure.replace(',', ".") };
-        let v = figure.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("\"{typed}\" is not a number"))? * scale;
-        match kind {
-            _ if v < 0. => Err("This cannot be below zero".into()),
-            Size if v < 1e-6 => Err("This must be above zero".into()),
-            _ if length && v > 1000. => Err("That is more than a metre".into()),
-            Count if v.fract() != 0. || v > 1000. => Err("This is a whole number".into()),
-            _ => Ok((v * 1e6).round() / 1e6),
-        }
+        let v = figure.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("\"{typed}\" is not a number"))?;
+        Ok(v * scale)
     }
 
     fn class_name(&self, row: usize) -> String {
