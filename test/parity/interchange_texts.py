@@ -43,7 +43,8 @@ def item(kind, i, text):
 
 
 def cells(cli, board, out):
-    done = subprocess.run([cli, "pcb", "export", "ipc2581", "-o", out, board], capture_output=True, text=True, env=dict(os.environ, BLOOD_KICAD_UNVERIFIED="1"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
+    done = subprocess.run([cli, "pcb", "export", "ipc2581", "-o", out, board], capture_output=True, text=True, env=env)
     if done.returncode: sys.exit(f"{cli}: {done.stdout[-300:]}{done.stderr[-300:]}")
     got = collections.defaultdict(list)
     for body in re.findall(r"<LayerFeature .*?</LayerFeature>", Path(out).read_text(), re.S):
