@@ -17,6 +17,7 @@ the same comparison on each page's drawing operators, with the glyphs they draw,
 links, menus, bookmarks and document facts.
 """
 import collections, concurrent.futures as cf, fractions, hashlib, os, re, shutil, subprocess, sys, tempfile, zlib
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,14 @@ CASES = {
                                      "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf-clear": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--layers", "F.Cu,F.Mask,F.SilkS,B.Cu,B.Mask,B.SilkS", "--black-and-white",
                                      "--subtract-soldermask", "--drill-shape-opt", "2", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-top": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "F.Fab,F.Courtyard,Edge.Cuts", "--black-and-white",
+                                   "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--drill-shape-opt", "0", "--scale", "0", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-bottom": lambda b, out: ["pcb", "export", "pdf", "--mode-single", "-l", "B.Fab,B.Courtyard,Edge.Cuts", "--mirror", "--black-and-white",
+                                      "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--drill-shape-opt", "0", "--scale", "0", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-pdf-numbers": lambda b, out: ["pcb", "export", "pdf", "--mode-multipage", "--ibt", "-l", "F.Fab,B.Fab,F.Silkscreen", "--mirror", "--sketch-DNP-footprints-on-fab-layers",
+                                       "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers", "--scale", "1.5", "-o", f"{out}/pcb.pdf", f"{b}.kicad_pcb"],
+    "pcb-svg-fab": lambda b, out: ["pcb", "export", "svg", "--mode-multi", "-l", "F.Fab,B.Fab", "--sketch-pads-on-fab-layers", "--crossout-DNP-footprints-on-fab-layers", "--sketch-pad-numbers",
+                                   "-o", f"{out}/", f"{b}.kicad_pcb"],
     "pcb-pdf-menus": lambda b, out: ["pcb", "export", "pdf", "--mode-separate", "--black-and-white", "-l", LAYERS, "-o", f"{out}/", f"{b}.kicad_pcb"],
 }
 DPI = 100
@@ -249,7 +258,9 @@ def pictures(path, work):
     subprocess.run(["mutool", "draw", "-q", "-r", str(DPI), "-o", str(pattern), str(path)], capture_output=True, check=True)
     n = 1
     while (work / f"{path.stem}-{n}.png").exists():
-        yield np.asarray(Image.open(work / f"{path.stem}-{n}.png").convert("RGB")).astype(int)
+        page = work / f"{path.stem}-{n}.png"
+        yield np.asarray(Image.open(page).convert("RGB")).astype(np.int16)
+        page.unlink()
         n += 1
 
 
@@ -303,10 +314,11 @@ def compare(name, ref, got, work):
         return 0, 1, 0, 0, [f"{name}: not written"]
     (work / "a").mkdir(parents=True); (work / "b").mkdir()
     pixels, notes, small = 0, [], []
-    a, b = list(pictures(ref, work / "a")), list(pictures(got, work / "b"))
-    if len(a) != len(b):
-        notes.append(f"{name}: {len(b)} pages instead of {len(a)}")
-    for k, (p, q) in enumerate(zip(a, b), 1):
+    # One page at a time: they are large.
+    for k, (p, q) in enumerate(itertools.zip_longest(pictures(ref, work / "a"), pictures(got, work / "b")), 1):
+        if p is None or q is None:
+            notes.append(f"{name}: page {k} is {'extra' if p is None else 'missing'}")
+            continue
         if p.shape != q.shape:
             notes.append(f"{name} page {k}: {q.shape[1]}x{q.shape[0]} instead of {p.shape[1]}x{p.shape[0]}")
             pixels += p.shape[0] * p.shape[1]
@@ -372,7 +384,10 @@ def main():
     cases = [a for a in args[1:] if a in CASES] or list(CASES)
     boards = [a for a in args[1:] if a not in CASES] or list(BOARDS)
     ok = True
-    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(4) as pool:
+    # Not in /tmp, which may be kept in memory.
+    disk = os.environ.get("BP_TMP") or Path.home() / ".cache/bp-tmp"
+    os.makedirs(disk, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=disk) as tmp, cf.ThreadPoolExecutor(4) as pool:
         root = keep / "plot_diff" if keep else Path(tmp)
         jobs = [pool.submit(run, cli, c, b, root / f"{Path(b).stem}-{c}") for c in cases for b in boards]
         for job in jobs:

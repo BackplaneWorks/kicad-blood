@@ -19,10 +19,20 @@ pub struct BoardOptions {
     pub config: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
-    /// Draws text KiCad would draw from a font that is not here with the letters stored in the
-    /// board, and notes it, where it otherwise fails.
-    pub stored_text: bool = false
+    /// On the fabrication layers: pads of that side as outlines, with their numbers.
+    pub sketch_pads: bool = false
+    pub pad_numbers: bool = false
+    /// And parts not to be placed left out, drawn as outlines, or crossed out.
+    pub hide_dnp: bool = false
+    pub sketch_dnp: bool = false
+    pub cross_dnp: bool = false
+    /// 0 fits the board to the page.
+    pub scale: f64 = 1.0
+    pub mirror: bool = false
 }
+
+/// The pen of sketched pads and parts.
+const SKETCH: i64 = 100000
 
 priv const NOWHERE: u64 = 18446744073709551615
 
@@ -198,9 +208,12 @@ pub struct BoardPlot {
     least_mask: i64
     margin_rules: bool
     error: i64
+    fab_pen: i64
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
     embedded: bool
+    /// The courtyards, once a part is crossed out.
+    yards: Vec<PolySet>
     /// What is drawn otherwise than KiCad draws it.
     pub notes: Vec<str>
     dash_ratio: f64
@@ -331,6 +344,7 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
     let vars: Map<str, str> = Map.new()
     let sheet = ""
     let error: i64 = 5000
+    let fab_pen: i64 = 100000
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     if !pro.is_empty() {
         let set = std.json.Value.parse(pro) catch { _ => fail Unsupported { what: "project file" } }
@@ -342,6 +356,9 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
             if v.get_view("design_settings") is .Some(s) {
                 if s.get_view("rules") is .Some(r) {
                     if r.get_view("max_error") is .Some(m) { error = near((m.as_f64() ?? 0.005) * 1000000.0) }
+                }
+                if s.get_view("defaults") is .Some(r) {
+                    if r.get_view("fab_line_width") is .Some(m) { fab_pen = near((m.as_f64() ?? 0.1) * 1000000.0) }
                 }
             }
         }
@@ -410,8 +427,8 @@ pub fn open_board(path: str, options: BoardOptions) -> BoardPlot needs { std.sys
         parts: [], tracks: [], vias: [], zones: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
-        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, faces: move faces
-        embedded: d.flag(0, "embedded_fonts"), notes: []
+        margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces
+        embedded: d.flag(0, "embedded_fonts"), yards: [], notes: []
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
     }
     k = 2
@@ -577,13 +594,14 @@ fn BoardPlot.glyph_rings(mut b: BoardPlot, i: u64, f: u64, shown: str) -> Option
     // The text is drawn from the font each time, so its stored shapes only do for a font at hand.
     let key = face_key(b.d.string(f, "face"), b.d.flag(f, "bold"), b.d.flag(f, "italic"))
     if b.embedded || !b.faces.contains(key) {
-        if !b.o.stored_text { fail Unsupported { what: "text in a font that is not here" } }
         let face = b.d.string(f, "face")
         if saved == NOWHERE || b.d.word(saved, 0) != shown {
-            b.note("font '$face' is not installed and the board does not hold its letters: drawn in KiCad's stroke font")
+            b.note(if b.embedded { "text in a font of the board's own is drawn in KiCad's stroke font" } else { "font '$face' is not installed and the board does not hold its letters: drawn in KiCad's stroke font" })
             return .None
         }
-        b.note("font '$face' is not installed: drawn with the letters stored in the board, where KiCad picks another font")
+        b.note(if b.embedded { "text in a font of the board's own is drawn with its stored letters" } else {
+            "font '$face' is not installed: drawn with the letters stored in the board, where KiCad picks another font"
+        })
     }
     if shown.contains("~{") { fail Unsupported { what: "bar over an outline font" } }
     if saved == NOWHERE || b.d.word(saved, 0) != shown { fail Unsupported { what: "outline font" } }
@@ -690,10 +708,32 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         let is_value = role == "Value" || role == "value"
         if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
         let raw = b.d.word(t.node, 1)
+        let spare = b.parts[k].dnp && is_fab(layer)
+        if spare && b.o.hide_dnp { continue }
         if !b.o.refs && (is_ref || raw == "$${REFERENCE}") || !b.o.values && (is_value || raw == "$${VALUE}") { continue }
         b.drew[k] = true
         b.draw_text(mut c, t.node, raw, k, layer)?
+        if spare && b.o.cross_dnp && (is_ref || !is_value && raw == "$${REFERENCE}") { b.strike(mut c, t.node, raw, k, layer)? }
     }
+}
+
+fn is_fab(layer: u64) -> bool { layer == F_FAB || layer == B_FAB }
+
+// A line through a text of one line.
+fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64, layer: u64) fails { Unsupported } {
+    let shown = b.fill(raw, part, layer, 0)?
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    if shown.is_empty() || shown.contains("\n") || b.d.arg(b.d.kid(i, "layer"), 1) != NOWHERE || b.d.kid(f, "face") != NOWHERE { return }
+    let (at, angle) = b.text_place(i, part)
+    let (t, pen) = b.label(i, shown, at, angle)?
+    let ink = PolySet.new()
+    for s in b.font.strokes(t, b.stored_pen(f)) { ink.oval(s.a, s.b, pen, 20000, 0) }
+    let pts: Vec<P> = []
+    for poly in ink.polys { for p in poly[0] { pts.push(spin_about(p, at, -angle)) } }
+    if pts.is_empty() { return }
+    let r = box_around(pts)
+    let y = (r.y + r.bottom()) / 2
+    c.segment(spin_about(P { x: r.x - pen, y }, at, angle), spin_about(P { x: r.right() + pen, y }, at, angle), pen)
 }
 
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
@@ -722,6 +762,10 @@ fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64,
         width += 2 * more
     }
     c.pen.color = b.theme.of(home)
+    if part != NOWHERE && b.o.sketch_dnp && is_fab(layer) && b.parts[part].dnp {
+        width = SKETCH
+        solid = false
+    }
     if !style.is_empty() && style != "solid" && style != "default" { fail Unsupported { what: "dashed line" } }
     let a = b.d.spot(i, "start")
     let e = b.d.spot(i, "end")
@@ -1026,6 +1070,174 @@ fn BoardPlot.pad(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fa
     } else { fail Unsupported { what: "pad shape $form" } }
 }
 
+// A pad as an outline.
+fn BoardPlot.pad_sketch(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    if b.d.kid(i, "padstack") != NOWHERE { fail Unsupported { what: "padstack" } }
+    let size = b.pad_size(i)
+    let form = b.d.word(i, 2)
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    let zero = P { x: 0, y: 0 }
+    let pos = plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(b.d.spot(b.d.kid(i, "drill"), "offset"), zero, angle))
+    c.pen.color = b.theme.of(layer)
+    b.drew[k] = true
+    if form == "circle" {
+        c.circle(pos, size.x, false, SKETCH)
+        return
+    }
+    if form == "oval" {
+        let turn_by = if size.x > size.y { angle + 90.0 } else { angle }
+        let r = low(size.x, size.y) / 2
+        let half = (high(size.x, size.y) - low(size.x, size.y)) / 2
+        let q = turned([
+            P { x: -r, y: -half }, P { x: -r, y: half }, P { x: 0, y: half }, P { x: r, y: half }, P { x: r, y: -half }, P { x: 0, y: -half }
+        ], pos, turn_by)
+        c.pen.width = SKETCH
+        c.line(q[0], q[1])
+        c.arc(real(q[2]), r.to_f64(), -turn_by, 180.0, false, SKETCH)
+        c.pen.width = SKETCH
+        c.line(q[3], q[4])
+        c.arc(real(q[5]), r.to_f64(), -turn_by, -180.0, false, SKETCH)
+        return
+    }
+    let one = PolySet.new()
+    if form == "rect" { one.slab(pos, size, angle, 0, 0, 0, 5080) } else if form == "trapezoid" {
+        let t = b.d.spot(i, "rect_delta")
+        one.slab(pos, size, angle, t.x / 2, t.y / 2, 0, 5080)
+    } else if form == "roundrect" {
+        let least = low(size.x, size.y).to_f64()
+        let radius = near(least * b.d.real(b.d.kid(i, "roundrect_rratio"), 0))
+        let corner = b.d.kid(i, "chamfer")
+        let cut: [bool; 4] = [false, false, false, false]
+        let length: i64 = 0
+        if corner != NOWHERE {
+            cut = [b.d.flag(corner, "top_left"), b.d.flag(corner, "top_right"), b.d.flag(corner, "bottom_right"), b.d.flag(corner, "bottom_left")]
+            length = high(0, near(b.d.real(b.d.kid(i, "chamfer_ratio"), 0) * least))
+        }
+        one.polys.push([soft_box(pos, size.x, size.y, angle, radius, cut, length, 5080)])
+    } else if form == "custom" {
+        let exact = b.error
+        b.error = 5080
+        one = b.custom_polys(i, size, true)?
+        b.error = exact
+        one.place(angle, pos)
+    } else { fail Unsupported { what: "pad shape $form" } }
+    if !one.polys.is_empty() { c.chain(one.polys[0][0].clone(), false, SKETCH) }
+}
+
+// The number of a pad, on top of it.
+fn BoardPlot.pad_number(mut b: BoardPlot, mut c: Canvas, k: u64, x: u64, layer: u64) fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    let text = b.d.word(i, 0)
+    if text.is_empty() { return }
+    if text.contains("{") { fail Unsupported { what: "pad number with escapes" } }
+    let area = b.pad_box(i, k)?
+    let at = P { x: area.x + area.w / 2, y: area.y + area.h / 2 }
+    let (w, h) = (area.w, area.h)
+    if b.d.word(i, 2) == "custom" { if b.d.kid(b.d.kid(i, "primitives"), "gr_bbox") != NOWHERE { fail Unsupported { what: "pad with a place for its number" } } } else {
+        let size = b.pad_size(i)
+        let most = near(low(size.x, size.y).to_f64() * 1.1)
+        if w > most && h > most {
+            w = most
+            h = most
+        }
+    }
+    let angle: f64 = 0.0
+    if w.to_f64() < h.to_f64() * 0.95 {
+        angle = 90.0
+        let t = w
+        w = h
+        h = t
+    }
+    let count: i64 = 0
+    for ch in text.chars() { if ch != '\t' { count += 1 } }
+    let tall = low(low(near((w / high(count, 3)).to_f64()), h), 5000000)
+    let pen = near(tall.to_f64() / 12.0)
+    c.text(Label { text, at, angle, w: tall, h: tall, mirror: b.o.mirror }, b.theme.of(layer), pen)
+}
+
+// A cross over the courtyard of a part, or over all of it when it has none.
+fn BoardPlot.cross_out(mut b: BoardPlot, mut c: Canvas, k: u64) fails { Unsupported } {
+    b.drew[k] = true
+    let at = b.parts[k].at
+    let angle = b.parts[k].angle
+    if b.yards.is_empty() { b.yards = courtyards(b.d.text)? }
+    let area: Option<Box> = .None
+    for x in 0..b.yards[k].polys.len() {
+        let pts: Vec<P> = []
+        for p in b.yards[k].polys[x][0] { pts.push(spin_about(p, at, -angle)) }
+        // The first outline carries the width of its lines.
+        let one = box_around(pts).grown(if x == 0 { b.yard_pen(k) } else { 0 })
+        area = .Some(if area is .Some(q) { q.join(one) } else { one })
+    }
+    let .Some(r) = area else { fail Unsupported { what: "part without a courtyard to cross out" } }
+    let q = [P { x: r.x, y: r.y }, P { x: r.right(), y: r.y }, P { x: r.right(), y: r.bottom() }, P { x: r.x, y: r.bottom() }]
+    for x in 0..4 { q[x] = spin_about(q[x], at, angle) }
+    c.pen.color = b.theme.dnp
+    c.segment(q[0], q[2], b.fab_pen)
+    c.segment(q[1], q[3], b.fab_pen)
+}
+
+// The commonest line width of a part's courtyard.
+fn BoardPlot.yard_pen(b: BoardPlot, k: u64) -> i64 {
+    let all: Vec<i64> = []
+    for t in b.parts[k].shapes {
+        if !t.on.has(if b.parts[k].back { 29 } else { 31 }) { continue }
+        let stroke = b.d.kid(t.node, "stroke")
+        all.push(if stroke == NOWHERE { b.d.length(t.node, "width") } else { b.d.length(stroke, "width") })
+    }
+    let width: i64 = 0
+    let most: u64 = 0
+    for own in all {
+        let count: u64 = 0
+        for other in all { if other == own { count += 1 } }
+        if count > most || count == most && own < width {
+            width = own
+            most = count
+        }
+    }
+    if width == 0 { 50000 } else { width }
+}
+
+// A circle as the polygon KiCad makes of an arc all the way round.
+fn arc_circle(at: P, radius: i64, error: i64) -> Vec<P> {
+    let r = radius.to_f64()
+    let step = std.f64.min(45.0, 2.0 * std.f64.acos(std.f64.max(-1.0, 1.0 - error.to_f64() / r)) * 57.29577951308232)
+    let n = high(2, near(360.0 / step))
+    let half = 180.0 / n.to_f64()
+    let bent = r + near(r * (1.0 / std.f64.cos(half / 57.29577951308232) - 1.0)).to_f64() / 2.0
+    let out: Vec<P> = [P { x: at.x + radius, y: at.y }]
+    for i in 0..n { out.push(around(at, bent, half * (2 * i + 1).to_f64())) }
+    out
+}
+
+// The courtyard of each part on its own side.
+fn courtyards(text: str) -> Vec<PolySet> fails { Unsupported } {
+    let b = pcbnew.board.parse(text) catch { _ => fail Unsupported { what: "courtyards of this board" } }
+    let out: Vec<PolySet> = []
+    for fp in b.fps {
+        let ids: Vec<u64> = []
+        let one = PolySet.new()
+        for i in fp.first..fp.first + fp.count {
+            let it = b.items[i]
+            if it.kind != .Shape || !pcbnew.board.has(it.layers, if fp.back { pcbnew.board.B_CRTYD } else { pcbnew.board.F_CRTYD }) { continue }
+            let shape = b.shapes[it.sub]
+            if shape.form == .Circle { one.add(arc_circle(spot_of(it.at), shape.radius, 5000)) } else { ids.push(i) }
+        }
+        let found = pcbnew.outline.courtyard(b, ids)
+        if !found.open.is_empty() { one = PolySet.new() } else {
+            for ring in found.rings {
+                let pts: Vec<P> = []
+                for p in ring { pts.push(spot_of(p)) }
+                one.add(pts)
+            }
+            one = one.simplified().grown(-5000, .Miter, 5000)
+        }
+        out.push(one)
+    }
+    out
+}
+
 fn turned(pts: [P], at: P, angle: f64) -> Vec<P> {
     let out: Vec<P> = []
     for p in pts { out.push(plus(at, spin_about(p, P { x: 0, y: 0 }, angle))) }
@@ -1128,13 +1340,20 @@ fn BoardPlot.layer(mut b: BoardPlot, mut c: Canvas, layer: u64) fails { Unsuppor
     for k in 0..b.parts.len() {
         for x in 0..b.parts[k].shapes.len() {
             let t = b.parts[k].shapes[x]
-            if !t.on.has(layer) || b.parts[k].own.has(layer) { continue }
+            if !t.on.has(layer) || b.parts[k].own.has(layer) || b.parts[k].dnp && b.o.hide_dnp && is_fab(layer) { continue }
             b.drew[k] = true
             b.shape(mut c, t.node, t.on, k, layer)?
         }
     }
     for k in 0..b.parts.len() {
-        for x in 0..b.parts[k].pads.len() { if b.parts[k].pads[x].on.has(layer) { b.pad(mut c, k, x, layer)? } }
+        for x in 0..b.parts[k].pads.len() {
+            let on = b.parts[k].pads[x].on
+            let near_side = is_fab(layer) && b.o.sketch_pads && on.has(if layer == F_FAB { F_CU } else { B_CU })
+            if near_side && b.o.pad_numbers { b.pad_number(mut c, k, x, layer)? }
+            if on.has(layer) { b.pad(mut c, k, x, layer)? } else if near_side { b.pad_sketch(mut c, k, x, layer)? }
+        }
+        let side = is_fab(layer) && b.parts[k].back == (layer == B_FAB)
+        if side && b.parts[k].dnp && b.o.cross_dnp && !b.o.hide_dnp { b.cross_out(mut c, k)? }
     }
     for x in 0..b.vias.len() {
         let t = b.vias[x]
@@ -1192,6 +1411,23 @@ fn BoardPlot.drill_marks(mut b: BoardPlot, mut c: Canvas, on: Mask) {
     }
 }
 
+// How the drawing lies on the page: as it is, or centred when it has another size.
+fn BoardPlot.view(mut b: BoardPlot) -> View fails { Unsupported } {
+    let v = View { off: P { x: 0, y: 0 }, scale: b.o.scale, mirror: b.o.mirror }
+    if b.o.scale == 1.0 { return v }
+    let area = b.area()?
+    let w = std.f64.floor(b.w) * 25400.0
+    let h = std.f64.floor(b.h) * 25400.0
+    if v.scale == 0.0 {
+        if area.w <= 0 || area.h <= 0 { fail Unsupported { what: "fitting an empty board" } }
+        v.scale = std.f64.min(w * 0.8 / area.w.to_f64(), h * 0.8 / area.h.to_f64())
+    }
+    v.off = P {
+        x: near((area.x + area.w / 2).to_f64() - w / 2.0 / v.scale), y: near((area.y + area.h / 2).to_f64() - h / 2.0 / v.scale)
+    }
+    v
+}
+
 fn within(v: i64, most: i64) -> i64 { if v < 1 { 1 } else { low(v, most) } }
 
 /// Plots one page: each of `runs` is a set of layers drawn one after another, with its drill marks on top.
@@ -1205,7 +1441,9 @@ pub fn BoardPlot.page(mut b: BoardPlot, runs: Vec<Vec<u64>>, name: str, number: 
             layer: name.clone(), version: b.o.version.clone(), title: b.title.clone(), vars: b.vars.clone()
         }
         plot_sheet(mut c, mut b.font, b.frame, facts, b.theme.frame, 21200, 25400.0)?
+        c.fixed = c.ops.len()
     }
+    c.view = b.view()?
     for run in runs {
         b.drew = []
         for _ in 0..b.parts.len() { b.drew.push(false) }
