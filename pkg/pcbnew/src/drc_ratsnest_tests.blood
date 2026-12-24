@@ -604,3 +604,57 @@ test "regular airwire grid uses unit edges and preserves every component" {
         roots[a] = b
     }
 }
+
+test "loose copper uses connectivity insertion order after an edit while a pad still wins" {
+    provide { std.tasks.PoolTasks } {
+        let src = r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal))
+            (net 1 "A") (net 2 "B") (net 3 "C")
+            (segment (start 0 0) (end 1 0) (width 0.2) (layer F.Cu) (net 1) (uuid "one"))
+            (segment (start 1 0) (end 2 0) (width 0.2) (layer F.Cu) (net 2) (uuid "two"))"#
+        let original = pcbnew.board.parse("$src)")?
+        let b = original.clone()
+        assert settle_nets(mut b, "", "")
+        assert b.nets[b.items[1].net].name == "A"
+        b = original.clone()
+        assert settle_edited_nets(mut b, "", "", original.items, ["one"])
+        assert b.nets[b.items[0].net].name == "B"
+        b = original.clone()
+        assert settle_edited_nets(mut b, "", "", original.items, ["two", "one"])
+        assert b.nets[b.items[0].net].name == "B"
+        // A new bridge joins two existing tracks. Serialization has put the second
+        // track first, but it was the last one in the original connectivity list.
+        let prior = src.replace("(start 1 0)", "(start 1.5 0)")
+        let before = pcbnew.board.parse("$prior)")?
+        b = pcbnew.board.parse(r#"(kicad_pcb (layers (0 F.Cu signal) (2 B.Cu signal))
+            (net 1 "A") (net 2 "B")
+            (segment (start 1.5 0) (end 2 0) (width 0.2) (layer F.Cu) (net 2) (uuid "two"))
+            (segment (start 0 0) (end 1 0) (width 0.2) (layer F.Cu) (net 1) (uuid "one"))
+            (segment (start 1 0) (end 1.5 0) (width 0.2) (layer F.Cu) (net 2) (uuid "bridge")))"#)?
+        assert settle_edited_nets(mut b, "", "", before.items, ["bridge"])
+        for it in b.items { assert b.nets[it.net].name == "A" }
+        let pad = r#"(footprint "P" (layer F.Cu) (at 2 0) (uuid "fp")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers F.Cu) (net 3 "C") (uuid "pad")))"#
+        b = pcbnew.board.parse("$src $pad)")?
+        assert settle_edited_nets(mut b, "", "", original.items, ["one", "fp"])
+        for it in b.items { if it.kind == .Track { assert b.nets[it.net].name == "C" } }
+    }
+}
+
+test "edited via takes a pour net only when isolated from tracks" {
+    provide { std.tasks.PoolTasks } {
+        let src = r#"(kicad_pcb (version 20261031)
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+          (via (at 5 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu") (net "A") (uuid "v"))
+          (zone (net "GND") (layer "F.Cu") (uuid "z") (connect_pads yes (clearance 0.2)) (min_thickness 0.2) (fill yes)
+            (polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9)))
+            (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9)))))"#
+        let b = pcbnew.board.parse(src)?
+        assert !settle_edited_nets(mut b, "", "", [], ["other"])
+        assert settle_edited_nets(mut b, "", "", [], ["v"])
+        assert b.nets[b.items[0].net].name == "GND"
+        let track = r#"(segment (start 5 5) (end 6 5) (width 0.2) (layer "F.Cu") (net "A") (uuid "t"))"#
+        b = pcbnew.board.parse(src.replace("(zone ", "$track (zone "))?
+        assert !settle_edited_nets(mut b, "", "", [], ["v"])
+        assert b.nets[b.items[0].net].name == "A"
+    }
+}

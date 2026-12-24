@@ -186,12 +186,21 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let state = pcbnew.drc.prepare(mut b, project, rules)
     let result = if all_tracks { pcbnew.drc.check(state, b, .None) } else { pcbnew.drc.check_default(state, b) }
     pcbnew.drc.check_structure(mut result, b, pcb_text, path, .None)
+    let home = kicad_cli.erc.library_home()
+    let table = "${home.config}/fp-lib-table"
+    let global = if (std.sys.Fs.exists(table) ?? false) { table } else { "" }
+    pcbnew.drc.library_check(mut result, b, state, pcb_text, path, home.stock, global, home.vars)
 
     let viol_rows: Vec<str> = []
     let unconn_rows: Vec<str> = []
     let rpt_viol = ""
     let rpt_unconn = ""
+    // KiCad counts each library code independently before hiding excluded
+    // markers or applying the user's severity selection.
+    let comments = exclusion_comments(project, b.setup.exclusions)
+    let library_counts: Map<str, u64> = Map.new()
     for v in result.found {
+        if !publish_library(mut library_counts, v.kind) { continue }
         let excluded = v.excluded
         let sev = v.severity
         let keep = if excluded { inc_excl } else if sev == "error" { inc_err } else if sev == "warning" { inc_warn } else { false }
@@ -212,7 +221,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             row.push(",\"pos\":{\"x\":${scale_coord(ax, unit)},\"y\":${scale_coord(ay, unit)}}")
         }
         row.push(",\"severity\":${std.json.encode(sev)},\"type\":${std.json.encode(code)}")
-        if excluded { row.push(",\"excluded\":true") }
+        if excluded {
+            let ids: Vec<str> = []
+            for i in v.items { ids.push(b.items[i].uuid.clone()) }
+            let key = pcbnew.board.exclusion_key(code, ax, ay, ids, pcbnew.board.layer_name(v.layer))
+            let comment = comments.lookup(key) ?? ""
+            row.push(",\"excluded\":true,\"comment\":${std.json.encode(comment)}")
+        }
         row.push("}")
         let rpt_entry = "[$code]: $msg\n    Severity: $sev\n$rpt_items"
         if code == "unconnected_items" {
@@ -417,4 +432,62 @@ test "pcb drc schematic parity matches anonymous extra_footprint by position wit
         assert !j.contains("\"description\":\"Footprint R9\",\"pos\":{\"x\":12.0,\"y\":18.0},\"uuid\":\"\"")
         assert j.contains("\"type\":\"extra_footprint\"")
     }
+}
+
+test "pcb drc reports missing footprint libraries subject to the severity filter" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let pcb = r#"(kicad_pcb (version 20261031)
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (footprint "Absent:Part" (layer "F.Cu") (at 5 5)
+              (uuid "00000000-0000-4000-8000-000000000001")
+              (property "Reference" "U1" (at 0 0) (layer "F.SilkS"))))"#
+        std.sys.write_text("/board.kicad_pcb", pcb)?
+        assert run(["--format", "json", "--severity-warning", "-o", "/warn.json", "/board.kicad_pcb"]) == 0
+        assert std.sys.Fs.read_text("/warn.json")?.contains("lib_footprint_issues")
+        assert run(["--format", "json", "--severity-error", "-o", "/err.json", "/board.kicad_pcb"]) == 0
+        assert !std.sys.Fs.read_text("/err.json")?.contains("lib_footprint_issues")
+    }
+}
+
+priv fn publish_library(mut counts: Map<str, u64>, kind: str) -> bool {
+    if kind != "lib_footprint_issues" && kind != "lib_footprint_mismatch" { return true }
+    let n = counts.lookup(kind) ?? 0
+    if n >= 199 { return false }
+    counts.insert(kind.clone(), n + 1)
+    true
+}
+
+test "pcb drc library publication limits are per code" {
+    let counts: Map<str, u64> = Map.new()
+    for kind in ["lib_footprint_issues", "lib_footprint_mismatch"] {
+        for _ in 0..199 { assert publish_library(mut counts, kind) }
+        assert !publish_library(mut counts, kind)
+    }
+    assert publish_library(mut counts, "clearance")
+}
+
+// read_project preserves the order of valid exclusions. Never attach a
+// comment to a different marker if it had to discard a malformed record.
+priv fn exclusion_comments(project: str, keys: [str]) -> Map<str,str> {
+    let out: Map<str,str> = Map.new()
+    if keys.is_empty() { return out }
+    let root = std.json.Value.parse(project) catch { _ => return out }
+    let .Some(board) = root.get_view("board") else { return out }
+    let .Some(settings) = board.get_view("design_settings") else { return out }
+    let .Some(entries) = settings.get_view("drc_exclusions") else { return out }
+    if entries.len() != keys.len() { return out }
+    for i in 0..keys.len() {
+        if entries.at_view(i) is .Some(entry) {
+            let val = if entry.is_array() { entry.at_view(1) } else { entry.get_view("comment") }
+            if val is .Some(text) { out.insert(keys[i].clone(), text.as_str() ?? "") }
+        }
+    }
+    move out
+}
+
+test "pcb drc preserves exclusion comments in both project formats" {
+    let src = r#"{"board":{"design_settings":{"drc_exclusions":[["legacy","first"],{"marker":{},"comment":"second"}]}}}"#
+    let map = exclusion_comments(src, ["a","b"])
+    assert map.lookup("a") == .Some("first") && map.lookup("b") == .Some("second")
+    assert exclusion_comments(src, ["b"]).is_empty()
 }
