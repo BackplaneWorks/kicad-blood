@@ -416,6 +416,14 @@ pub enum Edit {
     /// Teardrop settings of vias, and of pads by their footprint and place in it. A refill makes the
     /// copper. Boards only.
     Teardrops { sites: Vec<(u64, Option<usize>)>, change: crate::engine::teardrops::Change },
+    /// One pad of a footprint, by its place in it, and with `push` the pads like it. Boards only.
+    Pad {
+        id: u64,
+        pad: usize,
+        to: Box<crate::engine::pads::Look>,
+        #[serde(default)]
+        push: Option<crate::engine::pads::Push>,
+    },
     /// What is on a layer goes to another, by name. Boards only; footprints stay.
     SwapLayers { to: std::collections::BTreeMap<String, String> },
     /// Items put elsewhere, and copies of items, all in one step. The copies' references go on

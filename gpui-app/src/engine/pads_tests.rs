@@ -1,0 +1,197 @@
+use super::{ALL, APERTURE, BOTH, CHAMFERED, CIRCLE, CUSTOM, Document, EDGE, ENDS, Edit, FREE, HOLE, Look, MIXED, NONE, PathBuf, Place, Push, ROUNDED, SMD, THROUGH, TRAPEZOID, USED, fs, like, sexpr};
+
+const TWO: [&str; 2] = ["F.Cu", "B.Cu"];
+fn copper(n: &[&str]) -> Vec<String> {
+    n.iter().map(|s| s.to_string()).collect()
+}
+fn part(turn: f64) -> Place {
+    Place { at: [10., 20.], turn }
+}
+/// The pad after a change to what it reads as.
+fn after(text: &str, turn: f64, change: impl FnOnce(&mut Look)) -> String {
+    let mut n = sexpr::parse(text).unwrap();
+    let was = Look::read(&n, &part(turn), &copper(&TWO));
+    let mut now = was.clone();
+    change(&mut now);
+    now.write(&was, &mut n, &part(turn), &copper(&TWO));
+    n.compact()
+}
+const PAD: &str = r#"(pad "1" smd roundrect (at 1 0 90) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "A") (pintype "passive") (uuid "a"))"#;
+
+#[test]
+fn a_pad_reads_as_kicad_shows_it() {
+    let v = Look::read(&sexpr::parse(PAD).unwrap(), &part(90.), &copper(&TWO));
+    // Turned with its part, by a quarter to the left.
+    assert_eq!((v.at, v.angle, v.kind, v.shape), ([10., 19.], 0., SMD, ROUNDED));
+    assert_eq!((v.copper.as_str(), v.net.as_str(), v.spoke_angle), ("F.Cu", "A", 90.));
+    assert!(v.on("F.Mask") && v.on("F.Paste") && !v.on("B.Mask"));
+    let read = |t: &str| Look::read(&sexpr::parse(t).unwrap(), &part(0.), &copper(&TWO));
+    assert_eq!(read(r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Paste"))"#).kind, APERTURE);
+    let hole = read(r#"(pad "" np_thru_hole circle (at 0 0) (size 3 3) (drill 3) (layers "*.Cu" "*.Mask"))"#);
+    assert_eq!((hole.kind, hole.copper.as_str(), hole.hole, hole.spoke_angle), (HOLE, BOTH, [3.; 2], 45.));
+    let slot = read(r#"(pad "1" thru_hole oval (at 0 0) (size 3 2) (drill oval 2 1 (offset 0.5 0)) (layers "*.Cu") (remove_unused_layers yes) (keep_end_layers yes))"#);
+    assert_eq!((slot.slot, slot.hole, slot.offset, slot.copper.as_str()), (true, [2., 1.], [0.5, 0.], ENDS));
+    let old = read(r#"(pad 1 thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers *.Cu *.Mask) (net 3 "GND"))"#);
+    assert_eq!((old.net.as_str(), old.copper.as_str(), old.number.as_str()), ("GND", ALL, "1"));
+}
+
+#[test]
+fn only_what_changed_is_written_and_in_its_place() {
+    assert_eq!(after(PAD, 90., |_| {}), PAD);
+    assert_eq!(after(PAD, 90., |v| v.clearance = Some(0.3)), PAD.replace("(uuid", "(clearance 0.3) (uuid"));
+    assert_eq!(after(PAD, 90., |v| v.at = [10., 18.]), PAD.replace("(at 1 0 90)", "(at 2 0 90)"));
+    assert_eq!(after(PAD, 90., |v| v.angle = -90.), PAD.replace("(at 1 0 90)", "(at 1 0)"));
+    assert_eq!(after(PAD, 90., |v| v.net = String::new()), PAD.replace(r#"(net "A") "#, ""));
+    assert_eq!(after(PAD, 90., |v| v.offset = [0.1, 0.]), PAD.replace("(layers", "(drill (offset 0.1 0)) (layers"));
+    assert_eq!(after(PAD, 90., |v| v.copper = "B.Cu".into()), PAD.replace(r#""F.Cu" "F.Mask""#, r#""F.Mask" "B.Cu""#));
+    let cut = after(PAD, 90., |v| (v.shape, v.corners) = (MIXED, [true, false, false, true]));
+    assert_eq!(cut, PAD.replace("(net", "(chamfer_ratio 0.2) (chamfer top_left bottom_right) (net"));
+    let cut = after(PAD, 90., |v| (v.shape, v.corners) = (CHAMFERED, [true; 4]));
+    assert!(cut.contains("(roundrect_rratio 0) (chamfer_ratio 0.2)"));
+    // A circle has other spokes and one size.
+    let round = after(PAD, 90., |v| v.shape = CIRCLE);
+    assert!(round.contains("smd circle") && round.contains("(size 1 1)") && round.contains("(thermal_bridge_angle 90)") && !round.contains("rratio"));
+}
+
+#[test]
+fn another_type_brings_its_layers_and_hole() {
+    let through = after(PAD, 90., |v| *v = v.of_kind(THROUGH, false));
+    assert!(through.contains(r#"(drill 0.8) (layers "*.Cu" "*.Mask") (remove_unused_layers no) (roundrect"#), "{through}");
+    let hole = after(PAD, 90., |v| *v = v.of_kind(HOLE, false));
+    assert!(hole.starts_with(r#"(pad "" np_thru_hole"#) && !hole.contains("(net") && !hole.contains("remove_unused"), "{hole}");
+    let back = after(PAD, 90., |v| *v = v.of_kind(EDGE, true));
+    assert!(back.contains(r#"connect roundrect"#) && back.contains(r#"(layers "B.Cu" "B.Mask")"#), "{back}");
+    let less = after(PAD, 90., |v| {
+        *v = v.of_kind(THROUGH, false);
+        v.copper = USED.into();
+    });
+    assert!(less.contains("(remove_unused_layers yes) (keep_end_layers no) (zone_layer_connections)"), "{less}");
+}
+
+#[test]
+fn a_stack_has_the_same_thermals_on_all_layers() {
+    let pad = r#"(pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") (uuid "a") (padstack (mode front_inner_back) (layer "Inner" (shape rect) (size 1 1)) (layer "B.Cu" (shape circle) (size 2 2))))"#;
+    let new = after(pad, 0., |v| (v.gap, v.join) = (Some(0.4), Some(2)));
+    assert_eq!(new.matches("(thermal_gap 0.4)").count(), 3);
+    assert!(new.contains(r#"(layer "Inner" (shape rect) (size 1 1) (thermal_gap 0.4) (zone_connect 2))"#), "{new}");
+}
+
+#[test]
+fn what_cannot_be_is_refused_and_what_is_odd_is_told() {
+    let v = Look::read(&sexpr::parse(PAD).unwrap(), &part(0.), &copper(&TWO));
+    assert_eq!(v.check().unwrap(), Vec::<&str>::new());
+    let with = |f: &dyn Fn(&mut Look)| {
+        let mut v = v.clone();
+        f(&mut v);
+        v.check()
+    };
+    assert!(with(&|v| v.size = [0., 1.]).is_err());
+    assert!(with(&|v| v.kind = THROUGH).is_err());
+    assert!(with(&|v| v.hole = [0.5; 2]).is_err());
+    assert!(with(&|v| v.radius = 0.6).is_err());
+    assert!(with(&|v| (v.shape, v.delta) = (TRAPEZOID, [2.1, 0.])).is_err());
+    assert!(with(&|v| (v.kind, v.copper) = (FREE, "In1.Cu".into())).is_err());
+    assert_eq!(with(&|v| v.clearance = Some(-0.1)).unwrap().len(), 1);
+    assert_eq!(with(&|v| *v = Look { hole: [3.; 2], ..v.of_kind(THROUGH, false) }).unwrap(), ["the hole leaves no copper"]);
+    assert_eq!(with(&|v| *v = Look { hole: [1.5; 2], ..v.of_kind(THROUGH, false) }).unwrap(), ["the hole reaches out of the copper"]);
+    assert_eq!(with(&|v| v.copper = "B.Cu".into()).unwrap().len(), 2);
+}
+
+#[test]
+fn a_pad_takes_settings_but_not_the_net_of_another() {
+    let from = sexpr::parse(PAD).unwrap();
+    let to = sexpr::parse(r#"(pad "7" smd rect (at 3 4 45) (size 9 9) (layers "F.Cu") (net "B") (uuid "b"))"#).unwrap();
+    let new = like(&from, &to, -90., None).compact();
+    assert_eq!(new, r#"(pad "7" smd roundrect (at 3 4) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (roundrect_rratio 0.25) (net "B") (uuid "b"))"#);
+    let new = like(&from, &to, 180., Some(2)).compact();
+    assert!(new.contains(r#"(at 3 4 90)"#) && new.contains(r#"(layers "B.Cu" "B.Mask" "B.Paste")"#), "{new}");
+}
+
+type Change = fn(&mut Look);
+const CHANGES: [Change; 24] = [
+    |v| v.clearance = Some(0.31),
+    |v| (v.mask, v.paste, v.paste_share) = (Some(0.05), Some(-0.02), Some(-0.1)),
+    |v| (v.join, v.gap, v.spoke, v.spoke_angle) = (Some(1), Some(0.4), Some(0.35), 30.),
+    |v| v.join = Some(2),
+    |v| v.at = [v.at[0] + 0.1, v.at[1] - 0.2],
+    |v| v.angle += 30.,
+    |v| v.size = [1.3, 0.9],
+    |v| (v.shape, v.size, v.delta) = (TRAPEZOID, [1.4, 1.2], [0.3, 0.]),
+    |v| (v.shape, v.radius) = (ROUNDED, 0.1),
+    |v| (v.shape, v.chamfer, v.corners) = (CHAMFERED, 0.3, [true, false, true, false]),
+    |v| (v.shape, v.chamfer, v.radius, v.corners) = (MIXED, 0.2, 0.15, [false, true, false, true]),
+    |v| v.shape = CIRCLE,
+    |v| v.offset = [0.1, -0.2],
+    |v| *v = v.of_kind(THROUGH, false),
+    |v| *v = Look { copper: ENDS.into(), hole: [0.6, 1.1], slot: true, size: [2., 2.5], ..v.of_kind(THROUGH, false) },
+    |v| *v = Look { copper: USED.into(), size: [2.; 2], ..v.of_kind(THROUGH, false) },
+    |v| *v = v.of_kind(SMD, false),
+    |v| *v = v.of_kind(SMD, true),
+    |v| *v = v.of_kind(EDGE, false),
+    |v| *v = v.of_kind(HOLE, false),
+    |v| *v = v.of_kind(APERTURE, false),
+    |v| (v.net, v.number) = (String::new(), "X9".into()),
+    |v| (v.die, v.delay, v.property, v.simulated) = (0.7, 12.5, 4, 1),
+    |v| (v.drops.on, v.drops.length, v.others) = (true, 0.4, [true, false, true, false, false, true, true, false, true, true, false]),
+];
+
+/// `KICAD_TEST_BOARDS`, `:` between them: each kind of change on pads all over the board, undone to
+/// the byte, and saved into `KICAD_TEST_OUT` for `KiCad` to write again.
+#[test]
+#[ignore = "the Blood engine, KICAD_TEST_BOARDS and KICAD_TEST_OUT"]
+fn pads_of_boards() {
+    let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
+    for path in std::env::var("KICAD_TEST_BOARDS").unwrap().split(':').map(PathBuf::from) {
+        let mut doc = Document::open(&path).unwrap();
+        let before = doc.text().unwrap();
+        let mut parts: Vec<u64> = doc.drop_sites().unwrap().into_iter().filter(|s| s.pad.is_some()).map(|s| s.id).collect();
+        parts.dedup();
+        let (mut done, mut same, mut others, mut refused) = (0, 0, 0, vec![]);
+        let every = (parts.len() / 72).max(1);
+        for (i, id) in parts.iter().step_by(every).enumerate() {
+            let (looks, _) = doc.looks(*id).unwrap();
+            let pad = i % looks.len();
+            // A pad is where the engine finds it.
+            let (at, here) = (looks[pad].at, |l: &Look| (l.at, l.offset) == (looks[pad].at, [0.; 2]));
+            if looks.iter().filter(|l| here(l)).count() == 1 && looks[pad].shape != CUSTOM && looks[pad].copper != NONE {
+                let layer = if looks[pad].copper == "B.Cu" { "B.Cu" } else { "F.Cu" };
+                let (of, n) = doc.pad_at(at, 0.001, layer).unwrap().unwrap();
+                if (of, n) != (*id, pad) {
+                    // Parts may lie on each other. Then it is one that is here, too.
+                    let l = &doc.looks(of).unwrap().0[n];
+                    assert!((l.at[0] - at[0]).hypot(l.at[1] - at[1]) <= l.size[0].hypot(l.size[1]) / 2. + 0.001, "{}", path.display());
+                    others += 1;
+                }
+            }
+            let mut to = looks[pad].clone();
+            CHANGES[i % CHANGES.len()](&mut to);
+            let push = (i % 5 == 0).then_some(Push { everywhere: i % 2 == 0, shape: true, size: true, angle: false, layers: true, kind: true });
+            match doc.apply(&Edit::Pad { id: *id, pad, to: Box::new(to.clone()), push }) {
+                Ok(made) if made.is_empty() => same += 1,
+                Ok(_) => {
+                    let new = doc.looks(*id).unwrap().0.swap_remove(pad);
+                    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 2e-6;
+                    assert!(near(new.at, to.at), "{} {:?} {:?}", path.display(), new.at, to.at);
+                    let (mut new, mut to) = (new, to.tidied());
+                    (new.at, new.angle, to.at, to.angle) = ([0.; 2], super::turned(new.angle - to.angle), [0.; 2], 0.);
+                    // What a shape does not have is not written.
+                    for v in [&mut new, &mut to] {
+                        if !matches!(v.shape, ROUNDED | MIXED) { v.radius = 0. }
+                        if !matches!(v.shape, CHAMFERED | MIXED) { (v.chamfer, v.corners) = (0., [false; 4]) }
+                    }
+                    assert_eq!(new, to, "{} change {}", path.display(), i % CHANGES.len());
+                    done += 1;
+                }
+                Err(e) => refused.push(e),
+            }
+        }
+        fs::write(out.join(path.file_name().unwrap()), doc.text().unwrap()).unwrap();
+        for _ in 0..done {
+            doc.undo().unwrap();
+        }
+        assert!(doc.text().unwrap() == before, "{}: undoing does not bring the file back", path.display());
+        refused.sort();
+        refused.dedup();
+        eprintln!("{}: {done} changed, {same} as they were, {others} under another part, refused {refused:?}", path.file_name().unwrap().to_string_lossy());
+    }
+}
