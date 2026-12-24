@@ -1,0 +1,164 @@
+/// Hierarchical schematic sub-sheet resolution (`header.document.sheet_path`)
+/// for `GetItems`, `GetItemsById`, `CreateItems`, `UpdateItems`, `DeleteItems`,
+/// `SaveDocument`, `SaveDocumentToString`, `GetDocumentModifiedState`, `BeginCommit`/`EndCommit`.
+///
+/// Advertised capability once wired into `v1.blood`: `"schematic-sheets"`.
+namespace kicad_ipc
+
+priv struct SheetEntry {
+    uuid_path: str
+    human_path: str
+    file_path: str
+    rel_file: str
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { o.push_byte(c + 32) }
+        else { o.push_byte(c) }
+    }
+    o.to_str() ?? s.clone()
+}
+
+priv fn norm_human(h: str) -> str {
+    let s = h.trim()
+    while s.starts_with("/") { s = s[1..s.len()].clone() }
+    while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    to_lower_ascii(s)
+}
+
+priv fn collect_sheets(
+    mut out: Vec<SheetEntry>,
+    mut defs: Map<str, Vec<eeschema.schematic.SubSheet>>,
+    mut active: Set<str>,
+    uuid_path: str,
+    human_path: str,
+    file_path: str,
+    rel_file: str,
+    depth: u64,
+) needs { std.sys.Fs } fails { Failed } {
+    let norm_file = std.path.normalize(file_path)
+    if depth > 64 || out.len() >= 65536 || !active.insert(norm_file.clone()) {
+        fail Failed { why: "recursive or oversized hierarchy at $norm_file" }
+    }
+    out.push(SheetEntry {
+        uuid_path: uuid_path.clone(),
+        human_path: human_path.clone(),
+        file_path: norm_file.clone(),
+        rel_file: rel_file.clone(),
+    })
+    if !defs.contains(norm_file) {
+        let sheet = eeschema.schematic.load_schematic_file(norm_file) catch { e => fail Failed { why: e.msg.clone() } }
+        defs.insert(norm_file.clone(), sheet.sheets.clone())
+    }
+    let dir = cut(norm_file).0
+    if defs.lookup(norm_file) is .Some(subs) {
+        for sub in subs {
+            let name = if sub.name.is_empty() { stem(cut(sub.file).1) } else { sub.name.clone() }
+            let next_file = std.path.normalize(std.path.join(dir, sub.file))
+            let next_uuid = "$uuid_path/${sub.uuid}"
+            let next_human = "$human_path$name/"
+            collect_sheets(mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1)?
+        }
+    }
+    let _ = active.remove(norm_file)
+}
+
+/// Collect all sheets in the schematic hierarchy rooted at `d` (using live in-memory root text).
+priv fn list_hierarchy_sheets(d: Open) -> Vec<SheetEntry> needs { std.sys.Fs } fails { Failed } {
+    let live = kicad_doc.render(d.src) catch { _ => fail Failed { why: "cannot render the schematic" } }
+    let sheet = eeschema.schematic.parse_schematic_str(live, d.path) catch { e => fail Failed { why: e.msg.clone() } }
+    let defs: Map<str, Vec<eeschema.schematic.SubSheet>> = Map.new()
+    let norm_root = std.path.normalize(d.path)
+    defs.insert(norm_root.clone(), sheet.sheets.clone())
+    let out: Vec<SheetEntry> = []
+    let active: Set<str> = Set.new()
+    for root in top_sheets(d, sheet.uuid) {
+        let top_file = std.path.normalize(std.path.join(d.dir, root.file))
+        collect_sheets(mut out, mut defs, mut active, root.path, root.human, top_file, root.file, 0)?
+    }
+    move out
+}
+
+/// Resolve `DocumentSpecifier.sheet_path` (field 3) to the normalized absolute `.kicad_sch` path.
+/// Returns `std.path.normalize(root.path)` when `sheet_path` is absent or refers to the root sheet.
+/// Fails with `Failed` when `sheet_path` is non-empty and does not match any sheet in the hierarchy.
+pub fn resolve_sheet_file(root: Open, doc_spec: [u8]) -> str needs { std.sys.Fs } fails { Failed } {
+    let norm_root = std.path.normalize(root.path)
+    if root.kind != DOC_SCH || !has(doc_spec, 3) { return norm_root }
+    let sp = part(doc_spec, 3)
+    let uuid_parts: Vec<str> = []
+    for f in every(sp, 1) {
+        let id = text(sp[f.from..f.to], 1)
+        if !id.is_empty() { uuid_parts.push(id) }
+    }
+    let human = text(sp, 2)
+    if uuid_parts.is_empty() && (human.is_empty() || human == "/") { return norm_root }
+
+    let sheets = list_hierarchy_sheets(root)?
+
+    // 1) Match by canonical UUID path ("/<root>/<child>/...")
+    if !uuid_parts.is_empty() {
+        let wanted = ""
+        for id in uuid_parts { wanted.push("/$id") }
+        for e in sheets {
+            if e.uuid_path == wanted { return e.file_path.clone() }
+        }
+        // Also allow matching relative UUID path without leading root UUID (e.g. ["<child_uuid>"])
+        if uuid_parts.len() == 1 {
+            let suffix = "/${uuid_parts[0]}"
+            for e in sheets {
+                if e.uuid_path.ends_with(suffix) { return e.file_path.clone() }
+            }
+        }
+        fail Failed { why: "the requested sheet path $wanted is not valid for this schematic" }
+    }
+
+    // 2) Match by human-readable path ("/Power/", "/Power", or sheet filename "power.kicad_sch")
+    let want_h = norm_human(human)
+    if want_h.is_empty() { return norm_root }
+    for e in sheets {
+        if norm_human(e.human_path) == want_h { return e.file_path.clone() }
+    }
+    for e in sheets {
+        let rf = to_lower_ascii(e.rel_file)
+        if rf == want_h || stem(cut(rf).1) == want_h { return e.file_path.clone() }
+    }
+    fail Failed { why: "the requested sheet path $human is not valid for this schematic" }
+}
+
+/// Resolve the target document index in `s.docs` for a `DocumentSpecifier`.
+/// For non-schematic docs or root schematic requests, returns `root_idx`.
+/// For hierarchical sub-sheet requests, returns the existing open sub-sheet index or
+/// lazy-opens the sub-sheet file into `s.docs`.
+pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    if s.docs[root_idx].kind != DOC_SCH || !has(doc_spec, 3) { return root_idx }
+    let target_path = resolve_sheet_file(s.docs[root_idx], doc_spec)?
+    if std.path.normalize(s.docs[root_idx].path) == target_path { return root_idx }
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind == DOC_SCH && std.path.normalize(s.docs[i].path) == target_path {
+            return i
+        }
+    }
+    let sub = open_doc(DOC_SCH, target_path)?
+    s.docs.push(move sub)
+    s.docs.len() - 1
+}
+
+/// Save either a specific targeted sub-sheet (when `doc_spec` names a `sheet_path`)
+/// or the root schematic plus all dirty lazy-opened sub-sheets in the same project.
+pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8]) -> Reply needs { std.sys.Fs } {
+    if s.docs[target_idx].kind != DOC_SCH || has(doc_spec, 3) {
+        return save_document(mut s.docs[target_idx])
+    }
+    let dir = s.docs[target_idx].dir.clone()
+    for i in 0..s.docs.len() {
+        if s.docs[i].kind == DOC_SCH && s.docs[i].dir == dir {
+            let r = save_document(mut s.docs[i])
+            if r.status != OK { return r }
+        }
+    }
+    done()
+}
