@@ -34,6 +34,8 @@ pub struct Zone {
     pub max_error: i64 = 0
     pub half_steps: u64 = 8
     pub board_clip: Vec<Vec<Point>> = []
+    /// Outlines touching a boundary between same-net copper and a hatch.
+    pub hatch_neighbors: Vec<Vec<Point>> = []
     /// Higher-priority same-net hatches own the voids between their bars.
     pub hatch_reservations: Vec<Vec<Point>> = []
     pub obstacles: Vec<Obstacle> = []
@@ -122,7 +124,7 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
 
     let hole_size = gap + z.minimum
     let hole_base = build_hatch_hole(hole_size, gap, z.minimum, z.hatch_smoothing_level, z.hatch_smoothing_value, if max_err > 0 { max_err } else { 5000 })
-    let base_area2 = area2([hole_base.clone()])
+    let base_area2 = 2 * hole_size * hole_size
     let min_area2 = std.f64.round(base_area2.to_f64() * z.hatch_min_hole_area).to_i64()
 
     let x_start = if z.hatch_gap > 0 { x0 - (x0 % gridsize) - gridsize } else { x0 + thickness }
@@ -158,6 +160,13 @@ priv fn hatch_zone(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     }
     if clip_poly.is_empty() { return paths.clone() }
     let clipped = boolean(holes, clip_poly, .Intersection)
+    // The core may reach across a shared edge. Keep openings inside the
+    // original zone by a full minimum thickness before reinflation.
+    if z.minimum > 0 && z.hatch_gap > 0 {
+        let steps = if max_err > 0 { arc_steps(z.minimum, max_err) } else { z.half_steps }
+        let inset = offset_with(z.outline, -z.minimum, steps, .Chamfer, true)
+        clipped = boolean(clipped, inset, .Intersection)
+    }
     if clipped.is_empty() { return paths.clone() }
 
     // Filter out truncated holes smaller than `hatch_min_hole_area`
@@ -278,6 +287,21 @@ priv fn islands(paths: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
                 if id < paths.len() && areas[id] > 0 {
                     let _ = connected.insert(id)
                 }
+            }
+        }
+    }
+    // A track may cut a shared edge into several independent bridges.
+    // Check each component against the overlap before trimming the apron.
+    if !z.hatch_neighbors.is_empty() {
+        for i in 0..paths.len() {
+            if areas[i] <= 0 || connected.contains(i) { continue }
+            let component: Vec<Vec<Point>> = [paths[i].clone()]
+            if !overlaps(component, z.hatch_neighbors, 0) { continue }
+            for j in 0..paths.len() {
+                if areas[j] < 0 && parent[j] == i { component.push(paths[j].clone()) }
+            }
+            if !boolean(component, z.hatch_neighbors, .Intersection).is_empty() {
+                let _ = connected.insert(i)
             }
         }
     }
@@ -489,6 +513,15 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
         copper = boolean(copper, z.board_clip, .Intersection)
     }
     let max_extents = copper.clone()
+    // BuildSmoothedPoly allows minimum-width pruning to extend one
+    // minimum thickness into adjacent same-net copper before trimming.
+    if !z.hatch_neighbors.is_empty() && z.minimum > 0 {
+        let steps = if z.max_error > 0 { arc_steps(z.minimum, z.max_error) } else { z.half_steps }
+        let apron = offset_with(z.outline, z.minimum, steps, .Round, true)
+        let shared = boolean(apron, z.hatch_neighbors, .Intersection)
+        copper = boolean(copper, shared, .Union)
+        if !z.board_clip.is_empty() { copper = boolean(copper, z.board_clip, .Intersection) }
+    }
     let .Some((lo, hi)) = rings_bounds(copper) else { return [] }
     let outside = z.max_error > 0
     let cuts: Vec<Vec<Point>> = []
@@ -705,6 +738,7 @@ pub fn fill(z: Zone) -> Vec<Vec<Point>> {
     // island classification. Then assign the hatch its entire outline,
     // including cells which would otherwise be backfilled by this plane.
     if z.remove_islands { copper = islands(copper, z) }
+    if !z.hatch_neighbors.is_empty() { copper = boolean(copper, max_extents, .Intersection) }
     if !z.hatch_reservations.is_empty() {
         copper = boolean(copper, z.hatch_reservations, .Difference)
     }
