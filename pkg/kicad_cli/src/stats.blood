@@ -79,6 +79,12 @@ priv fn geom_ring_to_plot(pts: [pcbnew.geom.P]) -> Vec<kicad_plot.P> {
     out
 }
 
+priv fn poly_ring_to_plot(pts: [pcbnew.polygon.Point]) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    for p in pts { out.push(kicad_plot.P { x: p.x, y: p.y }) }
+    out
+}
+
 priv fn slot_ring(cx: i64, cy: i64, dx: i64, dy: i64, deg: f64) -> Vec<kicad_plot.P> {
     if dx == dy { return circle_ring(cx, cy, dx / 2) }
     let major = if dx > dy { dx } else { dy }
@@ -141,13 +147,23 @@ priv fn circle_ring(cx: i64, cy: i64, r: i64) -> Vec<kicad_plot.P> {
 }
 
 priv fn cu_span(mask: u64) -> (u64, u64) {
+    // Copper stack order: F.Cu (0), In1.Cu..In30.Cu (4, 6, ..., 62), B.Cu (2).
     let first = NO_LAYER
     let last = NO_LAYER
-    for l in 0..32u64 {
-        if (mask & pcbnew.board.bit(2 * l)) != 0 {
-            if first == NO_LAYER { first = 2 * l }
-            last = 2 * l
+    if (mask & pcbnew.board.bit(0)) != 0 {
+        first = 0
+        last = 0
+    }
+    for l in 2..32u64 {
+        let id = 2 * l
+        if (mask & pcbnew.board.bit(id)) != 0 {
+            if first == NO_LAYER { first = id }
+            last = id
         }
+    }
+    if (mask & pcbnew.board.bit(2)) != 0 {
+        if first == NO_LAYER { first = 2 }
+        last = 2
     }
     (first, last)
 }
@@ -367,14 +383,25 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
             for ring in r.rings { b_crtyd.add(geom_ring_to_plot(ring)) }
         }
     }
+    let default_clr: i64 = 200_000
     for i in 0..b.items.len() {
         let it = b.items[i]
         if it.kind != .Pad { continue }
         let pd = b.pads[it.sub]
         if pd.drill.x <= 0 || pd.drill.y <= 0 { continue }
         if pd.kind != .Unplated {
-            for ring in pcbnew.teardrops.pad_outline(b, i, 0) { f_crtyd.add(geom_ring_to_plot(ring)) }
-            for ring in pcbnew.teardrops.pad_outline(b, i, 2) { b_crtyd.add(geom_ring_to_plot(ring)) }
+            let clr = default_clr
+            if it.fp != pcbnew.board.NONE {
+                if b.fps[it.fp].clearance is .Some(fc) && fc > 0 && fc < clr { clr = fc }
+            }
+            for sh in it.shapes {
+                if (sh.mask & pcbnew.board.bit(0)) != 0 {
+                    for ring in pcbnew.flex_drc.copper(b.geo, sh.span, clr) { f_crtyd.add(poly_ring_to_plot(ring)) }
+                }
+                if (sh.mask & pcbnew.board.bit(2)) != 0 {
+                    for ring in pcbnew.flex_drc.copper(b.geo, sh.span, clr) { b_crtyd.add(poly_ring_to_plot(ring)) }
+                }
+            }
         } else {
             let ring = slot_ring(it.at.x, it.at.y, pd.drill.x, pd.drill.y, it.deg)
             f_crtyd.add(ring.clone())
@@ -391,9 +418,7 @@ pub fn compute(b: pcbnew.board.Board, plot: Option<kicad_plot.BoardPlot>, opts: 
         let b_nets = try { p.net_copper(2, [], false, 50_000)? } catch { _ => [] }
         for nc in f_nets { f_cu.append(nc.area.clone()) }
         for nc in b_nets { b_cu.append(nc.area.clone()) }
-        for sh in p.sheets() {
-            if sh.kind == "copper" || sh.kind == "dielectric" { stack_thick += sh.thickness }
-        }
+        for sh in p.sheets() { stack_thick += sh.thickness }
     }
     let simplified = kicad_plot.all_simplified([move f_cu, move b_cu, move f_crtyd, move b_crtyd])
     let f_s = simplified[0].clone()
@@ -486,11 +511,13 @@ priv fn fmt_min_json(v: i64, inches: bool) -> str {
     if v == INF { "null" } else { std.json.encode(fmt_len(v, inches)) }
 }
 
-priv fn layer_str(id: u64) -> str {
-    if id == NO_LAYER { "N/A" } else { pcbnew.board.layer_name(id) }
+priv fn layer_str(names: [str], id: u64) -> str {
+    if id == NO_LAYER { return "N/A" }
+    if id < names.len() && !names[id].is_empty() { return names[id].clone() }
+    pcbnew.board.layer_name(id)
 }
 
-pub fn format_json(d: StatsData, project: str, board_name: str, inches: bool) -> str {
+pub fn format_json(d: StatsData, names: [str], project: str, board_name: str, inches: bool) -> str {
     let o = std.bytes.Bytes.with_capacity(4096)
     o.push_str("{\n  \"metadata\": {\n")
     o.push_str("    \"date\": \"2026-01-01T00:00:00\",\n")
@@ -548,8 +575,8 @@ pub fn format_json(d: StatsData, project: str, board_name: str, inches: bool) ->
         o.push_str("      \"y_size\": ${std.json.encode(fmt_len(r.y_size, inches))},\n")
         o.push_str("      \"plated\": ${if r.plated { "true" } else { "false" }},\n")
         o.push_str("      \"source\": \"${if r.is_pad { "Pad" } else { "Via" }}\",\n")
-        o.push_str("      \"start_layer\": ${std.json.encode(layer_str(r.start_layer))},\n")
-        o.push_str("      \"stop_layer\": ${std.json.encode(layer_str(r.stop_layer))}\n    }")
+        o.push_str("      \"start_layer\": ${std.json.encode(layer_str(names, r.start_layer))},\n")
+        o.push_str("      \"stop_layer\": ${std.json.encode(layer_str(names, r.stop_layer))}\n    }")
     }
     if !d.drills.is_empty() { o.push_str("\n  ") }
     o.push_str("]\n}")
@@ -605,7 +632,7 @@ priv fn append_table(mut o: std.bytes.Bytes, rows: [Vec<str>], first_label: bool
     }
 }
 
-pub fn format_report(d: StatsData, project: str, board_name: str, inches: bool) -> str {
+pub fn format_report(d: StatsData, names: [str], project: str, board_name: str, inches: bool) -> str {
     let o = std.bytes.Bytes.with_capacity(4096)
     o.push_str("PCB statistics report\n=====================\n")
     o.push_str("- Date: 2026-01-01 00:00:00\n")
@@ -656,8 +683,8 @@ pub fn format_report(d: StatsData, project: str, board_name: str, inches: bool) 
             fmt_len(r.y_size, inches),
             if r.plated { "PTH" } else { "NPTH" },
             if r.is_pad { "Pad" } else { "Via" },
-            layer_str(r.start_layer),
-            layer_str(r.stop_layer),
+            layer_str(names, r.start_layer),
+            layer_str(names, r.stop_layer),
         ])
     }
     append_table(mut o, drill_rows, false)
@@ -710,7 +737,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
     let plot_opt: Option<kicad_plot.BoardPlot> = try { Option.Some(kicad_cli.plot.gerber_board(input_path)?) } catch { _ => Option.None }
     let data = compute(b, plot_opt, opts)
-    let text = if opts.json { format_json(data, stem, stem, opts.inches) } else { format_report(data, stem, stem, opts.inches) }
+    let text = if opts.json { format_json(data, b.names, stem, stem, opts.inches) } else { format_report(data, b.names, stem, stem, opts.inches) }
     if !kicad_cli.paths.write_export(dest, text) { return 1 }
     0
 }
@@ -732,11 +759,11 @@ test "pcb export stats computes counts, min track width/clearance, drills, and f
         assert d.comp_smd_f == 1 && d.min_track_width == 150_000 && d.min_drill == 300_000
         // Distance between y=0 (w=0.2) and y=0.5 (w=0.15) is 0.5 - 0.1 - 0.075 = 0.325 mm = 325_000 nm
         assert d.min_clearance == 325_000
-        let j = format_json(d, "p", "b", false)
+        let j = format_json(d, b.names, "p", "b", false)
         assert j.contains("\"min_track_width\": \"0.1500 mm\"")
         assert j.contains("\"min_track_clearance\": \"0.3250 mm\"")
         assert j.contains("\"min_drill_diameter\": \"0.3000 mm\"")
-        let r = format_report(d, "p", "b", false)
+        let r = format_report(d, b.names, "p", "b", false)
         assert r.contains("PCB statistics report") && r.contains("- Through vias: 1")
     }
 }
