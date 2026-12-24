@@ -110,6 +110,32 @@ def norm_item(line: str) -> str:
     return line
 
 
+def poly_area_stats(text: str):
+    polys, voids, area = 0, 0, 0.0
+    cur, sign = None, 0
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("{POLYGON "):
+            polys += 1
+            cur = []
+            sign = 1
+        elif s.startswith("{POLYVOID "):
+            voids += 1
+            cur = []
+            sign = -1
+        elif s == "}" and cur is not None:
+            a2 = 0.0
+            for i in range(len(cur) - 1):
+                a2 += cur[i][0] * cur[i + 1][1] - cur[i + 1][0] * cur[i][1]
+            area += sign * abs(a2) * 0.5
+            cur = None
+        elif cur is not None and s.startswith("(LINE "):
+            m = re.match(r"\(LINE X=([^ ]+) Y=([^ )]+)\)", s)
+            if m:
+                cur.append((float(m.group(1)), float(m.group(2))))
+    return (polys, voids, area)
+
+
 def compare_hyp(k_text: str, b_text: str):
     ks = parse_hyp(k_text)
     bs = parse_hyp(b_text)
@@ -150,6 +176,10 @@ def compare_hyp(k_text: str, b_text: str):
                 break
     if len(ks["empty_nets"]) != len(bs["empty_nets"]):
         diffs.append(f"empty_nets: k={len(ks['empty_nets'])} b={len(bs['empty_nets'])}")
+    kp_a = poly_area_stats(k_text)
+    bp_a = poly_area_stats(b_text)
+    if kp_a[0] != bp_a[0] or kp_a[1] != bp_a[1] or abs(kp_a[2] - bp_a[2]) > 1e-6:
+        diffs.append(f"poly_area: k={kp_a} b={bp_a}")
     return diffs
 
 
