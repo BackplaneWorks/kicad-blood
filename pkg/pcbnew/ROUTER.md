@@ -357,11 +357,13 @@ run adding a 1 mm clearance for `B.Width == 0.2mm` returned nine identical
 hits on shared and lazy opens. That shared first query took 113 ms with
 rule preparation included before the optimization below.
 
-For collision and walk previews without a project, `snapshot_preview`
+For collision and walk previews, `snapshot_preview`
 can compile the rule index directly against the open board. Area,
 courtyard, stack and path predicates still use full preparation. The local
-index follows translations and is replaced when limits, drill or rules
-change. Targets and barcodes can still require a syntax pass for width.
+index follows translations and is replaced when the project, limits,
+drill or rules change. The snapshot applies project settings during the
+query and restores the board setup afterward. Project text variables,
+barcode relettering and component assignments use full preparation. Targets and barcodes can still require a syntax pass for width.
 
 Five alternating QPP samples per condition compared the first query
 after shared open on CPU 14 with the previous implementation. Each rule
@@ -373,8 +375,25 @@ required 1 mm clearance. Every pair returned byte-identical hits.
 | `B.NetName == '/Channel 2/RUN'` | 6 | 53.76 | 6.02 |
 | `B.Diameter == 0.6mm` | 5 | 116.22 | 6.13 |
 
-These engine timings exclude file I/O and opening the document. They do
-not imply the same speed for queries with project settings or shove.
+Repeating the comparison with QPP’s project settings gave the following
+first-query medians over five alternating runs. Hit lists matched byte
+for byte against full preparation in every run.
+
+| Project query | Hits | Full median (ms) | Local median (ms) |
+| --- | ---: | ---: | ---: |
+| Project only | 4 | 58.79 | 6.50 |
+| `B.Width == 0.2mm` | 9 | 52.75 | 7.62 |
+| `B.Diameter == 0.6mm` | 5 | 44.89 | 6.07 |
+
+Both comparisons exclude file I/O and document opening. Shove previews
+and coedit plans use the same local index under the same eligibility
+rules. With QPP project settings, tracing the existing F.Cu RUN segment
+from (119, 70.4) to (119, 72.4) in shove mode took 6.24 ms median versus
+69.20 ms with full preparation (five alternating runs on CPU 14). This
+measures a clear path with no displacement. Offsets of ±0.1 through
+±0.5 mm in 0.1 mm steps were rejected by both versions. The two-lane
+unit fixture checks actual displacement and byte-identical committed
+board text against full preparation.
 
 A release probe built with `blood build router_probe.obstacles.main` checked
 each existing straight track as anonymous copper against its own layer.

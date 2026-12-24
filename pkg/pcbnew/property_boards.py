@@ -1,5 +1,5 @@
 """Random boards with every kind of item and every property in the file, for property_oracle.py."""
-import random,uuid
+import json,random,uuid
 class Gen:
     def __init__(s,r): s.r=r; s.ids={}; s.nums=[]; s.strs=[]
     def U(s,kind): u=str(uuid.UUID(int=s.r.getrandbits(128),version=4)); s.ids[u]=kind; return u
@@ -114,6 +114,21 @@ class Gen:
         where=s.c(f'(at {pos} {a})',f'(transform (translate {pos}) (rotate {a}) (scale {s.c("1 1","1 1","2 2","1.5 0.5")}))')
         return f'(footprint "lib:part_a" {s.lock()} (layer "{b}.Cu") (uuid "{s.U("footprint")}") {where} {s.o(.6,lambda:"(descr "+chr(34)+s.st("some part","d")+chr(34)+")")} {s.o(.6,lambda:"(tags "+chr(34)+s.st("t1 t2","kw")+chr(34)+")")} {s.o(.4,lambda:"(height "+s.n(1,5)+")")} {prop("Reference",f"U{i}","")} {prop("Value",s.st("10k","VAL"),s.c("","(hide yes)"))} {prop("Extra",s.st("e1","10k"),s.c("","(hide yes)"))} {s.o(.4,lambda:"(component_classes (class "+chr(34)+s.st("CC","CD")+chr(34)+"))")} {s.o(.3,lambda:"(solder_mask_margin "+s.n(0,.2)+")")} {s.o(.3,lambda:"(solder_paste_margin "+s.n(0,.2)+")")} {s.o(.3,lambda:"(solder_paste_margin_ratio "+s.n(0,.2)+")")} {s.o(.3,lambda:"(clearance "+s.n(0,.5)+")")} {s.o(.5,lambda:"(zone_connect "+str(s.c(0,1,2,3))+")")} {"(attr "+" ".join(at)+")" if at else ""} {s.shape(0,0,"fp")} {s.text(0,2,"fp")} {s.o(.5,lambda:s.box(0,3,"fp"))} {s.pad(0,-3)} {s.pad(1,3)} {s.o(.3,lambda:s.zone(0,0,True))} {s.cp()})'
 
+def build(g):
+    # A rigid-flex build in bands across the board, now and then with a hole, a missing stack or no name.
+    r=g.r; mm=1000000; stacks=[]; regions=[]
+    for k in range(r.randint(1,3)):
+        flex=r.random()<.5; cu=r.sample([0,4,6,2],r.randint(0,4)); mats=[r.choice([12500,35000,100000,1234567,62500,500]) for _ in range(r.randint(1,4))]
+        name=r.choice(['Main','Tail','']); stacks.append({'id':f's{k}','name':name,'kind':'flex' if flex else 'rigid','copper_layers':cu,'materials':[{'id':f'm{k}{q}','thickness_nm':t} for q,t in enumerate(mats)]})
+        g.strs+=[f'{name} (*',', '.join({0:'F.Cu',4:'In1.Cu',6:'In2.Cu',2:'B.Cu'}[c] for c in cu)]+[f'{name} ({sum(mats)*1e-6:.3f} mm)']*2
+    x=r.randint(-5,25)
+    for k in range(r.randint(1,4)):
+        w=r.randint(8,60); name=r.choice(['Board','Arm','']); sid=r.choice([s['id'] for s in stacks]*3+['gone'])
+        box=lambda a,b,c,d:[[a*mm,b*mm],[c*mm,b*mm],[c*mm,d*mm],[a*mm,d*mm]]
+        regions.append({'id':f'r{k}','name':name,'stack_id':sid,'shape':{'outline':box(x,-20,x+w,90),'holes':[box(x+2,20,x+5,40)] if r.random()<.3 else []}})
+        g.strs+=[f'{name or "r%d"%k} ({z})' for z in ('Flex','Rigid')]+[f'{name or "r%d"%k}*','Outside defined regions','Unassigned']
+        x+=w-r.choice([0,0,3])
+    return json.dumps({'format':'backplane-kicad-metadata','version':2,'extensions':{'root':{'board_structure':{'schema_version':1,'stacks':stacks,'regions':regions}}}})
 HEAD='(kicad_pcb (version 20261031) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal) (13 "F.Paste" user) (15 "B.Paste" user) (5 "F.SilkS" user "F.Silkscreen") (7 "B.SilkS" user) (1 "F.Mask" user) (3 "B.Mask" user) (17 "Dwgs.User" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user) (29 "B.CrtYd" user) (35 "F.Fab" user) (33 "B.Fab" user)) (setup)\n'
 # Property names of KiCad 10.99.0-bp.17.4 that an expression can spell, with the kind of value or the enumeration's words.
 PROPERTIES={

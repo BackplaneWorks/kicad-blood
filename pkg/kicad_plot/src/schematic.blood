@@ -353,6 +353,8 @@ fn Plotter.place(mut p: Plotter, x: kicad_sexpr.Tree, info: eeschema.erc.SymbolI
                 title = "${name}_$again"
             }
             titles.push(title.clone())
+            if title == "Description" { says = says.trim().clone() }
+            if says.is_empty() { continue }
             if name != "Sim.Enable" && name != "Spice_Netlist_Enabled" { s.facts.push("!$title = $says") }
         }
         let color = if name == "Reference" { p.t.reference } else if name == "Value" { p.t.value } else { p.t.field }
@@ -645,7 +647,7 @@ fn Plotter.label(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, up: str, model:
     p.label_fields(x, look, if kind == "global_label" { minus(pos, at) } else { zero_point() }, model)?
 }
 
-fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
+fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc.Model, back: bool) fails { Unsupported } {
     let at = point(x, "at")
     let far = plus(at, point(x, "size"))
     let s = stroke_of(x)
@@ -660,16 +662,15 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     for k in model.sheets { if k.parent == p.sheet && eeschema.erc.lower(k.id) == id { page = k.page.clone() } }
     let area = box_of(at, far).grown((if s.width == 0 { p.d.line } else { s.width }) / 2)
     let facts: Vec<str> = ["#$page"]
-    for back in [true, false] {
-        p.c.pen.dash = SOLID
-        if back && inside.a > 0.0 {
-            p.c.pen.color = inside
-            p.c.rect(at, far, true, 1)
-        } else {
-            p.c.pen.color = edge
-            p.c.rect(at, far, false, width)
-        }
+    p.c.pen.dash = SOLID
+    if back && inside.a > 0.0 {
+        p.c.pen.color = inside
+        p.c.rect(at, far, true, 1)
+    } else {
+        p.c.pen.color = edge
+        p.c.rect(at, far, false, width)
     }
+    if back { return }
     let .List(items) = x else { return }
     for f in items {
         if f is .List(_) && f.head() == "pin" { p.label(f, "pin", if p.links { page.clone() } else { "" }, model)? }
@@ -814,7 +815,7 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
 }
 
 /// SCH_TEXTBOX::Plot.
-fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupported } {
+fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool, edge: bool) fails { Unsupported } {
     let from = point(x, "at")
     let to = plus(from, point(x, "size"))
     if x.find("start").is_some() { from = point(x, "start") }
@@ -823,7 +824,8 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Uns
     if x.find("stroke").is_none() { f.stroke.width = 1524 }
     fill_of(x, mut f)?
     solid_fill(mut f)
-    draw_figure(mut p.c, f, back, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, P { x: 0, y: 0 }, p.t.notes, p.look, false, p.look.line)
+    if !edge && !back { p.c.rect(from, to, false, 0) }
+    if back || edge { draw_figure(mut p.c, f, back, Turn { x1: 1, y1: 0, x2: 0, y2: 1 }, P { x: 0, y: 0 }, p.t.notes, p.look, false, p.look.line) }
     if back { return }
     let angle = number(x.value("at", 2))
     if angle != 0.0 && angle != 90.0 { fail Unsupported { what: "text box angle" } }
@@ -838,6 +840,7 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Uns
         if s.contains("@{") { fail Unsupported { what: "text expression" } }
         shown = s
     }
+    if shown.is_empty() { return }
     // Left, top, right and bottom.
     let one = near(f.stroke.width.to_f64() / 2.0) + near(fx.h.to_f64() * 0.75)
     let edge: [i64; 4] = [one, one, one, one]
@@ -861,6 +864,99 @@ fn Plotter.text_box(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Uns
     if x.find("effects") is .Some(e) {
         if !e.value("href", 0).is_empty() { p.c.notes.links.push(Link { area: b.grown(high(f.stroke.width, 0) / 2), url: e.value("href", 0) }) }
     }
+}
+
+/// SCH_BITMAP::Plot.
+fn Plotter.image(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } {
+    if number(x.value("rotate", 0)) != 0.0 { fail Unsupported { what: "turned image" } }
+    if x.find("opacity").is_some() && number(x.value("opacity", 0)) != 1.0 { fail Unsupported { what: "see-through image" } }
+    let raw = std.bytes.Bytes.new()
+    if x.find("data") is .Some(.List(parts)) { for k in 1..parts.len() { raw.push_str(parts[k].text()) } }
+    let file = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch { _ => fail Unsupported { what: "image" } }
+    file.truncate(png_length(file))
+    let .Some(size) = png_facts(file) else { fail Unsupported { what: "image that is not a PNG" } }
+    let scale = number(x.value("scale", 0))
+    if scale <= 0.0 { scale = 1.0 }
+    let each = 254000.0 / size.2.to_f64() * scale
+    let w = each * size.0.to_f64()
+    let h = each * size.1.to_f64()
+    let at = point(x, "at")
+    let start = P { x: (at.x.to_f64() - w / 2.0).to_i64(), y: (at.y.to_f64() - h / 2.0).to_i64() }
+    p.c.pen.color = p.t.notes
+    p.c.pen.width = p.look.line
+    p.c.pen.dash = SOLID
+    p.c.ops.push(Op { pen: p.c.pen, fill: false, shape: .Image(start, PF { x: w, y: h }, file) })
+}
+
+/// SCH_TABLE::Plot.
+fn Plotter.table(mut p: Plotter, x: kicad_sexpr.Tree, back: bool) fails { Unsupported } {
+    let .Some(list) = x.find("cells") else { return }
+    let .List(kids) = list else { return }
+    let cells: Vec<TableCell> = []
+    for c in kids {
+        if c is .Atom(_) || c.head() != "table_cell" { continue }
+        if number(c.value("at", 2)) != 0.0 { fail Unsupported { what: "turned table" } }
+        let at = point(c, "at")
+        let far = plus(at, point(c, "size"))
+        let across = if c.find("span").is_some() { number(c.value("span", 0)).to_u64() } else { 1 }
+        let down = if c.find("span").is_some() { number(c.value("span", 1)).to_u64() } else { 1 }
+        cells.push(TableCell { at, far, across, down })
+        if across > 0 && down > 0 { p.text_box(c, back, false)? }
+    }
+    let wide = number(x.value("column_count", 0)).to_u64()
+    if back || wide == 0 || cells.is_empty() { return }
+    let tall = cells.len() / wide
+    let none = kicad_sexpr.Tree.List([])
+    let border = x.find("border") ?? none
+    let inner = x.find("separators") ?? none
+    let edge = stroke_of(border)
+    let line = stroke_of(inner)
+    let head = border.value("header", 0) != "no"
+    for i in 0..wide - 1 {
+        for j in 0..tall {
+            let own = j == 0 && head
+            if !own && inner.value("cols", 0) == "no" { continue }
+            let c = cells[j * wide + i]
+            if c.across == 0 || i + c.across == wide { continue }
+            p.rule(P { x: c.far.x, y: c.at.y }, c.far, if own { edge } else { line })
+        }
+    }
+    for j in 0..tall - 1 {
+        let own = j == 0 && head
+        if !own && inner.value("rows", 0) == "no" { continue }
+        for i in 0..wide {
+            let c = cells[j * wide + i]
+            if c.down == 0 || j + c.down == tall { continue }
+            p.rule(c.far, P { x: c.at.x, y: c.far.y }, if own { edge } else { line })
+        }
+    }
+    if border.value("external", 0) == "no" || edge.width < 0 { return }
+    let a = cells[0].at
+    let c = cells[tall * wide - 1].far
+    let b = P { x: c.x, y: a.y }
+    let d = P { x: a.x, y: c.y }
+    p.rule(a, b, edge)
+    p.rule(b, c, edge)
+    p.rule(c, d, edge)
+    p.rule(d, a, edge)
+}
+
+@derive(Copy)
+struct TableCell {
+    at: P
+    far: P
+    /// The columns and rows it covers; 0 for one that another covers.
+    across: u64
+    down: u64
+}
+
+// A line of a table.
+fn Plotter.rule(mut p: Plotter, a: P, b: P, s: Stroke) {
+    p.c.pen.color = s.color ?? p.t.notes
+    p.c.pen.width = if s.width == 0 { p.look.line } else { high(s.width, THIN) }
+    p.c.pen.dash = s.dash ?? SOLID
+    p.c.line(a, b)
+    p.c.pen.dash = SOLID
 }
 
 /// SCH_RULE_AREA::Plot.
@@ -892,11 +988,11 @@ fn rank(kind: str) -> u64 {
         5
     } else if kind == "global_label" { 3 } else if kind == "netclass_flag" || kind == "directive_label" { 13 } else if kind == "shape" { 6 } else if kind == "polyline" { 7 } else if kind == "bus" { 8 } else if kind == "wire" { 9 } else if kind == "bus_entry" {
         10
-    } else if kind == "no_connect" { 11 } else if kind == "junction" { 12 } else if kind == "text_box" { 14 } else if kind == "rule_area" { 15 } else { 99 }
+    } else if kind == "no_connect" { 11 } else if kind == "junction" { 12 } else if kind == "text_box" { 14 } else if kind == "rule_area" { 15 } else if kind == "image" { 16 } else if kind == "table" { 17 } else { 99 }
 }
 
 /// The place of each rank in KiCad's drawing order.
-priv const DRAWN: [u64; 16] = [0, 1, 4, 5, 6, 13, 14, 7, 8, 9, 10, 11, 15, 2, 12, 3]
+priv const DRAWN: [u64; 18] = [0, 1, 4, 5, 6, 14, 15, 8, 9, 10, 11, 12, 16, 2, 13, 3, 17, 7]
 
 /// Where every symbol pin of the sheet connects.
 fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.Model) -> Vec<P> fails { Unsupported } {
@@ -908,10 +1004,16 @@ fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.e
             if model.symbols[k].sheet != p.sheet || model.symbols[k].id != id { continue }
             let s = p.place(items[i], model.symbols[k])?
             let .Some(b) = s.body else { continue }
+            // While it opens a sheet, KiCad takes the unit of the first place saved with the symbol.
+            if items[i].find("instances") is .Some(all) {
+                if all.find("project") is .Some(one) {
+                    if one.find("path") is .Some(t) { if t.find("unit").is_some() { s.unit = number(t.value("unit", 0)).to_u64() } }
+                }
+            }
             // Stacked pins of one symbol are one connection.
             let first = out.len()
             for pin in p.bodies[b].pins {
-                if !applies(pin.unit, pin.style, s.unit, s.style) { continue }
+                if !applies(pin.unit, pin.style, s.unit, s.style) || pin.kind == "no_connect" { continue }
                 let at = plus(s.turn.at(pin.at), s.at)
                 let known = false
                 for j in first..out.len() { if is_at(out[j], at) { known = true } }
@@ -922,10 +1024,33 @@ fn Plotter.pin_ends(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.e
     out
 }
 
+// The nets come from a reading of its own, which may have joined a wire that is drawn in pieces.
+// A piece is on the net of the wire that covers it.
+fn Plotter.adopt(mut p: Plotter, items: [kicad_sexpr.Tree], model: eeschema.erc.Model) fails { Unsupported } {
+    for x in items {
+        let kind = x.head()
+        if kind != "wire" && kind != "bus" { continue }
+        let key = "${p.sheet}|${eeschema.erc.lower(x.value("uuid", 0))}"
+        if p.facts.lookup(key).is_some() { continue }
+        let pts = read_points(x, false)?
+        if pts.len() < 2 { continue }
+        for i in 0..model.facts.len() {
+            let f = model.facts[i]
+            if f.sheet != p.sheet || f.ports.len() < 2 || (if kind == "bus" { f.kind != .Bus } else { f.kind != .Wire }) { continue }
+            let a = at_of(f.ports[0].at)
+            let b = at_of(f.ports[1].at)
+            if !on_segment(a, b, pts[0]) || !on_segment(a, b, pts[1]) { continue }
+            p.facts.insert(key.clone(), i)
+            break
+        }
+    }
+}
+
 fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Model) fails { Unsupported } {
     let items = root.items()
     let ends = p.pin_ends(items, model)?
     items = opened(items, ends, p.old)?
+    p.adopt(items, model)?
     p.runs = []
     p.taps = []
     if p.d.hops > 0.0 {
@@ -954,7 +1079,7 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
     for i in 0..items.len() {
         if items[i] is .Atom(_) { continue }
         let kind = items[i].head()
-        if kind == "rectangle" || kind == "circle" || kind == "arc" { kind = "shape" }
+        if kind == "rectangle" || kind == "circle" || kind == "arc" || kind == "bezier" { kind = "shape" }
         if kind == "polyline" && read_points(items[i], false)?.len() > 2 { kind = "shape" }
         let r = rank(kind)
         if r < 99 { order.push((r, i)) } else if !known.contains(kind) { fail Unsupported { what: kind } }
@@ -988,10 +1113,12 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
                 draw_figure(mut p.c, f, back, flat, zero, layer, p.look, false, p.look.line)
                 continue
             }
-            if o.0 == 14 { p.text_box(x, back)? }
+            if o.0 == 14 { p.text_box(x, back, true)? }
+            if o.0 == 17 { p.table(x, back)? }
             if o.0 == 15 { p.rule_area(x, back)? }
+            if o.0 == 0 { p.sheet_symbol(x, model, back)? }
             if back { continue }
-            if o.0 == 0 { p.sheet_symbol(x, model)? } else if o.0 == 1 {
+            if o.0 == 1 {
                 p.symbol(placed[s])?
                 s += 1
             } else if o.0 == 13 { p.class_flag(x, model)? } else if o.0 >= 2 && o.0 <= 4 { p.label(x, kind, if kind == "hierarchical_label" && p.links { above.clone() } else { "" }, model)? } else if o.0 == 5 { p.free_text(x)? } else if o.0 >= 7 && o.0 <= 10 {
@@ -1004,6 +1131,8 @@ fn Plotter.page(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mode
                 p.c.line(P { x: a.x + 6096, y: a.y - 6096 }, P { x: a.x - 6096, y: a.y + 6096 })
             }
         }
+        // Pictures lie over every fill and under everything else.
+        if back { for o in order { if o.0 == 16 { p.image(items[o.1])? } } }
     }
     // Symbols that overlap get their texts and pins once more, on top.
     for i in 0..placed.len() {
@@ -1135,6 +1264,26 @@ fn area_classes(sheet: u64, root: kicad_sexpr.Tree, model: eeschema.erc.Model, m
     }
 }
 
+// SCH_SHEET_LIST::SortByHierarchicalPageNumbers: every sheet comes before those in it.
+fn sheet_order(model: eeschema.erc.Model) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let left: Vec<u64> = []
+    for k in 0..model.sheets.len() {
+        let i = model.sheets.len() - 1 - k
+        if model.sheets[i].parent >= model.sheets.len() { left.push(i) }
+    }
+    while !left.is_empty() {
+        let i = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        out.push(i)
+        for k in 0..model.sheets.len() {
+            let j = model.sheets.len() - 1 - k
+            if model.sheets[j].parent == i && j != i { left.push(j) }
+        }
+    }
+    out
+}
+
 // The project file names the root sheet, if it means this file.
 fn root_name(settings: eeschema.erc.Settings, stem: str) -> str {
     let own = base_name(stem)
@@ -1199,7 +1348,10 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
     p.old = number(root.value("version", 0)).to_u64() < CURRENT_FORMAT
     let dir = std.path.parent(path) catch { _ => "." }
     let frame: Option<kicad_sexpr.Tree> = if options.frame { .Some(frame_sheet(settings.drawing_sheet, root, dir)?) } else { .None }
-    for i in 0..model.sheets.len() {
+    let order = sheet_order(model)
+    let place: Map<u64, u64> = Map.new()
+    for k in 0..order.len() { place.insert(order[k], k) }
+    for i in order {
         let text = std.sys.Fs.read_text(model.sheets[i].file) catch { _ => fail Unsupported { what: "sheet file" } }
         let t = kicad_sexpr.tree(text) catch { _ => fail Unsupported { what: "sheet file" } }
         let (paper, w, h) = paper_size(t)?
@@ -1228,7 +1380,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
             let facts = PageFacts {
                 number: model.sheets[i].page.clone(), count: model.sheets.len()
                 name: if last.len() > 1 { last[last.len() - 2].clone() } else { "" }, path: name, file: model.sheets[i].file.clone(), paper
-                w, h, first: i == 0, version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
+                w, h, first: out.is_empty(), version: options.version.clone(), title: title_facts(model.sheets[i].title_block)
                 vars: settings.text_vars.clone()
             }
             plot_sheet(mut p.c, mut p.font, wks, facts, p.t.frame, p.look.line, 254.0)?
@@ -1242,14 +1394,19 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
         }
         let top = i
         while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
+        // The names of the sheets below it, which name its file.
         let below = model.sheets[i].human_path.clone()
         // With several roots, the path starts with the name of one.
         if model.sheets[top].human_path != "/" { below = "/${below[model.sheets[top].human_path.len()..below.len()]}" }
+        if below.len() > 2 {
+            let names = below[1..(below.len() - 1)].clone()
+            below = "/${std.text.replace(names, "/", "-")}/"
+        }
         let root_file = base_name(model.sheets[top].file)
         if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
         out.push(Plotted {
             path: model.sheets[i].human_path.clone(), root: root_file, below, name: if last.len() > 2 { last[last.len() - 2].clone() } else { root_name(settings, stem) }
-            parent: if up < model.sheets.len() { up } else { i }, number: model.sheets[i].page.clone()
+            parent: place.lookup(if up < model.sheets.len() { up } else { i }) ?? 0, number: model.sheets[i].page.clone()
             canvas: std.mem.replace(mut p.c, Canvas.new(10000.0)), w, h, line: drawing_line, title: heading
         })
     }
