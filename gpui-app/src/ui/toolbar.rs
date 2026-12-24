@@ -552,6 +552,10 @@ fn top_bar(
                         true,
                     ))
                 })
+                .when(matches!(state.mode, EditorMode::Pcb | EditorMode::Schematic), |el| {
+                    let tip = if state.mode == EditorMode::Pcb { "Go to the Selected Part in the Schematic" } else { "Go to the Selected Part on the Board" };
+                    el.child(action_btn("tb-cross-probe", Icon::CrossProbe, None, tip, None, UiAction::CrossProbe, false, true))
+                })
                 .child(action_btn(
                     "tb-update-pcb",
                     Icon::UpdatePcb,

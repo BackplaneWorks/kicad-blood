@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/cross_probe.rs"]
+mod cross_probe;
 #[path = "pane/review_ipc.rs"]
 mod review_ipc;
 #[path = "tool_options.rs"]
@@ -1136,7 +1138,16 @@ impl KicadBloodPane {
                                     if already_in_tree {
                                         this.hierarchy.sync_open_file(&sch_path);
                                     } else {
-                                        let _ = this.hierarchy.load_root(&sch_path);
+                                        // A sheet opened by itself still belongs to its schematic.
+                                        let root = std::fs::read_to_string(&sch_path).map_err(|e| e.to_string());
+                                        let root = root.and_then(|t| crate::engine::root_sheet(&sch_path, &t));
+                                        if root.is_ok_and(|r| this.hierarchy.load_root(&r).is_ok())
+                                            && this.hierarchy.tree.as_ref().is_some_and(|t| !t.find_by_file(&sch_path).is_empty())
+                                        {
+                                            this.hierarchy.sync_open_file(&sch_path);
+                                        } else {
+                                            let _ = this.hierarchy.load_root(&sch_path);
+                                        }
                                     }
                                 }
                             }
@@ -2505,6 +2516,11 @@ impl KicadBloodPane {
                 });
                 return;
             }
+            UiAction::CrossProbe => {
+                self.cross_probe(cx);
+                cx.notify();
+                return;
+            }
             UiAction::OpenBoardSetup => {
                 self.open_board_setup();
                 cx.notify();
@@ -3273,6 +3289,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
+        "view.cross_probe" => return Some(Act(UiAction::CrossProbe)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),

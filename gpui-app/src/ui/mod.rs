@@ -177,6 +177,8 @@ pub enum UiAction {
     Annotate,
     UpdatePcbFromSchematic,
     OpenBoardSetup,
+    /// From the part selected to the same part on the board, or in the schematic.
+    CrossProbe,
     NextTheme,
     TogglePanel(PanelId),
 
