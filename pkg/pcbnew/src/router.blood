@@ -270,10 +270,63 @@ priv fn reach(j: u64,from: Point,least: u64,world: Vec<Segment>,joints: Vec<Join
     .None
 }
 
+priv fn beside(o: Point,ux: f64,uy: f64,wx: f64,wy: f64,along: f64,away: f64) -> Point {
+    Point { x:o.x+(ux*along+wx*away).round().to_i64(),y:o.y+(uy*along+wy*away).round().to_i64() }
+}
+
+// Off its line only beside what is in the way, with a 45 degree bend at
+// each corner. None when that does not fit between the ends of the track.
+priv fn bulge(s: Segment,world: Vec<Segment>,fixed: Vec<Segment>,margin: i64) -> Option<Vec<Segment>> {
+    for o in world {
+        if o.trace.net == s.trace.net && (o.trace.layers & s.trace.layers) != 0 && (on_span(s,o.a) || on_span(s,o.b)) { return .None }
+    }
+    let dx = (s.b.x-s.a.x).to_f64()
+    let dy = (s.b.y-s.a.y).to_f64()
+    let len = (dx*dx+dy*dy).sqrt()
+    if len < 1.0 { return .None }
+    let ux = dx/len
+    let uy = dy/len
+    let first = len
+    let last = 0.0
+    for o in fixed {
+        if !collision(s,o) { continue }
+        // Where the obstacle lies along the track, with the spacing round it.
+        let r = spacing(s.trace,o.trace).to_f64()/2.0
+        for p in [o.a,o.b] {
+            let along = (p.x-s.a.x).to_f64()*ux+(p.y-s.a.y).to_f64()*uy
+            first = std.num.min(first,along-r)
+            last = std.num.max(last,along+r)
+        }
+    }
+    if last <= first { return .None }
+    for k in 1..81i64 {
+        let off = (k*25000).to_f64()
+        if k*25000 > margin || first-off < 0.0 || last+off > len { return .None }
+        for side in [1.0f64,-1.0] {
+            let wx = -uy*side
+            let wy = ux*side
+            // Round the two stations on the original line first. Construct
+            // both ramps using the same offset so a diagonal stays exact.
+            let enter = beside(s.a,ux,uy,wx,wy,first-off,0.0)
+            let leave = beside(s.a,ux,uy,wx,wy,last+off,0.0)
+            let corners = [s.a,enter,beside(enter,ux,uy,wx,wy,off,off),
+                           beside(leave,ux,uy,wx,wy,-off,off),leave,s.b]
+            let out: Vec<Segment> = []
+            for i in 1..corners.len() { append(mut out,corners[i-1],corners[i],s.trace) }
+            let clear = true
+            for t in out { if !visible(t,fixed) { clear = false; break } }
+            if clear && valid_segments(out) { return .Some(move out) }
+        }
+    }
+    .None
+}
+
+priv struct DetourMode { local: bool, used: bool = false }
+
 // A track goes round what is fixed between the nearest places on its line
 // that can stay. When there is no way between those, the line gives more.
 priv fn detour(j: u64,world: Vec<Segment>,joints: Vec<Joint>,fixed: Vec<Segment>,removed: Vec<u64>,
-               margin: i64,budget: u64) -> Option<Displacement> {
+               margin: i64,budget: u64,mut mode: DetourMode) -> Option<Displacement> {
     let s = world[j]
     let tried: u64 = 0
     for least in 0..4u64 {
@@ -283,6 +336,12 @@ priv fn detour(j: u64,world: Vec<Segment>,joints: Vec<Joint>,fixed: Vec<Segment>
         let .Some(b) = reach(j,s.b,least,world,joints,fixed,gone) else { return .None }
         if least > 0 && a.taken.len()+b.taken.len() == tried { return .None }
         tried = a.taken.len()+b.taken.len()
+        if mode.local && a.taken.is_empty() && b.taken.is_empty() {
+            if bulge(s,world,fixed,margin) is .Some(leg) {
+                mode.used = true
+                return .Some(Displacement { removed:[j],added:move leg })
+            }
+        }
         if anchored_walk(s,s.a,a.at,b.at,world,fixed,margin,budget) is .Some(leg) {
             let out: Vec<u64> = [j]
             for k in a.taken { out.push(k) }
@@ -381,6 +440,17 @@ priv fn propagate(path: Vec<Segment>, world: Vec<Segment>, margin: i64, budget: 
 // For a caller that checks the path itself. Capsules standing in for pads
 // may reach farther than the pads do and touch a path that is clear of them.
 priv fn displace(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, margin: i64, budget: u64) -> Option<Displacement> {
+    // Tracks move beside the path only. Where that leaves no room for what
+    // they push in turn, they may move along their whole length.
+    let mode = DetourMode { local:true }
+    if displace_as(path,world,joints,margin,budget,mut mode) is .Some(change) { return .Some(move change) }
+    if !mode.used { return .None }
+    mode.local = false
+    displace_as(path,world,joints,margin,budget,mut mode)
+}
+
+priv fn displace_as(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, margin: i64, budget: u64,
+                    mut mode: DetourMode) -> Option<Displacement> {
     let fixed = path.clone()
     for s in world {
         if !s.trace.movable {
@@ -410,7 +480,7 @@ priv fn displace(path: Vec<Segment>, world: Vec<Segment>, joints: Vec<Joint>, ma
             let .Some(v) = relocate(i,world,joints,fixed,result.removed,margin,budget) else { return .None }
             move v
         } else {
-            let .Some(v) = detour(i,world,joints,fixed,result.removed,margin,budget) else { return .None }
+            let .Some(v) = detour(i,world,joints,fixed,result.removed,margin,budget,mut mode) else { return .None }
             move v
         }
         for j in change.removed { if !result.removed.contains(j) { result.removed.push(j) } }

@@ -1,6 +1,45 @@
 use super::{Rect, Scene, Viewport, XY};
 use gpui::{Path, Pixels, Point, Window, point, px, rgba};
 
+// Transform each submitted path once. The mesh stays reusable across theme
+// switches, and layer values from the engine never change.
+fn paper_ink(color: u32) -> u32 {
+    let [r, g, b, a] = color.to_be_bytes();
+    match color >> 8 {
+        // Schematic knockouts and board / footprint drill holes.
+        0x10161e | 0x0a0e14 => return 0xfafbfb00 | a as u32,
+        0x3a3520 => return 0xfff2c600 | a as u32, // symbol body
+        0xff9494 | 0xe05252 => return 0xa1293000 | a as u32, // symbol outlines and pins
+        0x70dbda | 0x4ec9b0 => return 0x00686600 | a as u32, // pin names
+        0xa3bffa | 0x7fb2e5 => return 0x23589600 | a as u32,
+        0xf1f5fa | 0xe5edf4 => return 0x20354800 | a as u32, // labels and references
+        0xffcc80 => return 0x8d450000 | a as u32,
+        0xffffff => return color, // footprint pad numbers
+        0xf2eda1 => return 0x45330000 | a as u32, // front silk
+        0xe8b2a7 => return 0x66221b00 | a as u32, // back silk
+        _ => {}
+    }
+    // Preserve hue and transparency. Leave already-dark copper intact.
+    let luma = (54 * r as u32 + 183 * g as u32 + 19 * b as u32) / 256;
+    if luma <= 102 {
+        return color;
+    }
+    let shade = |v: u8| (v as u32 * 102 / luma) as u8;
+    u32::from_be_bytes([shade(r), shade(g), shade(b), a])
+}
+
+fn paper_layer(color: u32) -> u32 {
+    let ink = paper_ink(color);
+    // Muted translucent fills overlap on multilayer boards. Leave enough
+    // paper visible for the fine traces and silk printed above the pours.
+    let alpha = ink & 0xff;
+    if alpha < 0x80 {
+        (ink & 0xffffff00) | (alpha / 3)
+    } else {
+        ink
+    }
+}
+
 fn screen([x, y]: XY) -> Point<Pixels> {
     point(px(x as f32), px(y as f32))
 }
@@ -61,24 +100,25 @@ impl Batch {
             ],
         );
     }
-    fn grid(&mut self, view: &Viewport, [x, y, w, h]: Rect) {
+    fn grid(&mut self, view: &Viewport, [x, y, w, h]: Rect, light: bool) {
         let Some(step) = view.grid_step() else { return };
         let [ox, oy] = view.transform().offset;
         let first = |a: f64, o: f64| a + (o - a).rem_euclid(step);
         let mut i = first(x, ox);
         let j0 = first(y, oy);
-        let color = 0x394654ff;
+        let color = if light { 0xb7c7cdff } else { 0x394654ff };
+        let line = if light { 0xe1e9ebff } else { 0x202b36ff };
         if view.lines {
             let mut j = j0;
             while j < y + h {
-                self.rect(0x202b36ff, [x, j.floor(), x + w, j.floor() + 1.]);
+                self.rect(line, [x, j.floor(), x + w, j.floor() + 1.]);
                 j += step;
             }
         }
         while i < x + w {
             let a = i.floor();
             if view.lines {
-                self.rect(0x202b36ff, [a, y, a + 1., y + h]);
+                self.rect(line, [a, y, a + 1., y + h]);
             } else {
                 let mut j = j0;
                 while j < y + h {
@@ -118,10 +158,10 @@ impl Mesh {
             && a + self.size[0] + MARGIN >= x + w
             && b + self.size[1] + MARGIN >= y + h
     }
-    fn paint(&self, w: &mut Window, t: Transform) {
+    fn paint(&self, w: &mut Window, t: Transform, light: bool) {
         let (zoom, delta) = self.placement(t);
         for (path, color) in self.chunks.iter().flat_map(|c| &c.paths) {
-            w.paint_path_zoomed(path, screen(delta), zoom as f32, rgba(*color));
+            w.paint_path_zoomed(path, screen(delta), zoom as f32, rgba(if light { paper_layer(*color) } else { *color }));
         }
     }
 }
@@ -506,11 +546,11 @@ fn ensure_mesh(
     cache.receive();
 }
 
-pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect) {
+pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scene, frame: Rect, background: u32, light: bool) {
     let start = std::time::Instant::now();
     let mut batch = Batch::default();
     if scene.veiled & super::class::GRID == 0 {
-        batch.grid(view, frame);
+        batch.grid(view, frame, light);
     }
     batch.flush();
     batch.paint(w, [0.; 2]);
@@ -527,19 +567,19 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     // Keep the previous picture during edits, but allow progressive display
     // on slow opens after the typical board's first-frame budget.
     if let Some(previous) = &cache.previous {
-        previous.paint(w, t);
+        previous.paint(w, t, light);
     } else if cache
         .stream
         .as_ref()
         .is_none_or(|s| s.started.elapsed().as_millis() >= 50)
     {
-        cache.mesh.paint(w, t);
+        cache.mesh.paint(w, t, light);
     }
     let mut complete = cache.stream.is_none() && !cache.failed;
     match &scene.review {
         None => drop(view.review.take()),
         Some(review) => {
-            batch.rect(review.veil(), [x, y, x + width, y + height]);
+            batch.rect(review.veil(background), [x, y, x + width, y + height]);
             batch.flush();
             batch.paint(w, [0.; 2]);
             batch.paths.clear();
@@ -550,15 +590,17 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
             if cache.stream.is_some() {
                 w.request_animation_frame();
             }
-            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t);
+            // A schematic has thin strokes on bare paper. A board has
+            // solid copper and dark pad labels that need bright fills.
+            cache.previous.as_ref().unwrap_or(&cache.mesh).paint(w, t, light && scene.nets.is_empty());
         }
     }
 
-    overlays(&mut batch, scene, t, frame, false);
+    overlays(&mut batch, scene, t, frame, false, light);
     if let Some(cursor) = view.cursor {
         let [a, b] = t.project(view.snap(cursor)).map(f64::floor);
-        batch.rect(0xcbf1ffa0, [x, b, x + width, b + 1.]);
-        batch.rect(0xcbf1ffa0, [a, y, a + 1., y + height]);
+        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [x, b, x + width, b + 1.]);
+        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [a, y, a + 1., y + height]);
     }
     batch.flush();
     batch.paint(w, [0.; 2]);
@@ -592,7 +634,7 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
     });
 }
 
-fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool) {
+fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool, light: bool) {
     let badges = super::presence::layout(&scene.presence, t, [x, y, width, height]);
     for badge in &badges {
         let [a, b, r, d] = badge.region;
@@ -651,6 +693,19 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         false,
         scene.overlay.iter().map(|i| (i, i.bounds())),
     );
+    // Editor ink goes on paper. Badges and callout text below have their
+    // own opaque dark plates and keep the actor / net colour.
+    if light {
+        batch.flush();
+        for (_, color) in &mut batch.paths {
+            *color = match *color {
+                0x10161eff => 0xffffffff, // selected pad number
+                0xffffffff => 0x163e62ff, // routing guides
+                0xffe26aff => 0xad4c00ff,
+                _ => paper_ink(*color),
+            };
+        }
+    }
     for badge in badges {
         let [a, b, r, d] = badge.rect;
         batch.rect(0x111c29f8, badge.rect);
@@ -869,6 +924,20 @@ fn geometry<'a>(
 }
 
 #[test]
+fn light_layers_retain_alpha_and_contrast() {
+    for layer in ["F.Cu", "B.Cu", "F.SilkS", "Edge.Cuts", "Wires", "Labels", "Symbols", "Sheets"] {
+        let color = crate::theme::layer_color_u32(layer) << 8 | 0x52;
+        let [r, g, b, a] = paper_ink(color).to_be_bytes();
+        assert_eq!(a, 0x52);
+        let luma = 54 * r as u32 + 183 * g as u32 + 19 * b as u32;
+        assert!(luma < 108 * 256, "{layer}");
+    }
+    assert_eq!(paper_ink(0x10161eff), 0xfafbfbff);
+    assert_eq!(paper_layer(0xc83434ff), 0xc83434ff);
+    assert_eq!(paper_layer(0xc8343452), 0xc834341b);
+}
+
+#[test]
 fn highlighted_pad_keeps_a_contrasting_number() {
     use super::Item;
     let mut scene = Scene::new(vec![
@@ -885,7 +954,12 @@ fn highlighted_pad_keeps_a_contrasting_number() {
             shape: Shape::Text([0., 0.], "1".into(), 1., 0.),
         },
     ]);
-    for (selected, fill) in [(false, 0x48fff3ff), (true, 0xffe26aff)] {
+    for (light, selected, fill, ink) in [
+        (false, false, 0x48fff3ff, 0x10161eff),
+        (true, false, paper_ink(0x48fff3ff), 0xffffffff),
+        (false, true, 0xffe26aff, 0x10161eff),
+        (true, true, 0xad4c00ff, 0xffffffff),
+    ] {
         scene.highlighted.insert(1);
         if selected {
             scene.selected.insert(1);
@@ -900,11 +974,12 @@ fn highlighted_pad_keeps_a_contrasting_number() {
             },
             [0., 0., 40., 40.],
             false,
+            light,
         );
         batch.flush();
         assert_eq!(
             batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
-            [fill, 0x10161eff]
+            [fill, ink]
         );
     }
 }
@@ -1002,11 +1077,11 @@ pub fn capture_png(
         scene.items.iter().zip(scene.boxes.iter().copied()),
     );
     if let Some(review) = &scene.review {
-        batch.rect(review.veil(), frame);
+        batch.rect(review.veil(0x10161e), frame);
         let shown = review.visible(scene);
         geometry(&mut batch, &shown, t, frame, false, shown.items.iter().zip(shown.boxes.iter().copied()));
     }
-    overlays(&mut batch, scene, t, frame, true);
+    overlays(&mut batch, scene, t, frame, true, false);
     let mut data = Vec::new();
     image::codecs::png::PngEncoder::new(&mut data)
         .write_image(
