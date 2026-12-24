@@ -53,6 +53,7 @@ pub fn converse(
     mut to: impl Write,
     stop: &AtomicBool,
     changed: impl Fn(),
+    peer: crate::ipc::takeover::Peer,
 ) -> io::Result<()> {
     let mut hello = [0u8; 8];
     from.read_exact(&mut hello)?;
@@ -65,7 +66,7 @@ pub fn converse(
         let came = Instant::now();
         let reply = loop {
             let seen = agents::bell();
-            match agents::answer(&request, came.elapsed()).map_err(io::Error::other)? {
+            match agents::answer_from(&request, came.elapsed(), || peer.active_pid()).map_err(io::Error::other)? {
                 Answer::Reply(bytes) => break bytes,
                 Answer::Later(limit) => agents::wait(seen, limit),
             }

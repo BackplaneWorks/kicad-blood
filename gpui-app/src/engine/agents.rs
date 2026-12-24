@@ -193,13 +193,40 @@ pub enum Answer {
 /// Answer one `kiapi.common.ApiRequest` that first came `waited` ago. Blocks; never call it on the
 /// UI thread.
 pub fn answer(request: &[u8], waited: Duration) -> Result<Answer, String> {
+    answer_from(request, waited, || None)
+}
+
+// Even the authenticated hub multiplexes agent calls. Only reconstruct an
+// explicit person claim, never forward an arbitrary request as the person.
+fn takeover_request(request: &[u8], pid: u32, person: &str) -> Option<Vec<u8>> {
+    let client = part(part(request, 1)?, 2)?;
+    if client != format!("person:backplane-{pid}").as_bytes() {
+        return None;
+    }
+    let rpc = kind(request)?;
+    if !matches!(rpc, "kiapi.backplane.v2.ClaimRegion" | "kiapi.backplane.v2.ClaimItems") {
+        return None;
+    }
+    let body = part(part(request, 2)?, 2)?;
+    let args: Value = serde_json::from_slice(part(body, 1)?).ok()?;
+    if args["is_human"] != true || args["doc_id"].as_str()?.is_empty() {
+        return None;
+    }
+    Some(call(person, rpc, &field(1, args.to_string().as_bytes())))
+}
+
+pub(crate) fn answer_from(request: &[u8], waited: Duration, active_hub: impl Fn() -> Option<u32>) -> Result<Answer, String> {
     let a = library()?;
     // A preview works on what it carries and may take long, so it takes no turn.
     let apart = kind(request).is_some_and(|k| k.starts_with("kiapi.backplane.v2.Run"));
     loop {
         let turn = (!apart).then(|| take(false));
         let done = match prepare(a, apart) {
-            Ok(true) => dispatch(a, lock(&DESK).server, request, waited)?,
+            Ok(true) => {
+                let server = lock(&DESK).server;
+                let claim = active_hub().and_then(|pid| takeover_request(request, pid, &lock(&DESK).person));
+                dispatch(a, server, claim.as_deref().unwrap_or(request), waited)?
+            }
             Ok(false) => None,
             Err(e) => return Err(e),
         };
@@ -547,4 +574,93 @@ pub(crate) fn test_delete_held(uuid: &str) {
     let body = part(part(&reply, 3).unwrap(), 2).unwrap();
     let row = part(body, 3).unwrap();
     assert!(row.ends_with(&[16, 100]), "expected IDS_DEFERRED: {reply:?}");
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod takeover_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_person_claims_are_rebuilt() {
+        let args = field(1, br#"{"doc_id":"/board","is_human":true}"#);
+        let client = "person:backplane-123";
+        for rpc in [
+            "kiapi.backplane.v2.ClaimRegion",
+            "kiapi.backplane.v2.ClaimItems",
+        ] {
+            let request = call(client, rpc, &args);
+            let trusted = takeover_request(&request, 123, "private").unwrap();
+            assert_eq!(part(part(&trusted, 1).unwrap(), 2), Some(&b"private"[..]));
+            assert!(takeover_request(&request, 124, "private").is_none());
+            assert!(takeover_request(&call("agent:x", rpc, &args), 123, "private").is_none());
+            let agent = field(1, br#"{"doc_id":"/board"}"#);
+            assert!(takeover_request(&call(client, rpc, &agent), 123, "private").is_none());
+        }
+        let other = call(client, "kiapi.backplane.v2.SetHolds", &args);
+        assert!(takeover_request(&other, 123, "private").is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated process with KB_TEST_BOARD and Blood library"]
+    fn registered_hub_preempts_over_nng() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let path = PathBuf::from(std::env::var_os("KB_TEST_BOARD").unwrap());
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let original = doc.text().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("editor.sock");
+        let bridge = crate::ipc::IpcBridge::start(Some(sock.clone())).unwrap();
+        let app = bridge.in_process_client();
+        let connect = || {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.write_all(b"\0SP\0\0\x30\0\0").unwrap();
+            let mut reply = [0; 8];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"\0SP\0\0\x31\0\0");
+            stream
+        };
+        let claim = |stream: &mut UnixStream, client: &str, human: bool| {
+            let input = json!({"doc_id":path,"is_human":human,
+                "bbox_nm":{"x1":0,"y1":0,"x2":50000,"y2":50000}});
+            let req = call(
+                client,
+                "kiapi.backplane.v2.ClaimRegion",
+                &field(1, input.to_string().as_bytes()),
+            );
+            stream.write_all(&[1]).unwrap();
+            stream
+                .write_all(&((req.len() + 4) as u64).to_be_bytes())
+                .unwrap();
+            stream.write_all(&[128, 0, 0, 1]).unwrap();
+            stream.write_all(&req).unwrap();
+            let mut header = [0; 9];
+            stream.read_exact(&mut header).unwrap();
+            let n = u64::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut bytes = vec![0; n];
+            stream.read_exact(&mut bytes).unwrap();
+            let result = part(&bytes[4..], 3)
+                .and_then(|any| part(any, 2))
+                .and_then(|v| part(v, 1));
+            result.map(|data| serde_json::from_slice::<Value>(data).unwrap())
+        };
+        let pid = std::process::id();
+        let who = format!("person:backplane-{pid}");
+        let mut untrusted = connect();
+        let token = claim(&mut untrusted, "agent:test", false).unwrap()["token"].clone();
+        assert!(token.is_number());
+        app.set_takeover_hub(Some(pid)).unwrap();
+        assert!(claim(&mut untrusted, &who, true).is_none());
+        let mut trusted = connect();
+        assert!(claim(&mut trusted, "agent:test", true).is_none());
+        let result = claim(&mut trusted, &who, true).unwrap();
+        assert_eq!(result["preempted"], json!([token]));
+        assert!(doc.claims().iter().any(|c| c.human));
+        app.set_takeover_hub(None).unwrap();
+        assert!(claim(&mut trusted, &who, true).is_none());
+        assert_eq!(doc.text().unwrap(), original);
+    }
 }
