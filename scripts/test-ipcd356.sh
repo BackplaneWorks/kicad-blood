@@ -23,7 +23,7 @@ if (($# == 0)); then
     legacy="$demos/../qa/data/pcbnew/c4_motherboard.kicad_pcb"
     if [[ -f "$legacy" ]]; then set -- "$@" "$legacy"; fi
     # Negative fractional pad angles, stale NPTH numbers and asymmetric via lands.
-    for name in issue24597/issue24597 issue6879 issue6039 issue24758/issue24758; do
+    for name in issue24597/issue24597 issue24875/issue24875 issue6879 issue6039 issue24758/issue24758; do
         fixture="$demos/../qa/data/pcbnew/$name.kicad_pcb"
         if [[ -f "$fixture" ]]; then set -- "$@" "$fixture"; fi
     done
