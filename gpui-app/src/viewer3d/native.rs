@@ -175,6 +175,46 @@ mod x11 {
         last: Option<[i32; 4]>,
         scale: f32,
     }
+    // While the pointer is above SDL the X server routes keys there, even
+    // with the GPUI parent focused. SDL ignores modified keys in embedded
+    // mode. Relay those to the editor without grabbing desktop shortcuts.
+    fn forward_shortcuts(child: u32, parent: u32) -> Result<()> {
+        use x11rb::protocol::{
+            Event,
+            xproto::{ChangeWindowAttributesAux, EventMask, KeyButMask},
+        };
+        let (conn, _) = x11rb::connect(None)?;
+        conn.change_window_attributes(
+            child,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::STRUCTURE_NOTIFY,
+            ),
+        )?
+        .check()?;
+        std::thread::spawn(move || {
+            while let Ok(event) = conn.wait_for_event() {
+                let (mut key, mask) = match event {
+                    Event::DestroyNotify(_) => break,
+                    Event::KeyPress(k) => (k, EventMask::KEY_PRESS),
+                    Event::KeyRelease(k) => (k, EventMask::KEY_RELEASE),
+                    _ => continue,
+                };
+                if key.response_type & 0x80 != 0
+                    || !key
+                        .state
+                        .intersects(KeyButMask::MOD1 | KeyButMask::CONTROL | KeyButMask::MOD4)
+                {
+                    continue;
+                }
+                key.event = parent;
+                key.child = child;
+                if conn.send_event(false, parent, mask, key).is_err() || conn.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
     impl Dock {
         pub fn adopt(pid: u32, window: &gpui::Window) -> Result<Self> {
             let parent = match HasWindowHandle::window_handle(window)
@@ -201,6 +241,7 @@ mod x11 {
                 })
                 .context("SexyRendr window unavailable")?;
             conn.reparent_window(id, parent, 0, 0)?.check()?;
+            forward_shortcuts(id, parent)?;
             Ok(Self {
                 conn,
                 id,

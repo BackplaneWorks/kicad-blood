@@ -1,0 +1,625 @@
+namespace pcbnew.rigid_flex
+
+// Editing and folding of flex and rigid-flex construction, after the fork's
+// `pcbnew/api/api_pcb_rigid_flex.cpp` and `include/backplane_rigid_flex_geometry.h`.
+// Field names are those of `backplane/rigid_flex.proto`; lengths in messages are millimetres.
+
+const OFF: str = "disabled_structure"
+const COPPER_NM: i64 = 18000
+
+@derive(Copy, std.Json)
+pub struct Spot { pub x_mm: f64 = 0.0, pub y_mm: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Sheet {
+    /// Absent for a dielectric.
+    pub copper_layer: Option<i64> = .None
+    pub material: str = ""
+    pub thickness_mm: f64 = 0.0
+    pub epsilon_r: f64 = 0.0
+    pub loss_tangent: f64 = 0.0
+}
+
+/// A rigid or flex region, stiffener or coverlay. An absent field stays as it is.
+@derive(std.Json)
+pub struct Zone {
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub outline: Vec<Spot> = []
+    pub copper_layers: Vec<i64> = []
+    pub thickness_mm: Option<f64> = .None
+    pub material: Option<str> = .None
+    pub top: Option<bool> = .None
+    pub region_id: Option<str> = .None
+    pub layers: Vec<Sheet> = []
+    pub stack_id: str = ""
+}
+
+@derive(std.Json)
+pub struct Bend {
+    pub id: str = ""
+    pub region_id: Option<str> = .None
+    pub start: Option<Spot> = .None
+    pub end: Option<Spot> = .None
+    pub angle_deg: Option<f64> = .None
+    pub radius_mm: Option<f64> = .None
+    pub moving_side_left: Option<bool> = .None
+    pub sequence: Option<i64> = .None
+    pub neutral_axis_mm: Option<f64> = .None
+    pub preview_angle_deg: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Part { pub id: str = "", pub fraction: f64 = 1.0 }
+
+/// How far the preview is folded. It is view state and never saved.
+@derive(std.Json)
+pub struct Fold { pub folded: bool = false, pub fraction: f64 = 1.0, pub parts: Vec<Part> = [] }
+
+@derive(std.Json)
+pub struct State {
+    pub enabled: bool = false
+    pub zones: Vec<Zone> = []
+    pub bends: Vec<Bend> = []
+    pub folded: bool = false
+    pub fraction: f64 = 1.0
+}
+
+/// `bend_id` empty changes the whole board and clears single bends.
+@derive(std.Json)
+pub struct Preview {
+    pub folded: Option<bool> = .None
+    pub fraction: Option<f64> = .None
+    pub bend_id: str = ""
+    pub angle_deg: Option<f64> = .None
+}
+
+priv fn bad(why: str) -> pcbnew.structure.Bad { pcbnew.structure.Bad { why: why.clone() } }
+
+priv fn nm(mm: f64) -> i64 fails { pcbnew.structure.Bad } {
+    if !(std.f64.abs(mm) <= 2147.0) { fail bad("Out of range dimension") }
+    pcbnew.geom.round(mm * 1000000.0)
+}
+
+priv fn point(p: Spot) -> pcbnew.polygon.Point fails { pcbnew.structure.Bad } { pcbnew.polygon.point(nm(p.x_mm)?, nm(p.y_mm)?) }
+
+priv fn spot(p: pcbnew.polygon.Point) -> Spot { Spot { x_mm: p.x.to_f64() * 0.000001, y_mm: p.y.to_f64() * 0.000001 } }
+
+/// Where the record to edit is. A new one goes at the end.
+priv fn slot(ids: Vec<str>, id: str, create: bool) -> u64 fails { pcbnew.structure.Bad } {
+    if id.is_empty() { fail bad("An id is required") }
+    let at = ids.find_index { x => x == id }
+    if create {
+        if at.is_some() { fail bad("Duplicate id: $id") }
+        return ids.len()
+    }
+    at ?? fail bad("Unknown id: $id")
+}
+
+priv fn outline(z: Zone, was: pcbnew.shapes.Poly) -> pcbnew.shapes.Poly fails { pcbnew.structure.Bad } {
+    let out = was.clone()
+    if !z.outline.is_empty() {
+        out.outline = []
+        for p in z.outline { out.outline.push(point(p)?) }
+    }
+    out
+}
+
+/// `rigid`, `flex`, `stiffener`, `coverlay`, or nothing.
+pub fn kind_of(s: pcbnew.structure.Structure, id: str) -> str {
+    if s.stiffeners.any({ x => x.id == id }) { return "stiffener" }
+    if s.coverlays.any({ x => x.id == id }) { return "coverlay" }
+    let .Some(r) = s.regions.find_index({ x => x.id == id }) else { return "" }
+    let .Some(k) = pcbnew.structure.stack_at(s, s.regions[r]) else { return "rigid" }
+    if s.stacks[k].flex { "flex" } else { "rigid" }
+}
+
+/// Copper layers alone describe a routing stack. Layers or a thickness make it a physical one.
+priv fn physical(mut s: pcbnew.structure.Stack, z: Zone) fails { pcbnew.structure.Bad } {
+    if z.layers.is_empty() && z.thickness_mm.is_none() && z.copper_layers.is_empty() { return }
+    let mask = if z.copper_layers.is_empty() { s.copper.clone() } else { z.copper_layers.clone() }
+    s.materials = []
+    s.layers = []
+    s.copper = []
+    if !z.layers.is_empty() {
+        let height: i64 = 0
+        for l in z.layers {
+            let t = nm(l.thickness_mm)?
+            add(mut s, l.copper_layer ?? -1, l.material, t, height, l.epsilon_r, l.loss_tangent)
+            height += t
+        }
+        if !z.copper_layers.is_empty() && mask != s.copper { fail bad("Layer mask mismatch") }
+        if z.thickness_mm is .Some(t) { if nm(t)? != height { fail bad("Layer thickness mismatch") } }
+        return
+    }
+    let .Some(thick) = z.thickness_mm else {
+        s.copper = move mask
+        return
+    }
+    if mask.is_empty() || mask.len() > 32 { fail bad("Specify 1..32 copper layers") }
+    if !(thick > 0.0) { fail bad("Specify a positive stack thickness") }
+    let left = nm(thick)? - COPPER_NM * mask.len().to_i64()
+    let gaps = std.num.max(1, mask.len().to_i64() - 1)
+    if left < gaps { fail bad("Thickness too small for 18 um copper. Supply explicit layers.") }
+    let filler = z.material ?? (if s.flex { "Polyimide" } else { "FR4" })
+    let height: i64 = 0
+    for c in mask {
+        add(mut s, c, "Cu", COPPER_NM, height, 0.0, 0.0)
+        height += COPPER_NM
+        if gaps > 0 {
+            let t = left / gaps
+            add(mut s, -1, filler, t, height, 0.0, 0.0)
+            height += t
+            left -= t
+            gaps -= 1
+        }
+    }
+}
+
+priv fn add(mut s: pcbnew.structure.Stack, copper: i64, material: str, t: i64, z: i64, er: f64, loss: f64) {
+    let id = "layer-${s.layers.len()}"
+    s.materials.push(pcbnew.structure.Material {
+        id: id.clone(), category: if copper == -1 { "dielectric" } else { "copper" }, material: material.clone(), thickness: t, er, loss
+    })
+    s.layers.push(pcbnew.structure.Layer { material: move id, copper, z })
+    if copper != -1 { s.copper.push(copper) }
+}
+
+/// Names of stiffeners and coverlay are extra fields of their records.
+priv fn rename(s: pcbnew.structure.Structure, list: str, id: str, name: str) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    let j = pcbnew.structure.write(s)
+    let out = std.json.object()
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != list { out.push(keys[i], values[i]); continue }
+            let items: Vec<std.json.Value> = []
+            if values[i] is .List { items: was } {
+                for k in 0..was.len() {
+                    let mine = if was[k].get_view("id") is .Some(x) { (x.as_str() ?? "") == id } else { false }
+                    items.push(if mine { put(was[k], "name", .Str { value: name.clone() }) } else { was[k].clone() })
+                }
+            }
+            out.push(keys[i], .List { items: move items.items })
+        }
+    }
+    pcbnew.structure.parse(out.finish())?
+}
+
+priv fn put(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } } }
+    out.push(key, x)
+    out.finish()
+}
+
+pub fn edit_zone(s: pcbnew.structure.Structure, z: Zone, create: bool) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    let next = s.clone()
+    let old = kind_of(s, z.id)
+    if old.is_empty() != create { fail bad(if create { "Duplicate zone" } else { "Unknown zone" }) }
+    let kind = z.kind ?? old
+    if kind == "stiffener" {
+        let k = slot(s.stiffeners.map { x => x.id.clone() }, z.id, create)?
+        if create { next.stiffeners.push(pcbnew.structure.Stiffener { id: z.id.clone(), shape: pcbnew.shapes.Poly {} }) }
+        let r = next.stiffeners[k].clone()
+        r.shape = outline(z, r.shape)?
+        if z.region_id is .Some(v) { r.owner = v.clone() }
+        if z.top is .Some(v) { r.top = v }
+        if z.material is .Some(v) { r.material = v.clone() }
+        if z.thickness_mm is .Some(v) { r.thickness = nm(v)? }
+        next.stiffeners[k] = move r
+        if z.name is .Some(n) { return rename(next, "stiffeners", z.id, n)? }
+        return next
+    }
+    if kind == "coverlay" {
+        let k = slot(s.coverlays.map { x => x.id.clone() }, z.id, create)?
+        if create { next.coverlays.push(pcbnew.structure.Coverlay { id: z.id.clone(), coverage: pcbnew.shapes.Poly {} }) }
+        let r = next.coverlays[k].clone()
+        r.coverage = outline(z, r.coverage)?
+        if z.region_id is .Some(v) { r.owner = v.clone() }
+        if z.top is .Some(v) { r.top = v }
+        if z.material is .Some(v) { r.material = v.clone() }
+        if z.thickness_mm is .Some(v) { r.thickness = nm(v)? }
+        next.coverlays[k] = move r
+        if z.name is .Some(n) { return rename(next, "coverlays", z.id, n)? }
+        return next
+    }
+    if kind != "rigid" && kind != "flex" { fail bad("Expected rigid, flex, stiffener or coverlay") }
+    let k = slot(s.regions.map { x => x.id.clone() }, z.id, create)?
+    if create { next.regions.push(pcbnew.structure.Region { id: z.id.clone(), shape: pcbnew.shapes.Poly {} }) }
+    let r = next.regions[k].clone()
+    if z.name is .Some(n) { r.name = n.clone() }
+    r.shape = outline(z, r.shape)?
+    if !z.stack_id.is_empty() { r.stack = z.stack_id.clone() }
+    let from = pcbnew.structure.stack_at(s, r)
+    let define = z.thickness_mm.is_some() || !z.layers.is_empty() || !z.copper_layers.is_empty()
+    if !define && !z.stack_id.is_empty() {
+        let fits = if from is .Some(i) { z.kind.is_none() || s.stacks[i].flex == (kind == "flex") } else { false }
+        if !fits { fail bad("Missing or incompatible stack preset") }
+        next.regions[k] = move r
+        return next
+    }
+    if !create && !define && kind == old {
+        next.regions[k] = move r
+        return next
+    }
+    // A zone gets a stack of its own, so that a shared preset never changes under other zones.
+    let stack = if from is .Some(i) { s.stacks[i].clone() } else { pcbnew.structure.Stack {} }
+    let owned = "zone:${z.id}"
+    stack.flex = kind == "flex"
+    stack.id = owned.clone()
+    stack.name = r.name.clone()
+    physical(mut stack, z)?
+    if s.stacks.find_index({ x => x.id == owned }) is .Some(i) {
+        next.regions[k] = r.clone()
+        let users: u64 = 0
+        for x in next.regions { if x.stack == owned { users += 1 } }
+        if r.stack != owned || users != 1 { fail bad("Stack preset already in use") }
+        next.stacks[i] = move stack
+    } else { next.stacks.push(move stack) }
+    r.stack = move owned
+    next.regions[k] = move r
+    next
+}
+
+pub fn delete_zone(s: pcbnew.structure.Structure, id: str) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    let next = s.clone()
+    match kind_of(s, id) {
+        "" => fail bad("Unknown zone")
+        "stiffener" => next.stiffeners = s.stiffeners.filter { x => x.id != id }.map { x => x.clone() }
+        "coverlay" => next.coverlays = s.coverlays.filter { x => x.id != id }.map { x => x.clone() }
+        _ => {
+            let key = ""
+            next.regions = []
+            for r in s.regions { if r.id != id { next.regions.push(r.clone()) } else if key.is_empty() { key = r.stack.clone() } }
+            next.seeds = s.seeds.filter { x => x.owner != id }.map { x => x.clone() }
+            if key == "zone:$id" && !next.regions.any({ r => r.stack == key }) {
+                next.stacks = s.stacks.filter { x => x.id != key }.map { x => x.clone() }
+            }
+        }
+    }
+    next
+}
+
+pub fn edit_bend(s: pcbnew.structure.Structure, b: Bend, create: bool) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    if create && (b.start.is_none() || b.end.is_none() || b.angle_deg.is_none()) { fail bad("Missing bend endpoints or angle") }
+    let next = s.clone()
+    let k = slot(s.bends.map { x => x.id.clone() }, b.id, create)?
+    let zero = pcbnew.polygon.point(0, 0)
+    let r = if create { pcbnew.structure.Bend { id: b.id.clone(), start: zero, end: zero } } else { s.bends[k].clone() }
+    if b.region_id is .Some(v) { r.owner = v.clone() }
+    if b.start is .Some(p) { r.start = point(p)? }
+    if b.end is .Some(p) { r.end = point(p)? }
+    if b.angle_deg is .Some(v) { r.angle = v }
+    if b.radius_mm is .Some(v) { r.radius = v }
+    if b.neutral_axis_mm is .Some(v) { r.neutral = v }
+    if b.moving_side_left is .Some(v) { r.left = v }
+    if b.sequence is .Some(v) { r.order = v }
+    else if create {
+        for x in s.bends {
+            if x.order < r.order { continue }
+            if x.order >= 2147483647 { fail bad("Bend sequence exhausted") }
+            r.order = x.order + 1
+        }
+    }
+    if create { next.bends.push(move r) } else { next.bends[k] = move r }
+    next
+}
+
+pub fn delete_bend(s: pcbnew.structure.Structure, id: str) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    if !s.bends.any({ x => x.id == id }) { fail bad("Unknown bend") }
+    let next = s.clone()
+    next.bends = []
+    let gone = false
+    for x in s.bends { if !gone && x.id == id { gone = true } else { next.bends.push(x.clone()) } }
+    next
+}
+
+/// Switched off, the whole construction is kept aside in one field and comes back as it was.
+pub fn enable(s: pcbnew.structure.Structure, on: bool) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    let blank = std.json.object().finish()
+    if !on {
+        if pcbnew.structure.is_empty(s) || s.unknown.get_view(OFF).is_some() { return s.clone() }
+        return pcbnew.structure.Structure { unknown: put(blank, OFF, pcbnew.structure.write(s)) }
+    }
+    let next = s.clone()
+    if s.unknown.get_view(OFF) is .Some(saved) {
+        next.unknown = without(s.unknown, OFF)
+        let plain = pcbnew.structure.Limits {}
+        if !pcbnew.structure.is_empty(next) || next.limits != plain { fail bad("New construction conflicts with disabled data") }
+        next = pcbnew.structure.parse(saved.to_owned())?
+    }
+    if pcbnew.structure.is_empty(next) { next.unknown = put(next.unknown, "rigid_flex_enabled", .Bool { value: true }) }
+    next
+}
+
+priv fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } } }
+    out.finish()
+}
+
+pub fn is_on(s: pcbnew.structure.Structure) -> bool { !pcbnew.structure.is_empty(s) && s.unknown.get_view(OFF).is_none() }
+
+/// Written and read back, as any other change of the construction. The first fault refuses it.
+pub fn settle(s: pcbnew.structure.Structure) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    let next = pcbnew.structure.parse(pcbnew.structure.write(s))?
+    let errors = pcbnew.structure.validate(next)
+    if !errors.is_empty() { fail bad(errors[0]) }
+    next
+}
+
+/// Fold settings after an edit: bends that are gone take theirs with them.
+pub fn trim(f: Fold, s: pcbnew.structure.Structure) -> Fold {
+    let out = Fold { folded: f.folded && !s.bends.is_empty(), fraction: f.fraction }
+    for p in f.parts { if s.bends.any({ b => b.id == p.id }) { out.parts.push(p.clone()) } }
+    out
+}
+
+pub fn preview(s: pcbnew.structure.Structure, f: Fold, r: Preview) -> Fold fails { pcbnew.structure.Bad } {
+    let folded = r.folded ?? true
+    let out = Fold { folded, fraction: f.fraction, parts: f.parts.clone() }
+    if folded && s.bends.is_empty() { fail bad("No bends to preview") }
+    if r.fraction.is_some() && r.angle_deg.is_some() { fail bad("Specify a fraction or an angle") }
+    if r.bend_id.is_empty() {
+        if r.angle_deg.is_some() { fail bad("An angle requires a bend id") }
+        if r.fraction is .Some(v) {
+            if !(v >= 0.0 && v <= 1.0) { fail bad("Fraction outside 0..1") }
+            out.fraction = v
+            out.parts = []
+        }
+        return out
+    }
+    let k = s.bends.find_index({ b => b.id == r.bend_id }) ?? fail bad("Unknown bend")
+    let v = r.fraction ?? 1.0
+    if r.angle_deg is .Some(a) {
+        if s.bends[k].angle == 0.0 { fail bad("Zero target angle") }
+        v = a / s.bends[k].angle
+    }
+    if !(v >= 0.0 && v <= 1.0) { fail bad("Angle outside the developed-to-folded range") }
+    if !folded { v = 0.0 }
+    out.parts = f.parts.filter { p => p.id != r.bend_id }.map { p => p.clone() }
+    out.parts.push(Part { id: r.bend_id.clone(), fraction: v })
+    out.folded = true
+    out
+}
+
+priv fn share(f: Fold, id: str) -> f64 {
+    for p in f.parts { if p.id == id { return p.fraction } }
+    f.fraction
+}
+
+pub fn state(s: pcbnew.structure.Structure, f: Fold) -> State {
+    let out = State { enabled: is_on(s), folded: f.folded && !s.bends.is_empty(), fraction: f.fraction }
+    for r in s.regions {
+        let z = Zone {
+            id: r.id.clone(), kind: .Some(kind_of(s, r.id)), name: .Some(r.name.clone()), stack_id: r.stack.clone()
+            outline: r.shape.outline.map { p => spot(p) }
+        }
+        if pcbnew.structure.stack_at(s, r) is .Some(k) {
+            z.copper_layers = s.stacks[k].copper.clone()
+            z.thickness_mm = .Some(pcbnew.structure.stack_mm(s.stacks[k]))
+            for l in s.stacks[k].layers {
+                let .Some(m) = s.stacks[k].materials.find_index({ m => m.id == l.material }) else { continue }
+                let x = s.stacks[k].materials[m]
+                z.layers.push(Sheet {
+                    copper_layer: if l.copper == -1 { .None } else { .Some(l.copper) }, material: x.material.clone()
+                    thickness_mm: x.thickness.to_f64() * 0.000001, epsilon_r: x.er, loss_tangent: x.loss
+                })
+            }
+        }
+        out.zones.push(move z)
+    }
+    let j = pcbnew.structure.write(s)
+    for x in s.stiffeners {
+        out.zones.push(Zone {
+            id: x.id.clone(), kind: .Some("stiffener"), name: name_in(j, "stiffeners", x.id), region_id: .Some(x.owner.clone())
+            top: .Some(x.top), thickness_mm: .Some(x.thickness.to_f64() * 0.000001), material: .Some(x.material.clone())
+            outline: x.shape.outline.map { p => spot(p) }
+        })
+    }
+    for x in s.coverlays {
+        out.zones.push(Zone {
+            id: x.id.clone(), kind: .Some("coverlay"), name: name_in(j, "coverlays", x.id), region_id: .Some(x.owner.clone())
+            top: .Some(x.top), thickness_mm: .Some(x.thickness.to_f64() * 0.000001), material: .Some(x.material.clone())
+            outline: x.coverage.outline.map { p => spot(p) }
+        })
+    }
+    for b in s.bends {
+        out.bends.push(Bend {
+            id: b.id.clone(), region_id: .Some(b.owner.clone()), start: .Some(spot(b.start)), end: .Some(spot(b.end))
+            angle_deg: .Some(b.angle), radius_mm: .Some(b.radius), moving_side_left: .Some(b.left), sequence: .Some(b.order)
+            neutral_axis_mm: .Some(b.neutral), preview_angle_deg: .Some(if f.folded { share(f, b.id) * b.angle } else { 0.0 })
+        })
+    }
+    out
+}
+
+priv fn name_in(j: std.json.Value, list: str, id: str) -> Option<str> {
+    let .Some(items) = j.get_view(list) else { return .None }
+    let out: Option<str> = .None
+    for i in 0..items.len() {
+        let .Some(x) = items.at_view(i) else { continue }
+        let mine = if x.get_view("id") is .Some(v) { (v.as_str() ?? "") == id } else { false }
+        if !mine { continue }
+        if x.get_view("name") is .Some(n) { if n.as_str() is .Some(t) { out = .Some(t.clone()) } }
+    }
+    out
+}
+
+// ---- Folding ----
+
+/// Flat coordinates in millimetres, z along the stack.
+@derive(Copy, Eq, std.Json)
+pub struct V3 { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+
+priv fn plus(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+priv fn minus(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn times(a: V3, k: f64) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+priv fn dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn unit(a: V3) -> Option<V3> {
+    let n = std.f64.sqrt(dot(a, a))
+    if std.f64.is_finite(n) && n > 0.0000000000000002220446049250313 { .Some(V3 { x: a.x / n, y: a.y / n, z: a.z / n }) } else { .None }
+}
+
+/// One bend ready to apply. `at`, `along`, `out` and `up` are its axes once the bends before it are folded.
+@derive(Copy)
+priv struct Hinge {
+    x: f64
+    y: f64
+    /// Unit normal on the flat board, towards the moving side.
+    nx: f64
+    ny: f64
+    width: f64
+    /// Curvature, signed.
+    k: f64
+    at: V3
+    along: V3
+    out: V3
+    up: V3
+}
+
+priv fn turn(h: Hinge, p: V3, flat: V3) -> V3 {
+    let side = (flat.x - h.x) * h.nx + (flat.y - h.y) * h.ny
+    if side <= 0.0 { return p }
+    let rel = minus(p, h.at)
+    let along = dot(rel, h.along)
+    let z = dot(rel, h.up)
+    let u = std.f64.min(side, h.width)
+    let q = h.k * u
+    let radial = if std.f64.abs(q) < 0.00000001 { u * (1.0 - q * q / 6.0) } else { std.f64.sin(q) / h.k }
+    let half = std.f64.sin(q / 2.0)
+    let lift = 2.0 * half * half / h.k
+    let extra = side - u
+    let across = radial + extra * std.f64.cos(q) - z * std.f64.sin(q)
+    let high = lift + extra * std.f64.sin(q) + z * std.f64.cos(q)
+    plus(plus(plus(h.at, times(h.along, along)), times(h.out, across)), times(h.up, high))
+}
+
+priv fn run(hinges: Vec<Hinge>, p: V3) -> V3 {
+    let out = p
+    for h in hinges { out = turn(h, out, p) }
+    out
+}
+
+/// Bends in folding order. `thickness` and `datum` are the stack's, in millimetres.
+priv fn hinges(s: pcbnew.structure.Structure, f: Fold, thickness: f64, datum: f64) -> Vec<Hinge> {
+    let order: Vec<u64> = []
+    for i in 0..s.bends.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let (x, y) = (s.bends[a].order, s.bends[b].order)
+        if x < y { .Less } else if x > y { .Greater } else if a < b { .Less } else { .Greater }
+    }
+    let out: Vec<Hinge> = []
+    for i in order {
+        let b = s.bends[i]
+        let part = share(f, b.id)
+        let angle = b.angle * 3.14159265358979323846 / 180.0
+        let dx = (b.end.x - b.start.x).to_f64() * 0.000001
+        let dy = (b.end.y - b.start.y).to_f64() * 0.000001
+        let d = std.f64.hypot(dx, dy)
+        let neutral = b.radius + (if b.neutral >= 0.0 { b.neutral } else { thickness * 0.5 })
+        let ok = d > 0.0000000000000002220446049250313 && b.radius > 0.0 && neutral > 0.0 && thickness >= 0.0
+            && std.f64.abs(angle) <= 2.0 * 3.14159265358979323846 && part > 0.0 && part <= 1.0
+        if !ok || angle == 0.0 { continue }
+        let t = V3 { x: dx / d, y: dy / d }
+        let turn_to = if b.left { 1.0 } else { -1.0 }
+        let shift = if b.neutral < 0.0 { 0.0 } else { thickness * 0.5 - b.neutral }
+        let at = V3 { x: b.start.x.to_f64() * 0.000001, y: b.start.y.to_f64() * 0.000001, z: datum + (if angle < 0.0 { -shift } else { shift }) }
+        let width = neutral * std.f64.abs(angle)
+        let h = Hinge {
+            x: at.x, y: at.y, nx: -t.y * turn_to, ny: t.x * turn_to, width, k: angle * part / width
+            at, along: t, out: V3 {}, up: V3 {}
+        }
+        // The normal is sampled close by, so that an earlier strip next door cannot bend it.
+        let near = 0.0001
+        h.at = run(out, at)
+        let along = unit(minus(run(out, plus(at, t)), h.at))
+        let normal = minus(run(out, plus(at, V3 { x: h.nx * near, y: h.ny * near })), h.at)
+        let up = minus(run(out, plus(at, V3 { z: 1.0 })), h.at)
+        let .Some(a) = along else { continue }
+        let .Some(n) = unit(minus(normal, times(a, dot(normal, a)))) else { continue }
+        up = minus(up, times(a, dot(up, a)))
+        let .Some(z) = unit(minus(up, times(n, dot(up, n)))) else { continue }
+        h.along = a
+        h.out = n
+        h.up = z
+        out.push(h)
+    }
+    out
+}
+
+/// Where points of the flat board end up.
+pub fn fold(s: pcbnew.structure.Structure, f: Fold, points: Vec<V3>, thickness: f64, datum: f64) -> Vec<V3> {
+    if !f.folded { return points.clone() }
+    let set = hinges(s, f, thickness, datum)
+    points.map { p => run(set, p) }
+}
+
+// ---- Text boundary ----
+
+@derive(std.Json)
+priv struct Request {
+    json: std.json.Value = .Null
+    fold: Fold = Fold {}
+    /// create_zone, update_zone, delete_zone, create_bend, update_bend, delete_bend, enable, disable, preview, or state.
+    do: str = "state"
+    zone: Zone = Zone {}
+    bend: Bend = Bend {}
+    id: str = ""
+    preview: Preview = Preview {}
+    points: Vec<V3> = []
+    /// Defaults to the stack of the first bend.
+    thickness_mm: Option<f64> = .None
+    datum_mm: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct Reply {
+    /// The construction to store. Absent when nothing changed it.
+    json: Option<std.json.Value> = .None
+    fold: Fold = Fold {}
+    state: State = State {}
+    points: Vec<V3> = []
+    error: str = ""
+}
+
+priv fn change(s: pcbnew.structure.Structure, r: Request) -> pcbnew.structure.Structure fails { pcbnew.structure.Bad } {
+    if r.do != "enable" && r.do != "disable" && s.unknown.get_view(OFF).is_some() { fail bad("Enable rigid-flex before editing") }
+    let next = match r.do {
+        "enable" => enable(s, true)?
+        "disable" => enable(s, false)?
+        "create_zone" => edit_zone(s, r.zone, true)?
+        "update_zone" => edit_zone(s, r.zone, false)?
+        "delete_zone" => delete_zone(s, r.id)?
+        "create_bend" => edit_bend(s, r.bend, true)?
+        "update_bend" => edit_bend(s, r.bend, false)?
+        "delete_bend" => delete_bend(s, r.id)?
+        _ => fail bad("Unknown edit: ${r.do}")
+    }
+    settle(next)?
+}
+
+/// `rigid_flex.edit` applies one edit, `rigid_flex.fold` also moves points. The caller keeps `json` and `fold`.
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op != "rigid_flex.edit" && op != "rigid_flex.fold" { return .None }
+    let r = std.json.decode<Request>(input)?
+    let reply = try {
+        let s = if r.json.is_null() { pcbnew.structure.Structure { unknown: std.json.object().finish() } } else { pcbnew.structure.parse(r.json)? }
+        if op == "rigid_flex.fold" {
+            let mid = if s.bends.is_empty() { 0.0 } else { pcbnew.structure.datum_mm(s, s.bends[0]) }
+            let thick = if s.bends.is_empty() { 0.0 } else { pcbnew.structure.bend_mm(s, s.bends[0]) }
+            Reply { fold: r.fold.clone(), points: fold(s, r.fold, r.points, r.thickness_mm ?? thick, r.datum_mm ?? mid) }
+        } else if r.do == "state" { Reply { fold: r.fold.clone(), state: state(s, r.fold) } }
+        else if r.do == "preview" {
+            let f = preview(s, r.fold, r.preview)?
+            Reply { state: state(s, f), fold: move f }
+        } else {
+            let next = change(s, r)?
+            let f = trim(r.fold, next)
+            Reply { json: .Some(pcbnew.structure.write(next)), state: state(next, f), fold: move f }
+        }
+    } catch { pcbnew.structure.Bad { why } => Reply { fold: r.fold.clone(), error: why.clone() } }
+    .Some(std.json.encode(reply))
+}
