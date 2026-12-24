@@ -6,7 +6,7 @@ use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
 use super::project::{self, ProjectManager};
 use super::schematic_dialogs::{
-    self, AnnotateAction, AnnotateDialogState, BomEditorAction, BomEditorState, SpiceSimAction,
+    self, AnnotateAction, AnnotateDialogState, SpiceSimAction,
     SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
 };
 use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
@@ -43,6 +43,8 @@ mod clipboard;
 mod routing;
 #[path = "pane/bulk.rs"]
 mod bulk;
+#[path = "pane/symbol_fields.rs"]
+mod symbol_fields;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -742,7 +744,7 @@ pub struct KicadBloodPane {
     /// Schematic Annotate dialog state.
     annotate_dialog: AnnotateDialogState,
     /// Interactive BOM editor modal state.
-    bom_editor: BomEditorState,
+    fields: Option<symbol_fields::Table>,
     /// Update PCB from Schematic (F8) & back-annotation dialog state.
     update_pcb_dialog: UpdatePcbDialogState,
     /// SPICE simulation runner & waveform viewer modal state.
@@ -944,7 +946,7 @@ impl KicadBloodPane {
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             annotate_dialog: AnnotateDialogState::default(),
-            bom_editor: BomEditorState::default(),
+            fields: None,
             update_pcb_dialog: UpdatePcbDialogState::default(),
             page_settings: None,
             bulk: None,
@@ -2252,12 +2254,8 @@ impl KicadBloodPane {
             }
             return;
         }
-        if self.bom_editor.is_open {
-            if k.key == "escape" {
-                self.bom_editor.is_open = false;
-                self.refocus = true;
-            }
-            return;
+        if self.fields.is_some() {
+            return self.fields_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
         if self.update_pcb_dialog.is_open {
             if k.key == "escape" {
@@ -2669,11 +2667,6 @@ impl KicadBloodPane {
             UiAction::ExecuteCommand(id) => {
                 self.ui.command_palette.close();
                 match id.as_str() {
-                    "tools.bom" | "sch.bom" => {
-                        self.open_bom_editor();
-                        cx.notify();
-                        return;
-                    }
                     "tools.spice" | "sch.spice" | "sim.run" => {
                         self.spice_sim.is_open = true;
                         cx.notify();
@@ -2693,6 +2686,12 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::PageSettings) => return self.open_page(cx),
+                    Some(Entry::Fields) => {
+                        let opened = self.open_fields();
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Bulk(kind)) => {
                         let opened = self.open_bulk(kind);
                         self.say(opened);
@@ -3505,6 +3504,7 @@ fn tool_command(tool: ToolKind) -> Command {
 
 enum Entry {
     PageSettings,
+    Fields,
     Bulk(bulk::Kind),
     Align(AlignOp),
     Run(Command),
@@ -3521,6 +3521,7 @@ fn palette(id: &str) -> Option<Entry> {
     Some(Run(match id {
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
+        "tools.bom" => return Some(Fields),
         "file.export" => Command::Export,
         "file.export_gerbers" => return export(ui::ExportFormat::Gerbers),
         "file.export_drill" => return export(ui::ExportFormat::ExcellonDrill),
@@ -3666,7 +3667,7 @@ impl Render for KicadBloodPane {
             || self.ui.export_dialog.is_open
             || self.symbol_browser.is_open
             || self.annotate_dialog.is_open
-            || self.bom_editor.is_open
+            || self.fields.is_some()
             || self.update_pcb_dialog.is_open
             || self.spice_sim.is_open
             || self.page_settings.is_some()
@@ -3900,10 +3901,6 @@ impl Render for KicadBloodPane {
         let cb_ann: schematic_dialogs::AnnotateCallback = Rc::new(move |action, window, cx| {
             let _ = weak_ann.update(cx, |this, cx| this.handle_annotate_action(action, window, cx));
         });
-        let weak_bom = cx.weak_entity();
-        let cb_bom: schematic_dialogs::BomEditorCallback = Rc::new(move |action, window, cx| {
-            let _ = weak_bom.update(cx, |this, cx| this.handle_bom_action(action, window, cx));
-        });
         let weak_upd = cx.weak_entity();
         let cb_upd: schematic_dialogs::UpdatePcbCallback = Rc::new(move |action, window, cx| {
             let _ = weak_upd.update(cx, |this, cx| this.handle_update_pcb_action(action, window, cx));
@@ -3970,9 +3967,7 @@ impl Render for KicadBloodPane {
             .when(self.annotate_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_annotate_dialog(&self.annotate_dialog, theme, &cb_ann))
             })
-            .when(self.bom_editor.is_open, |d| {
-                d.child(schematic_dialogs::render_bom_editor(&self.bom_editor, theme, &cb_bom))
-            })
+            .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
             .when(self.update_pcb_dialog.is_open, |d| {
                 d.child(schematic_dialogs::render_update_pcb_dialog(&self.update_pcb_dialog, theme, &cb_upd))
             })
@@ -4237,50 +4232,6 @@ impl KicadBloodPane {
                     Err(why) => {
                         self.refresh_annotate_preview();
                         self.annotate_dialog.status_message = Some(why);
-                    }
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn open_bom_editor(&mut self) {
-        self.bom_editor.is_open = true;
-        if let Some(root) = self.schematic_root_path() {
-            if let Err(e) = self.bom_editor.load_from_schematic(&root) {
-                self.bom_editor.last_export = Some(e);
-            }
-        }
-    }
-
-    fn handle_bom_action(
-        &mut self,
-        action: BomEditorAction,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            BomEditorAction::Close => {
-                self.bom_editor.is_open = false;
-                self.refocus = true;
-            }
-            BomEditorAction::SelectRow(idx) => self.bom_editor.selected_idx = Some(idx),
-            BomEditorAction::ToggleDnp(idx) => {
-                self.bom_editor.toggle_dnp(idx);
-            }
-            BomEditorAction::ExportCsv => {
-                let csv = self.bom_editor.to_csv();
-                let out_path = self
-                    .schematic_root_path()
-                    .map(|p| p.with_extension("bom.csv"))
-                    .unwrap_or_else(|| PathBuf::from("bom.csv"));
-                match std::fs::write(&out_path, csv) {
-                    Ok(()) => {
-                        self.bom_editor.last_export =
-                            Some(format!("Exported {}", out_path.display()));
-                    }
-                    Err(e) => {
-                        self.bom_editor.last_export = Some(format!("Export failed: {e}"));
                     }
                 }
             }
