@@ -236,7 +236,7 @@ impl KicadBloodPane {
         let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
         let at = sheet.view.cursor.map_or(middle, |c| sheet.view.snap(c));
         sheet.tools.part(ids, wires, at, slice);
-        self.message = Some(format!("Click where the {} go. Esc leaves the wire whole", if slice { "loose end is to" } else { "ends are to" }));
+        self.message = Some(if slice { "Click where the loose end is to go. Esc leaves the wire whole" } else { "Click for each corner. A double click ends it, Esc keeps the corners made so far" }.into());
         Ok(())
     }
     /// What was last drawn on a sheet again, 100 mil further down. A symbol follows the cursor.

@@ -106,7 +106,7 @@ fn real_sheets_have_the_dots_the_rule_asks_for() {
 fn wires_break_in_two_or_come_loose() {
     let mut doc = sheet("break", &(wire(1, [50., 50.], [70., 50.]) + &wire(2, [60., 50.], [60., 60.])));
     let ids = vec![id(&mut doc, 1)];
-    let part = |to: XY, slice: bool| Edit::BreakWires { ids: ids.clone(), at: [60., 50.], to, slice };
+    let part = |to: XY, slice: bool| Edit::BreakWires { ids: ids.clone(), at: [60., 50.], to, more: vec![], slice };
     let lines = |doc: &mut Document| sexpr::parse(&doc.text().unwrap()).unwrap().all("wire").count();
     // Where the other wire ends, three ends meet now.
     undone(&mut doc, &part([60., 50.], false), &[[60., 50.]]);
@@ -114,9 +114,16 @@ fn wires_break_in_two_or_come_loose() {
     undone(&mut doc, &part([55., 50.], true), &[]);
     doc.apply(&part([55., 50.], true)).unwrap();
     assert_eq!(lines(&mut doc), 3);
-    for bad in [part([50., 50.], true), Edit::BreakWires { ids: ids.clone(), at: [40., 50.], to: [40., 50.], slice: false }] {
+    for bad in [part([50., 50.], true), Edit::BreakWires { ids: ids.clone(), at: [40., 50.], to: [40., 50.], more: vec![], slice: false }] {
         assert!(doc.apply(&bad).is_err(), "{bad:?}");
     }
+    assert_eq!(lines(&mut doc), 3);
+    // Two corners in one step.
+    let mut doc = sheet("bends", &wire(1, [50., 50.], [70., 50.]));
+    let ids = vec![id(&mut doc, 1)];
+    let bends = Edit::BreakWires { ids, at: [55., 50.], to: [55., 45.], more: vec![[65., 45.]], slice: false };
+    undone(&mut doc, &bends, &[]);
+    doc.apply(&bends).unwrap();
     assert_eq!(lines(&mut doc), 3);
 }
 

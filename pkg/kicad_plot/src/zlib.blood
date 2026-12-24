@@ -2,7 +2,7 @@
 namespace kicad_plot
 
 priv const NEAREST: u64 = 262
-priv const SYMBOLS: u64 = 16383
+const SYMBOLS: u64 = 16383
 priv const NO_SPOT: u64 = 0xffffffffffff
 priv const END: u64 = 256
 
@@ -38,6 +38,8 @@ struct Packer {
     far_base: Vec<u64>
     best: u64 = 0
     plain: u64 = 0
+    /// The last block would have been smaller as it was.
+    better_raw: bool = false
 }
 
 fn turned_round(v: u64, n: u64) -> u64 {
@@ -107,20 +109,23 @@ fn new_packer() -> Packer {
 
 fn Packer.far(p: Packer, d: u64) -> u64 { if d < 256 { p.far_code[d] } else { p.far_code[256 + (d >> 7)] } }
 
+@overflow(wrap)
 fn Packer.put(mut p: Packer, v: u64, n: u64) {
     p.held = p.held | (v << p.bits)
     p.bits += n
-    while p.bits >= 8 {
-        p.out.push_byte((p.held & 255).to_u8())
-        p.held = p.held >> 8
-        p.bits -= 8
+    if p.bits >= 32 {
+        p.out.push_u32_le((p.held & 0xffffffff).to_u32())
+        p.held = p.held >> 32
+        p.bits -= 32
     }
 }
 
 fn Packer.even(mut p: Packer) {
-    if p.bits > 0 { p.out.push_byte((p.held & 255).to_u8()) }
-    p.bits = 0
-    p.held = 0
+    while p.bits > 0 {
+        p.out.push_byte((p.held & 255).to_u8())
+        p.held = p.held >> 8
+        p.bits = if p.bits > 8 { p.bits - 8 } else { 0 }
+    }
 }
 
 // Says whether the block is full.
@@ -346,7 +351,8 @@ fn Packer.block(mut p: Packer, raw: [u8], kept: bool, last: bool) {
     let plain = (p.plain + 10) >> 3
     if plain <= best { best = plain }
     let bit: u64 = if last { 1 } else { 0 }
-    if raw.len() + 4 <= best && kept {
+    p.better_raw = raw.len() + 4 <= best
+    if p.better_raw && kept {
         p.put(bit, 3)
         p.even()
         let n = raw.len()
@@ -377,7 +383,6 @@ fn Packer.block(mut p: Packer, raw: [u8], kept: bool, last: bool) {
     }
     p.seen = Vec.with_capacity(SYMBOLS)
     p.letters.freq[END] = 1
-    if last { p.even() }
 }
 
 fn key_at(d: [u8], i: u64) -> u64 { ((d[i].to_u64() << 10) ^ (d[i + 1].to_u64() << 5) ^ d[i + 2].to_u64()) & 0x7fff }
@@ -491,10 +496,12 @@ pub fn zlib_pack(d: [u8], step: u64, bits: u64, filtered: bool) -> std.bytes.Byt
     }
     if waiting { let _ = p.tally(d[i - 1].to_u64(), 0) }
     p.block(d[from..i], from >= base, true)
+    p.even()
     push_be32(mut p.out, adler(d))
     std.mem.replace(mut p.out, std.bytes.Bytes.new())
 }
 
+@overflow(wrap)
 fn adler(d: [u8]) -> u64 {
     let a: u64 = 1
     let b: u64 = 0
@@ -512,7 +519,7 @@ fn adler(d: [u8]) -> u64 {
     b * 65536 + a
 }
 
-priv fn noise_bytes(n: u64, kinds: u64) -> Vec<u8> {
+fn noise_bytes(n: u64, kinds: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let v: u64 = 12345
     for _ in 0..n {
@@ -534,7 +541,7 @@ test "what is packed comes out again" {
     }
 }
 
-priv fn ramp_bytes(n: u64) -> Vec<u8> {
+fn ramp_bytes(n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..n { out.push(((i / 7 + i * i / 5003) % 256).to_u8()) }
     out

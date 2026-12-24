@@ -1,0 +1,257 @@
+/// Draws a picture, scaled, with the pixels cairo and pixman give it.
+namespace kicad_plot
+
+/// A picture's pixels with their density multiplied in, as `Raster` has them.
+pub struct Sprite {
+    pub w: i64
+    pub h: i64
+    pub px: Vec<u32>
+}
+
+pub fn sprite_of(k: Pixels) -> Sprite {
+    let px: Vec<u32> = Vec.with_capacity(k.w * k.h)
+    for i in 0..k.w * k.h {
+        let a: u32 = if k.alpha.is_empty() { 255 } else { k.alpha[i].to_u32() }
+        let v = a
+        for c in 0..3 {
+            let s = k.rgb[i * 3 + c].to_u32()
+            v = (v << 8) | (if a < 255 { (s * a + 127) / 255 } else { s })
+        }
+        px.push(v)
+    }
+    Sprite { w: k.w.to_i64(), h: k.h.to_i64(), px }
+}
+
+// Rounds to the nearest 1/65536, halves to the even one.
+fn fine_of(d: f64) -> i64 {
+    let low = (d + 103079215104.0).to_bits() & 0xffffffff
+    if low >= 0x80000000 { low.to_i64() - 0x100000000 } else { low.to_i64() }
+}
+
+fn round_up(d: f64) -> i64 { std.f64.floor(d + 0.5).to_i64() }
+
+/// How pixels are taken from the picture.
+enum Taking {
+    One
+    Blend
+    Boxes
+}
+
+/// One direction of the way from the page to the picture: `step` and `off` in 1/65536, after moving by `shift` pixels.
+@derive(Copy)
+struct Lane {
+    step: i64
+    off: i64
+    shift: i64
+}
+
+// pixman's product with a number in 1/65536.
+fn lane_at(w: Lane, v: i64) -> i64 { w.step * (v >> 16) + w.off + ((w.step * (v & 65535) + 0x8000) >> 16) }
+
+// Where a page pixel is in the picture is `k * v + t`. Both directions share how far they are moved.
+fn ways_of(kx: f64, tx: f64, ky: f64, ty: f64, xc: f64, yc: f64, unity: bool) -> (Lane, Lane) {
+    let (sx, sy) = (0.0f64, 0.0f64)
+    let (x0, y0) = (tx, ty)
+    if tx != 0.0 || ty != 0.0 {
+        sx = tx
+        sy = ty
+        let norm = std.f64.max(std.f64.abs(sx), std.f64.abs(sy))
+        for i in [-1.0f64, 1.0] { for j in [-1.0f64, 1.0] {
+            let den = (kx + i) * (ky + j)
+            if std.f64.abs(den) < 2.220446049250313e-16 { continue }
+            let x = 0.0 - tx * (ky + j)
+            let y = 0.0 - ty * (kx + i)
+            den = 1.0 / den
+            x *= den
+            y *= den
+            let now = std.f64.max(std.f64.abs(x), std.f64.abs(y))
+            if norm > now {
+                norm = now
+                sx = x
+                sy = y
+            }
+        } }
+        sx = std.f64.floor(sx)
+        sy = std.f64.floor(sy)
+        x0 = sx * kx + tx
+        y0 = sy * ky + ty
+    }
+    let a = Lane { step: fine_of(kx), off: fine_of(x0), shift: -sx.to_i64() }
+    let b = Lane { step: fine_of(ky), off: fine_of(y0), shift: -sy.to_i64() }
+    if unity { return (a, b) }
+    for _ in 0..5 {
+        let (gx, gy) = (lane_at(a, fine_of(xc)), lane_at(b, fine_of(yc)))
+        // cairo leaves it as it is when pixman's 32 bits don't hold the place.
+        if !in_32(gx) || !in_32(gy) { break }
+        let dx = fine_of(slip(kx, x0, xc, gx))
+        let dy = fine_of(slip(ky, y0, yc, gy))
+        a.off -= dx
+        b.off -= dy
+        if dx == 0 && dy == 0 { break }
+    }
+    (a, b)
+}
+
+fn in_32(v: i64) -> bool { v >= -0x80000000 && v < 0x80000000 }
+
+// How far off the rounded way is at `c`, in the picture.
+fn slip(k: f64, t: f64, c: f64, got: i64) -> f64 {
+    let back = if k != 1.0 { 1.0 / k } else { 1.0 }
+    let from = if k != 1.0 { -t * back } else { -t }
+    k * (back * (got.to_f64() / 65536.0) + from - c)
+}
+
+/// The weights of the pixels under a box, for a number of places in a pixel.
+struct Weights {
+    wide: i64
+    fine: i64
+    all: Vec<i64>
+}
+
+fn weights_of(r: f64) -> Weights {
+    let wide = std.f64.ceil(r + 1.0).to_i64()
+    let fine: i64 = 0
+    while r * (1i64 << fine).to_f64() <= 128.0 { fine += 1 }
+    let w = Weights { wide, fine, all: [] }
+    let n = 1i64 << fine
+    let half = (r + 1.0) / 2.0
+    for i in 0..n {
+        let frac = (i.to_f64() + 0.5) * (1.0 / n.to_f64())
+        let x1 = std.f64.ceil(frac - wide.to_f64() / 2.0 - 0.5) - frac + 0.5
+        let total = 0.0
+        let row: Vec<i64> = []
+        for j in 0..wide {
+            let x = x1 + j.to_f64()
+            let v = std.f64.max(0.0, std.f64.min(std.f64.min(r, 1.0), std.f64.min(half - x, half + x)))
+            total += v
+            row.push((v * 65536.0).to_i64())
+        }
+        total = 1.0 / total
+        let sum: i64 = 0
+        for j in 0..row.len() {
+            row[j] = (row[j].to_f64() * total).to_i64()
+            sum += row[j]
+        }
+        row[(wide / 2).to_u64()] += 65536 - sum
+        for v in row { w.all.push(v) }
+    }
+    w
+}
+
+// Whether two pixels are blended instead of boxes summed: nothing gets much smaller, or things get half as large on whole pixels.
+fn just_blend(k: f64, t: f64) -> bool {
+    let h = k * k
+    h < 1.0 / (0.75 * 0.75) || h > 3.99 && h < 4.01 && fixed_of(t) & 255 == 0
+}
+
+fn Sprite.at(s: Sprite, x: i64, y: i64) -> u32 { if x < 0 || y < 0 || x >= s.w || y >= s.h { 0 } else { s.px[(y * s.w + x).to_u64()] } }
+
+/// Draws `s` with its corner at `x`, `y`, each of its pixels `sx` by `sy` large.
+@overflow(wrap)
+pub fn Raster.image(mut r: Raster, s: Sprite, x: f64, y: f64, sx: f64, sy: f64) {
+    if !(sx > 0.0 && sy > 0.0) || s.w == 0 || s.h == 0 { return }
+    let (kx, ky) = (1.0 / sx, 1.0 / sy)
+    let (tx, ty) = (-x * kx, -y * ky)
+    let whole = kx == 1.0 && ky == 1.0
+    let area = kx * ky
+    let unity = whole || std.f64.abs(area * area - 1.0) < 0.00390625
+    let how: Taking = if unity && fixed_of(tx) & 255 == 0 && fixed_of(ty) & 255 == 0 { .One } else if just_blend(kx, tx) && just_blend(ky, ty) { .Blend } else { .Boxes }
+    if whole && how is .One {
+        tx = std.f64.ceil(tx - 0.5)
+        ty = std.f64.ceil(ty - 0.5)
+    }
+    // The page pixels it can reach.
+    let (x1, x2) = reach_of(kx, tx, s.w, how is .One)
+    let (y1, y2) = reach_of(ky, ty, s.h, how is .One)
+    let box = overlap(Area4 { x1, y1, x2, y2 }, Area4 { x1: 0, y1: 0, x2: r.w, y2: r.h })
+    if box.x1 >= box.x2 || box.y1 >= box.y2 { return }
+    let xc = box.x1.to_f64() + (box.x2 - box.x1).to_f64() / 2.0
+    let yc = box.y1.to_f64() + (box.y2 - box.y1).to_f64() / 2.0
+    let (a, b) = ways_of(kx, tx, ky, ty, xc, yc, unity)
+    let wx = weights_of(if kx < 1.0 / 0.75 { 1.0 } else { std.f64.min(kx, 16.0) })
+    let wy = weights_of(if ky < 1.0 / 0.75 { 1.0 } else { std.f64.min(ky, 16.0) })
+    for j in box.y1..box.y2 {
+        let v = lane_at(b, ((j + b.shift) << 16) + 32768)
+        let u = lane_at(a, ((box.x1 + a.shift) << 16) + 32768)
+        let at = (j * r.w + box.x1).to_u64()
+        for _ in box.x1..box.x2 {
+            let ink: u32 = match how {
+                .One => s.at((u - 1) >> 16, (v - 1) >> 16),
+                .Blend => {
+                    let (p, q) = (u - 32768, v - 32768)
+                    let (i, k) = (p >> 16, q >> 16)
+                    blend_four(s.at(i, k), s.at(i + 1, k), s.at(i, k + 1), s.at(i + 1, k + 1), (p >> 9) & 127, (q >> 9) & 127)
+                }
+                .Boxes => s.boxed(u, v, wx, wy)
+            }
+            if ink != 0 { r.px[at] = over(ink, r.px[at]) }
+            at += 1
+            u += a.step
+        }
+    }
+    r.blank = false
+}
+
+fn reach_of(k: f64, t: f64, n: i64, hard: bool) -> (i64, i64) {
+    let (a, b) = (0.0f64, n.to_f64())
+    let whole = hard || k < 1.0
+    if hard {
+        a -= 0.004
+        b += 0.004
+    } else if k < 1.0 {
+        a -= 0.5
+        b += 0.5
+    }
+    if k == 1.0 {
+        a -= t
+        b -= t
+    } else {
+        let back = 1.0 / k
+        a = a * back + -t * back
+        b = b * back + -t * back
+    }
+    if !whole {
+        a -= 0.5
+        b += 0.5
+    }
+    (round_up(a), round_up(b))
+}
+
+@overflow(wrap)
+fn blend_four(tl: u32, tr: u32, bl: u32, br: u32, dx: i64, dy: i64) -> u32 {
+    let (x, y) = ((dx * 2).to_u32(), (dy * 2).to_u32())
+    let (d, c, b, a) = (x * y, x * (256 - y), (256 - x) * y, (256 - x) * (256 - y))
+    let out: u32 = 0
+    for k in [24u32, 16, 8, 0] {
+        out = (out << 8) | ((((tl >> k) & 255) * a + ((tr >> k) & 255) * c + ((bl >> k) & 255) * b + ((br >> k) & 255) * d) >> 16)
+    }
+    out
+}
+
+@overflow(wrap)
+fn Sprite.boxed(s: Sprite, u: i64, v: i64, wx: Weights, wy: Weights) -> u32 {
+    let (p, q) = (16 - wx.fine, 16 - wy.fine)
+    let x = ((u >> p) << p) + ((1i64 << p) >> 1)
+    let y = ((v >> q) << q) + ((1i64 << q) >> 1)
+    let x1 = (x - 1 - (((wx.wide << 16) - 65536) >> 1)) >> 16
+    let y1 = (y - 1 - (((wy.wide << 16) - 65536) >> 1)) >> 16
+    let fx = ((x & 65535) >> p) * wx.wide
+    let fy = ((y & 65535) >> q) * wy.wide
+    let (sa, sr, sg, sb) = (0i64, 0i64, 0i64, 0i64)
+    for i in 0..wy.wide {
+        let k = wy.all[(fy + i).to_u64()]
+        if k == 0 { continue }
+        for j in 0..wx.wide {
+            let c = s.at(x1 + j, y1 + i).to_i64()
+            if c == 0 { continue }
+            let f = (wx.all[(fx + j).to_u64()] * k + 0x8000) >> 16
+            sa += (c >> 24) * f
+            sr += ((c >> 16) & 255) * f
+            sg += ((c >> 8) & 255) * f
+            sb += (c & 255) * f
+        }
+    }
+    let out: i64 = 0
+    for v in [sa, sr, sg, sb] { out = (out << 8) | low(high((v + 0x8000) >> 16, 0), 255) }
+    out.to_u32()
+}

@@ -1,0 +1,210 @@
+/// How much of a board is copper and how much of it parts take, as KiCad's statistics have it.
+namespace kicad_plot
+
+priv const NO_KID: u64 = 18446744073709551615
+/// How far KiCad lets the sides of a curve be from it here.
+priv const ROUGH: i64 = 20000
+
+/// Areas in square nanometres, the front first.
+pub struct BoardAreas { pub copper: [f64; 2], pub parts: [f64; 2], pub outline: PolySet }
+
+pub fn PolySet.size(s: PolySet) -> f64 {
+    let out = 0.0
+    for poly in s.polys {
+        for k in 0..poly.len() {
+            let own = std.f64.abs(twice_area(poly[k]).to_f64()) / 2.0
+            out += if k == 0 { own } else { -own }
+        }
+    }
+    out
+}
+
+// A text counts with the whole of its box.
+fn BoardPlot.words_hull(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64, mut out: PolySet) fails { Unsupported } {
+    let ink = PolySet.new()
+    b.text_areas(i, raw, part, layer, mut ink)?
+    if ink.polys.is_empty() { return }
+    let (_, at, angle) = b.reading(i, raw, part, layer)?
+    out.add(ink.hull(at, angle, 0))
+}
+
+// A text box counts with its border alone, whether that is drawn or not.
+fn BoardPlot.box_area(mut b: BoardPlot, i: u64, part: u64, mut out: PolySet) fails { Unsupported } {
+    let r = b.frame_of(i, part)?
+    let width = b.d.length(b.d.kid(i, "stroke"), "width")
+    if width > 0 { for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, b.error, 0) } }
+}
+
+fn BoardPlot.item_spread(mut b: BoardPlot, t: Thing, part: u64, layer: u64, fine: i64, mut out: PolySet) fails { Unsupported } {
+    let kind = b.d.name(t.node).to_owned()
+    if kind == "target" { return }
+    if kind == "barcode" {
+        // KiCad has its bars ready, made with the board's own error.
+        let coarse = b.error
+        b.error = fine
+        b.item_areas(t, part, layer, mut out)?
+        b.error = coarse
+        return
+    }
+    if kind == "gr_text" || kind == "fp_text" || kind == "property" {
+        b.words_hull(t.node, b.d.said(t.node, if kind == "gr_text" { 0 } else { 1 }), part, layer, mut out)?
+    } else if is_text_box(kind) { b.box_area(t.node, part, mut out)? } else if kind == "table" || kind == "drill_chart" {
+        for l in b.table_lines(t.node, part)? { out.oval(l.0, l.1, b.d.length(b.d.kid(l.2, "stroke"), "width"), b.error, 0) }
+        for c in b.table_cells(t.node) { b.text_areas(c, b.d.said(c, 0), part, layer, mut out)? }
+    } else if kind == "dimension" { b.graphic_polys(t.node, t.on, part, layer, 0, mut out)? } else {
+        let s = NetAreas { places: Map.new(), all: [], wanted: [] }
+        b.copper_item(t, part, layer, fine, mut s)?
+        for one in s.all { out.append(one.area.clone()) }
+    }
+}
+
+// All there is on a copper layer.
+fn BoardPlot.spread(mut b: BoardPlot, layer: u64, fine: i64) -> PolySet fails { Unsupported } {
+    let out = PolySet.new()
+    for t in b.tracks {
+        if !t.on.has(layer) { continue }
+        let width = b.d.length(t.node, "width")
+        let (p, q) = (b.d.spot(t.node, "start"), b.d.spot(t.node, "end"))
+        if b.d.name(t.node) == "arc" { out.arc(p, b.d.spot(t.node, "mid"), q, width, b.error, true) } else { out.oval(p, q, width, b.error, 0) }
+    }
+    for t in b.vias { if t.on.has(layer) { out.circle(b.d.spot(t.node, "at"), b.via_width(t.node, layer) / 2, b.error, 0) } }
+    for t in b.zones {
+        if !t.on.has(layer) || b.d.kid(t.node, "keepout") != NO_KID { continue }
+        if b.old_fill(t.node) is .Some(old) {
+            out.append(old)
+            continue
+        }
+        let j = t.node + 2
+        while j < b.d.n[t.node].after {
+            let now = j
+            j = b.d.n[j].after
+            if !b.d.n[now].list || b.d.name(now) != "filled_polygon" { continue }
+            let own = b.d.string(now, "layer")
+            if own.is_empty() || layer_number(own) == layer { out.add(b.d.outline(now)) }
+        }
+    }
+    for k in 0..b.parts.len() {
+        for x in 0..b.parts[k].pads.len() { if b.parts[k].pads[x].on.has(layer) { b.pad_spread(k, x, layer, 0, fine, mut out)? } }
+        for x in 0..b.parts[k].texts.len() {
+            let t = b.parts[k].texts[x]
+            if t.on.has(layer) { b.item_spread(t, k, layer, fine, mut out)? }
+        }
+        for x in 0..b.parts[k].shapes.len() {
+            let t = b.parts[k].shapes[x]
+            if t.on.has(layer) { b.item_spread(t, k, layer, fine, mut out)? }
+        }
+    }
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        if t.on.has(layer) { b.item_spread(t, NO_KID, layer, fine, mut out)? }
+    }
+    move out
+}
+
+// A pad grown by `more`. Custom ones keep to the board's own error.
+fn BoardPlot.pad_spread(mut b: BoardPlot, k: u64, x: u64, layer: u64, more: i64, fine: i64, mut out: PolySet) fails { Unsupported } {
+    let i = b.parts[k].pads[x].node
+    let f = b.face(i, layer)
+    if f.form != "custom" { return b.pad_polys(k, x, layer, more, mut out)? }
+    let coarse = b.error
+    b.error = fine
+    let one = b.custom_polys(f, f.size, true)?
+    b.error = coarse
+    let angle = b.d.real(b.d.kid(i, "at"), 2)
+    one.place(angle, plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle)))
+    if more > 0 { one = one.grown(more, .Round, coarse).fractured() }
+    out.append(one)
+}
+
+// The hole of a pad: its middle line and its width.
+fn BoardPlot.pad_bore(b: BoardPlot, k: u64, i: u64) -> Option<(P, P, i64)> {
+    let (hole, _) = b.hole(i)
+    if hole.x <= 0 || hole.y <= 0 { return .None }
+    let at = b.parts[k].world(b.d.spot(i, "at"))
+    let half = low(hole.x / 2, hole.y / 2)
+    let arm = spin_about(P { x: hole.x / 2 - half, y: hole.y / 2 - half }, P { x: 0, y: 0 }, b.d.real(b.d.kid(i, "at"), 2))
+    .Some((minus(at, arm), plus(at, arm), half * 2))
+}
+
+/// The copper layers each via passes without a ring, in file order.
+pub fn BoardPlot.bare_vias(b: BoardPlot) -> Vec<u64> fails { Unsupported } {
+    let out: Vec<u64> = []
+    for t in b.vias {
+        let bare = no_layers()
+        if b.d.flag(t.node, "remove_unused_layers") {
+            for l in 0..64 { if is_copper(l) && t.on.has(l) && !b.via_is_ringed(t.node, l)? { bare = bare.with(only(l)) } }
+        }
+        out.push(bare.lo)
+    }
+    out
+}
+
+/// Whether a part goes through the board. Old files say so by saying nothing.
+pub fn BoardPlot.is_through(b: BoardPlot, k: u64) -> bool {
+    let attr = b.d.kid(b.parts[k].node, "attr")
+    b.d.flag(attr, "through_hole") || b.version < 20200826 && !b.d.flag(attr, "smd") && !b.d.flag(attr, "virtual")
+}
+
+// The courtyards of all parts on one side.
+fn yards(b: pcbnew.board.Board, layer: u64) -> PolySet {
+    let out = PolySet.new()
+    for fp in b.fps {
+        let ids: Vec<u64> = []
+        let one = PolySet.new()
+        for i in fp.first..fp.first + fp.count {
+            let it = b.items[i]
+            if it.kind != .Shape || !pcbnew.board.has(it.layers, layer) { continue }
+            let shape = b.shapes[it.sub]
+            if shape.form == .Circle { one.add(arc_circle(spot_of(it.at), shape.radius, 5000)) } else { ids.push(i) }
+        }
+        let found = pcbnew.outline.courtyard(b, ids)
+        if !found.open.is_empty() { continue }
+        for ring in found.rings {
+            let pts: Vec<P> = []
+            for p in ring { pts.push(spot_of(p)) }
+            one.add(pts)
+        }
+        if !one.polys.is_empty() { out.append(one.simplified().grown(-5000, .Miter, 5000)) }
+    }
+    out
+}
+
+/// The areas of the outer copper layers, less the holes when `drilled`, and what the parts on either side take. Pads
+/// with holes take their clearance too: that of their net in `gaps`, no more than `most`.
+pub fn BoardPlot.board_areas(mut b: BoardPlot, board: pcbnew.board.Board, most: i64, gaps: Map<str, i64>, drilled: bool) -> BoardAreas needs { std.tasks.Tasks } fails { Unsupported } {
+    let fine = b.error
+    b.error = ROUGH
+    let sides: [u64; 2] = [F_CU, B_CU]
+    let sets: Vec<PolySet> = []
+    for layer in sides { sets.push(b.spread(layer, fine)?) }
+    for s in 0..2 {
+        let taken = yards(board, if s == 0 { pcbnew.board.F_CRTYD } else { pcbnew.board.B_CRTYD })
+        for k in 0..b.parts.len() {
+            for x in 0..b.parts[k].pads.len() {
+                let i = b.parts[k].pads[x].node
+                let .Some(bore) = b.pad_bore(k, i) else { continue }
+                if b.d.word(i, 1) == "np_thru_hole" {
+                    taken.oval(bore.0, bore.1, bore.2, ROUGH, 0)
+                    continue
+                }
+                let own = b.d.given(i, "clearance") ?? b.d.given(b.parts[k].node, "clearance") ?? gaps.lookup(b.net_of(i)) ?? most
+                b.pad_spread(k, x, sides[s], low(most, own), fine, mut taken)?
+            }
+        }
+        sets.push(move taken)
+    }
+    let holes: Vec<PolySet> = [PolySet.new(), PolySet.new()]
+    if drilled {
+        for t in b.vias {
+            let r = b.d.length(t.node, "drill") / 2
+            let gain = corner_gain(r, (circle_steps(r, ROUGH) + 7) / 8 * 8)
+            for s in 0..2 { if t.on.has(sides[s]) { holes[s].add(circle_corners(b.d.spot(t.node, "at"), r + gain, circle_steps(r, ROUGH))) } }
+        }
+        for k in 0..b.parts.len() { for t in b.parts[k].pads { if b.pad_bore(k, t.node) is .Some(bore) { for s in 0..2 { holes[s].oval(bore.0, bore.1, bore.2, ROUGH, 0, true) } } } }
+    }
+    b.error = fine
+    let whole = all_simplified(move sets)
+    let out = BoardAreas { copper: [0.0, 0.0], parts: [whole[2].size(), whole[3].size()], outline: b.edge_polys()?.simplified() }
+    for s in 0..2 { out.copper[s] = if drilled { whole[s].with(.Subtract, holes[s]).size() } else { whole[s].size() } }
+    out
+}

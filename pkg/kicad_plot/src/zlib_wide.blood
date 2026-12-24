@@ -1,0 +1,343 @@
+/// `zlib_pack` for a lot of bytes, on every core and with the same result, given piece by piece. What a byte can be matched with depends on
+/// the bytes alone, so each stretch is walked from a guessed start; a walk from the real start soon does the same as the
+/// guess, and from there on the guess is right.
+namespace kicad_plot
+
+priv const STRETCH: u64 = 393216
+priv const WINDOW: u64 = 32768
+priv const REACH: u64 = 32506
+priv const NOWHERE_YET: u32 = 0xffffffff
+
+/// Where a walk is: the next byte, the match found at the one before, and whether that one still waits to be written.
+@derive(Copy)
+struct Walk {
+    i: u64
+    found: u64 = 2
+    match_at: u64 = 0
+    waiting: bool = false
+    /// Where it was before.
+    before: u64 = 0
+    met: bool = false
+}
+
+/// A stretch walked from a guess. Bit pairs say where the walk stood without a match, with and without a byte waiting.
+struct Guess {
+    end: Walk
+    said: Vec<u32>
+    stood: Vec<u64>
+    sum: u64
+}
+
+@overflow(wrap)
+fn key_of(d: [u8], i: u64) -> u64 { ((d[i].to_u64() << 10) ^ (d[i + 1].to_u64() << 5) ^ d[i + 2].to_u64()) & 0x7fff }
+
+/// What is walked: the bytes at hand, how many went before them, and how many bytes zlib gets at a time.
+@derive(Copy)
+struct Ground {
+    gone: u64
+    step: u64
+    filtered: bool
+}
+
+// zlib does not match the first byte of its window. `i` is as far from it as a match goes, so it matters whether the window moved just
+// before `i`: it did unless all it can hold was read by then.
+fn window_moved(g: Ground, i: u64, before: u64, total: u64) -> bool {
+    let end = g.gone + i + NEAREST
+    if g.gone + total < end { return true }
+    let given = (end - 1) / g.step * g.step
+    g.gone + before + NEAREST <= given
+}
+
+// Walks on until `stop`, or until it stands where the guess in `other`, that began at `start`, stood. A length and a distance go in one
+// number, a byte as itself.
+@overflow(wrap)
+fn walk(d: [u8], g: Ground, at: Walk, stop: u64, mut said: Vec<u32>, mut stood: Vec<u64>, other: [u64], start: u64) -> Walk {
+    let total = d.len()
+    let first: Vec<u32> = Vec.filled(WINDOW, NOWHERE_YET)
+    let chain: Vec<u32> = Vec.filled(WINDOW, NOWHERE_YET)
+    let last_key: u64 = total - 2
+    let i = at.i
+    let found = at.found
+    let match_at = at.match_at
+    let waiting = at.waiting
+    let last = at.before
+    let filtered = g.filtered
+    let marks = stood.len() > 0
+    let meets = other.len() > 0
+    for j in (if i > WINDOW { i - WINDOW } else { 0 })..i { if j < last_key {
+        let k = key_of(d, j)
+        chain[j & 32767] = first[k]
+        first[k] = j.to_u32()
+    } }
+    while i < stop {
+        if found == 2 && (marks || meets && i & 32767 != REACH) {
+            let bit = (i - start) * 2 + (if waiting { 1 } else { 0 })
+            if marks { stood[bit >> 6] = stood[bit >> 6] | (1u64 << (bit & 63)) } else if (other[bit >> 6] >> (bit & 63)) & 1 == 1 {
+                return Walk { i, found, match_at, waiting, before: last, met: true }
+            }
+        }
+        let ahead = total - i
+        let c: u32 = NOWHERE_YET
+        if i < last_key {
+            let k = key_of(d, i)
+            c = first[k]
+            chain[i & 32767] = c
+            first[k] = i.to_u32()
+        }
+        let before = found
+        let before_at = match_at
+        found = 2
+        let c = c.to_u64()
+        if c != 0xffffffff && c + g.gone != 0 && before < 16 && i - c <= REACH && (i - c != REACH || c & 32767 != 0 || !window_moved(g, i, last, total)) {
+            let tries: u64 = if before >= 8 { 32 } else { 128 }
+            let enough: u64 = if ahead < 128 { ahead } else { 128 }
+            let most: u64 = if ahead < 258 { ahead } else { 258 }
+            let limit = if i > REACH { i - REACH } else { 0 }
+            let best = before
+            let c = c
+            while true {
+                if best < most && d[c + best] == d[i + best] && d[c] == d[i] && d[c + 1] == d[i + 1] {
+                    let l = std.bytes.common_prefix_len(d[c..c + most], d[i..i + most])
+                    if l > best {
+                        match_at = c
+                        best = l
+                        if l >= enough { break }
+                    }
+                }
+                let next = chain[c & 32767]
+                if next == NOWHERE_YET { break }
+                c = next.to_u64()
+                if c <= limit { break }
+                tries -= 1
+                if tries == 0 { break }
+            }
+            found = if best < ahead { best } else { ahead }
+            if found <= 5 && (filtered || found == 3 && i - match_at > 4096) { found = 2 }
+        }
+        last = i
+        if before >= 3 && found <= before {
+            said.push(((before << 16) | (i - 1 - before_at)).to_u32())
+            let to = i - 1 + before
+            i += 1
+            while i < to {
+                if i < last_key {
+                    let k = key_of(d, i)
+                    chain[i & 32767] = first[k]
+                    first[k] = i.to_u32()
+                }
+                i += 1
+            }
+            waiting = false
+            found = 2
+        } else {
+            if waiting { said.push(d[i - 1].to_u32()) }
+            waiting = true
+            i += 1
+        }
+    }
+    Walk { i, found, match_at, waiting, before: last }
+}
+
+fn said_length(v: u32) -> u64 { if v < 65536 { 1 } else { (v >> 16).to_u64() } }
+
+/// Some blocks, each packed from the first bit of a byte.
+struct Boxed {
+    out: std.bytes.Bytes
+    bits: u64
+    raw: bool
+}
+
+// Packs the first `n` full blocks of what was said, or all there is and the last block, and gives the byte after them.
+fn push_blocks(mut p: Packer, d: [u8], all: [u32], from: u64, n: u64, last: bool) -> u64 needs { std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for k in 0..(if last { n + 1 } else { n }) { ids.push(k) }
+    let sizes = std.tasks.par_map_dynamic(ids, 16, |k: u64| -> u64 {
+        let size: u64 = 0
+        for v in all[k * SYMBOLS..(if k == n { all.len() } else { (k + 1) * SYMBOLS })] { size += said_length(v) }
+        size
+    })
+    let froms: Vec<u64> = [from]
+    for k in 0..ids.len() { froms.push(froms[k] + sizes[k]) }
+    let boxes = std.tasks.par_map_dynamic(ids, 1, |k: u64| -> Boxed {
+        let q = new_packer()
+        for v in all[k * SYMBOLS..(if k == n { all.len() } else { (k + 1) * SYMBOLS })] {
+            let _ = if v < 65536 { q.tally(v.to_u64(), 0) } else { q.tally((v >> 16).to_u64(), (v & 65535).to_u64()) }
+        }
+        q.block(d[froms[k]..froms[k + 1]], false, k == n)
+        let bits = q.out.len() * 8 + q.bits
+        q.even()
+        Boxed { out: std.mem.replace(mut q.out, std.bytes.Bytes.new()), bits, raw: q.better_raw }
+    })
+    for k in 0..ids.len() {
+        let b = boxes[k].out.view_of()
+        let size = sizes[k]
+        // zlib no longer has the bytes of a longer one.
+        if boxes[k].raw && size <= REACH {
+            p.put(if k == n { 1 } else { 0 }, 3)
+            p.even()
+            p.put(size, 16)
+            p.put(size ^ 0xffff, 16)
+            p.out.push_bytes(d[froms[k]..froms[k + 1]])
+            continue
+        }
+        let left = boxes[k].bits
+        let i: u64 = 0
+        while left >= 32 {
+            p.put(std.bytes.load_u32_le(b, i).to_u64(), 32)
+            i += 4
+            left -= 32
+        }
+        while left > 0 {
+            let m = if left < 8 { left } else { 8 }
+            p.put(b[i].to_u64(), m)
+            i += 1
+            left -= m
+        }
+    }
+    froms[ids.len()]
+}
+
+/// zlib's packing at level 6 with the usual window, side by side. The bytes come in pieces of any size.
+pub struct WidePacker {
+    p: Packer
+    ground: Ground
+    now: Walk
+    sum: u64 = 1
+    // The bytes that are still of use, and how many of them are walked.
+    d: Vec<u8> = []
+    walked: u64 = 0
+    // What was said and is not in a block yet, and the first byte of that.
+    all: Vec<u32> = []
+    from: u64 = 0
+}
+
+/// `step` is how many bytes zlib gets at a time; `filtered` is its way for pictures.
+pub fn WidePacker.new(step: u64, filtered: bool) -> WidePacker {
+    let p = new_packer()
+    p.out.push_byte(0x78)
+    p.out.push_byte(0x9c)
+    WidePacker { p, ground: Ground { gone: 0, step, filtered }, now: Walk { i: 0 } }
+}
+
+/// Takes the next bytes.
+pub fn WidePacker.add(mut w: WidePacker, more: [u8]) needs { std.tasks.Tasks } { w.take(more, false) }
+
+/// Takes the last bytes and gives all that is packed.
+pub fn WidePacker.finish(mut w: WidePacker, more: [u8]) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    w.take(more, true)
+    w.p.even()
+    push_be32(mut w.p.out, w.sum)
+    std.mem.replace(mut w.p.out, std.bytes.Bytes.new())
+}
+
+fn WidePacker.take(mut w: WidePacker, more: [u8], last: bool) needs { std.tasks.Tasks } {
+    let d = std.mem.replace(mut w.d, [])
+    d.push_bytes(more)
+    let total = d.len()
+    let g = w.ground
+    // A walk must not see the end of a piece.
+    let safe = if last { total } else if total > 1024 { total - 1024 } else { 0 }
+    let starts: Vec<(u64, u64)> = []
+    while w.walked < safe {
+        let b = if w.walked + STRETCH <= safe { w.walked + STRETCH } else if last { safe } else { break }
+        starts.push((w.walked, b))
+        w.walked = b
+    }
+    let guesses = std.tasks.par_map_dynamic(starts, 1, |s: (u64, u64)| -> Guess {
+        let (a, b) = s
+        let said: Vec<u32> = []
+        let stood: Vec<u64> = Vec.filled((b - a) / 32 + 1, 0)
+        let end = walk(d, g, Walk { i: a, before: a }, b, mut said, mut stood, [], a)
+        Guess { end, said, stood, sum: adler(d[a..b]) }
+    })
+    // The real walk, through the guesses.
+    let all = std.mem.replace(mut w.all, [])
+    let now = w.now
+    let none: Vec<u64> = []
+    for k in 0..guesses.len() {
+        let (a, b) = starts[k]
+        w.sum = adler_join(w.sum, guesses[k].sum, b - a)
+        if now.i >= b { continue }
+        now = walk(d, g, now, b, mut all, mut none, guesses[k].stood, a)
+        if !now.met { continue }
+        // What the guess had written by then.
+        let at = a
+        let skip: u64 = 0
+        let until = if now.waiting { now.i - 1 } else { now.i }
+        while at < until {
+            at += said_length(guesses[k].said[skip])
+            skip += 1
+        }
+        for v in guesses[k].said[skip..guesses[k].said.len()] { all.push(v) }
+        now = guesses[k].end
+    }
+    let full = all.len() / SYMBOLS
+    if last && now.waiting {
+        // This one never ends a block by itself.
+        all.push(d[total - 1].to_u32())
+        full = (all.len() - 1) / SYMBOLS
+    }
+    let from = push_blocks(mut w.p, d, all, w.from, full, last)
+    if last { return }
+    for v in all[full * SYMBOLS..all.len()] { w.all.push(v) }
+    // Keeps what can still be matched or put in a block as it is.
+    let least = if from < now.i { from } else { now.i }
+    if w.walked < least { least = w.walked }
+    let drop = if least > 2 * WINDOW { (least - WINDOW - NEAREST) / WINDOW * WINDOW } else { 0 }
+    w.d.push_bytes(d[drop..total])
+    w.walked -= drop
+    w.from = from - drop
+    now.i -= drop
+    now.before = if now.before > drop { now.before - drop } else { 0 }
+    now.match_at = if now.match_at > drop { now.match_at - drop } else { 0 }
+    w.now = now
+    w.ground.gone += drop
+}
+
+// The sum of two pieces from the sums of each; the second has `n` bytes.
+fn adler_join(a: u64, b: u64, n: u64) -> u64 {
+    let m: u64 = 65521
+    let (a1, a2, b1, b2) = (a & 65535, a >> 16, b & 65535, b >> 16)
+    let one = (a1 + b1 + m - 1) % m
+    let two = (a2 + b2 + n % m * (a1 + m - 1)) % m
+    (two << 16) | one
+}
+
+test "packing side by side gives the same bytes" {
+    let mixed = noise_bytes(700000, 3)
+    for _ in 0..900000 { mixed.push(0) }
+    for v in ramp_bytes(900000) { mixed.push(v) }
+    for v in noise_bytes(500000, 256) { mixed.push(v) }
+    for v in noise_bytes(300000, 40) { mixed.push(v) }
+    provide { std.tasks.PoolTasks } {
+        for filtered in [false, true] {
+            for (step, piece) in [(1000u64, 4000000u64), (32768, 1300000), (777, 90000)] {
+                let w = WidePacker.new(step, filtered)
+                let at: u64 = 0
+                while at + piece < mixed.len() {
+                    w.add(mixed[at..at + piece])
+                    at += piece
+                }
+                assert w.finish(mixed[at..mixed.len()]).view_of() == zlib_pack(mixed, step, 15, filtered).view_of()
+            }
+        }
+    }
+}
+
+test "a match as far back as zlib goes depends on when its window moved" {
+    // The same letters, with one word that comes back after just that many bytes, where a window begins.
+    provide { std.tasks.PoolTasks } {
+        for step in [100u64, 32761, 32768, 65536, 65535, 65537, 65300, 65280, 65270, 65275, 5000] {
+            let d: Vec<u8> = Vec.filled(200000, 1)
+            for i in 0..d.len() { d[i] = (i * 7 % 5 + i / 300 % 3).to_u8() }
+            for at in [32768u64, 65536, 98304] {
+                for k in 0..12 {
+                    d[at + k] = 200 + k.to_u8()
+                    d[at + REACH + k] = 200 + k.to_u8()
+                }
+            }
+            let w = WidePacker.new(step, true)
+            assert w.finish(d).view_of() == zlib_pack(d, step, 15, true).view_of()
+        }
+    }
+}

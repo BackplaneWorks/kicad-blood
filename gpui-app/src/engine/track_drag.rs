@@ -140,6 +140,8 @@ struct Run {
     /// It lies on the via as a whole, but its start holds on to a track that stays: so does that.
     holds: bool,
 }
+/// How far off a track is, itself, its net and layer, and which piece of those that is.
+type Taken = (f64, u64, (String, String), usize, [XY; 2]);
 #[derive(Clone, Debug, PartialEq)]
 enum Grip {
     Segment(usize),
@@ -148,6 +150,8 @@ enum Grip {
     Free(usize),
     /// A segment of each run. They keep their distance to that of the first one.
     Many(Vec<usize>),
+    /// The open last points of the runs. The first one follows the cursor.
+    Ends,
     /// A curved track, and the straight ones that it runs on into.
     Arc { bend: Bend, id: u64, on: [Option<u64>; 2] },
     Via { id: u64, at: XY, span: Span, through: bool },
@@ -381,6 +385,14 @@ impl Held {
     }
     /// The runs with the cursor at `to`.
     fn laid(&self, to: XY) -> Vec<Vec<XY>> {
+        if let Grip::Ends = self.grip {
+            let lines: Vec<&[XY]> = self.runs.iter().map(|r| &r.points[..]).collect();
+            let width = self.runs[0].width;
+            let lines = [width, 0.].map(|short| drag_shapes::ends(&lines, to, width / 4., short));
+            // After a small step the others may run into the bit that is too short to follow.
+            let [plainly, turned] = lines;
+            return if !self.apart(&plainly) && self.apart(&turned) { turned } else { plainly };
+        }
         let lines = self.laid_later(to, &vec![[0.; 2]; self.runs.len()]);
         if !matches!(self.grip, Grip::Many(_)) || self.apart(&lines) {
             return lines;
@@ -389,6 +401,7 @@ impl Held {
     }
     fn laid_later(&self, to: XY, waits: &[[f64; 2]]) -> Vec<Vec<XY>> {
         let lay = |(k, r): (usize, &Run)| match &self.grip {
+            Grip::Ends => r.points.clone(),
             Grip::Many(at) => drag_shapes::segment_later(&r.points, at[k], self.target(k, to), 0., waits[k]),
             Grip::Free(i) => drag_shapes::free(&r.points, *i, to),
             Grip::Arc { bend, .. } => bend.line(bend.through(to)),
@@ -669,6 +682,10 @@ impl Doc {
             found.push((far(p), id, place, i, p.ends));
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(runs) = self.loose_ends(&known, &found, at) {
+            let held = found.iter().rev().map(|f| f.1).collect();
+            return self.held_together(runs, held, Grip::Ends).map(Some);
+        }
         let Some([a, b]) = found.first().map(|f| f.4) else { return Ok(None) };
         let way = |a: XY, b: XY| [(b[0] - a[0]) / away(a, b), (b[1] - a[1]) / away(a, b)];
         let lead = way(a, b);
@@ -689,6 +706,37 @@ impl Doc {
             grips.push(i);
             held.push(id);
         }
+        held.reverse();
+        self.held_together(runs, held, Grip::Many(grips)).map(Some)
+    }
+    /// The runs that these tracks end, their open points last, when the nearest one is taken hold of
+    /// there. `None` where one of them holds on to something: then they go sideways.
+    fn loose_ends(&self, known: &HashMap<(String, String), (Vec<Piece>, HashSet<At>)>, found: &[Taken], at: XY) -> Option<Vec<Run>> {
+        let tail = |r: &Run| [r.points[r.points.len() - 2], r.points[r.points.len() - 1]];
+        let mut runs: Vec<Run> = vec![];
+        for (_, id, place, i, _) in found {
+            if runs.iter().any(|r| (&r.net, &r.layer) == (&place.0, &place.1) && r.from.contains(id)) {
+                continue;
+            }
+            let (pieces, stops) = &known[place];
+            let (mut run, i) = self.run_of(pieces, stops, *i, &place.0, &place.1);
+            let last = run.points.len() - 1;
+            let ends = [(i == 0, 0), (i + 1 == last, last)].into_iter().filter(|e| e.0).map(|e| run.points[e.1]);
+            let end = ends.min_by(|a, b| away(at, *a).total_cmp(&away(at, *b)))?;
+            let open = !stops.contains(&key(end)) && pieces.iter().filter(|p| p.ends.iter().any(|e| key(*e) == key(end))).count() == 1;
+            if !open || runs.is_empty() && away(at, end) >= run.width / 2. {
+                return None;
+            }
+            if key(end) == key(run.points[0]) {
+                run.points.reverse();
+            }
+            if runs.first().is_none_or(|f| drag_shapes::end_alike(tail(f), tail(&run))) {
+                runs.push(run);
+            }
+        }
+        (runs.len() > 1).then_some(runs)
+    }
+    fn held_together(&mut self, runs: Vec<Run>, held: Vec<u64>, grip: Grip) -> R<Held> {
         let board = self.folder.join(format!("{}.kicad_pcb", self.project));
         let mut gaps = HashMap::new();
         let nets: std::collections::BTreeSet<String> = runs.iter().map(|r| r.net.clone()).collect();
@@ -698,10 +746,10 @@ impl Doc {
         }
         let net = runs[0].net.clone();
         let mut own = vec![];
-        for id in runs.iter().flat_map(|r| &r.from).copied().chain(held.into_iter().rev()) {
+        for id in runs.iter().flat_map(|r| &r.from).copied().chain(held) {
             own.push(self.uuid(id)?);
         }
-        Ok(Some(Held { net, runs, grip: Grip::Many(grips), own, gaps, free: false, stack: false }))
+        Ok(Held { net, runs, grip, own, gaps, free: false, stack: false })
     }
     fn dragged_copper(&mut self, held: &Held, net: &str, lines: &[Vec<XY>], to: XY) -> R<(Vec<Value>, f64)> {
         let mut path = vec![];
@@ -743,7 +791,7 @@ impl Doc {
         Ok((!out.is_empty()).then_some((out, bore)))
     }
     fn has_room(&mut self, held: &Held, lines: &[Vec<XY>], to: XY) -> R<bool> {
-        if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_)) && !held.apart(lines) {
+        if held.runs.len() > 1 && matches!(held.grip, Grip::Many(_) | Grip::Ends) && !held.apart(lines) {
             return Ok(false);
         }
         let mut nets: Vec<&str> = held.runs.iter().map(|r| r.net.as_str()).chain([held.net.as_str()]).collect();

@@ -1,0 +1,123 @@
+/// The present time as KiCad's reports write it, by the clock of this computer.
+namespace kicad_cli.date_words
+
+struct Moment { year: i64, month: i64, day: i64, weekday: i64, second: i64 }
+
+fn moment(unix: i64, ahead: i64) -> Moment {
+    let t = unix + ahead
+    let second = (t % 86400 + 86400) % 86400
+    let days = (t - second) / 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Moment { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) / 5 + 1, weekday: (days + 4) % 7, second }
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn clock(second: i64) -> str { "${two(second / 3600)}:${two(second / 60 % 60)}:${two(second % 60)}" }
+
+fn iso(m: Moment) -> str { "${m.year}-${two(m.month)}-${two(m.day)}T${clock(m.second)}" }
+
+fn long(m: Moment, zone: Option<str>) -> str {
+    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let (day, month) = (days[m.weekday.to_u64()].clone(), months[m.month.to_u64() - 1].clone())
+    if zone is .Some(z) {
+        let hour = m.second / 3600 % 12
+        let noon = if m.second < 43200 { "AM" } else { "PM" }
+        return "$day ${two(m.day)} $month ${m.year} ${two(if hour == 0 { 12 } else { hour })}:${two(m.second / 60 % 60)}:${two(m.second % 60)} $noon $z"
+    }
+    "$day $month ${if m.day < 10 { " " } else { "" }}${m.day} ${clock(m.second)} ${m.year}"
+}
+
+fn big(b: [u8], at: u64, count: u64) -> i64 {
+    let v: u64 = 0
+    for k in 0..count { v = v << 8 | b[at + k].to_u64() }
+    if count == 4 && v >= 2147483648 { return v.to_i64() - 4294967296 }
+    v.to_i64()
+}
+
+// The short name of the zone at a time, from a compiled time zone file.
+fn zone_at(b: [u8], unix: i64, ahead: i64) -> Option<str> {
+    if b.len() < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' { return .None }
+    let at: u64 = 0
+    let wide: u64 = 4
+    // The second half of newer files has times of eight bytes.
+    if b[4] >= '2' {
+        at = 44 + (big(b, 32, 4) * 5 + big(b, 36, 4) * 6 + big(b, 40, 4) + big(b, 28, 4) * 8 + big(b, 24, 4) + big(b, 20, 4)).to_u64()
+        wide = 8
+    }
+    if b.len() < at + 44 { return .None }
+    let leaps = big(b, at + 28, 4).to_u64()
+    let times = big(b, at + 32, 4).to_u64()
+    let kinds = big(b, at + 36, 4).to_u64()
+    let letters = big(b, at + 40, 4).to_u64()
+    let first = at + 44
+    let table = first + times * (wide + 1)
+    let words = table + kinds * 6
+    if kinds == 0 || b.len() < words + letters + leaps { return .None }
+    let own: Option<u64> = .None
+    for k in 0..times { if big(b, first + k * wide, wide) <= unix { own = .Some(b[first + times * wide + k].to_u64()) } }
+    // Past the last change the file goes by a rule; the kind with the offset that holds now is the one.
+    let kind = own ?? 0
+    if kind >= kinds { return .None }
+    if big(b, table + kind * 6, 4) != ahead {
+        let k = kinds
+        while k > 0 {
+            k -= 1
+            if big(b, table + k * 6, 4) == ahead {
+                kind = k
+                break
+            }
+        }
+    }
+    let i = words + b[table + kind * 6 + 5].to_u64()
+    let out = std.bytes.Bytes.new()
+    while i < b.len() && b[i] != 0 {
+        out.push_byte(b[i])
+        i += 1
+    }
+    .Some(out.into_str_lossy())
+}
+
+fn zone_here(unix: i64, ahead: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = std.sys.Env.var("TZ") ?? ""
+    if name.starts_with(":") { name = name[1..name.len()].clone() }
+    let path = if name.is_empty() { "/etc/localtime" } else if name.starts_with("/") { name.clone() } else { "/usr/share/zoneinfo/$name" }
+    let raw = std.sys.Fs.read(path) catch { _ => return if ahead == 0 { "UTC" } else { name } }
+    zone_at(raw, unix, ahead) ?? name
+}
+
+/// The present time as in `2026-12-24T17:00:37`.
+pub fn iso_now() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    iso(moment(now.ns / 1000000000, std.sys.Clock.zone_offset(now) catch { _ => 0 }))
+}
+
+/// The present time the way the C library writes it for the language in use. American English on Linux has a way of its
+/// own, and names the zone.
+pub fn long_now() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = std.sys.Clock.wall()
+    let ahead = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let unix = now.ns / 1000000000
+    let tongue = ""
+    for name in ["LC_ALL", "LC_TIME", "LANG"] { if tongue.is_empty() { tongue = std.sys.Env.var(name) ?? "" } }
+    let named = tongue.starts_with("en_US") && (std.sys.Fs.exists("/proc/version") ?? false)
+    long(moment(unix, ahead), if named { .Some(zone_here(unix, ahead)) } else { .None })
+}
+
+test "times as KiCad writes them" {
+    // Asked of KiCad 10.99.0-bp.17.4 under en_US.UTF-8 and under C.
+    let m = moment(1798150555, -18000)
+    assert iso(m) == "2026-12-24T17:15:55"
+    assert long(m, .Some("EST")) == "Thu 24 Dec 2026 05:15:55 PM EST"
+    assert long(m, .None) == "Thu Dec 24 17:15:55 2026"
+    let noon = moment(1767273900, 0)
+    assert long(noon, .Some("UTC")) == "Thu 01 Jan 2026 01:25:00 PM UTC"
+    assert long(noon, .None) == "Thu Jan  1 13:25:00 2026"
+}
