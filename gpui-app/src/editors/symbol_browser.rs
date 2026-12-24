@@ -11,6 +11,7 @@ use gpui::{
 
 use super::sexpr;
 use crate::theme::Theme;
+use crate::ui::icons::{Icon, icon};
 
 /// Common power rails shown as one-click chips in Place Power mode.
 pub const QUICK_POWER_RAILS: &[&str] = &[
@@ -920,8 +921,21 @@ pub fn render_symbol_browser(
                                 .gap_3()
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
                                         .text_size(px(12.0))
                                         .text_color(theme.text())
+                                        .child(
+                                            icon(if state.power_only {
+                                                Icon::PlacePower
+                                            } else {
+                                                Icon::PlaceSymbol
+                                            })
+                                            .size(px(15.0))
+                                            .text_color(theme.accent()),
+                                        )
                                         .child(if state.power_only {
                                             "Place Power Symbol (P)"
                                         } else {
@@ -983,6 +997,10 @@ pub fn render_symbol_browser(
                 // Search display bar
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .px_3()
                         .py(px(6.0))
                         .bg(theme.bg())
@@ -994,6 +1012,7 @@ pub fn render_symbol_browser(
                         } else {
                             theme.text()
                         })
+                        .child(icon(Icon::Search).size(px(13.0)).text_color(theme.faint()))
                         .child(SharedString::from(if state.query.is_empty() {
                             "Type to filter by name, library, description, or footprint…".to_string()
                         } else {

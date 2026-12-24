@@ -17,6 +17,7 @@ use gpui::{
 use super::schematic_hierarchy::HierarchyTree;
 use super::sexpr::{self, Sexpr};
 use crate::theme::Theme;
+use crate::ui::icons::{Icon, icon};
 
 // ============================================================================
 // 1. Annotate Schematic Dialog
@@ -374,8 +375,13 @@ pub fn render_annotate_dialog(
                         .border_color(theme.line())
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .text_size(px(12.0))
                                 .text_color(theme.text())
+                                .child(icon(Icon::Annotate).size(px(15.0)).text_color(theme.accent()))
                                 .child("Annotate Schematic"),
                         )
                         .child(
@@ -793,8 +799,13 @@ pub fn render_bom_editor(
                         .border_color(theme.line())
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .text_size(px(12.0))
                                 .text_color(theme.text())
+                                .child(icon(Icon::Bom).size(px(15.0)).text_color(theme.accent()))
                                 .child(SharedString::from(format!(
                                     "BOM Editor · {} lines · {} populated parts",
                                     state.rows.len(),
@@ -855,6 +866,10 @@ pub fn render_bom_editor(
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .px_3()
                                 .py_1()
                                 .bg(theme.accent())
@@ -864,6 +879,7 @@ pub fn render_bom_editor(
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_csv(BomEditorAction::ExportCsv, window, cx);
                                 })
+                                .child(icon(Icon::Export).size(px(13.0)).text_color(theme.on_accent()))
                                 .child("Export CSV"),
                         ),
                 ),
@@ -1147,8 +1163,13 @@ pub fn render_update_pcb_dialog(
                         .border_color(theme.line())
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
                                 .text_size(px(12.0))
                                 .text_color(theme.text())
+                                .child(icon(Icon::UpdatePcb).size(px(15.0)).text_color(theme.accent()))
                                 .child("Update PCB from Schematic (F8)"),
                         )
                         .child(
@@ -1200,6 +1221,10 @@ pub fn render_update_pcb_dialog(
                         .border_color(theme.line())
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .px_2()
                                 .py_1()
                                 .bg(theme.panel())
@@ -1211,6 +1236,11 @@ pub fn render_update_pcb_dialog(
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_back(UpdatePcbAction::RunBackAnnotate, window, cx);
                                 })
+                                .child(
+                                    icon(Icon::UpdateSchematic)
+                                        .size(px(13.0))
+                                        .text_color(theme.dim()),
+                                )
                                 .child("Back-Annotate from PCB"),
                         )
                         .child(
@@ -1605,8 +1635,17 @@ pub fn render_spice_sim_dialog(
                                 .gap_3()
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
                                         .text_size(px(12.0))
                                         .text_color(theme.text())
+                                        .child(
+                                            icon(Icon::Simulate)
+                                                .size(px(15.0))
+                                                .text_color(theme.accent()),
+                                        )
                                         .child("SPICE Simulator (ngspice)"),
                                 )
                                 .child(analysis_bar),
@@ -1678,6 +1717,10 @@ pub fn render_spice_sim_dialog(
                         )
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
                                 .px_3()
                                 .py_1()
                                 .bg(theme.accent())
@@ -1687,6 +1730,7 @@ pub fn render_spice_sim_dialog(
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cb_run(SpiceSimAction::RunSimulation, window, cx);
                                 })
+                                .child(icon(Icon::Play).size(px(13.0)).text_color(theme.on_accent()))
                                 .child("Run Simulation"),
                         ),
                 ),
