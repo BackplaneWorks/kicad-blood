@@ -324,7 +324,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let domain = args[0]
     let fmt = args[2]
     let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg"
-    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
+    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "ply" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
     let sch = domain == "sch" && (shared || fmt == "python-bom" || fmt == "dxf" || fmt == "netlist")
     if !pcb && !sch { return bridge(args) }
     if sch && fmt == "netlist" {
@@ -387,6 +387,9 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let bare = false
     let no_board_body = false
     let no_dnp_3d = false
+    let only_specified = false
+    let selection = kicad_cli.models3d_glb.Selection {}
+    let mesh_format = fmt == "glb" || fmt == "stl" || fmt == "ply" || fmt == "step"
     let subst_models_3d = false
     let ipc_refs = true
     let ipc_anonymous = false
@@ -566,10 +569,16 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if fmt == "bom" && a == "--labels" && i + 1 < args.len() {
             bom_labels = args[i + 1].clone()
             i = i + 2
-        } else if (fmt == "glb" || fmt == "stl" || fmt == "step") && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
+        } else if mesh_format && a == "--component-filter" && i+1 < args.len() {
+            for pat in args[i+1].split(",") {
+                if !pat.trim().is_empty() { selection.patterns.push(pat.trim().clone()) }
+            }
+            i += 2
+        } else if mesh_format && (a == "--board-only" || a == "--no-components" || a == "--no-board-body" || a == "--no-dnp" || a == "--no-unspecified" || a == "--force" || a == "-f" || a == "--subst-models" || a == "--drill-origin") {
             if a == "--drill-origin" { use_drill_origin = true }
             if a == "--board-only" || a == "--no-components" { bare = true }
             if a == "--no-board-body" { no_board_body = true }
+            if a == "--no-unspecified" { only_specified = true }
             if a == "--no-dnp" { no_dnp_3d = true }
             if a == "--subst-models" { subst_models_3d = true }
             i = i + 1
@@ -591,8 +600,6 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
 
-    // STL currently supports only the board body.
-    if fmt == "stl" && !bare { return bridge_reason(args, "component export") }
 
     if input_path.is_empty() {
         std.sys.Stdio.eprintln("error: missing input file")
@@ -841,15 +848,21 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return 0
         }
 
+        if mesh_format && only_specified {
+            for fp in board.footprints {
+                if !fp.smd && !fp.through_hole { selection.excluded.insert(if fp.uuid.is_empty() { fp.refdes.clone() } else { fp.uuid.clone() }) }
+            }
+        }
         if fmt == "step" {
             let dest = if out_path.is_empty() { "${stem}.step" } else { out_path.clone() }
             let (step_txt, step_status) = if bare {
                 (kicad_cli.step.export_step(board, kicad_cli.step.StepOptions { drill_origin: use_drill_origin }), 0u8)
             } else {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
-                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body)
+                kicad_cli.step.assembly_step(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, no_board_body, selection)
             }
             if step_txt.is_empty() {
+                if step_status == 2 { return 2 }
                 std.sys.Stdio.eprintln("error: STEP requires an importable model or a closed, supported Edge.Cuts outline")
                 return 1
             }
@@ -857,16 +870,16 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return step_status
         }
 
-        if fmt == "stl" {
-            let dest = if out_path.is_empty() { "${stem}.stl" } else { out_path.clone() }
+        if fmt == "stl" || fmt == "ply" {
+            let dest = if out_path.is_empty() { "${stem}.$fmt" } else { out_path.clone() }
             let ox = if use_drill_origin { board.aux_x } else { 0 }
             let oy = if use_drill_origin { board.aux_y } else { 0 }
-            let stl_bytes = kicad_cli.mesh3d.export_stl_binary_with_origin(board, ox, oy)
-            if stl_bytes.len() < 84 {
-                std.sys.Stdio.eprintln("error: STL requires a valid Edge.Cuts outline")
-                return 1
-            }
-            if !write_bytes_or_err(dest, move stl_bytes) { return 1 }
+            let body: Option<kicad_cli.models3d_glb.GlbPrim> = if no_board_body { .None } else { kicad_cli.mesh3d.board_body_prim(board, ox, oy) }
+            if !no_board_body && body.is_none() { return bridge_reason(args, "board outline") }
+            let bdir = std.path.parent(input_path) catch { _ => "." }
+            let data = kicad_cli.models3d_glb.export_glb_assembly_inner(body, if bare { "" } else { src.clone() }, bdir, ox, oy, no_dnp_3d, subst_models_3d, use_drill_origin, selection, fmt)
+            if data.len() == 0 { return bridge_reason(args, "empty mesh") }
+            if !write_bytes_or_err(dest, move data) { return 1 }
             return 0
         }
 
@@ -877,14 +890,14 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 // Component transforms use stackup, footprints and embedded files only.
                 let (short, skipped) = kicad_plot.without_top_zones_from(src, board_nodes)
                 if !skipped.is_empty() { src = move short }
-                kicad_cli.models3d_glb.export_components_glb(src, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin)
+                kicad_cli.models3d_glb.export_components_glb(src, bdir, board.aux_x, board.aux_y, no_dnp_3d, subst_models_3d, use_drill_origin, selection)
             } else if bare {
                 let ox = if use_drill_origin { board.aux_x } else { 0 }
                 let oy = if use_drill_origin { board.aux_y } else { 0 }
                 kicad_cli.mesh3d.export_glb_with_opts(board, ox, oy, glb_opts)
             } else {
                 let bdir = std.path.parent(input_path) catch { _ => "." }
-                kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin)
+                kicad_cli.models3d_glb.export_assembly_glb(board, src, bdir, no_dnp_3d, subst_models_3d, use_drill_origin, selection)
             }
             if glb_bytes.len() < 20 {
                 std.sys.Stdio.eprintln("error: GLB export produced empty mesh")
