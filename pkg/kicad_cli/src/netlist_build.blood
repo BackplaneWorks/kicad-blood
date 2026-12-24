@@ -18,6 +18,9 @@ priv struct Extras {
     others: Map<str, LibCopy>
     /// Numbered pads of the footprints found, by library id.
     fp_pads: Map<str, Set<str>>
+    /// Where a symbol comes among those of its file as KiCad draws them, by file and id. Only for schematics with a
+    /// part of three units or more on one sheet: nothing else shows this order.
+    drawn: Map<str, u64> = Map.new()
 }
 
 /// The flags of a sheet symbol and of those above it, for the sheet they show.
@@ -345,10 +348,8 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
         c.kids.push(list)
     }
     let ids = doc("tstamps", [])
-    // The one that speaks for the part comes last. KiCad has the others in memory order.
     let voice = speaker(model, part)
-    for i in part.symbols { if i != voice { ids.texts.push(model.symbols[i].id.clone()) } }
-    ids.texts.push(model.symbols[voice].id.clone())
+    for i in passed_by(model, more, part) { ids.texts.push(model.symbols[i].id.clone()) }
     c.kids.push(ids)
 
     let by_voice: Vec<u64> = [voice]
@@ -379,6 +380,27 @@ priv fn speaker(model: eeschema.erc.Model, part: Part) -> u64 {
     let best = part.symbols[0]
     for i in part.symbols { if model.symbols[i].id.cmp(model.symbols[best].id) is .Less { best = i } }
     best
+}
+
+/// The units of a part as KiCad comes to hold them: each, as it is drawn, gives way to one with a lower id, and the
+/// one that speaks for the part is last.
+priv fn passed_by(model: eeschema.erc.Model, more: Extras, part: Part) -> Vec<u64> {
+    let file = model.sheets[part.sheet].file.clone()
+    let seen: Vec<(u64, u64)> = []
+    for i in part.symbols { seen.push((more.drawn.lookup("$file ${model.symbols[i].id.lower()}") ?? 0, i)) }
+    // Without a place they stay by unit.
+    seen.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u64> = []
+    let best = seen[0].1
+    for k in 1..seen.len() {
+        let i = seen[k].1
+        if model.symbols[i].id.cmp(model.symbols[best].id) is .Less {
+            out.push(best)
+            best = i
+        } else { out.push(i) }
+    }
+    out.push(best)
+    out
 }
 
 /// Library and part. A name of the file's own has no library, also with a colon in it.
@@ -504,6 +526,24 @@ priv fn chains_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     d
 }
 
+/// The members of a group as KiCad comes by them. It holds them in a hash set, which puts a new one in front and
+/// turns the row round each time it grows. Two that share a place in it may come otherwise.
+priv fn as_held(members: [str]) -> Vec<str> {
+    let row: Vec<str> = []
+    let room: u64 = 13
+    for m in members {
+        if row.len() == room {
+            // Where the sets of libstdc++ stop on their way up.
+            for size in [29u64, 59, 127, 257, 541, 1109, 2357, 5087] { if size > room { room = size; break } }
+            row.reverse()
+        }
+        // The front of the row is kept at its end.
+        row.push(m.clone())
+    }
+    row.reverse()
+    row
+}
+
 priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     let d = doc("groups", [])
     for sh in model.sheets {
@@ -512,7 +552,7 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
         for g in facts.groups {
             let one = doc("group", [("name", g.name.clone()), ("uuid", "$at${g.id}"), ("lib_id", g.lib_id.clone())])
             let list = doc("members", [])
-            for m in g.members {
+            for m in as_held(g.members) {
                 let shown = facts.placed.contains(m)
                 for other in facts.groups { if other.id == m { shown = true } }
                 if shown { list.kids.push(doc("member", [("uuid", "$at$m")])) }
@@ -627,6 +667,14 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         if more.facts.contains(sh.file) { continue }
         let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
         more.facts.insert(sh.file.clone(), read_facts(src))
+    }
+    let wanted = false
+    for p in parts_of(model) { if p.symbols.len() > 2 { wanted = true } }
+    // Texts at hand may be ahead of the files.
+    if wanted && texts.is_empty() {
+        if (try kicad_plot.symbol_order(path, kicad_plot.SchematicOptions {})).ok() is .Some(drawn) {
+            for file in drawn.keys() { if drawn.get_view(file) is .Some(ids) { for k in 0..ids.len() { more.drawn.insert("$file ${ids[k]}", k) } } }
+        }
     }
     for k in settings.text_vars.keys() { more.text_vars.push((k.clone(), settings.text_vars.lookup(k) ?? "")) }
     more.text_vars.sort_by { a, b => a.0.cmp(b.0) }
