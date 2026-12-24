@@ -2939,6 +2939,7 @@ impl KicadBloodPane {
         let (tools, mut pick) = sheet.picking(filter);
         let mut edits = vec![];
         match command {
+            Cancel if tools.bending() => edits = tools.finish(),
             Cancel => tools.cancel(),
             Finish => edits = tools.finish(),
             StepBack => tools.step_back(),

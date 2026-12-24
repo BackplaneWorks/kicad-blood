@@ -816,7 +816,7 @@ impl Doc {
                 batch.put.extend(super::placement::wire(points, false)?);
             }
             Edit::Autoplace { ids } if !board => batch = self.autoplace(ids)?,
-            Edit::BreakWires { ids, at, to, slice } if !board => batch = self.break_wires(ids, *at, *to, *slice)?,
+            Edit::BreakWires { ids, at, to, more, slice } if !board => batch = self.break_wires(ids, *at, &[&[*to], &more[..]].concat(), *slice)?,
             Edit::CutCorners { ids, how } if board => batch = self.cut_corners(ids, *how)?.0,
             Edit::PutTogether { ids, how } if board => batch = self.put_together(ids, *how)?,
             Edit::Convert { ids, to, layer, keep } if board => batch = self.convert(ids, to, layer, *keep)?,
@@ -890,20 +890,22 @@ impl Doc {
         };
         self.owners(ids)?.into_iter().map(one).collect()
     }
-    fn break_wires(&self, ids: &[u64], at: XY, to: XY, slice: bool) -> R<Batch> {
+    fn break_wires(&self, ids: &[u64], at: XY, to: &[XY], slice: bool) -> R<Batch> {
         let (nodes, lines): (Vec<_>, Vec<_>) = self.lines_of(ids)?.into_iter().unzip();
         let mut batch = Batch::default();
-        for (n, (whole, (place, [one, two]))) in nodes.into_iter().zip(lines.iter().zip(crate::editors::tools::parted(&lines, at, to, slice))) {
+        for (n, (whole, (place, parts))) in nodes.into_iter().zip(lines.iter().zip(crate::editors::tools::parted(&lines, at, to, slice))) {
             if same(place, whole[0]) || same(place, whole[1]) {
                 return Err("Point at the wire between its ends".into());
             }
-            if same(one[0], one[1]) || same(two[0], two[1]) || slice && same(one[1], two[0]) {
+            if parts.iter().any(|p| same(p[0], p[1])) || slice && parts.windows(2).any(|w| same(w[0][1], w[1][0])) {
                 return Err("Nothing would be left between the ends there".into());
             }
-            let mut rest = n.clone();
-            rest.set(fresh());
-            for (mut n, ends) in [(n, one), (rest, two)] {
-                n.set(points(&ends)?);
+            for (i, ends) in parts.iter().enumerate() {
+                let mut n = n.clone();
+                if i > 0 {
+                    n.set(fresh());
+                }
+                n.set(points(ends)?);
                 batch.put.push(n);
             }
         }

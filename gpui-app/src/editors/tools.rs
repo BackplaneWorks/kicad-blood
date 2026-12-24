@@ -330,10 +330,13 @@ pub enum Edit {
     /// Wires, buses or drawn lines in two: one at the place on it nearest to `at`, several each
     /// at the middle. That place on the first is moved to `to`, on the others as far. Both halves
     /// go along, or with `slice` only the one from the start. Sheets only.
+    /// `more` are further corners that the second half gets, on the others as far from their place.
     BreakWires {
         ids: Vec<u64>,
         at: XY,
         to: XY,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<XY>,
         #[serde(default)]
         slice: bool,
     },
@@ -661,8 +664,8 @@ enum Phase {
     Shape { grip: Grip, from: XY, to: Option<XY> },
     /// What is on the clipboard follows the cursor, held by `from`.
     Paste { text: std::sync::Arc<str>, shapes: std::sync::Arc<[Item]>, from: XY },
-    /// Where wires come apart follows the cursor.
-    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool },
+    /// Where wires come apart follows the cursor. `bends` are the corners made before it.
+    Part { ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, bends: Vec<XY>, slice: bool },
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY>, spans: Vec<Option<Span>> },
@@ -806,8 +809,8 @@ pub fn elbow90(a: XY, b: XY, horizontal_first: bool) -> Vec<XY> {
     out
 }
 
-/// For `Edit::BreakWires`: where each line comes apart, and its two halves then.
-pub fn parted(lines: &[[XY; 2]], at: XY, to: XY, slice: bool) -> Vec<(XY, [[XY; 2]; 2])> {
+/// For `Edit::BreakWires`: where each line comes apart, and its parts then, with corners at `to`.
+pub fn parted(lines: &[[XY; 2]], at: XY, to: &[XY], slice: bool) -> Vec<(XY, Vec<[XY; 2]>)> {
     let place = |&[a, b]: &[XY; 2]| {
         let (v, w) = (sub(b, a), sub(at, a));
         let whole = v[0] * v[0] + v[1] * v[1];
@@ -815,13 +818,20 @@ pub fn parted(lines: &[[XY; 2]], at: XY, to: XY, slice: bool) -> Vec<(XY, [[XY; 
         // To the nanometre, which is what a file holds.
         [0, 1].map(|i| ((a[i] + v[i] * t) * 1e6).round() / 1e6)
     };
-    let by = lines.first().map_or([0.; 2], |l| sub(to, place(l)));
+    let first = lines.first().map_or([0.; 2], place);
     lines
         .iter()
         .map(|l| {
             let was = place(l);
-            let now = [was[0] + by[0], was[1] + by[1]];
-            (was, [[l[0], now], [if slice { was } else { now }, l[1]]])
+            let corners = to.iter().map(|to| { let by = sub(*to, first); [was[0] + by[0], was[1] + by[1]] });
+            let mut parts = vec![];
+            let mut from = l[0];
+            for corner in corners {
+                parts.push([from, corner]);
+                from = corner;
+            }
+            parts.push([if slice { was } else { from }, l[1]]);
+            (was, parts)
         })
         .collect()
 }
@@ -1054,11 +1064,15 @@ impl Tools {
         self.set_mode(Mode::Select);
         self.phase = Phase::Paste { text: text.into(), shapes: shapes.into(), from };
     }
+    /// A wire is being broken and has corners already: these stay when the rest is given up.
+    pub fn bending(&self) -> bool {
+        matches!(&self.phase, Phase::Part { bends, .. } if !bends.is_empty())
+    }
     /// These wires come apart; the place follows the cursor until a click.
     pub fn part(&mut self, ids: Vec<u64>, wires: Vec<[XY; 2]>, at: XY, slice: bool) {
         self.set_mode(Mode::Select);
         self.selection = ids.iter().copied().collect();
-        self.phase = Phase::Part { ids, wires, at, slice };
+        self.phase = Phase::Part { ids, wires, at, bends: vec![], slice };
     }
     pub fn holding(&self) -> bool {
         matches!(self.phase, Phase::Paste { .. })
@@ -1442,10 +1456,12 @@ impl Tools {
             self.phase = Phase::Idle;
             return vec![edit];
         }
-        if let Phase::Part { ids, at: from, slice, .. } = &self.phase {
-            let edit = Edit::BreakWires { ids: ids.clone(), at: *from, to: at, slice: *slice };
-            self.phase = Phase::Idle;
-            return vec![edit];
+        if let Phase::Part { bends, slice, .. } = &mut self.phase {
+            if bends.last() != Some(&at) {
+                bends.push(at);
+            }
+            // The rest of a broken wire goes on bending until a double click.
+            return if *slice || clicks > 1 { self.finish() } else { vec![] };
         }
         if clicks > 1 && matches!(self.phase, Phase::Pairing { .. }) {
             if self.pair_lead.as_ref().is_some_and(|l| !l.clear) {
@@ -1834,6 +1850,10 @@ impl Tools {
             return vec![];
         }
         match (std::mem::replace(&mut self.phase, Phase::Idle), &self.mode) {
+            (Phase::Part { ids, at, bends, slice, .. }, _) => match bends[..] {
+                [] => vec![],
+                [to, ref more @ ..] => vec![Edit::BreakWires { ids, at, to, more: more.to_vec(), slice }],
+            },
             (Phase::Path { points }, Mode::Unfold { net, at, label: Some(label) }) => {
                 let done = Edit::Unfold { at: *at, size: sub(points[0], *at), net: net.clone(), label: *label, turn: self.angle, points: simplify(&points) };
                 // The next wire starts wherever it is clicked.
@@ -2026,11 +2046,12 @@ impl Tools {
                 let d = sub(self.cursor, *from);
                 shapes.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i }).collect()
             }
-            Phase::Part { wires, at, slice, .. } => {
-                let halves = parted(wires, *at, self.cursor, *slice);
+            Phase::Part { wires, at, bends, slice, .. } => {
+                let corners: Vec<XY> = bends.iter().copied().chain([self.cursor]).collect();
+                let halves = parted(wires, *at, &corners, *slice);
                 let mut out: Vec<Item> = halves.iter().flat_map(|p| &p.1).flat_map(|half| run(half, 1.5 * hair, 0xffe14dff)).collect();
                 // The wire is still drawn whole under this, so its new ends are marked.
-                out.extend(halves.iter().flat_map(|p| [p.1[0][1], p.1[1][0]]).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
+                out.extend(halves.iter().flat_map(|p| p.1.windows(2).flat_map(|w| [w[0][1], w[1][0]])).map(|end| item(0xffe14dff, Shape::Circle(end, 4. * hair, 1.5 * hair))));
                 out
             }
             Phase::Pairing { legs, drawn, vias, .. } => {
@@ -2216,12 +2237,12 @@ mod tests {
     #[test]
     fn wires_come_apart_and_labels_count_on() {
         let one = [[[0., 0.], [10., 0.]]];
-        assert_eq!(parted(&one, [4., 1.], [4., 0.], false), [([4., 0.], [[[0., 0.], [4., 0.]], [[4., 0.], [10., 0.]]])]);
-        assert_eq!(parted(&one, [4., 0.], [5., 3.], false)[0].1, [[[0., 0.], [5., 3.]], [[5., 3.], [10., 0.]]]);
-        assert_eq!(parted(&one, [4., 0.], [2., 0.], true)[0].1, [[[0., 0.], [2., 0.]], [[4., 0.], [10., 0.]]]);
+        assert_eq!(parted(&one, [4., 1.], &[[4., 0.]], false), [([4., 0.], vec![[[0., 0.], [4., 0.]], [[4., 0.], [10., 0.]]])]);
+        assert_eq!(parted(&one, [4., 0.], &[[5., 3.]], false)[0].1, [[[0., 0.], [5., 3.]], [[5., 3.], [10., 0.]]]);
+        assert_eq!(parted(&one, [4., 0.], &[[2., 0.]], true)[0].1, [[[0., 0.], [2., 0.]], [[4., 0.], [10., 0.]]]);
         // Several come apart in the middle and move alike.
         let two = [one[0], [[0., 5.], [20., 5.]]];
-        assert_eq!(parted(&two, [9., 9.], [5., 1.], false)[1], ([10., 5.], [[[0., 5.], [10., 6.]], [[10., 6.], [20., 5.]]]));
+        assert_eq!(parted(&two, [9., 9.], &[[5., 1.]], false)[1], ([10., 5.], vec![[[0., 5.], [10., 6.]], [[10., 6.], [20., 5.]]]));
         for (was, now) in [("D0", "D1"), ("BUS09_N", "BUS10_N"), ("A099", "A100"), ("9", "10"), ("CLK", "CLK"), ("µ7é", "µ8é")] {
             assert_eq!(counted_on(was), now);
         }
@@ -2594,6 +2615,28 @@ mod tests {
         assert!(t.add_corner().is_err());
     }
 
+    #[test]
+    fn a_wire_goes_on_bending_until_a_double_click() {
+        let part = |slice| {
+            let mut t = Tools::default();
+            t.part(vec![1], vec![[[0., 0.], [20., 0.]]], [5., 0.], slice);
+            t
+        };
+        let made = |more: &[XY]| vec![Edit::BreakWires { ids: vec![1], at: [5., 0.], to: [5., 3.], more: more.to_vec(), slice: false }];
+        let mut t = part(false);
+        assert!(!t.bending() && click(&mut t, [5., 3.], 1, NONE).is_empty() && t.bending());
+        assert!(click(&mut t, [9., 3.], 1, NONE).is_empty());
+        // The second click of the two is where the first was.
+        assert_eq!(click(&mut t, [9., 3.], 2, NONE), made(&[[9., 3.]]));
+        assert!(!t.busy());
+        // What Esc does then: the corners stay, the one at the cursor does not.
+        let mut t = part(false);
+        click(&mut t, [5., 3.], 1, NONE);
+        t.point([12., 7.]);
+        assert_eq!(t.finish(), made(&[]));
+        assert!(part(false).finish().is_empty());
+        assert_eq!(click(&mut part(true), [5., 3.], 1, NONE).len(), 1, "a loose end is put down once");
+    }
     #[test]
     fn escape_unwinds_operation_then_tool_then_selection() {
         let mut t = Tools::default();
