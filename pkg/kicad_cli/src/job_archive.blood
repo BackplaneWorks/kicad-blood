@@ -20,33 +20,37 @@ struct Zip {
     directories: bool = false
 }
 
-// ZIP 2.0 method 0. Member bytes are the exact output of the native job.
+// ZIP 2.0 methods 0 and 8. Member bytes are the exact output of the native job.
 // UTF-8 names, DOS date 1980-01-01 and no extra fields or descriptors.
-fn header(mut b: std.bytes.Bytes, name: str, crc: u32, size: u32) {
+fn header(mut b: std.bytes.Bytes, name: str, crc: u32, size: u32, packed: u32, method: u16) {
     b.push_u16_le(20)
     b.push_u16_le(2048)
-    b.push_u16_le(0)
+    b.push_u16_le(method)
     b.push_u16_le(0)
     b.push_u16_le(33)
     b.push_u32_le(crc)
-    b.push_u32_le(size)
+    b.push_u32_le(packed)
     b.push_u32_le(size)
     b.push_u16_le(name.len().to_u16())
     b.push_u16_le(0)
 }
 
 fn append(mut z: Zip, name: str, content: [u8]) -> bool {
-    if z.count >= 65534 || name.len() > 65535 || z.data.len()+z.directory.len()+content.len()+name.len()*2+98 >= 4294967295 { return false }
+    member(mut z, name, content, content, 0)
+}
+
+fn member(mut z: Zip, name: str, content: [u8], payload: [u8], method: u16) -> bool {
+    if content.len() >= 4294967295 || z.count >= 65534 || name.len() > 65535 || z.data.len()+z.directory.len()+payload.len()+name.len()*2+98 >= 4294967295 { return false }
     let crc = std.hash.crc32(content)
     let offset = z.data.len().to_u32()
     let size = content.len().to_u32()
     z.data.push_u32_le(0x04034b50)
-    header(mut z.data, name, crc, size)
+    header(mut z.data, name, crc, size, payload.len().to_u32(), method)
     z.data.push_str(name)
-    z.data.push_bytes(content)
+    z.data.push_bytes(payload)
     z.directory.push_u32_le(0x02014b50)
     z.directory.push_u16_le(20)
-    header(mut z.directory, name, crc, size)
+    header(mut z.directory, name, crc, size, payload.len().to_u32(), method)
     z.directory.push_u16_le(0)
     z.directory.push_u16_le(0)
     z.directory.push_u16_le(0)
@@ -78,6 +82,25 @@ fn collect(mut z: Zip, root: str, prefix: str) -> bool needs { std.sys.Fs } {
 fn save(dir: str, dest: str, directories: bool) -> bool needs { std.sys.Fs } {
     let z = Zip { directories, data: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new() }
     if !collect(mut z, dir, "") || z.count == 0 { return false }
+    write_zip(mut z, dest)
+}
+
+pub fn compressed_xml(dest: str, xml: str) -> bool needs { std.sys.Fs } {
+    let leaf = kicad_cli.paths.leaf(dest)
+    let end = leaf.len()
+    for i in 0..leaf.len() { if leaf.byte(i) == 46 { end = i } }
+    if end == 0 || !kicad_cli.paths.ensure_parent(dest) { return false }
+    let name = "${leaf[0..end]}.xml"
+    let content = std.bytes.Bytes.with_capacity(xml.len())
+    content.push_str(xml)
+    // ZIP method 8 carries raw DEFLATE, without the zlib header or Adler-32.
+    let packed = std.compress.deflate.deflate_zlib(content.view_of())
+    let z = Zip { data: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new() }
+    if !member(mut z, name, content.view_of(), packed[2..packed.len()-4], 8) { return false }
+    write_zip(mut z, dest)
+}
+
+fn write_zip(mut z: Zip, dest: str) -> bool needs { std.sys.Fs } {
     let offset = z.data.len().to_u32()
     z.data.push_bytes(z.directory.view_of())
     z.data.push_u32_le(0x06054b50)
