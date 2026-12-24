@@ -2,6 +2,8 @@
 //! and a preview for the canvas come out. Nothing here touches a document: hits and marquee
 //! contents come through `Picker`, and an edit is only emitted once the person commits it.
 use crate::canvas::{Item, Rect, Shape, XY};
+use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
+use crate::editors::tune::{TuneSpec, Tuned};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -17,6 +19,14 @@ pub enum LabelKind {
 pub struct Leg {
     pub layer: String,
     pub points: Vec<XY>,
+}
+
+/// One trace of a pair: its runs and the vias between them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Half {
+    pub legs: Vec<Leg>,
+    #[serde(default)]
+    pub vias: Vec<XY>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,6 +135,10 @@ pub enum Edit {
         #[serde(default)]
         shove: bool,
     },
+    /// Another course for one straight track, from its start to its end.
+    Reshape { id: u64, points: Vec<XY> },
+    /// Both traces of a differential pair, the positive one first.
+    RoutePair { halves: Two<Half>, width: f64, via_size: f64, via_drill: f64 },
     Zone {
         layer: String,
         points: Vec<XY>,
@@ -154,6 +168,10 @@ pub enum Mode {
     Select,
     Wire { bus: bool },
     Route,
+    /// A differential pair.
+    Pair,
+    /// Making a net longer.
+    Tune,
     Via,
     Zone,
     Graphic(GraphicKind),
@@ -223,6 +241,18 @@ pub trait Picker {
         let joined = self.connects(to);
         Lead { points: elbow45(from, to, straight_first), clear: true, joined, pushed: vec![] }
     }
+    /// What tuning the track here comes to.
+    fn tune_lead(&mut self, _tools: &Tools, _raw: XY) -> Option<Tuned> {
+        None
+    }
+    /// Take up both halves of a pair here.
+    fn pair_start(&mut self, _raw: XY, _layer: &str) -> Option<PairStart> {
+        None
+    }
+    /// The way of the pair to `to`; with `vias`, ending on two of them.
+    fn pair_lead(&mut self, _tools: &Tools, _nets: &Two<String>, _leg: &PairLeg, _raw: XY, _to: XY, _vias: bool) -> PairLead {
+        PairLead::default()
+    }
     fn via_fits(&mut self, _tools: &Tools, _at: XY) -> bool {
         true
     }
@@ -235,6 +265,7 @@ pub trait Picker {
     fn connects(&mut self, at: XY) -> bool;
 }
 
+const PAIR_BLOCKED: &str = "The pair cannot get here within the rules";
 const BLOCKED: &str = "The track cannot get here within the rules";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,12 +273,15 @@ pub struct RouteRules {
     pub width: f64,
     pub via_size: f64,
     pub via_drill: f64,
+    /// Each trace of a differential pair, and the space between them.
+    pub pair_width: f64,
+    pub pair_gap: f64,
     /// `V` switches between these two copper layers.
     pub pair: [String; 2],
 }
 impl Default for RouteRules {
     fn default() -> Self {
-        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, pair: ["F.Cu".into(), "B.Cu".into()] }
+        Self { width: 0.2, via_size: 0.6, via_drill: 0.3, pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
     }
 }
 
@@ -262,6 +296,8 @@ enum Phase {
     /// Vertices fixed so far; the free end follows the cursor.
     Path { points: Vec<XY> },
     Routing { legs: Vec<Leg>, vias: Vec<XY> },
+    /// The last leg is being drawn; `drawn` has the traces of the ones before, `vias` what is between.
+    Pairing { nets: Two<String>, legs: Vec<PairLeg>, drawn: Vec<Two<Vec<XY>>>, vias: Vec<Two> },
 }
 
 pub struct Tools {
@@ -278,6 +314,9 @@ pub struct Tools {
     /// The net being routed.
     pub net: String,
     lead: Option<Lead>,
+    pair_lead: Option<PairLead>,
+    tuned: Option<Tuned>,
+    pub tune: TuneSpec,
     /// Settings for the next zone.
     pub zone: ZoneSpec,
     /// Angle for the next placed part.
@@ -303,6 +342,9 @@ impl Default for Tools {
             way: Way::default(),
             net: String::new(),
             lead: None,
+            pair_lead: None,
+            tuned: None,
+            tune: TuneSpec::default(),
             zone: ZoneSpec::default(),
             angle: 0.,
             straight_first: true,
@@ -406,6 +448,8 @@ impl Tools {
     pub fn set_mode(&mut self, mode: Mode) {
         self.phase = Phase::Idle;
         self.lead = None;
+        self.pair_lead = None;
+        self.tuned = None;
         self.mode = mode;
     }
 
@@ -486,6 +530,26 @@ impl Tools {
                     self.phase = Phase::Idle;
                 }
             }
+            Phase::Pairing { legs, drawn, vias, .. } => {
+                self.pair_lead = None;
+                let leg = legs.last_mut().expect("a pair has a leg");
+                match leg.clicks.pop() {
+                    Some(before) => leg.corners = before,
+                    None if leg.alone.is_some() => {
+                        let alone = leg.alone.take().expect("just looked");
+                        leg.from = [alone[0][0], alone[1][0]];
+                    }
+                    None => {
+                        legs.pop();
+                        drawn.pop();
+                        vias.pop();
+                    }
+                }
+                match legs.last() {
+                    Some(leg) => self.layer = leg.layer.clone(),
+                    None => self.phase = Phase::Idle,
+                }
+            }
             Phase::Routing { legs, vias } => {
                 let leg = legs.last_mut().expect("a route has a leg");
                 leg.points.pop();
@@ -501,8 +565,114 @@ impl Tools {
             _ => {}
         }
     }
+    /// Straight first, then the bend.
+    pub fn straight(&self) -> bool {
+        self.straight_first
+    }
+    /// How far whole items are being carried away from their connections.
+    pub fn carried(&self) -> Option<XY> {
+        match self.phase {
+            Phase::Carry { from, to, drag: false, copy: false, .. } => Some(sub(to, from)),
+            _ => None,
+        }
+    }
+    /// While a track is drawn: its net, where it began and where it now ends.
+    pub fn heading(&self) -> Option<(&str, XY, XY)> {
+        let Phase::Routing { legs, .. } = &self.phase else { return None };
+        let head = self.route_tail(legs).last().or(legs.last()?.points.last()).copied()?;
+        Some((&self.net, *legs.first()?.points.first()?, head))
+    }
     pub fn swap_posture(&mut self) {
         self.straight_first = !self.straight_first;
+    }
+
+    pub fn pair_sizes(&self) -> PairSizes {
+        let r = &self.rules;
+        PairSizes { width: r.pair_width, gap: r.pair_gap, via: r.via_size, drill: r.via_drill }
+    }
+    /// Drawing tracks, so what is under the cursor matters at every move.
+    pub fn routing(&self) -> bool {
+        matches!(self.phase, Phase::Routing { .. } | Phase::Pairing { .. })
+    }
+    /// The tool looks at what is under the cursor at every move.
+    pub fn guided(&self) -> bool {
+        self.routing() || self.mode == Mode::Tune
+    }
+    pub fn tuned(&self) -> Option<&Tuned> {
+        self.tuned.as_ref().filter(|_| self.mode == Mode::Tune)
+    }
+    /// The pair's nets and the length of each half so far.
+    pub fn paired(&self) -> Option<(&Two<String>, Two<f64>)> {
+        let Phase::Pairing { nets, drawn, .. } = &self.phase else { return None };
+        let last = self.pair_lead.as_ref().map(|l| &l.traces);
+        if drawn.is_empty() && last.is_none_or(|t| t[0].is_empty()) {
+            return None;
+        }
+        Some((nets, [0, 1].map(|i| drawn.iter().chain(last).map(|t| pair::span(&t[i])).fold(0., |a, b| a + b))))
+    }
+    fn guide_pair(&mut self, raw: XY, vias: bool, doc: &mut dyn Picker) {
+        let ask = match &self.phase {
+            Phase::Pairing { nets, legs, .. } => legs.last().map(|l| (nets.clone(), l.clone())),
+            _ => None,
+        };
+        self.pair_lead = ask.map(|(nets, leg)| doc.pair_lead(self, &nets, &leg, raw, self.cursor, vias));
+    }
+    fn pair_down(&mut self, raw: XY, doc: &mut dyn Picker) -> Vec<Edit> {
+        if !matches!(self.phase, Phase::Pairing { .. }) {
+            let Some(start) = doc.pair_start(raw, &self.layer) else { return vec![] };
+            if !self.own_sizes {
+                let r = &mut self.rules;
+                r.pair_width = start.width.unwrap_or(r.pair_width);
+                r.pair_gap = start.gap.unwrap_or(r.pair_gap);
+                r.via_size = start.via_size.unwrap_or(r.via_size);
+                r.via_drill = start.via_drill.unwrap_or(r.via_drill);
+            }
+            self.layer = start.layer.clone();
+            let leg = PairLeg::new(start.layer, start.at);
+            self.phase = Phase::Pairing { nets: start.nets, legs: vec![leg], drawn: vec![], vias: vec![] };
+            self.guide_pair(raw, false, doc);
+            return vec![];
+        }
+        self.guide_pair(raw, false, doc);
+        let lead = self.pair_lead.take().unwrap_or_default();
+        if lead.traces[0].is_empty() || !lead.clear {
+            doc.refuse(PAIR_BLOCKED);
+            self.pair_lead = Some(lead);
+            return vec![];
+        }
+        if lead.end.is_some() {
+            if let Phase::Pairing { drawn, .. } = &mut self.phase {
+                drawn.push(lead.traces);
+            }
+            return self.finish();
+        }
+        if let Phase::Pairing { legs, .. } = &mut self.phase {
+            let leg = legs.last_mut().expect("a pair has a leg");
+            if let Some(at) = lead.gathered {
+                (leg.from, leg.alone) = (at, Some(lead.traces));
+                self.guide_pair(raw, false, doc);
+                return vec![];
+            }
+            leg.clicks.push(std::mem::replace(&mut leg.corners, lead.corners));
+        }
+        self.guide_pair(raw, false, doc);
+        vec![]
+    }
+    /// Both halves of a pair down to `next` through a via each.
+    fn pair_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+        self.guide_pair(raw, true, doc);
+        let lead = self.pair_lead.take().unwrap_or_default();
+        let (Some(at), true) = (lead.end, lead.clear) else {
+            doc.refuse("Two vias do not fit here");
+            return self.guide_pair(raw, false, doc);
+        };
+        if let Phase::Pairing { legs, drawn, vias, .. } = &mut self.phase {
+            legs.push(PairLeg::new(next.clone(), at));
+            drawn.push(lead.traces);
+            vias.push(at);
+        }
+        self.layer = next;
+        self.guide_pair(raw, false, doc);
     }
 
     fn route_tail(&self, legs: &[Leg]) -> Vec<XY> {
@@ -515,6 +685,13 @@ impl Tools {
 
     /// Work out the way from the last corner to the cursor. `raw` is the pointer off the grid.
     pub fn guide(&mut self, raw: XY, doc: &mut dyn Picker) {
+        if self.mode == Mode::Tune {
+            self.tuned = doc.tune_lead(self, raw);
+            return;
+        }
+        if matches!(self.phase, Phase::Pairing { .. }) {
+            return self.guide_pair(raw, false, doc);
+        }
         let from = match &self.phase {
             Phase::Routing { legs, .. } => legs.last().and_then(|l| l.points.last()).copied(),
             _ => None,
@@ -525,6 +702,7 @@ impl Tools {
     pub fn leg_layer(&self) -> &str {
         match &self.phase {
             Phase::Routing { legs, .. } => legs.last().map_or(&self.layer, |l| &l.layer),
+            Phase::Pairing { legs, .. } => legs.last().map_or(&self.layer, |l| &l.layer),
             _ => &self.layer,
         }
     }
@@ -547,6 +725,9 @@ impl Tools {
     }
     /// Carry on on another layer: through a via while routing.
     pub fn go_to(&mut self, next: String, raw: XY, doc: &mut dyn Picker) {
+        if matches!(self.phase, Phase::Pairing { .. }) && self.leg_layer() != next {
+            return self.pair_to(next, raw, doc);
+        }
         if !matches!(self.phase, Phase::Routing { .. }) {
             // The via tool keeps the layer in hand.
             return;
@@ -608,6 +789,14 @@ impl Tools {
         if let Phase::Carry { picked: true, .. } = self.phase {
             return self.drop_carried();
         }
+        if clicks > 1 && matches!(self.phase, Phase::Pairing { .. }) {
+            if self.pair_lead.as_ref().is_some_and(|l| !l.clear) {
+                doc.refuse(PAIR_BLOCKED);
+                return vec![];
+            }
+            self.pair_lead = None;
+            return self.finish();
+        }
         if clicks > 1 && matches!(self.phase, Phase::Path { .. } | Phase::Routing { .. }) {
             // The first click of the two was refused: the route so far stays, and so does the reason.
             if matches!(self.phase, Phase::Routing { .. }) && self.way != Way::Free && self.lead.as_ref().is_some_and(|l| !l.clear) {
@@ -625,6 +814,16 @@ impl Tools {
                 let started = matches!(self.phase, Phase::Path { .. });
                 self.add_vertex(at);
                 if started && doc.connects(at) { self.finish() } else { vec![] }
+            }
+            Mode::Pair => self.pair_down(raw, doc),
+            Mode::Tune => {
+                self.guide(raw, doc);
+                match self.tuned.take() {
+                    None => doc.refuse("Click a track"),
+                    Some(Tuned { why: Some(why), .. }) => doc.refuse(&why),
+                    Some(t) => return vec![Edit::Reshape { id: t.track, points: t.points }],
+                }
+                vec![]
             }
             Mode::Route => {
                 if matches!(self.phase, Phase::Routing { .. }) {
@@ -804,6 +1003,24 @@ impl Tools {
                     Edit::Graphic { layer, width: self.graphic_width, shape: Graphic::Poly(points) }
                 }]
             }
+            (Phase::Pairing { legs, mut drawn, vias, .. }, _) => {
+                self.pair_lead = None;
+                let last = legs.last().expect("a pair has a leg");
+                let pitch = self.pair_sizes().pitch();
+                if drawn.len() < legs.len() {
+                    // It stops at the last corner.
+                    drawn.extend(last.traces(&last.corners, None, pitch));
+                }
+                if drawn.is_empty() {
+                    return vec![];
+                }
+                let halves = [0, 1].map(|i| Half {
+                    legs: legs.iter().zip(&drawn).map(|(l, t)| Leg { layer: l.layer.clone(), points: t[i].clone() }).collect(),
+                    vias: vias.iter().map(|v| v[i]).collect(),
+                });
+                let r = &self.rules;
+                vec![Edit::RoutePair { halves, width: r.pair_width, via_size: r.via_size, via_drill: r.via_drill }]
+            }
             (Phase::Routing { mut legs, vias }, _) => {
                 for leg in &mut legs {
                     leg.points = simplify(&leg.points);
@@ -843,6 +1060,10 @@ impl Tools {
         };
         let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
         match &self.phase {
+            Phase::Idle if self.mode == Mode::Tune => self.tuned.iter().flat_map(|t| {
+                // Yellow while something is still missing.
+                run(&t.points, t.width, if t.reached() { (color(&t.layer) & !0xff) | 0xd0 } else { 0xffe14dff })
+            }).collect(),
             Phase::Idle | Phase::Pressed { .. } => vec![],
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
@@ -854,6 +1075,27 @@ impl Tools {
                     .filter(|i| self.selection.contains(&i.id))
                     .map(|i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i })
                     .collect()
+            }
+            Phase::Pairing { legs, drawn, vias, .. } => {
+                let last = legs.last().expect("a pair has a leg");
+                let width = self.rules.pair_width;
+                let mut out = Vec::new();
+                for (leg, traces) in legs.iter().zip(drawn) {
+                    out.extend(traces.iter().flat_map(|t| run(t, width, color(&leg.layer))));
+                }
+                match self.pair_lead.as_ref().filter(|l| !l.traces[0].is_empty()) {
+                    Some(lead) => {
+                        let shade = if lead.clear { (color(&last.layer) & !0xff) | 0xd0 } else { 0xffe14dff };
+                        out.extend(lead.traces.iter().flat_map(|t| run(t, width, shade)));
+                    }
+                    // Nothing fits: say where it would have to come from.
+                    None => out.extend(run(&[pair::middle(last.from), self.cursor], hair, 0xffe14dff)),
+                }
+                for &at in vias.iter().flatten() {
+                    out.push(item(0xe3b72eff, Shape::Circle(at, self.rules.via_size / 2., 0.)));
+                    out.push(item(0x10161eff, Shape::Circle(at, self.rules.via_drill / 2., 0.)));
+                }
+                out
             }
             Phase::Routing { legs, vias } => {
                 let last = legs.last().expect("a route has a leg");
@@ -1086,6 +1328,69 @@ mod tests {
         let made = t.down([12., 0.], [12., 0.], 2, NONE, &mut Walled);
         let [Edit::Route { legs, .. }] = &made[..] else { panic!("{made:?}") };
         assert_eq!(legs[0].points, [[0., 0.], [12., 0.]]);
+    }
+
+    /// Pads of a pair at the origin and at x = 20. Nothing gets past x = 30.
+    struct Paired;
+    impl Picker for Paired {
+        fn hit(&mut self, _: XY) -> Option<u64> {
+            None
+        }
+        fn within(&mut self, _: Rect, _: bool) -> Vec<u64> {
+            vec![]
+        }
+        fn connects(&mut self, _: XY) -> bool {
+            false
+        }
+        fn pair_start(&mut self, _: XY, layer: &str) -> Option<PairStart> {
+            let nets = ["D+".into(), "D-".into()];
+            Some(PairStart { nets, at: [[0., 0.5], [0., -0.5]], layer: layer.into(), width: Some(0.2), gap: Some(0.1), ..Default::default() })
+        }
+        fn pair_lead(&mut self, t: &Tools, _: &Two<String>, leg: &PairLeg, _: XY, to: XY, vias: bool) -> PairLead {
+            let mut corners = if leg.corners.is_empty() { vec![[leg.from[0][0] + 0.6, leg.from[0][1] - 0.5]] } else { vec![] };
+            corners.push(to);
+            let end = (vias || to[0] == 20.).then_some([[to[0] + 0.6, to[1] + 0.5], [to[0] + 0.6, to[1] - 0.5]]);
+            let line: Vec<XY> = leg.corners.iter().chain(&corners).copied().collect();
+            let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
+            PairLead { corners: line, traces, clear: to[0] < 30., end, gathered: None }
+        }
+    }
+
+    #[test]
+    fn a_pair_is_one_edit_with_both_halves_and_their_vias() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Pair);
+        let at = |t: &mut Tools, at: XY, clicks| {
+            t.moved(at, 0.1);
+            t.down(at, at, clicks, NONE, &mut Paired)
+        };
+        for p in [[0., 0.5], [5., 0.], [35., 0.]] {
+            assert!(at(&mut t, p, 1).is_empty());
+        }
+        assert!(at(&mut t, [35., 0.], 2).is_empty(), "refused, and the pair so far stays");
+        t.moved([10., 0.], 0.1);
+        t.via([10., 0.], &mut Paired);
+        assert_eq!((t.layer.as_str(), t.routing()), ("B.Cu", true));
+        t.step_back();
+        assert_eq!(t.layer, "F.Cu");
+        t.via([10., 0.], &mut Paired);
+        let (nets, [p, n]) = t.paired().unwrap();
+        assert_eq!(nets, &["D+", "D-"]);
+        assert!((p - n).abs() < 1e-9 && p > 10.);
+        let made = at(&mut t, [20., 0.], 1);
+        let [Edit::RoutePair { halves, width, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!((*width, t.busy()), (0.2, false));
+        for (half, y) in halves.iter().zip([0.5, -0.5]) {
+            assert_eq!(half.vias, [[10.6, y]]);
+            assert_eq!(half.legs.iter().map(|l| l.layer.as_str()).collect::<Vec<_>>(), ["F.Cu", "B.Cu"]);
+            assert_eq!((half.legs[0].points[0], *half.legs[1].points.last().unwrap()), ([0., y], [20.6, y]));
+        }
+        // Stopped in the open, it goes to the last corner.
+        assert!(at(&mut t, [0., 0.5], 1).is_empty() && at(&mut t, [5., 0.], 1).is_empty());
+        t.moved([9., 0.], 0.1);
+        let made = t.finish();
+        let [Edit::RoutePair { halves, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!(halves[0].legs[0].points.last().unwrap()[0], 5.);
     }
 
     #[test]

@@ -193,3 +193,98 @@ test "matched routes include barrel height once and enforce via count and skew" 
         assert count == 3
     }
 }
+
+test "only a translation of independent artwork can skip the rest of a footprint" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250926)
+      (layers (0 F.Cu signal) (2 B.Cu signal) (5 F.SilkS user) (31 F.CrtYd user))
+      (footprint "test" (layer F.Cu) (at 0 0)
+        (fp_line (start 1 1) (end 2 1) (stroke (width 0.1) (type solid)) (layer F.SilkS))
+        (fp_line (start 1 2) (end 2 2) (stroke (width 0.1) (type solid)) (layer F.CrtYd))
+        (pad "1" smd rect (at 100 100) (size 1 1) (layers F.Cu))))"#)?
+    let s = geometry_state(mut b, "", "")
+    let fp = b.fps[0]
+    let count: u64 = 0
+    for i in fp.first..fp.first + fp.count {
+        if b.items[i].kind != .Shape { continue }
+        let change = Change { items: [i], area: b.items[i].bb, translation_only: true }
+        let run = affected(s, b, .Some(change.clone()))
+        assert run.hot[i]
+        assert run.hot[fp.item] == pcbnew.board.has(b.items[i].layers, pcbnew.board.F_CRTYD)
+        change.translation_only = false
+        assert affected(s, b, .Some(change)).hot[fp.item]
+        count += 1
+    }
+    assert count == 2
+}
+
+test "excluded courtyard overlap retains board severity and rounded marker" {
+    let src = r#"(kicad_pcb (version 20250926)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (31 "F.CrtYd" user))
+        (footprint "C" (layer "F.Cu") (uuid "a") (at 155.842 101.346) (property "Reference" "C1" (at 0 0) (layer "F.SilkS"))
+            (fp_rect (start -1.48 -0.73) (end 1.48 0.73) (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd")))
+        (footprint "R" (layer "F.Cu") (uuid "b") (at 156.337 103.378 135) (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+            (fp_poly (pts (xy -1.48 -0.73) (xy 1.48 -0.73) (xy 1.48 0.73) (xy -1.48 0.73))
+                (stroke (width 0.05) (type solid)) (fill no) (layer "F.CrtYd"))))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    let s = geometry_state(mut b, "", r#"(version 1)
+        (rule "yard" (severity exclusion) (constraint courtyard_clearance)
+            (condition "A.Reference == 'R1' && B.Reference == 'C1'"))"#)
+    let log: Vec<Violation> = []
+    courtyards(mut log, affected(s, b, .None), s, b, [b.fps[0].item, b.fps[1].item])
+    assert log.len() == 1
+    assert log[0].kind == "courtyards_overlap"
+    assert excluded(b, log[0])
+    assert log[0].severity == "error"
+    assert log[0].at == pcbnew.geom.pt(155558036, 102071000)
+}
+
+test "a short arc wholly inside a via misses the via rim" {
+    let src = r#"(kicad_pcb (version 20250926) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (via (at 0 0) (size 0.475) (drill 0.25) (layers "F.Cu" "B.Cu") (net "A") (uuid "v"))
+        (arc (start 0 0) (mid 0.08035 -0.033275) (end 0.11365 -0.11365) (width 0.15) (layer "F.Cu") (net "A") (uuid "a")))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    let s = geometry_state(mut b, "", "")
+    assert contacts(s, b, 0).is_empty()
+    assert inside_via(b.items[1], b.items[0], 237500)
+    assert !inside_via(b.items[1], b.items[0], 235000)
+}
+
+test "KiCad supplies a pen for zero width open graphics but keeps legacy fills" {
+    let src = r#"(kicad_pcb (version 20250926)
+        (gr_line (start 0 0) (end 1 0) (stroke (width 0)) (layer "F.SilkS"))
+        (gr_rect (start 0 1) (end 1 2) (width 0) (layer "F.SilkS"))
+        (gr_rect (start 0 3) (end 1 4) (width 0) (fill no) (layer "F.SilkS")))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    assert b.items[0].width == 100000 && b.geo.prims[b.items[0].shapes[0].span.first].r == 50000
+    assert b.items[1].width == 0 && b.shapes[1].filled
+    assert b.items[2].width == 100000 && !b.shapes[2].filled
+}
+
+test "legacy net classes and zone boundary strokes survive load" {
+    let src = r#"(kicad_pcb (version 20171114) (layers (0 F.Cu signal) (31 B.Cu signal))
+        (net 1 A) (net 2 GND)
+        (net_class Default "" (clearance 0.1778) (trace_width 0.25) (add_net GND))
+        (net_class Fine "" (clearance 0.1) (trace_width 0.125) (add_net A))
+        (segment (start 0 0) (end 1 0) (width 0.125) (layer F.Cu) (net 1))
+        (zone (net 2) (net_name GND) (layer F.Cu) (min_thickness 0.3048)
+            (polygon (pts (xy 0 0) (xy 2 0) (xy 2 2)))
+            (filled_polygon (pts (xy 0 0.5) (xy 2 0.5) (xy 2 2)))))"#
+    let b = pcbnew.board.parse(src) catch { pcbnew.board.Bad { .. } => { assert false
+        return } }
+    let s = geometry_state(mut b, "", "")
+    assert s.rules.nets[b.items[0].net].clearance == 100000
+    assert s.rules.nets[b.items[0].net].track == 125000
+    assert s.rules.nets[b.items[1].net].clearance == 177800
+    let fill = b.geo.prims[b.items[1].shapes[0].span.first]
+    assert fill.r == 0 && fill.bb.y0 == 347600
+    // A 152.4 µm offset at 2.5 µm tolerance uses 17 steps per full circle.
+    let corner = false
+    for i in 0..fill.len {
+        if b.geo.pts[fill.first + i] == pcbnew.geom.pt(2055053, 357891) { corner = true }
+    }
+    assert corner
+    assert precedes(b, 0, 1) && !precedes(b, 1, 0)
+}

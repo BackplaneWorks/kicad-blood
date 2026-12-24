@@ -43,15 +43,15 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 
 | Subsystem | Package | Scope | Status |
 | --- | --- | --- | --- |
-| Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols | Planned |
-| Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, KiCad `.net` (vE), BOM CSV, ngspice SPICE export, `sym-lib-table` + `.kicad_sym` (`extends`) | Verified (`netlist_test.blood`, 3-board BOM parity) |
-| Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`annotate.blood`), ERC rules, library comparison, JSON report and incremental stream (`erc*.blood`) | Annotator Implemented; ERC matches `kicad-cli` on 6442 of 6464 QA findings, gaps below |
-| PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, exact integer Y-sweep + X-bucketed polygon booleans & `ERROR_OUTSIDE` offsetting | Verified (`53d44a0`, 33/33 native + 33/33 VM) |
-| Copper Zone Filler & Teardrops | `pkg/pcbnew` | Board perimeter clipping, `.kicad_dru` custom rules, clipped connecting-spoke thermals + classification, area-based island pruning, pad/via/T-junction teardrops, footprint-local zones, horizontal-ray `fracture()` | Verified (`53d44a0`: 0 zone clearance DRC errors & 0 triangulation warnings on FCC/FM1/QPP; 0.045%/0.073%/0.1005% oracle parity) |
-| Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest | Verified (`ratsnest_test.blood`, 3-board stackup/netclass) |
-| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC; numbers and gaps under "DRC against `kicad-cli pcb drc`" | In Progress |
-| Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard), geographic back-annotation | Implemented (`update_from_sch.blood`) |
-| PCB Routers | `pkg/pcbnew` | Interactive PNS (push-and-shove), differential pair, length tuning, SketchRoute bundle router, Optimize-Tracks | In Progress |
+| Schematic Model & Hierarchy | `pkg/eeschema` | Multi-sheet hierarchy, sheets, sheet pins, buses, local/global/hierarchical labels, power symbols, `sch-workflow` (`e9d06c4`/`ef35c62`), `library` (`4ee9913`) | Verified (`87de17c`: 1,112/1,112 exact nets across QPP/FM1/FCC; lossless KiCad 10 round-trip) |
+| Schematic Connectivity & Netlist | `pkg/eeschema` | Pin-to-net resolution, KiCad `.net` (vE, multi-unit `tstamps`, `pinfunction`, flags/fields in `157d69c`), BOM CSV, `sym-lib-table` + `.kicad_sym` (`extends`) | Verified (`netlist_test.blood` 19/19 native, 3-board BOM & netlist parity; ngspice `sim-run` in progress) |
+| Schematic Annotator & ERC | `pkg/eeschema` | Spatial/multi-unit reference annotation (`workflow.blood` 489/490 real projects), ERC rules, library comparison, JSON/`.rpt` report, incremental cache (`erc*.blood`) | Verified (`fab07da`: 3/3 real boards identical & in order, 205/206 QA schematics, 6,414/6,414 items, 0 extra) |
+| PCB Model & Polygon Booleans | `pkg/pcbnew` | Tracks, arcs, vias, pads, footprints, graphics, exact integer Y-sweep + X-bucketed polygon booleans & `ERROR_OUTSIDE` offsetting | Verified (`53d44a0`/`add6419`, 39/39 native + 39/39 VM) |
+| Copper Zone Filler & Teardrops | `pkg/pcbnew` | Board perimeter clipping, `.kicad_dru` custom rules, clipped connecting-spoke thermals + opposing spoke bridging, area-based island pruning, teardrops, footprint-local zones, horizontal-ray `fracture()` | Verified (`add6419`: 0 zone errors, 0 unconnected & 0 triangulation warnings on QPP/FM1/FCC full multi-layer refills; 0.045%/0.073%/0.1005% oracle parity) |
+| Stackup, Netclasses & Ratsnest | `pkg/pcbnew` | `.kicad_pcb` stackup + IPC-2141A microstrip/stripline Z0, `.kicad_pro` wildcard netclasses, DSU+Prim MST ratsnest, OpenEMS merged `copper-json` (`5bad090`) | Verified (`ratsnest_test.blood`, `openems_tests.blood`: 35/35 slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets) |
+| Design Rules (`.kicad_dru`) & DRC | `pkg/pcbnew` | Custom `.kicad_dru` parser/evaluator, parallel full and incremental DRC (`a944169`, worst sampled partial checks of 2.11 ms on VCU118 and 2.46 ms on QPP), caller-owned `DrcCache` (`7530fcc`), strict-overlap `contacts()` (`a26d720`), `flex_drc` (`1c96cb4`) | Partial (3/3 project boards and 374/374 comparable QA reports in each of two caches with strict edge and endpoint checks at `de9056f`, subject to KiCad report caps) |
+| Forward / Back Annotation | `pkg/eeschema`, `pkg/pcbnew` | Update PCB from schematic (UUID/path + ref relink, locked guard, `157d69c` multi-unit `tstamps`), geographic back-annotation | Verified (`update_from_sch.blood`, W3 `593180e`) |
+| PCB Routers & Fork Engines | `pkg/pcbnew` | Interactive PNS (shove/walk-around/diff-pair/trombone/OptimizeTracks), `rules_merge`, `structure`, `rigid_flex`, `assembly`+`multiboard` (`4c037ba`), `routing-plan` (`9f8205a`) | Verified (48/48 VM + 21/21 native router; `assembly`/`multiboard` 10/10; `plan` 6/6; `replicate-layout` in progress) |
 
 ---
 
@@ -59,9 +59,10 @@ Canonical parity ledger for porting `Backplane_KiCad` (`10.99.0-bp.17.4`) to **B
 
 | Subsystem | Package / Path | Scope | Status |
 | --- | --- | --- | --- |
-| Desktop App Shell | `gpui-app/` | Rust + GPUI 0.2.2, 172 SVG icons, dark and light themes, tooltips and command palette | In progress. Icon gallery checked at 100% and 125%. Launch and paint targets still need final measurements. |
-| 2D GPU Canvas | `gpui-app/src/canvas/` | Layer stack, pan/zoom, hit tests, Unicode text and pin/pad outlines | PCB visual checks passed on usb-test-board, Quad_Power_Profiler and MVAVE_FM1 at 100%, 125% and 150% on `a2b1f92`. |
-| Schematic & PCB Editors | `gpui-app/src/editors/` | Hierarchy, symbol browser, BOM, tool options, inspector, checks and co-edit | Partial. On all three boards move/save/undo/save restored identical bytes. DRC counts matched KiCad 10.99 with matching fonts. Zone refill still has clearance discrepancies. Routing and ERC comparisons remain open. |
+| Desktop App Shell | `gpui-app/` | Rust + GPUI 0.2.2, 172 SVG icons, dark and light themes, tooltips and command palette | In progress. Icon gallery checked at 100% and 125%. Warm first frame below 180 ms at median only. Overlapping X11 setup with Vulkan reduced the median from 194.4 to 174.2 ms across 44 paired QPP launches (release, RTX 5080, private Xvfb at 1500×950 and 1600×1000, before rebase). Faster in 35 pairs, below 180 ms in 24 launches. Host contention matters. Earlier `2164d9e` empty-window medians on a busy host were 124.5 ms on lavapipe and 371.5 ms on RTX 5080. |
+| 2D GPU Canvas | `gpui-app/src/canvas/` | Layer stack, pan/zoom, hit tests, Unicode text and pin/pad outlines | PCB visual checks passed on usb-test-board, Quad_Power_Profiler and MVAVE_FM1 at 100%, 125% and 150% on `a2b1f92`. Release `2164d9e`, QPP (54,558 primitives), five warm opens per driver with `KB_PROFILE_GPU=1 BENCH_SECONDS=5 scripts/bench_startup.sh 5 FILE`. First complete CPU paint median/max 2.7/5.9 ms on lavapipe and 1.8/2.7 ms on RTX 5080. Full board presentation median 1,348/422.6 ms respectively. A separate RTX run missed a 4 s timeout under heavy load. |
+| Schematic & PCB Editors | `gpui-app/src/editors/` | Hierarchy, symbol browser, BOM, tool options, inspector, checks and co-edit | Partial. On all three boards move/save/undo/save restored identical bytes. DRC and ERC counts match KiCad 10.99 on all three, leaving out exclusions saved in the project. Routes save and undo to identical bytes. Update PCB from Schematic leaves 0 schematic parity issues in KiCad after adding, deleting and re-linking parts, and undoes to identical bytes. Zone refill, saved and checked by KiCad without its own refill, adds no DRC issue on any of the three (`eb805b5`). Quad_Power_Profiler's refill took 45 s in a debug app on a busy machine. Differential pairs (key 6) route side by side with vias: replaying the boards' own pairs, with a click at each of their corners, redrew 1 of 1 on MVAVE_FM1, 10 of 15 on usb-test-board (8 of them end on new vias) and 0 of 2 on Quad_Power_Profiler. Length and skew tuning (keys 7 and 9) reached the test length in full on 20 of 40, 31 of 40 and 21 of 40 nets on usb-test-board, MVAVE_FM1 and Quad_Power_Profiler; most of the rest had no room. KiCad found no clearance errors or shorts on the results. Of 80 tuned nets, 76 measure within 0.2 mm of KiCad's own length; the worst is 2.2 mm off on an 873 mm net. The ratsnest shows what is unrouted, live, and matches KiCad's count on every net of nine boards with tracks removed, as far as KiCad's 499-line report goes. The Objects switches hide what they name, and hidden things are not picked. Pairs do not shove other tracks, and a pair cannot be tuned as one. Live on `2164d9e`: a full pair on usb-test-board left KiCad 0 unconnected and no new issue. On MVAVE_FM1 and Quad_Power_Profiler the USB pairs ran side by side cleanly but could not be finished onto the far pads. Since then each half can leave or reach its pad alone when another pad is between them: MVAVE_FM1's pair is drawn whole between U101 and U201, and Quad_Power_Profiler's between U1101 and U1102, from either end, without a new DRC issue. The person still leads the way: Quad_Power_Profiler took one click between the ends and MVAVE_FM1 three, none of them exact (0.25 to 0.5 mm off still finishes; MVAVE_FM1 also done live in the app from both ends). Four short runs on usb-test-board still cannot be drawn. Typed length and skew tuning landed within 0.06 mm of the target by KiCad's own measure where checked, except skew on Quad_Power_Profiler, which had room for only 0.7 of 4.4 mm. Each undid to identical bytes. |
+| Review Focus | `gpui-app/src/canvas/review.rs`, `engine/review.rs`, `editors/schematic_review.rs` | Lit nets and parts, dimming, notes, unrouted connections, banner, live IPC and PNG | Checked live on all three boards and one schematic (`df777e7`). Finished boards show nothing unrouted. All 505 local named nets connected to components across 17 schematic files match KiCad 10.99 netlist component sets, including the 29 formerly skipped aliases. Verified live project-name focus on QPP channel and separate GND2 and +3V3_{ISO} highlights on FCC. Local labels remain available if the project netlist cannot be read. |
 | Symbol & Footprint Editors | `gpui-app/src/editors/library/` | Graphic tools, pin/pad table, units, alternate bodies, derived symbols, footprint creation and model paths | Partial. KiCad CLI 10.99 plotted saved libraries including alternate bodies (`4c7b4bb`). |
 | 3D Viewer | `gpui-app/src/viewer3d/` + `sexcrandr` | SexyRendr only. Native studio, layer and camera controls, scene cache, selection locator, reload, PNG save and clipboard | Linux X11 child window verified on all three boards. Requires the separate SexyRendr bundle. QPP scene preparation took 22.5 s cold and 27.4 ms on an in-process cache hit, excluding GPU startup. Windows docking and macOS standalone window need runtime checks. |
 | Backplane Embed View | `gpui-app/` (`KicadBloodPane`) | Direct GPUI pane for 2D editing, IPC client and authenticated hub handoff | In progress. Linux NNG takeover and revocation tested (`39a605d`). Desktop, host and web integration tracked by Wing 4. |
@@ -142,11 +143,11 @@ Audited from `kicad-cli api-server --describe` (49 capabilities) and `.ref/Backp
 
 ## 8. PCB engine measurements
 
-### Polygon and zone kernel (05f6e88, 1b0659c, 53d44a0)
+### Polygon and zone kernel (05f6e88, 1b0659c, 53d44a0, f9e25c7, add6419)
 
-Blood 0.0.20 passed **33/33 native and 33/33 VM** tests across `polygon_test.blood zone_board_tests.blood zone_io_tests.blood zone_delta_tests.blood` (`blood check` green). The kernel uses exact integer predicates (1,000,000,000 nm span per axis), Y-sweep + X-bucketed active sets for symmetric intersection splitting (flat cut list + dirty-Y-span refinement) and single-pass active-edge winding classification with per-bucket strict-straddle sums, `CornerStrategy` (`Round`/`Chamfer`/`Miter`), KiCad `arc_steps(radius, max_error)`, and `ERROR_OUTSIDE` tangent-arc construction (`capsule_outside`, `offset_with_mode(..., outside=true)`).
+Blood 0.0.20 passed **39/39 native and 39/39 VM** tests across `polygon_test.blood zone_board_tests.blood zone_io_tests.blood zone_delta_tests.blood` (`blood check` green). The kernel uses exact integer predicates (1,000,000,000 nm span per axis), Y-sweep + X-bucketed active sets for symmetric intersection splitting (flat cut list + dirty-Y-span refinement) and single-pass active-edge winding classification with per-bucket strict-straddle sums, `CornerStrategy` (`Round`/`Chamfer`/`Miter`), KiCad `arc_steps(radius, max_error)`, and `ERROR_OUTSIDE` tangent-arc construction (`capsule_outside`, `offset_with_mode(..., outside=true)`).
 
-The zone filler (`zones.blood`, `zone_board.blood`, `zone_io.blood`) implements board perimeter clipping (`Edge.Cuts` outer + internal cutouts via `pcbnew.outline.join`) + `Edge.Cuts`/`Margin` `edge_clearance` knockouts, through-hole and `*.Mask`-only NPTH hole clearance on all copper layers, `.kicad_pro` netclass and `.kicad_dru` custom rule resolution (`prepare_with_rules`), `preDeflate` intersection for `min_thickness` opening, connecting-spoke thermal relief resolution clipped against zone extents/holes/obstacles + `classify_thermal_spokes`, area-based island pruning (`island_area_nm2` / `island_area_min`), pad/via/T-junction teardrops (straight & curved), footprint-local zones (`query_all(..., include_footprints=true)`), and exact `+X` horizontal-ray hole-bridging `fracture()`.
+The zone filler (`zones.blood`, `zone_board.blood`, `zone_io.blood`) implements board perimeter clipping (`Edge.Cuts` outer + internal cutouts via `pcbnew.outline.join`) + `Edge.Cuts`/`Margin` `edge_clearance` knockouts, through-hole and `*.Mask`-only NPTH hole clearance on all copper layers, `.kicad_pro` netclass and `.kicad_dru` custom rule resolution (`prepare_with_rules`), equal-priority UUID tie-broken subtraction against filled copper, `preDeflate` intersection for `min_thickness` opening, centerline-probed connecting-spoke thermal reliefs with opposing spoke-to-spoke bridging & `thermal_bridge_angle` support (`classify_thermal_spokes`), area-based & single-thermal-pad orphaned island pruning (`island_area_nm2` / `island_area_min`), pad/via/T-junction teardrops (straight & curved), footprint-local zones (`query_all(..., include_footprints=true)`), and exact `+X` horizontal-ray hole-bridging `fracture()`. Full multi-layer refills on QPP, FM1, and FCC pass live `kicad-cli 10.99.0-bp.17.4 pcb drc` with **0 zone errors, 0 unconnected, and 0 triangulation warnings** (confirmed end-to-end by W3 `593180e`).
 
 From `pkg/pcbnew`, build `blood build --release --opt=3 --lto=thin zone_probe.fill.main -o FILL` and `zone_probe.board.main -o BOARD_READER` and run `python3 zone_oracle.py --cli KICAD_CLI --board-engine BOARD_READER FILL BOARD...` against KiCad 10.99.0-bp.17.4 Gerbers (`--check-zones`, all regions per net including all 59 FM1 ground regions).
 
@@ -225,37 +226,59 @@ Build `blood build zone_probe.replay.main -o PROBE` and run `PROBE BOARD` on Qua
 
 ### DRC against `kicad-cli pcb drc`
 
-At `1a8ebb6`, build with `blood build drc_probe.check.main -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. The script treats any board and type with 199 or more reference findings as capped and skips extra findings for that type. It accepts a different board-edge segment for the same object in edge-clearance checks.
+At `de9056f`, one probe matched 3/3 project reports and both KiCad 17.4 QA caches with strict edge and endpoint checks. The two sets started with identical SHA-256 hashes for all 375 board files. The invalid `fakeboard` text fixture has no report in either cache. Each cache covers the same 374 usable boards.
+
+| QA input | Reports matched | Reported findings matched | Capped board and rule combinations |
+| --- | ---: | ---: | ---: |
+| Original files, including legacy project inputs and board structure sidecars where present | 374/374 | 28,197/28,197 | 61 |
+| Boards upgraded with `kicad-cli pcb upgrade --force`, retaining only matching `.kicad_pro` and `.kicad_dru` companions | 374/374 | 28,266/28,266 | 61 |
+
+The per-rule table below uses the upgraded cache. The original cache includes six rigid-flex findings absent from the upgraded set. On `stacked_pad_clearance/bb-ch340t`, three fresh 17.4 runs on the original board returned 39 clearances and 3 shorts twice, then 38 clearances and 4 shorts once. Blood matched the cached 38 and 4. All three upgraded runs returned 75 clearances and 1 short. The comparator normalizes generated item IDs absent from the source file and retains repeated findings. These results establish agreement with the cached reports. Additional findings on capped rules remain unverified.
+
+On usb-test-board the oracle needs access to installed fonts. With an isolated home, retaining the installed XDG data directory restored the three outline-font findings.
+
+For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
 
 | Set | Result |
 | --- | --- |
-| FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched, including library checks and the three previously missing text strokes |
-| KiCad QA and plugin boards | 337/374 matched with endpoint checks, 340/374 with the default open-connection count comparison. A separate `310-fakeboard` fixture had no oracle report and is excluded. |
+| FM1 main, Quad Power Profiler, usb-test-board | 3/3 matched with both strict flags, including library checks and the three previously missing text strokes |
+| KiCad QA and plugin boards | 374/374 matched with both strict flags. The original and upgraded caches each use the same board set. |
 
 On `vme-wren`, Blood reported 755 `items_not_allowed` findings after applying default restrictions to placement areas. All 199 findings reported by KiCad matched. The cap leaves 556 additional findings unverified.
 
-The table uses one run with 4,754 reference clearance findings. The earlier keepout run at `24c2e78` used a different corpus with 4,791. Both runs cleared the false positives on issue23515 and issue24772.
+KiCad visits candidate edges in Hilbert order within each layer. Blood now uses that order for edge IDs. With `--strict-edges`, all 468 silk and 362 copper edge findings matched both IDs. Without this flag, another edge is accepted for the same affected item, severity and exclusion status. A separate live check matched all 245 edge findings across seven affected fixtures. Ten malformed-outline markers across eight fixtures also matched their graphic IDs, grades and positions. General curve intersection tests still use flattened contours.
 
 The default drawing sheet uses title-block fields, project variables and four printed comments. A separate live CLI comparison matched the coordinates of all nine unresolved-variable markers across four boards. The probe reads legacy `.pro` text variables when the modern project is absent, eliminating a false positive on issue4257. The engine also supports sheet error and warning assertions in unit tests.
 
-| Rule | KiCad | Matched | Missed | Extra |
-| --- | ---: | ---: | ---: | ---: |
-| `clearance` | 4754 | 4751 | 3 | 1 |
-| `unconnected_items` | 2611 | 2567 | 44 | 1 |
-| `lib_footprint_issues` | 1699 | 1699 | 0 | 0 |
-| `silk_over_copper` | 1412 | 1396 | 16 | 3 |
-| `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 |
-| `line_width` | 671 | 671 | 0 | 0 |
-| `items_not_allowed` | 265 | 265 | 0 | 0 |
-| `diff_pair_gap_out_of_range` | 143 | 143 | 0 | 0 |
-| `creepage` | 86 | 79 | 7 | 12 |
-| `malformed_courtyard` | 36 | 36 | 0 | 0 |
-| `connection_width` | 18 | 18 | 0 | 0 |
-| `skew_out_of_range` | 10 | 10 | 0 | 0 |
-| `unresolved_variable` | 9 | 9 | 0 | 0 |
-| `copper_sliver` | 7 | 6 | 1 | 4 |
+| Rule | KiCad | Matched | Missed | Extra | Capped boards | Grade or exclusion differences |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `clearance` | 4791 | 4791 | 0 | 0 | 7 | 0 |
+| `unconnected_items` | 2638 | 2638 | 0 | 0 | 4 | 0 |
+| `hole_clearance` | 2294 | 2294 | 0 | 0 | 5 | 0 |
+| `lib_footprint_issues` | 1699 | 1699 | 0 | 0 | 1 | 0 |
+| `silk_over_copper` | 1412 | 1412 | 0 | 0 | 4 | 0 |
+| `lib_footprint_mismatch` | 1165 | 1165 | 0 | 0 | 0 | 0 |
+| `silk_overlap` | 1065 | 1065 | 0 | 0 | 3 | 0 |
+| `solder_mask_bridge` | 897 | 897 | 0 | 0 | 3 | 0 |
+| `line_width` | 671 | 671 | 0 | 0 | 2 | 0 |
+| `shorting_items` | 633 | 633 | 0 | 0 | 2 | 0 |
+| `silk_edge_clearance` | 468 | 468 | 0 | 0 | 1 | 0 |
+| `annular_width` | 363 | 363 | 0 | 0 | 1 | 0 |
+| `copper_edge_clearance` | 362 | 362 | 0 | 0 | 0 | 0 |
+| `items_not_allowed` | 265 | 265 | 0 | 0 | 1 | 0 |
+| `copper_outside_board` | 212 | 212 | 0 | 0 | 0 | 0 |
+| `courtyards_overlap` | 146 | 146 | 0 | 0 | 0 | 0 |
+| `diff_pair_gap_out_of_range` | 143 | 143 | 0 | 0 | 0 | 0 |
+| `invalid_outline` | 109 | 109 | 0 | 0 | 0 | 0 |
+| `starved_thermal` | 95 | 95 | 0 | 0 | 0 | 0 |
+| `creepage` | 86 | 86 | 0 | 0 | 0 | 0 |
+| `malformed_courtyard` | 36 | 36 | 0 | 0 | 0 | 0 |
+| `connection_width` | 18 | 18 | 0 | 0 | 0 | 0 |
+| `unresolved_variable` | 10 | 10 | 0 | 0 | 0 | 0 |
+| `skew_out_of_range` | 10 | 10 | 0 | 0 | 0 | 0 |
+| `copper_sliver` | 7 | 7 | 0 | 0 | 0 | 0 |
 
-With `--strict-ratsnest`, 2,567 of 2,611 reported open connections matched by unordered endpoint UUID pair. Four matched pairs differed in severity or exclusion. Without the flag all 2,611 matched by count under the cap rules. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
+At `474167e` with `--strict-ratsnest`, all 2,638 reported open connections matched by unordered endpoint UUID pair, severity and exclusion. On `vme-wren`, the two candidate P1V8 connections round to the same length. The empty-circle test removes the edge that KiCad's triangulation excludes. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
 
 Incremental tests compare retained findings plus a partial check with a full check after each edit. At `1a8ebb6`, `PROBE BOARD 5` produced zero differences across 1,537 moves on 370 boards with eligible items. `PROBE BOARD 3 splice` removes up to three sampled tracks, arcs or vias separately and restores each in place. At `1a8ebb6`, 659 deletions and 659 restorations across 244 routed boards produced zero differences. The incremental probe compares engine findings before external library checks. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
 
@@ -268,7 +291,18 @@ Single sequential runs of `PROBE BOARD 5` at `1a8ebb6`, in milliseconds. Prepara
 | Quad Power Profiler | 40k | 4 | 17.30 | 28.61 | 140.75 |
 | FM1 main | 7.9k | 4 | 2.71 | 5.33 | 6.97 |
 
-The sub-10 ms target remains unmet on the larger boards. The partial check still computes the ratsnest across all open nets. The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, merged or rounded sliver boundaries, creepage near overlapping conductors and curved openings, uncached or multi-contour TrueType glyphs, custom drawing sheets and schematic parity. Library checks depend on the supplied tables and library paths.
+At `a944169`, 1,536 moves and 659 delete/restore pairs across 377 boards matched full checks. The partial check uses prior net names and fresh contacts. When prior nets are unknown it rechecks every open net. A single translated route can supply its previous bounds in `Change.area` and set `translation_only` to avoid checking unrelated copper between the old and new positions.
+
+| Board | Moves | Worst partial (ms) | Last preparation (ms) | Last full check (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| VCU118 | 5 | 2.11 | 307.96 | 401.83 |
+| Quad Power Profiler | 4 | 2.46 | 30.36 | 67.73 |
+
+At `7530fcc`, keep one `pcbnew.drc.DrcCache.new()` per open document. Use `dispatch_cached(mut cache, op, input)` for JSON or `dispatch_live(mut cache, op, options, text)` for a borrowed document. Unchanged board text, project, rules and path reuse prepared state. An unchanged check scope also reuses formatted findings. Each call evaluates companion data, library inputs and subscriber revisions separately. Changed boards reuse unchanged fill tips but still rebuild spatial indexes. End-to-end edits remain above the 10 ms target. IPC and FFI callers must retain the cache to benefit.
+
+`PROBE BOARD stream` compared whole and dirty replies byte for byte against fresh dispatch. Each board used one preparation, five state hits and four report hits. Repeated live whole-board requests took 0.23 ms on FCC, 0.43 ms on FM1, 3.23 ms on QPP and 324 ms on VCU118 with the entire uncapped result returned. A repeated dirty request on VCU118 took 12.6 ms. These single runs used an empty subscriber revision map.
+
+The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, slivers formed by arbitrary combinations of rounded copper, uncached or multi-contour TrueType glyphs and custom drawing sheets. Schematic parity has a separate engine in `pcbnew.drc_parity`. The board-only corpus above excludes that comparison. Library checks depend on the supplied tables and library paths.
 
 ### ERC against `kicad-cli sch erc` (87de17c, fab07da)
 
@@ -286,3 +320,17 @@ Implemented features (`blood check` OK; 18/18 `erc_tests.blood` native tests pas
 - Real incremental ERC caching (`ErcCache`, `run_erc_cached`, `dispatch_cached` in `erc_dispatch.blood`) caching parsed+repaired `Screen`s by content hash, `.kicad_pro` settings, and full-run signatures across edits.
 
 `pkg/kicad_ffi/erc_abi_test.py` runs `SchRunErc` and `StreamIncrementalErc` through `kb_engine_dispatch`. Wiring `ErcCache` into the retained FFI handle remains a Wing 2 integration step.
+
+### Backplane Fork Pure-Blood Engines (Wing 1)
+
+| Engine | Module(s) | Commit(s) | Verification |
+| --- | --- | --- | --- |
+| Symbol & Footprint Libraries | `pkg/eeschema/src/{library,symbol_format}.blood`, `pkg/pcbnew/src/footprint_library.blood` | `4ee9913` | 722/722 randomized live 17.4 `api-server` replies & files identical; 6,268/6,268 stock + 4,606/4,607 project symbols match |
+| Schematic Workflow (`sch-workflow`) | `pkg/eeschema/src/workflow.blood` | `e9d06c4`, `ef35c62` | Live 17.4 `api-server`: Annotate 489/490 real projects, Place 200/200, Update 300/300, ERC rules 240/240, Sheet pins 120/120; 10/10 native |
+| Rules Merge, Structure & Rigid-Flex | `pkg/pcbnew/src/{rules_merge,structure,rigid_flex,flex_drc,drc_flex}.blood` | `1c96cb4` | `flex_drc` live 17.4: 1,620 runs, 54,462/54,463 violations (0 extra); integrated into `PcbRunDrc` (`6/6` rigid-flex fixture IDs/severities) |
+| 3D Assembly & Multi-Board | `pkg/pcbnew/src/{assembly,multiboard}.blood` | `4c037ba` | `blood check` ok; 10/10 native + 10/10 VM (`assembly.*` 5 ops + `multiboard.*` 4 ops incl. `ApplyMultiBoardEco`) |
+| Routing Plan (`plan.proto`) | `pkg/pcbnew/src/plan.blood` | `9f8205a` | `blood check` ok; 6/6 native + 6/6 VM (`plan.*` 8 ops; wired to live IPC/C ABI in W2 `d269c11`, `f2f91bc`, `a574d21`) |
+| OpenEMS Merged `copper-json` | `pkg/pcbnew/openems.blood` | `5bad090` | Live `kicad-cli pcb export copper-json` across FCC/FM1/QPP: 35/35 stackup slabs, 3,840/3,840 vias, 3,234/3,234 net-layer buckets, 0.000%–0.033% merged area diff |
+| `sch.export_netlist` Parity | `pkg/eeschema/netlist.blood`, `src/schematic.blood` | `157d69c` | Multi-unit `tstamps`, `"${name}_${num}"` `pinfunction` (2,529/2,529 pins on QPP/FM1/FCC), `(fields ...)` & valueless flags; 19/19 native |
+| `contacts()` Strict Overlap (`!rim`) | `pkg/pcbnew/src/drc.blood` | `a26d720` | Confirmed by W2 `opus-2`: QPP single-segment repro + all 8 random cuts + seed 7 (`34 = 34`) match `kicad-cli` identically |
+| `sim-run` (ngspice) & `replicate-layout` | `pkg/eeschema/src/sim_*.blood`, `pkg/pcbnew/src/{replicate,topo_match,turn}.blood` | In Progress | Actively owned by `opus-1` (ngspice) and `opus-2` (`replicate-layout`) |

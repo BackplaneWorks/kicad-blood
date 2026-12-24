@@ -49,7 +49,7 @@ fn onto(p: XY, a: XY, b: XY) -> XY {
 }
 
 impl Doc {
-    fn mask(&self, layer: &str) -> R<u64> {
+    pub(super) fn mask(&self, layer: &str) -> R<u64> {
         let l = self.layers.iter().find(|l| l.copper && l.name == layer).ok_or("Tracks run on copper layers")?;
         if (0..64).contains(&l.id) { Ok(1 << l.id) } else { Err("Unknown copper layer".into()) }
     }
@@ -58,7 +58,16 @@ impl Doc {
     }
 
     /// Where a track would join copper at `at`: the middle of a pad or via, or the end of a track.
-    fn joint(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
+    /// What is right under `at` goes before what is only near.
+    pub(super) fn joint(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
+        for near in [0., 0.25, 0.5] {
+            if let Some(found) = self.joint_within(at, layer, reach * near, net)? {
+                return Ok(Some(found));
+            }
+        }
+        self.joint_within(at, layer, reach, net)
+    }
+    fn joint_within(&mut self, at: XY, layer: Option<&str>, reach: f64, net: Option<&str>) -> R<Option<(String, XY, i32)>> {
         let layers: Vec<i32> =
             self.layers.iter().filter(|l| l.copper && layer.is_none_or(|n| n == l.name)).map(|l| l.id).collect();
         let (x, y, r) = (units(at[0])?, units(at[1])?, units(reach)?);
@@ -106,31 +115,42 @@ impl Doc {
         } else {
             self.layers.iter().find(|l| l.id == on && l.copper).map_or_else(|| layer.to_owned(), |l| l.name.clone())
         };
+        let mut start = Start { net, at, layer, ..Start::default() };
+        let class = self.load_rules(path, &start.net)?;
+        let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
+        start.width = size("track_width_nm");
+        start.via_size = size("via_diameter_nm");
+        start.via_drill = size("via_drill_nm");
+        Ok(start)
+    }
+    /// Read the project's rules afresh. Gives the class of `net`, or null without a project.
+    pub(super) fn load_rules(&mut self, path: &std::path::Path, net: &str) -> R<Value> {
         let beside = |e| std::fs::read_to_string(path.with_extension(e)).unwrap_or_default();
         let mut rules = Rules { project: beside("kicad_pro"), dru: beside("kicad_dru"), clearance: 0.2, ..Rules::default() };
-        let mut start = Start { net, at, layer, ..Start::default() };
+        let mut class = Value::Null;
         if !rules.project.is_empty() {
-            let class = dispatch(
-                "pcb.query_netclass",
-                &json!({ "project": path.with_extension("kicad_pro"), "net": start.net }),
-            )?;
-            let size = |k: &str| class[k].as_i64().filter(|&v| v > 0).map(mm);
-            start.width = size("track_width_nm");
-            start.via_size = size("via_diameter_nm");
-            start.via_drill = size("via_drill_nm");
-            rules.clearance = size("clearance_nm").unwrap_or(rules.clearance);
+            class = dispatch("pcb.query_netclass", &json!({ "project": path.with_extension("kicad_pro"), "net": net }))?;
+            rules.clearance = class["clearance_nm"].as_i64().filter(|&v| v > 0).map_or(rules.clearance, mm);
         }
         self.rules = rules;
-        Ok(start)
+        Ok(class)
     }
 
     fn ask_route(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool) -> R<Value> {
+        self.ask_route_within(op, net, path, drill, shove, None)
+    }
+    /// `room` widens the search for a way round: how far aside, in mm, and how many steps.
+    fn ask_route_within(&mut self, op: &str, net: &str, path: &[Value], drill: f64, shove: bool, room: Option<(f64, u32)>) -> R<Value> {
         let rules = self.rules.clone();
         let ruled = !rules.project.is_empty() && !rules.refused;
         let gap = if ruled { 0 } else { units(rules.clearance)? };
         let mut input = json!({
             "net": net, "path": path, "copper": gap, "edge": gap, "hole": gap, "cached_pours": false, "shove": shove,
         });
+        if let Some((aside, steps)) = room {
+            input["margin"] = json!(units(aside)?);
+            input["budget"] = json!(steps);
+        }
         if ruled {
             input["project"] = json!(rules.project);
             input["rules"] = json!(rules.dru);
@@ -147,12 +167,12 @@ impl Doc {
             Err(_) if shove && (rules.proven || !ruled) => Ok(Value::Null),
             Err(_) if ruled && !rules.proven => {
                 self.rules.refused = true;
-                self.ask_route(op, net, path, drill, shove)
+                self.ask_route_within(op, net, path, drill, shove, room)
             }
             Err(e) => Err(e),
         }
     }
-    fn legs(&self, points: &[XY], width: f64, mask: u64) -> R<Vec<Value>> {
+    pub(super) fn legs(&self, points: &[XY], width: f64, mask: u64) -> R<Vec<Value>> {
         points
             .windows(2)
             .map(|p| {
@@ -160,8 +180,14 @@ impl Doc {
             })
             .collect()
     }
-    fn clear(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
+    pub(super) fn clear(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
         Ok(path.is_empty() || self.ask_route("route.board_hits", net, path, drill, false)?.as_array().is_some_and(|a| a.is_empty()))
+    }
+
+    /// Round what is in the way of the straight run in `whole`, as the corners after its start.
+    pub(super) fn walk(&mut self, net: &str, whole: &[Value], drill: f64, room: Option<(f64, u32)>) -> R<Option<Vec<XY>>> {
+        let found = self.ask_route_within("route.board_walk", net, whole, drill, false, room)?;
+        Ok(found.as_array().and_then(|a| a.iter().map(|s| point_of(&s["b"])).collect()))
     }
 
     /// The way from `from` to `to`, or onto copper of its own net within `reach` of `raw`.
@@ -192,9 +218,7 @@ impl Doc {
             Way::Free => {}
             Way::Walk => {
                 let whole = self.legs(&[from, to], sizes.width, mask)?;
-                let found = self.ask_route("route.board_walk", net, &whole, sizes.drill, false)?;
-                let points: Option<Vec<XY>> =
-                    found.as_array().and_then(|a| a.iter().map(|s| point_of(&s["b"])).collect());
+                let points = self.walk(net, &whole, sizes.drill, None)?;
                 if let Some(points) = points.filter(|p| p.last().is_some_and(|l| away(*l, to) < 2e-6)) {
                     return Ok(lead(points, true, vec![]));
                 }

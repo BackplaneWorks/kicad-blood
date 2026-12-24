@@ -344,7 +344,29 @@ impl Render for Viewer3dView {
                 );
             }
         }
-        if self.ready {
+        if self.ready && self.studio.as_ref().is_some_and(Studio::standalone) {
+            use crate::ui::icons::{Icon, icon};
+            root = root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        icon(Icon::View3d)
+                            .size(px(32.))
+                            .text_color(self.theme.accent()),
+                    )
+                    .child("SexyRendr is open in a separate window")
+                    .child(
+                        div()
+                            .text_color(self.theme.dim())
+                            .child("Use the toolbar here or adjust the camera in the 3D window."),
+                    ),
+            );
+        } else if self.ready {
             root = root.child(
                 canvas(
                     |_, _, _| {},

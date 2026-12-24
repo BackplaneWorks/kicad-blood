@@ -40,8 +40,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
+        if args.len() == 3 && args[2] == "profile" { return drc_probe.dirty.compare(args[0], args[1], true) }
         if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
-        if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1]) }
+        if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1], false) }
         let base: view str = args[0][0..args[0].len() - 10]
         let text = std.sys.Fs.read_text(args[0]) ?? ""
         let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
@@ -53,6 +55,7 @@ pub fn main() -> u8 {
         let s = pcbnew.drc.prepare(mut b, project, dru)
         let t2 = std.sys.Clock.now()
         let r = pcbnew.drc.check(s, b, .None)
+        pcbnew.drc.check_structure(mut r, b, text, args[0], .None)
         let root = std.os.env("KICAD_SHARE") ?? "/usr/share/kicad"
         let table = std.os.env("KICAD_FP_TABLE") ?? ""
         pcbnew.drc.library_check(mut r, b, s, args[0], root, table, Map.new())
@@ -109,9 +112,10 @@ priv fn nudge(mut b: pcbnew.board.Board, i: u64, d: pcbnew.geom.P) {
 }
 
 /// Moves sample items one after another. After each move, the violations that are not
-/// stale plus the partial check must equal a check of the whole moved board. Prints the
-/// differences, then `#box count slowest_ns total_ns` and `#full ns prepare ns`.
-pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+/// stale plus the partial check must equal a check of the whole moved board.
+/// In profile mode, report scheduling and each serial job in ns instead of comparing
+/// results. The normal mode prints differences, then `#box count slowest_ns total_ns` and `#full ns prepare ns`.
+pub fn compare(path: str, count: str, profile: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let base: view str = path[0..path.len() - 10]
     let samples = std.num.parse_u64(count) ?? 20
     let text = std.sys.Fs.read_text(path) ?? ""
@@ -140,16 +144,29 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
         let t0 = std.sys.Clock.now()
         let now = pcbnew.drc.prepare(mut b, project, dru)
         let t1 = std.sys.Clock.now()
-        let full = pcbnew.drc.check(now, b, .None).found
+        let full: Vec<pcbnew.drc.Violation> = if profile { [] } else { pcbnew.drc.check(now, b, .None).found }
         let t2 = std.sys.Clock.now()
-        let part = pcbnew.drc.check(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) })).found
+        let change: Option<pcbnew.drc.Change> = .Some(pcbnew.drc.Change { items: [k], area, translation_only: true, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) })
+        if profile {
+            let plan = pcbnew.drc.schedule(now, b, change)
+            out.push_str("schedule $k ${b.items[k].kind} ${std.sys.Clock.now() - t2}\n")
+            for j in plan.jobs {
+                let begin = std.sys.Clock.now()
+                let reports = pcbnew.drc.execute(plan, now, b, j)
+                let elapsed = std.sys.Clock.now() - begin
+                out.push_str("job ${j.part} $elapsed ${reports.len()}\n")
+            }
+            boxes += 1
+            continue
+        }
+        let part = pcbnew.drc.check(now, b, change).found
         let d = std.sys.Clock.now() - t2
         prep_time = t1 - t0
         full_time = t2 - t1
         boxes += 1
         sum = sum + d
         if d > slow { slow = d }
-        let run = pcbnew.drc.affected(now, b, .Some(pcbnew.drc.Change { items: [k], area, prior_nets: .Some([b.nets[b.items[k].net].name.clone()]) }))
+        let run = pcbnew.drc.affected(now, b, change)
         let want: Vec<str> = []
         for v in full { want.push(line(b, v)) }
         let got: Vec<str> = []
@@ -173,7 +190,7 @@ pub fn compare(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Task
         }
         old = full
     }
-    out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n")
+    if !profile { out.push_str("#box $boxes slowest $slow total $sum\n#full $full_time prepare $prep_time items $n\n") }
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     0
 }
@@ -259,4 +276,30 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
     out.push_str("#delete $n add $n differences $errors\n")
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     if errors == 0 { 0 } else { 1 }
+}
+
+/// PROBE BOARD stream checks a cold snapshot, repeated stream and a
+/// changed scope against fresh dispatch. Durations include input reads.
+pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cache = pcbnew.drc.DrcCache.new()
+    let op = "StreamIncrementalDrc"
+    let text = std.sys.Fs.read_text(path) ?? return 4
+    let out = std.bytes.Bytes.new()
+    for extra in ["", ",\"dirty_bbox_nm\":{\"min_x\":0,\"min_y\":0,\"max_x\":1000000,\"max_y\":1000000}"] {
+        let input = "{\"path\":${std.json.encode(path)}$extra}"
+        let start = std.sys.Clock.now()
+        let first = pcbnew.drc.dispatch_cached(mut cache, op, input) catch { std.json.Bad { .. } => { return 4 } }
+        let middle = std.sys.Clock.now()
+        let again = pcbnew.drc.dispatch_cached(mut cache, op, input) catch { std.json.Bad { .. } => { return 4 } }
+        let end = std.sys.Clock.now()
+        let options = std.json.Value.parse(input) catch { std.json.Bad { .. } => { return 4 } }
+        let live_start = std.sys.Clock.now()
+        let live = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+        let live_end = std.sys.Clock.now()
+        let fresh = pcbnew.drc.dispatch(op, input) catch { std.json.Bad { .. } => { return 4 } }
+        if first != live || first != again || first != fresh || !(first ?? "").starts_with("{\"ok\":true") { return 1 }
+        out.push_str("#stream first_ns ${middle - start} repeat_ns ${end - middle} live_ns ${live_end - live_start} preparations ${cache.preparations} state_hits ${cache.state_hits} report_hits ${cache.report_hits}\n")
+    }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    if cache.preparations == 1 && cache.state_hits == 5 && cache.report_hits == 4 { 0 } else { 1 }
 }

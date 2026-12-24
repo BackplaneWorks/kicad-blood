@@ -6,8 +6,40 @@ struct AirNode { pos: pcbnew.geom.P, item: u64, group: u64, rank: u64 = 0 }
 @derive(Copy)
 struct AirEdge { a: u64, z: u64, length: i64 }
 
-priv fn earlier_edge(x: AirEdge, y: AirEdge) -> bool {
-    x.length < y.length || (x.length == y.length && (x.a < y.a || (x.a == y.a && x.z < y.z)))
+// KiCad only sorts edges of the Delaunay triangulation. Centres of
+// empty circles through p and q lie on their perpendicular bisector.
+// Each other anchor bounds that interval on one side, or blocks the
+// entire edge if it lies strictly between p and q.
+priv fn air_eligible(nodes: [AirNode], edge: AirEdge) -> bool {
+    let p = nodes[edge.a].pos
+    let q = nodes[edge.z].pos
+    let dx = (q.x-p.x).to_f64()
+    let dy = (q.y-p.y).to_f64()
+    let lo = -pcbnew.geom.FAR
+    let hi = pcbnew.geom.FAR
+    for node in nodes {
+        let x = (node.pos.x-p.x).to_f64()
+        let y = (node.pos.y-p.y).to_f64()
+        let side = dx*y - dy*x
+        let dot = x*(x-dx) + y*(y-dy)
+        if side > 0.0 { hi = std.f64.min(hi,dot/side) }
+        else if side < 0.0 { lo = std.f64.max(lo,dot/side) }
+        else if dot < 0.0 { return false }
+        if lo > hi { return false }
+    }
+    true
+}
+
+priv fn earlier_edge(nodes: [AirNode], x: AirEdge, y: AirEdge) -> bool {
+    if x.length != y.length { return x.length < y.length }
+    let before = x.a < y.a || (x.a == y.a && x.z < y.z)
+    // Only a longer edge rounded onto the same integer weight can
+    // displace a true minimum by winning the coordinate tie-break.
+    let first = if before { x } else { y }
+    let other = if before { y } else { x }
+    if pcbnew.geom.norm(nodes[first.a].pos,nodes[first.z].pos) > pcbnew.geom.norm(nodes[other.a].pos,nodes[other.z].pos)
+        && !air_eligible(nodes,first) { return !before }
+    before
 }
 
 // Boruvka over the connected components of a single net. Sort anchors once
@@ -23,6 +55,32 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
     for i in 0..nodes.len() {
         next.push(i + 1)
         prev.push(i)
+    }
+    // KiCad chains coincident anchors by cluster, preserving the first
+    // appearance of each cluster. Connect its last anchor to the first
+    // of the next cluster, even when those anchors have disjoint layers.
+    let start: u64 = 0
+    while start < nodes.len() {
+        let end = start + 1
+        while end < nodes.len() && nodes[end].pos == nodes[start].pos { end += 1 }
+        if end > start + 1 {
+            let order: Vec<u64> = []
+            let last: Map<u64,u64> = Map.new()
+            for i in start..end {
+                let g = nodes[i].group
+                if !last.contains(g) { order.push(i) }
+                last.insert(g,i)
+            }
+            for k in 1..order.len() {
+                let prev_group = nodes[order[k-1]].group
+                let a = seek(mut parent, prev_group)
+                let z = seek(mut parent, nodes[order[k]].group)
+                if a == z { continue }
+                parent[std.num.max(a,z)] = std.num.min(a,z)
+                tree.push(AirEdge { a: last.get(prev_group) ?? order[k-1], z: order[k], length: 0 })
+            }
+        }
+        start = end
     }
     while tree.len() + 1 < groups {
         let best: Vec<AirEdge> = []
@@ -51,8 +109,8 @@ priv fn air_tree(mut nodes: Vec<AirNode>, groups: u64) -> Vec<AirEdge> {
                         continue
                     }
                     if (p.y - q.y).abs() <= best[g].length {
-                        let edge = AirEdge { a: std.num.min(i, j), z: std.num.max(i, j), length: pcbnew.geom.norm(p, q).to_i64() }
-                        if earlier_edge(edge, best[g]) { best[g] = edge }
+                        let edge = AirEdge { a: std.num.min(i, j), z: std.num.max(i, j), length: pcbnew.geom.round(pcbnew.geom.norm(p, q)) }
+                        if earlier_edge(nodes, edge, best[g]) { best[g] = edge }
                     }
                     if right { cursor += 1 } else { cursor -= 1 }
                 }
@@ -84,10 +142,10 @@ priv fn ratsnest(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Bo
 
 priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net: u64) {
     if s.members[net].len() < 2 { return }
-    let first = s.links.root[s.members[net][0]]
+    let first = air_group(s,s.members[net][0])
     let open = false
     for i in s.members[net] {
-        if s.links.root[i] != first { open = true
+        if air_group(s,i) != first { open = true
             break }
     }
     if !open { return }
@@ -96,7 +154,7 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
     let size: u64 = 0
     for i in s.members[net] {
         let it = b.items[i]
-        let root = s.links.root[i]
+        let root = air_group(s,i)
         let group = ids.get(root) ?? size
         if group == size {
             ids.insert(root, group)
@@ -116,8 +174,20 @@ priv fn net_edges(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, net:
         if !air_contact(s, b, a) { z = zone_target(s, b, a, z) }
         else if !air_contact(s, b, z) { a = zone_target(s, b, z, a) }
         else { zone_pair(s, b, mut a, mut z) }
-        add(mut log, b, s, both("unconnected_items", a.item, z.item, a.pos, 64))
+        add(mut log, b, s, air_marker(b, a, z))
     }
+}
+
+// The spanning tree gives an undirected edge. KiCad's serialized
+// exclusion records the directed source anchor chosen by its triangulation.
+// Restore that orientation only for an exact ID and position match.
+priv fn air_marker(b: pcbnew.board.Board, a: AirNode, z: AirNode) -> Violation {
+    let forward = both("unconnected_items", a.item, z.item, a.pos, 64)
+    if !b.setup.exclusions.is_empty() && !excluded(b, forward) {
+        let reverse = both("unconnected_items", z.item, a.item, z.pos, 64)
+        if excluded(b, reverse) { return reverse }
+    }
+    forward
 }
 
 // KiCad optimizes a selected edge against the fills touching its
@@ -199,5 +269,104 @@ priv fn zone_pair(s: State, b: pcbnew.board.Board, mut a: AirNode, mut z: AirNod
             z.item = g.item
             a.pos = h.at
         }
+    }
+}
+
+// Build the connectivity view used by the ratsnest without changing
+// authored nets. Zone contacts do not propagate net assignments.
+priv fn air_nets(mut s: State, b: pcbnew.board.Board) -> Vec<u64> {
+    let n = b.items.len()
+    let mixed = false
+    for i in 0..n {
+        for j in s.links.near[i] {
+            if j < n && b.items[i].net != b.items[j].net { mixed = true
+                break }
+        }
+        if mixed { break }
+    }
+    if !mixed { return [] }
+    let parent: Vec<u64> = []
+    let origin: Vec<u64> = []
+    let nets: Vec<u64> = []
+    for i in 0..n {
+        parent.push(i)
+        origin.push(0)
+        nets.push(b.items[i].net)
+    }
+    for i in 0..n {
+        for j in s.links.near[i] {
+            if j <= i || j >= n { continue }
+            let a = seek(mut parent,i)
+            let z = seek(mut parent,j)
+            parent[std.num.max(a,z)] = std.num.min(a,z)
+        }
+    }
+    for i in 0..n {
+        let g = seek(mut parent,i)
+        parent[i] = g
+        if b.items[i].kind != .Pad || nets[i] == 0 { continue }
+        if origin[g] == 0 { origin[g] = nets[i] }
+        else if origin[g] != nets[i] { origin[g] = NONE }
+    }
+    let changed = false
+    for i in 0..n {
+        let net = origin[parent[i]]
+        if net != 0 && net != NONE && net != nets[i] && loose(b,i) {
+            nets[i] = net
+            changed = true
+        }
+    }
+    if !changed { return [] }
+    for f in s.fills { nets.push(b.items[f.item].net) }
+    for i in n..nets.len() { parent.push(i) }
+    for i in 0..n { parent[i] = i }
+    for i in 0..nets.len() {
+        for j in s.links.near[i] {
+            if j <= i || nets[i] != nets[j] { continue }
+            let a = seek(mut parent,i)
+            let z = seek(mut parent,j)
+            parent[std.num.max(a,z)] = std.num.min(a,z)
+        }
+    }
+    for i in 0..n { let root = seek(mut parent,i)
+        parent[i] = root }
+    s.air_root = move parent
+    nets
+}
+
+priv fn air_group(s: State, i: u64) -> u64 {
+    if s.air_root.is_empty() { s.links.root[i] } else { s.air_root[i] }
+}
+
+priv fn air_net(s: State, b: pcbnew.board.Board, i: u64) -> u64 {
+    if s.air_net.is_empty() { b.items[i].net } else { s.air_net[i] }
+}
+
+// A removed contact can invalidate the surviving side even after its
+// last link to the edited net disappears. For a single translated route,
+// the contact graph already gives the exact new neighbors. Inspect the
+// old bounds separately so the swept rectangle cannot pick up remote
+// planes or tracks on other layers.
+priv fn refresh_air_nets(mut run: Run, s: State, b: pcbnew.board.Board, c: Change, area: pcbnew.geom.Box2) {
+    let box = area
+    let mask = pcbnew.board.ALL_CU
+    if c.translation_only && c.items.len() == 1 {
+        let i = c.items[0]
+        if b.items[i].kind is .Track | .Arc | .Via {
+            box = c.area
+            mask = reach(b,i)
+            let net = air_net(s,b,i)
+            if net != 0 { run.air.insert(net,true) }
+            for j in s.links.near[i] {
+                if j >= b.items.len() { continue }
+                let other = air_net(s,b,j)
+                if other != 0 { run.air.insert(other,true) }
+            }
+        }
+    }
+    for j in pcbnew.boxes.query(s.whole, box) {
+        if !conductive(b,j) || reach(b,j) & mask == 0 { continue }
+        let net = air_net(s,b,j)
+        if net != 0 { run.air.insert(net,true) }
     }
 }

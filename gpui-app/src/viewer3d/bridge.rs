@@ -62,13 +62,49 @@ impl SexcrandrBridge {
             "Place backplane-sexcrandr and its support folders beside the app, then retry. For a custom installation, set BACKPLANE_SEXCRANDR to the executable’s absolute path and restart the app.",
         )?;
         let mut cmd = Command::new(bin);
+        no_console(&mut cmd);
         cmd.env(
             "SEXCRANDR_ASSETS_DIR",
             bin.with_file_name("sexcrandr-assets"),
         )
         .env_remove("BACKPLANE_SEXCRANDR_EMBED")
-        .env_remove("BACKPLANE_STUDIO_LIVE");
+        .env_remove("BACKPLANE_STUDIO_LIVE")
+        .env_remove("BACKPLANE_STUDIO_COPY");
         Ok(cmd)
+    }
+}
+
+// Prefer the host's Blood CLI or the companion beside the renderer. A
+// configured Blood exporter must never delegate to a classic KiCad install.
+fn blood_exporter(renderer: &Path) -> Result<Option<PathBuf>> {
+    let name = format!("blood-kicad-cli{}", env::consts::EXE_SUFFIX);
+    if let Some(path) = env::var_os("KICAD_BLOOD_CLI") {
+        let path = std::path::absolute(path)?;
+        ensure!(path.is_file(), "Missing Blood exporter {}", path.display());
+        return Ok(Some(path));
+    }
+    Ok(env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name(&name))
+        .into_iter()
+        .chain([renderer.with_file_name(name)])
+        .find(|p| p.is_file()))
+}
+
+fn configure_exporter(cmd: &mut Command, cli: &Path) {
+    cmd.env_remove("BLOOD_KICAD_BRIDGE")
+        .env("BACKPLANE_KICAD_CLI", cli)
+        .env("KICAD_CLI", cli)
+        .arg("--kicad-cli")
+        .arg(cli);
+}
+
+// CREATE_NO_WINDOW suppresses the spawned process's console, not its SDL window.
+fn no_console(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        _cmd.creation_flags(0x08000000);
     }
 }
 
@@ -84,6 +120,7 @@ pub(super) struct Scene {
 struct CachedScene {
     source: PathBuf,
     helper: PathBuf,
+    exporter: Option<PathBuf>,
     text: Arc<str>,
     info: Value,
 }
@@ -204,6 +241,7 @@ impl Scene {
         if !saved {
             fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
         }
+        let exporter = blood_exporter(Path::new(&bin))?;
         let cached = SCENES
             .lock()
             .ok()
@@ -212,6 +250,7 @@ impl Scene {
             saved
                 && entry.source == source
                 && entry.helper == helper
+                && entry.exporter == exporter
                 && entry.text == board.text
                 && entry.valid()
         });
@@ -247,13 +286,16 @@ impl Scene {
             } else {
                 Command::new("python3")
             };
+            no_console(&mut cmd);
             cmd.current_dir(dir.path())
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .arg(&helper)
                 .arg("prepare")
                 .arg("--pcb")
                 .arg(&pcb);
-            if let Some(cli) = env::var_os("KICAD_CLI") {
+            if let Some(cli) = exporter.as_deref() {
+                configure_exporter(&mut cmd, cli);
+            } else if let Some(cli) = env::var_os("KICAD_CLI") {
                 cmd.arg("--kicad-cli").arg(cli);
             }
             use std::{
@@ -317,6 +359,7 @@ impl Scene {
                     Arc::new(CachedScene {
                         source,
                         helper,
+                        exporter,
                         text: board.text.clone(),
                         info,
                     }),
@@ -537,6 +580,26 @@ pub fn capture_3d_png(
 mod tests {
     use super::*;
     #[test]
+    fn blood_exporter_overrides_helper_discovery_without_classic_bridge() {
+        let path = Path::new("tools with spaces/blood-kicad-cli");
+        let mut cmd = Command::new("python");
+        cmd.env("BACKPLANE_KICAD_CLI", "classic")
+            .env("BLOOD_KICAD_BRIDGE", "classic");
+        configure_exporter(&mut cmd, path);
+        for name in ["BACKPLANE_KICAD_CLI", "KICAD_CLI"] {
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == name && value == Some(path.as_os_str()))
+            );
+        }
+        assert!(
+            !cmd.get_envs()
+                .any(|(key, value)| key == "BLOOD_KICAD_BRIDGE" && value.is_some())
+        );
+        assert_eq!(cmd.get_args().last(), Some(path.as_os_str()));
+    }
+
+    #[test]
     fn progress_distinguishes_cache_hits_and_diagnostics() {
         assert_eq!(
             stage("SEXCRANDR_STAGE:4/5:Loaded cached PCB scene..."),
@@ -559,6 +622,7 @@ mod tests {
                 Arc::new(CachedScene {
                     source: name.into(),
                     helper: "cli.py".into(),
+                    exporter: None,
                     text: "".into(),
                     info: Value::Null,
                 }),
@@ -600,6 +664,7 @@ mod tests {
         let cached = CachedScene {
             source: PathBuf::new(),
             helper: PathBuf::new(),
+            exporter: None,
             text: "board".into(),
             info: serde_json::json!({"scene_json":file,"inputs":{(model.to_str().unwrap()):null},"assets":["top.png"]}),
         };

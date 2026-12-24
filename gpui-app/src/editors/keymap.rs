@@ -33,6 +33,9 @@ pub enum Command {
     NoConnect,
     Text,
     Route,
+    RoutePair,
+    TuneLength,
+    TuneSkew,
     Via,
     Posture,
     Zone,
@@ -92,6 +95,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "t") if kind == Schematic => Text,
         (true, true, false, "t") if kind == Pcb => Text,
         (false, false, false, "x") if kind == Pcb => Route,
+        (false, false, false, "6") if kind == Pcb => RoutePair,
+        (false, false, false, "7") if kind == Pcb => TuneLength,
+        (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => Via,
         (true, true, false, "x") if kind == Pcb => Via,
         (false, _, false, "/") => Posture,
@@ -140,6 +146,7 @@ mod tests {
         assert_eq!(at(Kind::Pcb, "b"), Some(Command::FillZones));
         assert_eq!(at(Kind::Schematic, "x"), Some(Command::Flip));
         assert_eq!(at(Kind::Pcb, "x"), Some(Command::Route));
+        assert_eq!(at(Kind::Pcb, "6"), Some(Command::RoutePair));
         assert_eq!(at(Kind::Pcb, "w"), None);
         assert_eq!(command(Kind::Pcb, "z", false, true, false), Some(Command::Zone));
         assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));

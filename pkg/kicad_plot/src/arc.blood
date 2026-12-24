@@ -42,6 +42,67 @@ pub fn arc_center(a: PF, m: PF, b: PF) -> PF {
     c
 }
 
+/// A number held as the sum of two, for about 32 digits.
+priv struct Wide { hi: f64, lo: f64 }
+
+fn wide_sum(a: f64, b: f64) -> Wide {
+    let s = a + b
+    let t = s - a
+    Wide { hi: s, lo: (a - (s - t)) + (b - t) }
+}
+
+fn Wide.add(a: Wide, b: Wide) -> Wide {
+    let s = wide_sum(a.hi, b.hi)
+    wide_sum(s.hi, s.lo + (a.lo + b.lo))
+}
+
+fn Wide.mul(a: Wide, b: Wide) -> Wide {
+    let p = a.hi * b.hi
+    wide_sum(p, std.f64.fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi))
+}
+
+fn Wide.over(a: Wide, n: f64) -> Wide {
+    let q = a.hi / n
+    wide_sum(q, (std.f64.fma(-q, n, a.hi) + a.lo) / n)
+}
+
+/// atan2 to the last bit, as the C library KiCad uses has it: an arc of exactly half a turn is
+/// drawn as a small or a large one by that bit.
+fn atan2(y: f64, x: f64) -> f64 {
+    let a = std.f64.atan2(y, x)
+    // Sine and cosine of the first answer, from their series within an eighth of a turn.
+    let k = std.f64.floor(a / 1.5707963267948966 + 0.5)
+    let r = wide_sum(a, -k * 1.5707963267948966).add(Wide { hi: -k * 6.123233995736766e-17, lo: 0.0 })
+    let square = r.mul(r)
+    let s = r
+    let c = Wide { hi: 1.0, lo: 0.0 }
+    let st = s
+    let ct = c
+    for i in 1..14 {
+        let n = 2.0 * i.to_f64()
+        ct = ct.mul(square).over(-(n - 1.0) * n)
+        st = st.mul(square).over(-n * (n + 1.0))
+        c = c.add(ct)
+        s = s.add(st)
+    }
+    let minus_one = Wide { hi: -1.0, lo: 0.0 }
+    if k == 1.0 {
+        let t = s
+        s = c
+        c = t.mul(minus_one)
+    } else if k == -1.0 {
+        let t = s
+        s = c.mul(minus_one)
+        c = t
+    } else if k != 0.0 {
+        s = s.mul(minus_one)
+        c = c.mul(minus_one)
+    }
+    // What is left of the angle between that direction and the vector.
+    let off = Wide { hi: y, lo: 0.0 }.mul(c).add(Wide { hi: -x, lo: 0.0 }.mul(s))
+    a + off.hi / (x * c.hi + y * s.hi)
+}
+
 /// The direction of a vector in degrees, exact on the axes and diagonals.
 pub fn bearing(x: f64, y: f64) -> f64 {
     if x == 0.0 && y == 0.0 { return 0.0 }
@@ -49,7 +110,7 @@ pub fn bearing(x: f64, y: f64) -> f64 {
     if x == 0.0 { return if y >= 0.0 { 90.0 } else { -90.0 } }
     if x == y { return if x >= 0.0 { 45.0 } else { -135.0 } }
     if x == -y { return if x >= 0.0 { -45.0 } else { 135.0 } }
-    std.f64.atan2(y, x) * 180.0 / HALF_TURN
+    atan2(y, x) / RADIANS
 }
 
 pub fn real(p: P) -> PF { PF { x: p.x.to_f64(), y: p.y.to_f64() } }
@@ -62,8 +123,7 @@ pub fn arc_through(a: PF, m: PF, b: PF) -> (PF, f64, f64, f64) {
     let det = (b.x - a.x) * (m.y - a.y) - (b.y - a.y) * (m.x - a.x)
     let sweep = turn(to - from)
     if det > 0.0 && sweep > 0.0 { sweep -= 360.0 }
-    // The centre is handed on in whole units, the angles and radius are not.
-    (PF { x: c.x.to_i64().to_f64(), y: c.y.to_i64().to_f64() }, apart(a, c), from, sweep)
+    (c, apart(a, c), from, sweep)
 }
 
 /// The three points a schematic arc is plotted through once its centre is on the grid.
@@ -82,4 +142,33 @@ pub fn plotted_arc(a: P, m: P, b: P) -> (P, P, P) {
 test "a quarter arc keeps its centre and radius" {
     let (c, r, _, sweep) = arc_through(PF { x: 1000.0, y: 0.0 }, PF { x: 707.0, y: 707.0 }, PF { x: 0.0, y: 1000.0 })
     assert c.x == 0.0 && c.y == 0.0 && r == 1000.0 && std.f64.abs(sweep) == 90.0
+}
+
+test "angles are right to the last bit" {
+    assert atan2(-5185215.0, -5185214.0) == -2.356194393764319
+    assert atan2(-5185214.0, -5185215.0) == -2.3561945866203713
+    assert atan2(-1428687.0, 2030456.0) == -0.6131571459675774
+    assert atan2(7785187.0, -9026746.0) == 2.42991053965031
+    assert atan2(5623704.0, -1643179.0) == 1.8550708582233453
+    assert atan2(-8260093.0, -4736942.0) == -2.091482422039906
+    assert atan2(-6201438.0, 2475315.0) == -1.191021389889686
+    assert atan2(5739346.0, -1726388.0) == 1.8629857418481508
+    assert atan2(2776116.0, 8245587.0) == 0.3247586276846064
+    assert atan2(-6578306.0, 9258271.0) == -0.617760090649975
+    assert atan2(-1633849.0, -9559960.0) == -2.9723226378210414
+    assert atan2(-2727754.0, 3695277.0) == -0.6358888109895933
+    assert atan2(-622127.0, -3890554.0) == -2.983028025852106
+    assert atan2(3067348.0, -4644571.0) == 2.5579300778513363
+    assert atan2(-7586371.0, -5343738.0) == -2.1844602483380187
+    assert atan2(4926209.0, -5748679.0) == 2.4330897517462673
+    assert atan2(-5562733.0, -9940445.0) == -2.631404295461557
+    assert atan2(-9821720.0, -2971810.0) == -1.864614115584324
+    assert atan2(-2769651.0, -4434781.0) == -2.5833318378021852
+    assert atan2(-4413707.0, -292529.0) == -1.6369769308429594
+    assert atan2(524394.0, -3326381.0) == 2.9852324923877624
+    assert atan2(8093338.0, -3128739.0) == 1.9396822388994581
+    assert atan2(-3904211.0, -3393835.0) == -2.286374923671587
+    assert atan2(2858847.0, 25692.0) == 1.5618097289193535
+    assert atan2(-9276223.0, 2119524.0) == -1.3461625651203524
+    assert atan2(3921960.0, -4431438.0) == 2.4171095429992864
 }

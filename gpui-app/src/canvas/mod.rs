@@ -49,6 +49,24 @@ use std::{
 /// Their display layer lets the painter contrast them against the pad fill.
 pub(crate) const PAD_NUMBER_LAYER: i32 = i32::MIN;
 
+/// What a shape belongs to, for showing and hiding. A pad of a part on the back is both.
+pub mod class {
+    pub const TRACKS: u16 = 1;
+    pub const VIAS: u16 = 1 << 1;
+    pub const PADS: u16 = 1 << 2;
+    pub const ZONES: u16 = 1 << 3;
+    pub const FRONT: u16 = 1 << 4;
+    pub const BACK: u16 = 1 << 5;
+    pub const REFERENCES: u16 = 1 << 6;
+    pub const VALUES: u16 = 1 << 7;
+    pub const TEXT: u16 = 1 << 8;
+    // Drawn over the document rather than part of it.
+    pub const RATSNEST: u16 = 1 << 9;
+    pub const MARKERS: u16 = 1 << 10;
+    pub const GRID: u16 = 1 << 11;
+    pub const OVER: u16 = RATSNEST | MARKERS | GRID;
+}
+
 /// World units are mm. Angles are in degrees, positive counter-clockwise
 /// (KiCad rotation). A zero stroke on a closed contour requests solid fill.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +154,14 @@ pub struct Scene {
     boxes: Arc<[Rect]>,
     bounds: Option<Rect>,
     pub hidden: HashSet<i32>,
+    /// One set of `class` bits for each item, or empty when nothing can be told apart.
+    pub(crate) classes: Arc<[u16]>,
+    /// The classes that are not shown.
+    pub veiled: u16,
+    /// Connections still to be made.
+    pub airwires: Arc<[[XY; 2]]>,
+    /// Where a route or a carried part is heading.
+    pub guides: Vec<[XY; 2]>,
     pub selected: HashSet<u64>,
     pub highlighted: HashSet<u64>,
     pub markers: Vec<Marker>,
@@ -157,10 +183,18 @@ impl Scene {
             ..Self::default()
         }
     }
+    fn veils(&self, i: usize) -> bool {
+        self.veiled != 0 && self.classes.get(i).is_some_and(|c| c & self.veiled != 0)
+    }
+    /// Whether item `i` is on a visible layer and of a visible class.
+    pub(crate) fn shows(&self, i: usize) -> bool {
+        !self.veils(i) && self.items.get(i).is_some_and(|item| !self.hidden.contains(&item.layer))
+    }
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.
     /// Matching full slices guards against stale or incomplete dirty bounds.
     pub fn refresh_from(&mut self, next: Scene) {
+        self.classes = next.classes.clone();
         if self.items == next.items {
             return;
         }

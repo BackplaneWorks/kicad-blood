@@ -16,6 +16,7 @@ pub struct Studio {
     #[cfg(any(target_os = "linux", windows))]
     dock: Option<platform::Dock>,
     visible: bool,
+    standalone: bool,
 }
 
 pub enum Event {
@@ -34,18 +35,18 @@ impl Studio {
     pub fn start(scene: Scene) -> Result<(Self, async_channel::Receiver<Event>)> {
         let mut cmd = scene.bridge.command()?;
         let png = scene.dir.path().join("studio.png");
-        #[cfg(target_os = "linux")]
-        cmd.env("SDL_VIDEODRIVER", "x11");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW suppresses the console only.
+        // AppKit windows belong to their process. Use the companion's live
+        // window protocol there, and allow it on hosts without child docking.
+        let standalone = !cfg!(any(target_os = "linux", windows))
+            || std::env::var_os("KICAD_BLOOD_STUDIO_WINDOW").as_deref() == Some("1".as_ref());
+        if standalone {
+            cmd.env("BACKPLANE_STUDIO_LIVE", "1");
+        } else {
+            #[cfg(target_os = "linux")]
+            cmd.env("SDL_VIDEODRIVER", "x11");
+            cmd.env("BACKPLANE_SEXCRANDR_EMBED", "1")
+                .env("BACKPLANE_STUDIO_COPY", &png);
         }
-        #[cfg(any(target_os = "linux", windows))]
-        cmd.env("BACKPLANE_SEXCRANDR_EMBED", "1")
-            .env("BACKPLANE_STUDIO_COPY", &png);
-        #[cfg(not(any(target_os = "linux", windows)))]
-        cmd.env("BACKPLANE_STUDIO_LIVE", "1");
         let mut child = cmd
             .arg("--scene")
             .arg(&scene.manifest)
@@ -65,8 +66,9 @@ impl Studio {
             }
         });
         let (tx, events) = async_channel::bounded(16);
-        #[cfg(not(any(target_os = "linux", windows)))]
-        tx.try_send(Event::Ready).ok();
+        if standalone {
+            tx.try_send(Event::Ready).ok();
+        }
         let scratch = scene.dir.clone();
         std::thread::spawn(move || {
             let _scratch = scratch;
@@ -112,11 +114,20 @@ impl Studio {
                 #[cfg(any(target_os = "linux", windows))]
                 dock: None,
                 visible: false,
+                standalone,
             },
             events,
         ))
     }
+    pub fn standalone(&self) -> bool {
+        self.standalone
+    }
     pub fn action(&self, command: &'static str) {
+        let command = if self.standalone && command == "inspector" {
+            "studio"
+        } else {
+            command
+        };
         let _ = self.commands.send(format!("{command}\n"));
     }
     pub fn reload(&mut self, scene: Scene) -> Result<()> {
@@ -130,7 +141,7 @@ impl Studio {
         Ok(())
     }
     pub fn hide(&mut self) {
-        if !self.visible {
+        if self.standalone || !self.visible {
             return;
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -141,6 +152,11 @@ impl Studio {
         let _ = self.commands.send("0".into());
     }
     pub fn place(&mut self, b: Bounds<Pixels>, window: &Window) -> Result<()> {
+        if self.standalone {
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = (b, window);
         #[cfg(any(target_os = "linux", windows))]
         {
             if self.dock.is_none() {

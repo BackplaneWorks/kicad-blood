@@ -185,8 +185,17 @@ pub struct Group {
     pub end_layer: u64 = NO_LAYER
 }
 
-/// Values of `board.design_settings` in the project file, in nanometres.
+/// Net class and member list embedded in older boards.
+pub struct LegacyClass {
+    pub name: str
+    pub clearance: Option<i64>
+    pub track: Option<i64>
+    pub members: Vec<str>
+}
+
+/// Board design settings in nanometres.
 pub struct Setup {
+    pub legacy_classes: Vec<LegacyClass> = []
     pub clearance: i64 = 0
     pub connection: i64 = 0
     pub edge: i64 = 500000
@@ -804,7 +813,7 @@ priv fn pad_copper(mut b: Board, d: Doc, node: u64, form: PadShape, at: pcbnew.g
             let fr = Frame { at, deg, sx: 1.0, sy: 1.0, fp: 0 }
             let j = p + 2
             while j < d.n[p].after {
-                if d.n[j].list && head(d, j).starts_with("gr_") && head(d, j) != "gr_vector" { let _ = draw(mut b, d, j, fr, length(d, j, "width")) }
+                if d.n[j].list && head(d, j).starts_with("gr_") && head(d, j) != "gr_vector" { let _ = draw(mut b, d, j, fr, length(d, j, "width"), graphic_fill(d, j, false)) }
                 j = d.n[j].after
             }
         }
@@ -990,17 +999,18 @@ priv fn append_points(mut out: Vec<pcbnew.geom.P>,d: Doc,i: u64) {
     }
 }
 
+priv fn graphic_fill(d: Doc, i: u64, fallback: bool) -> bool {
+    let fk = kid_arg(d, i, "fill")
+    if fk == NONE { return fallback }
+    if d.n[fk].list { return string(d, kid(d, i, "fill"), "type") == "solid" }
+    let v: view str = raw(d, fk)
+    v == "yes" || v == "solid"
+}
+
 /// Adds the prims of one graphic. Returns its form, whether it is filled, and its start and end.
-priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64) -> (Shape, pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P) {
+priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> (Shape, pcbnew.geom.P, pcbnew.geom.P, pcbnew.geom.P) {
     let h: view str = head(d, i)
     let r = width / 2
-    let fill = false
-    let fk = kid_arg(d, i, "fill")
-    if fk != NONE {
-        let v: view str = raw(d, fk)
-        fill = v == "yes" || v == "solid"
-        if d.n[fk].list { fill = string(d, kid(d, i, "fill"), "type") == "solid" }
-    }
     let a = place(f, point(d, kid(d, i, "start")))
     let e = place(f, point(d, kid(d, i, "end")))
     if h.ends_with("_line") {
@@ -1189,7 +1199,14 @@ priv fn read_shape(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.locked = flag(d, i, "locked")
     it.mask_margin = maybe_length(d, i, "solder_mask_margin")
     let first = b.geo.prims.len()
-    let got = draw(mut b, d, i, f, it.width)
+    // Legacy files imply fill on zero-width rectangles and circles, and
+    // on polygons outside Edge.Cuts. Only filled artwork may omit a pen.
+    let h: view str = head(d, i)
+    let legacy = (it.width == 0 && (h.ends_with("_rect") || h.ends_with("_circle"))) ||
+        (h.ends_with("_poly") && !has(it.layers, 25))
+    let filled = graphic_fill(d, i, legacy)
+    if it.width <= 0 && !filled { it.width = 100000 }
+    let got = draw(mut b, d, i, f, it.width, filled)
     it.at = got.1
     it.end = got.2
     it.mid = got.3
@@ -1283,6 +1300,17 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     let _ = put(mut b, move it)
 }
 
+priv fn seal_fill(mut geo: pcbnew.geom.Geo, mut it: Item, mask: u64, from: u64) {
+    if geo.pts.len() <= from + 2 { return }
+    let id = geo.seal(from, 0, true, true)
+    let n = it.shapes.len()
+    if n > 0 && it.shapes[n - 1].mask == mask {
+        it.shapes[n - 1].span.len += 1
+    } else {
+        it.shapes.push(LayerShape { mask, span: one(id) })
+    }
+}
+
 priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let it = blank(.Zone, uuid(d, i))
     it.fp = f.fp
@@ -1349,25 +1377,45 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         j = d.n[j].after
     }
     z.area = pcbnew.geom.Span { first, len: b.geo.prims.len() - first }
+    let radius = if z.stroked_fill { z.min_thickness / 2 } else { 0 }
+    let masks: Vec<u64> = []
+    let groups: Vec<Vec<Vec<pcbnew.polygon.Point>>> = []
     j = i + 2
     while j < d.n[i].after {
         if d.n[j].list && head(d, j) == "filled_polygon" {
             let m = mask_of(d, j, copper_mask(b.copper))
             if m == 0 { m = it.layers }
-            let from = b.geo.pts.len()
-            append_points(mut b.geo.pts,d,j)
-            if b.geo.pts.len() > from + 2 {
-                let id = b.geo.seal(from, 0, true, true)
-                let n = it.shapes.len()
-                if n > 0 && it.shapes[n - 1].mask == m {
-                    it.shapes[n - 1].span.len += 1
-                } else {
-                    it.shapes.push(LayerShape { mask: m, span: one(id) })
+            if radius > 0 {
+                let points: Vec<pcbnew.geom.P> = []
+                append_points(mut points, d, j)
+                let path: Vec<pcbnew.polygon.Point> = []
+                for p in points { path.push(pcbnew.polygon.point(p.x, p.y)) }
+                let index: u64 = 0
+                while index < masks.len() && masks[index] != m { index += 1 }
+                if index == masks.len() {
+                    masks.push(m)
+                    groups.push([])
                 }
+                groups[index].push(move path)
+            } else {
+                let from = b.geo.pts.len()
+                append_points(mut b.geo.pts, d, j)
+                seal_fill(mut b.geo, mut it, m, from)
             }
         }
         j = d.n[j].after
     }
+    // KiCad converts legacy stroked contours together per layer. Unlink
+    // holes before the round offset, then bridge them again for storage.
+    for k in 0..groups.len() {
+        let rings = pcbnew.polygon.inflate_linked(groups[k], radius, 2500)
+        for pour in pcbnew.zone_io.fracture(rings) {
+            let from = b.geo.pts.len()
+            for p in pour.points { b.geo.pts.push(pcbnew.geom.pt(p.x, p.y)) }
+            seal_fill(mut b.geo, mut it, masks[k], from)
+        }
+    }
+    z.stroked_fill = false
     it.sub = b.zones.len()
     b.zones.push(move z)
     let bb = pcbnew.geom.span_box(b.geo, pcbnew.geom.Span { first, len: b.geo.prims.len() - first })
@@ -1569,6 +1617,15 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     while entry < d.n[0].after {
         if d.n[entry].list && head(d, entry) == "net" && arg(d, entry, 1) != NONE {
             d.codes.insert(word(d, entry, 0), word(d, entry, 1))
+        } else if d.n[entry].list && head(d, entry) == "net_class" {
+            let members: Vec<str> = []
+            let child = entry + 2
+            while child < d.n[entry].after {
+                if d.n[child].list && head(d, child) == "add_net" { members.push(word(d, child, 0)) }
+                child = d.n[child].after
+            }
+            b.setup.legacy_classes.push(LegacyClass { name: word(d, entry, 0), members: move members,
+                clearance: maybe_length(d, entry, "clearance"), track: maybe_length(d, entry, "trace_width") })
         }
         entry = d.n[entry].after
     }
@@ -1759,7 +1816,12 @@ priv fn expand_text(b: Board, fp: u64, layers: u64, text: str, depth: u64, sheet
         let key: view str = text[open..e]
         let got: Option<str> = .None
         if open == i + 2 {
-            if sheet {
+            // Diagnostic directives are preserved for the raw DRC notes
+            // pass but do not draw glyphs on the canvas.
+            if !sheet && (key.starts_with("DRC_ERROR") || key.starts_with("DRC_WARNING") ||
+                          key.starts_with("ERC_ERROR") || key.starts_with("ERC_WARNING")) {
+                got = .Some("")
+            } else if sheet {
                 if b.sheet_vars.get_view(key) is .Some(v) {
                     got = .Some(expand_text(b, NONE, 0, v.to_owned(), depth + 1, true))
                 }

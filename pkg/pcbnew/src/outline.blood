@@ -10,7 +10,7 @@ pub struct Area {
     pub bb: pcbnew.geom.Box2
 }
 
-pub struct Rings { pub rings: Vec<Vec<pcbnew.geom.P>>, pub open: Vec<pcbnew.geom.P> }
+pub struct Rings { pub owners: Vec<u64>, pub rings: Vec<Vec<pcbnew.geom.P>>, pub open: Vec<pcbnew.geom.P> }
 
 pub fn none() -> Area {
     Area { edges: pcbnew.geom.Span {}, fills: pcbnew.geom.Span {}, bb: pcbnew.geom.box_empty() }
@@ -30,14 +30,16 @@ pub fn courtyard(b: pcbnew.board.Board, ids: [u64]) -> Rings {
 }
 
 priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool) -> Rings {
-    let out = Rings { rings: [], open: [] }
+    let out = Rings { owners: [], rings: [], open: [] }
     let runs: Vec<Vec<pcbnew.geom.P>> = []
+    let owners: Vec<u64> = []
     for id in ids {
         let it = b.items[id]
         let sh = b.shapes[it.sub]
         if it.shapes.is_empty() { continue }
         let span = it.shapes[0].span
         if sh.form == .Circle {
+            out.owners.push(id)
             out.rings.push(circle(it.at, sh.radius))
             continue
         }
@@ -46,17 +48,19 @@ priv fn join_shapes(b: pcbnew.board.Board, ids: [u64], eps: i64, markers: bool) 
             let run: Vec<pcbnew.geom.P> = []
             for i in 0..p.len { run.push(b.geo.pts[p.first + i]) }
             if p.closed || (p.len > 2 && run[0] == run[p.len - 1]) {
+                out.owners.push(id)
                 out.rings.push(move run)
             } else if p.len > 1 {
+                owners.push(id)
                 runs.push(move run)
             }
         }
     }
-    chain(mut out, runs, eps, markers)
+    chain(mut out, runs, owners, eps, markers)
     out
 }
 
-priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, eps: i64, markers: bool) {
+priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, owners: [u64], eps: i64, markers: bool) {
     let gaps: Set<u64> = Set.new()
     let used: Vec<bool> = []
     for _ in 0..runs.len() { used.push(false) }
@@ -114,6 +118,7 @@ priv fn chain(mut out: Rings, runs: Vec<Vec<pcbnew.geom.P>>, eps: i64, markers: 
             for i in 1..n { ring.push(runs[best][if flip { n - 1 - i } else { i }]) }
         }
         if closed {
+            out.owners.push(if owners.is_empty() { s } else { owners[s] })
             out.rings.push(move ring)
         } else if markers {
             for p in [ring[0], ring[ring.len()-1]] {
@@ -247,7 +252,19 @@ pub fn shrink(ring: [pcbnew.geom.P], d: i64) -> Vec<pcbnew.geom.P> {
         let ny = (p.x - a.x).to_f64() / la * turn
         let mx = -(b.y - p.y).to_f64() / lb * turn
         let my = (b.x - p.x).to_f64() / lb * turn
-        let k = d.to_f64() / std.f64.max(0.1, 1.0 + nx * mx + ny * my)
+        // On the inside of a turn Clipper trims two integer offset edges.
+        // Round each translation before intersecting, including for 45° edges.
+        let det = nx * my - ny * mx
+        let dot = nx * mx + ny * my
+        if det * turn * d.to_f64() > 0.0 && std.f64.abs(det) > 0.000001 && dot > -0.9 {
+            let dist = d.to_f64()
+            let u = nx * pcbnew.geom.round(nx * dist).to_f64() + ny * pcbnew.geom.round(ny * dist).to_f64()
+            let v = mx * pcbnew.geom.round(mx * dist).to_f64() + my * pcbnew.geom.round(my * dist).to_f64()
+            out.push(pcbnew.geom.pt(p.x + pcbnew.geom.round((u * my - ny * v) / det),
+                p.y + pcbnew.geom.round((nx * v - u * mx) / det)))
+            continue
+        }
+        let k = d.to_f64() / std.f64.max(0.1, 1.0 + dot)
         out.push(pcbnew.geom.pt(
             p.x + pcbnew.geom.round((nx + mx) * k), p.y + pcbnew.geom.round((ny + my) * k)
         ))
@@ -329,4 +346,161 @@ pub fn between(g: pcbnew.geom.Geo, a: Area, b: Area, limit: i64) -> pcbnew.geom.
         if holds(g, b, at) { return pcbnew.geom.Hit { d: 0.0, at } }
     }
     pcbnew.geom.gap(g, a.edges, b.edges, limit)
+}
+
+pub struct Problem { pub a: u64, pub b: u64, pub at: pcbnew.geom.P }
+
+// Intersections at a shared endpoint alone do not make two cutouts overlap.
+priv fn crossing(a: [pcbnew.geom.P], b: [pcbnew.geom.P]) -> Option<pcbnew.geom.P> {
+    for i in 0..a.len() {
+        let p = a[i]
+        let q = a[(i+1)%a.len()]
+        let bb = pcbnew.geom.box_add(pcbnew.geom.box_add(pcbnew.geom.box_empty(),p,0),q,0)
+        for j in 0..b.len() {
+            let r = b[j]
+            let s = b[(j+1)%b.len()]
+            if (r.x < bb.x0 && s.x < bb.x0) || (r.x > bb.x1 && s.x > bb.x1) ||
+               (r.y < bb.y0 && s.y < bb.y0) || (r.y > bb.y1 && s.y > bb.y1) { continue }
+            if pcbnew.geom.seg_cross(p,q,r,s) is .Some(x) {
+                if x != p && x != q && x != r && x != s { return .Some(x) }
+            }
+        }
+    }
+    .None
+}
+
+/// TestBoardOutlinesGraphicItems emits one marker per tiny graphic and per
+/// intersecting pair of closed outlines. Nested cutouts are allowed.
+pub fn problems(b: pcbnew.board.Board, ids: [u64], rings: Rings) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for id in ids {
+        let it = b.items[id]
+        let shape = b.shapes[it.sub]
+        let size = match shape.form {
+            .Arc => pcbnew.geom.norm(it.at,it.mid)+pcbnew.geom.norm(it.mid,it.end)
+            .Circle => shape.radius.to_f64()
+            .Line | .Rect => pcbnew.geom.norm(it.at,it.end)
+            _ => { continue }
+        }
+        if size <= 1000.0 { out.push(Problem { a:id, b:pcbnew.geom.NONE, at:it.at }) }
+    }
+    if !rings.open.is_empty() {
+        let ends: Vec<End> = []
+        for id in ids {
+            let it = b.items[id]
+            if !(b.shapes[it.sub].form is .Arc | .Line | .Curve) { continue }
+            ends.push(End { p:it.at,owner:id })
+            ends.push(End { p:it.end,owner:id })
+        }
+        let count = ends.len()
+        let seen: Set<u64> = Set.new()
+        for p in rings.open {
+            let pair = Nearest {}
+            closest(mut pair,mut ends,p,0,count)
+            let a = pair.a
+            if a == pcbnew.geom.NONE { continue }
+            let z = if pair.b == pcbnew.geom.NONE { a } else { pair.b }
+            let key = std.num.min(a,z)*b.items.len()+std.num.max(a,z)
+            if seen.insert(key) { out.push(Problem { a,b:z,at:marker_position(b,a,z,p) }) }
+        }
+    }
+    let boxes: Vec<pcbnew.geom.Box2> = []
+    let order: Vec<u64> = []
+    for i in 0..rings.rings.len() {
+        let bb = pcbnew.geom.box_empty()
+        for p in rings.rings[i] { bb = pcbnew.geom.box_add(bb,p,0) }
+        boxes.push(bb)
+        order.push(i)
+    }
+    order.sort_by { i,j => boxes[i].x0.cmp(boxes[j].x0) }
+    for u in 0..order.len() {
+        let i = order[u]
+        for v in u+1..order.len() {
+            let j = order[v]
+            if boxes[j].x0 >= boxes[i].x1 { break }
+            if !pcbnew.geom.box_hits(boxes[i],boxes[j]) { continue }
+            let .Some(at) = crossing(rings.rings[i],rings.rings[j]) else { continue }
+            let a = rings.owners[std.num.min(i,j)]
+            let z = rings.owners[std.num.max(i,j)]
+            let pos = marker_position(b,a,z,at)
+            out.push(Problem { a,b:z,at:pos })
+        }
+    }
+    out
+}
+
+// VECTOR2I division rounds half units away from zero.
+priv fn marker_mid(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P {
+    pcbnew.geom.pt(pcbnew.geom.round((a.x+b.x).to_f64()/2.0),pcbnew.geom.round((a.y+b.y).to_f64()/2.0))
+}
+
+// Use the radial witness on a circular edge when the projection falls
+// within the arc. Outside its sweep, the nearest point is an endpoint.
+priv fn radial_marker(arc: pcbnew.board.Item, line: pcbnew.board.Item) -> Option<pcbnew.geom.P> {
+    let .Some(c) = pcbnew.geom.arc_center(arc.at,arc.mid,arc.end) else { return .None }
+    let p = pcbnew.geom.point_seg(c.0,line.at,line.end).at
+    let d = pcbnew.geom.norm(c.0,p)
+    if d <= c.1 { return .None }
+    let sweep = pcbnew.geom.arc_sweep(arc.at,arc.mid,arc.end,c.0)
+    let angle = pcbnew.geom.angle_of(c.0,p)-pcbnew.geom.angle_of(c.0,arc.at)
+    if sweep < 0.0 { angle = -angle }
+    if angle < 0.0 { angle += 6.283185307179586 }
+    if angle > std.f64.max(sweep,-sweep) { return .None }
+    let dx = (p.x-c.0.x).to_f64()/d
+    let dy = (p.y-c.0.y).to_f64()/d
+    // KiCad rounds to the arc centreline before moving out by half
+    // the stroke. Combining the two distances shifts markers by 1 nm.
+    let point = pcbnew.geom.add(c.0,pcbnew.geom.pt(pcbnew.geom.round(dx*c.1),pcbnew.geom.round(dy*c.1)))
+    let gap = pcbnew.geom.norm(point,p)
+    if gap == 0.0 { return .Some(p) }
+    dx = (p.x-point.x).to_f64()/gap
+    dy = (p.y-point.y).to_f64()/gap
+    let r = (arc.width/2).to_f64()
+    let w = (line.width/2).to_f64()
+    let x = pcbnew.geom.add(point,pcbnew.geom.pt(pcbnew.geom.round(dx*r),pcbnew.geom.round(dy*r)))
+    let y = pcbnew.geom.sub(p,pcbnew.geom.pt(pcbnew.geom.round(dx*w),pcbnew.geom.round(dy*w)))
+    .Some(marker_mid(x,y))
+}
+
+// KiCad uses the centre of the overlapping boxes, falling back to the
+// midpoint between the nearest strokes of the two owner graphics.
+priv fn marker_position(b: pcbnew.board.Board, a: u64, z: u64, fallback: pcbnew.geom.P) -> pcbnew.geom.P {
+    let x = b.items[a].bb
+    let y = b.items[z].bb
+    let lo = pcbnew.geom.pt(std.num.max(x.x0,y.x0),std.num.max(x.y0,y.y0))
+    let hi = pcbnew.geom.pt(std.num.min(x.x1,y.x1),std.num.min(x.y1,y.y1))
+    if hi.x > lo.x && hi.y > lo.y { return pcbnew.geom.mid(lo,hi) }
+    for pair in [(a,z),(z,a)] {
+        let arc = b.items[pair.0]
+        let line = b.items[pair.1]
+        if b.shapes[arc.sub].form == .Arc && b.shapes[line.sub].form == .Line {
+            if radial_marker(arc,line) is .Some(at) { return at }
+        }
+    }
+    let u = b.geo.prims[b.items[a].shapes[0].span.first]
+    let v = b.geo.prims[b.items[z].shapes[0].span.first]
+    let n = if u.closed { u.len } else { u.len-1 }
+    let m = if v.closed { v.len } else { v.len-1 }
+    let best = pcbnew.geom.FAR
+    let pos = fallback
+    for i in 0..n {
+        let p = b.geo.pts[u.first+i]
+        let q = b.geo.pts[u.first+(i+1)%u.len]
+        for j in 0..m {
+            let r = b.geo.pts[v.first+j]
+            let s = b.geo.pts[v.first+(j+1)%v.len]
+            let h = pcbnew.geom.seg_seg(p,q,r,s)
+            if h.d >= best { continue }
+            best = h.d
+            let other = pcbnew.geom.point_seg(h.at,p,q).at
+            pos = marker_mid(h.at,other)
+            let d = pcbnew.geom.norm(h.at,other)
+            if d > 0.0 && u.r != v.r {
+                let t = (u.r-v.r).to_f64()/(2.0*d)
+                pos.x += pcbnew.geom.round((h.at.x-other.x).to_f64()*t)
+                pos.y += pcbnew.geom.round((h.at.y-other.y).to_f64()*t)
+            }
+        }
+    }
+    pos
 }

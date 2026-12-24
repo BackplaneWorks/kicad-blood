@@ -15,7 +15,7 @@ fn shade(color: u32, by: f64) -> u32 {
     let part = |s: u32| ((((color >> s) & 255) as f64 * by) as u32) << s;
     part(16) | part(8) | part(0)
 }
-fn join(a: Option<Rect>, b: Rect) -> Option<Rect> {
+fn merged(a: Option<Rect>, b: Rect) -> Option<Rect> {
     Some(a.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]))
 }
 fn short(net: &str) -> &str {
@@ -54,14 +54,40 @@ fn pick<'a>(wanted: &[String], names: &[&'a str]) -> (Vec<&'a str>, Vec<String>)
     (found, missing)
 }
 
+// The top-level netlist carries the names assigned across sheet pins.
+// Use the live session for the open sheet, even if it has never been saved.
+fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnectivity> {
+    use crate::editors::sexpr::parse;
+    let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
+    let tree = parse(&text).map_err(|e| e.to_string())?;
+    let file = file.canonicalize().unwrap_or(file);
+    let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let root = super::checks::root_from_tree(&file, &tree).unwrap_or_else(|_| file.clone());
+    let input = serde_json::json!({"path":file, "root":root});
+    let netlist = doc.zone_read("SchExportNetlist", &input)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
+        .and_then(|v| parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));
+    if let Err(e) = &netlist {
+        log::warn!("Using local schematic labels for review: {e}");
+    }
+    SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref().ok())
+}
+
+#[cfg(test)]
+impl Document {
+    pub(crate) fn review_connectivity(&mut self) -> R<SheetConnectivity> {
+        schematic_connectivity(self.engine.as_mut(), self.path.clone())
+    }
+}
+
 impl Doc {
     pub(super) fn review(&mut self, focus: &ReviewFocus) -> R<Review> {
         let board = self.kind == KB_DOC_BOARD;
         let sheet = if board {
             None
         } else {
-            let text = String::from_utf8(self.render()?).map_err(|e| e.to_string())?;
-            Some(SheetConnectivity::from_str(Default::default(), String::new(), &text)?)
+            let path = self.folder.join(format!("{}.kicad_sch", self.project));
+            Some(schematic_connectivity(self, path)?)
         };
         let mut missing;
         let names: Vec<String>;
@@ -140,7 +166,7 @@ impl Doc {
                         (item.layer, item.color) = (REVIEW_LAYER, 0xf4f8fbd0);
                     } else if !matches!(item.shape, Shape::Text(..)) || !board {
                         let b = item.bounds();
-                        plain.entry(item.id).and_modify(|a| *a = join(Some(*a), b).unwrap()).or_insert(b);
+                        plain.entry(item.id).and_modify(|a| *a = merged(Some(*a), b).unwrap()).or_insert(b);
                     }
                     items.push(item);
                 }
@@ -167,11 +193,11 @@ impl Doc {
             item.color = rgb << 8 | alpha;
             // A pour can cover the board, which says nothing about where to look.
             if t.kind != KB_ITEM_ZONE {
-                bounds = join(bounds, item.bounds());
+                bounds = merged(bounds, item.bounds());
             }
             if part {
                 let b = item.bounds();
-                plain.entry(item.id).and_modify(|a| *a = join(Some(*a), b).unwrap()).or_insert(b);
+                plain.entry(item.id).and_modify(|a| *a = merged(Some(*a), b).unwrap()).or_insert(b);
             }
             if board && !outline && bright.contains_key(&item.layer) {
                 copper[net as usize].push(Copper::new(&item, owner, t.kind));
@@ -179,13 +205,13 @@ impl Doc {
             items.push(item);
         }
         if bounds.is_none() && parts.is_empty() {
-            bounds = items.iter().map(Item::bounds).fold(None, join);
+            bounds = items.iter().map(Item::bounds).fold(None, merged);
         }
 
         let mut tags = vec![];
         for (name, ids) in &parts {
             for area in ids.iter().filter_map(|id| plain.get(id)) {
-                bounds = join(bounds, *area);
+                bounds = merged(bounds, *area);
                 tags.push((*area, name.clone()));
             }
         }
@@ -214,7 +240,7 @@ impl Doc {
             };
             match at {
                 Some((at, over)) => {
-                    bounds = join(bounds, over.unwrap_or([at[0], at[1], at[0], at[1]]));
+                    bounds = merged(bounds, over.unwrap_or([at[0], at[1], at[0], at[1]]));
                     callouts.push(ReviewCallout { number: callouts.len() + 1, at, over, label: note.label.clone() });
                 }
                 None => missing.push(format!(
@@ -276,7 +302,7 @@ impl Doc {
             let at = xy(t.at_x, t.at_y);
             let shapes = self.scene.iter().flat_map(|s| s.items());
             let own = shapes.filter(|i| ids.contains(&i.id) && !matches!(i.shape, Shape::Text(..)));
-            return Some((at, own.map(Item::bounds).fold(None, join)));
+            return Some((at, own.map(Item::bounds).fold(None, merged)));
         }
         self.find_child(address).ok().map(|c| (mid(c.bounds), Some(c.bounds)))
     }
@@ -340,7 +366,7 @@ impl Doc {
 
 /// One piece of copper of a net.
 #[derive(Clone)]
-struct Copper {
+pub(super) struct Copper {
     owner: u32,
     layer: i32,
     kind: u32,
@@ -348,11 +374,11 @@ struct Copper {
     area: Rect,
 }
 impl Copper {
-    fn new(item: &Item, owner: u32, kind: u32) -> Self {
+    pub(super) fn new(item: &Item, owner: u32, kind: u32) -> Self {
         Self { owner, layer: item.layer, kind, shape: item.shape.clone(), area: item.bounds() }
     }
     /// Where something else may start.
-    fn ends(&self) -> Vec<XY> {
+    pub(super) fn ends(&self) -> Vec<XY> {
         match &self.shape {
             Shape::Line(a, b, _) => vec![*a, *b],
             Shape::Circle(p, ..) | Shape::Rect(p, ..) | Shape::Text(p, ..) => vec![*p],
@@ -368,8 +394,9 @@ impl Copper {
     }
     /// Whether something that ends at `p`, `slack` wide to each side, touches this. KiCad allows a
     /// track half its width and a via its radius too.
-    fn holds(&self, p: XY, slack: f64, rows: Option<&Rows>) -> bool {
-        let near = slack + 0.002;
+    pub(super) fn holds(&self, p: XY, slack: f64, rows: Option<&Rows>) -> bool {
+        // Edges that only just meet do not count.
+        let near = if slack > 0. { slack - 1e-6 } else { 1e-6 };
         let [x, y, r, b] = self.area;
         if p[0] < x - near || p[1] < y - near || p[0] > r + near || p[1] > b + near {
             return false;
@@ -418,7 +445,7 @@ fn crossings(v: &[XY], edges: impl Iterator<Item = usize>, [x, y]: XY) -> bool {
         == 1
 }
 /// A pour's edges by height, as it can have tens of thousands.
-struct Rows {
+pub(super) struct Rows {
     top: f64,
     step: f64,
     edges: Vec<Vec<u32>>,
@@ -437,8 +464,15 @@ impl Rows {
         }
         Self { top: area[1], step, edges }
     }
+    fn row(&self, y: f64) -> usize {
+        (((y - self.top) / self.step).max(0.) as usize).min(self.edges.len() - 1)
+    }
+    /// The edges that may be between two heights.
+    fn across(&self, top: f64, bottom: f64) -> impl Iterator<Item = usize> + '_ {
+        self.edges[self.row(top)..=self.row(bottom)].iter().flatten().map(|&i| i as usize)
+    }
     fn inside(&self, v: &[XY], p: XY) -> bool {
-        let row = (((p[1] - self.top) / self.step).max(0.) as usize).min(self.edges.len() - 1);
+        let row = self.row(p[1]);
         crossings(v, self.edges[row].iter().map(|&i| i as usize), p)
     }
 }
@@ -456,9 +490,14 @@ fn middle(copper: &[Copper]) -> Option<XY> {
     }
 }
 
-/// The shortest lines that would join a net's separate pieces. Loose pours without a pad or
-/// track do not count, as in KiCad.
+/// The shortest lines that would join a net's separate pieces.
 fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
+    join(pieces(copper).into_iter().map(|p| p.1).collect())
+}
+
+/// The parts of a net that are not connected, each as its copper and where something may join it.
+/// Loose pours without a pad or track do not count, as in KiCad.
+pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
     // A pad or via is one conductor on all of its layers. Each contour of a pour is its own.
     let mut nodes: Vec<usize> = Vec::with_capacity(copper.len());
     let mut first: HashMap<u32, usize> = HashMap::new();
@@ -494,7 +533,7 @@ fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
             }
         }
     }
-    for (i, c) in copper.iter().enumerate() {
+    for (i, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
         let slack = match c.shape {
             Shape::Line(.., w) | Shape::Arc(.., w) => w * 0.5,
             // A via's ring joins a track that passes beside its middle.
@@ -509,12 +548,29 @@ fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
                     near.extend(grid.get(&(c.layer, [x, y])).into_iter().flatten());
                 }
             }
-            let around = pours.get(&c.layer).into_iter().flatten().filter(|_| c.kind != KB_ITEM_ZONE);
-            for &j in near.iter().chain(around) {
+            for &j in near.iter().chain(pours.get(&c.layer).into_iter().flatten()) {
                 let (a, b) = (root(&mut up, nodes[i]), root(&mut up, nodes[j]));
                 if a != b && copper[j].holds(p, slack, rows[j].as_ref()) {
                     up[a] = b;
                 }
+            }
+        }
+    }
+    // A pour may also reach only the edge of something, whose middle is outside it.
+    for (j, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
+        for &i in pours.get(&c.layer).into_iter().flatten() {
+            let (pour, Shape::Polygon(v, _)) = (&copper[i], &copper[i].shape) else { continue };
+            let (a, b) = (root(&mut up, nodes[i]), root(&mut up, nodes[j]));
+            let apart = pour.area[0] > c.area[2] || pour.area[1] > c.area[3] || pour.area[2] < c.area[0] || pour.area[3] < c.area[1];
+            if a == b || apart {
+                continue;
+            }
+            let touches = match &rows[i] {
+                Some(rows) => rows.across(c.area[1], c.area[3]).any(|k| c.holds(v[k], 0., None)),
+                None => v.iter().any(|p| c.holds(*p, 0., None)),
+            };
+            if touches {
+                up[a] = b;
             }
         }
     }
@@ -531,11 +587,16 @@ fn unrouted(copper: &[Copper]) -> Vec<[XY; 2]> {
             }
         }
     }
-    let mut groups: HashMap<usize, Vec<XY>> = HashMap::new();
+    let mut groups: HashMap<usize, (Vec<usize>, Vec<XY>)> = HashMap::new();
     for (i, c) in copper.iter().enumerate().filter(|(_, c)| c.kind != KB_ITEM_ZONE) {
-        groups.entry(root(&mut up, nodes[i])).or_default().extend(c.ends());
+        let group = groups.entry(root(&mut up, nodes[i])).or_default();
+        group.0.push(i);
+        group.1.extend(c.ends());
     }
-    let mut left: Vec<Vec<XY>> = groups.into_values().collect();
+    groups.into_values().collect()
+}
+
+pub(super) fn join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
     // One order whatever the hashing, largest first.
     left.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0][0].total_cmp(&b[0][0])).then(a[0][1].total_cmp(&b[0][1])));
     if left.len() < 2 {

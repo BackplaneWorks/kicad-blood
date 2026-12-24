@@ -309,19 +309,32 @@ def sheet(server, root, path):
 
 
 def lifecycle(server, root, path):
-    times = []
-    for i in range(10):
-        t0 = time.time()
+    times, controls = [], []
+    # Include exec, socket creation, REQ0 negotiation and a complete Ping.
+    # The independent control is diagnostic only and never subtracted.
+    for i in range(101):
+        t0 = time.perf_counter_ns()
+        subprocess.run(["/usr/bin/true"], check=True)
+        controls.append((time.perf_counter_ns() - t0) / 1e6)
+        t0 = time.perf_counter_ns()
         p, sock = start(server, root, "t%d" % i)
         c = Client(sock, "timer")
         ok("ping", c.send("kiapi.common.commands.Ping")[0] == "AS_OK")
-        times.append((time.time() - t0) * 1000)
+        times.append((time.perf_counter_ns() - t0) / 1e6)
         if i == 0:
             q = subprocess.run([server, "--socket", sock], capture_output=True, text=True)
             ok("a live socket is refused", q.returncode == 2 and "another server" in q.stderr, q.stderr)
         stop(p, c)
+        c.s.close()
+        p.stderr.close()
         ok("socket removed", not os.path.exists(sock))
-    ok("start to first answer under 50 ms", sorted(times)[5] < 50, times)
+    times.sort()
+    controls.sort()
+    print("  start to first answer: median %.3f ms, p95 %.3f ms, max %.3f ms of 101"
+          % (times[50], times[95], times[-1]))
+    print("  process control: median %.3f ms, p95 %.3f ms, max %.3f ms"
+          % (controls[50], controls[95], controls[-1]))
+    ok("median start to first answer under 2 ms", times[50] < 2, times[50])
     t0 = time.time()
     p, sock = start(server, root, "idle", "--idle-exit", "1")
     ok("idle exit", p.wait(10) == 0 and time.time() - t0 > 0.9)
@@ -339,7 +352,6 @@ def lifecycle(server, root, path):
     c = Client(left, "x")
     ok("a dead socket is replaced", c.send("kiapi.common.commands.Ping")[0] == "AS_OK")
     stop(p, c)
-    print("  start to first answer: median %.1f ms, worst %.1f ms of 10" % (sorted(times)[5], max(times)))
 
 
 def main(server, pcb):

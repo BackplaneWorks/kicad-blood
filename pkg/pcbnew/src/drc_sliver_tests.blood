@@ -30,3 +30,85 @@ test "fracture cut and hole vertices do not form a copper spike" {
     assert ring.len() == 4
     assert ring[0] == a && ring[1] == b && ring[2] == c && ring[3] == d
 }
+
+priv fn spike_board(x: str, other: str) -> str {
+    "(kicad_pcb (version 20250926) (layers (0 F.Cu signal) (2 B.Cu signal)) $other
+      (zone (layer F.Cu) (min_thickness 0.1) (fill yes)
+        (polygon (pts (xy -1 -1) (xy 4 -1) (xy 4 1) (xy -1 1)))
+        (filled_polygon (layer F.Cu) (pts (xy 0 0) (xy $x 0.1) (xy 0 0.2)
+          (xy -0.1 0.18) (xy -0.1 0.02) (xy -0.05 0)))))"
+}
+
+test "unchanged fill tips recheck coverage and refilled tips change position" {
+    provide { std.tasks.PoolTasks } {
+        let a = pcbnew.board.parse(spike_board("2", ""))?
+        let sa = prepare(mut a, "", "")
+        assert sa.fill_tips.len() == 1 && sa.fill_tips[0].len() == 1
+        let b = pcbnew.board.parse(spike_board("2", "(segment (start 2 0.1) (end 3 0.1) (width 0.2) (layer F.Cu))"))?
+        let sb = prepare_reusing(mut b, "", "", sa, a)
+        assert sb.fill_tips[0][0] == vertex(2000000, 100000)
+        let out: Vec<Violation> = []
+        slivers(mut out, sb, b, [sb.fills[0].item])
+        assert out.is_empty()
+        let c = pcbnew.board.parse(spike_board("3", ""))?
+        let sc = prepare_reusing(mut c, "", "", sb, b)
+        slivers(mut out, sc, c, [sc.fills[0].item])
+        assert out.len() == 1 && out[0].at == vertex(3000000, 100000)
+    }
+}
+
+test "fill cache compares geometry and stroke settings even with the same item ID" {
+    let a = pcbnew.board.parse(spike_board("2", ""))?
+    let b = pcbnew.board.parse(spike_board("2", ""))?
+    let sa = geometry_state(mut a, "", "")
+    let sb = geometry_state(mut b, "", "")
+    let f = sa.fills[0]
+    let g = sb.fills[0]
+    assert same_fill(a, f, b, g)
+    let z = b.items[g.item].sub
+    b.zones[z].stroked_fill = true
+    assert !same_fill(a, f, b, g)
+    b.zones[z].stroked_fill = false
+    let k = b.geo.prims[g.span.first].first
+    b.geo.pts[k].y += 1
+    assert !same_fill(a, f, b, g)
+}
+
+test "an adjoining copper outline can enclose a tip without touching it" {
+    let surround = r#"(gr_poly (pts (xy -0.2 -0.3) (xy 3 -0.3) (xy 3 0.5)
+        (xy -0.2 0.5) (xy -0.2 0.15) (xy -0.05 0.15) (xy -0.05 0.35)
+        (xy 2.8 0.35) (xy 2.8 -0.15) (xy -0.05 -0.15) (xy -0.05 0.05)
+        (xy -0.2 0.05)) (layer F.Cu) (width 0) (fill yes))"#
+    let b = pcbnew.board.parse(spike_board("2",surround))?
+    let s = geometry_state(mut b,"","")
+    let i = s.fills[0].item
+    assert !hidden_tip(s,b,i,0,vertex(2000000,100000))
+    let log: Vec<Violation> = []
+    slivers(mut log,s,b,[i])
+    assert log.is_empty()
+}
+
+test "a sweeping arc crossing a bent trace yields one exposed copper tip" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 58.21015 -40.2702) (end 59.915175 -38.565175) (width 0.15) (layer "F.Cu"))
+        (arc (start 59.915175 -38.565175) (mid 60.153475 -38.405925) (end 60.4346 -38.35)
+            (width 0.15) (layer "F.Cu"))
+        (arc (start 50.88275 -37.62395) (mid 58.7352 -39.185825) (end 52.078225 -34.737775)
+            (width 0.15) (layer "F.Cu")))"#)?
+    let s = geometry_state(mut b,"","")
+    let log: Vec<Violation> = []
+    slivers(mut log,s,b,[0,1,2])
+    assert log.len() == 1
+    assert log[0].at == vertex(58315308,-40058976)
+}
+
+test "transverse arc crossings do not need a contour union" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 0 0) (end 0 11) (width 0.2) (layer "F.Cu"))
+        (segment (start -5 9.95) (end 5 9.95) (width 0.2) (layer "F.Cu"))
+        (arc (start -10 0) (mid 0 10) (end 10 0) (width 0.2) (layer "F.Cu")))"#)?
+    assert !shallow_crossing(b.items[0],b.items[2])
+    assert shallow_crossing(b.items[1],b.items[2])
+}

@@ -1,8 +1,7 @@
 namespace kicad_cli.main;
 
 fn basename_stem(path: str) -> str {
-    let parts = path.split("/")
-    let last = if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+    let last = kicad_cli.paths.leaf(path)
     if last.ends_with(".kicad_pcb") {
         return last[0..last.len() - 10].clone()
     }
@@ -47,7 +46,7 @@ fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
 }
 
 fn dir_of(path: str) -> str {
-    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+    kicad_cli.paths.parent(path)
 }
 
 fn collect_hierarchy(
@@ -76,7 +75,7 @@ fn collect_hierarchy(
     i = 0
     while i < sub.sheets.len() {
         let sh = sub.sheets[i]
-        let child_file = std.path.join(base_dir, sh.file)
+        let child_file = kicad_cli.paths.join(base_dir, sh.file)
         let child_path = if sh.uuid.is_empty() { cur_path.clone() } else { "${cur_path}/${sh.uuid}" }
         collect_hierarchy(child_file, child_path, depth + 1, mut all_syms)
         i = i + 1
@@ -84,6 +83,10 @@ fn collect_hierarchy(
 }
 
 fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !kicad_cli.paths.ensure_parent(path) {
+        std.sys.Stdio.eprintln("error: cannot create directory for $path")
+        return false
+    }
     let ok = try {
         std.sys.write_text(path, content)?
         true
@@ -97,6 +100,10 @@ fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Std
 }
 
 fn write_bytes_or_err(path: str, move content: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !kicad_cli.paths.ensure_parent(path) {
+        std.sys.Stdio.eprintln("error: cannot create directory for $path")
+        return false
+    }
     let ok = try {
         std.sys.Fs.write(path, content.into_vec())?
         true
@@ -154,6 +161,52 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         if rc == 254 { return bridge(args) }
         return rc
     }
+    if args.len() >= 2 && args[0] == "jobset" && args[1] == "run" {
+        let jargs = args[2..args.len()]
+        let job_file = ""
+        let proj_file = ""
+        let output_filter = ""
+        let stop_on_error = false
+        let ji: u64 = 0
+        while ji < jargs.len() {
+            let ja = jargs[ji]
+            if ja == "-h" || ja == "--help" { return 0 }
+            else if ja == "--stop-on-error" { stop_on_error = true; ji += 1 }
+            else if (ja == "-f" || ja == "--file") && ji + 1 < jargs.len() { job_file = jargs[ji + 1].clone(); ji += 2 }
+            else if ja == "--output" && ji + 1 < jargs.len() { output_filter = jargs[ji + 1].clone(); ji += 2 }
+            else if ja.starts_with("-") { return bridge(args) }
+            else { proj_file = ja.clone(); ji += 1 }
+        }
+        if job_file.is_empty() || proj_file.is_empty() {
+            std.sys.Stdio.eprintln("jobset run: --file <jobset> and <project.kicad_pro> are required")
+            return 1
+        }
+        let jtext = std.sys.Fs.read_text(kicad_cli.paths.portable(job_file)) catch {
+            _ => {
+                std.sys.Stdio.eprintln("jobset run: cannot read $job_file")
+                return 1
+            }
+        }
+        match kicad_cli.jobset.parse_and_plan(jtext, kicad_cli.paths.portable(proj_file), output_filter) {
+            .NeedBridge => return bridge(args),
+            .Error { msg } => {
+                std.sys.Stdio.eprintln("jobset run: $msg")
+                return 1
+            }
+            .Ready { jobs } => {
+                let overall: u8 = 0
+                for job in jobs {
+                    std.sys.Fs.make_dir_all(job.out_dir) catch { _ => () }
+                    let rc = run_cli(job.argv.view_of())
+                    if rc != 0 {
+                        overall = rc
+                        if stop_on_error { return overall }
+                    }
+                }
+                return overall
+            }
+        }
+    }
     if args.len() >= 2 && args[1] == "render-view" && (args[0] == "pcb" || args[0] == "sch") {
         let rest = args[2..args.len()]
         return if args[0] == "pcb" { kicad_cli.review_view.run_pcb(rest) } else { kicad_cli.review_view.run_sch(rest) }
@@ -173,7 +226,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     if args.len() == 3 && (args[0] == "pcb" || args[0] == "sch") && args[1] == "upgrade" && !args[2].starts_with("-") {
         let pcb = args[0] == "pcb"
-        let text = std.sys.Fs.read_text(args[2]) catch { _ => return bridge(args) }
+        let text = std.sys.Fs.read_text(kicad_cli.paths.portable(args[2])) catch { _ => return bridge(args) }
         if !kicad_cli.upgrade.is_current(text, pcb) { return bridge(args) }
         // KiCad reports this on stderr.
         std.sys.Stdio.eprintln(if pcb { "Board file was not updated" } else { "Schematic file was not updated" })
@@ -186,21 +239,40 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let fmt = args[2]
     let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg"
     let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stl" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb")
-    let sch = domain == "sch" && (shared || fmt == "python-bom")
+    let sch = domain == "sch" && (shared || fmt == "python-bom" || fmt == "dxf" || fmt == "netlist")
     if !pcb && !sch { return bridge(args) }
     // These do not match KiCad yet (test/parity/interchange_diff.py and plot_diff.py), and
     // a fab would build from what they say. The variable is for those tests.
-    let unproven = fmt == "ipc2581" || fmt == "odb" || fmt == "pdf" || pcb && fmt == "svg"
+    let unproven = fmt == "ipc2581" || fmt == "odb" || pcb && (fmt == "pdf" || fmt == "svg")
     if unproven && std.sys.Env.var("BLOOD_KICAD_UNVERIFIED") is .None { return bridge(args) }
-    if sch && fmt == "svg" {
-        let rc = kicad_cli.plot.schematic_svg(args)
+    if sch && fmt == "netlist" {
+        let rc = kicad_cli.netlist.run(args[3..args.len()])
+        return if rc == 254 { bridge(args) } else { rc }
+    }
+    if sch && fmt == "dxf" {
+        let rc = kicad_cli.plot.schematic_dxf(args)
+        return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
+    }
+    if pcb && fmt == "svg" {
+        let rc = kicad_cli.plot.board_svg(args)
+        return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
+    }
+    if sch && (fmt == "svg" || fmt == "pdf") {
+        let rc = if fmt == "svg" { kicad_cli.plot.schematic_svg(args) } else { kicad_cli.plot.schematic_pdf(args) }
         return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
     }
     let out_path = ""
     let layers_arg = ""
-    let format_arg = "csv"
-    let units_arg = "mm"
+    let format_arg = "ascii"
+    let pos_edge = false
+    let pos_variants: Vec<str> = []
+    let negate_bottom = false
+    let pos_origin = false
+    let exclude_th = false
+    let exclude_bom = false
+    let units_arg = if fmt == "pos" { "in" } else { "mm" }
     let side_arg = "both"
+    let gerber_precision: u64 = 6
     let no_x2 = false
     let no_protel = false
     let no_netlist = false
@@ -208,6 +280,8 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let exclude_dnp = false
     let smd_only = false
     let group_bom = false
+    let generate_map = false
+    let map_format = "pdf"
     let generate_report = false
     let report_path = ""
     let drill_opts = kicad_cli.drill.DrillOptions {}
@@ -219,19 +293,48 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     while i < args.len() {
         let a = args[i]
         if (a == "-o" || a == "--output") && i + 1 < args.len() {
-            out_path = args[i + 1].clone()
+            out_path = kicad_cli.paths.portable(args[i + 1])
             i = i + 2
         } else if (a == "-l" || a == "--layers") && i + 1 < args.len() {
             layers_arg = args[i + 1].clone()
             i = i + 2
         } else if a == "--format" && i + 1 < args.len() {
-            if fmt == "drill" && args[i + 1] == "excellon" { i = i + 2; continue }
-            if fmt != "pos" || (args[i + 1] != "csv" && args[i + 1] != "ascii") { return bridge(args) }
+            if fmt == "drill" && (args[i+1] == "excellon" || args[i+1] == "gerber") {
+                drill_opts.gerber = args[i+1] == "gerber"
+                i += 2
+                continue
+            }
+            if fmt != "pos" || (args[i + 1] != "csv" && args[i + 1] != "ascii" && args[i + 1] != "gerber") { return bridge(args) }
             format_arg = args[i + 1].clone()
             i = i + 2
         } else if (a == "--units" || a == "-u" || (fmt == "drill" && a == "--excellon-units")) && i + 1 < args.len() {
             units_arg = args[i + 1].clone()
             i = i + 2
+        } else if fmt == "pos" && a == "--variant" && i+1 < args.len() {
+            pos_variants.push(args[i+1].clone())
+            i += 2
+        } else if fmt == "pos" && a == "--gerber-board-edge" {
+            pos_edge = true
+            i += 1
+        } else if fmt == "pos" && a == "--bottom-negate-x" {
+            negate_bottom = true
+            i += 1
+        } else if fmt == "gerbers" && a == "--precision" && i+1 < args.len() {
+            if args[i+1] != "5" && args[i+1] != "6" {
+                std.sys.Stdio.eprintln("Gerber coordinate precision should be either 5 or 6")
+                return 1
+            }
+            gerber_precision = if args[i+1] == "5" { 5 } else { 6 }
+            i += 2
+        } else if (fmt == "pos" || fmt == "gerbers") && a == "--use-drill-file-origin" {
+            pos_origin = true
+            i += 1
+        } else if fmt == "pos" && a == "--exclude-fp-th" {
+            exclude_th = true
+            i += 1
+        } else if fmt == "pos" && a == "--exclude-bom" {
+            exclude_bom = true
+            i += 1
         } else if a == "--side" && i + 1 < args.len() {
             side_arg = args[i + 1].clone()
             i = i + 2
@@ -244,11 +347,23 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         } else if a == "--no-protel-ext" {
             no_protel = true
             i = i + 1
+        } else if fmt == "drill" && a == "--generate-tenting" {
+            drill_opts.tenting = true
+            i += 1
+        } else if fmt == "drill" && a == "--gerber-precision" && i+1 < args.len() {
+            drill_opts.precision = match args[i+1] { "5" => 5, "6" => 6, _ => return 2 }
+            i += 2
+        } else if fmt == "drill" && a == "--generate-map" {
+            generate_map = true
+            i += 1
+        } else if fmt == "drill" && a == "--map-format" && i+1 < args.len() {
+            map_format = args[i+1].clone()
+            i += 2
         } else if fmt == "drill" && a == "--generate-report" {
             generate_report = true
             i += 1
         } else if fmt == "drill" && a == "--report-path" && i+1 < args.len() {
-            report_path = args[i+1].clone()
+            report_path = kicad_cli.paths.portable(args[i+1])
             i += 2
         } else if fmt == "drill" && a == "--excellon-mirror-y" {
             drill_opts.mirror = true
@@ -289,7 +404,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i = i + 1
         } else if !a.starts_with("-") {
             if !input_path.is_empty() { return bridge(args) }
-            input_path = a.clone()
+            input_path = kicad_cli.paths.portable(a)
             i = i + 1
         } else {
             return bridge(args)
@@ -337,54 +452,99 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 x2: !no_x2 && base_opts.x2,
                 protel_ext: !no_protel && base_opts.protel_ext,
                 netlist: !no_netlist,
-                precision: base_opts.precision,
+                precision: gerber_precision,
+                drill_origin: pos_origin,
             }
             let li: u64 = 0
             while li < layers.len() {
                 let lay = layers[li]
                 let gbr = kicad_cli.gerber.export_layer_gerber(board, lay, opts)
                 let fname = kicad_cli.gerber.gerber_filename(board.name, lay, board.copper_layers, opts.protel_ext)
-                let full = std.path.join(dir, fname)
+                let full = kicad_cli.paths.join(dir, fname)
                 if !write_or_err(full, gbr) { return 1 }
                 li = li + 1
             }
-            let project = std.sys.Fs.read_text(std.path.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
+            let project = std.sys.Fs.read_text(kicad_cli.paths.join(dir_of(input_path), "$stem.kicad_pro")) ?? ""
             let job = kicad_cli.gerber.job_with_project(board, layers, opts.protel_ext, project)
-            let job_path = std.path.join(dir, "${board.name}-job.gbrjob")
+            let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
             if !write_or_err(job_path, job) { return 1 }
             return 0
         }
 
         if fmt == "drill" {
             if units_arg != "mm" && !inches { return 2 }
-            // A through-hole file cannot represent blind or buried operations.
+            if generate_map && map_format != "svg" && map_format != "pdf" && map_format != "gerberx2" && map_format != "dxf" && map_format != "ps" { return bridge(args) }
             for via in board.vias {
                 let span = kicad_cli.model.via_span(via,board.copper_layers)
-                if span.0 != 1 || span.1 != board.copper_layers { return bridge(args) }
+                if span.0 < 1 || span.1 > board.copper_layers || span.0 >= span.1 { return bridge(args) }
             }
             let dir = if out_path.is_empty() { "." } else { out_path.clone() }
             let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: mkdir ${dir}") }
             drill_opts.inches = inches
+            if generate_map {
+                let maps = kicad_cli.drill.maps(board,split_pth || drill_opts.gerber,map_format,drill_opts)
+                if maps.is_empty() { return bridge(args) }
+                for file in maps {
+                    if !write_bytes_or_err(kicad_cli.paths.join(dir,file.0),file.1.clone()) { return 1 }
+                }
+            }
             drill_opts.split_pth_npth = split_pth
             drill_opts.x2 = !no_x2
-            let res = kicad_cli.drill.export_excellon(board, drill_opts)
-            if split_pth {
-                if !write_or_err(std.path.join(dir, "${board.name}-PTH.drl"), res.pth) { return 1 }
-                if !write_or_err(std.path.join(dir, "${board.name}-NPTH.drl"), res.npth) { return 1 }
+            if drill_opts.gerber {
+                for file in kicad_cli.drill.gerbers(board,drill_opts) {
+                    if !write_or_err(kicad_cli.paths.join(dir,file.0),file.1) { return 1 }
+                }
             } else {
-                if !write_or_err(std.path.join(dir, "${board.name}.drl"), res.merged) { return 1 }
+                let res = kicad_cli.drill.export_excellon(board, drill_opts)
+                if split_pth {
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}-PTH.drl"), res.pth) { return 1 }
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}-NPTH.drl"), res.npth) { return 1 }
+                } else {
+                    if !write_or_err(kicad_cli.paths.join(dir, "${board.name}.drl"), res.merged) { return 1 }
+                }
+            }
+            for file in kicad_cli.drill.partial_files(board,drill_opts) {
+                if !write_or_err(kicad_cli.paths.join(dir,file.0),file.1) { return 1 }
             }
             if generate_report {
-                let path = if report_path.is_empty() { std.path.join(dir,"${board.name}-drill.rpt") } else { report_path }
-                if !write_or_err(path,kicad_cli.drill.report(board,split_pth)) { return 1 }
+                let path = if report_path.is_empty() { kicad_cli.paths.join(dir,"${board.name}-drill.rpt") } else { report_path }
+                if !write_or_err(path,kicad_cli.drill.report(board,split_pth || drill_opts.gerber,drill_opts.gerber)) { return 1 }
             }
             return 0
         }
 
         if fmt == "pos" {
-            let dest = if out_path.is_empty() { "${stem}-pos.csv" } else { out_path.clone() }
+            // KiCad 10.99 validates the output token for repeated options
+            // but passes only the first name to its position job.
+            if pos_variants.len() > 1 && !out_path.is_empty() && !out_path.contains(r#"${VARIANT}"#) {
+                std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
+                return 1
+            }
+            if !pos_variants.is_empty() && !kicad_cli.pos_variant.apply(mut board, src, pos_variants[0]) {
+                return bridge(args)
+            }
+            if units_arg != "mm" && units_arg != "in" {
+                std.sys.Stdio.eprintln("Invalid units specified")
+                return 1
+            }
+            if side_arg != "both" && side_arg != "front" && side_arg != "back" {
+                std.sys.Stdio.eprintln("Invalid side specified")
+                return 1
+            }
+            if format_arg == "gerber" {
+                if side_arg == "both" {
+                    std.sys.Stdio.eprintln("\"both\" not supported for Gerber format")
+                    return 1
+                }
+                let dest = if out_path.is_empty() { "$stem.gbr" } else { out_path.clone() }
+                let content = kicad_cli.pos_gerber.export_positions(src, board, side_arg == "back", exclude_dnp, exclude_bom, pos_edge)
+                if content.is_empty() { return bridge(args) }
+                if !write_or_err(dest, content) { return 1 }
+                return 0
+            }
+            let dest = if !out_path.is_empty() { out_path.clone() } else if format_arg == "csv" { "$stem.csv" } else { "$stem.pos" }
             let opts = kicad_cli.pos.PosOptions {
-                ascii: format_arg == "ascii",
+                ascii: format_arg == "ascii", negate_bottom, pos_origin, exclude_th, exclude_bom,
                 inches: inches,
                 side: side_arg,
                 exclude_dnp: exclude_dnp,
@@ -521,7 +681,7 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             si = 0
             while si < sch.sheets.len() {
                 let sh = sch.sheets[si]
-                let child_file = std.path.join(base_dir, sh.file)
+                let child_file = kicad_cli.paths.join(base_dir, sh.file)
                 let child_path = if sh.uuid.is_empty() { root_path.clone() } else { "${root_path}/${sh.uuid}" }
                 collect_hierarchy(child_file, child_path, 1, mut flat_syms)
                 si = si + 1
@@ -549,18 +709,6 @@ fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             }
             let dest = if out_path.is_empty() { "${stem}-bom.xml" } else { out_path.clone() }
             let content = kicad_cli.bom.export_sch_bom_xml(merged, input_path)
-            if !write_or_err(dest, content) { return 1 }
-            return 0
-        }
-        if fmt == "svg" {
-            let dest = if out_path.is_empty() { "${stem}.svg" } else { out_path.clone() }
-            let content = kicad_cli.svg.export_schematic_svg(sch)
-            if !write_or_err(dest, content) { return 1 }
-            return 0
-        }
-        if fmt == "pdf" {
-            let dest = if out_path.is_empty() { "${stem}.pdf" } else { out_path.clone() }
-            let content = kicad_cli.pdf.export_schematic_pdf(sch)
             if !write_or_err(dest, content) { return 1 }
             return 0
         }

@@ -1,0 +1,241 @@
+/// KiCad drill maps use a landscape A4 plot, with the board centred in
+/// the upper 60% and the tool key below. Keep all geometry in board nm.
+namespace kicad_cli.drill
+
+fn mp(x:i64,y:i64) -> kicad_plot.P { kicad_plot.P { x,y } }
+
+fn marker(mut c:kicad_plot.Canvas, x:i64,y:i64,d:i64, index:u64) {
+    // Two diagonals, vertical, horizontal, diamond, square and circle.
+    let shapes:[u64;58] = [3,64,12,32,16,67,15,35,19,76,96,80,44,28,48,79,99,83,47,31,
+        51,108,92,60,124,115,111,95,63,127,72,68,65,40,36,33,24,20,17,104,100,
+        97,88,84,81,56,52,49,120,116,113,66,34,18,98,82,50,114]
+    let mask = if index < shapes.len() { shapes[index] } else { 64 }
+    let r = d/2
+    let w = kicad_plot.high(100000,d/10)
+    c.pen.width = w
+    if mask & 1 != 0 { c.line(mp(x-r,y-r),mp(x+r,y+r)) }
+    if mask & 2 != 0 { c.line(mp(x+r,y-r),mp(x-r,y+r)) }
+    if mask & 4 != 0 { c.line(mp(x,y-r),mp(x,y+r)) }
+    if mask & 8 != 0 { c.line(mp(x-r,y),mp(x+r,y)) }
+    if mask & 16 != 0 { c.poly([mp(x,y+r),mp(x+r,y),mp(x,y-r),mp(x-r,y),mp(x,y+r)],false,w) }
+    if mask & 32 != 0 {
+        let s = kicad_plot.near(r.to_f64()/1.4142)
+        c.poly([mp(x+s,y+s),mp(x+s,y-s),mp(x-s,y-s),mp(x-s,y+s),mp(x+s,y+s)],false,w)
+    }
+    if mask & 64 != 0 { c.circle(mp(x,y),2*r,false,w) }
+}
+
+fn slot_outline(mut c:kicad_plot.Canvas,h:DrillHit,ox:i64,oy:i64) {
+    let dx = (h.x2_nm-h.x1_nm).to_f64()
+    let dy = (h.y2_nm-h.y1_nm).to_f64()
+    let len = std.f64.sqrt(dx*dx+dy*dy)
+    if len == 0.0 { return }
+    let r = (h.diam_nm/2).to_f64()
+    let u = kicad_plot.near(dy*r/len)
+    let v = kicad_plot.near(-dx*r/len)
+    let a = mp(h.x1_nm-ox,h.y1_nm-oy)
+    let b = mp(h.x2_nm-ox,h.y2_nm-oy)
+    let angle = kicad_plot.bearing(dy,-dx)
+    c.pen.width = 100000
+    c.line(mp(a.x-u,a.y-v),mp(b.x-u,b.y-v))
+    c.arc(kicad_plot.real(b),r,angle,180.0,false,100000)
+    c.line(mp(b.x+u,b.y+v),mp(a.x+u,a.y+v))
+    c.arc(kicad_plot.real(a),r,angle,-180.0,false,100000)
+}
+
+// KiCad approximates each quarter with half-length end segments.
+// Split the maximum radial error between the chords and their vertices.
+fn rounded_box(mut c:kicad_plot.Canvas,s:kicad_cli.model.GrRect,x:i64,y:i64,pdf:bool) {
+    let l = kicad_plot.low(s.x1,s.x2)-x
+    let t = kicad_plot.low(s.y1,s.y2)-y
+    let r = kicad_plot.high(s.x1,s.x2)-x
+    let b = kicad_plot.high(s.y1,s.y2)-y
+    let radius = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,b-t)/2)
+    if radius <= 0 { c.rect(mp(l,t),mp(r,b),false,s.width_nm); return }
+    let rad = radius.to_f64()
+    let pi = 3.141592653589793
+    let cos = std.f64.max(0.0,1.0-1000.0/rad)
+    let step = std.f64.atan2(std.f64.sqrt(1.0-cos*cos),cos)
+    let n = kicad_plot.high(2,kicad_plot.near(pi/(4.0*step))).to_u64()
+    let half = pi/(4.0*n.to_f64())
+    let projected = rad+kicad_plot.near(rad*(1.0/std.f64.cos(half)-1.0)).to_f64()*0.5
+    let centers = [mp(l+radius,t+radius),mp(r-radius,t+radius),mp(r-radius,b-radius),mp(l+radius,b-radius)]
+    let pts:Vec<kicad_plot.P> = []
+    for i in 0..4 {
+        let origin = centers[i]
+        // PDF draws a continuous path with an explicit straight edge
+        // between each pair of five-degree arc sequences.
+        if pdf {
+            for j in 0..19 {
+                let angle = pi+pi*0.5*i.to_f64()+pi*j.to_f64()/36.0
+                let p = mp(origin.x+kicad_plot.near(rad*std.f64.cos(angle)),
+                           origin.y+kicad_plot.near(rad*std.f64.sin(angle)))
+                if j == 18 || j == 0 && i > 0 { pts.push(p) }
+                pts.push(p)
+            }
+            continue
+        }
+        for j in 0..n+2 {
+            let end = j == 0 || j == n+1
+            let angle = pi+pi*0.5*i.to_f64()+half*(if j == 0 { 0 } else if end { 2*n } else { 2*j-1 }).to_f64()
+            let distance = if end { rad } else { projected }
+            pts.push(mp(origin.x+kicad_plot.near(distance*std.f64.cos(angle)),
+                        origin.y+kicad_plot.near(distance*std.f64.sin(angle))))
+        }
+    }
+    pts.push(pts[0])
+    c.poly(move pts,false,s.width_nm)
+}
+
+fn outline(mut c:kicad_plot.Canvas,b:kicad_cli.model.BoardModel,x:i64,y:i64,pdf:bool,gerber:bool,actual:bool) {
+    for l in b.gr_lines {
+        if l.layer != "Edge.Cuts" { continue }
+        c.pen.width = l.width_nm
+        c.line(mp(l.x1-x,l.y1-y),mp(l.x2-x,l.y2-y))
+    }
+    for a in b.gr_arcs {
+        if a.layer != "Edge.Cuts" { continue }
+        let (at,r,start,sweep) = kicad_plot.arc_through(kicad_plot.real(mp(a.x1,a.y1)),
+            kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
+        if actual {
+            let center = kicad_plot.arc_center(kicad_plot.real(mp(a.x1,a.y1)),
+                kicad_plot.real(mp(a.mx,a.my)),kicad_plot.real(mp(a.x2,a.y2)))
+            let cx = kicad_plot.near(center.x)
+            let cy = kicad_plot.near(center.y)
+            let from = kicad_plot.bearing((a.x1-cx).to_f64(),(a.y1-cy).to_f64())
+            let to = kicad_plot.bearing((a.x2-cx).to_f64(),(a.y2-cy).to_f64())
+            let delta = kicad_plot.turn(to-from)
+            if sweep < 0.0 { delta -= 360.0 }
+            c.arc(kicad_plot.real(mp(cx-x,cy-y)),kicad_plot.near(r).to_f64(),from,delta,false,a.width_nm)
+        } else {
+            c.arc(kicad_plot.PF { x:at.x-x.to_f64(),y:at.y-y.to_f64() },r,start,sweep,false,a.width_nm)
+        }
+    }
+    for s in b.gr_rects {
+        if s.layer != "Edge.Cuts" { continue }
+        if gerber && s.radius_nm > 0 {
+            let l = kicad_plot.low(s.x1,s.x2)-x
+            let t = kicad_plot.low(s.y1,s.y2)-y
+            let r = kicad_plot.high(s.x1,s.x2)-x
+            let btm = kicad_plot.high(s.y1,s.y2)-y
+            let d = kicad_plot.low(s.radius_nm,kicad_plot.low(r-l,btm-t)/2)
+            let centers = [mp(l+d,t+d),mp(r-d,t+d),mp(r-d,btm-d),mp(l+d,btm-d)]
+            let vertices = [mp(l+d,t),mp(r-d,t),mp(r,t+d),mp(r,btm-d),
+                            mp(r-d,btm),mp(l+d,btm),mp(l,btm-d),mp(l,t+d)]
+            c.pen.width = s.width_nm
+            c.line(vertices[7],vertices[7])
+            for i in 0..4 {
+                c.arc(kicad_plot.real(centers[i]),d.to_f64(),180.0+90.0*i.to_f64(),90.0,false,s.width_nm)
+                c.line(vertices[i*2],vertices[i*2+1])
+            }
+        } else { rounded_box(mut c,s,x,y,pdf) }
+    }
+    for p in b.gr_polys {
+        if p.layer != "Edge.Cuts" || p.pts.is_empty() { continue }
+        let pts:Vec<kicad_plot.P> = []
+        for t in p.pts { pts.push(mp(t.x-x,t.y-y)) }
+        pts.push(mp(p.pts[0].x-x,p.pts[0].y-y))
+        c.poly(move pts,false,p.width_nm)
+    }
+    for o in b.gr_circles {
+        if o.layer != "Edge.Cuts" { continue }
+        let dx = (o.ex-o.cx).to_f64()
+        let dy = (o.ey-o.cy).to_f64()
+        c.circle(mp(o.cx-x,o.cy-y),2*kicad_plot.near(std.f64.sqrt(dx*dx+dy*dy)),false,o.width_nm)
+    }
+}
+
+fn caption(t:DrillTool,n:u64,slots:u64) -> str {
+    let mm = kicad_plot.fixed_text(t.diam_nm.to_f64()/1000000.0,3)
+    let inch = kicad_plot.fixed_text(t.diam_nm.to_f64()/25400000.0,4)
+    let holes = n-slots
+    let counts = if n == 1 && slots == 1 { "1 slot" } else if n == 1 { "1 hole" }
+        else if slots == 0 { "$n holes" } else if slots == 1 { "$holes holes + 1 slot" }
+        else { "$holes holes + $slots slots" }
+    let plating = if t.kind == 2 { " (not plated)" } else { "" }
+    "${mm}mm / $inch\" ($counts)$plating"
+}
+
+fn map_page(b:kicad_cli.model.BoardModel,hits:[DrillHit],name:str,ext:str,date:str,options:DrillOptions) -> std.bytes.Bytes {
+    let pdf = ext == "pdf"
+    let actual = ext == "dxf" || ext == "gbr"
+    let bb = kicad_cli.model.edge_bbox(b,true)
+    let w = (bb.max_x-bb.min_x).to_f64()
+    let h = (bb.max_y-bb.min_y).to_f64()
+    if w <= 0.0 || h <= 0.0 { return std.bytes.Bytes.new() }
+    let scale = std.f64.min(3.0,std.f64.min(277002200.0/w,116004320.0/h))
+    let x = kicad_plot.near((bb.min_x+bb.max_x).to_f64()*0.5-148501100.0/scale)
+    let y = kicad_plot.near((bb.min_y+bb.max_y).to_f64()*0.5-63002160.0/scale)
+    if actual {
+        scale = 1.0
+        // Round Newstroke vertices in board space before moving the origin.
+        x = 0
+        y = 0
+    }
+    let c = kicad_plot.Canvas.new(1000000.0/scale)
+    outline(mut c,b,x,y,pdf,ext=="gbr",actual)
+    let tools = tool_list(hits)
+    let factor = std.f64.min(1.0,1.0/scale)
+    let size = kicad_plot.near(2000000.0*factor)
+    let thick = kicad_plot.near(200000.0*factor)
+    let step = size+thick
+    let tx = bb.min_x+size-x
+    let ty = bb.max_y+step-y
+    let black = kicad_plot.rgb(0,0,0)
+    c.text(kicad_plot.Label { text:"Drill Map:", at:mp(tx,ty),w:size,h:size,hjust:-1 },black,thick)
+    for i in 0..tools.len() {
+        let tool = tools[i]
+        let n:u64 = 0
+        let slots:u64 = 0
+        for a in hits {
+            if a.kind != tool.kind || a.diam_nm != tool.diam_nm { continue }
+            marker(mut c,(a.x1_nm+a.x2_nm)/2-x,(a.y1_nm+a.y2_nm)/2-y,a.diam_nm,i)
+            n += 1
+            if a.is_slot { slots += 1; slot_outline(mut c,a,x,y) }
+        }
+        ty += step
+        let d = kicad_plot.low(size,tool.diam_nm)
+        marker(mut c,tx-size-d/2,ty+size,d,i)
+        c.text(kicad_plot.Label { text:caption(tool,n,slots), at:mp(tx,ty+size),w:size,h:size,hjust:-1 },black,thick)
+        step = kicad_plot.high(kicad_plot.near((2000000.0*factor+thick.to_f64())*1.2),
+            d+thick+(1000000.0/scale).to_i64())
+    }
+    if actual || ext == "ps" { return map_formats(c,b,ext,options.inches && !options.gerber,actual && options.plot_origin,date) }
+    let font = kicad_plot.Font.new()
+    if pdf {
+        let info = kicad_plot.PdfInfo { creator:"PCBNEW",title:name.clone(),
+            date:"${date[0..4]}:${date[5..7]}:${date[8..10]}:${date[11..19]}" }
+        let sheet = kicad_plot.PdfPage { canvas:move c,w:11693.0,h:8268.0,number:"1",name:"",line:200000 }
+        return kicad_plot.write_pdf([sheet],info,mut font) catch { _ => std.bytes.Bytes.new() }
+    }
+    let page = kicad_plot.SvgPage { name:name.clone(),creator:"PCBNEW",date:date.clone(),
+        view:kicad_plot.Box { x:0,y:0,w:kicad_plot.near(297002200.0/scale),h:kicad_plot.near(210007200.0/scale) } }
+    kicad_plot.write_svg(c,page,mut font)
+}
+
+pub fn maps(b:kicad_cli.model.BoardModel,split:bool,format:str,options:DrillOptions) -> Vec<(str,std.bytes.Bytes)> needs { std.sys.Clock } {
+    let ext = if format == "gerberx2" { "gbr" } else { format.clone() }
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns+offset*1000000000 })[0..19].clone()
+    let files:Vec<(str,std.bytes.Bytes)> = []
+    let hits = ordered_hits(b,DrillOptions {})
+    for npth in [false,true] {
+        if npth && !split { continue }
+        let subset:Vec<DrillHit> = []
+        for h in hits { if !split || (h.kind == 2) == npth { subset.push(h) } }
+        let suffix = if !split { "" } else if npth { "-NPTH" } else { "-PTH" }
+        let name = "${b.name}$suffix-drl_map.$ext"
+        let data = map_page(b,subset,name,ext,date,options)
+        if data.is_empty() { return [] }
+        files.push((name,data))
+    }
+    for pair in drill_spans(b) {
+        let opts = DrillOptions { first:pair.0,last:pair.1 }
+        let name = "${b.name}-${layer_name(pair.0,b.copper_layers)}-${layer_name(pair.1,b.copper_layers)}-drl_map.$ext"
+        let data = map_page(b,ordered_hits(b,opts),name,ext,date,options)
+        if data.is_empty() { return [] }
+        files.push((name,data))
+    }
+    move files
+}

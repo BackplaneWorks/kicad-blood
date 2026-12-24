@@ -69,7 +69,7 @@ struct Node {
 
 /// Properties the netlist adds for itself, or that are written elsewhere on a part.
 fn is_field(name: &str) -> bool {
-    !matches!(name, "Reference" | "Value" | "Footprint" | "Sheetname" | "Sheetfile" | "DNP" | "dnp" | "private")
+    !matches!(name, "Reference" | "Value" | "Footprint" | "Sheetname" | "Sheetfile" | "dnp" | "private")
         && !name.starts_with("ki_")
         && !name.starts_with("exclude_from_")
 }
@@ -127,27 +127,37 @@ fn read_netlist(n: &Sexpr, folder: &Path) -> R<(Vec<Part>, BTreeMap<(String, Str
     let mut parts = vec![];
     for c in n.get("components").ok_or("The netlist lists no parts")?.all("comp") {
         let own: Vec<(String, String)> = c.all("property").map(|p| (word(p, "name"), word(p, "value"))).collect();
+        // KiCad lists the person's own fields in both places.
+        let listed = c.get("fields").into_iter().flat_map(|f| f.all("field")).map(|f| (word(f, "name"), f.arg(1)));
         let said = |key: &str| own.iter().find(|p| p.0 == key).map(|p| p.1.clone()).unwrap_or_default();
-        let mut fields: Vec<_> = own.iter().filter(|p| is_field(&p.0)).cloned().collect();
+        let mut fields: Vec<(String, String)> = vec![];
+        for (name, value) in listed.chain(own.iter().cloned()) {
+            if is_field(&name) && fields.iter().all(|f| f.0 != name) {
+                fields.push((name, value));
+            }
+        }
         for (key, name) in [("datasheet", "Datasheet"), ("description", "Description")] {
             if let Some(v) = c.get(key) {
                 fields.push((name.into(), v.arg(0)));
             }
         }
         let file = said("Sheetfile");
+        // One id for each unit of the symbol, after the path of its sheet. Older engines wrote both as one.
+        let sheet = c.at(&["sheetpath", "tstamps"]).map(|s| s.arg(0)).unwrap_or_default();
+        let ids = c.get("tstamps").map(|t| (0..t.items().len().saturating_sub(1)).map(|i| t.arg(i)).collect()).unwrap_or(vec![]);
+        let links: Vec<String> = ids
+            .into_iter()
+            .map(|id: String| if id.starts_with('/') { id } else { format!("{}/{id}", sheet.trim_end_matches('/')) })
+            .collect();
         parts.push(Part {
             reference: word(c, "ref"),
             value: word(c, "value"),
             footprint: word(c, "footprint"),
-            path: word(c, "tstamps"),
-            units: vec![],
+            path: links.first().cloned().unwrap_or_default(),
+            units: links,
             sheet: c.at(&["sheetpath", "names"]).map(|s| s.arg(0)).unwrap_or_default(),
             file: file.strip_prefix(&*folder).map(|f| f.trim_start_matches('/').to_owned()).unwrap_or(file),
-            flags: vec![(
-                "dnp",
-                own.iter().any(|p| p.0 == "dnp")
-                    || c.get("fields").is_some_and(|f| f.all("field").any(|f| word(f, "name") == "DNP")),
-            )],
+            flags: vec![("dnp", own.iter().any(|p| p.0 == "dnp"))],
             fields,
         });
     }
@@ -499,7 +509,11 @@ impl Doc {
             out.batch.gone.push(*raw);
         }
         if extra > 0 {
-            out.warnings.push(format!("{extra} parts are not in the schematic and stay"));
+            out.warnings.push(if extra == 1 {
+                "1 part is not in the schematic and stays".into()
+            } else {
+                format!("{extra} parts are not in the schematic and stay")
+            });
         }
 
         self.rename_copper(&became, &nodes, &mut out)?;

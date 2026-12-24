@@ -1,0 +1,445 @@
+namespace pcbnew.assembly
+
+// Pure-Blood 3D multi-board assembly engine: rigid-body pose math, mate solver,
+// 3D AABB/OBB collision & pin-alignment checking, and cross-board electrical net sync.
+
+@derive(Copy, Eq, std.Json)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Pose {
+    pub pos: Vec3 = Vec3 {}
+    /// Intrinsic ZYX Euler angles in degrees (rx, ry, rz).
+    pub rot: Vec3 = Vec3 {}
+}
+
+@derive(Copy, std.Json)
+pub struct Box3 {
+    pub min: Vec3 = Vec3 {}
+    pub max: Vec3 = Vec3 {}
+}
+
+@derive(std.Json)
+pub struct Instance {
+    pub id: str
+    pub source: str = ""
+    /// "board", "assembly", or "part"
+    pub kind: str = "board"
+    pub pose: Pose = Pose {}
+    pub fixed: bool = false
+    pub folded: bool = false
+    /// Local bounding box in mm (board outline + component height envelope).
+    pub bounds: Box3 = Box3 { min: Vec3 {}, max: Vec3 { x: 50.0, y: 50.0, z: 1.6 } }
+}
+
+@derive(std.Json)
+pub struct Mate {
+    pub id: str
+    /// "board_to_board", "connector", "coplanar", "coaxial", "distance"
+    pub kind: str = "board_to_board"
+    pub fixed_instance: str
+    pub moving_instance: str
+    pub fixed_anchor: Vec3 = Vec3 {}
+    pub moving_anchor: Vec3 = Vec3 {}
+    pub standoff_mm: f64 = 0.0
+    pub yaw_deg: f64 = 0.0
+    pub flip: bool = false
+    pub from_pin: str = ""
+    pub to_pin: str = ""
+}
+
+@derive(std.Json)
+pub struct ElectricalLink {
+    pub from_instance: str
+    pub from_ref: str
+    pub from_pin: str
+    pub from_net: str = ""
+    pub to_instance: str
+    pub to_ref: str
+    pub to_pin: str
+    pub to_net: str = ""
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub version: u64 = 1
+    pub instances: Vec<Instance> = []
+    pub mates: Vec<Mate> = []
+    pub links: Vec<ElectricalLink> = []
+}
+
+@derive(std.Json)
+pub struct Collision {
+    pub first_instance: str
+    pub first_component: str = ""
+    pub second_instance: str
+    pub second_component: str = ""
+    pub clearance_mm: f64
+}
+
+@derive(std.Json)
+pub struct Alignment {
+    pub mate_id: str
+    pub from_pin: str
+    pub to_pin: str
+    pub lateral_error_mm: f64
+    pub z_gap_mm: f64
+    pub aligned: bool
+}
+
+@derive(std.Json)
+pub struct ResolvedManifest {
+    pub manifest: Manifest
+    pub solved_count: u64
+    pub unresolved_mates: Vec<str>
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct SystemNet {
+    pub name: str
+    pub members: Vec<str>
+    pub conflict: bool = false
+}
+
+@derive(std.Json)
+pub struct ElectricalSync {
+    pub nets: Vec<SystemNet>
+    pub link_count: u64
+    pub conflicts: Vec<str>
+}
+
+const DEG2RAD: f64 = 0.017453292519943295
+const RAD2DEG: f64 = 57.29577951308232
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn add3(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn sub3(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// Rotate vector `v` by Euler angles `rot` (Rx then Ry then Rz, in degrees).
+pub fn rotate_vec(v: Vec3, rot: Vec3) -> Vec3 {
+    let rx = rot.x * DEG2RAD
+    let ry = rot.y * DEG2RAD
+    let rz = rot.z * DEG2RAD
+    let cx = std.f64.cos(rx)
+    let sx = std.f64.sin(rx)
+    let y1 = v.y * cx - v.z * sx
+    let z1 = v.y * sx + v.z * cx
+    let cy = std.f64.cos(ry)
+    let sy = std.f64.sin(ry)
+    let x2 = v.x * cy + z1 * sy
+    let z2 = -v.x * sy + z1 * cy
+    let cz = std.f64.cos(rz)
+    let sz = std.f64.sin(rz)
+    Vec3 { x: x2 * cz - y1 * sz, y: x2 * sz + y1 * cz, z: z2 }
+}
+
+/// Extract (rx, ry, rz) Euler degrees from an orthonormal basis [ex, ey, ez].
+pub fn euler_from_basis(ex: Vec3, ey: Vec3, ez: Vec3) -> Vec3 {
+    let sy = -ex.z
+    let clamped = if sy > 1.0 { 1.0 } else if sy < -1.0 { -1.0 } else { sy }
+    let ry = std.f64.asin(clamped)
+    if std.f64.abs(clamped) < 0.999999 {
+        let rx = std.f64.atan2(ey.z, ez.z)
+        let rz = std.f64.atan2(ex.y, ex.x)
+        Vec3 { x: rx * RAD2DEG, y: ry * RAD2DEG, z: rz * RAD2DEG }
+    } else {
+        let rx = std.f64.atan2(-ez.y, ey.y)
+        Vec3 { x: rx * RAD2DEG, y: ry * RAD2DEG, z: 0.0 }
+    }
+}
+
+pub fn compose_pose(parent: Pose, child: Pose) -> Pose {
+    let d = rotate_vec(child.pos, parent.rot)
+    let pos = add3(parent.pos, d)
+    let ex = rotate_vec(rotate_vec(vec3(1.0, 0.0, 0.0), child.rot), parent.rot)
+    let ey = rotate_vec(rotate_vec(vec3(0.0, 1.0, 0.0), child.rot), parent.rot)
+    let ez = rotate_vec(rotate_vec(vec3(0.0, 0.0, 1.0), child.rot), parent.rot)
+    Pose { pos, rot: euler_from_basis(ex, ey, ez) }
+}
+
+pub fn transform_point(pose: Pose, local: Vec3) -> Vec3 {
+    add3(pose.pos, rotate_vec(local, pose.rot))
+}
+
+/// Transform a local 3D AABB into world space by transforming all 8 corners.
+pub fn world_box(pose: Pose, local: Box3) -> Box3 {
+    let xs = [local.min.x, local.max.x]
+    let ys = [local.min.y, local.max.y]
+    let zs = [local.min.z, local.max.z]
+    let first = true
+    let lo = Vec3 {}
+    let hi = Vec3 {}
+    for x in xs {
+        for y in ys {
+            for z in zs {
+                let w = transform_point(pose, vec3(x, y, z))
+                if first {
+                    lo = w
+                    hi = w
+                    first = false
+                } else {
+                    if w.x < lo.x { lo.x = w.x }
+                    if w.y < lo.y { lo.y = w.y }
+                    if w.z < lo.z { lo.z = w.z }
+                    if w.x > hi.x { hi.x = w.x }
+                    if w.y > hi.y { hi.y = w.y }
+                    if w.z > hi.z { hi.z = w.z }
+                }
+            }
+        }
+    }
+    Box3 { min: lo, max: hi }
+}
+
+/// Signed clearance between two 3D AABBs in mm.
+/// Positive = Euclidean gap between boxes; negative = negated minimum penetration depth.
+pub fn box3_clearance_mm(a: Box3, b: Box3) -> f64 {
+    let dx = std.f64.max(a.min.x - b.max.x, b.min.x - a.max.x)
+    let dy = std.f64.max(a.min.y - b.max.y, b.min.y - a.max.y)
+    let dz = std.f64.max(a.min.z - b.max.z, b.min.z - a.max.z)
+    if dx > 0.0 || dy > 0.0 || dz > 0.0 {
+        let gx = if dx > 0.0 { dx } else { 0.0 }
+        let gy = if dy > 0.0 { dy } else { 0.0 }
+        let gz = if dz > 0.0 { dz } else { 0.0 }
+        return std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    }
+    // Overlapping on all 3 axes: dx, dy, dz are all <= 0; max is least negative (shallowest penetration).
+    std.f64.max(dx, std.f64.max(dy, dz))
+}
+
+/// Solve mate constraints by BFS propagation from fixed/unconstrained root instances.
+pub fn resolve_mates(m: Manifest) -> ResolvedManifest {
+    let out = m.clone()
+    let id_to_idx: Map<str, u64> = Map.new()
+    for i in 0..out.instances.len() {
+        id_to_idx.insert(out.instances[i].id.clone(), i)
+    }
+    let moving_set: Set<str> = Set.new()
+    for mt in out.mates {
+        let _ = moving_set.insert(mt.moving_instance.clone())
+    }
+    let placed: Vec<bool> = []
+    for i in 0..out.instances.len() {
+        let is_root = out.instances[i].fixed || !moving_set.contains(out.instances[i].id)
+        placed.push(is_root)
+    }
+    // If all instances are in a cycle, anchor the first instance as root to report cycle cleanly.
+    let solved: u64 = 0
+    let applied: Vec<bool> = []
+    for _ in 0..out.mates.len() { applied.push(false) }
+    let progressed = true
+    while progressed {
+        progressed = false
+        for mi in 0..out.mates.len() {
+            if applied[mi] { continue }
+            let mt = out.mates[mi]
+            let .Some(fi) = id_to_idx.lookup(mt.fixed_instance) else { continue }
+            let .Some(ti) = id_to_idx.lookup(mt.moving_instance) else { continue }
+            if !placed[fi] { continue }
+            if placed[ti] {
+                applied[mi] = true
+                solved += 1
+                continue
+            }
+            let fixed_pose = out.instances[fi].pose
+            let target_local = add3(mt.fixed_anchor, vec3(0.0, 0.0, mt.standoff_mm))
+            let target_world = transform_point(fixed_pose, target_local)
+            let rel_rot = vec3(if mt.flip { 180.0 } else { 0.0 }, 0.0, mt.yaw_deg)
+            let child_rot_pose = compose_pose(Pose { pos: Vec3 {}, rot: fixed_pose.rot }, Pose { pos: Vec3 {}, rot: rel_rot })
+            let moving_world_offset = rotate_vec(mt.moving_anchor, child_rot_pose.rot)
+            out.instances[ti].pose = Pose {
+                pos: sub3(target_world, moving_world_offset),
+                rot: child_rot_pose.rot
+            }
+            placed[ti] = true
+            applied[mi] = true
+            solved += 1
+            progressed = true
+        }
+    }
+    let unresolved: Vec<str> = []
+    for mi in 0..out.mates.len() {
+        if !applied[mi] { unresolved.push(out.mates[mi].id.clone()) }
+    }
+    let err = if unresolved.is_empty() { "" } else { "assembly mate constraints could not be applied" }
+    ResolvedManifest { manifest: move out, solved_count: solved, unresolved_mates: move unresolved, error: err }
+}
+
+/// Check pairwise 3D collisions across all instances with `clearance_mm < min_clearance_mm`.
+pub fn check_collisions(m: Manifest, min_clearance_mm: f64) -> Vec<Collision> {
+    let boxes: Vec<Box3> = []
+    for inst in m.instances {
+        boxes.push(world_box(inst.pose, inst.bounds))
+    }
+    let hits: Vec<Collision> = []
+    for i in 0..m.instances.len() {
+        for j in (i + 1)..m.instances.len() {
+            let clr = box3_clearance_mm(boxes[i], boxes[j])
+            if clr < min_clearance_mm {
+                hits.push(Collision {
+                    first_instance: m.instances[i].id.clone(),
+                    second_instance: m.instances[j].id.clone(),
+                    clearance_mm: clr
+                })
+            }
+        }
+    }
+    hits
+}
+
+/// Check pin/anchor alignment for every mate in world coordinates.
+pub fn check_alignment(m: Manifest, tol_mm: f64) -> Vec<Alignment> {
+    let id_to_idx: Map<str, u64> = Map.new()
+    for i in 0..m.instances.len() {
+        id_to_idx.insert(m.instances[i].id.clone(), i)
+    }
+    let out: Vec<Alignment> = []
+    for mt in m.mates {
+        let .Some(fi) = id_to_idx.lookup(mt.fixed_instance) else { continue }
+        let .Some(ti) = id_to_idx.lookup(mt.moving_instance) else { continue }
+        let p_fixed = transform_point(m.instances[fi].pose, add3(mt.fixed_anchor, vec3(0.0, 0.0, mt.standoff_mm)))
+        let p_moving = transform_point(m.instances[ti].pose, mt.moving_anchor)
+        let d = sub3(p_moving, p_fixed)
+        let lat = std.f64.sqrt(d.x * d.x + d.y * d.y)
+        let zg = std.f64.abs(d.z)
+        out.push(Alignment {
+            mate_id: mt.id.clone(),
+            from_pin: mt.from_pin.clone(),
+            to_pin: mt.to_pin.clone(),
+            lateral_error_mm: lat,
+            z_gap_mm: zg,
+            aligned: lat <= tol_mm && zg <= tol_mm
+        })
+    }
+    out
+}
+
+priv fn dsu_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r { r = parent[r] }
+    let cur = x
+    while parent[cur] != r {
+        let nxt = parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    r
+}
+
+/// Propagate cross-board electrical links via Union-Find to compute unified system nets.
+pub fn sync_electrical(m: Manifest) -> ElectricalSync {
+    let key_to_id: Map<str, u64> = Map.new()
+    let keys: Vec<str> = []
+    let net_names: Vec<str> = []
+    let parent: Vec<u64> = []
+    for lk in m.links {
+        let ka = "${lk.from_instance}:${lk.from_ref}.${lk.from_pin}"
+        let kb = "${lk.to_instance}:${lk.to_ref}.${lk.to_pin}"
+        let ia = match key_to_id.lookup(ka) {
+            .Some(v) => v
+            .None => {
+                let id = keys.len()
+                key_to_id.insert(ka.clone(), id)
+                keys.push(move ka)
+                net_names.push(lk.from_net.clone())
+                parent.push(id)
+                id
+            }
+        }
+        let ib = match key_to_id.lookup(kb) {
+            .Some(v) => v
+            .None => {
+                let id = keys.len()
+                key_to_id.insert(kb.clone(), id)
+                keys.push(move kb)
+                net_names.push(lk.to_net.clone())
+                parent.push(id)
+                id
+            }
+        }
+        let ra = dsu_find(mut parent, ia)
+        let rb = dsu_find(mut parent, ib)
+        if ra != rb { parent[rb] = ra }
+    }
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..keys.len() {
+        let r = dsu_find(mut parent, i)
+        let list = groups.remove(r) ?? []
+        list.push(i)
+        groups.insert(r, move list)
+    }
+    let nets: Vec<SystemNet> = []
+    let conflicts: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(ids) = groups.remove(i) else { continue }
+        let members: Vec<str> = []
+        let distinct_names: Set<str> = Set.new()
+        let chosen = ""
+        for idx in ids {
+            members.push(keys[idx].clone())
+            let nm = net_names[idx]
+            if !nm.is_empty() {
+                if chosen.is_empty() || nm < chosen { chosen = nm.clone() }
+                let _ = distinct_names.insert(nm.clone())
+            }
+        }
+        members.sort()
+        if chosen.is_empty() { chosen = "MB_NET_${nets.len() + 1}" }
+        let has_conflict = distinct_names.len() > 1
+        if has_conflict {
+            conflicts.push("net name mismatch on ${chosen}: ${distinct_names.len()} distinct names")
+        }
+        nets.push(SystemNet { name: move chosen, members: move members, conflict: has_conflict })
+    }
+    nets.sort_by { a, b => a.name.cmp(b.name) }
+    ElectricalSync { nets: move nets, link_count: m.links.len(), conflicts: move conflicts }
+}
+
+@derive(std.Json)
+priv struct CollisionReq {
+    manifest: Manifest
+    min_clearance_mm: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct AlignReq {
+    manifest: Manifest
+    tol_mm: f64 = 0.05
+}
+
+@derive(std.Json)
+priv struct ComposeReq {
+    parent: Pose
+    child: Pose
+}
+
+/// JSON dispatch entrypoint for Wing 2 (`kicad_ffi` / `kicad_ipc`).
+pub fn dispatch(op: str, input: str) -> Option<str> fails { std.json.Bad } {
+    if op == "assembly.resolve_mates" {
+        let m = std.json.decode<Manifest>(input)?
+        return .Some(std.json.encode(resolve_mates(m)))
+    }
+    if op == "assembly.check_collisions" {
+        let req = std.json.decode<CollisionReq>(input)?
+        return .Some(std.json.encode(check_collisions(req.manifest, req.min_clearance_mm)))
+    }
+    if op == "assembly.check_alignment" {
+        let req = std.json.decode<AlignReq>(input)?
+        return .Some(std.json.encode(check_alignment(req.manifest, req.tol_mm)))
+    }
+    if op == "assembly.sync_electrical" {
+        let m = std.json.decode<Manifest>(input)?
+        return .Some(std.json.encode(sync_electrical(m)))
+    }
+    if op == "assembly.compose_pose" {
+        let req = std.json.decode<ComposeReq>(input)?
+        return .Some(std.json.encode(compose_pose(req.parent, req.child)))
+    }
+    .None
+}

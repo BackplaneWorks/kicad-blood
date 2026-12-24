@@ -19,6 +19,7 @@ pub enum ViolationSeverity {
     Error,
     Warning,
     Unconnected,
+    Excluded,
 }
 
 impl ViolationSeverity {
@@ -27,6 +28,7 @@ impl ViolationSeverity {
             Self::Error => "ERR",
             Self::Warning => "WARN",
             Self::Unconnected => "UNCONN",
+            Self::Excluded => "EXCL",
         }
     }
 }
@@ -39,6 +41,7 @@ pub enum ViolationFilter {
     Errors,
     Warnings,
     Unconnected,
+    Excluded,
 }
 
 impl ViolationFilter {
@@ -48,15 +51,17 @@ impl ViolationFilter {
             Self::Errors => "Errors",
             Self::Warnings => "Warnings",
             Self::Unconnected => "Unconnected",
+            Self::Excluded => "Excluded",
         }
     }
 
     pub fn matches(self, severity: ViolationSeverity) -> bool {
         match self {
-            Self::All => true,
+            Self::All => severity != ViolationSeverity::Excluded,
             Self::Errors => severity == ViolationSeverity::Error,
             Self::Warnings => severity == ViolationSeverity::Warning,
             Self::Unconnected => severity == ViolationSeverity::Unconnected,
+            Self::Excluded => severity == ViolationSeverity::Excluded,
         }
     }
 }
@@ -98,19 +103,34 @@ impl ErcDrcPanelState {
                 ViolationSeverity::Error => errors += 1,
                 ViolationSeverity::Warning => warnings += 1,
                 ViolationSeverity::Unconnected => unconnected += 1,
+                ViolationSeverity::Excluded => {}
             }
         }
         (errors, warnings, unconnected)
     }
 
+    pub fn excluded_count(&self) -> usize {
+        self.violations
+            .iter()
+            .filter(|v| v.severity == ViolationSeverity::Excluded)
+            .count()
+    }
+
     /// An empty list means "clean" only after a check of the document as it stands.
     fn empty_note(&self) -> (Icon, bool, String) {
         let name = if self.kind == ViolationKind::Erc { "ERC" } else { "DRC" };
+        let excluded = self.excluded_count();
+        let active_empty = self.violations.len() == excluded;
         match self.checked {
             None => (Icon::Info, false, format!("Not checked yet. Run {name} to check this document.")),
             Some(_) if self.outdated => {
                 (Icon::Warning, false, format!("Changed since the last check. Run {name} again."))
             }
+            Some(_) if active_empty && excluded > 0 => (
+                Icon::Success,
+                true,
+                format!("{name} found no active violations ({excluded} excluded)."),
+            ),
             Some(_) if self.violations.is_empty() => (Icon::Success, true, format!("{name} found no violations.")),
             Some(_) => (Icon::Filter, false, "No violations match this filter.".into()),
         }
@@ -132,6 +152,7 @@ pub fn render_erc_drc_panel(
     on_action: &UiCallback,
 ) -> impl IntoElement {
     let (err_count, warn_count, unconn_count) = state.counts();
+    let excl_count = state.excluded_count();
     let run_label = match state.kind {
         ViolationKind::Erc => "Run ERC",
         ViolationKind::Drc => "Run DRC",
@@ -150,6 +171,7 @@ pub fn render_erc_drc_panel(
         ViolationFilter::Errors,
         ViolationFilter::Warnings,
         ViolationFilter::Unconnected,
+        ViolationFilter::Excluded,
     ]
     .into_iter()
     .enumerate()
@@ -227,6 +249,7 @@ pub fn render_erc_drc_panel(
                 ViolationSeverity::Error => (Icon::Error, theme.danger()),
                 ViolationSeverity::Warning => (Icon::Warning, theme.warn()),
                 ViolationSeverity::Unconnected => (Icon::Unconnected, theme.info()),
+                ViolationSeverity::Excluded => (Icon::Excluded, theme.faint()),
             };
             let coord = if use_mils {
                 format!(
@@ -419,6 +442,13 @@ pub fn render_erc_drc_panel(
                                 .child(count(image, color, format!("Errors: {err_count}")))
                                 .child(count(Icon::Warning, theme.warn(), format!("Warnings: {warn_count}")))
                                 .child(count(Icon::Unconnected, theme.info(), format!("Unconnected: {unconn_count}")))
+                                .when(excl_count > 0, |d| {
+                                    d.child(count(
+                                        Icon::Excluded,
+                                        theme.faint(),
+                                        format!("Excluded: {excl_count}"),
+                                    ))
+                                })
                                 .when(state.outdated, |d| {
                                     d.child(
                                         div()
@@ -504,6 +534,36 @@ mod tests {
             ],
         };
         assert_eq!(state.counts(), (1, 1, 1));
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.filtered()[0].id, 1);
+    }
+
+    #[test]
+    fn excluded_violations_stay_out_of_active_counts_and_all_filter() {
+        let mut state = ErcDrcPanelState {
+            kind: ViolationKind::Drc,
+            filter: ViolationFilter::All,
+            selected_id: None,
+            checked: Some(1),
+            outdated: false,
+            violations: vec![ViolationEntry {
+                id: 1,
+                severity: ViolationSeverity::Excluded,
+                code: "lib_footprint_mismatch".into(),
+                message: "Excluded footprint mismatch".into(),
+                x_mm: 10.0,
+                y_mm: 20.0,
+                layer: Some("F.Cu".into()),
+                sheet: None,
+            }],
+        };
+        assert_eq!(state.counts(), (0, 0, 0));
+        assert_eq!(state.excluded_count(), 1);
+        assert!(state.filtered().is_empty());
+        assert!(state.empty_note().1);
+        assert!(state.empty_note().2.contains("1 excluded"));
+
+        state.filter = ViolationFilter::Excluded;
         assert_eq!(state.filtered().len(), 1);
         assert_eq!(state.filtered()[0].id, 1);
     }

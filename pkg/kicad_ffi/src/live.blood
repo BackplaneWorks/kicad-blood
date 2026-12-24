@@ -1,0 +1,303 @@
+/// Engine operations on open documents. They read unsaved edits, and run on a
+/// copy with the document free, so a long check never blocks an edit.
+///
+/// Every operation takes `path`, the file this document is (its project file
+/// lies beside it), and `docs`: {"/abs/sheet.kicad_sch": "handle"} for other
+/// open documents of the project, a handle as decimal text or a number. What
+/// is not in `docs` is read from disk. Replies are JSON with `revision`, the
+/// revision of this document they were made from.
+///
+///   PcbRunDrc, StreamIncrementalDrc   as docs/IPC_10X.md
+///   SchRunErc, StreamIncrementalErc   as docs/IPC_10X.md; `root` is the top
+///                                     sheet when this document is another one
+///   SchExportNetlist {root?}
+///   QueryRatsnest {nets?: [name]}     one airwire per missing connection,
+///                                     zone fills included, as KiCad counts them
+///   QueryTraceLengthSkew {nets, board_thickness_nm?, prop_delay_ps_per_mm?}
+namespace kicad_ffi
+
+/// None when `op` is not one of ours.
+priv fn live(doc: u64, op: str, input: str, mut out: [u8], mut needed: u64) -> Option<i32> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let name = op.replace("kiapi.backplane.v2.", "")
+    let board = name == "PcbRunDrc" || name == "StreamIncrementalDrc" || name == "QueryRatsnest" || name == "QueryTraceLengthSkew" || name == "plan.get_derived" || name == "plan.verify"
+    let sheet = name == "SchRunErc" || name == "StreamIncrementalErc" || name == "SchExportNetlist" || name == "SchAnnotate"
+    let both = name == "PcbUpdateFromSchematic" || name == "CrossProbe"
+    if !board && !sheet && !both { return .None }
+    let v = std.json.Value.parse(input) catch { _ => return .Some(E_PARSE) }
+    if !(v is .Object { .. }) { return .Some(E_PARSE) }
+    let key = "$name\n$input"
+    let snap = match snapshot(doc, key) {
+        .Ok(t) => move t,
+        .Err(code) => return .Some(code),
+    }
+    if snap.ready is .Some(r) { return .Some(deliver(doc, key, snap.revision, r, mut out, mut needed)) }
+    if board && snap.kind != kicad_scene.BOARD || sheet && snap.kind != kicad_scene.SCHEMATIC { return .Some(E_FORMAT) }
+    let texts: Map<str, str> = Map.new()
+    let code = gather(v, doc, mut texts)
+    if code != OK { return .Some(code) }
+    let path = jtext(v, "path")
+    if !path.is_empty() { texts.insert(path.clone(), snap.text.clone()) }
+    let reply = try {
+        if name == "QueryRatsnest" { ratsnest(snap.text, v)? }
+        else if name == "QueryTraceLengthSkew" { lengths(snap.text, v)? }
+        else if name == "PcbRunDrc" || name == "StreamIncrementalDrc" { drc(name, snap.text, input, v)? }
+        else if name == "plan.get_derived" { plan_derived(snap.text, v)? }
+        else if name == "plan.verify" { plan_verify(snap.text, v)? }
+        else if name == "SchExportNetlist" { netlist(v, path, texts)? }
+        else if name == "SchAnnotate" { annotate(v, path, texts)? }
+        else if name == "PcbUpdateFromSchematic" { update_board(snap.text, v, path, texts)? }
+        else if name == "CrossProbe" { cross_probe(snap.text, snap.kind, v, path, texts)? }
+        else { erc(name, v, path, texts)? }
+    } catch {
+        Refusal { why } => "{\"ok\":false,\"error\":${std.json.encode(why)}}"
+    }
+    let inner: view str = reply[1..reply.len()]
+    .Some(deliver(doc, key, snap.revision, "{\"revision\":${snap.revision},$inner", mut out, mut needed))
+}
+
+/// Why an operation has no answer. Goes back to the caller as {ok: false, error}.
+priv struct Refusal { why: str }
+
+priv struct Snap { text: str, kind: u32, revision: u64, ready: Option<str> }
+
+priv struct Answer { revision: u64, key: str, text: str }
+
+priv fn snapshot(doc: u64, key: str) -> Result<Snap, i32> {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return .Err(E_HANDLE),
+        .Busy => return .Err(E_BUSY),
+    }
+    let (lease, s) = move held
+    let revision = kicad_doc.sequence(s.source.doc)
+    let ready: Option<str> = .None
+    for a in s.answers { if a.revision == revision && a.key == key { ready = .Some(a.text.clone()) } }
+    let text = if ready.is_some() { Option.Some("") } else { text_of(s) }
+    let kind = s.scene.kind
+    std.hot.box_restore(move lease, move s)
+    match move text {
+        .Some(t) => .Ok(Snap { text: move t, kind, revision, ready: move ready }),
+        .None => .Err(E_PARSE),
+    }
+}
+
+/// Hands the reply over. One that did not fit is kept for the next call, so
+/// asking for the size does not run the operation twice.
+priv fn deliver(doc: u64, key: str, revision: u64, reply: str, mut out: [u8], mut needed: u64) -> i32 {
+    let code = copy_bytes(reply, mut out, mut needed)
+    if std.hot.try_box_lease<Session>(doc, KEY) is .Claimed(p) {
+        let (lease, s) = move p
+        s.answers.retain { a => a.key != key && a.revision == revision }
+        if code == E_SMALL { s.answers.push(Answer { revision, key: key.clone(), text: reply.clone() }) }
+        std.hot.box_restore(move lease, move s)
+    }
+    code
+}
+
+/// Unsaved text of the other open documents in `docs`.
+priv fn gather(v: std.json.Value, me: u64, mut texts: Map<str, str>) -> i32 {
+    let .Some(d) = v.get_view("docs") else { return OK }
+    if d is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let h = values[i].as_u64() ?? std.num.parse_u64(values[i].as_str() ?? "") ?? 0
+            if h == me { continue }
+            match snapshot(h, "") {
+                .Ok(s) => texts.insert(keys[i].clone(), s.text.clone()),
+                .Err(code) => return code,
+            }
+        }
+        return OK
+    }
+    E_PARSE
+}
+
+priv fn jtext(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn jflag(v: std.json.Value, name: str, other: bool) -> bool { if v.get_view(name) is .Some(x) { x.as_bool() ?? other } else { other } }
+priv fn jint(v: std.json.Value, name: str, other: i64) -> i64 { if v.get_view(name) is .Some(x) { x.as_i64() ?? other } else { other } }
+priv fn jlist(v: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(name) is .Some(a) { for i in 0..a.len() { if a.at_view(i) is .Some(x) { if x.as_str() is .Some(t) { out.push(move t) } } } }
+    out
+}
+
+priv fn drc(name: str, text: str, input: str, v: std.json.Value) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal } {
+    if v.get_view("text").is_some() { fail Refusal { why: "text is taken from the open document" } }
+    let rest: view str = input.trim()
+    let inner: view str = rest[1..rest.len()]
+    let full = if inner.trim() == "}" { "{\"text\":${std.json.encode(text)}}" } else { "{\"text\":${std.json.encode(text)},$inner" }
+    let r = pcbnew.drc.dispatch(name, full) catch { std.json.Bad { .. } => fail Refusal { why: "malformed input" } }
+    r ?? "{\"ok\":false}"
+}
+
+priv fn erc(name: str, v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
+    if path.is_empty() { fail Refusal { why: "$name needs path" } }
+    let root = jtext(v, "root")
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"path\":${std.json.encode(if root.is_empty() { path.clone() } else { root })},\"texts\":{")
+    let first = true
+    for k in texts.keys() {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(std.json.encode(k))
+        o.push_str(":")
+        std.json.push_str(mut o, texts.lookup(k) ?? "")
+    }
+    o.push_str("}")
+    for k in ["libraries", "sheet_path", "known"] {
+        if v.get_view(k) is .Some(x) {
+            o.push_str(",\"$k\":")
+            o.push_str(x.encode())
+        }
+    }
+    o.push_str("}")
+    let full = o.to_str() ?? ""
+    let r = eeschema.erc.dispatch(name, full) catch { std.json.Bad { .. } => fail Refusal { why: "malformed input" } }
+    r ?? "{\"ok\":false}"
+}
+
+/// The hierarchy under the root sheet, unsaved text first.
+priv fn project(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -> eeschema.schematic.SchematicProject needs { std.sys.Fs } fails { Refusal } {
+    let given = jtext(v, name)
+    let root = std.path.normalize(if given.is_empty() { path.clone() } else { given })
+    if !root.ends_with(".kicad_sch") { fail Refusal { why: "$name must name the top sheet" } }
+    let open: Map<str, str> = Map.new()
+    for k in texts.keys() { open.insert(std.path.normalize(k), texts.lookup(k) ?? "") }
+    let sheets: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+    let queue: Vec<str> = [root.clone()]
+    let at: u64 = 0
+    let id = ""
+    while at < queue.len() {
+        let file = queue[at].clone()
+        at += 1
+        if sheets.contains(file) { continue }
+        let text = open.lookup(file) ?? (try std.sys.Fs.read_text(file)).ok() ?? ""
+        if text.is_empty() { fail Refusal { why: "cannot read $file" } }
+        let sh = eeschema.schematic.parse_schematic_str(text, file) catch { e => fail Refusal { why: "$file: ${e.msg}" } }
+        if file == root { id = sh.uuid.clone() }
+        let dir = std.path.parent(file) catch { _ => "." }
+        for sub in sh.sheets { if !sub.file.is_empty() { queue.push(std.path.normalize(std.path.join(dir, sub.file))) } }
+        sheets.insert(file, move sh)
+    }
+    let stem = root[0..root.len() - 10].clone()
+    let parts = stem.split("/")
+    eeschema.schematic.SchematicProject {
+        root_path: root, project_name: parts[parts.len() - 1].clone(), root_uuid: move id, sheets_by_file: move sheets,
+        erc_settings: eeschema.schematic.load_erc_settings_from_pro("$stem.kicad_pro"),
+    }
+}
+
+priv fn netlist(v: std.json.Value, path: str, texts: Map<str, str>) -> str needs { std.sys.Fs } fails { Refusal } {
+    let nl = listed(design(v, "root", path, texts)?)
+    let text = eeschema.netlist.export_kicad_netlist(nl)
+    "{\"ok\":true,\"components\":${nl.components.len()},\"nets\":${nl.nets.len()},\"netlist\":${std.json.encode(text)}}"
+}
+
+priv fn parsed(text: str) -> pcbnew.board.Board fails { Refusal } {
+    pcbnew.board.parse(text) catch { pcbnew.board.Bad { why } => fail Refusal { why: move why } }
+}
+
+priv fn lengths(text: str, v: std.json.Value) -> str fails { Refusal } {
+    let b = parsed(text)?
+    let ids: Vec<i64> = []
+    let names = jlist(v, "nets")
+    for n in names {
+        let .Some(id) = b.net_ids.lookup(n) else { fail Refusal { why: "no such net: $n" } }
+        ids.push(id.to_i64())
+    }
+    let delay = if v.get_view("prop_delay_ps_per_mm") is .Some(x) { x.as_f64() ?? 6.0 } else { 6.0 }
+    let rows = pcbnew.ratsnest.compute_board_length_skew(b, ids, jint(v, "board_thickness_nm", b.thickness), delay)
+    let o = "{\"ok\":true,\"nets\":["
+    let low: i64 = 0
+    let high: i64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if i == 0 || r.total_length_nm < low { low = r.total_length_nm }
+        if i == 0 || r.total_length_nm > high { high = r.total_length_nm }
+        o.push("${if i > 0 { "," } else { "" }}{\"net\":${std.json.encode(names[i])},\"track_length_nm\":${r.track_length_nm},\"via_count\":${r.via_count},\"total_length_nm\":${r.total_length_nm},\"delay_ps\":${r.delay_ps}}")
+    }
+    o.push("],\"skew_nm\":${high - low}}")
+    o
+}
+
+/// A point airwires may start from, and the piece of copper it belongs to.
+@derive(Copy)
+priv struct Anchor { at: pcbnew.geom.P, item: u64, root: u64 }
+
+/// Shortest set of lines that would join the pieces of each net.
+priv fn ratsnest(text: str, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { Refusal } {
+    let b = parsed(text)?
+    let s = pcbnew.drc.prepare(mut b, "", "")
+    let want: Set<u64> = Set.new()
+    let some = v.get_view("nets").is_some()
+    for n in jlist(v, "nets") {
+        let .Some(id) = b.net_ids.lookup(n) else { fail Refusal { why: "no such net: $n" } }
+        want.insert(id)
+    }
+    let nets: Vec<Vec<Anchor>> = []
+    for _ in 0..b.nets.len() { nets.push([]) }
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.net == 0 || it.kind == .Zone || !pcbnew.rules.connected(b, i) || it.layers & pcbnew.board.ALL_CU == 0 { continue }
+        if some && !want.contains(it.net) { continue }
+        let root = s.links.root[i]
+        nets[it.net].push(Anchor { at: it.at, item: i, root })
+        if it.kind is .Track | .Arc { nets[it.net].push(Anchor { at: it.end, item: i, root }) }
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"ok\":true,\"airwires\":[")
+    let count: u64 = 0
+    let total: f64 = 0.0
+    for net in 1..nets.len() {
+        let all: [Anchor] = nets[net].view_of()
+        if all.len() < 2 { continue }
+        let one = true
+        for a in all { if a.root != all[0].root { one = false } }
+        if one { continue }
+        // Prim over pieces: joining a piece brings all its anchors in at once.
+        let best: Vec<f64> = []
+        let from: Vec<u64> = []
+        let inside: Vec<bool> = []
+        for _ in 0..all.len() {
+            best.push(1.0e300)
+            from.push(0)
+            inside.push(false)
+        }
+        let root = all[0].root
+        let more = true
+        while more {
+            for k in 0..all.len() {
+                if inside[k] || all[k].root != root { continue }
+                inside[k] = true
+                for j in 0..all.len() {
+                    if inside[j] || all[j].root == root { continue }
+                    let dx = (all[j].at.x - all[k].at.x).to_f64()
+                    let dy = (all[j].at.y - all[k].at.y).to_f64()
+                    let d = dx * dx + dy * dy
+                    if d < best[j] {
+                        best[j] = d
+                        from[j] = k
+                    }
+                }
+            }
+            more = false
+            let next: u64 = 0
+            for j in 0..all.len() {
+                if !inside[j] && (!more || best[j] < best[next]) {
+                    next = j
+                    more = true
+                }
+            }
+            if !more { break }
+            let p = all[from[next]]
+            let q = all[next]
+            let len = std.f64.sqrt(best[next])
+            if count > 0 { o.push_str(",") }
+            o.push_str("{\"net\":${std.json.encode(b.nets[net].name)},\"net_id\":$net,\"from_nm\":{\"x\":${p.at.x},\"y\":${p.at.y}},\"to_nm\":{\"x\":${q.at.x},\"y\":${q.at.y}},\"from_uuid\":${std.json.encode(b.items[p.item].uuid)},\"to_uuid\":${std.json.encode(b.items[q.item].uuid)},\"length_nm\":${len.to_i64()}}")
+            count += 1
+            total += len
+            root = q.root
+        }
+    }
+    o.push_str("],\"unrouted_count\":$count,\"total_length_nm\":${total.to_i64()}}")
+    o.to_str() ?? "{}"
+}

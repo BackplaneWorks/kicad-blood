@@ -318,6 +318,30 @@ pub(crate) fn loop_note(what: &str, ms: f64) { if loop_trace() { let t = std::ti
 
 impl X11Client {
     pub(crate) fn new() -> anyhow::Result<Self> {
+        // Device discovery and creation do not need an X window. Run them
+        // alongside XKB, font discovery, and monitor/clipboard setup. The
+        // surface still belongs to the main thread. A scoped worker cannot
+        // outlive a failed X11 connection.
+        let init = || BladeContext::new().context("Unable to init GPU context");
+        #[cfg(target_os = "linux")]
+        if BladeContext::may_retry_driver_discovery() {
+            let gpu = init()?;
+            return Self::connect(|| Ok(gpu));
+        }
+        std::thread::scope(|scope| {
+            let gpu = std::thread::Builder::new()
+                .name("gpui-vulkan-init".into())
+                .spawn_scoped(scope, init);
+            match gpu {
+                Ok(worker) => Self::connect(|| {
+                    worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }),
+                Err(_) => Self::connect(init),
+            }
+        })
+    }
+
+    fn connect(gpu: impl FnOnce() -> anyhow::Result<BladeContext>) -> anyhow::Result<Self> {
         let event_loop = EventLoop::try_new()?;
 
         let (xcb_connection, x_root_index) = XCBConnection::connect(None)?;
@@ -404,8 +428,6 @@ impl X11Client {
             .layout_get_name(layout_idx)
             .to_string();
         let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
-
-        let gpu_context = BladeContext::new().context("Unable to init GPU context")?;
 
         let (common, main_receiver) = LinuxCommon::new(event_loop.get_signal());
 
@@ -519,6 +541,7 @@ impl X11Client {
 
         xcb_flush(&xcb_connection);
 
+        let gpu_context = gpu()?;
         Ok(X11Client(Rc::new(RefCell::new(X11ClientState {
             modifiers: Modifiers::default(),
             capslock: Capslock::default(),

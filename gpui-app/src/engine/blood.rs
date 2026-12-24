@@ -23,6 +23,13 @@ use board_edits::Batch;
 mod fill;
 #[path = "routing.rs"]
 mod routing;
+#[path = "pair.rs"]
+mod pair;
+#[path = "tune.rs"]
+mod tune;
+#[path = "ratsnest.rs"]
+mod ratsnest;
+pub use ratsnest::{Loose, Unrouted};
 #[path = "update_pcb.rs"]
 mod update_pcb;
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
@@ -139,6 +146,9 @@ struct Doc {
     /// The record each of the scene's shapes was drawn for.
     owners: Vec<u32>,
     rules: routing::Rules,
+    fans: pair::Fans,
+    measured: tune::Measured,
+    airwires: ratsnest::Known,
 }
 impl Drop for Doc {
     fn drop(&mut self) {
@@ -462,7 +472,11 @@ impl Doc {
             self.owners.push(owner);
         }
         profile.mark("scene_convert");
+        let classes = self.classes();
         let mut scene = Scene::new(out);
+        if !classes.is_empty() {
+            scene.classes = self.owners.iter().map(|&i| classes[i as usize]).collect();
+        }
         profile.mark("scene_bounds");
         if info.kind == KB_DOC_BOARD {
             scene.hidden.extend(
@@ -639,6 +653,17 @@ impl Session for Doc {
         &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
     ) -> R<Lead> {
         self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+    }
+    fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
+        self.tune_lead(path, at, layer, reach, spec)
+    }
+    fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
+        self.pair_start(path, at, layer, reach)
+    }
+    fn pair_lead(
+        &mut self, nets: &Two<String>, leg: &PairLeg, sizes: PairSizes, to: XY, raw: XY, straight: bool, way: Way, reach: f64, vias: bool,
+    ) -> R<PairLead> {
+        self.pair_lead(nets, leg, sizes, to, raw, straight, way, reach, vias)
     }
     fn via_fits(&mut self, net: &str, at: XY, sizes: routing::Sizes) -> R<bool> {
         self.via_fits(net, at, sizes)
@@ -972,6 +997,18 @@ impl Session for Doc {
             })
             .transpose()
     }
+    fn hit_seen(&mut self, at: XY, t: f64, scene: &Scene) -> R<Option<u64>> {
+        Doc::hit_seen(self, at, t, scene)
+    }
+    fn unrouted(&mut self) -> R<Vec<Unrouted>> {
+        Doc::unrouted(self)
+    }
+    fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
+        Doc::loose(self, ids)
+    }
+    fn targets(&mut self, net: &str, from: XY) -> R<Vec<XY>> {
+        Doc::targets(self, net, from)
+    }
     fn connects(&mut self, at: XY) -> R<bool> {
         for i in self.hits(at, 0.01)? {
             let t = self.items.get(i as usize).ok_or("Invalid hit")?;
@@ -1037,6 +1074,14 @@ impl Session for Doc {
             };
             self.split_at_joints(&net, legs, vias, &mut batch)?;
             return self.commit_batch(actor, "Route", batch);
+        }
+        if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.reshape(*id, points)?;
+            return self.commit_batch(actor, "Tune length", batch);
+        }
+        if let (Edit::RoutePair { halves, width, via_size, via_drill }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.pair_batch(halves, routing::Sizes { width: *width, via: *via_size, drill: *via_drill })?;
+            return self.commit_batch(actor, "Route pair", batch);
         }
         if matches!(
             edit,

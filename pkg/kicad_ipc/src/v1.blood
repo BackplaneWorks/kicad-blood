@@ -8,7 +8,7 @@ priv const COEDIT: str = "kiapi.backplane.coedit."
 
 /// Every v1 command served, with its answer's type and whether it needs an
 /// open document.
-priv const V1: [(str, str, bool); 46] = [
+priv const V1: [(str, str, bool); 48] = [
     ("kiapi.backplane.DescribeApi", "kiapi.backplane.DescribeApiResponse", false),
     ("kiapi.backplane.DescribeTypes", "kiapi.backplane.DescribeTypesResponse", false),
     ("kiapi.backplane.SearchApi", "kiapi.backplane.SearchApiResponse", false),
@@ -22,6 +22,7 @@ priv const V1: [(str, str, bool); 46] = [
     ("kiapi.backplane.coedit.SetAgentActivity", "kiapi.backplane.coedit.SetAgentActivityResponse", true),
     ("kiapi.backplane.coedit.UndoAgentChange", "kiapi.backplane.coedit.UndoAgentChangeResponse", true),
     ("kiapi.board.commands.FlipItems", "kiapi.board.commands.FlipItemsResponse", true),
+    ("kiapi.board.commands.ImportNetlist", "kiapi.board.commands.ImportNetlistResponse", true),
     ("kiapi.board.commands.GetBoardEnabledLayers", "kiapi.board.commands.BoardEnabledLayersResponse", true),
     ("kiapi.board.commands.GetBoardOrigin", "kiapi.common.types.Vector2", true),
     ("kiapi.board.commands.GetBoardLayerName", "kiapi.board.commands.BoardLayerNameResponse", true),
@@ -42,6 +43,7 @@ priv const V1: [(str, str, bool); 46] = [
     ("kiapi.common.commands.GetItems", "kiapi.common.commands.GetItemsResponse", true),
     ("kiapi.common.commands.GetItemsById", "kiapi.common.commands.GetItemsResponse", true),
     ("kiapi.schematic.commands.PlaceSymbolFromLibrary", "kiapi.common.commands.PlaceFromLibraryResponse", true),
+    ("kiapi.schematic.commands.GetSchematicNetlist", "kiapi.schematic.commands.SchematicNetlistResponse", true),
     ("kiapi.schematic.commands.GetSchematicHierarchy", "kiapi.schematic.commands.SchematicHierarchyResponse", true),
     ("kiapi.common.commands.GetOpenDocuments", "kiapi.common.commands.GetOpenDocumentsResponse", true),
     ("kiapi.common.commands.GetVersion", "kiapi.common.commands.GetVersionResponse", false),
@@ -64,7 +66,7 @@ priv fn meta_ready(name: str) -> bool {
         "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure"
         | "GetViewerConstructionState" | "SetViewerConstructionState"
         | "GetConstructionLayerState" | "SetConstructionLayerState"
-        | "VerifyPlan" | "SyncAssemblyElectrical" | "ResolveAssemblyMates" | "ExportAssemblyStep"
+        | "RoutePlan" | "StopPlanRouting" | "VerifyPlan" | "SyncAssemblyElectrical" | "ResolveAssemblyMates" | "ExportAssemblyStep"
         | "GetPlan" | "ProposePlan" | "UpdatePlan" | "ApprovePlan"
         | "GetAssembly" | "SaveAssembly" | "ListAssemblyComponents" | "CheckAssemblyCollisions"
         | "GetMultiBoard" | "EditMultiBoard" | "ValidateMultiBoard" => true,
@@ -109,6 +111,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         if row.0 != c.kind { continue }
         if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
+        if c.kind == "kiapi.backplane.plan.RoutePlan" {
+            let .Some(index) = find_doc(s, DOC_PCB, text(part(body, 1), 4)) else { return unhandled(c.kind) }
+            return route_live_plan(mut s.docs[index], c, body)
+        }
         if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
@@ -132,6 +138,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     for row in V1 { if row.0 == c.kind { known = row.0.clone() } }
     if known.is_empty() || s.docs.is_empty() { return unhandled(c.kind) }
     match c.kind {
+        "kiapi.schematic.commands.GetSchematicNetlist" => return schematic_netlist(s, c, body),
         "kiapi.schematic.commands.GetSchematicHierarchy" => {
             let doc = part(body, 1)
             if uint(doc, 1) != DOC_SCH { return unhandled(c.kind) }
@@ -191,10 +198,22 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         }
         "kiapi.common.commands.BeginCommit" => begin(mut s.docs[i], c),
         "kiapi.common.commands.EndCommit" => end(mut s.docs[i], c, body),
-        "kiapi.common.commands.GetItems" => get_items(s.docs[i], c, uints(body, 2)),
-        "kiapi.common.commands.GetItemsById" => get_by_id(s.docs[i], c, body),
-        "kiapi.common.commands.CreateItems" => write_items(mut s.docs[i], c, body, true),
-        "kiapi.common.commands.UpdateItems" => write_items(mut s.docs[i], c, body, false),
+        "kiapi.common.commands.GetItems" => {
+            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            get_items(s.docs[i], c, uints(body, 2), sp)
+        }
+        "kiapi.common.commands.GetItemsById" => {
+            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            get_by_id(s.docs[i], c, body, sp)
+        }
+        "kiapi.common.commands.CreateItems" => {
+            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            write_items(mut s.docs[i], c, body, true, sp)
+        }
+        "kiapi.common.commands.UpdateItems" => {
+            let sp = if s.docs[i].kind == DOC_SCH { resolved_sheet_path(s.docs[root], spec) } else { "" }
+            write_items(mut s.docs[i], c, body, false, sp)
+        }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
         "kiapi.backplane.coedit.EditCustomRules" => custom_rules(mut s.docs[i], c, body),
@@ -202,6 +221,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         "kiapi.backplane.OptimizeTracks" => optimize_tracks(mut s.docs[i], c, body),
         "kiapi.board.commands.FlipItems" => flip_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetNets" => nets(s.docs[i], body),
+        "kiapi.board.commands.ImportNetlist" => import_netlist(mut s.docs[i], c, body),
         "kiapi.board.commands.GetBoardEnabledLayers" => {
             if s.docs[i].kind != DOC_PCB { return unhandled(c.kind) }
             let o = std.bytes.Bytes.new()
@@ -501,7 +521,7 @@ priv fn opening(item: str) -> str {
     item.clone()
 }
 
-priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
+priv fn get_items(d: Open, c: Call, kinds: Vec<u64>, sheet_path: str) -> Reply {
     let ids = visible(d, c.actor)
     let o = std.bytes.Bytes.with_capacity(65536)
     put_uint(mut o, 2, 1)
@@ -514,7 +534,7 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
             // placed instances and must not appear as extra components.
             if sk == 0 || (sk == KOT_SCH_SYMBOL && kicad_doc.definition_name(item).is_some()) { continue }
             if !all && !kinds.contains(sk) { continue }
-            if sch_to_proto(item, id, d.id) is .Some((tname, pb)) {
+            if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
                 put_any(mut o, 3, tname, pb.view_of())
             }
         }
@@ -536,9 +556,15 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
+            if h == "(zone" {
+                if !all && !kinds.contains(KOT_ZONE) { continue }
+                let pb = zone_to_proto(item, id, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone $id has something this server cannot represent yet: $what") }
+                if !pb.is_empty() { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
+                continue
+            }
             let asked = all
             for k in kinds { for w in heads(k).split(" ") { if w == h { asked = true } } }
-            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
+            if asked { return refuse(UNIMPLEMENTED, "this server gives tracks, arcs, vias, zones and footprints as messages, not ${h[1..h.len()]} items yet; kiapi.backplane.v2.ListItems gives any item as file text") }
             continue
         }
         if !all && !kinds.contains(kind) { continue }
@@ -546,6 +572,10 @@ priv fn get_items(d: Open, c: Call, kinds: Vec<u64>) -> Reply {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
             .Err(e) => return refuse(UNIMPLEMENTED, e),
         }
+    }
+    if all || kinds.contains(KOT_ZONE) {
+        let more = nameless_zones(d) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "a teardrop has something this server cannot represent yet: $what") }
+        for (_, pb) in more { put_any(mut o, 3, ZONE_TYPE, pb.view_of()) }
     }
     good("kiapi.common.commands.GetItemsResponse", move o)
 }
@@ -562,17 +592,27 @@ priv fn visible(d: Open, actor: str) -> Vec<str> {
     out
 }
 
-priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
+priv fn get_by_id(d: Open, c: Call, body: [u8], sheet_path: str) -> Reply {
     let o = std.bytes.Bytes.new()
     put_uint(mut o, 2, 1)
     let n: u64 = 0
     for f in every(body, 2) {
         let id = text(body[f.from..f.to], 1).lower()
-        let .Some(item) = seen_by(d, c.actor, id) else { continue }
+        let .Some(item) = seen_by(d, c.actor, id) else {
+            if d.kind == DOC_PCB {
+                let more = nameless_zones(d) catch { Unsupported { .. } => [] }
+                for (key, pb) in more {
+                    if key != id { continue }
+                    n += 1
+                    put_any(mut o, 3, ZONE_TYPE, pb.view_of())
+                }
+            }
+            continue
+        }
         if d.kind == DOC_SCH && kicad_doc.definition_name(item).is_some() { continue }
         n += 1
         if d.kind == DOC_SCH {
-            if sch_to_proto(item, id, d.id) is .Some((tname, pb)) {
+            if sch_to_proto(item, id, sheet_path) is .Some((tname, pb)) {
                 put_any(mut o, 3, tname, pb.view_of())
                 continue
             }
@@ -587,7 +627,12 @@ priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
                 put_any(mut o, 3, FOOTPRINT_TYPE, pb.view_of())
                 continue
             }
-            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
+            if opening(item) == "(zone" {
+                let pb = zone_to_proto(item, id, d.id, d.layers, d.numbered) catch { Unsupported { what } => return refuse(UNIMPLEMENTED, "zone $id has something this server cannot represent yet: $what") }
+                put_any(mut o, 3, ZONE_TYPE, pb.view_of())
+                continue
+            }
+            return refuse(UNIMPLEMENTED, "item $id is not a track, arc, via, zone or footprint; kiapi.backplane.v2.GetItem gives any item as file text")
         }
         match copper_of(d, id, item) {
             .Ok(m) => put_any(mut o, 3, type_name(kind), to_proto(m, d.id, d.sheet).view_of()),
@@ -600,7 +645,7 @@ priv fn get_by_id(d: Open, c: Call, body: [u8]) -> Reply {
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply needs { std.sys.Random } {
+priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str) -> Reply needs { std.sys.Random } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
@@ -641,7 +686,7 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply n
                             row.code = 100
                             late.push(move e)
                         } else { edits.push(move e) }
-                        if sch_to_proto(updated, id, d.id) is .Some((_, pb)) { row.body = pb.into_vec() }
+                        if sch_to_proto(updated, id, sheet_path) is .Some((_, pb)) { row.body = pb.into_vec() }
                     },
                     .Err(why_err) => {
                         row.code = 7
@@ -702,6 +747,46 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply n
                     late.push(move e)
                 } else { edits.push(move e) }
                 if fp_to_proto(updated, d.id) is .Some(pb) { row.body = pb.into_vec() }
+            }
+            rows.push(move row)
+            continue
+        }
+        if url.ends_with(ZONE_TYPE) {
+            let id = text(part(sent, 1), 1).lower()
+            if creating && id.is_empty() { id = fresh_id() }
+            let old = seen_by(d, c.actor, id)
+            let there = old.is_some() || batch.contains(id)
+            if !kicad_doc.valid_uuid(id) {
+                row.code = 7
+                row.words = "$id is not a UUID"
+            } else if creating && there {
+                row.code = 3
+                row.words = "an item with UUID $id already exists"
+            } else if !creating && old.is_none() {
+                row.code = 4
+                row.words = "an item with UUID $id does not exist"
+            } else if !creating && opening(old ?? "") != "(zone" {
+                row.code = 2
+                row.words = "item $id is of another type"
+            } else if !d.numbered.is_empty() {
+                row.code = 7
+                row.words = "this board numbers its nets as KiCad 9 and older did; save it once in KiCad 10 before editing it here"
+            } else {
+                match write_zone(d, id, old, sent) {
+                    .Ok((updated, pb)) => {
+                        let _ = batch.insert(id.clone())
+                        let e = edit(d, id, .Some(updated))
+                        if !creating && held(d, c.actor, id, false) {
+                            row.code = 100
+                            late.push(move e)
+                        } else { edits.push(move e) }
+                        row.body = pb.clone()
+                    },
+                    .Err(what) => {
+                        row.code = 7
+                        row.words = "this server cannot store this zone: $what"
+                    },
+                }
             }
             rows.push(move row)
             continue
@@ -772,6 +857,15 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool) -> Reply n
         put_message(mut o, 3, m)
     }
     good(if creating { "kiapi.common.commands.CreateItemsResponse" } else { "kiapi.common.commands.UpdateItemsResponse" }, move o)
+}
+
+/// File text and message of a zone as sent, over `old` when there is one.
+priv fn write_zone(d: Open, id: str, old: Option<str>, sent: [u8]) -> Result<(str, Vec<u8>), str> {
+    try {
+        let now = if old is .Some(t) { zone_apply_proto(t, sent, d.layers, d.numbered)? } else { zone_create_proto(sent, id, d.layers)? }
+        let pb = zone_to_proto(now, id, d.id, d.layers, d.numbered)?
+        .Ok((move now, pb.into_vec()))
+    } catch { Unsupported { what } => .Err(move what) }
 }
 
 priv fn flip_items(mut d: Open, c: Call, body: [u8]) -> Reply {

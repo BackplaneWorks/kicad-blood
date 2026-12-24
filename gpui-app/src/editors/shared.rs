@@ -60,6 +60,11 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         Edit::Route { legs, vias, .. } => {
             (vec![], legs.iter().flat_map(|l| l.points.iter().copied()).chain(vias.iter().copied()).collect())
         }
+        Edit::Reshape { id, points } => (vec![*id], points.clone()),
+        Edit::RoutePair { halves, .. } => {
+            let all = halves.iter().flat_map(|h| h.legs.iter().flat_map(|l| l.points.iter().copied()).chain(h.vias.iter().copied()));
+            (vec![], all.collect())
+        }
         Edit::Graphic { shape, .. } => (
             vec![],
             match shape {

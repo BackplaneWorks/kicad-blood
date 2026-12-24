@@ -1,6 +1,10 @@
 namespace kicad_cli.pos;
 
 pub struct PosOptions {
+    pub negate_bottom: bool = false
+    pub pos_origin: bool = false
+    pub exclude_th: bool = false
+    pub exclude_bom: bool = false
     pub ascii: bool = false
     pub inches: bool = false
     pub side: str = "both"
@@ -38,18 +42,41 @@ priv fn normalize_rot_mdeg(mdeg: i64) -> i64 {
     a
 }
 
-priv fn str_less(a: str, b: str) -> bool {
-    let na = a.len()
-    let nb = b.len()
-    let n = if na < nb { na } else { nb }
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn before(a: PosRow, b: PosRow) -> bool {
+    if a.side != b.side { return a.side == "bottom" }
+    let x = a.refdes
+    let y = b.refdes
     let i: u64 = 0
-    while i < n {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb { return ba < bb }
-        i = i + 1
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        if digit(x.byte(i)) && digit(y.byte(j)) {
+            let l = i
+            let r = j
+            while i < x.len() && digit(x.byte(i)) { i += 1 }
+            while j < y.len() && digit(y.byte(j)) { j += 1 }
+            while l < i && x.byte(l) == 48 { l += 1 }
+            while r < j && y.byte(r) == 48 { r += 1 }
+            if i-l != j-r { return i-l < j-r }
+            while l < i {
+                if x.byte(l) != y.byte(r) { return x.byte(l) < y.byte(r) }
+                l += 1
+                r += 1
+            }
+        } else {
+            if x.byte(i) != y.byte(j) { return x.byte(i) < y.byte(j) }
+            i += 1
+            j += 1
+        }
     }
-    na < nb
+    j < y.len()
+}
+
+priv fn text_width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
 }
 
 priv fn push_csv_quoted(mut out: std.bytes.Bytes, s: str) {
@@ -93,7 +120,7 @@ priv fn push_unit_fixed(mut out: std.bytes.Bytes, nm: i64, inches: bool, decimal
 
 priv fn push_padded_left(mut out: std.bytes.Bytes, s: str, width: u64) {
     out.push_str(s)
-    let len = s.len()
+    let len = text_width(s)
     while len < width {
         out.push_byte(32)
         len = len + 1
@@ -101,7 +128,7 @@ priv fn push_padded_left(mut out: std.bytes.Bytes, s: str, width: u64) {
 }
 
 priv fn push_padded_right(mut out: std.bytes.Bytes, s: str, width: u64) {
-    let len = s.len()
+    let len = text_width(s)
     while len < width {
         out.push_byte(32)
         len = len + 1
@@ -116,6 +143,12 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
         let fp = board.footprints[i]
         let keep = !fp.exclude_from_pos && fp.refdes.len() > 0
         if keep && opts.exclude_dnp && fp.dnp { keep = false }
+        if opts.exclude_bom && fp.exclude_from_bom { keep = false }
+        if opts.exclude_th {
+            for pad in fp.pads {
+                if pad.kind == "thru_hole" || pad.kind == "np_thru_hole" { keep = false }
+            }
+        }
         if keep && opts.smd_only && !fp.smd { keep = false }
         let side = if fp.layer == "B.Cu" { "bottom" } else { "top" }
         if keep && (opts.side == "front" || opts.side == "top") && side != "top" {
@@ -125,12 +158,13 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
             keep = false
         }
         if keep {
+            let x = if opts.pos_origin { fp.x - board.aux_x } else { fp.x }
             rows.push(PosRow {
                 refdes: fp.refdes.clone(),
                 value: fp.value.clone(),
                 package: strip_lib_prefix(fp.lib_id),
-                x_nm: fp.x,
-                y_nm: -fp.y,
+                x_nm: if opts.negate_bottom && side == "bottom" { -x } else { x },
+                y_nm: if opts.pos_origin { board.aux_y - fp.y } else { -fp.y },
                 rot_mdeg: normalize_rot_mdeg(fp.angle_mdeg),
                 side: side,
             })
@@ -149,7 +183,7 @@ pub fn collect_pos_rows(board: kicad_cli.model.BoardModel, opts: PosOptions) -> 
     while k < order.len() {
         let key = order[k]
         let j = k
-        while j > 0 && str_less(rows[key].refdes, rows[order[j - 1]].refdes) {
+        while j > 0 && before(rows[key], rows[order[j - 1]]) {
             order[j] = order[j - 1]
             j = j - 1
         }
@@ -187,23 +221,34 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
         }
         out.push_str("## Side : ")
         if opts.side == "front" || opts.side == "top" {
-            out.push_str("Top\n")
+            out.push_str("top\n")
         } else if opts.side == "back" || opts.side == "bottom" {
-            out.push_str("Bottom\n")
+            out.push_str("bottom\n")
         } else {
             out.push_str("All\n")
         }
-        out.push_str("# Ref     Val                   Package                                        PosX       PosY       Rot  Side\n")
+        let rw: u64 = 10
+        let vw: u64 = 10
+        let pw: u64 = 18
+        for row in rows {
+            if text_width(row.refdes)+2 > rw { rw = text_width(row.refdes)+2 }
+            if text_width(row.value)+2 > vw { vw = text_width(row.value)+2 }
+            if text_width(row.package)+2 > pw { pw = text_width(row.package)+2 }
+        }
+        push_padded_left(mut out, "# Ref", rw)
+        push_padded_left(mut out, "Val", vw)
+        push_padded_left(mut out, "Package", pw)
+        out.push_str("     PosX       PosY       Rot  Side\n")
         let i: u64 = 0
         while i < rows.len() {
             let r = rows[i]
-            push_padded_left(mut out, r.refdes, 10)
-            push_padded_left(mut out, r.value, 22)
-            push_padded_left(mut out, r.package, 42)
+            push_padded_left(mut out, r.refdes.replace(" ", "_"), rw)
+            push_padded_left(mut out, r.value.replace(" ", "_"), vw)
+            push_padded_left(mut out, r.package.replace(" ", "_"), pw)
             let bx = std.bytes.Bytes.new()
             push_unit_fixed(mut bx, r.x_nm, opts.inches, 4)
             let sx = try { bx.to_str()? } catch { std.Malformed { .. } => "0.0000" }
-            push_padded_right(mut out, sx, 11)
+            push_padded_right(mut out, sx, 9)
             let by = std.bytes.Bytes.new()
             push_unit_fixed(mut by, r.y_nm, opts.inches, 4)
             let sy = try { by.to_str()? } catch { std.Malformed { .. } => "0.0000" }
@@ -217,6 +262,7 @@ pub fn export_pos(board: kicad_cli.model.BoardModel, opts: PosOptions) -> str {
             out.push_byte(10)
             i = i + 1
         }
+        out.push_str("## End\n")
     } else {
         out.push_str("Ref,Val,Package,PosX,PosY,Rot,Side\n")
         let i: u64 = 0

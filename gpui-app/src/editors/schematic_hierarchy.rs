@@ -1,7 +1,7 @@
 //! Multi-sheet hierarchical schematic navigation: tree model, multi-instance sheet paths,
 //! breadcrumb bar, and collapsible sheet-tree sidebar.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -52,7 +52,19 @@ pub struct SheetNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HierarchyTree {
     pub root_file: PathBuf,
+    pub root_uuid: String,
     pub nodes: Vec<SheetNode>,
+}
+
+/// Resolved location of a symbol reference (including per-instance refs in multi-instance sheets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolInstanceLocation {
+    pub reference: String,
+    pub symbol_uuid: String,
+    pub sheet_file: PathBuf,
+    pub instance_path: String,
+    pub sheet_name: String,
+    pub unit: u32,
 }
 
 fn stem(path: &Path) -> String {
@@ -183,7 +195,7 @@ impl HierarchyTree {
 
         let mut nodes = vec![SheetNode {
             instance_path: "/".to_string(),
-            sheet_uuid: root_uuid,
+            sheet_uuid: root_uuid.clone(),
             name: stem(root_sch),
             file: root_sch.to_path_buf(),
             page: Some(1),
@@ -200,6 +212,7 @@ impl HierarchyTree {
 
         Ok(Self {
             root_file: root_sch.to_path_buf(),
+            root_uuid,
             nodes,
         })
     }
@@ -274,6 +287,136 @@ impl HierarchyTree {
             }
         }
         chain
+    }
+
+    /// Return the full KiCad `(instances (project ... (path ...)))` string for a `SheetNode`.
+    pub fn kicad_instance_path(&self, node: &SheetNode) -> String {
+        if node.instance_path == "/" {
+            format!("/{}", self.root_uuid)
+        } else {
+            format!("/{}{}", self.root_uuid, node.instance_path)
+        }
+    }
+
+    /// Match a KiCad `(path "...")` string from a symbol's `(instances ...)` block to a `SheetNode`.
+    fn match_kicad_path(&self, kicad_path: &str, file: &Path) -> Option<&SheetNode> {
+        let trimmed = kicad_path.trim_end_matches('/');
+        for node in &self.nodes {
+            if node.file != file {
+                continue;
+            }
+            let full = self.kicad_instance_path(node);
+            if trimmed == full || trimmed == node.instance_path {
+                return Some(node);
+            }
+            if node.instance_path != "/" && trimmed.ends_with(&node.instance_path) {
+                return Some(node);
+            }
+        }
+        None
+    }
+
+    /// Resolve a component reference (e.g. `"U201"`, `"U301"`, `"R14"`) across the entire
+    /// schematic hierarchy, honoring per-instance `(instances ...)` blocks on multi-instance sheets.
+    pub fn resolve_reference(&self, reference: &str) -> Vec<SymbolInstanceLocation> {
+        let mut out = Vec::new();
+        for file in self.unique_files() {
+            let Ok(root) = parse_sch_file(&file) else {
+                continue;
+            };
+            let file_nodes: Vec<&SheetNode> = self.find_by_file(&file);
+            for sym in root.all("symbol") {
+                let sym_uuid = sym.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+                let default_unit = sym
+                    .get("unit")
+                    .and_then(|u| u.arg(0).parse::<u32>().ok())
+                    .unwrap_or(1);
+
+                let mut matched_from_instances = false;
+                if let Some(instances) = sym.get("instances") {
+                    for proj in instances.all("project") {
+                        for p in proj.all("path") {
+                            let p_str = p.arg(0);
+                            let inst_ref = p.get("reference").map(|r| r.arg(0)).unwrap_or_default();
+                            if inst_ref == reference {
+                                let unit = p
+                                    .get("unit")
+                                    .and_then(|u| u.arg(0).parse::<u32>().ok())
+                                    .unwrap_or(default_unit);
+                                if let Some(node) = self.match_kicad_path(&p_str, &file) {
+                                    out.push(SymbolInstanceLocation {
+                                        reference: inst_ref,
+                                        symbol_uuid: sym_uuid.clone(),
+                                        sheet_file: file.clone(),
+                                        instance_path: node.instance_path.clone(),
+                                        sheet_name: node.name.clone(),
+                                        unit,
+                                    });
+                                    matched_from_instances = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !matched_from_instances {
+                    let prop_ref = sheet_prop(sym, "Reference", "Reference");
+                    if prop_ref == reference {
+                        if let Some(node) = file_nodes.first() {
+                            out.push(SymbolInstanceLocation {
+                                reference: prop_ref,
+                                symbol_uuid: sym_uuid,
+                                sheet_file: file.clone(),
+                                instance_path: node.instance_path.clone(),
+                                sheet_name: node.name.clone(),
+                                unit: default_unit,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Map every symbol UUID in `instance_path`'s `.kicad_sch` to its per-instance reference.
+    pub fn refs_for_instance(&self, instance_path: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Some(node) = self.find_by_path(instance_path) else {
+            return map;
+        };
+        let Ok(root) = parse_sch_file(&node.file) else {
+            return map;
+        };
+        let target_full = self.kicad_instance_path(node);
+        for sym in root.all("symbol") {
+            let sym_uuid = sym.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
+            if sym_uuid.is_empty() {
+                continue;
+            }
+            let mut found = None;
+            if let Some(instances) = sym.get("instances") {
+                'outer: for proj in instances.all("project") {
+                    for p in proj.all("path") {
+                        let p_str = p.arg(0);
+                        if p_str == target_full
+                            || p_str == node.instance_path
+                            || (node.instance_path != "/" && p_str.ends_with(&node.instance_path))
+                        {
+                            if let Some(r) = p.get("reference").map(|r| r.arg(0)) {
+                                found = Some(r);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            let reference = found.unwrap_or_else(|| sheet_prop(sym, "Reference", "Reference"));
+            if !reference.is_empty() {
+                map.insert(sym_uuid, reference);
+            }
+        }
+        map
     }
 }
 
@@ -831,6 +974,63 @@ mod tests {
         let back_root = nav.leave_sheet().unwrap();
         assert_eq!(back_root, root);
         assert!(!nav.can_leave());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_instance_sheets_resolve_per_instance_references() {
+        let dir = std::env::temp_dir().join(format!(
+            "kicad_blood_hier_inst_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let _child = write_tmp(
+            &dir,
+            "channel.kicad_sch",
+            r#"(kicad_sch (version 20261130) (uuid "child-root")
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "sym-r-ch")
+    (property "Reference" "R201" (at 10 10 0))
+    (instances
+      (project "qpp"
+        (path "/top-root/ch1-uuid" (reference "R201") (unit 1))
+        (path "/top-root/ch2-uuid" (reference "R301") (unit 1))
+      )
+    )
+  )
+)"#,
+        );
+        let root = write_tmp(
+            &dir,
+            "top.kicad_sch",
+            r#"(kicad_sch (version 20261130) (uuid "top-root")
+  (sheet (at 20 20) (size 30 20) (uuid "ch1-uuid")
+    (property "Sheetname" "Channel 1" (at 20 19 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 20 41 0))
+  )
+  (sheet (at 60 20) (size 30 20) (uuid "ch2-uuid")
+    (property "Sheetname" "Channel 2" (at 60 19 0))
+    (property "Sheetfile" "channel.kicad_sch" (at 60 41 0))
+  )
+)"#,
+        );
+
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let r201 = tree.resolve_reference("R201");
+        assert_eq!(r201.len(), 1);
+        assert_eq!(r201[0].instance_path, "/ch1-uuid");
+        assert_eq!(r201[0].sheet_name, "Channel 1");
+        assert_eq!(r201[0].symbol_uuid, "sym-r-ch");
+
+        let r301 = tree.resolve_reference("R301");
+        assert_eq!(r301.len(), 1);
+        assert_eq!(r301[0].instance_path, "/ch2-uuid");
+        assert_eq!(r301[0].sheet_name, "Channel 2");
+
+        let ch2_refs = tree.refs_for_instance("/ch2-uuid");
+        assert_eq!(ch2_refs.get("sym-r-ch").map(String::as_str), Some("R301"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

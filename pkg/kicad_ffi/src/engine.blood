@@ -3,6 +3,9 @@
 namespace kicad_ffi
 
 priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad } {
+    if library(op, input)? is .Some(reply) { return .Some(move reply) }
+    if plan(op, input)? is .Some(reply) { return .Some(move reply) }
+    if pcbnew.openems.dispatch(op, input) is .Some(reply) { return .Some(move reply) }
     if pcbnew.router.dispatch_rpc(op, input)? is .Some(reply) { return .Some(move reply) }
     if eeschema.connectivity.dispatch(op, input)? is .Some(res) {
         return .Some(move res)
@@ -11,6 +14,9 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
         return .Some(move res)
     }
     if pcbnew.drc.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    if pcbnew.drc_parity.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
     if eeschema.netlist.dispatch(op, input)? is .Some(res) {
@@ -44,6 +50,14 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
         return .Some(move res)
     }
     if pcbnew.rigid_flex.dispatch(op, input)? is .Some(res) {
+        return .Some(move res)
+    }
+    // KiCad cannot read the file data the engine embeds and drops it on save.
+    if op == "EmbedBoard3DModels" || op.ends_with(".EmbedBoard3DModels") { return .None }
+    if pcbnew.pcb_sync.dispatch(op, input) is .Some(res) {
+        return .Some(move res)
+    }
+    if eeschema.hierarchy.dispatch(op, input) is .Some(res) {
         return .Some(move res)
     }
     .None
@@ -88,6 +102,8 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
     needed = 0
     let .Some(op_s) = utf8(op) else { return E_UTF8 }
     let .Some(in_s) = utf8(input) else { return E_UTF8 }
+    let done = provide { std.sys.SystemFs, std.sys.Random.Live, std.tasks.PoolTasks } { live(doc, op_s, in_s, mut out, mut needed) }
+    if done is .Some(code) { return code }
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {
         .Claimed(p) => move p,
         .Invalid => return E_HANDLE,
@@ -105,6 +121,8 @@ pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut
     // Board previews read the same document revision as the transaction handlers.
     let code = provide { std.sys.Clock.Live } { if op_s == "route.optimize.preview" || op_s == "route.optimize.commit" {
         route_command(mut s, op_s == "route.optimize.commit", in_s, mut out, mut needed)
+    } else if op_s == "route.stage" {
+        provide { std.sys.Random.Live } { stage_route(mut s, in_s, mut out, mut needed) }
     } else if op_s == "route.board_hits" || op_s == "route.board_walk" {
         board_command(mut s, op_s == "route.board_walk", in_s, mut out, mut needed)
     } else {
@@ -320,5 +338,15 @@ test "kb_engine_dispatch routes workflow_annotate, library, structure, rules_mer
         let fp_in = r#"{"board":"/missing.kicad_pcb","footprint_id":"00000000-0000-4000-8000-000000000001","library":"Local","env":{}}"#
         let rc6 = engine_bytes(std.bytes.of_str("SaveFootprintToLibrary").view_of(), std.bytes.of_str(fp_in).view_of(), mut buf, mut needed)
         assert rc6 == OK && needed > 0
+
+        // 7. pcbnew.pcb_sync: VerifyBoard3DModels
+        let v3d_in = r#"{"pcb":"(kicad_pcb (version 20261031) (footprint \"R\" (uuid \"00000000-0000-4000-8000-000000000001\") (property \"Reference\" \"R1\")))"}"#
+        let rc7 = engine_bytes(std.bytes.of_str("VerifyBoard3DModels").view_of(), std.bytes.of_str(v3d_in).view_of(), mut buf, mut needed)
+        assert rc7 == OK && needed > 0
+
+        // 8. eeschema.hierarchy: sch.hierarchy_instances
+        let h_in = r#"{"root_path":"/ann.kicad_sch"}"#
+        let rc8 = engine_bytes(std.bytes.of_str("sch.hierarchy_instances").view_of(), std.bytes.of_str(h_in).view_of(), mut buf, mut needed)
+        assert rc8 == OK && needed > 0
     }
 }

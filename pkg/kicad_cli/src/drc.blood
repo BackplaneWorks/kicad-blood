@@ -30,8 +30,8 @@ priv fn error(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// Runs native PCB DRC via `pcbnew.drc`. Returns 254 when a bridge-only flag
-/// (`--schematic-parity`, `--refill-zones`, `--save-board`, `--variant`) is requested.
+/// Runs native PCB DRC via `pcbnew.drc` (and `pcbnew.drc_parity` for `--schematic-parity`).
+/// Returns 254 when a bridge-only flag (`--refill-zones`, `--save-board`, `--variant`) is requested.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let path = ""
     let dest = ""
@@ -41,6 +41,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let inc_warn = false
     let inc_excl = false
     let exit_code = false
+    let sch_parity = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -51,10 +52,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--severity-exclusions" { inc_excl = true }
         else if a == "--all-track-errors" {}
         else if a == "--exit-code-violations" { exit_code = true }
-        else if a == "--schematic-parity" || a == "--refill-zones" || a == "--save-board" || a == "--variant" {
+        else if a == "--schematic-parity" { sch_parity = true }
+        else if a == "--refill-zones" || a == "--save-board" || a == "--variant" {
             return 254
         } else if a == "-h" || a == "--help" {
-            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
+            std.sys.Stdio.write_out("Usage: pcb drc [-o OUTPUT_FILE] [--format json|report] [--units mm|in|mils] [--all-track-errors] [--schematic-parity] [--severity-all] [--severity-error] [--severity-warning] [--severity-exclusions] [--exit-code-violations] INPUT_FILE\n") catch { _ => return 4 }
             return 0
         } else if a == "-o" || a == "--output" || a == "--format" || a == "--units" || a == "-D" || a == "--define-var" {
             if i >= args.len() { return error("Missing value for $a") }
@@ -62,17 +64,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
             if a == "--format" { fmt = v.clone() }
             else if a == "--units" { unit = v.clone() }
-            else if a == "-o" || a == "--output" { dest = v.clone() }
+            else if a == "-o" || a == "--output" { dest = kicad_cli.paths.portable(v) }
         } else if a.starts_with("-") || !path.is_empty() { return error("Unexpected argument $a") }
-        else { path = a.clone() }
+        else { path = kicad_cli.paths.portable(a) }
     }
     if path.is_empty() { return error("Missing input file") }
     if fmt != "json" && fmt != "report" { return error("Invalid report format") }
     if unit != "mm" && unit != "mils" && unit != "in" { return error("Invalid units specified") }
     if !inc_err && !inc_warn && !inc_excl { inc_err = true; inc_warn = true }
 
-    let parts = path.split("/")
-    let source = parts[parts.len() - 1].clone()
+    let source = kicad_cli.paths.leaf(path)
     let stem = if source.ends_with(".kicad_pcb") { source[0..source.len() - 10].clone() } else { source.clone() }
     if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
 
@@ -139,6 +140,45 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
 
+    let parity_rows: Vec<str> = []
+    let rpt_parity = ""
+    if sch_parity {
+        let sch_path = if path.ends_with(".kicad_pcb") {
+            "${path[0..path.len() - 10]}.kicad_sch"
+        } else { "$path.kicad_sch" }
+        let sch_exists = std.sys.Fs.exists(sch_path) catch { _ => false }
+        if sch_exists {
+            let pcb_text = std.sys.Fs.read_text(path) catch { _ => "" }
+            let proj_opt: Option<eeschema.schematic.SchematicProject> = try {
+                .Some(eeschema.schematic.load_project_schematic(sch_path)?)
+            } catch {
+                eeschema.schematic.ParseError { .. } => .None
+            }
+            if proj_opt is .Some(proj) {
+                let nl = eeschema.netlist.extract_project_netlist(proj)
+                let knet = eeschema.netlist.export_kicad_netlist(nl)
+                let findings = pcbnew.drc_parity.check(pcb_text, knet, Map.new())
+                for f in findings {
+                    let keep = if f.severity == "error" { inc_err } else if f.severity == "warning" { inc_warn } else { false }
+                    if !keep { continue }
+                    let px_nm = (f.x_mm * 1_000_000.0).to_i64()
+                    let py_nm = (f.y_mm * 1_000_000.0).to_i64()
+                    let items_json = "["
+                    let rpt_items = ""
+                    for ui in 0..f.items.len() {
+                        if ui > 0 { items_json.push(",") }
+                        items_json.push("{\"description\":${std.json.encode(f.items[ui])},\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}}}")
+                        rpt_items.push("    @(${fmt_coord(px_nm, unit)} $unit, ${fmt_coord(py_nm, unit)} $unit): ${f.items[ui]}\n")
+                    }
+                    items_json.push("]")
+                    let row = "{\"description\":${std.json.encode(f.message)},\"items\":$items_json,\"pos\":{\"x\":${scale_coord(px_nm, unit)},\"y\":${scale_coord(py_nm, unit)}},\"severity\":${std.json.encode(f.severity)},\"type\":${std.json.encode(f.code)}}"
+                    parity_rows.push(move row)
+                    rpt_parity.push("[${f.code}]: ${f.message}\n    Severity: ${f.severity}\n$rpt_items")
+                }
+            }
+        }
+    }
+
     let sevs: Vec<str> = []
     if inc_err { sevs.push("error") }
     if inc_warn { sevs.push("warning") }
@@ -151,7 +191,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         text.push("  \"date\": ${std.json.encode(date)},\n")
         text.push("  \"included_severities\": ${std.json.encode(sevs)},\n")
         text.push("  \"kicad_version\": \"10.99.0\",\n")
-        text.push("  \"schematic_parity\": [],\n")
+        text.push("  \"schematic_parity\": [")
+        for k in 0..parity_rows.len() {
+            if k > 0 { text.push(",") }
+            text.push("\n    ${parity_rows[k]}")
+        }
+        text.push(if parity_rows.is_empty() { "],\n" } else { "\n  ],\n" })
         text.push("  \"source\": ${std.json.encode(source)},\n")
         text.push("  \"unconnected_items\": [")
         for k in 0..unconn_rows.len() {
@@ -171,14 +216,17 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         text.push(rpt_viol)
         text.push("\n** Found ${unconn_rows.len()} unconnected pads **\n")
         text.push(rpt_unconn)
+        if sch_parity {
+            text.push("\n** Found ${parity_rows.len()} Footprint errors **\n")
+            text.push(rpt_parity)
+        }
         text.push("\n** End of Report **\n")
     }
 
-    if (try std.path.parent(dest)).ok() is .Some(dir) {
-        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
-    }
+    let dir = kicad_cli.paths.parent(dest)
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
     std.sys.write_text(dest, text) catch { _ => return error("Failed to write $dest") }
-    let total = viol_rows.len() + unconn_rows.len()
+    let total = viol_rows.len() + unconn_rows.len() + parity_rows.len()
     std.sys.Stdio.write_out("Found ${viol_rows.len()} violations\nFound ${unconn_rows.len()} unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
     if exit_code && total != 0 { 5 } else { 0 }
 }

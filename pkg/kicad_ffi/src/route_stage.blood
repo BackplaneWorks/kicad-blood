@@ -1,0 +1,87 @@
+/// `route.stage`: put a finished route, from a preview or drawn by hand, into
+/// an open transaction. kb_tx_commit then makes it one undo step.
+namespace kicad_ffi
+
+/// A track, or a via where `a` and `b` are the same point. `layer` is the
+/// track's; a via goes from `layer` to `to`, through the board without them.
+@derive(std.Json)
+priv struct Leg { a: pcbnew.router.Point, b: pcbnew.router.Point, width: i64, layer: str = "", to: str = "", drill: i64 = 0, kind: str = "" }
+
+/// `remove` names tracks and vias the route replaces. `copper`, `edge` and
+/// `hole` are the clearances to keep, in nm; an item's own larger one wins.
+/// With `force` the route goes in even where it breaks them.
+@derive(std.Json)
+priv struct Stage { tx: u64, net: str, legs: Vec<Leg>, remove: Vec<str> = [], copper: i64 = 0, edge: i64 = 0, hole: i64 = 0, force: bool = false }
+
+/// {ok, uuids, hits}: the ids given to the legs in order, and the items whose
+/// clearance the route breaks. With hits and without `force` ok is false and
+/// nothing is staged. A buffer that is too small stages nothing either.
+priv fn stage_route(mut s: Session, input: str, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Random } {
+    let r = std.json.decode<Stage>(input) catch { std.json.Bad { .. } => return E_PARSE }
+    let .Some(k) = find_tx(s, r.tx) else { return E_NO_TX }
+    if s.scene.kind != kicad_scene.BOARD { return E_FORMAT }
+    if r.legs.is_empty() || r.net.is_empty() { return E_INVALID }
+    for n in [r.copper, r.edge, r.hole] { if n < 0 || n > 1_000_000_000 { return E_INVALID } }
+    let code = ensure_board(mut s)
+    if code != OK { return code }
+    let texts: Vec<str> = []
+    let ids: Vec<str> = []
+    let path: Vec<pcbnew.router.Segment> = []
+    {
+        let b = pcbnew.router.board_view(s.routing[0].snapshot)
+        if b.version < 20250000 || !b.net_ids.contains(r.net) { return E_INVALID }
+        for l in r.legs {
+            let from = if l.layer.is_empty() { pcbnew.board.F_CU } else { pcbnew.board.layer_id(l.layer) }
+            let till = if l.to.is_empty() { pcbnew.board.B_CU } else { pcbnew.board.layer_id(l.to) }
+            let via = l.a == l.b
+            if l.width <= 0 || !on_board(b, from) || !via && l.layer.is_empty() { return E_INVALID }
+            for v in [l.a.x, l.a.y, l.b.x, l.b.y, l.width] { if v > 2_147_483_647 || v < -2_147_483_647 { return E_INVALID } }
+            let mask = pcbnew.board.bit(from)
+            let id = try { fresh_id()? } catch { Refusal { .. } => return E_IO }
+            let net = quoted(r.net)
+            if via {
+                if !on_board(b, till) || from == till || l.drill <= 0 || l.drill >= l.width { return E_INVALID }
+                if !(["", "blind", "buried", "micro"]).to_vec().contains(l.kind) { return E_INVALID }
+                let whole = from == pcbnew.board.F_CU && till == pcbnew.board.B_CU
+                if l.kind.is_empty() && !whole { return E_INVALID }
+                let x = pcbnew.board.stack_order(b, from)
+                let y = pcbnew.board.stack_order(b, till)
+                mask = 0
+                for q in std.num.min(x, y)..std.num.max(x, y) + 1 { mask |= pcbnew.board.bit(pcbnew.board.stack_layer(b, q)) }
+                let kind = if l.kind.is_empty() { "" } else { " ${l.kind}" }
+                texts.push("(via$kind (at ${pair(l.a)}) (size ${kicad_scene.millimetres(l.width)}) (drill ${kicad_scene.millimetres(l.drill)}) (layers \"${pcbnew.board.layer_name(from)}\" \"${pcbnew.board.layer_name(till)}\") (net $net) (uuid \"$id\"))")
+            } else {
+                texts.push("(segment (start ${pair(l.a)}) (end ${pair(l.b)}) (width ${kicad_scene.millimetres(l.width)}) (layer \"${pcbnew.board.layer_name(from)}\") (net $net) (uuid \"$id\"))")
+            }
+            ids.push(id)
+            path.push(pcbnew.router.Segment { a: l.a, b: l.b, trace: pcbnew.router.Trace { net: 0, width: l.width, layers: mask } })
+        }
+    }
+    for id in r.remove {
+        let .Some(text) = staged(s, r.tx, id) else { return E_NOT_FOUND }
+        if !text.starts_with("(segment") && !text.starts_with("(via") && !text.starts_with("(arc") { return E_INVALID }
+    }
+    let q = std.json.encode(Ask { net: r.net.clone(), path: move path, copper: r.copper, edge: r.edge, hole: r.hole })
+    let found = pcbnew.router.snapshot_preview(mut s.routing[0].snapshot, false, q) catch { std.json.Bad { .. } => return E_PARSE }
+    let .Some(list) = found else { return E_INVALID }
+    let hits: Vec<str> = []
+    for h in std.json.decode<Vec<Struck>>(list) catch { std.json.Bad { .. } => return E_PARSE } { if !r.remove.contains(h.uuid) { hits.push(h.uuid.clone()) } }
+    let good = hits.is_empty() || r.force
+    if !good { ids.clear() }
+    let reply = "{\"ok\":$good,\"uuids\":${std.json.encode(ids)},\"hits\":${std.json.encode(hits)}}"
+    let code = copy_bytes(reply, mut out, mut needed)
+    if code != OK || !good { return code }
+    for id in r.remove { s.txs[k].edits.push(kicad_doc.Edit { id: id.clone(), value: .None }) }
+    for i in 0..ids.len() { stage(mut s, k, ids[i], texts[i].clone()) }
+    OK
+}
+
+@derive(std.Json)
+priv struct Ask { net: str, path: Vec<pcbnew.router.Segment>, copper: i64, edge: i64, hole: i64 }
+
+@derive(std.Json)
+priv struct Struck { uuid: str, item: u64 }
+
+priv fn on_board(b: pcbnew.board.Board, layer: u64) -> bool { pcbnew.board.is_copper(layer) && pcbnew.board.has(b.enabled, layer) }
+
+priv fn pair(p: pcbnew.router.Point) -> str { "${kicad_scene.millimetres(p.x)} ${kicad_scene.millimetres(p.y)}" }
