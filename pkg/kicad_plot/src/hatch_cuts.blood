@@ -25,18 +25,7 @@ fn BoardPlot.hatch_ink(mut b: BoardPlot, i: u64, on: Mask, part: u64, outside: b
     if area.polys.is_empty() || area.polys[0][0].is_empty() { return none }
     let layer = b.main_layer(i, on)
     let cuts = b.hatch_cuts(i, part, layer, width * 5, outside)?
-    let all = box_around(area.polys[0][0])
-    let spacing = width * 10
-    if high(all.w, all.h) / spacing > 100 { spacing = high(all.w, all.h) / 100 }
-    if !cuts.polys.is_empty() { area = area.with(.Subtract, cuts).fractured() }
-    if kind == .Crossed {
-        let grid = hatch_grid(area, width, spacing)
-        if cuts.polys.is_empty() { return grid }
-        return grid.with(.Subtract, cuts).fractured()
-    }
-    let out = PolySet.new()
-    for l in hatch_lines(area, kind == .Rising, spacing) { out.oval(l.a, l.b, width, width, 0) }
-    (move out).fractured()
+    hatched(area, kind, width, cuts)
 }
 
 /// The layer a shape is on, its solder mask aside.
@@ -193,100 +182,4 @@ fn BoardPlot.cut_shape(mut b: BoardPlot, i: u64, on: Mask, part: u64, room: i64,
         } else { for k in 0..ring.len() { sides.push(Seg { a: ring[k], b: ring[(k + 1) % ring.len()] }) } }
     }
     for e in sides { out.oval(e.a, e.b, width, COARSE, 0, outside) }
-}
-
-// SHAPE_POLY_SET::GenerateHatchLines: the parts of the lines y = a - x, or y = a + x, inside.
-fn hatch_lines(area: PolySet, rising: bool, step: i64) -> Vec<Seg> {
-    let out: Vec<Seg> = []
-    let all: Vec<P> = []
-    for poly in area.polys { for ring in poly { for p in ring { all.push(p) } } }
-    if all.is_empty() { return out }
-    let r = box_around(all)
-    let slope = if rising { -1.0 } else { 1.0 }
-    let (least, most) = if rising { (r.y + r.x, r.bottom() + r.right()) } else { (r.y - r.right(), r.bottom() - r.x) }
-    let c = least / step * step
-    while c < most {
-        let cuts: Vec<P> = []
-        for poly in area.polys { for ring in poly {
-            for k in 0..ring.len() {
-                let .Some(p) = crossing(ring[k], ring[(k + 1) % ring.len()], slope, c.to_f64()) else { continue }
-                if p.x < r.x || p.x > r.right() || p.y < r.y || p.y > r.bottom() { continue }
-                cuts.push(p)
-            }
-        } }
-        if cuts.len() > 2 { cuts.sort_by { p, q => q.x.cmp(p.x) } }
-        for k in 1..cuts.len() {
-            let (p, q) = (cuts[k - 1], cuts[k])
-            if !same(p, q) && area.inside(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) { out.push(Seg { a: p, b: q }) }
-        }
-        c += step
-    }
-    out
-}
-
-// SEG::IntersectsLine.
-fn crossing(p: P, q: P, slope: f64, c: f64) -> Option<P> {
-    let d = minus(q, p)
-    if d.x == 0 {
-        let y = slope * p.x.to_f64() + c
-        if y < low(p.y, q.y).to_f64() || y > high(p.y, q.y).to_f64() { return .None }
-        return .Some(P { x: p.x, y: near(y) })
-    }
-    let down = d.y.to_f64() - slope * d.x.to_f64()
-    if down == 0.0 {
-        if std.f64.abs(p.y.to_f64() - (slope * p.x.to_f64() + c)) < 0.5 { return .Some(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) }
-        return .None
-    }
-    let t = (slope * p.x.to_f64() + c - p.y.to_f64()) / down
-    if t < 0.0 || t > 1.0 { return .None }
-    .Some(P { x: near(p.x.to_f64() + t * d.x.to_f64()), y: near(p.y.to_f64() + t * d.y.to_f64()) })
-}
-
-// The bands of a crossed hatch: the shape less squares that stand on their corners.
-fn hatch_grid(area: PolySet, width: i64, step: i64) -> PolySet {
-    let zero = P { x: 0, y: 0 }
-    let whole = PolySet.new()
-    for poly in area.polys { whole.polys.push(poly.clone()) }
-    whole.place(-45.0, zero)
-    let all: Vec<P> = []
-    for poly in whole.polys { for p in poly[0] { all.push(p) } }
-    if all.is_empty() { return whole }
-    let r = box_around(all)
-    let open = step - width
-    let holes = PolySet.new()
-    let x = r.x - r.x % step - step
-    while x <= r.right() {
-        let y = r.y - r.y % step - step
-        while y <= r.bottom() {
-            holes.add([P { x, y }, P { x: x + open, y }, P { x: x + open, y: y + open }, P { x, y: y + open }])
-            y += step
-        }
-        x += step
-    }
-    let out = whole.with(.Subtract, holes).fractured()
-    out.place(45.0, zero)
-    out
-}
-
-test "hatch lines lie on the board's own grid, cut where a shape lies on them" {
-    let area = PolySet.new()
-    area.add([P { x: 100330000, y: 100210000 }, P { x: 104400000, y: 100210000 }, P { x: 104400000, y: 103000000 }, P { x: 100330000, y: 103000000 }])
-    let up = hatch_lines(area, true, 1000000)
-    // KiCad 17.4 draws seven, on x + y = 201 to 207 mm.
-    assert up.len() == 7
-    for k in 0..up.len() { assert up[k].a.x + up[k].a.y == 201000000 + k.to_i64() * 1000000 }
-    assert hatch_lines(area, false, 1000000).len() == 7
-    let hole = PolySet.new()
-    hole.add([P { x: 102000000, y: 101000000 }, P { x: 103000000, y: 101000000 }, P { x: 103000000, y: 102000000 }, P { x: 102000000, y: 102000000 }])
-    let split = hatch_lines(area.with(.Subtract, hole).fractured(), true, 1000000)
-    // Only the line on 204 mm runs through the hole, from corner to corner.
-    assert split.len() == 8
-}
-
-test "a crossed hatch leaves squares open" {
-    let area = PolySet.new()
-    area.add([P { x: 0, y: 0 }, P { x: 4000000, y: 0 }, P { x: 4000000, y: 4000000 }, P { x: 0, y: 4000000 }])
-    let grid = hatch_grid(area, 100000, 1000000)
-    assert grid.polys.len() == 1 && grid.inside(P { x: 0, y: 20000 })
-    assert !grid.inside(P { x: 0 + 700000, y: 2100000 - 700000 })
 }
