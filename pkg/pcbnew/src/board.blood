@@ -222,6 +222,9 @@ pub struct Text {
     pub mirrored: bool = false
     pub knockout: bool = false
     pub outline_font: bool = false
+    pub family: str = ""
+    pub bold: bool = false
+    resolved_text: Option<str> = .None
     pub name: str = ""
     /// Layout; `style.thick` is the stored thickness, `thick` the drawn one.
     pub style: pcbnew.stroke.Style
@@ -674,6 +677,8 @@ priv fn sheet_height(d: Doc, i: u64) -> i64 {
     }
     total
 }
+
+priv fn length_or(d: Doc, i: u64, name: str, or: i64) -> i64 { maybe_length(d, i, name) ?? or }
 
 priv fn maybe_length(d: Doc, i: u64, name: str) -> Option<i64> {
     let k = kid(d, i, name)
@@ -1921,6 +1926,8 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
         t.style.italic = flag(d, ft, "italic")
         t.outline_font = kid(d, ft, "face") != NONE
         bold = flag(d, ft, "bold")
+        t.bold = bold
+        t.family = string(d,ft,"face")
         let ls = kid_arg(d, ft, "line_spacing")
         if ls != NONE { t.style.spacing = num_at(d, ls) }
     }
@@ -2223,12 +2230,18 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     it.net = net_of(mut b, d, i)
     it.layers = mask_of(d, i, copper_mask(b.copper))
     it.locked = flag(d, i, "locked")
-    let z = Zone { name: string(d, i, "name"), outline: [], area: pcbnew.geom.Span {} }
+    // What the file leaves out is as ZONE_SETTINGS has it.
+    let z = Zone {
+        name: string(d, i, "name"), outline: [], area: pcbnew.geom.Span {}
+        thermal_gap: 500000, thermal_width: 500000, island_area_min: 10000000000000
+        hatch_thickness: 1000000, hatch_gap: 1500000, hatch_min_hole_area: 0.15
+    }
+    it.clearance = .Some(500000)
     let pr = kid_arg(d, i, "priority")
     if pr != NONE { z.priority = std.num.parse_i64(raw(d, pr)) ?? 0 }
     let cp = kid(d, i, "connect_pads")
     if cp != NONE {
-        it.clearance = maybe_length(d, cp, "clearance")
+        it.clearance = .Some(length_or(d, cp, "clearance", 500000))
         if flag(d, cp, "yes") { z.connect = 2 }
         if flag(d, cp, "no") { z.connect = 0 }
         if flag(d, cp, "thru_hole_only") { z.connect = 3 }
@@ -2236,7 +2249,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let at = kid(d, i, "attr")
     if at != NONE { z.teardrop = kid(d, at, "teardrop") != NONE }
     if z.teardrop && b.version < 20230517 { b.legacy_drops = true }
-    z.min_thickness = length(d, i, "min_thickness")
+    z.min_thickness = length_or(d, i, "min_thickness", 250000)
     z.stroked_fill = b.version < 20250210 && string(d, i, "filled_areas_thickness") != "no"
     let ko = kid(d, i, "keepout")
     // KiCad's placement token implies a rule area even when disabled.
@@ -2261,8 +2274,8 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         let mode = string(d, fl, "mode")
         z.thieving = mode == "thieving"
         z.hatch_mode = mode == "hatch"
-        z.thermal_gap = length(d, fl, "thermal_gap")
-        z.thermal_width = length(d, fl, "thermal_bridge_width")
+        z.thermal_gap = length_or(d, fl, "thermal_gap", z.thermal_gap)
+        z.thermal_width = length_or(d, fl, "thermal_bridge_width", z.thermal_width)
         if !z.rule_area && !z.teardrop {
             let cut = string(d, fl, "smoothing")
             z.smoothing = if cut == "chamfer" { 1 } else if cut == "fillet" { 2 } else { 0 }
@@ -2273,7 +2286,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         let iam = kid_arg(d, fl, "island_area_min")
         if iam != NONE {
             let mm2 = std.num.parse_f64(raw(d, iam)) ?? 0.0
-            if mm2 > 0.0 { z.island_area_min = pcbnew.geom.round(mm2 * 1.0e12) }
+            z.island_area_min = pcbnew.geom.round(mm2 * 1.0e12)
         }
         if z.thieving {
             // Dummy copper: no net, and one layer only.
@@ -2298,8 +2311,8 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
         }
         if z.hatch_mode {
             z.hatch_offsets = hatch_offsets(d, i)
-            z.hatch_thickness = length(d, fl, "hatch_thickness")
-            z.hatch_gap = length(d, fl, "hatch_gap")
+            z.hatch_thickness = length_or(d, fl, "hatch_thickness", z.hatch_thickness)
+            z.hatch_gap = length_or(d, fl, "hatch_gap", z.hatch_gap)
             let ho = kid_arg(d, fl, "hatch_orientation")
             if ho != NONE { z.hatch_orientation = std.num.parse_f64(raw(d, ho)) ?? 0.0 }
             let hsl = kid_arg(d, fl, "hatch_smoothing_level")
@@ -2308,7 +2321,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
             if hsv != NONE { z.hatch_smoothing_value = std.num.parse_f64(raw(d, hsv)) ?? 0.0 }
             z.hatch_border_min = string(d, fl, "hatch_border_algorithm") == "min_thickness"
             let hma = kid_arg(d, fl, "hatch_min_hole_area")
-            if hma != NONE { z.hatch_min_hole_area = std.num.parse_f64(raw(d, hma)) ?? 0.3 }
+            if hma != NONE { z.hatch_min_hole_area = std.num.parse_f64(raw(d, hma)) ?? 0.15 }
         }
     }
     let first = b.geo.prims.len()
@@ -3164,10 +3177,53 @@ priv fn refers(b: Board, key: str) -> Option<(u64, u64)> {
     .Some((NONE, c + 1))
 }
 
+/// Text awaiting outlines from a host font resolver after project loading.
+pub struct OutlineRequest {
+    pub item: u64
+    pub family: str
+    pub text: str
+    pub at: pcbnew.geom.P
+    pub style: pcbnew.stroke.Style
+    pub bold: bool
+}
+
+pub fn outline_request(b: Board, i: u64) -> Option<OutlineRequest> {
+    if i >= b.items.len() || !(b.items[i].kind is .Text | .Field | .TextBox | .Dimension) { return .None }
+    let t = b.texts[b.items[i].sub]
+    if !t.visible || t.family.is_empty() || t.cache.len != 0 || t.height <= 0 { return .None }
+    let text = shown(b,i)
+    if text.is_empty() { return .None }
+    .Some(OutlineRequest { item:i, family:t.family.clone(), text:move text, at:t.anchor ?? b.items[i].at, style:t.style, bold:t.bold })
+}
+
+/// Supply filled rings in board coordinates with holes joined to the outer contour.
+/// Call before preparing indexes. Saved render caches always take precedence.
+pub fn install_outline(mut b: Board, i: u64, text: str, rings: [Vec<pcbnew.geom.P>]) -> bool {
+    let .Some(q) = outline_request(b,i) else { return false }
+    if q.text != text || rings.is_empty() { return false }
+    for ring in rings { if ring.len() < 3 { return false } }
+    let first = b.geo.prims.len()
+    for ring in rings {
+        let from = b.geo.pts.len()
+        for p in ring { b.geo.pts.push(p) }
+        let _ = b.geo.seal(from,0,true,true)
+    }
+    let sub = b.items[i].sub
+    b.texts[sub].cache = pcbnew.geom.Span { first, len:b.geo.prims.len()-first }
+    b.texts[sub].resolved_text = .Some(text.clone())
+    letter_range(mut b,false,i,i+1)
+    true
+}
+
 /// Gives texts their drawn shape. With `again`, only those that use variables.
 pub fn letter(mut b: Board, again: bool) {
+    let end = b.items.len()
+    letter_range(mut b,again,0,end)
+}
+
+priv fn letter_range(mut b: Board, again: bool, start_item: u64, end_item: u64) {
     let font = pcbnew.stroke.Font.new()
-    for i in 0..b.items.len() {
+    for i in start_item..end_item {
         let kind = b.items[i].kind
         // Tables also use Other.sub, for their first cell.
         if kind == .Other && !is_table(b,i) && b.items[i].sub < b.symbols.len() {
@@ -3193,6 +3249,10 @@ pub fn letter(mut b: Board, again: bool) {
         if !(kind is .Text | .Field | .TextBox | .Dimension) { continue }
         let sub = b.items[i].sub
         if again && !b.texts[sub].text.contains(r"${") { continue }
+        if again && b.texts[sub].resolved_text is .Some(previous) && previous != shown(b,i) {
+            b.texts[sub].cache = pcbnew.geom.Span {}
+            b.texts[sub].resolved_text = .None
+        }
         let framed = kind is .TextBox | .Dimension
         if !framed && (!b.texts[sub].visible || b.texts[sub].height == 0) { continue }
         let at = b.texts[sub].anchor ?? b.items[i].at
