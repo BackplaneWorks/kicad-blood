@@ -361,7 +361,9 @@ At `552b483`, adding `--positions` for each of the six types below to both stric
 
 On **original files** at `d2a48c1`, both strict flags matched 374/374 readable QA boards. Adding exact positions with `--positions all` matched 28,172/28,197 reported markers on 371/374 boards and all three project reports. The 25 position differences were 18 clearances and two mask bridges on `bb-ch340t`, four silk overlaps on `issue5093` and one short on `test_copper_graphics`. The 61 capped board/type combinations leave findings beyond the cap unverified. The malformed `fakeboard` supplied no report. Fresh 17.4 checks confirmed the 1 nm corrections for the rigid-flex crossing on `rigid_flex_fixture` and the footprint library marker on `issue25580`.
 
-On **upgraded files**, every marker type in the corpus was compared with `--positions`: 28,264 of 28,266 published coordinates are exact. The two others are a track against a keepout on `issue24772__fw16_MCIO8i` and a short against knockout text on `test_copper_graphics` (5 nm).
+On **upgraded files**, every marker type in the corpus was compared with `--positions`: 28,265 of 28,266 published coordinates are exact. The other is a short against knockout text on `test_copper_graphics` (5 nm).
+
+Keepout markers are also checked on generated boards: `python3 pkg/pcbnew/keepout_oracle.py KICAD_CLI PROBE 150 SEED` draws rule areas of any outline, with holes, crossing themselves or in turned footprints, under pads of every shape, vias, tracks and arcs. Seeds 1 to 8 gave 12,937 markers on 1,200 boards, all on the coordinate `kicad-cli` 17.4 reports, none missing or extra. Outlines that cross themselves are cleaned and cut as KiCad's `CacheTriangulation` does: every small set tried (10,500) and 799 of 800 large tangled ones gave the same triangles in the same order. The fractured rings differ on 6 of the 800 large ones.
 
 | Marker type | Exact QA coordinates | Capped QA boards |
 | --- | ---: | ---: |
@@ -383,7 +385,7 @@ On **upgraded files**, every marker type in the corpus was compared with `--posi
 | `silk_edge_clearance` | 468/468 | 1 |
 | `annular_width` | 363/363 | 1 |
 | `copper_edge_clearance` | 362/362 | 0 |
-| `items_not_allowed` | 264/265 | 1 |
+| `items_not_allowed` | 265/265 | 1 |
 | `text_height` | 258/258 | 0 |
 | `isolated_copper` | 232/232 | 0 |
 | `holes_co_located` | 228/228 | 1 |
