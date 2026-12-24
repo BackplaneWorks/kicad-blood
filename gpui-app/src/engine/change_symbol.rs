@@ -91,7 +91,7 @@ let even = |(i, n): (usize, &Sexpr)| match n {
     }
 }
 /// What is drawn for each unit and body style, in any order.
-fn drawing(def: &Sexpr) -> BTreeMap<(u32, u32), Vec<String>> {
+pub(super) fn drawing(def: &Sexpr) -> BTreeMap<(u32, u32), Vec<String>> {
     let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
     for unit in def.all("symbol") {
         let shapes = unit.items().iter().skip(2).filter(|n| n.key() != "unit_name").map(|n| plain(n).compact());
@@ -123,7 +123,7 @@ fn definition_filed(def: &Sexpr) -> String {
     let file = list("kicad_sch", [list("lib_symbols", [def.clone()])]).to_file();
     file.trim_start_matches("(kicad_sch\n\t(lib_symbols\n\t\t").trim_end_matches("\n\t)\n)\n").to_owned()
 }
-fn filed(node: &Sexpr) -> String {
+pub(super) fn filed(node: &Sexpr) -> String {
     if node.get("lib_id").is_some() { sections::as_filed(node) } else { definition_filed(node) }
 }
 
