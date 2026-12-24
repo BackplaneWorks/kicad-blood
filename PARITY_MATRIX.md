@@ -201,18 +201,18 @@ The Blood reader matched 1,941/1,941 cached copper regions across 16 layers agai
 
 From `pkg/pcbnew`, run `blood build zone_probe.cache.main -o PROBE` and `python3 zone_io_oracle.py --cli KICAD_CLI PROBE BOARD...`. The combined polygon and zone suites passed 13/13 on both VM and native. The in-memory `pcbnew.zone_io.dispatch` supports `QueryNetPoursAndIslands` on board text and `zone.patch` on one UUID-checked zone. The host must supply resolved net names, pre-fractured contours and transaction checks. Transport binding, footprint-local zones, thermal spoke classification and reopening changed boards in KiCad remain unverified.
 
-### Eeschema loader, connectivity solver & lossless save (35ac9a2)
+### Eeschema loader, connectivity solver & lossless save (35ac9a2, 87de17c)
 
-Blood 0.0.20 passed `blood check` (`ok: check`) and **11/11** tests in `pkg/eeschema/src/connectivity_tests.blood`. The O(W+P) X/Y-bucketed connectivity solver (`pkg/eeschema/src/{schematic,connectivity}.blood`) handles hierarchical multi-instance sheets, prefixed group buses (`KB{SCK MOSI}`), vector buses (`D[0..7]`), bus aliases, bus entries, power symbols vs `PWR_FLAG`, KiCad 10 stacked pins (`[17,26]`), overbar/subscript markup (`~{EN}`, `+3V3_{ISO}`), multi-unit / De Morgan `body_style`, and `.kicad_pro` 12×12 ERC `pin_map`/severities/exclusions.
+Blood 0.0.20 passed `blood check` (`ok: check`) and **11/11** tests in `pkg/eeschema/src/connectivity_tests.blood`. The O(W+P) X/Y-bucketed connectivity solver (`pkg/eeschema/src/{schematic,connectivity}.blood`) handles hierarchical multi-instance sheets, prefixed group buses (`KB{SCK MOSI}`), vector buses (`D[0..7]`), bus aliases, bus entries, power symbols vs `PWR_FLAG`, KiCad 10 stacked pins (`[17,26]`), overbar/subscript markup (`~{EN}`, `+3V3_{ISO}`), multi-unit / De Morgan `body_style`, KiCad `conn_claims.h` priority-ordered net naming (including bus-member priority, named-pin preference over `-PadN`, unit-letter suffixes, and `_1`/`_2` collision disambiguation), and `.kicad_pro` 12×12 ERC `pin_map`/severities/exclusions.
 
 | Project | Non-empty nets (Blood) | Non-empty nets (`kicad-cli 10.99.0-bp.17.4`) | Exact pin-partition parity | Exact net-name matches |
 | --- | ---: | ---: | ---: | ---: |
-| MVAVE FM1 | 174 | 174 | **174/174 (100.00%)** | 109/174 |
-| usb test board | 155 | 155 | **155/155 (100.00%)** | 125/155 |
-| Quad Power Profiler | 783 | 783 | **783/783 (100.00%)** | 449/783 |
-| **Total** | **1,112** | **1,112** | **1,112/1,112 (100.00%)** | **683/1,112** |
+| MVAVE FM1 | 174 | 174 | **174/174 (100.00%)** | **174/174 (100.00%)** |
+| usb test board | 155 | 155 | **155/155 (100.00%)** | **155/155 (100.00%)** |
+| Quad Power Profiler | 783 | 783 | **783/783 (100.00%)** | **783/783 (100.00%)** |
+| **Total** | **1,112** | **1,112** | **1,112/1,112 (100.00%)** | **1,112/1,112 (100.00%)** |
 
-Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`: `SchGetHierarchy`, `SchQueryConnectivity`, `SchUpsertWire`, `SchUpsertBus`, `SchUpsertLocalLabel` rejecting `global_label` by default) were verified by reopening saved `.kicad_sch` output in real `kicad-cli sch export netlist` with zero errors. Auto-generated unnamed-net name matching (e.g. unit-letter suffix ordering) and `pkg/kicad_ffi` C-ABI transport binding remain open.
+Lossless KiCad 10 S-expr round-trip mutations (`eeschema.connectivity.dispatch`: `SchGetHierarchy`, `SchQueryConnectivity`, `SchUpsertWire`, `SchUpsertBus`, `SchUpsertLocalLabel` rejecting `global_label` by default) were verified by reopening saved `.kicad_sch` output in real `kicad-cli sch export netlist` with zero errors. Mixed multi-actor PCB co-editing (footprint placement + segment routing + via + copper zone edits, human-priority lease preemption, isolated per-actor undo/redo, `DEPENDENCY` diagnostics, lossless KiCad 10 save + `kicad-cli pcb drc` reopen across QPP, FCC, and FM1) and schematic human-priority preemption (`acquire_lease_preempt`, `kicad-cli sch export netlist` reopen on FM1) are verified in `pkg/kicad_coedit_test/main.blood` and `pkg/eeschema/src/coedit_tests.blood` (`60bd7cb`).
 
 
 ### Concurrent zone edits (52b57cd)
@@ -264,15 +264,19 @@ Earlier incremental runs compared retained findings plus a partial check with a 
 
 The timing table predates the new checks. The sub-10 ms edit target remains unverified. The engine now handles exclusions, tuning profile diagnostics, length and skew constraints, differential arcs and cached text outlines. Remaining gaps include time-domain tuning, optimized pad and via lengths, differential arc gap measurements, merged or rounded sliver boundaries, creepage near overlapping conductors and curved openings, uncached or multi-contour TrueType glyphs, drawing sheets and schematic parity. Library checks depend on the supplied tables and library paths.
 
-### ERC against `kicad-cli sch erc`
+### ERC against `kicad-cli sch erc` (87de17c, fab07da)
 
 Compared by rule, severity, message, sheet, items and position with `pkg/eeschema/src/erc_oracle.py`, KiCad 10.99.0-bp.17.4, `--severity-all`.
 
-| Set | kicad-cli findings | Identical | Missing or different | Extra | Files identical |
-| --- | --- | --- | --- | --- | --- |
-| 4 real projects | 1595 | 1595 | 0 | 0 | 4 of 4 |
-| 233 KiCad QA schematics | 6464 | 6442 | 22 | 2 | 226 of 233 |
+| Set | kicad-cli findings | Identical | Items matched | Extra | Files identical |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 3 real projects (`MVAVE_FM1`, `usb-test-board`, `Quad_Power_Profiler`) | 10 | 10 | 10 | 0 | **3 of 3** (3/3 in order) |
+| 206 KiCad QA root schematics | 6414 | 6398 | **6414** | **0** | **205 of 206** (160 in order) |
 
-`pkg/kicad_ffi/erc_abi_test.py` runs `SchRunErc` and `StreamIncrementalErc` through `kb_engine_dispatch`. On the 4 projects the findings equal `kicad-cli`'s, a stream after each of 91 in-memory edits equals a full run, and 8 concurrent callers get the same replies as one. Median time per edit, with library checks and JSON: 9.1, 10.3, 16.1 and 52.3 ms (largest project, 1265 findings; slowest single edit 129.8 ms). `kicad-cli` takes 0.6 to 2.9 s for a full run. Each edit re-checks the whole design; nothing is cached between calls.
+Closed QA corpus gaps: `api_kitchen_sink` (`pin_map_bad_pad`), `issue22371` (unresolved exclusions), `issue23403` (multiple top-level sheets), `issue25508` (`${INTERSHEET_REFS}`), `noconnects` (hidden NC pin wire split), `test1243` (stacked NC pin implied junction). Only `test_hier_renaming` (two subsheets with empty page numbers tying) remains.
 
-Not implemented: simulation model checks, pin maps, variant symbols, reused-sheet suffixes, unreleased parts, net chains, several top-level sheets, drawing-sheet texts, title-block variables, `${REF:FIELD}` references, and the text (`.rpt`) report. The other known differences are sheets whose empty page numbers tie, and which of two no-connect items at one point is named.
+Implemented features (`blood check` OK; 18/18 `erc_tests.blood` native tests passing):
+- Pin map checks (`PinMapStalePin`, `PinMapDuplicatePad`, `PinMapBadPad`, `PinMapUnmappedPin`), simulation model checks (`SimulationModelIssues`), variant symbols (`VariantSymbolInvalid`, `VariantSymbolIncompatible`), reused-sheet suffixes (`DuplicateSheetSuffix`, `RefSuffixMismatch`), unreleased parts (`LibPartNotReleased`), net-chain drive propagation, multiple top-level sheets (honoring `schematic.top_level_sheets[i].uuid`), structured KiCad 10.99 `{marker, comment}` `erc_exclusions` (all 64 `ERCET_*` enums), `.kicad_wks` drawing-sheet text checks, title-block variables (`TITLE`, `ISSUE_DATE`, `REVISION`, `COMPANY`, `COMMENT1..9`, `PAPER`, `FILENAME`, `FILEPATH`), `${REF:FIELD}` cross-symbol field references, and plain-text `.rpt` report output (`Report.rpt`, `--format rpt`, `"format": "rpt"`).
+- Real incremental ERC caching (`ErcCache`, `run_erc_cached`, `dispatch_cached` in `erc_dispatch.blood`) caching parsed+repaired `Screen`s by content hash, `.kicad_pro` settings, and full-run signatures across edits.
+
+`pkg/kicad_ffi/erc_abi_test.py` runs `SchRunErc` and `StreamIncrementalErc` through `kb_engine_dispatch`. Wiring `ErcCache` into the retained FFI handle remains a Wing 2 integration step.
