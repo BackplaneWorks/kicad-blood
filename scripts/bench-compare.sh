@@ -258,8 +258,8 @@ for name, pcb, sch in boards:
 
     rows.append((
         f"Export DXF ({name})",
-        bench([kicad_cli, "pcb", "export", "dxf", "-l", "Edge.Cuts", "-o", os.path.join(out_dir, f"{name}_kc.dxf"), pcb]),
-        bench([blood_cli, "pcb", "export", "dxf", "-l", "Edge.Cuts", "-o", os.path.join(out_dir, f"{name}_bc.dxf"), pcb]),
+        bench([kicad_cli, "pcb", "export", "dxf", "--mode-single", "-l", "Edge.Cuts", "-o", os.path.join(out_dir, f"{name}_kc.dxf"), pcb]),
+        bench([blood_cli, "pcb", "export", "dxf", "--mode-single", "-l", "Edge.Cuts", "-o", os.path.join(out_dir, f"{name}_bc.dxf"), pcb]),
     ))
 
     rows.append((

@@ -201,11 +201,11 @@ def main():
                 failures.append(f"{name}: POS max coordinate diff {max_xy_err:.4f}mm > 0.05mm")
 
             # 5. DXF (scripts/test-plot.sh compares SVG and PDF)
-            bt_x, _, _ = run_timed([blood_cli, "pcb", "export", "dxf", "-o", str(bdir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
-            ot_x, _, _ = run_timed([ORACLE_CLI, "pcb", "export", "dxf", "-o", str(odir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
+            bt_x, _, _ = run_timed([blood_cli, "pcb", "export", "dxf", "--mode-single", "-o", str(bdir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
+            ot_x, _, _ = run_timed([ORACLE_CLI, "pcb", "export", "dxf", "--mode-single", "-o", str(odir / "out.dxf"), "-l", "Edge.Cuts", pcb_path])
             dxf_txt = (bdir / "out.dxf").read_text()
-            if "ENTITIES" not in dxf_txt or "EOF" not in dxf_txt:
-                failures.append(f"{name}: invalid DXF output")
+            if dxf_txt != (odir / "out.dxf").read_text():
+                failures.append(f"{name}: DXF differs from kicad-cli's")
             print(f"  dxf     : blood={bt_x:6.1f}ms  oracle={ot_x:6.1f}ms  size={len(dxf_txt)}B")
 
             # 6. BOM CSV (PCB) & BOM XML (SCH)
