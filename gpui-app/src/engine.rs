@@ -460,6 +460,7 @@ trait Session {
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
+    fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
@@ -879,6 +880,11 @@ impl Document {
     }
 
     /// Every item of a board, those of footprints left out.
+    /// The copper and what touches what, for cleaning it up.
+    pub fn copper(&mut self) -> Result<cleanup::Copper, String> {
+        let _turn = self.turn()?;
+        self.engine.all_copper_pieces()
+    }
     pub fn lines(&mut self) -> Result<Vec<Line>, String> {
         let _turn = self.turn()?;
         self.engine.lines()
@@ -991,6 +997,7 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, glimpse};
 pub use blood::arrange::Spot;
 pub use blood::bulk::{Class, Line, NetSizes};
+pub(crate) use blood::cleanup;
 pub use blood::connection::Reach;
 pub use blood::dimensions::Dimension;
 pub(crate) use blood::dimensions;
