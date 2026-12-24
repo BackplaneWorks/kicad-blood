@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 #[path = "notices.rs"]
 mod notices;
+#[path = "pane/plan.rs"]
+mod plan;
 #[path = "pane/review_ipc.rs"]
 mod review_ipc;
 #[path = "tool_options.rs"]
@@ -88,6 +90,9 @@ struct Sheet {
     lit: Option<(Vec<String>, Lit)>,
     /// Pads and pins a caller pointed out. Apart from the selection, so that no key edits their part.
     children: Vec<Child>,
+    /// The routing plan beside the board, and the revision of the board it was last checked against.
+    plan: crate::plan::PlanFile,
+    planned: Option<u64>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -251,7 +256,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![] };
+        let mut sheet = Self { unrouted, carried: None, aim: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         sheet.show_unrouted(Default::default());
         sheet
     }
@@ -641,6 +646,7 @@ pub struct KicadBloodPane {
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
+    watching_plan: bool,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     ipc: IpcBridge,
@@ -839,6 +845,7 @@ impl KicadBloodPane {
             libraries: HashMap::new(),
             project,
             refocus: false,
+            watching_plan: false,
             viewer: None,
             prompt: None,
             ipc,
@@ -1161,6 +1168,9 @@ impl KicadBloodPane {
                 }
                 if !errors.is_empty() {
                     this.message = Some(errors.join("; "));
+                }
+                if last == Some(EditorMode::Pcb) {
+                    this.announce_plan();
                 }
                 if let Some(reply) = reply {
                     if errors.is_empty() {
@@ -1513,6 +1523,9 @@ impl KicadBloodPane {
     /// Bring the panels and the canvas in line with the document and the tools.
     fn sync(&mut self) {
         let mode = self.mode();
+        if mode == EditorMode::Pcb {
+            self.show_plan();
+        }
         let copy = self.hierarchy.active_node().map(|n| n.file.clone()).zip(self.hierarchy.active_instance());
         let Some(sheet) = self.sheets.get_mut(&mode) else {
             self.ui.properties.clear();
@@ -2026,7 +2039,12 @@ impl KicadBloodPane {
         if path.exists() && path != sheet.doc.path() {
             return Err(format!("{} exists; choose another name", path.display()));
         }
+        let plan = sheet.doc.path().with_extension("kicad_plan");
         sheet.doc.save_as(&path)?;
+        let beside = path.with_extension("kicad_plan");
+        if mode == EditorMode::Pcb && plan.is_file() && !beside.exists() {
+            std::fs::copy(&plan, &beside).map_err(|e| format!("Saved, but not its routing plan: {e}"))?;
+        }
         if mode == self.mode() {
             self.ui.toolbar.project_title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         }
@@ -2135,6 +2153,9 @@ impl KicadBloodPane {
         if self.mode() == EditorMode::Footprint && !self.libraries.contains_key(&EditorMode::Footprint)
             && cmd && !m.shift && !m.alt && k.key == "n" {
             return self.new_footprint(cx);
+        }
+        if !cmd && !m.alt && !m.shift && self.plan_key(&k.key, cx) {
+            return;
         }
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
@@ -2301,6 +2322,7 @@ impl KicadBloodPane {
                 }
             }
             UpdatePcb => self.open_update_pcb_dialog(),
+            PlanView => self.plan_action(UiAction::TogglePlanView, cx),
             Highlight => {
                 let sheet = self.sheet()?;
                 let id = match sheet.view.cursor {
@@ -2567,6 +2589,7 @@ impl KicadBloodPane {
             | UiAction::CycleReviewDim
             | UiAction::ToggleReviewNet(_)
             | UiAction::FocusReviewCallout { .. } => self.review_action(action, cx),
+            UiAction::TogglePlanView | UiAction::PickPlanItem { .. } | UiAction::DecidePlan(_) => self.plan_action(action, cx),
             UiAction::SetActiveLayer(ref name) => {
                 if let Ok(sheet) = self.sheet() {
                     sheet.tools.layer = name.clone();
@@ -2579,6 +2602,7 @@ impl KicadBloodPane {
                 if matches!(action, UiAction::TogglePanel(ui::PanelId::NetInspector)) {
                     self.inspect_nets();
                 }
+                self.watch_plan(cx);
                 if matches!(action, UiAction::ToggleObjectVisibility(_)) {
                     let veiled = ui::layers_panel::veiled(&self.ui.layers.objects);
                     if let Ok(sheet) = self.sheet() {
@@ -2661,11 +2685,15 @@ impl KicadBloodPane {
             return;
         }
         let _turn = self.my_turn();
-        let Ok((sheet, filter)) = self.picked() else { return };
+        let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
         let at = sheet.view.snap(raw);
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
+        if self.click_plan(raw, mods.shift) {
+            return self.sync();
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
         let error = pick.error;
@@ -3272,6 +3300,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.fit" => Command::Fit,
         "view.3d" => Command::Page(EditorMode::Viewer3D),
         "view.nets" => return Some(Act(UiAction::TogglePanel(ui::PanelId::NetInspector))),
+        "view.plan" => return Some(Act(UiAction::TogglePanel(ui::PanelId::Plan))),
+        "view.plan_view" => Command::PlanView,
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
@@ -3609,6 +3639,9 @@ impl Render for KicadBloodPane {
             .when(mode == EditorMode::Pcb && self.ui.nets.is_open, |d| {
                 let lit = self.ui.layers.highlighted_net.as_deref();
                 d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
+            })
+            .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
+                d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
             .child(ui::status_bar::render_status_bar(&self.ui.status_bar, theme, &cb))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))

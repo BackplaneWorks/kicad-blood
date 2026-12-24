@@ -635,6 +635,11 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
 }
 
 fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height]: Rect, picture: bool, light: bool) {
+    if let Some(plan) = scene.plan.as_ref().filter(|_| scene.review.is_none()) {
+        super::plan::draw(batch, plan, t, [x, y, x + width, y + height]);
+        batch.flush();
+    }
+    let planned = batch.paths.len();
     let badges = super::presence::layout(&scene.presence, t, [x, y, width, height]);
     for badge in &badges {
         let [a, b, r, d] = badge.region;
@@ -697,7 +702,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     // own opaque dark plates and keep the actor / net colour.
     if light {
         batch.flush();
-        for (_, color) in &mut batch.paths {
+        for (_, color) in &mut batch.paths[planned..] {
             *color = match *color {
                 0x10161eff => 0xffffffff, // selected pad number
                 0xffffffff => 0x163e62ff, // routing guides
@@ -749,6 +754,25 @@ fn segments(r: f64) -> usize {
     ((PI * (2. * r).sqrt()).ceil() as usize).clamp(12, 2048)
 }
 impl Batch {
+    /// Fills any contour, even-odd.
+    pub(super) fn area(&mut self, color: u32, pts: &[XY]) {
+        self.flush();
+        if pts.len() < 2 {
+            return;
+        }
+        if let Some(surface) = self.capture.as_mut() {
+            return raster_polygon(surface, pts, color);
+        }
+        let mut pb = gpui::PathBuilder::fill();
+        pb.move_to(screen(pts[0]));
+        for &p in &pts[1..] {
+            pb.line_to(screen(p));
+        }
+        pb.close();
+        if let Ok(path) = pb.build() {
+            self.paths.push((path, color));
+        }
+    }
     pub(super) fn disk(&mut self, color: u32, [x, y]: XY, r: f64) {
         let n = segments(r);
         let mut a = [x + r, y];
@@ -902,21 +926,8 @@ fn geometry<'a>(
                         prev = q;
                     }
                 } else {
-                    batch.flush();
-                    if let Some(surface) = batch.capture.as_mut() {
-                        let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
-                        raster_polygon(surface, &pts, color);
-                        continue;
-                    }
-                    let mut pb = gpui::PathBuilder::fill();
-                    pb.move_to(screen(t.project(v[0])));
-                    for &pt in &v[1..] {
-                        pb.line_to(screen(t.project(pt)));
-                    }
-                    pb.close();
-                    if let Ok(path) = pb.build() {
-                        batch.paths.push((path, color));
-                    }
+                    let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                    batch.area(color, &pts);
                 }
             }
         }
