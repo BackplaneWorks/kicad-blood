@@ -304,7 +304,7 @@ The per-rule table below uses the upgraded cache. The original cache includes si
 
 On usb-test-board the oracle needs access to installed fonts. With an isolated home, retaining the installed XDG data directory restored the three outline-font findings.
 
-For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It does not compare messages, positions or measured distances. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
+For either cache, build with `blood build drc_probe.check.main --release -o PROBE` and run `python3 pkg/pcbnew/drc_oracle.py PROBE CORPUS --strict-edges --strict-ratsnest` with `KICAD_SHARE` set to the oracle installation's `share/kicad`. Reference reports use KiCad 10.99.0-bp.17.4 with `--severity-all --all-track-errors`. The comparison counts repeated findings by type and item UUIDs and checks severity and exclusions. It checks anonymous board-level `invalid_outline` positions by default. Repeat `--positions TYPE` for exact marker coordinates on additional rules. Messages and measured distances are outside this comparison. For each board and type with 199 or more reference findings, the script ignores extra findings. The table below counts extras only on uncapped reports.
 
 At `cc2ff99`, the strict comparison matched all 374 readable QA boards with the 17.4 libraries. Omitting `KICAD_SHARE` selected this host's `/usr/share/kicad` and added six `lib_footprint_mismatch` warnings across `api_kitchen_sink`, `issue25101` and `KiCAD_Fiducial`. The invalid `fakeboard` fixture has no KiCad report. Across the 374 boards and three projects, incremental and full Blood checks agreed for 970 sampled moves (`PROBE BOARD 3`), 659 deletions and 659 restorations (`PROBE BOARD 3 splice`).
 
@@ -348,7 +348,20 @@ The default drawing sheet uses title-block fields, project variables and four pr
 | `skew_out_of_range` | 10 | 10 | 0 | 0 | 0 | 0 |
 | `copper_sliver` | 7 | 7 | 0 | 0 | 0 | 0 |
 
-At `474167e` with `--strict-ratsnest`, all 2,638 reported open connections matched by unordered endpoint UUID pair, severity and exclusion. On `vme-wren`, the two candidate P1V8 connections round to the same length. The empty-circle test removes the edge that KiCad's triangulation excludes. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
+At `552b483`, adding `--positions` for each of the six types below to both strict flags matched 374/374 readable upgraded QA reports and 3/3 project reports. The invalid `fakeboard` fixture has no CLI report. The upgraded cache matched all 6,929 published coordinates in these six types. Extra findings above a report cap remain unverified.
+
+| Marker type | Exact QA coordinates | Capped QA boards |
+| --- | ---: | ---: |
+| `unconnected_items` | 2,638/2,638 | 4 |
+| `lib_footprint_issues` | 1,699/1,699 | 1 |
+| `track_width` | 1,314/1,314 | 6 |
+| `lib_footprint_mismatch` | 1,165/1,165 | 0 |
+| `starved_thermal` | 95/95 | 0 |
+| `connection_width` | 18/18 | 0 |
+
+The airwire comparison checks unordered endpoint UUID pairs, severity, exclusion and the directed source marker. Seven fresh 17.4 reports matched 1,070/1,070 airwire positions, including 499 each on `vme-wren` and VCU118. Blood returned 2,397 and 12,665 airwires respectively. A separate live CLI check on the refilled Quad Power Profiler fixture matched the via and R639 pad 1 on `Net-(Q606-D)` and the marker at (79.9, 115.95) mm.
+
+The indexed Delaunay pass in `d4e77b6` uses the Linux oracle's order for ties between equidistant anchors. Large nets use the mesh for Kruskal up to 65,536 anchors and 32,768 distinct positions. Larger or degenerate inputs fall back to the column search, where marker direction can differ. At `552b483`, `PROBE VCU118_BOARD 131285 repeat-job 14` returned 5,176 findings per replay. The median of 16 serial connectivity jobs was 7.81 ms and the maximum was 9.57 ms on four pinned CPUs. These times exclude preparation, scheduling, other checks and report serialization.
 
 Incremental tests compare retained findings plus a partial check with a full check after each edit. At `1a8ebb6`, `PROBE BOARD 5` produced zero differences across 1,537 moves on 370 boards with eligible items. `PROBE BOARD 3 splice` removes up to three sampled tracks, arcs or vias separately and restores each in place. At `1a8ebb6`, 659 deletions and 659 restorations across 244 routed boards produced zero differences. The incremental probe compares engine findings before external library checks. `pkg/kicad_ffi/drc_abi_test.py` deletes tracks through `kb_engine_dispatch`, compares streams with full runs, and runs 4 callers at once.
 
