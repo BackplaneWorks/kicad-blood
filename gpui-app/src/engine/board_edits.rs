@@ -759,21 +759,8 @@ impl Doc {
                     return Err("No items selected".into());
                 }
             }
-            Edit::SetProperty { id, key, value } if key == "Reference" && self.kind == KB_DOC_SCHEMATIC => {
-                let t = self.get(*id)?;
-                if t.kind != KB_ITEM_SYMBOL {
-                    return Ok(None);
-                }
-                let mut n = self.expression(t)?;
-                let (project, here) = self.copy();
-                instances::rename(&mut n, project, here, value)?;
-                self.resettle(&mut n, &mut None)?;
-                batch.put.push(n);
-            }
-            Edit::SetProperty { id, key, value } if self.kind == KB_DOC_SCHEMATIC => match self.set_on_sheet(*id, key, value)? {
-                Some(n) => batch.put.push(n),
-                None => return Ok(None),
-            },
+            Edit::SetProperty { id, key, value } => batch.put = self.set_on_sheet(&[(*id, key.clone(), value.clone())])?,
+            Edit::SetProperties { changes } => batch.put = self.set_on_sheet(changes)?,
             _ => return Ok(None),
         }
         Ok(Some(batch))

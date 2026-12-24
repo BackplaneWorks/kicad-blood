@@ -331,19 +331,49 @@ impl Doc {
         }
         all.into_iter().map(|(k, v)| (k.into(), v, true)).collect()
     }
-    /// The item written with `key` set to `value`, or `None` when that is one of its fields.
-    pub(super) fn set_on_sheet(&mut self, id: u64, key: &str, value: &str) -> R<Option<Sexpr>> {
-        let t = self.get(id)?;
-        let mut n = self.expression(t)?;
-        if n.all("property").any(|p| p.arg(0) == key) {
-            return Ok(None);
+    /// The items written with their changes made. A sheet's pin is written with its sheet.
+    pub(super) fn set_on_sheet(&mut self, changes: &[(u64, String, String)]) -> R<Vec<Sexpr>> {
+        let (mut out, mut place): (Vec<Sexpr>, HashMap<u64, usize>) = Default::default();
+        for (id, key, value) in changes {
+            let t = self.get(*id)?;
+            let pin = t.kind == KB_ITEM_SHEET_PIN;
+            let owner = if pin { *self.ids.get(t.parent as usize).ok_or("The pin has no sheet")? } else { *id };
+            let at = match place.get(&owner) {
+                Some(&at) => at,
+                None => {
+                    out.push(self.expression(self.get(owner)?)?);
+                    *place.entry(owner).or_insert(out.len() - 1)
+                }
+            };
+            let n = &mut out[at];
+            if pin {
+                let uuid = uuid_text(t.uuid_hi, t.uuid_lo);
+                let own = |p: &&mut Sexpr| p.key() == "pin" && p.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(&uuid));
+                self.set_one(n.items_mut().iter_mut().find(own).ok_or("The pin is not on its sheet")?, key, value)?;
+            } else {
+                self.set_one(n, key, value)?;
+            }
         }
-        let (units, styles) = self.ways(&n);
-        if !change(&mut n, key, value, units, styles)? {
+        let mut symbols = None;
+        for n in &mut out {
+            self.resettle(n, &mut symbols)?;
+        }
+        Ok(out)
+    }
+    fn set_one(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+        let (project, here) = self.copy();
+        if n.key() == "symbol" && key == "Reference" {
+            return instances::rename(n, project, here, value);
+        }
+        if let Some(field) = n.items_mut().iter_mut().find(|n| n.key() == "property" && n.arg(0) == key) {
+            *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
+            return Ok(());
+        }
+        let (units, styles) = self.ways(n);
+        if !change(n, key, value, units, styles)? {
             return Err(format!("This item has no {key} to set"));
         }
         if key == "Unit" {
-            let (project, here) = self.copy();
             let unit = n.get("unit").cloned().ok_or("Missing unit")?;
             let own = n.items_mut().iter_mut().filter(|c| c.key() == "instances").flat_map(|i| i.items_mut());
             let paths = own.filter(|p| p.key() == "project" && p.arg(0) == project).flat_map(|p| p.items_mut());
@@ -351,17 +381,7 @@ impl Doc {
                 path.set(unit.clone());
             }
         }
-        if n.key() == "pin" {
-            // A sheet's pin is written with its sheet.
-            let owner = *self.items.get(t.parent as usize).ok_or("The pin has no sheet")?;
-            let mut sheet = self.expression(owner)?;
-            let uuid = n.get("uuid").map(|u| u.arg(0));
-            let old = sheet.items_mut().iter_mut().find(|p| p.key() == "pin" && p.get("uuid").map(|u| u.arg(0)) == uuid);
-            *old.ok_or("The pin is not on its sheet")? = n;
-            n = sheet;
-        }
-        self.resettle(&mut n, &mut None)?;
-        Ok(Some(n))
+        Ok(())
     }
     /// The edit that a typed position or angle stands for.
     pub(super) fn put_at(&self, id: u64, key: &str, value: &str) -> R<Option<Edit>> {

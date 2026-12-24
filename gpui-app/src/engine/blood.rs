@@ -938,20 +938,6 @@ impl Doc {
                 ..
             } => unsafe { a.kb_tx_rotate(h, tx, hi, lo, units(*degrees)?, units(*x)?, units(*y)?) },
             Edit::Delete { .. } => unsafe { a.kb_tx_delete(h, tx, hi, lo) },
-            Edit::SetProperty { key, value, .. } => {
-                let mut node = self.expression(t)?;
-                let field = node
-                    .items_mut()
-                    .iter_mut()
-                    .find(|n| n.key() == "property" && n.arg(0) == *key)
-                    .ok_or("Property missing")?;
-                *field
-                    .items_mut()
-                    .get_mut(2)
-                    .ok_or("Missing property value")? = sexpr::quote(value);
-                let text = if self.kind == KB_DOC_SCHEMATIC { sections::as_filed(&node) } else { sections::board_item(&node) };
-                unsafe { a.kb_tx_put(h, tx, hi, lo, text.as_ptr(), text.len()) }
-            }
             _ => return Err("Unsupported edit".into()),
         };
         status("stage", code)
@@ -1726,7 +1712,6 @@ impl Session for Doc {
                 ("Delete", &deletion)
             }
             Edit::Delete { ids } => ("Delete", ids),
-            Edit::SetProperty { id, .. } => ("Set property", std::slice::from_ref(id)),
             _ => {
                 return Err(format!(
                     "Blood does not support {} yet",
@@ -1767,7 +1752,7 @@ impl Session for Doc {
         for &id in ids {
             if let Err(e) = self.get(id).and_then(|item| {
                 self.stage(tx, item, edit)?;
-                if matches!(edit, Edit::Rotate { .. } | Edit::SetProperty { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
+                if matches!(edit, Edit::Rotate { .. }) { self.settle(tx, item, &mut symbols) } else { Ok(()) }
             }) {
                 status("rollback", unsafe { a.kb_tx_rollback(self.h, tx) })?;
                 return Err(e);

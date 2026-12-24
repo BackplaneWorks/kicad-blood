@@ -52,6 +52,8 @@ mod symbol_fields;
 mod text_variables;
 #[path = "pane/sheet_pages.rs"]
 mod sheet_pages;
+#[path = "pane/several.rs"]
+mod several;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
 #[path = "pane/history.rs"]
@@ -1894,12 +1896,12 @@ impl KicadBloodPane {
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
 
-        let shown = self.ui.properties.selected.as_ref().map(|s| (s.id, s.selection_count));
+        let shown = self.ui.properties.selected.as_ref().is_some_and(|s| s.selection.iter().eq(&sheet.tools.selection));
         let first = sheet.tools.selection.first().copied();
-        let changed = shown != first.map(|id| (id, sheet.tools.selection.len())) || sheet.stale;
+        let changed = !(shown || first.is_none() && self.ui.properties.selected.is_none()) || sheet.stale;
         if changed && turn.is_some() {
             let edited = std::mem::take(&mut sheet.stale);
-            match first.map(|id| (id, sheet.doc.properties(id))) {
+            match first.map(|id| (id, several::fields(sheet))) {
                 None => self.ui.properties.clear(),
                 Some((id, Ok(fields))) => {
                     let title = fields.iter().find(|f| f.0 == "Reference").map_or(String::new(), |f| f.1.clone());
@@ -1909,6 +1911,7 @@ impl KicadBloodPane {
                             kind: heading(&fields),
                             title,
                             selection_count: sheet.tools.selection.len(),
+                            selection: sheet.tools.selection.iter().copied().collect(),
                         },
                         fields
                             .into_iter()
@@ -2329,7 +2332,7 @@ impl KicadBloodPane {
             }
             Ask::Property { id, fields, index } => {
                 if fields[index].1 != value {
-                    self.commit(vec![Edit::SetProperty { id, key: fields[index].0.clone(), value }]);
+                    self.set_property(id, fields[index].0.clone(), value);
                 }
                 return;
             }
@@ -2522,11 +2525,7 @@ impl KicadBloodPane {
                     let value = prompt.answer();
                     let mut fields = fields;
                     if fields[index].1 != value {
-                        self.commit(vec![Edit::SetProperty {
-                            id,
-                            key: fields[index].0.clone(),
-                            value: value.clone(),
-                        }]);
+                        self.set_property(id, fields[index].0.clone(), value.clone());
                         fields[index].1 = value;
                     }
                     let index = (index + 1) % fields.len();
@@ -3005,7 +3004,7 @@ impl KicadBloodPane {
             }
             UiAction::SetProperty { item_id, key, value } => {
                 let value = value.display(false);
-                self.commit(vec![Edit::SetProperty { id: item_id, key, value }]);
+                self.set_property(item_id, key, value);
             }
             UiAction::HighlightNet(ref net) => {
                 let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
@@ -3015,6 +3014,7 @@ impl KicadBloodPane {
                 self.say(result);
             }
             UiAction::EditProperty { item_id, key, value } => {
+                let value = if value == several::DIFFERENT { String::new() } else { value };
                 let ask = Ask::Property { id: item_id, fields: vec![(key, value.clone())], index: 0 };
                 self.ask(ask, value);
             }
