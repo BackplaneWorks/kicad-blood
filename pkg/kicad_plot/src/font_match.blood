@@ -2,10 +2,10 @@
 namespace kicad_plot
 
 /// A font that can be picked. `knows` says how near a language is to those it has, once a request got that far.
-struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, styles: Vec<FontName>, knows: Map<str, u64>, table: u64, held: Vec<u8> }
+struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, styles: Vec<FontName>, knows: Map<str, u64>, table: u64, held: Vec<u8>, sole: str }
 
 /// Every font here and the rules to pick by.
-struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, kinds: Map<str, u64> }
+struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, kinds: Map<str, u64>, letters: Map<str, Vec<(str, Vec<(u64, u64)>)>> }
 
 /// The file picked for a font, whether it has to be made bolder or slanted, and what it is called
 /// and whether that is the font asked for.
@@ -199,7 +199,7 @@ fn facts_of(h: FontHead, path: str, face: u64, instance: Option<u64>, whole: boo
         for k in 58..62 { if h.os2[k] != 0 { maker.push_byte(h.os2[k]) } }
         t.insert("foundry", [a_word((move maker).into_str_lossy(), true)])
     }
-    .Some(FontFacts { traits: t, path: path.clone(), index: face, styles, knows: Map.new(), table: h.cmap, held: [] })
+    .Some(FontFacts { traits: t, path: path.clone(), index: face, styles, knows: Map.new(), table: h.cmap, held: [], sole: if os2 && be16(h.os2, 0) >= 1 && h.os2.len() >= 82 { sole_tongue(be32(h.os2, 78)) } else { "" } })
 }
 
 // A Type 1 font's own header.
@@ -232,7 +232,7 @@ fn old_facts(d: [u8], path: str) -> Option<FontFacts> {
     t.insert("fontformat", [a_word("Type 1", true)])
     // One with an order of its own has signs in place of letters.
     if !text.contains("/Encoding StandardEncoding") { t.insert("signs", [a_number(1.0, true)]) }
-    .Some(FontFacts { traits: t, path: path.clone(), index: 0, styles: said, knows: Map.new(), table: 0, held: [] })
+    .Some(FontFacts { traits: t, path: path.clone(), index: 0, styles: said, knows: Map.new(), table: 0, held: [], sole: "" })
 }
 
 fn old_word(text: str, key: str) -> str {
@@ -308,7 +308,7 @@ fn fonts_of(source: Held, path: str) -> Vec<FontFacts> needs { std.sys.Fs } {
 }
 
 // How near a language is to those a font has every letter of, and whether it is a font of symbols.
-fn FontFacts.look(mut f: FontFacts, tongue: str) needs { std.sys.Fs } {
+fn FontFacts.look(mut f: FontFacts, tongue: str, letters: [(str, Vec<(u64, u64)>)]) needs { std.sys.Fs } {
     if f.table == 0 && (f.traits.lookup("fontformat") ?? []).any({ v => v.word == "Type 1" }) {
         // These have the letters of Latin alphabets, and those with signs alone count as English.
         let near_by: u64 = 2
@@ -316,7 +316,7 @@ fn FontFacts.look(mut f: FontFacts, tongue: str) needs { std.sys.Fs } {
             f.knows.insert(tongue.clone(), tongue_gap(tongue, "en"))
             return
         }
-        for (name, runs) in letters_for(tongue) {
+        for (name, runs) in letters {
             if !runs.any({ r => r.1 > 0x17F }) { near_by = low(near_by.to_i64(), tongue_gap(tongue, name).to_i64()).to_u64() }
         }
         f.knows.insert(tongue.clone(), near_by)
@@ -355,15 +355,9 @@ fn FontFacts.look(mut f: FontFacts, tongue: str) needs { std.sys.Fs } {
     map.d = move d
     f.traits.insert("symbol", [a_number(0.0, true)])
     let best_gap: u64 = 2
-    for (name, runs) in letters_for(tongue) {
+    for (name, runs) in letters {
         let gap = tongue_gap(tongue, name)
-        if gap >= best_gap { continue }
-        let all = true
-        for (a, b) in runs {
-            for c in a..b + 1 { if map.glyph_of(c) == 0 { all = false } }
-            if !all { break }
-        }
-        if all { best_gap = gap }
+        if gap < best_gap && !kept_out(f.sole, name) && map.has_all(runs) { best_gap = gap }
     }
     f.knows.insert(tongue.clone(), best_gap)
 }
@@ -411,7 +405,7 @@ fn open_font_book(at: FontPlaces) -> Option<FontBook> needs { std.sys.Fs } {
             }
         }
     }
-    let b = FontBook { rules: move r, fonts, tongue: at.tongue.clone(), kinds: Map.new() }
+    let b = FontBook { rules: move r, fonts, tongue: at.tongue.clone(), kinds: Map.new(), letters: Map.new() }
     if b.rules.kinds { b.sort_kinds() }
     .Some(b)
 }
@@ -536,7 +530,11 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
         let now: Vec<f64> = []
         let state = if found is .None { 1i64 } else { 0i64 }
         for what in ["variable", "scalable", "color", "foundry", "outright", "genericfamily", "lang", "standin", "symbol", "size", "style", "slant", "weight", "width", "decorative", "outline", "order", "fontversion"] {
-            if what == "lang" { for l in langs { if b.fonts[n].knows.lookup(l.word) is .None { b.fonts[n].look(l.word) } } }
+            if what == "lang" { for l in langs {
+                if b.fonts[n].knows.lookup(l.word) is .Some(_) { continue }
+                if b.letters.lookup(l.word) is .None { b.letters.insert(l.word.clone(), letters_for(l.word)) }
+                if b.letters.lookup(l.word) is .Some(all) { b.fonts[n].look(l.word, all) }
+            } }
             let v = 0.0
             if what == "outright" { v = outright } else if what == "standin" { v = standin } else if what == "lang" {
                 v = 1.0e99
@@ -570,7 +568,7 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
     let names = f.traits.lookup("family") ?? []
     let same = false
     for n in names { if n.word.lower().starts_with(family.lower()) { same = true } }
-    // Which stand-in suits a language written in thousands of signs is not worked out here.
+    // Which stand-in suits a language that is not known is not worked out here.
     if !same && letters_for(b.tongue).is_empty() { return .None }
     .Some(FontPick {
         path: f.path.clone(), index: f.index, thick: strong && !has_bold, slanted: italic && !has_any(s, ["italic", "oblique", "slant"])
