@@ -79,6 +79,22 @@ pub struct Item {
     pub node: u64 = NONE
 }
 
+/// How teardrops are made for a pad, a via or a kind of track joint. No limit when a length is not above zero.
+@derive(Copy)
+pub struct DropStyle {
+    pub enabled: bool = false
+    pub length: f64 = 0.5
+    pub width: f64 = 1.0
+    pub most_length: i64 = 1000000
+    pub most_width: i64 = 2000000
+    /// Widest track that gets one, as a share of the pad.
+    pub filter: f64 = 0.9
+    pub curved: bool = false
+    pub two_tracks: bool = true
+    /// None where a zone already joins pad and track.
+    pub prefer_zone: bool = true
+}
+
 pub struct Pad {
     pub number: str
     pub kind: PadType
@@ -108,6 +124,7 @@ pub struct Pad {
     pub hull_in_zone: bool = false
     /// Thermal spokes drawn by hand in a custom pad.
     pub spokes: u64 = 0
+    pub drops: DropStyle = DropStyle {}
     /// Those spokes on the board, before they are cut to length.
     pub vectors: Vec<(pcbnew.geom.P, pcbnew.geom.P)> = []
 }
@@ -123,6 +140,7 @@ pub struct Via {
     pub normal: bool = true
     pub free: bool = false
     pub filled: bool = false
+    pub drops: DropStyle = DropStyle {}
     /// Mask layers where the via is not covered by solder mask.
     pub open: u64 = 0
 }
@@ -298,6 +316,9 @@ pub struct Setup {
     pub max_error: i64 = 5000
     /// Do fillets fill a zone's inner corners beyond its outline?
     pub outer_fillets: bool = false
+    /// Teardrops where a track meets a wider one end to end, and fillets where one ends on another.
+    pub track_drops: DropStyle = DropStyle {}
+    pub junction_drops: DropStyle = DropStyle { length: 1.0, width: 3.0, most_length: 2000000, most_width: 6000000, filter: 1.0, curved: true }
     pub mask_to_copper: i64 = 0
     pub severities: Map<str, str>
     pub exclusions: Vec<str>
@@ -381,6 +402,8 @@ pub struct Board {
     pub stack: Vec<Slab>
     /// Outer surfaces and internal foil midplanes, in stack order.
     pub copper_z: Vec<i64>
+    /// The teardrops were made by an old version and are left as they are.
+    pub legacy_drops: bool = false
     pub use_height: bool = true
     pub max_error: i64 = 5000
     pub mask_bridges_in_fp: bool = false
@@ -642,6 +665,19 @@ priv fn mask_of(d: Doc, i: u64, copper: u64) -> u64 {
     m
 }
 
+priv fn drop_style(d: Doc, i: u64) -> DropStyle {
+    let k = kid(d, i, "teardrops")
+    if k == NONE { return DropStyle {} }
+    let out = DropStyle { enabled: flag(d, k, "enabled"), curved: flag(d, k, "curved_edges"), two_tracks: flag(d, k, "allow_two_segments"), prefer_zone: string(d, k, "prefer_zone_connections") == "yes" }
+    if kid_arg(d, k, "best_length_ratio") != NONE { out.length = num_at(d, kid_arg(d, k, "best_length_ratio")) }
+    if kid_arg(d, k, "best_width_ratio") != NONE { out.width = num_at(d, kid_arg(d, k, "best_width_ratio")) }
+    if kid_arg(d, k, "filter_ratio") != NONE { out.filter = num_at(d, kid_arg(d, k, "filter_ratio")) }
+    if maybe_length(d, k, "max_length") is .Some(v) { out.most_length = v }
+    if maybe_length(d, k, "max_width") is .Some(v) { out.most_width = v }
+    if kid_arg(d, k, "curve_points") != NONE { out.curved = num_at(d, kid_arg(d, k, "curve_points")) > 0.0 }
+    out
+}
+
 priv fn uuid(d: Doc, i: u64) -> str {
     let u = string(d, i, "uuid")
     if u.is_empty() { string(d, i, "tstamp") } else { u }
@@ -878,6 +914,7 @@ priv fn read_via(mut b: Board, d: Doc, i: u64) {
     let tent = kid(d, i, "tenting")
     if tent != NONE { v.open = tented(d, tent, v.open) }
     v.remove_unused = flag(d, i, "remove_unused_layers")
+    v.drops = drop_style(d, i)
     v.keep_ends = flag(d, i, "keep_end_layers")
     let full = string(d, i, "filling")
     v.filled = if full.is_empty() { b.vias_filled } else { full == "yes" }
@@ -1177,6 +1214,7 @@ priv fn read_pad(mut b: Board, d: Doc, i: u64, f: Frame) {
     p.prop = string(d, i, "property")
     p.remove_unused = flag(d, i, "remove_unused_layers") || flag(d, i, "remove_unused_layer")
     p.keep_ends = flag(d, i, "keep_end_layers")
+    p.drops = drop_style(d, i)
     p.thermal_gap = length(d, i, "thermal_gap")
     p.thermal_width = length(d, i, "thermal_bridge_width")
     let tba = kid_arg(d, i, "thermal_bridge_angle")
@@ -2052,6 +2090,7 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     }
     let at = kid(d, i, "attr")
     if at != NONE { z.teardrop = kid(d, at, "teardrop") != NONE }
+    if z.teardrop && b.version < 20230517 { b.legacy_drops = true }
     z.min_thickness = length(d, i, "min_thickness")
     z.stroked_fill = b.version < 20250210 && string(d, i, "filled_areas_thickness") != "no"
     let ko = kid(d, i, "keepout")
@@ -2192,6 +2231,33 @@ priv fn read_zone(mut b: Board, d: Doc, i: u64, f: Frame) {
     let bb = pcbnew.geom.span_box(b.geo, pcbnew.geom.Span { first, len: b.geo.prims.len() - first })
     let id = put(mut b, move it)
     if bb.x1 >= bb.x0 { b.items[id].bb = bb }
+}
+
+/// Copper made for the board rather than read from it. Gives its item.
+pub fn add_drop(mut b: Board, id: str, net: u64, layers: u64, ring: Vec<pcbnew.geom.P>, priority: i64) -> u64 {
+    let it = blank(.Zone, id)
+    it.net = net
+    it.layers = layers
+    it.clearance = .Some(0)
+    if !ring.is_empty() { it.at = ring[0] }
+    let from = b.geo.pts.len()
+    for p in ring { b.geo.pts.push(p) }
+    let area = one(b.geo.seal(from, 0, true, true))
+    it.shapes.push(LayerShape { mask: layers, span: area })
+    it.sub = b.zones.len()
+    b.zones.push(Zone { outline: [ring.clone()], area, teardrop: true, filled: true, connect: 2, island_mode: 1, min_thickness: 25400, priority })
+    put(mut b, move it)
+}
+
+/// Takes a zone off the board and leaves all numbers as they are.
+pub fn retire_zone(mut b: Board, i: u64) {
+    b.items[i].layers = 0
+    b.items[i].shapes = []
+    b.items[i].net = 0
+    b.items[i].uuid = ""
+    b.items[i].bb = pcbnew.geom.box_empty()
+    b.zones[b.items[i].sub].area = pcbnew.geom.Span {}
+    b.zones[b.items[i].sub].outline = []
 }
 
 // The file stores PCB_BARCODE::GetPosition and GetAngle in board coordinates
@@ -2395,7 +2461,10 @@ pub fn build_parsed(move src: str, move nodes: Vec<kicad_sexpr.Node>) -> Built f
     let ver = kid_arg(d, 0, "version")
     if ver != NONE { b.version = std.num.parse_u64(raw(d, ver)) ?? 0 }
     let gen = kid(d, 0, "general")
-    if gen != NONE { b.thickness = length(d, gen, "thickness") }
+    if gen != NONE {
+        b.thickness = length(d, gen, "thickness")
+        b.legacy_drops = flag(d, gen, "legacy_teardrops")
+    }
     let ls = kid(d, 0, "layers")
     if ls != NONE {
         let j = ls + 2
@@ -3064,6 +3133,15 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
     let .Some(bd) = root.get_view("board") else { return }
     let .Some(ds) = bd.get_view("design_settings") else { return }
     if ds.get_view("zones_allow_external_fillets") is .Some(v) { b.setup.outer_fillets = v.as_bool() ?? false }
+    if ds.get_view("teardrop_parameters") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            let .Some(name) = e.get_view("td_target_name") else { continue }
+            let kind = name.as_str() ?? ""
+            if kind == "td_track_end" { read_drop_style(mut b.setup.track_drops, e) }
+            if kind == "td_t_junction" { read_drop_style(mut b.setup.junction_drops, e) }
+        }
+    }
     if ds.get_view("rules") is .Some(r) {
         b.max_error = mm_field(r, "max_error", b.max_error)
         if r.get_view("use_height_for_length_calcs") is .Some(h) { b.use_height = h.as_bool() ?? true }
@@ -3108,6 +3186,18 @@ pub fn read_project(mut b: Board, json: str) fails { std.json.Bad } {
             }
         }
     }
+}
+
+priv fn read_drop_style(mut s: DropStyle, e: view std.json.Value) {
+    if e.get_view("td_enabled") is .Some(v) { s.enabled = v.as_bool() ?? false }
+    s.most_length = mm_field(e, "td_maxlen", s.most_length)
+    s.most_width = mm_field(e, "td_maxheight", s.most_width)
+    if e.get_view("td_length_ratio") is .Some(v) { s.length = v.as_f64() ?? s.length }
+    if e.get_view("td_height_ratio") is .Some(v) { s.width = v.as_f64() ?? s.width }
+    if e.get_view("td_width_to_size_filter_ratio") is .Some(v) { s.filter = v.as_f64() ?? s.filter }
+    if e.get_view("td_curve_segcount") is .Some(v) { s.curved = (v.as_i64() ?? 0) > 0 }
+    if e.get_view("td_allow_use_two_tracks") is .Some(v) { s.two_tracks = v.as_bool() ?? s.two_tracks }
+    if e.get_view("td_on_pad_in_zone") is .Some(v) { s.prefer_zone = !(v.as_bool() ?? !s.prefer_zone) }
 }
 
 /// Protobuf names differ from the rule keys used by DRC reports.

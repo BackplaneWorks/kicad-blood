@@ -1,0 +1,1250 @@
+namespace pcbnew.teardrops
+
+// KiCad's TEARDROP_MANAGER: the copper that widens tracks where they meet a
+// pad, a via, a wider track or the side of another track. A refill throws all
+// of it away and makes it anew, so the board's own teardrops do not matter.
+
+const NONE: u64 = 18446744073709551615
+/// Ends of tracks this close are one place.
+const NEAR: i64 = 10000
+const PI: f64 = 3.141592653589793
+/// The first priority of a teardrop.
+const FIRST: i64 = 30000
+
+pub struct Drop {
+    pub uuid: str
+    pub net: u64
+    pub layer: u64
+    pub outline: Vec<pcbnew.geom.P>
+    /// At a track's end, not at a pad or via.
+    pub track_end: bool = false
+    pub priority: i64 = 0
+    /// The pad and the track whose meeting in a zone makes it needless.
+    pub pad: u64 = NONE
+    pub track: u64 = NONE
+    /// The opening in the solder mask over it, when the track has one, and its least width.
+    pub mask: Option<Vec<pcbnew.geom.P>> = .None
+    pub mask_width: i64 = 0
+}
+
+/// A track, or part of one that crosses a pad.
+@derive(Copy)
+priv struct Lane { a: pcbnew.geom.P, z: pcbnew.geom.P, m: pcbnew.geom.P, width: i64, arc: bool, layer: u64, id: u64, stub: bool = false }
+
+/// What a teardrop widens towards.
+@derive(Copy)
+priv struct Anchor { id: u64, at: pcbnew.geom.P, middle: pcbnew.geom.P, width: i64, round: bool, layer: u64, pad: bool, custom: bool }
+
+priv struct Maker {
+    b: pcbnew.board.Board
+    r: pcbnew.rules.Rules
+    trees: Vec<kicad_geom.RTree>
+    reach: i64
+    keepouts: Vec<u64>
+    edges: Vec<u64>
+    drops: Vec<Drop>
+    /// The drops as prims, with their boxes.
+    prims: Vec<u64>
+}
+
+// ---- whole number geometry as KiCad rounds it ----
+
+priv fn px(p: pcbnew.geom.P) -> pcbnew.polygon.Point { pcbnew.polygon.point(p.x, p.y) }
+priv fn gp(p: pcbnew.polygon.Point) -> pcbnew.geom.P { pcbnew.geom.pt(p.x, p.y) }
+
+priv fn hypot(x: f64, y: f64) -> f64 {
+    if x.abs() == y.abs() { return x.abs() * 1.4142135623730951 }
+    std.f64.hypot(x, y)
+}
+
+/// VECTOR2I::EuclideanNorm, a whole number.
+priv fn norm(v: pcbnew.geom.P) -> i64 { pcbnew.geom.round(hypot(v.x.to_f64(), v.y.to_f64())) }
+
+priv fn span(a: pcbnew.geom.P, b: pcbnew.geom.P) -> i64 { norm(pcbnew.geom.sub(b, a)) }
+
+priv fn away(a: pcbnew.geom.P, b: pcbnew.geom.P) -> f64 { hypot((a.x - b.x).to_f64(), (a.y - b.y).to_f64()) }
+
+priv fn resized(v: pcbnew.geom.P, len: i64) -> pcbnew.geom.P {
+    if v.x == 0 && v.y == 0 { return v }
+    let x = v.x.to_f64().abs()
+    let y = v.y.to_f64().abs()
+    let size = len.to_f64().abs()
+    let k = if x == y { 0.7071067811865476 / x } else { 1.0 / (x * x + y * y).sqrt() }
+    let sx = if (v.x < 0) != (len < 0) { -1 } else { 1 }
+    let sy = if (v.y < 0) != (len < 0) { -1 } else { 1 }
+    pcbnew.geom.pt(sx * pcbnew.geom.round(x * k * size), sy * pcbnew.geom.round(y * k * size))
+}
+
+@derive(Copy)
+priv struct V { x: f64, y: f64 }
+
+priv fn vec(p: pcbnew.geom.P) -> V { V { x: p.x.to_f64(), y: p.y.to_f64() } }
+priv fn unit(v: V) -> V {
+    let n = hypot(v.x, v.y)
+    if n > 0.0 { V { x: v.x / n, y: v.y / n } } else { V { x: 0.0, y: 0.0 } }
+}
+priv fn dot(a: V, b: V) -> f64 { a.x * b.x + a.y * b.y }
+priv fn cross(a: V, b: V) -> f64 { a.x * b.y - a.y * b.x }
+priv fn plus(a: V, b: V, k: f64) -> V { V { x: a.x + b.x * k, y: a.y + b.y * k } }
+priv fn whole(v: V) -> pcbnew.geom.P { pcbnew.geom.pt(pcbnew.geom.round(v.x), pcbnew.geom.round(v.y)) }
+
+/// `p` and `v`, whose parts lose their fractions.
+priv fn cut(p: pcbnew.geom.P, x: f64, y: f64) -> pcbnew.geom.P { pcbnew.geom.pt(p.x + x.to_i64(), p.y + y.to_i64()) }
+
+/// `p` and `v` times `k`, rounded.
+priv fn along(p: pcbnew.geom.P, v: V, k: f64) -> pcbnew.geom.P {
+    pcbnew.geom.pt(p.x + pcbnew.geom.round(v.x * k), p.y + pcbnew.geom.round(v.y * k))
+}
+
+priv fn half(v: i64) -> i64 { if v < 0 { (v - 1) / 2 } else { (v + 1) / 2 } }
+
+/// VECTOR2I / 2 rounds halves away from zero.
+priv fn middle(a: pcbnew.geom.P, b: pcbnew.geom.P) -> pcbnew.geom.P { pcbnew.geom.pt(half(a.x + b.x), half(a.y + b.y)) }
+
+/// SEG::Intersect of `a`-`b` with `c`-`d`; the point is worked out along the second. `lines` run on without end.
+priv fn meet(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P, lines: bool) -> Option<pcbnew.geom.P> {
+    if !lines && (std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) ||
+        std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y)) { return .None }
+    let e = pcbnew.geom.sub(b, a)
+    let f = pcbnew.geom.sub(d, c)
+    let o = pcbnew.geom.sub(c, a)
+    let det = f.x * e.y - f.y * e.x
+    if det == 0 {
+        if e.x * o.y - e.y * o.x != 0 { return .None }
+        if lines { return .Some(if c == d { c } else if a == b { a } else { middle(a, c) }) }
+        let level = std.num.max(e.x, -e.x) >= std.num.max(e.y, -e.y)
+        let (s0, s1, t0, t1) = if level { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
+        let lo = std.num.max(std.num.min(s0, s1), std.num.min(t0, t1))
+        let hi = std.num.min(std.num.max(s0, s1), std.num.max(t0, t1))
+        if lo > hi { return .None }
+        let at = (lo + hi) / 2
+        let (u0, u1) = if level { (a.y, b.y) } else { (a.x, b.x) }
+        let other = if s1 == s0 { u0 } else { u0 + pcbnew.geom.round((at - s0).to_f64() * ((u1 - u0).to_f64() / (s1 - s0).to_f64())) }
+        return .Some(if level { pcbnew.geom.pt(at, other) } else { pcbnew.geom.pt(other, at) })
+    }
+    let p = f.x * o.y - f.y * o.x
+    let q = e.x * o.y - e.y * o.x
+    if !lines {
+        if det > 0 { if q < 0 || q > det || p < 0 || p > det { return .None } }
+        else { if q > 0 || q < det || p > 0 || p < det { return .None } }
+    }
+    let k = q.to_f64() / det.to_f64()
+    .Some(along(c, vec(f), k))
+}
+
+priv fn apart(a: pcbnew.geom.P, p: pcbnew.geom.P) -> i64 { (p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y) }
+
+/// Where the line crosses the closed rings, nearest to `a` first.
+priv fn crossings(rings: Vec<Vec<pcbnew.polygon.Point>>, a: pcbnew.geom.P, b: pcbnew.geom.P) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    for ring in rings {
+        for i in 0..ring.len() {
+            if meet(gp(ring[i]), gp(ring[(i + 1) % ring.len()]), a, b, false) is .Some(p) { out.push(p) }
+        }
+    }
+    out.sort_by { p, q => apart(a, p).cmp(apart(a, q)) }
+    out
+}
+
+/// SHAPE_LINE_CHAIN::PointInside for one ring.
+priv fn in_ring(ring: Vec<pcbnew.polygon.Point>, p: pcbnew.geom.P) -> bool {
+    if ring.len() < 3 { return false }
+    let hit = false
+    let a = ring[ring.len() - 1]
+    for b in ring {
+        if (a.y >= p.y) != (b.y >= p.y) {
+            let run = (b.x - a.x) * (p.y - a.y)
+            let rise = b.y - a.y
+            let d = if (run < 0) != (rise < 0) { (run - rise / 2) / rise } else { (run + rise / 2) / rise }
+            if p.x - a.x < d { hit = !hit }
+        }
+        a = b
+    }
+    hit
+}
+
+/// Rings are outlines and holes, so a point inside is in an odd number.
+priv fn in_rings(rings: Vec<Vec<pcbnew.polygon.Point>>, p: pcbnew.geom.P) -> bool {
+    let hit = false
+    for ring in rings { if in_ring(ring, p) { hit = !hit } }
+    hit
+}
+
+// ---- what is on the board ----
+
+priv fn lane(b: pcbnew.board.Board, i: u64, layer: u64) -> Lane {
+    let it = b.items[i]
+    Lane { a: it.at, z: it.end, m: it.mid, width: it.width, arc: it.kind == .Arc, layer, id: i }
+}
+
+priv fn length(t: Lane) -> f64 {
+    if t.arc { if pcbnew.geom.arc_center(t.a, t.m, t.z) is .Some(c) { return c.1 * pcbnew.geom.arc_sweep(t.a, t.m, t.z, c.0).abs() } }
+    away(t.a, t.z)
+}
+
+priv fn on_layer(it: pcbnew.board.Item, layer: u64) -> pcbnew.geom.Span {
+    let bit = pcbnew.board.bit(layer)
+    let all: Option<pcbnew.geom.Span> = .None
+    for s in it.shapes {
+        if (s.mask & bit) == 0 { continue }
+        all = .Some(if all is .Some(o) { pcbnew.geom.Span { first: o.first, len: s.span.first + s.span.len - o.first } } else { s.span })
+        if it.kind != .Shape && it.kind != .Zone { break }
+    }
+    all ?? pcbnew.geom.Span {}
+}
+
+/// PAD::GetSize on this layer, the lesser side, as teardrops see it.
+priv fn anchor(b: pcbnew.board.Board, i: u64, layer: u64) -> Anchor {
+    let it = b.items[i]
+    if it.kind == .Track || it.kind == .Arc {
+        return Anchor { id: i, at: it.at, middle: it.at, width: it.width, round: true, layer, pad: false, custom: false }
+    }
+    if it.kind == .Via {
+        let w = it.width
+        for s in it.shapes { if pcbnew.board.has(s.mask, layer) { w = s.size; break } }
+        return Anchor { id: i, at: it.at, middle: it.at, width: w, round: true, layer, pad: false, custom: false }
+    }
+    let p = b.pads[it.sub]
+    if p.normal {
+        let round = p.shape == .Circle || (p.shape == .Oval && p.size.x == p.size.y)
+        let at = pcbnew.geom.add(it.at, pcbnew.geom.rotate(p.offset, it.deg))
+        return Anchor { id: i, at: it.at, middle: at, width: std.num.min(p.size.x, p.size.y), round, layer, pad: true, custom: p.shape == .Custom }
+    }
+    // Another size and shape per layer: read it back from the copper.
+    let s = on_layer(it, layer)
+    let lo = pcbnew.geom.box_empty()
+    for k in 0..s.len {
+        let q = b.geo.prims[s.first + k]
+        for e in q.first..q.first + q.len { lo = pcbnew.geom.box_add(lo, pcbnew.geom.rotate(pcbnew.geom.sub(b.geo.pts[e], it.at), -it.deg), q.r) }
+        // The first is the anchor of a custom pad.
+        break
+    }
+    if s.len == 0 { return Anchor { id: i, at: it.at, middle: it.at, width: 0, round: true, layer, pad: true, custom: false } }
+    let first = b.geo.prims[s.first]
+    let at = if first.len == 1 { b.geo.pts[first.first] } else { pcbnew.geom.add(it.at, pcbnew.geom.rotate(pcbnew.geom.pt((lo.x0 + lo.x1) / 2, (lo.y0 + lo.y1) / 2), it.deg)) }
+    Anchor { id: i, at: it.at, middle: at, width: std.num.min(lo.x1 - lo.x0, lo.y1 - lo.y0), round: s.len == 1 && first.len == 1, layer, pad: true, custom: s.len > 1 }
+}
+
+priv fn turned(ring: Vec<pcbnew.geom.P>, at: pcbnew.geom.P, deg: f64) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for p in ring { out.push(px(pcbnew.geom.add(at, pcbnew.geom.rotate(p, deg)))) }
+    out
+}
+
+/// TransformOvalToPolygon with the error inside.
+priv fn oval(a: pcbnew.geom.P, b: pcbnew.geom.P, radius: i64, error: i64) -> Vec<pcbnew.polygon.Point> {
+    let v = pcbnew.geom.sub(b, a)
+    let start = a
+    if v.x < 0 {
+        v = pcbnew.geom.sub(a, b)
+        start = b
+    }
+    let len = norm(v)
+    let n = pcbnew.polygon.oval_within(pcbnew.polygon.point(0, 0), pcbnew.polygon.point(0, 0), radius, error, 16).len()
+    let delta = 360.0 / n.to_f64()
+    let ring: Vec<pcbnew.geom.P> = [pcbnew.geom.pt(len, radius)]
+    let k: f64 = 0.0
+    while (k + 0.5) * delta < 180.0 {
+        let p = pcbnew.geom.rotate(pcbnew.geom.pt(0, radius), (k + 0.5) * delta)
+        ring.push(pcbnew.geom.pt(p.x + len, p.y))
+        k += 1.0
+    }
+    ring.push(pcbnew.geom.pt(len, -radius))
+    ring.push(pcbnew.geom.pt(0, -radius))
+    k = 0.0
+    while (k + 0.5) * delta < 180.0 {
+        ring.push(pcbnew.geom.rotate(pcbnew.geom.pt(0, -radius), (k + 0.5) * delta))
+        k += 1.0
+    }
+    ring.push(pcbnew.geom.pt(0, radius))
+    turned(ring, start, -std.f64.atan2(v.y.to_f64(), v.x.to_f64()) * 180.0 / PI)
+}
+
+/// TransformShapeToPolygon with the error inside and no clearance.
+priv fn outline_of(b: pcbnew.board.Board, o: Anchor) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let error = b.setup.max_error
+    if o.round { return [pcbnew.polygon.oval_within(px(o.middle), px(o.middle), o.width / 2, error, 16)] }
+    let it = b.items[o.id]
+    let p = b.pads[it.sub]
+    let s = on_layer(it, o.layer)
+    let parts: Vec<Vec<pcbnew.polygon.Point>> = []
+    for k in 0..s.len {
+        let q = b.geo.prims[s.first + k]
+        if q.bow != pcbnew.board.NONE && q.r > 0 && !q.fill {
+            let bow = b.geo.bows[q.bow]
+            if bow.mid.is_none() && bow.span.abs() > 2.0 * PI - 0.000001 {
+                // TransformRingToPolygon, whose hole errs outside.
+                let inner = pcbnew.geom.round(bow.r) - q.r
+                parts.push(positive(pcbnew.polygon.oval_within(px(bow.c), px(bow.c), inner + 2 * q.r, error, 0)))
+                if inner > 0 { parts.push(turned_round(positive(pcbnew.polygon.oval_outline(px(bow.c), px(bow.c), inner, error, 0)))) }
+                continue
+            }
+        }
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for e in q.first..q.first + q.len { ring.push(px(b.geo.pts[e])) }
+        if q.len == 1 {
+            ring = pcbnew.polygon.oval_within(ring[0], ring[0], q.r, error, 16)
+        } else if q.len == 2 && !(p.normal && p.shape == .RoundRect) {
+            ring = oval(gp(ring[0]), gp(ring[1]), q.r, error)
+        } else if q.r > 0 && s.len == 1 && p.normal {
+            ring = turned(pcbnew.board.soft_box(p.size.x, p.size.y, q.r, 0, [false, false, false, false], error), o.middle, it.deg)
+        } else if q.r > 0 && q.closed {
+            ring = pcbnew.polygon.inflate([ring], q.r, error, .Round, false)[0].clone()
+        } else if q.r > 0 {
+            for e in 1..ring.len() { parts.push(positive(oval(gp(ring[e - 1]), gp(ring[e]), q.r, error))) }
+            continue
+        }
+        parts.push(positive(ring))
+    }
+    if parts.len() < 2 { return parts }
+    pcbnew.polygon.boolean(parts, [], .Union)
+}
+
+priv fn positive(ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point> {
+    if pcbnew.polygon.area2([ring.clone()]) >= 0 { ring.clone() } else { turned_round(ring) }
+}
+
+priv fn turned_round(ring: Vec<pcbnew.polygon.Point>) -> Vec<pcbnew.polygon.Point> {
+    let out: Vec<pcbnew.polygon.Point> = []
+    for i in 0..ring.len() { out.push(ring[ring.len() - 1 - i]) }
+    out
+}
+
+/// PAD::HitTest and the like. Without a layer any will do, and a pad's hole too.
+priv fn hits(b: pcbnew.board.Board, i: u64, p: pcbnew.geom.P, layer: Option<u64>) -> bool {
+    let it = b.items[i]
+    if it.kind == .Via {
+        for s in it.shapes { if away(it.at, p) <= (s.size / 2).to_f64() { return true } }
+        return false
+    }
+    if it.kind == .Track { return pcbnew.geom.point_seg(p, it.at, it.end).d.sqrt() <= (it.width / 2).to_f64() }
+    if it.kind == .Arc { return pcbnew.geom.reach(b.geo, b.geo.prims[it.shapes[0].span.first], p) <= it.width.to_f64() / 2.0 }
+    if p.x < it.bb.x0 || p.x > it.bb.x1 || p.y < it.bb.y0 || p.y > it.bb.y1 { return false }
+    for s in it.shapes {
+        for l in 0..64u64 {
+            if l % 2 != 0 || !pcbnew.board.has(s.mask, l) { continue }
+            if layer is .Some(only) { if only != l { continue } }
+            if in_rings(outline_of(b, anchor(b, i, l)), p) { return true }
+            break
+        }
+    }
+    layer.is_none() && it.hr > 0 && pcbnew.geom.point_seg(p, it.ha, it.hb).d.sqrt() <= it.hr.to_f64()
+}
+
+/// Does copper of `t` lie over the point?
+priv fn covers(b: pcbnew.board.Board, t: Lane, p: pcbnew.geom.P) -> bool { hits(b, t.id, p, .None) }
+
+priv fn boxed(q: pcbnew.geom.Box2) -> kicad_geom.Box {
+    kicad_geom.Box { lo: kicad_geom.Point { x: q.x0, y: q.y0 }, hi: kicad_geom.Point { x: q.x1, y: q.y1 } }
+}
+
+priv fn nearby(m: Maker, layer: u64, q: pcbnew.geom.Box2) -> Vec<u64> { kicad_geom.query(m.trees[layer / 2], boxed(q)) }
+
+/// Pads and vias that a track touches, lowest first. A track's net can change, so KiCad joins it to those of other nets too.
+priv fn joined(m: Maker, i: u64, layer: u64) -> Vec<u64> {
+    let it = m.b.items[i]
+    let mine = on_layer(it, layer)
+    let out: Vec<u64> = []
+    for j in nearby(m, layer, it.bb) {
+        let o = m.b.items[j]
+        if o.kind != .Pad && o.kind != .Via { continue }
+        if pcbnew.geom.gap(m.b.geo, mine, on_layer(o, layer), 0).d == 0.0 { out.push(j) }
+    }
+    out.sort()
+    out
+}
+
+// ---- names ----
+
+priv fn digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+priv fn bytes_of(id: str) -> Vec<u8> {
+    let nibbles: Vec<u8> = []
+    for i in 0..id.len() {
+        let d = digit(id.byte(i))
+        if d < 16 { nibbles.push(d) }
+    }
+    let out: Vec<u8> = []
+    for k in 0..32u64 {
+        let v = if k + nibbles.len() >= 32 && k + nibbles.len() - 32 < nibbles.len() { nibbles[k + nibbles.len() - 32] } else { 0 }
+        if k % 2 == 0 { out.push(v * 16) } else { out[k / 2] += v }
+    }
+    out
+}
+
+priv fn stepped(mut v: Vec<u8>) {
+    for k in 0..16u64 {
+        if v[15 - k] == 255 { v[15 - k] = 0 } else {
+            v[15 - k] += 1
+            return
+        }
+    }
+}
+
+priv fn spelled(v: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for k in 0..16u64 {
+        if k == 4 || k == 6 || k == 8 || k == 10 { out.push("-") }
+        let hi = (v[k] / 16).to_u64()
+        let lo = (v[k] % 16).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
+/// The name a teardrop gets from the pair it joins, so that it stays the same from fill to fill.
+priv fn named(a: str, b: str, slot: u64) -> str {
+    let x = bytes_of(a)
+    let y = bytes_of(b)
+    for k in 0..16u64 { x[k] ^= y[k] }
+    for _ in 0..2 * slot { stepped(mut x) }
+    spelled(x)
+}
+
+/// The name of the mask opening over a teardrop.
+pub fn mask_name(id: str) -> str {
+    let v = bytes_of(id)
+    stepped(mut v)
+    spelled(v)
+}
+
+// ---- the shape ----
+
+/// ConvertToPolyline, with its points put back on the arc.
+priv fn chain_of(t: Lane, error: i64, on: bool) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = [t.a]
+    let .Some(c) = pcbnew.geom.arc_center(t.a, t.m, t.z) else { return [t.a, t.z] }
+    let r = pcbnew.geom.norm(t.a, c.0)
+    let sweep = pcbnew.geom.arc_sweep(t.a, t.m, t.z, c.0)
+    let outer = r + t.width.to_f64() / 2.0
+    let slack = std.f64.max(1.0, error.to_f64() / 2.0)
+    if outer >= slack && sweep != 0.0 && pcbnew.geom.point_seg(t.m, t.a, t.z).d.sqrt() >= slack {
+        let k = outer.to_i64().to_f64()
+        let step = std.f64.min(PI / 4.0, 2.0 * std.f64.acos(1.0 - error.to_f64() / k))
+        let n = std.num.max(2, pcbnew.geom.round(sweep.abs() / step))
+        let full = (n.to_f64() * 2.0 * PI / sweep.abs()).to_i64()
+        let delta = pcbnew.geom.round(k * (1.0 / (PI / full.to_f64()).cos() - 1.0))
+        let far = r + delta.to_f64() / 2.0
+        let from = pcbnew.geom.angle_of(c.0, t.a)
+        for i in 0..n {
+            let angle = from + sweep * (i.to_f64() + 0.5) / n.to_f64()
+            let p = whole(V { x: c.0.x.to_f64() + far * angle.cos(), y: c.0.y.to_f64() + far * angle.sin() })
+            // Rounded first, then drawn in to a radius of whole nanometres.
+            out.push(if on { pcbnew.geom.add(c.0, resized(pcbnew.geom.sub(p, c.0), r.to_i64())) } else { p })
+        }
+    }
+    out.push(t.z)
+    out
+}
+
+/// The one track that goes on from the end of `t`, and whether it starts there. Of several the longest.
+priv fn follower(m: Maker, t: Lane, source: u64, end: pcbnew.geom.P) -> Option<(Lane, bool)> {
+    let best: Option<(Lane, bool)> = .None
+    let box = pcbnew.geom.box_add(pcbnew.geom.box_empty(), end, NEAR + 1)
+    for j in nearby(m, t.layer, box) {
+        let o = m.b.items[j]
+        if (o.kind != .Track && o.kind != .Arc) || j == source || (!t.stub && j == t.id) { continue }
+        let one = lane(m.b, j, t.layer)
+        let from = away(one.a, end) <= NEAR.to_f64()
+        let to = away(one.z, end) <= NEAR.to_f64()
+        if !from && !to { continue }
+        if best is .Some(old) {
+            let x = length(old.0)
+            let y = length(one)
+            if x > y || (x == y && m.b.items[old.0.id].uuid < o.uuid) { continue }
+        }
+        best = .Some((one, from && !to))
+    }
+    best
+}
+
+priv struct Reach { start: pcbnew.geom.P, end: pcbnew.geom.P, entry: pcbnew.geom.P, len: i64, on: Lane, two: bool }
+
+/// findAnchorPointsOnTrack: the piece of track that holds the teardrop's tip.
+priv fn tip(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor, rings: Vec<Vec<pcbnew.polygon.Point>>) -> Option<Reach> {
+    let start = t.a
+    let end = t.z
+    let swap = false
+    let target = pcbnew.geom.round(o.width.to_f64() * s.length)
+    if s.most_length > 0 { target = std.num.min(s.most_length, target) }
+    if !hits(m.b, o.id, start, .None) {
+        start = t.z
+        end = t.a
+        swap = true
+    }
+    if rings.is_empty() { return .None }
+    let entry: Option<pcbnew.geom.P> = .None
+    if t.arc {
+        // Outline side by outline side, then along the arc from the left.
+        let run = chain_of(t, m.b.setup.max_error, false)
+        let pieces: Vec<(i64, u64)> = []
+        for i in 1..run.len() { pieces.push((std.num.min(run[i - 1].x, run[i].x), i)) }
+        pieces.sort()
+        for i in 0..rings[0].len() {
+            for q in pieces {
+                if meet(gp(rings[0][i]), gp(rings[0][(i + 1) % rings[0].len()]), run[q.1 - 1], run[q.1], false) is .Some(p) { entry = .Some(p); break }
+            }
+            if entry.is_some() { break }
+        }
+    } else {
+        // The holes of a pad are cut into its outline.
+        let edge: Vec<Vec<pcbnew.polygon.Point>> = []
+        for k in 0..rings.len() { if k == 0 || pcbnew.polygon.area2([rings[k].clone()]) < 0 { edge.push(rings[k].clone()) } }
+        let found = crossings(edge, start, end)
+        if !found.is_empty() { entry = .Some(found[0]) }
+    }
+    let .Some(at) = entry else { return .None }
+    start = at
+    let len = std.num.min(target, span(start, end))
+    let on = t
+    let two = false
+    if len < target && s.two_tracks {
+        if follower(m, t, source, end) is .Some(next) {
+            let one = next.0
+            let first = unit(vec(pcbnew.geom.sub(end, at)))
+            let second = unit(vec(if next.1 { pcbnew.geom.sub(one.z, one.a) } else { pcbnew.geom.sub(one.a, one.z) }))
+            // Without a direction KiCad compares with a number that is none, which stops nothing.
+            if end == at || one.a == one.z || dot(first, second) >= 0.5 {
+                len = std.num.min(target - len, length(one).to_i64())
+                on = one
+                two = true
+                start = if next.1 { one.a } else { one.z }
+                end = if next.1 { one.z } else { one.a }
+                swap = !next.1
+            }
+        }
+    }
+    if on.arc {
+        let run = chain_of(on, m.b.setup.max_error, true)
+        if swap {
+            let back: Vec<pcbnew.geom.P> = []
+            for i in 0..run.len() { back.push(run[run.len() - 1 - i]) }
+            run = move back
+        }
+        if run.len() > 2 {
+            let i = run.len()
+            while i > 0 {
+                i -= 1
+                if span(start, run[i]) < len || i == 0 {
+                    start = run[i]
+                    if i + 1 < run.len() { end = run[i + 1] }
+                    len = std.num.max(0, len - span(at, start))
+                    len = std.num.min(len, span(start, end))
+                    break
+                }
+            }
+        }
+    }
+    .Some(Reach { start, end, entry: at, len, on, two })
+}
+
+/// computeAnchorPoints: where the flanks leave the pad. Sets the third and fifth point.
+priv fn flanks(s: pcbnew.board.DropStyle, o: Anchor, rings: Vec<Vec<pcbnew.polygon.Point>>, mut pts: Vec<pcbnew.geom.P>) -> bool {
+    let wanted = pcbnew.geom.round(o.width.to_f64() * s.width)
+    let area = rings.clone()
+    if s.width < 1.0 || !o.round || (s.most_width > 0 && s.most_width < wanted) {
+        let side = (if s.most_width > 0 { std.num.min(s.most_width, wanted) } else { wanted }) / 2
+        let base = middle(pts[0], pts[1])
+        let axis = pcbnew.geom.sub(pts[3], base)
+        let len = norm(axis)
+        let turn = std.f64.atan2(axis.y.to_f64(), axis.x.to_f64()) * 180.0 / PI
+        let box = turned([pcbnew.geom.pt(0, -side), pcbnew.geom.pt(0, side), pcbnew.geom.pt(len, side), pcbnew.geom.pt(len, -side)], base, -turn)
+        area = pcbnew.polygon.boolean(rings, [positive(box)], .Intersection)
+    }
+    if area.is_empty() { return false }
+    let hull = pcbnew.polygon.convex_hull([[px(pts[0]), px(pts[1])], area[0].clone()])
+    let n = hull.len()
+    if n == 0 { return false }
+    let c = pcbnew.geom.pt(0, 0)
+    let e = pcbnew.geom.pt(0, 0)
+    let from = NONE
+    let to = NONE
+    let a = px(pts[0])
+    let z = px(pts[1])
+    for i in 0..n {
+        let next = hull[(i + 1) % n]
+        let last = hull[(i + n - 1) % n]
+        if hull[i] == a {
+            e = gp(if next != z { next } else { last })
+            from = i
+        }
+        if hull[i] == z {
+            c = gp(if next != a { next } else { last })
+            to = i
+        }
+    }
+    if from == NONE { e = gp(hull[if to == NONE || to == 0 { n - 1 } else { to - 1 }]) }
+    if to == NONE { c = gp(hull[if from == NONE || from == 0 { n - 1 } else { from - 1 }]) }
+    // Of the two ways round, the one with more area.
+    let one = pcbnew.shapes.twice([a, z, px(c), px(pts[3]), px(e)])
+    let other = pcbnew.shapes.twice([a, z, px(e), px(pts[3]), px(c)])
+    if std.num.max(one, -one) > std.num.max(other, -other) {
+        pts[2] = c
+        pts[4] = e
+    } else {
+        pts[2] = e
+        pts[4] = c
+    }
+    true
+}
+
+priv fn curve(mut out: Vec<pcbnew.geom.P>, a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, d: pcbnew.geom.P, error: i64) {
+    for p in pcbnew.bezier.points(a, b, c, d, error.to_f64()) { out.push(p) }
+}
+
+/// `p` moved, its place cut to whole numbers.
+priv fn put_off(p: pcbnew.geom.P, x: f64, y: f64) -> pcbnew.geom.P { pcbnew.geom.pt((p.x.to_f64() + x).to_i64(), (p.y.to_f64() + y).to_i64()) }
+
+/// Flanks that touch the round pad and the track smoothly.
+priv fn round_curves(s: pcbnew.board.DropStyle, o: Anchor, thin: i64, way: V, mut pts: Vec<pcbnew.geom.P>, error: i64) -> Vec<pcbnew.geom.P> {
+    let share = s.width
+    let tall = pcbnew.geom.round(o.width.to_f64() * share)
+    if s.most_width > 0 && s.most_width < tall { share *= s.most_width.to_f64() / tall.to_f64() }
+    let radius = std.num.max(o.width / 2, 1)
+    let least = thin.to_f64() / radius.to_f64()
+    let weaken = (share - least) / (1.0 - least) / radius.to_f64()
+    for k in [2u64, 4] {
+        let v = pcbnew.geom.sub(pts[k], o.at)
+        let far = norm(v)
+        if far > 0 && std.num.max(far - radius, radius - far) > error { pts[k] = pcbnew.geom.add(o.at, resized(v, radius)) }
+    }
+    let c = vec(pcbnew.geom.sub(pts[2], o.at))
+    let e = vec(pcbnew.geom.sub(pts[4], o.at))
+    let bc = 0.5 * span(pts[1], pts[2]).to_f64()
+    let ae = 0.5 * span(pts[4], pts[0]).to_f64()
+    let out: Vec<pcbnew.geom.P> = []
+    curve(mut out, pts[1], put_off(pts[1], -way.x * bc, -way.y * bc), put_off(pts[2], -c.y * bc * weaken, c.x * bc * weaken), pts[2], error)
+    out.push(pts[3])
+    curve(mut out, pts[4], put_off(pts[4], e.y * ae * weaken, -e.x * ae * weaken), put_off(pts[0], -way.x * ae, -way.y * ae), pts[0], error)
+    out
+}
+
+/// The middle of the round part of a pad's edge that a point lies on.
+priv fn bend(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P) -> Option<pcbnew.geom.P> {
+    if !o.pad || o.custom { return .None }
+    let it = b.items[o.id]
+    let pad = b.pads[it.sub]
+    let q = b.geo.prims[on_layer(it, o.layer).first]
+    // KiCad turns the point with the pad instead of back, so on a slanted pad it can miss the corner. Same copper matters more.
+    let hub = pcbnew.geom.rotate(pcbnew.geom.sub(p, o.at), it.deg)
+    let ax = std.num.max(hub.x, -hub.x)
+    let ay = std.num.max(hub.y, -hub.y)
+    let hx = pad.size.x / 2
+    let hy = pad.size.y / 2
+    let c = pcbnew.geom.pt(0, 0)
+    if pad.shape == .RoundRect && q.r > 0 {
+        if ax <= hx - q.r || ay <= hy - q.r { return .None }
+        c = pcbnew.geom.pt(if hub.x > 0 { hx - q.r } else { q.r - hx }, if hub.y > 0 { hy - q.r } else { q.r - hy })
+    } else if pad.shape == .Oval {
+        let r = std.num.min(hx, hy)
+        if hx > hy {
+            if ax <= hx - r { return .None }
+            c = pcbnew.geom.pt(if hub.x > 0 { hx - r } else { r - hx }, 0)
+        } else {
+            if ay <= hy - r { return .None }
+            c = pcbnew.geom.pt(0, if hub.y > 0 { hy - r } else { r - hy })
+        }
+    } else { return .None }
+    .Some(pcbnew.geom.add(o.at, pcbnew.geom.rotate(c, -it.deg)))
+}
+
+/// The control point at the pad's end of a flank.
+priv fn handle(b: pcbnew.board.Board, o: Anchor, p: pcbnew.geom.P, entry: pcbnew.geom.P, way: pcbnew.geom.P, len: i64) -> pcbnew.geom.P {
+    let .Some(hub) = bend(b, o, p) else { return middle(p, entry) }
+    let arm = pcbnew.geom.sub(p, hub)
+    if arm.x == 0 && arm.y == 0 { return p }
+    // Of both tangents the one towards the track.
+    let up = pcbnew.geom.pt(arm.y, -arm.x)
+    let tangent = if -(up.x * way.x + up.y * way.y) > up.x * way.x + up.y * way.y { up } else { pcbnew.geom.pt(-arm.y, arm.x) }
+    pcbnew.geom.add(p, resized(tangent, pcbnew.geom.round(0.5 * len.to_f64())))
+}
+
+/// Flanks for other pads, touching their round corners smoothly.
+priv fn square_curves(b: pcbnew.board.Board, o: Anchor, pts: Vec<pcbnew.geom.P>, entry: pcbnew.geom.P, error: i64) -> Vec<pcbnew.geom.P> {
+    let base = middle(pts[0], pts[1])
+    let way = pcbnew.geom.sub(entry, base)
+    let one = span(pts[1], pts[2])
+    let two = span(pts[0], pts[4])
+    let out: Vec<pcbnew.geom.P> = []
+    curve(mut out, pts[1], pcbnew.geom.add(pts[1], resized(way, one / 4)), handle(b, o, pts[2], entry, way, one), pts[2], error)
+    out.push(pts[3])
+    curve(mut out, pts[4], handle(b, o, pts[4], entry, way, two), pcbnew.geom.add(pts[0], resized(way, two / 4)), pts[0], error)
+    out
+}
+
+/// SHAPE_LINE_CHAIN::Append leaves out a point that repeats the last.
+priv fn plain(pts: Vec<pcbnew.geom.P>) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    for p in pts { if out.is_empty() || out[out.len() - 1] != p { out.push(p) } }
+    out
+}
+
+/// computeTeardropPolygon
+priv fn shape(m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor, rings: Vec<Vec<pcbnew.polygon.Point>>) -> Option<Vec<pcbnew.geom.P>> {
+    let .Some(q) = tip(m, s, t, source, o, rings) else { return .None }
+    if q.start == q.end { return .None }
+    let error = m.b.setup.max_error
+    let way = unit(vec(pcbnew.geom.sub(q.end, q.start)))
+    let into = if q.two && q.start != q.entry { unit(vec(pcbnew.geom.sub(q.start, q.entry))) } else { way }
+    let thin = q.on.width / 2
+    if q.on.arc { thin = std.num.max(q.on.width / 4, q.on.width / 2 - error) }
+    let w = thin.to_f64()
+    let l = q.len.to_f64()
+    let b = cut(q.start, way.x * l + way.y * w, way.y * l - way.x * w)
+    let a = cut(q.start, way.x * l - way.y * w, way.y * l + way.x * w)
+    if !o.round && (in_rings(rings, a) || in_rings(rings, b)) { return .None }
+
+    // How far behind the entry the teardrop closes: the middle of the pad, but inside its copper.
+    let radius = o.width / 2
+    let r = radius.to_f64()
+    let offset: i64 = 1000
+    let hub = vec(pcbnew.geom.sub(o.at, q.entry))
+    let depth = -dot(hub, into)
+    let deep = if o.custom { r } else { std.f64.max(depth, r) }
+    if !o.round && o.pad {
+        let bb = m.b.items[o.id].bb
+        let around = std.f64.max(away(o.at, pcbnew.geom.pt(bb.x0, bb.y0)), std.f64.max(away(o.at, pcbnew.geom.pt(bb.x1, bb.y1)), std.f64.max(away(o.at, pcbnew.geom.pt(bb.x1, bb.y0)), away(o.at, pcbnew.geom.pt(bb.x0, bb.y1)))))
+        let exit = 0.0
+        for p in crossings(rings, q.entry, along(q.entry, into, -(deep + 2.0 * around + offset.to_f64()))) {
+            let d = span(q.entry, p)
+            if d <= offset { continue }
+            if !in_rings(rings, along(q.entry, into, -(d + offset).to_f64())) {
+                exit = d.to_f64()
+                break
+            }
+        }
+        deep = std.f64.min(deep, std.f64.max(0.0, exit - 2.0 * offset.to_f64()))
+    } else {
+        let disc = depth * depth - (dot(hub, hub) - r * r)
+        if disc >= 0.0 { deep = std.f64.min(deep, std.f64.max(0.0, depth + disc.sqrt() - 2.0 * offset.to_f64())) }
+    }
+    let d = along(q.entry, into, -(deep + offset.to_f64()))
+
+    let b2 = along(q.start, V { x: way.y, y: -way.x }, w)
+    let a2 = along(q.start, V { x: -way.y, y: way.x }, w)
+    let b1 = along(q.start, V { x: into.y, y: -into.x }, w)
+    let a1 = along(q.start, V { x: -into.y, y: into.x }, w)
+    // Inside a bend the second track's corner would lead back.
+    let keep_a = q.two && dot(vec(pcbnew.geom.sub(a2, a1)), vec(pcbnew.geom.sub(a, a1))) >= 0.0
+    let keep_b = q.two && dot(vec(pcbnew.geom.sub(b2, b1)), vec(pcbnew.geom.sub(b, b1))) >= 0.0
+    let none = pcbnew.geom.pt(0, 0)
+    let pts: Vec<pcbnew.geom.P> = if q.two { [a1, b1, none, d, none] } else { [a, b, none, d, none] }
+    if !flanks(s, o, rings, mut pts) { return .None }
+
+    // A track off the middle still flares evenly on both sides.
+    if o.round {
+        let side = V { x: -into.y, y: into.x }
+        let off = dot(hub, side).abs()
+        if off > r * 0.1 && off < r {
+            let most = pcbnew.geom.round(o.width.to_f64() * s.width) / 2
+            if s.most_width > 0 { most = std.num.min(most, s.most_width / 2) }
+            let wide = std.f64.min(r - off, most.to_f64())
+            if wide > w {
+                let e = vec(q.entry)
+                let c = vec(o.at)
+                for k in [2u64, 4] {
+                    let from = plus(plus(e, into, dot(hub, into)), side, if k == 2 { -wide } else { wide })
+                    let oc = plus(from, c, -1.0)
+                    let bb = dot(oc, into)
+                    let disc = bb * bb - (dot(oc, oc) - r * r)
+                    if disc < 0.0 {
+                        pts[k] = whole(from)
+                        continue
+                    }
+                    let one = plus(from, into, -bb - disc.sqrt())
+                    let two = plus(from, into, -bb + disc.sqrt())
+                    let near = plus(one, e, -1.0)
+                    let far = plus(two, e, -1.0)
+                    pts[k] = whole(if hypot(near.x, near.y) < hypot(far.x, far.y) { one } else { two })
+                }
+            }
+        }
+    }
+    if !s.curved && !q.two { return .Some(plain(pts)) }
+    let out: Vec<pcbnew.geom.P> = []
+    if !s.curved { out.push(a) }
+    if q.two { out.push(b) }
+    if keep_b { out.push(b2) }
+    if s.curved {
+        let curves = if o.round { round_curves(s, o, thin, into, mut pts, error) } else { square_curves(m.b, o, pts, q.entry, error) }
+        for p in curves { out.push(p) }
+    } else {
+        for k in 0..5u64 { out.push(pts[(k + 1) % 5]) }
+    }
+    if keep_a { out.push(a2) }
+    if q.two && s.curved { out.push(a) }
+    .Some(plain(out))
+}
+
+// ---- room for it ----
+
+priv fn holds(ids: [u64], j: u64) -> bool {
+    for i in ids { if i == j { return true } }
+    false
+}
+
+priv fn near(d: f64, gap: i64) -> bool { d == 0.0 || d < gap.to_f64() }
+
+/// Does the outline come too close to other nets, the board's edge or a track keepout? `own` touch it by design.
+priv fn blocked(mut m: Maker, outline: Vec<pcbnew.geom.P>, source: u64, layer: u64, own: [u64]) -> bool {
+    if outline.len() < 3 { return false }
+    let points = m.b.geo.pts.len()
+    let grids = m.b.geo.grids.len()
+    let prims = m.b.geo.prims.len()
+    for p in outline { m.b.geo.pts.push(p) }
+    let id = m.b.geo.seal(points, 0, true, true)
+    let hit = collides(m, outline, id, source, layer, own)
+    m.b.geo.pts.truncate(points)
+    m.b.geo.grids.truncate(grids)
+    m.b.geo.prims.truncate(prims)
+    hit
+}
+
+/// What Clipper throws away: no area, or a triangle with two corners at one place.
+priv fn speck(ring: Vec<pcbnew.polygon.Point>) -> bool {
+    if pcbnew.polygon.area2([ring.clone()]) == 0 { return true }
+    if ring.len() != 3 { return false }
+    for k in 0..3u64 {
+        let a = ring[k]
+        let b = ring[(k + 1) % 3]
+        if std.num.max(a.x - b.x, b.x - a.x) < 2 && std.num.max(a.y - b.y, b.y - a.y) < 2 { return true }
+    }
+    false
+}
+
+priv fn collides(m: Maker, outline: Vec<pcbnew.geom.P>, id: u64, source: u64, layer: u64, own: [u64]) -> bool {
+    let geo = m.b.geo
+    let me = pcbnew.geom.Span { first: id, len: 1 }
+    let bb = geo.prims[id].bb
+    let net = m.b.items[source].net
+    for k in m.keepouts {
+        let it = m.b.items[k]
+        if !pcbnew.board.has(it.layers, layer) || !pcbnew.geom.box_hits(it.bb, bb) { continue }
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in outline { ring.push(px(p)) }
+        let area: Vec<Vec<pcbnew.polygon.Point>> = []
+        for path in m.b.zones[it.sub].outline {
+            let one: Vec<pcbnew.polygon.Point> = []
+            for p in path { one.push(px(p)) }
+            area.push(move one)
+        }
+        for piece in pcbnew.polygon.boolean([positive(ring)], area, .Intersection) { if !speck(piece) { return true } }
+    }
+    for e in m.edges {
+        let gap = std.num.max(0, (pcbnew.rules.find(m.r, m.b, .Edge, source, e, layer).min ?? m.b.setup.edge) - pcbnew.rules.EPS)
+        for s in m.b.items[e].shapes {
+            if !pcbnew.board.has(s.mask, pcbnew.board.EDGE) { continue }
+            if near(pcbnew.geom.gap(geo, me, s.span, gap).d, gap) { return true }
+        }
+    }
+    let wide = pcbnew.geom.box_grow(bb, m.reach)
+    for j in nearby(m, layer, wide) {
+        if holds(own, j) { continue }
+        let it = m.b.items[j]
+        if it.kind == .Zone || it.kind == .Footprint { continue }
+        let theirs = on_layer(it, layer)
+        if theirs.len == 0 { continue }
+        if net != 0 {
+            if it.net == net { continue }
+        } else if it.net == 0 {
+            // Without a net, what touches the pad or track belongs to it.
+            let same = false
+            for k in own { if pcbnew.geom.gap(geo, on_layer(m.b.items[k], layer), theirs, 0).d == 0.0 { same = true } }
+            if same { continue }
+        }
+        if !pcbnew.geom.box_hits(pcbnew.geom.box_grow(bb, m.reach), pcbnew.geom.span_box(geo, theirs)) { continue }
+        let gap = std.num.max(0, (pcbnew.rules.find(m.r, m.b, .Clearance, source, j, layer).min ?? 0) - pcbnew.rules.EPS)
+        if near(pcbnew.geom.gap(geo, me, theirs, gap).d, gap) { return true }
+    }
+    for k in 0..m.drops.len() {
+        let d = m.drops[k]
+        if d.layer != layer || (net != 0 && d.net == net) || !pcbnew.geom.box_hits(wide, geo.prims[m.prims[k]].bb) { continue }
+        let other = pcbnew.geom.Span { first: m.prims[k], len: 1 }
+        if net == 0 && d.net == 0 {
+            let same = false
+            for i in own { if pcbnew.geom.gap(geo, on_layer(m.b.items[i], layer), other, 0).d == 0.0 { same = true } }
+            if same { continue }
+        }
+        // Its own clearance is nil, so the nets' classes decide: those of its track.
+        let gap = std.num.max(0, (pcbnew.rules.find(m.r, m.b, .Clearance, source, d.track, layer).min ?? 0) - pcbnew.rules.EPS)
+        if near(pcbnew.geom.gap(geo, me, other, gap).d, gap) { return true }
+    }
+    false
+}
+
+/// computeFittedTeardropPolygon: as wide as asked, or as wide as fits.
+priv fn fitted(mut m: Maker, s: pcbnew.board.DropStyle, t: Lane, source: u64, o: Anchor) -> Option<Vec<pcbnew.geom.P>> {
+    let rings = outline_of(m.b, o)
+    let .Some(full) = shape(m, s, t, source, o, rings) else { return .None }
+    let own = [o.id, source]
+    if !blocked(mut m, full, source, t.layer, own) { return .Some(full) }
+    let hi = pcbnew.geom.round(o.width.to_f64() * s.width)
+    if s.most_width > 0 { hi = std.num.min(s.most_width, hi) }
+    let lo = t.width
+    if lo >= hi { return .None }
+    let slim = s
+    slim.most_width = lo
+    let .Some(best) = shape(m, slim, t, source, o, rings) else { return .None }
+    if blocked(mut m, best, source, t.layer, own) { return .None }
+    for _ in 0..4 {
+        if hi - lo <= 1 { break }
+        slim.most_width = lo + (hi - lo) / 2
+        let fits = false
+        if shape(m, slim, t, source, o, rings) is .Some(one) {
+            if !blocked(mut m, one, source, t.layer, own) {
+                best = one.clone()
+                fits = true
+            }
+        }
+        if fits { lo = slim.most_width } else { hi = slim.most_width }
+    }
+    .Some(best)
+}
+
+priv fn keep(mut m: Maker, outline: Vec<pcbnew.geom.P>, source: u64, other: u64, slot: u64, layer: u64, track_end: bool, pad: u64) {
+    let it = m.b.items[source]
+    let net = it.net
+    let open = pcbnew.board.has(it.layers, if layer == 0 { pcbnew.board.F_MASK } else { pcbnew.board.B_MASK }) && (layer == 0 || layer == 2)
+    let grow = std.num.max(it.mask_margin ?? m.b.mask_expansion, -(it.width / 2))
+    let drop = Drop { uuid: named(it.uuid, m.b.items[other].uuid, slot), net, layer, outline: outline.clone(), track_end, pad, track: source, mask_width: std.num.max(25400, grow) }
+    if open {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in outline { ring.push(px(p)) }
+        let out: Vec<pcbnew.geom.P> = []
+        if grow == 0 { out = outline.clone() } else {
+            let big = pcbnew.polygon.inflate_sharp(positive(ring), grow)
+            if !big.is_empty() { for p in big[0] { out.push(gp(p)) } }
+        }
+        drop.mask = .Some(move out)
+    }
+    let first = m.b.geo.pts.len()
+    for p in outline { m.b.geo.pts.push(p) }
+    m.prims.push(m.b.geo.seal(first, 0, true, true))
+    m.drops.push(move drop)
+}
+
+/// Is so little of the track inside that it only grazes the pad? computeChordThroughShape
+priv fn grazes(b: pcbnew.board.Board, t: Lane, o: Anchor, inner: pcbnew.geom.P) -> bool {
+    if t.arc || t.a == t.z { return false }
+    let rings = outline_of(b, o)
+    let way = unit(vec(pcbnew.geom.sub(t.z, t.a)))
+    let bb = pcbnew.geom.box_empty()
+    for ring in rings { for p in ring { bb = pcbnew.geom.box_add(bb, gp(p), 0) } }
+    let far = pcbnew.geom.round(hypot((bb.x1 - bb.x0).to_f64(), (bb.y1 - bb.y0).to_f64()) + away(t.a, t.z)).to_f64()
+    let mid = middle(t.a, t.z)
+    let from = along(mid, way, -far)
+    let places: Vec<f64> = []
+    for p in crossings(rings, from, along(mid, way, far)) { places.push(dot(vec(pcbnew.geom.sub(p, from)), way)) }
+    if places.len() < 2 { return false }
+    places.sort_by { p, q => (p * 100.0).to_i64().cmp((q * 100.0).to_i64()) }
+    let at = dot(vec(pcbnew.geom.sub(inner, from)), way)
+    for i in 1..places.len() {
+        if !in_rings(rings, along(from, way, (places[i - 1] + places[i]) / 2.0)) { continue }
+        if at >= places[i - 1] && at <= places[i] { return pcbnew.geom.round(places[i] - places[i - 1]) < t.width }
+    }
+    false
+}
+
+/// Teardrops where track `i` meets pad or via `j`.
+priv fn at_pad(mut m: Maker, i: u64, j: u64, layer: u64) {
+    let it = m.b.items[j]
+    let pad = it.kind == .Pad
+    let s = if pad { m.b.pads[it.sub].drops } else { m.b.vias[it.sub].drops }
+    if !s.enabled { return }
+    let t = lane(m.b, i, layer)
+    let o = anchor(m.b, j, layer)
+    let w = t.width.to_f64()
+    if (s.most_width > 0 && t.width >= s.most_width) || w >= o.width.to_f64() * s.width || w >= o.width.to_f64() * s.filter { return }
+    let only: Option<u64> = if pad { .Some(layer) } else { .None }
+    let from = hits(m.b, j, t.a, only)
+    let to = hits(m.b, j, t.z, only)
+    if from && to { return }
+    if from != to && grazes(m.b, t, o, if from { t.a } else { t.z }) { return }
+    let wait = if pad && s.prefer_zone { j } else { NONE }
+    if from || to || !covers(m.b, t, it.at) {
+        if fitted(mut m, s, t, i, o) is .Some(ring) { keep(mut m, ring, i, j, 0, layer, false, wait) }
+        return
+    }
+    // A track that runs over the pad gets one on each side.
+    let on = it.at
+    if t.arc {
+        if pcbnew.geom.arc_center(t.a, t.m, t.z) is .Some(c) { on = pcbnew.geom.add(c.0, resized(pcbnew.geom.sub(it.at, c.0), pcbnew.geom.round(c.1))) }
+    } else {
+        on = pcbnew.geom.point_seg(it.at, t.a, t.z).at
+    }
+    for k in 0..2u64 {
+        let stub = Lane { a: if k == 0 { t.z } else { t.a }, z: on, m: on, width: t.width, arc: false, layer, id: i, stub: true }
+        if fitted(mut m, s, stub, i, o) is .Some(ring) { keep(mut m, ring, i, j, k, layer, false, wait) }
+    }
+}
+
+/// Is there a pad or via of its own where the track ends?
+priv fn on_pad(m: Maker, i: u64, p: pcbnew.geom.P, layer: u64, only: bool) -> bool {
+    for j in joined(m, i, layer) { if hits(m.b, j, p, if only && m.b.items[j].kind == .Pad { .Some(layer) } else { .None }) { return true } }
+    false
+}
+
+/// Tracks by net and layer, in the order KiCad goes through them.
+priv fn groups(b: pcbnew.board.Board) -> Vec<(u64, Vec<u64>)> {
+    let rows: Map<u64, Vec<u64>> = Map.new()
+    let keys: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Track && it.kind != .Arc { continue }
+        let key = it.net * 256 + layer_of(it)
+        if rows.lookup(key) is .Some(row) {
+            row.push(i)
+            rows.insert(key, move row)
+        } else {
+            keys.push(key)
+            rows.insert(key, [i])
+        }
+    }
+    keys.sort()
+    let out: Vec<(u64, Vec<u64>)> = []
+    for key in keys { out.push((key % 256, rows.lookup(key) ?? [])) }
+    out
+}
+
+priv fn layer_of(it: pcbnew.board.Item) -> u64 {
+    for l in 0..64u64 { if l % 2 == 0 && pcbnew.board.has(it.layers, l) { return l } }
+    0
+}
+
+/// Where a track goes on as a wider one.
+priv fn at_ends(mut m: Maker) {
+    let s = m.b.setup.track_drops
+    s.filter = std.f64.max(s.filter, 0.1)
+    for g in groups(m.b) {
+        let row = g.1.clone()
+        if row.len() < 2 { continue }
+        row.sort_by { a, b => m.b.items[a].width.cmp(m.b.items[b].width).then(m.b.items[a].uuid.cmp(m.b.items[b].uuid)) }
+        if m.b.items[row[0]].width == m.b.items[row[row.len() - 1]].width { continue }
+        for i in 0..row.len() {
+            let t = lane(m.b, row[i], g.0)
+            let least = pcbnew.geom.round(t.width.to_f64() / s.filter)
+            let len = length(t).to_i64()
+            for k in i + 1..row.len() {
+                let c = lane(m.b, row[k], g.0)
+                if least >= c.width || len <= c.width / 2 { continue }
+                let spot: Option<pcbnew.geom.P> = .None
+                for p in [c.a, c.z] {
+                    if spot.is_none() && (away(t.a, p) <= NEAR.to_f64() || away(t.z, p) <= NEAR.to_f64()) { spot = .Some(p) }
+                }
+                let .Some(p) = spot else { continue }
+                if on_pad(m, row[i], p, g.0, false) { continue }
+                let o = Anchor { id: row[k], at: p, middle: p, width: c.width, round: true, layer: g.0, pad: false, custom: false }
+                if fitted(mut m, s, t, row[i], o) is .Some(ring) { keep(mut m, ring, row[i], row[k], 0, g.0, true, NONE) }
+            }
+        }
+    }
+}
+
+/// A straight piece of copper that leaves a junction.
+@derive(Copy)
+priv struct Arm { id: u64, dir: V, reach: i64 }
+
+/// ComputeTJunctionFillet: the corner between a stem and one arm of the track it ends on.
+priv fn fillet(s: pcbnew.board.DropStyle, at: pcbnew.geom.P, stem: V, arm: V, hs: f64, hc: f64, stem_reach: i64, arm_reach: i64, scale: f64, error: i64) -> Option<Vec<pcbnew.geom.P>> {
+    if cross(stem, arm).abs() < 0.42 || hs <= 0.0 || hc <= 0.0 { return .None }
+    let ns = unit(plus(arm, stem, -dot(arm, stem)))
+    let nc = unit(plus(stem, arm, -dot(stem, arm)))
+    let p = vec(at)
+    let rhs = V { x: nc.x * hc - ns.x * hs, y: nc.y * hc - ns.y * hs }
+    let back = V { x: -arm.x, y: -arm.y }
+    let det = cross(stem, back)
+    if det.abs() < 0.000000001 { return .None }
+    let t = cross(rhs, back) / det
+    let u = cross(stem, rhs) / det
+    if t <= 0.0 || u <= 0.0 { return .None }
+    let q = plus(plus(p, ns, hs), stem, t)
+    let w = 2.0 * hc
+    let long = w * s.length
+    let wide = w * s.width
+    if s.most_length > 0 { long = std.f64.min(long, s.most_length.to_f64()) }
+    if s.most_width > 0 { wide = std.f64.min(wide, s.most_width.to_f64()) }
+    let up = std.f64.min(long * scale, stem_reach.to_f64() - t - hs)
+    let over = std.f64.min((wide / 2.0 - u) * scale, arm_reach.to_f64() - u - hc)
+    let least = std.f64.max(0.1 * hs, 10000.0)
+    if up < least || over < least { return .None }
+    let a = plus(q, stem, up)
+    let b = plus(q, arm, over)
+    let out: Vec<pcbnew.geom.P> = [whole(p), whole(plus(p, stem, t + up)), whole(a)]
+    if s.curved {
+        let n = std.num.clamp(std.f64.ceil((hypot(b.x - a.x, b.y - a.y) / std.num.max(error, 1).to_f64()).sqrt()).to_i64(), 4, 32)
+        for i in 1..n {
+            let k = i.to_f64() / n.to_f64()
+            let h = 1.0 - k
+            out.push(whole(V { x: a.x * (h * h) + q.x * (2.0 * k * h) + b.x * (k * k), y: a.y * (h * h) + q.y * (2.0 * k * h) + b.y * (k * k) }))
+        }
+    }
+    out.push(whole(b))
+    out.push(whole(plus(p, arm, u + over)))
+    .Some(plain(out))
+}
+
+/// Where a track ends on the side of another.
+priv fn at_junctions(mut m: Maker) {
+    let s = m.b.setup.junction_drops
+    let error = m.b.setup.max_error
+    for g in groups(m.b) {
+        let row: Vec<u64> = []
+        for i in g.1 { if m.b.items[i].kind == .Track && m.b.items[i].at != m.b.items[i].end { row.push(i) } }
+        if g.1.len() < 2 { continue }
+        row.sort_by { a, b => m.b.items[a].uuid.cmp(m.b.items[b].uuid) }
+        for i in row {
+            let me = lane(m.b, i, g.0)
+            for side in 0..2u64 {
+                let end = if side == 0 { me.a } else { me.z }
+                let far = if side == 0 { me.z } else { me.a }
+                let arms: Vec<Arm> = []
+                let at = end
+                let through = false
+                let around = pcbnew.geom.box_add(pcbnew.geom.box_empty(), end, NEAR + 1)
+                let others: Set<u64> = Set.new()
+                for j in nearby(m, g.0, around) { let _ = others.insert(j) }
+                if others.len() < 2 { continue }
+                for j in row {
+                    if j == i || !others.contains(j) { continue }
+                    let o = lane(m.b, j, g.0)
+                    let reach = pcbnew.geom.round(away(o.a, o.z))
+                    if span(o.a, end) <= NEAR { arms.push(Arm { id: j, dir: unit(vec(pcbnew.geom.sub(o.z, o.a))), reach }) }
+                    else if span(o.z, end) <= NEAR { arms.push(Arm { id: j, dir: unit(vec(pcbnew.geom.sub(o.a, o.z))), reach }) }
+                    else if pcbnew.geom.round(pcbnew.geom.point_seg(end, o.a, o.z).d.sqrt()) <= o.width / 2 {
+                        let .Some(x) = meet(far, end, o.a, o.z, true) else { continue }
+                        if pcbnew.geom.round(pcbnew.geom.point_seg(x, o.a, o.z).d.sqrt()) > NEAR || span(x, end) > o.width / 2 + NEAR { continue }
+                        let to_a = span(x, o.a)
+                        let to_z = span(x, o.z)
+                        if std.num.min(to_a, to_z) <= o.width / 2 { continue }
+                        arms.push(Arm { id: j, dir: unit(vec(pcbnew.geom.sub(o.a, x))), reach: to_a })
+                        arms.push(Arm { id: j, dir: unit(vec(pcbnew.geom.sub(o.z, x))), reach: to_z })
+                        at = x
+                        through = true
+                        break
+                    }
+                }
+                if arms.len() < 2 { continue }
+                let one: u64 = 0
+                let two: u64 = 0
+                let best = 1.0
+                for x in 0..arms.len() {
+                    for y in x + 1..arms.len() {
+                        let c = dot(arms[x].dir, arms[y].dir)
+                        if c < best {
+                            best = c
+                            one = x
+                            two = y
+                        }
+                    }
+                }
+                if best > -0.9 { continue }
+                let stem = unit(vec(pcbnew.geom.sub(far, at)))
+                if cross(stem, arms[one].dir).abs() < 0.42 || cross(stem, arms[two].dir).abs() < 0.42 { continue }
+                if on_pad(m, i, end, g.0, true) { continue }
+                for k in [one, two] {
+                    let arm = arms[k]
+                    let wide = m.b.items[arm.id].width
+                    if me.width.to_f64() > wide.to_f64() * std.f64.max(s.filter, 0.1) { continue }
+                    let hs = (me.width / 2).to_f64()
+                    let hc = (wide / 2).to_f64()
+                    let own = [i, arms[one].id, arms[two].id]
+                    let room = span(at, far)
+                    let done: Option<Vec<pcbnew.geom.P>> = .None
+                    let lo = 0.25
+                    let hi = 1.0
+                    if fillet(s, at, stem, arm.dir, hs, hc, room, arm.reach, 1.0, error) is .Some(ring) {
+                        if !blocked(mut m, ring, i, g.0, own) { done = .Some(ring.clone()) }
+                    }
+                    if done.is_none() {
+                        if fillet(s, at, stem, arm.dir, hs, hc, room, arm.reach, lo, error) is .Some(ring) {
+                            if !blocked(mut m, ring, i, g.0, own) { done = .Some(ring.clone()) }
+                        }
+                        if done.is_some() {
+                            for _ in 0..5 {
+                                let mid = (lo + hi) / 2.0
+                                let fits = false
+                                if fillet(s, at, stem, arm.dir, hs, hc, room, arm.reach, mid, error) is .Some(ring) {
+                                    if !blocked(mut m, ring, i, g.0, own) {
+                                        done = .Some(ring.clone())
+                                        fits = true
+                                    }
+                                }
+                                if fits { lo = mid } else { hi = mid }
+                            }
+                        }
+                    }
+                    if done is .Some(ring) { keep(mut m, ring, i, arm.id, if through && k == two { 3 } else { 2 }, g.0, true, NONE) }
+                }
+            }
+        }
+    }
+}
+
+/// Larger ones first, layer by layer.
+pub fn rank(mut drops: Vec<Drop>) {
+    let sizes: Map<str, i64> = Map.new()
+    for d in drops {
+        let ring: Vec<pcbnew.polygon.Point> = []
+        for p in d.outline { ring.push(px(p)) }
+        let twice = pcbnew.shapes.twice(ring)
+        sizes.insert(d.uuid.clone(), std.num.max(twice, -twice))
+    }
+    drops.sort_by { a, b => a.layer.cmp(b.layer).then((sizes.lookup(b.uuid) ?? 0).cmp(sizes.lookup(a.uuid) ?? 0)).then(a.uuid.cmp(b.uuid)) }
+    let next = FIRST
+    for i in 0..drops.len() {
+        if i > 0 && drops[i].layer != drops[i - 1].layer { next = FIRST }
+        drops[i].priority = next
+        next += 1
+    }
+}
+
+/// Does anything on the board ask for teardrops, or have them?
+pub fn in_use(b: pcbnew.board.Board) -> bool {
+    if b.legacy_drops { return false }
+    if b.setup.track_drops.enabled || b.setup.junction_drops.enabled { return true }
+    for v in b.vias { if v.drops.enabled { return true } }
+    for p in b.pads { if p.drops.enabled { return true } }
+    for z in b.zones { if z.teardrop { return true } }
+    false
+}
+
+/// All teardrops the board should have. Those it has must be off it.
+pub fn make(b: pcbnew.board.Board, r: pcbnew.rules.Rules) -> Vec<Drop> {
+    let m = Maker { b: b.clone(), r: r.clone(), trees: [], reach: 0, keepouts: [], edges: [], drops: [], prims: [] }
+    m.reach = pcbnew.rules.worst(r, b, .Clearance)
+    for kind in [pcbnew.rules.Ct.Physical, pcbnew.rules.Ct.PhysicalHole, pcbnew.rules.Ct.HoleClearance, pcbnew.rules.Ct.Edge, pcbnew.rules.Ct.HoleToHole] {
+        m.reach = std.num.max(m.reach, pcbnew.rules.worst(r, b, kind))
+    }
+    for l in 0..32u64 {
+        let rows: Vec<kicad_geom.Entry> = []
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if (it.layers & pcbnew.board.bit(2 * l)) == 0 || it.kind == .Zone || it.kind == .Footprint || it.shapes.is_empty() { continue }
+            rows.push(kicad_geom.Entry { area: boxed(it.bb), id: i })
+        }
+        m.trees.push(kicad_geom.pack(move rows))
+    }
+    let tracks: Vec<u64> = []
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Track || it.kind == .Arc { tracks.push(i) }
+        if it.kind == .Zone && b.zones[it.sub].rule_area && b.zones[it.sub].no_tracks { m.keepouts.push(i) }
+        if it.kind == .Shape && pcbnew.board.has(it.layers, pcbnew.board.EDGE) { m.edges.push(i) }
+    }
+    tracks.sort_by { x, y => b.items[x].uuid.cmp(b.items[y].uuid) }
+    for i in tracks {
+        let layer = layer_of(b.items[i])
+        let ends = joined(m, i, layer)
+        for kind in [pcbnew.board.Kind.Pad, pcbnew.board.Kind.Via] {
+            for j in ends { if b.items[j].kind == kind { at_pad(mut m, i, j, layer) } }
+        }
+    }
+    if b.setup.track_drops.enabled { at_ends(mut m) }
+    if b.setup.junction_drops.enabled { at_junctions(mut m) }
+    rank(mut m.drops)
+    m.drops.clone()
+}
