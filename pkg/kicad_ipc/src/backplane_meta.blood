@@ -796,7 +796,13 @@ priv fn handle_plan(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs 
             }
             if drc_res.is_empty() { return refuse(INTERNAL, "DRC engine returned empty response") }
             let dv = std.json.Value.parse(drc_res) catch { std.json.Bad { .. } => return refuse(INTERNAL, "DRC engine returned invalid JSON") }
-            drc_errors = ji(dv, "errors")
+            if dv.get_view("error").is_some() { return refuse(INTERNAL, "DRC engine reported an error") }
+            if dv.get_view("ok") is .Some(okv) {
+                if okv.as_bool() == .Some(false) { return refuse(INTERNAL, "DRC engine reported ok=false") }
+            }
+            let .Some(err_v) = dv.get_view("errors") else { return refuse(INTERNAL, "DRC response missing errors count") }
+            drc_errors = err_v.as_i64() ?? -1
+            if drc_errors < 0 { return refuse(INTERNAL, "DRC response has invalid errors count") }
             if dv.get_view("violations") is .Some(varr) {
                 if varr.is_array() {
                     for vi in 0..varr.len() {
@@ -854,6 +860,145 @@ priv fn encode_assembly_reply_full(status: u64, path: str, manifest: str, cols: 
     put_text(mut o, 5, err)
     put_text(mut o, 6, res)
     good("kiapi.backplane.AssemblyResponse", move o)
+}
+
+priv fn translate_step_point(line: str, dx: f64, dy: f64, dz: f64) -> str {
+    let marker = "CARTESIAN_POINT('',("
+    let at = line.find(marker) catch { NotFound { .. } => return line.clone() }
+    let start = at + marker.len()
+    let end = line.find_from("))", start) catch { NotFound { .. } => return line.clone() }
+    let coords = line[start..end].clone()
+    let parts: Vec<f64> = []
+    for p in coords.split(",") {
+        parts.push(std.num.parse_f64(p.trim()) ?? 0.0)
+    }
+    if parts.len() != 3 { return line.clone() }
+    let nx = parts[0] + dx
+    let ny = parts[1] - dy // KiCad Y-down -> STEP Y-up
+    let nz = parts[2] + dz
+    "${line[0..start]}$nx,$ny,$nz${line[end..line.len()]}"
+}
+
+priv fn offset_step_refs(line: str, off: u64) -> str {
+    if off == 0 { return line.clone() }
+    let out = ""
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if line.byte(i) == '#' && i + 1 < n && line.byte(i + 1) >= '0' && line.byte(i + 1) <= '9' {
+            let j = i + 1
+            while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' { j += 1 }
+            let id = std.num.parse_u64(line[i + 1..j]) ?? 0
+            out.push("#${id + off}")
+            i = j
+        } else {
+            out.push_byte(line.byte(i))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn step_max_id(text: str) -> u64 {
+    let mx: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("#") {
+            let eq = line.find("=") catch { NotFound { .. } => continue }
+            let id = std.num.parse_u64(line[1..eq]) ?? 0
+            if id > mx { mx = id }
+        }
+    }
+    mx
+}
+
+priv fn is_step_geom_line(line: str) -> bool {
+    if !line.starts_with("#") { return false }
+    if line.contains("APPLICATION_") || line.contains("PRODUCT") || line.contains("LENGTH_UNIT")
+        || line.contains("NAMED_UNIT") || line.contains("UNCERTAINTY_")
+        || line.contains("GEOMETRIC_REPRESENTATION_CONTEXT")
+        || line.contains("ADVANCED_BREP_SHAPE_REPRESENTATION")
+        || line.contains("SHAPE_DEFINITION_REPRESENTATION") {
+        return false
+    }
+    true
+}
+
+/// Merge multiple per-instance STEP texts into a single valid ISO-10303-21 STEP assembly
+/// with renumbered entity IDs and per-instance (x_mm, y_mm, z_mm) translations.
+pub fn merge_assembly_steps(items: [(str, f64, f64, f64)]) -> str {
+    if items.is_empty() { return "" }
+    let base = items[0]
+    // Translate instance 0 geometry and capture its prefix (before ADVANCED_BREP_SHAPE_REPRESENTATION)
+    let prefix = ""
+    let brep_ids: Vec<u64> = []
+    let world_ax_str = ""
+    let ctx_str = ""
+    let pds_str = ""
+    let max_id = step_max_id(base.0)
+    let in_data = false
+    for line in base.0.split("\n") {
+        if line.starts_with("DATA;") { in_data = true }
+        if line.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(") {
+            // Format: #rep=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#ax,#brep),#ctx);
+            let lp = line.find("(#") catch { NotFound { .. } => continue }
+            let rp = line.find_from(")", lp) catch { NotFound { .. } => continue }
+            let inner = line[lp + 1..rp].clone()
+            let toks: Vec<str> = []
+            for t in inner.split(",") { toks.push(t.trim().clone()) }
+            if toks.len() >= 2 {
+                world_ax_str = toks[0].clone()
+                if toks[1].starts_with("#") {
+                    let bid = std.num.parse_u64(toks[1][1..toks[1].len()]) ?? 0
+                    if bid > 0 { brep_ids.push(bid) }
+                }
+            }
+            let cp = line.find_from(",#", rp) catch { NotFound { .. } => continue }
+            let ce = line.find_from(")", cp) catch { NotFound { .. } => continue }
+            ctx_str = line[cp + 1..ce].clone()
+            continue
+        }
+        if line.contains("=SHAPE_DEFINITION_REPRESENTATION(") {
+            let lp = line.find("(#") catch { NotFound { .. } => continue }
+            let cm = line.find_from(",", lp) catch { NotFound { .. } => continue }
+            pds_str = line[lp + 1..cm].clone()
+            continue
+        }
+        if (in_data && line.starts_with("ENDSEC;")) || line.starts_with("END-ISO-10303-21;") { continue }
+        let out_line = if line.contains("CARTESIAN_POINT('',(") && (base.1 != 0.0 || base.2 != 0.0 || base.3 != 0.0) {
+            translate_step_point(line, base.1, base.2, base.3)
+        } else { line.clone() }
+        prefix.push(out_line)
+        prefix.push("\n")
+    }
+    // Append instances 1..K with renumbered entity IDs and translated CARTESIAN_POINTs
+    for k in 1..items.len() {
+        let it = items[k]
+        let off = max_id + 10
+        let local_max = step_max_id(it.0)
+        for line in it.0.split("\n") {
+            if !is_step_geom_line(line) { continue }
+            let tline = translate_step_point(line, it.1, it.2, it.3)
+            let oline = offset_step_refs(tline, off)
+            if oline.contains("=MANIFOLD_SOLID_BREP(") {
+                let eq = oline.find("=") catch { NotFound { .. } => 0 }
+                if eq > 1 {
+                    let bid = std.num.parse_u64(oline[1..eq]) ?? 0
+                    if bid > 0 { brep_ids.push(bid) }
+                }
+            }
+            prefix.push(oline)
+            prefix.push("\n")
+        }
+        max_id = off + local_max
+    }
+    let rep_id = max_id + 1
+    let sdr_id = max_id + 2
+    let list = world_ax_str.clone()
+    for bid in brep_ids { list.push(",#$bid") }
+    prefix.push("#$rep_id=ADVANCED_BREP_SHAPE_REPRESENTATION('',($list),$ctx_str);\n")
+    prefix.push("#$sdr_id=SHAPE_DEFINITION_REPRESENTATION($pds_str,#$rep_id);\n")
+    prefix.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    prefix
 }
 
 priv fn encode_assembly_reply(status: u64, path: str, manifest: str, err: str, res: str) -> Reply {
@@ -1060,8 +1205,14 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                         let nodes = kicad_sexpr.parse(raw) catch { _ => return encode_assembly_reply(3, p, m, "malformed board $bp", "") }
                         let seen: Set<str> = Set.new()
                         for ni in 0..nodes.len() {
-                            if head(raw, nodes, ni) == "net" && ni + 3 < nodes[ni].after {
-                                let nname = kicad_scene.unquote(raw[nodes[ni + 3].start..nodes[ni + 3].end].clone())
+                            if head(raw, nodes, ni) == "net" {
+                                // Support both KiCad 9 `(net N "name")` and KiCad 10 `(net "name")`.
+                                let nname = ""
+                                if ni + 3 < nodes[ni].after {
+                                    nname = kicad_scene.unquote(raw[nodes[ni + 3].start..nodes[ni + 3].end].clone())
+                                } else if ni + 2 < nodes[ni].after {
+                                    nname = kicad_scene.unquote(raw[nodes[ni + 2].start..nodes[ni + 2].end].clone())
+                                }
                                 if !nname.is_empty() && !seen.contains(nname) {
                                     seen.insert(nname.clone())
                                     let prev = net_counts.lookup(nname) ?? 0
@@ -1191,7 +1342,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let parsed = std.json.Value.parse(m) catch {
                 std.json.Bad { at, .. } => return encode_assembly_reply(3, p, m, "manifest_json invalid at byte $at", "")
             }
-            let board_paths: Vec<(str, str)> = []
+            let inst_steps: Vec<(str, f64, f64, f64)> = []
             if parsed.get_view("instances") is .Some(arr) {
                 if arr.is_array() {
                     for i in 0..arr.len() {
@@ -1199,28 +1350,21 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                         let bp = js(el, "board_path")
                         if bp.is_empty() { bp = js(el, "board") }
                         if bp.is_empty() { bp = js(el, "path") }
-                        if !bp.is_empty() {
-                            let id = js(el, "id")
-                            if id.is_empty() { id = "inst-$i" }
-                            board_paths.push((id, bp))
-                        }
+                        if bp.is_empty() { continue }
+                        let id = js(el, "id")
+                        if id.is_empty() { id = "inst-$i" }
+                        let btext = std.sys.Fs.read_text(bp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board $bp", "") }
+                        let model = kicad_cli.model.checked_board(btext, id) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board $bp at byte $at", "") }
+                        let step_text = kicad_cli.step.export_step_default(model)
+                        if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '$id' outline is not a valid closed shape for STEP export", "") }
+                        inst_steps.push((step_text, jf(el, "x_mm", 0.0), jf(el, "y_mm", 0.0), jf(el, "z_mm", 0.0)))
                     }
                 }
             }
-            if board_paths.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
-            let combined = ""
-            let exported_count: u64 = 0
-            for pair in board_paths {
-                let btext = std.sys.Fs.read_text(pair.1) catch { std.sys.IoError { .. } | std.Malformed { .. } => return encode_assembly_reply(3, p, m, "could not read board ${pair.1}", "") }
-                let model = kicad_cli.model.checked_board(btext, pair.0) catch { kicad_sexpr.Bad { at } => return encode_assembly_reply(3, p, m, "malformed board ${pair.1} at byte $at", "") }
-                let step_text = kicad_cli.step.export_step_default(model)
-                if step_text.is_empty() { return encode_assembly_reply(3, p, m, "board '${pair.0}' outline is not a valid closed shape for STEP export", "") }
-                if exported_count == 0 { combined = step_text }
-                else { combined.push("\n/* INSTANCE ${pair.0} */\n"); combined.push(step_text) }
-                exported_count += 1
-            }
+            if inst_steps.is_empty() { return encode_assembly_reply(3, p, m, "no instance board_path in manifest to export STEP", "") }
+            let combined = merge_assembly_steps(inst_steps)
             std.sys.Fs.write(out, std.bytes.of_str(combined)) catch { std.sys.IoError { .. } => return encode_assembly_reply(4, p, m, "failed to write STEP to $out", "") }
-            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":$exported_count,\"bytes\":${combined.len()},\"exported\":true}")
+            encode_assembly_reply(1, p, m, "", "{\"output_path\":${std.json.encode(out)},\"instances_exported\":${inst_steps.len()},\"bytes\":${combined.len()},\"exported\":true}")
         }
         _ => unhandled(c.kind),
     }

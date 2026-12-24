@@ -1,0 +1,71 @@
+namespace pcbnew.router;
+
+priv fn crossing_fixture() -> str {
+    r#"(kicad_pcb (version 20261031)
+       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+       (segment (start 5 2) (end 5 8) (width 0.25) (layer "F.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000000"))
+       (segment (start 1 5) (end 3 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000000")))"#
+}
+
+priv fn crossing_query() -> str {
+    r#"{"net":"A","shove":true,"copper":200000,"edge":200000,"hole":200000,"margin":4000000,
+        "path":[{"a":{"x":3000000,"y":5000000},"b":{"x":7000000,"y":5000000},"trace":{"net":1,"width":250000,"layers":1}}]}"#
+}
+
+test "board shove resolves net and UUID from document and honors locked branches" {
+    let board = pcbnew.board.parse(crossing_fixture())?
+    let snap = snapshot(move board)
+    let input = crossing_query()
+    let out = snapshot_preview(mut snap,false,input)? ?? ""
+    let plan = std.json.decode<BoardShove>(out)?
+    assert plan.replaced.len() == 1 && plan.replaced[0] == "10000000-0000-4000-8000-000000000000"
+    assert plan.path[0].trace.net == 2
+    assert plan.displaced.len() > 1
+    let q = std.json.decode<BoardQuery>(input)?
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-00000000000$i") }
+    let reg = pcbnew.coedit.LeaseRegistry.new()
+    let .Some(d) = plan_board_shove(mut snap,"agent",0,std.json.encode(q),reg) else { assert false
+        return }
+    let doc = kicad_doc.open(crossing_fixture())?
+    assert commit_route(mut doc.doc,[],d,1) == "OK"
+    assert kicad_doc.item(doc.doc,"10000000-0000-4000-8000-000000000000").is_none()
+    assert kicad_doc.undo(mut doc.doc,"agent")
+    assert kicad_doc.render(doc)? == crossing_fixture()
+    let hold = pcbnew.coedit.RegionLease { lease_id:"hold",actor_id:"",kind:.ItemHold,
+        bbox:pcbnew.coedit.BBoxNm.empty_box(),held_uuids:["10000000-0000-4000-8000-000000000000"] }
+    assert reg.acquire(hold)
+    assert plan_board_shove(mut snap,"agent",0,std.json.encode(q),reg).is_none()
+    let locked = pcbnew.board.parse(crossing_fixture().replace("(start 5 2)","(locked yes) (start 5 2)"))?
+    assert board_preview(mut locked,false,input)?.is_none()
+    let branch = pcbnew.board.parse(crossing_fixture().replace("(start 1 5) (end 3 5)", "(start 5 4) (end 7 4)").replace("(net \"A\")","(net \"B\")").replace("(layers","(segment (start 1 5) (end 3 5) (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"a\")) (layers"))?
+    assert board_preview(mut branch,false,input)?.is_none()
+}
+
+test "board shove drags a through via with both incident tracks and refuses pad contact" {
+    let src = r#"(kicad_pcb (version 20261031)
+       (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+       (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000000"))
+       (segment (start 5 5) (end 5 2) (width 0.25) (layer "F.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000000"))
+       (segment (start 5 5) (end 6 2) (width 0.25) (layer "B.Cu") (net "B") (uuid "30000000-0000-4000-8000-000000000000"))
+       (segment (start 1 5) (end 3 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "40000000-0000-4000-8000-000000000000")))"#
+    let b = pcbnew.board.parse(src)?
+    let snap = snapshot(move b)
+    let input = crossing_query()
+    let out = snapshot_preview(mut snap,false,input)? ?? ""
+    let plan = std.json.decode<BoardShove>(out)?
+    assert plan.replaced.len() == 3
+    assert plan.displaced[0].a == pt(5000000,4374999)
+    let q = std.json.decode<BoardQuery>(input)?
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-00000000000$i") }
+    let .Some(d) = plan_board_shove(mut snap,"agent",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false
+        return }
+    let doc = kicad_doc.open(src)?
+    assert commit_route(mut doc.doc,[],d,1) == "OK"
+    assert kicad_doc.render(doc)?.contains("(at 5.000000 4.374999)")
+    assert kicad_doc.undo(mut doc.doc,"agent")
+    assert kicad_doc.render(doc)? == src
+    let pad = r#"(footprint "Lib:A" (layer "F.Cu") (at 5 5)
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "B") (uuid "p")))"#
+    let anchored = pcbnew.board.parse(src.replace("(via (at","$pad (via (at"))?
+    assert board_preview(mut anchored,false,input)?.is_none()
+}
