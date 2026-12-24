@@ -165,6 +165,8 @@ impl Carry {
             boxes: Vec::with_capacity(count),
             ends: vec![],
         };
+        let old_items = old.scene.items();
+        let old_boxes = old.scene.boxes();
         let mut start = 0;
         for (n, (pass, &end)) in passes.into_iter().zip(&old.keep.ends).enumerate() {
             let place = |item: &Item, owner: u32| (rank(n, item.layer), self.root[owner as usize]);
@@ -174,14 +176,16 @@ impl Carry {
                 if owner == KB_NONE {
                     continue;
                 }
-                let item = &old.scene.items()[i];
-                let at = place(item, owner);
-                while let Some((item, owner)) = fresh.next_if(|(item, owner)| place(item, *owner) < at) {
-                    out.push(item, owner);
+                let item = &old_items[i];
+                if fresh.peek().is_some() {
+                    let at = place(item, owner);
+                    while let Some((item, owner)) = fresh.next_if(|(item, owner)| place(item, *owner) < at) {
+                        out.push(item, owner);
+                    }
                 }
                 out.items.push(item.clone());
                 out.owners.push(owner);
-                out.boxes.push(old.scene.boxes()[i]);
+                out.boxes.push(old_boxes[i]);
             }
             fresh.for_each(|(item, owner)| out.push(item, owner));
             out.ends.push(out.items.len());

@@ -675,7 +675,7 @@ impl Sheet {
         let gap = 2. / self.view.px_per_mm();
         self.scene.overlay.extend(self.children.iter().map(|c| {
             let [x, y, r, b] = [c.bounds[0] - gap, c.bounds[1] - gap, c.bounds[2] + gap, c.bounds[3] + gap];
-            let outline = canvas::Shape::Polygon(vec![[x, y], [r, y], [r, b], [x, b]], gap);
+            let outline = canvas::Shape::Polygon([[x, y], [r, y], [r, b], [x, b]].into(), gap);
             canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
         }));
         self.show_guides()

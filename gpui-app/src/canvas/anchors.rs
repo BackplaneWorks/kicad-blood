@@ -32,7 +32,7 @@ fn points(item: &Item, class: u16) -> Vec<XY> {
             let turned = |u: f64, v: f64| [c[0] + k * u * w / 2. + s * v * h / 2., c[1] - s * u * w / 2. + k * v * h / 2.];
             [(0., 0.), (-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(u, v)| turned(u, v)).to_vec()
         }
-        Shape::Polygon(v, _) => v.clone(),
+        Shape::Polygon(v, _) => v.to_vec(),
         Shape::Text(..) | Shape::Strokes(..) => vec![],
     }
 }

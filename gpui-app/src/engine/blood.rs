@@ -640,7 +640,7 @@ impl Doc {
                 let boundary = if p.kind == KB_PRIM_CIRCLE {
                     Shape::Circle(a, b[0], w)
                 } else {
-                    let vertices = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
+                    let vertices: std::sync::Arc<[XY]> = slice(&pts, p.first, p.count)?.iter().map(|pt| xy(pt.x, pt.y)).collect();
                     Shape::Polygon(vertices, w)
                 };
                 out.extend(hatch(boundary).into_iter().map(|(shape, color)| (Item { id, layer, color, shape }, p.item)));
@@ -664,7 +664,7 @@ impl Doc {
                     if p.flags & KB_FLAG_FILLED != 0 {
                         // Filled as far as the line between its ends, which has no line of its own.
                         if let Some((v, _)) = look::outline(&shape) {
-                            emit(Shape::Polygon(v, 0.));
+                            emit(Shape::Polygon(v.into(), 0.));
                         }
                         edges.clear();
                         edges.extend((edge > 0.).then_some(shape));
@@ -703,7 +703,7 @@ impl Doc {
                         .map(|pt| xy(pt.x, pt.y))
                         .collect();
                     if p.kind == KB_PRIM_POLYGON {
-                        emit(Shape::Polygon(v, stroke))
+                        emit(Shape::Polygon(v.into(), stroke))
                     } else if p.kind == KB_PRIM_BEZIER && v.len() == 4 {
                         let curve: Vec<XY> = (0..=32).map(|i| {
                             let t = f64::from(i) / 32.;
@@ -717,7 +717,7 @@ impl Doc {
                         }).collect();
                         let lines = |w| curve.windows(2).map(|c| Shape::Line(c[0], c[1], w)).collect::<Vec<_>>();
                         if p.flags & KB_FLAG_FILLED != 0 {
-                            emit(Shape::Polygon(curve.clone(), 0.));
+                            emit(Shape::Polygon(curve.clone().into(), 0.));
                             edges = if edge > 0. { lines(edge) } else { vec![] };
                         } else {
                             lines(w).into_iter().for_each(emit);
@@ -725,7 +725,7 @@ impl Doc {
                     } else {
                         let t = self.items[p.item as usize];
                         if v.len() >= 3 && v.first() != v.last() && self.looks.areas.contains(&(t.uuid_hi, t.uuid_lo)) {
-                            emit(Shape::Polygon(v, stroke));
+                            emit(Shape::Polygon(v.into(), stroke));
                             continue;
                         }
                         for pair in v.windows(2) {
