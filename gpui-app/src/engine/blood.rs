@@ -950,6 +950,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Dimension { .. } => "Add dimension",
         Edit::Unfill { .. } => "Unfill zones",
         Edit::BreakTrack { .. } => "Break track",
+        Edit::BreakWires { slice, .. } => if *slice { "Slice wire" } else { "Break wire" },
         Edit::CutCorners { how, .. } => match how {
             Corner::Fillet { .. } => "Fillet",
             Corner::Chamfer { .. } => "Chamfer",
@@ -1449,6 +1450,9 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn wires(&mut self, ids: &[u64]) -> R<Vec<[XY; 2]>> {
+        Ok(self.lines_of(ids)?.into_iter().map(|l| l.1).collect())
+    }
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> R<corner_cuts::Tally> {
         Ok(self.cut_corners(ids, how)?.1)
     }
@@ -1460,6 +1464,9 @@ impl Session for Doc {
     }
     fn figure(&mut self, id: u64) -> R<Option<figures::Drawn>> {
         Doc::figure(self, id)
+    }
+    fn nearest_open(&mut self, ids: &[u64]) -> R<Vec<u64>> {
+        Doc::nearest_open(self, ids)
     }
     fn facing(&mut self, ids: &[u64]) -> R<Vec<u64>> {
         Doc::facing(self, ids)
@@ -1664,7 +1671,7 @@ impl Session for Doc {
             return self.commit_update(actor, update);
         }
         if let Some(mut batch) = self.rewrite(edit)? {
-            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. });
+            batch.join = matches!(edit, Edit::Drag { .. } | Edit::Duplicate { .. } | Edit::Flip { .. } | Edit::BreakWires { .. });
             return self.commit_batch(actor, op_label(edit), batch);
         }
         let deletion;

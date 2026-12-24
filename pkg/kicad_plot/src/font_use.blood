@@ -1,0 +1,108 @@
+/// The outline fonts a schematic asks for, kept with the stroke font so that whatever measures or
+/// draws a text finds the one it is in.
+namespace kicad_plot
+
+/// What a font file says of itself that a PDF repeats.
+struct FontTraits {
+    /// Its styles, whether every letter is as wide, and whether it may be put in a file.
+    bold: bool
+    italic: bool
+    fixed: bool
+    open: bool
+    up: i64
+    down: i64
+    /// Left, bottom, right and top of all letters.
+    box: Vec<i64>
+}
+
+struct FontUse { name: str, font: TextFont, traits: FontTraits }
+
+fn SizedFont.traits(s: SizedFont) -> FontTraits {
+    let (os2, _) = s.f.table("OS/2")
+    let (head, _) = s.f.table("head")
+    let (post, _) = s.f.table("post")
+    let marks = if os2 != 0 { s.f.u16(os2 + 62) } else { 0 }
+    let mac = s.f.u16(head + 44)
+    let may = if os2 != 0 { s.f.u16(os2 + 8) } else { 2 }
+    let (up, down) = s.units_up_down()
+    FontTraits {
+        bold: if os2 != 0 { marks & 32 != 0 } else { mac & 1 != 0 }, italic: if os2 != 0 { marks & 513 != 0 } else { mac & 2 != 0 }
+        fixed: post != 0 && s.f.u32(post + 12) != 0, open: may & 0x200 == 0 && (may & 15 == 0 || may & 8 != 0), up, down
+        box: [s.f.i16(head + 36), s.f.i16(head + 38), s.f.i16(head + 40), s.f.i16(head + 42)]
+    }
+}
+
+/// Opens the fonts that a file asks for.
+pub fn Font.learn(mut f: Font, t: kicad_sexpr.Tree, places: FontPlaces) needs { std.sys.Fs } {
+    let .List(items) = t else { return }
+    if t.head() == "font" && t.find("face").is_some() {
+        let (family, bold, italic) = (t.value("face", 0), has_word(t, "bold"), has_word(t, "italic"))
+        let key = face_key(family, bold, italic)
+        if family == STROKE_NAME || f.asked.lookup(key).is_some() { return }
+        f.asked.insert(key.clone(), 0)
+        if f.book is .None { f.book = open_font_book(places) }
+        let picked: Option<FontPick> = .None
+        if f.book is .Some(b) { picked = b.pick(family, bold, italic) }
+        let .Some(p) = picked else { return }
+        if p.index != 0 { return }
+        let .Some(font) = open_font(p.path, p.slanted, p.thick) else { return }
+        let traits = font.face.traits()
+        f.uses.push(FontUse { name: family.clone(), font: move font, traits })
+        f.asked.insert(key, f.uses.len())
+        if !p.same { f.notes.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+        return
+    }
+    for x in items { if x is .List(_) { f.learn(x, places) } }
+}
+
+priv const STROKE_NAME: str = "KiCad Font"
+
+/// The number of the font named in `(font …)`, 0 for the stroke font, or nothing when it is not read.
+fn Font.face_of(f: Font, t: kicad_sexpr.Tree) -> Option<u64> {
+    let family = t.value("face", 0)
+    if family.is_empty() || family == STROKE_NAME { return .Some(0) }
+    let k = f.asked.lookup(face_key(family, has_word(t, "bold"), has_word(t, "italic"))) ?? 0
+    if k == 0 { .None } else { .Some(k) }
+}
+
+// Text this font cannot lay out leaves a mark, for the caller to hand the file to KiCad.
+fn Font.refuse(mut f: Font, e: Unsupported, text: str) { if f.trouble.is_empty() { f.trouble = "${e.what} for '$text'" } }
+
+fn font_label_of(t: Label) -> FontLabel {
+    FontLabel { at: t.at, angle: t.angle, w: t.w, h: t.h, hjust: t.hjust, vjust: t.vjust, mirror: t.mirror, spacing: 1.0 }
+}
+
+/// StringBoundaryLimits in outline font `face`.
+fn Font.face_limits(mut f: Font, face: u64, text: str, w: i64, h: i64) -> P {
+    f.uses[face - 1].font.limits(text, w, h) catch { e => {
+        f.refuse(e, text)
+        P { x: 0, y: 0 }
+    } }
+}
+
+/// How far a text moves the cursor in outline font `face`.
+fn Font.face_advance(mut f: Font, face: u64, text: str, w: i64, h: i64, lift: i64) -> i64 {
+    let skip = FontRun.new(false)
+    let end = f.uses[face - 1].font.run(text, P { x: 0, y: 0 }, sized_label(w, h), lift, mut skip) catch { e => {
+        f.refuse(e, text)
+        P { x: 0, y: 0 }
+    } }
+    end.x
+}
+
+fn Font.face_box(mut f: Font, t: Label) -> Box {
+    f.uses[t.face - 1].font.text_box(t.text, font_label_of(t), t.italic) catch { e => {
+        f.refuse(e, t.text)
+        Box { x: 0, y: 0, w: 0, h: 0 }
+    } }
+}
+
+fn Font.face_pieces(mut f: Font, t: Label) -> Vec<GlyphPart> {
+    f.uses[t.face - 1].font.pieces(t.text, font_label_of(t)) catch { e => {
+        f.refuse(e, t.text)
+        []
+    } }
+}
+
+/// The distance between the lines of a text of several.
+fn pitch_of(h: i64, face: u64) -> i64 { if face == 0 { near(line_pitch(h)) } else { near(h.to_f64() * 1.68) } }

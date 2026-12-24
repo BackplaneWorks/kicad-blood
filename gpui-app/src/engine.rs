@@ -449,11 +449,13 @@ trait Session {
     fn lines(&mut self) -> Result<Vec<Line>, String>;
     fn spots(&mut self, ids: &[u64], parts: bool) -> Result<Vec<Spot>, String>;
     fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
+    fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String>;
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String>;
     fn net_sizes(&mut self, path: &Path, nets: std::collections::BTreeSet<String>) -> Result<std::collections::HashMap<String, NetSizes>, String>;
     fn undo(&mut self, actor: &str) -> Result<(), String>;
     fn redo(&mut self, actor: &str) -> Result<(), String>;
@@ -938,6 +940,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.mending(ids, how)
     }
+    /// The ends of these wires, buses or drawn lines of a sheet.
+    pub fn wires(&mut self, ids: &[u64]) -> Result<Vec<[XY; 2]>, String> {
+        let _turn = self.turn()?;
+        self.engine.wires(ids)
+    }
     /// Which of these zones can become one.
     pub fn merging(&mut self, ids: &[u64]) -> Result<Merging, String> {
         let _turn = self.turn()?;
@@ -951,6 +958,11 @@ impl Document {
     pub fn figure(&mut self, id: u64) -> Result<Option<Drawn>, String> {
         let _turn = self.turn()?;
         self.engine.figure(id)
+    }
+    /// For each pad, track and via of these, the footprint that its shortest open connection leads to.
+    pub fn nearest_open(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.nearest_open(ids)
     }
     /// The footprints at the other end of the ratsnest from these.
     pub fn facing(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {

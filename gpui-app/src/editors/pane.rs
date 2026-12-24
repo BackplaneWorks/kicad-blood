@@ -748,6 +748,8 @@ pub struct KicadBloodPane {
     /// Where the mouse last was on the canvas, for a note.
     plan_at: XY,
     corners: reshape::Last,
+    /// For Repeat Last Item: what was last drawn on a sheet.
+    last_made: Option<Edit>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -891,6 +893,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Redraw { .. } => "redraw",
         Edit::Unfill { .. } => "unfill",
         Edit::BreakTrack { .. } => "break_track",
+        Edit::BreakWires { .. } => "break_wires",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Convert { .. } => "convert",
@@ -982,6 +985,7 @@ impl KicadBloodPane {
             plan_hand: None,
             plan_at: [0.; 2],
             corners: reshape::Last::default(),
+            last_made: None,
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -1531,18 +1535,22 @@ impl KicadBloodPane {
             return Ok(vec![]);
         }
         let edits = &*self.numbered(edits)?;
-        let sheet = self.sheet()?;
+        let mode = self.mode();
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let (mut changed, mut failed, mut displaced) = (vec![], None, None);
         for edit in edits {
             let (ids, area) = sheet.reach(edit);
             match sheet.doc.apply(edit) {
                 Ok(made) => {
-                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
+                    if matches!(edit, Edit::Dimension { .. } | Edit::Duplicate { .. } | Edit::Paste { .. } | Edit::Arrange { .. } | Edit::BreakTrack { .. } | Edit::BreakWires { .. } | Edit::PutTogether { .. } | Edit::Convert { .. } | Edit::Mend { how: super::tools::Mend::Outset { .. }, .. } | Edit::MergeZones { .. } | Edit::CutZone { .. } | Edit::CopyZone { .. }) {
                         sheet.tools.selection = made.iter().copied().collect();
                     }
                     if matches!(edit, Edit::CutCorners { .. }) {
                         // What could not be cut stays selected too.
                         sheet.tools.selection.extend(made.iter().copied());
+                    }
+                    if mode == EditorMode::Schematic && super::tools::repeated(edit).is_some() {
+                        self.last_made = Some(edit.clone());
                     }
                     let taken = sheet.shared.person_edited(&ids, area);
                     sheet.shared.record(HUMAN_ACTOR_ID, op_name(edit), made.clone());
@@ -1558,7 +1566,6 @@ impl KicadBloodPane {
         if let Some(actor) = displaced {
             self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
         }
-        let mode = self.mode();
         // Even after a failure, show what the document now holds.
         let refreshed = self.refresh(mode);
         failed.map_or(refreshed.map(|_| changed), Err)
@@ -1831,6 +1838,10 @@ impl KicadBloodPane {
             Some((mm, angle)) => format!("{}  {angle:.1}°", ui::format_coord(mm, status.use_mils)),
             None => match sheet.tools.routed() {
                 Some((net, mm)) => format!("{net}  {}  V via, / bend, Enter stop, Esc cancel", ui::format_coord(mm, status.use_mils)),
+                None if sheet.tools.in_line().is_some() => {
+                    let (name, at, of) = sheet.tools.in_line().expect("just looked");
+                    format!("Click to place {name} ({at} of {of}) · Tab skip, Enter or double-click stop, Esc leave the rest")
+                }
                 None if sheet.tools.tuned().is_some() => {
                     let t = sheet.tools.tuned().expect("just looked");
                     let mm = |v| ui::format_coord(v, status.use_mils);
@@ -2581,6 +2592,9 @@ impl KicadBloodPane {
             SelectGroup => self.select_group()?,
             SelectConnection => self.select_connection()?,
             SelectUnconnected => self.select_unconnected()?,
+            RepeatLast => self.repeat_last()?,
+            GrabUnconnected => self.grab_unconnected()?,
+            MoveEach => self.move_each()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -2711,6 +2725,7 @@ impl KicadBloodPane {
             Cancel => tools.cancel(),
             Finish => edits = tools.finish(),
             StepBack => tools.step_back(),
+            Skip => _ = tools.skip(),
             Delete => edits = tools.delete(&mut pick),
             Move => tools.pick_up(false, false, &mut pick),
             Drag => tools.pick_up(true, false, &mut pick),
@@ -2732,6 +2747,9 @@ impl KicadBloodPane {
                 tools.guide(cursor, &mut pick);
             }
             Via => tools.via(cursor, &mut pick),
+            // While a track is drawn the key puts a via and goes on, as in KiCad.
+            LayerToggle if tools.routing() => tools.via(cursor, &mut pick),
+            LayerToggle => tools.layer = if tools.layer == FRONT { BACK } else { FRONT }.into(),
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
@@ -3717,11 +3735,16 @@ fn palette(id: &str) -> Option<Entry> {
         "plan.plane" => Command::PlanPlane,
         "file.page_settings" => return Some(PageSettings),
         "select.unconnected" => Command::SelectUnconnected,
+        "edit.repeat" => Command::RepeatLast,
+        "select.grab" => Command::GrabUnconnected,
+        "tool.move_each" => Command::MoveEach,
+        "layer.toggle" => Command::LayerToggle,
         "board.drill_origin" => return Some(Entry::Origin(origins::Origin::Drill, false)),
         "board.drill_origin_reset" => return Some(Entry::Origin(origins::Origin::Drill, true)),
         "board.grid_origin" => return Some(Entry::Origin(origins::Origin::Grid, false)),
         "board.grid_origin_reset" => return Some(Entry::Origin(origins::Origin::Grid, true)),
         "route.break" => return Some(Reshape(reshape::Act::Break)),
+        "wire.slice" => return Some(Reshape(reshape::Act::Slice)),
         "shape.to_polygon" => return Some(Reshape(reshape::Act::Convert(reshape::To::Polygon))),
         "shape.to_outline" => return Some(Reshape(reshape::Act::Convert(reshape::To::Outline))),
         "shape.to_zone" => return Some(Reshape(reshape::Act::Convert(reshape::To::Zone))),

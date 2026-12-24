@@ -100,9 +100,6 @@ def main():
     count = {}
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool:
         for (board, options), (state, what) in zip(jobs, pool.map(lambda j: compare(cli, *j), jobs)):
-            # These draw in fonts that KiCad reads and we only have as stored letters.
-            if state == 'FAIL' and not boards and 'tinytapeout-demo' in board and 'Silkscreen' in what:
-                state = 'KNOWN'
             if state == 'DECLINED' and not boards:
                 state = 'FAIL'
             count[state] = count.get(state, 0) + 1

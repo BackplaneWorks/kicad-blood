@@ -5,6 +5,8 @@ use crate::editors::tools::{Corner, Form, Keepout, Mend, Together, ZoneSpec};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Break,
+    /// Wires only: the halves are no longer joined.
+    Slice,
     Corner(Corner),
     Together(Together),
     Convert(To),
@@ -58,6 +60,12 @@ pub fn asks(corner: Corner) -> &'static str {
 
 impl KicadBloodPane {
     pub(super) fn reshape(&mut self, act: Act) -> Result<(), String> {
+        if self.mode() == EditorMode::Schematic && matches!(act, Act::Break | Act::Slice) {
+            return self.part_wires(act == Act::Slice);
+        }
+        if act == Act::Slice {
+            return Err("Only wires of a schematic can be sliced".into());
+        }
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
@@ -73,7 +81,7 @@ impl KicadBloodPane {
             return Err(if matches!(act, Act::Together(_)) { "Select two or more outlines, rectangles or circles first" } else if matches!(act, Act::Convert(_)) { "Select what to convert first" } else { "Select the lines or tracks first" }.into());
         }
         match act {
-            Act::Keep => {}
+            Act::Keep | Act::Slice => {}
             Act::Break => return self.break_track(),
             Act::Mend(how) => {
                 let mm = match how {
@@ -213,6 +221,39 @@ impl KicadBloodPane {
             said += &format!(". {} could not be: too short, or something else is joined there", tally.failed);
         }
         self.message = Some(said);
+        Ok(())
+    }
+    /// The selected wires, or the one under the cursor, come apart where the next click is.
+    fn part_wires(&mut self, slice: bool) -> Result<(), String> {
+        let (sheet, filter) = self.picked()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        let ids = tools.chosen(&mut pick);
+        if ids.is_empty() {
+            return Err("Select a wire, or point at it where it is to come apart".into());
+        }
+        let wires = sheet.doc.wires(&ids)?;
+        let [a, b] = wires[0];
+        let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+        let at = sheet.view.cursor.map_or(middle, |c| sheet.view.snap(c));
+        sheet.tools.part(ids, wires, at, slice);
+        self.message = Some(format!("Click where the {} go. Esc leaves the wire whole", if slice { "loose end is to" } else { "ends are to" }));
+        Ok(())
+    }
+    /// What was last drawn on a sheet again, 100 mil further down. A symbol follows the cursor.
+    pub(super) fn repeat_last(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err("This repeats what was drawn on a schematic".into());
+        }
+        let last = self.last_made.clone().ok_or("Nothing has been drawn yet")?;
+        let edit = crate::editors::tools::repeated(&last).ok_or("This cannot be repeated")?;
+        let sheet = self.sheet()?;
+        if let Edit::PlaceSymbol { lib_id, angle, .. } = edit {
+            sheet.tools.set_mode(Mode::PlaceSymbol(lib_id));
+            sheet.tools.angle = angle;
+            return Ok(());
+        }
+        let made = self.apply(&[edit])?;
+        self.sheet()?.tools.selection = made.into_iter().collect();
         Ok(())
     }
     /// The selected track, or the one under the cursor.

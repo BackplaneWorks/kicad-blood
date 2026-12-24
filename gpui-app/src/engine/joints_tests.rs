@@ -96,6 +96,25 @@ fn real_sheets_have_the_dots_the_rule_asks_for() {
     }
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn wires_break_in_two_or_come_loose() {
+    let mut doc = sheet("break", &(wire(1, [50., 50.], [70., 50.]) + &wire(2, [60., 50.], [60., 60.])));
+    let ids = vec![id(&mut doc, 1)];
+    let part = |to: XY, slice: bool| Edit::BreakWires { ids: ids.clone(), at: [60., 50.], to, slice };
+    let lines = |doc: &mut Document| sexpr::parse(&doc.text().unwrap()).unwrap().all("wire").count();
+    // Where the other wire ends, three ends meet now.
+    undone(&mut doc, &part([60., 50.], false), &[[60., 50.]]);
+    undone(&mut doc, &part([60., 45.], false), &[]);
+    undone(&mut doc, &part([55., 50.], true), &[]);
+    doc.apply(&part([55., 50.], true)).unwrap();
+    assert_eq!(lines(&mut doc), 3);
+    for bad in [part([50., 50.], true), Edit::BreakWires { ids: ids.clone(), at: [40., 50.], to: [40., 50.], slice: false }] {
+        assert!(doc.apply(&bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(lines(&mut doc), 3);
+}
+
 /// All of a sheet moved keeps its dots; each wire deleted, or put a grid step aside, comes back.
 #[test]
 #[ignore = "requires KICAD_TEST_SHEETS, sheets separated by colons, and the real Blood library"]

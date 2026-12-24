@@ -56,6 +56,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Mend { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
+        | Edit::BreakWires { ids, .. }
         | Edit::PutTogether { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),
