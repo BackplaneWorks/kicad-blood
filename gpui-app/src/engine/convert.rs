@@ -361,7 +361,6 @@ impl Doc {
                         return Err("Choose a copper layer for the zone".into());
                     }
                     spec.layers.iter().try_for_each(|l| self.known_layer(l))?;
-                    self.named_nets()?;
                     for area in &found {
                         // Its settings first, then the outlines with their arcs.
                         let mut n = board_edits::zone(layer, &[[0., 0.], [1., 0.], [1., 1.]], spec)?;
