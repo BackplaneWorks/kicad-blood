@@ -36,6 +36,73 @@ fn png_length(d: [u8]) -> u64 {
     d.len()
 }
 
+fn le32(d: [u8], i: u64) -> u64 { d[i].to_u64() + d[i + 1].to_u64() * 256 + d[i + 2].to_u64() * 65536 + d[i + 3].to_u64() * 16777216 }
+
+fn push_chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    push_be32(mut out, data.len())
+    let body = std.bytes.Bytes.new()
+    body.push_str(name)
+    body.push_bytes(data)
+    out.push_bytes(body.view_of())
+    push_be32(mut out, std.hash.crc32(body.view_of()).to_u64())
+}
+
+fn push_be32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v / 16777216 % 256).to_u8())
+    out.push_byte((v / 65536 % 256).to_u8())
+    out.push_byte((v / 256 % 256).to_u8())
+    out.push_byte((v % 256).to_u8())
+}
+
+/// A picture as a PNG file: plain BMP pictures are made into one, others are left as they are.
+fn as_png(move d: Vec<u8>) -> Vec<u8> {
+    if d.len() < 54 || d[0] != 'B' || d[1] != 'M' { return d }
+    let w = le32(d, 18)
+    let tall = le32(d, 22)
+    // A negative height means that the first line is the top one.
+    let down = tall >= 2147483648
+    let h = if down { 4294967296 - tall } else { tall }
+    let bits = d[28].to_u64() + d[29].to_u64() * 256
+    let from = le32(d, 10)
+    let head = le32(d, 14)
+    let colors = 14 + head
+    if head < 40 || le32(d, 30) != 0 || bits != 8 && bits != 24 && bits != 32 || w == 0 || h == 0 || w > 32768 || h > 32768 { return d }
+    let line = (w * bits + 31) / 32 * 4
+    if from + line * h > d.len() { return d }
+    let raw = std.bytes.Bytes.new()
+    for y in 0..h {
+        raw.push_byte(0)
+        let row = from + (if down { y } else { h - 1 - y }) * line
+        for x in 0..w {
+            let k = row + x * bits / 8
+            if bits == 8 { k = colors + d[k].to_u64() * 4 }
+            if k + 2 >= d.len() { return d }
+            raw.push_byte(d[k + 2])
+            raw.push_byte(d[k + 1])
+            raw.push_byte(d[k])
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for b in [137u64, 80, 78, 71, 13, 10, 26, 10] { out.push_byte(b.to_u8()) }
+    let size = std.bytes.Bytes.new()
+    push_be32(mut size, w)
+    push_be32(mut size, h)
+    for b in [8u64, 2, 0, 0, 0] { size.push_byte(b.to_u8()) }
+    push_chunk(mut out, "IHDR", size.view_of())
+    // Whole dots per centimetre.
+    let dots = le32(d, 38) / 100
+    if dots > 0 {
+        let far = std.bytes.Bytes.new()
+        push_be32(mut far, dots * 100)
+        push_be32(mut far, le32(d, 42) / 100 * 100)
+        far.push_byte(1)
+        push_chunk(mut out, "pHYs", far.view_of())
+    }
+    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw.view_of()).view_of())
+    push_chunk(mut out, "IEND", [])
+    out.view_of().to_vec()
+}
+
 /// The pixels of a PNG file without interlacing.
 pub fn read_png(d: [u8]) -> Pixels fails { Unsupported } {
     if d.len() < 33 || be32(d, 12) != 0x49484452 { fail Unsupported { what: ODD } }

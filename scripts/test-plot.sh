@@ -43,6 +43,15 @@ if [ -d "$ref" ]; then
     sch+=("$ref/qa/data/eeschema/ground_pin_test_mixed" "$ref/qa/data/downgrade/golden/current/body_styles")
     # Text in outline fonts, whose files a PDF holds.
     sch+=("$ref/demos/cm5_minima/CM5_MINIMA_3")
+    # References between pages, variables in symbol texts and in the title block, tables, sheets that
+    # are not populated, old headers, pages without numbers, and projects KiCad reads in part.
+    for f in issue16836/issue16836 issue18299/issue18299 issue18606/issue18606 issue22286/bugtest issue23840/BusAndVectors \
+        netlists/bus_junctions/bus_junctions netlists/complex_hierarchy/complex_hierarchy netlists/issue24220/issue24220 \
+        netlists/test_global_promotion/test_global_promotion netlists/test_global_promotion_2/test_global_promotion_2 \
+        netlists/video/video test_issue24663_sheet_dnp; do
+        sch+=("$ref/qa/data/eeschema/$f")
+    done
+    sch+=("$ref/demos/simulation/sallen_key/sallen_key" "$ref/demos/simulation/power_supplies/buck_conv/buck_conv")
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "${sch[@]}"
 fi
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only

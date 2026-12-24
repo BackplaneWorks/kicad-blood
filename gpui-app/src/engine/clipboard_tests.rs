@@ -484,3 +484,56 @@ fn a_whole_board_is_copied_and_cut() {
     assert!(doc.text().unwrap() == before);
     println!("result: {copied} items");
 }
+
+/// On KICAD_TEST_BOARD: each table, barcode, target and text box moved, turned and put back.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD and the real Blood library"]
+fn boxes_tables_and_barcodes_move_and_turn() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let before = doc.text().unwrap();
+    let board = sexpr::parse(&before).unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    let mut steps = 0;
+    for n in board.items().iter().filter(|n| matches!(n.key(), "table" | "barcode" | "target" | "gr_text_box")) {
+        let id = doc.find(&identity(n).unwrap().arg(0)).unwrap();
+        doc.apply(&Edit::Move { ids: vec![id], delta: [1.5, -2.25] }).unwrap();
+        doc.apply(&Edit::Rotate { ids: vec![id], center: [100., 80.], degrees: 90. }).unwrap();
+        steps += 2;
+        doc.apply(&Edit::Flip { ids: vec![id], center: [100., 80.], mirror: Default::default() }).unwrap();
+        steps += 1;
+        if n.key() == "table" || n.key() == "gr_text_box" {
+            doc.apply(&Edit::Rotate { ids: vec![id], center: [100., 80.], degrees: 30. }).unwrap();
+            steps += 1;
+        }
+        *seen.entry(n.key().to_owned()).or_insert(0) += 1;
+    }
+    println!("result: {seen:?}");
+    if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
+        std::fs::write(out, doc.text().unwrap()).unwrap();
+    }
+    for _ in 0..steps { doc.undo().unwrap(); }
+    assert!(doc.text().unwrap() == before);
+}
+
+/// Leaves only the text boxes, tables, barcodes and targets of KICAD_TEST_BOARD, and flips them:
+/// KICAD_TEST_OUT-a.kicad_pcb and -b.kicad_pcb, to be compared with a flip in KiCad.
+#[test]
+#[ignore = "requires KICAD_TEST_BOARD, KICAD_TEST_OUT and the real Blood library"]
+fn plates_flip_alone() {
+    let mut doc = Document::open(&PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap())).unwrap();
+    let out = std::env::var("KICAD_TEST_OUT").unwrap();
+    let board = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let (mut keep, mut gone) = (vec![], vec![]);
+    for n in board.items() {
+        let Some(id) = identity(n).and_then(|i| doc.find(&i.arg(0)).ok()) else { continue };
+        if matches!(n.key(), "table" | "barcode" | "target" | "gr_text_box") { keep.push(id) } else { gone.push(id) }
+    }
+    if !gone.is_empty() { doc.apply(&Edit::Delete { ids: gone }).unwrap(); }
+    if let Ok(turn) = std::env::var("KICAD_TEST_TURN") {
+        doc.apply(&Edit::Rotate { ids: keep.clone(), center: [100., 80.], degrees: turn.parse().unwrap() }).unwrap();
+    }
+    std::fs::write(format!("{out}-a.kicad_pcb"), doc.text().unwrap()).unwrap();
+    doc.apply(&Edit::Flip { ids: keep.clone(), center: [100., 80.], mirror: Default::default() }).unwrap();
+    std::fs::write(format!("{out}-b.kicad_pcb"), doc.text().unwrap()).unwrap();
+    println!("result: {}", keep.len());
+}
