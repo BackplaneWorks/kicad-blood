@@ -81,4 +81,7 @@ if python3 -c 'import fontTools' 2> /dev/null && [ -f /usr/share/fonts/truetype/
         python3 "$ROOT/test/parity/font_folder.py" "$seen/some" "$([ $tongue = de_DE ] && echo 4 || echo 0)"
         FONTCONFIG_FILE="$seen/some.conf" LC_ALL=$tongue.UTF-8 python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
     done
+    # Fonts without programs of their own, which FreeType fits by itself.
+    python3 "$ROOT/test/parity/font_folder.py" "$seen/some" bare
+    FONTCONFIG_FILE="$seen/some.conf" python3 "$ROOT/test/parity/plot_diff.py" "$bin" sch-svg sch-pdf "$ref/demos/cm5_minima/CM5_MINIMA_3"
 fi

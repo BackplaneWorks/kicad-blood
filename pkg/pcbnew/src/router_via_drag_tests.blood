@@ -879,3 +879,52 @@ test "shove pair clearance distinguishes a microvia from a through via" {
     assert !lanes_clear_kinds(mut state.board,state.index,a,z,0,300000,350000,.Micro,.Through)
     assert !lanes_clear_kinds(mut state.board,state.index,z,a,0,350000,300000,.Through,.Micro)
 }
+
+test "stack leads push a via at a shared landing and at a bridge tap" {
+    let lead = r#"(segment (start 1 1) (end 1 -3) (width 0.2) (layer "In1.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000006"))"#
+    let blocker = r#"(via (at 3 -1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "10000000-0000-4000-8000-000000000007"))"#
+    let shared = generated_column().replace("(generated","$lead $blocker (generated")
+    let tap = lead.replace("(start 1 1)","(start 1.5 1)").replace("(end 1 -3)","(end 1.5 -3)")
+    let other = blocker.replace("(at 3 -1)","(at 3.5 -1)")
+    for src in [shared,staggered_column("$tap $other")] {
+        for locked in [false,true] {
+            let text = if locked { src.replace("(via (at","(via (locked yes) (at") } else { src.clone() }
+            let b = pcbnew.board.parse(text)?
+            let snap = snapshot(move b)
+            for seed in 0..2u64 {
+                let p = Point { x:snap.board.items[seed].at.x+4000000,y:1000000 }
+                let .Some(walk) = preview_stack_drag(mut snap,seed,p,"","") else { assert false; return }
+                assert walk.tracks.changed.len() > 1
+                let .Some(plan) = preview_stack_shove(mut snap,seed,p,"","") else { assert false; return }
+                assert snap.configured[0].index.moving.is_empty()
+                assert plan.tracks.removed.len() == 1
+                if locked {
+                    assert plan.tracks.changed.len() == walk.tracks.changed.len()
+                    assert plan.companions.len() == walk.companions.len()
+                    continue
+                }
+                assert plan.tracks.changed.len() == 1
+                assert plan.companions.len() == walk.companions.len()+1
+                let ids: Vec<str> = ["20000000-0000-4000-8000-000000000001"]
+                let reg = pcbnew.coedit.LeaseRegistry.new()
+                let .Some(delta) = via_drag_delta(snap,plan,"bot",0,ids,reg) else { assert false; return }
+                let doc = kicad_doc.open(text)?
+                assert commit_route(mut doc.doc,[],delta,0) == "OK"
+                let after = pcbnew.board.parse(kicad_doc.render(doc)?)?
+                assert after.items[seed].at == plane(p)
+                let route = plan.tracks.changed[0]
+                let foreign = false
+                for item in after.items {
+                    if item.uuid == "10000000-0000-4000-8000-000000000007" {
+                        assert pcbnew.geom.point_seg(item.at,plane(route.a),plane(route.b)).d >= 160000000000.0
+                        foreign = true
+                    }
+                }
+                assert foreign
+                assert after.vias.len() == 3
+                assert kicad_doc.undo(mut doc.doc,"bot")
+                assert kicad_doc.render(doc)? == src
+            }
+        }
+    }
+}

@@ -362,8 +362,8 @@ priv fn preview_member(mut snap: Snapshot,seed: u64,cursor: Point,project: str,r
 
 // Keep the generated bridge intact. Move a straight lead's junction
 // with it only when exactly one end lies on the bridge centreline.
-priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,mut changes: LineChanges) -> Option<pcbnew.coedit.ItemDelta> {
-    let it = state.board.items[i].clone()
+priv fn bridge_taps(state: RuleBoard,i: u64,changes: LineChanges) -> Option<Vec<(u64,Point)>> {
+    let it = state.board.items[i]
     let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
     if !valid_trace(trace) || it.locked || it.uuid.is_empty() || !it.mask_margin.is_none() { return .None }
     let old = Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace }
@@ -392,6 +392,14 @@ priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,mut changes: LineC
             }
         }
     }
+    .Some(move taps)
+}
+
+priv fn bridge_edit(mut state: RuleBoard,i: u64,offset: Point,mut changes: LineChanges) -> Option<pcbnew.coedit.ItemDelta> {
+    let it = state.board.items[i].clone()
+    let trace = Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU }
+    let old = Segment { a:Point { x:it.at.x,y:it.at.y },b:Point { x:it.end.x,y:it.end.y },trace }
+    let .Some(taps) = bridge_taps(state,i,changes) else { return .None }
     let next = Segment { a:shift(offset,it.at.x,it.at.y),b:shift(offset,it.end.x,it.end.y),trace }
     if !valid_point(next.a) || !valid_point(next.b) || next.a == next.b { return .None }
     let .Some(hits) = query_blockers_for(mut state.board,state.index,next,false,i) else { return .None }
@@ -517,7 +525,59 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
         owner = g.stack_item
     }
     let plain = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,moving)
-    if !shove || plain.is_some() || net == 0 { return move plain }
+    if !shove || net == 0 { return move plain }
+    let limit = if plain is .Some(plan) { plan.tracks.changed.len() } else { std.u64.MAX }
+    if limit > 1 {
+        let direct = push_stack(mut snap,seed,cursor,project,rules,moving,bridges,owner,limit)
+        if direct.is_some() { return move direct }
+    }
+    if plain.is_some() { return move plain }
+    push_stack(mut snap,seed,cursor,project,rules,moving,bridges,owner,0)
+}
+
+// Build direct paths for the displacement search only. Once blockers
+// move, stack_plan rechecks each landing, bridge and routed lead.
+priv fn stack_leads(mut state: RuleBoard,heads: Vec<(Segment,u64)>,offset: Point,
+                    limit: u64) -> Option<RequestLeads> {
+    let changes = LineChanges {}
+    let result = RequestLeads {}
+    for h in heads {
+        let i = h.1
+        let origin = state.board.items[i].at
+        let taps: Vec<(u64,Point)> = []
+        let spokes: Vec<u64> = []
+        if h.0.a == h.0.b {
+            let .Some(ids) = via_spokes(state,i) else { return .None }
+            spokes = move ids
+            for id in spokes { taps.push((id,Point { x:origin.x,y:origin.y })) }
+        } else {
+            let .Some(found) = bridge_taps(state,i,changes) else { return .None }
+            taps = move found
+        }
+        for (id,p) in taps {
+            let target = shift(offset,p.x,p.y)
+            let first = changes.changed.len()
+            if h.0.a != h.0.b { spokes = [id] }
+            if changes.removed.contains(state.board.items[id].uuid) ||
+                !drag_lead(mut state,i,id,p,target,spokes,mut changes,true) { return .None }
+            if changes.changed.len() >= limit { return .None }
+            result.hidden.push(id)
+            for j in first..changes.changed.len() { result.legs.push((changes.changed[j],id)) }
+        }
+    }
+    if result.legs.is_empty() { return .None }
+    .Some(move result)
+}
+
+priv struct RequestLeads {
+    legs: Vec<(Segment,u64)> = [],
+    hidden: Vec<u64> = [],
+}
+
+priv fn push_stack(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules: str,
+                   moving: Vec<u64>,bridges: Vec<u64>,owner: u64,limit: u64) -> Option<ViaDrag> {
+    let start = snap.board.items[seed].at
+    let net = snap.board.items[seed].net
     let offset = Point { x:cursor.x-start.x,y:cursor.y-start.y }
     let heads: Vec<(Segment,u64)> = []
     for i in moving {
@@ -539,7 +599,7 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
         via_kind:"micro",copper:0,edge:0,hole:0,cached_pours:.Some(false) }
     if q.drill <= 0 || !prepare_snapshot(mut snap,q) { return .None }
     snap.configured[0].index.moving = moving.clone()
-    let request = stack_world(mut snap.configured[0],q,heads)
+    let request = stack_world(mut snap.configured[0],q,heads,offset,limit)
     snap.configured[0].index.moving.clear()
     let .Some(r) = request else { return .None }
     let .Some(change) = displaced(r) else { return .None }
@@ -551,6 +611,7 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
     snap.configured[0].index.moving.clear()
     let .Some(drills) = checked else { return .None }
     let .Some(plan) = stack_plan(mut snap,seed,cursor,project,rules,moving,bridges,owner,hidden) else { return .None }
+    if limit > 0 && plan.tracks.changed.len() >= limit { return .None }
     if !stack_clear(mut snap.configured[0],heads,plan.tracks.changed,change.added,drills) { return .None }
     // Generator bounds and membership cover only the original stack.
     for edit in foreign { plan.companions.push(edit.clone()) }
@@ -558,8 +619,14 @@ priv fn stack_preview(mut snap: Snapshot,seed: u64,cursor: Point,project: str,ru
     .Some(move plan)
 }
 
-priv fn stack_world(mut state: RuleBoard,q: BoardQuery,heads: Vec<(Segment,u64)>) -> Option<Request> {
-    shove_fanout(mut state.board,state.index,q,heads)
+priv fn stack_world(mut state: RuleBoard,q: BoardQuery,heads: Vec<(Segment,u64)>,
+                    offset: Point,limit: u64) -> Option<Request> {
+    if limit == 0 { return shove_fanout(mut state.board,state.index,q,heads) }
+    let .Some(leads) = stack_leads(mut state,heads,offset,limit) else { return .None }
+    for id in leads.hidden { state.index.moving.push(id) }
+    let path = heads.clone()
+    for leg in leads.legs { path.push(leg) }
+    shove_fanout(mut state.board,state.index,q,path)
 }
 
 priv fn stack_clear(mut state: RuleBoard,heads: Vec<(Segment,u64)>,leads: Vec<Segment>,
