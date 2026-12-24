@@ -40,6 +40,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 1 { return 2 }
+        if args.len() == 2 && args[1] == "stream" { return drc_probe.dirty.stream(args[0]) }
         if args.len() == 3 && args[2] == "profile" { return drc_probe.dirty.compare(args[0], args[1], true) }
         if args.len() == 3 && args[2] == "splice" { return drc_probe.dirty.splice(args[0], args[1]) }
         if args.len() == 2 { return drc_probe.dirty.compare(args[0], args[1], false) }
@@ -275,4 +276,30 @@ pub fn splice(path: str, count: str) -> u8 needs { std.sys.Host, std.tasks.Tasks
     out.push_str("#delete $n add $n differences $errors\n")
     std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
     if errors == 0 { 0 } else { 1 }
+}
+
+/// PROBE BOARD stream checks a cold snapshot, repeated stream and a
+/// changed scope against fresh dispatch. Durations include input reads.
+pub fn stream(path: str) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let cache = pcbnew.drc.DrcCache.new()
+    let op = "StreamIncrementalDrc"
+    let text = std.sys.Fs.read_text(path) ?? return 4
+    let out = std.bytes.Bytes.new()
+    for extra in ["", ",\"dirty_bbox_nm\":{\"min_x\":0,\"min_y\":0,\"max_x\":1000000,\"max_y\":1000000}"] {
+        let input = "{\"path\":${std.json.encode(path)}$extra}"
+        let start = std.sys.Clock.now()
+        let first = pcbnew.drc.dispatch_cached(mut cache, op, input) catch { std.json.Bad { .. } => { return 4 } }
+        let middle = std.sys.Clock.now()
+        let again = pcbnew.drc.dispatch_cached(mut cache, op, input) catch { std.json.Bad { .. } => { return 4 } }
+        let end = std.sys.Clock.now()
+        let options = std.json.Value.parse(input) catch { std.json.Bad { .. } => { return 4 } }
+        let live_start = std.sys.Clock.now()
+        let live = pcbnew.drc.dispatch_live(mut cache, op, options, text)
+        let live_end = std.sys.Clock.now()
+        let fresh = pcbnew.drc.dispatch(op, input) catch { std.json.Bad { .. } => { return 4 } }
+        if first != live || first != again || first != fresh || !(first ?? "").starts_with("{\"ok\":true") { return 1 }
+        out.push_str("#stream first_ns ${middle - start} repeat_ns ${end - middle} live_ns ${live_end - live_start} preparations ${cache.preparations} state_hits ${cache.state_hits} report_hits ${cache.report_hits}\n")
+    }
+    std.sys.Stdio.write_out(out.to_str() ?? "") catch { std.sys.IoError { .. } => { return 3 } }
+    if cache.preparations == 1 && cache.state_hits == 5 && cache.report_hits == 4 { 0 } else { 1 }
 }
