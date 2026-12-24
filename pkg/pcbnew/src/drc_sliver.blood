@@ -96,6 +96,75 @@ priv fn hidden_tip(s: State, b: pcbnew.board.Board, i: u64, layer: u64, p: pcbne
     false
 }
 
+priv fn find_tips(b: pcbnew.board.Board, i: u64, q: pcbnew.geom.Prim, mut candidates: Vec<pcbnew.geom.P>) {
+    let it = b.items[i]
+    candidates.clear()
+    tips(b.geo.pts[q.first..q.first + q.len], mut candidates)
+    if it.kind == .Zone && !candidates.is_empty() {
+        let outer = outer_contour(b.geo.pts[q.first..q.first + q.len])
+        if outer.len() != q.len {
+            candidates.clear()
+            tips(outer, mut candidates)
+        }
+    }
+    if !candidates.is_empty() {
+        // Resolve self-intersections and pre-v6 stroked fills
+        // only on rings with a possible acute corner.
+        let path: Vec<pcbnew.polygon.Point> = []
+        for t in q.first..q.first + q.len {
+            let v = b.geo.pts[t]
+            path.push(pcbnew.polygon.point(v.x, v.y))
+        }
+        let radius = if it.kind == .Zone && b.zones[it.sub].stroked_fill { b.zones[it.sub].min_thickness / 2 } else { 0 }
+        let paths = pcbnew.polygon.offset([move path], radius, 12)
+        candidates.clear()
+        for ring in paths {
+            let contour: Vec<pcbnew.geom.P> = []
+            let area = 0.0
+            for v in ring {
+                let h = pcbnew.geom.pt(v.x, v.y)
+                if contour.len() > 1 { area += sliver_turn(contour[0], contour[contour.len() - 1], h) }
+                contour.push(h)
+            }
+            if area > 0.0 { tips(contour, mut candidates) }
+        }
+    }
+}
+
+// Fill order is a lookup hint only. Check all inputs to find_tips, even
+// when UUIDs survive a refill or item indices shift after an insertion.
+priv fn same_fill(b: pcbnew.board.Board, f: Slot, old: pcbnew.board.Board, g: Slot) -> bool {
+    let a = b.geo.prims[f.span.first]
+    let z = old.geo.prims[g.span.first]
+    if a.len != z.len || a.closed != z.closed || a.fill != z.fill || a.r != z.r { return false }
+    let x = b.zones[b.items[f.item].sub]
+    let y = old.zones[old.items[g.item].sub]
+    if x.stroked_fill != y.stroked_fill || x.min_thickness != y.min_thickness { return false }
+    for k in 0..a.len {
+        if b.geo.pts[a.first + k] != old.geo.pts[z.first + k] { return false }
+    }
+    true
+}
+
+priv fn index_tips(s: State, b: pcbnew.board.Board, prev: [Slot], cache: [Vec<pcbnew.geom.P>], old: pcbnew.board.Board) -> Vec<Vec<pcbnew.geom.P>> needs { std.tasks.Tasks } {
+    if s.fills.is_empty() || severity(b, "copper_sliver") == "ignore" { return [] }
+    let ids: Vec<u64> = []
+    for i in 0..s.fills.len() { ids.push(i) }
+    std.tasks.par_map_dynamic(ids, 1, |i: u64| -> Vec<pcbnew.geom.P> {
+        let f = s.fills[i]
+        let q = b.geo.prims[f.span.first]
+        let out: Vec<pcbnew.geom.P> = []
+        if q.closed && q.fill && q.len > 5 && q.r == 0 {
+            if i < cache.len() && same_fill(b, f, old, prev[i]) {
+                for p in cache[i] { out.push(p) }
+            } else {
+                find_tips(b, f.item, q, mut out)
+            }
+        }
+        out
+    })
+}
+
 priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u64]) {
     if severity(b, "copper_sliver") == "ignore" { return }
     let candidates: Vec<pcbnew.geom.P> = []
@@ -110,35 +179,11 @@ priv fn slivers(mut log: Vec<Violation>, s: State, b: pcbnew.board.Board, on: [u
                 let q = b.geo.prims[k]
                 if !q.closed || !q.fill || q.len <= 5 || q.r != 0 { continue }
                 candidates.clear()
-                tips(b.geo.pts[q.first..q.first + q.len], mut candidates)
-                if it.kind == .Zone && !candidates.is_empty() {
-                    let outer = outer_contour(b.geo.pts[q.first..q.first + q.len])
-                    if outer.len() != q.len {
-                        candidates.clear()
-                        tips(outer, mut candidates)
-                    }
-                }
-                if !candidates.is_empty() {
-                    // Resolve self-intersections and pre-v6 stroked fills
-                    // only on rings with a possible acute corner.
-                    let path: Vec<pcbnew.polygon.Point> = []
-                    for t in q.first..q.first + q.len {
-                        let v = b.geo.pts[t]
-                        path.push(pcbnew.polygon.point(v.x, v.y))
-                    }
-                    let radius = if it.kind == .Zone && b.zones[it.sub].stroked_fill { b.zones[it.sub].min_thickness / 2 } else { 0 }
-                    let paths = pcbnew.polygon.offset([move path], radius, 12)
-                    candidates.clear()
-                    for ring in paths {
-                        let contour: Vec<pcbnew.geom.P> = []
-                        let area = 0.0
-                        for v in ring {
-                            let h = pcbnew.geom.pt(v.x, v.y)
-                            if contour.len() > 1 { area += sliver_turn(contour[0], contour[contour.len() - 1], h) }
-                            contour.push(h)
-                        }
-                        if area > 0.0 { tips(contour, mut candidates) }
-                    }
+                let id = s.fill_index.get(k) ?? NONE
+                if it.kind == .Zone && id < s.fill_tips.len() {
+                    for p in s.fill_tips[id] { candidates.push(p) }
+                } else {
+                    find_tips(b, i, q, mut candidates)
                 }
                 for p in candidates {
                     for l in 0..b.copper {

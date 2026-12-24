@@ -1,0 +1,135 @@
+namespace pcbnew.assembly
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "compose_pose translation yaw and flip" {
+    let parent = Pose { pos: vec3(10.0, 20.0, 5.0), rot: vec3(0.0, 0.0, 90.0) }
+    let child = Pose { pos: vec3(4.0, 0.0, 2.0), rot: vec3(180.0, 0.0, 0.0) }
+    let out = compose_pose(parent, child)
+    // Rotating (4, 0, 2) by +90 deg around Z gives (0, 4, 2) -> world pos (10, 24, 7)
+    assert(approx(out.pos.x, 10.0, 1e-6))
+    assert(approx(out.pos.y, 24.0, 1e-6))
+    assert(approx(out.pos.z, 7.0, 1e-6))
+    // Local +Z under flip+yaw should map to world -Z
+    let ez = rotate_vec(vec3(0.0, 0.0, 1.0), out.rot)
+    assert(approx(ez.z, -1.0, 1e-6))
+}
+
+test "resolve_mates mezzanine standoff yaw flip and alignment" {
+    let carrier = Instance {
+        id: "carrier",
+        fixed: true,
+        pose: Pose { pos: vec3(0.0, 0.0, 0.0), rot: vec3(0.0, 0.0, 0.0) },
+        bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(80.0, 60.0, 1.6) }
+    }
+    let mezz = Instance {
+        id: "mezz",
+        fixed: false,
+        pose: Pose {},
+        bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(40.0, 30.0, 1.6) }
+    }
+    let mate = Mate {
+        id: "m1",
+        fixed_instance: "carrier",
+        moving_instance: "mezz",
+        fixed_anchor: vec3(25.0, 15.0, 1.6),
+        moving_anchor: vec3(5.0, 5.0, 0.0),
+        standoff_mm: 10.0,
+        yaw_deg: 90.0,
+        flip: false,
+        from_pin: "J1.1",
+        to_pin: "J2.1"
+    }
+    let m = Manifest { instances: [move carrier, move mezz], mates: [move mate], links: [] }
+    let res = resolve_mates(m)
+    assert(res.error.is_empty())
+    assert(res.solved_count == 1)
+    assert(res.unresolved_mates.is_empty())
+    // Check alignment is exact after solving
+    let al = check_alignment(res.manifest, 0.001)
+    assert(al.len() == 1)
+    assert(al[0].aligned)
+    assert(approx(al[0].lateral_error_mm, 0.0, 1e-6))
+    assert(approx(al[0].z_gap_mm, 0.0, 1e-6))
+    // Mezzanine z is 1.6 + 10.0 = 11.6 mm -> 10 mm gap above carrier top (1.6 mm), so 0 collisions at 1 mm clearance
+    let cols = check_collisions(res.manifest, 1.0)
+    assert(cols.is_empty())
+}
+
+test "resolve_mates detects cycle as unresolved" {
+    let a = Instance { id: "a", fixed: false }
+    let b = Instance { id: "b", fixed: false }
+    let m1 = Mate { id: "m1", fixed_instance: "a", moving_instance: "b" }
+    let m2 = Mate { id: "m2", fixed_instance: "b", moving_instance: "a" }
+    let res = resolve_mates(Manifest { instances: [move a, move b], mates: [move m1, move m2], links: [] })
+    assert(!res.error.is_empty())
+    assert(res.unresolved_mates.len() == 2)
+}
+
+test "check_collisions detects penetrating vs separated 3D boxes" {
+    let a = Instance {
+        id: "a",
+        pose: Pose { pos: vec3(0.0, 0.0, 0.0), rot: vec3(0.0, 0.0, 0.0) },
+        bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 2.0) }
+    }
+    let b = Instance {
+        id: "b",
+        pose: Pose { pos: vec3(8.0, 0.0, 0.0), rot: vec3(0.0, 0.0, 0.0) },
+        bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 2.0) }
+    }
+    let c = Instance {
+        id: "c",
+        pose: Pose { pos: vec3(0.0, 0.0, 5.0), rot: vec3(0.0, 0.0, 0.0) },
+        bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 2.0) }
+    }
+    let m = Manifest { instances: [move a, move b, move c], mates: [], links: [] }
+    let hits = check_collisions(m, 0.0)
+    assert(hits.len() == 1)
+    assert(hits[0].first_instance == "a" && hits[0].second_instance == "b")
+    assert(approx(hits[0].clearance_mm, -2.0, 1e-6))
+    // With 4.0 mm minimum clearance, (a,c) and (b,c) (gap 3.0 mm) also violate
+    let wide = check_collisions(m, 4.0)
+    assert(wide.len() == 3)
+}
+
+test "sync_electrical unifies cross-board nets and flags name conflicts" {
+    let l1 = ElectricalLink {
+        from_instance: "carrier", from_ref: "J1", from_pin: "1", from_net: "GND",
+        to_instance: "mezz", to_ref: "J2", to_pin: "1", to_net: "GND"
+    }
+    let l2 = ElectricalLink {
+        from_instance: "carrier", from_ref: "J1", from_pin: "2", from_net: "3V3",
+        to_instance: "mezz", to_ref: "J2", to_pin: "2", to_net: "VCC_3V3"
+    }
+    let sync = sync_electrical(Manifest { instances: [], mates: [], links: [move l1, move l2] })
+    assert(sync.link_count == 2)
+    assert(sync.nets.len() == 2)
+    assert(sync.conflicts.len() == 1)
+    assert(sync.nets[0].name == "3V3" && sync.nets[0].conflict)
+    assert(sync.nets[1].name == "GND" && !sync.nets[1].conflict)
+}
+
+test "assembly json dispatch covers all 5 ops" {
+    let m = Manifest {
+        instances: [
+            Instance { id: "a", fixed: true, bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 1.6) } },
+            Instance { id: "b", fixed: false, bounds: Box3 { min: vec3(0.0, 0.0, 0.0), max: vec3(10.0, 10.0, 1.6) } }
+        ],
+        mates: [Mate { id: "m1", fixed_instance: "a", moving_instance: "b", standoff_mm: 5.0 }],
+        links: []
+    }
+    let r1 = dispatch("assembly.resolve_mates", std.json.encode(m))?
+    assert(r1.is_some())
+    let r2 = dispatch("assembly.check_collisions", "{\"manifest\":${std.json.encode(m)},\"min_clearance_mm\":0.0}")?
+    assert(r2.is_some())
+    let r3 = dispatch("assembly.check_alignment", "{\"manifest\":${std.json.encode(m)},\"tol_mm\":0.05}")?
+    assert(r3.is_some())
+    let r4 = dispatch("assembly.sync_electrical", std.json.encode(m))?
+    assert(r4.is_some())
+    let r5 = dispatch("assembly.compose_pose", "{\"parent\":{\"pos\":{\"x\":1.0,\"y\":0.0,\"z\":0.0},\"rot\":{\"x\":0.0,\"y\":0.0,\"z\":0.0}},\"child\":{\"pos\":{\"x\":2.0,\"y\":0.0,\"z\":0.0},\"rot\":{\"x\":0.0,\"y\":0.0,\"z\":0.0}}}")?
+    assert(r5.is_some())
+    let r6 = dispatch("assembly.unknown", "{}")?
+    assert(r6.is_none())
+}

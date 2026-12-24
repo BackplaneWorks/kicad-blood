@@ -40,6 +40,8 @@ pub struct State {
     /// Zone fill polygons per copper layer; ids point into `fills`.
     pub pours: Vec<pcbnew.boxes.Tree>
     fills: Vec<Slot>
+    fill_index: Map<u64, u64>
+    fill_tips: Vec<Vec<pcbnew.geom.P>>
     /// Layers on which a pad or via has its copper.
     pub flash: Vec<u64>
     pour_limits: Vec<pcbnew.outline.Area>
@@ -142,6 +144,19 @@ priv fn bare_hole(b: pcbnew.board.Board, i: u64) -> bool {
 
 pub fn prepare(mut b: pcbnew.board.Board, project: str, dru: str) -> State needs { std.tasks.Tasks } {
     let s = geometry_state(mut b, project, dru)
+    s.fill_tips = index_tips(s, b, [], [], b)
+    finish_state(move s, b)
+}
+
+/// Prepare an edited board while retaining normalized corners of unchanged
+/// fills. Copper visibility and rules always use the new board.
+pub fn prepare_reusing(mut b: pcbnew.board.Board, project: str, dru: str, prior: State, before: pcbnew.board.Board) -> State needs { std.tasks.Tasks } {
+    let s = geometry_state(mut b, project, dru)
+    s.fill_tips = index_tips(s, b, prior.fills, prior.fill_tips, before)
+    finish_state(move s, b)
+}
+
+priv fn finish_state(move s: State, b: pcbnew.board.Board) -> State needs { std.tasks.Tasks } {
     link(mut s, b)
     settle_flash(mut s, b)
     roots(mut s, b)
@@ -152,7 +167,7 @@ priv fn geometry_state(mut b: pcbnew.board.Board, project: str, dru: str) -> Sta
     let rules = pcbnew.rules.prepare(mut b, project, dru)
     let nothing: Vec<pcbnew.boxes.Entry> = []
     let s = State {
-        rules: move rules, pour_limits: [], copper: [], pours: [], fills: [], flash: [], outline: pcbnew.outline.none()
+        rules: move rules, pour_limits: [], copper: [], pours: [], fills: [], fill_index: Map.new(), fill_tips: [], flash: [], outline: pcbnew.outline.none()
         all: pcbnew.boxes.pack([]), whole: pcbnew.boxes.pack([]), drills: pcbnew.boxes.pack([]), yards: pcbnew.boxes.pack([])
         teeth: [], micro: [], paired: [], rooted: [], members: [], far: Far {}, mouths: [], edges: [], edge_tree: pcbnew.boxes.pack(move nothing), open_edge: [], links: Links { near: [], root: [] }
     }
@@ -194,6 +209,7 @@ priv fn geometry_state(mut b: pcbnew.board.Board, project: str, dru: str) -> Sta
                 for k in 0..part.span.len {
                     let id = s.fills.len()
                     let one = pcbnew.geom.Span { first: part.span.first + k, len: 1 }
+                    s.fill_index.insert(one.first, id)
                     s.fills.push(Slot { item: i, span: one })
                     for l in 0..b.copper {
                         if part.mask & pcbnew.board.bit(pcbnew.board.stack_layer(b, l)) == 0 { continue }
@@ -1585,17 +1601,28 @@ priv fn pour_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
     }
 }
 
+// The outside-board check treats a teardrop as a track. A missing fill
+// therefore has no intersection with the board, even if its outline is inside.
+priv fn edge_candidate(b: pcbnew.board.Board, i: u64) -> bool {
+    let it = b.items[i]
+    if it.kind == .Footprint { return false }
+    if it.kind == .Zone {
+        let zone = b.zones[it.sub]
+        return !zone.rule_area && (zone.teardrop || !it.shapes.is_empty())
+    }
+    !it.shapes.is_empty() || it.visual.len > 0
+}
+
 priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board, on: [u64]) {
     if s.edges.is_empty() { return }
     let far = std.num.max(s.far.edge, s.far.silk)
     for i in on {
         let it = b.items[i]
-        if it.kind == .Footprint || (it.shapes.is_empty() && it.visual.len == 0) { continue }
+        if !edge_candidate(b,i) { continue }
         let cu = it.layers & pcbnew.board.copper_mask(b.copper) != 0 && !(it.kind == .Pad && bare_hole(b, i))
         let silk = pcbnew.board.has(it.layers, pcbnew.board.F_SILK) || pcbnew.board.has(it.layers, pcbnew.board.B_SILK)
         if !cu && !silk { continue }
         if it.kind == .Pad && (b.pads[it.sub].kind == .Edge || b.pads[it.sub].prop == "pad_prop_castellated") { continue }
-        if it.kind == .Zone && b.zones[it.sub].rule_area { continue }
         let near = pcbnew.boxes.query(s.edge_tree, pcbnew.geom.box_grow(it.bb, far))
         // Which edge is named when several are close: the leftmost, as KiCad mostly does.
         near.sort_by { x, y =>
