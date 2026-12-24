@@ -1,0 +1,292 @@
+/// Fills in the variables of a board's texts and fields, `${REVISION}` or `${U3:VALUE}`, in the
+/// text of its file, for exports that write what is read on the board.
+namespace kicad_cli.board_vars
+
+priv struct PartWords {
+    uuid: str
+    refdes: str
+    value: str
+    lib: str
+    fields: Vec<(str, str)>
+    // Number, net and pin function.
+    pads: Vec<(str, str, str)>
+    dnp: bool
+    no_bom: bool
+    no_pos: bool
+}
+
+priv struct Words {
+    title: Map<str, str>
+    vars: Map<str, str>
+    // The project's net classes.
+    rules: Option<kicad_plot.Drawing>
+    layers: Map<str, str>
+    parts: Vec<PartWords>
+    path: str
+    today: str
+}
+
+priv const ESCAPES: [(str, str); 14] = [
+    ("dblquote", "\""), ("quote", "'"), ("lt", "<"), ("gt", ">"), ("backslash", "\\"), ("slash", "/"), ("bar", "|"), ("comma", ","),
+    ("colon", ":"), ("space", " "), ("dollar", "$"), ("tab", "\t"), ("return", "\n"), ("brace", "{"),
+]
+
+/// Which argument of a list is a text people read, if any.
+priv fn text_at(kind: str) -> u64 {
+    if kind == "gr_text" || kind == "gr_text_box" || kind == "fp_text_box" || kind == "table_cell" { return 0 }
+    if kind == "fp_text" || kind == "property" { return 1 }
+    9
+}
+
+priv fn field_of(p: PartWords, key: str, rules: Option<kicad_plot.Drawing>) -> Option<str> {
+    if key == "REFERENCE" { return .Some(p.refdes.clone()) }
+    if key == "VALUE" { return .Some(p.value.clone()) }
+    if key == "FOOTPRINT_LIBRARY" { return .Some(if p.lib.contains(":") { p.lib.split(":")[0].clone() } else { "" }) }
+    if key == "FOOTPRINT_NAME" { let bits = p.lib.split(":"); return .Some(bits[bits.len() - 1].clone()) }
+    if key == "DNP" { return .Some(if p.dnp { "DNP" } else { "" }) }
+    if key == "EXCLUDE_FROM_BOM" { return .Some(if p.no_bom { "Excluded from BOM" } else { "" }) }
+    if key == "EXCLUDE_FROM_BOARD" || key == "EXCLUDE_FROM_SIM" { return .Some("") }
+    if key == "EXCLUDE_FROM_POS_FILES" { return .Some(if p.no_pos { "Excluded from position files" } else { "" }) }
+    if key.ends_with(")") {
+        let open = key.find("(") ?? 0
+        let what = key[0..open]
+        let num = key[open + 1..key.len() - 1]
+        for pad in p.pads {
+            if pad.0 != num { continue }
+            if what == "NET_NAME" { return .Some(pad.1.clone()) }
+            if what == "SHORT_NET_NAME" { let bits = pad.1.split("/"); return .Some(bits[bits.len() - 1].clone()) }
+            if what == "NET_CLASS" { if rules is .Some(r) { return .Some(r.class_names(pad.1, [])) }; return .Some("Default") }
+            if what == "PIN_NAME" { return .Some(pad.2.clone()) }
+        }
+    }
+    for f in p.fields { if f.0 == key { return .Some(f.1.clone()) } }
+    // Field names are matched in capitals too.
+    for f in p.fields { if f.0.upper() == key { return .Some(f.1.clone()) } }
+    .None
+}
+
+priv fn variable(w: Words, key: str, part: Option<u64>, layer: str, depth: u64) -> Option<str> {
+    if key == "LAYER" { return .Some(w.layers.lookup(layer) ?? kicad_plot.layer_title(kicad_plot.layer_number(layer))) }
+    if part is .Some(at) { if field_of(w.parts[at], key, w.rules) is .Some(v) { return .Some(fill(w, v, part, layer, depth + 1)) } }
+    let cut = key.find(":") ?? key.len()
+    if cut < key.len() {
+        let who = key[0..cut]
+        let what = key[cut + 1..key.len()]
+        for i in 0..w.parts.len() {
+            if w.parts[i].uuid != who && w.parts[i].refdes != who { continue }
+            if field_of(w.parts[i], what, w.rules) is .Some(v) { return .Some(fill(w, v, .Some(i), layer, depth + 1)) }
+            return .Some("<Unresolved: ${w.parts[i].refdes}:$what>")
+        }
+        return .None
+    }
+    if w.title.lookup(key) is .Some(v) { return .Some(fill(w, v, part, layer, depth + 1)) }
+    if w.vars.lookup(key) is .Some(v) { return .Some(fill(w, v, part, layer, depth + 1)) }
+    if key == "VARIANT" { return .Some("") }
+    if key == "CURRENT_DATE" && !w.today.is_empty() { return .Some(w.today.clone()) }
+    if key == "FILENAME" { return .Some(kicad_plot.base_name(w.path)) }
+    if key == "FILEPATH" { return .Some(w.path.clone()) }
+    if key == "PROJECTNAME" { return .Some(kicad_plot.base_name(w.path).replace(".kicad_pcb", "")) }
+    .None
+}
+
+/// Unknown variables stay as they are written.
+priv fn fill(w: Words, s: str, part: Option<u64>, layer: str, depth: u64) -> str {
+    if !s.contains("{") || depth > 8 { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let dollar = c == '$' && i + 1 < s.len() && s.byte(i + 1) == '{'
+        let plain = c == '{' && (i == 0 || s.byte(i - 1) != '~' && s.byte(i - 1) != '_' && s.byte(i - 1) != '^')
+        let from = if dollar { i + 2 } else { i + 1 }
+        let e = from
+        while e < s.len() && s.byte(e) != '}' { e += 1 }
+        if !dollar && !plain || e == s.len() { out.push_byte(c); i += 1; continue }
+        let key = s[from..e].clone()
+        let got: Option<str> = .None
+        if dollar { got = variable(w, key, part, layer, depth) } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }
+        if got is .Some(v) { out.push_str(v) } else { out.push_str(s[i..e + 1]) }
+        i = e + 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) catch { _ => 0 }
+    std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + offset * 1000000000 })[0..10].clone()
+}
+
+/// Whether anything but the paths of 3D models has a variable.
+priv fn worth_reading(src: str) -> bool {
+    if src.contains("%R") || src.contains("%V") { return true }
+    for x in ESCAPES { if src.contains("{${x.0}}") { return true } }
+    let at: u64 = 0
+    while at < src.len() {
+        let found = src[at..src.len()].find("$${") ?? src.len()
+        if at + found >= src.len() { return false }
+        let k = at + found
+        let line = k
+        while line > 0 && src.byte(line - 1) != '(' && src.byte(line - 1) != '\n' { line -= 1 }
+        if !src[line..k].starts_with("model") { return true }
+        at = k + 2
+    }
+    false
+}
+
+/// Only `${REFERENCE}` and `${VALUE}`: these stay, as they keep equal packages equal.
+priv fn is_own(s: str) -> bool {
+    !s.replace("$${REFERENCE}", "").replace("$${VALUE}", "").contains("{")
+}
+
+/// The variables of a project from before KiCad 6: `1=NAME:what it reads` under their heading.
+priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
+    let inside = false
+    for row in text.split("\n") {
+        let line = row.trim()
+        if line.starts_with("[") { inside = line == "[text_variables]"; continue }
+        let eq = line.find("=") ?? line.len()
+        let cut = line.find(":") ?? 0
+        if inside && cut > eq { vars.insert(line[eq + 1..cut].clone(), line[cut + 1..line.len()].clone()) }
+    }
+}
+
+/// The board `src` of the file `path` with its texts filled in, or nothing when none need it.
+pub fn filled(src: str, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !worth_reading(src) { return .None }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    let w = Words { title: Map.new(), vars: Map.new(), rules: .None, layers: Map.new(), parts: [], path: path.clone(), today: today() }
+    let stem = if path.ends_with(".kicad_pcb") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
+    if !project.is_empty() {
+        w.rules = (try kicad_plot.read_drawing(project)).ok()
+        let set = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
+        if set.get_view("text_variables") is .Some(v) {
+            if v is .Object { keys, values } { for n in 0..keys.len() { w.vars.insert(keys[n].clone(), values[n].as_str() ?? "") } }
+        }
+    }
+    if project.is_empty() { old_project_vars(std.sys.Fs.read_text("$stem.pro") ?? "", mut w.vars) }
+    for k in ["ISSUE_DATE", "REVISION", "TITLE", "COMPANY"] { w.title.insert(k.clone(), "") }
+    for i in 1..10 { w.title.insert("COMMENT$i", "") }
+    let old = false
+    let part_of: Vec<(u64, u64)> = []
+    let i: u64 = 2
+    while i < nodes[0].after {
+        let kind = if nodes[i].list { kicad_cli.model.list_head(src, nodes, i) } else { "" }
+        if kind == "version" { old = kicad_cli.model.parse_i64_loose(kicad_cli.model.nth_arg(src, nodes, i, 0)) < 20200922 }
+        if kind == "title_block" {
+            for x in [("title", "TITLE"), ("date", "ISSUE_DATE"), ("rev", "REVISION"), ("company", "COMPANY")] {
+                w.title.insert(x.1.clone(), kicad_cli.model.child_arg(src, nodes, i, x.0, 0))
+            }
+            let k = i + 2
+            while k < nodes[i].after {
+                if nodes[k].list && kicad_cli.model.list_head(src, nodes, k) == "comment" {
+                    w.title.insert("COMMENT${kicad_cli.model.nth_arg(src, nodes, k, 0)}", kicad_cli.model.nth_arg(src, nodes, k, 1))
+                }
+                k = nodes[k].after
+            }
+        }
+        if kind == "layers" {
+            let k = i + 2
+            while k < nodes[i].after {
+                if nodes[k].list {
+                    let name = kicad_cli.model.nth_arg(src, nodes, k, 0)
+                    let label = kicad_cli.model.nth_arg(src, nodes, k, 2)
+                    if old { w.layers.insert(name.clone(), name.clone()) } else if !label.is_empty() { w.layers.insert(name.clone(), label) }
+                }
+                k = nodes[k].after
+            }
+        }
+        if kind == "footprint" || kind == "module" { part_of.push((i, w.parts.len())); w.parts.push(part_words(src, nodes, i)) }
+        i = nodes[i].after
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1024)
+    let done: u64 = 0
+    let next: u64 = 0
+    let part: Option<u64> = .None
+    let part_end: u64 = 0
+    for k in 1..nodes.len() {
+        if k >= part_end { part = .None }
+        if next < part_of.len() && part_of[next].0 == k { part = .Some(part_of[next].1); part_end = nodes[k].after; next += 1 }
+        if !nodes[k].list { continue }
+        let kind = kicad_cli.model.list_head(src, nodes, k)
+        let nth = text_at(kind)
+        if nth == 9 { continue }
+        let at = k + 2 + nth
+        if at >= nodes[k].after || nodes[at].list || (nth == 1 && nodes[at - 1].list) { continue }
+        let said = kicad_cli.model.atom_str(src, nodes, at)
+        // Older parts write `%R` and `%V`.
+        let given = if kind == "fp_text" { said.replace("%V", "$${VALUE}").replace("%R", "$${REFERENCE}") } else { said.clone() }
+        if !given.contains("{") { continue }
+        let now = if kind == "fp_text" && is_own(given) { given.clone() } else { fill(w, given, part, kicad_cli.model.child_arg(src, nodes, k, "layer", 0), 0) }
+        if now == said { continue }
+        out.push_str(src[done..nodes[at].start])
+        out.push_str(kicad_sexpr.quote(now))
+        done = nodes[at].end
+    }
+    if done == 0 { return .None }
+    out.push_str(src[done..src.len()])
+    .Some(out.to_str() ?? src.clone())
+}
+
+priv fn part_words(src: str, nodes: [kicad_sexpr.Node], at: u64) -> PartWords {
+    let p = PartWords {
+        uuid: kicad_cli.model.child_arg(src, nodes, at, "uuid", 0), refdes: "", value: "", lib: kicad_cli.model.nth_arg(src, nodes, at, 0),
+        fields: [], pads: [], dnp: false, no_bom: false, no_pos: false,
+    }
+    if p.uuid.is_empty() { p.uuid = kicad_cli.model.child_arg(src, nodes, at, "tstamp", 0) }
+    let k = at + 2
+    while k < nodes[at].after {
+        let kind = if nodes[k].list { kicad_cli.model.list_head(src, nodes, k) } else { "" }
+        if kind == "property" || kind == "fp_text" {
+            let name = kicad_cli.model.nth_arg(src, nodes, k, 0)
+            let said = kicad_cli.model.nth_arg(src, nodes, k, 1)
+            if name == "Reference" || name == "reference" { p.refdes = said.clone() }
+            if name == "Value" || name == "value" { p.value = said.clone() }
+            if kind == "property" { p.fields.push((name, said)) }
+        }
+        if kind == "attr" {
+            for n in 0u64..8 {
+                let a = kicad_cli.model.nth_arg(src, nodes, k, n)
+                if a == "dnp" { p.dnp = true }
+                if a == "exclude_from_bom" { p.no_bom = true }
+                if a == "exclude_from_pos_files" { p.no_pos = true }
+            }
+        }
+        if kind == "pad" {
+            // The net's name is the last word of its entry, after a number in older files.
+            let net = kicad_cli.model.child_arg(src, nodes, k, "net", 1)
+            if net.is_empty() { net = kicad_cli.model.child_arg(src, nodes, k, "net", 0) }
+            p.pads.push((kicad_cli.model.nth_arg(src, nodes, k, 0), net, kicad_cli.model.child_arg(src, nodes, k, "pinfunction", 0)))
+        }
+        k = nodes[k].after
+    }
+    move p
+}
+
+/// Adds the text boxes of a board and its parts to their texts, with their lines broken. Says what
+/// keeps it from that, if anything.
+pub fn add_boxes(mut board: kicad_cli.model.BoardModel, src: str, path: str) -> str needs { std.sys.Fs } {
+    if !src.contains("_text_box") { return "" }
+    let plot = kicad_plot.board_from(src.clone(), path, kicad_plot.BoardOptions { frame: false }) catch { kicad_plot.Unsupported { what } => return what }
+    let all = plot.text_boxes() catch { kicad_plot.Unsupported { what } => return what }
+    for x in all {
+        let flags: u32 = 0
+        if x.left { flags |= kicad_scene.LEFT }
+        if x.right { flags |= kicad_scene.RIGHT }
+        if x.top { flags |= kicad_scene.TOP }
+        if x.bottom { flags |= kicad_scene.BOTTOM }
+        if x.mirror { flags |= kicad_scene.MIRROR }
+        if x.bold { flags |= kicad_scene.BOLD }
+        if x.italic { flags |= kicad_scene.ITALIC }
+        let frame: Vec<kicad_cli.model.Pt> = []
+        for p in if x.outline.is_empty() { x.corners } else { x.outline } { frame.push(kicad_cli.model.Pt { x: p.x, y: p.y }) }
+        let t = kicad_cli.model.GrText {
+            seq: x.node, frame: move frame, frame_free: !x.outline.is_empty(), border_nm: x.border, family: x.family.clone(), flags,
+            text: x.text.clone(), x: x.at.x, y: x.at.y, angle_mdeg: (x.angle * 1000.0 + 0.5).to_i64(),
+            size_x_nm: x.size.x, size_y_nm: x.size.y, thickness_nm: x.pen, layer: x.layer.clone(),
+        }
+        if x.part is .Some(k) { board.footprints[k].texts.push(move t) } else { board.gr_texts.push(move t) }
+    }
+    ""
+}
