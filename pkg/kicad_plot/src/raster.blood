@@ -1,0 +1,1884 @@
+/// Turns outlines and pen strokes into pixels as cairo 1.18 does, down to the last grey. Follows cairo's fixed-point
+/// paths, its stroker and its two scan converters (LGPL-2.1 or MPL-1.1). Points are 1/256 of a pixel.
+namespace kicad_plot
+
+priv const NO_EDGE: u64 = 0xffffffff
+priv const MOVE: u8 = 0
+priv const LINE: u8 = 1
+priv const CURVE: u8 = 2
+priv const CLOSE: u8 = 3
+/// How far a curve may be from the lines drawn for it, in pixels.
+priv const CURVE_SLACK: f64 = 0.1
+/// A pixel row has this many lines on which an edge is looked at.
+priv const GRID: i64 = 15
+priv const FAR_LEFT: i64 = -2147483648
+priv const FAR_RIGHT: i64 = 2147483647
+priv const ARC_MOST: f64 = 3.14159265358979323846
+
+@derive(Copy)
+struct Area4 { x1: i64, y1: i64, x2: i64, y2: i64 }
+
+/// The end of a stroke, across it.
+@derive(Copy)
+struct PenFace {
+    at: P
+    cw: P
+    ccw: P
+    way: P
+    slope: PF
+}
+
+/// An edge of an outline, downwards from `a` to `b`, as far as it counts.
+@derive(Copy)
+struct Rim { a: P, b: P, top: i64, bottom: i64, dir: i64 }
+
+@derive(Copy)
+struct PenTip { at: P, cw: P, ccw: P }
+
+/// An edge while it is scanned. Its place is `x` and `xr / dy`.
+@derive(Copy)
+struct Runner {
+    next: u64
+    prev: u64
+    top: i64
+    left: i64
+    dir: i64
+    cell: i64
+    x: i64
+    xr: i64
+    step: i64
+    step_r: i64
+    full: i64
+    full_r: i64
+    dy: i64
+}
+
+pub struct Raster {
+    pub w: i64
+    pub h: i64
+    pub px: Vec<u32>
+    /// Nothing is drawn yet.
+    pub blank: bool = true
+    /// Edges have greys.
+    pub smooth: bool = true
+    /// What is drawn is taken away.
+    pub erase: bool = false
+    /// The width of a stroke in pixels, and its dashes.
+    pub width: f64 = 2.0
+    pub dashes: Vec<f64> = []
+    ink: u32 = 0xff000000
+    ops: Vec<u8> = []
+    pts: Vec<P> = []
+    here: P
+    began: P
+    has_here: bool = false
+    needs_move: bool = true
+    straight: bool = true
+    boxy: bool = true
+    empty: bool = true
+    has_ext: bool = false
+    ext: Area4
+    rims: Vec<Rim> = []
+    limit: Option<Area4> = .None
+    reach: Area4
+    bends: Vec<(P, P)> = []
+    tips: Vec<PenTip> = []
+    tips_for: f64 = -1.0
+    cw: Vec<P> = []
+    ccw: Vec<P> = []
+    first: PenFace
+    now: PenFace
+    first_at: P
+    has_first: bool = false
+    has_now: bool = false
+    has_start: bool = false
+    cusp: f64 = 0.0
+    bounds: Option<Area4> = .None
+    run: Vec<Runner> = []
+    rows: Vec<u64> = []
+    least: i64 = 0
+    upright: bool = true
+    cover: Vec<i64> = []
+    part: Vec<i64> = []
+    hit: Vec<bool> = []
+    marks: Vec<u64> = []
+    x0: i64 = 0
+    x1: i64 = 0
+}
+
+fn origin() -> P { P { x: 0, y: 0 } }
+fn no_area() -> Area4 { Area4 { x1: 0, y1: 0, x2: 0, y2: 0 } }
+fn no_face() -> PenFace { PenFace { at: origin(), cw: origin(), ccw: origin(), way: origin(), slope: PF { x: 0.0, y: 0.0 } } }
+
+pub fn Raster.new(w: i64, h: i64) -> Raster {
+    Raster {
+        w, h, px: Vec.filled((w * h).to_u64(), 0), here: origin(), began: origin(), ext: no_area(), reach: no_area(), first: no_face()
+        now: no_face(), first_at: origin()
+    }
+}
+
+// Rounds to the nearest 1/256, halves to the even one.
+fn fixed_of(d: f64) -> i64 {
+    let low = (d + 26388279066624.0).to_bits() & 0xffffffff
+    if low >= 0x80000000 { low.to_i64() - 0x100000000 } else { low.to_i64() }
+}
+
+fn from_fixed(v: i64) -> f64 { v.to_f64() / 256.0 }
+
+
+// A quotient towards zero, whatever the signs.
+fn cut(a: i64, b: i64) -> i64 { a / b }
+
+// Compares two directions by the smaller angle between them.
+fn turn_between(a: P, b: P) -> i64 {
+    let l = a.y * b.x
+    let r = b.y * a.x
+    if l != r { return if l < r { -1 } else { 1 } }
+    let na = a.x == 0 && a.y == 0
+    let nb = b.x == 0 && b.y == 0
+    if na && nb { return 0 }
+    if na { return 1 }
+    if nb { return -1 }
+    if (a.x < 0) != (b.x < 0) || (a.y < 0) != (b.y < 0) { return if a.x > 0 || a.x == 0 && a.y > 0 { -1 } else { 1 } }
+    0
+}
+
+fn Area4.holds(b: Area4, p: P) -> bool { b.x1 <= p.x && p.x <= b.x2 && b.y1 <= p.y && p.y <= b.y2 }
+
+// Whether a straight line comes into an area.
+fn Area4.meets(b: Area4, a: P, c: P) -> bool {
+    if b.holds(a) || b.holds(c) { return true }
+    let xl = c.x - a.x
+    let yl = c.y - a.y
+    let (t1, t2, t3, t4) = (0i64, 0i64, 0i64, 0i64)
+    if xl != 0 {
+        if xl > 0 {
+            t1 = b.x1 - a.x
+            t2 = b.x2 - a.x
+        } else {
+            t1 = a.x - b.x2
+            t2 = a.x - b.x1
+            xl = -xl
+        }
+        if (t1 < 0 || t1 > xl) && (t2 < 0 || t2 > xl) { return false }
+    } else if a.x < b.x1 || a.x > b.x2 { return false }
+    if yl != 0 {
+        if yl > 0 {
+            t3 = b.y1 - a.y
+            t4 = b.y2 - a.y
+        } else {
+            t3 = a.y - b.y2
+            t4 = a.y - b.y1
+            yl = -yl
+        }
+        if (t3 < 0 || t3 > yl) && (t4 < 0 || t4 > yl) { return false }
+    } else if a.y < b.y1 || a.y > b.y2 { return false }
+    if a.x == c.x || a.y == c.y { return true }
+    t1 * yl < t4 * xl && t3 * xl < t2 * yl
+}
+
+fn overlap(a: Area4, b: Area4) -> Area4 { Area4 { x1: high(a.x1, b.x1), y1: high(a.y1, b.y1), x2: low(a.x2, b.x2), y2: low(a.y2, b.y2) } }
+
+// The whole pixels that hold an area.
+fn whole_px(b: Area4) -> Area4 { Area4 { x1: b.x1 >> 8, y1: b.y1 >> 8, x2: (b.x2 + 255) >> 8, y2: (b.y2 + 255) >> 8 } }
+
+/// Picks what is drawn with.
+pub fn Raster.color(mut r: Raster, c: Color) {
+    r.ink = ink_of(c)
+}
+
+fn ink_of(c: Color) -> u32 {
+    let v: u32 = 0
+    for k in [c.a, c.r * c.a, c.g * c.a, c.b * c.a] { v = (v << 8) | ((k * 65535.0 + 0.5).to_u64() >> 8).to_u32() }
+    v
+}
+
+/// Fills the whole picture.
+pub fn Raster.flood(mut r: Raster, c: Color) {
+    let v = ink_of(c)
+    if v >> 24 == 0 { return }
+    if v >> 24 == 255 || r.blank {
+        for i in 0..r.px.len() { r.px[i] = v }
+    } else { for i in 0..r.px.len() { r.px[i] = over(v, r.px[i]) } }
+    r.blank = false
+}
+
+// ---- the path ----
+
+fn Raster.wide(r: Raster, x: f64, y: f64) -> P {
+    let most = 8388607.99609375 - r.width
+    let least = -8388608.0 + r.width
+    P { x: fixed_of(std.f64.min(std.f64.max(x, least), most)), y: fixed_of(std.f64.min(std.f64.max(y, least), most)) }
+}
+
+pub fn Raster.move_to(mut r: Raster, x: f64, y: f64) {
+    let p = r.wide(x, y)
+    r.go(p)
+}
+
+pub fn Raster.line_to(mut r: Raster, x: f64, y: f64) {
+    let p = r.wide(x, y)
+    r.draw(p)
+}
+
+fn Raster.go(mut r: Raster, p: P) {
+    if !r.needs_move {
+        if r.boxy { r.boxy = r.here.x == r.began.x || r.here.y == r.began.y }
+        r.needs_move = true
+    }
+    r.has_here = true
+    r.here = p
+    r.began = p
+}
+
+fn Raster.widen(mut r: Raster, p: P) {
+    if !r.has_ext {
+        r.has_ext = true
+        r.ext = Area4 { x1: p.x, y1: p.y, x2: p.x, y2: p.y }
+        return
+    }
+    r.ext = Area4 { x1: low(r.ext.x1, p.x), y1: low(r.ext.y1, p.y), x2: high(r.ext.x2, p.x), y2: high(r.ext.y2, p.y) }
+}
+
+fn Raster.begin(mut r: Raster) {
+    if !r.needs_move { return }
+    r.needs_move = false
+    r.widen(r.here)
+    r.began = r.here
+    r.ops.push(MOVE)
+    r.pts.push(r.here)
+}
+
+fn Raster.last_op(r: Raster) -> u8 { r.ops[r.ops.len() - 1] }
+
+fn Raster.drop_line(mut r: Raster) {
+    r.ops.truncate(r.ops.len() - 1)
+    r.pts.truncate(r.pts.len() - 1)
+}
+
+fn Raster.draw(mut r: Raster, p: P) {
+    if !r.has_here {
+        r.go(p)
+        return
+    }
+    r.begin()
+    let here = r.here
+    let op = r.last_op()
+    if op != MOVE && is_at(p, here) { return }
+    if op == LINE {
+        let q = r.pts[r.pts.len() - 2]
+        if is_at(q, here) { r.drop_line() } else {
+            let a = minus(here, q)
+            let b = minus(p, here)
+            if a.y * b.x == b.y * a.x && a.x * b.x + a.y * b.y >= 0 { r.drop_line() }
+        }
+    }
+    if r.straight {
+        r.straight = here.x == p.x || here.y == p.y
+        r.boxy = r.boxy && r.straight
+        if r.empty { r.empty = is_at(here, p) }
+    }
+    r.here = p
+    r.widen(p)
+    r.ops.push(LINE)
+    r.pts.push(p)
+}
+
+fn Raster.curve(mut r: Raster, a: P, b: P, c: P) {
+    if is_at(r.here, c) && is_at(b, c) && is_at(a, c) {
+        r.draw(c)
+        return
+    }
+    if !r.has_here { r.go(a) }
+    r.begin()
+    if r.last_op() == LINE && is_at(r.pts[r.pts.len() - 2], r.here) { r.drop_line() }
+    for p in [a, b, c] {
+        r.widen(p)
+        r.pts.push(p)
+    }
+    r.here = c
+    r.straight = false
+    r.boxy = false
+    r.empty = false
+    r.ops.push(CURVE)
+}
+
+pub fn Raster.close(mut r: Raster) {
+    if !r.has_here { return }
+    let from = r.began
+    r.draw(from)
+    if r.last_op() == LINE { r.drop_line() }
+    r.needs_move = true
+    r.ops.push(CLOSE)
+}
+
+pub fn Raster.rect(mut r: Raster, x: f64, y: f64, w: f64, h: f64) {
+    r.move_to(x, y)
+    for d in [P { x: fixed_of(w), y: 0 }, P { x: 0, y: fixed_of(h) }, P { x: fixed_of(-w), y: 0 }] { r.draw(plus(r.here, d)) }
+    r.close()
+}
+
+// The largest part of a circle one curve may stand for.
+fn widest_part(slack: f64) -> f64 {
+    let errors: Vec<f64> = [
+        0.0185185185185185036127, 0.000272567143730179811158, 2.38647043651461047433e-05, 4.2455377443222443279e-06, 1.11281001494389081528e-06
+        3.72662000942734705475e-07, 1.47783685574284411325e-07, 6.63240432022601149057e-08, 3.2715520137536980553e-08
+        1.73863223499021216974e-08, 9.81410988043554039085e-09
+    ]
+    for i in 0..errors.len() { if errors[i] < slack { return ARC_MOST / (i + 1).to_f64() } }
+    let i: u64 = 12
+    let angle: f64 = 0.0
+    while true {
+        angle = ARC_MOST / i.to_f64()
+        i += 1
+        if 2.0 / 27.0 * std.f64.pow(std.f64.sin(angle / 4.0), 6.0) / std.f64.pow(std.f64.cos(angle / 4.0), 2.0) <= slack || i >= 1000 { break }
+    }
+    angle
+}
+
+fn Raster.arc_part(mut r: Raster, x: f64, y: f64, size: f64, a: f64, b: f64) {
+    let sa = size * std.f64.sin(a)
+    let ca = size * std.f64.cos(a)
+    let sb = size * std.f64.sin(b)
+    let cb = size * std.f64.cos(b)
+    let h = 4.0 / 3.0 * std.f64.tan((b - a) / 4.0)
+    let p = r.wide(x + ca - h * sa, y + sa + h * ca)
+    let q = r.wide(x + cb + h * sb, y + sb - h * cb)
+    let e = r.wide(x + cb, y + sb)
+    r.curve(p, q, e)
+}
+
+fn Raster.arc_piece(mut r: Raster, x: f64, y: f64, size: f64, from: f64, to: f64, back: bool) {
+    if to - from > ARC_MOST {
+        let mid = from + (to - from) / 2.0
+        if back {
+            r.arc_piece(x, y, size, mid, to, back)
+            r.arc_piece(x, y, size, from, mid, back)
+        } else {
+            r.arc_piece(x, y, size, from, mid, back)
+            r.arc_piece(x, y, size, mid, to, back)
+        }
+        return
+    }
+    if to == from {
+        r.line_to(x + size * std.f64.cos(from), y + size * std.f64.sin(from))
+        return
+    }
+    let n = std.f64.ceil(std.f64.abs(to - from) / widest_part(CURVE_SLACK / size)).to_i64()
+    let step = (to - from) / n.to_f64()
+    let (a, b) = if back { (to, from) } else { (from, to) }
+    if back { step = -step }
+    r.line_to(x + size * std.f64.cos(a), y + size * std.f64.sin(a))
+    for _ in 1..n {
+        r.arc_part(x, y, size, a, a + step)
+        a += step
+    }
+    r.arc_part(x, y, size, a, b)
+}
+
+/// Part of a circle, between two angles in radians; `back` is against the angles.
+pub fn Raster.arc(mut r: Raster, x: f64, y: f64, size: f64, from: f64, to: f64, back: bool) {
+    if size <= 0.0 {
+        let p = P { x: fixed_of(x), y: fixed_of(y) }
+        r.draw(p)
+        r.draw(p)
+        return
+    }
+    let end = to
+    let whole_turn = 2.0 * ARC_MOST
+    if back { while end > from { end -= whole_turn } } else { while end < from { end += whole_turn } }
+    r.line_to(x + size * std.f64.cos(from), y + size * std.f64.sin(from))
+    if back { r.arc_piece(x, y, size, end, from, true) } else { r.arc_piece(x, y, size, from, end, false) }
+}
+
+fn Raster.done(mut r: Raster) {
+    r.ops.clear()
+    r.pts.clear()
+    r.has_here = false
+    r.needs_move = true
+    r.straight = true
+    r.boxy = true
+    r.empty = true
+    r.has_ext = false
+    r.here = origin()
+    r.began = origin()
+}
+
+// ---- what is asked for ----
+
+/// Fills the path, and forgets it.
+pub fn Raster.fill(mut r: Raster) {
+    r.fill_kept()
+    r.done()
+}
+
+/// Draws a pen along the path, and forgets it.
+pub fn Raster.stroke(mut r: Raster) {
+    r.stroke_kept()
+    r.done()
+}
+
+fn Raster.idle(r: Raster) -> bool { if r.erase { r.blank } else { r.ink >> 24 == 0 } }
+
+fn Raster.fill_kept(mut r: Raster) {
+    if r.empty || r.idle() { return }
+    if r.ext.x1 >= r.ext.x2 || r.ext.y1 >= r.ext.y2 { return }
+    if !r.frame(whole_px(r.ext)) { return }
+    if r.boxy && (r.needs_move || r.here.x == r.began.x || r.here.y == r.began.y) {
+        r.fill_boxes()
+        return
+    }
+    r.rims.clear()
+    let at = origin()
+    let from = origin()
+    let j: u64 = 0
+    for i in 0..r.ops.len() {
+        let op = r.ops[i]
+        if op == MOVE {
+            r.rim(at, from, 1)
+            at = r.pts[j]
+            from = at
+            j += 1
+        } else if op == LINE {
+            r.rim(at, r.pts[j], 1)
+            at = r.pts[j]
+            j += 1
+        } else if op == CURVE {
+            let to = r.pts[j + 2]
+            if r.bend(at, r.pts[j], r.pts[j + 1], to, r.limit) is .Some(_) {
+                for k in 0..r.bends.len() {
+                    let p = r.bends[k].0
+                    r.rim(at, p, 1)
+                    at = p
+                }
+            } else { r.rim(at, to, 1) }
+            at = to
+            j += 3
+        } else {
+            r.rim(at, from, 1)
+            at = from
+        }
+    }
+    r.rim(at, from, 1)
+    r.scan()
+}
+
+// Finds the pixels that may change; whether there are any.
+fn Raster.frame(mut r: Raster, mask: Area4) -> bool {
+    let page = Area4 { x1: 0, y1: 0, x2: r.w, y2: r.h }
+    let seen = overlap(page, mask)
+    if seen.x1 >= seen.x2 || seen.y1 >= seen.y2 { return false }
+    r.reach = seen
+    let inside = seen.x1 == mask.x1 && seen.y1 == mask.y1 && seen.x2 == mask.x2 && seen.y2 == mask.y2
+    r.limit = if inside { .None } else { .Some(Area4 { x1: seen.x1 << 8, y1: seen.y1 << 8, x2: seen.x2 << 8, y2: seen.y2 << 8 }) }
+    true
+}
+
+// ---- edges ----
+
+fn Raster.rim(mut r: Raster, a: P, b: P, dir: i64) {
+    if a.y == b.y { return }
+    let (p, q, d) = if a.y > b.y { (b, a, -dir) } else { (a, b, dir) }
+    if r.limit is .Some(l) {
+        if q.y <= l.y1 || p.y >= l.y2 { return }
+        r.held_rim(l, p, q, d)
+        return
+    }
+    r.rims.push(Rim { a: p, b: q, top: p.y, bottom: q.y, dir: d })
+}
+
+fn y_where(a: P, b: P, x: i64) -> i64 {
+    if x == a.x { return a.y }
+    if x == b.x { return b.y }
+    if a.x == b.x { return a.y }
+    a.y + cut((x - a.x) * (b.y - a.y), b.x - a.x)
+}
+
+fn x_where(a: P, b: P, y: i64) -> i64 {
+    if y == a.y { return a.x }
+    if y == b.y { return b.x }
+    a.x + cut((y - a.y) * (b.x - a.x), b.y - a.y)
+}
+
+// An edge that leaves the picture follows its side instead.
+fn Raster.held_rim(mut r: Raster, l: Area4, a: P, b: P, dir: i64) {
+    let top = high(a.y, l.y1)
+    let bottom = low(b.y, l.y2)
+    let left = Rim { a: P { x: l.x1, y: l.y1 }, b: P { x: l.x1, y: l.y2 }, top, bottom, dir }
+    let right = Rim { a: P { x: l.x2, y: l.y1 }, b: P { x: l.x2, y: l.y2 }, top, bottom, dir }
+    let near_x = low(a.x, b.x)
+    let far_x = high(a.x, b.x)
+    if l.x1 <= near_x && far_x <= l.x2 {
+        r.rims.push(Rim { a, b, top, bottom, dir })
+        return
+    }
+    if far_x <= l.x1 {
+        r.rims.push(left)
+        return
+    }
+    if l.x2 <= near_x {
+        r.rims.push(right)
+        return
+    }
+    if a.x <= b.x {
+        let y = top
+        if near_x < l.x1 {
+            y = y_where(a, b, l.x1)
+            if x_where(a, b, y) < l.x1 { y += 1 }
+        }
+        y = low(y, bottom)
+        if top < y {
+            left.bottom = y
+            r.rims.push(left)
+            top = y
+        }
+        y = bottom
+        if far_x > l.x2 {
+            y = y_where(a, b, l.x2)
+            if x_where(a, b, y) > l.x2 { y -= 1 }
+        }
+        y = high(y, top)
+        if bottom > y {
+            right.top = y
+            r.rims.push(right)
+            bottom = y
+        }
+    } else {
+        let y = top
+        if far_x > l.x2 {
+            y = y_where(a, b, l.x2)
+            if x_where(a, b, y) > l.x2 { y += 1 }
+        }
+        y = low(y, bottom)
+        if top < y {
+            right.bottom = y
+            r.rims.push(right)
+            top = y
+        }
+        y = bottom
+        if near_x < l.x1 {
+            y = y_where(a, b, l.x1)
+            if x_where(a, b, y) < l.x1 { y -= 1 }
+        }
+        y = high(y, top)
+        if bottom > y {
+            left.top = y
+            r.rims.push(left)
+            bottom = y
+        }
+    }
+    if top != bottom { r.rims.push(Rim { a, b, top, bottom, dir }) }
+}
+
+// ---- curves ----
+
+// The points and directions along a curve, and its first direction; none for a straight line.
+fn Raster.bend(mut r: Raster, a: P, b: P, c: P, d: P, near: Option<Area4>) -> Option<P> {
+    if near is .Some(l) {
+        if !(l.holds(a) || l.holds(b) || l.holds(c) || l.holds(d)) {
+            let x1 = low(low(a.x, b.x), low(c.x, d.x))
+            let x2 = high(high(a.x, b.x), high(c.x, d.x))
+            let y1 = low(low(a.y, b.y), low(c.y, d.y))
+            let y2 = high(high(a.y, b.y), high(c.y, d.y))
+            if x2 <= l.x1 || x1 >= l.x2 || y2 <= l.y1 || y1 >= l.y2 { return .None }
+        }
+    }
+    if is_at(a, b) && is_at(c, d) { return .None }
+    let first = if !is_at(a, b) { minus(b, a) } else if !is_at(a, c) { minus(c, a) } else if !is_at(a, d) { minus(d, a) } else { return .None }
+    let last = if !is_at(c, d) { minus(d, c) } else if !is_at(b, d) { minus(d, b) } else { return .None }
+    r.bends.clear()
+    let at = r.split(a, b, c, d, a)
+    r.bends.push((d, last))
+    .Some(first)
+}
+
+fn half_way(a: P, b: P) -> P { P { x: a.x + ((b.x - a.x) >> 1), y: a.y + ((b.y - a.y) >> 1) } }
+
+// How far, squared, a control point is from the line `d`.
+fn stray(x: f64, y: f64, dx: f64, dy: f64) -> f64 {
+    let v = dx * dx + dy * dy
+    let u = x * dx + y * dy
+    let (px, py) = (x, y)
+    if u <= 0.0 {} else if u >= v {
+        px -= dx
+        py -= dy
+    } else {
+        px -= u / v * dx
+        py -= u / v * dy
+    }
+    px * px + py * py
+}
+
+fn Raster.split(mut r: Raster, a: P, b: P, c: P, d: P, was: P) -> P {
+    let bx = from_fixed(b.x - a.x)
+    let by = from_fixed(b.y - a.y)
+    let cx = from_fixed(c.x - a.x)
+    let cy = from_fixed(c.y - a.y)
+    let (e, f) = if is_at(a, d) { (bx * bx + by * by, cx * cx + cy * cy) } else {
+        let dx = from_fixed(d.x - a.x)
+        let dy = from_fixed(d.y - a.y)
+        (stray(bx, by, dx, dy), stray(cx, cy, dx, dy))
+    }
+    if (if e > f { e } else { f }) < CURVE_SLACK * CURVE_SLACK {
+        if !is_at(a, was) { r.bends.push((a, minus(b, a))) }
+        return a
+    }
+    let ab = half_way(a, b)
+    let bc = half_way(b, c)
+    let cd = half_way(c, d)
+    let abbc = half_way(ab, bc)
+    let bccd = half_way(bc, cd)
+    let mid = half_way(abbc, bccd)
+    let at = r.split(a, ab, abbc, mid, was)
+    r.split(mid, bccd, cd, d, at)
+}
+
+// ---- the pen ----
+
+// The corners of a round pen.
+fn Raster.make_pen(mut r: Raster) {
+    if r.tips_for == r.width { return }
+    r.tips_for = r.width
+    r.tips.clear()
+    let half = r.width / 2.0
+    let n: u64 = 1
+    if CURVE_SLACK >= 4.0 * half {} else if CURVE_SLACK >= half { n = 4 } else {
+        let part = std.f64.acos(1.0 - CURVE_SLACK / half)
+        if part == 0.0 { n = 4 } else {
+            n = std.f64.ceil(2.0 * ARC_MOST / part).to_u64()
+            if n % 2 == 1 { n += 1 }
+            if n < 4 { n = 4 }
+        }
+    }
+    let at: Vec<P> = []
+    for i in 0..n {
+        let a = 2.0 * ARC_MOST * i.to_f64() / n.to_f64()
+        at.push(P { x: fixed_of(half * std.f64.cos(a)), y: fixed_of(half * std.f64.sin(a)) })
+    }
+    for i in 0..n { r.tips.push(PenTip { at: at[i], cw: minus(at[i], at[(i + n - 1) % n]), ccw: minus(at[(i + 1) % n], at[i]) }) }
+}
+
+// The first and last corner of the pen on the outside of a turn to the right.
+fn Raster.tips_cw(r: Raster, from: P, to: P) -> (u64, u64) {
+    let n = r.tips.len()
+    let (a, b) = (0u64, n)
+    let i = (a + b) / 2
+    while true {
+        if turn_between(r.tips[i].cw, from) < 0 { a = i } else { b = i }
+        i = (a + b) / 2
+        if b - a <= 1 { break }
+    }
+    if turn_between(r.tips[i].cw, from) < 0 {
+        i += 1
+        if i == n { i = 0 }
+    }
+    let start = i
+    if turn_between(to, r.tips[i].ccw) >= 0 {
+        a = i
+        b = i + n
+        i = (a + b) / 2
+        while true {
+            if turn_between(r.tips[if i >= n { i - n } else { i }].cw, to) > 0 { b = i } else { a = i }
+            i = (a + b) / 2
+            if b - a <= 1 { break }
+        }
+        if i >= n { i -= n }
+    }
+    (start, i)
+}
+
+fn Raster.tips_ccw(r: Raster, from: P, to: P) -> (u64, u64) {
+    let n = r.tips.len()
+    let (a, b) = (0u64, n)
+    let i = (a + b) / 2
+    while true {
+        if turn_between(from, r.tips[i].ccw) < 0 { a = i } else { b = i }
+        i = (a + b) / 2
+        if b - a <= 1 { break }
+    }
+    if turn_between(from, r.tips[i].ccw) < 0 {
+        i += 1
+        if i == n { i = 0 }
+    }
+    let start = i
+    if turn_between(r.tips[i].cw, to) <= 0 {
+        a = i
+        b = i + n
+        i = (a + b) / 2
+        while true {
+            if turn_between(to, r.tips[if i >= n { i - n } else { i }].ccw) > 0 { b = i } else { a = i }
+            i = (a + b) / 2
+            if b - a <= 1 { break }
+        }
+        if i >= n { i -= n }
+    }
+    (start, i)
+}
+
+fn unit_way(x: f64, y: f64) -> PF {
+    if x == 0.0 { return PF { x: 0.0, y: if y > 0.0 { 1.0 } else { -1.0 } } }
+    if y == 0.0 { return PF { x: if x > 0.0 { 1.0 } else { -1.0 }, y: 0.0 } }
+    let m = std.f64.hypot(x, y)
+    PF { x: x / m, y: y / m }
+}
+
+fn Raster.face(r: Raster, at: P, way: P) -> PenFace {
+    let s = unit_way(from_fixed(way.x), from_fixed(way.y))
+    let half = r.width / 2.0
+    let o = P { x: fixed_of(-s.y * half), y: fixed_of(s.x * half) }
+    PenFace { at, cw: minus(at, o), ccw: plus(at, o), way, slope: s }
+}
+
+fn face_back(f: PenFace) -> PenFace { PenFace { at: f.at, cw: f.ccw, ccw: f.cw, way: P { x: -f.way.x, y: -f.way.y }, slope: f.slope } }
+
+fn Raster.off_page(r: Raster, p: P) -> bool { if r.bounds is .Some(b) { !b.holds(p) } else { false } }
+
+// The round outside of a turn, on the right side of the stroke or the left one.
+fn Raster.fan(mut r: Raster, from: P, to: P, mid: P, right: bool, side: bool) {
+    if r.off_page(mid) { return }
+    let n = r.tips.len()
+    let (i, end) = if right { r.tips_cw(from, to) } else { r.tips_ccw(from, to) }
+    while i != end {
+        let p = plus(mid, r.tips[i].at)
+        if side { r.cw.push(p) } else { r.ccw.push(p) }
+        if right {
+            i += 1
+            if i == n { i = 0 }
+        } else { i = if i == 0 { n - 1 } else { i - 1 } }
+    }
+}
+
+fn same_face(a: PenFace, b: PenFace) -> bool { is_at(a.cw, b.cw) && is_at(a.ccw, b.ccw) }
+
+fn Raster.outer(mut r: Raster, a: PenFace, b: PenFace, right: bool) {
+    if same_face(a, b) { return }
+    if a.slope.x * b.slope.x + a.slope.y * b.slope.y < r.cusp { r.fan(a.way, b.way, a.at, right, right) }
+    if right { r.cw.push(b.cw) } else { r.ccw.push(b.ccw) }
+}
+
+fn Raster.inner(mut r: Raster, a: PenFace, b: PenFace, right: bool) {
+    if right {
+        r.ccw.push(a.at)
+        r.ccw.push(b.ccw)
+    } else {
+        r.cw.push(a.at)
+        r.cw.push(b.cw)
+    }
+}
+
+fn Raster.cap(mut r: Raster, f: PenFace) {
+    r.fan(f.way, P { x: -f.way.x, y: -f.way.y }, f.at, false, false)
+    r.ccw.push(f.cw)
+}
+
+fn Raster.contour(mut r: Raster, side: bool) {
+    let n = if side { r.cw.len() } else { r.ccw.len() }
+    for i in 1..n {
+        if side { r.rim(r.cw[i - 1], r.cw[i], 1) } else { r.rim(r.ccw[i - 1], r.ccw[i], -1) }
+    }
+    if side { r.cw.clear() } else { r.ccw.clear() }
+}
+
+fn Raster.caps(mut r: Raster) {
+    if r.has_start && !r.has_first && !r.has_now {
+        let f = r.face(r.first_at, P { x: 256, y: 0 })
+        r.cap(face_back(f))
+        r.cap(f)
+        let p = r.ccw[0]
+        r.ccw.push(p)
+        r.contour(false)
+        return
+    }
+    if r.has_now { r.cap(r.now) }
+    r.contour(false)
+    if r.has_first {
+        r.ccw.push(r.first.cw)
+        r.cap(face_back(r.first))
+        r.contour(false)
+    }
+    r.contour(true)
+}
+
+fn Raster.pen_line(mut r: Raster, p: P) {
+    r.has_start = true
+    let at = r.now.at
+    if is_at(at, p) { return }
+    let way = minus(p, at)
+    let f = r.face(at, way)
+    if r.has_now {
+        let t = turn_between(r.now.way, f.way)
+        if t != 0 {
+            r.outer(r.now, f, t < 0)
+            r.inner(r.now, f, t < 0)
+        }
+    } else {
+        if !r.has_first {
+            r.first = f
+            r.has_first = true
+        }
+        r.has_now = true
+        r.cw.push(f.cw)
+        r.ccw.push(f.ccw)
+    }
+    r.now = f
+    r.now.at = p
+    r.now.ccw = plus(f.ccw, way)
+    r.now.cw = plus(f.cw, way)
+    r.cw.push(r.now.cw)
+    r.ccw.push(r.now.ccw)
+}
+
+fn Raster.pen_curve(mut r: Raster, b: P, c: P, d: P) {
+    let at = r.now.at
+    let way = P { x: 0, y: 0 }
+    if r.bend(at, b, c, d, r.bounds) is .Some(w) { way = w } else {
+        r.pen_line(d)
+        return
+    }
+    let f = r.face(at, way)
+    if r.has_now {
+        let right = turn_between(r.now.way, f.way) < 0
+        r.outer(r.now, f, right)
+        r.inner(r.now, f, right)
+    } else {
+        if !r.has_first {
+            r.first = f
+            r.has_first = true
+        }
+        r.has_now = true
+        r.cw.push(f.cw)
+        r.ccw.push(f.ccw)
+    }
+    r.now = f
+    for i in 0..r.bends.len() {
+        let (p, w) = r.bends[i]
+        if w.x == 0 && w.y == 0 {
+            let back = face_back(r.now)
+            let right = turn_between(r.now.way, back.way) < 0
+            r.fan(r.now.way, back.way, r.now.at, right, right)
+            r.now = back
+            continue
+        }
+        let g = r.face(p, w)
+        if g.slope.x * r.now.slope.x + g.slope.y * r.now.slope.y < r.cusp {
+            let right = turn_between(r.now.way, g.way) < 0
+            let by = minus(p, r.now.at)
+            r.now.cw = plus(r.now.cw, by)
+            r.cw.push(r.now.cw)
+            r.now.ccw = plus(r.now.ccw, by)
+            r.ccw.push(r.now.ccw)
+            r.fan(r.now.way, g.way, r.now.at, right, right)
+        }
+        r.cw.push(g.cw)
+        r.ccw.push(g.ccw)
+        r.now = g
+    }
+}
+
+fn Raster.pen_close(mut r: Raster) {
+    r.pen_line(r.first_at)
+    if r.has_first && r.has_now {
+        let a = r.now
+        let b = r.first
+        let right = turn_between(a.way, b.way) < 0
+        r.outer(a, b, right)
+        r.inner(a, b, right)
+        if right { r.ccw[0] = b.ccw } else { r.cw[0] = b.cw }
+        r.contour(true)
+        r.contour(false)
+    } else { r.caps() }
+    r.has_start = false
+    r.has_first = false
+    r.has_now = false
+}
+
+fn Raster.stroke_kept(mut r: Raster) {
+    if r.ops.is_empty() || r.width <= 0.0 || r.idle() { return }
+    let far = fixed_of(0.5 * r.width)
+    if !r.frame(whole_px(Area4 { x1: r.ext.x1 - far, y1: r.ext.y1 - far, x2: r.ext.x2 + far, y2: r.ext.y2 + far })) { return }
+    r.bounds = if r.limit is .Some(l) { .Some(Area4 { x1: l.x1 - far, y1: l.y1 - far, x2: l.x2 + far, y2: l.y2 + far }) } else { .None }
+    r.make_pen()
+    let half = r.width / 2.0
+    let k = 1.0 - CURVE_SLACK / half
+    r.cusp = if half <= CURVE_SLACK && r.dashes.is_empty() { -1.0 } else { k * k * 2.0 - 1.0 }
+    r.rims.clear()
+    r.has_first = false
+    r.has_now = false
+    r.has_start = false
+    r.cw.clear()
+    r.ccw.clear()
+    if !r.dashes.is_empty() {
+        r.stroke_dashed()
+        r.scan()
+        return
+    }
+    if r.tips.len() <= 1 { return }
+    let j: u64 = 0
+    for i in 0..r.ops.len() {
+        let op = r.ops[i]
+        if op == MOVE {
+            r.caps()
+            r.has_first = false
+            r.has_now = false
+            r.has_start = false
+            r.first_at = r.pts[j]
+            r.now.at = r.pts[j]
+            j += 1
+        } else if op == LINE {
+            r.pen_line(r.pts[j])
+            j += 1
+        } else if op == CURVE {
+            r.pen_curve(r.pts[j], r.pts[j + 1], r.pts[j + 2])
+            j += 3
+        } else { r.pen_close() }
+    }
+    r.caps()
+    r.scan()
+}
+
+// ---- dashes ----
+
+struct DashAt { i: u64, on: bool, from_on: bool, rest: f64 }
+
+// A round piece of a dashed stroke's outline, between two points of it.
+fn Raster.dash_fan(mut r: Raster, from: P, to: P, mid: P, a: P, b: P, right: bool) {
+    if r.off_page(mid) {
+        if right { r.rim(a, b, 1) } else { r.rim(b, a, 1) }
+        return
+    }
+    let n = r.tips.len()
+    let (i, end) = if right { r.tips_ccw(from, to) } else { r.tips_cw(from, to) }
+    let last = a
+    while i != end {
+        let p = plus(mid, r.tips[i].at)
+        if right {
+            r.rim(last, p, 1)
+            i = if i == 0 { n - 1 } else { i - 1 }
+        } else {
+            r.rim(p, last, 1)
+            i += 1
+            if i == n { i = 0 }
+        }
+        last = p
+    }
+    if right { r.rim(last, b, 1) } else { r.rim(b, last, 1) }
+}
+
+fn Raster.dash_cap(mut r: Raster, f: PenFace) { r.dash_fan(f.way, P { x: -f.way.x, y: -f.way.y }, f.at, f.cw, f.ccw, false) }
+
+fn Raster.dash_join(mut r: Raster, a: PenFace, b: PenFace) {
+    if same_face(a, b) { return }
+    if turn_between(minus(b.cw, b.at), minus(a.cw, a.at)) < 0 {
+        r.rim(b.cw, a.at, 1)
+        r.rim(a.at, a.cw, 1)
+        r.dash_fan(a.way, b.way, a.at, a.ccw, b.ccw, true)
+    } else {
+        r.rim(a.ccw, a.at, 1)
+        r.rim(a.at, b.ccw, 1)
+        r.dash_fan(a.way, b.way, a.at, a.cw, b.cw, false)
+    }
+}
+
+fn Raster.dash_caps(mut r: Raster) {
+    if r.has_start && !r.has_first && !r.has_now {
+        let f = r.face(r.first_at, P { x: 256, y: 0 })
+        r.dash_cap(face_back(f))
+        r.dash_cap(f)
+    }
+    if r.has_first { r.dash_cap(face_back(r.first)) }
+    if r.has_now { r.dash_cap(r.now) }
+}
+
+fn Raster.dash_line(mut r: Raster, at: P, to: P, mut k: DashAt) {
+    r.has_start = k.from_on
+    if is_at(at, to) { return }
+    let inside = if r.bounds is .Some(b) { b.holds(at) && b.holds(to) } else { true }
+    let way = minus(to, at)
+    let vx = from_fixed(way.x)
+    let vy = from_fixed(way.y)
+    let s = unit_way(vx, vy)
+    let long = if vx == 0.0 { std.f64.abs(vy) } else if vy == 0.0 { std.f64.abs(vx) } else { std.f64.hypot(vx, vy) }
+    let rest = long
+    let p = at
+    while rest != 0.0 {
+        let step = std.f64.min(k.rest, rest)
+        rest -= step
+        let q = P { x: fixed_of(s.x * (long - rest)) + at.x, y: fixed_of(s.y * (long - rest)) + at.y }
+        let seen = inside || !r.has_first && k.from_on
+        if !seen { if r.bounds is .Some(b) { seen = b.meets(p, q) } }
+        if k.on && seen {
+            let f = r.face(p, way)
+            let e = f
+            if !is_at(p, q) {
+                let by = minus(q, p)
+                e.at = q
+                e.cw = plus(f.cw, by)
+                e.ccw = plus(f.ccw, by)
+                r.rim(e.cw, f.cw, 1)
+                r.rim(f.ccw, e.ccw, 1)
+            }
+            if r.has_now {
+                r.dash_join(r.now, f)
+                r.has_now = false
+            } else if !r.has_first && k.from_on {
+                r.first = f
+                r.has_first = true
+            } else { r.dash_cap(face_back(f)) }
+            if rest != 0.0 { r.dash_cap(e) } else {
+                r.now = e
+                r.has_now = true
+            }
+        } else if r.has_now {
+            r.dash_cap(r.now)
+            r.has_now = false
+        }
+        k.rest -= step
+        if k.rest < 1.0 / 512.0 {
+            k.i += 1
+            if k.i == r.dashes.len() { k.i = 0 }
+            k.on = !k.on
+            k.rest += r.dashes[k.i]
+        }
+        p = q
+    }
+    if k.on && !r.has_now {
+        r.now = r.face(to, way)
+        r.dash_cap(face_back(r.now))
+        r.has_now = true
+    }
+}
+
+fn Raster.stroke_dashed(mut r: Raster) {
+    let k = DashAt { i: 0, on: true, from_on: true, rest: r.dashes[0] }
+    let at = origin()
+    let j: u64 = 0
+    for i in 0..r.ops.len() {
+        let op = r.ops[i]
+        if op == MOVE {
+            k = DashAt { i: 0, on: true, from_on: true, rest: r.dashes[0] }
+            r.dash_caps()
+            at = r.pts[j]
+            r.first_at = at
+            r.has_first = false
+            r.has_now = false
+            r.has_start = false
+            j += 1
+        } else if op == LINE {
+            r.dash_line(at, r.pts[j], mut k)
+            at = r.pts[j]
+            j += 1
+        } else if op == CURVE {
+            let to = r.pts[j + 2]
+            j += 3
+            let way = origin()
+            if r.bend(at, r.pts[j - 3], r.pts[j - 2], to, .None) is .Some(w) { way = w } else {
+                r.dash_line(at, to, mut k)
+                at = to
+                continue
+            }
+            if r.tips.len() <= 1 { continue }
+            if k.on {
+                let f = r.face(at, way)
+                if r.has_now { r.dash_join(r.now, f) } else if !r.has_first {
+                    r.first = f
+                    r.has_first = true
+                }
+                r.now = f
+                r.has_now = true
+            }
+            let last = r.bends[r.bends.len() - 1].1
+            for n in 0..r.bends.len() {
+                let p = r.bends[n].0
+                r.dash_line(at, p, mut k)
+                at = p
+            }
+            if k.on {
+                let f = r.face(at, last)
+                r.dash_join(r.now, f)
+                r.now = f
+            }
+        } else {
+            r.dash_line(at, r.first_at, mut k)
+            at = r.first_at
+            if r.has_first && r.has_now { r.dash_join(r.now, r.first) } else { r.dash_caps() }
+            r.has_start = false
+            r.has_first = false
+            r.has_now = false
+        }
+    }
+    r.dash_caps()
+}
+
+// ---- pixels ----
+
+@overflow(wrap)
+fn shares(v: u32, by: u32) -> u32 {
+    let t = (v & 0xff00ff) * by + 0x800080
+    ((t + ((t >> 8) & 0xff00ff)) >> 8) & 0xff00ff
+}
+
+// The same as cairo itself rounds it, for ink that hides what is below; `shares` is pixman's.
+@overflow(wrap)
+fn lerp_shares(v: u32, by: u32) -> u32 {
+    let t = (v & 0xff00ff) * by + 0x7f007f
+    ((t + ((t >> 8) & 0xff00ff)) >> 8) & 0xff00ff
+}
+
+@overflow(wrap)
+fn sums(a: u32, b: u32) -> u32 {
+    let t = a + b
+    (t | (0x10000100 - ((t >> 8) & 0xff00ff))) & 0xff00ff
+}
+
+@overflow(wrap)
+fn over(s: u32, d: u32) -> u32 {
+    let left = 255 - (s >> 24)
+    sums(shares(d, left), s & 0xff00ff) | (sums(shares(d >> 8, left), (s >> 8) & 0xff00ff) << 8)
+}
+
+// Draws `c` of 255 on the pixels from `a` to `b` of some rows.
+@overflow(wrap)
+fn Raster.span(mut r: Raster, y: i64, h: i64, a: i64, b: i64, c: i64) {
+    if c == 0 || b <= a { return }
+    let k = c.to_u32()
+    let ink: u32 = if r.erase { 0 } else { r.ink }
+    let plain = r.erase || r.ink >> 24 == 255 || r.blank
+    let w = r.w.to_u64()
+    let n = (b - a).to_u64()
+    let from = y.to_u64() * w + a.to_u64()
+    for _ in 0..h {
+        if plain && c == 255 { for i in from..from + n { r.px[i] = ink } } else if plain {
+            let rest = 255 - k
+            let s1 = lerp_shares(ink, k)
+            let s2 = lerp_shares(ink >> 8, k)
+            for i in from..from + n {
+                let d = r.px[i]
+                r.px[i] = sums(s1, lerp_shares(d, rest)) | (sums(s2, lerp_shares(d >> 8, rest)) << 8)
+            }
+        } else {
+            let s = if c == 255 { ink } else { shares(ink, k) | (shares(ink >> 8, k) << 8) }
+            for i in from..from + n { r.px[i] = over(s, r.px[i]) }
+        }
+        from += w
+    }
+}
+
+// Notes how much of the pixel at `x`, and of all to its right, an edge covers.
+@overflow(wrap)
+fn Raster.note(mut r: Raster, x: i64, cover: i64, part: i64) {
+    let i: u64 = if x < r.x0 { 0 } else if x >= r.x1 { return } else { (x - r.x0 + 1).to_u64() }
+    if !r.hit[i] {
+        r.hit[i] = true
+        r.marks.push(i)
+    }
+    r.cover[i] += cover
+    r.part[i] += part
+}
+
+fn Raster.fresh_notes(mut r: Raster, x0: i64, x1: i64) {
+    r.x0 = x0
+    r.x1 = x1
+    let n = (x1 - x0 + 2).to_u64()
+    while r.hit.len() < n {
+        r.hit.push(false)
+        r.cover.push(0)
+        r.part.push(0)
+    }
+}
+
+// Puts the noted columns in order.
+fn Raster.order_notes(mut r: Raster) {
+    let n = r.marks.len()
+    let sorted = true
+    for i in 1..n { if r.marks[i - 1] > r.marks[i] {
+        sorted = false
+        break
+    } }
+    if sorted { return }
+    if n > 48 {
+        let a = r.marks[0]
+        let b = a
+        for i in 0..n {
+            let m = r.marks[i]
+            if m < a { a = m }
+            if m > b { b = m }
+        }
+        if b - a < n * 16 {
+            r.marks.clear()
+            for i in a..b + 1 { if r.hit[i] { r.marks.push(i) } }
+            return
+        }
+        r.marks.sort()
+        return
+    }
+    for i in 1..n {
+        let m = r.marks[i]
+        let j = i
+        while j > 0 && r.marks[j - 1] > m {
+            r.marks[j] = r.marks[j - 1]
+            j -= 1
+        }
+        r.marks[j] = m
+    }
+}
+
+// Draws what is noted for `h` equal rows and forgets it. `fine` counts by 256ths both ways, or by the grid.
+@overflow(wrap)
+fn Raster.show_notes(mut r: Raster, y: i64, h: i64, fine: bool) {
+    if r.marks.is_empty() { return }
+    r.order_notes()
+    let cover: i64 = 0
+    let last = r.x0
+    for k in 0..r.marks.len() {
+        let i = r.marks[k]
+        r.hit[i] = false
+        let c = r.cover[i]
+        let p = r.part[i]
+        r.cover[i] = 0
+        r.part[i] = 0
+        if i == 0 {
+            cover += if fine { c + p } else { c * 512 }
+            continue
+        }
+        let x = r.x0 + i.to_i64() - 1
+        if x > last { r.span(y, h, last, x, share_of(cover, fine)) }
+        if fine {
+            r.span(y, h, x, x + 1, share_of(cover + c, true))
+            cover += c + p
+        } else {
+            cover += c * 512
+            r.span(y, h, x, x + 1, share_of(cover - p, false))
+        }
+        last = x + 1
+    }
+    if last < r.x1 { r.span(y, h, last, r.x1, share_of(cover, fine)) }
+    r.marks.clear()
+}
+
+@overflow(wrap)
+fn share_of(v: i64, fine: bool) -> i64 {
+    if fine {
+        let c = (v >> 8) & 0xffff
+        (c - (c >> 8)) & 255
+    } else { ((v * 17 + 256) >> 9) & 255 }
+}
+
+// ---- outlines of upright rectangles ----
+
+fn Raster.fill_boxes(mut r: Raster) {
+    let snap = !r.smooth
+    // Upright edges: x, top, bottom, direction.
+    let sides: Vec<(i64, i64, i64, i64)> = []
+    let ys: Vec<i64> = []
+    let at = origin()
+    let from = origin()
+    let j: u64 = 0
+    for i in 0..r.ops.len() + 1 {
+        let op: u8 = if i < r.ops.len() { r.ops[i] } else { MOVE }
+        let to = from
+        if op == LINE {
+            to = r.pts[j]
+            j += 1
+        }
+        if at.x == to.x && at.y != to.y {
+            let x = if snap { (at.x + 127) >> 8 << 8 } else { at.x }
+            let y1 = if snap { (at.y + 127) >> 8 << 8 } else { at.y }
+            let y2 = if snap { (to.y + 127) >> 8 << 8 } else { to.y }
+            if y1 != y2 {
+                sides.push(if y1 < y2 { (x, y1, y2, 1) } else { (x, y2, y1, -1) })
+                ys.push(y1)
+                ys.push(y2)
+            }
+        }
+        at = to
+        if op == MOVE && i < r.ops.len() {
+            at = r.pts[j]
+            from = at
+            j += 1
+        }
+    }
+    if sides.is_empty() { return }
+    sides.sort()
+    ys.sort()
+    let page = Area4 { x1: r.reach.x1 << 8, y1: r.reach.y1 << 8, x2: r.reach.x2 << 8, y2: r.reach.y2 << 8 }
+    r.fresh_notes(r.reach.x1, r.reach.x2)
+    // The row that is being noted.
+    let row: i64 = -1
+    let drew = false
+    for i in 1..ys.len() {
+        let y = high(ys[i - 1], page.y1)
+        let end = low(ys[i], page.y2)
+        if y >= end { continue }
+        let runs: Vec<(i64, i64)> = []
+        let winding: i64 = 0
+        let start: i64 = 0
+        for s in sides {
+            if s.1 > y || s.2 <= y { continue }
+            if winding == 0 { start = s.0 }
+            winding += s.3
+            if winding == 0 && s.0 > start {
+                let a = high(start, page.x1)
+                let b = low(s.0, page.x2)
+                if a < b { runs.push((a, b)) }
+            }
+        }
+        while y < end {
+            let here = y >> 8
+            if here != row && row >= 0 { r.show_notes(row, 1, true) }
+            row = here
+            let whole_rows = if y & 255 == 0 { (end - y) >> 8 } else { 0 }
+            let h = if whole_rows > 0 { 256 } else { low((here + 1) << 8, end) - y }
+            for (a, b) in runs {
+                r.note(a >> 8, (256 - (a & 255)) * h, (a & 255) * h)
+                r.note(b >> 8, -(256 - (b & 255)) * h, -(b & 255) * h)
+                drew = true
+            }
+            if whole_rows > 0 {
+                r.show_notes(here, whole_rows, true)
+                row = -1
+                y += whole_rows << 8
+            } else { y += h }
+        }
+    }
+    if row >= 0 { r.show_notes(row, 1, true) }
+    if drew { r.blank = false }
+}
+
+// ---- scanning ----
+
+// Draws what the edges enclose.
+fn Raster.scan(mut r: Raster) {
+    if r.rims.is_empty() { return }
+    let all = Area4 { x1: FAR_RIGHT, y1: FAR_RIGHT, x2: FAR_LEFT, y2: FAR_LEFT }
+    for e in r.rims {
+        if e.top < all.y1 { all.y1 = e.top }
+        if e.bottom > all.y2 { all.y2 = e.bottom }
+        if e.a.x < all.x1 || e.a.x > all.x2 {
+            let x = x_where(e.a, e.b, e.top)
+            all.x1 = low(all.x1, x)
+            all.x2 = high(all.x2, x)
+        }
+        if e.b.x < all.x1 || e.b.x > all.x2 {
+            let x = x_where(e.a, e.b, e.bottom)
+            all.x1 = low(all.x1, x)
+            all.x2 = high(all.x2, x)
+        }
+    }
+    let area = overlap(r.reach, whole_px(all))
+    if area.x1 >= area.x2 || area.y1 >= area.y2 { return }
+    r.fresh_notes(area.x1, area.x2)
+    r.run.clear()
+    r.rows.clear()
+    for _ in area.y1..area.y2 + 1 { r.rows.push(NO_EDGE) }
+    let end = Runner { next: 1, prev: NO_EDGE, top: 0, left: FAR_RIGHT, dir: 0, cell: FAR_LEFT, x: FAR_LEFT, xr: 0, step: 0, step_r: 0, full: 0, full_r: 0, dy: 0 }
+    r.run.push(end)
+    end.next = NO_EDGE
+    end.prev = 0
+    end.cell = FAR_RIGHT
+    end.x = FAR_RIGHT
+    r.run.push(end)
+    if r.smooth { r.scan_smooth(area) } else { r.scan_sharp(area) }
+    r.blank = false
+}
+
+@overflow(wrap)
+fn Raster.scan_smooth(mut r: Raster, area: Area4) {
+    let y0 = area.y1 * GRID
+    let y9 = area.y2 * GRID
+    for i in 0..r.rims.len() {
+        let e = r.rims[i]
+        let top = high((GRID * e.top + 128) >> 8, y0)
+        let bottom = low((GRID * e.bottom + 128) >> 8, y9)
+        if bottom <= top { continue }
+        let q = Runner { next: NO_EDGE, prev: NO_EDGE, top, left: bottom - top, dir: e.dir, cell: e.a.x, x: e.a.x, xr: 0, step: 0, step_r: 0, full: 0, full_r: 0, dy: 0 }
+        if e.a.x != e.b.x {
+            let ex = (e.b.x - e.a.x) * 256
+            let ey = (e.b.y - e.a.y) * GRID * 512
+            q.dy = ey
+            q.step = ex * 512 / ey
+            q.step_r = ex * 512 % ey
+            let t = ((2 * top + 1) * 256 - e.a.y * GRID * 2) * ex
+            q.x = t / ey + e.a.x
+            q.xr = t % ey
+            if q.xr < 0 {
+                q.x -= 1
+                q.xr += ey
+            } else if q.xr >= ey {
+                q.x += 1
+                q.xr -= ey
+            }
+            if q.left >= GRID {
+                let f = ex * (2 * GRID * 256)
+                q.full = f / ey
+                q.full_r = f % ey
+            }
+            q.cell = q.x + if q.xr >= ey / 2 { 1 } else { 0 }
+        }
+        let row = ((top - y0) / GRID).to_u64()
+        q.next = r.rows[row]
+        r.rows[row] = r.run.len()
+        r.run.push(q)
+    }
+    r.least = 0
+    r.upright = true
+    let lines: Vec<u64> = Vec.filled(GRID.to_u64(), NO_EDGE)
+    let h = (area.y2 - area.y1).to_u64()
+    let i: u64 = 0
+    while i < h {
+        let j = i + 1
+        let y = area.y1 + i.to_i64()
+        // Edges that start in this row, by the line they start on.
+        let deepest: i64 = 0
+        let e = r.rows[i]
+        while e != NO_EDGE {
+            let next = r.run[e].next
+            let line = r.run[e].top - y * GRID
+            let k = line.to_u64()
+            let was = lines[k]
+            if was != NO_EDGE { r.run[was].prev = e }
+            r.run[e].next = was
+            r.run[e].prev = NO_EDGE
+            lines[k] = e
+            if r.run[e].left < r.least { r.least = r.run[e].left }
+            if r.run[e].dy != 0 { r.upright = false }
+            if line > deepest { deepest = line }
+            e = next
+        }
+        let full = false
+        if deepest == 0 {
+            if lines[0] != NO_EDGE {
+                r.join_in(lines[0])
+                lines[0] = NO_EDGE
+            }
+            if r.run[0].next == 1 {
+                r.least = FAR_RIGHT
+                r.upright = true
+                while j < h && r.rows[j] == NO_EDGE { j += 1 }
+                i = j
+                continue
+            }
+            full = r.steady()
+        }
+        if full {
+            r.full_row()
+            if r.upright {
+                while j < h && r.rows[j] == NO_EDGE && r.least >= 2 * GRID {
+                    r.least -= GRID
+                    j += 1
+                }
+                if j != i + 1 {
+                    let down = (j - i - 1).to_i64() * GRID
+                    let e = r.run[0].next
+                    while e != 1 {
+                        let next = r.run[e].next
+                        r.run[e].left -= down
+                        if r.run[e].left == 0 {
+                            r.leave(e)
+                            r.least = -1
+                        }
+                        e = next
+                    }
+                }
+            }
+        } else {
+            for k in 0..lines.len() {
+                if lines[k] != NO_EDGE {
+                    r.join_in(lines[k])
+                    lines[k] = NO_EDGE
+                }
+                r.one_line()
+            }
+        }
+        r.show_notes(y, (j - i).to_i64(), false)
+        r.least -= GRID
+        i = j
+    }
+}
+
+fn Raster.leave(mut r: Raster, e: u64) {
+    let a = r.run[e].prev
+    let b = r.run[e].next
+    r.run[a].next = b
+    r.run[b].prev = a
+}
+
+// Puts new edges among those being scanned. Which of two in the same place comes first matters.
+fn Raster.join_in(mut r: Raster, list: u64) {
+    let (sorted, _) = r.sort_some(list, 0xffffffff)
+    let head = r.merge(r.run[0].next, sorted)
+    r.run[0].next = head
+}
+
+fn Raster.merge(mut r: Raster, first: u64, second: u64) -> u64 {
+    let (a, b) = (first, second)
+    let prev = r.run[a].prev
+    let head: u64 = NO_EDGE
+    // The edge whose `next` is to be set; none for the head.
+    let tail: u64 = NO_EDGE
+    let from_b = r.run[a].cell > r.run[b].cell
+    if from_b {
+        head = b
+        r.run[b].prev = prev
+    } else { head = a }
+    while true {
+        if !from_b {
+            let x = r.run[b].cell
+            while a != NO_EDGE && r.run[a].cell <= x {
+                prev = a
+                tail = a
+                a = r.run[a].next
+            }
+            r.run[b].prev = prev
+            if tail == NO_EDGE { head = b } else { r.run[tail].next = b }
+            if a == NO_EDGE { return head }
+        }
+        from_b = false
+        let x = r.run[a].cell
+        while b != NO_EDGE && r.run[b].cell <= x {
+            prev = b
+            tail = b
+            b = r.run[b].next
+        }
+        r.run[a].prev = prev
+        if tail == NO_EDGE { head = a } else { r.run[tail].next = a }
+        if b == NO_EDGE { return head }
+    }
+    head
+}
+
+// Sorts the first edges of a list: the sorted part and what is left.
+fn Raster.sort_some(mut r: Raster, list: u64, level: u64) -> (u64, u64) {
+    let other = r.run[list].next
+    if other == NO_EDGE { return (list, NO_EDGE) }
+    let left = r.run[other].next
+    let head = list
+    if r.run[list].cell <= r.run[other].cell { r.run[other].next = NO_EDGE } else {
+        head = other
+        r.run[other].prev = r.run[list].prev
+        r.run[other].next = list
+        r.run[list].prev = other
+        r.run[list].next = NO_EDGE
+    }
+    let i: u64 = 0
+    while i < level && left != NO_EDGE {
+        let (more, rest) = r.sort_some(left, i)
+        left = rest
+        head = r.merge(head, more)
+        i += 1
+    }
+    (head, left)
+}
+
+// Whether all edges go on for a row without crossing.
+@overflow(wrap)
+fn Raster.steady(mut r: Raster) -> bool {
+    if r.least <= 0 {
+        let least = FAR_RIGHT
+        let upright = true
+        let e = r.run[0].next
+        while e != 1 {
+            if r.run[e].left < least { least = r.run[e].left }
+            if r.run[e].dy != 0 { upright = false }
+            e = r.run[e].next
+        }
+        r.upright = upright
+        r.least = least
+    }
+    if r.least < GRID { return false }
+    let before = FAR_LEFT
+    let i = r.run[0].next
+    while i != 1 {
+        let e = r.run[i]
+        let cell = e.cell
+        if e.dy != 0 {
+            let x = e.x + e.full
+            let xr = e.xr + e.full_r
+            if xr < 0 {
+                x -= 1
+                xr += e.dy
+            } else if xr >= e.dy {
+                x += 1
+                xr -= e.dy
+            }
+            cell = x + if xr >= e.dy / 2 { 1 } else { 0 }
+        }
+        if cell < before { return false }
+        before = cell
+        i = e.next
+    }
+    true
+}
+
+@overflow(wrap)
+fn moved(e: Runner, by: i64, by_r: i64) -> Runner {
+    if e.dy == 0 { return e }
+    let o = e
+    o.x += by
+    o.xr += by_r
+    if o.xr < 0 {
+        o.x -= 1
+        o.xr += e.dy
+    } else if o.xr >= e.dy {
+        o.x += 1
+        o.xr -= e.dy
+    }
+    o.cell = o.x + if o.xr >= e.dy / 2 { 1 } else { 0 }
+    o
+}
+
+@overflow(wrap)
+fn Raster.one_line(mut r: Raster) {
+    let i = r.run[0].next
+    let start = FAR_LEFT
+    let before = FAR_LEFT
+    let winding: i64 = 0
+    while i != 1 {
+        let e = r.run[i]
+        let next = e.next
+        let end = e.cell
+        e.left -= 1
+        if e.left != 0 {
+            e = moved(e, e.step, e.step_r)
+            r.run[i] = e
+            if e.cell < before {
+                let at = e.prev
+                r.run[at].next = next
+                r.run[next].prev = at
+                while true {
+                    at = r.run[at].prev
+                    if e.cell >= r.run[at].cell { break }
+                }
+                let after = r.run[at].next
+                r.run[after].prev = i
+                r.run[i].next = after
+                r.run[i].prev = at
+                r.run[at].next = i
+            } else { before = e.cell }
+            r.least = -1
+        } else { r.leave(i) }
+        winding += e.dir
+        if winding == 0 {
+            if r.run[next].cell != end {
+                r.short_run(start, end)
+                start = FAR_LEFT
+            }
+        } else if start == FAR_LEFT { start = end }
+        i = next
+    }
+}
+
+@overflow(wrap)
+fn Raster.short_run(mut r: Raster, a: i64, b: i64) {
+    if a == b { return }
+    let ca = a >> 8
+    let cb = b >> 8
+    if ca != cb {
+        r.note(ca, 1, 2 * (a & 255))
+        r.note(cb, -1, -2 * (b & 255))
+    } else { r.note(ca, 0, 2 * ((a & 255) - (b & 255))) }
+}
+
+fn Raster.full_row(mut r: Raster) {
+    let a = r.run[0].next
+    while a != 1 {
+        r.lower(a)
+        let winding = r.run[a].dir
+        let b = r.run[a].next
+        while true {
+            r.lower(b)
+            winding += r.run[b].dir
+            if winding == 0 && r.run[r.run[b].next].cell != r.run[b].cell { break }
+            let e = r.run[b]
+            r.run[b] = moved(e, e.full, e.full_r)
+            b = e.next
+        }
+        let next = r.run[b].next
+        r.slant(a, 1)
+        r.slant(b, -1)
+        a = next
+    }
+}
+
+fn Raster.lower(mut r: Raster, e: u64) {
+    r.run[e].left -= GRID
+    if r.run[e].left == 0 {
+        r.leave(e)
+        r.least = -1
+    }
+}
+
+// Half a line up.
+@overflow(wrap)
+fn half_back(e: Runner) -> (i64, i64) {
+    let x = e.x - e.step / 2
+    let xr = e.xr - e.step_r / 2
+    if xr < 0 { (x - 1, xr + e.dy) } else if xr >= e.dy { (x + 1, xr - e.dy) } else { (x, xr) }
+}
+
+// Notes what an edge covers of a whole row.
+@overflow(wrap)
+fn Raster.slant(mut r: Raster, i: u64, sign: i64) {
+    let e = r.run[i]
+    let f = moved(e, e.full, e.full_r)
+    r.run[i] = f
+    if e.dy == 0 {
+        r.note(e.x >> 8, sign * GRID, sign * 2 * (e.x & 255) * GRID)
+        return
+    }
+    let one = half_back(e)
+    let two = half_back(f)
+    // From left to right.
+    let back = two.0 >> 8 < one.0 >> 8
+    let (a, ar) = if back { two } else { one }
+    let (b, br) = if back { one } else { two }
+    let ca = a >> 8
+    let cb = b >> 8
+    if ca == cb {
+        r.note(ca, sign * GRID, sign * ((a & 255) + (b & 255)) * GRID)
+        return
+    }
+    let fa = a & 255
+    let fb = b & 255
+    let dx = (b - a) * e.dy + (br - ar)
+    let t = ((ca + 1) * 256 * e.dy - (a * e.dy + ar)) * GRID
+    let y = t / dx
+    let yr = t % dx
+    r.note(ca, sign * y, sign * y * (256 + fa))
+    let last = y
+    if ca + 1 < cb {
+        let per = GRID * 256 * e.dy / dx
+        let per_r = GRID * 256 * e.dy % dx
+        for c in ca + 1..cb {
+            y += per
+            yr += per_r
+            if yr >= dx {
+                y += 1
+                yr -= dx
+            }
+            r.note(c, sign * (y - last), sign * (y - last) * 256)
+            last = y
+        }
+    }
+    r.note(cb, sign * (GRID - last), sign * (GRID - last) * fb)
+}
+
+// ---- without greys ----
+
+fn row_of(v: i64) -> i64 { (v + 127) >> 8 }
+
+@overflow(wrap)
+fn Raster.scan_sharp(mut r: Raster, area: Area4) {
+    for i in 0..r.rims.len() {
+        let e = r.rims[i]
+        let top = high(row_of(e.top), area.y1)
+        let bottom = low(row_of(e.bottom), area.y2)
+        if bottom <= top { continue }
+        let q = Runner { next: NO_EDGE, prev: NO_EDGE, top, left: bottom - top, dir: e.dir, cell: e.a.x, x: e.a.x, xr: 0, step: 0, step_r: 0, full: 0, full_r: 0, dy: 0 }
+        let dx = e.b.x - e.a.x
+        let dy = e.b.y - e.a.y
+        if dx != 0 {
+            q.dy = dy
+            q.step = (dx * 256).div_floor(dy)
+            q.step_r = dx * 256 - q.step * dy
+            let t = (top * 256 + 127 - e.a.y) * dx
+            q.x = t.div_floor(dy)
+            q.xr = t - q.x * dy - dy
+            q.x += e.a.x
+            q.cell = q.x
+        }
+        let row = (top - area.y1).to_u64()
+        let was = r.rows[row]
+        if was != NO_EDGE { r.run[was].prev = r.run.len() }
+        q.next = was
+        r.rows[row] = r.run.len()
+        r.run.push(q)
+    }
+    let upright = true
+    let h = (area.y2 - area.y1).to_u64()
+    let i: u64 = 0
+    while i < h {
+        let j = i + 1
+        if r.rows[i] != NO_EDGE {
+            let e = r.rows[i]
+            while e != NO_EDGE {
+                if r.run[e].dy != 0 { upright = false }
+                e = r.run[e].next
+            }
+            r.join_in(r.rows[i])
+        }
+        if upright {
+            let least = FAR_RIGHT
+            let e = r.run[0].next
+            while e != 1 {
+                least = low(least, r.run[e].left)
+                e = r.run[e].next
+            }
+            least -= 1
+            while least >= 1 && j < h && r.rows[j] == NO_EDGE {
+                j += 1
+                least -= 1
+            }
+            let down = (j - i - 1).to_i64()
+            if down > 0 {
+                e = r.run[0].next
+                while e != 1 {
+                    r.run[e].left -= down
+                    if r.run[e].left == 0 { r.leave(e) }
+                    e = r.run[e].next
+                }
+            }
+        }
+        r.sharp_row(area.y1 + i.to_i64(), (j - i).to_i64())
+        if r.run[0].next == 1 { upright = true }
+        i = j
+    }
+}
+
+@overflow(wrap)
+fn Raster.sharp_row(mut r: Raster, y: i64, h: i64) {
+    let i = r.run[0].next
+    let start = FAR_LEFT
+    let before = FAR_LEFT
+    let winding: i64 = 0
+    while i != 1 {
+        let e = r.run[i]
+        let next = e.next
+        let end = row_of(e.x)
+        e.left -= 1
+        if e.left != 0 {
+            if e.dy != 0 {
+                e.x += e.step
+                e.xr += e.step_r
+                if e.xr >= 0 {
+                    e.x += 1
+                    e.xr -= e.dy
+                }
+                e.cell = e.x
+            }
+            r.run[i] = e
+            if e.cell < before {
+                let at = e.prev
+                r.run[at].next = next
+                r.run[next].prev = at
+                while true {
+                    at = r.run[at].prev
+                    if e.cell >= r.run[at].cell { break }
+                }
+                let after = r.run[at].next
+                r.run[after].prev = i
+                r.run[i].next = after
+                r.run[i].prev = at
+                r.run[at].next = i
+            } else { before = e.cell }
+        } else { r.leave(i) }
+        winding += e.dir
+        if winding == 0 {
+            if row_of(r.run[next].x) > end + 1 {
+                r.span(y, h, high(start, r.x0), low(end, r.x1), 255)
+                start = FAR_LEFT
+            }
+        } else if start == FAR_LEFT { start = end }
+        i = next
+    }
+}
+

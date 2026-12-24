@@ -65,6 +65,7 @@ pub fn layer_title(id: u64) -> str {
     if id == F_CU { return "F.Cu" }
     if id == B_CU { return "B.Cu" }
     if is_copper(id) { return "In${(id - 2) / 2}.Cu" }
+    if id >= 64 && id % 2 == 0 { return "In${(id - 2) / 2}.Cu" }
     if id >= 39 { return "User.${(id - 37) / 2}" }
     if id == 37 { return "Rescue" }
     SHOWN[(id - 1) / 2].clone()
@@ -89,6 +90,8 @@ pub struct BoardTheme {
     pub frame: Color
     /// The cross over a part that is not placed.
     pub dnp: Color
+    /// What the board lies on.
+    pub ground: Color
 }
 
 pub fn BoardTheme.of(t: BoardTheme, layer: u64) -> Color {
@@ -122,7 +125,14 @@ fn default_theme() -> BoardTheme {
         } else if i < 39 && i % 2 == 1 { css(tech[(i - 1) / 2]) } else if i == 55 { css([232.0, 178.0, 167.0, 1.0]) } else if i % 2 == 1 { css(user[((i - 39) / 2) % 4]) } else { rgb(0, 0, 0) }
         all.push(v)
     }
-    BoardTheme { layers: move all, frame: css([200.0, 114.0, 171.0, 1.0]), dnp: css([220.0, 9.0, 13.0, 0.85]) }
+    BoardTheme { layers: move all, frame: css([200.0, 114.0, 171.0, 1.0]), dnp: css([220.0, 9.0, 13.0, 0.85]), ground: rgb(0, 16, 35) }
+}
+
+// The one made for dark windows has the usual layers.
+fn dark_theme() -> BoardTheme {
+    let t = default_theme()
+    t.ground = rgb(18, 18, 20)
+    t
 }
 
 // The colours KiCad had before version 6.
@@ -146,7 +156,7 @@ fn classic_theme() -> BoardTheme {
     for i in 0..128 {
         all.push(if i == F_CU { red } else if i == B_CU { green } else if is_copper(i) { inner[(i - 4) / 2 % 16] } else if i % 2 == 0 { rgb(0, 0, 0) } else if i < 39 { tech[(i - 1) / 2] } else { blue })
     }
-    BoardTheme { layers: move all, frame: rgb(72, 0, 0), dnp: Color { r: 1.0, g: 0.0, b: 0.0, a: 0.85 } }
+    BoardTheme { layers: move all, frame: rgb(72, 0, 0), dnp: Color { r: 1.0, g: 0.0, b: 0.0, a: 0.85 }, ground: rgb(0, 0, 0) }
 }
 
 // `rgb(1, 2, 3)` and `rgba(1, 2, 3, 0.5)`; colours are kept in 256 steps.
@@ -187,6 +197,7 @@ fn read_theme(text: str) -> BoardTheme fails { Unsupported } {
         let .Some(c) = theme_color(v.as_str() ?? "") else { fail Unsupported { what: "colour in the theme" } }
         t.layers[i] = c
     }
+    if board.get_view("background") is .Some(v) { if theme_color(v.as_str() ?? "") is .Some(c) { t.ground = c } }
     if board.get_view("worksheet") is .Some(v) { if theme_color(v.as_str() ?? "") is .Some(c) { t.frame = c } }
     t
 }
@@ -202,8 +213,8 @@ pub fn board_theme(name: str, config: str) -> BoardTheme needs { std.sys.Fs } fa
             if set.get_view("appearance") is .Some(a) { if a.get_view("color_theme") is .Some(t) { own = t.as_str() ?? own } }
         }
     }
-    // The one made for dark windows has the usual layers.
-    if own == "_builtin_default" || own == "_builtin_backplane_dark" { return default_theme() }
+    if own == "_builtin_default" { return default_theme() }
+    if own == "_builtin_backplane_dark" { return dark_theme() }
     if own == "_builtin_classic" { return classic_theme() }
     if own.starts_with("_builtin") || own.contains("/") { fail Unsupported { what: "colour theme $own" } }
     let text = (try std.sys.Fs.read_text("$config/colors/$own.json")).ok() ?? ""
@@ -211,11 +222,36 @@ pub fn board_theme(name: str, config: str) -> BoardTheme needs { std.sys.Fs } fa
         if own == "user" && name.is_empty() { return default_theme() }
         // A theme goes by the name people see, too.
         let shown = own.lower()
-        if shown == "kicad default" || shown == "backplane dark" { return default_theme() }
+        if shown == "kicad default" { return default_theme() }
+        if shown == "backplane dark" { return dark_theme() }
         if shown == "kicad classic" { return classic_theme() }
-        fail Unsupported { what: "colour theme $own" }
+        let named = theme_by_name(own, config)
+        if named.is_empty() { fail Unsupported { what: "colour theme $own" } }
+        return read_theme(named)?
     }
     read_theme(text)?
+}
+
+/// The text of the theme file whose theme people see as `name`, or nothing.
+fn theme_by_name(name: str, config: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$config/colors") ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text("$config/colors/${e.name}") ?? ""
+        let root = std.json.Value.parse(text) catch { _ => continue }
+        let .Some(m) = root.get_view("meta") else { continue }
+        let .Some(v) = m.get_view("name") else { continue }
+        if (v.as_str() ?? "").lower() == name.lower() { return text }
+    }
+    ""
+}
+
+/// Whether there is a theme called `name`. KiCad draws in its usual colours when there is none.
+pub fn theme_exists(name: str, config: str) -> bool needs { std.sys.Fs } {
+    if name.starts_with("_builtin") { return name == "_builtin_default" || name == "_builtin_classic" || name == "_builtin_backplane_dark" }
+    let shown = name.lower()
+    if shown == "kicad default" || shown == "kicad classic" || shown == "backplane dark" { return true }
+    if !name.contains("/") && (std.sys.Fs.exists("$config/colors/$name.json") ?? false) { return true }
+    !theme_by_name(name, config).is_empty()
 }
 
 test "layers keep KiCad's numbers and names" {
