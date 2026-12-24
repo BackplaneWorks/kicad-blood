@@ -1,0 +1,292 @@
+/// The hatch of a shape as KiCad fills it in: the lines or the grid within the shape, less the
+/// texts and shapes that lie on it. EDA_SHAPE::UpdateHatching and PCB_SHAPE::getHatchingKnockouts.
+namespace kicad_plot
+
+priv const NOBODY: u64 = 18446744073709551615
+/// How closely what cuts into a hatch follows its curves.
+priv const COARSE: i64 = 20000
+
+/// The hatch a shape is filled with, if any.
+fn BoardPlot.hatch_kind(b: BoardPlot, i: u64) -> Option<Hatch> {
+    let fill = b.d.kid(i, "fill")
+    if fill == NOBODY { return .None }
+    hatch_of(if b.d.kid(fill, "type") != NOBODY { b.d.string(fill, "type") } else { b.d.word(fill, 0) })
+}
+
+/// What the hatch of a shape covers, one outline to a piece. `outside` has the round ends of
+/// what cuts into it hold their circles, as everywhere but among a layer's joined polygons.
+fn BoardPlot.hatch_ink(mut b: BoardPlot, i: u64, on: Mask, part: u64, outside: bool = true) -> PolySet fails { Unsupported } {
+    let none = PolySet.new()
+    let .Some(kind) = b.hatch_kind(i) else { return none }
+    let s = b.read_drawn(i, on, part, false, true)?
+    let width = s.width
+    if width <= 0 || s.form == "line" { return none }
+    let area = b.hatched_area(i, s)?
+    if area.polys.is_empty() || area.polys[0][0].is_empty() { return none }
+    let layer = b.main_layer(i, on)
+    let cuts = b.hatch_cuts(i, part, layer, width * 5, outside)?
+    let all = box_around(area.polys[0][0])
+    let spacing = width * 10
+    if high(all.w, all.h) / spacing > 100 { spacing = high(all.w, all.h) / 100 }
+    if !cuts.polys.is_empty() { area = area.with(.Subtract, cuts).fractured() }
+    if kind == .Crossed {
+        let grid = hatch_grid(area, width, spacing)
+        if cuts.polys.is_empty() { return grid }
+        return grid.with(.Subtract, cuts).fractured()
+    }
+    let out = PolySet.new()
+    for l in hatch_lines(area, kind == .Rising, spacing) { out.oval(l.a, l.b, width, width, 0) }
+    (move out).fractured()
+}
+
+/// The layer a shape is on, its solder mask aside.
+fn BoardPlot.main_layer(b: BoardPlot, i: u64, on: Mask) -> u64 {
+    if on.has(F_CU) { return F_CU }
+    if on.has(B_CU) { return B_CU }
+    let single = b.d.kid(i, "layer")
+    let name = if single != NOBODY { b.d.word(single, 0) } else { b.d.word(b.d.kid(i, "layers"), 0) }
+    layer_number(name)
+}
+
+// The area within a shape's own line.
+fn BoardPlot.hatched_area(b: BoardPlot, i: u64, s: Drawn) -> PolySet fails { Unsupported } {
+    let area = PolySet.new()
+    if s.form == "circle" { area.circle(s.a, high(1, near(distance(s.a, s.b))), b.error, 0) } else if s.form == "rect" {
+        let (l, t, r, u) = (low(s.a.x, s.b.x), low(s.a.y, s.b.y), high(s.a.x, s.b.x), high(s.a.y, s.b.y))
+        let radius = low(s.radius, low(r - l, u - t) / 2)
+        if radius <= 0 { area.add([P { x: l, y: t }, P { x: r, y: t }, P { x: r, y: u }, P { x: l, y: u }]) } else if 2 * radius == r - l || 2 * radius == u - t {
+            area.add(oval_box(l, t, r, u, radius, false))
+        } else { area.add(round_box(l, t, r, u, radius, false)) }
+    } else if s.form == "poly" { if s.pts.len() > 2 { area.add(s.pts) } } else if s.form == "curve" {
+        let pts: Vec<P> = []
+        for p in s.pieces {
+            push_new(mut pts, p.a)
+            push_new(mut pts, p.b)
+        }
+        if pts.len() > 2 { area.add(pts) }
+    } else { fail Unsupported { what: "hatched ${s.form}" } }
+    area
+}
+
+// KiCad cuts a hatch where another text or shape of its layer comes near.
+fn BoardPlot.hatch_cuts(mut b: BoardPlot, me: u64, part: u64, layer: u64, room: i64, outside: bool) -> PolySet fails { Unsupported } {
+    let out = PolySet.new()
+    let around = b.shape_box(me, part)?
+    for x in 0..b.drawings.len() {
+        let t = b.drawings[x]
+        let kind = b.d.name(t.node).to_owned()
+        if t.node == me || !t.on.has(layer) || b.main_layer(t.node, t.on) != layer { continue }
+        if kind == "gr_text" { b.cut_words(t.node, b.d.said(t.node, 0), NOBODY, layer, room, outside, around, mut out)? } else if kind.starts_with("gr_") {
+            b.cut_shape(t.node, t.on, NOBODY, room, outside, around, mut out)?
+        }
+    }
+    let front = layer == layer_number("F.CrtYd")
+    let yard = front || layer == layer_number("B.CrtYd")
+    if yard && b.yards.is_empty() && !b.parts.is_empty() { b.yards = courtyards(b.d.text)? }
+    for k in 0..b.parts.len() {
+        if k == part { continue }
+        if yard && b.parts[k].back != front { for poly in b.yards[k].polys { out.polys.push(poly.clone()) } }
+        for x in 0..b.parts[k].texts.len() {
+            let t = b.parts[k].texts[x]
+            let kind = b.d.name(t.node).to_owned()
+            if !t.on.has(layer) || kind == "dimension" { continue }
+            let role = b.d.word(t.node, 0)
+            // Fields cut, free texts of a part do not.
+            if kind != "property" && role != "reference" && role != "value" || b.is_hidden(t.node) { continue }
+            b.cut_words(t.node, b.d.said(t.node, 1), k, layer, room, outside, around, mut out)?
+        }
+        for x in 0..b.parts[k].shapes.len() {
+            let t = b.parts[k].shapes[x]
+            let kind = b.d.name(t.node).to_owned()
+            if !kind.starts_with("fp_") || is_text_box(kind) || !t.on.has(layer) || b.main_layer(t.node, t.on) != layer { continue }
+            b.cut_shape(t.node, t.on, k, room, outside, around, mut out)?
+        }
+    }
+    out
+}
+
+// A box around a text, turned with it.
+fn BoardPlot.cut_words(mut b: BoardPlot, i: u64, raw: str, part: u64, layer: u64, room: i64, outside: bool, around: Box, mut out: PolySet) fails { Unsupported } {
+    let (shown, at, angle) = b.reading(i, raw, part, layer)?
+    if shown.is_empty() || !b.words_box(i, part)?.meets(around) { return }
+    let f = b.d.kid(b.d.kid(i, "effects"), "font")
+    let (t, pen) = b.label(i, shown, at, angle)?
+    let ink = PolySet.new()
+    let drawn = false
+    if b.d.kid(f, "face") != NOBODY {
+        if b.glyph_rings(i, f, shown, at, angle)? is .Some(rings) {
+            for r in rings { if r.bar { ink.oval(r.pts[0], r.pts[1], pen, COARSE, 0, outside) } else { ink.add(r.pts) } }
+            drawn = true
+        }
+    }
+    if !drawn { for s in b.font.strokes(t, b.stored_pen(f)) { ink.oval(s.a, s.b, pen, COARSE, 0, outside) } }
+    let more = room
+    if b.is_cut_out(i) {
+        let (_, tall) = b.text_size(i)
+        more += high(near(pen.to_f64() / 2.0), near(tall.to_f64() / 9.0))
+    }
+    let pts: Vec<P> = []
+    for poly in ink.polys { for p in poly[0] { pts.push(spin_about(p, at, -angle)) } }
+    if pts.is_empty() { return }
+    let r = box_around(pts).grown(more)
+    let ring = [P { x: r.x, y: r.y }, P { x: r.right(), y: r.y }, P { x: r.right(), y: r.bottom() }, P { x: r.x, y: r.bottom() }]
+    for k in 0..4 { ring[k] = spin_about(ring[k], at, angle) }
+    out.add(ring)
+}
+
+fn far_circle(at: P, radius: i64, outside: bool) -> Vec<P> {
+    let n = circle_steps(radius, COARSE)
+    circle_corners(at, radius + (if outside { corner_gain(radius, (n + 7) / 8 * 8) } else { 0 }), n)
+}
+
+// EDA_SHAPE::TransformShapeToPolygon with room around it. Any fill counts as solid, any line as whole.
+fn BoardPlot.cut_shape(mut b: BoardPlot, i: u64, on: Mask, part: u64, room: i64, outside: bool, around: Box, mut out: PolySet) fails { Unsupported } {
+    if !b.shape_box(i, part)?.meets(around) { return }
+    if is_text_box(b.d.name(i)) {
+        let r = b.frame_of(i, part)?
+        out.add(r.corners)
+        let stroke = b.d.kid(i, "stroke")
+        let width = if stroke == NOBODY { 0 } else { b.d.length(stroke, "width") }
+        if b.has_border(i) && width > 0 { for k in 0..4 { out.oval(r.corners[k], r.corners[(k + 1) % 4], width, COARSE, 0, outside) } }
+        return
+    }
+    let saved = b.error
+    b.error = COARSE
+    let read = try b.read_drawn(i, on, part, false, true)
+    b.error = saved
+    let s = read?
+    let solid = s.solid || b.hatch_kind(i) is .Some(_)
+    let width = s.width + 2 * room
+    let sides: Vec<Seg> = []
+    if s.form == "line" { sides.push(Seg { a: s.a, b: s.b }) } else if s.form == "curve" { for p in s.pieces { sides.push(p) } } else if s.form == "arc" {
+        out.arc(s.a, s.m, s.b, width, COARSE, false)
+    } else if s.form == "circle" {
+        let r = high(1, near(distance(s.a, s.b)))
+        let inner = r - width / 2
+        let one = PolySet.new()
+        one.add(far_circle(s.a, if solid || inner <= 0 { r + width / 2 } else { inner + width }, outside))
+        if !solid && inner > 0 {
+            one.polys[0].push(far_circle(s.a, inner, false))
+            one = (move one).fractured()
+        }
+        out.append(one)
+    } else if s.form == "rect" {
+        let (l, t, r, u) = (low(s.a.x, s.b.x), low(s.a.y, s.b.y), high(s.a.x, s.b.x), high(s.a.y, s.b.y))
+        let radius = low(s.radius, low(r - l, u - t) / 2)
+        if radius > 0 && solid {
+            out.soft(P { x: l + (r - l) / 2, y: t + (u - t) / 2 }, P { x: r - l, y: u - t }, 0.0, radius, 0.0, [false, false, false, false], width / 2, COARSE)
+        } else if radius > 0 {
+            for e in box_edges(l, t, r, u, radius) { if e.curve { out.arc(e.a, e.mid, e.b, width, COARSE, false) } else { sides.push(Seg { a: e.a, b: e.b }) } }
+        } else {
+            let c: [P; 4] = [s.a, P { x: s.b.x, y: s.a.y }, s.b, P { x: s.a.x, y: s.b.y }]
+            if solid { out.add(c) }
+            for k in 0..4 { sides.push(Seg { a: c[k], b: c[(k + 1) % 4] }) }
+        }
+    } else {
+        let ring: Vec<P> = []
+        for p in s.pts { push_new(mut ring, p) }
+        if ring.len() < 2 { return }
+        if solid {
+            let one = PolySet.new()
+            one.add(ring)
+            out.append(one.grown(width / 2 + COARSE, .Round, COARSE))
+        } else { for k in 0..ring.len() { sides.push(Seg { a: ring[k], b: ring[(k + 1) % ring.len()] }) } }
+    }
+    for e in sides { out.oval(e.a, e.b, width, COARSE, 0, outside) }
+}
+
+// SHAPE_POLY_SET::GenerateHatchLines: the parts of the lines y = a - x, or y = a + x, inside.
+fn hatch_lines(area: PolySet, rising: bool, step: i64) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let all: Vec<P> = []
+    for poly in area.polys { for ring in poly { for p in ring { all.push(p) } } }
+    if all.is_empty() { return out }
+    let r = box_around(all)
+    let slope = if rising { -1.0 } else { 1.0 }
+    let (least, most) = if rising { (r.y + r.x, r.bottom() + r.right()) } else { (r.y - r.right(), r.bottom() - r.x) }
+    let c = least / step * step
+    while c < most {
+        let cuts: Vec<P> = []
+        for poly in area.polys { for ring in poly {
+            for k in 0..ring.len() {
+                let .Some(p) = crossing(ring[k], ring[(k + 1) % ring.len()], slope, c.to_f64()) else { continue }
+                if p.x < r.x || p.x > r.right() || p.y < r.y || p.y > r.bottom() { continue }
+                cuts.push(p)
+            }
+        } }
+        if cuts.len() > 2 { cuts.sort_by { p, q => q.x.cmp(p.x) } }
+        for k in 1..cuts.len() {
+            let (p, q) = (cuts[k - 1], cuts[k])
+            if !same(p, q) && area.inside(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) { out.push(Seg { a: p, b: q }) }
+        }
+        c += step
+    }
+    out
+}
+
+// SEG::IntersectsLine.
+fn crossing(p: P, q: P, slope: f64, c: f64) -> Option<P> {
+    let d = minus(q, p)
+    if d.x == 0 {
+        let y = slope * p.x.to_f64() + c
+        if y < low(p.y, q.y).to_f64() || y > high(p.y, q.y).to_f64() { return .None }
+        return .Some(P { x: p.x, y: near(y) })
+    }
+    let down = d.y.to_f64() - slope * d.x.to_f64()
+    if down == 0.0 {
+        if std.f64.abs(p.y.to_f64() - (slope * p.x.to_f64() + c)) < 0.5 { return .Some(P { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }) }
+        return .None
+    }
+    let t = (slope * p.x.to_f64() + c - p.y.to_f64()) / down
+    if t < 0.0 || t > 1.0 { return .None }
+    .Some(P { x: near(p.x.to_f64() + t * d.x.to_f64()), y: near(p.y.to_f64() + t * d.y.to_f64()) })
+}
+
+// The bands of a crossed hatch: the shape less squares that stand on their corners.
+fn hatch_grid(area: PolySet, width: i64, step: i64) -> PolySet {
+    let zero = P { x: 0, y: 0 }
+    let whole = PolySet.new()
+    for poly in area.polys { whole.polys.push(poly.clone()) }
+    whole.place(-45.0, zero)
+    let all: Vec<P> = []
+    for poly in whole.polys { for p in poly[0] { all.push(p) } }
+    if all.is_empty() { return whole }
+    let r = box_around(all)
+    let open = step - width
+    let holes = PolySet.new()
+    let x = r.x - r.x % step - step
+    while x <= r.right() {
+        let y = r.y - r.y % step - step
+        while y <= r.bottom() {
+            holes.add([P { x, y }, P { x: x + open, y }, P { x: x + open, y: y + open }, P { x, y: y + open }])
+            y += step
+        }
+        x += step
+    }
+    let out = whole.with(.Subtract, holes).fractured()
+    out.place(45.0, zero)
+    out
+}
+
+test "hatch lines lie on the board's own grid, cut where a shape lies on them" {
+    let area = PolySet.new()
+    area.add([P { x: 100330000, y: 100210000 }, P { x: 104400000, y: 100210000 }, P { x: 104400000, y: 103000000 }, P { x: 100330000, y: 103000000 }])
+    let up = hatch_lines(area, true, 1000000)
+    // KiCad 17.4 draws seven, on x + y = 201 to 207 mm.
+    assert up.len() == 7
+    for k in 0..up.len() { assert up[k].a.x + up[k].a.y == 201000000 + k.to_i64() * 1000000 }
+    assert hatch_lines(area, false, 1000000).len() == 7
+    let hole = PolySet.new()
+    hole.add([P { x: 102000000, y: 101000000 }, P { x: 103000000, y: 101000000 }, P { x: 103000000, y: 102000000 }, P { x: 102000000, y: 102000000 }])
+    let split = hatch_lines(area.with(.Subtract, hole).fractured(), true, 1000000)
+    // Only the line on 204 mm runs through the hole, from corner to corner.
+    assert split.len() == 8
+}
+
+test "a crossed hatch leaves squares open" {
+    let area = PolySet.new()
+    area.add([P { x: 0, y: 0 }, P { x: 4000000, y: 0 }, P { x: 4000000, y: 4000000 }, P { x: 0, y: 4000000 }])
+    let grid = hatch_grid(area, 100000, 1000000)
+    assert grid.polys.len() == 1 && grid.inside(P { x: 0, y: 20000 })
+    assert !grid.inside(P { x: 0 + 700000, y: 2100000 - 700000 })
+}

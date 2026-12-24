@@ -15,6 +15,11 @@ python3 "$ROOT/test/parity/plot_diff.py" "$bin" "${CASES[@]}"
 # Every byte of a picture of nine layers, on KiCad's demos and boards of our own.
 python3 "$ROOT/test/parity/svg_bytes.py" "$bin"
 python3 "$ROOT/test/parity/board_pdfs.py" "$bin"
+# Hatched shapes, cut by texts and shapes that lie on them, on silkscreen, copper and mask.
+hatches=$ROOT/test/parity/hatches/hatches.kicad_pcb
+python3 "$ROOT/test/parity/svg_bytes.py" "$bin" "$hatches"
+python3 "$ROOT/test/parity/board_pdfs.py" "$bin" "$hatches"
+python3 "$ROOT/test/parity/gerber_bytes.py" "$bin" "$hatches"
 # The assembly drawings: sketched pads, crossed-out parts, fitted to the page and mirrored.
 python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-pdf-top pcb-pdf-bottom pcb-pdf-numbers
 # KiCad's own boards: fully round boxes, an empty board, and parts to cross out that have no courtyard.
