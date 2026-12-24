@@ -132,20 +132,22 @@ fn job_nm(mm: f64) -> i64 { round_nm(mm * 1000000.0) }
 fn job_gaps(src: str, nodes: [kicad_sexpr.Node], project: str) -> Gaps {
     let root = std.json.Value.parse(project) ?? std.json.Value.Null
     let classes = kicad_doc.netclass.read(root)
-    let saved = false
-    if root.get_view("net_settings") is .Some(ns) { if ns.get_view("classes") is .Some(c) { saved = c.len() > 0 } }
-    // Boards before KiCad 6 hold the classes themselves.
+    // As in pcbnew.board.net_classes, the first board class replaces
+    // project classes and patterns. Project design rules still apply.
+    let legacy = false
     let i: u64 = 2
-    while !saved && i < nodes[0].after {
+    while i < nodes[0].after {
         if kicad_cli.model.list_head(src, nodes, i) == "net_class" {
+            if !legacy { classes.forget_classes(); legacy = true }
             let nets: Vec<str> = []
             let j = i + 2
             while j < nodes[i].after {
                 if kicad_cli.model.list_head(src, nodes, j) == "add_net" { nets.push(kicad_cli.model.nth_arg(src, nodes, j, 0)) }
                 j = nodes[j].after
             }
-            let gap = kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, i, "clearance", 0)).to_f64() / 1000000.0
-            classes.define(kicad_cli.model.nth_arg(src, nodes, i, 0), .Some(gap), .None, nets)
+            let raw = kicad_cli.model.child_arg(src, nodes, i, "clearance", 0)
+            let gap: Option<f64> = if raw.is_empty() { .None } else { .Some(kicad_cli.model.mm_to_nm(raw).to_f64() / 1000000.0) }
+            classes.define(kicad_cli.model.nth_arg(src, nodes, i, 0), gap, .None, nets)
         }
         i = nodes[i].after
     }
@@ -379,4 +381,23 @@ test "job file: outline of a footprint, pads without copper, stackup sheets and 
     assert job.contains("{\"Layers\":\"Outer\",\"PadToPad\":0.1000") && job.contains("{\"Layers\":\"Inner\",\"PadToPad\":0.0000")
     assert job.contains("\"Name\":\"Top/In1.Cu (2/2)\",\"Thickness\":0.0000,\"Material\":\"\"")
     assert (job.find("demo-Top.gbr") ?? 9999) < (job.find("demo-B_Cu.gbr") ?? 0) && !job.contains("Margin")
+}
+
+test "Gerber job takes classes from legacy boards and minimum hole clearance from the project" {
+    let project = r#"{"net_settings":{"classes":[{"name":"Default","clearance":0.27},{"name":"Other","clearance":0.11}],
+        "netclass_patterns":[{"netclass":"Other","pattern":"B"}]},
+        "board":{"design_settings":{"rules":{"min_hole_clearance":0.17}}}}"#
+    let src = r#"(kicad_pcb (version 20171130)
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net_class Default "" (clearance 0.23))
+        (net_class Power "" (clearance 0.42) (add_net A)))"#
+    let nodes = kicad_sexpr.parse(src) catch { _ => { assert false; return } }
+    let g = job_gaps(src, nodes, project)
+    assert g.base == 230000 && g.least == 230000 && g.hole == 170000
+    assert g.of("A") == 420000 && g.of("B") == 230000
+    let job = layer_job(src, kicad_cli.model.parse_board(src, "demo"), ["F.Cu"], true, project)
+    assert job.contains(r#""PadToPad":0.2300,"PadToTrack":0.2300,"TrackToTrack":0.2300"#)
+    let current = "(kicad_pcb (version 20260901))"
+    let modern = job_gaps(current, kicad_sexpr.parse(current) catch { _ => { assert false; return } }, project)
+    assert modern.base == 270000 && modern.least == 110000 && modern.of("B") == 110000
 }
