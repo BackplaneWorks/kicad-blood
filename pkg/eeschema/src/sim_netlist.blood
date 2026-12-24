@@ -1,0 +1,659 @@
+namespace eeschema.sim
+
+// The SPICE deck of a schematic, line for line as KiCad's NETLIST_EXPORTER_SPICE writes it.
+
+/// A value one run puts in place of a symbol's field or model parameter.
+@derive(std.Json)
+pub struct Override { pub reference: str, pub field: str = "", pub value: str = "" }
+
+/// A pin taken off its net for one run.
+pub struct Break { pub reference: str, pub pin: str, pub new_node: str, pub node: str = "", pub applied: bool = false }
+
+pub struct Options {
+    /// Write the analysis commands texts hold.
+    pub commands: bool = true
+    pub save_voltages: bool = false
+    pub save_currents: bool = false
+    pub save_power: bool = false
+    /// Only this sheet and those under it, by its human path.
+    pub sheet: str = ""
+    pub extra: Vec<str> = []
+    pub overrides: Vec<Override> = []
+    pub breaks: Vec<Break> = []
+    pub spice_dir: str = ""
+}
+
+/// A schematic read for simulation.
+pub struct Circuit {
+    model: eeschema.erc.Model
+    shelf: Shelf
+    items: Vec<Item> = []
+    directives: Vec<str> = []
+    raw_includes: Set<str>
+    nets: Set<str>
+    names: Set<str>
+    /// Pin facts by sheet and symbol.
+    pins_at: Map<str, Vec<u64>>
+    open_pins: u64 = 1
+    pub options: Options
+}
+
+struct PinNet { number: str, net: str, source: str }
+
+pub fn Circuit.notes(c: Circuit) -> Vec<Note> { c.shelf.notes.clone() }
+
+fn no_case(a: str, b: str) -> bool { eeschema.erc.lower(a) == eeschema.erc.lower(b) }
+
+/// The model with its hierarchy's other parts, ready for `Circuit.read`.
+pub fn Circuit.new(move model: eeschema.erc.Model, folder: str, vars: Map<str, str>, move options: Options) -> Circuit {
+    let shelf = Shelf.new(folder, vars)
+    shelf.spice_dir = options.spice_dir.clone()
+    let pins_at: Map<str, Vec<u64>> = Map.new()
+    for i in 0..model.facts.len() {
+        let f = model.facts[i]
+        if f.kind == eeschema.erc.Kind.Pin { Map.push_entry(mut pins_at, "${f.sheet} ${f.owner}", i) }
+    }
+    Circuit { model: move model, shelf: move shelf, pins_at, raw_includes: Set.new(), nets: Set.new(), names: Set.new(), options: move options }
+}
+
+/// The deck of a root sheet, and what KiCad would report about it.
+pub fn netlist(root: str, texts: Map<str, str>, vars: Map<str, str>, move options: Options) -> (str, Vec<Note>)
+    needs { std.sys.Fs } fails { eeschema.erc.BadSheet }
+{
+    let c = open_circuit(root, texts, vars, move options)?
+    c.read()
+    (c.text(), c.shelf.notes.clone())
+}
+
+pub fn open_circuit(root: str, texts: Map<str, str>, vars: Map<str, str>, move options: Options) -> Circuit
+    needs { std.sys.Fs } fails { eeschema.erc.BadSheet }
+{
+    let top = std.path.normalize(root)
+    let folder = std.path.parent(top) ?? "."
+    let stem = top[folder.len() + 1..top.len()].clone()
+    if stem.ends_with(".kicad_sch") { stem = stem[0..stem.len() - 10].clone() }
+    let pro = "$folder/$stem.kicad_pro"
+    let text = texts.lookup(pro)
+    if text.is_none() { text = (try std.sys.Fs.read_text(pro)).ok() }
+    let settings = eeschema.erc.Settings.new()
+    if text is .Some(t) { settings = (try eeschema.erc.Settings.parse(t)).ok() ?? settings }
+    let screens = eeschema.erc.load_screens_with_settings(top, texts, settings)?
+    let m = eeschema.erc.Model.build(move screens, settings, stem)
+    let all = vars.clone()
+    all.insert("KIPRJMOD", folder.clone())
+    for k in settings.text_vars.keys() { all.insert(k.clone(), settings.text_vars.lookup(k) ?? "") }
+    Circuit.new(move m, folder, all, move options)
+}
+
+fn Circuit.used(c: Circuit, sheet: u64) -> bool {
+    let s = c.model.sheets[sheet]
+    !s.no_sim && (c.options.sheet.is_empty() || s.human_path.starts_with(c.options.sheet))
+}
+
+const COMMANDS: [str; 38] = [
+    ".AC", ".CONTROL", ".CSPARAM", ".DISTO", ".DC", ".ELSE", ".ELSEIF", ".END", ".ENDC", ".ENDIF", ".ENDS", ".FOUR", ".FUNC",
+    ".GLOBAL", ".IC", ".IF", ".INCLUDE", ".LIB", ".MEAS", ".MODEL", ".NODESET", ".NOISE", ".OP", ".OPTIONS", ".PARAM", ".PLOT",
+    ".PRINT", ".PROBE", ".PZ", ".SAVE", ".SENS", ".SP", ".SUBCKT", ".TEMP", ".TF", ".TITLE", ".TRAN", ".WIDTH",
+]
+
+fn starts_command(line: str, command: str) -> bool { line == command || (line.starts_with(command) && byte_at(line, command.len()) == ' ') }
+
+fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = spaces_at(s, 0)
+    while i < s.len() {
+        let e = word_at(s, i)
+        out.push(s[i..e].clone())
+        i = spaces_at(s, e)
+    }
+    out
+}
+
+/// A text goes to SPICE whole when any of its lines is a command or couples two inductors.
+fn is_directive(text: str) -> bool {
+    for raw in text.replace("\r", "\n").split("\n") {
+        let line = eeschema.erc.upper(raw)
+        if line.starts_with(".") {
+            for c in COMMANDS { if starts_command(line, c) { return true } }
+        } else if line.starts_with("K") {
+            let w = words_of(line)
+            if w.len() > 3 && w[1].starts_with("L") && w[2].starts_with("L") { return true }
+        }
+    }
+    false
+}
+
+/// Whether a text runs an analysis.
+fn is_analysis(text: str) -> bool {
+    if !text.starts_with(".") { return false }
+    let up = eeschema.erc.upper(text)
+    for c in [".AC", ".DC", ".TRAN", ".OP", ".DISTO", ".NOISE", ".PZ", ".SENS", ".TF"] { if starts_command(up, c) { return true } }
+    false
+}
+
+fn after_slash(s: str) -> str {
+    let i = s.len()
+    while i > 0 && s.byte(i - 1) != '/' { i -= 1 }
+    s[i..s.len()].clone()
+}
+
+fn plain_markup(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c == '~' || c == '_' || c == '^') && byte_at(s, i + 1) == '{' {
+            let depth: u64 = 1
+            let e = i + 2
+            while e < s.len() {
+                if s.byte(e) == '{' { depth += 1 } else if s.byte(e) == '}' { depth -= 1 }
+                if depth == 0 { break }
+                e += 1
+            }
+            if e < s.len() {
+                out.push(s[from..i])
+                if c == '~' { out.push("~") }
+                out.push(plain_markup(s[i + 2..e].clone()))
+                i = e + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// The node name of a net, empty for an empty name.
+pub fn node_name(net: str) -> str {
+    let literal = eeschema.erc.unescape(after_slash(net)).contains("/")
+    let s = plain_markup(eeschema.erc.unescape(net))
+    for c in ["%", "(", ")", ",", "[", "]", "<", ">", "~", " "] { s = s.replace(c, "_") }
+    let local = after_slash(s)
+    if !literal && (local == "0" || no_case(local, "gnd")) && !s.ends_with("//$local") { s = local }
+    if s.starts_with("//") { "/root/${s[2..s.len()]}" } else { s }
+}
+
+fn auto_named(net: str) -> bool { net.starts_with("Net-(") || net.starts_with("unconnected-(") }
+
+/// The pins of a symbol on one sheet, with the nets KiCad gives them.
+fn Circuit.pins_of(c: Circuit, symbol: str, sheet: u64) -> Vec<PinNet> {
+    let out: Vec<PinNet> = []
+    for i in c.pins_at.lookup("$sheet $symbol") ?? [] {
+        let f = c.model.facts[i]
+        let .Some(p) = f.pin else { continue }
+        // A pin that names nothing, as one left off the board, has no net name of its own.
+        let net = if f.component == eeschema.erc.NONE { "" } else { c.model.components[f.component].name.clone() }
+        out.push(PinNet { number: p.number.clone(), net, source: p.number.clone() })
+    }
+    out
+}
+
+/// Every pin of a part with its net, in pin order, one row for each number.
+fn Circuit.part_pins(c: Circuit, y: eeschema.erc.SymbolInfo, at: Map<str, Vec<u64>>) -> Vec<PinNet> {
+    let out: Vec<PinNet> = []
+    if y.power { return out }
+    let all: Vec<PinNet> = []
+    if y.units.len() > 1 {
+        for i in at.lookup(eeschema.erc.lower(y.reference)) ?? [] {
+            let o = c.model.symbols[i]
+            for p in c.pins_of(o.id, o.sheet) { all.push(p.clone()) }
+        }
+    } else {
+        all = c.pins_of(y.id, y.sheet)
+    }
+    for p in all {
+        for n in eeschema.erc.expand_pins(p.number) ?? [p.number.clone()] {
+            out.push(PinNet { number: n.clone(), net: p.net.clone(), source: p.number.clone() })
+        }
+    }
+    out.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a.number), eeschema.erc.upper(b.number)) }
+    let gone: Set<u64> = Set.new()
+    for i in 0..out.len() {
+        if gone.contains(i) { continue }
+        let best = i
+        let j = i + 1
+        while j < out.len() {
+            if gone.contains(j) { j += 1; continue }
+            if out[j].number != out[i].number { break }
+            if out[best].net != out[j].net && out[best].source != out[j].source { j += 1; continue }
+            if auto_named(out[best].net) && !auto_named(out[j].net) { gone.insert(best); best = j } else { gone.insert(j) }
+            j += 1
+        }
+    }
+    let kept: Vec<PinNet> = []
+    for i in 0..out.len() { if !gone.contains(i) { kept.push(out[i].clone()) } }
+    kept
+}
+
+/// `Sim.Pins` of every unit in one, each pin number once.
+fn Circuit.merged_pins(c: Circuit, own: u64, at: Map<str, Vec<u64>>) -> str {
+    let y = c.model.symbols[own]
+    if y.units.len() < 2 { return "" }
+    let order: Vec<u64> = [own]
+    for i in at.lookup(eeschema.erc.lower(y.reference)) ?? [] {
+        if i != own && c.model.symbols[i].reference == y.reference && c.model.symbols[i].id != y.id { order.push(i) }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in order {
+        for f in c.model.symbols[i].fields {
+            if f.name != "Sim.Pins" { continue }
+            for w in words_of(f.shown) {
+                let e: u64 = 0
+                while e < w.len() && w.byte(e) != '=' { e += 1 }
+                if e < w.len() && seen.insert(w[0..e].clone()) { out.push(w.clone()) }
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn shown(y: eeschema.erc.SymbolInfo, name: str) -> Option<str> {
+    for f in y.fields { if f.name == name { return .Some(f.shown.clone()) } }
+    .None
+}
+
+/// Reads directives, symbols and their models.
+pub fn Circuit.read(mut c: Circuit) needs { std.sys.Fs } {
+    let old = Shelf.new(c.shelf.folder, c.shelf.vars)
+    old.spice_dir = c.shelf.spice_dir.clone()
+    for i in 0..c.model.symbols.len() {
+        let y = c.model.symbols[i].clone()
+        for k in 0..y.fields.len() { y.fields[k].shown = keep_paths(y.fields[k].text, y.fields[k].shown) }
+        migrate(mut old, mut y.fields, y.reference, y.all_pins)
+        c.model.symbols[i].fields = y.fields.clone()
+    }
+    for s in 0..c.model.sheets.len() {
+        if !c.used(s) { continue }
+        for t in c.model.sheet_texts { if t.sheet == s && !t.no_sim && is_directive(t.shown) { c.directives.push(t.shown.clone()) } }
+    }
+    let at: Map<str, Vec<u64>> = Map.new()
+    for i in 0..c.model.symbols.len() { Map.push_entry(mut at, eeschema.erc.lower(c.model.symbols[i].reference), i) }
+    let done: Set<str> = Set.new()
+    for s in 0..c.model.sheets.len() {
+        if !c.used(s) { continue }
+        let here: Vec<u64> = []
+        for i in 0..c.model.symbols.len() { if c.model.symbols[i].sheet == s { here.push(i) } }
+        here.sort_by { a, b => std.text.cmp(c.model.symbols[a].id, c.model.symbols[b].id) }
+        for i in here {
+            let y = c.model.symbols[i].clone()
+            if y.reference.starts_with("#") || y.no_sim || !y.embedded { continue }
+            if y.units.len() > 1 && !done.insert(y.reference.clone()) { continue }
+            let why = try { c.add(y, i, at)?; "" } catch { Trouble.Because { text } => text }
+            if !why.is_empty() { c.shelf.error(why) }
+        }
+    }
+}
+
+fn Circuit.add(mut c: Circuit, y: eeschema.erc.SymbolInfo, i: u64, at: Map<str, Vec<u64>>) needs { std.sys.Fs } fails { Trouble } {
+    let it = Item { reference: y.reference.clone(), numbers: [], nets: [], fields: [] }
+    for f in y.fields { it.fields.push((f.name.clone(), if f.name == "Reference" { y.reference.clone() } else { f.shown.clone() })) }
+    let decomposition = shown(y, "Sim.Decomposition") ?? ""
+    if y.units.len() > 1 && decomposition.is_empty() {
+        for k in at.lookup(eeschema.erc.lower(y.reference)) ?? [] {
+            if decomposition.is_empty() { decomposition = shown(c.model.symbols[k], "Sim.Decomposition") ?? "" }
+        }
+    }
+    let how = words_of(decomposition)
+    let repeat = false
+    let shared: Vec<str> = []
+    for w in how {
+        if w.starts_with("mode=") { if no_case(w[5..w.len()].clone(), "repeat") { repeat = true } }
+        else if w.starts_with("shared=") { let list = w[7..w.len()].clone(); for p in list.split(",") { if !p.is_empty() { shared.push(p.clone()) } } }
+    }
+    repeat = repeat && y.units.len() > 1
+    let merged = if repeat { "" } else { c.merged_pins(i, at) }
+    let input: Vec<(str, str)> = []
+    for f in it.fields {
+        if f.0 != "Reference" && f.0 != "Value" && !f.0.starts_with("Sim.") { continue }
+        input.push((f.0.clone(), if f.0 == "Sim.Pins" && !merged.is_empty() { merged.clone() } else { f.1.clone() }))
+    }
+    let own = false
+    for o in c.options.overrides {
+        if o.reference != y.reference { continue }
+        let name = if o.field.is_empty() || no_case(o.field, "Value") { "Value" } else { o.field.clone() }
+        if name != "Value" && !name.starts_with("Sim.") { continue }
+        put_field(mut input, name, o.value)
+        put_field(mut it.fields, name, o.value)
+    }
+    for f in input { if f.0.starts_with("Sim.") && !f.1.is_empty() { own = true } }
+    let unit_pins: Vec<str> = []
+    for p in c.pins_of(y.id, y.sheet) { unit_pins.push(p.number.clone()) }
+    unit_pins.sort()
+    let all = y.all_pins.clone()
+    all.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a), eeschema.erc.upper(b)) }
+    let made = c.shelf.create(prefix_text(y.reference), input, unit_pins, all)?
+    c.override_params(y.reference, own, made.1)
+    it.base_name = made.0
+    it.model = made.1
+    if repeat {
+        let m = c.shelf.models[it.model].clone()
+        if c.shelf.types[m.ty].name != "SUBCKT" || it.base_name.is_empty() {
+            fail because("Symbol '${y.reference}' uses repeat-per-unit decomposition, which requires a named subcircuit model.")
+        }
+        let wrapped = repeat_model(c.shelf, m, it.base_name, c.unit_maps(i, at)?, shared)?
+        c.shelf.models.push(wrapped)
+        it.model = c.shelf.models.len() - 1
+        it.model_name = c.shelf.model_name(c.shelf.models[it.model], it)
+        it.base_name = it.model_name.clone()
+    } else {
+        let m = c.shelf.models[it.model].clone()
+        it.model_name = c.shelf.model_name(m, it)
+        if c.shelf.needs_model_line(m, it.base_name) {
+            let name = it.model_name.clone()
+            let n: u64 = 1
+            while !c.names.insert(it.model_name.clone()) { it.model_name = "$name#$n"; n += 1 }
+        }
+        if m.kind == Kind.Raw {
+            let lib = c.shelf.raw_named(m, "lib")
+            if !lib.is_empty() { c.raw_includes.insert(lib) }
+        }
+    }
+    for p in c.part_pins(y, at) {
+        it.numbers.push(p.number.clone())
+        let node = node_name(p.net)
+        if node.is_empty() { node = "NC-${c.open_pins}"; c.open_pins += 1 }
+        for k in 0..c.options.breaks.len() {
+            if c.options.breaks[k].reference != y.reference || c.options.breaks[k].pin != p.number { continue }
+            c.nets.insert(node.clone())
+            c.options.breaks[k].node = node.clone()
+            c.options.breaks[k].applied = true
+            node = c.options.breaks[k].new_node.clone()
+        }
+        c.nets.insert(node.clone())
+        it.nets.push(node)
+    }
+    let pattern = field(it.fields, "Sim.NodesFormat")
+    if !pattern.is_empty() {
+        let .Some(parts) = node_pattern(pattern) else { fail because("Error in parsing model '${y.reference}': Sim.NodesFormat isn't valid") }
+        if parts.len() != it.nets.len() {
+            fail because("Error in parsing model '${y.reference}', wrong number of nodes '?' in Sim.NodesFormat compared to connections")
+        }
+        for k in 0..parts.len() { it.nets[k] = parts[k].replace("?", " ${it.nets[k]} ") }
+    }
+    c.items.push(it)
+}
+
+/// The parameter a value change means: the one KiCad's tuner turns, or the first principal one.
+fn Shelf.main_param(s: Shelf, m: Model) -> Option<u64> {
+    if m.kind == Kind.Ideal || (m.kind == Kind.Source && has_primary(s, m)) { return .Some(0) }
+    if m.kind == Kind.Pot { return s.find(m, "pos") }
+    for i in 0..m.values.len() { if s.tables[m.table][i].category == 0 { return .Some(i) } }
+    .None
+}
+
+fn Circuit.override_params(mut c: Circuit, reference: str, own: bool, at: u64) {
+    for o in c.options.overrides.clone() {
+        if o.reference != reference || o.field.starts_with("Sim.") { continue }
+        let value = o.field.is_empty() || no_case(o.field, "Value")
+        if value && !own { continue }
+        let m = c.shelf.models[at].clone()
+        let p = if value { c.shelf.main_param(m) } else { c.shelf.find(m, o.field) }
+        if p is .Some(i) {
+            c.shelf.set(mut m, i, o.value, .Si)
+            c.shelf.models[at] = m
+        } else {
+            c.shelf.error("Override: $reference has no parameter '${if value { "Value" } else { o.field.clone() }}'")
+        }
+    }
+}
+
+struct UnitMap { unit: u64, pins: Vec<(str, str)> }
+
+fn Circuit.unit_maps(c: Circuit, own: u64, at: Map<str, Vec<u64>>) -> Vec<UnitMap> fails { Trouble } {
+    let out: Vec<UnitMap> = []
+    let who = c.model.symbols[own].reference.clone()
+    let order: Vec<u64> = [own]
+    for i in at.lookup(eeschema.erc.lower(who)) ?? [] { if i != own { order.push(i) } }
+    let seen: Set<u64> = Set.new()
+    for i in order {
+        let y = c.model.symbols[i]
+        let .Some(text) = shown(y, "Sim.Pins") else { continue }
+        if !seen.insert(y.unit) { continue }
+        let pins: Vec<(str, str)> = []
+        for w in words_of(text) {
+            let e: u64 = 0
+            while e < w.len() && w.byte(e) != '=' { e += 1 }
+            if e == 0 || e + 1 >= w.len() { fail because("Symbol '$who' has a malformed Sim.Pins entry '$w'.") }
+            let from = w[0..e].clone()
+            let to = w[e + 1..w.len()].clone()
+            let known = field(pins, from)
+            if known.is_empty() { pins.push((from, to)) }
+            else if known != to { fail because("Symbol '$who' maps pin '$from' to both '$known' and '$to'.") }
+        }
+        if !pins.is_empty() { out.push(UnitMap { unit: y.unit, pins }) }
+    }
+    out.sort_by { a, b => a.unit.cmp(b.unit) }
+    out
+}
+
+/// Letters and digits stay, every other byte becomes `_XX`.
+fn safe_name(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_alpha(c) || is_digit(c) { out.push(c) } else {
+            out.push('_')
+            out.push(hex.byte((c >> 4).to_u64()))
+            out.push(hex.byte((c & 15).to_u64()))
+        }
+    }
+    out.into_str() ?? ""
+}
+
+@overflow(wrap)
+fn stable_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * 1099511628211
+    }
+    h
+}
+
+fn hex16(n: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(hex.byte((n >> (60 - i * 4)) & 15)) }
+    out.into_str() ?? ""
+}
+
+/// The subcircuit that calls `base` once for each unit.
+fn repeat_model(s: Shelf, base: Model, base_name: str, units: Vec<UnitMap>, shared: Vec<str>) -> Model fails { Trouble } {
+    for p in s.tables[base.table] {
+        if p.item { fail because("Repeat-per-unit decomposition does not support model '$base_name' because it has subcircuit parameters.") }
+    }
+    let order: Vec<str> = []
+    for p in base.pins { order.push(p.name.clone()) }
+    for p in shared { if !order.contains(p) { fail because("Shared pin '$p' is not a pin of model '$base_name'.") } }
+    // Model pin to symbol pin, unit by unit.
+    let maps: Vec<Vec<(str, str)>> = []
+    for u in units {
+        let map: Vec<(str, str)> = []
+        for p in u.pins {
+            if !order.contains(p.1) { fail because("Unit ${u.unit} maps to unknown pin '${p.1}' of model '$base_name'.") }
+            let known = field(map, p.1)
+            if known.is_empty() { map.push((p.1.clone(), p.0.clone())) }
+            else if known != p.0 {
+                let a = if std.text.cmp(known, p.0) == Ordering.Greater { p.0.clone() } else { known.clone() }
+                fail because("Unit ${u.unit} maps model pin '${p.1}' to both symbol pins '$known' and '${p.0}'.")
+            }
+        }
+        maps.push(map)
+    }
+    let common: Map<str, str> = Map.new()
+    for p in shared {
+        let found: Set<str> = Set.new()
+        for m in maps { let v = field(m, p); if !v.is_empty() { found.insert(v) } }
+        if found.is_empty() { fail because("Shared pin '$p' is not connected on any unit.") }
+        if found.len() > 1 { fail because("Shared pin '$p' resolves to more than one net.") }
+        for v in found.items() { common.insert(p.clone(), v.clone()) }
+    }
+    for p in order {
+        if shared.contains(p) { continue }
+        let mapped = false
+        for m in maps { if !field(m, p).is_empty() { mapped = true } }
+        if !mapped { fail because("Model '$base_name' pin '$p' is neither shared nor assigned to any unit.") }
+    }
+    let calls: Vec<Vec<str>> = []
+    let pins: Vec<Pin> = []
+    let known: Set<str> = Set.new()
+    for m in maps {
+        let any = false
+        for p in m { if !shared.contains(p.0) { any = true } }
+        if !any { continue }
+        let nodes: Vec<str> = []
+        for p in order {
+            let v = if shared.contains(p) { common.lookup(p) ?? "" } else { field(m, p) }
+            if v.is_empty() { nodes.push("nc_${calls.len()}_${safe_name(p)}"); continue }
+            let node = "n${safe_name(v)}"
+            nodes.push(node.clone())
+            if !shared.contains(p) && known.insert(node.clone()) { pins.push(Pin { name: node, number: v }) }
+        }
+        calls.push(nodes)
+    }
+    if calls.is_empty() { fail because("Repeat-per-unit decomposition produced no instances.") }
+    for p in order {
+        if !shared.contains(p) { continue }
+        let v = common.lookup(p) ?? ""
+        let node = "n${safe_name(v)}"
+        if known.insert(node.clone()) { pins.push(Pin { name: node, number: v }) }
+    }
+    let canon = "$base_name|"
+    for p in pins { canon.push("${p.name},") }
+    canon.push("|")
+    for c in calls { for n in c { canon.push("$n,") }; canon.push(";") }
+    let name = "kicad_mu_${safe_name(base_name)}_${calls.len()}u_${hex16(stable_hash(canon))}"
+    Model { kind: .Repeat, ty: base.ty, table: base.table, pins, values: base.values.clone(), repeat: .Some(Repeat { base: base_name.clone(), name, calls }) }
+}
+
+// ---- XSPICE node patterns ----
+
+struct Pattern { s: str, at: u64 = 0, bad: bool = false, out: Vec<str> = [], held: str = "" }
+
+fn Pattern.skip(mut p: Pattern) {
+    while p.at < p.s.len() && (is_space(p.s.byte(p.at)) || p.s.byte(p.at) == '(' || p.s.byte(p.at) == ')') { p.at += 1 }
+}
+fn Pattern.see(p: Pattern) -> u8 { byte_at(p.s, p.at) }
+
+/// `%vd` and the like: the kind it is (`d` digital, `2` differential, `1` single) or 0.
+fn Pattern.port(mut p: Pattern) -> u8 {
+    if p.see() != '%' { return 0 }
+    let from = p.at
+    p.at += 1
+    p.skip()
+    let low = eeschema.erc.lower(p.s[p.at..p.s.len()].clone())
+    for two in ["vd", "id", "gd", "hd"] { if low.starts_with(two) { p.at += 2; p.held.push(p.s[from..p.at]); return '2' } }
+    if low.starts_with("vnam") { p.at += 4; p.held.push(p.s[from..p.at]); return '1' }
+    if p.see() == 'v' || low.starts_with("i") || low.starts_with("g") || low.starts_with("h") { p.at += 1; p.held.push(p.s[from..p.at]); return '1' }
+    if low.starts_with("d") { p.at += 1; p.held.push(p.s[from..p.at]); return 'd' }
+    p.bad = true
+    0
+}
+
+/// One or more nodes with what stands before them.
+fn Pattern.nodes(mut p: Pattern) -> bool {
+    p.skip()
+    let kind = p.port()
+    if p.bad { return false }
+    p.skip()
+    if kind != '1' && kind != '2' && p.see() == '~' {
+        p.at += 1
+        p.held.push("~")
+        p.skip()
+        if p.see() == '~' || p.see() == '[' || p.see() == '%' { p.bad = true; return false }
+    }
+    let n: u64 = 0
+    while p.see() == '?' {
+        p.at += 1
+        p.held.push("?")
+        p.out.push(p.held.clone())
+        p.held = ""
+        n += 1
+        p.skip()
+    }
+    if (kind == '2' && n < 2) || (kind != 0 && n == 0) { p.bad = true; return false }
+    n > 0
+}
+
+/// The text around each `?` of `Sim.NodesFormat`, or nothing when it isn't valid.
+fn node_pattern(s: str) -> Option<Vec<str>> {
+    let p = Pattern { s: s.clone() }
+    p.skip()
+    while p.at < p.s.len() {
+        let start = p.at
+        let held = p.held.clone()
+        while p.see() == '%' { let _ = p.port(); if p.bad { return .None }; p.skip() }
+        if p.see() == '[' {
+            p.at += 1
+            p.held.push("[")
+            let n: u64 = 0
+            while p.see() != ']' {
+                if !p.nodes() || p.at > p.s.len() { return .None }
+                n += 1
+            }
+            if n == 0 { return .None }
+            p.at += 1
+            let last = p.out.len() - 1
+            p.out[last].push("]")
+            p.skip()
+            continue
+        }
+        p.at = start
+        p.held = held
+        if !p.nodes() { if p.bad { return .None }; break }
+    }
+    if p.see() == ']' || p.out.is_empty() { .None } else { .Some(p.out.clone()) }
+}
+
+// ---- Writing ----
+
+pub fn Circuit.text(c: Circuit) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(".title KiCad schematic\n")
+    let paths: Vec<str> = []
+    for l in c.shelf.libraries { if !l.ibis { paths.push(l.path.clone()) } }
+    paths.sort()
+    let raw: Vec<str> = []
+    for p in c.raw_includes.items() { raw.push(p.clone()) }
+    raw.sort()
+    for p in raw { paths.push(p.clone()) }
+    for p in paths { out.push_str(".include \"${c.shelf.expand(p).replace("\\", "/")}\"\n") }
+    let wrappers: Set<str> = Set.new()
+    for it in c.items {
+        let m = c.shelf.models[it.model]
+        if !m.enabled || (m.kind == Kind.Repeat && !wrappers.insert(it.model_name.clone())) { continue }
+        out.push_str(c.shelf.model_line(it))
+    }
+    if !c.items.is_empty() {
+        for x in c.options.extra { let t = x.trim(); if !t.is_empty() { out.push_str("$t\n") } }
+        if c.options.save_voltages { out.push_str(".save all\n") }
+        if c.options.save_currents { out.push_str(".probe alli\n") }
+        if c.options.save_power {
+            for it in c.items {
+                let name = c.shelf.item_name(it)
+                if c.shelf.models[it.model].pins.len() >= 2 && !name.is_empty() && name.byte(0) != 'A' { out.push_str(".probe p($name)\n") }
+            }
+        }
+        for d in c.directives { if c.options.commands || !is_analysis(d) { out.push_str("$d\n") } }
+    }
+    for it in c.items { if c.shelf.models[it.model].enabled { out.push_str(c.shelf.item_line(it)) } }
+    out.push_str(".end\n")
+    out.to_str() ?? ""
+}
+
+test "node names" {
+    assert node_name("/A/GND") == "GND" && node_name("//x") == "/root/x" && node_name("~{CS}") == "_CS"
+    assert node_name("Net-(R1-Pad1)") == "Net-_R1-Pad1_" && node_name("V_{OUT}") == "VOUT" && node_name("/a{slash}gnd") == "/a/gnd"
+    assert is_directive("note\n.tran 1u 1m") && !is_directive(".transistor") && is_directive("K1 L1 L2 0.9")
+}
+
+test "node patterns" {
+    let a = node_pattern("[? ?] %vd(? ?) ~?") ?? []
+    assert a.len() == 5 && a[0] == "[?" && a[1] == "?]" && a[2] == "%vd?" && a[4] == "~?"
+    assert node_pattern("[?").is_none() && node_pattern("~~?").is_none() && node_pattern("%zz ?").is_none()
+}

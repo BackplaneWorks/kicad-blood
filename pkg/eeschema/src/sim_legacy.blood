@@ -1,0 +1,274 @@
+namespace eeschema.sim
+
+// Fields older KiCads gave a symbol for simulation, turned into today's as SIM_MODEL::MigrateSimModel does.
+
+fn has_field(fields: Vec<eeschema.erc.Field>, name: str) -> bool {
+    for f in fields { if f.name == name { return true } }
+    false
+}
+
+fn raw_field(fields: Vec<eeschema.erc.Field>, name: str) -> str {
+    for f in fields { if f.name == name { return f.text.clone() } }
+    ""
+}
+
+/// Sets a field's text; what it shows is the same, since nothing here holds a variable.
+fn put_raw(mut fields: Vec<eeschema.erc.Field>, name: str, text: str, shown: str) {
+    for i in 0..fields.len() {
+        if fields[i].name == name { fields[i].text = text.clone(); fields[i].shown = shown.clone(); return }
+    }
+    fields.push(eeschema.erc.Field { name: name.clone(), text: text.clone(), shown: shown.clone(), at: eeschema.erc.Point { x: 0, y: 0 } })
+}
+
+fn drop_field(mut fields: Vec<eeschema.erc.Field>, name: str) {
+    let kept: Vec<eeschema.erc.Field> = []
+    for f in fields { if f.name != name { kept.push(f.clone()) } }
+    fields = kept
+}
+
+fn swap_in(mut fields: Vec<eeschema.erc.Field>, name: str, from: str, to: str) {
+    for i in 0..fields.len() {
+        if fields[i].name != name { continue }
+        fields[i].text = fields[i].text.replace(from, to)
+        fields[i].shown = fields[i].shown.replace(from, to)
+    }
+}
+
+/// `10MEG` as today's notation has it: `10M`.
+fn mega_as_m(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 1
+    while i + 2 < s.len() {
+        let before = s.byte(i - 1)
+        let after = byte_at(s, i + 3)
+        if s.byte(i) == 'M' && s.byte(i + 1) | 32 == 'e' && s.byte(i + 2) | 32 == 'g'
+            && !(before >= 'a' && before <= 'z') && !(after >= 'a' && after <= 'z') {
+            out.push(s[from..i + 1])
+            from = i + 3
+            i += 3
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+fn split_any(s: str, set: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && !set.contains(s[i..i + 1]) { continue }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// `Sim.Pins` of a model's own pins.
+fn Shelf.pins_text(s: Shelf, m: Model) -> str {
+    let pins: Vec<Pin> = []
+    for p in m.pins { if !p.number.is_empty() { pins.push(p.clone()) } }
+    pins.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a.number), eeschema.erc.upper(b.number)) }
+    let out: Vec<str> = []
+    for p in pins { out.push("${p.number}=${p.name}") }
+    std.text.join(out, " ")
+}
+
+fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// `Sim.Params` of what a model has beyond its library's.
+pub fn Shelf.params_text(s: Shelf, m: Model) -> str {
+    let out: Vec<str> = []
+    for i in 0..m.values.len() {
+        if i == 0 && m.stored { continue }
+        let p = s.tables[m.table][i]
+        let v = m.values[i].clone()
+        if v.is_empty() && !(i == 0 && has_primary(s, m) && !m.stored) { continue }
+        if m.base != NO && s.value(s.models[m.base], i) == v { continue }
+        if !p.choices.is_empty() && v == p.start { continue }
+        let name = p.name.clone()
+        if name.ends_with("_") { name = name[0..name.len() - 1].clone() }
+        if p.category == 11 { if v == "1" { out.push(name) }; continue }
+        if v.is_empty() || v.contains(" ") || v.contains("\"") || v.contains("\\") { v = quoted(v) }
+        out.push("$name=$v")
+    }
+    std.text.join(out, " ")
+}
+
+/// Pins numbered in the symbol's order, for a model whose pins aren't known.
+fn plain_pins(pins: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..pins.len() { out.push("${pins[i]}=${i + 1}") }
+    std.text.join(out, " ")
+}
+
+/// Changes a symbol's old fields in place. `old` holds what is read on the way, apart from the deck's own models.
+fn migrate(mut old: Shelf, mut fields: Vec<eeschema.erc.Field>, reference: str, all_pins: Vec<str>) needs { std.sys.Fs } {
+    if has_field(fields, "Sim.Device") || has_field(fields, "Sim.Type") || has_field(fields, "Sim.Pins") || has_field(fields, "Sim.Params") {
+        let ty = ""
+        for f in fields { if f.name == "Sim.Type" { ty = eeschema.erc.upper(f.shown) } }
+        if ty == "POT" {
+            swap_in(mut fields, "Sim.Pins", "=+", "=r1")
+            swap_in(mut fields, "Sim.Pins", "=-", "=r0")
+        }
+        if ty.starts_with("RAND") {
+            let up = eeschema.erc.upper(raw_field(fields, "Sim.Type"))
+            if up.contains("NORMAL") { let t = up.replace("NORMAL", "GAUSSIAN"); put_raw(mut fields, "Sim.Type", t, t) }
+            if has_field(fields, "Sim.Params") {
+                let low = eeschema.erc.lower(raw_field(fields, "Sim.Params"))
+                let t = low.replace("min=0 ", "").replace("max=0 ", "").replace("dt=", "ts=")
+                if t != low { put_raw(mut fields, "Sim.Params", t, t) }
+            }
+        }
+        if ty == "MUTUAL" {
+            drop_field(mut fields, "Sim.Type")
+            put_raw(mut fields, "Sim.Device", "K", "K")
+        }
+        return
+    }
+    let pins = all_pins.clone()
+    pins.sort_by { a, b => eeschema.erc.natural_cmp(eeschema.erc.upper(a), eeschema.erc.upper(b)) }
+    let prefix = prefix_text(reference)
+    let any = false
+    for n in ["Spice_Primitive", "Spice_Node_Sequence", "Spice_Model", "Spice_Lib_File"] { if has_field(fields, n) { any = true } }
+    if !any {
+        for i in 0..fields.len() {
+            if fields[i].name == "Sim_Type" { fields[i].name = "Sim.Type" }
+            else if fields[i].name == "Sim_Device" { fields[i].name = "Sim.Device" }
+            else if fields[i].name == "Sim_Params" { fields[i].name = "Sim.Params" }
+            else if fields[i].name == "Sim_Pins" {
+                let w = fields[i].text.split(" ")
+                let passive = prefix.starts_with("R") || prefix.starts_with("L") || prefix.starts_with("C")
+                let out: Vec<str> = []
+                if passive && w.len() == 2 && pins.len() == 2 {
+                    let turned = w[0] == "2"
+                    out.push("${pins[0]}=${if turned { "-" } else { "+" }}")
+                    out.push("${pins[1]}=${if turned { "+" } else { "-" }}")
+                } else {
+                    for k in 0..w.len() { if k < pins.len() { out.push("${pins[k]}=${w[k]}") } }
+                }
+                fields[i].name = "Sim.Pins"
+                fields[i].text = std.text.join(out, " ")
+                fields[i].shown = fields[i].text.clone()
+            }
+        }
+        return
+    }
+    let device = raw_field(fields, "Spice_Primitive").trim()
+    let order: Vec<str> = []
+    for w in split_any(raw_field(fields, "Spice_Node_Sequence"), "{:,; }") {
+        order.push("${(try std.num.parse_i64(w)).ok() ?? leading_int(w)}=${order.len() + 1}")
+    }
+    let pin_map = std.text.join(order, " ")
+    let from_value = !has_field(fields, "Spice_Model")
+    let model = mega_as_m(raw_field(fields, if from_value { "Value" } else { "Spice_Model" })).trim()
+    let lib = raw_field(fields, "Spice_Lib_File").trim()
+    for n in ["Spice_Primitive", "Spice_Node_Sequence", "Spice_Model", "Spice_Lib_File"] { drop_field(mut fields, n) }
+
+    let params = ""
+    if !lib.is_empty() {
+        let rest = ""
+        let cut: u64 = 0
+        while cut < model.len() && model.byte(cut) != ' ' { cut += 1 }
+        if cut < model.len() { rest = model[cut + 1..model.len()].clone(); model = model[0..cut].clone() }
+        let before = old.notes.len()
+        let made = try {
+            let file = old.resolve(lib)
+            let at = old.library(file)?
+            let base = old.libraries[at].find(model)
+            if base == NO { fail because("no model") }
+            let none: Vec<(str, str)> = []
+            old.pins_text(old.from_base(base, none, pins))
+        }
+        let good = made.is_ok() && old.notes.len() == before
+        if pin_map.is_empty() { pin_map = made.ok() ?? "" }
+        if pin_map.is_empty() { pin_map = plain_pins(pins) }
+        if good {
+            put_raw(mut fields, "Sim.Library", lib, lib)
+            put_raw(mut fields, "Sim.Name", model, model)
+            if !rest.is_empty() { put_raw(mut fields, "Sim.Params", rest, rest) }
+            if from_value { put_raw(mut fields, "Value", r"${SIM.NAME}", model) }
+            put_raw(mut fields, "Sim.Pins", pin_map, pin_map)
+            return
+        }
+    } else if from_value && device.len() == 1 && "RLCVI".contains(device) && prefix.starts_with(device) {
+        if !pin_map.is_empty() { put_raw(mut fields, "Sim.Pins", pin_map, pin_map) }
+        return
+    } else if device == "V" || device == "I" {
+        let w = split_any(model, "() ")
+        let function = if w.is_empty() { "" } else { eeschema.erc.upper(w[0]) }
+        for i in 0..old.types.len() {
+            let t = old.types[i].clone()
+            if w.is_empty() || t.item != device || t.function != function { continue }
+            let m = old.of_type(i)
+            let subtype = function.clone()
+            if function == "DC" && w.len() == 2 {
+                put_raw(mut fields, "Value", w[1], w[1])
+                from_value = false
+            } else {
+                if w.len() - 1 > m.values.len() { break }
+                for k in 1..w.len() { old.set(mut m, k - 1, w[k], .Spice) }
+                subtype = t.subtype.clone()
+                params = old.params_text(m)
+            }
+            if pin_map.is_empty() {
+                old.create_pins(mut m, pins)
+                pin_map = old.pins_text(m)
+            }
+            put_raw(mut fields, "Sim.Device", device, device)
+            if !subtype.is_empty() { put_raw(mut fields, "Sim.Type", subtype, subtype) }
+            if !params.is_empty() { put_raw(mut fields, "Sim.Params", params, params) }
+            if from_value { put_raw(mut fields, "Value", r"${SIM.PARAMS}", params) }
+            if !pin_map.is_empty() { put_raw(mut fields, "Sim.Pins", pin_map, pin_map) }
+            return
+        }
+    }
+    // SPICE reads what KiCad can't.
+    params = if device.is_empty() && lib.is_empty() { model.clone() } else { "type=\"$device\" model=\"$model\" lib=\"$lib\"" }
+    put_raw(mut fields, "Sim.Device", "SPICE", "SPICE")
+    put_raw(mut fields, "Sim.Params", params, params)
+    if from_value { put_raw(mut fields, "Value", r"${SIM.PARAMS}", params) }
+    if pin_map.is_empty() { pin_map = plain_pins(pins) }
+    put_raw(mut fields, "Sim.Pins", pin_map, pin_map)
+}
+
+/// What a field shows, with the path variables in it left for the file search.
+fn keep_paths(text: str, shown: str) -> str {
+    if !text.contains(r"${") { return shown.clone() }
+    let out = shown.clone()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != '$' || text.byte(i + 1) != '{' { i += 1; continue }
+        let e = i + 2
+        while e < text.len() && text.byte(e) != '}' { e += 1 }
+        let name = text[i + 2..e].clone()
+        i = e
+        if name != "KIPRJMOD" && !(name.starts_with("KICAD") && (name.ends_with("_DIR") || name.ends_with("_3RD_PARTY"))) { continue }
+        let at = std.text.find_from(out, name, from) catch { _ => continue }
+        let next = out[0..at].clone()
+        next.push(r"${")
+        next.push(name)
+        next.push("}")
+        from = next.len()
+        next.push(out[at + name.len()..out.len()])
+        out = next
+    }
+    out
+}
+
+test "legacy fields" {
+    assert mega_as_m("10MEG") == "10M" && mega_as_m("1Meg ohm") == "1M ohm" && mega_as_m("OMEGa") == "OMEGa"
+    assert keep_paths(r"${KIPRJMOD}/a.lib", "KIPRJMOD/a.lib") == r"${KIPRJMOD}/a.lib"
+    provide { std.sys.Host } {
+        let s = Shelf.new("/none", Map.new())
+        let f: Vec<eeschema.erc.Field> = []
+        put_raw(mut f, "Value", "x", "x")
+        put_raw(mut f, "Spice_Primitive", "V", "V")
+        put_raw(mut f, "Spice_Model", "sin(0 1 60)", "sin(0 1 60)")
+        migrate(mut s, mut f, "V1", ["2", "1"])
+        assert raw_field(f, "Sim.Type") == "SIN" && raw_field(f, "Sim.Pins") == "1=+ 2=-"
+        assert raw_field(f, "Sim.Params") == "dc=0 ampl=1 f=60" && !has_field(f, "Spice_Model")
+    }
+}
