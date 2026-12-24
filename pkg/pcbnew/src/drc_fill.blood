@@ -19,6 +19,30 @@ pub fn packed(boxes: [pcbnew.geom.Box2]) -> Vec<u64> {
     move out
 }
 
+/// Prepare zone clearance markers before interactive routing on the selected
+/// copper layer mask. Returns the number of newly indexed fill spans.
+/// Route translations leave the span offsets and fill contours intact.
+/// Replacing the board or refilling zones requires a newly prepared State.
+pub fn warm_zone_markers(mut s: State, b: pcbnew.board.Board, layers: u64) -> u64 needs { std.tasks.Tasks } {
+    let pending: Vec<pcbnew.geom.Span> = []
+    for slot in s.fills {
+        let i = slot.item
+        if b.zones[b.items[i].sub].rule_area { continue }
+        for part in b.items[i].shapes {
+            if part.span.first != slot.span.first || part.span.len == 0 || part.mask & layers & pcbnew.board.ALL_CU == 0 { continue }
+            if s.marker_index.contains(part.span.first) { continue }
+            s.marker_index.insert(part.span.first, s.marker_fills.len() + pending.len())
+            pending.push(part.span)
+        }
+    }
+    if pending.is_empty() { return 0 }
+    let cut = std.tasks.par_map_dynamic(pending, 1, |span: pcbnew.geom.Span| -> pcbnew.parts.Fill {
+        pcbnew.parts.fill(pcbnew.triangles.cut_fill(b.geo, span))
+    })
+    s.marker_fills.append_move(move cut)
+    pending.len()
+}
+
 /// Move the markers of clearances against filled zones to where KiCad has them. That takes the triangles of the
 /// fill, so it waits until it is known which fills have a marker at all.
 priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs { std.tasks.Tasks } {
@@ -35,6 +59,7 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs
         on.push(i)
         if floods(b, v.items[0]) { continue }
         let key = v.items[1] * 64 + v.layer
+        if s.marker_index.contains(copper(b,v.items[1],pcbnew.board.bit(v.layer)).first) { continue }
         if !index.contains(key) {
             index.insert(key, fills.len())
             fills.push((v.items[1], v.layer))
@@ -53,7 +78,12 @@ priv fn settle(mut found: Vec<Violation>, s: State, b: pcbnew.board.Board) needs
         if floods(b, a) { return pcbnew.parts.fills_marker(b, copper(b, a, bit), copper(b, z, bit), v.limit) ?? v.at }
         let bore = v.kind == "hole_clearance"
         let own = if bore { physical_bore(b, a, v.layer) } else { shape(s, b, a, v.layer) }
-        pcbnew.parts.fill_marker(b, a, own, bore, cut[index.get(z * 64 + v.layer) ?? 0], std.num.max(0i64, v.limit - EPS)) ?? v.at
+        let reach = std.num.max(0i64, v.limit - EPS)
+        let k = s.marker_index.get(copper(b,z,bit).first) ?? NONE
+        if k != NONE {
+            return pcbnew.parts.fill_marker(b, a, own, bore, s.marker_fills[k], reach) ?? v.at
+        }
+        pcbnew.parts.fill_marker(b, a, own, bore, cut[index.get(z * 64 + v.layer) ?? 0], reach) ?? v.at
     })
     for k in 0..on.len() { move_marker(mut found, b, on[k], spots[k]) }
 }
