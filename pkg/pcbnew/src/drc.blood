@@ -8,6 +8,8 @@ pub const NONE: u64 = 18446744073709551615
 const EPS: i64 = 500
 
 pub struct Violation {
+    /// Initiating track for default-mode copper tree queries only.
+    pub track_query: u64 = NONE
     pub description: str = ""
     /// KiCad's key, such as `clearance`.
     pub kind: str
@@ -711,6 +713,7 @@ priv fn settle_item(mut s: State, b: pcbnew.board.Board, i: u64) {
 // ---- running ----
 
 pub struct Run {
+    first_track_error: bool = false
     /// A check of the whole board?
     pub whole: bool
     /// Changed items; empty for a whole run.
@@ -1313,7 +1316,18 @@ priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job, sp
 /// violation the change can affect: exactly those of a whole run that are `stale`.
 /// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
 pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
+    return checked_report(s, b, change, false)
+}
+
+/// Full report with KiCad's default per-track suppression. Incremental
+/// consumers need check() so they can retain the other collisions.
+pub fn check_default(s: State, b: pcbnew.board.Board) -> Report needs { std.tasks.Tasks } {
+    checked_report(s, b, .None, true)
+}
+
+priv fn checked_report(s: State, b: pcbnew.board.Board, change: Option<Change>, first: bool) -> Report needs { std.tasks.Tasks } {
     let plan = schedule(s, b, change)
+    plan.run.first_track_error = first
     // The public schedule keeps one serial creepage job. Only the
     // report assembler can reconcile duplicate paths across layers.
     let start = plan.jobs.len()
@@ -1364,6 +1378,7 @@ pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report 
         add(mut found, b, s, Violation { kind: "net_chain_tuning_profiles", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Net chain $chain nets have multiple tuning profiles assigned" })
     }
+    if first { found = select_track_rows(move found, s, b) }
     settle(mut found, s, b)
     let skipped = unchecked_inputs(s,b)
     Report { found: move found, skipped: move skipped }
@@ -1811,6 +1826,7 @@ priv fn meet(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Board,
                     v.limit = c
                     if !short { v.rule = f.rule }
                     add(mut log, b, s, move v)
+                    if run.first_track_error && (b.items[from].kind is .Track | .Via | .Arc) { return }
                     hurt = true
                 }
             }
@@ -2035,7 +2051,9 @@ priv fn copper_pair(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board
         if other_wire && !precedes(b, i, j) { return }
         if it.kind == .Via && o.kind == .Via && layer != low(it.layers & o.layers & pcbnew.board.copper_mask(b.copper)) { return }
         if free_pad(b, j) && pcbnew.geom.gap(b.geo, shape(s, b, i, layer), shape(s, b, j, layer), 0).d == 0.0 { return }
+        let before = log.len()
         meet(mut log, run, s, b, i, j, layer)
+        if run.first_track_error && log.len() > before { log[before].track_query = i }
     } else if it.kind == .Pad {
         // copper_gaps visits both directions even when only one pad
         // moved. Use the full check's owner, including mask-only holes
@@ -2262,7 +2280,7 @@ priv fn edge_gaps(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.B
                     v.limit = c
                     v.rule = f.rule
                     add(mut log, b, s, move v)
-                    if !wire {
+                    if !wire || run.first_track_error {
                         done = true
                         break
                     }
@@ -3078,6 +3096,9 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
         if hits(h, lim) { bare.push(Bare { item: j, net, at: h.at }) }
     }
     if bare.is_empty() { return }
+    if run.first_track_error {
+        bare.sort_by { a, z => b.items[a.item].uuid.cmp(b.items[z.item].uuid).then(a.net.cmp(z.net)) }
+    }
     let lead: u64 = 0
     for k in 0..bare.len() { if b.items[bare[k].item].uuid < b.items[bare[lead].item].uuid { lead = k } }
     let ref_net = bare[lead].net
@@ -3086,11 +3107,15 @@ priv fn opening(mut log: Vec<Violation>, run: Run, s: State, b: pcbnew.board.Boa
         if x.net == ref_net { continue }
         let inside = it.fp != NONE && b.items[x.item].fp == it.fp
         if inside && tie_pair(b, bare[lead].item, x.item) { continue }
+        let reported_track = false
         for y in bare {
+            let track = b.items[y.item].kind is .Track | .Arc
+            if run.first_track_error && track && reported_track { continue }
             if y.net == x.net || (inside && tie_pair(b, y.item, x.item)) { continue }
             let key = if x.item < y.item { (x.item, y.item) } else { (y.item, x.item) }
             if done.contains(key) { continue }
             done.push(key)
+            if track { reported_track = true }
             let first = b.items[x.item].uuid < b.items[y.item].uuid
             let v = both("solder_mask_bridge", i, if first { x.item } else { y.item }, x.at, mask_l)
             v.items.push(if first { y.item } else { x.item })
