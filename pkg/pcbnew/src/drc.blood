@@ -1114,19 +1114,45 @@ pub fn execute(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<V
     work(plan.run, s, b, j.part, if j.part >= ONCE { list } else { list[j.from..j.end] })
 }
 
+priv fn filtered_job(plan: Schedule, s: State, b: pcbnew.board.Board, j: Job) -> Vec<Violation> {
+    let rows = execute(plan, s, b, j)
+    // Clusters emits all isolated fills and only affected air nets.
+    // Both are already scoped exactly as stale() requires.
+    if !plan.run.whole && j.part != CLUSTERS {
+        rows.retain(|v| stale(plan.run, s, b, v))
+    }
+    if !b.setup.exclusions.is_empty() {
+        for i in 0..rows.len() {
+            let skip = excluded(b, rows[i])
+            rows[i].excluded = skip
+        }
+    }
+    rows
+}
+
 /// Runs the checks over the whole board, or lists the current state of every
 /// violation the change can affect: exactly those of a whole run that are `stale`.
 /// The work is shared out over the threads of `Tasks`; the order of the result is fixed.
 pub fn check(s: State, b: pcbnew.board.Board, change: Option<Change>) -> Report needs { std.tasks.Tasks } {
     let plan = schedule(s, b, change)
     let run = plan.run
-    let parts = std.tasks.par_map_dynamic(plan.jobs, 1, |j: Job| -> Vec<Violation> { execute(plan, s, b, j) })
-    let found: Vec<Violation> = []
-    for p in parts { for v in p { if stale(run, s, b, v) {
-        let row = v.clone()
-        row.excluded = excluded(b, v)
-        found.push(move row)
-    } } }
+    // Run the indivisible connectivity job alongside the local geometry
+    // jobs. Restore report order before merging the batches.
+    let clusters_at: u64 = 0
+    if !run.whole && !run.drawing_only {
+        for i in 0..plan.jobs.len() {
+            if plan.jobs[i].part == CLUSTERS { clusters_at = i; break }
+        }
+    }
+    if clusters_at != 0 { plan.jobs.swap(0, clusters_at) }
+    let parts = std.tasks.par_map_dynamic(plan.jobs, 1, |j: Job| -> Vec<Violation> {
+        filtered_job(plan, s, b, j)
+    })
+    if clusters_at != 0 { parts.swap(0, clusters_at) }
+    let count: u64 = 0
+    for p in parts { count += p.len() }
+    let found: Vec<Violation> = Vec.with_capacity(count)
+    for p in move parts { found.append_move(move p) }
     for pair in s.rules.missing_profiles {
         add(mut found, b, s, Violation { kind: "missing_tuning_profile", severity: "", items: [], at: pcbnew.geom.pt(0, 0)
             description: "Missing tuning profile (Net Class: ${pair.0}, Tuning Profile: ${pair.1})" })
@@ -1164,7 +1190,8 @@ const HOLES: u64 = 2
 const POURS: u64 = 4
 const THERMALS: u64 = 12
 /// From here on jobs consume complete lists, including per-pair and per-layer jobs.
-const ONCE: u64 = 14
+const CLUSTERS: u64 = 14
+const ONCE: u64 = CLUSTERS
 const PAIRS: u64 = 16
 const WIDTHS: u64 = 19
 
@@ -1189,7 +1216,7 @@ priv fn work(run: Run, s: State, b: pcbnew.board.Board, part: u64, on: [u64]) ->
         11 => masks(mut log, run, s, b, on)
         THERMALS => thermals(mut log, run, s, b, on)
         13 => pcbnew.parts.items(mut log, run, s, b, on)
-        14 => clusters(mut log, run, s, b)
+        CLUSTERS => clusters(mut log, run, s, b)
         15 => pcbnew.parts.whole(mut log, run, s, b, on)
         PAIRS => pcbnew.parts.check_pair(mut log, run, s, b, on)
         18 => layer_slivers(mut log, s, b, on, run.sliver_layers, if run.whole { .None } else { .Some(run.sliver_area ?? run.area) })
